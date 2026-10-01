@@ -1813,4 +1813,166 @@ mod tests {
             );
         });
     }
+
+    // ───────────── geometry endpoint (task #5425, PRD β) ─────────────
+
+    /// `structure def Cutter { let body = <geom>  let half_d : Length }`, shaped
+    /// the way PRODUCTION compiles it (entity.rs's top-level geometry-let arm):
+    /// `body` is BOTH a `Let` value cell typed `Type::Geometry` AND a named
+    /// realization. α's `template_leaf` declares `body` only as a realization,
+    /// so it never exercises the value-cell-first container scan.
+    fn template_cutter() -> TopologyTemplate {
+        TopologyTemplate {
+            value_cells: vec![
+                value_cell(
+                    "Cutter",
+                    "body",
+                    ValueCellKind::Let,
+                    Visibility::Private,
+                    Type::Geometry,
+                ),
+                value_cell(
+                    "Cutter",
+                    "half_d",
+                    ValueCellKind::Let,
+                    Visibility::Private,
+                    Type::length(),
+                ),
+            ],
+            realizations: vec![realization("Cutter", 0, "body")],
+            ..empty_template("Cutter")
+        }
+    }
+
+    /// `Mid { sub c = Cutter() }`, `Kit { let cutter = Cutter() }` and
+    /// `Holder { sub inner = Cutter()  let inst = Cutter() }` around
+    /// [`template_cutter`].
+    fn geometry_endpoint_templates() -> [TopologyTemplate; 4] {
+        let cutter_ref = || Type::StructureRef("Cutter".to_string());
+        [
+            template_cutter(),
+            TopologyTemplate {
+                sub_components: vec![sub_component("c", "Cutter", Visibility::Public)],
+                ..empty_template("Mid")
+            },
+            TopologyTemplate {
+                value_cells: vec![value_cell(
+                    "Kit",
+                    "cutter",
+                    ValueCellKind::Let,
+                    Visibility::Public,
+                    cutter_ref(),
+                )],
+                ..empty_template("Kit")
+            },
+            TopologyTemplate {
+                value_cells: vec![value_cell(
+                    "Holder",
+                    "inst",
+                    ValueCellKind::Let,
+                    Visibility::Public,
+                    cutter_ref(),
+                )],
+                sub_components: vec![sub_component("inner", "Cutter", Visibility::Public)],
+                ..empty_template("Holder")
+            },
+        ]
+    }
+
+    /// The consuming entity's roots: value roots `c : Cutter` and `k : Kit`,
+    /// sub roots `s = Cutter()`, `m = Mid()` and `h = Holder()`.
+    fn geometry_endpoint_seed() -> RootSeed {
+        RootSeed {
+            names: vec![
+                ("c", Type::StructureRef("Cutter".to_string())),
+                ("k", Type::StructureRef("Kit".to_string())),
+            ],
+            subs: vec![("s", "Cutter"), ("m", "Mid"), ("h", "Holder")],
+            is_entity_scope: true,
+        }
+    }
+
+    fn resolve_geometry_endpoint(root: &str, members: &[&str]) -> Resolved {
+        let templates = geometry_endpoint_templates();
+        with_seeded_scope("Test", &templates, geometry_endpoint_seed(), |scope| {
+            resolve_member_path(&ast_path(root, members), scope)
+                .unwrap_or_else(|e| panic!("{root}.{} must resolve: {e:?}", members.join(".")))
+        })
+    }
+
+    /// PRD D1 — acceptance is by TYPE: a Geometry-typed terminal is a
+    /// realization endpoint whichever container declared it. In production the
+    /// value cell is scanned first, so a shape-driven classifier would call this
+    /// an `InstanceField`.
+    #[test]
+    fn resolve_member_path_types_a_geometry_value_cell_terminal_as_a_realization() {
+        let r = resolve_geometry_endpoint("c", &["body"]);
+        assert_eq!(
+            r.terminal,
+            TerminalKind::Realization {
+                structure: "Cutter".to_string(),
+                name: "body".to_string(),
+            }
+        );
+        assert_eq!(r.ty, Type::Geometry);
+    }
+
+    /// Only Geometry flips: a non-geometry value cell of the same instance is
+    /// still an instance-field projection.
+    #[test]
+    fn resolve_member_path_keeps_non_geometry_value_cells_as_instance_fields() {
+        let r = resolve_geometry_endpoint("c", &["half_d"]);
+        assert_eq!(
+            r.terminal,
+            TerminalKind::InstanceField {
+                structure: "Cutter".to_string(),
+                member: "half_d".to_string(),
+                member_kind: MemberKind::ValueCell(ValueCellKind::Let),
+            }
+        );
+        assert_eq!(r.ty, Type::length());
+    }
+
+    /// A value root names the instance by its binding path: the root name, then
+    /// every intermediate member.
+    #[test]
+    fn resolved_receiver_records_the_value_path_for_instance_roots() {
+        assert_eq!(
+            resolve_geometry_endpoint("c", &["body"]).receiver,
+            Receiver::Value(vec!["c".to_string()])
+        );
+        assert_eq!(
+            resolve_geometry_endpoint("k", &["cutter", "body"]).receiver,
+            Receiver::Value(vec!["k".to_string(), "cutter".to_string()])
+        );
+    }
+
+    /// A bare sub root followed only by sub hops stays in the solver-scoped
+    /// world: the receiver is the sub path relative to the consuming entity.
+    #[test]
+    fn resolved_receiver_records_the_scoped_sub_path_for_sub_roots() {
+        assert_eq!(
+            resolve_geometry_endpoint("s", &["body"]).receiver,
+            Receiver::ScopedSub(vec!["s".to_string()])
+        );
+        assert_eq!(
+            resolve_geometry_endpoint("m", &["c", "body"]).receiver,
+            Receiver::ScopedSub(vec!["m".to_string(), "c".to_string()])
+        );
+    }
+
+    /// Mirrors the scoped-entity rule: any non-`Sub` intermediate hop leaves
+    /// the scoped world, so the receiver becomes a value path.
+    #[test]
+    fn a_value_hop_after_a_sub_hop_makes_the_receiver_a_value() {
+        assert_eq!(
+            resolve_geometry_endpoint("h", &["inst", "body"]).receiver,
+            Receiver::Value(vec!["h".to_string(), "inst".to_string()])
+        );
+        assert_eq!(
+            resolve_geometry_endpoint("h", &["inner", "body"]).receiver,
+            Receiver::ScopedSub(vec!["h".to_string(), "inner".to_string()]),
+            "the all-Sub control through the same root"
+        );
+    }
 }
