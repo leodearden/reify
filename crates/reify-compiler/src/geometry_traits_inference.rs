@@ -596,6 +596,7 @@ pub fn infer_traits_for_expr_in_env(
 /// - `GeomRef::Sub(_)` → `InferredTraits::all()` (safe-default: sub-component
 ///   geometry is not chased through the call stack; doing so would require
 ///   resolving cross-entity references that are out of scope here).
+///   `GeomRef::InstanceMember(_)` takes the same default for the same reason.
 /// - Out-of-range `GeomRef::Step(idx)` → `InferredTraits::all()` (defensive;
 ///   well-formed IR never produces an out-of-range index).
 /// - Self-referential or forward-chain `GeomRef::Step(idx)` (`idx >=
@@ -686,7 +687,8 @@ fn infer_op(
 }
 
 /// Resolve a `GeomRef` within an op-array, returning the inferred traits for
-/// the referenced op. `GeomRef::Sub(_)` returns the safe all() default.
+/// the referenced op. `GeomRef::Sub(_)` and `GeomRef::InstanceMember(_)`
+/// return the safe all() default.
 ///
 /// # Cycle guard — `idx < current_position` invariant
 ///
@@ -726,8 +728,9 @@ fn infer_geom_ref(
                 .map(|op| infer_op(op, ops, *idx))
                 .unwrap_or(InferredTraits::all())
         }
-        // Sub-component geometry is not chased through the call stack.
-        GeomRef::Sub(_) => InferredTraits::all(),
+        // Sub-component and instance geometry is not chased through the call
+        // stack.
+        GeomRef::Sub(_) | GeomRef::InstanceMember(_) => InferredTraits::all(),
     }
 }
 

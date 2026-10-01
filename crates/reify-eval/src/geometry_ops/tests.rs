@@ -12813,7 +12813,8 @@
         result: Result<reify_ir::GeometryOp, String>,
         diagnostics: &[Diagnostic],
     ) {
-        let err_msg = result.expect_err("an InstanceMember endpoint must fail loudly until realized");
+        let err_msg =
+            result.expect_err("an InstanceMember endpoint must fail loudly until realized");
         for needle in ["'body'", "'c'", "let-constructed instance"] {
             assert!(
                 err_msg.contains(needle),
