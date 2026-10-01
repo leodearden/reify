@@ -4753,6 +4753,38 @@ pub enum DiagnosticCode {
     ///
     /// Severity: Error.
     GeometryListFoldMixedArgs,
+    /// Origin: `crates/reify-compiler/src/geometry_operand.rs` (task #5425,
+    /// PRD `docs/prds/v0_6/uniform-member-access.md` §5 C2), rendered for
+    /// both geometry-position consumers: boolean operands
+    /// (`geometry_boolean.rs`) and the geometry slots of every other geometry
+    /// op (`geometry.rs`).
+    ///
+    /// Emitted at COMPILE time when an operand in a geometry position is
+    /// statically NOT `Geometry`. When the operand is a structure instance the
+    /// diagnostic's `candidates` list that structure's Geometry-typed members.
+    ///
+    /// Canonical message: `"<op>() argument <n> must be a geometry
+    /// expression, found <Type>"`; the sweep family names the slot role,
+    /// `"<op>() <role> (argument <n>) must be a geometry expression, found
+    /// <Type>"`. When the type is not statically known the `, found <Type>`
+    /// suffix is omitted.
+    ///
+    /// Severity: Error.
+    GeometryOperandNotGeometry,
+    /// Origin: `crates/reify-compiler/src/geometry_operand.rs` (task #5425,
+    /// PRD `docs/prds/v0_6/uniform-member-access.md` §5 C2).
+    ///
+    /// Emitted at COMPILE time when an operand in a geometry position IS
+    /// `Geometry`-typed but has no geometry-position lowering yet: a geometry
+    /// member reached through nested subs, a call to a user function returning
+    /// `Geometry`, or a `Geometry`-typed value with no realization behind it.
+    /// Distinct from `GeometryOperandNotGeometry`: the operand's type is right.
+    ///
+    /// Canonical message: `"<op>() argument <n>: <what> cannot be used in a
+    /// geometry position yet"`.
+    ///
+    /// Severity: Error.
+    GeometryOperandUnsupported,
 }
 
 /// A diagnostic message with location and optional labels.
