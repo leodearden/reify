@@ -346,7 +346,11 @@ fn visibility_of(v: Visibility) -> MemberVisibility {
 ///   (`let m = Inner()`) receiver, and to `Sub`/`Port` terminals, which carry no
 ///   solver cell of their own (today's `expr.rs` lowers those to exactly this
 ///   `IndexAccess` shape under its permissive dimensionless fallback).
-/// * [`TerminalKind::Realization`] — a named realization, `Type::Geometry`.
+/// * [`TerminalKind::Realization`] — any `Type::Geometry`-typed terminal,
+///   whichever container declared it (PRD D1: acceptance is by type). A
+///   top-level geometry `let` is both a value cell and a named realization in
+///   production templates, so classifying by container would call it an
+///   `InstanceField`.
 /// * [`TerminalKind::Synthesized`] — the PRD §7 extension point.
 // TODO(#5425): first production consumer — task β's type-driven geometry-position
 // acceptance calls `resolve_member_path`; #5430 (η) then converts the two-level
@@ -382,6 +386,22 @@ pub(crate) struct Resolved {
     pub(crate) terminal: TerminalKind,
     /// The terminal hop's `next_type`.
     pub(crate) ty: Type,
+    /// What the terminal member is read FROM. Kept off [`TerminalKind`] so an
+    /// alias root and the sub it aliases still agree on the terminal.
+    pub(crate) receiver: Receiver,
+}
+
+/// The receiver a resolved terminal member is read from — what a consumer
+/// needs to pick a lowering (C1-iv) without re-matching the AST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Receiver {
+    /// A `self`/bare-sub root followed only by `Sub` hops: the sub names on
+    /// the way, relative to the entity being compiled (`[]` for a
+    /// `self.<member>` terminal).
+    ScopedSub(Vec<String>),
+    /// A value receiver: the root binding name, then every intermediate
+    /// member.
+    Value(Vec<String>),
 }
 
 /// How the chain's innermost node was typed, and whether it names a
@@ -394,6 +414,9 @@ pub(crate) struct Resolved {
 struct RootBinding {
     ty: Type,
     scoped_entity: Option<String>,
+    /// The receiver path the root contributes: `[]` for `self`, `[name]` for
+    /// a bare sub or a `scope.names` binding.
+    receiver_path: Vec<String>,
 }
 
 /// Resolve a whole `<root>.<m0>.<m1>…` chain of arbitrary depth (C1).
@@ -432,6 +455,7 @@ pub(crate) fn resolve_member_path(
     ))?;
     let mut object_type = root.ty;
     let mut scoped_entity = root.scoped_entity;
+    let mut receiver_path = root.receiver_path;
     let mut segments: Vec<Hop> = Vec::with_capacity(members.len());
     let last = members.len() - 1;
 
@@ -487,12 +511,17 @@ pub(crate) fn resolve_member_path(
 
         // 5. Classify the terminal, or thread the scoped-entity prefix forward.
         if hop_index == last {
-            let terminal = classify_terminal(&hop, scoped_entity.as_deref());
+            let terminal = classify_terminal(&hop, &next_type, scoped_entity.as_deref());
+            let receiver = match scoped_entity {
+                Some(_) => Receiver::ScopedSub(receiver_path),
+                None => Receiver::Value(receiver_path),
+            };
             segments.push(hop);
             return Ok(Resolved {
                 segments,
                 terminal,
                 ty: next_type,
+                receiver,
             });
         }
         scoped_entity = match (&hop.member_kind, &scoped_entity) {
@@ -503,6 +532,7 @@ pub(crate) fn resolve_member_path(
             // are `Value::StructureInstance` fields rather than scoped cells.
             _ => None,
         };
+        receiver_path.push(hop.member.clone());
         object_type = next_type;
         segments.push(hop);
     }
@@ -529,12 +559,14 @@ fn root_binding(expr: &reify_ast::Expr, scope: &CompilationScope) -> Option<Root
         return scope.is_entity_scope.then(|| RootBinding {
             ty: Type::StructureRef(scope.entity_name.clone()),
             scoped_entity: Some(scope.entity_name.clone()),
+            receiver_path: Vec::new(),
         });
     }
     if let Some((_, ty, _)) = scope.names.get(name.as_str()) {
         return Some(RootBinding {
             ty: ty.clone(),
             scoped_entity: None,
+            receiver_path: vec![name.clone()],
         });
     }
     scope
@@ -545,6 +577,7 @@ fn root_binding(expr: &reify_ast::Expr, scope: &CompilationScope) -> Option<Root
             // `self.X` ≡ `X` (spec §8.6): a bare sub root names the same scoped
             // entity the `self.`-prefixed form does.
             scoped_entity: Some(format!("{}.{}", scope.entity_name, name)),
+            receiver_path: vec![name.clone()],
         })
 }
 
@@ -561,8 +594,16 @@ fn synthesized_member(member: &str) -> Option<(SynthesizedMember, Type)> {
     }
 }
 
-fn classify_terminal(hop: &Hop, scoped_entity: Option<&str>) -> TerminalKind {
+fn classify_terminal(hop: &Hop, terminal_type: &Type, scoped_entity: Option<&str>) -> TerminalKind {
     let structure = hop.object_structure.clone().unwrap_or_default();
+    // PRD D1: a Geometry-typed terminal is a realization endpoint by TYPE, not
+    // by which container happened to declare it.
+    if *terminal_type == Type::Geometry {
+        return TerminalKind::Realization {
+            structure,
+            name: hop.member.clone(),
+        };
+    }
     match hop.member_kind {
         // Matched exhaustively with NO `_` arm ON PURPOSE: adding a variant to
         // `SynthesizedMember` (the placement-relations belt's `.world_frame`,
