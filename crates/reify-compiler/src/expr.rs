@@ -225,8 +225,8 @@ fn propagate_poison() -> CompiledExpr {
 /// documented for ports/subs at the `member_known` note below. Trading today's
 /// loud `StructureMemberNotFound` for a silent undef is what PRD decision D9
 /// forbids, so the widening waits on the constructor/eval materialization half
-/// (#5935). #5425 (β) and #5430 (η) convert this site to the resolver; neither
-/// may widen acceptance before #5935 lands.
+/// (#5935). #5430 (η) converts this site to the resolver; it may not widen
+/// acceptance before #5935 lands.
 ///
 /// Used at both the purpose-subject concrete-subject validation path (task-2200)
 /// and the SIR-α entity-scope StructureRef member-access path (task-3540 /

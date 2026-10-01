@@ -54,9 +54,7 @@ fn resolve_boolean_arg(
         }
         GeometryOperand::NotGeometry(found) => {
             diagnostics.push(geometry_operand::not_geometry_diagnostic(
-                &slot,
-                Some(&found),
-                scope,
+                &slot, &found, scope,
             ));
             return None;
         }
@@ -68,9 +66,7 @@ fn resolve_boolean_arg(
         // one the value-level collection-sub call sites in `expr.rs` emit.
         GeometryOperand::Deferred(DeferredOperand::CollectionSubMember { sub, member }) => {
             if try_emit_cross_sub_geometry(scope, &sub, &member, arg.span, diagnostics).is_none() {
-                diagnostics.push(geometry_operand::not_geometry_diagnostic(
-                    &slot, None, scope,
-                ));
+                diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(&slot));
             }
             return None;
         }
@@ -97,9 +93,7 @@ fn resolve_boolean_arg(
         // Never silent: when lowering failed without saying why, report the
         // operand in the untyped form.
         if diagnostics.len() == diag_len_before {
-            diagnostics.push(geometry_operand::not_geometry_diagnostic(
-                &slot, None, scope,
-            ));
+            diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(&slot));
         }
         return None;
     };

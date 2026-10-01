@@ -25,9 +25,9 @@
 //!
 //! # Visibility of this module's items
 //!
-//! `pub(crate)` throughout. The known future consumers — PRD task β (geometry
-//! position acceptance) and task η (sub-matcher retirement) — are same-crate
-//! callers, so no `pub` export is warranted yet.
+//! `pub(crate)` throughout. Every consumer is a same-crate caller —
+//! `geometry_operand` (geometry-position acceptance, task #5425) today, the
+//! sub-matcher retirement (#5430) next — so no `pub` export is warranted.
 
 use super::*;
 
@@ -352,13 +352,6 @@ fn visibility_of(v: Visibility) -> MemberVisibility {
 ///   production templates, so classifying by container would call it an
 ///   `InstanceField`.
 /// * [`TerminalKind::Synthesized`] — the PRD §7 extension point.
-// TODO(#5425): first production consumer — task β's type-driven geometry-position
-// acceptance calls `resolve_member_path`; #5430 (η) then converts the two-level
-// `self.<sub>.<member>` matchers. Until one of those lands the chain walk has no
-// non-`cfg(test)` caller, and `scripts/verify.sh` runs
-// `cargo clippy --all-targets -- -D warnings`, which builds the lib WITHOUT
-// `cfg(test)` — so the unit tests below do not keep these items alive.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TerminalKind {
     ValueCell(ValueCellId),
@@ -376,9 +369,6 @@ pub(crate) enum TerminalKind {
 
 /// A resolved dotted path: every hop it took, what it landed on, and the static
 /// type of the whole expression.
-// TODO(#5425): see the `TerminalKind` note above — β is the first production
-// consumer, #5430 (η) the second.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Resolved {
     /// One entry per `.member` step, in source order.
@@ -430,9 +420,6 @@ struct RootBinding {
 /// stamps a placeholder `0`) and the synthesized-member table, which lives here
 /// and NOT in `resolve_hop` so that declared members shadow synthesized ones and
 /// `resolve_hop`'s verdict — the one production consumes — stays byte-identical.
-// TODO(#5425): see the `TerminalKind` note above — β is the first production
-// consumer, #5430 (η) the second.
-#[allow(dead_code)]
 pub(crate) fn resolve_member_path(
     expr: &reify_ast::Expr,
     scope: &CompilationScope,

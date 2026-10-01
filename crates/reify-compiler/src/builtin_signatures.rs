@@ -7,7 +7,7 @@
 //! task 5652, arity-keyed), so a few non-selector keys are hosted here too
 //! rather than in a parallel checker — they are enumerated and justified in
 //! `tests::NON_SELECTOR_ARG_SLOT_KEYS`.  Math args (polymorphic, no fixed dimension)
-//! and geometry-handle arg0 (ε=4358's territory, PRD §4 out-of-scope) are
+//! and geometry-handle arg0 (typed by `geometry_operand`, task #5425) are
 //! intentionally absent.
 //!
 //! # Design: sibling of `math_signatures.rs`
@@ -60,7 +60,8 @@
 //! slot — each one is why some argument sitting right next to a slotted one is
 //! deliberately bare:
 //!
-//! - **arg0 is never checked.** A geometry handle is ε=4358's territory.
+//! - **arg0 is never slotted.** A geometry handle is typed by
+//!   `geometry_operand` (task #5425), not by this slot table.
 //! - **ORIGIN vs DIRECTION.** A point in space (`half_space`'s `px`/`py`/`pz`,
 //!   `revolve`'s `ox`/`oy`/`oz`, `rotate_around`'s pivot, `translate`'s
 //!   displacement) IS a LENGTH — a bare component is silently read as SI
@@ -451,7 +452,7 @@ const fn angle_arg(index: usize, name: &'static str) -> CheckableArg {
 pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [CheckableArg] {
     match name {
         // ── Mass-properties topology selectors ───────────────────────────────
-        // arg0: geometry handle (unchecked — ε=4358's territory)
+        // arg0: geometry handle (not slotted — typed by `geometry_operand`)
         // arg1: density → MASS_DENSITY ("Density")
         "center_of_mass" | "moment_of_inertia" => &[CheckableArg {
             index: 1,
@@ -464,7 +465,7 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
         }],
 
         // ── Directional topology selectors ───────────────────────────────────
-        // arg0: geometry handle (unchecked)
+        // arg0: geometry handle (not slotted)
         // arg1: dir Vec3 (unchecked — accepts list literals like [0,0,1])
         // arg2: tol → ANGLE ("Angle")
         // Task 3523 — faces_perpendicular_to/edges_perpendicular_to share the
@@ -479,7 +480,7 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
         | "edges_perpendicular_to" => const { &[angle_arg(2, "tol")] },
 
         // ── Height-based topology selectors ──────────────────────────────────
-        // arg0: geometry handle (unchecked)
+        // arg0: geometry handle (not slotted)
         // arg1: h → LENGTH ("Length")
         // arg2: tol → LENGTH ("Length")
         "edges_at_height" => &[
@@ -504,7 +505,7 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
         ],
 
         // ── Extremal topology selectors (task 3523) ──────────────────────────
-        // arg0: geometry handle (unchecked)
+        // arg0: geometry handle (not slotted)
         // arg1: axis string ("X"/"Y"/"Z" — unchecked; parsed at eval)
         // arg2: sense string ("Max"/"Min" — unchecked; parsed at eval)
         // arg3: tol → LENGTH ("Length"). A distance tolerance, like edges_at_height's
@@ -536,7 +537,7 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
 
         // ── Pattern CSG producers: spacing is a Length (task 5652) ───────────
         // linear_pattern(target, dx, dy, dz, count, spacing)
-        //   arg0:   target geometry handle (unchecked — ε=4358's territory)
+        //   arg0:   target geometry handle (not slotted — typed by `geometry_operand`)
         //   args1-3: dx/dy/dz — a DIMENSIONLESS direction vector, deliberately
         //            unchecked. Task 5214 established the direction is a unit
         //            vector, so a bare component carries no silent-metres
@@ -885,8 +886,8 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
         // therefore subject to the HAZARD block above the primitives.
         //
         // translate(target, dx, dy, dz)
-        //   arg0:    the geometry handle — permanently unchecked (ε=4358's
-        //            territory), like every other arg0 in this table.
+        //   arg0:    the geometry handle — never slotted (typed by
+        //            `geometry_operand`), like every other arg0 in this table.
         //   args1-3: `dx`/`dy`/`dz` → LENGTH ("Length"). A DISPLACEMENT, not a
         //            direction: its magnitude is the whole point, so a bare
         //            component is silently read as SI metres.
@@ -898,7 +899,7 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
 
         // rotate(target, ax, ay, az, angle)      — 5-arg axis-angle
         // rotate(target, orientation)            — 2-arg, task 4166's overload
-        //   arg0:    the geometry handle (unchecked — ε=4358's territory).
+        //   arg0:    the geometry handle (not slotted — typed by `geometry_operand`).
         //   args1-3: `ax`/`ay`/`az`, a dimensionless unit-vector DIRECTION.
         //            Legitimately bare in correct `.ri`, so UNSLOTTED per C1
         //            invariant 4 and the ORIGIN-vs-DIRECTION rule.
@@ -1017,7 +1018,7 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
         // extrude(profile, distance) / extrude_symmetric(profile, distance)
         // pipe(path, radius)
         //   All exact-2 single-form. Index 0 is the profile / path — a geometry
-        //   handle, permanently unchecked (ε=4358's territory).
+        //   handle, never slotted (typed by `geometry_operand`).
         "extrude" | "extrude_symmetric" => const { &[length_arg(1, "distance")] },
         "pipe" => const { &[length_arg(1, "radius")] },
 
@@ -2158,7 +2159,7 @@ mod tests {
     ///
     /// All exact-2 single-form, so arity-agnostic. `pipe`'s index 0 is its
     /// PATH (a geometry handle resolved through `profiles[0]`), and `extrude`'s
-    /// is its profile — both arg0, both permanently unchecked.
+    /// is its profile — both arg0, both never slotted.
     #[test]
     fn two_arg_sweep_slots_are_arity_agnostic() {
         for (name, arg) in [
@@ -2335,8 +2336,8 @@ mod tests {
 
     /// translate(target, dx, dy, dz) → the DISPLACEMENT triple only.
     ///
-    /// Index 0 is the geometry handle: permanently unchecked, ε=4358's
-    /// territory, and already pinned in general by `arg0_never_fires`. Asserted
+    /// Index 0 is the geometry handle: never slotted (typed by
+    /// `geometry_operand`), and already pinned in general by `arg0_never_fires`. Asserted
     /// here too, positively, because `translate`'s displacement starts at index
     /// 1 and an off-by-one in the arm would land exactly there.
     #[test]

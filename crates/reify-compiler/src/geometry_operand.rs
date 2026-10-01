@@ -340,19 +340,32 @@ impl GeometrySlot<'_> {
     }
 }
 
-/// An operand that is not Geometry. `found` is its static type, or `None`
-/// when the type is not statically known (the legacy untyped form). A
+/// An operand whose static type `found` is not Geometry. A
 /// structure-instance operand lists that structure's Geometry members as
 /// `candidates`.
 pub(crate) fn not_geometry_diagnostic(
     slot: &GeometrySlot<'_>,
-    found: Option<&Type>,
+    found: &Type,
     scope: &CompilationScope,
 ) -> Diagnostic {
-    let found_suffix = found.map(|ty| format!(", found {ty}")).unwrap_or_default();
-    let candidates = found
-        .map(|ty| geometry_member_names(ty, scope))
-        .unwrap_or_default();
+    not_geometry(
+        slot,
+        &format!(", found {found}"),
+        geometry_member_names(found, scope),
+    )
+}
+
+/// An operand that did not lower as geometry and whose type is not
+/// statically known (the legacy untyped form).
+pub(crate) fn untyped_not_geometry_diagnostic(slot: &GeometrySlot<'_>) -> Diagnostic {
+    not_geometry(slot, "", Vec::new())
+}
+
+fn not_geometry(
+    slot: &GeometrySlot<'_>,
+    found_suffix: &str,
+    candidates: Vec<String>,
+) -> Diagnostic {
     Diagnostic::error(format!(
         "{} must be a geometry expression{found_suffix}",
         slot.describe()

@@ -458,9 +458,32 @@ fn dogfood_pattern_of_a_bare_sub_member_lowers_to_the_sub_ref() {
         "linear_pattern(self.p.body, 1, 0, 0, 4, 20mm)",
         "sub p = Plate()",
     ));
+    assert_no_errors(&prefixed);
+    // The geometry lowering is identical. The pattern's value-level `target`
+    // argument still compiles per spelling (a dynamic read for the bare form,
+    // which eval never reads), a value-level matter for #5430.
+    assert_eq!(drilled_ops(&bare).len(), drilled_ops(&prefixed).len());
     assert_eq!(
-        format!("{:?}", drilled_ops(&bare)),
-        format!("{:?}", drilled_ops(&prefixed))
+        linear_pattern_target(&bare),
+        linear_pattern_target(&prefixed)
+    );
+    // Both spellings build the same solid.
+    let (bare_diagnostics, bare_kernel_ops) = build_against_mock_kernel(bare);
+    let (prefixed_diagnostics, prefixed_kernel_ops) = build_against_mock_kernel(prefixed);
+    for diagnostics in [&bare_diagnostics, &prefixed_diagnostics] {
+        assert!(
+            !diagnostics.iter().any(|d| d.severity == Severity::Error),
+            "both spellings must build, got: {:?}",
+            diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        !bare_kernel_ops.is_empty(),
+        "the build must reach the kernel"
+    );
+    assert_eq!(
+        format!("{bare_kernel_ops:?}"),
+        format!("{prefixed_kernel_ops:?}")
     );
 }
 
