@@ -3009,9 +3009,9 @@ const CHECK_ERROR_EXIT_ALLOWLIST: &[CheckErrorExitAllowance] = &[
     // it still gate; where entry #2 excuses those too, this entry inherits
     // entry #2's over-breadth.
     //
-    // `examples/sweep_degenerate.ri` carries the same rollup beside
-    // `unresolvable GeomRef::Step(0)` / `GeomRef::Sub('s1')` errors that
-    // nothing here matches, so it still exits 1 — as `reify eval` does.
+    // `examples/sweep_degenerate.ri` exits 1 on an OCCT
+    // `make_loft_with_history` error that nothing here matches — as
+    // `reify eval` does.
     CheckErrorExitAllowance {
         matcher: CheckErrorAllowlistMatcher::MessageContains("all geometry operations failed"),
         disposition: CheckErrorAllowlistDisposition::Demote,

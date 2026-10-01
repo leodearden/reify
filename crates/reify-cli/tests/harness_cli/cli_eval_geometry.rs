@@ -359,20 +359,6 @@ fn eval_bottom_deck_selectors_curated_fillets_build_clean() {
 /// form; this guards that the triple form did not regress into a *crash* under
 /// the real kernel-backed `reify eval` path.
 ///
-/// NOTE (esc-4168-114 scope ruling): this test deliberately does NOT assert
-/// `reify eval pattern_composition.ri` exits 0. That would be a false premise —
-/// pattern_composition.ri uses a `Length` param (`w`) as the *target* of its
-/// pattern ops (`arbitrary_pattern(w, …)`, `linear_pattern_2d(w, …)`), which is
-/// not a geometry expression. Every SingleTarget geometry op in
-/// crates/reify-compiler/src/geometry.rs whose target arg fails to resolve to
-/// geometry falls back to `GeomRef::Step(0)`, which is unresolvable in a fresh
-/// realization and surfaces as a graceful Error diagnostic (non-zero exit) once
-/// executed against a real kernel. This is a PRE-EXISTING, cross-cutting
-/// compiler gap (byte-identical compiled output before/after task 4168), tracked
-/// separately as a follow-up task; the fix (a compile-time diagnostic, mirroring
-/// the task-3395/3418 precedent for Conditional/Match targets) touches ~20 shared
-/// call sites and is out of scope for task 4168's additive list-form feature.
-///
 /// The actual translation-triple back-compat is guarded at the compile level by
 /// compile_api_tests.rs::compile_arbitrary_pattern_produces_realization (which
 /// asserts the triple form still lowers to a realization). Here we only assert
