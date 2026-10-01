@@ -92,13 +92,16 @@ pub(crate) fn classify_geometry_operand(
     functions: &[CompiledFunction],
     geometry_lets: &HashMap<&str, &reify_ast::Expr>,
 ) -> GeometryOperand {
-    Classifier {
+    let operand = Classifier {
         scope,
         enum_defs,
         functions,
         geometry_lets,
     }
-    .classify(arg)
+    .classify(arg);
+    #[cfg(test)]
+    tests::observe(arg.span, &operand);
+    operand
 }
 
 struct Classifier<'c, 's> {
@@ -421,4 +424,323 @@ fn geometry_member_names(ty: &Type, scope: &CompilationScope) -> Vec<String> {
         }
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use strum::IntoEnumIterator;
+
+    /// One class per leaf of [`GeometryOperand`]. [`class_of`] matches without
+    /// a wildcard and [`representative`] is exhaustive, so a new operand shape
+    /// cannot be added without a representative in the coverage check below.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
+    enum GeometryOperandClass {
+        Constructed,
+        ControlFlow,
+        GeometryLet,
+        SubMember,
+        InstanceMember,
+        NestedSubMember,
+        GeometryFunctionCall,
+        GeometryValue,
+        NotGeometry,
+        CollectionSubMember,
+        MemberPathRejected,
+        Legacy,
+    }
+
+    fn class_of(operand: &GeometryOperand) -> GeometryOperandClass {
+        use GeometryOperandClass as C;
+        match operand {
+            GeometryOperand::Constructed => C::Constructed,
+            GeometryOperand::ControlFlow => C::ControlFlow,
+            GeometryOperand::GeometryLet { .. } => C::GeometryLet,
+            GeometryOperand::SubMember(_) => C::SubMember,
+            GeometryOperand::InstanceMember(_) => C::InstanceMember,
+            GeometryOperand::Unsupported(UnsupportedOperand::NestedSubMember { .. }) => {
+                C::NestedSubMember
+            }
+            GeometryOperand::Unsupported(UnsupportedOperand::GeometryFunctionCall { .. }) => {
+                C::GeometryFunctionCall
+            }
+            GeometryOperand::Unsupported(UnsupportedOperand::GeometryValue) => C::GeometryValue,
+            GeometryOperand::NotGeometry(_) => C::NotGeometry,
+            GeometryOperand::Deferred(DeferredOperand::CollectionSubMember { .. }) => {
+                C::CollectionSubMember
+            }
+            GeometryOperand::Deferred(DeferredOperand::MemberPathRejected(_)) => {
+                C::MemberPathRejected
+            }
+            GeometryOperand::Deferred(DeferredOperand::Legacy) => C::Legacy,
+        }
+    }
+
+    thread_local! {
+        /// Every consumer-level classification on this thread, by operand span.
+        static OBSERVED: RefCell<Vec<(SourceSpan, GeometryOperandClass)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn observe(span: SourceSpan, operand: &GeometryOperand) {
+        OBSERVED.with(|observed| observed.borrow_mut().push((span, class_of(operand))));
+    }
+
+    /// The outcome a consumer must produce for an operand.
+    #[derive(Debug)]
+    enum Expected {
+        /// No Error; the operand lowers to exactly this reference.
+        Lowered(GeomRef),
+        /// No Error; the operand's ops are inlined ahead of the consumer op.
+        InlineOps,
+        /// An Error carrying this code.
+        Coded(DiagnosticCode),
+        /// The untyped `GeometryOperandNotGeometry` form (no `found` type).
+        LegacyGeneric,
+        /// An Error from a reporter that predates codes, by message fragment.
+        LegacyReporter(&'static str),
+    }
+
+    struct Representative {
+        operand: &'static str,
+        /// In `difference(plate, <operand>)`.
+        at_boolean: Expected,
+        /// In `translate(<operand>, 0mm, 0mm, 0mm)`.
+        at_slot: Expected,
+    }
+
+    fn representative(class: GeometryOperandClass) -> Representative {
+        use Expected::*;
+        use GeometryOperandClass as C;
+        let both = |operand, expected: fn() -> Expected| Representative {
+            operand,
+            at_boolean: expected(),
+            at_slot: expected(),
+        };
+        match class {
+            C::Constructed => both("box(1mm, 1mm, 1mm)", || InlineOps),
+            C::ControlFlow => both(
+                "if c.d > 1mm then box(1mm, 1mm, 1mm) else box(2mm, 2mm, 2mm)",
+                || InlineOps,
+            ),
+            // Inlined in boolean position (esc-5385-3); a sibling realization
+            // reference in a slot (task #4668).
+            C::GeometryLet => Representative {
+                operand: "plate",
+                at_boolean: InlineOps,
+                at_slot: Lowered(GeomRef::Sub("plate".to_string())),
+            },
+            C::SubMember => both("s.body", || Lowered(GeomRef::Sub("s.body".to_string()))),
+            C::InstanceMember => both("c.body", || {
+                Lowered(GeomRef::InstanceMember(InstanceMemberRef {
+                    instance_path: vec!["c".to_string()],
+                    structure: "Cutter".to_string(),
+                    member: "body".to_string(),
+                }))
+            }),
+            C::NestedSubMember => both("m.c.body", || {
+                Coded(DiagnosticCode::GeometryOperandUnsupported)
+            }),
+            C::GeometryFunctionCall => both("cutter_fn(3mm)", || {
+                Coded(DiagnosticCode::GeometryOperandUnsupported)
+            }),
+            C::GeometryValue => both("g", || Coded(DiagnosticCode::GeometryOperandUnsupported)),
+            C::NotGeometry => both("c.half_d", || {
+                Coded(DiagnosticCode::GeometryOperandNotGeometry)
+            }),
+            // Task 3512's deferral in boolean position; the value-level
+            // collection-sub reporter in a slot.
+            C::CollectionSubMember => Representative {
+                operand: "self.bolts.body",
+                at_boolean: LegacyReporter(
+                    "cross-sub access to geometry-typed member 'body' on sub 'bolts'",
+                ),
+                at_slot: LegacyReporter("member 'body' of collection sub 'bolts'"),
+            },
+            C::MemberPathRejected => {
+                both("c.nope", || Coded(DiagnosticCode::StructureMemberNotFound))
+            }
+            C::Legacy => Representative {
+                operand: "nope_ident",
+                at_boolean: LegacyGeneric,
+                at_slot: Coded(DiagnosticCode::UnresolvedName),
+            },
+        }
+    }
+
+    const FIXTURE_PRELUDE: &str = r#"
+structure def Inner { let body = box(1mm, 1mm, 1mm) }
+structure def Cutter {
+    param d: Length = 3mm
+    priv sub hidden = Inner()
+    let body = cylinder(d / 2, 10mm)
+    let half_d = d / 2
+}
+structure def Mid { sub c = Cutter() }
+structure def Bolt { let body = box(1mm, 1mm, 1mm) }
+fn cutter_fn(d: Length) -> Geometry { cylinder(d, 1mm) }
+"#;
+
+    fn fixture(consumer: &str) -> String {
+        format!(
+            "{FIXTURE_PRELUDE}
+structure def Test {{
+    let c = Cutter(d: 3.4mm)
+    sub s = Cutter()
+    sub m = Mid()
+    sub bolts : List<Bolt>
+    let g = c.body
+    let plate = box(20mm, 20mm, 5mm)
+    let consumer = {consumer}
+}}
+"
+        )
+    }
+
+    /// The `GeomRef::Step` inputs of `op`.
+    fn step_inputs(op: &CompiledGeometryOp) -> Vec<usize> {
+        let refs: Vec<&GeomRef> = match op {
+            CompiledGeometryOp::Boolean { left, right, .. } => vec![left, right],
+            CompiledGeometryOp::Modify { target, .. }
+            | CompiledGeometryOp::Transform { target, .. }
+            | CompiledGeometryOp::Pattern { target, .. } => vec![target],
+            CompiledGeometryOp::Sweep { profiles, .. } => profiles.iter().collect(),
+            CompiledGeometryOp::Isosurface { grid, .. } => vec![grid],
+            CompiledGeometryOp::Primitive { .. }
+            | CompiledGeometryOp::Curve { .. }
+            | CompiledGeometryOp::Profile { .. }
+            | CompiledGeometryOp::Surface { .. } => vec![],
+        };
+        refs.into_iter()
+            .filter_map(|r| match r {
+                GeomRef::Step(i) => Some(*i),
+                GeomRef::Sub(_) | GeomRef::InstanceMember(_) => None,
+            })
+            .collect()
+    }
+
+    /// The consumer op's operand reference: `difference`'s right, or
+    /// `translate`'s target.
+    fn operand_ref(op: &CompiledGeometryOp) -> Option<&GeomRef> {
+        match op {
+            CompiledGeometryOp::Boolean { right, .. } => Some(right),
+            CompiledGeometryOp::Transform { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    /// Compile `operand` at one consumer and check `expected` plus the
+    /// never-silent invariant. Returns a failure description.
+    fn check_site(
+        class: GeometryOperandClass,
+        operand: &str,
+        consumer: &str,
+        expected: &Expected,
+    ) -> Result<(), String> {
+        let source = fixture(&consumer.replace("{X}", operand));
+        let start = source
+            .rfind(operand)
+            .expect("operand occurs in the fixture");
+        let operand_span = SourceSpan::new(start as u32, (start + operand.len()) as u32);
+        OBSERVED.with(|observed| observed.borrow_mut().clear());
+        let module = crate::compile(&reify_syntax::parse(
+            &source,
+            reify_core::ModulePath::single("operand_class_coverage"),
+        ));
+        let at = |what: String| format!("{class:?} `{operand}` in `{consumer}`: {what}");
+
+        let classes: Vec<GeometryOperandClass> = OBSERVED.with(|observed| {
+            observed
+                .borrow()
+                .iter()
+                .filter(|(span, _)| *span == operand_span)
+                .map(|(_, class)| *class)
+                .collect()
+        });
+        if classes.is_empty() || classes.iter().any(|c| *c != class) {
+            return Err(at(format!("classified as {classes:?}")));
+        }
+
+        let errors: Vec<&Diagnostic> = module
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        let error_messages = || errors.iter().map(|d| &d.message).collect::<Vec<_>>();
+        let ops: &[CompiledGeometryOp] = module
+            .templates
+            .iter()
+            .find(|t| t.name == "Test")
+            .and_then(|t| {
+                t.realizations
+                    .iter()
+                    .find(|r| r.name.as_deref() == Some("consumer"))
+            })
+            .map_or(&[], |r| r.operations.as_slice());
+
+        // Never silent: every Step input names an earlier op unless an Error
+        // was reported.
+        let dangling = ops
+            .iter()
+            .enumerate()
+            .any(|(i, op)| step_inputs(op).into_iter().any(|step| step >= i));
+        if dangling && errors.is_empty() {
+            return Err(at(format!("silent Step fallback in {ops:?}")));
+        }
+
+        let consumer_operand = ops.last().and_then(operand_ref);
+        let ok = match expected {
+            Expected::Lowered(want) => errors.is_empty() && consumer_operand == Some(want),
+            Expected::InlineOps => {
+                errors.is_empty()
+                    && matches!(consumer_operand, Some(GeomRef::Step(i)) if *i + 1 < ops.len())
+            }
+            Expected::Coded(code) => errors.iter().any(|d| d.code == Some(*code)),
+            Expected::LegacyGeneric => errors.iter().any(|d| {
+                d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)
+                    && !d.message.contains(", found ")
+            }),
+            Expected::LegacyReporter(fragment) => {
+                errors.iter().any(|d| d.message.contains(fragment))
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(at(format!(
+                "expected {expected:?}; errors {:?}; operand ref {consumer_operand:?}",
+                error_messages()
+            )))
+        }
+    }
+
+    /// Registry cross-check, class coverage (task #5425, PRD
+    /// uniform-member-access C2): every operand class reaches BOTH consumers —
+    /// a boolean operand and a slot — and has a non-generic, non-silent
+    /// outcome at each.
+    #[test]
+    fn every_operand_class_has_a_non_silent_outcome_at_both_consumers() {
+        let failures: Vec<String> = GeometryOperandClass::iter()
+            .flat_map(|class| {
+                let rep = representative(class);
+                [
+                    check_site(
+                        class,
+                        rep.operand,
+                        "difference(plate, {X})",
+                        &rep.at_boolean,
+                    ),
+                    check_site(
+                        class,
+                        rep.operand,
+                        "translate({X}, 0mm, 0mm, 0mm)",
+                        &rep.at_slot,
+                    ),
+                ]
+            })
+            .filter_map(Result::err)
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }

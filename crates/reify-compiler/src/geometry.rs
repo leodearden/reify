@@ -20,7 +20,7 @@
 //!   local `geom_ref` closure. Same rationale as loft: one geometry slot, no actionable
 //!   per-slot error needed.
 //!
-//! See `loft_guided_compiler_non_geom_args_silent_fallback` and
+//! See `loft_guided_compiler_non_geom_args_are_typed_and_still_lowered` and
 //! `loft_non_geom_args_fallback_uses_step_offset` for the behavioural tests that pin
 //! this policy.
 
@@ -3330,6 +3330,87 @@ mod tests {
         }
     }
 
+    /// Registry cross-check, slot coverage (task #5425, PRD uniform-member-access
+    /// C2): every geometry slot of every dispatched op is typed by
+    /// `geometry_operand`, so a statically non-Geometry operand (`5mm`) is a
+    /// coded `GeometryOperandNotGeometry` — never a silent fallback, never the
+    /// `unsupported geometry function` wildcard.
+    ///
+    /// A boolean stops at its first rejected operand, so a `Pair` op must type
+    /// at least one slot; every other op must type each slot. Arity errors from
+    /// the deliberately short argument lists are expected and ignored: slots
+    /// are typed before the arity checks.
+    #[test]
+    fn every_geometry_slot_types_its_operand() {
+        use reify_ir::geometry::ParentRole;
+        let five_mm_at = |position: usize| reify_ast::Expr {
+            kind: reify_ast::ExprKind::QuantityLiteral {
+                value: 5.0,
+                unit: reify_ast::UnitExpr::Unit("mm".to_string()),
+            },
+            span: reify_core::SourceSpan::new(10 * position as u32, 10 * position as u32 + 3),
+        };
+        let descriptor_ops = reify_ir::geometry::GEOMETRY_OP_DESCRIPTORS
+            .iter()
+            .filter(|d| d.parent_role != ParentRole::TopologySelector)
+            .flat_map(|d| d.names.iter().map(move |&name| (name, Some(d.parent_role))));
+        let builder_routed_ops = BUILDER_ROUTED_NAMES.iter().map(|&name| (name, None));
+        for (name, role) in descriptor_ops.chain(builder_routed_ops) {
+            let slots: &[usize] = match role {
+                Some(ParentRole::Pair | ParentRole::VariadicProfiles) => &[0, 1],
+                _ => geometry_arg_indices(name),
+            };
+            let Some(&last_slot) = slots.iter().max() else {
+                continue;
+            };
+            let args: Vec<reify_ast::Expr> = (0..=last_slot).map(five_mm_at).collect();
+            let expr = reify_ast::Expr {
+                kind: reify_ast::ExprKind::FunctionCall {
+                    name: name.to_string(),
+                    arg_names: vec![None; args.len()],
+                    args,
+                },
+                span: reify_core::SourceSpan::new(0, 200),
+            };
+            let mut diagnostics: Vec<Diagnostic> = vec![];
+            compile_geometry_call_no_constraints(
+                &expr,
+                &CompilationScope::new("test"),
+                &[],
+                &[],
+                &mut diagnostics,
+                0,
+                &HashMap::new(),
+                &mut HashSet::new(),
+            );
+            let typed_slots: Vec<usize> = slots
+                .iter()
+                .copied()
+                .filter(|&slot| {
+                    diagnostics.iter().any(|d| {
+                        d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)
+                            && d.labels.iter().any(|l| l.span == five_mm_at(slot).span)
+                    })
+                })
+                .collect();
+            let all_typed = match role {
+                Some(ParentRole::Pair) => !typed_slots.is_empty(),
+                _ => typed_slots == slots,
+            };
+            assert!(
+                all_typed,
+                "{name}(): geometry slots {slots:?} given `5mm`, but only {typed_slots:?} \
+                 reported GeometryOperandNotGeometry; diagnostics: {:?}",
+                diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+            );
+            let wildcard = unsupported_geometry_fn_message(name);
+            assert!(
+                !diagnostics.iter().any(|d| d.message == wildcard),
+                "{name}(): a typed slot operand must not reach the wildcard arm"
+            );
+        }
+    }
+
     #[test]
     fn all_registry_names_reach_non_wildcard_arm() {
         // Verify that every surface function name in the descriptor table and every
@@ -3852,11 +3933,12 @@ mod tests {
         );
     }
 
-    /// loft_guided() with non-geometry args should silently fall back like loft.
-    /// The op is still produced with GeomRef::Step fallbacks so downstream
-    /// analysis sees the structure.
+    /// loft_guided() with statically non-Geometry args reports each one as a
+    /// coded `GeometryOperandNotGeometry` (task #5425, PRD uniform-member-access
+    /// C2), and the op is still produced with `GeomRef::Step` fallbacks
+    /// (anti-cascade) so downstream analysis sees the structure.
     #[test]
-    fn loft_guided_compiler_non_geom_args_silent_fallback() {
+    fn loft_guided_compiler_non_geom_args_are_typed_and_still_lowered() {
         let source = r#"structure S {
     param a: Length = 1mm
     param b: Length = 1mm
@@ -3882,6 +3964,26 @@ mod tests {
         assert!(
             has_op,
             "expected Sweep(LoftGuided) op produced with fallback refs"
+        );
+        let typed: Vec<&str> = compiled
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Some(DiagnosticCode::GeometryOperandNotGeometry))
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            typed,
+            vec![
+                "loft_guided() argument 1 must be a geometry expression, found Scalar[m]",
+                "loft_guided() argument 2 must be a geometry expression, found Scalar[m]",
+                "loft_guided() argument 3 must be a geometry expression, found Scalar[m]",
+            ],
+            "every diagnostic: {:?}",
+            compiled
+                .diagnostics
+                .iter()
+                .map(|d| &d.message)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -4127,7 +4229,14 @@ mod tests {
             }
             other => panic!("expected Sweep(Sweep), got {:?}", other),
         }
+        // One coded report per slot, each keeping its role label (task #5425).
         assert_eq!(diagnostics.len(), 2);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)),
+            "both slot reports carry the typed code: {diagnostics:?}"
+        );
         assert!(diagnostics[0].message.contains("profile"));
         assert!(diagnostics[1].message.contains("path"));
     }
@@ -4140,9 +4249,10 @@ mod tests {
         //     profile, preserving loft's "distinct cross-sections" semantics in the
         //     fallback (consistent with sweep()'s profile=step_offset, path=step_offset+1
         //     convention applied per profile).
-        //   - The fallback is silent: no per-argument diagnostic is emitted, matching
-        //     the geom_ref convention used by extrude/revolve/translate/etc.
-        //   - Ops are still produced (fallback refs allow compilation to continue).
+        //   - Each profile is reported as a coded GeometryOperandNotGeometry naming
+        //     its type (task #5425, PRD uniform-member-access C2).
+        //   - Ops are still produced (anti-cascade: fallback refs let lowering
+        //     continue past the reported operands).
         let expr = reify_ast::Expr {
             kind: reify_ast::ExprKind::FunctionCall {
                 name: "loft".to_string(),
@@ -4214,19 +4324,22 @@ mod tests {
             other => panic!("expected Sweep(Loft), got {:?}", other),
         }
 
-        // No per-argument geometry-expression diagnostics should be emitted by the
-        // loft fallback path — silent fallback matches the geom_ref convention.
-        let geom_expr_diags: Vec<_> = diagnostics
+        // Each profile is typed (task #5425, PRD uniform-member-access C2): one
+        // coded rejection per statically non-Geometry profile, in order.
+        let typed: Vec<&str> = diagnostics
             .iter()
-            .filter(|d| d.message.contains("must be a geometry expression"))
+            .filter(|d| d.code == Some(DiagnosticCode::GeometryOperandNotGeometry))
+            .map(|d| d.message.as_str())
             .collect();
-        assert!(
-            geom_expr_diags.is_empty(),
-            "expected silent fallback (no per-arg diagnostics), got: {:?}",
-            geom_expr_diags
-                .iter()
-                .map(|d| &d.message)
-                .collect::<Vec<_>>()
+        assert_eq!(
+            typed,
+            vec![
+                "loft() argument 1 must be a geometry expression, found Int",
+                "loft() argument 2 must be a geometry expression, found Int",
+                "loft() argument 3 must be a geometry expression, found Int",
+            ],
+            "every diagnostic: {:?}",
+            diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
     }
 

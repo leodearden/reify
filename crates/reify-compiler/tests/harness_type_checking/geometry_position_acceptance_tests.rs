@@ -12,10 +12,12 @@
 //! where the PRD pins it (the operator position and the type name).
 //!
 //! Every RED reason below was measured with `reify check` on the pre-#5425
-//! tree.
+//! tree (boolean positions) or on the tree where only boolean positions were
+//! typed (slot positions).
 
 use reify_compiler::{
-    BooleanOp, CompiledGeometryOp, CompiledModule, GeomRef, InstanceMemberRef, RealizationDecl,
+    BooleanOp, CompiledGeometryOp, CompiledModule, GeomRef, InstanceMemberRef, PatternKind,
+    RealizationDecl, TransformKind,
 };
 use reify_core::{Diagnostic, DiagnosticCode, Severity, SourceSpan};
 use reify_test_support::{build_against_mock_kernel, compile_source};
@@ -30,15 +32,16 @@ structure def Cutter {
 }
 structure def Mid { sub c = Cutter() }
 structure def Kit { let cutter = Cutter(d: 3.4mm) }
+structure def Plate { param w: Length = 10mm  let body = box(w, w, 2mm) }
 fn cutter_fn(d: Length) -> Geometry { cylinder(d, 1mm) }
 "#;
 
 /// The generic, code-less sentence every pre-#5425 rejection collapsed into.
 const GENERIC_SENTENCE: &str = "must be a geometry expression";
 
-/// The consumer structure with `operand` in boolean position:
-/// `let drilled = difference(plate, <operand>)`. `extra` adds members.
-fn boolean_source(operand: &str, extra: &str) -> String {
+/// The consumer structure whose last member is `let drilled = <consumer>`.
+/// `extra` adds members.
+fn consumer_source(consumer: &str, extra: &str) -> String {
     format!(
         "{PRELUDE}
 structure def Test {{
@@ -48,10 +51,20 @@ structure def Test {{
     let k = Kit()
     {extra}
     let plate = box(20mm, 20mm, 5mm)
-    let drilled = difference(plate, {operand})
+    let drilled = {consumer}
 }}
 "
     )
+}
+
+/// `operand` in boolean position: `difference(plate, <operand>)`.
+fn boolean_source(operand: &str, extra: &str) -> String {
+    consumer_source(&format!("difference(plate, {operand})"), extra)
+}
+
+/// `operand` in a single-target slot: `translate(<operand>, 1mm, 0mm, 0mm)`.
+fn translate_source(operand: &str) -> String {
+    consumer_source(&format!("translate({operand}, 1mm, 0mm, 0mm)"), "")
 }
 
 fn compile_boolean(operand: &str) -> CompiledModule {
@@ -146,6 +159,32 @@ fn difference_right_operand(module: &CompiledModule) -> &GeomRef {
                 drilled_ops(module)
             )
         })
+}
+
+/// The target of `drilled`'s top-level (last) op, which must be a `kind`
+/// transform.
+fn transform_target(module: &CompiledModule, kind: TransformKind) -> &GeomRef {
+    match drilled_ops(module).last() {
+        Some(CompiledGeometryOp::Transform {
+            kind: found,
+            target,
+            ..
+        }) if *found == kind => target,
+        other => panic!("drilled must lower to a {kind:?} transform, got: {other:?}"),
+    }
+}
+
+/// The target of `drilled`'s top-level (last) op, which must be a linear
+/// pattern.
+fn linear_pattern_target(module: &CompiledModule) -> &GeomRef {
+    match drilled_ops(module).last() {
+        Some(CompiledGeometryOp::Pattern {
+            kind: PatternKind::Linear,
+            target,
+            ..
+        }) => target,
+        other => panic!("drilled must lower to a linear pattern, got: {other:?}"),
+    }
 }
 
 fn instance_member(path: &[&str], structure: &str, member: &str) -> GeomRef {
@@ -373,4 +412,119 @@ fn instance_member_endpoint_fails_loudly_at_build_until_realized() {
         "the endpoint must not degrade to a Step fallback: {:?}",
         diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
     );
+}
+
+// ─────────────────────── slot positions ───────────────────────
+//
+// Every non-boolean geometry slot (transform / pattern / modify targets, sweep
+// profiles and paths, loft profiles) is typed by the same authority as the
+// boolean operands above.
+
+/// The dogfood probe_08a shape. RED: check-green, then eval failed with
+/// "unresolvable GeomRef::Step(0)" — the slot silently fell back.
+#[test]
+fn dogfood_pattern_of_a_sub_is_rejected_at_check_naming_its_type() {
+    let module = compile_source(&consumer_source(
+        "linear_pattern(p, 1, 0, 0, 4, 20mm)",
+        "sub p = Plate()",
+    ));
+    let d = single_error_with_code(&module, DiagnosticCode::GeometryOperandNotGeometry);
+    assert!(
+        d.message.contains("linear_pattern() argument 1") && d.message.contains("Plate"),
+        "names the position and the type: {}",
+        d.message
+    );
+    assert!(
+        d.candidates.iter().any(|c| c == "body"),
+        "candidates must offer the geometry member, got: {:?}",
+        d.candidates
+    );
+}
+
+/// The dogfood probe_08b shape, `self.X` ≡ `X`. RED: the bare form silently
+/// fell back to `GeomRef::Step(0)` while the `self.` form lowered.
+#[test]
+fn dogfood_pattern_of_a_bare_sub_member_lowers_to_the_sub_ref() {
+    let bare = compile_source(&consumer_source(
+        "linear_pattern(p.body, 1, 0, 0, 4, 20mm)",
+        "sub p = Plate()",
+    ));
+    assert_no_errors(&bare);
+    assert_eq!(
+        linear_pattern_target(&bare),
+        &GeomRef::Sub("p.body".to_string())
+    );
+    let prefixed = compile_source(&consumer_source(
+        "linear_pattern(self.p.body, 1, 0, 0, 4, 20mm)",
+        "sub p = Plate()",
+    ));
+    assert_eq!(
+        format!("{:?}", drilled_ops(&bare)),
+        format!("{:?}", drilled_ops(&prefixed))
+    );
+}
+
+/// Boundary row 10 in a slot. RED: silent `GeomRef::Step(0)` fallback.
+#[test]
+fn scalar_member_as_transform_target_names_its_type() {
+    let source = translate_source("c.half_d");
+    let module = compile_source(&source);
+    let d = single_error_with_code(&module, DiagnosticCode::GeometryOperandNotGeometry);
+    assert!(
+        d.message.contains("translate() argument 1") && d.message.contains("Scalar[m]"),
+        "names the position and the type: {}",
+        d.message
+    );
+    let operand_span = span_of_last(&source, "c.half_d");
+    assert!(
+        d.labels.iter().any(|l| l.span == operand_span),
+        "a label must point at the operand {operand_span:?}, got: {:?}",
+        d.labels
+    );
+}
+
+/// RED: silent `GeomRef::Step(0)` fallback although `c.body` is Geometry.
+#[test]
+fn instance_member_as_transform_target_lowers_to_the_endpoint() {
+    let module = compile_source(&translate_source("c.body"));
+    assert_no_errors(&module);
+    assert_eq!(
+        transform_target(&module, TransformKind::Translate),
+        &instance_member(&["c"], "Cutter", "body")
+    );
+}
+
+/// The sweep family keeps its role label, and a slot is reported once. RED:
+/// the untyped, code-less "sweep() profile (argument 1) must be a geometry
+/// expression".
+#[test]
+fn sweep_slot_typed_rejection_keeps_its_role_label() {
+    let module = compile_source(&consumer_source(
+        "sweep(42, path)",
+        "let path = helix(5mm, 2mm, 20mm)",
+    ));
+    let d = single_error_with_code(&module, DiagnosticCode::GeometryOperandNotGeometry);
+    assert!(
+        d.message.contains("sweep() profile (argument 1)") && d.message.contains("Int"),
+        "names the role, position and type: {}",
+        d.message
+    );
+    let slot_reports = errors(&module)
+        .into_iter()
+        .filter(|d| d.message.contains(GENERIC_SENTENCE))
+        .count();
+    assert_eq!(
+        slot_reports,
+        1,
+        "one report per slot, got: {:?}",
+        messages(&module)
+    );
+}
+
+/// RED: only the value-level "member access not yet supported", and a silent
+/// slot fallback.
+#[test]
+fn nested_sub_member_as_slot_operand_is_unsupported() {
+    let module = compile_source(&translate_source("m.c.body"));
+    single_error_with_code(&module, DiagnosticCode::GeometryOperandUnsupported);
 }
