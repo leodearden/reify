@@ -501,6 +501,37 @@ pub fn dorfler_size_hints(marked: &[usize], current_sizes: &[f64]) -> Vec<f64> {
     sizes
 }
 
+/// Per-element characteristic size of a P1 tet mesh: one entry per `conns`
+/// element, in `conns` order, each the mean of that tet's six edge lengths.
+///
+/// This is the canonical producer of [`refine_marked_elements`]'s
+/// `current_sizes`. The mean edge is the length gmsh's background size field
+/// targets, so feeding it back unchanged makes a zero-mark refine reproduce
+/// the input density. Measurements:
+/// `tests/volume_refine_tests.rs::zero_mark_refine_keeps_the_tet_count_within_band_of_the_input`.
+///
+/// # Panics
+///
+/// If a `conns` entry indexes past `nodes` (plain slice indexing — the same
+/// contract as the solve pipeline).
+pub fn tet_mean_edge_lengths(nodes: &[[f64; 3]], conns: &[[usize; 4]]) -> Vec<f64> {
+    const EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+    conns
+        .iter()
+        .map(|conn| {
+            let total: f64 = EDGES
+                .iter()
+                .map(|&(a, b)| {
+                    let (p, q) = (nodes[conn[a]], nodes[conn[b]]);
+                    let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                })
+                .sum();
+            total / EDGES.len() as f64
+        })
+        .collect()
+}
+
 /// Drive the a-posteriori adaptive refinement loop over an injected
 /// [`AdaptiveProblem`]:
 /// `solve → estimate → terminate? → mark → refine → re-solve`.
@@ -636,7 +667,8 @@ pub fn run_adaptive_refinement<P: AdaptiveProblem>(
 /// * `marked` — the Dörfler-marked element indices (from [`mark_dorfler`]) to
 ///   refine; each has its target size halved.
 /// * `current_sizes` — one current characteristic size per element of
-///   `volume_mesh`, in element order.
+///   `volume_mesh`, in element order; produce it with
+///   [`tet_mean_edge_lengths`].
 /// * `options` — forwarded to the kernel-gmsh mesher unchanged.
 ///
 /// # Errors

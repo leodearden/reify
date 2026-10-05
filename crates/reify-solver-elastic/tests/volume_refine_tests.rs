@@ -934,18 +934,6 @@ fn solver_elastic_reexports_the_gmsh_types_its_public_refine_signature_requires(
 // step-9/10: the extracted boundary must be a USABLE refine surface
 // ---------------------------------------------------------------------------
 
-/// Characteristic edge length of a tet of volume `v`: `(6*v)^(1/3)`.
-///
-/// `6*v` undoes the canonical `V = |det J| / 6`, recovering a length on the
-/// same scale as the mesh's actual element sizes. This is the definition
-/// `aposteriori_validation.rs`'s `characteristic_size_from_volume` uses; the
-/// SAME definition must be used everywhere `current_sizes` is derived, or the
-/// per-element sizes handed to `refine_marked_elements` stop being comparable
-/// across a refine.
-fn characteristic_size_from_volume(v: f64) -> f64 {
-    (6.0 * v).cbrt()
-}
-
 /// `(coords, tets)` of a P1 [`VolumeMesh`], widened to `f64`.
 fn nodes_conns(vm: &VolumeMesh) -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
     let coords: Vec<[f64; 3]> = vm
@@ -960,20 +948,6 @@ fn nodes_conns(vm: &VolumeMesh) -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
         .map(|c| [c[0] as usize, c[1] as usize, c[2] as usize, c[3] as usize])
         .collect();
     (coords, conns)
-}
-
-/// Unsigned volume of the P1 tet `conn` over `nodes`.
-fn tet_volume(nodes: &[[f64; 3]], conn: &[usize; 4]) -> f64 {
-    let p = [nodes[conn[0]], nodes[conn[1]], nodes[conn[2]], nodes[conn[3]]];
-    let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
-    let v = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
-    let w = [p[3][0] - p[0][0], p[3][1] - p[0][1], p[3][2] - p[0][2]];
-    let cross = [
-        u[1] * v[2] - u[2] * v[1],
-        u[2] * v[0] - u[0] * v[2],
-        u[0] * v[1] - u[1] * v[0],
-    ];
-    (w[0] * cross[0] + w[1] * cross[1] + w[2] * cross[2]).abs() / 6.0
 }
 
 /// **The load-bearing contract of task 4909.**
@@ -1041,10 +1015,7 @@ fn extracted_boundary_is_a_usable_refine_surface_for_the_mesh_it_came_from() {
 
     // (3) Mark a spatially-coherent half of the mesh (x < 0.5) and derive the
     // per-element characteristic sizes `refine_marked_elements` expects.
-    let current_sizes: Vec<f64> = conns
-        .iter()
-        .map(|c| characteristic_size_from_volume(tet_volume(&nodes, c)))
-        .collect();
+    let current_sizes = tet_mean_edge_lengths(&nodes, &conns);
     let marked: Vec<usize> = conns
         .iter()
         .enumerate()
@@ -1098,7 +1069,11 @@ fn tet_mean_edge_lengths_is_the_mean_of_each_tets_six_edges() {
         [0.0, 0.0, 0.0],
         [a, 0.0, 0.0],
         [a / 2.0, a * 3.0_f64.sqrt() / 2.0, 0.0],
-        [a / 2.0, a * 3.0_f64.sqrt() / 6.0, a * (2.0_f64 / 3.0).sqrt()],
+        [
+            a / 2.0,
+            a * 3.0_f64.sqrt() / 6.0,
+            a * (2.0_f64 / 3.0).sqrt(),
+        ],
     ];
     let sizes = tet_mean_edge_lengths(&regular, &[[0, 1, 2, 3]]);
     assert_eq!(sizes.len(), 1, "one size per tet");
@@ -1130,7 +1105,11 @@ fn tet_mean_edge_lengths_is_the_mean_of_each_tets_six_edges() {
     let doubled: Vec<[f64; 3]> = nodes.iter().map(|p| p.map(|c| 2.0 * c)).collect();
     let doubled_sizes = tet_mean_edge_lengths(&doubled, &conns);
     for (e, (d, s)) in doubled_sizes.iter().zip(&sizes).enumerate() {
-        close(*d, 2.0 * s, &format!("tet {e} with every coordinate doubled"));
+        close(
+            *d,
+            2.0 * s,
+            &format!("tet {e} with every coordinate doubled"),
+        );
     }
 }
 
