@@ -6,10 +6,10 @@
 //! `reify-solver-elastic` crate has no build.rs that propagates `has_gmsh`).
 
 use reify_kernel_gmsh::MeshingOptions;
-use reify_solver_elastic::refine_marked_elements;
+use reify_solver_elastic::{refine_marked_elements, tet_mean_edge_lengths};
 use reify_solver_elastic::volume_refine::{RefineError, refine_with_size_field};
 use reify_ir::{ElementOrderTag, Mesh, VolumeConnectivity, VolumeMesh};
-use reify_test_support::mesh_fixtures::unit_cube_mesh;
+use reify_test_support::mesh_fixtures::{prismatic_box_mesh, unit_cube_mesh};
 
 // ---------------------------------------------------------------------------
 // Test fixture helpers
@@ -1073,5 +1073,138 @@ fn extracted_boundary_is_a_usable_refine_surface_for_the_mesh_it_came_from() {
         n_after > n_before,
         "a mark-driven remesh through the extracted boundary must strictly \
          grow the element count: {n_before} -> {n_after}",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// task #7890: the per-element size convention behind `current_sizes`
+// ---------------------------------------------------------------------------
+
+/// `tet_mean_edge_lengths` yields, per tet and in `conns` order, the mean of
+/// that tet's six edge lengths.
+#[test]
+fn tet_mean_edge_lengths_is_the_mean_of_each_tets_six_edges() {
+    let close = |got: f64, want: f64, what: &str| {
+        assert!(
+            (got - want).abs() <= 1e-12,
+            "{what}: got {got}, want {want}"
+        );
+    };
+
+    // Regular tet of edge a: all six edges equal a, so their mean is a.
+    // `(6V)^(1/3)` would report a * 2^(-1/6) ≈ 0.891a here.
+    let a = 0.3_f64;
+    let regular = [
+        [0.0, 0.0, 0.0],
+        [a, 0.0, 0.0],
+        [a / 2.0, a * 3.0_f64.sqrt() / 2.0, 0.0],
+        [a / 2.0, a * 3.0_f64.sqrt() / 6.0, a * (2.0_f64 / 3.0).sqrt()],
+    ];
+    let sizes = tet_mean_edge_lengths(&regular, &[[0, 1, 2, 3]]);
+    assert_eq!(sizes.len(), 1, "one size per tet");
+    close(sizes[0], a, "regular tet");
+
+    // Right-corner reference tet: three unit legs, three sqrt(2) hypotenuses.
+    // A fifth node below the shared face (0,1,2) gives a second tet with a
+    // different mean edge, so the output order is observable.
+    let nodes = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -2.0],
+    ];
+    let corner_mean = (1.0 + 2.0_f64.sqrt()) / 2.0;
+    let sizes = tet_mean_edge_lengths(&nodes, &[[0, 1, 2, 3]]);
+    close(sizes[0], corner_mean, "right-corner reference tet");
+
+    // Edges of (0,1,2,4): 1, 1, 2, sqrt(2), sqrt(5), sqrt(5).
+    let deep_mean = (4.0 + 2.0_f64.sqrt() + 2.0 * 5.0_f64.sqrt()) / 6.0;
+    let conns = [[0, 1, 2, 4], [0, 1, 2, 3]];
+    let sizes = tet_mean_edge_lengths(&nodes, &conns);
+    assert_eq!(sizes.len(), 2, "one size per tet");
+    close(sizes[0], deep_mean, "first conn (apex at z = -2)");
+    close(sizes[1], corner_mean, "second conn (apex at z = +1)");
+
+    // Edge lengths are homogeneous of degree 1 in the coordinates.
+    let doubled: Vec<[f64; 3]> = nodes.iter().map(|p| p.map(|c| 2.0 * c)).collect();
+    let doubled_sizes = tet_mean_edge_lengths(&doubled, &conns);
+    for (e, (d, s)) in doubled_sizes.iter().zip(&sizes).enumerate() {
+        close(*d, 2.0 * s, &format!("tet {e} with every coordinate doubled"));
+    }
+}
+
+/// A zero-mark refine must reproduce the input mesh density: with nothing
+/// marked, `refine_marked_elements` hands gmsh each element's current size
+/// unchanged, so the size proxy must measure the length gmsh's background size
+/// field targets — the mean tet edge, not `(6V)^(1/3)`, which under-reports it
+/// and makes every refine also refine the unmarked region.
+///
+/// Measured zero-mark ratio, refined tets / seed tets, on the
+/// `aposteriori_validation.rs` fixtures (task #7890, main 92a94f7545, libgmsh
+/// 4.15.2, single-threaded gmsh ⇒ bit-stable):
+///
+/// | size proxy   | plate | L-prism | cantilever box |
+/// |--------------|-------|---------|----------------|
+/// | `(6V)^(1/3)` | 1.500 | 1.508   | 1.773          |
+/// | mean edge    | 0.933 | 0.952   | 1.104          |
+///
+/// The cantilever box (`[0,2]x[0,1]x[0,1]` at 0.25) is used here because it
+/// grew most under the old proxy, so it discriminates widest. The 0.8..=1.2
+/// band is a measured property of these fixtures, not a universal law: a
+/// 1x1x1 box at 0.25 reads 1.361 even under mean edge. The MIN projection of
+/// element sizes onto vertices is deliberately unchanged (esc-7447-7).
+#[test]
+fn zero_mark_refine_keeps_the_tet_count_within_band_of_the_input() {
+    if !reify_kernel_gmsh::GMSH_AVAILABLE {
+        eprintln!("skipping: libgmsh not available in this build");
+        return;
+    }
+
+    let opts = MeshingOptions {
+        mesh_size: Some(0.25),
+        deterministic: true,
+        ..Default::default()
+    };
+    let surface = prismatic_box_mesh(2.0, 1.0, 1.0);
+
+    // Seed under a uniform 0.25 field over the Kuhn box spanning the surface.
+    let mut sizing = kuhn_6tet_unit_cube_vm();
+    for xyz in sizing.vertices.chunks_exact_mut(3) {
+        xyz[0] *= 2.0;
+    }
+    let n_sizing_verts = sizing.vertices.len() / 3;
+    let uniform_field = reify_kernel_gmsh::BackgroundSizeField::from_tet_mesh(
+        &sizing,
+        &vec![0.25_f64; n_sizing_verts],
+    )
+    .expect("a uniform field over the Kuhn box must be constructible");
+    let seed = reify_kernel_gmsh::refine_volume_with_size_field(
+        &surface,
+        &uniform_field,
+        &opts,
+        ElementOrderTag::P1,
+    )
+    .expect("seeding a volume from the box surface must succeed");
+
+    let (nodes, conns) = nodes_conns(&seed);
+    let sizes = tet_mean_edge_lengths(&nodes, &conns);
+    let refined = refine_marked_elements(&surface, &seed, &[], &sizes, &opts)
+        .expect("a zero-mark refine of the seed must succeed");
+
+    let n_seed = conns.len();
+    let n_refined = refined.tet_indices().expect("refined is tet-only").len() / 4;
+    assert!(n_seed > 0, "seed volume must have at least one tet");
+    let ratio = n_refined as f64 / n_seed as f64;
+    eprintln!(
+        "CALIBRATION zero-mark refine: seed {n_seed} tets -> refined \
+         {n_refined} tets, ratio {ratio:.3}"
+    );
+    assert!(
+        (0.8..=1.2).contains(&ratio),
+        "a zero-mark refine must keep the tet count within 0.8..=1.2 of the \
+         input: {n_seed} -> {n_refined} (ratio {ratio:.3}). A ratio well above \
+         1.2 means the per-element size proxy under-reports the edge length \
+         gmsh's size field targets.",
     );
 }
