@@ -1840,11 +1840,10 @@ fn l_shaped_reentrant_corner_indicator_localizes_and_drops() {
     );
 
     let mut recording = RecordingProblem::new(problem);
-    // One refinement — see the DROP_FACTOR calibration note below for the
-    // measured per-solve table that rules out more.
+    // See the DROP_FACTOR calibration note below for the measured per-solve table.
     let budget = RefinementBudget {
         target_accuracy: 1e-6,
-        max_refinement_iterations: 1,
+        max_refinement_iterations: 3,
         max_dofs: 1_000_000,
     };
     let status = run_adaptive_refinement(&mut recording, &budget, DORFLER_THETA)
@@ -2508,11 +2507,10 @@ fn plate_with_hole_indicator_localizes_and_peak_von_mises_approaches_kirsch_scf_
     );
 
     let mut recording = RecordingProblem::new(problem);
-    // One refinement — see the fixture's "one refine, not two (#7447)"
-    // calibration note for the measured per-solve table.
+    // See the fixture's calibration note for the measured per-solve table.
     let budget = RefinementBudget {
         target_accuracy: 1e-6,
-        max_refinement_iterations: 1,
+        max_refinement_iterations: 2,
         max_dofs: 1_000_000,
     };
     let status = run_adaptive_refinement(&mut recording, &budget, DORFLER_THETA)
