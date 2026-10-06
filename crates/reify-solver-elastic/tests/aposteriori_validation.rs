@@ -2365,7 +2365,7 @@ const PLATE_HALF_HEIGHT: f64 = 1.25;
 /// Extrusion depth (z) of the [`plate_with_hole_gmsh_problem`] prism.
 const PLATE_THICKNESS: f64 = 0.25;
 /// Quarter-circle facet count for [`plate_with_hole_surface_mesh`].
-const PLATE_HOLE_SEGMENTS: usize = 8;
+const PLATE_HOLE_SEGMENTS: usize = 32;
 /// Uniform gmsh target edge length for [`plate_with_hole_gmsh_problem`]. See
 /// the fixture's calibration note for why this specific value was chosen.
 const PLATE_MESH_SIZE: f64 = 0.09;
@@ -2374,6 +2374,23 @@ const PLATE_MESH_SIZE: f64 = 0.09;
 /// the Kirsch SCF is a ratio (`peak_von_mises / PLATE_SIGMA_FAR`) independent
 /// of the actual magnitude for a linear-elastic solve.
 const PLATE_SIGMA_FAR: f64 = 1.0;
+
+/// Gross-section stress concentration factor of a finite-width strip with a
+/// central circular hole under uniaxial tension, for hole diameter / strip
+/// width `d_over_w`: peak hole-edge stress over the remote (gross-section)
+/// stress.
+///
+/// Peterson's fit to Howland's solution gives the NET-section factor
+/// `Kt_net = 3 - 3.14 (d/W) + 3.667 (d/W)^2 - 1.527 (d/W)^3`; the net section
+/// carries `1 / (1 - d/W)` times the gross stress, so
+/// `Kt_gross = Kt_net / (1 - d/W)`. At `d/W = 0.2`: `Kt_net = 2.5065`,
+/// `Kt_gross = 3.133`, above the infinite-plate Kirsch value 3 that it
+/// approaches as `d/W -> 0`. Cross-check: Heywood's `Kt_net = 2 + (1 - d/W)^3`
+/// gives `Kt_gross = 3.140`.
+fn finite_width_gross_kt(d_over_w: f64) -> f64 {
+    let kt_net = 3.0 - 3.14 * d_over_w + 3.667 * d_over_w.powi(2) - 1.527 * d_over_w.powi(3);
+    kt_net / (1.0 - d_over_w)
+}
 
 /// Real-gmsh quarter-plate-with-hole fixture exciting the Kirsch stress
 /// concentration (module doc part (b)): symmetry rollers on the `x=0` and
@@ -2428,14 +2445,14 @@ fn plate_with_hole_gmsh_problem() -> FeaAdaptiveProblem {
     )
 }
 
-/// Plate-with-hole indicator localization + peak-von-Mises Kirsch-SCF
-/// approach (module doc part (b)). A single coarse solve must show the ZZ
-/// indicator concentrating on the hole perimeter; a refine must grow the
-/// recovered peak von Mises toward (but not past a conservative band around)
-/// the analytical Kirsch SCF; `run_adaptive_refinement` must return a
-/// well-formed `ConvergenceStatus`.
+/// Plate-with-hole indicator localization + peak-von-Mises convergence to the
+/// finite-width stress concentration (module doc part (b)). A single coarse
+/// solve must show the ZZ indicator concentrating on the hole perimeter;
+/// refining must raise the recovered peak von Mises while keeping it within
+/// `BAND` of [`finite_width_gross_kt`]; `run_adaptive_refinement` must return
+/// a well-formed `ConvergenceStatus`.
 #[test]
-fn plate_with_hole_indicator_localizes_and_peak_von_mises_approaches_kirsch_scf_from_below() {
+fn plate_with_hole_indicator_localizes_and_peak_von_mises_converges_to_finite_width_kt() {
     if !reify_kernel_gmsh::GMSH_AVAILABLE {
         eprintln!("skipping: libgmsh not available in this build");
         return;
@@ -2542,14 +2559,17 @@ fn plate_with_hole_indicator_localizes_and_peak_von_mises_approaches_kirsch_scf_
          refined_peak={refined_peak}",
     );
 
-    const KIRSCH_SCF: f64 = 3.0;
-    const BAND: f64 = 0.15;
-    let bound = PLATE_SIGMA_FAR * KIRSCH_SCF * (1.0 + BAND);
+    // The strip width transverse to the +X load is 2 * PLATE_HALF_HEIGHT.
+    let kt_reference = finite_width_gross_kt(PLATE_HOLE_RADIUS / PLATE_HALF_HEIGHT);
+    // Measured refined_peak / kt_reference = 1.029 (3.223 / 3.133); BAND
+    // leaves ~2% headroom above it. A seed-size-tied BC band's rigid-strip
+    // artefact reads 3.78 here, outside the bound.
+    const BAND: f64 = 0.05;
+    let bound = PLATE_SIGMA_FAR * kt_reference * (1.0 + BAND);
     assert!(
         refined_peak <= bound,
-        "refined peak von Mises must stay within a conservative band of the analytical Kirsch \
-         SCF (finite-plate model, not the infinite-plate exact value): refined_peak={refined_peak}, \
-         bound={bound}",
+        "refined peak von Mises must stay within BAND = {BAND} of the finite-width gross Kt \
+         reference {kt_reference:.4}: bound = {bound:.4}, refined_peak = {refined_peak}",
     );
 }
 
