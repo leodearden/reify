@@ -13623,7 +13623,11 @@ mod tests {
             let (coords, tets) = volume_mesh_to_solver_mesh(&problem.volume_mesh)
                 .expect("the problem's mesh is widenable");
             let want = reify_solver_elastic::tet_mean_edge_lengths(&coords, &tets);
-            assert_eq!(problem.current_sizes.len(), want.len(), "{when}: one size per tet");
+            assert_eq!(
+                problem.current_sizes.len(),
+                want.len(),
+                "{when}: one size per tet"
+            );
             if let Some((e, (got, want))) = problem
                 .current_sizes
                 .iter()

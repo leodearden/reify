@@ -1328,7 +1328,7 @@ impl<P: AdaptiveProblem> AdaptiveProblem for RecordingProblem<P> {
 /// a full remesh from surface regenerates an independent tetrahedralization
 /// each refine, so the global indicator did not decrease monotonically over
 /// MANY iterations at CI-affordable resolution; the post-#7447 rate study's
-/// 3-point sequences do). This fixture's role is the cheap, always-on "one
+/// DOF-bounded sequences do). This fixture's role is the cheap, always-on "one
 /// clean refine converges" sanity check, not a deep rate study (that is
 /// step-9/10's `#[ignore]`'d heavy test).
 fn cantilever_gmsh_problem() -> FeaAdaptiveProblem {
@@ -1504,7 +1504,7 @@ fn cantilever_smooth_control_converges_within_few_iterations_with_monotone_drop(
 //
 // The cap is 10_000 because the last solve lands one refine past it, and the
 // CG budget is `CgSolverOptions::default()`'s 1000 iterations: the most any
-// solve here took is 519 (uniform, 18234 dofs). The study runs in ~9 s.
+// solve here took is 519 (uniform, 18234 dofs). The study runs in ~9-12 s.
 
 /// A [`run_refinement_sequence`] stops refining once a solve reaches this
 /// many DOFs — the same at-or-over rule as [`RefinementBudget::max_dofs`],
@@ -1882,7 +1882,7 @@ fn l_shaped_reentrant_corner_indicator_localizes_and_drops() {
     // | 3     | 6146 of 20513 | 73258 | 43923 | 651      | 0.1312         | 27.9% | 14.2 s |
     //
     // (`wall` is the refine producing that mesh plus its solve; the whole test
-    // ran in 17.5 s, host load ~76.) The loop ends `NotConverged {
+    // ran in 17.5-21.9 s, host load ~76-98.) The loop ends `NotConverged {
     // MaxIterations }`; no drop trips the stall check (STALL_MIN_RELATIVE_DROP
     // = 10%). `last` is solve 3, 0.389 x first against DROP_FACTOR's 0.94.
     // The pre-refine localization ratio measures 5.33 (K = 1.5).
@@ -2372,6 +2372,7 @@ const PLATE_SIGMA_FAR: f64 = 1.0;
 /// approaches as `d/W -> 0`. Cross-check: Heywood's `Kt_net = 2 + (1 - d/W)^3`
 /// gives `Kt_gross = 3.140`.
 fn finite_width_gross_kt(d_over_w: f64) -> f64 {
+    #[allow(clippy::approx_constant)] // 3.14 is Peterson's fitted coefficient, not π
     let kt_net = 3.0 - 3.14 * d_over_w + 3.667 * d_over_w.powi(2) - 1.527 * d_over_w.powi(3);
     kt_net / (1.0 - d_over_w)
 }
