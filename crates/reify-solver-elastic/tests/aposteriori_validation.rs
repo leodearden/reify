@@ -65,8 +65,7 @@
 //! (with an `eprintln!`) when it is `false`. This preserves the same "stub
 //! build stays all-OK" posture while still actually exercising the real
 //! pipeline on hosts where gmsh is present. Pure-math tests (e.g.
-//! `loglog_slope`, `characteristic_size_from_volume`) run unconditionally —
-//! no gmsh involved.
+//! `loglog_slope`) run unconditionally — no gmsh involved.
 //!
 //! # Cheap always-on gate vs. heavy `#[ignore]` rate studies
 //!
@@ -100,7 +99,8 @@ use reify_solver_elastic::{
     IsotropicElastic, RefineError, RefinementBudget, SolverMode, StressElement,
     apply_dirichlet_row_elimination, assemble_global_stiffness, compute_zz_indicator,
     element_stiffness, element_stress_p1, mark_dorfler, recover_nodal_stress_p1,
-    refine_marked_elements, run_adaptive_refinement, solve_cg, tet_volume_p1,
+    refine_marked_elements, run_adaptive_refinement, solve_cg, tet_mean_edge_lengths,
+    tet_volume_p1,
 };
 
 // ─── ported FEA harness helpers (tests/analytical_validation.rs, task 2928) ─
@@ -177,37 +177,82 @@ fn box_p1_mesh(
     (nodes, connectivity)
 }
 
-/// Build Dirichlet BCs to fix all 3 DOFs on nodes within `tol` of
-/// `nodes[n][axis] == value`.
+/// Relative tolerance of [`on_plane_tol`].
+const ON_PLANE_REL_TOL: f64 = 1e-6;
+
+/// Tolerance for selecting the nodes ON a boundary plane of the fixture
+/// bounded by `surface`: [`ON_PLANE_REL_TOL`] x the largest axis extent of
+/// `surface`'s vertex AABB, mirroring production's realized BC selection
+/// (reify-eval `elastic_static.rs`'s `realized_cantilever_bc_node_sets`,
+/// 1e-6 x extent).
 ///
-/// Ported verbatim from `tests/analytical_validation.rs`. Used starting
-/// step-3 to clamp the cantilever's `x=0` face.
-fn dirichlet_fix_face(nodes: &[[f64; 3]], axis: usize, value: f64, tol: f64) -> Vec<DirichletBc> {
-    let mut bcs = Vec::new();
-    for (node, n) in nodes.iter().enumerate() {
-        if (n[axis] - value).abs() < tol {
-            for dof_idx in 0..3_usize {
-                bcs.push(DirichletBc {
-                    dof: node * 3 + dof_idx,
-                    value: 0.0,
-                });
-            }
+/// Never tied to mesh size: adaptive refinement shrinks h below any band
+/// sized from the seed mesh, and the band then pins interior nodes too (the
+/// plate's rigid-strip artefact, task #7890). Not tighter than ~1e-7 relative
+/// either, because coordinates round-trip through f32 (f32(1.4) is off by
+/// 2.4e-8; the plate's `(0, r)` arc endpoint sits at x = -1.09e-8).
+fn on_plane_tol(surface: &Mesh) -> f64 {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for xyz in surface.vertices.chunks_exact(3) {
+        for a in 0..3 {
+            lo[a] = lo[a].min(f64::from(xyz[a]));
+            hi[a] = hi[a].max(f64::from(xyz[a]));
         }
     }
-    bcs
+    let extent = (0..3).map(|a| hi[a] - lo[a]).fold(0.0_f64, f64::max);
+    ON_PLANE_REL_TOL * extent
 }
 
-/// Indices of every node on the free-end face `x = l` (within `tol`).
+/// Indices of every node with `nodes[n][axis]` within `tol` of `value` — the
+/// one node-selection mechanism behind every plane BC and plane load below.
 ///
-/// Ported verbatim from `tests/analytical_validation.rs`. Used starting
-/// step-3 to identify the cantilever's loaded/measured end face.
-fn end_face_nodes(nodes: &[[f64; 3]], l: f64, tol: f64) -> Vec<usize> {
-    nodes
+/// # Panics
+///
+/// If no node lies on the plane. Every caller feeds the selection into a BC
+/// or a load, where an empty one fails far from its cause: a load split over
+/// zero nodes divides by zero, and a missing clamp leaves a rigid-body mode
+/// that surfaces only as "CG did not converge".
+fn nodes_on_plane(nodes: &[[f64; 3]], axis: usize, value: f64, tol: f64) -> Vec<usize> {
+    let on_plane: Vec<usize> = nodes
         .iter()
         .enumerate()
-        .filter(|(_, n)| (n[0] - l).abs() < tol)
+        .filter(|(_, n)| (n[axis] - value).abs() < tol)
         .map(|(i, _)| i)
+        .collect();
+    assert!(
+        !on_plane.is_empty(),
+        "nodes_on_plane: none of the {} nodes lies within tol = {tol:e} of the \
+         plane x[{axis}] = {value}",
+        nodes.len(),
+    );
+    on_plane
+}
+
+/// Build Dirichlet BCs to fix all 3 DOFs on the [`nodes_on_plane`]
+/// `nodes[n][axis] == value` (within `tol`).
+///
+/// Ported from `tests/analytical_validation.rs`. Used starting step-3 to
+/// clamp the cantilever's `x=0` face.
+fn dirichlet_fix_face(nodes: &[[f64; 3]], axis: usize, value: f64, tol: f64) -> Vec<DirichletBc> {
+    nodes_on_plane(nodes, axis, value, tol)
+        .into_iter()
+        .flat_map(|node| {
+            (0..3_usize).map(move |dof_idx| DirichletBc {
+                dof: node * 3 + dof_idx,
+                value: 0.0,
+            })
+        })
         .collect()
+}
+
+/// Indices of every node on the free-end face `x = l` (within `tol`), via
+/// [`nodes_on_plane`].
+///
+/// Ported from `tests/analytical_validation.rs`. Used starting step-3 to
+/// identify the cantilever's loaded/measured end face.
+fn end_face_nodes(nodes: &[[f64; 3]], l: f64, tol: f64) -> Vec<usize> {
+    nodes_on_plane(nodes, 0, l, tol)
 }
 
 /// Distribute a transverse shear resultant `f_mag` (in -y) equally over the
@@ -237,8 +282,8 @@ fn von_mises_of_tensor(s: &[[f64; 3]; 3]) -> f64 {
 
 // ─── step-1/2: pure, no-FEA convergence-study helpers ──────────────────────
 //
-// `loglog_slope` and `characteristic_size_from_volume` have no FEA or gmsh
-// dependency: they are exercised directly by the tests below.
+// `loglog_slope` has no FEA or gmsh dependency: it is exercised directly by
+// the tests below.
 
 /// Least-squares slope of `ln(error)` vs `ln(dof)` over `points` (`(dof,
 /// error)` pairs in element order) — the convergence-rate exponent of an
@@ -276,20 +321,6 @@ fn loglog_slope(points: &[(f64, f64)]) -> f64 {
          Σ(x-x̄)² == 0, slope is undefined; see preconditions in the doc above",
     );
     num / den
-}
-
-/// Cube-root "characteristic edge length" proxy for a tetrahedron of volume
-/// `v`: `(6·v)^(1/3)`.
-///
-/// `6·v` undoes the canonical tet-volume formula `V = |det J| / 6` for a
-/// unit-edge reference tet (see [`tet_volume_p1`]'s doc), so this recovers a
-/// length on the same scale as the mesh's actual element sizes. Feeds the
-/// per-element `current_sizes` recomputation after a Gmsh remesh: the new
-/// element volumes are known from [`tet_volume_p1`], but
-/// [`refine_marked_elements`]'s `current_sizes` argument wants a
-/// characteristic *size* per element, not a volume.
-fn characteristic_size_from_volume(v: f64) -> f64 {
-    (6.0 * v).cbrt()
 }
 
 /// On exact power-law samples `error = C · dof^(-p)`, the least-squares
@@ -337,26 +368,6 @@ fn loglog_slope_strictly_decreasing_error_sequence_is_negative() {
     assert!(
         slope < 0.0,
         "strictly-decreasing error must give a negative log-log slope, got {slope}",
-    );
-}
-
-/// `characteristic_size_from_volume(v) = (6·v)^(1/3)` is the cube-root "edge
-/// length" proxy that undoes the canonical tet-volume formula `V = |det J| /
-/// 6` for a unit reference tet. Pinned at the canonical unit tet (`V = 1/6`
-/// ⇒ size `1.0`) and the edge-doubled tet (`V = 8/6` ⇒ size `2.0`, mirroring
-/// `tet_volume_p1`'s own `V ∝ L³` scaling pin in `src/result.rs`).
-#[test]
-fn characteristic_size_from_volume_recovers_cube_root_edge_proxy_for_known_tet_volume() {
-    let unit = characteristic_size_from_volume(1.0 / 6.0);
-    assert!(
-        (unit - 1.0).abs() < 1e-12,
-        "characteristic_size_from_volume(1/6) = {unit}, expected 1.0 (unit tet)",
-    );
-
-    let doubled = characteristic_size_from_volume(8.0 / 6.0);
-    assert!(
-        (doubled - 2.0).abs() < 1e-12,
-        "characteristic_size_from_volume(8/6) = {doubled}, expected 2.0 (edge-doubled tet)",
     );
 }
 
@@ -458,25 +469,6 @@ fn solve_p1_pipeline(
         result.iterations,
     );
     result.u().to_vec()
-}
-
-/// One characteristic size per element of `(nodes, conns)`, in element
-/// order, via [`characteristic_size_from_volume`] of each tet's
-/// [`tet_volume_p1`].
-///
-/// Shared by [`FeaAdaptiveProblem::new`] (seeds `current_sizes` from the
-/// initial mesh) and `AdaptiveProblem::refine` (recomputes it from the
-/// post-remesh mesh, starting step-6) — the same characteristic-size
-/// definition must be used both times so `current_sizes` stays meaningful
-/// across a refine.
-fn current_sizes_from_nodes_conns(nodes: &[[f64; 3]], conns: &[[usize; 4]]) -> Vec<f64> {
-    conns
-        .iter()
-        .map(|c| {
-            let elem_nodes = [nodes[c[0]], nodes[c[1]], nodes[c[2]], nodes[c[3]]];
-            characteristic_size_from_volume(tet_volume_p1(&elem_nodes))
-        })
-        .collect()
 }
 
 /// Pack `(nodes, conns)` (the procedural [`box_p1_mesh`] output format) into
@@ -610,8 +602,7 @@ struct FeaAdaptiveProblem {
     surface: Mesh,
     material: IsotropicElastic,
     /// One characteristic size per element of `volume_mesh`, in element
-    /// order; recomputed after every remesh via
-    /// [`characteristic_size_from_volume`].
+    /// order; recomputed after every remesh via [`tet_mean_edge_lengths`].
     current_sizes: Vec<f64>,
     meshing_options: MeshingOptions,
     bcs_fn: BcsFn,
@@ -632,9 +623,8 @@ struct FeaAdaptiveProblem {
 impl FeaAdaptiveProblem {
     /// Build a problem from an initial `(nodes, conns)` mesh (the procedural
     /// [`box_p1_mesh`] output format). `current_sizes` is computed fresh
-    /// from each element's volume via [`characteristic_size_from_volume`],
-    /// so it is correct from the very first solve — not just after the
-    /// first `refine`.
+    /// via [`tet_mean_edge_lengths`], so it is correct from the very first
+    /// solve — not just after the first `refine`.
     fn new(
         nodes: &[[f64; 3]],
         conns: &[[usize; 4]],
@@ -648,7 +638,7 @@ impl FeaAdaptiveProblem {
             volume_mesh: volume_mesh_from_nodes_conns(nodes, conns),
             surface,
             material,
-            current_sizes: current_sizes_from_nodes_conns(nodes, conns),
+            current_sizes: tet_mean_edge_lengths(nodes, conns),
             meshing_options,
             bcs_fn,
             loads_fn,
@@ -712,7 +702,7 @@ impl AdaptiveProblem for FeaAdaptiveProblem {
             &self.meshing_options,
         )?;
         let (nodes, conns) = nodes_conns_from_volume_mesh(&refined);
-        self.current_sizes = current_sizes_from_nodes_conns(&nodes, &conns);
+        self.current_sizes = tet_mean_edge_lengths(&nodes, &conns);
         self.volume_mesh = refined;
         Ok(())
     }
@@ -1097,7 +1087,7 @@ fn refine_test_box_problem() -> FeaAdaptiveProblem {
     };
     let volume = seed_volume_from_surface(&surface, 0.25, &options);
     let (nodes, conns) = nodes_conns_from_volume_mesh(&volume);
-    let tol_x = 0.05;
+    let tol_x = on_plane_tol(&surface);
     let material = IsotropicElastic {
         youngs_modulus: 1.0,
         poisson_ratio: 0.3,
@@ -1350,7 +1340,7 @@ fn cantilever_gmsh_problem() -> FeaAdaptiveProblem {
     };
     let volume = seed_volume_from_surface(&surface, mesh_size, &options);
     let (nodes, conns) = nodes_conns_from_volume_mesh(&volume);
-    let tol_x = 0.0625;
+    let tol_x = on_plane_tol(&surface);
     let material = IsotropicElastic {
         youngs_modulus: 1.0,
         poisson_ratio: 0.3,
@@ -1782,7 +1772,7 @@ fn l_shaped_gmsh_problem() -> FeaAdaptiveProblem {
     };
     let volume = seed_volume_from_surface(&surface, mesh_size, &options);
     let (nodes, conns) = nodes_conns_from_volume_mesh(&volume);
-    let tol = 0.25 * mesh_size;
+    let tol = on_plane_tol(&surface);
     let material = IsotropicElastic {
         youngs_modulus: 1.0,
         poisson_ratio: 0.3,
@@ -2234,27 +2224,25 @@ fn nearest_node_index(nodes: &[[f64; 3]], target: [f64; 3]) -> usize {
 }
 
 /// Symmetry-plane Dirichlet BC: fix ONLY the `axis` displacement component
-/// (leaving the other two free) for every node with `nodes[n][axis]` within
-/// `tol` of `value`. The single-DOF counterpart of [`dirichlet_fix_face`]'s
-/// full 3-DOF clamp — needed for [`plate_with_hole_gmsh_problem`]'s two
-/// symmetry-cut planes (module doc part (b)), where only the normal
-/// displacement is zero (a roller), not the in-plane ones.
+/// (leaving the other two free) for every [`nodes_on_plane`]
+/// `nodes[n][axis] == value` (within `tol`). The single-DOF counterpart of
+/// [`dirichlet_fix_face`]'s full 3-DOF clamp — needed for
+/// [`plate_with_hole_gmsh_problem`]'s two symmetry-cut planes (module doc
+/// part (b)), where only the normal displacement is zero (a roller), not the
+/// in-plane ones.
 fn dirichlet_symmetry_plane(
     nodes: &[[f64; 3]],
     axis: usize,
     value: f64,
     tol: f64,
 ) -> Vec<DirichletBc> {
-    let mut bcs = Vec::new();
-    for (node, n) in nodes.iter().enumerate() {
-        if (n[axis] - value).abs() < tol {
-            bcs.push(DirichletBc {
-                dof: node * 3 + axis,
-                value: 0.0,
-            });
-        }
-    }
-    bcs
+    nodes_on_plane(nodes, axis, value, tol)
+        .into_iter()
+        .map(|node| DirichletBc {
+            dof: node * 3 + axis,
+            value: 0.0,
+        })
+        .collect()
 }
 
 /// Distribute a resultant force `f_mag` along `+axis` equally over the `end`
@@ -2410,7 +2398,7 @@ fn plate_with_hole_gmsh_problem() -> FeaAdaptiveProblem {
     };
     let volume = seed_volume_from_surface(&surface, PLATE_MESH_SIZE, &options);
     let (nodes, conns) = nodes_conns_from_volume_mesh(&volume);
-    let tol = 0.25 * PLATE_MESH_SIZE;
+    let tol = on_plane_tol(&surface);
     let material = IsotropicElastic {
         youngs_modulus: 1.0,
         poisson_ratio: 0.3,
