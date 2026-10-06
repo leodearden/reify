@@ -13650,6 +13650,62 @@ mod tests {
         );
     }
 
+    /// Task 7890: the realized lane's per-element size is the library's
+    /// mean-edge convention, [`reify_solver_elastic::tet_mean_edge_lengths`] —
+    /// at construction and after every remesh — because that is what makes a
+    /// zero-mark refine reproduce the input density (measured by
+    /// `reify-solver-elastic`'s
+    /// `zero_mark_refine_keeps_the_tet_count_within_band_of_the_input`).
+    #[test]
+    fn realized_adaptive_problem_current_sizes_are_the_mean_tet_edge_lengths() {
+        fn assert_sizes_are_mean_edges(problem: &RealizedAdaptiveProblem, when: &str) {
+            let (coords, tets) = volume_mesh_to_solver_mesh(&problem.volume_mesh)
+                .expect("the problem's mesh is widenable");
+            let want = reify_solver_elastic::tet_mean_edge_lengths(&coords, &tets);
+            assert_eq!(problem.current_sizes.len(), want.len(), "{when}: one size per tet");
+            if let Some((e, (got, want))) = problem
+                .current_sizes
+                .iter()
+                .zip(&want)
+                .enumerate()
+                .find(|(_, (got, want))| got != want)
+            {
+                panic!(
+                    "{when}: current_sizes[{e}] = {got}, but its mean tet edge \
+                     length is {want}"
+                );
+            }
+        }
+
+        let seed = make_box_tet_volume_mesh([1.0, 0.1, 0.1], [8, 1, 1]);
+        let surface = reify_solver_elastic::boundary_surface_mesh(&seed)
+            .expect("a P1 tet box has an extractable boundary");
+        let problem = RealizedAdaptiveProblem::new(
+            IsotropicElastic {
+                youngs_modulus: 200e9,
+                poisson_ratio: 0.3,
+            },
+            seed,
+            surface,
+            deterministic_meshing_options(0.05),
+            [0.0, 0.0, -1000.0],
+            vec![],
+            [0.0; 3],
+        )
+        .expect("a widenable P1 tet mesh seeds a RealizedAdaptiveProblem");
+        assert_sizes_are_mean_edges(&problem, "at construction");
+
+        if !reify_solver_elastic::GMSH_AVAILABLE {
+            eprintln!("skipping the post-remesh half: libgmsh not available in this build");
+            return;
+        }
+        let mut problem = gmsh_realized_problem(0.05);
+        problem
+            .refine(&[])
+            .expect("an empty marked set must still remesh cleanly");
+        assert_sizes_are_mean_edges(&problem, "after a remesh");
+    }
+
     /// Task 7448: on the realized arm's tip set, the tip load keeps its
     /// resultant and line of action (the tip-face centroid) across gmsh
     /// remeshes that grade the tip face one-sidedly, so adaptive iterations
