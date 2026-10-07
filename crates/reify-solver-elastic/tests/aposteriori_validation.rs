@@ -1307,6 +1307,26 @@ impl<P: AdaptiveProblem> AdaptiveProblem for RecordingProblem<P> {
     }
 }
 
+/// A budgeted gate's run must spend its whole refinement budget: end on the
+/// iteration cap with one solve per refine plus the seed solve. A loop that
+/// stalls or trips another budget earlier is the weakened gate, not a pass.
+fn assert_full_budget_ran(status: &ConvergenceStatus, history: &[f64], budget: &RefinementBudget) {
+    assert_eq!(
+        *status,
+        ConvergenceStatus::NotConverged {
+            reason: BudgetReason::MaxIterations
+        },
+        "the loop must end on the iteration cap; history: {history:?}",
+    );
+    assert_eq!(
+        history.len(),
+        budget.max_refinement_iterations + 1,
+        "expected {} refine(s), got {} solve(s): {history:?}",
+        budget.max_refinement_iterations,
+        history.len(),
+    );
+}
+
 /// Real-gmsh cantilever fixture for the smooth-control convergence study:
 /// beam-proportioned box `[0,2]x[0,1]x[0,1]`, clamped at `x=0`, distributed
 /// shear at the free end `x=2` — same clamp/load convention as
@@ -1612,8 +1632,8 @@ fn cantilever_adaptive_vs_uniform_rate_gap() {
 // only the two preconditions the (heavier, #[ignore]'d) step-13/14 rate-gap
 // study depends on: (1) the ZZ indicator actually LOCALIZES at the
 // re-entrant corner on a single coarse solve, and (2) a three-refine
-// `run_adaptive_refinement` run produces a well-formed `ConvergenceStatus`
-// and a substantially improved global indicator.
+// `run_adaptive_refinement` run spends its whole budget and substantially
+// improves the global indicator.
 
 /// Outer leg length of the [`l_shaped_gmsh_problem`] L-cross-section. Kept
 /// short relative to `L_SHAPE_LEG_T` (leg length beyond the corner =
@@ -1790,8 +1810,9 @@ fn l_shaped_gmsh_problem() -> FeaAdaptiveProblem {
 /// (module doc part (a)). A single coarse solve must show the ZZ indicator
 /// concentrating at the re-entrant corner; a three-refine
 /// `run_adaptive_refinement` run (NOT the full rate study — step-13/14's
-/// `#[ignore]`'d heavy test) must show a well-formed `ConvergenceStatus` and
-/// a substantially improved global indicator.
+/// `#[ignore]`'d heavy test) must spend all three refines (ending
+/// `NotConverged { MaxIterations }`) and substantially improve the global
+/// indicator.
 #[test]
 fn l_shaped_reentrant_corner_indicator_localizes_and_drops() {
     if !reify_kernel_gmsh::GMSH_AVAILABLE {
@@ -1838,29 +1859,7 @@ fn l_shaped_reentrant_corner_indicator_localizes_and_drops() {
         recording.history
     );
 
-    match &status {
-        ConvergenceStatus::Converged { final_indicator } => {
-            assert!(
-                final_indicator.is_finite() && *final_indicator >= 0.0,
-                "Converged final_indicator must be finite and non-negative, got {final_indicator}",
-            );
-        }
-        ConvergenceStatus::NotConverged { reason } => {
-            assert_ne!(
-                *reason,
-                BudgetReason::TargetMissed,
-                "TargetMissed is reserved for DSL mirroring and never emitted by \
-                 run_adaptive_refinement",
-            );
-        }
-    }
-
-    assert!(
-        recording.history.len() >= 2,
-        "expected at least one refinement, got {} solve(s): {:?}",
-        recording.history.len(),
-        recording.history,
-    );
+    assert_full_budget_ran(&status, &recording.history, &budget);
     let first = estimate0.relative_error;
     let last = *recording.history.last().unwrap();
     // Calibration note. DROP_FACTOR = 0.94 (>= 6% drop required) was set at
@@ -2433,9 +2432,9 @@ fn plate_with_hole_gmsh_problem() -> FeaAdaptiveProblem {
 /// Plate-with-hole indicator localization + peak-von-Mises convergence to the
 /// finite-width stress concentration (module doc part (b)). A single coarse
 /// solve must show the ZZ indicator concentrating on the hole perimeter;
-/// refining must raise the recovered peak von Mises while keeping it within
-/// `BAND` of [`finite_width_gross_kt`]; `run_adaptive_refinement` must return
-/// a well-formed `ConvergenceStatus`.
+/// refining must raise the recovered peak von Mises to within `BAND` (either
+/// side) of [`finite_width_gross_kt`]; `run_adaptive_refinement` must spend
+/// both refines (ending `NotConverged { MaxIterations }`).
 #[test]
 fn plate_with_hole_indicator_localizes_and_peak_von_mises_converges_to_finite_width_kt() {
     if !reify_kernel_gmsh::GMSH_AVAILABLE {
@@ -2515,29 +2514,7 @@ fn plate_with_hole_indicator_localizes_and_peak_von_mises_converges_to_finite_wi
         recording.history,
     );
 
-    match &status {
-        ConvergenceStatus::Converged { final_indicator } => {
-            assert!(
-                final_indicator.is_finite() && *final_indicator >= 0.0,
-                "Converged final_indicator must be finite and non-negative, got {final_indicator}",
-            );
-        }
-        ConvergenceStatus::NotConverged { reason } => {
-            assert_ne!(
-                *reason,
-                BudgetReason::TargetMissed,
-                "TargetMissed is reserved for DSL mirroring and never emitted by \
-                 run_adaptive_refinement",
-            );
-        }
-    }
-
-    assert!(
-        recording.history.len() >= 2,
-        "expected at least one refinement, got {} solve(s): {:?}",
-        recording.history.len(),
-        recording.history,
-    );
+    assert_full_budget_ran(&status, &recording.history, &budget);
     assert!(
         refined_peak > coarse_peak,
         "peak von Mises must increase after refining toward the hole: coarse_peak={coarse_peak}, \
@@ -2548,13 +2525,14 @@ fn plate_with_hole_indicator_localizes_and_peak_von_mises_converges_to_finite_wi
     let kt_reference = finite_width_gross_kt(PLATE_HOLE_RADIUS / PLATE_HALF_HEIGHT);
     // Measured refined_peak / kt_reference = 1.029 (3.223 / 3.133); BAND
     // leaves ~2% headroom above it. A seed-size-tied BC band's rigid-strip
-    // artefact reads 3.78 here, outside the bound.
+    // artefact reads 3.78 here, outside the band.
     const BAND: f64 = 0.05;
-    let bound = PLATE_SIGMA_FAR * kt_reference * (1.0 + BAND);
+    let band = PLATE_SIGMA_FAR * kt_reference * (1.0 - BAND)
+        ..=PLATE_SIGMA_FAR * kt_reference * (1.0 + BAND);
     assert!(
-        refined_peak <= bound,
-        "refined peak von Mises must stay within BAND = {BAND} of the finite-width gross Kt \
-         reference {kt_reference:.4}: bound = {bound:.4}, refined_peak = {refined_peak}",
+        band.contains(&refined_peak),
+        "refined peak von Mises must lie within BAND = {BAND} of the finite-width gross Kt \
+         reference {kt_reference:.4}: band = {band:.4?}, refined_peak = {refined_peak}",
     );
 }
 
