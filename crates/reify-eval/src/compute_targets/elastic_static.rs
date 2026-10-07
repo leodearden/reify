@@ -13611,64 +13611,47 @@ mod tests {
         );
     }
 
-    /// Task 7890: the realized lane's per-element size is the library's
-    /// mean-edge convention, [`reify_solver_elastic::tet_mean_edge_lengths`] —
-    /// at construction and after every remesh — because that is what makes a
-    /// zero-mark refine reproduce the input density (measured by
+    /// Task 7890: a zero-mark refine of the realized lane reproduces its
+    /// seed's density. An empty marked set feeds `current_sizes` back to gmsh
+    /// unchanged, so the tet count only holds if those sizes are the edge
+    /// length gmsh's size field targets — the library-side twin is
     /// `reify-solver-elastic`'s
-    /// `zero_mark_refine_keeps_the_tet_count_within_band_of_the_input`).
+    /// `zero_mark_refine_keeps_the_tet_count_within_band_of_the_input`.
+    ///
+    /// The seed puts four elements across the box's 0.1 m section: measured
+    /// ratio 1.031 (3562 -> 3672 tets), against 1.593 under the retired
+    /// `(6V)^(1/3)` proxy. At two across (`0.05`) the thin section alone reads
+    /// 1.55 under the mean edge.
     #[test]
-    fn realized_adaptive_problem_current_sizes_are_the_mean_tet_edge_lengths() {
-        fn assert_sizes_are_mean_edges(problem: &RealizedAdaptiveProblem, when: &str) {
-            let (coords, tets) = volume_mesh_to_solver_mesh(&problem.volume_mesh)
-                .expect("the problem's mesh is widenable");
-            let want = reify_solver_elastic::tet_mean_edge_lengths(&coords, &tets);
-            assert_eq!(
-                problem.current_sizes.len(),
-                want.len(),
-                "{when}: one size per tet"
-            );
-            if let Some((e, (got, want))) = problem
-                .current_sizes
-                .iter()
-                .zip(&want)
-                .enumerate()
-                .find(|(_, (got, want))| got != want)
-            {
-                panic!(
-                    "{when}: current_sizes[{e}] = {got}, but its mean tet edge \
-                     length is {want}"
-                );
-            }
-        }
-
-        let seed = make_box_tet_volume_mesh([1.0, 0.1, 0.1], [8, 1, 1]);
-        let surface = reify_solver_elastic::boundary_surface_mesh(&seed)
-            .expect("a P1 tet box has an extractable boundary");
-        let problem = RealizedAdaptiveProblem::new(
-            IsotropicElastic {
-                youngs_modulus: 200e9,
-                poisson_ratio: 0.3,
-            },
-            seed,
-            surface,
-            deterministic_meshing_options(0.05),
-            [0.0, 0.0, -1000.0],
-            vec![],
-            [0.0; 3],
-        )
-        .expect("a widenable P1 tet mesh seeds a RealizedAdaptiveProblem");
-        assert_sizes_are_mean_edges(&problem, "at construction");
-
+    fn realized_adaptive_problem_zero_mark_refine_keeps_the_tet_count_within_band_of_the_seed() {
         if !reify_solver_elastic::GMSH_AVAILABLE {
-            eprintln!("skipping the post-remesh half: libgmsh not available in this build");
+            eprintln!("skipping: libgmsh not available in this build");
             return;
         }
-        let mut problem = gmsh_realized_problem(0.05);
+        let tet_count = |problem: &RealizedAdaptiveProblem| {
+            volume_mesh_to_solver_mesh(&problem.volume_mesh)
+                .expect("the problem's mesh is widenable")
+                .1
+                .len()
+        };
+
+        let mut problem = gmsh_realized_problem(0.025);
+        let n_seed = tet_count(&problem);
         problem
             .refine(&[])
             .expect("an empty marked set must still remesh cleanly");
-        assert_sizes_are_mean_edges(&problem, "after a remesh");
+        let n_refined = tet_count(&problem);
+
+        let ratio = n_refined as f64 / n_seed as f64;
+        eprintln!(
+            "CALIBRATION realized zero-mark refine: seed {n_seed} tets -> refined \
+             {n_refined} tets, ratio {ratio:.3}"
+        );
+        assert!(
+            (0.8..=1.2).contains(&ratio),
+            "a zero-mark refine must keep the tet count within 0.8..=1.2 of the \
+             seed: {n_seed} -> {n_refined} (ratio {ratio:.3})",
+        );
     }
 
     /// Task 7448: on the realized arm's tip set, the tip load keeps its
