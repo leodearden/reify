@@ -290,6 +290,7 @@ mod tests {
     use reify_test_support::MockGeometryKernel;
     use reify_test_support::mm3;
     use reify_ir::{AttributeHistory, BRepKind, ExportError, ExportFormat, ExportOptions, ExportWarning, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, KernelAttributeHook, Mesh, QueryError, SampledField, TessError, Value, VoxelResolution};
+    use reify_ir::{BoundaryTopology, TessellatedBody};
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -437,6 +438,27 @@ mod tests {
             }
             other => panic!("expected TessellationFailed, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn tessellate_with_topology_no_kernel_returns_error() {
+        let holder = SingleKernelHolder::new();
+        let result = holder.tessellate_with_topology(GeometryHandleId(1), 0.1);
+        assert!(
+            matches!(result, Err(GeometryError::OperationFailed(_))),
+            "expected Err(OperationFailed), got {result:?}"
+        );
+    }
+
+    #[test]
+    fn tessellate_with_topology_defaults_to_unsupported_without_override() {
+        let mut holder = SingleKernelHolder::new();
+        holder.register_kernel(Box::new(MockGeometryKernel::new()));
+        let result = holder.tessellate_with_topology(GeometryHandleId(1), 0.1);
+        assert!(
+            matches!(result, Err(GeometryError::OperationFailed(_))),
+            "expected the trait default Err(OperationFailed), got {result:?}"
+        );
     }
 
     #[test]
@@ -694,6 +716,23 @@ mod tests {
             Ok(Mesh { vertices: vec![], indices: vec![], normals: None })
         }
 
+        fn tessellate_with_topology(
+            &self,
+            _handle: GeometryHandleId,
+            _tolerance: f64,
+        ) -> Result<TessellatedBody, GeometryError> {
+            self.record("tessellate_with_topology");
+            Ok(TessellatedBody {
+                mesh: Mesh { vertices: vec![], indices: vec![], normals: None },
+                topology: BoundaryTopology {
+                    face_of_triangle: vec![],
+                    edges: vec![],
+                    vertices: vec![],
+                    solids: vec![],
+                },
+            })
+        }
+
         fn extract_edges(
             &mut self,
             _handle: GeometryHandleId,
@@ -814,6 +853,7 @@ mod tests {
             &mut buf,
         );
         let _ = holder.tessellate(GeometryHandleId(1), 0.1);
+        let with_topology = holder.tessellate_with_topology(GeometryHandleId(1), 0.1);
         let _ = holder.extract_edges(GeometryHandleId(1));
         let _ = holder.extract_faces(GeometryHandleId(1));
         let _ = holder.extract_vertices(GeometryHandleId(1));
@@ -853,6 +893,11 @@ mod tests {
             "measure_mesh_deviation must propagate the inner kernel's Some(0.0), \
              not fall back to the None default"
         );
+        assert!(
+            with_topology.is_ok(),
+            "tessellate_with_topology must propagate the inner kernel's Ok(body), \
+             not fall back to the Err(OperationFailed) default"
+        );
 
         let recorded = log.lock().unwrap();
         for method in [
@@ -864,6 +909,7 @@ mod tests {
             "export",
             "export_with_options",
             "tessellate",
+            "tessellate_with_topology",
             "extract_edges",
             "extract_faces",
             "extract_vertices",
