@@ -108,6 +108,7 @@ pub use boolean_parallelism::{
 #[cfg(has_occt)]
 mod step_document;
 #[cfg(has_occt)]
+#[allow(dead_code)]
 mod topological_weld;
 #[cfg(all(has_occt, feature = "test-fixtures"))]
 #[doc(hidden)]

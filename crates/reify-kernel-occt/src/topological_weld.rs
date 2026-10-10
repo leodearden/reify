@@ -6,6 +6,329 @@ use reify_ir::{BoundaryTopology, EdgeKind, EdgePath, Mesh, TessellatedBody, Topo
 
 use crate::ffi::ffi;
 
+/// Welds every face's triangulation to its neighbours through the edge
+/// polygons they share, then checks the result with
+/// [`BoundaryTopology::validate`].
+///
+/// Each edge gets one node path: vertex nodes at its ends, fresh nodes
+/// between. Every polygon of the edge, on every face (a seam's face twice),
+/// binds its face-local nodes to that path; a degenerate edge binds all of
+/// them to its one vertex node. The face-local nodes no edge claims become
+/// face-interior nodes, and triangles a collapse made index-degenerate are
+/// dropped.
+pub(crate) fn weld(raw: ffi::TopologyTessResult) -> Result<TessellatedBody, TopologyInvariant> {
+    check_face_blocks(&raw.faces)?;
+    check_polygon_nodes(&raw)?;
+    let mut welder = Welder::new(&raw);
+    let edges = raw
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(edge, record)| welder.weld_edge(edge as u32, record))
+        .collect::<Result<Vec<_>, _>>()?;
+    let local_to_node = welder.bind_face_interiors();
+    let (indices, face_of_triangle) = remap_triangles(&raw.faces, &local_to_node);
+    let vertices = welder.vertex_nodes()?;
+    let body = TessellatedBody {
+        mesh: Mesh {
+            vertices: welder.positions,
+            indices,
+            normals: None,
+        },
+        topology: BoundaryTopology {
+            face_of_triangle,
+            edges,
+            vertices,
+            solids: raw.solids.iter().map(|solid| solid.faces.clone()).collect(),
+        },
+    };
+    body.topology.validate(&body.mesh)?;
+    Ok(body)
+}
+
+fn local_node_count(block: &ffi::FaceTriangulationBlock) -> u32 {
+    (block.positions.len() / 3) as u32
+}
+
+fn check_face_blocks(faces: &[ffi::FaceTriangulationBlock]) -> Result<(), TopologyInvariant> {
+    for (face, block) in faces.iter().enumerate() {
+        let face = face as u32;
+        if !block.triangulated {
+            return Err(TopologyInvariant::FaceNotTriangulated { face });
+        }
+        check_local_nodes(face, block, &block.triangles)?;
+    }
+    Ok(())
+}
+
+fn check_polygon_nodes(raw: &ffi::TopologyTessResult) -> Result<(), TopologyInvariant> {
+    let present_polygons = raw
+        .edges
+        .iter()
+        .flat_map(|record| &record.polygons)
+        .filter(|polygon| polygon.present);
+    for polygon in present_polygons {
+        let face = polygon.face;
+        let block = raw
+            .faces
+            .get(face as usize)
+            .ok_or(TopologyInvariant::FaceNotTriangulated { face })?;
+        check_local_nodes(face, block, &polygon.nodes)?;
+    }
+    Ok(())
+}
+
+fn check_local_nodes(
+    face: u32,
+    block: &ffi::FaceTriangulationBlock,
+    locals: &[u32],
+) -> Result<(), TopologyInvariant> {
+    let node_count = local_node_count(block);
+    match locals.iter().find(|&&local| local >= node_count) {
+        None => Ok(()),
+        Some(&face_node) => Err(TopologyInvariant::FaceNodeOutOfRange {
+            face,
+            face_node,
+            node_count,
+        }),
+    }
+}
+
+fn edge_kind(kind: ffi::TopologyEdgeKind) -> EdgeKind {
+    match kind {
+        ffi::TopologyEdgeKind::Regular => EdgeKind::Regular,
+        ffi::TopologyEdgeKind::Seam => EdgeKind::Seam,
+        ffi::TopologyEdgeKind::Degenerate => EdgeKind::Degenerate,
+        other => unreachable!("tessellate_shape_with_topology returned undeclared kind {other:?}"),
+    }
+}
+
+/// Every polygon of a degenerate edge has a node; every polygon of any other
+/// edge has the same number of nodes as the first, and at least two.
+fn check_polygon_node_counts(
+    edge: u32,
+    kind: EdgeKind,
+    polygons: &[ffi::EdgePolygonBlock],
+) -> Result<(), TopologyInvariant> {
+    let mismatch = |polygon: &ffi::EdgePolygonBlock, expected_nodes: usize| {
+        TopologyInvariant::EdgePolygonNodeCount {
+            edge,
+            face: polygon.face,
+            expected_nodes: expected_nodes as u32,
+            found_nodes: polygon.nodes.len() as u32,
+        }
+    };
+    if kind == EdgeKind::Degenerate {
+        return match polygons.iter().find(|polygon| polygon.nodes.is_empty()) {
+            None => Ok(()),
+            Some(polygon) => Err(mismatch(polygon, 1)),
+        };
+    }
+    let expected_nodes = polygons[0].nodes.len();
+    if expected_nodes < 2 {
+        return Err(mismatch(&polygons[0], 2));
+    }
+    match polygons
+        .iter()
+        .find(|polygon| polygon.nodes.len() != expected_nodes)
+    {
+        None => Ok(()),
+        Some(polygon) => Err(mismatch(polygon, expected_nodes)),
+    }
+}
+
+fn sorted_faces(polygons: &[ffi::EdgePolygonBlock]) -> Vec<u32> {
+    let mut faces: Vec<u32> = polygons.iter().map(|polygon| polygon.face).collect();
+    faces.sort_unstable();
+    faces.dedup();
+    faces
+}
+
+/// The weld's working state for one call: which global node each face-local
+/// node is bound to, each vertex's node, and the global positions so far.
+struct Welder<'a> {
+    faces: &'a [ffi::FaceTriangulationBlock],
+    bound: Vec<Vec<Option<u32>>>,
+    vertex_node: Vec<Option<u32>>,
+    positions: Vec<f32>,
+}
+
+impl<'a> Welder<'a> {
+    fn new(raw: &'a ffi::TopologyTessResult) -> Self {
+        Self {
+            faces: &raw.faces,
+            bound: raw
+                .faces
+                .iter()
+                .map(|block| vec![None; local_node_count(block) as usize])
+                .collect(),
+            vertex_node: vec![None; raw.vertex_count as usize],
+            positions: Vec::new(),
+        }
+    }
+
+    /// A new global node at face-local node `local`'s position.
+    fn allocate(&mut self, face: u32, local: u32) -> u32 {
+        let node = (self.positions.len() / 3) as u32;
+        let start = local as usize * 3;
+        let position = &self.faces[face as usize].positions[start..start + 3];
+        self.positions.extend_from_slice(position);
+        node
+    }
+
+    /// Many face-local nodes may share a global node; one face-local node may
+    /// not be bound to two.
+    fn bind(&mut self, face: u32, local: u32, node: u32) -> Result<(), TopologyInvariant> {
+        let slot = &mut self.bound[face as usize][local as usize];
+        match *slot {
+            Some(first) if first != node => Err(TopologyInvariant::NodeClaimedTwice {
+                face,
+                face_node: local,
+                first,
+                second: node,
+            }),
+            _ => {
+                *slot = Some(node);
+                Ok(())
+            }
+        }
+    }
+
+    /// The vertex's node, allocated at `local`'s position on first sight.
+    fn vertex_node(&mut self, vertex: u32, face: u32, local: u32) -> u32 {
+        match self.vertex_node[vertex as usize] {
+            Some(node) => node,
+            None => {
+                let node = self.allocate(face, local);
+                self.vertex_node[vertex as usize] = Some(node);
+                node
+            }
+        }
+    }
+
+    fn weld_edge(
+        &mut self,
+        edge: u32,
+        record: &ffi::TopologyEdgeRecord,
+    ) -> Result<EdgePath, TopologyInvariant> {
+        let Some(first) = record.polygons.first() else {
+            return Err(TopologyInvariant::EdgeOnNoFace { edge });
+        };
+        if let Some(missing) = record.polygons.iter().find(|polygon| !polygon.present) {
+            return Err(TopologyInvariant::EdgePolygonMissing {
+                edge,
+                face: missing.face,
+            });
+        }
+        let vertex_count = self.vertex_node.len() as u32;
+        let out_of_range = [record.first_vertex, record.last_vertex]
+            .into_iter()
+            .find(|&vertex| vertex >= vertex_count);
+        if let Some(vertex) = out_of_range {
+            return Err(TopologyInvariant::VertexOrdinalOutOfRange {
+                edge,
+                vertex,
+                vertex_count,
+            });
+        }
+        let kind = edge_kind(record.kind);
+        check_polygon_node_counts(edge, kind, &record.polygons)?;
+        let nodes = match kind {
+            EdgeKind::Degenerate => {
+                vec![self.vertex_node(record.first_vertex, first.face, first.nodes[0])]
+            }
+            _ => self.path_nodes(record, first),
+        };
+        for polygon in &record.polygons {
+            for (position, &local) in polygon.nodes.iter().enumerate() {
+                let node = match kind {
+                    EdgeKind::Degenerate => nodes[0],
+                    _ => nodes[position],
+                };
+                self.bind(polygon.face, local, node)?;
+            }
+        }
+        Ok(EdgePath {
+            nodes,
+            faces: sorted_faces(&record.polygons),
+            kind,
+        })
+    }
+
+    /// The path of a non-degenerate edge, in path order: its first vertex's
+    /// node, fresh nodes at the first polygon's interior positions, its last
+    /// vertex's node.
+    fn path_nodes(
+        &mut self,
+        record: &ffi::TopologyEdgeRecord,
+        first: &ffi::EdgePolygonBlock,
+    ) -> Vec<u32> {
+        let (&start, rest) = first
+            .nodes
+            .split_first()
+            .expect("checked: two or more nodes");
+        let (&end, interior) = rest.split_last().expect("checked: two or more nodes");
+        let mut nodes = vec![self.vertex_node(record.first_vertex, first.face, start)];
+        for &local in interior {
+            nodes.push(self.allocate(first.face, local));
+        }
+        nodes.push(self.vertex_node(record.last_vertex, first.face, end));
+        nodes
+    }
+
+    /// Binds every face-local node no edge claimed to a fresh face-interior
+    /// node (face order, then local order) and returns the complete binding.
+    fn bind_face_interiors(&mut self) -> Vec<Vec<u32>> {
+        let mut local_to_node = Vec::with_capacity(self.bound.len());
+        for face in 0..self.bound.len() {
+            let mut nodes = Vec::with_capacity(self.bound[face].len());
+            for local in 0..self.bound[face].len() {
+                let node = match self.bound[face][local] {
+                    Some(node) => node,
+                    None => self.allocate(face as u32, local as u32),
+                };
+                nodes.push(node);
+            }
+            local_to_node.push(nodes);
+        }
+        local_to_node
+    }
+
+    fn vertex_nodes(&self) -> Result<Vec<u32>, TopologyInvariant> {
+        self.vertex_node
+            .iter()
+            .enumerate()
+            .map(|(vertex, node)| {
+                node.ok_or(TopologyInvariant::VertexWithoutNode {
+                    vertex: vertex as u32,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Remapped triangles in face order, with the face ordinal of each one
+/// emitted; triangles whose corners collapsed onto a repeated node are
+/// dropped.
+fn remap_triangles(
+    faces: &[ffi::FaceTriangulationBlock],
+    local_to_node: &[Vec<u32>],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut indices = Vec::new();
+    let mut face_of_triangle = Vec::new();
+    for (face, (block, nodes)) in faces.iter().zip(local_to_node).enumerate() {
+        for corners in block.triangles.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|corner| nodes[corners[corner] as usize]);
+            if a == b || b == c || a == c {
+                continue;
+            }
+            indices.extend_from_slice(&[a, b, c]);
+            face_of_triangle.push(face as u32);
+        }
+    }
+    (indices, face_of_triangle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
