@@ -24,6 +24,7 @@
 pub mod annotation;
 pub mod arg_acceptance;
 pub mod boundary_attachment;
+pub mod boundary_topology;
 pub mod color;
 pub mod completeness;
 pub mod constraint;
