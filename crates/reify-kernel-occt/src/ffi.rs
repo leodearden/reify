@@ -1716,6 +1716,14 @@ pub mod ffi {
         // --- Tessellation ---
         fn tessellate_shape(shape: &OcctShape, tolerance: f64) -> Result<TessResult>;
 
+        /// Unwelded per-face triangulations plus each edge occurrence's
+        /// polygon on them, from one meshing of `shape`, by `MapShapes`
+        /// ordinal. The Rust side welds them (`topological_weld`).
+        fn tessellate_shape_with_topology(
+            shape: &OcctShape,
+            tolerance: f64,
+        ) -> Result<TopologyTessResult>;
+
         /// Sampled max facet-chord deviation (SI metres) of `mesh` from the
         /// exact BRep `shape`.
         ///
