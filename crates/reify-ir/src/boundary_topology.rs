@@ -9,6 +9,9 @@
 //! Handles are not stored here. Contract: `docs/prds/v0_6/meshing-service.md`
 //! §5 C1–C2.
 
+use std::collections::HashMap;
+use std::fmt;
+
 use crate::geometry::Mesh;
 
 /// A topologically welded mesh together with the B-rep identity of its parts.
@@ -55,8 +58,9 @@ pub enum EdgeKind {
 /// A violated [`BoundaryTopology`] invariant, naming the offending ordinals.
 ///
 /// The first group is the value invariants [`BoundaryTopology::validate`]
-/// checks. The second group is obligations a producer reports when it cannot
-/// build a value at all; `validate` never returns them.
+/// checks. The second group, from `FaceNotTriangulated` on, is obligations a
+/// producer reports when it cannot build a value at all; `validate` never
+/// returns them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopologyInvariant {
     TriangleCountMismatch {
@@ -141,14 +145,334 @@ pub enum TopologyInvariant {
 }
 
 impl BoundaryTopology {
+    /// One more than the largest face ordinal any edge or solid names.
+    ///
+    /// `face_of_triangle` is left out so that an out-of-range triangle
+    /// ordinal is detectable rather than silently enlarging the count.
     pub fn face_count(&self) -> u32 {
-        0
+        self.edges
+            .iter()
+            .flat_map(|edge| &edge.faces)
+            .chain(self.solids.iter().flatten())
+            .max()
+            .map_or(0, |&largest| largest + 1)
     }
 
-    pub fn validate(&self, _mesh: &Mesh) -> Result<(), TopologyInvariant> {
+    /// Checks every value invariant against `mesh`, returning the first
+    /// violation found (checks in a fixed order, ordinals ascending).
+    pub fn validate(&self, mesh: &Mesh) -> Result<(), TopologyInvariant> {
+        let face_count = self.face_count();
+        self.check_triangle_count(mesh)?;
+        self.check_face_ordinals(face_count)?;
+        self.check_node_ranges(node_count(mesh))?;
+        self.check_faces_own_triangles(face_count)?;
+        self.check_edge_paths()?;
+        self.check_regular_edges_shared(mesh)?;
+        self.check_solids_have_faces()
+    }
+
+    fn check_triangle_count(&self, mesh: &Mesh) -> Result<(), TopologyInvariant> {
+        let triangles = mesh.indices.len() / 3;
+        if self.face_of_triangle.len() == triangles {
+            return Ok(());
+        }
+        Err(TopologyInvariant::TriangleCountMismatch {
+            face_of_triangle: self.face_of_triangle.len(),
+            triangles,
+        })
+    }
+
+    fn check_face_ordinals(&self, face_count: u32) -> Result<(), TopologyInvariant> {
+        let out_of_range = self
+            .face_of_triangle
+            .iter()
+            .enumerate()
+            .find(|&(_, &ordinal)| ordinal >= face_count);
+        match out_of_range {
+            None => Ok(()),
+            Some((triangle, &ordinal)) => Err(TopologyInvariant::FaceOrdinalOutOfRange {
+                triangle,
+                ordinal,
+                face_count,
+            }),
+        }
+    }
+
+    fn check_node_ranges(&self, node_count: u32) -> Result<(), TopologyInvariant> {
+        for (edge, path) in self.edges.iter().enumerate() {
+            if let Some(&node) = path.nodes.iter().find(|&&node| node >= node_count) {
+                return Err(TopologyInvariant::EdgeNodeOutOfRange {
+                    edge: edge as u32,
+                    node,
+                    node_count,
+                });
+            }
+        }
+        let out_of_range = self
+            .vertices
+            .iter()
+            .enumerate()
+            .find(|&(_, &node)| node >= node_count);
+        match out_of_range {
+            None => Ok(()),
+            Some((vertex, &node)) => Err(TopologyInvariant::VertexNodeOutOfRange {
+                vertex: vertex as u32,
+                node,
+                node_count,
+            }),
+        }
+    }
+
+    fn check_faces_own_triangles(&self, face_count: u32) -> Result<(), TopologyInvariant> {
+        let mut owns_a_triangle = vec![false; face_count as usize];
+        for &face in &self.face_of_triangle {
+            owns_a_triangle[face as usize] = true;
+        }
+        match owns_a_triangle.iter().position(|&owns| !owns) {
+            None => Ok(()),
+            Some(face) => Err(TopologyInvariant::FaceWithoutTriangles { face: face as u32 }),
+        }
+    }
+
+    fn check_edge_paths(&self) -> Result<(), TopologyInvariant> {
+        let mut vertex_of_node = HashMap::new();
+        for (vertex, &node) in self.vertices.iter().enumerate() {
+            vertex_of_node.entry(node).or_insert(vertex as u32);
+        }
+        for (edge, path) in self.edges.iter().enumerate() {
+            let edge = edge as u32;
+            let (Some(&first), Some(&last)) = (path.nodes.first(), path.nodes.last()) else {
+                return Err(TopologyInvariant::EdgePathEmpty { edge });
+            };
+            let interior = path
+                .nodes
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take(path.nodes.len().saturating_sub(2));
+            for (position, node) in interior {
+                if let Some(&vertex) = vertex_of_node.get(node) {
+                    return Err(TopologyInvariant::VertexNodeInsidePath {
+                        vertex,
+                        edge,
+                        position: position as u32,
+                    });
+                }
+            }
+            if let Some(node) = [first, last]
+                .into_iter()
+                .find(|end| !vertex_of_node.contains_key(end))
+            {
+                return Err(TopologyInvariant::PathEndNotAVertex { edge, node });
+            }
+        }
         Ok(())
     }
+
+    fn check_regular_edges_shared(&self, mesh: &Mesh) -> Result<(), TopologyInvariant> {
+        let touching = faces_touching_each_node(mesh, &self.face_of_triangle);
+        let regular_edges = self
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| path.kind == EdgeKind::Regular);
+        for (edge, path) in regular_edges {
+            let listed_faces = sorted_distinct(&path.faces);
+            let last = path.nodes.len() - 1;
+            for (position, &node) in path.nodes.iter().enumerate() {
+                let touching_faces = &touching[node as usize];
+                let shared = if position == 0 || position == last {
+                    listed_faces
+                        .iter()
+                        .all(|face| touching_faces.binary_search(face).is_ok())
+                } else {
+                    *touching_faces == listed_faces
+                };
+                if !shared {
+                    return Err(TopologyInvariant::RegularEdgeNotShared {
+                        edge: edge as u32,
+                        node,
+                        listed_faces,
+                        touching_faces: touching_faces.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_solids_have_faces(&self) -> Result<(), TopologyInvariant> {
+        match self.solids.iter().position(Vec::is_empty) {
+            None => Ok(()),
+            Some(solid) => Err(TopologyInvariant::SolidWithoutFaces {
+                solid: solid as u32,
+            }),
+        }
+    }
 }
+
+fn node_count(mesh: &Mesh) -> u32 {
+    u32::try_from(mesh.vertices.len() / 3).unwrap_or(u32::MAX)
+}
+
+/// Sorted distinct face ordinals of the triangles touching each node.
+/// Out-of-range mesh indices are `Mesh::validate`'s concern and are skipped.
+fn faces_touching_each_node(mesh: &Mesh, face_of_triangle: &[u32]) -> Vec<Vec<u32>> {
+    let mut touching = vec![Vec::new(); node_count(mesh) as usize];
+    for (corners, &face) in mesh.indices.chunks_exact(3).zip(face_of_triangle) {
+        for &corner in corners {
+            if let Some(faces) = touching.get_mut(corner as usize) {
+                faces.push(face);
+            }
+        }
+    }
+    for faces in &mut touching {
+        faces.sort_unstable();
+        faces.dedup();
+    }
+    touching
+}
+
+fn sorted_distinct(ordinals: &[u32]) -> Vec<u32> {
+    let mut sorted = ordinals.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+}
+
+impl fmt::Display for TopologyInvariant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TriangleCountMismatch {
+                face_of_triangle,
+                triangles,
+            } => write!(
+                f,
+                "one face ordinal per triangle: face_of_triangle has {face_of_triangle} \
+                 entries but the mesh has {triangles} triangles"
+            ),
+            Self::FaceOrdinalOutOfRange {
+                triangle,
+                ordinal,
+                face_count,
+            } => write!(
+                f,
+                "face ordinal in range: triangle {triangle} names face {ordinal} but the \
+                 topology has {face_count} faces"
+            ),
+            Self::EdgeNodeOutOfRange {
+                edge,
+                node,
+                node_count,
+            } => write!(
+                f,
+                "edge node in range: edge {edge} names node {node} but the mesh has \
+                 {node_count} nodes"
+            ),
+            Self::VertexNodeOutOfRange {
+                vertex,
+                node,
+                node_count,
+            } => write!(
+                f,
+                "vertex node in range: vertex {vertex} names node {node} but the mesh has \
+                 {node_count} nodes"
+            ),
+            Self::FaceWithoutTriangles { face } => {
+                write!(f, "every face owns a triangle: face {face} owns none")
+            }
+            Self::EdgePathEmpty { edge } => {
+                write!(f, "edge path non-empty: edge {edge} has no nodes")
+            }
+            Self::PathEndNotAVertex { edge, node } => write!(
+                f,
+                "edge path ends at vertex nodes: edge {edge} ends at node {node}, which no \
+                 vertex names"
+            ),
+            Self::VertexNodeInsidePath {
+                vertex,
+                edge,
+                position,
+            } => write!(
+                f,
+                "vertex nodes only end edge paths: vertex {vertex}'s node is at position \
+                 {position} inside edge {edge}"
+            ),
+            Self::RegularEdgeNotShared {
+                edge,
+                node,
+                listed_faces,
+                touching_faces,
+            } => write!(
+                f,
+                "regular edge shared by exactly its faces: edge {edge} lists faces \
+                 {listed_faces:?} but its node {node} is touched by faces {touching_faces:?}"
+            ),
+            Self::SolidWithoutFaces { solid } => {
+                write!(f, "every solid lists a face: solid {solid} lists none")
+            }
+            Self::FaceNotTriangulated { face } => {
+                write!(
+                    f,
+                    "every face triangulated: face {face} has no triangulation"
+                )
+            }
+            Self::FaceNodeOutOfRange {
+                face,
+                face_node,
+                node_count,
+            } => write!(
+                f,
+                "face-local node in range: face {face} names local node {face_node} but its \
+                 triangulation has {node_count} nodes"
+            ),
+            Self::EdgeOnNoFace { edge } => {
+                write!(
+                    f,
+                    "every edge lies on a face: edge {edge} has no polygon on any face"
+                )
+            }
+            Self::EdgePolygonMissing { edge, face } => write!(
+                f,
+                "edge polygon present: edge {edge} has no polygon on face {face}"
+            ),
+            Self::EdgePolygonNodeCount {
+                edge,
+                face,
+                expected_nodes,
+                found_nodes,
+            } => write!(
+                f,
+                "edge polygons agree on node count: edge {edge} has {found_nodes} nodes on \
+                 face {face}, expected {expected_nodes}"
+            ),
+            Self::NodeClaimedTwice {
+                face,
+                face_node,
+                first,
+                second,
+            } => write!(
+                f,
+                "face-local node welds to one node: face {face} local node {face_node} is \
+                 claimed by node {first} and node {second}"
+            ),
+            Self::VertexOrdinalOutOfRange {
+                edge,
+                vertex,
+                vertex_count,
+            } => write!(
+                f,
+                "vertex ordinal in range: edge {edge} names vertex {vertex} but the body has \
+                 {vertex_count} vertices"
+            ),
+            Self::VertexWithoutNode { vertex } => {
+                write!(f, "every vertex has a node: vertex {vertex} ends no edge")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TopologyInvariant {}
 
 #[cfg(test)]
 mod tests {

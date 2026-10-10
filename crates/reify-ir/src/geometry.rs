@@ -3,6 +3,7 @@ use std::fmt;
 
 use reify_core::hash::ContentHash;
 use crate::boundary_attachment::BoundaryAssociation;
+use crate::boundary_topology::TopologyInvariant;
 use crate::value::{SampledField, Value};
 
 /// Unique identifier for a geometry handle within a kernel session.
@@ -4183,6 +4184,16 @@ pub enum GeometryError {
         /// One concrete offender illustrating `invariant`.
         witness: MeshWitness,
     },
+    /// A kernel-built [`TessellatedBody`](crate::boundary_topology::TessellatedBody)
+    /// violated the topology side-channel contract. `reify-ir` cannot know
+    /// which kernel produced the value, so the kernel-aware wiring site
+    /// attaches the kernel name.
+    TopologyInvalid {
+        /// Name of the kernel that produced the offending body (e.g. `"occt"`).
+        kernel: &'static str,
+        /// The invariant that failed, naming the offending ordinals.
+        invariant: TopologyInvariant,
+    },
 }
 
 impl fmt::Display for GeometryError {
@@ -4209,6 +4220,11 @@ impl fmt::Display for GeometryError {
                      {invariant:?} ({counts:?}, witness: {witness:?})"
                 )
             }
+            GeometryError::TopologyInvalid { kernel, invariant } => write!(
+                f,
+                "kernel '{kernel}' produced a tessellated body violating the topology \
+                 side-channel contract: {invariant}"
+            ),
         }
     }
 }

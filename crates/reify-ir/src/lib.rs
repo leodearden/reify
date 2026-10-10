@@ -53,6 +53,9 @@ pub mod warm_registry;
 pub use annotation::{Annotation, AnnotationArg, AnnotationArgValue, has_test_annotation};
 pub use color::Rgb8;
 pub use boundary_attachment::{BoundaryAssociation, NodeAttachment};
+pub use boundary_topology::{
+    BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyInvariant,
+};
 pub use constraint::{
     AutoParam, ComputeDispatch, ConstraintChecker, ConstraintDiagnostics, ConstraintDomain,
     ConstraintInput, ConstraintResult, ConstraintSolver, DimensionIncoherence,
