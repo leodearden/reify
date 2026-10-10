@@ -107,6 +107,8 @@ pub use boolean_parallelism::{
 };
 #[cfg(has_occt)]
 mod step_document;
+#[cfg(has_occt)]
+mod topological_weld;
 #[cfg(all(has_occt, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub use step_document::xstep_cascade_unit_for_test;
