@@ -738,7 +738,11 @@ mod tests {
         ) -> Result<TessellatedBody, GeometryError> {
             self.record("tessellate_with_topology");
             Ok(TessellatedBody {
-                mesh: Mesh { vertices: vec![], indices: vec![], normals: None },
+                mesh: Mesh {
+                    vertices: vec![],
+                    indices: vec![],
+                    normals: None,
+                },
                 topology: BoundaryTopology {
                     face_of_triangle: vec![],
                     edges: vec![],

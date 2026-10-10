@@ -17,6 +17,9 @@ const TOLERANCE: f64 = 1e-4;
 
 type Execute<'a> = dyn FnMut(&GeometryOp) -> GeometryHandleId + 'a;
 
+/// Builds one fixture shape through whatever kernel `Execute` drives.
+type Fixture = fn(&mut Execute) -> GeometryHandleId;
+
 fn filleted_block(execute: &mut Execute) -> GeometryHandleId {
     let block = execute(&GeometryOp::Box {
         width: Value::Real(0.02),
@@ -89,7 +92,7 @@ fn extracted_direct(kernel: &mut OcctKernel, h: GeometryHandleId) -> Extracted {
     }
 }
 
-fn body_direct(build: fn(&mut Execute) -> GeometryHandleId) -> (TessellatedBody, Extracted) {
+fn body_direct(build: Fixture) -> (TessellatedBody, Extracted) {
     let mut kernel = OcctKernel::new();
     let h = build(&mut |op: &GeometryOp| kernel.execute(op).expect("fixture op").id);
     let body = kernel
@@ -278,7 +281,7 @@ fn out_of_range_face_ordinal_is_named() {
 fn handle_trait_path_matches_direct_kernel() {
     let mut handle = OcctKernelHandle::spawn();
     let kernel: &mut dyn GeometryKernel = &mut handle;
-    let fixtures: [(&str, fn(&mut Execute) -> GeometryHandleId); 2] = [
+    let fixtures: [(&str, Fixture); 2] = [
         ("plate with a hole", plate_with_hole),
         ("cylinder", cylinder),
     ];

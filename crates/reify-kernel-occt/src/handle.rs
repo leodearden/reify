@@ -19,6 +19,7 @@ use crate::{
     SweepOpHistoryRecords,
 };
 use reify_ir::{AttributeHistory, ExportError, ExportFormat, ExportOptions, ExportWarning, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, Mesh, OpaqueState, QueryError, TessError, Value, WarmStartable, debug_assert_query_many_invariant};
+use reify_ir::TessellatedBody;
 use tokio::sync::{mpsc, oneshot};
 
 /// Reply payload for [`OcctRequest::ExportWithOptions`]: the serialized export
@@ -60,6 +61,11 @@ enum OcctRequest {
         handle: GeometryHandleId,
         tolerance: f64,
         reply: oneshot::Sender<Result<Mesh, TessError>>,
+    },
+    TessellateWithTopology {
+        handle: GeometryHandleId,
+        tolerance: f64,
+        reply: oneshot::Sender<Result<TessellatedBody, GeometryError>>,
     },
     WarmState {
         reply: oneshot::Sender<Option<OpaqueState>>,
@@ -473,6 +479,27 @@ impl OcctKernelHandle {
                 reply,
             },
             || TessError::TessellationFailed("kernel thread died".into()),
+        )?
+    }
+
+    /// Tessellate a geometry handle with its topology side channel on the
+    /// kernel thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from within a tokio async execution context.
+    pub fn tessellate_with_topology(
+        &self,
+        handle: GeometryHandleId,
+        tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        self.send_request_blocking(
+            |reply| OcctRequest::TessellateWithTopology {
+                handle,
+                tolerance,
+                reply,
+            },
+            || GeometryError::OperationFailed("kernel thread died".into()),
         )?
     }
 
@@ -1244,6 +1271,14 @@ impl OcctKernelHandle {
                         let result = kernel.tessellate(handle, tolerance);
                         let _ = reply.send(result);
                     }
+                    OcctRequest::TessellateWithTopology {
+                        handle,
+                        tolerance,
+                        reply,
+                    } => {
+                        let result = kernel.tessellate_with_topology(handle, tolerance);
+                        let _ = reply.send(result);
+                    }
                     OcctRequest::WarmState { reply } => {
                         let result = kernel.warm_state();
                         let _ = reply.send(result);
@@ -1922,6 +1957,14 @@ impl GeometryKernel for OcctKernelHandle {
 
     fn tessellate(&self, handle: GeometryHandleId, tolerance: f64) -> Result<Mesh, TessError> {
         OcctKernelHandle::tessellate(self, handle, tolerance)
+    }
+
+    fn tessellate_with_topology(
+        &self,
+        handle: GeometryHandleId,
+        tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        OcctKernelHandle::tessellate_with_topology(self, handle, tolerance)
     }
 
     /// Override the trait default with a real channel-routed implementation
