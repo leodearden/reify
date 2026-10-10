@@ -7,8 +7,11 @@
 
 use std::collections::BTreeSet;
 
-use reify_ir::{EdgeKind, GeometryHandleId, GeometryOp, TessellatedBody, TopologyInvariant, Value};
-use reify_kernel_occt::OcctKernel;
+use reify_ir::{
+    EdgeKind, GeometryError, GeometryHandleId, GeometryKernel, GeometryOp, TessellatedBody,
+    TopologyInvariant, Value,
+};
+use reify_kernel_occt::{OcctKernel, OcctKernelHandle};
 
 const TOLERANCE: f64 = 1e-4;
 
@@ -94,6 +97,20 @@ fn body_direct(build: fn(&mut Execute) -> GeometryHandleId) -> (TessellatedBody,
         .expect("tessellate_with_topology");
     let extracted = extracted_direct(&mut kernel, h);
     (body, extracted)
+}
+
+fn extracted_through_trait(kernel: &mut dyn GeometryKernel, h: GeometryHandleId) -> Extracted {
+    Extracted {
+        faces: kernel.extract_faces(h).expect("extract_faces").len(),
+        edges: kernel.extract_edges(h).expect("extract_edges").len(),
+        vertices: kernel.extract_vertices(h).expect("extract_vertices").len(),
+        tessellated_triangles: kernel
+            .tessellate(h, TOLERANCE)
+            .expect("tessellate")
+            .indices
+            .len()
+            / 3,
+    }
 }
 
 fn faces_touching_each_node(body: &TessellatedBody) -> Vec<BTreeSet<u32>> {
@@ -253,5 +270,31 @@ fn out_of_range_face_ordinal_is_named() {
             ordinal: face_count,
             face_count,
         })
+    );
+}
+
+/// The path δ and ε consume: the actor handle behind the trait.
+#[test]
+fn handle_trait_path_matches_direct_kernel() {
+    let mut handle = OcctKernelHandle::spawn();
+    let kernel: &mut dyn GeometryKernel = &mut handle;
+    let fixtures: [(&str, fn(&mut Execute) -> GeometryHandleId); 2] = [
+        ("plate with a hole", plate_with_hole),
+        ("cylinder", cylinder),
+    ];
+    for (name, build) in fixtures {
+        let h = build(&mut |op: &GeometryOp| kernel.execute(op).expect("fixture op").id);
+        let body = kernel
+            .tessellate_with_topology(h, TOLERANCE)
+            .unwrap_or_else(|e| panic!("{name}: tessellate_with_topology through the handle: {e}"));
+        let extracted = extracted_through_trait(kernel, h);
+        assert_bt1(name, &body, &extracted);
+    }
+
+    let unknown = kernel.tessellate_with_topology(GeometryHandleId(999_999), TOLERANCE);
+    assert!(
+        matches!(unknown, Err(GeometryError::InvalidReference(_))),
+        "an unknown handle is an invalid reference, got {:?}",
+        unknown.map(|body| body.topology.face_count())
     );
 }
