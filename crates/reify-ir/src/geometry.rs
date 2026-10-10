@@ -3,7 +3,7 @@ use std::fmt;
 
 use reify_core::hash::ContentHash;
 use crate::boundary_attachment::BoundaryAssociation;
-use crate::boundary_topology::TopologyInvariant;
+use crate::boundary_topology::{TessellatedBody, TopologyInvariant};
 use crate::value::{SampledField, Value};
 
 /// Unique identifier for a geometry handle within a kernel session.
@@ -4747,6 +4747,28 @@ pub trait GeometryKernel: Send + Sync {
     /// obligations. A [`ValidatedMesh`] is the proof-carrying witness that
     /// these obligations held.
     fn tessellate(&self, handle: GeometryHandleId, tolerance: f64) -> Result<Mesh, TessError>;
+
+    /// Tessellate a handle into a topologically welded mesh paired with the
+    /// face, edge, vertex and solid identity of its parts.
+    ///
+    /// The body's mesh is welded through each edge's polygon on its faces,
+    /// not by distance, and carries no normals. Ordinals are
+    /// `TopExp::MapShapes` positions — the order `extract_faces/edges/vertices`
+    /// follow — and no handles are stored. The returned value has passed
+    /// [`BoundaryTopology::validate`](crate::boundary_topology::BoundaryTopology::validate).
+    /// Contract: `docs/prds/v0_6/meshing-service.md` §5 C1–C2.
+    ///
+    /// Default: unsupported.
+    fn tessellate_with_topology(
+        &self,
+        _handle: GeometryHandleId,
+        _tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        Err(GeometryError::OperationFailed(format!(
+            "{} does not tessellate with topology",
+            std::any::type_name::<Self>()
+        )))
+    }
 
     /// Extract the unique edges of a shape, storing each as a new handle.
     ///

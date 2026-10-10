@@ -1,4 +1,5 @@
 use reify_ir::{AttributeHistory, ExportError, ExportFormat, ExportOptions, ExportWarning, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, KernelAttributeHook, Mesh, QueryError, SampledField, TessError, Value, VoxelResolution};
+use reify_ir::TessellatedBody;
 
 /// A single-kernel holder that wraps an optional geometry kernel.
 ///
@@ -122,6 +123,20 @@ impl GeometryKernel for SingleKernelHolder {
             None => Err(TessError::TessellationFailed(
                 "no geometry kernel registered".to_string(),
             )),
+        }
+    }
+
+    fn tessellate_with_topology(
+        &self,
+        handle: GeometryHandleId,
+        tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        match self.kernel.as_ref() {
+            Some(k) => k.tessellate_with_topology(handle, tolerance),
+            None => Err(GeometryError::OperationFailed(format!(
+                "{} does not tessellate with topology",
+                std::any::type_name::<Self>()
+            ))),
         }
     }
 
