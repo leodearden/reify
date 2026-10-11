@@ -54,7 +54,7 @@ pub use annotation::{Annotation, AnnotationArg, AnnotationArgValue, has_test_ann
 pub use color::Rgb8;
 pub use boundary_attachment::{BoundaryAssociation, NodeAttachment};
 pub use boundary_topology::{
-    BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyInvariant,
+    BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyBuildError, TopologyInvariant,
 };
 pub use constraint::{
     AutoParam, ComputeDispatch, ConstraintChecker, ConstraintDiagnostics, ConstraintDomain,

@@ -57,6 +57,10 @@ pub mod ffi {
         face: u32,
         /// `false` when the polygon on this face's triangulation is null.
         present: bool,
+        /// `false` when the polygon has two or more nodes but no parameters,
+        /// so its direction along the edge is unknown and `nodes` keeps
+        /// OCCT's stored order.
+        oriented: bool,
         /// Face-local 0-based nodes, ordered from the edge's first vertex to
         /// its last.
         nodes: Vec<u32>,

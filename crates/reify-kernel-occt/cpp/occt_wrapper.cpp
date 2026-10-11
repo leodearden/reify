@@ -9347,6 +9347,8 @@ FaceTriangulationBlock face_block(const Handle(Poly_Triangulation)& tri,
 // The edge occurrence's polygon on the face triangulation `tri`, as 0-based
 // face-local nodes in ascending edge parameter (first vertex to last). For
 // the REVERSED occurrence of a seam OCCT returns the seam's second polygon.
+// A polygon of two or more nodes without parameters has no known direction
+// and is reported unoriented, never assumed ascending.
 EdgePolygonBlock edge_polygon(const TopoDS_Edge& occurrence,
                               const Handle(Poly_Triangulation)& tri,
                               const TopLoc_Location& loc,
@@ -9354,6 +9356,7 @@ EdgePolygonBlock edge_polygon(const TopoDS_Edge& occurrence,
     EdgePolygonBlock block;
     block.face = face;
     block.present = false;
+    block.oriented = false;
     if (tri.IsNull()) {
         return block;
     }
@@ -9364,6 +9367,7 @@ EdgePolygonBlock edge_polygon(const TopoDS_Edge& occurrence,
     }
     block.present = true;
     const int n = poly->NbNodes();
+    block.oriented = n < 2 || poly->HasParameters();
     const bool descending =
         n > 1 && poly->HasParameters() && poly->Parameter(1) > poly->Parameter(n);
     for (int k = 1; k <= n; ++k) {

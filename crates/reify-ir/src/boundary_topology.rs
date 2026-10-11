@@ -55,12 +55,8 @@ pub enum EdgeKind {
     Degenerate,
 }
 
-/// A violated [`BoundaryTopology`] invariant, naming the offending ordinals.
-///
-/// The first group is the value invariants [`BoundaryTopology::validate`]
-/// checks. The second group, from `FaceNotTriangulated` on, is obligations a
-/// producer reports when it cannot build a value at all; `validate` never
-/// returns them.
+/// A [`BoundaryTopology`] value invariant that [`BoundaryTopology::validate`]
+/// found violated, naming the offending ordinals and counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopologyInvariant {
     TriangleCountMismatch {
@@ -106,7 +102,16 @@ pub enum TopologyInvariant {
     SolidWithoutFaces {
         solid: u32,
     },
+}
 
+/// Why a producer could not build a valid [`TessellatedBody`] from per-face
+/// triangulations and each edge's polygons on them, naming the offending
+/// ordinals. `Invalid` is a built value that failed
+/// [`BoundaryTopology::validate`]; every other variant is an input the
+/// producer could not weld at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopologyBuildError {
+    Invalid(TopologyInvariant),
     FaceNotTriangulated {
         face: u32,
     },
@@ -115,12 +120,25 @@ pub enum TopologyInvariant {
         face_node: u32,
         node_count: u32,
     },
+    PolygonFaceOutOfRange {
+        edge: u32,
+        face: u32,
+        face_count: u32,
+    },
     EdgeOnNoFace {
         edge: u32,
     },
     EdgePolygonMissing {
         edge: u32,
         face: u32,
+    },
+    EdgePolygonUnoriented {
+        edge: u32,
+        face: u32,
+    },
+    UnknownEdgeKind {
+        edge: u32,
+        code: u8,
     },
     EdgePolygonNodeCount {
         edge: u32,
@@ -144,8 +162,15 @@ pub enum TopologyInvariant {
     },
 }
 
+impl From<TopologyInvariant> for TopologyBuildError {
+    fn from(invariant: TopologyInvariant) -> Self {
+        Self::Invalid(invariant)
+    }
+}
+
 impl BoundaryTopology {
-    /// One more than the largest face ordinal any edge or solid names.
+    /// One more than the largest face ordinal any edge or solid names,
+    /// saturating at `u32::MAX`.
     ///
     /// `face_of_triangle` is left out so that an out-of-range triangle
     /// ordinal is detectable rather than silently enlarging the count.
@@ -155,7 +180,26 @@ impl BoundaryTopology {
             .flat_map(|edge| &edge.faces)
             .chain(self.solids.iter().flatten())
             .max()
-            .map_or(0, |&largest| largest + 1)
+            .map_or(0, |&largest| largest.saturating_add(1))
+    }
+
+    /// Sorted distinct face ordinals of the triangles touching each node of
+    /// `mesh`. Out-of-range mesh indices are `Mesh::validate`'s concern and
+    /// are skipped.
+    pub fn faces_touching_each_node(&self, mesh: &Mesh) -> Vec<Vec<u32>> {
+        let mut touching = vec![Vec::new(); node_count(mesh) as usize];
+        for (corners, &face) in mesh.indices.chunks_exact(3).zip(&self.face_of_triangle) {
+            for &corner in corners {
+                if let Some(faces) = touching.get_mut(corner as usize) {
+                    faces.push(face);
+                }
+            }
+        }
+        for faces in &mut touching {
+            faces.sort_unstable();
+            faces.dedup();
+        }
+        touching
     }
 
     /// Checks every value invariant against `mesh`, returning the first
@@ -223,15 +267,21 @@ impl BoundaryTopology {
         }
     }
 
+    /// Needs every triangle's face ordinal below `face_count`. Sized by the
+    /// triangles, never by `face_count`, which an edge or solid can inflate.
     fn check_faces_own_triangles(&self, face_count: u32) -> Result<(), TopologyInvariant> {
-        let mut owns_a_triangle = vec![false; face_count as usize];
-        for &face in &self.face_of_triangle {
-            owns_a_triangle[face as usize] = true;
+        let owning = sorted_distinct(&self.face_of_triangle);
+        let first_unowned = owning
+            .iter()
+            .enumerate()
+            .find(|&(position, &face)| face as usize != position)
+            .map_or(owning.len(), |(position, _)| position);
+        if first_unowned < face_count as usize {
+            return Err(TopologyInvariant::FaceWithoutTriangles {
+                face: first_unowned as u32,
+            });
         }
-        match owns_a_triangle.iter().position(|&owns| !owns) {
-            None => Ok(()),
-            Some(face) => Err(TopologyInvariant::FaceWithoutTriangles { face: face as u32 }),
-        }
+        Ok(())
     }
 
     fn check_edge_paths(&self) -> Result<(), TopologyInvariant> {
@@ -270,7 +320,7 @@ impl BoundaryTopology {
     }
 
     fn check_regular_edges_shared(&self, mesh: &Mesh) -> Result<(), TopologyInvariant> {
-        let touching = faces_touching_each_node(mesh, &self.face_of_triangle);
+        let touching = self.faces_touching_each_node(mesh);
         let regular_edges = self
             .edges
             .iter()
@@ -313,24 +363,6 @@ impl BoundaryTopology {
 
 fn node_count(mesh: &Mesh) -> u32 {
     u32::try_from(mesh.vertices.len() / 3).unwrap_or(u32::MAX)
-}
-
-/// Sorted distinct face ordinals of the triangles touching each node.
-/// Out-of-range mesh indices are `Mesh::validate`'s concern and are skipped.
-fn faces_touching_each_node(mesh: &Mesh, face_of_triangle: &[u32]) -> Vec<Vec<u32>> {
-    let mut touching = vec![Vec::new(); node_count(mesh) as usize];
-    for (corners, &face) in mesh.indices.chunks_exact(3).zip(face_of_triangle) {
-        for &corner in corners {
-            if let Some(faces) = touching.get_mut(corner as usize) {
-                faces.push(face);
-            }
-        }
-    }
-    for faces in &mut touching {
-        faces.sort_unstable();
-        faces.dedup();
-    }
-    touching
 }
 
 fn sorted_distinct(ordinals: &[u32]) -> Vec<u32> {
@@ -411,6 +443,16 @@ impl fmt::Display for TopologyInvariant {
             Self::SolidWithoutFaces { solid } => {
                 write!(f, "every solid lists a face: solid {solid} lists none")
             }
+        }
+    }
+}
+
+impl std::error::Error for TopologyInvariant {}
+
+impl fmt::Display for TopologyBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(invariant) => write!(f, "{invariant}"),
             Self::FaceNotTriangulated { face } => {
                 write!(
                     f,
@@ -426,6 +468,15 @@ impl fmt::Display for TopologyInvariant {
                 "face-local node in range: face {face} names local node {face_node} but its \
                  triangulation has {node_count} nodes"
             ),
+            Self::PolygonFaceOutOfRange {
+                edge,
+                face,
+                face_count,
+            } => write!(
+                f,
+                "edge polygon face in range: edge {edge} has a polygon on face {face} but the \
+                 body has {face_count} faces"
+            ),
             Self::EdgeOnNoFace { edge } => {
                 write!(
                     f,
@@ -435,6 +486,15 @@ impl fmt::Display for TopologyInvariant {
             Self::EdgePolygonMissing { edge, face } => write!(
                 f,
                 "edge polygon present: edge {edge} has no polygon on face {face}"
+            ),
+            Self::EdgePolygonUnoriented { edge, face } => write!(
+                f,
+                "edge polygon oriented: edge {edge}'s polygon on face {face} carries no \
+                 parameters, so its direction along the edge is unknown"
+            ),
+            Self::UnknownEdgeKind { edge, code } => write!(
+                f,
+                "edge kind known: edge {edge} has kind code {code}, which no edge kind names"
             ),
             Self::EdgePolygonNodeCount {
                 edge,
@@ -472,7 +532,7 @@ impl fmt::Display for TopologyInvariant {
     }
 }
 
-impl std::error::Error for TopologyInvariant {}
+impl std::error::Error for TopologyBuildError {}
 
 #[cfg(test)]
 mod tests {
@@ -535,6 +595,20 @@ mod tests {
         let (mesh, topology) = sheet();
         assert_eq!(topology.validate(&mesh), Ok(()));
         assert_eq!(topology.face_count(), 2);
+        let touching = topology.faces_touching_each_node(&mesh);
+        assert_eq!(touching[6], vec![0, 1]);
+        assert_eq!(touching[0], vec![0]);
+    }
+
+    #[test]
+    fn largest_face_ordinal_saturates_the_count_and_is_reported_unowned() {
+        let (mesh, mut topology) = sheet();
+        topology.edges[1].faces = vec![u32::MAX];
+        assert_eq!(topology.face_count(), u32::MAX);
+        assert_eq!(
+            topology.validate(&mesh),
+            Err(TopologyInvariant::FaceWithoutTriangles { face: 2 })
+        );
     }
 
     #[test]

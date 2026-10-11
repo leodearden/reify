@@ -2,7 +2,7 @@
 //! (`ffi::TopologyTessResult`) into one [`TessellatedBody`] whose faces share
 //! nodes through their edges, never through a distance tolerance.
 
-use reify_ir::{BoundaryTopology, EdgeKind, EdgePath, Mesh, TessellatedBody, TopologyInvariant};
+use reify_ir::{BoundaryTopology, EdgeKind, EdgePath, Mesh, TessellatedBody, TopologyBuildError};
 
 use crate::ffi::ffi;
 
@@ -16,7 +16,7 @@ use crate::ffi::ffi;
 /// them to its one vertex node. The face-local nodes no edge claims become
 /// face-interior nodes, and triangles a collapse made index-degenerate are
 /// dropped.
-pub(crate) fn weld(raw: ffi::TopologyTessResult) -> Result<TessellatedBody, TopologyInvariant> {
+pub(crate) fn weld(raw: ffi::TopologyTessResult) -> Result<TessellatedBody, TopologyBuildError> {
     check_face_blocks(&raw.faces)?;
     check_polygon_nodes(&raw)?;
     let mut welder = Welder::new(&raw);
@@ -50,30 +50,32 @@ fn local_node_count(block: &ffi::FaceTriangulationBlock) -> u32 {
     (block.positions.len() / 3) as u32
 }
 
-fn check_face_blocks(faces: &[ffi::FaceTriangulationBlock]) -> Result<(), TopologyInvariant> {
+fn check_face_blocks(faces: &[ffi::FaceTriangulationBlock]) -> Result<(), TopologyBuildError> {
     for (face, block) in faces.iter().enumerate() {
         let face = face as u32;
         if !block.triangulated {
-            return Err(TopologyInvariant::FaceNotTriangulated { face });
+            return Err(TopologyBuildError::FaceNotTriangulated { face });
         }
         check_local_nodes(face, block, &block.triangles)?;
     }
     Ok(())
 }
 
-fn check_polygon_nodes(raw: &ffi::TopologyTessResult) -> Result<(), TopologyInvariant> {
-    let present_polygons = raw
-        .edges
-        .iter()
-        .flat_map(|record| &record.polygons)
-        .filter(|polygon| polygon.present);
-    for polygon in present_polygons {
-        let face = polygon.face;
-        let block = raw
-            .faces
-            .get(face as usize)
-            .ok_or(TopologyInvariant::FaceNotTriangulated { face })?;
-        check_local_nodes(face, block, &polygon.nodes)?;
+fn check_polygon_nodes(raw: &ffi::TopologyTessResult) -> Result<(), TopologyBuildError> {
+    let face_count = raw.faces.len() as u32;
+    for (edge, record) in raw.edges.iter().enumerate() {
+        for polygon in record.polygons.iter().filter(|polygon| polygon.present) {
+            let face = polygon.face;
+            let block =
+                raw.faces
+                    .get(face as usize)
+                    .ok_or(TopologyBuildError::PolygonFaceOutOfRange {
+                        edge: edge as u32,
+                        face,
+                        face_count,
+                    })?;
+            check_local_nodes(face, block, &polygon.nodes)?;
+        }
     }
     Ok(())
 }
@@ -82,11 +84,11 @@ fn check_local_nodes(
     face: u32,
     block: &ffi::FaceTriangulationBlock,
     locals: &[u32],
-) -> Result<(), TopologyInvariant> {
+) -> Result<(), TopologyBuildError> {
     let node_count = local_node_count(block);
     match locals.iter().find(|&&local| local >= node_count) {
         None => Ok(()),
-        Some(&face_node) => Err(TopologyInvariant::FaceNodeOutOfRange {
+        Some(&face_node) => Err(TopologyBuildError::FaceNodeOutOfRange {
             face,
             face_node,
             node_count,
@@ -94,12 +96,34 @@ fn check_local_nodes(
     }
 }
 
-fn edge_kind(kind: ffi::TopologyEdgeKind) -> EdgeKind {
+fn edge_kind(edge: u32, kind: ffi::TopologyEdgeKind) -> Result<EdgeKind, TopologyBuildError> {
     match kind {
-        ffi::TopologyEdgeKind::Regular => EdgeKind::Regular,
-        ffi::TopologyEdgeKind::Seam => EdgeKind::Seam,
-        ffi::TopologyEdgeKind::Degenerate => EdgeKind::Degenerate,
-        other => unreachable!("tessellate_shape_with_topology returned undeclared kind {other:?}"),
+        ffi::TopologyEdgeKind::Regular => Ok(EdgeKind::Regular),
+        ffi::TopologyEdgeKind::Seam => Ok(EdgeKind::Seam),
+        ffi::TopologyEdgeKind::Degenerate => Ok(EdgeKind::Degenerate),
+        other => Err(TopologyBuildError::UnknownEdgeKind {
+            edge,
+            code: other.repr,
+        }),
+    }
+}
+
+/// A degenerate edge collapses to one node whatever its polygons' direction;
+/// any other edge's polygons must each know theirs.
+fn check_polygons_oriented(
+    edge: u32,
+    kind: EdgeKind,
+    polygons: &[ffi::EdgePolygonBlock],
+) -> Result<(), TopologyBuildError> {
+    if kind == EdgeKind::Degenerate {
+        return Ok(());
+    }
+    match polygons.iter().find(|polygon| !polygon.oriented) {
+        None => Ok(()),
+        Some(polygon) => Err(TopologyBuildError::EdgePolygonUnoriented {
+            edge,
+            face: polygon.face,
+        }),
     }
 }
 
@@ -109,9 +133,9 @@ fn check_polygon_node_counts(
     edge: u32,
     kind: EdgeKind,
     polygons: &[ffi::EdgePolygonBlock],
-) -> Result<(), TopologyInvariant> {
+) -> Result<(), TopologyBuildError> {
     let mismatch = |polygon: &ffi::EdgePolygonBlock, expected_nodes: usize| {
-        TopologyInvariant::EdgePolygonNodeCount {
+        TopologyBuildError::EdgePolygonNodeCount {
             edge,
             face: polygon.face,
             expected_nodes: expected_nodes as u32,
@@ -178,10 +202,10 @@ impl<'a> Welder<'a> {
 
     /// Many face-local nodes may share a global node; one face-local node may
     /// not be bound to two.
-    fn bind(&mut self, face: u32, local: u32, node: u32) -> Result<(), TopologyInvariant> {
+    fn bind(&mut self, face: u32, local: u32, node: u32) -> Result<(), TopologyBuildError> {
         let slot = &mut self.bound[face as usize][local as usize];
         match *slot {
-            Some(first) if first != node => Err(TopologyInvariant::NodeClaimedTwice {
+            Some(first) if first != node => Err(TopologyBuildError::NodeClaimedTwice {
                 face,
                 face_node: local,
                 first,
@@ -210,12 +234,12 @@ impl<'a> Welder<'a> {
         &mut self,
         edge: u32,
         record: &ffi::TopologyEdgeRecord,
-    ) -> Result<EdgePath, TopologyInvariant> {
+    ) -> Result<EdgePath, TopologyBuildError> {
         let Some(first) = record.polygons.first() else {
-            return Err(TopologyInvariant::EdgeOnNoFace { edge });
+            return Err(TopologyBuildError::EdgeOnNoFace { edge });
         };
         if let Some(missing) = record.polygons.iter().find(|polygon| !polygon.present) {
-            return Err(TopologyInvariant::EdgePolygonMissing {
+            return Err(TopologyBuildError::EdgePolygonMissing {
                 edge,
                 face: missing.face,
             });
@@ -225,13 +249,14 @@ impl<'a> Welder<'a> {
             .into_iter()
             .find(|&vertex| vertex >= vertex_count);
         if let Some(vertex) = out_of_range {
-            return Err(TopologyInvariant::VertexOrdinalOutOfRange {
+            return Err(TopologyBuildError::VertexOrdinalOutOfRange {
                 edge,
                 vertex,
                 vertex_count,
             });
         }
-        let kind = edge_kind(record.kind);
+        let kind = edge_kind(edge, record.kind)?;
+        check_polygons_oriented(edge, kind, &record.polygons)?;
         check_polygon_node_counts(edge, kind, &record.polygons)?;
         let nodes = match kind {
             EdgeKind::Degenerate => {
@@ -294,12 +319,12 @@ impl<'a> Welder<'a> {
         local_to_node
     }
 
-    fn vertex_nodes(&self) -> Result<Vec<u32>, TopologyInvariant> {
+    fn vertex_nodes(&self) -> Result<Vec<u32>, TopologyBuildError> {
         self.vertex_node
             .iter()
             .enumerate()
             .map(|(vertex, node)| {
-                node.ok_or(TopologyInvariant::VertexWithoutNode {
+                node.ok_or(TopologyBuildError::VertexWithoutNode {
                     vertex: vertex as u32,
                 })
             })
@@ -332,6 +357,7 @@ fn remap_triangles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reify_ir::TopologyInvariant;
 
     fn block(positions: &[[f32; 3]], triangles: &[[u32; 3]]) -> ffi::FaceTriangulationBlock {
         ffi::FaceTriangulationBlock {
@@ -345,6 +371,7 @@ mod tests {
         ffi::EdgePolygonBlock {
             face,
             present: true,
+            oriented: true,
             nodes: nodes.to_vec(),
         }
     }
@@ -495,20 +522,6 @@ mod tests {
         }
     }
 
-    fn faces_touching(body: &TessellatedBody, node: u32) -> Vec<u32> {
-        let mut faces: Vec<u32> = body
-            .mesh
-            .indices
-            .chunks_exact(3)
-            .zip(&body.topology.face_of_triangle)
-            .filter(|(corners, _)| corners.contains(&node))
-            .map(|(_, &face)| face)
-            .collect();
-        faces.sort_unstable();
-        faces.dedup();
-        faces
-    }
-
     #[test]
     fn shared_edge_welds_two_faces() {
         let body = weld(sheet()).expect("sheet welds");
@@ -523,7 +536,8 @@ mod tests {
         assert_eq!(shared.kind, EdgeKind::Regular);
         assert_eq!(shared.faces, vec![0, 1]);
         assert_eq!(shared.nodes.len(), 3);
-        assert_eq!(faces_touching(&body, shared.nodes[1]), vec![0, 1]);
+        let touching = body.topology.faces_touching_each_node(&body.mesh);
+        assert_eq!(touching[shared.nodes[1] as usize], vec![0, 1]);
 
         let mut vertex_nodes = body.topology.vertices.clone();
         vertex_nodes.sort_unstable();
@@ -565,7 +579,7 @@ mod tests {
         assert_eq!(body.topology.validate(&body.mesh), Ok(()));
     }
 
-    fn weld_error(raw: ffi::TopologyTessResult) -> TopologyInvariant {
+    fn weld_error(raw: ffi::TopologyTessResult) -> TopologyBuildError {
         match weld(raw) {
             Ok(body) => panic!("expected a producer error, got {:?}", body.topology),
             Err(invariant) => invariant,
@@ -582,15 +596,69 @@ mod tests {
         };
         assert_eq!(
             weld_error(raw),
-            TopologyInvariant::FaceNotTriangulated { face: 1 }
+            TopologyBuildError::FaceNotTriangulated { face: 1 }
         );
+    }
+
+    #[test]
+    fn welded_value_failing_validate_is_wrapped() {
+        let mut raw = sheet();
+        raw.solids.push(ffi::SolidFaceList { faces: vec![] });
+        assert_eq!(
+            weld_error(raw),
+            TopologyBuildError::Invalid(TopologyInvariant::SolidWithoutFaces { solid: 1 })
+        );
+    }
+
+    #[test]
+    fn polygon_on_a_face_past_the_face_blocks_is_named() {
+        let mut raw = sheet();
+        raw.edges[2].polygons[0].face = 2;
+        assert_eq!(
+            weld_error(raw),
+            TopologyBuildError::PolygonFaceOutOfRange {
+                edge: 2,
+                face: 2,
+                face_count: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn undeclared_edge_kind_is_named() {
+        let mut raw = sheet();
+        raw.edges[3].kind = ffi::TopologyEdgeKind { repr: 7 };
+        assert_eq!(
+            weld_error(raw),
+            TopologyBuildError::UnknownEdgeKind { edge: 3, code: 7 }
+        );
+    }
+
+    #[test]
+    fn unoriented_polygon_is_named() {
+        let mut raw = sheet();
+        raw.edges[0].polygons[1].oriented = false;
+        assert_eq!(
+            weld_error(raw),
+            TopologyBuildError::EdgePolygonUnoriented { edge: 0, face: 1 }
+        );
+    }
+
+    #[test]
+    fn degenerate_edge_needs_no_orientation() {
+        let mut raw = pole_patch();
+        raw.edges[2].polygons[0].oriented = false;
+        assert!(weld(raw).is_ok());
     }
 
     #[test]
     fn edge_without_polygons_is_named() {
         let mut raw = sheet();
         raw.edges[1].polygons.clear();
-        assert_eq!(weld_error(raw), TopologyInvariant::EdgeOnNoFace { edge: 1 });
+        assert_eq!(
+            weld_error(raw),
+            TopologyBuildError::EdgeOnNoFace { edge: 1 }
+        );
     }
 
     #[test]
@@ -600,7 +668,7 @@ mod tests {
         raw.edges[0].polygons[1].nodes.clear();
         assert_eq!(
             weld_error(raw),
-            TopologyInvariant::EdgePolygonMissing { edge: 0, face: 1 }
+            TopologyBuildError::EdgePolygonMissing { edge: 0, face: 1 }
         );
     }
 
@@ -610,7 +678,7 @@ mod tests {
         raw.edges[0].polygons[1].nodes = vec![0, 3];
         assert_eq!(
             weld_error(raw),
-            TopologyInvariant::EdgePolygonNodeCount {
+            TopologyBuildError::EdgePolygonNodeCount {
                 edge: 0,
                 face: 1,
                 expected_nodes: 3,
@@ -622,7 +690,7 @@ mod tests {
         raw.edges[1].polygons[0].nodes = vec![0];
         assert_eq!(
             weld_error(raw),
-            TopologyInvariant::EdgePolygonNodeCount {
+            TopologyBuildError::EdgePolygonNodeCount {
                 edge: 1,
                 face: 0,
                 expected_nodes: 2,
@@ -637,7 +705,7 @@ mod tests {
         raw.edges[1].polygons[0].nodes = vec![0, 9];
         assert_eq!(
             weld_error(raw),
-            TopologyInvariant::FaceNodeOutOfRange {
+            TopologyBuildError::FaceNodeOutOfRange {
                 face: 0,
                 face_node: 9,
                 node_count: 5,
@@ -648,7 +716,7 @@ mod tests {
         raw.faces[0].triangles[0] = 7;
         assert_eq!(
             weld_error(raw),
-            TopologyInvariant::FaceNodeOutOfRange {
+            TopologyBuildError::FaceNodeOutOfRange {
                 face: 0,
                 face_node: 7,
                 node_count: 5,
@@ -665,7 +733,7 @@ mod tests {
         raw.edges[1].polygons[0].nodes = vec![0, 2];
         assert_eq!(
             weld_error(raw),
-            TopologyInvariant::NodeClaimedTwice {
+            TopologyBuildError::NodeClaimedTwice {
                 face: 0,
                 face_node: 2,
                 first: 1,
@@ -680,7 +748,7 @@ mod tests {
         raw.edges[1].last_vertex = 6;
         assert_eq!(
             weld_error(raw),
-            TopologyInvariant::VertexOrdinalOutOfRange {
+            TopologyBuildError::VertexOrdinalOutOfRange {
                 edge: 1,
                 vertex: 6,
                 vertex_count: 6,
@@ -694,7 +762,7 @@ mod tests {
         raw.vertex_count = 7;
         assert_eq!(
             weld_error(raw),
-            TopologyInvariant::VertexWithoutNode { vertex: 6 }
+            TopologyBuildError::VertexWithoutNode { vertex: 6 }
         );
     }
 }

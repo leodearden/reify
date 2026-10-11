@@ -4409,9 +4409,9 @@ impl OcctKernel {
         let shape = self.get_shape(handle)?;
         let raw = ffi::ffi::tessellate_shape_with_topology(shape, tolerance)
             .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-        topological_weld::weld(raw).map_err(|invariant| GeometryError::TopologyInvalid {
+        topological_weld::weld(raw).map_err(|error| GeometryError::TopologyInvalid {
             kernel: "occt",
-            invariant,
+            error,
         })
     }
 
