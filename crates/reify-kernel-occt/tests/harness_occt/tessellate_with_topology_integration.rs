@@ -78,18 +78,25 @@ struct Extracted {
     tessellated_triangles: usize,
 }
 
-fn extracted_direct(kernel: &mut OcctKernel, h: GeometryHandleId) -> Extracted {
-    Extracted {
-        faces: kernel.extract_faces(h).expect("extract_faces").len(),
-        edges: kernel.extract_edges(h).expect("extract_edges").len(),
-        vertices: kernel.extract_vertices(h).expect("extract_vertices").len(),
-        tessellated_triangles: kernel
-            .tessellate(h, TOLERANCE)
-            .expect("tessellate")
-            .indices
-            .len()
-            / 3,
-    }
+/// One body for `OcctKernel`'s inherent methods and the trait's, which
+/// share names but no trait.
+macro_rules! extracted {
+    ($kernel:ident, $h:expr) => {
+        Extracted {
+            faces: $kernel.extract_faces($h).expect("extract_faces").len(),
+            edges: $kernel.extract_edges($h).expect("extract_edges").len(),
+            vertices: $kernel
+                .extract_vertices($h)
+                .expect("extract_vertices")
+                .len(),
+            tessellated_triangles: $kernel
+                .tessellate($h, TOLERANCE)
+                .expect("tessellate")
+                .indices
+                .len()
+                / 3,
+        }
+    };
 }
 
 fn body_direct(build: Fixture) -> (TessellatedBody, Extracted) {
@@ -98,37 +105,7 @@ fn body_direct(build: Fixture) -> (TessellatedBody, Extracted) {
     let body = kernel
         .tessellate_with_topology(h, TOLERANCE)
         .expect("tessellate_with_topology");
-    let extracted = extracted_direct(&mut kernel, h);
-    (body, extracted)
-}
-
-fn extracted_through_trait(kernel: &mut dyn GeometryKernel, h: GeometryHandleId) -> Extracted {
-    Extracted {
-        faces: kernel.extract_faces(h).expect("extract_faces").len(),
-        edges: kernel.extract_edges(h).expect("extract_edges").len(),
-        vertices: kernel.extract_vertices(h).expect("extract_vertices").len(),
-        tessellated_triangles: kernel
-            .tessellate(h, TOLERANCE)
-            .expect("tessellate")
-            .indices
-            .len()
-            / 3,
-    }
-}
-
-fn faces_touching_each_node(body: &TessellatedBody) -> Vec<BTreeSet<u32>> {
-    let mut touching = vec![BTreeSet::new(); body.mesh.vertices.len() / 3];
-    for (corners, &face) in body
-        .mesh
-        .indices
-        .chunks_exact(3)
-        .zip(&body.topology.face_of_triangle)
-    {
-        for &corner in corners {
-            touching[corner as usize].insert(face);
-        }
-    }
-    touching
+    (body, extracted!(kernel, h))
 }
 
 /// BT1's checks for one fixture.
@@ -164,7 +141,7 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted) {
         "{name}: every face ordinal is in range and owns a triangle"
     );
 
-    let touching = faces_touching_each_node(body);
+    let touching = topology.faces_touching_each_node(mesh);
     let vertex_nodes: BTreeSet<u32> = topology.vertices.iter().copied().collect();
     for (edge, path) in topology.edges.iter().enumerate() {
         if path.kind != EdgeKind::Regular {
@@ -175,7 +152,8 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted) {
             2,
             "{name}: regular edge {edge} has two faces"
         );
-        let listed: BTreeSet<u32> = path.faces.iter().copied().collect();
+        let mut listed = path.faces.clone();
+        listed.sort_unstable();
         for &node in path
             .nodes
             .iter()
@@ -262,7 +240,7 @@ fn sphere_side_channel_types_its_seam_and_poles() {
 }
 
 #[test]
-fn out_of_range_face_ordinal_is_named() {
+fn out_of_range_face_ordinal_on_a_real_body_is_named() {
     let (mut body, _) = body_direct(filleted_block);
     let face_count = body.topology.face_count();
     body.topology.face_of_triangle[0] = face_count;
@@ -290,8 +268,7 @@ fn handle_trait_path_matches_direct_kernel() {
         let body = kernel
             .tessellate_with_topology(h, TOLERANCE)
             .unwrap_or_else(|e| panic!("{name}: tessellate_with_topology through the handle: {e}"));
-        let extracted = extracted_through_trait(kernel, h);
-        assert_bt1(name, &body, &extracted);
+        assert_bt1(name, &body, &extracted!(kernel, h));
     }
 
     let unknown = kernel.tessellate_with_topology(GeometryHandleId(999_999), TOLERANCE);
