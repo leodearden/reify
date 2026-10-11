@@ -133,10 +133,12 @@ impl GeometryKernel for SingleKernelHolder {
     ) -> Result<TessellatedBody, GeometryError> {
         match self.kernel.as_ref() {
             Some(k) => k.tessellate_with_topology(handle, tolerance),
-            None => Err(GeometryError::OperationFailed(format!(
-                "{} does not tessellate with topology",
-                std::any::type_name::<Self>()
-            ))),
+            // Names the real cause, as `make_compound`'s arm does: the method
+            // arrived with this override, so no earlier empty-holder output
+            // exists to reproduce.
+            None => Err(GeometryError::OperationFailed(
+                "no geometry kernel registered".to_string(),
+            )),
         }
     }
 
@@ -458,22 +460,26 @@ mod tests {
     #[test]
     fn tessellate_with_topology_no_kernel_returns_error() {
         let holder = SingleKernelHolder::new();
-        let result = holder.tessellate_with_topology(GeometryHandleId(1), 0.1);
-        assert!(
-            matches!(result, Err(GeometryError::OperationFailed(_))),
-            "expected Err(OperationFailed), got {result:?}"
-        );
+        match holder.tessellate_with_topology(GeometryHandleId(1), 0.1) {
+            Err(GeometryError::OperationFailed(msg)) => assert!(
+                msg.contains("no geometry kernel registered"),
+                "unexpected error message: {msg}"
+            ),
+            other => panic!("expected Err(OperationFailed), got {other:?}"),
+        }
     }
 
     #[test]
     fn tessellate_with_topology_defaults_to_unsupported_without_override() {
         let mut holder = SingleKernelHolder::new();
         holder.register_kernel(Box::new(MockGeometryKernel::new()));
-        let result = holder.tessellate_with_topology(GeometryHandleId(1), 0.1);
-        assert!(
-            matches!(result, Err(GeometryError::OperationFailed(_))),
-            "expected the trait default Err(OperationFailed), got {result:?}"
-        );
+        match holder.tessellate_with_topology(GeometryHandleId(1), 0.1) {
+            Err(GeometryError::OperationFailed(msg)) => assert!(
+                msg.contains("MockGeometryKernel does not tessellate with topology"),
+                "expected the trait default naming the inner kernel: {msg}"
+            ),
+            other => panic!("expected the trait default Err(OperationFailed), got {other:?}"),
+        }
     }
 
     #[test]
