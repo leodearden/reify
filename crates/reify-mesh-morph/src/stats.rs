@@ -88,16 +88,12 @@ pub fn reset_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    /// Serialize parallel test access to the process-global stats.
-    /// Each test acquires this before resetting state so tests don't
-    /// interfere with each other regardless of execution order.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Run `f` under `TEST_LOCK` with a fresh stats state.
+    /// Run `f` under the crate's shared counter lock with a fresh stats state.
     fn with_locked_stats<F: FnOnce()>(f: F) {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::diagnostics::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         reset_for_test();
         f();
     }
