@@ -314,16 +314,16 @@ pub fn reset_for_test() {
     reset();
 }
 
-/// Serializes test access to the process-global diagnostic counters across
-/// BOTH this module's own test suite and `lib.rs`'s `compose_morph` tests,
-/// which mutate the same [`COUNTERS`] statics via the public recorders and
-/// [`reset_for_test`]. `pub(crate)` so `lib.rs`'s `#[cfg(test)]` tests can
-/// acquire this exact lock — a lock private to this module's `tests`
-/// submodule would only serialize this module's own tests against each
-/// other, leaving the cross-module race against `lib.rs`'s `compose_morph`
-/// tests (task 4744 step-9) open.
-#[cfg(test)]
-pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// THE lock for this crate's process-global counters — [`COUNTERS`] here and
+/// `stats`'s `STATS`. Every test that resets, records to, or asserts on either
+/// one holds it for its whole body, whether the test lives in this crate or in
+/// any crate that enables the `testing` feature. That includes any test that
+/// drives a design through `compose_morph` via an engine with the morph
+/// producer installed. There is one instance per process, so it matters under
+/// threaded libtest and is moot under nextest's process-per-test. Acquire it
+/// poison-tolerantly: `TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())`.
+#[cfg(any(test, feature = "testing"))]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -378,8 +378,8 @@ mod tests {
     /// Run `f` under the shared [`super::TEST_LOCK`] with freshly-reset
     /// counters. Each test acquires this before resetting state so tests
     /// don't interfere with each other regardless of execution order —
-    /// including `lib.rs`'s `compose_morph` tests, which acquire the same
-    /// lock directly. Mirrors the `TEST_LOCK` discipline in `stats.rs`.
+    /// including `lib.rs`'s `compose_morph` tests and `stats.rs`'s tests,
+    /// which acquire the same lock.
     fn with_locked_state<F: FnOnce()>(f: F) {
         let _guard = super::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_for_test();
