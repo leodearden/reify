@@ -3,7 +3,8 @@ use std::fmt;
 
 use reify_core::hash::ContentHash;
 use crate::boundary_attachment::BoundaryAssociation;
-use crate::boundary_topology::{TessellatedBody, TopologyBuildError};
+pub mod boundary_topology;
+use boundary_topology::{TessellatedBody, TopologyBuildError};
 use crate::value::{SampledField, Value};
 
 /// Unique identifier for a geometry handle within a kernel session.
@@ -4185,7 +4186,7 @@ pub enum GeometryError {
         witness: MeshWitness,
     },
     /// A kernel could not build a valid
-    /// [`TessellatedBody`](crate::boundary_topology::TessellatedBody): its
+    /// [`TessellatedBody`]: its
     /// triangulations could not be welded, or the welded value violated the
     /// topology side-channel contract. `reify-ir` cannot know which kernel
     /// built the value, so the kernel-aware wiring site attaches the kernel
@@ -4757,7 +4758,7 @@ pub trait GeometryKernel: Send + Sync {
     /// not by distance, and carries no normals. Ordinals are
     /// `TopExp::MapShapes` positions — the order `extract_faces/edges/vertices`
     /// follow — and no handles are stored. The returned value has passed
-    /// [`BoundaryTopology::validate`](crate::boundary_topology::BoundaryTopology::validate).
+    /// [`BoundaryTopology::validate`](boundary_topology::BoundaryTopology::validate).
     /// Contract: `docs/prds/v0_6/meshing-service.md` §5 C1–C2.
     ///
     /// Default: unsupported.

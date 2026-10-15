@@ -24,7 +24,6 @@
 pub mod annotation;
 pub mod arg_acceptance;
 pub mod boundary_attachment;
-pub mod boundary_topology;
 pub mod color;
 pub mod completeness;
 pub mod constraint;
@@ -53,7 +52,7 @@ pub mod warm_registry;
 pub use annotation::{Annotation, AnnotationArg, AnnotationArgValue, has_test_annotation};
 pub use color::Rgb8;
 pub use boundary_attachment::{BoundaryAssociation, NodeAttachment};
-pub use boundary_topology::{
+pub use geometry::boundary_topology::{
     BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyBuildError, TopologyInvariant,
 };
 pub use constraint::{
