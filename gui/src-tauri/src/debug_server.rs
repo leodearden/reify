@@ -3614,6 +3614,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handle_morph_stats_surfaces_recorded_stats() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reify_mesh_morph::stats::reset_for_test();
+
+        // Distinct non-zero counts so a swapped field cannot pass.
+        for _ in 0..3 {
+            reify_mesh_morph::stats::record_morph_attempt();
+        }
+        reify_mesh_morph::stats::record_remesh();
+        reify_mesh_morph::stats::record_rejection("Ineligible(StructuralChange)");
+
+        let result = super::handle_morph_stats(serde_json::json!({}))
+            .await
+            .expect("morph_stats handler must succeed");
+
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "morph_count": 3,
+                "remesh_count": 1,
+                "last_rejection_reason": "Ineligible(StructuralChange)",
+            }),
+            "recorded stats must reach the JSON, with last_rejection_reason present when Some"
+        );
+    }
+
+    #[tokio::test]
     async fn dispatch_stateless_tool_handles_morph_stats_arm() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
