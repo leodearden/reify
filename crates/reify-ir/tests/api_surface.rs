@@ -46,8 +46,8 @@ use reify_ir::{
     BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyBuildError, TopologyInvariant,
 };
 
-// ── boundary_topology (module-path form) ──────────────────────────────────────
-use reify_ir::boundary_topology::{
+// ── boundary_topology (module-path form, under geometry) ─────────────────────
+use reify_ir::geometry::boundary_topology::{
     BoundaryTopology as BoundaryTopologyMod, EdgeKind as EdgeKindMod, EdgePath as EdgePathMod,
     TessellatedBody as TessellatedBodyMod, TopologyBuildError as TopologyBuildErrorMod,
     TopologyInvariant as TopologyInvariantMod,
