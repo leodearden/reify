@@ -1,7 +1,8 @@
 //! BT1/BT2 of `docs/prds/v0_6/meshing-service.md` §6 against real OCCT: the
 //! topology side channel's counts match `extract_*`, every regular edge's
 //! nodes are shared by exactly its faces, seams and poles are typed, and the
-//! welded mesh is closed with no two nodes at one position.
+//! welded mesh has no two nodes at one position and is closed wherever the
+//! body is.
 
 #![cfg(has_occt)]
 
@@ -11,9 +12,20 @@ use reify_ir::{
     EdgeKind, GeometryError, GeometryHandleId, GeometryKernel, GeometryOp, TessellatedBody,
     TopologyInvariant, Value,
 };
-use reify_kernel_occt::{OcctKernel, OcctKernelHandle};
+use reify_kernel_occt::{OcctKernel, OcctKernelHandle, Transform3};
 
 const TOLERANCE: f64 = 1e-4;
+
+/// A quarter turn about x, then a shift along x clear of every fixture.
+const QUARTER_TURN_AND_SHIFT: Transform3 = Transform3 {
+    qw: std::f64::consts::FRAC_1_SQRT_2,
+    qx: std::f64::consts::FRAC_1_SQRT_2,
+    qy: 0.0,
+    qz: 0.0,
+    tx: 0.05,
+    ty: 0.0,
+    tz: 0.0,
+};
 
 type Execute<'a> = dyn FnMut(&GeometryOp) -> GeometryHandleId + 'a;
 
@@ -70,6 +82,49 @@ fn sphere(execute: &mut Execute) -> GeometryHandleId {
     })
 }
 
+/// One planar face, no solid: every edge is a free edge.
+fn rectangle_face(execute: &mut Execute) -> GeometryHandleId {
+    execute(&GeometryOp::RectangleProfile {
+        width: Value::Real(0.02),
+        height: Value::Real(0.01),
+    })
+}
+
+fn execute_on(kernel: &mut OcctKernel) -> impl FnMut(&GeometryOp) -> GeometryHandleId + '_ {
+    move |op: &GeometryOp| kernel.execute(op).expect("fixture op").id
+}
+
+/// `source` again, differing from it only by a non-identity location.
+fn located_copy(kernel: &mut OcctKernel, source: GeometryHandleId) -> GeometryHandleId {
+    let located = kernel
+        .apply_transform_to_handle(source, &QUARTER_TURN_AND_SHIFT)
+        .expect("apply_transform_to_handle");
+    assert!(
+        kernel
+            .shapes_share_tshape(source, located)
+            .expect("shapes_share_tshape"),
+        "the located copy shares its source's TShape"
+    );
+    located
+}
+
+/// A seam polygon read through a located face's triangulation.
+fn located_cylinder(kernel: &mut OcctKernel) -> GeometryHandleId {
+    let source = cylinder(&mut execute_on(kernel));
+    located_copy(kernel, source)
+}
+
+/// Two disjoint solids in one compound, the second at a non-identity
+/// location.
+fn block_and_located_copy(kernel: &mut OcctKernel) -> GeometryHandleId {
+    let block = filleted_block(&mut execute_on(kernel));
+    let copy = located_copy(kernel, block);
+    kernel
+        .make_compound(&[block, copy])
+        .expect("make_compound")
+        .id
+}
+
 /// What the kernel reports about a shape through its other entry points.
 struct Extracted {
     faces: usize,
@@ -100,16 +155,37 @@ macro_rules! extracted {
 }
 
 fn body_direct(build: Fixture) -> (TessellatedBody, Extracted) {
+    body_built_by(|kernel| build(&mut execute_on(kernel)))
+}
+
+/// For fixtures that need `OcctKernel`'s inherent methods as well as ops.
+fn body_built_by(
+    build: impl FnOnce(&mut OcctKernel) -> GeometryHandleId,
+) -> (TessellatedBody, Extracted) {
     let mut kernel = OcctKernel::new();
-    let h = build(&mut |op: &GeometryOp| kernel.execute(op).expect("fixture op").id);
+    let h = build(&mut kernel);
     let body = kernel
         .tessellate_with_topology(h, TOLERANCE)
         .expect("tessellate_with_topology");
     (body, extracted!(kernel, h))
 }
 
+/// What BT1 expects of a fixture beyond the counts `extract_*` give.
+#[derive(Clone, Copy)]
+struct Expected {
+    solids: usize,
+    /// Every regular edge bounds two faces and the mesh is closed. An open
+    /// body's free edges bound one face, and its mesh has a boundary.
+    closed: bool,
+}
+
+const ONE_SOLID: Expected = Expected {
+    solids: 1,
+    closed: true,
+};
+
 /// BT1's checks for one fixture.
-fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted) {
+fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted, expected: Expected) {
     let topology = &body.topology;
     let mesh = &body.mesh;
     let face_count = topology.face_count();
@@ -121,13 +197,24 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted) {
         extracted.vertices,
         "{name}: vertex count"
     );
-    assert_eq!(topology.solids.len(), 1, "{name}: one solid");
-    let solid_faces: BTreeSet<u32> = topology.solids[0].iter().copied().collect();
     assert_eq!(
-        solid_faces,
-        (0..face_count).collect(),
-        "{name}: the solid lists every face"
+        topology.solids.len(),
+        expected.solids,
+        "{name}: solid count"
     );
+    if expected.solids > 0 {
+        let mut listings: Vec<u32> = topology
+            .solids
+            .iter()
+            .flat_map(|faces| faces.iter().copied().collect::<BTreeSet<u32>>())
+            .collect();
+        listings.sort_unstable();
+        assert_eq!(
+            listings,
+            (0..face_count).collect::<Vec<u32>>(),
+            "{name}: each face lies on exactly one solid"
+        );
+    }
 
     assert_eq!(
         topology.face_of_triangle.len(),
@@ -147,10 +234,10 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted) {
         if path.kind != EdgeKind::Regular {
             continue;
         }
-        assert_eq!(
-            path.faces.len(),
-            2,
-            "{name}: regular edge {edge} has two faces"
+        let bounded = path.faces.len();
+        assert!(
+            bounded == 2 || (!expected.closed && bounded == 1),
+            "{name}: regular edge {edge} bounds {bounded} faces"
         );
         let mut listed = path.faces.clone();
         listed.sort_unstable();
@@ -160,7 +247,8 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted) {
             .filter(|node| !vertex_nodes.contains(node))
         {
             assert_eq!(
-                touching.faces_of(node), listed,
+                touching.faces_of(node),
+                listed,
                 "{name}: regular edge {edge} node {node} is shared by exactly its faces"
             );
         }
@@ -172,7 +260,9 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted) {
         Ok(()),
         "{name}: topology validates"
     );
-    if let Err(violation) = mesh.validate(0.0) {
+    if expected.closed
+        && let Err(violation) = mesh.validate(0.0)
+    {
         panic!("{name}: the welded mesh satisfies the mesh contract: {violation:?}");
     }
     assert!(
@@ -195,13 +285,13 @@ fn edges_of_kind(body: &TessellatedBody, kind: EdgeKind) -> Vec<usize> {
 #[test]
 fn filleted_block_side_channel_matches_extract() {
     let (body, extracted) = body_direct(filleted_block);
-    assert_bt1("filleted block", &body, &extracted);
+    assert_bt1("filleted block", &body, &extracted, ONE_SOLID);
 }
 
 #[test]
 fn plate_with_hole_side_channel_matches_extract() {
     let (body, extracted) = body_direct(plate_with_hole);
-    assert_bt1("plate with a hole", &body, &extracted);
+    assert_bt1("plate with a hole", &body, &extracted, ONE_SOLID);
     assert_eq!(
         edges_of_kind(&body, EdgeKind::Seam).len(),
         1,
@@ -212,7 +302,7 @@ fn plate_with_hole_side_channel_matches_extract() {
 #[test]
 fn cylinder_side_channel_types_its_seam() {
     let (body, extracted) = body_direct(cylinder);
-    assert_bt1("cylinder", &body, &extracted);
+    assert_bt1("cylinder", &body, &extracted, ONE_SOLID);
     assert_eq!(
         (extracted.faces, extracted.edges, extracted.vertices),
         (3, 3, 2)
@@ -225,7 +315,7 @@ fn cylinder_side_channel_types_its_seam() {
 #[test]
 fn sphere_side_channel_types_its_seam_and_poles() {
     let (body, extracted) = body_direct(sphere);
-    assert_bt1("sphere", &body, &extracted);
+    assert_bt1("sphere", &body, &extracted, ONE_SOLID);
     assert_eq!(edges_of_kind(&body, EdgeKind::Seam).len(), 1);
     let poles = edges_of_kind(&body, EdgeKind::Degenerate);
     assert_eq!(poles.len(), 2);
@@ -236,6 +326,37 @@ fn sphere_side_channel_types_its_seam_and_poles() {
             body.topology.vertices.contains(&nodes[0]),
             "pole edge {pole}'s node is a vertex node"
         );
+    }
+}
+
+#[test]
+fn located_cylinder_side_channel_matches_extract() {
+    let (body, extracted) = body_built_by(located_cylinder);
+    assert_bt1("located cylinder", &body, &extracted, ONE_SOLID);
+    assert_eq!(edges_of_kind(&body, EdgeKind::Seam).len(), 1);
+}
+
+#[test]
+fn two_solid_side_channel_lists_each_face_on_one_solid() {
+    let (body, extracted) = body_built_by(block_and_located_copy);
+    let two_solids = Expected {
+        solids: 2,
+        closed: true,
+    };
+    assert_bt1("block and its located copy", &body, &extracted, two_solids);
+}
+
+#[test]
+fn bare_face_side_channel_has_free_edges_and_no_solid() {
+    let (body, extracted) = body_direct(rectangle_face);
+    let open_face = Expected {
+        solids: 0,
+        closed: false,
+    };
+    assert_bt1("rectangle face", &body, &extracted, open_face);
+    assert_eq!(body.topology.edges.len(), 4);
+    for (edge, path) in body.topology.edges.iter().enumerate() {
+        assert_eq!(path.faces, [0], "free edge {edge} bounds the one face");
     }
 }
 
@@ -268,7 +389,7 @@ fn handle_trait_path_matches_direct_kernel() {
         let body = kernel
             .tessellate_with_topology(h, TOLERANCE)
             .unwrap_or_else(|e| panic!("{name}: tessellate_with_topology through the handle: {e}"));
-        assert_bt1(name, &body, &extracted!(kernel, h));
+        assert_bt1(name, &body, &extracted!(kernel, h), ONE_SOLID);
     }
 
     let unknown = kernel.tessellate_with_topology(GeometryHandleId(999_999), TOLERANCE);
