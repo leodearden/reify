@@ -44,6 +44,18 @@ pub struct EdgePath {
     pub kind: EdgeKind,
 }
 
+impl EdgePath {
+    /// Stores `faces` sorted and distinct, so a seam's one face, met twice,
+    /// is listed once.
+    pub fn new(nodes: Vec<u32>, faces: impl IntoIterator<Item = u32>, kind: EdgeKind) -> Self {
+        Self {
+            nodes,
+            faces: sorted_distinct(faces),
+            kind,
+        }
+    }
+}
+
 /// How a B-rep edge sits on its faces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EdgeKind {
@@ -895,6 +907,14 @@ mod tests {
             topology.validate(&mesh),
             Err(TopologyInvariant::SolidWithoutFaces { solid: 1 })
         );
+    }
+
+    #[test]
+    fn edge_path_lists_its_faces_once_each_in_order() {
+        let seam = EdgePath::new(vec![0, 3], [4, 4], EdgeKind::Seam);
+        assert_eq!(seam.faces, vec![4]);
+        let shared = EdgePath::new(vec![1, 6, 4], [1, 0], EdgeKind::Regular);
+        assert_eq!(shared.faces, vec![0, 1]);
     }
 
     #[test]

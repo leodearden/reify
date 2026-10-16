@@ -161,13 +161,6 @@ fn check_polygon_node_counts(
     }
 }
 
-fn sorted_faces(polygons: &[ffi::EdgePolygonBlock]) -> Vec<u32> {
-    let mut faces: Vec<u32> = polygons.iter().map(|polygon| polygon.face).collect();
-    faces.sort_unstable();
-    faces.dedup();
-    faces
-}
-
 /// The weld's working state for one call: which global node each face-local
 /// node is bound to, each vertex's node, and the global positions so far.
 struct Welder<'a> {
@@ -273,11 +266,8 @@ impl<'a> Welder<'a> {
                 self.bind(polygon.face, local, node)?;
             }
         }
-        Ok(EdgePath {
-            nodes,
-            faces: sorted_faces(&record.polygons),
-            kind,
-        })
+        let faces = record.polygons.iter().map(|polygon| polygon.face);
+        Ok(EdgePath::new(nodes, faces, kind))
     }
 
     /// The path of a non-degenerate edge, in path order: its first vertex's
