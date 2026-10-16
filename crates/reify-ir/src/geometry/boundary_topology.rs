@@ -39,7 +39,7 @@ pub struct BoundaryTopology {
 pub struct EdgePath {
     /// Ordered from the first vertex to the last; one node if degenerate.
     pub nodes: Vec<u32>,
-    /// Incident face ordinals (one or two).
+    /// One or two incident face ordinals, strictly ascending.
     pub faces: Vec<u32>,
     pub kind: EdgeKind,
 }
@@ -100,6 +100,14 @@ pub enum TopologyInvariant {
     SolidFaceWithoutTriangles {
         solid: u32,
         face: u32,
+    },
+    EdgeFacesNotSortedDistinct {
+        edge: u32,
+        faces: Vec<u32>,
+    },
+    EdgeFaceCountOutOfRange {
+        edge: u32,
+        faces: Vec<u32>,
     },
     EdgePathEmpty {
         edge: u32,
@@ -223,6 +231,7 @@ impl BoundaryTopology {
         self.check_triangle_count(mesh)?;
         self.check_face_ordinals(face_count)?;
         self.check_node_ranges(node_count(mesh))?;
+        self.check_edge_face_lists()?;
         let owning = self.faces_owning_triangles();
         self.check_listed_faces_own_triangles(&owning)?;
         check_faces_own_triangles(face_count, &owning)?;
@@ -290,6 +299,25 @@ impl BoundaryTopology {
                 node_count,
             }),
         }
+    }
+
+    fn check_edge_face_lists(&self) -> Result<(), TopologyInvariant> {
+        for (edge, path) in self.edges.iter().enumerate() {
+            let edge = edge as u32;
+            if !path.faces.is_sorted_by(|a, b| a < b) {
+                return Err(TopologyInvariant::EdgeFacesNotSortedDistinct {
+                    edge,
+                    faces: path.faces.clone(),
+                });
+            }
+            if !(1..=2).contains(&path.faces.len()) {
+                return Err(TopologyInvariant::EdgeFaceCountOutOfRange {
+                    edge,
+                    faces: path.faces.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Names the edge or solid behind a face count its stray ordinal inflated.
@@ -360,22 +388,23 @@ impl BoundaryTopology {
             .enumerate()
             .filter(|(_, path)| path.kind == EdgeKind::Regular);
         for (edge, path) in regular_edges {
-            let listed_faces = sorted_distinct(path.faces.iter().copied());
-            let last = path.nodes.len() - 1;
+            let Some(last) = path.nodes.len().checked_sub(1) else {
+                continue;
+            };
             for (position, &node) in path.nodes.iter().enumerate() {
                 let touching_faces = touching.faces_of(node);
                 let shared = if position == 0 || position == last {
-                    listed_faces
+                    path.faces
                         .iter()
                         .all(|face| touching_faces.binary_search(face).is_ok())
                 } else {
-                    touching_faces == listed_faces
+                    touching_faces == path.faces.as_slice()
                 };
                 if !shared {
                     return Err(TopologyInvariant::RegularEdgeNotShared {
                         edge: edge as u32,
                         node,
-                        listed_faces,
+                        listed_faces: path.faces.clone(),
                         touching_faces: touching_faces.to_vec(),
                     });
                 }
@@ -416,12 +445,14 @@ pub struct NodeFaceIncidence {
 }
 
 impl NodeFaceIncidence {
-    /// Sorted distinct face ordinals of the triangles touching `node`.
-    ///
-    /// Panics if `node` is not a node of the mesh this was built from.
+    /// Sorted distinct face ordinals of the triangles touching `node`; empty
+    /// for a node the mesh this was built from does not have.
     pub fn faces_of(&self, node: u32) -> &[u32] {
         let node = node as usize;
-        &self.faces[self.offsets[node]..self.offsets[node + 1]]
+        match (self.offsets.get(node), self.offsets.get(node + 1)) {
+            (Some(&start), Some(&end)) => &self.faces[start..end],
+            _ => &[],
+        }
     }
 
     /// Buckets `(node, face)` pairs by node, every node below `node_count`.
@@ -530,6 +561,14 @@ impl fmt::Display for TopologyInvariant {
                 f,
                 "every listed face owns a triangle: solid {solid} lists face {face}, which \
                  owns none"
+            ),
+            Self::EdgeFacesNotSortedDistinct { edge, faces } => write!(
+                f,
+                "edge faces strictly ascending: edge {edge} lists faces {faces:?}"
+            ),
+            Self::EdgeFaceCountOutOfRange { edge, faces } => write!(
+                f,
+                "edge lies on one or two faces: edge {edge} lists faces {faces:?}"
             ),
             Self::EdgePathEmpty { edge } => {
                 write!(f, "edge path non-empty: edge {edge} has no nodes")
@@ -717,6 +756,41 @@ mod tests {
         assert_eq!(touching.faces_of(6), [0, 1]);
         assert_eq!(touching.faces_of(0), [0]);
         assert_eq!(touching.faces_of(2), [1]);
+    }
+
+    #[test]
+    fn a_node_the_mesh_lacks_touches_no_face() {
+        let (mesh, topology) = sheet();
+        let touching = topology.faces_touching_each_node(&mesh);
+        assert!(touching.faces_of(7).is_empty());
+        assert!(touching.faces_of(u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn edge_lists_its_faces_strictly_ascending() {
+        for faces in [vec![1, 0], vec![0, 0]] {
+            let (mesh, mut topology) = sheet();
+            topology.edges[0].faces = faces.clone();
+            assert_eq!(
+                topology.validate(&mesh),
+                Err(TopologyInvariant::EdgeFacesNotSortedDistinct { edge: 0, faces })
+            );
+        }
+    }
+
+    #[test]
+    fn edge_lies_on_one_or_two_faces() {
+        for (edge, faces) in [(1, vec![]), (0, vec![0, 1, 2])] {
+            let (mesh, mut topology) = sheet();
+            topology.edges[edge].faces = faces.clone();
+            assert_eq!(
+                topology.validate(&mesh),
+                Err(TopologyInvariant::EdgeFaceCountOutOfRange {
+                    edge: edge as u32,
+                    faces,
+                })
+            );
+        }
     }
 
     #[test]
