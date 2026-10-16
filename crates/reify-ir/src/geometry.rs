@@ -4191,7 +4191,7 @@ pub enum GeometryError {
     /// topology side-channel contract. `reify-ir` cannot know which kernel
     /// built the value, so the kernel-aware wiring site attaches the kernel
     /// name.
-    TopologyInvalid {
+    TopologyBuildFailed {
         /// Name of the kernel that built the offending body (e.g. `"occt"`).
         kernel: &'static str,
         /// What failed, naming the offending ordinals.
@@ -4223,7 +4223,7 @@ impl fmt::Display for GeometryError {
                      {invariant:?} ({counts:?}, witness: {witness:?})"
                 )
             }
-            GeometryError::TopologyInvalid { kernel, error } => write!(
+            GeometryError::TopologyBuildFailed { kernel, error } => write!(
                 f,
                 "kernel '{kernel}' could not build a tessellated body satisfying the \
                  topology side-channel contract: {error}"
