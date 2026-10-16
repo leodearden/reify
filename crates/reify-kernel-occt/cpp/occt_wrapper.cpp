@@ -9306,13 +9306,16 @@ void append_kept_triangles(const Handle(Poly_Triangulation)& tri,
     }
 }
 
-// 0-based ordinal of `sub` in `map`; throws naming `what` when absent.
+// 0-based ordinal of `sub` in `map`. When absent, throws naming `sub` as
+// `role` of `owner` (e.g. "a vertex of edge 3"); the message is built only then.
 uint32_t ordinal_in(const TopTools_IndexedMapOfShape& map,
                     const TopoDS_Shape& sub,
-                    const std::string& what) {
+                    const char* role,
+                    uint32_t owner) {
     const int index = sub.IsNull() ? 0 : map.FindIndex(sub);
     if (index == 0) {
-        throw std::runtime_error(what + " is not in the shape's map");
+        throw std::runtime_error(std::string(role) + " " + std::to_string(owner) +
+                                 " is not in the shape's map");
     }
     return static_cast<uint32_t>(index - 1);
 }
@@ -9322,13 +9325,12 @@ TopologyEdgeRecord edge_record(const TopoDS_Edge& edge,
                                uint32_t ordinal,
                                const TopTools_IndexedMapOfShape& vertices) {
     TopoDS_Vertex first, last;
-    TopExp::Vertices(edge, first, last /*CumOri=false*/);
-    const std::string name = "a vertex of edge " + std::to_string(ordinal);
+    TopExp::Vertices(edge, first, last, Standard_False);
     TopologyEdgeRecord record;
     record.kind = BRep_Tool::Degenerated(edge) ? TopologyEdgeKind::Degenerate
                                                : TopologyEdgeKind::Regular;
-    record.first_vertex = ordinal_in(vertices, first, name);
-    record.last_vertex = ordinal_in(vertices, last, name);
+    record.first_vertex = ordinal_in(vertices, first, "a vertex of edge", ordinal);
+    record.last_vertex = ordinal_in(vertices, last, "a vertex of edge", ordinal);
     return record;
 }
 
@@ -9499,8 +9501,7 @@ TopologyTessResult tessellate_shape_with_topology(const OcctShape& shape, double
             // Yields both orientations of a seam, hence both its polygons.
             for (TopExp_Explorer ex(face, TopAbs_EDGE); ex.More(); ex.Next()) {
                 const TopoDS_Edge occurrence = TopoDS::Edge(ex.Current());
-                const uint32_t e = ordinal_in(
-                    edges, occurrence, "an edge of face " + std::to_string(face_ordinal));
+                const uint32_t e = ordinal_in(edges, occurrence, "an edge of face", face_ordinal);
                 TopologyEdgeRecord& record = result.edges[e];
                 if (!BRep_Tool::Degenerated(occurrence) && BRep_Tool::IsClosed(occurrence, face)) {
                     record.kind = TopologyEdgeKind::Seam;
@@ -9516,8 +9517,8 @@ TopologyTessResult tessellate_shape_with_topology(const OcctShape& shape, double
             TopExp::MapShapes(solids.FindKey(s), TopAbs_FACE, solid_faces);
             SolidFaceList list;
             for (int i = 1; i <= solid_faces.Extent(); ++i) {
-                list.faces.push_back(ordinal_in(
-                    faces, solid_faces.FindKey(i), "a face of solid " + std::to_string(s - 1)));
+                list.faces.push_back(ordinal_in(faces, solid_faces.FindKey(i), "a face of solid",
+                                                static_cast<uint32_t>(s - 1)));
             }
             result.solids.push_back(std::move(list));
         }
