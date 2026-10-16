@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(shared.faces, vec![0, 1]);
         assert_eq!(shared.nodes.len(), 3);
         let touching = body.topology.faces_touching_each_node(&body.mesh);
-        assert_eq!(touching[shared.nodes[1] as usize], vec![0, 1]);
+        assert_eq!(touching.faces_of(shared.nodes[1]), [0, 1]);
 
         let mut vertex_nodes = body.topology.vertices.clone();
         vertex_nodes.sort_unstable();

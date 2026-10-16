@@ -160,7 +160,7 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted) {
             .filter(|node| !vertex_nodes.contains(node))
         {
             assert_eq!(
-                touching[node as usize], listed,
+                touching.faces_of(node), listed,
                 "{name}: regular edge {edge} node {node} is shared by exactly its faces"
             );
         }
