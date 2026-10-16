@@ -2,9 +2,23 @@
 //! (`ffi::TopologyTessResult`) into one [`TessellatedBody`] whose faces share
 //! nodes through their edges, never through a distance tolerance.
 
-use reify_ir::{BoundaryTopology, EdgeKind, EdgePath, Mesh, TessellatedBody, TopologyBuildError};
+use reify_ir::{
+    BoundaryTopology, EdgeKind, EdgePath, GeometryError, Mesh, TessellatedBody, TopologyBuildError,
+};
 
 use crate::ffi::ffi;
+
+/// [`weld`] as the OCCT kernel reports it: a failure becomes
+/// [`GeometryError::TopologyBuildFailed`] naming this kernel, keeping the
+/// typed [`TopologyBuildError`] and its ordinals.
+pub(crate) fn tessellated_body(
+    raw: ffi::TopologyTessResult,
+) -> Result<TessellatedBody, GeometryError> {
+    weld(raw).map_err(|error| GeometryError::TopologyBuildFailed {
+        kernel: "occt",
+        error,
+    })
+}
 
 /// Welds every face's triangulation to its neighbours through the edge
 /// polygons they share, then checks the result with
@@ -16,7 +30,7 @@ use crate::ffi::ffi;
 /// them to its one vertex node. The face-local nodes no edge claims become
 /// face-interior nodes, and triangles a collapse made index-degenerate are
 /// dropped.
-pub(crate) fn weld(raw: ffi::TopologyTessResult) -> Result<TessellatedBody, TopologyBuildError> {
+fn weld(raw: ffi::TopologyTessResult) -> Result<TessellatedBody, TopologyBuildError> {
     check_face_blocks(&raw.faces)?;
     check_polygon_nodes(&raw)?;
     let mut welder = Welder::new(&raw);
@@ -576,17 +590,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn untriangulated_face_is_named() {
-        let mut raw = sheet();
-        raw.faces[1] = ffi::FaceTriangulationBlock {
+    fn untriangulated() -> ffi::FaceTriangulationBlock {
+        ffi::FaceTriangulationBlock {
             triangulated: false,
             positions: vec![],
             triangles: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn untriangulated_face_is_named() {
+        let mut raw = sheet();
+        raw.faces[1] = untriangulated();
         assert_eq!(
             weld_error(raw),
             TopologyBuildError::FaceNotTriangulated { face: 1 }
+        );
+    }
+
+    #[test]
+    fn kernel_reports_a_weld_failure_typed_and_naming_occt() {
+        let mut raw = sheet();
+        raw.faces[1] = untriangulated();
+        let error = tessellated_body(raw).expect_err("face 1 has no triangulation");
+        assert!(
+            matches!(
+                &error,
+                GeometryError::TopologyBuildFailed {
+                    kernel: "occt",
+                    error: TopologyBuildError::FaceNotTriangulated { face: 1 },
+                }
+            ),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("'occt'") && message.contains("face 1"),
+            "{message}"
         );
     }
 

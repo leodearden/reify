@@ -4400,7 +4400,7 @@ impl OcctKernel {
 
     /// [`GeometryKernel::tessellate_with_topology`](reify_ir::GeometryKernel::tessellate_with_topology)
     /// for this kernel: OCCT reads the triangulations and edge polygons,
-    /// `topological_weld::weld` joins them.
+    /// `topological_weld` joins them.
     pub fn tessellate_with_topology(
         &self,
         handle: GeometryHandleId,
@@ -4409,10 +4409,7 @@ impl OcctKernel {
         let shape = self.get_shape(handle)?;
         let raw = ffi::ffi::tessellate_shape_with_topology(shape, tolerance)
             .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-        topological_weld::weld(raw).map_err(|error| GeometryError::TopologyBuildFailed {
-            kernel: "occt",
-            error,
-        })
+        topological_weld::tessellated_body(raw)
     }
 
     /// Sampled max facet-chord deviation (SI metres) of `mesh` from the exact
