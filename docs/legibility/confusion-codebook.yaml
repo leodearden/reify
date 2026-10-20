@@ -2297,6 +2297,12 @@ entries:
     origin_phase: ops
     manifested_phase: ops
     note: Partial fit. watcher-rearm.sh CEILING timeouts were retried three times with near-identical commands. The session did not end in a user interrupt, so the outcome differs from the entry's description.
+  - date: '2026-10-18'
+    project: reify
+    session: 58559c49-f9c4-45bf-9044-72473beab516
+    origin_phase: ops
+    manifested_phase: ops
+    note: Partial match. watcher-rearm.sh CEILING timeout was retried four times in this session. Only the last attempt changed a parameter (timeout 3600 to 2700), and there was no user interrupt, so the match is weaker than the entry's description.
 - id: entry-cand-20260720-5
   title: watcher-rearm.sh CEILING outcome forces redundant manual polling
   severity: medium
@@ -4320,6 +4326,24 @@ entries:
     origin_phase: ops
     manifested_phase: ops
     note: 'The watcher-rearm command hit its own 3600s ceiling (exit 124, WATCHER_REARM_OUTCOME: CEILING) and was re-issued with the identical command and timeout in three designed-outcome cycles (turns 110, 117, 162), with no change in approach.'
+  - date: '2026-10-18'
+    project: reify
+    session: 58559c49-f9c4-45bf-9044-72473beab516
+    origin_phase: ops
+    manifested_phase: ops
+    note: The same watcher-rearm.sh command (3600s timeout) was re-issued identically after hitting CEILING exit=124 at turns 73, 91, and 98, then re-issued with a reduced timeout at turn 106. Matches the 'bounded rearm wait re-issued after its own ceiling' pattern.
+  - date: '2026-10-19'
+    project: reify
+    session: 80c50f0a-a7e7-432a-9cd1-2cd4541746ed
+    origin_phase: unknown
+    manifested_phase: ops
+    note: The session re-issued the same watcher-rearm.sh background invocation (--timeout 3600) 58 times in a row, which matches the identical re-issue after a bounded-wait ceiling. The digest does not show the ceiling outcome directly.
+  - date: '2026-10-19'
+    project: reify
+    session: 57aa9e1a-e5c7-418a-bc4a-b05a5fdf139b
+    origin_phase: unknown
+    manifested_phase: ops
+    note: Monitor is re-issued with the identical while-true watcher command and the same 1800000 ms timeout_ms about 103 times, plus 3 and 24 and 11 more identical re-arms of the same loop. This fits the codebook's pattern of re-issuing a bounded wait identically after its ceiling. The digest does not state the ceiling was hit explicitly, so the match rests on the repeated identical re-arms and the fixed timeout_ms.
 - id: entry-cand-20260726-8
   title: Warm-lane .task/plan.json symlink resolves to empty/unreadable target with no error surfaced
   severity: medium
@@ -7392,6 +7416,12 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: Agent probes .task-meta/_lane-35/iterations.jsonl, a path the warm-lane layout does not document, and the wc call fails with 'No such file or directory' (exit 1 from the compound ls/wc command).
+  - date: '2026-10-18'
+    project: reify
+    session: d12ca763-95ca-480a-9abe-7c0fcd3e776c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Same undocumented .task-meta/<lane>/iterations.jsonl probe as turn 41. The exit code here is 1 rather than 2, but the path and failure mode match.
 - id: entry-cand-20260725-5
   title: Read tool offset param called with slice-range syntax
   severity: medium
@@ -8204,6 +8234,30 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: 'Error Neighborhoods show `tail: cannot open ''.task/iterations.jsonl''` and Not Found shows no such file at turn 26, so the per-lane iterations.jsonl is missing at the expected path. The `.task` directory listing holds only plan.json and a claude-config directory.'
+  - date: '2026-10-17'
+    project: reify
+    session: 6018dbe0-7f59-4246-86f7-124534cf92a9
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A `tail -c 3000 .task/iterations.jsonl` call returned 'No such file or directory' (exit 2) because the per-lane iterations file was absent at the expected path, matching this entry's missing-iterations-file symptom.
+  - date: '2026-10-17'
+    project: reify
+    session: fc3bb4c5-3327-4104-961b-cdc8a2f415ac
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'Partial match: the session''s tail of .task/iterations.jsonl fails with ''No such file or directory'' in a warm-lane worktree, the same missing per-lane iterations.jsonl pattern. The digest does not show the expected path or the phase, so both phases are unknown.'
+  - date: '2026-10-18'
+    project: reify
+    session: d12ca763-95ca-480a-9abe-7c0fcd3e776c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Turn 41 probes .task-meta/_lane-30/iterations.jsonl; wc returns 'No such file or directory' (exit 1) while the directory itself exists and lists plan.json, metadata.json and others.
+  - date: '2026-10-19'
+    project: reify
+    session: 8198bc90-9c9e-4bb8-b2f9-ba98fb389022
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'Agent probed .task/iterations.jsonl in the warm-lane worktree (turn 27) and got ''No such file or directory'' (exit 1), matching the codebook''s missing per-lane iterations.jsonl at the expected path. Phase is not supported by the evidence: the verify.sh failure is post-merge, but the probe happens later during unblock investigation.'
 - id: entry-cand-20260727-8
   title: No cross-session visibility into which concurrent sessions own which blocked tasks
   severity: medium
@@ -8655,6 +8709,12 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: Warm-lane worktree (_lane-1) session reads .task/plan.json, which is absent (wc and json.load both report No such file or directory at turn 48, and the file is still missing at turn 250). This matches the warm-lane missing plan.json pattern. Phase cannot be determined from the digest.
+  - date: '2026-10-17'
+    project: reify
+    session: 9b491883-73ed-461f-8daf-c6d2cce64a39
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Read of /home/leo/src/warm-lanes/worktrees/_lane-30/.task/plan.json returned 'File does not exist' at turn 166, in a warm-lane worktree cwd. This matches the codebook entry for a warm-lane task bootstrap missing plan.json. The digest does not show the phase of the work, so both phases are unknown.
 - id: entry-cand-20260719-8
   title: Sandbox blocks naive sleep+check polling chains
   severity: medium
@@ -9508,6 +9568,12 @@ entries:
     origin_phase: implement
     manifested_phase: implement
     evidence_quote: 'TypeError: ''NoneType'' object is not subscriptable ... print(f"  {s[''id'']:8s} {s[''type'']:4s} {s[''status'']:7s} {s.get(''commit'','''')[:12]:12s} {s[''description''][:60]}")'
+  - date: '2026-10-17'
+    project: reify
+    session: 96d7f786-14c5-4061-b659-a6ce6da11b13
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Ad-hoc inline python3 -c script parsed a findings file and crashed with TypeError on a bool value where a subscriptable value was assumed. The same class of failure as the ad-hoc inspection script crashing on an unexpected field value, but the data source and the value type differ (bool, not None, from PPRDSTATUS findings rather than plan.json). Phases are not supported by the evidence.
 - id: entry-cand-20260911-20
   title: Review-round adjudication conflates DEFERRED (still-open) prior suggestions with RESOLVED ones
   severity: medium
@@ -9765,6 +9831,12 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: The digest files an injected escalation notification (Task 7642 re-escalation, esc-7642-13) under '## User Corrections' at turn 3, which mislabels a system-injected notification as a user correction.
+  - date: '2026-10-17'
+    project: reify
+    session: 6018dbe0-7f59-4246-86f7-124534cf92a9
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The User Corrections section records the escalation notification (esc-7420-14, 'Steward re-escalated to human') as a user turn, which is the digest mislabel this entry describes.
 - id: entry-cand-20260813-11
   title: Agent assumes earlier &&-chained command executed despite the whole chain being rejected upfront by an eval syntax error
   severity: medium
@@ -9951,6 +10023,12 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: The session cwd is nested under worktrees/_lane-0, and the agent probed a guessed repo-relative source path (crates/reify-eval/src/sub_dep_order.rs) that does not exist. The digest records 8 not-found results, which fits repeated path guesses that 404. The digest does not show the assumed repo root explicitly, so this match is tentative.
+  - date: '2026-10-16'
+    project: reify
+    session: 15bdeecc-5e6a-45ba-b02b-0687fafc43cd
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Weak match. The session runs in a warm-lane worktree (cwd .../worktrees/_lane-1), and the agent probed repo-root-relative paths (scripts/lib_event_log.sh, tests/infra/verify_events.py) that do not exist, producing repeated not-found and exit-2 errors. The digest does not show the cause directly, so this is a partial match.
 - id: entry-cand-20260909-14
   title: Agent invokes hallucinated 'read_file' tool with generic-agent param names instead of the harness's actual Read tool
   severity: medium
@@ -10327,6 +10405,12 @@ entries:
     origin_phase: unknown
     manifested_phase: ops
     note: 'mcp__escalation__get_pending_escalations({"compact": true, "level": 2}) timed out and was re-issued 9 times with identical arguments. Timeouts at turns 204 and 496 are shown. The agent kept retrying instead of diagnosing a systemic MCP timeout or switching approach.'
+  - date: '2026-10-19'
+    project: reify
+    session: 80c50f0a-a7e7-432a-9cd1-2cd4541746ed
+    origin_phase: unknown
+    manifested_phase: ops
+    note: mcp__fused-memory__resolve_ticket timed out at turn 906 and turn 2122 with different ticket IDs and the same timeout_seconds of 110. This is repeated timeouts retried with varying arguments rather than a diagnosis of the systemic failure.
 - id: entry-cand-20260906-9
   title: add_memory content payload leaks raw MCP tool-call envelope markup, triggering rejection
   severity: medium
@@ -10391,6 +10475,12 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: Digest cites a probe of a guessed path (`ls scripts/legibility 2>/dev/null`) with stderr discarded, so the nonexistent path surfaced only as a bare exit code. The Not Found signal (turn 32, 'does not exist') fits the same shape. The session does not establish which phase produced the probe, so both phases are unknown.
+  - date: '2026-10-19'
+    project: reify
+    session: 8391ee73-61b2-435c-b154-5dce91447abf
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: At turn 287 a guessed scripts/*/__init__.py probe runs with 2>/dev/null and exits 2, which matches the bare exit-2 pattern for a nonexistent guessed subdirectory. The turn-26 probes (scripts/reify_verify, scripts/verify.py) show the same guessed-path failure but without stderr suppression, so the match rests mainly on turn 287.
 - id: entry-cand-20261006-7
   title: Extracting a shell function from a test file via sed and eval inside bash -c trips the dangerous-removal approval check
   severity: low
@@ -10405,6 +10495,12 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: This command passes a shell -c script that runs rm, and Claude Code could not check the script for dangerous removals. Approve only if you have read the script.
+  - date: '2026-10-19'
+    project: reify
+    session: 8853d8f2-36a7-4aed-8baa-4e6d27addd0c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'Digest shows the same mechanism: a function from tests/infra/test_verify_scope.sh was extracted with sed and eval inside a nested bash -c, and the rm-containing body tripped the dangerous-removal approval check, stalling a non-interactive agent. Phase is not determinable from the digest.'
 candidates:
 - id: cand-20260715-1
   title: Autonomous escalation watcher in non-DF project loses script context and env setup
@@ -27030,3 +27126,81 @@ candidates:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: '(turn 74) mcp__plan-tools__add_plan_step({"description": "Add tsv to _EXTS and both test-side pins", "step_type": "impl", "task_id": "9058"}) -> 2 validation errors ... step_id Missing required argument ... task_id Unexpected keyword argument; (turn 80) mcp__plan-tools__add_plan_step({"description": "Add tsv to _EXTS and both test-side pins", "step_id": "impl-1", "type": "impl"}) -> 2 validation errors ... step_type Missing required argument ... type Unexpected keyword argument'
+- id: cand-20261016-1
+  title: Flake classifier names no suite, so the wrapper re-runs the full invocation identically
+  cause: The GUI flake wrapper classifies a failure as worker-to-host RPC starvation but cannot narrow the scope, so it re-runs the original full test invocation unchanged. This repeats the full-run cost and can mask a real regression behind a flake label.
+  area: verify-harness
+  first_seen: '2026-10-16'
+  disposition: pending
+  sightings:
+  - date: '2026-10-16'
+    project: reify
+    session: 8a7d1868-f597-40d4-b3f1-34fc944dbb75
+    origin_phase: verify
+    manifested_phase: verify
+    evidence_quote: 'classified as worker->host RPC starvation; re-running the original invocation (the classifier named no suite to narrow to): npm test'
+- id: cand-20261016-2
+  title: PRD convergence spec asserts scale-invariant iteration count while its stop test is scale-dependent
+  cause: A PRD §7.3 scaling table claims the iteration count is invariant across physical scales, but its convergence test max|r̃| <= 1 is not scale-invariant. Scaling the geometry by k makes the test equivalent to stopping at max|r̃| <= 1/k at scale 1, so the stated invariant is false and the RED test built on it has an unsatisfiable premise.
+  area: solver-convergence-spec
+  first_seen: '2026-10-16'
+  disposition: pending
+  sightings:
+  - date: '2026-10-16'
+    project: reify
+    session: 7cf96735-3eaa-40c3-aff4-222924d1155b
+    origin_phase: prd
+    manifested_phase: architect
+    evidence_quote: 'The stop test max|r̃| <= 1 is NOT invariant: at scale k it is equivalent to stopping at max|r̃₁| <= 1/k.'
+- id: cand-20261017-1
+  title: Verify outer timeout under host load produces a red verdict indistinguishable from a test failure
+  cause: The verify gate's outer `timeout 60m` fired on cargo nextest under host load (loadavg ~184 on 32 cores), killing the run. The 24 'failed' lines were all SIGTERM with no FAIL lines, so the red result looked like a test failure. The task was left pending and needed manual triage and an escalation to tell infra from code failure.
+  area: verify
+  first_seen: '2026-10-17'
+  disposition: pending
+  sightings:
+  - date: '2026-10-17'
+    project: reify
+    session: 6018dbe0-7f59-4246-86f7-124534cf92a9
+    origin_phase: verify
+    manifested_phase: verify
+    evidence_quote: Task 7420 verify attempt-1 red was the outer `timeout 60m` on cargo nextest firing under host load, not a test failure
+- id: cand-20261017-2
+  title: SingleKernelHolder INVARIANT comment overclaims parity-test coverage, leaving 9 trait methods silently forwarded to trait defaults
+  cause: 'A code comment states that SingleKernelHolder must delegate every GeometryKernel method and that a named parity test invokes every method through the holder. Neither holds: 9 of 27 trait methods fall through to trait defaults, and the parity test calls only the 18 forwarded ones. An agent relying on the comment would believe the guard catches missing forwarding, so a test that routes through the holder can receive a trait-default answer (''not supported'' or None) instead of the real kernel''s answer and fail confusingly or pass for the wrong reason.'
+  area: reify-ir GeometryKernel trait / reify-eval SingleKernelHolder parity test
+  first_seen: '2026-10-17'
+  disposition: pending
+  sightings:
+  - date: '2026-10-17'
+    project: reify
+    session: 36023c4f-e6f4-4eb6-bd22-792559d4ad35
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: The parity test calls only the 18 forwarded ones. ... The comment tells the reader the parity test would have caught it, which it would not.
+- id: cand-20261019-1
+  title: Escalation queue read times out and is retried identically 24 times without diagnosis
+  cause: 'mcp__escalation__get_pending_escalations({"compact": true, "level": 2}) timed out and was re-issued with identical arguments 24 times during the watcher session, with no change in strategy or diagnostic step between attempts.'
+  area: escalation-mcp
+  first_seen: '2026-10-19'
+  disposition: pending
+  sightings:
+  - date: '2026-10-19'
+    project: reify
+    session: 80c50f0a-a7e7-432a-9cd1-2cd4541746ed
+    origin_phase: unknown
+    manifested_phase: ops
+    evidence_quote: 'mcp__escalation__get_pending_escalations x24: {"compact": true, "level": 2}'
+- id: cand-20261019-2
+  title: Post-merge verify failure classified as unknown_test_failure with tests shown as unmapped, so the failing test cannot be attributed
+  cause: The verify run reports the failure only as a generic unknown_test_failure category. The test runner lists tests as RUN (unmapped), so the failing test cannot be tied to a crate or owner. The agent must search through large verify logs to find the failure, which raises the cost of diagnosing and safely fixing the next change.
+  area: verify tooling
+  first_seen: '2026-10-19'
+  disposition: pending
+  sightings:
+  - date: '2026-10-19'
+    project: reify
+    session: d2a1d91a-2214-437b-96fd-1d3118329e1a
+    origin_phase: unknown
+    manifested_phase: verify
+    evidence_quote: 'RUN (unmapped): test_warm_lane_lock_guard.sh'
