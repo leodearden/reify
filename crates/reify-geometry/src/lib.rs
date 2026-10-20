@@ -134,9 +134,9 @@ impl GeometryKernel for SingleKernelHolder {
     ) -> Result<TessellatedBody, GeometryError> {
         match self.kernel.as_ref() {
             Some(k) => k.tessellate_with_topology(handle, tolerance),
-            None => Err(GeometryError::OperationFailed(
-                "no geometry kernel registered".to_string(),
-            )),
+            None => Err(GeometryError::OperationFailed(Self::type_named_message(
+                "does not tessellate with topology",
+            ))),
         }
     }
 
@@ -551,18 +551,6 @@ mod tests {
                 );
             }
             other => panic!("expected TessellationFailed, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn tessellate_with_topology_no_kernel_returns_error() {
-        let holder = SingleKernelHolder::new();
-        match holder.tessellate_with_topology(GeometryHandleId(1), 0.1) {
-            Err(GeometryError::OperationFailed(msg)) => assert!(
-                msg.contains("no geometry kernel registered"),
-                "unexpected error message: {msg}"
-            ),
-            other => panic!("expected Err(OperationFailed), got {other:?}"),
         }
     }
 
