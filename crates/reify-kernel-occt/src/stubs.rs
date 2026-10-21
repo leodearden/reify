@@ -544,6 +544,14 @@ impl GeometryKernel for OcctKernelHandle {
         OcctKernelHandle::tessellate(self, handle, tolerance)
     }
 
+    fn tessellate_with_topology(
+        &self,
+        handle: GeometryHandleId,
+        tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        OcctKernelHandle::tessellate_with_topology(self, handle, tolerance)
+    }
+
     /// Override the trait default to surface the OCCT-unavailable message
     /// (matches the inherent stub `OcctKernel::extract_edges`).
     fn extract_edges(
@@ -1033,8 +1041,10 @@ mod tests {
         assert_no_check_failures(failures);
     }
 
-    /// `OcctKernelHandle`'s *inherent* `tessellate_with_topology`, which a
-    /// direct call resolves to; the trait path keeps the trait default.
+    /// `OcctKernelHandle::tessellate_with_topology` reports OCCT absence on
+    /// both the inherent path (what a direct call resolves to) and the
+    /// `dyn GeometryKernel` path the meshing consumers use, which the shared
+    /// `assert_kernel_contract!` suite does not probe.
     #[test]
     fn stub_handle_tessellate_with_topology_returns_not_available_error() {
         let handle = OcctKernelHandle::spawn();
@@ -1042,7 +1052,14 @@ mod tests {
 
         if let Err(e) = check_operation_failed(
             handle.tessellate_with_topology(GeometryHandleId(1), 0.1),
-            "tessellate_with_topology",
+            "tessellate_with_topology (inherent)",
+        ) {
+            failures.push(e);
+        }
+        let kernel: &dyn GeometryKernel = &handle;
+        if let Err(e) = check_operation_failed(
+            kernel.tessellate_with_topology(GeometryHandleId(1), 0.1),
+            "tessellate_with_topology (trait)",
         ) {
             failures.push(e);
         }
