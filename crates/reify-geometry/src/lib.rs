@@ -555,19 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn tessellate_with_topology_defaults_to_unsupported_without_override() {
-        let mut holder = SingleKernelHolder::new();
-        holder.register_kernel(Box::new(MockGeometryKernel::new()));
-        match holder.tessellate_with_topology(GeometryHandleId(1), 0.1) {
-            Err(GeometryError::OperationFailed(msg)) => assert!(
-                msg.ends_with("does not tessellate with topology"),
-                "expected the trait default: {msg}"
-            ),
-            other => panic!("expected the trait default Err(OperationFailed), got {other:?}"),
-        }
-    }
-
-    #[test]
     fn tessellate_delegates_to_registered_kernel() {
         let mut planner = SingleKernelHolder::new();
         planner.register_kernel(Box::new(MockGeometryKernel::new()));

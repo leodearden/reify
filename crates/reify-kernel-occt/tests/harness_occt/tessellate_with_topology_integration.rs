@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use reify_ir::{
-    EdgeKind, GeometryError, GeometryHandleId, GeometryKernel, GeometryOp, TessellatedBody,
+    EdgeKind, GeometryError, GeometryHandleId, GeometryKernel, GeometryOp, Mesh, TessellatedBody,
     TopologyInvariant, Value,
 };
 use reify_kernel_occt::{OcctKernel, OcctKernelHandle, Transform3};
@@ -162,12 +162,21 @@ fn body_direct(build: Fixture) -> (TessellatedBody, Extracted) {
 fn body_built_by(
     build: impl FnOnce(&mut OcctKernel) -> GeometryHandleId,
 ) -> (TessellatedBody, Extracted) {
+    let (mut kernel, h, body) = built(build);
+    (body, extracted!(kernel, h))
+}
+
+/// The kernel holding the fixture `build` makes, the fixture's handle, and
+/// its body.
+fn built(
+    build: impl FnOnce(&mut OcctKernel) -> GeometryHandleId,
+) -> (OcctKernel, GeometryHandleId, TessellatedBody) {
     let mut kernel = OcctKernel::new();
     let h = build(&mut kernel);
     let body = kernel
         .tessellate_with_topology(h, TOLERANCE)
         .expect("tessellate_with_topology");
-    (body, extracted!(kernel, h))
+    (kernel, h, body)
 }
 
 /// What BT1 expects of a fixture beyond the counts `extract_*` give.
@@ -276,6 +285,104 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted, expecte
     );
 }
 
+/// Far below the gap between any two distinct vertices or edges of a
+/// fixture, far above the float cast of a node's position.
+const ON_VERTEX_OR_EDGE: f64 = 1e-6;
+
+/// A curved face's triangle sits at most the linear deflection off its
+/// surface; any other face is a sizeable fraction of a fixture's smallest
+/// feature away.
+const ON_FACE: f64 = TOLERANCE;
+
+fn node_position(mesh: &Mesh, node: u32) -> [f64; 3] {
+    let start = node as usize * 3;
+    std::array::from_fn(|axis| f64::from(mesh.vertices[start + axis]))
+}
+
+fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(p, q)| (p - q).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+fn distance_to_shape(kernel: &OcctKernel, shape: GeometryHandleId, point: [f64; 3]) -> f64 {
+    let [x, y, z] = point;
+    let closest = kernel
+        .closest_point_on_shape(shape, x, y, z)
+        .expect("closest_point_on_shape");
+    distance(point, closest)
+}
+
+/// Each point of `a` is within `tolerance` of a point of `b`, and back.
+fn same_points(a: &[[f64; 3]], b: &[[f64; 3]], tolerance: f64) -> bool {
+    let covered = |from: &[[f64; 3]], to: &[[f64; 3]]| {
+        from.iter()
+            .all(|&p| to.iter().any(|&q| distance(p, q) < tolerance))
+    };
+    covered(a, b) && covered(b, a)
+}
+
+/// Ordinal `i` names `extract_*()[i]`, not merely an entity of the same
+/// kind: each vertex's node sits at that vertex, each edge's path runs along
+/// that edge and ends at its vertices, and each face's triangles lie on that
+/// face.
+fn assert_ordinals_name_extracted_entities(
+    name: &str,
+    kernel: &mut OcctKernel,
+    h: GeometryHandleId,
+    body: &TessellatedBody,
+) {
+    let TessellatedBody { mesh, topology } = body;
+
+    let vertices = kernel.extract_vertices(h).expect("extract_vertices");
+    for (vertex, (&node, &handle)) in topology.vertices.iter().zip(&vertices).enumerate() {
+        let point = kernel.vertex_point(handle).expect("vertex_point");
+        let off = distance(node_position(mesh, node), point);
+        assert!(
+            off < ON_VERTEX_OR_EDGE,
+            "{name}: vertex {vertex}'s node is {off} m from extract_vertices()[{vertex}]"
+        );
+    }
+
+    let edges = kernel.extract_edges(h).expect("extract_edges");
+    for (edge, (path, &handle)) in topology.edges.iter().zip(&edges).enumerate() {
+        let edge_vertices: Vec<[f64; 3]> = kernel
+            .extract_vertices(handle)
+            .expect("extract_vertices of an edge")
+            .into_iter()
+            .map(|vertex| kernel.vertex_point(vertex).expect("vertex_point"))
+            .collect();
+        let path_ends = [path.nodes[0], path.nodes[path.nodes.len() - 1]]
+            .map(|node| node_position(mesh, node));
+        assert!(
+            same_points(&path_ends, &edge_vertices, ON_VERTEX_OR_EDGE),
+            "{name}: edge {edge}'s path ends {path_ends:?} are not the vertices \
+             {edge_vertices:?} of extract_edges()[{edge}]"
+        );
+        for &node in &path.nodes {
+            let off = distance_to_shape(kernel, handle, node_position(mesh, node));
+            assert!(
+                off < ON_VERTEX_OR_EDGE,
+                "{name}: edge {edge}'s node {node} is {off} m from extract_edges()[{edge}]"
+            );
+        }
+    }
+
+    let faces = kernel.extract_faces(h).expect("extract_faces");
+    let triangles = mesh.indices.chunks_exact(3).zip(&topology.face_of_triangle);
+    for (triangle, (corners, &face)) in triangles.enumerate() {
+        let [a, b, c] = [0, 1, 2].map(|corner| node_position(mesh, corners[corner]));
+        let centroid = std::array::from_fn(|axis| (a[axis] + b[axis] + c[axis]) / 3.0);
+        let off = distance_to_shape(kernel, faces[face as usize], centroid);
+        assert!(
+            off < ON_FACE,
+            "{name}: triangle {triangle} is {off} m from extract_faces()[{face}]"
+        );
+    }
+}
+
 fn edges_of_kind(body: &TessellatedBody, kind: EdgeKind) -> Vec<usize> {
     (0..body.topology.edges.len())
         .filter(|&edge| body.topology.edges[edge].kind == kind)
@@ -344,6 +451,63 @@ fn two_solid_side_channel_lists_each_face_on_one_solid() {
         closed: true,
     };
     assert_bt1("block and its located copy", &body, &extracted, two_solids);
+}
+
+#[test]
+fn ordinals_name_the_extracted_entities() {
+    let fixtures: [(&str, Fixture); 2] = [
+        ("filleted block", filleted_block),
+        ("cylinder", cylinder),
+    ];
+    for (name, build) in fixtures {
+        let (mut kernel, h, body) = built(|kernel| build(&mut execute_on(kernel)));
+        assert_ordinals_name_extracted_entities(name, &mut kernel, h, &body);
+        // TEMP measurement
+        {
+            let TessellatedBody { mesh, topology } = &body;
+            let vs = kernel.extract_vertices(h).unwrap();
+            let mv = topology.vertices.iter().zip(&vs).map(|(&n, &v)| distance(node_position(mesh, n), kernel.vertex_point(v).unwrap())).fold(0.0, f64::max);
+            let es = kernel.extract_edges(h).unwrap();
+            let me = topology.edges.iter().zip(&es).flat_map(|(p, &e)| p.nodes.iter().map(move |&n| (n, e))).map(|(n, e)| distance_to_shape(&kernel, e, node_position(mesh, n))).fold(0.0, f64::max);
+            let fs = kernel.extract_faces(h).unwrap();
+            let mf = mesh.indices.chunks_exact(3).zip(&topology.face_of_triangle).map(|(c, &f)| { let [a,b,cc] = [0,1,2].map(|k| node_position(mesh, c[k])); let cen = std::array::from_fn(|ax| (a[ax]+b[ax]+cc[ax])/3.0); distance_to_shape(&kernel, fs[f as usize], cen)}).fold(0.0, f64::max);
+            eprintln!("MEASURE {name}: vertex {mv:e} edge {me:e} face {mf:e} tris {} edges {} verts {} faces {}", topology.face_of_triangle.len(), topology.edges.len(), topology.vertices.len(), fs.len());
+        }
+        for mutation in 0..3 {
+            let mut m = body.clone();
+            match mutation {
+                0 => m.topology.vertices.rotate_left(1),
+                1 => m.topology.edges.rotate_left(1),
+                _ => { let n = m.topology.face_count(); for f in &mut m.topology.face_of_triangle { *f = (*f + 1) % n; } }
+            }
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assert_ordinals_name_extracted_entities(name, &mut kernel, h, &m)));
+            eprintln!("MUTATION {name} {mutation}: caught={}", r.is_err());
+        }
+    }
+}
+
+/// Two boxes sharing a partition face, whose four edges each lie on three
+/// faces: the weld succeeds and `validate` refuses the value, typed.
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn edge_on_three_faces_fails_typed() {
+    use reify_ir::TopologyBuildError;
+
+    let mut kernel = OcctKernel::new();
+    let h = kernel.store_closed_nonmanifold_shell_for_test();
+    match kernel.tessellate_with_topology(h, TOLERANCE) {
+        Err(GeometryError::TopologyBuildFailed {
+            kernel: "occt",
+            error: TopologyBuildError::Invalid(TopologyInvariant::EdgeFaceCountOutOfRange {
+                faces,
+                ..
+            }),
+        }) => assert_eq!(faces.len(), 3, "the offending edge's faces: {faces:?}"),
+        other => panic!(
+            "expected TopologyBuildFailed(Invalid(EdgeFaceCountOutOfRange)), got {:?}",
+            other.map(|body| body.topology.face_count())
+        ),
+    }
 }
 
 #[test]

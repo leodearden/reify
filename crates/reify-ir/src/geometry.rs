@@ -1,11 +1,12 @@
+pub mod boundary_topology;
+
 use std::collections::HashMap;
 use std::fmt;
 
 use reify_core::hash::ContentHash;
 use crate::boundary_attachment::BoundaryAssociation;
-pub mod boundary_topology;
-use boundary_topology::{TessellatedBody, TopologyBuildError};
 use crate::value::{SampledField, Value};
+use boundary_topology::{TessellatedBody, TopologyBuildError};
 
 /// Unique identifier for a geometry handle within a kernel session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -4760,6 +4761,14 @@ pub trait GeometryKernel: Send + Sync {
     /// follow — and no handles are stored. The returned value has passed
     /// [`BoundaryTopology::validate`](boundary_topology::BoundaryTopology::validate).
     /// Contract: `docs/prds/v0_6/meshing-service.md` §5 C1–C2.
+    ///
+    /// Errors: [`GeometryError::TopologyBuildFailed`] when the kernel's
+    /// triangulations and edge polygons cannot be welded, or the welded value
+    /// fails `validate`. A body with an edge on more than two faces (a
+    /// shared-face compsolid, a non-manifold shell) fails `validate` with
+    /// `Invalid(EdgeFaceCountOutOfRange)`. A failure inside the kernel's own
+    /// meshing or topology read, before the weld sees its output, is
+    /// [`GeometryError::OperationFailed`].
     ///
     /// Default: unsupported.
     fn tessellate_with_topology(
