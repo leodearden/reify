@@ -8,7 +8,7 @@ use crate::{
     BooleanOpHistoryRecords, Curvature, LocalFeatureOpHistoryRecords, LoftOpHistoryRecords,
     SweepOpHistoryRecords,
 };
-use reify_ir::{AttributeHistory, ExportError, ExportFormat, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, Mesh, OpaqueState, QueryError, TessError, Value, WarmStartable};
+use reify_ir::{AttributeHistory, ExportError, ExportFormat, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, Mesh, OpaqueState, QueryError, TessError, TessellatedBody, Value, WarmStartable};
 
 /// Stub topology cache build counts (OCCT not available).
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +73,14 @@ impl OcctKernel {
         _tolerance: f64,
     ) -> Result<Mesh, TessError> {
         Err(TessError::TessellationFailed(NOT_AVAILABLE.into()))
+    }
+
+    pub fn tessellate_with_topology(
+        &self,
+        _handle: GeometryHandleId,
+        _tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        Err(GeometryError::OperationFailed(NOT_AVAILABLE.into()))
     }
 
     /// Returns [`GeometryError::InvalidReference`] for every handle.
@@ -360,6 +368,14 @@ impl OcctKernelHandle {
         _tolerance: f64,
     ) -> Result<Mesh, TessError> {
         Err(TessError::TessellationFailed(NOT_AVAILABLE.into()))
+    }
+
+    pub fn tessellate_with_topology(
+        &self,
+        _handle: GeometryHandleId,
+        _tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        Err(GeometryError::OperationFailed(NOT_AVAILABLE.into()))
     }
 
     /// Stub `boolean_fuse_with_history` — always errors because OCCT is
