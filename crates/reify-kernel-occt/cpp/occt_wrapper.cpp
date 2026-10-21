@@ -9312,12 +9312,25 @@ uint32_t ordinal_in(const TopTools_IndexedMapOfShape& map,
                     const TopoDS_Shape& sub,
                     const char* role,
                     uint32_t owner) {
-    const int index = sub.IsNull() ? 0 : map.FindIndex(sub);
+    const int index = map.FindIndex(sub);
     if (index == 0) {
         throw std::runtime_error(std::string(role) + " " + std::to_string(owner) +
                                  " is not in the shape's map");
     }
     return static_cast<uint32_t>(index - 1);
+}
+
+// Ordinal of edge `ordinal`'s `end` ("first" or "last") vertex. An edge
+// without one (infinite or vertex-less) throws saying so, not as a map miss.
+uint32_t edge_end_vertex(const TopoDS_Vertex& vertex,
+                         const char* end,
+                         uint32_t ordinal,
+                         const TopTools_IndexedMapOfShape& vertices) {
+    if (vertex.IsNull()) {
+        throw std::runtime_error("edge " + std::to_string(ordinal) + " has no " + end +
+                                 " vertex");
+    }
+    return ordinal_in(vertices, vertex, "a vertex of edge", ordinal);
 }
 
 // The edge's kind (Seam is decided later, face by face) and vertex ordinals.
@@ -9329,8 +9342,8 @@ TopologyEdgeRecord edge_record(const TopoDS_Edge& edge,
     TopologyEdgeRecord record;
     record.kind = BRep_Tool::Degenerated(edge) ? TopologyEdgeKind::Degenerate
                                                : TopologyEdgeKind::Regular;
-    record.first_vertex = ordinal_in(vertices, first, "a vertex of edge", ordinal);
-    record.last_vertex = ordinal_in(vertices, last, "a vertex of edge", ordinal);
+    record.first_vertex = edge_end_vertex(first, "first", ordinal, vertices);
+    record.last_vertex = edge_end_vertex(last, "last", ordinal, vertices);
     return record;
 }
 
