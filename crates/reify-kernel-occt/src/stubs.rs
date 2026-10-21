@@ -738,6 +738,12 @@ mod tests {
         {
             failures.push(e);
         }
+        if let Err(e) = check_operation_failed(
+            kernel.tessellate_with_topology(GeometryHandleId(1), 0.1),
+            "tessellate_with_topology",
+        ) {
+            failures.push(e);
+        }
 
         if let Err(e) =
             check_query_failed(kernel.extract_edges(GeometryHandleId(1)), "extract_edges")
@@ -1004,6 +1010,23 @@ mod tests {
         if let Err(e) = check_query_failed(
             handle.extract_vertices(GeometryHandleId(1)),
             "extract_vertices",
+        ) {
+            failures.push(e);
+        }
+
+        assert_no_check_failures(failures);
+    }
+
+    /// `OcctKernelHandle`'s *inherent* `tessellate_with_topology`, which a
+    /// direct call resolves to; the trait path keeps the trait default.
+    #[test]
+    fn stub_handle_tessellate_with_topology_returns_not_available_error() {
+        let handle = OcctKernelHandle::spawn();
+        let mut failures = Vec::new();
+
+        if let Err(e) = check_operation_failed(
+            handle.tessellate_with_topology(GeometryHandleId(1), 0.1),
+            "tessellate_with_topology",
         ) {
             failures.push(e);
         }
