@@ -22,7 +22,8 @@
 //!
 //! Recognised:
 //! - Last op = [`GeometryOp::Extrude`] / [`GeometryOp::ExtrudeSymmetric`]
-//!   → [`SweptKind::Extrude`] (axis = +Z, length = `distance`).
+//!   → [`SweptKind::Extrude`] (axis = +Z, length = `distance`, span =
+//!   [`ExtrudeSpan::OneSided`] / [`ExtrudeSpan::Symmetric`]).
 //! - Last op = [`GeometryOp::Revolve`] with non-degenerate axis and angle
 //!   → [`SweptKind::Revolve`].
 //! - Last op = [`GeometryOp::Sweep`] whose `path` handle resolves to a
@@ -87,6 +88,17 @@ const PROFILE_ARC_OVERSAMPLE: usize = 16;
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
+/// Where an extruded prism sits along its axis relative to the profile plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtrudeSpan {
+    /// Spans `[0, length]` along `axis` from the profile plane
+    /// ([`GeometryOp::Extrude`]).
+    OneSided,
+    /// Spans `[-length/2, length/2]` along `axis`, centred on the profile
+    /// plane ([`GeometryOp::ExtrudeSymmetric`], per its reify-ir contract).
+    Symmetric,
+}
+
 /// Recognised swept-body kinds produced by [`classify_swept_body`].
 ///
 /// `#[non_exhaustive]` so Phase B (axial-finishing recognition, PRD task #14)
@@ -98,11 +110,9 @@ const PROFILE_ARC_OVERSAMPLE: usize = 16;
 pub enum SweptKind {
     /// Linear sweep along a constant axis.
     ///
-    /// Produced by [`GeometryOp::Extrude`] and [`GeometryOp::ExtrudeSymmetric`]
-    /// — both extrude along +Z by `distance` (the symmetric variant centres the
-    /// resulting prism around the profile's plane, but the swept axis and
-    /// total length are identical to the asymmetric form for classification
-    /// purposes).
+    /// Produced by [`GeometryOp::Extrude`] and [`GeometryOp::ExtrudeSymmetric`].
+    /// Both share the +Z axis and the `distance` length; they differ in where
+    /// the prism sits relative to the profile plane, which `span` records.
     Extrude {
         /// Unit-length sweep axis in the realization frame. Currently always
         /// `[0.0, 0.0, 1.0]` because both source ops fix +Z; left as an
@@ -113,6 +123,8 @@ pub enum SweptKind {
         /// Total swept length, dimension-tagged as `Type::length()`. Cloned
         /// directly from the source op's `distance` field.
         length: Value,
+        /// Where the prism sits along `axis` relative to the profile plane.
+        span: ExtrudeSpan,
         /// Handle of the 2-D profile op the sweep extrudes. Captured from the
         /// source [`GeometryOp::Extrude`] / [`GeometryOp::ExtrudeSymmetric`]
         /// `profile` field so the cross-section producer
@@ -249,10 +261,16 @@ pub fn classify_swept_body(ops: &[GeometryOp], handles: &[GeometryHandleId]) -> 
         "classify_swept_body: ops and handles must be parallel arrays of equal length"
     );
     match ops.last()? {
-        GeometryOp::Extrude { profile, distance }
-        | GeometryOp::ExtrudeSymmetric { profile, distance } => Some(SweptKind::Extrude {
+        GeometryOp::Extrude { profile, distance } => Some(SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: distance.clone(),
+            span: ExtrudeSpan::OneSided,
+            profile: *profile,
+        }),
+        GeometryOp::ExtrudeSymmetric { profile, distance } => Some(SweptKind::Extrude {
+            axis: [0.0, 0.0, 1.0],
+            length: distance.clone(),
+            span: ExtrudeSpan::Symmetric,
             profile: *profile,
         }),
         GeometryOp::Revolve {
@@ -833,6 +851,7 @@ mod tests {
         let kind = SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: Value::length(FIXTURE_EXTRUDE_DISTANCE),
+            span: ExtrudeSpan::OneSided,
             profile: FIXTURE_PROFILE_HANDLE,
         };
         (ops, handles, kind)
@@ -1540,6 +1559,7 @@ mod tests {
         let kind = SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: Value::length(0.01),
+            span: ExtrudeSpan::OneSided,
             profile: GeometryHandleId(0),
         };
         let result = swept_kind_to_sweep_params(&kind, &[], &[]);
@@ -1748,6 +1768,7 @@ mod tests {
         let kind = SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: Value::length(0.01),
+            span: ExtrudeSpan::OneSided,
             profile: GeometryHandleId(0),
         };
         table.record(GeometryHandleId(7), kind.clone());
@@ -1783,6 +1804,7 @@ mod tests {
             SweptKind::Extrude {
                 axis: [0.0, 0.0, 1.0],
                 length: Value::length(0.005),
+                span: ExtrudeSpan::OneSided,
                 profile: GeometryHandleId(0),
             },
         );
@@ -1800,6 +1822,7 @@ mod tests {
         let first = SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: Value::length(0.005),
+            span: ExtrudeSpan::OneSided,
             profile: GeometryHandleId(0),
         };
         let second = SweptKind::Revolve {
@@ -1890,6 +1913,7 @@ mod tests {
         let kind = SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: Value::length(FIXTURE_EXTRUDE_DISTANCE),
+            span: ExtrudeSpan::OneSided,
             profile: GeometryHandleId(99),
         };
         assert_eq!(
@@ -2363,6 +2387,7 @@ mod tests {
         let kind = SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: Value::length(FIXTURE_EXTRUDE_DISTANCE),
+            span: ExtrudeSpan::OneSided,
             profile: GeometryHandleId(99),
         };
         let result = build_fixture_mesh(&kind, &ops, &handles);

@@ -41,6 +41,7 @@
         crate::sweep_classifier::SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: Value::length(0.01),
+            span: crate::sweep_classifier::ExtrudeSpan::OneSided,
             profile: GeometryHandleId(0),
         }
     }
@@ -284,6 +285,7 @@
         let kind = crate::sweep_classifier::SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: reify_ir::Value::length(0.01),
+            span: crate::sweep_classifier::ExtrudeSpan::OneSided,
             profile: profile_handle,
         };
 
