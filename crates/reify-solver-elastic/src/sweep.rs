@@ -638,6 +638,22 @@ mod tests {
     }
 
     #[test]
+    fn sweep_rejects_non_finite_start_offset() {
+        for start_offset in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let params = SweepParams::Extrude {
+                axis: [0.0, 0.0, 1.0],
+                length: 1.0,
+                start_offset,
+            };
+            let r = sweep_2d_mesh_to_3d(&unit_triangle(), &params, 1);
+            assert!(
+                matches!(r, Err(SweepError::NonFiniteStartOffset)),
+                "start_offset {start_offset}: got {r:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sweep_rejects_revolve_zero_axis_dir() {
         // (g) Revolve zero axis_dir → DegenerateAxis
         let params = SweepParams::Revolve {
@@ -823,6 +839,58 @@ mod tests {
                 assert_eq!(&indices[12..18], &[6_u32, 7, 8, 9, 10, 11]);
             }
             other => panic!("expected Wedge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extrude_start_offset_places_first_layer_along_unit_axis() {
+        struct Case {
+            name: &'static str,
+            params: SweepParams,
+            per_layer_shift: [[f32; 3]; 3],
+        }
+        let cases = [
+            Case {
+                name: "non-unit +Z axis",
+                params: SweepParams::Extrude {
+                    axis: [0.0, 0.0, 2.0],
+                    length: 1.0,
+                    start_offset: -0.5,
+                },
+                per_layer_shift: [[0.0, 0.0, -0.5], [0.0, 0.0, 0.0], [0.0, 0.0, 0.5]],
+            },
+            Case {
+                name: "+X axis",
+                params: SweepParams::Extrude {
+                    axis: [1.0, 0.0, 0.0],
+                    length: 2.0,
+                    start_offset: -1.0,
+                },
+                per_layer_shift: [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            },
+        ];
+        let mesh2d = unit_triangle();
+        let Mesh2d::Triangle { vertices: base, .. } = &mesh2d else {
+            unreachable!("unit_triangle is a Triangle mesh");
+        };
+        let n_base = base.len() / 2;
+        let eps = 1e-6_f32;
+        for case in &cases {
+            let mesh = sweep_2d_mesh_to_3d(&mesh2d, &case.params, 2)
+                .unwrap_or_else(|e| panic!("{}: sweep failed: {e:?}", case.name));
+            for (layer, shift) in case.per_layer_shift.iter().enumerate() {
+                for i in 0..n_base {
+                    let expected = [base[i * 2] + shift[0], base[i * 2 + 1] + shift[1], shift[2]];
+                    for (coord, want) in expected.iter().enumerate() {
+                        let got = mesh.vertices[(layer * n_base + i) * 3 + coord];
+                        assert!(
+                            (got - want).abs() < eps,
+                            "{}: layer {layer} node {i} coord {coord}: got {got}, want {want}",
+                            case.name
+                        );
+                    }
+                }
+            }
         }
     }
 

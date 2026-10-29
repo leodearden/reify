@@ -1555,7 +1555,7 @@ mod tests {
     // ── Steps 15-20: swept_kind_to_sweep_params ───────────────────────────
 
     #[test]
-    fn swept_kind_to_sweep_params_extrude_converts_with_axis_z_and_length() {
+    fn swept_kind_to_sweep_params_one_sided_extrude_starts_at_profile_plane() {
         let kind = SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: Value::length(0.01),
@@ -1564,11 +1564,43 @@ mod tests {
         };
         let result = swept_kind_to_sweep_params(&kind, &[], &[]);
         match result {
-            Some(reify_solver_elastic::SweepParams::Extrude { axis, length }) => {
+            Some(reify_solver_elastic::SweepParams::Extrude {
+                axis,
+                length,
+                start_offset,
+            }) => {
                 assert_eq!(axis, [0.0, 0.0, 1.0], "axis must be forwarded verbatim");
                 assert!(
                     (length - 0.01).abs() < 1e-12,
                     "length must be 0.01; got {length}"
+                );
+                assert_eq!(
+                    start_offset, 0.0,
+                    "a one-sided extrude's first layer sits on the profile plane"
+                );
+            }
+            other => panic!("expected Some(SweepParams::Extrude {{ ... }}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn swept_kind_to_sweep_params_symmetric_extrude_starts_half_length_below_profile_plane() {
+        let kind = SweptKind::Extrude {
+            axis: [0.0, 0.0, 1.0],
+            length: Value::length(0.01),
+            span: ExtrudeSpan::Symmetric,
+            profile: GeometryHandleId(0),
+        };
+        match swept_kind_to_sweep_params(&kind, &[], &[]) {
+            Some(reify_solver_elastic::SweepParams::Extrude {
+                length,
+                start_offset,
+                ..
+            }) => {
+                assert_eq!(length, 0.01, "length must be the full extrude distance");
+                assert_eq!(
+                    start_offset, -0.005,
+                    "a symmetric extrude's first layer sits length/2 below the profile plane"
                 );
             }
             other => panic!("expected Some(SweepParams::Extrude {{ ... }}), got {other:?}"),
