@@ -879,6 +879,7 @@ mod tests {
             Some(SweptKind::Extrude {
                 axis: [0.0, 0.0, 1.0],
                 length: Value::length(0.01),
+                span: ExtrudeSpan::OneSided,
                 profile: GeometryHandleId(0),
             }),
             "single Extrude op must classify as SweptKind::Extrude with axis=+Z"
@@ -886,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_swept_body_extrude_symmetric_classifies_as_extrude() {
+    fn classify_swept_body_extrude_symmetric_classifies_as_symmetric_span() {
         let ops = vec![GeometryOp::ExtrudeSymmetric {
             profile: GeometryHandleId(0),
             distance: Value::length(0.01),
@@ -897,9 +898,11 @@ mod tests {
             Some(SweptKind::Extrude {
                 axis: [0.0, 0.0, 1.0],
                 length: Value::length(0.01),
+                span: ExtrudeSpan::Symmetric,
                 profile: GeometryHandleId(0),
             }),
-            "single ExtrudeSymmetric op must classify as SweptKind::Extrude with axis=+Z"
+            "ExtrudeSymmetric must not classify as a one-sided extrude: its body is \
+             centred on the profile plane"
         );
     }
 
@@ -921,6 +924,7 @@ mod tests {
             Some(SweptKind::Extrude {
                 axis: [0.0, 0.0, 1.0],
                 length: Value::length(0.01),
+                span: ExtrudeSpan::OneSided,
                 profile: GeometryHandleId(7),
             }),
             "Extrude must capture its source op's profile handle for the producer"
