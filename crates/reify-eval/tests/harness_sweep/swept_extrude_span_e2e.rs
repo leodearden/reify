@@ -90,18 +90,32 @@ fn swept_mesh_fills_realized_extrude_body() {
         return;
     }
 
-    let cases: [(&str, fn(GeometryHandleId) -> GeometryOp); 2] = [
-        ("Extrude", |profile| GeometryOp::Extrude {
-            profile,
-            distance: Value::length(DISTANCE_M),
-        }),
-        ("ExtrudeSymmetric", |profile| GeometryOp::ExtrudeSymmetric {
-            profile,
-            distance: Value::length(DISTANCE_M),
-        }),
+    struct Case {
+        name: &'static str,
+        extrude_of: fn(GeometryHandleId) -> GeometryOp,
+    }
+    let cases = [
+        Case {
+            name: "Extrude",
+            extrude_of: |profile| GeometryOp::Extrude {
+                profile,
+                distance: Value::length(DISTANCE_M),
+            },
+        },
+        Case {
+            name: "ExtrudeSymmetric",
+            extrude_of: |profile| GeometryOp::ExtrudeSymmetric {
+                profile,
+                distance: Value::length(DISTANCE_M),
+            },
+        },
     ];
 
-    for (case, make_extrude) in cases {
+    for Case {
+        name: case,
+        extrude_of,
+    } in cases
+    {
         let mut kernel = OcctKernel::new();
         let rect_op = GeometryOp::RectangleProfile {
             width: Value::length(0.04),
@@ -110,7 +124,7 @@ fn swept_mesh_fills_realized_extrude_body() {
         let rect = kernel
             .execute(&rect_op)
             .unwrap_or_else(|e| panic!("{case}: RectangleProfile should execute: {e:?}"));
-        let extrude_op = make_extrude(rect.id);
+        let extrude_op = extrude_of(rect.id);
         let body = kernel
             .execute(&extrude_op)
             .unwrap_or_else(|e| panic!("{case}: extrude should execute: {e:?}"));

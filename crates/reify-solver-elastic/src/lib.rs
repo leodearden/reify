@@ -323,7 +323,7 @@
 //! };
 //! let swept = sweep_2d_mesh_to_3d(
 //!     &base2d,
-//!     &SweepParams::Extrude { axis: [0.0_f64, 0.0, 1.0], length: 1.0_f64 },
+//!     &SweepParams::Extrude { axis: [0.0_f64, 0.0, 1.0], length: 1.0_f64, start_offset: 0.0 },
 //!     1,
 //! ).unwrap();
 //! assert_eq!(swept.layers, 1);

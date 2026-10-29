@@ -99,6 +99,21 @@ pub enum ExtrudeSpan {
     Symmetric,
 }
 
+impl ExtrudeSpan {
+    /// Signed distance along the extrude axis from the profile plane to the
+    /// prism's start face, for a prism of total `length`.
+    ///
+    /// `Symmetric` gives `-length / 2.0`: reify-ir documents
+    /// [`GeometryOp::ExtrudeSymmetric`] as a `[0, length]` prism translated by
+    /// `-length / 2` along the axis.
+    pub fn start_offset(self, length: f64) -> f64 {
+        match self {
+            ExtrudeSpan::OneSided => 0.0,
+            ExtrudeSpan::Symmetric => -length / 2.0,
+        }
+    }
+}
+
 /// Recognised swept-body kinds produced by [`classify_swept_body`].
 ///
 /// `#[non_exhaustive]` so Phase B (axial-finishing recognition, PRD task #14)
@@ -365,13 +380,15 @@ pub fn swept_kind_to_sweep_params(
 ) -> Option<reify_solver_elastic::SweepParams> {
     use reify_solver_elastic::SweepParams;
     match kind {
-        // Step-16: Extrude — forward axis verbatim, extract length as f64.
-        SweptKind::Extrude { axis, length, .. } => {
-            length.as_f64().map(|len| SweepParams::Extrude {
-                axis: *axis,
-                length: len,
-            })
-        }
+        // Step-16: Extrude — forward axis verbatim, extract length as f64, and
+        // place layer 0 where the span puts the prism's start.
+        SweptKind::Extrude {
+            axis, length, span, ..
+        } => length.as_f64().map(|len| SweepParams::Extrude {
+            axis: *axis,
+            length: len,
+            start_offset: span.start_offset(len),
+        }),
         // Step-18: Revolve — forward fields; rename angle_rad → angle.
         // SweepParams::Revolve.angle must be > 0 (validate_sweep_inputs rejects
         // angle <= 0.0 with DegenerateMagnitude).  SweptKind::Revolve.angle_rad
