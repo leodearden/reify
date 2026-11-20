@@ -3816,17 +3816,13 @@ mod http_loader {
     ];
 
     /// A `spawn_mock_mcp` responder that answers like the live fused-memory
-    /// server: a `get_task` call (it carries `id`) gets `Null`, a `get_tasks`
-    /// call naming an argument the tool does not declare is refused with the
-    /// server's `unknown_argument` reply rather than ignored, and any other
-    /// `get_tasks` call gets `tasks`.
+    /// server's `get_tasks`: a call naming an argument the tool does not
+    /// declare is refused with the server's `unknown_argument` reply rather
+    /// than ignored, and any other call gets `tasks`.
     fn live_get_tasks_responder(
         tasks: serde_json::Value,
     ) -> impl Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static {
         move |args| {
-            if args.get("id").is_some() {
-                return Some(serde_json::Value::Null);
-            }
             let provided: Vec<&str> = args
                 .as_object()
                 .map(|arguments| arguments.keys().map(String::as_str).collect())
@@ -4086,7 +4082,8 @@ mod http_loader {
         assert_ne!(
             out.status.code(),
             Some(125),
-            "oversized corpus must NOT overflow (exit 125 = ureq cap hit); stderr:\n{stderr}"
+            "oversized corpus must NOT overflow (exit 125 = the loader refused the corpus: \
+             the ureq cap, or a get_tasks refusal); see stderr:\n{stderr}"
         );
         assert_eq!(
             out.status.code(),
