@@ -181,7 +181,7 @@ mod tests {
 
     use super::super::design::*;
     use super::super::reference::Reference;
-    use super::surely_charged;
+    use super::charged;
 
     /// Root scope "r": a call "m0" whose term reads its sibling cell "m1",
     /// with two sites of one child each; a cell "m2" reading the call; a
@@ -210,17 +210,19 @@ mod tests {
         ])
     }
 
-    /// The paths a fresh reference resolves answering `demanded`, and how
-    /// many of them are surely charged.
-    fn charged(demanded: &[ModelPath]) -> (usize, usize) {
-        let mut reference = Reference::new(design());
+    /// The least and the most resolutions a correct core charges answering
+    /// `demanded` on `design`, from a fresh reference answering it in order.
+    fn bounds_on(design: Inputs, demanded: &[ModelPath]) -> (usize, usize) {
+        let mut reference = Reference::new(design);
         for path in demanded {
             reference.answer(path).expect("the design is valid");
         }
-        (
-            reference.paths_resolved(),
-            surely_charged(&reference, demanded),
-        )
+        let charged = charged(&reference, demanded);
+        (charged.least, charged.most)
+    }
+
+    fn bounds(demanded: &[ModelPath]) -> (usize, usize) {
+        bounds_on(design(), demanded)
     }
 
     fn at(steps: impl IntoIterator<Item = Step>) -> ModelPath {
@@ -231,7 +233,7 @@ mod tests {
     fn a_call_stops_at_its_demanded_child_and_what_it_read_before_is_charged() {
         let child = at([step("m0"), call_step(&[1], None)]);
         assert_eq!(
-            charged(&[child]),
+            bounds(&[child]),
             (4, 4),
             "r, m0, m1 and the child; the second child is never resolved"
         );
@@ -239,12 +241,74 @@ mod tests {
 
     #[test]
     fn a_call_whose_value_is_read_is_charged_with_its_whole_run() {
-        assert_eq!(charged(&[at([step("m2")])]), (6, 6));
+        assert_eq!(bounds(&[at([step("m2")])]), (6, 6));
     }
 
     #[test]
     fn a_cell_reading_a_child_of_a_call_is_charged_with_the_call_up_to_that_child() {
-        assert_eq!(charged(&[at([step("m3")])]), (5, 5));
+        assert_eq!(bounds(&[at([step("m3")])]), (5, 5));
+    }
+
+    #[test]
+    fn a_call_whose_demanded_child_is_declared_last_is_charged_with_every_child() {
+        let second = at([step("m0"), call_step(&[2], None)]);
+        assert_eq!(bounds(&[second]), (5, 5));
+    }
+
+    #[test]
+    fn a_call_reached_through_its_child_and_through_its_value_may_be_resolved_twice() {
+        let child = at([step("m0"), call_step(&[1], None)]);
+        assert_eq!(
+            bounds(&[child, at([step("m2")])]),
+            (6, 7),
+            "the call is dropped at its child if m2 reads it only after that"
+        );
+    }
+
+    /// Root scope "r": a call "c" whose one site [1] declares a call, whose
+    /// own one site [1] declares a plain cell; and a cell "m" reading the
+    /// place `read`.
+    fn a_call_declaring_a_call(read: Bind) -> Inputs {
+        let inner = calls_value([site(&[1], false, 0, cell([]))]);
+        let outer = calls_value([site(&[1], false, 0, call([], input("inner")))]);
+        inputs([
+            (root("r"), declaration(scope("r.m"))),
+            (
+                named("r.m"),
+                members([
+                    (step("c"), call([input("x")], input("outer"))),
+                    (step("m"), cell([read])),
+                ]),
+            ),
+            (named("inner"), inner),
+            (named("outer"), outer),
+            (named("x"), int(1)),
+        ])
+    }
+
+    #[test]
+    fn a_call_child_whose_child_is_demanded_and_whose_value_is_read_may_be_resolved_again() {
+        let inner = call_step(&[1], None);
+        let design = a_call_declaring_a_call(declarer([step("c"), inner.clone()]));
+        let demanded = [at([step("c"), inner.clone(), inner]), at([step("m")])];
+        assert_eq!(
+            bounds_on(design, &demanded),
+            (5, 7),
+            "r, c, its child, that child's child and m; each call may be dropped and \
+             resolved again for m"
+        );
+    }
+
+    #[test]
+    fn a_call_child_dropped_with_its_call_is_resolved_again_when_its_call_runs_again() {
+        let inner = call_step(&[1], None);
+        let design = a_call_declaring_a_call(declarer([step("c")]));
+        let demanded = [at([step("c"), inner.clone(), inner]), at([step("m")])];
+        assert_eq!(
+            bounds_on(design, &demanded),
+            (5, 7),
+            "c's second run, for m, declares its child again, which was dropped with it"
+        );
     }
 
     /// Root scope "r": the solve "s" of the int unknown "n", whose one
@@ -274,19 +338,10 @@ mod tests {
 
     #[test]
     fn a_call_in_a_trial_stops_at_the_child_read_and_is_charged_up_to_it() {
-        let s = at([step("s")]);
-        let mut reference = Reference::new(solve_over_a_call_s_child());
-        reference.answer(&s).expect("the design is valid");
         assert_eq!(
-            (reference.paths_resolved(), surely_charged(&reference, &[s])),
+            bounds_on(solve_over_a_call_s_child(), &[at([step("s")])]),
             (6, 6),
             "r and s; in the trial r, c, n and the child read; the second child is never resolved"
         );
-    }
-
-    #[test]
-    fn a_call_whose_demanded_child_is_declared_last_is_charged_with_every_child() {
-        let second = at([step("m0"), call_step(&[2], None)]);
-        assert_eq!(charged(&[second]), (5, 5));
     }
 }
