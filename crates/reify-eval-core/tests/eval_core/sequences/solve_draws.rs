@@ -13,15 +13,24 @@
 //! view deep. The solve reads them only through its view, where its
 //! unknowns are supposed, so the group forms no ring of waits. With cycles
 //! on, at times a constraint reads the solve itself.
+//!
+//! An edit may change, besides a problem, one of two inputs the group holds
+//! for what a stored solve's trials rested on (contract 6), so that each
+//! is reached by construction: the offset the cell over the int unknown
+//! adds, an input a trial reads beside the unknown, and the condition of
+//! the guard "watched" on a flag input, whose member `z` reads the int
+//! unknown: while it reads false, the constraint reading `z` reads absent,
+//! independent of the unknown, so toggling it on makes `z`, a member of
+//! what the trials rested on, come to depend on the unknown.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use reify_eval_core::{Space, Step, StepKey};
 
 use super::design::{
-    Bind, Decl, Key, ModelPath, Part, Val, call, calls_value, cell, collection, constant,
-    declaration, declarer, guard, index, input, int, members, named, passed, problem, scope, site,
-    solve, solved_flag, solved_int, step,
+    Bind, Decl, Inputs, Key, ModelPath, Part, Val, call, calls_value, cell, collection, constant,
+    declaration, declarer, flag, guard, index, input, int, members, named, passed, problem, scope,
+    site, solve, solved_flag, solved_int, step,
 };
 use super::rng::XorShift64Star;
 
@@ -50,6 +59,10 @@ pub struct SolveDraws {
     inputs: BTreeSet<String>,
     /// Each problem input, with the number of constraints its solve binds.
     problems: Vec<(String, u64)>,
+    /// The input holding the offset the cell over the int unknown adds.
+    offset: Option<String>,
+    /// The input holding the condition of the guard `z` reads through.
+    condition: Option<String>,
     /// The path of the group's scope, once drawn.
     scope: Option<ModelPath>,
 }
@@ -65,6 +78,8 @@ impl SolveDraws {
             named: 0,
             inputs: BTreeSet::new(),
             problems: Vec::new(),
+            offset: None,
+            condition: None,
             scope: None,
         }
     }
@@ -120,24 +135,45 @@ impl SolveDraws {
         Some(group.child(step(member)))
     }
 
-    /// Once the group is drawn, at times a change to add to an edit: a new
-    /// value for its problem.
-    pub fn edit(&mut self) -> Option<(Key, Option<Val>)> {
+    /// Once the group is drawn, at times a change to add to an edit of
+    /// `current`: a new value for its problem, its offset one more or one
+    /// less, or its condition toggled; none for an input `current`, made
+    /// before an edit drew the group, does not hold.
+    pub fn edit(&mut self, current: &Inputs) -> Option<(Key, Option<Val>)> {
         if self.problems.is_empty() || !self.rng.chance(1, 3) {
             return None;
         }
-        let (name, constraints) = self.rng.choose(&self.problems).clone();
-        Some((named(&name), Some(self.problem_value(constraints))))
+        match self.rng.below(3) {
+            0 => {
+                let (name, constraints) = self.rng.choose(&self.problems).clone();
+                Some((named(&name), Some(self.problem_value(constraints))))
+            }
+            1 => {
+                let key = named(self.offset.as_ref()?);
+                let Some(Val::Int(offset)) = current.get(&key) else {
+                    return None;
+                };
+                let changed = offset + if self.rng.chance(1, 2) { 1 } else { -1 };
+                Some((key, Some(int(changed))))
+            }
+            _ => {
+                let key = named(self.condition.as_ref()?);
+                let Some(Val::Bool(condition)) = current.get(&key) else {
+                    return None;
+                };
+                Some((key, Some(flag(!condition))))
+            }
+        }
     }
 
     /// Puts into `group` the nodes a solve group's trials read, over its int
     /// unknown at `n` and its flag unknown at `f`. Returns the reads of
     /// them the constraints before the last make (the member of a guard on
-    /// f, an element of a collection counting n and, with calls on, a cell
-    /// over n that most candidates hold), and the last constraint's: a node
-    /// over n that the smallest candidates fail (a call, or, with calls
-    /// off, the cell), so that a trial that fails there has read the
-    /// others, and so has the next.
+    /// f, an element of a collection counting n, the cell `z` and, with
+    /// calls on, a cell over n that most candidates hold), and the last
+    /// constraint's: a node over n that the smallest candidates fail (a
+    /// call, or, with calls off, the cell), so that a trial that fails
+    /// there has read the others, and so has the next.
     fn trial_nodes(
         &mut self,
         n: &Step,
@@ -163,20 +199,55 @@ impl SolveDraws {
         let mut reads = vec![
             declarer([guarded, step("m0")]),
             declarer([list, index(at_index)]),
+            self.watching(n, group, needed),
         ];
         let (over_n, cell_over_n) = (step("cell"), declarer([step("cell")]));
-        let over = |offset| cell([declarer([n.clone()]), constant(int(offset))]);
         if !self.call {
-            group.insert(over_n, over(self.small_from(-4)));
+            let over = self.cell_over(n, -4, needed);
+            group.insert(over_n, over);
             return (reads, cell_over_n);
         }
-        group.insert(over_n, over(self.small_from(-1)));
+        let over = self.cell_over(n, -1, needed);
+        group.insert(over_n, over);
         reads.push(cell_over_n);
         let offset = self.small_from(-4);
         let sites = calls_value([site(&[1], false, offset, cell([]))]);
         let sites = self.input("pk", sites, needed);
         group.insert(step("call"), call([declarer([n.clone()])], input(&sites)));
         (reads, declarer([step("call")]))
+    }
+
+    /// The cell over the int unknown at `n`, adding to it an offset input
+    /// of one of the four ints from `least` up.
+    fn cell_over(&mut self, n: &Step, least: i64, needed: &mut Vec<(Key, Val)>) -> Decl {
+        let offset = self.small_from(least);
+        let name = self.input("pc", int(offset), needed);
+        self.offset = Some(name.clone());
+        cell([declarer([n.clone()]), input(&name)])
+    }
+
+    /// Puts into `group` the guard "watched" on a condition input that
+    /// reads false, whose member z adds to the int unknown at `n`, which the
+    /// guard passes it, one of the four ints from zero up: while the
+    /// condition reads false, z is absent and reads no unknown. Returns the
+    /// read of z.
+    fn watching(
+        &mut self,
+        n: &Step,
+        group: &mut BTreeMap<Step, Decl>,
+        needed: &mut Vec<(Key, Val)>,
+    ) -> Bind {
+        let watched = step("watched");
+        let condition = self.input("pw", flag(false), needed);
+        let z = cell([passed("n", []), constant(int(self.small_from(0)))]);
+        let held = self.input("pv", members([(step("z"), z)]), needed);
+        let mut guarded = guard(input(&condition), &held);
+        guarded
+            .bindings
+            .insert(String::from("n"), declarer([n.clone()]));
+        group.insert(watched.clone(), guarded);
+        self.condition = Some(condition);
+        declarer([watched, step("z")])
     }
 
     /// A problem of two to four candidates for a group's int and flag

@@ -22,3 +22,4 @@ mod seen;
 mod session;
 mod shrink;
 mod solve_draws;
+mod trials_rested_on;

@@ -117,8 +117,8 @@ shapes! {
     /// the snapshot edited from depends on a substituted place in the
     /// later trials.
     RestedOnMemberCameToDepend,
-    /// A solve answered to the first request on its snapshot at no Solve
-    /// body run: found in the store.
+    /// A solve answered with no Solve body started since a request was
+    /// first opened on its snapshot: found in the store.
     SolveFoundInStore,
 }
 

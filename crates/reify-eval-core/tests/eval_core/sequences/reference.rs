@@ -161,6 +161,14 @@ impl Trial {
         &self.demand
     }
 
+    /// The places the trial's view substitutes.
+    pub fn supposed(&self) -> impl Iterator<Item = &ModelPath> {
+        self.reference
+            .supposition
+            .iter()
+            .flat_map(|supposition| supposition.supposed.keys())
+    }
+
     /// Each path the trial answered, with its answer.
     pub fn answers(&self) -> impl Iterator<Item = (&ModelPath, &Expected)> {
         self.reference
@@ -199,6 +207,10 @@ pub struct Reference {
     run_children: BTreeMap<ModelPath, Vec<Step>>,
     /// What each node's work reached, in order.
     reached: BTreeMap<ModelPath, Vec<Reached>>,
+    /// The snapshot inputs each node's reads named.
+    inputs_read: BTreeMap<ModelPath, BTreeSet<Key>>,
+    /// The declarers each node's passed bindings were read through.
+    read_through: BTreeMap<ModelPath, BTreeSet<ModelPath>>,
     work_outs: usize,
     /// What this reference supposes, if it is a trial.
     supposition: Option<Supposition>,
@@ -223,6 +235,8 @@ impl Reference {
             deferred: BTreeMap::new(),
             run_children: BTreeMap::new(),
             reached: BTreeMap::new(),
+            inputs_read: BTreeMap::new(),
+            read_through: BTreeMap::new(),
             work_outs: 0,
             supposition,
             trials: BTreeMap::new(),
@@ -373,6 +387,17 @@ impl Reference {
         self.reached.entry(node.clone()).or_default().push(reached);
     }
 
+    /// The snapshot inputs the reads of the node at `node` named.
+    pub fn inputs_read_by(&self, node: &ModelPath) -> impl Iterator<Item = &Key> {
+        self.inputs_read.get(node).into_iter().flatten()
+    }
+
+    /// The declarers the passed bindings the node at `node` read were read
+    /// through.
+    pub fn read_through_by(&self, node: &ModelPath) -> impl Iterator<Item = &ModelPath> {
+        self.read_through.get(node).into_iter().flatten()
+    }
+
     /// Whether the reference has worked out the declaration of `path`,
     /// resolving it.
     pub fn resolved(&self, path: &ModelPath) -> bool {
@@ -521,7 +546,8 @@ impl Reference {
         }
     }
 
-    fn input(&self, key: &Key) -> Expect {
+    /// What the snapshot input at `key` reads.
+    pub fn input(&self, key: &Key) -> Expect {
         self.inputs
             .get(key)
             .map_or(Expect::Absent, |value| Expect::Value(out_of(value)))
@@ -555,7 +581,13 @@ impl Reference {
             let declarer = node.parent().map(|(declarer, _)| declarer);
             match (decl.bindings.get(&name).cloned(), declarer) {
                 (Some(Bind::Input(input)), _) if steps.is_empty() => {
-                    return Ok(Target::Settled(self.input(&Key::Named(input))));
+                    let key = Key::Named(input);
+                    let read = self.input(&key);
+                    self.inputs_read
+                        .entry(reader.clone())
+                        .or_default()
+                        .insert(key);
+                    return Ok(Target::Settled(read));
                 }
                 (Some(Bind::Constant(value)), _) if steps.is_empty() => {
                     return Ok(Target::Settled(Expect::Value(out_of(&value))));
@@ -571,6 +603,8 @@ impl Reference {
                     let Declared::Node(declarer_decl) = self.declaration(&declarer)? else {
                         unreachable!("a node's declarer is a node: its value declared it")
                     };
+                    let through = self.read_through.entry(reader.clone()).or_default();
+                    through.insert(declarer.clone());
                     steps = passed.steps.iter().chain(&steps).cloned().collect();
                     name = passed.binding;
                     decl = declarer_decl;
