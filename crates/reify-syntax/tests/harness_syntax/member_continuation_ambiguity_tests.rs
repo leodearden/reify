@@ -754,6 +754,40 @@ fn a_purpose_application_after_a_let_is_its_own_member() {
         parsed.errors
     );
     assert_no_member_continuation_error("purpose application after a let", source);
+
+    let structure = parsed
+        .declarations
+        .iter()
+        .find_map(|d| match d {
+            reify_ast::Declaration::Structure(s) if s.name == "S" => Some(s),
+            _ => None,
+        })
+        .expect("the source lowers to structure S");
+    let [first, second] = structure.members.as_slice() else {
+        panic!(
+            "expected exactly two members, a let and the application; got {:?}",
+            structure.members
+        );
+    };
+    let reify_ast::MemberDecl::Let(let_decl) = first else {
+        panic!("the first member is `let t = 5`; got {first:?}");
+    };
+    assert_eq!(let_decl.name, "t");
+    assert!(
+        matches!(
+            let_decl.value.kind,
+            reify_ast::ExprKind::NumberLiteral { value, .. } if value == 5.0
+        ),
+        "`t`'s value is 5; got {:?}",
+        let_decl.value
+    );
+    assert!(
+        matches!(
+            second,
+            reify_ast::MemberDecl::PurposeApplication(a) if a.name == "robust"
+        ),
+        "the second member is the application of `robust`; got {second:?}"
+    );
 }
 
 /// `keyed_member_block` (grammar.js:1146-1150) is covered but CANNOT host the
