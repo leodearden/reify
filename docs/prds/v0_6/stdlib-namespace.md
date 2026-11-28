@@ -400,6 +400,16 @@ bump the THROUGHPUT-COUNTS sentinel in-diff.
   #12, #14, #2(Error form). Deps: ι; cross-PRD: resolution-unification P2 (θ/ι/κ).
 - **λ — `fix --imports` + corpus migration** *(leaf)*. Modules: reify-cli (or the ε tool's
   surface), examples/, prj/, gui templates. Signal: #13. Deps: ε, κ.
+  *Landed in λ (#5504):* boundary #13 is held by three gates. (1) Strict compile, as
+  `reify check` compiles a file (`reify_test_support::strict_compile`):
+  harness_compilation_surface `examples_smoke::all_examples_parse_and_compile_strict` and
+  `design_trees_smoke::every_design_tree_file_compiles_strict` (prj/ + designs/). (2) The
+  D-9 reuse proof, harness_cli_surface `cli_fix_imports_corpus`: every examples/, prj/ and
+  designs/ file, its std imports stripped, goes through one real `reify fix --imports`
+  and must byte-equal the committed file. Its one hand-header exclusion is
+  `examples/material_appearance_library.ri`: the tool cannot attribute
+  std.materials.appearance, which is reached only through `.appearance.color.r` member
+  access. (3) The GUI New… template opens with `import std.prelude` (D-4).
 
 **N4 — qualified references**
 
@@ -448,6 +458,12 @@ decompose (its β/θ carry the interim-seeding + units-flip-compile-side clauses
    fixtures.
 2. **Migration sweep breadth (λ).** examples/ + prj/ certain; the printer-dogfood
    worktree and any user files outside the repo get the tool, not the sweep. Decide in λ.
+   *Decided in λ (#5504):* swept, with headers committed and gated: examples/, prj/ and
+   designs/. designs/ was added because 9 of its 10 files failed `reify check` under
+   strict. Tool only (`reify fix --imports`): the printer-dogfood worktree and files
+   outside the repo. Not swept: docs/prds/**/fixtures, the tree-sitter-reify fixtures, and
+   tests/prd-gate/fixtures/migration_v0_* (alpha-spine D8). crates/** and gui/test/fixtures
+   were κ's.
 3. **`import std` (bare) under strict.** Disallow with a fix-it pointing at
    `std.prelude`, or alias it to the facade? Suggested: disallow (explicit is the point).
    Decide in κ.
