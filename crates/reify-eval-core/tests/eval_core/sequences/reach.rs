@@ -106,6 +106,20 @@ shapes! {
     TrialChangedGuard,
     /// A collection path whose count differs between two trials of a solve.
     TrialChangedCount,
+    /// An edit after which a solve with the same reads before its view
+    /// rested on a member whose content differs from the one it had in the
+    /// snapshot edited from.
+    RestedOnMemberChanged,
+    /// An edit after which a solve's trials rested on the same members,
+    /// with the same contents, as in the snapshot edited from.
+    RestedOnUnchanged,
+    /// An edit after which a member of what a solve's trials rested on in
+    /// the snapshot edited from depends on a substituted place in the
+    /// later trials.
+    RestedOnMemberCameToDepend,
+    /// A solve answered to the first request on its snapshot at no Solve
+    /// body run: found in the store.
+    SolveFoundInStore,
 }
 
 /// What a run reached.

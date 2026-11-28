@@ -2,7 +2,8 @@
 //! every toy kind registered so far (cells that divide, scopes, guards,
 //! collections, shapes and measures on the toy kernel, and calls whose
 //! runs declare children, on a branch and in a loop, and solves whose
-//! trials read through a view, with the solved parts reading them) in
+//! trials read through a view, with the solved parts reading them, found
+//! again in the store after an edit by what their trials rested on) in
 //! designs that may hold rings of waits and limit settings, with
 //! evaluations that may be given a paths budget, at the gate's fixed
 //! seeds, pass check 1, check 2, the order check and the budget check, and

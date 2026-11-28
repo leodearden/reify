@@ -707,7 +707,7 @@ mod tests {
     use super::super::design::*;
     use super::super::expected::Invalid;
     use super::super::mismatch::Mismatch;
-    use super::super::reach::Shape;
+    use super::super::reach::{Reach, Shape};
     use super::super::seen::Seen;
     use super::{check, toy_core};
     use crate::toy;
@@ -956,6 +956,103 @@ mod tests {
         };
         let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
         assert_eq!(reach.count(Shape::AnsweredWithinBudget), 1, "{reach:?}");
+    }
+
+    /// Root scope "r" holding the solve s of the int unknown n over the
+    /// candidates n = 1 and n = 4, whose one constraint is the cell k: n,
+    /// the cell z and the input "w" added. z adds the member v, 2, of the
+    /// guard g on the input "flag", then n, so it reads n only while "flag"
+    /// reads true; it reads false, and "w" reads -3, so the solve is n = 4.
+    fn solve_resting_on_z_and_w() -> Inputs {
+        let held = members([
+            (
+                step("s"),
+                solve(
+                    input("problem"),
+                    [declarer([step("n")])],
+                    [declarer([step("k")])],
+                ),
+            ),
+            (step("n"), solved_int(declarer([step("s")]), 0)),
+            (
+                step("k"),
+                cell([declarer([step("n")]), declarer([step("z")]), input("w")]),
+            ),
+            (
+                step("z"),
+                cell([declarer([step("g"), step("v")]), declarer([step("n")])]),
+            ),
+            (step("g"), guard(input("flag"), "g.m")),
+        ]);
+        inputs([
+            (root("r"), declaration(scope("r.m"))),
+            (named("r.m"), held),
+            (
+                named("g.m"),
+                members([(step("v"), cell([constant(int(2))]))]),
+            ),
+            (named("flag"), flag(false)),
+            (named("w"), int(-3)),
+            (
+                named("problem"),
+                problem([1, 4].map(|n| vec![Part::Int(n)]), 1),
+            ),
+        ])
+    }
+
+    /// The solve of `solve_resting_on_z_and_w` evaluated, then evaluated
+    /// again on the snapshot `changes` make of it.
+    fn solve_after_edit(changes: Vec<(Key, Option<Val>)>) -> Reach {
+        let case = Case {
+            inputs: solve_resting_on_z_and_w(),
+            events: vec![
+                evaluate(vec![r(&["s"])], None),
+                HostEvent::Edit { from: 0, changes },
+                HostEvent::Evaluate {
+                    on: 1,
+                    paths: vec![r(&["s"]), r(&["n"])],
+                    budget: None,
+                    then: Then::End,
+                },
+            ],
+        };
+        check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"))
+    }
+
+    /// With "w" at 0, k reads another content for the input w, which its
+    /// trials rested on: the solve runs again, and is n = 1.
+    #[test]
+    fn an_edit_to_an_input_a_trial_read_beside_the_unknown_is_counted_as_a_member_changed() {
+        let reach = solve_after_edit(vec![(named("w"), Some(int(0)))]);
+        assert_eq!(reach.count(Shape::RestedOnMemberChanged), 1, "{reach:?}");
+        assert_eq!(reach.count(Shape::RestedOnUnchanged), 0, "{reach:?}");
+        assert_eq!(reach.count(Shape::RestedOnMemberCameToDepend), 0, "{reach:?}");
+        assert_eq!(reach.count(Shape::SolveFoundInStore), 0, "{reach:?}");
+    }
+
+    /// An input nothing reads: the trials rested on the same members, and
+    /// the solve is found in the store.
+    #[test]
+    fn an_edit_outside_what_the_trials_read_is_counted_unchanged_and_found_in_the_store() {
+        let reach = solve_after_edit(vec![(named("unrelated"), Some(int(1)))]);
+        assert_eq!(reach.count(Shape::RestedOnUnchanged), 1, "{reach:?}");
+        assert_eq!(reach.count(Shape::RestedOnMemberChanged), 0, "{reach:?}");
+        assert_eq!(reach.count(Shape::RestedOnMemberCameToDepend), 0, "{reach:?}");
+        assert_eq!(reach.count(Shape::SolveFoundInStore), 1, "{reach:?}");
+    }
+
+    /// With "flag" true, z, a member while it read only the absent v,
+    /// reads n under each trial: the solve runs again, and is n = 1.
+    #[test]
+    fn an_edit_after_which_a_member_reads_the_unknown_is_counted_as_a_member_come_to_depend() {
+        let reach = solve_after_edit(vec![(named("flag"), Some(flag(true)))]);
+        assert_eq!(
+            reach.count(Shape::RestedOnMemberCameToDepend),
+            1,
+            "{reach:?}"
+        );
+        assert_eq!(reach.count(Shape::RestedOnUnchanged), 0, "{reach:?}");
+        assert_eq!(reach.count(Shape::SolveFoundInStore), 0, "{reach:?}");
     }
 
     #[test]
