@@ -5465,6 +5465,14 @@ mod tests {
         )
     }
 
+    /// `supports`, decoded as the trampoline decodes `value_inputs[5]`.
+    fn decoded_supports(
+        supports: &Value,
+    ) -> Vec<crate::compute_targets::stdlib_inputs::SupportSpec> {
+        crate::compute_targets::stdlib_inputs::decode_supports(supports)
+            .expect("these supports decode")
+    }
+
     // ── task 4091: realized-VolumeMesh consumption test scaffolding ───────────
     //
     // Shared helpers reused by the step-1/3/5/7/9 tests below. They hand-build a
@@ -6932,7 +6940,8 @@ mod tests {
         // ── (1) Pure mapping: targets → clamp / load node sets ────────────────
         // Returns (clamp_nodes, load_nodes, diagnostics); a present target maps to
         // Some(sorted node set), an absent target to None.
-        let (clamp, load, diags) = loads_supports_to_bc_node_sets(&handle, &loads, &supports);
+        let (clamp, load, diags) =
+            loads_supports_to_bc_node_sets(&handle, &loads, &decoded_supports(&supports));
         assert_eq!(
             clamp,
             Some(x_max_face.clone()),
@@ -6945,12 +6954,18 @@ mod tests {
         );
         assert!(diags.is_empty(), "a fully-matched target set emits no diagnostics, got {diags:?}");
 
-        // ── (2) No `target` → (None, None): trampoline keeps the coordinate BC ─
+        // ── (2) No resolved `target` → (None, None): trampoline keeps the coordinate BC ─
         let supports_no_target = shell9_make_supports();
         let loads_no_target = shell9_make_point_loads(1000.0);
-        let (c0, l0, d0) =
-            loads_supports_to_bc_node_sets(&handle, &loads_no_target, &supports_no_target);
-        assert_eq!(c0, None, "a support with no target must yield None (coordinate fallback)");
+        let (c0, l0, d0) = loads_supports_to_bc_node_sets(
+            &handle,
+            &loads_no_target,
+            &decoded_supports(&supports_no_target),
+        );
+        assert_eq!(
+            c0, None,
+            "a support with no resolved target must yield None (coordinate fallback)"
+        );
         assert_eq!(l0, None, "a load with no target must yield None (coordinate fallback)");
         assert!(d0.is_empty(), "no-target loads/supports emit no diagnostics, got {d0:?}");
 
@@ -7129,7 +7144,8 @@ mod tests {
         let supports = supports_with_targets(&[("FixedSupport", 201), ("FixedSupport", 202)]);
         let loads = shell9_make_point_loads(1000.0); // no target → None
 
-        let (clamp, load, diags) = loads_supports_to_bc_node_sets(&handle, &loads, &supports);
+        let (clamp, load, diags) =
+            loads_supports_to_bc_node_sets(&handle, &loads, &decoded_supports(&supports));
 
         let mut expected: Vec<u32> = x_min_face.iter().chain(x_max_face.iter()).copied().collect();
         expected.sort_unstable();
@@ -7150,7 +7166,8 @@ mod tests {
             ("FixedSupport", 202),
             ("FixedSupport", 201),
         ]);
-        let (clamp3, _, diags3) = loads_supports_to_bc_node_sets(&handle, &loads, &supports3);
+        let (clamp3, _, diags3) =
+            loads_supports_to_bc_node_sets(&handle, &loads, &decoded_supports(&supports3));
         assert_eq!(
             clamp3, clamp,
             "a third support must ADD a face (or be a no-op on an already-covered \
@@ -7178,7 +7195,8 @@ mod tests {
         let supports = supports_with_targets(&[("PinnedSupport", 999)]);
         let loads = shell9_make_point_loads(1000.0); // no target → no diagnostic
 
-        let (clamp, _, diags) = loads_supports_to_bc_node_sets(&handle, &loads, &supports);
+        let (clamp, _, diags) =
+            loads_supports_to_bc_node_sets(&handle, &loads, &decoded_supports(&supports));
 
         assert_eq!(
             clamp,
@@ -7206,6 +7224,21 @@ mod tests {
             "the SelectorNoMatch diagnostic must not mislabel a PinnedSupport as a \
              FixedSupport, got: {message}",
         );
+    }
+
+    /// S15 γ T8 (task 8683), the tet half: a solid tet body clamps every DOF
+    /// of a pinned face, exactly as of a fixed one (the documented
+    /// `PinnedOnTetEquivalentToFixed`), now read through decoded supports.
+    #[test]
+    fn pinned_and_fixed_supports_clamp_the_same_resolved_nodes() {
+        let (handle, x_min_face, _) = task6663_two_face_handle();
+        let loads = shell9_make_point_loads(1000.0);
+        let clamp_of = |kind: &str| {
+            let supports = supports_with_targets(&[(kind, 201)]);
+            loads_supports_to_bc_node_sets(&handle, &loads, &decoded_supports(&supports)).0
+        };
+        assert_eq!(clamp_of("FixedSupport"), Some(x_min_face));
+        assert_eq!(clamp_of("PinnedSupport"), clamp_of("FixedSupport"));
     }
 
     // ── task 4092: present-but-empty target → SelectorNoMatch (step-15 RED) ────
@@ -11262,7 +11295,12 @@ mod tests {
     fn any_support_targets_reads_a_typed_named_target() {
         use reify_test_support::selector_fixtures::named_leaf_selector;
         use reify_core::ty::SelectorKind;
-        let naming = |kind, name| vec![fixed_support_with_span(named_leaf_selector(kind, name), None)];
+        let naming = |kind, name| {
+            decoded_supports(&Value::List(vec![fixed_support_with_span(
+                named_leaf_selector(kind, name),
+                None,
+            )]))
+        };
 
         for kind in [SelectorKind::Face, SelectorKind::Edge, SelectorKind::Vertex] {
             assert!(
@@ -11276,13 +11314,16 @@ mod tests {
         );
     }
 
+    /// A bare String target is the retired form (D8): never read as a face,
+    /// it is a malformed target.
     #[test]
-    fn any_support_targets_ignores_a_bare_string_target() {
-        let supports = vec![fixed_support_with_span(Value::String("root".into()), None)];
-        assert!(
-            !any_support_targets(&supports, "root"),
-            "a bare String target is the retired form and must not be read (D8)"
-        );
+    fn a_bare_string_support_target_is_a_wrong_shape() {
+        let supports = Value::List(vec![fixed_support_with_span(
+            Value::String("root".into()),
+            None,
+        )]);
+        let decoded = crate::compute_targets::stdlib_inputs::decode_supports(&supports);
+        assert!(is_wrong_shape(&decoded), "{decoded:?}");
     }
 
     #[test]
@@ -12850,16 +12891,13 @@ mod tests {
         assert_gate_does_not_reject(value_inputs);
     }
 
-    /// Sibling to `..._malformed_options_field`: `supports` ([5]) is also
-    /// outside the gate (see the "Scope" comment above `gate_or_fail!`). A
-    /// `FixedSupport` with a malformed `target` field (`Value::Real`, not
-    /// the `Value::Selector`/`Value::List` that `any_support_targets` /
-    /// `target_node_set` each pattern-match on) fails both matches and
-    /// falls through to the same untargeted-support path already exercised
-    /// by every other test's no-target `shell9_make_supports()` baseline —
-    /// not a panic, and not a gate rejection.
+    /// `supports` ([5]) runs through the gate (PRD
+    /// `trampoline-decode-and-result-build.md` D1): a `FixedSupport` whose
+    /// `target` is a `Value::Real`, neither a selector nor a resolved handle
+    /// list, fails as one coded Error naming that field, never falling
+    /// through to an untargeted support.
     #[test]
-    fn validate_all_inputs_gate_does_not_panic_on_malformed_supports_field() {
+    fn validate_all_inputs_gate_fails_a_malformed_supports_field() {
         let malformed_support_fields: PersistentMap<String, Value> =
             [("target".to_string(), Value::Real(1.0))] // malformed: must be Value::Selector/List
                 .into_iter()
@@ -12874,7 +12912,42 @@ mod tests {
         ))]);
         let mut value_inputs = shell9_valid_inputs();
         value_inputs[5] = malformed_supports;
-        assert_gate_does_not_reject(value_inputs);
+        crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error(
+            &solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            ),
+            DiagnosticCode::ComputeInputMalformed,
+            "FixedSupport.target",
+        );
+    }
+
+    /// S15 γ T8 (task 8683): a support kind the solver does not know is
+    /// refused naming it and the trait, never clamped as a `FixedSupport`.
+    #[test]
+    fn elastic_fails_an_unknown_support_type_name_as_unknown_variant() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, named_target,
+        };
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[5] = Value::List(vec![crate::compute_targets::structure(
+            "RollerSupport",
+            vec![("target", named_target("root"))],
+        )]);
+        assert_one_coded_error(
+            &solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            ),
+            DiagnosticCode::ComputeInputMalformed,
+            "Support: unknown variant \"RollerSupport\"",
+        );
     }
 
     // ── task 4909: RealizedAdaptiveProblem ───────────────────────────────────
