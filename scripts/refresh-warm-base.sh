@@ -16,9 +16,9 @@
 #                            that SHA is an ancestor of refs/heads/main.
 #                            Provenance guard (inv.9): refuses WIP lanes
 #                            (uncommitted tracked changes), mismatched HEADs
-#                            and unlanded commits, and a target whose
-#                            reify-verify-attempt.json tree_oid is not
-#                            SHA^{tree} (built from another tree).
+#                            and unlanded commits, and a target with no
+#                            reify-verify-attempt.json or whose tree_oid is
+#                            not SHA^{tree} (built from another tree).
 #                            Not used by --check-frag.
 #   --check-frag             Read-only defrag check: print verdict token (ok |
 #                            reseed-due) + max per-file extent count to stdout;
@@ -39,8 +39,8 @@
 #   1. Provenance guard (inv.9): refuse if advancing worktree is dirty (uncommitted
 #      tracked changes), --landed-commit <sha> is absent / mismatched vs HEAD,
 #      or <sha> is not an ancestor of refs/heads/main, or the advancing target's
-#      reify-verify-attempt.json records a built tree other than <sha>^{tree}
-#      (compared by tree, not commit; no sidecar = no check, with a [warn]).
+#      reify-verify-attempt.json is missing or records a built tree other than
+#      <sha>^{tree} (compared by tree, not commit).
 #      Fail-closed: no swap on refusal.
 #   2. Symlink-gen staging: build <base_dir>.gen.<N>.partial via
 #      cp -a --reflink=always (fail-closed — P2), rename to <base_dir>.gen.<N>.
@@ -150,9 +150,9 @@ Usage: $(basename "$0") <advancing_target_dir> <base_dir> [OPTIONS]
                              HEAD == SHA and that SHA has landed (is an ancestor
                              of ${LANDED_REF}); refuses WIP lanes (uncommitted
                              tracked changes), head mismatches, unlanded
-                             commits, and a target whose
-                             reify-verify-attempt.json tree_oid is not
-                             SHA^{tree}. Not used by --check-frag.
+                             commits, and a target with no
+                             reify-verify-attempt.json or whose tree_oid is
+                             not SHA^{tree}. Not used by --check-frag.
     --check-frag             Read-only: print "ok N" or "reseed-due N" (extent count).
     --frag-threshold N       Extent threshold for --check-frag (default: 64).
     --rustflags VALUE        RUSTFLAGS stamp written after swap (default: \${RUSTFLAGS:-}).
@@ -294,9 +294,9 @@ BASE_DIR="$(cd "$(dirname "$BASE_DIR")" && pwd)/$(basename "$BASE_DIR")"
 #   5. Refuse if git rev-parse HEAD != the asserted sha (head mismatch)
 #   6. Refuse if $LANDED_REF does not resolve, or the asserted sha is not an
 #      ancestor of it (committed-but-unlanded work)
-#   7. Refuse if <advancing>/reify-verify-attempt.json exists and its tree_oid is
-#      not byte-equal to <sha>^{tree} (target built from another tree); warn and
-#      proceed when it does not exist
+#   7. Refuse if <advancing>/reify-verify-attempt.json does not exist (nothing
+#      records the tree the target was built from), or its tree_oid is not
+#      byte-equal to <sha>^{tree} (target built from another tree)
 _prov_wt="$(dirname "$ADVANCING_DIR")"
 if ! git -C "$_prov_wt" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     err "Provenance guard: <advancing_target_dir> is not inside a git worktree: $ADVANCING_DIR"
@@ -371,6 +371,8 @@ fi
 
 # Guard step 7. The sidecar's writer and schema home is scripts/verify.sh
 # (add_test_passes' attempt-0 stamp); the extractor is that file's own reader.
+# seed-warm-base-initial.sh also writes it, for a cold build it made itself.
+readonly MERGE_GATE_RESTAMP_CMD="DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all"
 _assert_built_tree_is_landed_tree() {
     local wt="$1" advancing="$2" landed="$3"
     local sidecar="$advancing/reify-verify-attempt.json"
@@ -383,10 +385,16 @@ _assert_built_tree_is_landed_tree() {
         exit 1
     fi
     if [ ! -e "$sidecar" ]; then
-        warn "Provenance guard: no build-provenance sidecar at $sidecar"
-        warn "  No merge-role verify stamped this target, so the tree it was built from"
-        warn "  cannot be checked against --landed-commit. Proceeding with the refresh."
-        return 0
+        err "Provenance guard: the advancing target has no build-provenance sidecar (inv.9)."
+        err "  Missing sidecar: $sidecar"
+        err "  --landed-commit: $landed"
+        err "  Worktree:        $wt"
+        err "Nothing records the tree this target was built from. Stamp it by rebuilding"
+        err "at the landed commit with the merge gate:"
+        err "    $MERGE_GATE_RESTAMP_CMD"
+        err "or, for a genuinely cold base, run scripts/seed-warm-base-initial.sh, which"
+        err "stamps its own cold build. Refusing to swap."
+        exit 1
     fi
     built="$(sed -n 's/.*"tree_oid"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$sidecar" 2>/dev/null || true)"
     built="${built%%$'\n'*}"
@@ -399,7 +407,7 @@ _assert_built_tree_is_landed_tree() {
     err "  Worktree:        $wt"
     _err_paths_between_trees "$wt" "$built" "$landed_tree"
     err "Rebuild the target at the landed commit with the merge gate, which re-stamps the sidecar:"
-    err "    DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all"
+    err "    $MERGE_GATE_RESTAMP_CMD"
     err "then re-run this refresh. Refusing to swap."
     exit 1
 }
