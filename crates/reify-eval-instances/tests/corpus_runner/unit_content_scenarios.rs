@@ -3,10 +3,12 @@
 //! parses, except a runnable rejection, and checks that the units the
 //! second output builds are there with the syntax tree as the oracle.
 
-use reify_ast::{Declaration, MemberDecl};
-use reify_core::{DefinitionName, ModulePath, PathName, Severity, SourceSpan};
+use std::collections::HashSet;
+
+use reify_ast::{Expr, FnDef, MemberDecl};
+use reify_core::{DefinitionName, PathName, Severity, SourceSpan};
 use reify_eval_source::{
-    Argument, ArgumentScope, Definition, Member, MemberOrigin, SourceOutput, compile_entry,
+    Argument, ArgumentScope, Definition, Member, MemberOrigin, SourceOutput, UnitId, compile_entry,
 };
 
 use crate::compile_step::entry_file;
@@ -14,6 +16,10 @@ use crate::corpus_tree::{self, LoadedEntry, Problem};
 use crate::expectation::Form;
 use crate::parse_check::first_parse_fault;
 use crate::ready::ready_entries;
+use crate::written_units::{
+    WrittenDefinition, WrittenModule, calls, function_expressions, holds, identifier, is_number,
+    own_expression, subexpressions,
+};
 
 /// The sources the scenarios cover: every entry whose entry file parses,
 /// except a runnable rejection, whose source is expected to fail. The
@@ -92,44 +98,17 @@ fn definitions_of_entry(output: &SourceOutput) -> Vec<&Definition> {
         .collect()
 }
 
-/// A structure or occurrence definition as the entry file writes it.
-struct WrittenDefinition {
-    name: String,
-    members: Vec<MemberDecl>,
-    span: SourceSpan,
-}
-
-/// The structure and occurrence definitions `text` declares, in order.
-fn written_definitions(text: &str) -> Vec<WrittenDefinition> {
-    reify_syntax::parse(text, ModulePath::single("corpus_entry"))
-        .declarations
-        .into_iter()
-        .filter_map(|declaration| match declaration {
-            Declaration::Structure(def) => Some(WrittenDefinition {
-                name: def.name,
-                members: def.members,
-                span: def.span,
-            }),
-            Declaration::Occurrence(def) => Some(WrittenDefinition {
-                name: def.name,
-                members: def.members,
-                span: def.span,
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Whether the written member `decl` has an expression of its own the
 /// output must build a unit for: an unguarded top-level param's default,
 /// let's value or constraint's verdict.
 fn has_own_unit(decl: &MemberDecl) -> bool {
-    match decl {
-        MemberDecl::Param(param) => param.default.is_some() && param.where_clause.is_none(),
+    let unguarded = match decl {
+        MemberDecl::Param(param) => param.where_clause.is_none(),
         MemberDecl::Let(binding) => binding.where_clause.is_none(),
         MemberDecl::Constraint(constraint) => constraint.where_clause.is_none(),
         _ => false,
-    }
+    };
+    unguarded && own_expression(decl).is_some()
 }
 
 /// An argument the oracle expects a member to list.
@@ -275,7 +254,7 @@ fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String>
 fn vacuity_problems(entry: &LoadedEntry, text: &str, output: &SourceOutput) -> Vec<Problem> {
     let listed = definitions_of_entry(output);
     let mut problems = Vec::new();
-    for written in written_definitions(text) {
+    for written in WrittenModule::parse(text).definitions {
         let subject = format!("{} `{}`", entry.id, written.name);
         match listed
             .iter()
@@ -430,7 +409,7 @@ fn scenario_c1() {
         let text = entry_text(entry);
         let mut source_problems = Vec::new();
         let mut oracle_checked = false;
-        for written in written_definitions(text) {
+        for written in WrittenModule::parse(text).definitions {
             let subject = format!("{} `{}`", entry.id, written.name);
             let copy = format!("{}C1Copy", written.name);
             let Some(copied) = with_copy(text, &written, &copy) else {
@@ -482,6 +461,362 @@ fn scenario_c1() {
     assert!(covered > 0, "C1 covers some source");
 }
 
-fn identifier(text: &str) -> PathName {
-    PathName::new(text).unwrap_or_else(|e| panic!("`{text}` is an identifier: {e:?}"))
+/// Each unit of the entry file's definitions in `output`, with the
+/// expression it stands for.
+fn written_units<'w>(
+    written: &'w WrittenModule,
+    output: &SourceOutput,
+) -> Result<Vec<(DefinitionName, UnitId, &'w Expr)>, String> {
+    let mut units = Vec::new();
+    for definition_written in &written.definitions {
+        let name = DefinitionName::new(None, identifier(&definition_written.name));
+        let Some(definition) = output.definitions.get(&name) else {
+            return Err(format!("`{}` is not in the list", definition_written.name));
+        };
+        let expressions = written
+            .unit_expressions(definition_written, definition)
+            .map_err(|what| format!("`{}` {what}", definition_written.name))?;
+        units.extend(
+            expressions
+                .into_iter()
+                .map(|(id, expr)| (name.clone(), id, expr)),
+        );
+    }
+    Ok(units)
+}
+
+/// An edit of a scenario source, and the units it must change.
+struct Edit {
+    text: String,
+    changes: HashSet<(DefinitionName, UnitId)>,
+    /// Whether every definition's member table and uses must stay as they
+    /// are.
+    keeps_tables: bool,
+}
+
+/// C3's literal arm: the number that the entry file's first unguarded
+/// top-level param default, or let value, is, changed; only the unit that is
+/// that number changes. `None` when no member writes such a number.
+fn literal_edit(
+    text: &str,
+    written: &WrittenModule,
+    units: &[(DefinitionName, UnitId, &Expr)],
+) -> Option<Result<Edit, String>> {
+    let number = written
+        .definitions
+        .iter()
+        .flat_map(|definition| &definition.members)
+        .find_map(number_written)?;
+    let changes: HashSet<_> = units
+        .iter()
+        .filter(|(_, _, expr)| holds(expr.span, number.span))
+        .map(|(definition, id, _)| (definition.clone(), *id))
+        .collect();
+    Some(
+        match (with_number_changed(text, number.span), changes.len()) {
+            (Some(text), 1) => Ok(Edit {
+                text,
+                changes,
+                keeps_tables: true,
+            }),
+            (None, _) => Err(format!("the number at {:?} has no digit", number.span)),
+            (Some(_), holding) => Err(format!(
+                "{holding} units hold the number at {:?}",
+                number.span
+            )),
+        },
+    )
+}
+
+/// The number that the unguarded param's default or let's value `decl` is.
+fn number_written(decl: &MemberDecl) -> Option<&Expr> {
+    let value = match decl {
+        MemberDecl::Param(param) if param.where_clause.is_none() => param.default.as_ref()?,
+        MemberDecl::Let(binding) if binding.where_clause.is_none() => &binding.value,
+        _ => return None,
+    };
+    is_number(value).then_some(value)
+}
+
+/// `text` with the number written at `span` changed: the last digit of its
+/// mantissa moved by one, so it keeps its unit and whether it is an integer.
+fn with_number_changed(text: &str, span: SourceSpan) -> Option<String> {
+    let start = span.start as usize;
+    let number = text.get(start..span.end as usize)?;
+    let mantissa = number
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '_'))
+        .unwrap_or(number.len());
+    let (at, digit) = number[..mantissa]
+        .char_indices()
+        .filter(|(_, c)| c.is_ascii_digit())
+        .last()?;
+    let changed = if digit == '9' {
+        '8'
+    } else {
+        char::from(digit as u8 + 1)
+    };
+    let at = start + at;
+    Some(format!("{}{changed}{}", &text[..at], &text[at + 1..]))
+}
+
+/// C3's function arm: the body of the entry file's first function that some
+/// unit reaches, edited; exactly the units that reach it change, calling it
+/// or a function whose text does. `None` when no unit reaches a function.
+fn function_edit(
+    text: &str,
+    written: &WrittenModule,
+    units: &[(DefinitionName, UnitId, &Expr)],
+) -> Option<Result<Edit, String>> {
+    let (function, reaching) = written.functions.iter().find_map(|function| {
+        let reaching = reaching(function, &written.functions);
+        units
+            .iter()
+            .any(|(_, _, expr)| calls(expr, &reaching))
+            .then_some((function, reaching))
+    })?;
+    let changes = units
+        .iter()
+        .filter(|(_, _, expr)| calls(expr, &reaching))
+        .map(|(definition, id, _)| (definition.clone(), *id))
+        .collect();
+    Some(
+        with_function_edited(text, function)
+            .map(|text| Edit {
+                text,
+                changes,
+                keeps_tables: false,
+            })
+            .ok_or_else(|| format!("the body of `{}` cannot be edited", function.name)),
+    )
+}
+
+/// The functions of `functions` that reach `target`: itself, and each whose
+/// text calls one that does.
+fn reaching<'f>(target: &'f FnDef, functions: &'f [FnDef]) -> Vec<&'f str> {
+    let mut reaching = vec![target.name.as_str()];
+    loop {
+        let more: Vec<&str> = functions
+            .iter()
+            .filter(|function| {
+                !reaching.contains(&function.name.as_str())
+                    && function_expressions(function)
+                        .into_iter()
+                        .any(|expr| calls(expr, &reaching))
+            })
+            .map(|function| function.name.as_str())
+            .collect();
+        if more.is_empty() {
+            return reaching;
+        }
+        reaching.extend(more);
+    }
+}
+
+/// `text` with the body of `function` edited: a number in it changed when it
+/// writes one, else a `let` added at the start of the body, written as a
+/// block.
+fn with_function_edited(text: &str, function: &FnDef) -> Option<String> {
+    const ADDED: &str = "let c3_edit = 1; ";
+    let body = function.body.as_ref()?;
+    let written = body
+        .let_bindings
+        .iter()
+        .map(|binding| &binding.value)
+        .chain([&body.result_expr]);
+    if let Some(number) = written
+        .flat_map(subexpressions)
+        .find(|expr| is_number(expr))
+    {
+        return with_number_changed(text, number.span);
+    }
+    let start = body
+        .let_bindings
+        .first()
+        .map_or(body.result_expr.span, |binding| binding.span)
+        .start as usize;
+    let before = text.get(..start)?.trim_end();
+    if before.ends_with('{') {
+        return Some(format!("{}{ADDED}{}", &text[..start], &text[start..]));
+    }
+    let equals = before.strip_suffix('=')?.len();
+    let end = body.result_expr.span.end as usize;
+    Some(format!(
+        "{}{{ {ADDED}{} }}{}",
+        &text[..equals],
+        text.get(start..end)?,
+        &text[end..]
+    ))
+}
+
+/// How the lowering `edited` of an edit departs from the lowering
+/// `original`: in the units the edit changes, and in the tables it keeps.
+fn edit_problems(original: &SourceOutput, edited: &SourceOutput, edit: &Edit) -> Vec<String> {
+    let mut problems = Vec::new();
+    match changed_units(original, edited) {
+        Err(what) => problems.push(what),
+        Ok(changed) if changed != edit.changes => problems.push(format!(
+            "the edit changes the units {}, and must change {}",
+            labels(&changed),
+            labels(&edit.changes)
+        )),
+        Ok(_) => {}
+    }
+    if edit.keeps_tables {
+        for (before, after) in original.definitions.iter().zip(&edited.definitions) {
+            if before.members != after.members || before.uses != after.uses {
+                problems.push(format!(
+                    "the edit changes the member table or the uses of `{}`",
+                    label(&before.name)
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// The units whose content differs between two lowerings of one program,
+/// or how the two lists differ in shape.
+fn changed_units(
+    before: &SourceOutput,
+    after: &SourceOutput,
+) -> Result<HashSet<(DefinitionName, UnitId)>, String> {
+    if before.definitions.len() != after.definitions.len() {
+        return Err(format!(
+            "the list holds {} definitions, then {}",
+            before.definitions.len(),
+            after.definitions.len()
+        ));
+    }
+    let mut changed = HashSet::new();
+    for (before, after) in before.definitions.iter().zip(&after.definitions) {
+        if before.name != after.name || before.units.len() != after.units.len() {
+            return Err(format!(
+                "`{}` holds {} units, then `{}` holds {}",
+                label(&before.name),
+                before.units.len(),
+                label(&after.name),
+                after.units.len()
+            ));
+        }
+        changed.extend(
+            before
+                .units
+                .iter()
+                .zip(after.units.iter())
+                .filter(|((_, unit), (_, edited))| unit.content != edited.content)
+                .map(|((id, _), _)| (before.name.clone(), id)),
+        );
+    }
+    Ok(changed)
+}
+
+fn labels(units: &HashSet<(DefinitionName, UnitId)>) -> String {
+    let mut labels: Vec<String> = units
+        .iter()
+        .map(|(definition, id)| format!("`{}` {}", label(definition), id.index()))
+        .collect();
+    labels.sort();
+    format!("[{}]", labels.join(", "))
+}
+
+fn label(definition: &DefinitionName) -> String {
+    let module = definition.module().map(|module| module.segments());
+    module
+        .into_iter()
+        .flatten()
+        .chain([definition.name()])
+        .map(PathName::as_str)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The sources one arm of scenario C3 selects, and those it covers with no
+/// problem.
+#[derive(Default)]
+struct Coverage {
+    selected: usize,
+    covered: usize,
+}
+
+impl Coverage {
+    /// Check the arm's `edit` of `entry`, whose text lowers to `original`;
+    /// `None` when the arm does not select the source.
+    fn check(
+        &mut self,
+        arm: &str,
+        entry: &LoadedEntry,
+        original: &SourceOutput,
+        edit: Option<Result<Edit, String>>,
+        problems: &mut Vec<Problem>,
+    ) {
+        let Some(edit) = edit else {
+            return;
+        };
+        self.selected += 1;
+        let found = edit.and_then(|edit| {
+            let edited = compiled(entry, &edit.text).map_err(|problem| problem.to_string())?;
+            Ok(edit_problems(original, &edited, &edit))
+        });
+        match found {
+            Ok(found) if found.is_empty() => self.covered += 1,
+            Ok(found) => problems.extend(
+                found
+                    .into_iter()
+                    .map(|what| Problem::new(&entry.id, format!("C3's {arm}: {what}"))),
+            ),
+            Err(what) => problems.push(Problem::new(&entry.id, format!("C3's {arm}: {what}"))),
+        }
+    }
+
+    fn print(&self, arm: &str) {
+        println!(
+            "C3's {arm}: {} sources covered of {} selected",
+            self.covered, self.selected
+        );
+    }
+
+    fn assert_covered(&self, arm: &str) {
+        assert_eq!(
+            self.covered, self.selected,
+            "C3's {arm} covers every source it selects"
+        );
+        assert!(self.covered > 0, "C3's {arm} covers some source");
+    }
+}
+
+/// Scenario C3: an edit changes the content of exactly the units whose
+/// meaning it changes. A literal edited changes its one unit, and no member
+/// table; a function's body edited changes every unit that reaches the
+/// function, and no other.
+#[test]
+fn scenario_c3() {
+    let (sources, mut problems) = scenario_sources();
+    let (mut literal, mut function) = (Coverage::default(), Coverage::default());
+    for entry in &sources {
+        let text = entry_text(entry);
+        let written = WrittenModule::parse(text);
+        let original = match compiled(entry, text) {
+            Ok(original) => original,
+            Err(problem) => {
+                problems.push(problem);
+                continue;
+            }
+        };
+        let units = match written_units(&written, &original) {
+            Ok(units) => units,
+            Err(what) => {
+                problems.push(Problem::new(&entry.id, what));
+                continue;
+            }
+        };
+        let edit = literal_edit(text, &written, &units);
+        literal.check("literal arm", entry, &original, edit, &mut problems);
+        let edit = function_edit(text, &written, &units);
+        function.check("function arm", entry, &original, edit, &mut problems);
+    }
+    literal.print("literal arm");
+    function.print("function arm");
+    assert_no_problems("C3", &problems);
+    literal.assert_covered("literal arm");
+    function.assert_covered("function arm");
 }
