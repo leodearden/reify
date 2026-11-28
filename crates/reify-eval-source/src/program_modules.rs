@@ -17,6 +17,7 @@ use reify_ir::{
 };
 
 use crate::definition_list::{self, Definition};
+use crate::definition_units;
 use crate::module_context::{ModuleContext, ModuleSet, has_no_prelude, module_name};
 use crate::refusal::SourceRefusal;
 
@@ -157,15 +158,15 @@ impl ProgramModules {
             })
             .collect();
         let modules = ModuleSet::new(contexts.iter().chain(stdlib_contexts).collect());
-        let mut definitions = Vec::new();
+        let mut lowered = Vec::new();
         for context in &contexts {
-            definitions.extend(definition_list::lower_module(
+            lowered.extend(definition_list::lower_module(
                 context,
                 &modules,
                 diagnostics,
             )?);
         }
-        Ok(definitions)
+        Ok(definition_units::finish(lowered))
     }
 }
 

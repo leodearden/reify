@@ -9,6 +9,7 @@ use reify_compiler::stdlib_loader::{load_stdlib, stdlib_sources};
 use reify_core::{Diagnostic, ModulePath, Severity};
 
 use crate::definition_list::{self, Definition};
+use crate::definition_units;
 use crate::module_context::{ModuleContext, ModuleSet, module_name};
 use crate::refusal::SourceRefusal;
 
@@ -55,14 +56,15 @@ fn lower() -> Result<StdlibPart, SourceRefusal> {
     let contexts = contexts()?;
     let modules = ModuleSet::new(contexts.iter().collect());
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
-    let mut definitions = Vec::new();
+    let mut lowered = Vec::new();
     for context in contexts {
-        definitions.extend(definition_list::lower_module(
+        lowered.extend(definition_list::lower_module(
             context,
             &modules,
             &mut diagnostics,
         )?);
     }
+    let definitions = definition_units::finish(lowered);
     diagnostics.retain(|diagnostic| diagnostic.severity == Severity::Error);
     Ok(StdlibPart {
         definitions,

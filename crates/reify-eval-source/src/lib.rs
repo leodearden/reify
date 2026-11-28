@@ -9,13 +9,17 @@
 
 mod definition_list;
 mod definition_scope;
+mod definition_units;
 mod inherited_members;
 mod member_kind;
 mod member_table;
 mod module_context;
 mod program_modules;
+mod reference_table;
 mod refusal;
 mod stdlib_modules;
+mod unit;
+mod unit_content;
 
 use std::path::Path;
 
@@ -23,8 +27,11 @@ use reify_core::Diagnostic;
 
 pub use definition_list::{Definition, DefinitionList};
 pub use member_kind::MemberKind;
-pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable};
+pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable, Visibility};
+pub use reference_table::{InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable};
 pub use refusal::SourceRefusal;
+pub use unit::{Argument, ArgumentScope, Unit, UnitId, Units};
+pub use unit_content::UnitContent;
 
 /// What the second output makes of a program.
 #[derive(Debug, Clone)]

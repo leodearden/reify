@@ -1,7 +1,8 @@
 //! A definition's member table: every member it declares or inherits, in
-//! order, each with its kind and declared type.
+//! order, each with its kind, declared type, visibility and the ids of its
+//! units of source.
 
-use reify_ast::{Expr, MemberDecl, SubDecl, TraitBoundRef, TypeExprKind};
+use reify_ast::{LetDecl, MemberDecl, SubDecl, TraitBoundRef, TypeExprKind};
 use reify_compiler::{
     CompilationScope, CompiledTrait, DefaultKind, RequirementKind, SourceUnitNames, SourceUnitSpec,
     TopologyTemplate, compile_source_unit,
@@ -14,6 +15,7 @@ use crate::definition_scope::DefinitionNames;
 use crate::inherited_members::inherited_members;
 use crate::member_kind::{self, MemberKind};
 use crate::module_context::{ModuleContext, ModuleSet, identifier};
+use crate::unit::{Argument, PendingUnit, UnitId, UnitSink};
 
 /// One member of a definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,10 +27,28 @@ pub struct Member {
     pub origin: MemberOrigin,
     /// Written with a trailing `where <guard>`.
     pub guarded: bool,
+    pub visibility: Visibility,
+    /// The member's own expression: a param's default, a let's value or a
+    /// constraint's verdict; `None` for a form with none, or one this output
+    /// builds no unit for.
+    pub unit: Option<UnitId>,
+    /// The arguments a sub or an applied constraint definition writes.
+    pub arguments: Vec<Argument>,
     /// The members a guarded group holds (its then-members, then its
     /// else-members) or a match group holds (one branch per arm); empty for
     /// every other kind.
     pub branches: Vec<MemberTable>,
+}
+
+/// Whether a member is visible from outside the instance that has it, by
+/// spec 7.4's default: a `let` is visible only when written `pub`; a param, a
+/// sub, a collection and a port always are; every other form never is. The
+/// `priv` modifier is the existing compile's to check, in its expression
+/// compiler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Visibility {
+    Public,
+    Private,
 }
 
 /// What a member's form says its value is.
@@ -92,17 +112,25 @@ pub(crate) struct DefinitionBody<'a> {
     pub(crate) members: &'a [MemberDecl],
 }
 
+/// A definition's table as lowered from its source, with the units its
+/// members name, compiled; the unit of id `k` is `pending[k]`.
+pub(crate) struct LoweredTable {
+    pub(crate) members: MemberTable,
+    pub(crate) pending: Vec<PendingUnit>,
+}
+
 /// The table of `definition`, declared in `module`, whose existing-compile
 /// template is `template`: the members it inherits from the traits it
 /// conforms to, except one whose name its own body declares, which its own
-/// member stands for; then its own.
+/// member stands for; then its own. Each unit is compiled as its member is
+/// lowered, so the units are in table order.
 pub(crate) fn lower_definition<'p, 'm>(
     definition: &DefinitionBody<'_>,
     template: &TopologyTemplate,
     module: &'p ModuleContext<'m>,
     modules: &ModuleSet<'p, 'm>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> MemberTable {
+) -> LoweredTable {
     let inherited = inherited_members(
         definition.name,
         definition.bounds,
@@ -117,6 +145,7 @@ pub(crate) fn lower_definition<'p, 'm>(
         template,
         scope: &scope,
         module,
+        units: UnitSink::default(),
         diagnostics,
     };
     let own_names: Vec<&str> = definition.members.iter().filter_map(member_name).collect();
@@ -128,6 +157,7 @@ pub(crate) fn lower_definition<'p, 'm>(
                 origin: MemberOrigin::Inherited(member.from.clone()),
                 names: member.declared_in,
                 trait_declaration: Some(member.declared_by),
+                top_level: true,
             };
             lowering.member(member.decl, &written)
         })
@@ -136,9 +166,13 @@ pub(crate) fn lower_definition<'p, 'm>(
         origin: MemberOrigin::Own,
         names: module,
         trait_declaration: None,
+        top_level: true,
     };
     members.extend(lowering.table(definition.members, &own).members);
-    MemberTable { members }
+    LoweredTable {
+        members: MemberTable { members },
+        pending: lowering.units.into_pending(),
+    }
 }
 
 /// Where the members being lowered are written.
@@ -149,13 +183,29 @@ struct WrittenIn<'l, 'm> {
     /// The trait whose body declares the members; `None` for the
     /// definition's own.
     trait_declaration: Option<&'m CompiledTrait>,
+    /// Whether the members are the definition's top-level ones, not a
+    /// group's; only a top-level member has units.
+    top_level: bool,
+}
+
+impl<'l, 'm> WrittenIn<'l, 'm> {
+    /// Where the members of a group written here are written.
+    fn in_group(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            names: self.names,
+            trait_declaration: self.trait_declaration,
+            top_level: false,
+        }
+    }
 }
 
 /// What one member's form writes: everything of its table entry but its
-/// name, kind and origin.
+/// name, kind, origin and visibility.
 struct WrittenMember {
     guarded: bool,
     declared_type: DeclaredType,
+    unit: Option<UnitId>,
     branches: Vec<MemberTable>,
 }
 
@@ -164,6 +214,7 @@ impl WrittenMember {
         Self {
             guarded,
             declared_type,
+            unit: None,
             branches: Vec::new(),
         }
     }
@@ -173,6 +224,7 @@ impl WrittenMember {
         Self {
             guarded: false,
             declared_type: DeclaredType::None,
+            unit: None,
             branches,
         }
     }
@@ -187,6 +239,7 @@ struct Lowering<'l, 'm> {
     /// The module declaring the definition, whose enums and functions its
     /// expressions compile against.
     module: &'l ModuleContext<'m>,
+    units: UnitSink,
     diagnostics: &'l mut Vec<Diagnostic>,
 }
 
@@ -215,6 +268,9 @@ impl Lowering<'_, '_> {
             declared_type: form.declared_type,
             origin: written.origin.clone(),
             guarded: form.guarded,
+            visibility: visibility(decl),
+            unit: form.unit,
+            arguments: Vec::new(),
             branches: form.branches,
         }
     }
@@ -226,13 +282,13 @@ impl Lowering<'_, '_> {
                 param.where_clause.is_some(),
                 self.cell_type(&param.name, param.span, written),
             ),
-            MemberDecl::Let(binding) => {
-                let declared_type = match binding.type_expr {
-                    Some(_) => self.cell_type(&binding.name, binding.span, written),
-                    None => DeclaredType::Value(self.expression_type(&binding.value)),
-                };
-                WrittenMember::new(binding.where_clause.is_some(), declared_type)
-            }
+            MemberDecl::Let(binding) => match binding.type_expr {
+                Some(_) => WrittenMember::new(
+                    binding.where_clause.is_some(),
+                    self.cell_type(&binding.name, binding.span, written),
+                ),
+                None => self.untyped_let(binding, written),
+            },
             MemberDecl::Constraint(constraint) => {
                 WrittenMember::new(constraint.where_clause.is_some(), DeclaredType::None)
             }
@@ -250,17 +306,23 @@ impl Lowering<'_, '_> {
             MemberDecl::Maximize(objective) => {
                 WrittenMember::new(objective.where_clause.is_some(), DeclaredType::None)
             }
-            MemberDecl::GuardedGroup(group) => WrittenMember::group(vec![
-                self.table(&group.members, written),
-                self.table(&group.else_members, written),
-            ]),
-            MemberDecl::MatchArmDeclGroup(group) => WrittenMember::group(
-                group
-                    .arms
-                    .iter()
-                    .map(|arm| self.table(std::slice::from_ref(arm.member.as_ref()), written))
-                    .collect(),
-            ),
+            MemberDecl::GuardedGroup(group) => {
+                let inside = written.in_group();
+                WrittenMember::group(vec![
+                    self.table(&group.members, &inside),
+                    self.table(&group.else_members, &inside),
+                ])
+            }
+            MemberDecl::MatchArmDeclGroup(group) => {
+                let inside = written.in_group();
+                WrittenMember::group(
+                    group
+                        .arms
+                        .iter()
+                        .map(|arm| self.table(std::slice::from_ref(arm.member.as_ref()), &inside))
+                        .collect(),
+                )
+            }
             MemberDecl::AssociatedType(_) | MemberDecl::Fn(_) | MemberDecl::Sketch(_) => {
                 WrittenMember::new(false, DeclaredType::None)
             }
@@ -306,23 +368,29 @@ impl Lowering<'_, '_> {
         }
     }
 
-    /// The type the source-unit mode gives `expr` on the definition's scope.
-    /// The unit itself is not kept here; its diagnostics are.
-    fn expression_type(&mut self, expr: &Expr) -> Type {
+    /// A `let` written with no type: its value compiled once, as its unit,
+    /// whose result type is the let's declared type. A guarded let, or one a
+    /// group holds, keeps only the type.
+    fn untyped_let(&mut self, binding: &LetDecl, written: &WrittenIn<'_, '_>) -> WrittenMember {
         let spec = SourceUnitSpec {
             names: SourceUnitNames::Own,
             expected_type: None,
         };
-        compile_source_unit(
-            expr,
+        let compiled = compile_source_unit(
+            &binding.value,
             self.scope,
             &spec,
             self.module.enums(),
             self.module.functions(),
             self.diagnostics,
-        )
-        .expr
-        .result_type
+        );
+        let guarded = binding.where_clause.is_some();
+        let declared_type = DeclaredType::Value(compiled.expr.result_type.clone());
+        let mut form = WrittenMember::new(guarded, declared_type);
+        if written.top_level && !guarded {
+            form.unit = Some(self.units.push(PendingUnit { compiled }));
+        }
+        form
     }
 
     /// The definition `sub`, written in a body of the module `names`,
@@ -356,6 +424,30 @@ impl Lowering<'_, '_> {
                 .with_code(code)
                 .with_label(DiagnosticLabel::new(span, "this member")),
         );
+    }
+}
+
+/// The visibility the form `decl` gives its member ([`Visibility`]).
+fn visibility(decl: &MemberDecl) -> Visibility {
+    match decl {
+        MemberDecl::Let(binding) if binding.is_pub => Visibility::Public,
+        MemberDecl::Param(_) | MemberDecl::Sub(_) | MemberDecl::Port(_) => Visibility::Public,
+        MemberDecl::Let(_)
+        | MemberDecl::Constraint(_)
+        | MemberDecl::ConstraintInst(_)
+        | MemberDecl::Minimize(_)
+        | MemberDecl::Maximize(_)
+        | MemberDecl::GuardedGroup(_)
+        | MemberDecl::MatchArmDeclGroup(_)
+        | MemberDecl::AssociatedType(_)
+        | MemberDecl::Fn(_)
+        | MemberDecl::Sketch(_)
+        | MemberDecl::Connect(_)
+        | MemberDecl::Chain(_)
+        | MemberDecl::MetaBlock(_)
+        | MemberDecl::ForallConnect(_)
+        | MemberDecl::ForallConstraint(_)
+        | MemberDecl::Relate(_) => Visibility::Private,
     }
 }
 
