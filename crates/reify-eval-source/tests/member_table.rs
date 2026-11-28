@@ -211,6 +211,73 @@ fn every_member_form_is_in_the_table_with_its_kind() {
     );
 }
 
+const APPLIED_PURPOSES: &str = r#"
+purpose robust(subject : Structure) {
+    constraint subject.t >= 3mm
+}
+
+structure def Bracket {
+    param t : Length = 2mm
+}
+
+structure def Rig {
+    sub bracket : Bracket
+    param thick : Bool = true
+    purpose robust(self.bracket)
+    purpose robust(self.bracket) where thick
+    where thick {
+        purpose robust(self)
+    }
+}
+"#;
+
+#[test]
+fn an_applied_purpose_is_in_the_table_with_its_kind() {
+    let output = accepted(APPLIED_PURPOSES);
+    let rig = table(&output, "Rig");
+    assert_eq!(
+        shape(rig),
+        vec![
+            (MemberKind::Sub, Some("bracket")),
+            (MemberKind::Cell, Some("thick")),
+            (MemberKind::AppliedPurpose, None),
+            (MemberKind::AppliedPurpose, None),
+            (MemberKind::GuardedGroup, None),
+        ],
+        "{rig:#?}"
+    );
+
+    let applied: Vec<&Member> = rig
+        .iter()
+        .filter(|m| m.kind == MemberKind::AppliedPurpose)
+        .collect();
+    let guarded: Vec<bool> = applied.iter().map(|m| m.guarded).collect();
+    assert_eq!(guarded, [false, true], "only the second has a trailing `where`");
+    for application in &applied {
+        assert_eq!(
+            application.declared_type,
+            DeclaredType::Written(name("robust"))
+        );
+        assert_eq!(application.origin, MemberOrigin::Own);
+        assert!(application.branches.is_empty());
+    }
+
+    let group = rig
+        .iter()
+        .find(|m| m.kind == MemberKind::GuardedGroup)
+        .expect("the guarded group is listed");
+    assert_eq!(
+        shape(&group.branches[0]),
+        vec![(MemberKind::AppliedPurpose, None)]
+    );
+
+    assert!(
+        !error_codes(&output).contains(&Some(DiagnosticCode::PurposeApplicationNeedsNewEngine)),
+        "the existing compile's refusal is not the second output's error: {:?}",
+        output.diagnostics
+    );
+}
+
 #[test]
 fn declared_types_come_from_the_written_type() {
     let output = accepted(
