@@ -2,12 +2,13 @@
 //! compiles on its own, kept beside the member table, which names each unit
 //! by its id; and how the table lowering compiles a member's units.
 
-use reify_ast::MemberDecl;
+use reify_ast::{Expr, MemberDecl, SubDecl};
 use reify_compiler::CompiledSourceUnit;
 use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, Type};
 use reify_ir::CompiledExpr;
 
 use crate::local_scope::LocalScope;
+use crate::module_context::identifier;
 use crate::reference_table::ReferenceTable;
 use crate::unit_content::UnitContent;
 
@@ -109,6 +110,7 @@ pub(crate) struct PendingUnit {
 }
 
 /// Where a unit stands, as its references are typed.
+#[derive(Clone)]
 pub(crate) struct UnitFrame {
     /// The definition of the instance the unit is about: its own names, and
     /// `self` outside braces, read that instance.
@@ -139,7 +141,34 @@ impl UnitSink {
     }
 }
 
-/// The unit of the member `decl`'s own expression, compiled in `local`: a
+/// Where units compile, and the frame each gets.
+pub(crate) struct UnitScope<'l, 'm> {
+    pub(crate) local: LocalScope<'l, 'm>,
+    pub(crate) frame: UnitFrame,
+}
+
+impl UnitScope<'_, '_> {
+    /// The unit of `expr`, expected to be of `expected_type` when given.
+    fn unit(
+        &self,
+        expr: &Expr,
+        expected_type: Option<&Type>,
+        diagnostics: &mut Vec<Diagnostic>,
+        sink: &mut UnitSink,
+    ) -> UnitId {
+        let compiled = self.local.compile(expr, expected_type, diagnostics);
+        self.push(compiled, sink)
+    }
+
+    fn push(&self, compiled: CompiledSourceUnit, sink: &mut UnitSink) -> UnitId {
+        sink.push(PendingUnit {
+            compiled,
+            frame: self.frame.clone(),
+        })
+    }
+}
+
+/// The unit of the member `decl`'s own expression, compiled in `scope`: a
 /// param's default, expected to be of the param's `declared_type`; a let's
 /// value, expected to be of its type when one is written; a constraint's
 /// verdict, a `Bool`. `compiled` is a let's value already compiled for its
@@ -149,25 +178,74 @@ pub(crate) fn own_unit(
     decl: &MemberDecl,
     declared_type: Option<&Type>,
     compiled: Option<CompiledSourceUnit>,
-    local: &LocalScope<'_, '_>,
-    frame: UnitFrame,
+    scope: &UnitScope<'_, '_>,
     diagnostics: &mut Vec<Diagnostic>,
     sink: &mut UnitSink,
 ) -> Option<UnitId> {
-    let compiled = match (compiled, decl) {
-        (Some(compiled), _) => compiled,
-        (None, MemberDecl::Param(param)) => {
-            local.compile(param.default.as_ref()?, declared_type, diagnostics)
-        }
-        (None, MemberDecl::Let(binding)) => {
-            local.compile(&binding.value, declared_type, diagnostics)
-        }
-        (None, MemberDecl::Constraint(constraint)) => {
-            local.compile(&constraint.expr, Some(&Type::Bool), diagnostics)
-        }
-        (None, _) => return None,
+    if let Some(compiled) = compiled {
+        return Some(scope.push(compiled, sink));
+    }
+    let (expr, expected_type) = match decl {
+        MemberDecl::Param(param) => (param.default.as_ref()?, declared_type),
+        MemberDecl::Let(binding) => (&binding.value, declared_type),
+        MemberDecl::Constraint(constraint) => (&constraint.expr, Some(&Type::Bool)),
+        _ => return None,
     };
-    Some(sink.push(PendingUnit { compiled, frame }))
+    Some(scope.unit(expr, expected_type, diagnostics, sink))
+}
+
+/// The arguments of the single sub `sub`: its call-form arguments, whose
+/// units compile in `call`, then its braces assignments, whose units compile
+/// in `braces`, each expected to be of the type `parameter_type` gives its
+/// parameter. With no scope, the arguments are listed with no unit, and so
+/// is an assignment with a guard.
+pub(crate) fn sub_arguments<'t>(
+    sub: &SubDecl,
+    call: Option<&UnitScope<'_, '_>>,
+    braces: Option<&UnitScope<'_, '_>>,
+    parameter_type: impl Fn(&str) -> Option<&'t Type>,
+    diagnostics: &mut Vec<Diagnostic>,
+    sink: &mut UnitSink,
+) -> Vec<Argument> {
+    let mut arguments = call_arguments(&sub.args, call, &parameter_type, diagnostics, sink);
+    for (parameter, value, guard) in sub.guarded_spec_param_overrides() {
+        let unit = match (braces, guard) {
+            (Some(scope), None) => {
+                Some(scope.unit(value, parameter_type(parameter), diagnostics, sink))
+            }
+            _ => None,
+        };
+        arguments.push(Argument {
+            parameter: identifier(parameter),
+            written: ArgumentScope::Braces,
+            guarded: guard.is_some(),
+            unit,
+        });
+    }
+    arguments
+}
+
+/// The arguments written in a call's parentheses, each `(parameter,
+/// value)`, with units compiled in `scope` as [`sub_arguments`] does.
+pub(crate) fn call_arguments<'t>(
+    written: &[(String, Expr)],
+    scope: Option<&UnitScope<'_, '_>>,
+    parameter_type: impl Fn(&str) -> Option<&'t Type>,
+    diagnostics: &mut Vec<Diagnostic>,
+    sink: &mut UnitSink,
+) -> Vec<Argument> {
+    let mut arguments = Vec::with_capacity(written.len());
+    for (parameter, value) in written {
+        let unit =
+            scope.map(|scope| scope.unit(value, parameter_type(parameter), diagnostics, sink));
+        arguments.push(Argument {
+            parameter: identifier(parameter),
+            written: ArgumentScope::Call,
+            guarded: false,
+            unit,
+        });
+    }
+    arguments
 }
 
 fn unit_id(index: usize) -> UnitId {

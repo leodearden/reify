@@ -2,6 +2,8 @@
 //! order, each with its kind, declared type, visibility and the ids of its
 //! units of source.
 
+use std::collections::BTreeMap;
+
 use reify_ast::{LetDecl, MemberDecl, SubDecl, TraitBoundRef, TypeExprKind};
 use reify_compiler::{
     CompilationScope, CompiledSourceUnit, CompiledTrait, DefaultKind, RequirementKind,
@@ -16,7 +18,7 @@ use crate::inherited_members::inherited_members;
 use crate::local_scope::LocalScope;
 use crate::member_kind::{self, MemberKind};
 use crate::module_context::{ModuleContext, ModuleSet, identifier};
-use crate::unit::{self, Argument, PendingUnit, UnitFrame, UnitId, UnitSink};
+use crate::unit::{self, Argument, PendingUnit, UnitFrame, UnitId, UnitScope, UnitSink};
 
 /// One member of a definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +147,7 @@ pub(crate) fn lower_definition<'p, 'm>(
         definition: definition.name,
         template,
         scope: &scope,
+        modules,
         units: UnitSink::default(),
         diagnostics,
     };
@@ -237,6 +240,8 @@ struct Lowering<'l> {
     template: &'l TopologyTemplate,
     /// The scope the definition's expressions compile in.
     scope: &'l CompilationScope<'l>,
+    /// Where the definitions a sub's braces are about are declared.
+    modules: &'l ModuleSet<'l, 'l>,
     units: UnitSink,
     diagnostics: &'l mut Vec<Diagnostic>,
 }
@@ -261,21 +266,22 @@ impl Lowering<'_> {
         let existing_type = name.and_then(|name| template_cell_type(self.template, name));
         let kind = member_kind::kind(decl, table_type.into_iter().chain(existing_type));
         let expected_type = table_type.filter(|ty| **ty != Type::Error).cloned();
-        let unit = if written.top_level && !form.guarded {
-            let local = own_scope(self.scope, written);
-            let frame = self.own_frame(written);
+        let own = UnitScope {
+            local: own_scope(self.scope, written),
+            frame: self.own_frame(written),
+        };
+        let own = (written.top_level && !form.guarded).then_some(&own);
+        let unit = own.and_then(|own| {
             unit::own_unit(
                 decl,
                 expected_type.as_ref(),
                 form.compiled,
-                &local,
-                frame,
+                own,
                 self.diagnostics,
                 &mut self.units,
             )
-        } else {
-            None
-        };
+        });
+        let arguments = self.arguments(decl, written, own);
         Member {
             name: name.map(identifier),
             kind,
@@ -284,9 +290,95 @@ impl Lowering<'_> {
             guarded: form.guarded,
             visibility: visibility(decl),
             unit,
-            arguments: Vec::new(),
+            arguments,
             branches: form.branches,
         }
+    }
+
+    /// The arguments `decl` writes: a single sub's, or an applied constraint
+    /// definition's. Their units compile only when the member's do, which
+    /// `own` gives the scope of.
+    fn arguments(
+        &mut self,
+        decl: &MemberDecl,
+        written: &WrittenIn<'_, '_>,
+        own: Option<&UnitScope<'_, '_>>,
+    ) -> Vec<Argument> {
+        match decl {
+            MemberDecl::Sub(sub) if sub.is_collection || !sub.keyed_members.is_empty() => {
+                Vec::new()
+            }
+            MemberDecl::Sub(sub) => self.sub_arguments(sub, written, own),
+            MemberDecl::ConstraintInst(applied) => unit::call_arguments(
+                &applied.args,
+                own,
+                |_| None,
+                self.diagnostics,
+                &mut self.units,
+            ),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The arguments of the single sub `sub`. A call-form argument is the
+    /// caller's expression (D10(g)), on the definition's own names. A braces
+    /// assignment follows the braces' rule (PRD 5.4): its names are the sub
+    /// target's members, then the writer's, and `self` is the writer. The
+    /// assignments of braces that also declare a `let` get no unit: what
+    /// they read of the let is typed only once braces lets are lowered.
+    fn sub_arguments(
+        &mut self,
+        sub: &SubDecl,
+        written: &WrittenIn<'_, '_>,
+        own: Option<&UnitScope<'_, '_>>,
+    ) -> Vec<Argument> {
+        let target = written.names.sub_target(&sub.structure_name);
+        let parameters = target.as_ref().map(|target| target.template);
+        let parameter_type = |parameter: &str| {
+            parameters
+                .and_then(|template| template_cell_type(template, parameter))
+                .filter(|ty| **ty != Type::Error)
+        };
+        let braces_let = sub
+            .body
+            .iter()
+            .flatten()
+            .any(|member| matches!(member, MemberDecl::Let(_)));
+        let target_names = match (&target, own.is_some() && !braces_let) {
+            (Some(target), true) => self
+                .modules
+                .module(target.name.module())
+                .map(|declaring| DefinitionNames::new(target.template, declaring)),
+            _ => None,
+        };
+        let target_scope = target_names.as_ref().map(DefinitionNames::scope);
+        let lets = BTreeMap::new();
+        let braces = target_scope
+            .as_ref()
+            .zip(target.as_ref())
+            .map(|(scope, target)| UnitScope {
+                local: LocalScope {
+                    scope,
+                    names: SourceUnitNames::Braces {
+                        lets: &lets,
+                        writer: self.scope,
+                    },
+                    text: written.names,
+                },
+                frame: UnitFrame {
+                    instance: target.name.clone(),
+                    writer: Some(self.definition.clone()),
+                    text: written.names.name().cloned(),
+                },
+            });
+        unit::sub_arguments(
+            sub,
+            own,
+            braces.as_ref(),
+            parameter_type,
+            self.diagnostics,
+            &mut self.units,
+        )
     }
 
     /// The frame of a unit written `written` about the definition's own
