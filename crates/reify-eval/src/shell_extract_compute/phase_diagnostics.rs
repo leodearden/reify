@@ -1,14 +1,145 @@
 //! Each shell-extract phase error → the one coded [`Diagnostic`] the
 //! `"shell-extract::extract"` trampoline fails with.
 
+use std::fmt::Display;
+
+use reify_core::{Diagnostic, DiagnosticCode};
+use reify_shell_extract::{
+    GridValidationError, MedialError, MesherError, MidSurfaceError, PruneError, SegmentationError,
+    ShellExtractionResultError,
+};
+
+pub(super) fn no_body_sdf() -> Diagnostic {
+    error(
+        DiagnosticCode::ShellNoBodySdf,
+        "shell-extract::extract: no body SDF available — neither \
+         realization_inputs[0].sdf() nor value_inputs[1] \
+         (Value::SampledField) is present. Provide the body geometry \
+         SDF via one of these two sources \
+         (realization-read-api.md §9 ε / D3, task #4511)."
+            .to_string(),
+    )
+}
+
+pub(super) fn no_medial_axis(body: &str) -> Diagnostic {
+    error(
+        DiagnosticCode::ShellNoMedial,
+        format!(
+            "shell-extract::extract: medial-mask phase: no medial axis found \
+             — body '{body}' may be too degenerate for shell extraction \
+             (geometry fully solid or voxel resolution too coarse)"
+        ),
+    )
+}
+
+pub(super) fn medial(e: MedialError) -> Diagnostic {
+    match &e {
+        MedialError::GridValidation(GridValidationError::EmptyAxisGrid { axis }) => {
+            empty_axis_grid(*axis, "compute medial mask")
+        }
+        _ => phase_error(DiagnosticCode::ShellMalformedVoxelGrid, "medial-mask", &e),
+    }
+}
+
+pub(super) fn mid_surface(e: MidSurfaceError) -> Diagnostic {
+    match &e {
+        MidSurfaceError::GridValidation(GridValidationError::EmptyAxisGrid { axis }) => {
+            empty_axis_grid(*axis, "extract mid-surface")
+        }
+        MidSurfaceError::GridValidation(_) => {
+            phase_error(DiagnosticCode::ShellMalformedVoxelGrid, "mid-surface", &e)
+        }
+        MidSurfaceError::MaskVoxelOutOfBounds { voxel, grid_extent } => error(
+            DiagnosticCode::ShellMedialMaskOob,
+            format!(
+                "shell-extract::extract: medial-mask voxel [{}, {}, {}] is \
+                 outside the SDF grid extent [{}, {}, {}].",
+                voxel[0], voxel[1], voxel[2], grid_extent[0], grid_extent[1], grid_extent[2],
+            ),
+        ),
+        _ => phase_error(
+            DiagnosticCode::ShellPipelineInvariantViolated,
+            "mid-surface",
+            &e,
+        ),
+    }
+}
+
+pub(super) fn prune(e: PruneError) -> Diagnostic {
+    error(
+        DiagnosticCode::ShellPruneFailed,
+        format!("shell-extract::extract: branch-pruning failed: {e}"),
+    )
+}
+
+pub(super) fn mesh(e: MesherError) -> Diagnostic {
+    match &e {
+        MesherError::QualityBelowThreshold { metrics, .. } => error(
+            DiagnosticCode::ShellMeshQuality,
+            format!(
+                "shell-extract::extract: mid-surface mesh quality is below threshold \
+                 (worst aspect ratio: {:.4}, worst min angle: {:.2}°). \
+                 The shell geometry may be too complex or degenerate for meshing.",
+                metrics.min_aspect_ratio, metrics.min_angle_degrees,
+            ),
+        ),
+        MesherError::InvalidMergeTolerance { .. }
+        | MesherError::InvalidMinAspectRatio { .. }
+        | MesherError::InvalidMinAngleDegrees { .. }
+        | MesherError::InconsistentInputMesh { .. }
+        | MesherError::NonFiniteVertex { .. }
+        | MesherError::NonFiniteThickness { .. }
+        | MesherError::OutOfRangeTriangleIndex { .. } => {
+            phase_error(DiagnosticCode::ShellPipelineInvariantViolated, "mesh", &e)
+        }
+    }
+}
+
+pub(super) fn segmentation(e: SegmentationError) -> Diagnostic {
+    match &e {
+        SegmentationError::InvalidThreshold { value } => error(
+            DiagnosticCode::ShellBadThreshold,
+            format!("shell_threshold = {value} must be in (0.0, 1.0)."),
+        ),
+        SegmentationError::MeshLengthMismatch { .. } => phase_error(
+            DiagnosticCode::ShellPipelineInvariantViolated,
+            "segmentation",
+            &e,
+        ),
+    }
+}
+
+pub(super) fn result_assembly(e: ShellExtractionResultError) -> Diagnostic {
+    error(
+        DiagnosticCode::ShellPipelineInvariantViolated,
+        format!("shell-extract::extract: length invariant violated: {e}"),
+    )
+}
+
+fn empty_axis_grid(axis: usize, cannot: &str) -> Diagnostic {
+    error(
+        DiagnosticCode::ShellNoVoxelGrid,
+        format!(
+            "shell-extract::extract: voxel grid is empty on axis {axis}; \
+             cannot {cannot}. Verify the body geometry produces \
+             a valid voxel grid."
+        ),
+    )
+}
+
+fn phase_error(code: DiagnosticCode, phase: &str, e: &dyn Display) -> Diagnostic {
+    error(code, format!("shell-extract::extract: {phase} phase: {e}"))
+}
+
+fn error(code: DiagnosticCode, message: String) -> Diagnostic {
+    Diagnostic::error(message).with_code(code)
+}
+
 #[cfg(test)]
 mod tests {
-    use reify_core::{Diagnostic, DiagnosticCode, Severity};
+    use reify_core::Severity;
     use reify_ir::SampledGridKind;
-    use reify_shell_extract::{
-        GridValidationError, MedialError, MesherError, MidSurfaceError, MidSurfaceMesh,
-        PruneError, QualityMetrics, SegmentationError, ShellExtractionResultError,
-    };
+    use reify_shell_extract::{MidSurfaceMesh, QualityMetrics};
 
     use super::*;
 
@@ -31,12 +162,16 @@ mod tests {
         use DiagnosticCode as C;
         let cases: Vec<(&str, Diagnostic, DiagnosticCode)> = vec![
             ("no body sdf", no_body_sdf(), C::ShellNoBodySdf),
-            ("no medial axis", no_medial_axis("plate_7"), C::ShellNoMedial),
+            (
+                "no medial axis",
+                no_medial_axis("plate_7"),
+                C::ShellNoMedial,
+            ),
             (
                 "medial empty axis",
-                medial(MedialError::GridValidation(GridValidationError::EmptyAxisGrid {
-                    axis: 0,
-                })),
+                medial(MedialError::GridValidation(
+                    GridValidationError::EmptyAxisGrid { axis: 0 },
+                )),
                 C::ShellNoVoxelGrid,
             ),
             (
