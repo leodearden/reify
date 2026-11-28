@@ -24,3 +24,5 @@ mod standard_joint_library_tests;
 mod standard_stock_tests;
 #[path = "harness_modules_ports_stdlib/std_prelude_facade_tests.rs"]
 mod std_prelude_facade_tests;
+#[path = "harness_modules_ports_stdlib/stdlib_lets_read_outside_tests.rs"]
+mod stdlib_lets_read_outside_tests;
