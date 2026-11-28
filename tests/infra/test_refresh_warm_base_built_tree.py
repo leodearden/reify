@@ -14,6 +14,9 @@ PINNED BUILT-AT: on a rebased landing _merge-verify built and verified a
 candidate commit, then was reset to the landed commit, whose tree differs.
 dark_factory pins that candidate at BUILT_AT_PIN_REF; the refresh then checks
 the recorded tree against the pinned commit's tree and stamps the gen with it.
+A rebuild re-stamps the landed tree, so a refusal against a stale pin names the
+pin's deletion as its remedy instead. --check-build-tree asks the same question
+before a build, with no target/ yet (BuildTreeCheck).
 
 GEN PIN: each live gen's stamp stays reachable through a ref under
 GEN_PIN_NAMESPACE, which GC removes with its gen; the tests read the namespace,
@@ -32,6 +35,7 @@ executes no plan line) and replays only its attempt-0 stamp line in the lane.
 
 import fcntl
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,6 +53,7 @@ ABSENT_OID = "0123456789abcdef0123456789abcdef01234567"
 # dark_factory 6696's contract: the commit _merge-verify's target was built and verified at.
 BUILT_AT_PIN_REF = "refs/dark-factory/warm-base/merge-verify-built-at"
 GEN_PIN_NAMESPACE = "refs/reify/warm-base/"
+MERGE_GATE_RESTAMP = "DF_VERIFY_ROLE=merge scripts/verify.sh"
 
 
 def merge_attempt0_plan():
@@ -114,6 +119,12 @@ class BuiltTreeHarness(unittest.TestCase):
     def run_refresh(self, landed, base=None):
         return refresh_harness.run_refresh(self.refresh, self.stub_dir, self.target,
                                            base or self.base, landed)
+
+    def check_build_tree(self, tree, landed):
+        return subprocess.run(["bash", str(self.refresh), "--check-build-tree", tree,
+                               "--landed-commit", landed, str(self.target)],
+                              capture_output=True, text=True, env=env_without("GIT_"),
+                              check=False)
 
     def gen_entries(self, base=None):
         name = (base or self.base).name
@@ -207,7 +218,7 @@ class Promotion(BuiltTreeHarness):
         self.assertEqual(self.basecommit_of(self.live_gen()), c)
 
 
-class PinnedBuiltAt(BuiltTreeHarness):
+class RebasedLanding(BuiltTreeHarness):
     """The rebased-landing shape: x is the candidate _merge-verify built, and the
     lane was then reset onto main and landed a rebase of it, so x is not an
     ancestor of main and its tree differs from the landed commit's."""
@@ -220,6 +231,11 @@ class PinnedBuiltAt(BuiltTreeHarness):
         self.assertNotEqual(self.tree_of(self.x), self.tree_of(self.landed))
         self.git("update-ref", BUILT_AT_PIN_REF, self.x)
 
+    def pin_deletion(self):
+        return f'git -C "{self.lane}" update-ref -d {BUILT_AT_PIN_REF}'
+
+
+class PinnedBuiltAt(RebasedLanding):
     def test_a_rebased_landing_with_the_pin_is_promoted_and_stamped_with_the_pinned_commit(self):
         self.write_sidecar(self.tree_of(self.x))
 
@@ -242,6 +258,27 @@ class PinnedBuiltAt(BuiltTreeHarness):
         self.assertIn(self.tree_of(self.landed), result.stderr)
         self.assertIn(BUILT_AT_PIN_REF, result.stderr)
 
+    def test_a_stale_pin_is_cured_by_deleting_it_not_by_a_rebuild(self):
+        self.write_sidecar(self.tree_of(self.landed))  # what a merge-gate rebuild at L stamps
+
+        refused = self.run_refresh(self.landed)
+
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn(self.pin_deletion(), refused.stderr)
+        self.assertNotIn(MERGE_GATE_RESTAMP, refused.stderr)
+        self.git("update-ref", "-d", BUILT_AT_PIN_REF)
+        cured = self.run_refresh(self.landed)
+        self.assertEqual(cured.returncode, 0, cured.stderr)
+        self.assertEqual(self.basecommit_of(self.live_gen()), self.landed)
+
+    def test_a_pinned_target_with_no_sidecar_names_the_pin_deletion_not_a_rebuild(self):
+        result = self.run_refresh(self.landed)
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(self.target / SIDECAR), result.stderr)
+        self.assertIn(self.pin_deletion(), result.stderr)
+        self.assertNotIn(MERGE_GATE_RESTAMP, result.stderr)
+
     def test_without_a_pin_the_stamp_falls_back_to_the_landed_commit(self):
         self.git("update-ref", "-d", BUILT_AT_PIN_REF)
         self.write_sidecar(self.tree_of(self.landed))
@@ -250,6 +287,7 @@ class PinnedBuiltAt(BuiltTreeHarness):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.basecommit_of(self.live_gen()), self.landed)
+        self.assertNotIn("names no commit", result.stderr)
 
     def test_a_pin_that_names_no_commit_falls_back_to_the_landed_commit(self):
         blob = self.git("hash-object", "-w", "--", "unchanged.txt")
@@ -261,6 +299,17 @@ class PinnedBuiltAt(BuiltTreeHarness):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.basecommit_of(self.live_gen()), self.landed)
+        self.assertIn(f"{BUILT_AT_PIN_REF} exists but names no commit", result.stderr)
+
+    def test_without_a_pin_a_refusal_offers_the_rebuild(self):
+        self.git("update-ref", "-d", BUILT_AT_PIN_REF)
+        self.write_sidecar(self.tree_of(self.x))
+
+        result = self.run_refresh(self.landed)
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn(MERGE_GATE_RESTAMP, result.stderr)
+        self.assertNotIn("update-ref -d", result.stderr)
 
     def test_the_pin_does_not_relax_the_anti_wip_arm(self):
         self.write_sidecar(self.tree_of(self.x))
@@ -269,6 +318,52 @@ class PinnedBuiltAt(BuiltTreeHarness):
 
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertFalse(os.path.lexists(self.base), "the base advanced from an unlanded HEAD")
+
+
+class BuildTreeCheck(RebasedLanding):
+    """--check-build-tree answers, before a build, whether a target built from a
+    tree would pass the built-tree check, with the same pin rule."""
+
+    def setUp(self):
+        super().setUp()
+        shutil.rmtree(self.target)
+
+    def assert_nothing_refreshed(self):
+        self.assertFalse(os.path.lexists(self.base), "the check advanced the base")
+        self.assertEqual(self.gen_entries(), [])
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", GEN_PIN_NAMESPACE), "")
+
+    def test_the_pinned_commits_tree_passes_with_no_target_dir(self):
+        result = self.check_build_tree(self.tree_of(self.x), self.landed)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_nothing_refreshed()
+
+    def test_the_landed_tree_is_refused_against_a_stale_pin(self):
+        result = self.check_build_tree(self.tree_of(self.landed), self.landed)
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(self.tree_of(self.x), result.stderr)
+        self.assertIn(self.pin_deletion(), result.stderr)
+        self.assertNotIn(MERGE_GATE_RESTAMP, result.stderr)
+        self.assert_nothing_refreshed()
+
+    def test_without_a_pin_the_landed_tree_passes(self):
+        self.git("update-ref", "-d", BUILT_AT_PIN_REF)
+
+        result = self.check_build_tree(self.tree_of(self.landed), self.landed)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_nothing_refreshed()
+
+    def test_the_check_needs_a_landed_commit(self):
+        result = subprocess.run(["bash", str(self.refresh), "--check-build-tree",
+                                 self.tree_of(self.x), str(self.target)],
+                                capture_output=True, text=True, env=env_without("GIT_"),
+                                check=False)
+
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("--landed-commit", result.stderr)
 
 
 class GenPin(BuiltTreeHarness):

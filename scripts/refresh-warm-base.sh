@@ -5,6 +5,7 @@
 # Usage:
 #   scripts/refresh-warm-base.sh <advancing_target_dir> <base_dir> [OPTIONS]
 #   scripts/refresh-warm-base.sh --check-frag <base_dir> [--frag-threshold N]
+#   scripts/refresh-warm-base.sh --check-build-tree TREE --landed-commit SHA <advancing_target_dir>
 #
 # Positional (normal mode):
 #   <advancing_target_dir>   Source dir to reflink-copy from (e.g. Cargo target/).
@@ -31,6 +32,14 @@
 #                            exit 0 on a successful check; non-zero on hard errors
 #                            (xfs_bmap missing, base_dir missing).
 #   --frag-threshold N       Extent threshold for --check-frag (default: 64).
+#   --check-build-tree TREE  Read-only: exit 0 when a target built from TREE (a
+#                            full tree OID) would pass item 1's built-tree check
+#                            at --landed-commit SHA, i.e. TREE is the built-at
+#                            commit's tree; else exit 1 with the refusal and its
+#                            remedy. Runs no anti-WIP check, performs NO
+#                            refresh, and <advancing_target_dir> need not exist
+#                            (only its parent worktree is read). For a caller
+#                            about to build TREE, e.g. a cold seed.
 #   --rustflags VALUE        RUSTFLAGS stamp to write after swap (default: ${RUSTFLAGS:-}).
 #   --invocation FP          Invocation fingerprint stamp to write after swap (default: '').
 #   -h, --help               Print this message and exit.
@@ -48,8 +57,10 @@
 #      commit X is the commit refs/dark-factory/warm-base/merge-verify-built-at
 #      names when it resolves to one (dark-factory writes it once _merge-verify's
 #      own verify passed; on a rebased landing X is the pre-rebase candidate, not
-#      on main), else <sha>. The anti-WIP checks bind <sha> alone.
-#      Fail-closed: no swap on refusal.
+#      on main), else <sha>. The anti-WIP checks bind <sha> alone. A pin that
+#      exists but names no commit is not used, and is reported as such.
+#      Fail-closed: no swap on refusal. A refusal against a pin names deleting
+#      the pin as its remedy, since a rebuild stamps <sha>'s tree, not X's.
 #   2. Symlink-gen staging: build <base_dir>.gen.<N>.partial via
 #      cp -a --reflink=always (fail-closed — P2), rename to <base_dir>.gen.<N>.
 #   2a.Drop canonical-build-path invocation files from the staging copy, never
@@ -155,6 +166,7 @@ _usage() {
     cat >&2 <<EOF
 Usage: $(basename "$0") <advancing_target_dir> <base_dir> [OPTIONS]
        $(basename "$0") --check-frag <base_dir> [--frag-threshold N]
+       $(basename "$0") --check-build-tree TREE --landed-commit SHA <advancing_target_dir>
 
   Atomically refresh the warm-lane CoW pool base from an advancing target
   directory using XFS reflinks (cp --reflink=always, never auto).
@@ -170,9 +182,15 @@ Usage: $(basename "$0") <advancing_target_dir> <base_dir> [OPTIONS]
                              tracked changes), head mismatches, unlanded
                              commits, and a target with no
                              reify-verify-attempt.json or whose tree_oid is
-                             not SHA^{tree}. Not used by --check-frag.
+                             not the built-at commit's tree (that of
+                             ${BUILT_AT_PIN_REF}
+                             when it names a commit, else SHA). Not used by
+                             --check-frag.
     --check-frag             Read-only: print "ok N" or "reseed-due N" (extent count).
     --frag-threshold N       Extent threshold for --check-frag (default: 64).
+    --check-build-tree TREE  Read-only: exit 0 when a target built from TREE would
+                             pass the built-tree check at --landed-commit SHA, else
+                             1 with the refusal. No anti-WIP check, no refresh.
     --rustflags VALUE        RUSTFLAGS stamp written after swap (default: \${RUSTFLAGS:-}).
     --invocation FP          Invocation fingerprint stamp written after swap (default: '').
     -h, --help               Print this message and exit.
@@ -186,6 +204,7 @@ EOF
 ADVANCING_DIR=""
 BASE_DIR=""
 CHECK_FRAG=0
+CHECK_BUILD_TREE=""
 FRAG_THRESHOLD=64
 RUSTFLAGS_VAL="${RUSTFLAGS:-}"
 INVOCATION_VAL=""
@@ -204,6 +223,9 @@ while [ $# -gt 0 ]; do
         --frag-threshold)
             [ $# -ge 2 ] || { err "--frag-threshold requires a value"; exit 2; }
             FRAG_THRESHOLD="$2"; shift 2 ;;
+        --check-build-tree)
+            [ $# -ge 2 ] || { err "--check-build-tree requires a value"; exit 2; }
+            CHECK_BUILD_TREE="$2"; shift 2 ;;
         --rustflags)
             [ $# -ge 2 ] || { err "--rustflags requires a value"; exit 2; }
             RUSTFLAGS_VAL="$2"; shift 2 ;;
@@ -270,6 +292,118 @@ if [ "$CHECK_FRAG" = "1" ]; then
         printf 'ok %d\n' "$max_extents"
     fi
     exit 0
+fi
+
+# ── The built-at commit and the built-tree check (header item 1) ──────────────
+# The sidecar's writer and schema home is scripts/verify.sh (add_test_passes'
+# attempt-0 stamp); the extractor in _assert_built_tree_is_built_at_tree is that
+# file's own reader. seed-warm-base-initial.sh also writes it, for a cold build
+# it made itself.
+readonly MERGE_GATE_RESTAMP_CMD="DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all"
+
+# _resolve_built_at <worktree> <landed>: sets the readonly BUILT_AT (the pin's
+# commit when the pin names one, else <landed>), BUILT_AT_PIN (the pin's state:
+# commit, absent, or not-a-commit) and BUILT_AT_TREE; refuses when BUILT_AT
+# names no tree. The unpeeled lookup tells a broken pin from a missing one.
+_resolve_built_at() {
+    local wt="$1" landed="$2" pinned
+    pinned="$(git -C "$wt" rev-parse --verify --quiet "${BUILT_AT_PIN_REF}^{commit}" 2>/dev/null || true)"
+    if [ -n "$pinned" ]; then
+        readonly BUILT_AT="$pinned" BUILT_AT_PIN="commit"
+    elif git -C "$wt" rev-parse --verify --quiet "$BUILT_AT_PIN_REF" >/dev/null 2>&1; then
+        readonly BUILT_AT="$landed" BUILT_AT_PIN="not-a-commit"
+    else
+        readonly BUILT_AT="$landed" BUILT_AT_PIN="absent"
+    fi
+    BUILT_AT_TREE="$(git -C "$wt" rev-parse --verify --quiet "${BUILT_AT}^{tree}" 2>/dev/null || true)"
+    readonly BUILT_AT_TREE
+    if [ -z "$BUILT_AT_TREE" ]; then
+        err "Provenance guard: the built-at commit does not resolve to a tree: $BUILT_AT ($(_built_at_label))"
+        err "  Worktree: $wt"
+        err "The tree the advancing target was built from cannot be checked. Refusing (fail-closed)."
+        exit 1
+    fi
+}
+
+_built_at_label() {
+    case "$BUILT_AT_PIN" in
+        commit)       printf 'from %s' "$BUILT_AT_PIN_REF" ;;
+        not-a-commit) printf '= --landed-commit: %s exists but names no commit' "$BUILT_AT_PIN_REF" ;;
+        absent)       printf '= --landed-commit: no %s' "$BUILT_AT_PIN_REF" ;;
+    esac
+}
+
+# _err_built_tree_remedy <worktree>: the cure for a built-tree refusal. A rebuild
+# stamps the sidecar with --landed-commit's tree, so while the pin names another
+# commit a rebuild is refused again; the pin has to go first.
+_err_built_tree_remedy() {
+    local wt="$1"
+    if [ "$BUILT_AT_PIN" = "commit" ]; then
+        err "dark-factory keeps $BUILT_AT_PIN_REF only while target/ holds that commit's own"
+        err "verified build, so this pin is stale. A rebuild cannot cure this refusal while the pin"
+        err "names $BUILT_AT: it stamps the landed commit's tree, which is refused again."
+        err "Delete the stale pin, after which the check is made against --landed-commit:"
+        err "    git -C \"$wt\" update-ref -d $BUILT_AT_PIN_REF"
+        err "then re-run, or leave it to the next merge verify in $wt, which deletes the pin"
+        err "when it resets the worktree."
+        return 0
+    fi
+    err "Rebuild the target at the landed commit with the merge gate, which re-stamps the sidecar:"
+    err "    $MERGE_GATE_RESTAMP_CMD"
+    err "then re-run this refresh."
+}
+
+# _err_built_tree_mismatch <worktree> <built_tree>: the facts and remedy of a
+# refusal of a build from a tree other than the built-at commit's.
+_err_built_tree_mismatch() {
+    local wt="$1" built="$2"
+    err "  built tree:      ${built:-<none recorded>}"
+    err "  built-at tree:   $BUILT_AT_TREE"
+    err "  built-at commit: $BUILT_AT ($(_built_at_label))"
+    err "  --landed-commit: $LANDED_COMMIT"
+    err "  Worktree:        $wt"
+    _err_paths_between_trees "$wt" "$built" "$BUILT_AT_TREE"
+    _err_built_tree_remedy "$wt"
+}
+
+_err_paths_between_trees() {
+    local wt="$1" built="$2" built_at_tree="$3" limit=20 path
+    local -a paths=()
+    if [ -z "$built" ] || ! git -C "$wt" cat-file -e "${built}^{tree}" 2>/dev/null; then
+        err "  The built tree is not in this repository, so the differing paths cannot be listed."
+        return 0
+    fi
+    mapfile -t paths < <(git -C "$wt" diff --name-only --no-renames "$built" "$built_at_tree" 2>/dev/null || true)
+    err "  Paths that differ between the built and built-at trees (a seed's delta-touch would miss them):"
+    for path in "${paths[@]:0:limit}"; do
+        err "    $path"
+    done
+    if [ "${#paths[@]}" -gt "$limit" ]; then
+        err "    ... and $(( ${#paths[@]} - limit )) more"
+    fi
+}
+
+# ── --check-build-tree mode: needs <advancing_target_dir> and --landed-commit ─
+if [ -n "$CHECK_BUILD_TREE" ]; then
+    if [ -z "$ADVANCING_DIR" ] || [ -z "$LANDED_COMMIT" ]; then
+        err "--check-build-tree needs <advancing_target_dir> and --landed-commit <sha>"
+        err "Run '$(basename "$0") --help' for usage."
+        exit 2
+    fi
+    _check_wt="$(dirname "$ADVANCING_DIR")"
+    if ! git -C "$_check_wt" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        err "--check-build-tree: <advancing_target_dir> is not inside a git worktree: $ADVANCING_DIR"
+        exit 1
+    fi
+    _resolve_built_at "$_check_wt" "$LANDED_COMMIT"
+    if [ "$CHECK_BUILD_TREE" = "$BUILT_AT_TREE" ]; then
+        info "Built-tree check: OK (tree $CHECK_BUILD_TREE is that of the built-at commit $BUILT_AT, $(_built_at_label))"
+        exit 0
+    fi
+    err "Provenance guard: a target built from tree $CHECK_BUILD_TREE would be refused (inv.9):"
+    err "  it is not the built-at commit's tree."
+    _err_built_tree_mismatch "$_check_wt" "$CHECK_BUILD_TREE"
+    exit 1
 fi
 
 # ── Normal refresh mode: validate positional args ─────────────────────────────
@@ -402,83 +536,41 @@ if [ "$_prov_ancestry_rc" -eq 1 ]; then
     exit 1
 fi
 
-# Guard step 7. The sidecar's writer and schema home is scripts/verify.sh
-# (add_test_passes' attempt-0 stamp); the extractor is that file's own reader.
-# seed-warm-base-initial.sh also writes it, for a cold build it made itself.
-readonly MERGE_GATE_RESTAMP_CMD="DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all"
+# Guard step 7 (header item 1): the sidecar's recorded tree against the built-at
+# commit's tree, BUILT_AT_TREE.
 _assert_built_tree_is_built_at_tree() {
-    local wt="$1" advancing="$2" built_at="$3" built_at_source="$4" pinned="$5"
-    local sidecar="$advancing/reify-verify-attempt.json"
-    local built_at_tree built
-    built_at_tree="$(git -C "$wt" rev-parse --verify --quiet "${built_at}^{tree}" 2>/dev/null || true)"
-    if [ -z "$built_at_tree" ]; then
-        err "Provenance guard: the built-at commit does not resolve to a tree: $built_at ($built_at_source)"
-        err "  Worktree: $wt"
-        err "The tree the advancing target was built from cannot be checked. Refusing to swap (fail-closed)."
-        exit 1
-    fi
+    local wt="$1" advancing="$2"
+    local sidecar="$advancing/reify-verify-attempt.json" built
     if [ ! -e "$sidecar" ]; then
         err "Provenance guard: the advancing target has no build-provenance sidecar (inv.9)."
         err "  Missing sidecar: $sidecar"
-        err "  built-at commit: $built_at ($built_at_source)"
+        err "  built-at commit: $BUILT_AT ($(_built_at_label))"
         err "  --landed-commit: $LANDED_COMMIT"
         err "  Worktree:        $wt"
-        err "Nothing records the tree this target was built from. Stamp it by rebuilding"
-        err "at the landed commit with the merge gate:"
-        err "    $MERGE_GATE_RESTAMP_CMD"
-        err "or, for a genuinely cold base, run scripts/seed-warm-base-initial.sh, which"
-        err "stamps its own cold build. Refusing to swap."
+        err "Nothing records the tree this target was built from."
+        _err_built_tree_remedy "$wt"
+        if [ "$BUILT_AT_PIN" != "commit" ]; then
+            err "or, for a genuinely cold base, run scripts/seed-warm-base-initial.sh, which"
+            err "stamps its own cold build."
+        fi
+        err "Refusing to swap."
         exit 1
     fi
     built="$(sed -n 's/.*"tree_oid"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$sidecar" 2>/dev/null || true)"
     built="${built%%$'\n'*}"
-    [ "$built" = "$built_at_tree" ] && return 0
+    [ "$built" = "$BUILT_AT_TREE" ] && return 0
     err "Provenance guard: the advancing target was built from a different tree than the built-at commit (inv.9)."
     err "  Sidecar:         $sidecar"
-    err "  built tree:      ${built:-<none recorded>}"
-    err "  built-at tree:   $built_at_tree"
-    err "  built-at commit: $built_at ($built_at_source)"
-    err "  --landed-commit: $LANDED_COMMIT"
-    err "  Worktree:        $wt"
-    _err_paths_between_trees "$wt" "$built" "$built_at_tree"
-    if [ -n "$pinned" ]; then
-        err "The orchestrator keeps $BUILT_AT_PIN_REF only while target/ holds that commit's"
-        err "own verified build, so a pin left after target/ was rebuilt or removed is stale."
-    fi
-    err "Rebuild the target at the landed commit with the merge gate, which re-stamps the sidecar:"
-    err "    $MERGE_GATE_RESTAMP_CMD"
-    err "then re-run this refresh. Refusing to swap."
+    _err_built_tree_mismatch "$wt" "$built"
+    err "Refusing to swap."
     exit 1
 }
 
-_err_paths_between_trees() {
-    local wt="$1" built="$2" built_at_tree="$3" limit=20 path
-    local -a paths=()
-    if [ -z "$built" ] || ! git -C "$wt" cat-file -e "${built}^{tree}" 2>/dev/null; then
-        err "  The built tree is not in this repository, so the differing paths cannot be listed."
-        return 0
-    fi
-    mapfile -t paths < <(git -C "$wt" diff --name-only --no-renames "$built" "$built_at_tree" 2>/dev/null || true)
-    err "  Paths that differ between the built and built-at trees (a seed's delta-touch would miss them):"
-    for path in "${paths[@]:0:limit}"; do
-        err "    $path"
-    done
-    if [ "${#paths[@]}" -gt "$limit" ]; then
-        err "    ... and $(( ${#paths[@]} - limit )) more"
-    fi
-}
-
-# The built-at commit X: the pin when it names a commit, else --landed-commit.
-# The anti-WIP arm above binds --landed-commit alone; X only labels the build.
-_pinned="$(git -C "$_prov_wt" rev-parse --verify --quiet "${BUILT_AT_PIN_REF}^{commit}" 2>/dev/null || true)"
-BUILT_AT="${_pinned:-$LANDED_COMMIT}"
-if [ -n "$_pinned" ]; then
-    _built_at_source="from $BUILT_AT_PIN_REF"
-else
-    _built_at_source="= --landed-commit, no pin"
-fi
-_assert_built_tree_is_built_at_tree "$_prov_wt" "$ADVANCING_DIR" "$BUILT_AT" "$_built_at_source" "$_pinned"
-info "Provenance guard: OK (worktree clean, HEAD=$_prov_head, landed on $LANDED_REF; built at $BUILT_AT, $_built_at_source)"
+# The anti-WIP arm above binds --landed-commit alone; the built-at commit only
+# labels the build.
+_resolve_built_at "$_prov_wt" "$LANDED_COMMIT"
+_assert_built_tree_is_built_at_tree "$_prov_wt" "$ADVANCING_DIR"
+info "Provenance guard: OK (worktree clean, HEAD=$_prov_head, landed on $LANDED_REF; built at $BUILT_AT, $(_built_at_label))"
 
 # ── EXIT trap: clean up .gen.*.partial + restore prior base on failure ────────
 # State variables set during the swap; used by the trap for targeted recovery.
