@@ -68,8 +68,17 @@ fn finished(pending: PendingUnit, index: &Index<'_, '_, '_>) -> Unit {
         text: frame.text.as_ref(),
     };
     let references = reference_table::typed(&compiled.references, &compiled.expr, &roots, index);
+    let text = index
+        .modules
+        .module(frame.text.as_ref())
+        .unwrap_or_else(|| {
+            panic!(
+                "a unit of `{}` is written in a module of the program",
+                frame.instance.name().as_str()
+            )
+        });
     Unit {
-        content: unit_content::content(&compiled.expr, &references),
+        content: unit_content::content(&compiled.expr, &references, text, index.modules),
         references,
         tree: compiled.expr,
     }

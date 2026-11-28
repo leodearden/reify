@@ -28,6 +28,10 @@ pub(crate) struct ModuleContext<'m> {
     /// module's own, and every prelude structure that wins its name.
     templates: HashMap<String, &'m TopologyTemplate>,
     enums: Vec<EnumDef>,
+    /// The functions an expression of the module can call, in binding
+    /// precedence order, each with where it is declared.
+    bound_functions: Vec<(&'m CompiledFunction, Origin<'m>)>,
+    /// The same functions, as the existing expression compiler takes them.
     functions: Vec<CompiledFunction>,
     /// The units a quantity written in the module can name: each prelude
     /// unit that wins its name, then the module's own.
@@ -88,11 +92,16 @@ impl<'m> ModuleContext<'m> {
             .winners()
             .cloned()
             .collect();
-        let functions =
+        let bound_functions: Vec<(&CompiledFunction, Origin<'_>)> =
             name_env::bind::<CompiledFunction, _>(&compiled.functions, prelude.iter().copied())
-                .winners()
-                .cloned()
+                .winning_candidates()
+                .iter()
+                .map(|candidate| (candidate.definition, candidate.origin))
                 .collect();
+        let functions = bound_functions
+            .iter()
+            .map(|(function, _)| (*function).clone())
+            .collect();
         let units = unit_registry(compiled, &prelude);
         Self {
             name,
@@ -102,6 +111,7 @@ impl<'m> ModuleContext<'m> {
             traits,
             templates,
             enums,
+            bound_functions,
             functions,
             units,
         }
@@ -224,17 +234,7 @@ impl<'p, 'm> ModuleSet<'p, 'm> {
         written: &str,
     ) -> Option<ResolvedTrait<'p, 'm>> {
         let (compiled, origin) = *module.traits.get(written)?;
-        let declaring = match origin.module() {
-            None => module,
-            Some(path) => self
-                .modules
-                .iter()
-                .copied()
-                .find(|m| m.path() == path)
-                .unwrap_or_else(|| {
-                    panic!("the trait `{written}` binds into `{path}`, a module of the program")
-                }),
-        };
+        let declaring = self.declaring(module, origin, "trait", written);
         let decl = declaring.own_trait_decl(written).unwrap_or_else(|| {
             panic!(
                 "the compiled trait `{written}` of `{}` has a declaration there",
@@ -247,6 +247,43 @@ impl<'p, 'm> ModuleSet<'p, 'm> {
             compiled,
             module: declaring,
         })
+    }
+
+    /// The functions a call of `name` written in `module`'s text can run,
+    /// in binding precedence order, each with the module that declares it,
+    /// where its own calls bind.
+    pub(crate) fn functions_called(
+        &self,
+        module: &'p ModuleContext<'m>,
+        name: &str,
+    ) -> Vec<(&'m CompiledFunction, &'p ModuleContext<'m>)> {
+        module
+            .bound_functions
+            .iter()
+            .filter(|(function, _)| function.name == name)
+            .map(|&(function, origin)| (function, self.declaring(module, origin, "function", name)))
+            .collect()
+    }
+
+    /// The module that declares the `kind` `name`, which `module` binds at
+    /// `origin`.
+    fn declaring(
+        &self,
+        module: &'p ModuleContext<'m>,
+        origin: Origin<'_>,
+        kind: &str,
+        name: &str,
+    ) -> &'p ModuleContext<'m> {
+        let Some(path) = origin.module() else {
+            return module;
+        };
+        self.modules
+            .iter()
+            .copied()
+            .find(|m| m.path() == path)
+            .unwrap_or_else(|| {
+                panic!("the {kind} `{name}` binds into `{path}`, a module of the program")
+            })
     }
 }
 
