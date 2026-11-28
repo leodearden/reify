@@ -18,6 +18,7 @@ use crate::arg_acceptance::{
 };
 
 mod elastic_material;
+mod target;
 #[cfg(test)]
 pub(crate) mod test_support;
 
