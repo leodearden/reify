@@ -24,7 +24,7 @@ use reify_core::Severity;
 /// `TotsOptimalPtp` structure template.
 ///
 /// The template-presence assertion distinguishes this test from
-/// `examples_smoke.rs::all_examples_parse_and_compile_with_stdlib`, which only
+/// `examples_smoke.rs::all_examples_parse_and_compile_strict`, which only
 /// checks compile-clean across all examples without inspecting the resulting
 /// template set; it also proves the correct file was resolved via
 /// `CARGO_MANIFEST_DIR` (a wrong-file resolution would not produce

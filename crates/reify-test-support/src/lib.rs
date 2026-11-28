@@ -32,6 +32,7 @@ pub mod skip_sets;
 pub mod specialization_fixtures;
 pub mod stdlib_prelude;
 pub mod stl_bytes;
+pub mod strict_compile;
 pub mod temp_dirs;
 pub mod tensegrity_fixtures;
 pub mod test_package;
@@ -58,6 +59,7 @@ pub mod workspace_sweep;
 // - `selector_fixtures`
 // - `stdlib_prelude`
 // - `stl_bytes`
+// - `strict_compile`
 // - `test_package`
 // - `workspace_root`
 pub use builders::*;

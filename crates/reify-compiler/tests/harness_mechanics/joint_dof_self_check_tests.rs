@@ -148,7 +148,7 @@ fn b3_kind_mismatch_travel_vs_rotational_residual() {
 /// (B2/B3 above) live in this test module, since one must-pass `.ri` cannot also
 /// fail.
 ///
-/// This is also covered by `examples_smoke::all_examples_parse_and_compile_with_stdlib`,
+/// This is also covered by `examples_smoke::all_examples_parse_and_compile_strict`,
 /// which walks every `examples/*.ri`; this dedicated test pins the joint example
 /// by name with a sharper assertion that explicitly names the `JointDofMismatch`
 /// code.

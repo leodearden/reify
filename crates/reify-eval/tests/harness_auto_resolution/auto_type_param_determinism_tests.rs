@@ -128,7 +128,7 @@ const SKIP_SET: &[(&str, SkipKind, &str)] = &[
          — it is a perf-only skip (SkipKind::PerfBudget) and is deliberately \
          NOT mirrored into examples_smoke.rs::SKIP_SET (which is \
          reserved for files that do not yet compile). Compile-correctness stays \
-         covered by examples_smoke.rs::all_examples_parse_and_compile_with_stdlib \
+         covered by examples_smoke.rs::all_examples_parse_and_compile_strict \
          and crates/reify-compiler/tests/tots_optimal_ptp_example_tests.rs.",
     ),
     (
@@ -143,7 +143,7 @@ const SKIP_SET: &[(&str, SkipKind, &str)] = &[
          — it is a perf-only skip and is deliberately NOT mirrored into \
          examples_smoke.rs::SKIP_SET (which is reserved for files that do not yet \
          compile). Compile-correctness stays covered by \
-         examples_smoke.rs::all_examples_parse_and_compile_with_stdlib, \
+         examples_smoke.rs::all_examples_parse_and_compile_strict, \
          crates/reify-compiler/tests/printer_print_envelope_example_tests.rs, \
          and crates/reify-eval/tests/printer_print_envelope_e2e.rs.",
     ),
@@ -712,7 +712,7 @@ fn per_file_gate_violation_contract() {
 /// compile" by `errors_only` rather than aborting the whole test.
 ///
 /// Every offending entry is accumulated and reported in a single panic,
-/// mirroring `examples_smoke.rs::all_examples_parse_and_compile_with_stdlib`'s
+/// mirroring `examples_smoke.rs::all_examples_parse_and_compile_strict`'s
 /// report-everything style, so one run surfaces every stale entry rather
 /// than stopping at the first.
 ///
