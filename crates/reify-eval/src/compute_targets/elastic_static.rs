@@ -12974,6 +12974,78 @@ mod tests {
         );
     }
 
+    /// The shell-routed thin steel flexure of
+    /// `shell_route_trampoline_populates_shell_channels`, carrying `supports`.
+    fn shell_routed_inputs(supports: Vec<Value>) -> [Value; 7] {
+        [
+            shell9_make_isotropic_material(205e9, 0.29),
+            shell9_make_len(0.05),
+            shell9_make_len(0.01),
+            shell9_make_len(0.001),
+            shell9_make_point_loads(10.0),
+            Value::List(supports),
+            shell9_make_options("On"),
+        ]
+    }
+
+    /// The `FeaShellSupportDropped` diagnostics of a Completed outcome.
+    fn shell_support_drops(outcome: &ComputeOutcome) -> Vec<&Diagnostic> {
+        let ComputeOutcome::Completed { diagnostics, .. } = outcome else {
+            panic!("the shell route must complete, got {outcome:?}");
+        };
+        diagnostics
+            .iter()
+            .filter(|d| d.code == Some(DiagnosticCode::FeaShellSupportDropped))
+            .collect()
+    }
+
+    /// S15 γ T8 shell half (task 8683): the shell kernel clamps its own
+    /// synthesized root edge and reads no user support, so each support it
+    /// cannot honour is named in a Warning rather than dropped silently.
+    #[test]
+    fn shell_route_warns_for_each_user_support_it_drops() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            fixed_support, named_target, pinned_support,
+        };
+        let outcome = solve_elastic_static_trampoline(
+            &shell_routed_inputs(vec![
+                pinned_support(named_target("root")),
+                fixed_support(named_target("x_max")),
+            ]),
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let drops = shell_support_drops(&outcome);
+        assert_eq!(drops.len(), 2, "{drops:?}");
+        for d in &drops {
+            assert_eq!(d.severity, reify_core::Severity::Warning, "{d:?}");
+        }
+        for (structure, face) in [("PinnedSupport", "root"), ("FixedSupport", "x_max")] {
+            assert!(
+                drops
+                    .iter()
+                    .any(|d| d.message.contains(structure) && d.message.contains(face)),
+                "a drop Warning must name {structure} and {face}, got {drops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_route_honours_a_fixed_root_support_without_warning() {
+        use crate::compute_targets::stdlib_inputs::test_support::{fixed_support, named_target};
+        let outcome = solve_elastic_static_trampoline(
+            &shell_routed_inputs(vec![fixed_support(named_target(SYNTHETIC_CLAMP_FACE))]),
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let drops = shell_support_drops(&outcome);
+        assert!(drops.is_empty(), "{drops:?}");
+    }
+
     // ── task 4909: RealizedAdaptiveProblem ───────────────────────────────────
 
     /// step-11 RED (task 4909):
