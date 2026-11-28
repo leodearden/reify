@@ -3,16 +3,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use reify_compiler::{CompilationScope, TopologyTemplate};
+use reify_compiler::{CompilationScope, TopologyTemplate, UnitRegistry};
 use reify_core::Type;
 
 use crate::module_context::ModuleContext;
 
 /// What one definition's expressions resolve names against: the existing
-/// compile's template of the definition and the registry built for it, held
-/// together so that a scope is never built over another registry.
+/// compile's template of the definition, the registry built for it and its
+/// module's units, held together so that a scope is never built over another
+/// registry.
 pub(crate) struct DefinitionNames<'t, 'm> {
     own: &'t TopologyTemplate,
+    units: &'t UnitRegistry,
     /// The module's constructor view, with the target each of `own`'s subs
     /// and match arms binds to in place of its name's entry. A read through a
     /// sub walks this registry, so it holds the sub's own target, of any
@@ -22,7 +24,7 @@ pub(crate) struct DefinitionNames<'t, 'm> {
 
 impl<'t, 'm> DefinitionNames<'t, 'm> {
     /// The names of the definition `own`, declared in `module`.
-    pub(crate) fn new(own: &'t TopologyTemplate, module: &ModuleContext<'m>) -> Self {
+    pub(crate) fn new(own: &'t TopologyTemplate, module: &'t ModuleContext<'m>) -> Self {
         let arms = own
             .match_arm_groups
             .iter()
@@ -42,23 +44,30 @@ impl<'t, 'm> DefinitionNames<'t, 'm> {
                 registry.insert(written.to_string(), target.template);
             }
         }
-        Self { own, registry }
+        Self {
+            own,
+            units: module.unit_registry(),
+            registry,
+        }
     }
 
     /// The scope the definition's expressions compile in.
     pub(crate) fn scope(&self) -> CompilationScope<'_> {
-        scope_over(self.own, &self.registry)
+        scope_over(self.own, &self.registry, self.units)
     }
 }
 
-/// The scope the expressions of `own` compile in, over `registry`.
+/// The scope the expressions of `own` compile in, over `registry` and
+/// `units`.
 fn scope_over<'u>(
     own: &'u TopologyTemplate,
     registry: &'u HashMap<String, &'u TopologyTemplate>,
+    units: &'u UnitRegistry,
 ) -> CompilationScope<'u> {
     let mut scope = CompilationScope::new(&own.name);
     scope.is_entity_scope = true;
     scope.set_template_registry(registry);
+    scope.set_unit_registry(units);
     for cell in own
         .value_cells
         .iter()

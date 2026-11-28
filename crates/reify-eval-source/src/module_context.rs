@@ -6,7 +6,10 @@ use std::collections::HashMap;
 
 use reify_ast::{Declaration, ParsedModule, TraitDecl};
 use reify_compiler::name_env::{self, Origin, Tier};
-use reify_compiler::{CompiledModule, CompiledTrait, EntityKind, TopologyTemplate};
+use reify_compiler::{
+    CompiledModule, CompiledTrait, EntityKind, TopologyTemplate, UnitEntry, UnitRegistry,
+    seed_prelude_units,
+};
 use reify_core::{DefinitionName, ModuleName, ModulePath, PathName};
 use reify_ir::{CompiledFunction, EnumDef};
 
@@ -26,6 +29,9 @@ pub(crate) struct ModuleContext<'m> {
     templates: HashMap<String, &'m TopologyTemplate>,
     enums: Vec<EnumDef>,
     functions: Vec<CompiledFunction>,
+    /// The units a quantity written in the module can name: each prelude
+    /// unit that wins its name, then the module's own.
+    units: UnitRegistry,
 }
 
 impl<'m> ModuleContext<'m> {
@@ -87,6 +93,7 @@ impl<'m> ModuleContext<'m> {
                 .winners()
                 .cloned()
                 .collect();
+        let units = unit_registry(compiled, &prelude);
         Self {
             name,
             parsed,
@@ -96,6 +103,7 @@ impl<'m> ModuleContext<'m> {
             templates,
             enums,
             functions,
+            units,
         }
     }
 
@@ -111,6 +119,11 @@ impl<'m> ModuleContext<'m> {
 
     pub(crate) fn functions(&self) -> &[CompiledFunction] {
         &self.functions
+    }
+
+    /// The units the module's quantities can name.
+    pub(crate) fn unit_registry(&self) -> &UnitRegistry {
+        &self.units
     }
 
     pub(crate) fn parsed(&self) -> &'m ParsedModule {
@@ -222,6 +235,22 @@ impl<'p, 'm> ModuleSet<'p, 'm> {
             module: declaring,
         })
     }
+}
+
+/// The units `compiled` can name over `prelude`, registered as the existing
+/// compile registers them (`compile_builder::units_phase::phase_units`): the
+/// prelude's first, then the module's own. A collision warning or a duplicate
+/// is the existing compile's to report, so neither is kept here.
+fn unit_registry(compiled: &CompiledModule, prelude: &[&CompiledModule]) -> UnitRegistry {
+    let mut registry = UnitRegistry::new();
+    let _collision_warnings = seed_prelude_units(&mut registry, prelude);
+    for unit in &compiled.units {
+        let _duplicate = registry.register(UnitEntry::from_compiled_for_prelude(
+            unit,
+            compiled.path.to_string(),
+        ));
+    }
+    registry
 }
 
 /// Whether a module opts out of every prelude, the test the existing compile
