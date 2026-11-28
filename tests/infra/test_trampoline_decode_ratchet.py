@@ -200,7 +200,7 @@ def rows(root):
                 construct=INLINE_FAILED,
                 view=rcr.View.CODE,
                 paths=(SHELL_EXTRACT,),
-                baseline=13, target=1, lowered_by="λ #8706"),
+                baseline=1, target=1, lowered_by="λ #8706"),
     )
 
 
