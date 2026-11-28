@@ -45,7 +45,7 @@ structure def Rig {
     name: (identifier)
     (sub_declaration
       name: (identifier)
-      type: (identifier)
+      structure_name: (identifier)
       body: (specialization_body
         (purpose_application
           name: (identifier)

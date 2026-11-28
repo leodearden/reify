@@ -53,6 +53,7 @@ function commonMembers($) {
     $.annotation,
     $.pragma,
     $.match_arm_decl_block,
+    $.purpose_application,
   ];
 }
 
@@ -108,6 +109,7 @@ module.exports = grammar({
     [$.let_declaration],
     [$.constraint_declaration],
     [$.constraint_instantiation],
+    [$.purpose_application],
     [$.minimize_declaration],
     [$.maximize_declaration],
     [$.sub_declaration],
@@ -343,6 +345,7 @@ module.exports = grammar({
       $.function_signature,
       $.annotation,
       $.pragma,
+      $.purpose_application,
     ),
 
     // ── Field definition ─────────────────────────────────────
@@ -432,6 +435,16 @@ module.exports = grammar({
       $.default_declaration,
       $.pragma,
       $.structure_definition,
+      $.purpose_application,
+    ),
+
+    // Member line applying a purpose to the entity it is written in
+    // (instances-on-the-core PRD, D2). Arguments are a call's arguments.
+    purpose_application: $ => seq(
+      'purpose',
+      field('name', $.identifier),
+      callTail($),
+      optional(field('guard', $.where_clause)),
     ),
 
     // ── Constraint definition (top-level) ────────────────────
