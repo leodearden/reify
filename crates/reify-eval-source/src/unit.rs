@@ -4,7 +4,7 @@
 
 use reify_ast::{Expr, MemberDecl, SubDecl};
 use reify_compiler::CompiledSourceUnit;
-use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, Type};
+use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, SourceSpan, Type};
 use reify_ir::CompiledExpr;
 
 use crate::local_scope::LocalScope;
@@ -107,6 +107,33 @@ pub enum ArgumentScope {
 pub(crate) struct PendingUnit {
     pub(crate) compiled: CompiledSourceUnit,
     pub(crate) frame: UnitFrame,
+    pub(crate) reader: Reader,
+    /// The unit's expression.
+    pub(crate) span: SourceSpan,
+}
+
+/// What a unit is the expression of, as a message about what it reads names
+/// it.
+#[derive(Clone)]
+pub(crate) enum Reader {
+    /// The own expression of the member of this name.
+    Member(String),
+    /// An argument for `parameter` that `of` writes: a sub, or an applied
+    /// constraint definition.
+    Argument { parameter: String, of: String },
+    /// A constraint's verdict, which names nothing.
+    Constraint,
+}
+
+impl Reader {
+    /// The reader of a unit about an instance of `instance`, in words.
+    pub(crate) fn words(&self, instance: &DefinitionName) -> String {
+        match self {
+            Reader::Member(name) => format!("`{name}`"),
+            Reader::Argument { parameter, of } => format!("the argument `{parameter}` of `{of}`"),
+            Reader::Constraint => format!("a constraint of `{}`", instance.name().as_str()),
+        }
+    }
 }
 
 /// Where a unit stands, as its references are typed.
@@ -153,17 +180,26 @@ impl UnitScope<'_, '_> {
         &self,
         expr: &Expr,
         expected_type: Option<&Type>,
+        reader: Reader,
         diagnostics: &mut Vec<Diagnostic>,
         sink: &mut UnitSink,
     ) -> UnitId {
         let compiled = self.local.compile(expr, expected_type, diagnostics);
-        self.push(compiled, sink)
+        self.push(compiled, reader, expr.span, sink)
     }
 
-    fn push(&self, compiled: CompiledSourceUnit, sink: &mut UnitSink) -> UnitId {
+    fn push(
+        &self,
+        compiled: CompiledSourceUnit,
+        reader: Reader,
+        span: SourceSpan,
+        sink: &mut UnitSink,
+    ) -> UnitId {
         sink.push(PendingUnit {
             compiled,
             frame: self.frame.clone(),
+            reader,
+            span,
         })
     }
 }
@@ -182,16 +218,26 @@ pub(crate) fn own_unit(
     diagnostics: &mut Vec<Diagnostic>,
     sink: &mut UnitSink,
 ) -> Option<UnitId> {
-    if let Some(compiled) = compiled {
-        return Some(scope.push(compiled, sink));
-    }
-    let (expr, expected_type) = match decl {
-        MemberDecl::Param(param) => (param.default.as_ref()?, declared_type),
-        MemberDecl::Let(binding) => (&binding.value, declared_type),
-        MemberDecl::Constraint(constraint) => (&constraint.expr, Some(&Type::Bool)),
+    let (expr, expected_type, reader) = match decl {
+        MemberDecl::Param(param) => (
+            param.default.as_ref()?,
+            declared_type,
+            Reader::Member(param.name.clone()),
+        ),
+        MemberDecl::Let(binding) => (
+            &binding.value,
+            declared_type,
+            Reader::Member(binding.name.clone()),
+        ),
+        MemberDecl::Constraint(constraint) => {
+            (&constraint.expr, Some(&Type::Bool), Reader::Constraint)
+        }
         _ => return None,
     };
-    Some(scope.unit(expr, expected_type, diagnostics, sink))
+    Some(match compiled {
+        Some(compiled) => scope.push(compiled, reader, expr.span, sink),
+        None => scope.unit(expr, expected_type, reader, diagnostics, sink),
+    })
 }
 
 /// The arguments of the single sub `sub`: its call-form arguments, whose
@@ -207,12 +253,23 @@ pub(crate) fn sub_arguments<'t>(
     diagnostics: &mut Vec<Diagnostic>,
     sink: &mut UnitSink,
 ) -> Vec<Argument> {
-    let mut arguments = call_arguments(&sub.args, call, &parameter_type, diagnostics, sink);
+    let mut arguments = call_arguments(
+        &sub.args,
+        &sub.name,
+        call,
+        &parameter_type,
+        diagnostics,
+        sink,
+    );
     for (parameter, value, guard) in sub.guarded_spec_param_overrides() {
         let unit = match (braces, guard) {
-            (Some(scope), None) => {
-                Some(scope.unit(value, parameter_type(parameter), diagnostics, sink))
-            }
+            (Some(scope), None) => Some(scope.unit(
+                value,
+                parameter_type(parameter),
+                argument_reader(parameter, &sub.name),
+                diagnostics,
+                sink,
+            )),
             _ => None,
         };
         arguments.push(Argument {
@@ -225,10 +282,12 @@ pub(crate) fn sub_arguments<'t>(
     arguments
 }
 
-/// The arguments written in a call's parentheses, each `(parameter,
-/// value)`, with units compiled in `scope` as [`sub_arguments`] does.
+/// The arguments written in the parentheses of a call `of` writes, each
+/// `(parameter, value)`, with units compiled in `scope` as [`sub_arguments`]
+/// does.
 pub(crate) fn call_arguments<'t>(
     written: &[(String, Expr)],
+    of: &str,
     scope: Option<&UnitScope<'_, '_>>,
     parameter_type: impl Fn(&str) -> Option<&'t Type>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -236,8 +295,15 @@ pub(crate) fn call_arguments<'t>(
 ) -> Vec<Argument> {
     let mut arguments = Vec::with_capacity(written.len());
     for (parameter, value) in written {
-        let unit =
-            scope.map(|scope| scope.unit(value, parameter_type(parameter), diagnostics, sink));
+        let unit = scope.map(|scope| {
+            scope.unit(
+                value,
+                parameter_type(parameter),
+                argument_reader(parameter, of),
+                diagnostics,
+                sink,
+            )
+        });
         arguments.push(Argument {
             parameter: identifier(parameter),
             written: ArgumentScope::Call,
@@ -246,6 +312,13 @@ pub(crate) fn call_arguments<'t>(
         });
     }
     arguments
+}
+
+fn argument_reader(parameter: &str, of: &str) -> Reader {
+    Reader::Argument {
+        parameter: parameter.to_string(),
+        of: of.to_string(),
+    }
 }
 
 fn unit_id(index: usize) -> UnitId {

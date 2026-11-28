@@ -5,23 +5,25 @@
 
 use std::collections::HashMap;
 
-use reify_core::{DefinitionName, ModuleName, Type};
+use reify_core::{DefinitionName, Diagnostic, ModuleName, Type};
 
 use crate::definition_list::{Definition, LoweredDefinition};
 use crate::member_kind::MemberKind;
-use crate::member_table::{DeclaredType, Member, MemberTable};
+use crate::member_table::{DeclaredType, Member, MemberTable, Visibility};
 use crate::module_context::{ModuleContext, ModuleSet};
-use crate::reference_table::{self, Roots, Standing, Tables};
+use crate::reference_table::{self, MemberView, PrivateReads, Roots, Standing, Tables};
 use crate::unit::{PendingUnit, Unit, Units};
 use crate::unit_content;
 
 /// The definitions `lowered`, each with its units finished. The steps of a
 /// reference may reach a definition of `stdlib`, the standard library's
-/// finished part; every definition's module is one of `modules`.
+/// finished part; every definition's module is one of `modules`. A defect
+/// found typing a unit's references goes to `diagnostics`.
 pub(crate) fn finish(
     lowered: Vec<LoweredDefinition>,
     stdlib: &[Definition],
     modules: &ModuleSet<'_, '_>,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Definition> {
     let (tables, pending): (Vec<(DefinitionName, MemberTable)>, Vec<Vec<PendingUnit>>) = lowered
         .into_iter()
@@ -43,7 +45,7 @@ pub(crate) fn finish(
             Units::new(
                 units
                     .into_iter()
-                    .map(|unit| finished(unit, &index))
+                    .map(|unit| finished(unit, &index, diagnostics))
                     .collect(),
             )
         })
@@ -60,14 +62,34 @@ pub(crate) fn finish(
         .collect()
 }
 
-fn finished(pending: PendingUnit, index: &Index<'_, '_, '_>) -> Unit {
-    let PendingUnit { compiled, frame } = pending;
+fn finished(
+    pending: PendingUnit,
+    index: &Index<'_, '_, '_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Unit {
+    let PendingUnit {
+        compiled,
+        frame,
+        reader,
+        span,
+    } = pending;
     let roots = Roots {
         instance: &frame.instance,
         writer: frame.writer.as_ref(),
         text: frame.text.as_ref(),
     };
-    let references = reference_table::typed(&compiled.references, &compiled.expr, &roots, index);
+    let mut private = PrivateReads {
+        reader: reader.words(&frame.instance),
+        span,
+        diagnostics,
+    };
+    let references = reference_table::typed(
+        &compiled.references,
+        &compiled.expr,
+        &roots,
+        index,
+        &mut private,
+    );
     let text = index
         .modules
         .module(frame.text.as_ref())
@@ -147,35 +169,53 @@ impl<'i, 'p, 'm> Index<'i, 'p, 'm> {
         }
     }
 
-    /// What the member `name` of `table` stands at: a top-level member
-    /// first, then one inside a branch. A name several arms of a match group
-    /// declare is a cluster, which the walk does not see into.
+    /// The member `name` of `table`: a top-level member first, then one
+    /// inside a branch. A name several arms of a match group declare is a
+    /// cluster, which the walk does not see into; it is a private `let` when
+    /// any arm's is.
     fn member_in(
         &self,
         table: &MemberTable,
         name: &str,
         module: &ModuleContext<'_>,
-    ) -> Option<Standing> {
+    ) -> Option<MemberView> {
         let named = |member: &&Member| member.name.as_ref().is_some_and(|n| n.as_str() == name);
         if let Some(member) = table.iter().find(named) {
-            return Some(self.standing(member, module));
+            return Some(MemberView {
+                standing: self.standing(member, module),
+                private_let: is_private_let(member),
+            });
         }
         table.iter().find_map(|member| {
-            let mut found = member
+            let found: Vec<MemberView> = member
                 .branches
                 .iter()
-                .filter_map(|branch| self.member_in(branch, name, module));
+                .filter_map(|branch| self.member_in(branch, name, module))
+                .collect();
+            let private_let = found.iter().any(|view| view.private_let);
+            let mut found = found.into_iter();
             let first = found.next()?;
-            match (member.kind, found.next()) {
-                (MemberKind::MatchGroup, Some(_)) => Some(Standing::Opaque),
-                _ => Some(first),
-            }
+            let standing = match (member.kind, found.next()) {
+                (MemberKind::MatchGroup, Some(_)) => Standing::Opaque,
+                _ => first.standing,
+            };
+            Some(MemberView {
+                standing,
+                private_let,
+            })
         })
     }
 }
 
+/// Whether `member` is a `let` that is not `pub` (spec 7.4): a value or
+/// geometry cell that is not visible from outside its instance.
+fn is_private_let(member: &Member) -> bool {
+    matches!(member.kind, MemberKind::Cell | MemberKind::GeometryMember)
+        && member.visibility == Visibility::Private
+}
+
 impl Tables for Index<'_, '_, '_> {
-    fn member(&self, definition: &DefinitionName, name: &str) -> Option<Standing> {
+    fn member(&self, definition: &DefinitionName, name: &str) -> Option<MemberView> {
         let (table, module) = self.tables.get(definition)?;
         self.member_in(table, name, module)
     }

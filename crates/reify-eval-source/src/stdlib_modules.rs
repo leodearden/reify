@@ -64,7 +64,7 @@ fn lower() -> Result<StdlibPart, SourceRefusal> {
             &mut diagnostics,
         )?);
     }
-    let definitions = definition_units::finish(lowered, &[], &modules);
+    let definitions = definition_units::finish(lowered, &[], &modules, &mut diagnostics);
     diagnostics.retain(|diagnostic| diagnostic.severity == Severity::Error);
     Ok(StdlibPart {
         definitions,

@@ -173,6 +173,7 @@ impl ProgramModules {
             lowered,
             stdlib_definitions,
             &modules,
+            diagnostics,
         ))
     }
 }

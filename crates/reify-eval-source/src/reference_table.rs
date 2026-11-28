@@ -4,14 +4,17 @@
 //!
 //! These are this crate's own types, so that no expression-compiler type is
 //! part of the second output. The expression compiler gives each reference's
-//! steps as written; [`typed`] walks them against the member tables.
+//! steps as written; [`typed`] walks them against the member tables. That walk
+//! is where a name is resolved against another definition's members, so it is
+//! where a read of a `let` that is not `pub` is reported (PRD D13 item 14).
 
 use reify_compiler::{
     LocalReference, ReferenceRead as WrittenRead, ReferenceRoot as WrittenRoot, SourceStep,
     StructuralQuery,
 };
 use reify_core::{
-    DefinitionName, ModuleName, PathElement, PathKey, PathName, PathStep, Type, ValueCellId,
+    DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, ModuleName, PathElement, PathKey,
+    PathName, PathStep, SourceSpan, Type, ValueCellId,
 };
 use reify_ir::{CompiledExpr, CompiledExprKind};
 
@@ -111,11 +114,20 @@ pub(crate) enum Standing {
     Opaque,
 }
 
+/// A member as the walk sees it.
+pub(crate) struct MemberView {
+    /// What a step to the member stands at.
+    pub(crate) standing: Standing,
+    /// Whether it is a `let` that is not `pub`, which only its own
+    /// definition's text may read. Of a name several branches declare, any.
+    pub(crate) private_let: bool,
+}
+
 /// The program's member tables, as the walk reads them.
 pub(crate) trait Tables {
-    /// What the member `name` of `definition` stands at; `None` when the
-    /// definition has no member of that name.
-    fn member(&self, definition: &DefinitionName, name: &str) -> Option<Standing>;
+    /// The member `name` of `definition`; `None` when the definition has no
+    /// member of that name.
+    fn member(&self, definition: &DefinitionName, name: &str) -> Option<MemberView>;
 
     /// What a value of type `ty`, written in the module `module`, stands at.
     fn value(&self, module: Option<&ModuleName>, ty: &Type) -> Standing;
@@ -132,18 +144,43 @@ pub(crate) struct Roots<'r> {
     pub(crate) text: Option<&'r ModuleName>,
 }
 
+/// Where a unit's reads of a private `let` are reported: the unit, in
+/// words, and its expression.
+pub(crate) struct PrivateReads<'d> {
+    pub(crate) reader: String,
+    pub(crate) span: SourceSpan,
+    pub(crate) diagnostics: &'d mut Vec<Diagnostic>,
+}
+
+impl PrivateReads<'_> {
+    fn report(&mut self, name: &str, definition: &DefinitionName) {
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "{} reads `{name}`, a `let` of `{}` that is not `pub`",
+                self.reader,
+                definition.name().as_str()
+            ))
+            .with_code(DiagnosticCode::PrivateLetReadFromAnotherDefinition)
+            .with_label(DiagnosticLabel::new(self.span, "this expression")),
+        );
+    }
+}
+
 /// The references of the unit `tree`, as the expression compiler wrote
-/// them, with their steps typed against `tables`.
+/// them, with their steps typed against `tables`. A step to a private `let`
+/// of an instance whose text the unit is not is reported to `private`; the
+/// reference is kept.
 pub(crate) fn typed(
     references: &[LocalReference],
     tree: &CompiledExpr,
     roots: &Roots<'_>,
     tables: &impl Tables,
+    private: &mut PrivateReads<'_>,
 ) -> ReferenceTable {
     ReferenceTable {
         references: references
             .iter()
-            .map(|reference| typed_reference(reference, tree, roots, tables))
+            .map(|reference| typed_reference(reference, tree, roots, tables, private))
             .collect(),
     }
 }
@@ -153,15 +190,21 @@ fn typed_reference(
     tree: &CompiledExpr,
     roots: &Roots<'_>,
     tables: &impl Tables,
+    private: &mut PrivateReads<'_>,
 ) -> Reference {
     let mut walk = Walk {
         steps: Vec::new(),
         standing: Standing::Opaque,
+        outside: false,
         tables,
+        private,
     };
     let root = match &reference.root {
         WrittenRoot::Own => {
             walk.standing = Standing::Instance(roots.instance.clone());
+            // A unit written in a sub's braces is its writer's text about
+            // the sub's instance.
+            walk.outside = roots.writer.is_some();
             ReferenceRoot::Instance
         }
         WrittenRoot::Writer => {
@@ -181,6 +224,7 @@ fn typed_reference(
         WrittenRoot::Binder { id } => {
             walk.standing =
                 binder_type(tree, id).map_or(Standing::Opaque, |ty| tables.value(roots.text, &ty));
+            walk.outside = true;
             ReferenceRoot::Binder(id.clone())
         }
     };
@@ -195,13 +239,18 @@ fn typed_reference(
     }
 }
 
-struct Walk<'w, T> {
+struct Walk<'w, 'd, T> {
     steps: Vec<PathStep>,
     standing: Standing,
+    /// Whether the walk stands outside the instance whose text the unit is:
+    /// after any step (into a sub, a collection's element or an opened
+    /// value), at a binder, or at the instance root of braces.
+    outside: bool,
     tables: &'w T,
+    private: &'w mut PrivateReads<'d>,
 }
 
-impl<T: Tables> Walk<'_, T> {
+impl<T: Tables> Walk<'_, '_, T> {
     fn step(&mut self, step: &SourceStep) {
         let standing = std::mem::replace(&mut self.standing, Standing::Opaque);
         self.standing = match (standing, step) {
@@ -210,6 +259,7 @@ impl<T: Tables> Walk<'_, T> {
             }
             (Standing::Value(definition), SourceStep::Member(name)) => {
                 self.steps.push(PathStep::Open(None));
+                self.outside = true;
                 self.member(&definition, name)
             }
             (Standing::Collection(definition), SourceStep::Index(_) | SourceStep::Key(_)) => {
@@ -225,13 +275,18 @@ impl<T: Tables> Walk<'_, T> {
                 Standing::Opaque
             }
         };
+        self.outside = true;
     }
 
     fn member(&mut self, definition: &DefinitionName, name: &str) -> Standing {
         self.steps.push(PathStep::Member(identifier(name)));
-        self.tables
-            .member(definition, name)
-            .unwrap_or(Standing::Opaque)
+        let Some(member) = self.tables.member(definition, name) else {
+            return Standing::Opaque;
+        };
+        if self.outside && member.private_let {
+            self.private.report(name, definition);
+        }
+        member.standing
     }
 }
 

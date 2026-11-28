@@ -311,6 +311,7 @@ impl Lowering<'_> {
             MemberDecl::Sub(sub) => self.sub_arguments(sub, written, own),
             MemberDecl::ConstraintInst(applied) => unit::call_arguments(
                 &applied.args,
+                &applied.name,
                 own,
                 |_| None,
                 self.diagnostics,
