@@ -12,8 +12,9 @@ use reify_core::{Diagnostic, DiagnosticCode, ModulePath, Severity, SourceSpan};
 use crate::common::{first_differing_line, render};
 
 /// One application in each place the line can be written: a trait body, a
-/// sub's braces, a `where` block, a definition's body and a purpose's body.
-/// Each application is the last member of its body.
+/// sub's braces, a `where` block, a definition's body, a purpose's body and a
+/// `where` block in a purpose's body. Each application is the last member of
+/// its body.
 const FIXTURE: &str = r#"
 purpose robust(subject : Structure) {
     constraint subject.t >= 3mm
@@ -41,12 +42,15 @@ structure def Rig {
 
 purpose outer(subject : Structure) {
     constraint subject.t >= 1mm
+    where determined(subject.t) {
+        purpose robust(subject)
+    }
     purpose robust(subject)
 }
 "#;
 
 /// The applications `FIXTURE` writes.
-const FIXTURE_APPLICATIONS: usize = 5;
+const FIXTURE_APPLICATIONS: usize = 6;
 
 /// The span of each line of `source` that applies a purpose, in source order.
 fn application_line_spans(source: &str) -> Vec<SourceSpan> {
