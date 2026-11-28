@@ -6,13 +6,17 @@
 //! named-leaf ctor minted, never a live kernel. Bmig2-consume (#5313, PRD
 //! `docs/prds/v0_6/fea-load-support-selector-migration.md` D9) replaces the
 //! name read with real selector → FE node-set resolution.
+//!
+//! An `Undef` target decodes to [`Target::Unresolved`], not to an error:
+//! each consumer states what an unrealized target means for its solve
+//! (esc-8683-2).
 
 use std::fmt;
 
 use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorNode, SelectorValue};
 use reify_ir::{GeometryHandleId, StructureInstanceData, Value};
 
-use super::{DecodeFailure, InputDecodeError, required_value};
+use super::{InputDecodeError, required_value};
 
 /// What a load or support target names.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +29,8 @@ pub(crate) enum Target {
     /// A selector no kernel-less read can name (a predicate or a composed
     /// selector), shown for diagnostics.
     Unreadable(String),
+    /// The target position held `Undef`: the selector was never evaluated.
+    Unresolved,
 }
 
 impl fmt::Display for Target {
@@ -35,14 +41,15 @@ impl fmt::Display for Target {
                 write!(f, "{} resolved handle(s) {handles:?}", handles.len())
             }
             Target::Unreadable(selector) => f.write_str(selector),
+            Target::Unresolved => f.write_str("unresolved (undef)"),
         }
     }
 }
 
 /// The target at the required field `field` of `data`, part of `input`:
-/// absent or `none` is `Missing`, `Undef` is `Unresolved`, and any value that
-/// is neither a selector nor a handle list, a bare `String` included (D8), is
-/// a `WrongShape`.
+/// absent or `none` is `Missing`, `Undef` is [`Target::Unresolved`], and any
+/// value that is neither a selector nor a handle list, a bare `String`
+/// included (D8), is a `WrongShape`.
 pub(crate) fn decode_target(
     data: &StructureInstanceData,
     input: &'static str,
@@ -61,11 +68,7 @@ pub(crate) fn decode_target(
         Value::List(items) => Ok(Target::Resolved(
             items.iter().filter_map(kernel_handle).collect(),
         )),
-        Value::Undef => Err(InputDecodeError::new(
-            input,
-            Some(field),
-            DecodeFailure::Unresolved,
-        )),
+        Value::Undef => Ok(Target::Unresolved),
         other => Err(InputDecodeError::wrong_shape(
             input,
             Some(field),
@@ -198,13 +201,13 @@ mod tests {
     }
 
     #[test]
-    fn an_undef_target_is_unresolved_naming_input_dot_field() {
-        let unresolved = Err(error_at_target(DecodeFailure::Unresolved));
-        assert_eq!(decode(Value::Undef), unresolved);
+    fn an_undef_target_is_an_unresolved_target() {
+        assert_eq!(decode(Value::Undef), Ok(Target::Unresolved));
         assert_eq!(
             decode(Value::Option(Some(Box::new(Value::Undef)))),
-            unresolved
+            Ok(Target::Unresolved)
         );
+        assert_eq!(Target::Unresolved.to_string(), "unresolved (undef)");
     }
 
     #[test]
@@ -255,11 +258,7 @@ mod tests {
         );
         assert_eq!(
             decode_optional_target(&support_with(Some(Value::Undef)), "PressureLoad", "target"),
-            Err(InputDecodeError::new(
-                "PressureLoad",
-                Some("target"),
-                DecodeFailure::Unresolved
-            ))
+            Ok(Some(Target::Unresolved))
         );
     }
 }

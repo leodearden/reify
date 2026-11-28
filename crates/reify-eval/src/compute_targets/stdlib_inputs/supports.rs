@@ -1,9 +1,12 @@
 //! The decode of a solver's `supports : List<Support>` input.
 //!
-//! Undef policy: an unresolved item or target propagates as `Unresolved`,
+//! Undef policy: an unresolved item or list propagates as `Unresolved`,
 //! which [`InputDecodeError::into_failed`] turns into the quiet `Failed`
-//! (Undef in, Undef out), so a solve never runs without a support the author
-//! declared.
+//! (Undef in, Undef out). An unresolved target is a support whose kind is
+//! known but whose place is not, so it decodes to [`Target::Unresolved`] and
+//! each solver states what that means for its boundary conditions
+//! (esc-8683-2): the elastic cantilever treats it as a support it does not
+//! realize, modal refuses it with the quiet `Failed`.
 
 use reify_ir::Value;
 use reify_solver_elastic::SupportKind;
@@ -191,6 +194,17 @@ mod tests {
             decode_supports(&Value::Undef)
                 .expect_err("an Undef list")
                 .is_unresolved()
+        );
+    }
+
+    #[test]
+    fn an_undef_target_decodes_to_an_unresolved_target() {
+        assert_eq!(
+            decode(vec![fixed_support(Value::Undef)]),
+            Ok(vec![SupportSpec {
+                kind: SupportKind::Fixed,
+                target: Target::Unresolved,
+            }])
         );
     }
 

@@ -4556,7 +4556,9 @@ fn face_realization(kind: SupportKind, target: &str, company: &FaceCompany) -> F
 /// `Selector` field admits (`faces(beam)`, a union), or a resolved handle list
 /// — is skipped with a `tracing::warn!`, because the solve then runs without
 /// that support. Interim name read; Bmig2-consume (#5313, PRD D9) replaces it
-/// with node-set resolution.
+/// with node-set resolution. An `Undef` target is `Unresolved`, never
+/// skipped: frequencies computed without a declared support would be
+/// plausible wrong numbers, so the solve fails quietly instead (esc-8683-2).
 ///
 /// The declared kind is what the author WROTE; what it constrains on a face
 /// is [`FaceRealization`], decided by [`face_realization`].
@@ -4571,6 +4573,13 @@ fn support_targets(options: &Value) -> Result<Vec<(SupportKind, String)>, InputD
     for SupportSpec { kind, target } in decode_supports(boundary_conditions)? {
         match target {
             Target::Named(face) => targets.push((kind, face)),
+            Target::Unresolved => {
+                return Err(InputDecodeError::new(
+                    support_structure_name(kind),
+                    Some("target"),
+                    DecodeFailure::Unresolved,
+                ));
+            }
             unread @ (Target::Resolved(_) | Target::Unreadable(_)) => {
                 let structure = support_structure_name(kind);
                 tracing::warn!(
@@ -5067,6 +5076,24 @@ mod tests {
             reify_core::DiagnosticCode::ComputeInputMalformed,
             "FixedSupport.target",
         );
+    }
+
+    /// A support whose target is Undef fails quietly rather than being
+    /// skipped: frequencies without a declared support are wrong numbers
+    /// (esc-8683-2).
+    #[test]
+    fn free_vibration_fails_a_support_with_an_unresolved_target_quietly() {
+        use crate::compute_targets::stdlib_inputs::test_support::fixed_support;
+        match run_free_vibration_with_supports(vec![fixed_support(Value::Undef)]) {
+            ComputeOutcome::Failed {
+                diagnostics,
+                structured_detail,
+            } => {
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                assert!(structured_detail.is_empty());
+            }
+            other => panic!("an Undef support target must fail quietly, got {other:?}"),
+        }
     }
 
     /// An unresolved modulus fails quietly: Undef in, Undef out.

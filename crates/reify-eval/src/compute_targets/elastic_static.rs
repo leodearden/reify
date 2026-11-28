@@ -513,7 +513,9 @@ pub fn solve_elastic_static_trampoline(
     // Scope: this gates value_inputs[0..=5] — material, the three lengths,
     // loads and supports (`decode_supports`: an unknown support kind, a
     // missing or malformed target is a coded Failed, PRD
-    // `trampoline-decode-and-result-build.md` D1). `options` ([6]) is not run
+    // `trampoline-decode-and-result-build.md` D1; an Undef target is a
+    // support the cantilever does not realize, reported by the
+    // UnderConstrained advisory below, esc-8683-2). `options` ([6]) is not run
     // through `gate_or_fail!` yet: its readers (`extract_shell_route_params`,
     // `extract_execution_params`, `extract_adaptive_params`) read each field
     // via `if let Some(Value::X(_)) = data.fields.get(name)` and fall back to
@@ -2023,7 +2025,7 @@ fn resolved_support_targets(
             Target::Resolved(handles) => {
                 Some((support_structure_name(support.kind), handles.clone()))
             }
-            Target::Named(_) | Target::Unreadable(_) => None,
+            Target::Named(_) | Target::Unreadable(_) | Target::Unresolved => None,
         })
         .collect()
 }
@@ -12941,6 +12943,34 @@ mod tests {
             ),
             DiagnosticCode::ComputeInputMalformed,
             "Support: unknown variant \"RollerSupport\"",
+        );
+    }
+
+    /// esc-8683-2: a support whose target is Undef is a support the
+    /// cantilever does not realize, as a predicate target is. The solve runs
+    /// on the synthetic root clamp and says so through the UnderConstrained
+    /// advisory; it does not fail.
+    #[test]
+    fn elastic_solves_a_support_with_an_unresolved_target_under_the_under_constrained_advisory() {
+        use crate::compute_targets::stdlib_inputs::test_support::fixed_support;
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[5] = Value::List(vec![fixed_support(Value::Undef)]);
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let ComputeOutcome::Completed { diagnostics, .. } = &outcome else {
+            panic!("an Undef support target must not fail the solve, got {outcome:?}");
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == reify_core::Severity::Warning
+                    && d.code == Some(DiagnosticCode::FeaUnderConstrained)),
+            "the unrealized support must raise the UnderConstrained advisory, got {diagnostics:?}"
         );
     }
 
