@@ -252,7 +252,11 @@ fn an_applied_purpose_is_in_the_table_with_its_kind() {
         .filter(|m| m.kind == MemberKind::AppliedPurpose)
         .collect();
     let guarded: Vec<bool> = applied.iter().map(|m| m.guarded).collect();
-    assert_eq!(guarded, [false, true], "only the second has a trailing `where`");
+    assert_eq!(
+        guarded,
+        [false, true],
+        "only the second has a trailing `where`"
+    );
     for application in &applied {
         assert_eq!(
             application.declared_type,

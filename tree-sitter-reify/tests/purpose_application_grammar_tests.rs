@@ -92,7 +92,10 @@ fn the_application<'t>(label: &str, tree: &'t Tree, source: &str, line: &str) ->
 }
 
 fn parent_kind(node: Node) -> String {
-    node.parent().expect("a member has a parent").kind().to_string()
+    node.parent()
+        .expect("a member has a parent")
+        .kind()
+        .to_string()
 }
 
 fn argument_kinds(application: Node) -> Vec<String> {
@@ -179,7 +182,8 @@ fn the_line_is_a_member_of_a_subs_braces_and_a_keyed_entry() {
     assert_eq!(body.kind(), "specialization_body");
     assert_eq!(parent_kind(body), "sub_declaration");
 
-    let keyed = "structure def Rig {\n  sub bs : Keyed<Bracket> { \"k\" => { purpose robust(self) } }\n}\n";
+    let keyed =
+        "structure def Rig {\n  sub bs : Keyed<Bracket> { \"k\" => { purpose robust(self) } }\n}\n";
     let tree = parse(keyed);
     let application = the_application("keyed entry", &tree, keyed, LINE);
     let body = application.parent().expect("parent");
