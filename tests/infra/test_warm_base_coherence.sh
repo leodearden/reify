@@ -98,11 +98,22 @@ reset_calls() {
     > "$CALLS_FILE"
 }
 
+# stamp_built_tree <lane_dir> <advancing_dir> [<rev>]
+# Writes <advancing_dir>/reify-verify-attempt.json naming <rev>^{tree} (default
+# HEAD) as the tree the target was built from, as a merge-role verify does.
+# Body shape: sidecar_body() in tests/infra/refresh_warm_base_harness.py.
+stamp_built_tree() {
+    local lane_dir="$1" advancing_dir="$2" rev="${3:-HEAD}"
+    printf '{"tree_oid":"%s","profiles":"debug release","timestamp":"2026-11-01T06:20:01Z"}\n' \
+        "$(git -C "$lane_dir" rev-parse "${rev}^{tree}")" > "$advancing_dir/reify-verify-attempt.json"
+}
+
 # mk_git_advancing <parent_dir> [<subdir>]
 # Creates a hermetic git worktree at <parent_dir>/lane with a committed tracked
 # placeholder (.placeholder) so `git status --porcelain --untracked-files=no`
 # is clean (empty).  Creates <parent_dir>/lane/<subdir> (default: advancing) as
-# an UNtracked subdirectory (like Cargo target/).  Prints the lane dir to stdout.
+# an UNtracked subdirectory (like Cargo target/), stamped as built from HEAD's
+# tree (stamp_built_tree).  Prints the lane dir to stdout.
 #
 # Usage:
 #   LANE="$(mk_git_advancing "$MY_TMP")"
@@ -124,6 +135,7 @@ mk_git_advancing() {
         -c commit.gpgsign=false \
         commit -q --no-verify -m "fixture: hermetic advancing lane"
     mkdir -p "$lane_dir/$subdir"
+    stamp_built_tree "$lane_dir" "$lane_dir/$subdir"
     echo "$lane_dir"
 }
 
@@ -395,8 +407,9 @@ assert "a: reader copy dir exists" \
     test -d "$_READER_COPY_DIR"
 assert "a: no GEN2 content in reader copy (coherent gen.1 read)" \
     bash -c '! grep -r "GEN2" "$1" 2>/dev/null | grep -q "GEN2"' _ "$_READER_COPY_DIR"
+# The build-provenance sidecar (stamp_built_tree) is fixture metadata, not GEN content.
 assert "a: all files in reader copy carry GEN1 marker" \
-    bash -c 'count="$(grep -rl "GEN1" "$1" 2>/dev/null | wc -l)"; files="$(find "$1" -type f | wc -l)"; [ "$files" -gt 0 ] && [ "$count" -eq "$files" ]' _ "$_READER_COPY_DIR"
+    bash -c 'count="$(grep -rl "GEN1" "$1" 2>/dev/null | wc -l)"; files="$(find "$1" -type f ! -name reify-verify-attempt.json | wc -l)"; [ "$files" -gt 0 ] && [ "$count" -eq "$files" ]' _ "$_READER_COPY_DIR"
 assert "a: reader copy has complete file set (no missing files from gen.1)" \
     bash -c 'orig="$(find "$1" -type f | wc -l)"; copy="$(find "$2" -type f | wc -l)"; [ "$orig" -eq "$copy" ]' _ "$_GEN1_DIR" "$_READER_COPY_DIR"
 
