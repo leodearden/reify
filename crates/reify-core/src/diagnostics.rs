@@ -2204,6 +2204,79 @@ pub enum DiagnosticCode {
     /// The PRD-prose mnemonic for this code is `E_SHELL_NO_MEDIAL`
     /// (severity convention: `W_*` → Warning, `E_*` → Error).
     ShellNoMedial,
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::no_body_sdf`), reached from `shell_extract_compute_fn`.
+    ///
+    /// Emitted as `Severity::Error` when neither `realization_inputs[0].sdf()`
+    /// nor `value_inputs[1]` (`Value::SampledField`) is present, so the
+    /// trampoline has no body SDF to extract a shell from.
+    ///
+    /// Canonical message form:
+    /// `"shell-extract::extract: no body SDF available — neither realization_inputs[0].sdf() nor value_inputs[1] (Value::SampledField) is present. …"`.
+    ///
+    /// The PRD-prose mnemonic for this code is `E_SHELL_NO_BODY_SDF`
+    /// (severity convention: `W_*` → Warning, `E_*` → Error).
+    ///
+    /// Minting rationale: not `ComputeInputMalformed`, whose one origin is
+    /// `InputDecodeError::into_failed` over stdlib input structures; the SDF is
+    /// an engine-wired input, not a stdlib structure. `DiagnosticCode` is
+    /// `#[non_exhaustive]` and never matched exhaustively, so the variant is
+    /// purely additive.
+    ShellNoBodySdf,
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::medial` / `phase_diagnostics::mid_surface`, through
+    /// their shared grid mapping), reached from `shell_extract_compute_fn`.
+    ///
+    /// Emitted as `Severity::Error` when the body SDF is present but is not a
+    /// usable Regular3D voxel grid: any `GridValidationError` other than
+    /// `EmptyAxisGrid` (an unsupported grid kind, an axis-vector length
+    /// mismatch), and any `MedialError` that is not `GridValidation`
+    /// (`InvalidAxisGeometry`, `DataLengthMismatch`, `AxisExtentsOverflow`).
+    /// ν #8714 moves those three into `GridValidationError`; the mapping
+    /// already routes them to this code either way.
+    ///
+    /// Canonical message form:
+    /// `"shell-extract::extract: <phase> phase: {error}"`.
+    ///
+    /// The PRD-prose mnemonic for this code is `E_SHELL_MALFORMED_VOXEL_GRID`
+    /// (severity convention: `W_*` → Warning, `E_*` → Error).
+    ///
+    /// Minting rationale: distinct from `ShellNoVoxelGrid`, which is an empty
+    /// axis, i.e. no grid at all — one code per reason (esc-5791-3).
+    /// `DiagnosticCode` is `#[non_exhaustive]` and never matched exhaustively,
+    /// so the variant is purely additive.
+    ShellMalformedVoxelGrid,
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::mid_surface`, `mesh`, `segmentation` and
+    /// `result_assembly`), reached from `shell_extract_compute_fn`.
+    ///
+    /// Emitted as `Severity::Error` when a shell-extract phase refuses an input
+    /// that an earlier phase, or the trampoline's own fixed options, produced:
+    /// - `MidSurfaceError::MaskGridMismatch`, and any future `MidSurfaceError`
+    ///   that is not `GridValidation` or `MaskVoxelOutOfBounds`;
+    /// - every `MesherError` except `QualityBelowThreshold` (parameter errors
+    ///   on the trampoline-fixed `MesherOptions`, and inconsistent, non-finite
+    ///   or out-of-range meshes handed on by branch pruning);
+    /// - `SegmentationError::MeshLengthMismatch`;
+    /// - any `ShellExtractionResultError`.
+    ///
+    /// This is a reify defect, not an input fault. `ShellMedialMaskOob` and
+    /// `ShellPruneFailed` keep their own arms.
+    ///
+    /// Canonical message forms:
+    /// `"shell-extract::extract: <phase> phase: {error}"`, and
+    /// `"shell-extract::extract: length invariant violated: {error}"` for
+    /// result assembly.
+    ///
+    /// The PRD-prose mnemonic for this code is
+    /// `E_SHELL_PIPELINE_INVARIANT_VIOLATED` (severity convention: `W_*` →
+    /// Warning, `E_*` → Error).
+    ///
+    /// Minting rationale: one code per reason (esc-5791-3). Per-phase
+    /// catch-alls would mix a user-actionable input fault with reify defects
+    /// under one identifier. `DiagnosticCode` is `#[non_exhaustive]` and never
+    /// matched exhaustively, so the variant is purely additive.
+    ShellPipelineInvariantViolated,
     /// Origin: `crates/reify-stdlib/src/stackup.rs` (classifier) +
     ///          `crates/reify-expr/src/lib.rs` (emission site).
     ///
