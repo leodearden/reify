@@ -23,7 +23,8 @@
 #          --base-dir <mount>/base/target --invocation "$INVOCATION"
 #
 # Fail-closed ordering: validate _merge-verify worktree → require a build stamp
-# on a prior build → cold-build → assert target/ non-empty → stamp a cold build →
+# on a prior build, or refresh's acceptance of HEAD's tree for a cold one →
+# cold-build → assert target/ non-empty → stamp a cold build →
 # refresh-warm-base → warm-lane-preflight.
 # The script's exit status is the preflight result.  A base is NEVER seeded
 # from a failed or empty build.
@@ -33,7 +34,10 @@
 # names the tree the target was built from.
 #   - Cold seed: a target/ absent or empty before Step 1 holds only what Step 1
 #     builds from HEAD, so when the build leaves no stamp the seed writes one
-#     naming HEAD's tree (profiles "": the build command is arbitrary).
+#     naming HEAD's tree (profiles "": the build command is arbitrary).  Before
+#     the build, `refresh-warm-base.sh --check-build-tree` must accept HEAD's
+#     tree; a built-at pin outliving the target/ it described names another
+#     tree, and the seed refuses rather than build what Step 2 would refuse.
 #   - Prior build: a target/ left by an earlier merge verify keeps that verify's
 #     stamp, which a cold `cargo build --release` neither rewrites nor matches (it
 #     does not rebuild the debug artifacts the stamp describes); when it names
@@ -41,7 +45,8 @@
 #     before the multi-hour Step 1, since refresh certainly would after it.
 # Remedies for a prior build: run the merge gate in <merge-verify> (command: see
 # --help, Prerequisites), which re-stamps it; or, for a genuinely cold seed,
-# remove <merge-verify>/target.  Blocks H, I and J of
+# remove <merge-verify>/target.  A cold seed refused for a stale pin takes the
+# remedy refresh names.  Blocks H, I, J and L of
 # tests/infra/test_seed_warm_base_initial.sh are the executable spec.
 #
 # Options:
@@ -148,7 +153,9 @@ Usage: $(basename "$0") [OPTIONS]
     - _merge-verify worktree on XFS (relocate-worktrees-to-warm-lane.sh)
     - _merge-verify must be a clean git worktree at a commit already on refs/heads/main
     - <merge-verify>/target is absent or empty (a cold seed, whose build the seed
-      stamps with HEAD's tree when the build writes no reify-verify-attempt.json),
+      stamps with HEAD's tree when the build writes no reify-verify-attempt.json,
+      refused before the build when refresh-warm-base.sh --check-build-tree
+      rejects HEAD's tree, as it does against a stale built-at pin),
       or it carries a reify-verify-attempt.json naming the built-at commit's tree
       (see --landed-commit), because Step 2 refuses an unstamped build or one
       stamped for another tree: remove <merge-verify>/target for a cold seed, or
@@ -267,8 +274,9 @@ ok "Pre-check: mount and reflink OK."
 
 # ── Step 0c: cold seed, or a prior build that carries its build stamp ─────────
 # Header "Build stamp": an absent or empty target/ is a cold seed whose build this
-# script stamps after Step 1; a prior build with no stamp is refused here, before
-# the multi-hour build, as refresh would refuse it after.
+# script stamps after Step 1; a cold seed whose HEAD tree refresh would refuse,
+# and a prior build with no stamp, are refused here, before the multi-hour
+# build, as refresh would refuse them after.
 _SIDECAR="$MERGE_VERIFY/target/reify-verify-attempt.json"
 _COLD_SEED=0
 _COLD_TREE=""
@@ -279,6 +287,14 @@ if [ -z "$(ls -A "$MERGE_VERIFY/target" 2>/dev/null)" ]; then
         exit 1
     fi
     info "Cold seed: $MERGE_VERIFY/target is absent or empty; Step 1 builds tree $_COLD_TREE."
+    # Step 2's anti-WIP check passes only for --landed-commit == HEAD, so the
+    # question is asked at HEAD.
+    if ! "$_SCRIPT_DIR/refresh-warm-base.sh" --check-build-tree "$_COLD_TREE" \
+            --landed-commit "$(git -C "$MERGE_VERIFY" rev-parse HEAD)" "$MERGE_VERIFY/target"; then
+        err "Cold seed refused before the cold build: Step 2's refresh-warm-base.sh would refuse"
+        err "the tree Step 1 builds ($_COLD_TREE), for the reason it gives above."
+        exit 1
+    fi
 elif [ ! -e "$_SIDECAR" ]; then
     err "$MERGE_VERIFY/target holds a prior build but no build-provenance sidecar: $_SIDECAR"
     err "Step 2's refresh-warm-base.sh refuses a target with no sidecar (inv.9), so the base"

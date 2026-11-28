@@ -31,6 +31,8 @@
 #   K — rebased landing: with the default --landed-commit (HEAD), the gen is
 #       stamped with the commit dark-factory pinned as built-at, which the real
 #       refresh resolves from disk; a non-cold target's sidecar is not re-stamped
+#   L — a cold seed whose HEAD tree a stale built-at pin contradicts is refused
+#       before Step 1, naming the pin's deletion, and that remedy seeds the base
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -771,5 +773,46 @@ assert "K1: the live gen's .basecommit is the pinned built-at commit" \
     bash -c '[ -L "$1" ] && [ "$(cat "$(readlink "$1").basecommit")" = "$2" ]' _ "$K_BASE" "$K_X"
 assert "K2: the non-cold target's own sidecar is unchanged (not re-stamped)" \
     cmp -s "$K_SIDECAR_BEFORE" "$K_LANE/target/reify-verify-attempt.json"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block L — a cold seed against a stale built-at pin is refused before Step 1
+# The pin lives in the shared .git, so it outlives a removed target/ (Block H's
+# own remedy).  It then names X, whose tree is not HEAD's, which the cold build
+# builds; Step 2 would refuse that build against the pin after the multi-hour
+# build, so the seed refuses first, and refresh names the cure.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block L: a cold seed against a stale built-at pin is refused before the build ---"
+
+L_TMP="$(mktemp -d /tmp/test-seed-warm-base-l-XXXXXX)"
+_TMPDIRS+=("$L_TMP")
+L_LANE="$(mk_rebased_merge_verify "$L_TMP")"
+rm -rf "$L_LANE/target"
+L_MNT="$L_TMP/mount"
+mkdir -p "$L_MNT"
+L_BASE="$L_MNT/base/target"
+L_MARKER="$L_TMP/l-build-ran"
+L_BUILD_CMD="touch '$L_MARKER' && mkdir -p target && printf 'x' > target/rustc"
+assert "L1: premise: the pin names a tree other than HEAD's" \
+    bash -c '[ "$(git -C "$1" rev-parse "$2^{tree}")" != "$(git -C "$1" rev-parse HEAD:)" ]' \
+    _ "$L_LANE" "$BUILT_AT_PIN_REF"
+
+run_seed_default_commit "$L_LANE" "$L_MNT" "$L_BUILD_CMD"
+assert "L1: a cold seed against a stale pin exits non-zero" test "$RC" -ne 0
+assert "L2: build-cmd did NOT run (refused before Step 1)" test ! -e "$L_MARKER"
+assert "L2: no sidecar was stamped" test ! -e "$L_LANE/target/reify-verify-attempt.json"
+assert "L3: no base seeded (no symlink)" test ! -L "$L_BASE"
+assert "L3: no <base>.gen.* entry created" \
+    bash -c '_n=0; for _g in "${1}".gen.*; do { [ -e "$_g" ] || [ -L "$_g" ]; } && _n=$((_n+1)); done; [ "$_n" -eq 0 ]' _ "$L_BASE"
+assert "L4: stderr names the stale pin's deletion as the remedy" \
+    bash -c 'printf "%s\n" "$1" | grep -qF -- "git -C \"$2\" update-ref -d $3"' _ "$ERR_OUT" "$L_LANE" "$BUILT_AT_PIN_REF"
+
+# L5: the remedy works — delete the pin, re-run, and the cold seed is stamped HEAD
+git -C "$L_LANE" update-ref -d "$BUILT_AT_PIN_REF"
+run_seed_default_commit "$L_LANE" "$L_MNT" "$L_BUILD_CMD"
+assert "L5: after the remedy the identical re-run exits 0" test "$RC" -eq 0
+assert "L5: the live gen's .basecommit is HEAD" \
+    bash -c '[ -L "$1" ] && [ "$(cat "$(readlink "$1").basecommit")" = "$(git -C "$2" rev-parse HEAD)" ]' \
+    _ "$L_BASE" "$L_LANE"
 
 test_summary
