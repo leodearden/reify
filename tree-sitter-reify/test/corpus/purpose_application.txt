@@ -1,0 +1,100 @@
+; ── Task 10637 (instances-on-the-core γ₁): the member line `purpose Name(args)` ──
+; Supplementary: no gate runs this corpus. The contract lives in
+; tests/purpose_application_grammar_tests.rs.
+
+================================================================================
+Purpose application in a structure body, with a guard
+================================================================================
+
+structure def Rig {
+    param needs_fan : Bool = true
+    purpose quiet(self.fan) where needs_fan
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (structure_definition
+    name: (identifier)
+    (param_declaration
+      name: (identifier)
+      type: (type_expr
+        (identifier))
+      default: (bool_literal))
+    (purpose_application
+      name: (identifier)
+      (argument_list
+        (member_access
+          object: (identifier)
+          member: (identifier)))
+      guard: (where_clause
+        condition: (identifier)))))
+
+================================================================================
+Purpose application in a sub's braces
+================================================================================
+
+structure def Rig {
+    sub bracket : Bracket { purpose robust(self) }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (structure_definition
+    name: (identifier)
+    (sub_declaration
+      name: (identifier)
+      type: (identifier)
+      body: (specialization_body
+        (purpose_application
+          name: (identifier)
+          (argument_list
+            (identifier)))))))
+
+================================================================================
+Purpose application in a purpose body
+================================================================================
+
+purpose outer(subject : Structure) {
+    purpose robust(subject)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (purpose_declaration
+    name: (identifier)
+    (purpose_param
+      name: (identifier)
+      entity_kind: (identifier))
+    (purpose_member
+      (purpose_application
+        name: (identifier)
+        (argument_list
+          (identifier))))))
+
+================================================================================
+Purpose application in a trait body
+================================================================================
+
+trait T {
+    param t : Length
+    purpose robust(self)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (trait_declaration
+    name: (identifier)
+    (trait_member
+      (param_declaration
+        name: (identifier)
+        type: (type_expr
+          (identifier))))
+    (trait_member
+      (purpose_application
+        name: (identifier)
+        (argument_list
+          (identifier))))))

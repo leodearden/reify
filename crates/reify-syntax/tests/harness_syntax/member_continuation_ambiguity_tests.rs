@@ -734,6 +734,28 @@ fn specialization_body_leading_operator_continuation_is_rejected() {
     assert_one_member_continuation_error_at("specialization body", source, "- 3mm", "-");
 }
 
+/// `purpose Name(args) where <cond>` ends in its guard's expression, so the
+/// next row's leading operator joins the guard exactly as it joins a `let`.
+#[test]
+fn purpose_application_guard_leading_operator_continuation_is_rejected() {
+    let source = "structure S {\n  purpose robust(self.b) where thick\n  - 1\n}\n";
+    assert_one_member_continuation_error_at("purpose application guard", source, "- 1", "-");
+}
+
+/// A `purpose` row after a `let` starts a new member: the keyword cannot
+/// continue the `let`'s value.
+#[test]
+fn a_purpose_application_after_a_let_is_its_own_member() {
+    let source = "structure S {\n  let t = 5\n  purpose robust(self)\n}\n";
+    let parsed = reify_syntax::parse(source, ModulePath::single("m"));
+    assert!(
+        parsed.errors.is_empty(),
+        "expected no parse error, got {:?}",
+        parsed.errors
+    );
+    assert_no_member_continuation_error("purpose application after a let", source);
+}
+
 /// `keyed_member_block` (grammar.js:1146-1150) is covered but CANNOT host the
 /// ordinary join, and that is a measured claim rather than an assumption: a
 /// `keyed_member_entry` is `"key" => <specialization_body>`, so every entry
