@@ -28,6 +28,8 @@
 //! sub-100ms synthetic-slab runs; tighter inner-loop granularity can land in
 //! a follow-up task without interface breakage.
 
+mod phase_diagnostics;
+
 use std::hash::{Hash, Hasher};
 
 use reify_core::Diagnostic;
