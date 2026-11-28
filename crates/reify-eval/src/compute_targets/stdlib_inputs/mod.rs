@@ -517,6 +517,23 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_variant_fails_as_one_malformed_input_error_naming_the_supported_set() {
+        let err = InputDecodeError {
+            input: "PressureLoad",
+            field: Some("direction"),
+            failure: DecodeFailure::UnknownVariant {
+                got: "tangential".into(),
+                supported: &["normal"],
+            },
+        };
+        let message = only_diagnostic(err.clone().into_failed(TARGET)).message;
+        assert_malformed(err, "PressureLoad.direction");
+        for named in ["tangential", "normal"] {
+            assert!(message.contains(named), "names {named}: {message:?}");
+        }
+    }
+
+    #[test]
     fn a_rejected_field_fails_in_the_shared_rejection_wording() {
         let rejection =
             FieldRejection::new("ElasticMaterial", "youngs_modulus", length_rejection());
