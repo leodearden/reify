@@ -7,7 +7,7 @@ use reify_eval_core::{
     Wanted,
 };
 
-use crate::toy::{self, Cell, Scope};
+use crate::toy::{self, Call, Calls, Cell, Scope};
 
 /// The bodies of each kind run, and the paths worked out, when one member
 /// of a root scope with `parts` cell members is demanded.
@@ -39,6 +39,42 @@ fn work_for_one_of(parts: usize) -> (u64, u64, u64) {
 fn nothing_unasked_is_computed_n_parts_one_demanded() {
     let work: Vec<_> = [100, 1000, 10_000].map(work_for_one_of).into();
     assert_eq!(work, [(1, 1, 2); 3]);
+}
+
+/// The bodies of calls and of cells run, and the paths worked out, when
+/// only the first child of R/call is demanded: a call over `terms` inputs
+/// whose one looping site declares a cell per term.
+fn work_for_the_first_child_of(terms: usize) -> (u64, u64, u64) {
+    let mut core = toy::with_calls().build();
+    let names: Vec<String> = (0..terms).map(|i| format!("t{i}")).collect();
+    let call = toy::call(
+        names.iter().map(|name| toy::input(name)),
+        toy::input("calls"),
+    );
+    let calls = Calls(vec![toy::site(&[1], true, 0, Declaration::new(Cell::ID))]);
+    let mut inputs: Vec<_> = names.iter().map(|name| toy::named(name, 1_i64)).collect();
+    inputs.push(toy::named("calls", calls));
+    inputs.extend(toy::root_scope("R", toy::members([("call", call)])));
+    let snapshot = core.snapshot(inputs);
+    let first = toy::below("R", &["call"]).child(toy::call_step(&[1], Some(0)));
+
+    let _request = core.evaluate(&snapshot, toy::demand([&first]), Budget::unlimited());
+    assert_eq!(core.turn(), Turn::Idle);
+    let counters = core.counters();
+    (
+        counters.body_runs(Call::ID),
+        counters.body_runs(Cell::ID),
+        counters.paths_resolved(),
+    )
+}
+
+/// The call stops once it has declared the child demanded, which nothing
+/// else waits on it for (contract 10): its later children are never
+/// declared.
+#[test]
+fn nothing_unasked_is_computed_n_children_of_a_call_first_demanded() {
+    let work: Vec<_> = [2, 8].map(work_for_the_first_child_of).into();
+    assert_eq!(work, [(1, 1, 3); 2], "R, R/call and the child");
 }
 
 /// The cells under `parts` at indexes 0..`n`, each over the input "v".
