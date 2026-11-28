@@ -18,8 +18,12 @@
 #                            (uncommitted tracked changes), mismatched HEADs
 #                            and unlanded commits, and a target with no
 #                            reify-verify-attempt.json or whose tree_oid is
-#                            not SHA^{tree} (built from another tree).
-#                            Not used by --check-frag.
+#                            not the built-at commit's tree. The built-at
+#                            commit is the one
+#                            refs/dark-factory/warm-base/merge-verify-built-at
+#                            names when it resolves to a commit, else SHA;
+#                            the gen is stamped with it. Not used by
+#                            --check-frag.
 #   --check-frag             Read-only defrag check: print verdict token (ok |
 #                            reseed-due) + max per-file extent count to stdout;
 #                            performs NO refresh. Stdout token contract: "ok N" or
@@ -40,7 +44,11 @@
 #      tracked changes), --landed-commit <sha> is absent / mismatched vs HEAD,
 #      or <sha> is not an ancestor of refs/heads/main, or the advancing target's
 #      reify-verify-attempt.json is missing or records a built tree other than
-#      <sha>^{tree} (compared by tree, not commit).
+#      the built-at commit's tree (compared by tree, not commit). The built-at
+#      commit X is the commit refs/dark-factory/warm-base/merge-verify-built-at
+#      names when it resolves to one (dark-factory writes it once _merge-verify's
+#      own verify passed; on a rebased landing X is the pre-rebase candidate, not
+#      on main), else <sha>. The anti-WIP checks bind <sha> alone.
 #      Fail-closed: no swap on refusal.
 #   2. Symlink-gen staging: build <base_dir>.gen.<N>.partial via
 #      cp -a --reflink=always (fail-closed — P2), rename to <base_dir>.gen.<N>.
@@ -83,8 +91,10 @@
 #      Executable spec: tests/infra/test_tree_sitter_stale_run_eviction.py RefreshStep.
 #   3. Bootstrap (first refresh): if <base_dir> is a pre-existing real dir,
 #      rename it to a retired gen dir first (never rename-over-populated).
-#   4. Write per-gen authoritative landed-commit stamp: <base_dir>.gen.<N>.basecommit
-#      = the verified --landed-commit SHA (== $_prov_head).  Written AFTER the
+#   4. Write per-gen authoritative built-at stamp: <base_dir>.gen.<N>.basecommit
+#      = the built-at commit X of item 1 (--landed-commit when no pin resolves),
+#      whose tree the guard matched against the sidecar.  X need not be on main:
+#      the seed only diffs it against a lane's working tree.  Written AFTER the
 #      partial→gen rename and BEFORE the atomic symlink swap so the stamp is present
 #      the instant the symlink flips.  PER-GEN (sibling of the gen dir, NOT a single
 #      shared file) so any clone pinning gen.N via `flock -s` reads gen.N's OWN
@@ -173,6 +183,9 @@ RUSTFLAGS_VAL="${RUSTFLAGS:-}"
 INVOCATION_VAL=""
 LANDED_COMMIT=""
 readonly LANDED_REF="refs/heads/main"
+# dark_factory 6696's contract: the commit _merge-verify's target was built and
+# verified at, which on a rebased landing is not --landed-commit.
+readonly BUILT_AT_PIN_REF="refs/dark-factory/warm-base/merge-verify-built-at"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -296,7 +309,9 @@ BASE_DIR="$(cd "$(dirname "$BASE_DIR")" && pwd)/$(basename "$BASE_DIR")"
 #      ancestor of it (committed-but-unlanded work)
 #   7. Refuse if <advancing>/reify-verify-attempt.json does not exist (nothing
 #      records the tree the target was built from), or its tree_oid is not
-#      byte-equal to <sha>^{tree} (target built from another tree)
+#      byte-equal to X^{tree}, X being the built-at commit: $BUILT_AT_PIN_REF when
+#      it resolves to a commit, else the asserted sha (target built from another
+#      tree)
 _prov_wt="$(dirname "$ADVANCING_DIR")"
 if ! git -C "$_prov_wt" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     err "Provenance guard: <advancing_target_dir> is not inside a git worktree: $ADVANCING_DIR"
@@ -373,13 +388,13 @@ fi
 # (add_test_passes' attempt-0 stamp); the extractor is that file's own reader.
 # seed-warm-base-initial.sh also writes it, for a cold build it made itself.
 readonly MERGE_GATE_RESTAMP_CMD="DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all"
-_assert_built_tree_is_landed_tree() {
-    local wt="$1" advancing="$2" landed="$3"
+_assert_built_tree_is_built_at_tree() {
+    local wt="$1" advancing="$2" built_at="$3" built_at_source="$4" pinned="$5"
     local sidecar="$advancing/reify-verify-attempt.json"
-    local landed_tree built
-    landed_tree="$(git -C "$wt" rev-parse --verify --quiet "${landed}^{tree}" 2>/dev/null || true)"
-    if [ -z "$landed_tree" ]; then
-        err "Provenance guard: --landed-commit does not resolve to a tree: $landed"
+    local built_at_tree built
+    built_at_tree="$(git -C "$wt" rev-parse --verify --quiet "${built_at}^{tree}" 2>/dev/null || true)"
+    if [ -z "$built_at_tree" ]; then
+        err "Provenance guard: the built-at commit does not resolve to a tree: $built_at ($built_at_source)"
         err "  Worktree: $wt"
         err "The tree the advancing target was built from cannot be checked. Refusing to swap (fail-closed)."
         exit 1
@@ -387,7 +402,8 @@ _assert_built_tree_is_landed_tree() {
     if [ ! -e "$sidecar" ]; then
         err "Provenance guard: the advancing target has no build-provenance sidecar (inv.9)."
         err "  Missing sidecar: $sidecar"
-        err "  --landed-commit: $landed"
+        err "  built-at commit: $built_at ($built_at_source)"
+        err "  --landed-commit: $LANDED_COMMIT"
         err "  Worktree:        $wt"
         err "Nothing records the tree this target was built from. Stamp it by rebuilding"
         err "at the landed commit with the merge gate:"
@@ -398,14 +414,19 @@ _assert_built_tree_is_landed_tree() {
     fi
     built="$(sed -n 's/.*"tree_oid"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$sidecar" 2>/dev/null || true)"
     built="${built%%$'\n'*}"
-    [ "$built" = "$landed_tree" ] && return 0
-    err "Provenance guard: the advancing target was built from a different tree than --landed-commit (inv.9)."
+    [ "$built" = "$built_at_tree" ] && return 0
+    err "Provenance guard: the advancing target was built from a different tree than the built-at commit (inv.9)."
     err "  Sidecar:         $sidecar"
     err "  built tree:      ${built:-<none recorded>}"
-    err "  landed tree:     $landed_tree"
-    err "  --landed-commit: $landed"
+    err "  built-at tree:   $built_at_tree"
+    err "  built-at commit: $built_at ($built_at_source)"
+    err "  --landed-commit: $LANDED_COMMIT"
     err "  Worktree:        $wt"
-    _err_paths_between_trees "$wt" "$built" "$landed_tree"
+    _err_paths_between_trees "$wt" "$built" "$built_at_tree"
+    if [ -n "$pinned" ]; then
+        err "The orchestrator keeps $BUILT_AT_PIN_REF only while target/ holds that commit's"
+        err "own verified build, so a pin left after target/ was rebuilt or removed is stale."
+    fi
     err "Rebuild the target at the landed commit with the merge gate, which re-stamps the sidecar:"
     err "    $MERGE_GATE_RESTAMP_CMD"
     err "then re-run this refresh. Refusing to swap."
@@ -413,14 +434,14 @@ _assert_built_tree_is_landed_tree() {
 }
 
 _err_paths_between_trees() {
-    local wt="$1" built="$2" landed_tree="$3" limit=20 path
+    local wt="$1" built="$2" built_at_tree="$3" limit=20 path
     local -a paths=()
     if [ -z "$built" ] || ! git -C "$wt" cat-file -e "${built}^{tree}" 2>/dev/null; then
         err "  The built tree is not in this repository, so the differing paths cannot be listed."
         return 0
     fi
-    mapfile -t paths < <(git -C "$wt" diff --name-only --no-renames "$built" "$landed_tree" 2>/dev/null || true)
-    err "  Paths that differ between the built and landed trees (a seed's delta-touch would miss them):"
+    mapfile -t paths < <(git -C "$wt" diff --name-only --no-renames "$built" "$built_at_tree" 2>/dev/null || true)
+    err "  Paths that differ between the built and built-at trees (a seed's delta-touch would miss them):"
     for path in "${paths[@]:0:limit}"; do
         err "    $path"
     done
@@ -429,8 +450,17 @@ _err_paths_between_trees() {
     fi
 }
 
-_assert_built_tree_is_landed_tree "$_prov_wt" "$ADVANCING_DIR" "$LANDED_COMMIT"
-info "Provenance guard: OK (worktree clean, HEAD=$_prov_head, landed on $LANDED_REF)"
+# The built-at commit X: the pin when it names a commit, else --landed-commit.
+# The anti-WIP arm above binds --landed-commit alone; X only labels the build.
+_pinned="$(git -C "$_prov_wt" rev-parse --verify --quiet "${BUILT_AT_PIN_REF}^{commit}" 2>/dev/null || true)"
+BUILT_AT="${_pinned:-$LANDED_COMMIT}"
+if [ -n "$_pinned" ]; then
+    _built_at_source="from $BUILT_AT_PIN_REF"
+else
+    _built_at_source="= --landed-commit, no pin"
+fi
+_assert_built_tree_is_built_at_tree "$_prov_wt" "$ADVANCING_DIR" "$BUILT_AT" "$_built_at_source" "$_pinned"
+info "Provenance guard: OK (worktree clean, HEAD=$_prov_head, landed on $LANDED_REF; built at $BUILT_AT, $_built_at_source)"
 
 # ── EXIT trap: clean up .gen.*.partial + restore prior base on failure ────────
 # State variables set during the swap; used by the trap for targeted recovery.
@@ -538,7 +568,8 @@ ok "Reflink copy complete (gen ${_next_gen})."
 info "Finalizing: $_new_gen_partial -> $_new_gen_dir"
 mv "$_new_gen_partial" "$_new_gen_dir"
 
-# Step 4b: write the authoritative per-gen landed-commit stamp.
+# Step 4b: write the authoritative per-gen built-at stamp: the commit whose tree
+# the provenance guard matched against the sidecar (header item 4).
 # Written AFTER the partial→gen rename (gen dir is final) and BEFORE the symlink
 # swap (Step 5), so the stamp is present the instant the symlink flips — no
 # concurrent reader can observe the gen without its .basecommit sibling.
@@ -551,7 +582,7 @@ mv "$_new_gen_partial" "$_new_gen_dir"
 # Consumed by seed-warm-lane.sh as the authoritative delta-touch base (priority
 # over the legacy .warm-base-meta BASE_COMMIT, which is drift-prone).
 # See design decision in .task/plan.json and esc-3468-75.
-printf '%s' "$LANDED_COMMIT" > "${_new_gen_dir}.basecommit"
+printf '%s' "$BUILT_AT" > "${_new_gen_dir}.basecommit"
 
 # Step 4b (cont.): write the per-gen build-worktree stamp alongside .basecommit.
 # Value = realpath of _prov_wt (the advancing worktree ROOT, already resolved by

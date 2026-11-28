@@ -58,7 +58,10 @@
 #   --landed-commit SHA Assert advancing HEAD == SHA AND that SHA has landed (is an
 #                       ancestor of refs/heads/main) (passed to refresh-warm-base.sh
 #                       inv.9 provenance guard; default: HEAD of the --merge-verify
-#                       worktree (git -C <merge-verify> rev-parse HEAD))
+#                       worktree (git -C <merge-verify> rev-parse HEAD)).  It binds
+#                       refresh's anti-WIP checks only: the gen is stamped with the
+#                       built-at commit refresh resolves from dark-factory's on-disk
+#                       pin, else SHA
 #   --rustflags VALUE   RUSTFLAGS stamp for the base (default: ${RUSTFLAGS:-})
 #   --invocation FP     Invocation fingerprint stamp (default: '')
 #   -h, --help          Print this message and exit.
@@ -129,7 +132,10 @@ Usage: $(basename "$0") [OPTIONS]
     --landed-commit SHA Assert advancing HEAD == SHA AND that SHA has landed
                         (is an ancestor of refs/heads/main)
                         (default: HEAD of the --merge-verify worktree:
-                         git -C <merge-verify> rev-parse HEAD)
+                         git -C <merge-verify> rev-parse HEAD). It binds refresh's
+                        anti-WIP checks only: the gen is stamped with the built-at
+                        commit refresh-warm-base.sh resolves from dark-factory's
+                        on-disk pin, else SHA
     --rustflags VALUE   RUSTFLAGS stamp (default: \${RUSTFLAGS:-})
     --invocation FP     Invocation fingerprint stamp (default: '')
     -h, --help          Print this message and exit.
@@ -143,10 +149,11 @@ Usage: $(basename "$0") [OPTIONS]
     - _merge-verify must be a clean git worktree at a commit already on refs/heads/main
     - <merge-verify>/target is absent or empty (a cold seed, whose build the seed
       stamps with HEAD's tree when the build writes no reify-verify-attempt.json),
-      or it carries a reify-verify-attempt.json naming the landed commit's tree,
-      because Step 2 refuses an unstamped build or one stamped for another tree:
-      remove <merge-verify>/target for a cold seed, or re-stamp it with the merge
-      gate (DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all)
+      or it carries a reify-verify-attempt.json naming the built-at commit's tree
+      (see --landed-commit), because Step 2 refuses an unstamped build or one
+      stamped for another tree: remove <merge-verify>/target for a cold seed, or
+      re-stamp it with the merge gate
+      (DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all)
 EOF
 }
 
@@ -315,6 +322,8 @@ fi
 mkdir -p "$(dirname "$BASE_DIR")"
 
 # Resolve landed commit: --landed-commit flag takes precedence; else use worktree HEAD.
+# It feeds refresh's anti-WIP checks; refresh resolves the built-at commit it
+# stamps the gen with (dark-factory's on-disk pin, else this commit).
 if [ -z "$LANDED_COMMIT" ]; then
     LANDED_COMMIT="$(git -C "$MERGE_VERIFY" rev-parse HEAD)"
 fi
