@@ -1953,6 +1953,47 @@ fn create_new_file_impl_writes_the_template_and_loads_clean() {
 }
 
 #[test]
+fn a_new_file_design_uses_a_std_prelude_name_without_writing_an_import() {
+    use crate::commands::{create_new_file_impl, open_file_engine_impl};
+
+    // GPa comes from the generated std.si_units and is no builtin unit, so it
+    // resolves only through an import.
+    const PLATE_BODY: &str = "structure def Plate {\n    param e : Pressure = 200GPa\n}\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("plate_part.ri");
+    let created = create_new_file_impl(target.to_str().unwrap()).expect("create should succeed");
+    std::fs::write(&target, format!("{}{PLATE_BODY}", created.content)).unwrap();
+
+    let engine = Mutex::new(make_session());
+    let state = open_file_engine_impl(&engine, &created.path).expect("the new file must load");
+    let errors: Vec<_> = state
+        .compile_diagnostics
+        .iter()
+        .filter(|d| d.severity == "Error")
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "a New… file's design must see std.prelude's GPa, got: {errors:?}"
+    );
+
+    let bare = dir.path().join("plate_bare.ri");
+    std::fs::write(&bare, format!("module plate_bare\n\n{PLATE_BODY}")).unwrap();
+    let bare_engine = Mutex::new(make_session());
+    match open_file_engine_impl(&bare_engine, bare.to_str().unwrap()) {
+        Err(message) => assert!(message.contains("GPa"), "{message}"),
+        Ok(bare_state) => assert!(
+            bare_state
+                .compile_diagnostics
+                .iter()
+                .any(|d| d.severity == "Error" && d.message.contains("GPa")),
+            "without an import GPa must be invisible, got: {:?}",
+            bare_state.compile_diagnostics
+        ),
+    }
+}
+
+#[test]
 fn create_new_file_impl_appends_the_ri_extension() {
     use crate::commands::create_new_file_impl;
 
