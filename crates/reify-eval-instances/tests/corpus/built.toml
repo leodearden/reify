@@ -1,4 +1,5 @@
 built = [
+    "grammar-purpose",
     "paths",
     "two-files",
 ]

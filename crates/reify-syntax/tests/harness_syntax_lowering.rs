@@ -87,6 +87,8 @@ mod method_call_rejection_lowering_tests;
 mod namespaced_ref_lowering_tests;
 #[path = "harness_syntax_lowering/numeric_separators_lowering_tests.rs"]
 mod numeric_separators_lowering_tests;
+#[path = "harness_syntax_lowering/purpose_application_lowering_tests.rs"]
+mod purpose_application_lowering_tests;
 #[path = "harness_syntax_lowering/radix_literals_lowering_tests.rs"]
 mod radix_literals_lowering_tests;
 #[path = "harness_syntax_lowering/relate_at_auto_lowering_tests.rs"]

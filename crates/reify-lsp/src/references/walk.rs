@@ -226,6 +226,12 @@ pub(super) fn for_each_member_direct_expr(member: &MemberDecl, visit: &mut dyn F
             }
             visit_where_condition(&c.where_clause, visit);
         }
+        MemberDecl::PurposeApplication(p) => {
+            for arg in &p.args {
+                visit(arg);
+            }
+            visit_where_condition(&p.where_clause, visit);
+        }
         // `body` and each keyed entry's `overrides` open nested member scopes and
         // so belong to `for_each_child_scope`, not here; `sub_direct_exprs`'
         // doc comment carries the field-set rationale for both halves.

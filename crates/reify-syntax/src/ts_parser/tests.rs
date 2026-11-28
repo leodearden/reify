@@ -66,6 +66,7 @@ fn ts_parse_produces_correct_structure() {
             MemberDecl::Let(l) => format!("let:{}", l.name),
             MemberDecl::Constraint(_) => "constraint".into(),
             MemberDecl::ConstraintInst(ci) => format!("constraint_inst:{}", ci.name),
+            MemberDecl::PurposeApplication(pa) => format!("purpose_application:{}", pa.name),
             MemberDecl::Sub(s) => format!("sub:{}", s.name),
             MemberDecl::Minimize(_) => "minimize".into(),
             MemberDecl::Maximize(_) => "maximize".into(),
@@ -256,6 +257,7 @@ fn spans_are_valid_and_cover_source_text() {
             MemberDecl::Let(l) => l.span,
             MemberDecl::Constraint(c) => c.span,
             MemberDecl::ConstraintInst(ci) => ci.span,
+            MemberDecl::PurposeApplication(pa) => pa.span,
             MemberDecl::Sub(s) => s.span,
             MemberDecl::Minimize(m) => m.span,
             MemberDecl::Maximize(m) => m.span,
@@ -387,6 +389,19 @@ fn spans_are_valid_and_cover_source_text() {
                     i
                 );
             }
+            MemberDecl::PurposeApplication(pa) => {
+                assert!(
+                    text.starts_with("purpose"),
+                    "purpose_application member {} text: {:?}",
+                    i,
+                    text
+                );
+                assert!(
+                    text.contains(&pa.name),
+                    "purpose_application {} name in text",
+                    i
+                );
+            }
             MemberDecl::ForallConnect(_) => {
                 assert!(
                     text.starts_with("forall"),
@@ -463,6 +478,7 @@ fn content_hashes_computed_from_source_text() {
             MemberDecl::Let(l) => (l.span, l.content_hash),
             MemberDecl::Constraint(c) => (c.span, c.content_hash),
             MemberDecl::ConstraintInst(ci) => (ci.span, ci.content_hash),
+            MemberDecl::PurposeApplication(pa) => (pa.span, pa.content_hash),
             MemberDecl::Sub(s) => (s.span, s.content_hash),
             MemberDecl::Minimize(m) => (m.span, m.content_hash),
             MemberDecl::Maximize(m) => (m.span, m.content_hash),
@@ -580,6 +596,7 @@ fn parse_deterministic() {
             MemberDecl::Let(l) => (l.content_hash, l.span),
             MemberDecl::Constraint(c) => (c.content_hash, c.span),
             MemberDecl::ConstraintInst(ci) => (ci.content_hash, ci.span),
+            MemberDecl::PurposeApplication(pa) => (pa.content_hash, pa.span),
             MemberDecl::Sub(s) => (s.content_hash, s.span),
             MemberDecl::Minimize(m) => (m.content_hash, m.span),
             MemberDecl::Maximize(m) => (m.content_hash, m.span),
@@ -603,6 +620,7 @@ fn parse_deterministic() {
             MemberDecl::Let(l) => (l.content_hash, l.span),
             MemberDecl::Constraint(c) => (c.content_hash, c.span),
             MemberDecl::ConstraintInst(ci) => (ci.content_hash, ci.span),
+            MemberDecl::PurposeApplication(pa) => (pa.content_hash, pa.span),
             MemberDecl::Sub(s) => (s.content_hash, s.span),
             MemberDecl::Minimize(m) => (m.content_hash, m.span),
             MemberDecl::Maximize(m) => (m.content_hash, m.span),

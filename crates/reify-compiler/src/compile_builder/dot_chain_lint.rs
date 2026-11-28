@@ -233,6 +233,14 @@ fn walk_member_own_exprs(member: &MemberDecl, diagnostics: &mut Vec<Diagnostic>)
                 walk_expr(&wc.condition, diagnostics);
             }
         }
+        MemberDecl::PurposeApplication(p) => {
+            for expr in &p.args {
+                walk_expr(expr, diagnostics);
+            }
+            if let Some(wc) = &p.where_clause {
+                walk_expr(&wc.condition, diagnostics);
+            }
+        }
         MemberDecl::Sub(s) => {
             for (_, expr) in &s.args {
                 walk_expr(expr, diagnostics);

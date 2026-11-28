@@ -386,3 +386,67 @@ fn constraint_def_instantiation_is_collected_as_a_use_site() {
         }
     }
 }
+
+#[test]
+fn purpose_application_name_is_collected_as_a_use_site() {
+    let source = "\
+purpose robust(subject : Structure) {
+    constraint subject.t >= 3mm
+}
+structure Rig {
+    param thick : Bool = true
+    purpose robust(self)
+    where thick {
+        purpose robust(self)
+    }
+    purpose robust(self) where thick
+}";
+    let parsed = reify_syntax::parse(source, ModulePath::single("t"));
+    assert!(
+        parsed.errors.is_empty(),
+        "fixture must parse clean, got {:?}",
+        parsed.errors
+    );
+    let applies_robust = |members: &[MemberDecl]| {
+        members
+            .iter()
+            .filter(|m| matches!(m, MemberDecl::PurposeApplication(p) if p.name == "robust"))
+            .count()
+    };
+    let rig = parsed
+        .declarations
+        .iter()
+        .find_map(|decl| match decl {
+            Declaration::Structure(s) if s.name == "Rig" => Some(s),
+            _ => None,
+        })
+        .expect("Rig");
+    let in_guard = rig
+        .members
+        .iter()
+        .filter_map(|m| match m {
+            MemberDecl::GuardedGroup(g) => Some(applies_robust(&g.members)),
+            _ => None,
+        })
+        .sum::<usize>();
+    assert_eq!(
+        (applies_robust(&rig.members), in_guard),
+        (2, 1),
+        "fixture must really lower its three applications, or this test asserts nothing"
+    );
+
+    let got = collect_decl_name_spans(source, &parsed, "robust");
+    for use_at in occurrences(source, "robust").into_iter().skip(1) {
+        assert!(
+            got.contains(&span_of(use_at, "robust")),
+            "the application name token at {use_at} must be collected, got {got:?}"
+        );
+    }
+    for span in &got {
+        assert_eq!(
+            &source[span.start as usize..span.end as usize],
+            "robust",
+            "every collected span must cover exactly the name token, got {span:?}"
+        );
+    }
+}

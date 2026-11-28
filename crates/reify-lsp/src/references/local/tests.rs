@@ -350,6 +350,47 @@ structure S {
 }
 
 #[test]
+fn collect_references_reaches_purpose_application_argument_and_guard_uses() {
+    let source = "\
+structure S {
+    param thick: Bool = true
+    param w: Length = 2mm
+    purpose thin_below(self.b, w) where thick
+}";
+    let parsed = reify_syntax::parse(source, ModulePath::single("purposeapp"));
+    assert!(
+        parsed.errors.is_empty(),
+        "purpose-application fixture must parse clean: {:?}",
+        parsed.errors
+    );
+    let Some(reify_ast::Declaration::Structure(s)) = parsed.declarations.first() else {
+        panic!("expected a structure");
+    };
+    assert!(
+        s.members.iter().any(|m| matches!(
+            m,
+            MemberDecl::PurposeApplication(p) if p.args.len() == 2 && p.where_clause.is_some()
+        )),
+        "fixture must lower the application's arguments and guard for the walker to reach"
+    );
+
+    let thick = occurrences(source, "thick");
+    assert_eq!(thick.len(), 2, "1 param decl + 1 use in the guard");
+    assert_sole_use_reachable(
+        source,
+        &parsed,
+        "thick",
+        RefSymbolKind::Param,
+        thick[0],
+        thick[1],
+    );
+
+    let w_decl = source.find("param w").expect("param w") + "param ".len();
+    let w_use = source.find("self.b, w)").expect("the argument") + "self.b, ".len();
+    assert_sole_use_reachable(source, &parsed, "w", RefSymbolKind::Param, w_decl, w_use);
+}
+
+#[test]
 fn collect_references_reaches_sub_spec_param_override_use() {
     // `margin` is used only inside the sub's specialization-body param
     // override value (`SubDecl::spec_param_overrides`), never in its

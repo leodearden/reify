@@ -1,12 +1,12 @@
 //! Binding-free collection of every use site of a DECLARATION name within one
 //! parsed document — `sub _ = Name` construction sites, `constraint Name(…)`
-//! instantiations and every type position; `collect_decl_name_spans` is the one
-//! place that category list is written down.
+//! instantiations, `purpose Name(…)` applications and every type position;
+//! `collect_decl_name_spans` is the one place that category list is written down.
 
 use reify_ast::{
-    ConstraintInstDecl, Declaration, DefaultDecl, Expr, ExprKind, FieldSource, FnDef,
-    ForallConstraintBody, ImportBinding, ImportKind, MAX_MEMBER_NESTING_DEPTH, MemberDecl,
-    ParsedModule, TraitBoundRef, TypeExpr, TypeExprKind, TypeParamDecl, VariantPayload,
+    Declaration, DefaultDecl, Expr, ExprKind, FieldSource, FnDef, ForallConstraintBody,
+    ImportBinding, ImportKind, MAX_MEMBER_NESTING_DEPTH, MemberDecl, ParsedModule, TraitBoundRef,
+    TypeExpr, TypeExprKind, TypeParamDecl, VariantPayload,
 };
 use reify_core::SourceSpan;
 
@@ -402,15 +402,19 @@ fn collect_decl_name_uses_in_members(
             // `String`, so the instantiation name never appears as an
             // `ExprKind::Ident` and is invisible to every ident walk.
             MemberDecl::ConstraintInst(c) => {
-                collect_constraint_inst_uses(c, source, name, out);
+                collect_applied_name_use(&c.name, c.span, source, name, out);
             }
             // `forall v in coll: constraint Foo(…)` carries the SAME
             // `ConstraintInstDecl` one level in, so it is the same use site and
             // shares the same arm rather than being a second, driftable copy.
             MemberDecl::ForallConstraint(f) => {
                 if let ForallConstraintBody::Instantiation(c) = &f.body {
-                    collect_constraint_inst_uses(c, source, name, out);
+                    collect_applied_name_use(&c.name, c.span, source, name, out);
                 }
+            }
+            // `purpose robust(self)` applies the purpose `robust`.
+            MemberDecl::PurposeApplication(p) => {
+                collect_applied_name_use(&p.name, p.span, source, name, out);
             }
             // Expression-only members: any type reference they carry is a
             // lambda parameter annotation, collected below through
@@ -436,26 +440,27 @@ fn collect_decl_name_uses_in_members(
     }
 }
 
-/// Push the name-token span of a `constraint Name(…)` instantiation when it
-/// instantiates `name`.
+/// Push the name-token span of a `constraint Name(…)` instantiation or a
+/// `purpose Name(…)` application when `applied` is `name`.
 ///
-/// `ConstraintInstDecl.name` is a plain `String` with no span of its own, so the
-/// token is narrowed out of the instantiation's span — the first whole-word
-/// `name` inside `constraint Name(args…)`, which is the instantiation token.
-/// Exactly the treatment `SubDecl.structure_name` gets, for exactly the same
-/// reason.
+/// Both members carry the applied name as a plain `String` with no span of its
+/// own, so the token is narrowed out of the member's `span` — the first
+/// whole-word `name` inside `constraint Name(args…)` / `purpose Name(args…)`,
+/// which is the name token. Exactly the treatment `SubDecl.structure_name`
+/// gets, for exactly the same reason.
 ///
-/// Shared by the `MemberDecl::ConstraintInst` arm and the
-/// `ForallConstraintBody::Instantiation` arm, which carry the same struct at two
-/// nesting levels.
-fn collect_constraint_inst_uses(
-    c: &ConstraintInstDecl,
+/// Shared by the `MemberDecl::ConstraintInst` arm, the
+/// `ForallConstraintBody::Instantiation` arm (the same struct one level in) and
+/// the `MemberDecl::PurposeApplication` arm.
+fn collect_applied_name_use(
+    applied: &str,
+    span: SourceSpan,
     source: &str,
     name: &str,
     out: &mut Vec<SourceSpan>,
 ) {
-    if c.name == name {
-        out.push(name_token_span(source, c.span, name));
+    if applied == name {
+        out.push(name_token_span(source, span, name));
     }
 }
 
