@@ -7600,21 +7600,206 @@ mod tests {
     }
 
     /// Bmig2 (task 5312, D8): the retired `face: "x_max"` String form is no
-    /// longer read. A `PressureLoad` whose `face` is a bare `Value::String`
-    /// applies no pressure through either extractor.
+    /// longer read. Since S15 γ (task 8683) a bare `Value::String` face is a
+    /// `WrongShape` at `PressureLoad.face`, a coded failure rather than a
+    /// silently dropped load.
     #[test]
-    fn pressure_load_with_bare_string_face_applies_no_pressure() {
+    fn pressure_load_with_bare_string_face_is_a_wrong_shape() {
         let loads = pressure_load_list(Value::String("x_max".to_string()));
+        let err = extract_loads(&loads, 0.0).expect_err("a String face is refused");
         assert!(
-            extract_pressure_loads(&loads)
-                .expect("a String face is skipped, not rejected")
-                .is_empty(),
-            "a bare String face must yield no PressureSpec"
+            matches!(
+                err,
+                InputDecodeError {
+                    input: "PressureLoad",
+                    field: Some("face"),
+                    failure: DecodeFailure::WrongShape { .. },
+                }
+            ),
+            "got {err:?}"
         );
-        let (_tip_force, pressures, _body_force) = extract_loads(&loads, 0.0).unwrap();
-        assert!(
-            pressures.is_empty(),
-            "extract_loads must apply no pressure for a bare String face, got {pressures:?}"
+    }
+
+    // ── S15 γ (task 8683): the elastic consumer of the decoded loads ──────────
+
+    fn pascals(p: f64) -> Value {
+        crate::compute_targets::scalar(p, DimensionVector::PRESSURE)
+    }
+
+    fn normal_direction() -> Value {
+        Value::String("normal".to_string())
+    }
+
+    /// One PressureLoad of 1 MPa on `face`, inward normal.
+    fn one_pressure_on(face: Value) -> Value {
+        use crate::compute_targets::stdlib_inputs::test_support::pressure_load;
+        Value::List(vec![pressure_load(pascals(1.0e6), face, normal_direction())])
+    }
+
+    /// T7: a pressure face that is not one of the synthetic box's six faces
+    /// (a predicate selector, a resolved handle list, or a Named leaf the box
+    /// does not have) is not applied, and says so with one coded Warning
+    /// naming `PressureLoad.face`. It does not fail the solve.
+    #[test]
+    fn extract_loads_warns_once_for_each_pressure_face_the_box_lacks() {
+        use reify_test_support::selector_fixtures::leaf_selector;
+        let faces = [
+            leaf_selector(reify_core::ty::SelectorKind::Face, reify_ir::value::LeafQuery::All),
+            Value::List(vec![]),
+            named_face("nonexistent"),
+        ];
+        for face in faces {
+            let extracted = extract_loads(&one_pressure_on(face.clone()), 0.0)
+                .unwrap_or_else(|err| panic!("{face:?} must not fail the solve, got {err:?}"));
+            assert!(
+                extracted.pressures.is_empty(),
+                "{face:?} must not be applied, got {:?}",
+                extracted.pressures
+            );
+            let [warning] = extracted.diagnostics.as_slice() else {
+                panic!("{face:?} must warn exactly once, got {:?}", extracted.diagnostics);
+            };
+            assert_eq!(warning.severity, reify_core::Severity::Warning, "{warning:?}");
+            assert_eq!(
+                warning.code,
+                Some(DiagnosticCode::FeaPressureFaceUnresolved),
+                "{warning:?}"
+            );
+            assert!(
+                warning.message.contains("PressureLoad.face"),
+                "the Warning must name PressureLoad.face: {:?}",
+                warning.message
+            );
+        }
+    }
+
+    /// The `= none` default is a pressure with no face by design: it applies
+    /// nothing and says nothing. A box face applies, and says nothing too.
+    #[test]
+    fn extract_loads_is_silent_for_a_faceless_pressure_and_applies_a_box_face() {
+        let faceless = extract_loads(&one_pressure_on(Value::Option(None)), 0.0).unwrap();
+        assert!(faceless.pressures.is_empty(), "{:?}", faceless.pressures);
+        assert!(faceless.diagnostics.is_empty(), "{:?}", faceless.diagnostics);
+
+        let on_box = extract_loads(&one_pressure_on(named_face("x_max")), 0.0).unwrap();
+        assert!(on_box.diagnostics.is_empty(), "{:?}", on_box.diagnostics);
+        assert_eq!(
+            on_box.pressures,
+            vec![PressureSpec {
+                magnitude: 1.0e6,
+                face: "x_max".to_string(),
+                direction: PressureDirection::Normal,
+            }]
+        );
+    }
+
+    /// The heterogeneous-material Gravity advisory keys on a decoded Gravity
+    /// load: with an AsPrintedZones material, a Gravity beside a PointLoad
+    /// adds exactly one Warning the PointLoad alone does not carry. (The
+    /// PointLoad keeps the NoLoads advisory out of the comparison: the field
+    /// material has no scalar density, so the Gravity alone loads nothing.)
+    #[test]
+    fn as_printed_zones_gravity_advisory_fires_off_the_decoded_gravity() {
+        use crate::compute_targets::stdlib_inputs::test_support::{gravity_load, point_load};
+        let (l, w, h) = (0.8, 0.1, 0.1);
+        let material = het_as_printed_field(
+            [0.0, 0.0, 0.0],
+            [l, w, h],
+            [1.0, 0.0, 0.0],
+            1.0,
+            0.04,
+            1.0,
+            0.08,
+            200e9,
+            40e9,
+        );
+        let down = || Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
+        let warnings = |loads: Vec<Value>| {
+            let value_inputs = [
+                material.clone(),
+                shell9_make_len(l),
+                shell9_make_len(w),
+                shell9_make_len(h),
+                Value::List(loads),
+                shell9_make_supports(),
+                shell9_make_options("Off"),
+            ];
+            match solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            ) {
+                ComputeOutcome::Completed { diagnostics, .. } => diagnostics
+                    .into_iter()
+                    .filter(|d| d.severity == reify_core::Severity::Warning)
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>(),
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        };
+        let tip = || {
+            point_load(
+                crate::compute_targets::scalar(1000.0, DimensionVector::FORCE),
+                down(),
+            )
+        };
+        let gravity = gravity_load(
+            crate::compute_targets::scalar(9.80665, DimensionVector::ACCELERATION),
+            down(),
+        );
+        let with_point = warnings(vec![tip()]);
+        let with_gravity = warnings(vec![tip(), gravity]);
+        let advisory: Vec<&String> = with_gravity
+            .iter()
+            .filter(|message| !with_point.contains(message))
+            .collect();
+        assert_eq!(
+            advisory.len(),
+            1,
+            "Gravity must add exactly one advisory; gravity: {with_gravity:?}, point: {with_point:?}"
+        );
+    }
+
+    /// No solver supports a TractionLoad, so the elastic solve refuses it
+    /// coded rather than ignoring it beside a PointLoad it does honour.
+    #[test]
+    fn elastic_fails_a_traction_load_as_an_unsupported_kind() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, named_target, point_load,
+        };
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[4] = Value::List(vec![
+            point_load(
+                crate::compute_targets::scalar(1000.0, DimensionVector::FORCE),
+                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+            ),
+            crate::compute_targets::structure(
+                "TractionLoad",
+                vec![
+                    ("face", named_target("x_max")),
+                    (
+                        "traction",
+                        Value::Vector(vec![
+                            pascals(0.0),
+                            pascals(0.0),
+                            pascals(-1.0e6),
+                        ]),
+                    ),
+                ],
+            ),
+        ]);
+        assert_one_coded_error(
+            &solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            ),
+            DiagnosticCode::FeaLoadKindUnsupported,
+            "TractionLoad",
         );
     }
 
@@ -9420,13 +9605,10 @@ mod tests {
     /// DEFINED, non-numeric direction component inside an otherwise
     /// correctly-shaped 3-element direction is refused by the position's
     /// spec exactly as a wrong-dimension Scalar is, so it is `Rejected` at
-    /// `PointLoad.direction`. This pins the OTHER side of the boundary
-    /// `read_direction_or_neg_z` draws between a present-but-unreadable
-    /// component (`Err`) and a mis-SHAPED whole `direction` field (the
-    /// documented `-Z` fallback, pinned by
-    /// `extract_loads_malformed_direction_defaults_to_neg_z`'s own
-    /// `Value::String` leg) — that leg's `Value::String` replaces the WHOLE
-    /// `direction` field, while this one plants it as one of three elements.
+    /// `PointLoad.direction`. A `Value::String` replacing the WHOLE
+    /// `direction` field is a `WrongShape` instead (pinned by
+    /// `extract_loads_refuses_a_malformed_or_absent_direction`); this one
+    /// plants it as one of three elements.
     #[test]
     fn extract_loads_rejects_a_non_numeric_direction_component() {
         let dir = Value::Vector(vec![
@@ -9447,112 +9629,59 @@ mod tests {
             "expected a Rejected PointLoad.direction expecting \"Real\" for a \
              non-numeric direction component inside an otherwise \
              correctly-shaped 3-element direction — distinct from a \
-             mis-shaped WHOLE direction field, which keeps the documented -Z \
-             fallback instead; got: {:?}",
+             mis-shaped WHOLE direction field, which is a WrongShape; got: {:?}",
             res
         );
     }
 
-    /// Regression guard (task #7019 review [reviewer_comprehensive]) for a
-    /// bug in an earlier version of `read_direction_or_neg_z`: folding
-    /// `Acceptance::Undefined` into the `Rejected` handling turned a
-    /// `Value::Undef` direction component into an `Err`,
-    /// hard-failing the whole solve via `extract_loads` → `gate_or_fail!`
-    /// instead of degrading quietly. PRD `dimension-checked-readers.md`
-    /// decision 2 — "`Undef` in => `Undef` out, quietly" — and acceptance
-    /// row B6 forbid that: an unresolved component is expected transient
-    /// solver state, not a mistake, and only a *defined-but-wrong* value is
-    /// a fault. See [`ComponentRead`]'s doc for the fix (Undef surfaced to
-    /// the caller rather than folded away) and `extract_point3_si`'s doc
-    /// for the OTHER reader's (deliberately different) policy.
+    /// An Undef direction component is unresolved solver state, never a
+    /// fault, so it must not fail the solve (PRD `dimension-checked-readers.md`
+    /// decision 2, row B6; the task #7019 regression). Since S15 γ (task 8683,
+    /// deciding #7793 question 2) the load it belongs to is omitted whole:
+    /// applying a load along a direction the author never fully specified
+    /// would be a plausible wrong number.
     ///
     /// Four legs, covering both `PointLoad` and `Gravity` and both the
-    /// `Value::Vector` and `Value::List` direction spellings.
+    /// `Value::Vector` and `Value::List` direction spellings. Leg (b), a MIXED
+    /// direction, is where omission differs from the retired per-component
+    /// 0.0 read, which applied the full force along +X.
     #[test]
-    fn extract_loads_undef_direction_component_degrades_quietly() {
-        // (a) PointLoad, all-Undef-bearing direction: the pre-diff outcome
-        // exactly — the Undef component reads 0.0, the direction collapses to
-        // zero, and the load contributes nothing.
+    fn extract_loads_omits_a_load_with_an_undef_direction_component() {
+        let omitted = |loads: Value, density: f64| {
+            let extracted = extract_loads(&loads, density).unwrap_or_else(|err| {
+                panic!("an Undef direction component must not fail the solve, got {err:?}")
+            });
+            assert_eq!(extracted.tip_force, [0.0; 3], "{loads:?}");
+            assert_eq!(extracted.body_force, [0.0; 3], "{loads:?}");
+            assert!(extracted.pressures.is_empty(), "{loads:?}");
+            assert!(extracted.diagnostics.is_empty(), "omission is quiet: {loads:?}");
+        };
+
+        // (a) PointLoad, [0, Undef, 0].
         let dir_a = Value::Vector(vec![Value::Real(0.0), Value::Undef, Value::Real(0.0)]);
-        let loads_a = Value::List(vec![point_load_with_direction_value(800.0, dir_a)]);
-        let res_a = extract_loads(&loads_a, 0.0);
-        assert!(
-            res_a.is_ok(),
-            "an Undef direction component is transient unresolved solver \
-             state (PRD decision 2), not a defined-but-wrong value — it must \
-             degrade quietly to 0.0 per-component, not hard-fail the whole \
-             solve; got: {:?}",
-            res_a
-        );
-        let ([fx, fy, fz], _, _) = res_a.unwrap();
-        assert!(
-            fx.abs() < 1e-9 && fy.abs() < 1e-9 && fz.abs() < 1e-9,
-            "all-Undef-bearing direction [0, Undef, 0] must collapse to a \
-             zero direction and contribute nothing, got [{fx}, {fy}, {fz}]"
-        );
+        omitted(Value::List(vec![point_load_with_direction_value(800.0, dir_a)]), 0.0);
 
-        // (b) PointLoad, MIXED direction — the case where "restore pre-diff"
-        // and "skip the load" diverge, so it is pinned deliberately rather
-        // than left to fall out. This is a deliberate exact-preservation of
-        // pre-diff semantics under decision 2's operative clause ("keeps its
-        // EXISTING quiet degradation"); whether a partially-Undef direction
-        // should instead suppress the whole load is a genuinely open
-        // question this task does not answer (follow-up filed).
+        // (b) PointLoad, MIXED [1, Undef, 0]: no force along +X.
         let dir_b = Value::Vector(vec![Value::Real(1.0), Value::Undef, Value::Real(0.0)]);
-        let loads_b = Value::List(vec![point_load_with_direction_value(800.0, dir_b)]);
-        let res_b = extract_loads(&loads_b, 0.0);
-        assert!(
-            res_b.is_ok(),
-            "a MIXED direction with one Undef component must still degrade \
-             quietly per-component rather than fail the whole load, got: {:?}",
-            res_b
-        );
-        let ([fx, fy, fz], _, _) = res_b.unwrap();
-        assert!(
-            (fx - 800.0).abs() < 1e-9 && fy.abs() < 1e-9 && fz.abs() < 1e-9,
-            "mixed direction [1, Undef, 0] with force 800 must give \
-             tip_force=[800, 0, 0] — the Undef component alone reads 0.0 — \
-             got [{fx}, {fy}, {fz}]"
-        );
+        omitted(Value::List(vec![point_load_with_direction_value(800.0, dir_b)]), 0.0);
 
-        // (c) Gravity: both consumers must be covered, because
-        // read_direction_or_neg_z is ?-threaded at both the PointLoad arm and
-        // the Gravity arm of extract_loads.
+        // (c) Gravity, [0, 0, Undef].
         let dir_c = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Undef]);
-        let gravity = gravity_with_direction_value(9.81, dir_c);
-        let res_c = extract_loads(&Value::List(vec![gravity]), 7850.0);
-        assert!(
-            res_c.is_ok(),
-            "a Gravity direction with an Undef component must also degrade \
-             quietly — read_direction_or_neg_z is ?-threaded at both the \
-             PointLoad and Gravity arms of extract_loads, got: {:?}",
-            res_c
-        );
-        let (_, _, [bx, by, bz]) = res_c.unwrap();
-        assert!(
-            bx.abs() < 1e-9 && by.abs() < 1e-9 && bz.abs() < 1e-9,
-            "all-Undef-bearing Gravity direction [0, 0, Undef] must give \
-             body_force=[0, 0, 0], got [{bx}, {by}, {bz}]"
-        );
+        omitted(Value::List(vec![gravity_with_direction_value(9.81, dir_c)]), 7850.0);
 
-        // (d) Value::List spelling — repeats leg (a) with Value::List instead
-        // of Value::Vector, since the reader accepts both deliberately and
-        // Rust-constructed fixtures legitimately build a List.
+        // (d) the Value::List spelling of leg (a).
         let dir_d = Value::List(vec![Value::Real(0.0), Value::Undef, Value::Real(0.0)]);
-        let loads_d = Value::List(vec![point_load_with_direction_value(800.0, dir_d)]);
-        let res_d = extract_loads(&loads_d, 0.0);
-        assert!(
-            res_d.is_ok(),
-            "the Value::List spelling of an all-Undef-bearing direction must \
-             degrade quietly exactly like the Value::Vector spelling, got: {:?}",
-            res_d
-        );
-        let ([fx, fy, fz], _, _) = res_d.unwrap();
-        assert!(
-            fx.abs() < 1e-9 && fy.abs() < 1e-9 && fz.abs() < 1e-9,
-            "List-spelled all-Undef-bearing direction [0, Undef, 0] must \
-             collapse to a zero direction, got [{fx}, {fy}, {fz}]"
-        );
+        omitted(Value::List(vec![point_load_with_direction_value(800.0, dir_d)]), 0.0);
+
+        // Only the unresolved load is omitted: a resolved one beside it still
+        // applies.
+        let dir_e = Value::Vector(vec![Value::Real(1.0), Value::Undef, Value::Real(0.0)]);
+        let dir_f = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
+        let mixed = Value::List(vec![
+            point_load_with_direction_value(800.0, dir_e),
+            point_load_with_direction_value(300.0, dir_f),
+        ]);
+        assert_eq!(extract_loads(&mixed, 0.0).unwrap().tip_force, [0.0, 0.0, -300.0]);
     }
 
     // ── task 5905: `direction` retyped to Vector3<Dimensionless> ─────────────
@@ -9682,55 +9811,37 @@ mod tests {
         );
     }
 
-    /// amendment (task 4245 esc): malformed `direction` values silently fall back
-    /// to `[0, 0, -1]` — this is the intentional forward-compatibility contract
-    /// (design_decision[4] in plan.json).  This test pins the contract so the
-    /// silent-default behaviour is a deliberate, regression-tested choice rather
-    /// than dead code.
-    ///
-    /// Cases:
-    ///   (a) direction list has only 2 elements (length ≠ 3) → fallback to -Z.
-    ///   (b) direction field is a `Value::String` (entirely wrong type, e.g. typo
-    ///       in a Rust-constructed test fixture) → fallback to -Z.
+    /// S15 γ (task 8683, PRD D1): the retired -Z fallback is gone. A
+    /// malformed `direction` (wrong arity, a non-vector) is a `WrongShape` at
+    /// `PointLoad.direction` and an absent one is `Missing`, so the solve
+    /// fails coded instead of loading along a direction nobody wrote.
     #[test]
-    fn extract_loads_malformed_direction_defaults_to_neg_z() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        fn make_point_load(force: f64, direction: Value) -> Value {
-            let fields: PersistentMap<String, Value> = [
-                ("force".to_string(), Value::Real(force)),
-                ("direction".to_string(), direction),
-            ]
-            .into_iter()
-            .collect();
-            Value::StructureInstance(Box::new(StructureInstanceData {
-                type_name: "PointLoad".to_string(),
-                type_id: StructureTypeId(u32::MAX),
-                version: 0,
-                fields,
-            }))
+    fn extract_loads_refuses_a_malformed_or_absent_direction() {
+        let short_dir = Value::List(vec![Value::Real(0.0), Value::Real(-1.0)]);
+        let str_dir = Value::String("neg_z".to_string());
+        for direction in [short_dir, str_dir] {
+            let loads = Value::List(vec![point_load_with_direction_value(300.0, direction)]);
+            let err = extract_loads(&loads, 0.0).expect_err("a malformed direction is refused");
+            assert!(
+                matches!(
+                    err,
+                    InputDecodeError {
+                        input: "PointLoad",
+                        field: Some("direction"),
+                        failure: DecodeFailure::WrongShape { .. },
+                    }
+                ),
+                "got {err:?}"
+            );
         }
 
-        // (a) too-short list [0.0, -1.0] → fallback to [0,0,-1]; force=300
-        let short_dir = Value::List(vec![Value::Real(0.0), Value::Real(-1.0)]);
-        let loads_a = Value::List(vec![make_point_load(300.0, short_dir)]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads_a, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(a) fx: expected 0, got {fx}");
-        assert!((fy).abs() < 1e-9, "(a) fy: expected 0, got {fy}");
-        assert!(
-            (fz - (-300.0)).abs() < 1e-9,
-            "(a) fz: expected -300 (default -Z fallback), got {fz}"
-        );
-
-        // (b) direction is a String (entirely wrong type) → fallback to [0,0,-1]
-        let str_dir = Value::String("neg_z".to_string());
-        let loads_b = Value::List(vec![make_point_load(400.0, str_dir)]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads_b, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(b) fx: expected 0, got {fx}");
-        assert!((fy).abs() < 1e-9, "(b) fy: expected 0, got {fy}");
-        assert!(
-            (fz - (-400.0)).abs() < 1e-9,
-            "(b) fz: expected -400 (default -Z fallback), got {fz}"
+        let directionless = Value::List(vec![crate::compute_targets::structure(
+            "PointLoad",
+            vec![("force", Value::Real(300.0))],
+        )]);
+        assert_eq!(
+            extract_loads(&directionless, 0.0).err(),
+            Some(InputDecodeError::missing("PointLoad", "direction")),
         );
     }
 
