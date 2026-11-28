@@ -807,3 +807,120 @@ fn final_state_finds_trial_results_when_solver_substitutes_final_content() {
         );
     }
 }
+
+/// A toy solve over u, minimising it, with u + m >= 10, where m is a cell
+/// over the input "m".
+fn reads_m(m: i64) -> Vec<(InputKey, Input)> {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["u"], &[&["c"]])),
+            ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("m", toy::cell(&["m"])),
+            (
+                "c",
+                toy::cell_over([
+                    toy::sibling(&["u"]),
+                    toy::sibling(&["m"]),
+                    toy::constant(-10),
+                ]),
+            ),
+        ]),
+    );
+    vec![
+        members,
+        root,
+        toy::named("m", m),
+        toy::named("problem", ints(0..=10, 1)),
+    ]
+}
+
+/// Scopes p0, p1, … of root, one per value in `values`, each with the
+/// same toy solve over its own u, with u + m >= 10, where m is a cell of
+/// that value.
+fn solves_at_places(values: &[i64]) -> Vec<(InputKey, Input)> {
+    let names: Vec<String> = (0..values.len()).map(|at| format!("p{at}")).collect();
+    let declared = names
+        .iter()
+        .map(|name| (name.as_str(), toy::scope(&format!("{name}.members"))));
+    let [members, root] = toy::root_scope("root", toy::members(declared));
+    let mut inputs = vec![members, root, toy::named("problem", ints(0..=10, 1))];
+    for (name, value) in names.iter().zip(values) {
+        let place = toy::members([
+            ("solve", solve_over("problem", &["u"], &[&["c"]])),
+            ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("m", toy::cell_over([toy::constant(*value)])),
+            (
+                "c",
+                toy::cell_over([
+                    toy::sibling(&["u"]),
+                    toy::sibling(&["m"]),
+                    toy::constant(-10),
+                ]),
+            ),
+        ]);
+        inputs.push(toy::named(&format!("{name}.members"), place));
+    }
+    inputs
+}
+
+/// How many Solve bodies a core keeping `alternatives` records per prefix
+/// runs answering u as m goes through `values`, one snapshot each.
+fn solve_runs_through(alternatives: usize, values: &[i64]) -> u64 {
+    let mut core = with_rested_on_kinds()
+        .rested_on_alternatives(alternatives)
+        .build();
+    let u = toy::member("u");
+    for m in values {
+        let snapshot = core.snapshot(reads_m(*m));
+        assert_eq!(
+            toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &u)),
+            10 - m
+        );
+    }
+    core.counters().body_runs(Solve::ID)
+}
+
+#[test]
+fn change_and_change_back_refinds_a_view_opening_node() {
+    assert_eq!(
+        solve_runs_through(2, &[3, 5, 3]),
+        2,
+        "no Solve body runs on the way back"
+    );
+
+    let values = [1, 4, 6];
+    let mut core = with_rested_on_kinds()
+        .rested_on_alternatives(values.len())
+        .build();
+    let places: Vec<Path> = (0..values.len())
+        .map(|at| toy::below("root", &[&format!("p{at}"), "u"]))
+        .collect();
+    let inputs = solves_at_places(&values);
+    let snapshot = core.snapshot(inputs.clone());
+    for (place, m) in places.iter().zip(values) {
+        let answer = toy::answer_alone(&mut core, &snapshot, place);
+        assert_eq!(toy::value_of::<i64>(answer), 10 - m);
+    }
+    let runs = core.counters().body_runs(Solve::ID);
+    let snapshot = core.snapshot(edited(&inputs, [toy::named("unrelated", 1_i64)]));
+    for (place, m) in places.iter().zip(values) {
+        let answer = toy::answer_alone(&mut core, &snapshot, place);
+        assert_eq!(toy::value_of::<i64>(answer), 10 - m);
+    }
+    assert_eq!(
+        core.counters().body_runs(Solve::ID),
+        runs,
+        "each place finds its own alternative"
+    );
+}
+
+#[test]
+fn a_rested_on_alternative_past_the_setting_displaces_the_oldest() {
+    assert_eq!(
+        solve_runs_through(1, &[3, 5, 3]),
+        3,
+        "the record for 5 displaced the one for 3"
+    );
+    assert_eq!(solve_runs_through(2, &[3, 5, 3]), 2);
+}
