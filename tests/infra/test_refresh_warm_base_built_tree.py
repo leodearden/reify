@@ -15,6 +15,10 @@ candidate commit, then was reset to the landed commit, whose tree differs.
 dark_factory pins that candidate at BUILT_AT_PIN_REF; the refresh then checks
 the recorded tree against the pinned commit's tree and stamps the gen with it.
 
+GEN PIN: each live gen's stamp stays reachable through a ref under
+GEN_PIN_NAMESPACE, which GC removes with its gen; the tests read the namespace,
+never a computed ref name.
+
 WHAT RUNS THIS: run_all.sh discovers `test_*.sh` only, so the discovered member
 is the thin wrapper tests/infra/test_refresh_warm_base_built_tree.sh.
 
@@ -26,6 +30,7 @@ WriterParity also reads verify.sh's merge-role --print-plan (a dry run that
 executes no plan line) and replays only its attempt-0 stamp line in the lane.
 """
 
+import fcntl
 import os
 import subprocess
 import sys
@@ -43,6 +48,7 @@ VERIFY = REPO_ROOT / "scripts" / "verify.sh"
 ABSENT_OID = "0123456789abcdef0123456789abcdef01234567"
 # dark_factory 6696's contract: the commit _merge-verify's target was built and verified at.
 BUILT_AT_PIN_REF = "refs/dark-factory/warm-base/merge-verify-built-at"
+GEN_PIN_NAMESPACE = "refs/reify/warm-base/"
 
 
 def merge_attempt0_plan():
@@ -263,6 +269,68 @@ class PinnedBuiltAt(BuiltTreeHarness):
 
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertFalse(os.path.lexists(self.base), "the base advanced from an unlanded HEAD")
+
+
+class GenPin(BuiltTreeHarness):
+    def pinned_commits(self):
+        return sorted(self.git("for-each-ref", "--format=%(objectname)",
+                               GEN_PIN_NAMESPACE).splitlines())
+
+    def promote(self, commit):
+        self.write_sidecar(self.tree_of(commit))
+        result = self.run_refresh(commit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.live_gen()
+
+    def object_exists(self, rev):
+        return subprocess.run(["git", "-C", str(self.lane), "cat-file", "-e", rev],
+                              env=env_without("GIT_"), capture_output=True).returncode == 0
+
+    def test_the_stamp_outlives_the_dark_factory_pin_and_the_reflog(self):
+        x = self.commit_units("v2-candidate")
+        self.git("reset", "-q", "--hard", self.a)
+        y = self.commit_units("v2-unpinned-candidate")
+        self.git("reset", "-q", "--hard", self.a)
+        landed = self.commit_units("v2-landed")
+        self.git("update-ref", BUILT_AT_PIN_REF, x)
+        self.write_sidecar(self.tree_of(x))
+        result = self.run_refresh(landed)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.git("update-ref", "-d", BUILT_AT_PIN_REF)
+        self.git("reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+        self.git("gc", "--prune=now", "-q")
+
+        self.assertFalse(self.object_exists(f"{y}^{{commit}}"),
+                         "the gc kept an unpinned dangling commit, so it proves nothing")
+        self.assertTrue(self.object_exists(f"{x}^{{commit}}"),
+                        "the live gen's stamp was garbage-collected")
+
+    def test_each_live_gen_pins_its_stamp(self):
+        gen = self.promote(self.a)
+
+        self.assertEqual(self.pinned_commits(), [self.basecommit_of(gen)])
+
+    def test_a_reaped_gen_takes_its_pin_with_it(self):
+        first = self.promote(self.a)
+        b = self.commit_units("v2")
+
+        self.promote(b)
+
+        self.assertFalse(first.exists(), f"{first} was not reaped")
+        self.assertEqual(self.pinned_commits(), [b])
+
+    def test_a_gen_kept_for_a_reader_keeps_its_pin(self):
+        first = self.promote(self.a)
+        reader = open(f"{first}.lock", "a")
+        self.addCleanup(reader.close)
+        fcntl.flock(reader, fcntl.LOCK_SH)
+        b = self.commit_units("v2")
+
+        self.promote(b)
+
+        self.assertTrue(first.is_dir(), f"{first} was reaped under a reader")
+        self.assertEqual(self.pinned_commits(), sorted([self.a, b]))
 
 
 class WriterParity(BuiltTreeHarness):
