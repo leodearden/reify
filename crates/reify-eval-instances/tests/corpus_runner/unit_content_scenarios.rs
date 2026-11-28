@@ -4,8 +4,10 @@
 //! second output builds are there with the syntax tree as the oracle.
 
 use reify_ast::{Declaration, MemberDecl};
-use reify_core::{ModulePath, PathName, Severity};
-use reify_eval_source::{Definition, Member, MemberOrigin, SourceOutput, compile_entry};
+use reify_core::{DefinitionName, ModulePath, PathName, Severity, SourceSpan};
+use reify_eval_source::{
+    Argument, ArgumentScope, Definition, Member, MemberOrigin, SourceOutput, compile_entry,
+};
 
 use crate::compile_step::entry_file;
 use crate::corpus_tree::{self, LoadedEntry, Problem};
@@ -90,15 +92,29 @@ fn definitions_of_entry(output: &SourceOutput) -> Vec<&Definition> {
         .collect()
 }
 
-/// The structure and occurrence definitions `text` declares, each as its
-/// name and its own body.
-fn written_definitions(text: &str) -> Vec<(String, Vec<MemberDecl>)> {
+/// A structure or occurrence definition as the entry file writes it.
+struct WrittenDefinition {
+    name: String,
+    members: Vec<MemberDecl>,
+    span: SourceSpan,
+}
+
+/// The structure and occurrence definitions `text` declares, in order.
+fn written_definitions(text: &str) -> Vec<WrittenDefinition> {
     reify_syntax::parse(text, ModulePath::single("corpus_entry"))
         .declarations
         .into_iter()
         .filter_map(|declaration| match declaration {
-            Declaration::Structure(def) => Some((def.name, def.members)),
-            Declaration::Occurrence(def) => Some((def.name, def.members)),
+            Declaration::Structure(def) => Some(WrittenDefinition {
+                name: def.name,
+                members: def.members,
+                span: def.span,
+            }),
+            Declaration::Occurrence(def) => Some(WrittenDefinition {
+                name: def.name,
+                members: def.members,
+                span: def.span,
+            }),
             _ => None,
         })
         .collect()
@@ -114,6 +130,103 @@ fn has_own_unit(decl: &MemberDecl) -> bool {
         MemberDecl::Constraint(constraint) => constraint.where_clause.is_none(),
         _ => false,
     }
+}
+
+/// An argument the oracle expects a member to list.
+struct ExpectedArgument<'d> {
+    parameter: &'d str,
+    written: ArgumentScope,
+    guarded: bool,
+    has_unit: bool,
+}
+
+/// The arguments the written member `decl` must list, in source order: an
+/// unguarded single sub's call-form arguments, then its braces assignments,
+/// and an unguarded applied constraint definition's arguments. A braces
+/// assignment with a guard has no unit, and nor does any assignment of
+/// braces that also declare a `let`. `None` for every other member.
+fn expected_arguments(decl: &MemberDecl) -> Option<Vec<ExpectedArgument<'_>>> {
+    match decl {
+        MemberDecl::Sub(sub)
+            if sub.where_clause.is_none() && !sub.is_collection && sub.keyed_members.is_empty() =>
+        {
+            let braces_let = sub
+                .body
+                .as_ref()
+                .is_some_and(|body| body.iter().any(|m| matches!(m, MemberDecl::Let(_))));
+            let braces = sub
+                .guarded_spec_param_overrides()
+                .map(|(parameter, _, guard)| ExpectedArgument {
+                    parameter,
+                    written: ArgumentScope::Braces,
+                    guarded: guard.is_some(),
+                    has_unit: guard.is_none() && !braces_let,
+                });
+            Some(sub.args.iter().map(call_argument).chain(braces).collect())
+        }
+        MemberDecl::ConstraintInst(applied) if applied.where_clause.is_none() => {
+            Some(applied.args.iter().map(call_argument).collect())
+        }
+        _ => None,
+    }
+}
+
+/// An argument written in a call's parentheses: it always has a unit.
+fn call_argument((parameter, _): &(String, reify_ast::Expr)) -> ExpectedArgument<'_> {
+    ExpectedArgument {
+        parameter,
+        written: ArgumentScope::Call,
+        guarded: false,
+        has_unit: true,
+    }
+}
+
+/// How the arguments `listed` depart from those `expected`, for a
+/// definition of `units` units.
+fn argument_problems(
+    expected: &[ExpectedArgument<'_>],
+    listed: &[Argument],
+    units: usize,
+) -> Vec<String> {
+    if expected.len() != listed.len() {
+        return vec![format!(
+            "writes {} arguments, its entry lists {}",
+            expected.len(),
+            listed.len()
+        )];
+    }
+    let mut problems = Vec::new();
+    for (at, (expected, argument)) in expected.iter().zip(listed).enumerate() {
+        let shape = (expected.parameter, expected.written, expected.guarded);
+        let listed_shape = (
+            argument.parameter.as_str(),
+            argument.written,
+            argument.guarded,
+        );
+        if shape != listed_shape {
+            problems.push(format!(
+                "argument {at} is {listed_shape:?}, written {shape:?} (parameter, scope, guarded)"
+            ));
+        }
+        match argument.unit {
+            Some(id) if !expected.has_unit => problems.push(format!(
+                "argument {at} (`{}`) has unit {}, and must have none",
+                expected.parameter,
+                id.index()
+            )),
+            Some(id) if id.index() >= units => problems.push(format!(
+                "argument {at} (`{}`) names unit {}, of {units} units",
+                expected.parameter,
+                id.index()
+            )),
+            None if expected.has_unit => problems.push(format!(
+                "argument {at} (`{}`) has no unit",
+                expected.parameter
+            )),
+            _ => {}
+        }
+    }
+    problems
 }
 
 /// How the units of `definition`, whose body is `written`, fall short of
@@ -146,6 +259,13 @@ fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String>
             )),
             _ => {}
         }
+        if let Some(expected) = expected_arguments(decl) {
+            problems.extend(
+                argument_problems(&expected, &member.arguments, definition.units.len())
+                    .into_iter()
+                    .map(|what| format!("member {at} ({name:?}): {what}")),
+            );
+        }
     }
     problems
 }
@@ -155,15 +275,15 @@ fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String>
 fn vacuity_problems(entry: &LoadedEntry, text: &str, output: &SourceOutput) -> Vec<Problem> {
     let listed = definitions_of_entry(output);
     let mut problems = Vec::new();
-    for (name, members) in written_definitions(text) {
-        let subject = format!("{} `{name}`", entry.id);
+    for written in written_definitions(text) {
+        let subject = format!("{} `{}`", entry.id, written.name);
         match listed
             .iter()
-            .find(|definition| definition.name.name().as_str() == name)
+            .find(|definition| definition.name.name().as_str() == written.name)
         {
             None => problems.push(Problem::new(&subject, "is not in the list")),
             Some(definition) => problems.extend(
-                unit_problems(&members, definition)
+                unit_problems(&written.members, definition)
                     .into_iter()
                     .map(|what| Problem::new(&subject, what)),
             ),
@@ -271,4 +391,97 @@ fn scenario_c2() {
     assert_no_problems("C2", &problems);
     assert_eq!(covered, sources.len(), "C2 covers every source of its set");
     assert!(covered > 0, "C2 covers some source");
+}
+
+/// `text` with a copy of its definition `written` appended, the copy's
+/// header naming `copy` and its body as written; `None` when the header's
+/// name is not found after `def`.
+fn with_copy(text: &str, written: &WrittenDefinition, copy: &str) -> Option<String> {
+    let declaration = text.get(written.span.start as usize..written.span.end as usize)?;
+    let is_identifier = |c: char| c.is_alphanumeric() || c == '_';
+    let header = declaration.match_indices("def").find_map(|(at, _)| {
+        let before_ok = declaration[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_identifier(c));
+        let after = &declaration[at + 3..];
+        let name_at = at + 3 + (after.len() - after.trim_start().len());
+        let rest = declaration[name_at..].strip_prefix(written.name.as_str())?;
+        let after_ok = rest.chars().next().is_none_or(|c| !is_identifier(c));
+        (before_ok && after_ok && name_at > at + 3).then_some(name_at)
+    })?;
+    let renamed = format!(
+        "{}{copy}{}",
+        &declaration[..header],
+        &declaration[header + written.name.len()..]
+    );
+    Some(format!("{text}\n{renamed}\n"))
+}
+
+/// Scenario C1: a definition copied under another name, its body as
+/// written, has the same member table, the same units, unit by unit, and the
+/// same uses. The oracle checks the units of the source's own definitions in
+/// the first compile with a copy.
+#[test]
+fn scenario_c1() {
+    let (sources, mut problems) = scenario_sources();
+    let mut covered = 0usize;
+    for entry in &sources {
+        let text = entry_text(entry);
+        let mut source_problems = Vec::new();
+        let mut oracle_checked = false;
+        for written in written_definitions(text) {
+            let subject = format!("{} `{}`", entry.id, written.name);
+            let copy = format!("{}C1Copy", written.name);
+            let Some(copied) = with_copy(text, &written, &copy) else {
+                source_problems.push(Problem::new(&subject, "its header names it after `def`"));
+                continue;
+            };
+            let output = match compiled(entry, &copied) {
+                Ok(output) => output,
+                Err(problem) => {
+                    source_problems.push(Problem::new(&subject, format!("copied, {problem}")));
+                    continue;
+                }
+            };
+            if !oracle_checked {
+                source_problems.extend(vacuity_problems(entry, text, &output));
+                oracle_checked = true;
+            }
+            let original = output
+                .definitions
+                .get(&DefinitionName::new(None, identifier(&written.name)));
+            let copied = output
+                .definitions
+                .get(&DefinitionName::new(None, identifier(&copy)));
+            match (original, copied) {
+                (Some(original), Some(copied)) => {
+                    let differing: Vec<&str> = definition_differences(original, copied)
+                        .into_iter()
+                        .filter(|part| *part != "name")
+                        .collect();
+                    if !differing.is_empty() {
+                        source_problems.push(Problem::new(
+                            &subject,
+                            format!("its copy differs in its {}", differing.join(", ")),
+                        ));
+                    }
+                }
+                _ => source_problems
+                    .push(Problem::new(&subject, "it or its copy is not in the list")),
+            }
+        }
+        if source_problems.is_empty() {
+            covered += 1;
+        }
+        problems.extend(source_problems);
+    }
+    println!("C1: {covered} sources covered of {}", sources.len());
+    assert_no_problems("C1", &problems);
+    assert_eq!(covered, sources.len(), "C1 covers every source of its set");
+    assert!(covered > 0, "C1 covers some source");
+}
+
+fn identifier(text: &str) -> PathName {
+    PathName::new(text).unwrap_or_else(|e| panic!("`{text}` is an identifier: {e:?}"))
 }
