@@ -210,11 +210,11 @@ A request is live until the host ends it or a budget does. A core may have sever
 |---|---|---|
 | 1. Values that cross every boundary | `hash` `step` `path` `reference` `failure` `outcome` `produced` `answer` `recipe` `input` `declaration` `demand` `budget` `counters` | the contract's vocabulary, as data |
 | 2. The body interface | `cancel` `job` `held` `event` `section` `substitution` `previous` `mailbox` `view` `cx` `kind` `erased_kind` `kinds` | what a kind sees and supplies |
-| 3. State | `snapshot` `limits` `key` `nonce` `content` `store` `trim` `path_table` `index` `kept` `confirm` `rested_on` | inputs, results and what each snapshot answered; no knowledge of scheduling |
-| 4. Execution | `ready` `task` `waits` `cycle` `resource` `requests` `resolve` `record` `in_progress` `lookup` `limit_check` `serve/read` `serve/child` `serve/section` `serve/view_read` `finish` `executor` | running bodies and serving their requests |
+| 3. State | `snapshot` `limits` `key` `nonce` `content` `path_table` `rested_on` `store` `trim` `index` `kept` `confirm` | inputs, results and what each snapshot answered; no knowledge of scheduling |
+| 4. Execution | `ready` `task` `waits` `cycle` `resource` `requests` `resolve` `record` `recorder` `in_progress` `lookup` `limit_check` `serve/read` `serve/child` `serve/section` `serve/view_read` `finish` `executor` | running bodies and serving their requests |
 | 5. The host | `host` `builder` `rederive` `lib` | what a host calls; the debug mode |
 
-Sixty files. Two places hold more than one thing, for a stated reason: `index` holds reads and readers, which are one relation seen from two ends and must have one owner; `held` holds the `Release` trait and the guard it parameterises.
+Sixty-one files. `rested_on` comes before `store` because the store files the records it defines (leaf κ); `recorder`, also added by leaf κ, holds the executor's hooks that tell a running view-opener's record what its views read. Two places hold more than one thing, for a stated reason: `index` holds reads and readers, which are one relation seen from two ends and must have one owner; `held` holds the `Release` trait and the guard it parameterises.
 
 `executor`, `serve/*` and `finish` are where every structure meets, and they are where leaves will contend for a file. Each serve function takes the structures it touches as explicit parameters and imports only downward, so that the split is by kind of request and is not one unit cut into files (code-quality heuristic 14, no cheating).
 
