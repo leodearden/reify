@@ -196,8 +196,9 @@ use std::sync::atomic::AtomicBool;
 
 use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, SourceSpan};
 use reify_ir::{
-    ElementOrderTag, FieldSourceKind, InterpolationKind, OpaqueState, PersistentMap, SampledField,
-    SampledGridKind, StructureInstanceData, StructureTypeId, Value, VolumeMesh,
+    ElementOrderTag, FieldSourceKind, GeometryHandleId, InterpolationKind, OpaqueState,
+    PersistentMap, SampledField, SampledGridKind, StructureInstanceData, StructureTypeId, Value,
+    VolumeMesh,
 };
 
 use reify_compute_contract::{AposterioriEstimate, ElasticResult, ShellChannels};
@@ -232,8 +233,9 @@ use super::fea_loads::{
     gravity_magnitude, load_items, material_density, point_load_force, pressure_load_magnitude,
 };
 use super::stdlib_inputs::{
-    ComponentRead, DecodeFailure, DecodeStdlibInput, InputDecodeError, Target,
-    decode_optional_target, decode_target, read_component, read_positional, required_field,
+    ComponentRead, DecodeFailure, DecodeStdlibInput, InputDecodeError, SupportSpec, Target,
+    decode_optional_target, decode_supports, read_component, read_positional, required_field,
+    support_structure_name,
 };
 use crate::arg_acceptance::{dimensionless_spec, length_spec, pressure_spec};
 use reify_solver_elastic::{
@@ -363,23 +365,16 @@ fn first_instance_source_span(list: &Value) -> Option<SourceSpan> {
 /// supplied (see `fea_no_loads.ri` / `examples/fea_cantilever_smoke.ri`).
 const SYNTHETIC_CLAMP_FACE: &str = "root";
 
-/// `true` if any `Value::StructureInstance` in `supports` carries a typed
-/// `target` selector whose single `Named` leaf is `face`, whatever its kind
-/// (`face(body, "root")`, `edge(body, "root")`, …).
+/// `true` if any decoded support's target is a selector whose single `Named`
+/// leaf is `face`, whatever its kind (`face(body, "root")`,
+/// `edge(body, "root")`, …).
 ///
-/// A name read, NOT topology selector resolution: the kernel-less trampoline
-/// receives the target as the `Value::Selector` the named-leaf ctor minted,
-/// and [`decode_target`] reads its name. A bare
-/// `Value::String` is never a target (D8). Interim name read; Bmig2-consume
-/// (#5313, PRD D9) replaces it with node-set resolution.
-fn any_support_targets(supports: &[Value], face: &str) -> bool {
-    supports.iter().any(|s| match s {
-        Value::StructureInstance(data) => matches!(
-            decode_target(data, "Support", "target"),
-            Ok(Target::Named(name)) if name == face
-        ),
-        _ => false,
-    })
+/// A name read, NOT topology selector resolution. Interim name read;
+/// Bmig2-consume (#5313, PRD D9) replaces it with node-set resolution.
+fn any_support_targets(supports: &[SupportSpec], face: &str) -> bool {
+    supports
+        .iter()
+        .any(|support| matches!(&support.target, Target::Named(name) if name == face))
 }
 
 /// Trampoline for `solver::elastic_static`.
@@ -515,21 +510,15 @@ pub fn solve_elastic_static_trampoline(
     // arg) into a single definition so the arg label can never drift from a
     // copy-paste mistake.
     //
-    // Scope (review amendment, suggestion 1): this gates exactly the 5 arms
-    // below (value_inputs[0..=4]) — the extractors D2/D7/D8 made `Result`-
-    // returning. `supports` ([5]) and `options` ([6]) are deliberately NOT
-    // run through `gate_or_fail!`: every reader of those two args further
-    // down (`extract_shell_route_params`, `extract_execution_params`,
-    // `extract_adaptive_params`, plus `any_support_targets` and
-    // `target_node_set`) reads each field via `if let Some(Value::X(_)) =
-    // data.fields.get(name)` / `match` / equality — never `.unwrap()` — so a
-    // malformed field VALUE (e.g. a non-`Real` `shell_threshold`) simply
-    // fails to match and falls back to its stdlib default. That is a
-    // structural, pattern-matching guarantee rather than a best-effort
-    // convention, so `supports`/`options` degrade gracefully BY
-    // CONSTRUCTION and correctly sit outside the Result-ified gate; pinned by
-    // `validate_all_inputs_gate_does_not_panic_on_malformed_options_field`
-    // and `..._malformed_supports_field` in the test module below.
+    // Scope: this gates value_inputs[0..=5] — material, the three lengths,
+    // loads and supports (`decode_supports`: an unknown support kind, a
+    // missing or malformed target is a coded Failed, PRD
+    // `trampoline-decode-and-result-build.md` D1). `options` ([6]) is not run
+    // through `gate_or_fail!` yet: its readers (`extract_shell_route_params`,
+    // `extract_execution_params`, `extract_adaptive_params`) read each field
+    // via `if let Some(Value::X(_)) = data.fields.get(name)` and fall back to
+    // the stdlib default on a malformed VALUE; pinned by
+    // `validate_all_inputs_gate_does_not_panic_on_malformed_options_field`.
     //
     // Each error names the input it was decoded from, so the arm takes no arg
     // label.
@@ -579,6 +568,7 @@ pub fn solve_elastic_static_trampoline(
     );
     let (tip_force, pressures, body_force) =
         gate_or_fail!(extract_loads(&value_inputs[4], density));
+    let supports = gate_or_fail!(decode_supports(&value_inputs[5]));
 
     // ── (3b) Shell-route dispatch (task 3594/δ) ──────────────────────────────
     //
@@ -671,18 +661,16 @@ pub fn solve_elastic_static_trampoline(
     // for support_count>0 is out of scope (task #4090); mirrors the
     // NoLoads/ThinBody advisories above, which likewise emit no
     // structured_detail.
-    if let Value::List(supports) = &value_inputs[5] {
-        if supports.is_empty() {
-            let failure = FeaFailure::UnderConstrained { support_count: 0 };
-            route_diagnostics.push(fea_diagnostic_to_core(&failure, None));
-            if let Some(detail) = failure.structured_detail() {
-                structured_detail.push(StructuredComputeDetail::Fea(detail));
-            }
-        } else if !any_support_targets(supports, SYNTHETIC_CLAMP_FACE) {
-            let failure = FeaFailure::UnderConstrained { support_count: supports.len() };
-            let span = first_instance_source_span(&value_inputs[5]);
-            route_diagnostics.push(fea_diagnostic_to_core(&failure, span));
+    if supports.is_empty() {
+        let failure = FeaFailure::UnderConstrained { support_count: 0 };
+        route_diagnostics.push(fea_diagnostic_to_core(&failure, None));
+        if let Some(detail) = failure.structured_detail() {
+            structured_detail.push(StructuredComputeDetail::Fea(detail));
         }
+    } else if !any_support_targets(&supports, SYNTHETIC_CLAMP_FACE) {
+        let failure = FeaFailure::UnderConstrained { support_count: supports.len() };
+        let span = first_instance_source_span(&value_inputs[5]);
+        route_diagnostics.push(fea_diagnostic_to_core(&failure, span));
     }
 
     // Heterogeneous-material + Gravity advisory (task ε/#4757).
@@ -992,7 +980,7 @@ pub fn solve_elastic_static_trampoline(
     // and the coordinate path runs unchanged (byte-identical, backward compatible).
     let bc_override = if let Some(h) = realized_handle {
         let (clamp, load, bc_diags) =
-            loads_supports_to_bc_node_sets(h, &value_inputs[4], &value_inputs[5]);
+            loads_supports_to_bc_node_sets(h, &value_inputs[4], &supports);
         // A present target that matched no boundary node is a genuinely
         // unsatisfiable BC (FeaFailure::SelectorNoMatch, Error severity). Surface
         // it and Fail — never silently apply an empty boundary condition (task
@@ -2011,71 +1999,91 @@ pub(crate) fn has_usable_realized_solver_mesh(
 pub(crate) fn loads_supports_to_bc_node_sets(
     realized: &RealizationReadHandle,
     loads: &Value,
-    supports: &Value,
+    supports: &[SupportSpec],
 ) -> (Option<Vec<u32>>, Option<Vec<u32>>, Vec<Diagnostic>) {
     let boundary = realized.boundary();
     let mut diagnostics = Vec::new();
-    let clamp = target_node_set(supports, boundary, &mut diagnostics);
-    let load = target_node_set(loads, boundary, &mut diagnostics);
+    let clamp = target_node_set(
+        &resolved_support_targets(supports),
+        boundary,
+        &mut diagnostics,
+    );
+    let load = target_node_set(&resolved_load_targets(loads), boundary, &mut diagnostics);
     (clamp, load, diagnostics)
 }
 
-/// Read the optional `target` field of every `StructureInstance` in a
-/// `Value::List`, union their resolved `kernel_handle` face ids, and map them to
-/// the sorted boundary node set.
+/// The resolved face handles of every support whose target the build
+/// resolved, each labelled by the structure that declared it.
+fn resolved_support_targets(
+    supports: &[SupportSpec],
+) -> Vec<(&'static str, Vec<GeometryHandleId>)> {
+    supports
+        .iter()
+        .filter_map(|support| match &support.target {
+            Target::Resolved(handles) => {
+                Some((support_structure_name(support.kind), handles.clone()))
+            }
+            Target::Named(_) | Target::Unreadable(_) => None,
+        })
+        .collect()
+}
+
+/// The resolved face handles of every load carrying a `target` handle list,
+/// each labelled by its own `type_name`.
+fn resolved_load_targets(loads: &Value) -> Vec<(&str, Vec<GeometryHandleId>)> {
+    let Value::List(items) = loads else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let Value::StructureInstance(data) = item else {
+                return None;
+            };
+            let Some(Value::List(handles)) = data.fields.get("target") else {
+                return None;
+            };
+            let handles = handles
+                .iter()
+                .filter_map(|hv| {
+                    reify_ir::value::GeometryHandleRef::from_geometry_handle(hv)?.kernel_handle
+                })
+                .collect();
+            Some((data.type_name.as_str(), handles))
+        })
+        .collect()
+}
+
+/// Union the resolved face handles of `targets` and map them to the sorted
+/// boundary node set.
 ///
-/// Returns `None` when NO item carried a `target` field (the "no override — keep
-/// the coordinate BC" signal). When ≥1 item carried one, returns `Some(node
-/// set)`; if that set is empty (absent realized boundary, empty handle list, or
-/// no resolved handle matched a boundary face) a `FeaFailure::SelectorNoMatch`
+/// Returns `None` when NO item carried a resolved target (the "no override —
+/// keep the coordinate BC" signal). Otherwise returns `Some(node set)`; if
+/// that set is empty (absent realized boundary, empty handle list, or no
+/// resolved handle matched a boundary face) a `FeaFailure::SelectorNoMatch`
 /// Error is pushed into `diagnostics` — the trampoline turns it into `Failed`
 /// rather than silently applying an empty BC (step-16).
 ///
-/// The diagnostic names the offending item(s) by their own
-/// `StructureInstance.type_name`, so a `PinnedSupport` is reported as a
-/// `PinnedSupport` (task 6663 — it used to be reported as a `FixedSupport`,
-/// hard-coded by the caller). That leaves the message byte-identical for
-/// `FixedSupport` / `PointLoad` inputs, which is why no caller-supplied fallback
-/// label is needed: `any_target` and the `target_bearing_types` push happen on
-/// the SAME iteration, and the `!any_target` early return above means the label
-/// is only ever read when at least one type name was collected. The old
-/// `kind: &str` parameter existed solely to fill an unreachable
-/// `target_bearing_types.is_empty()` arm and was dropped as dead code.
+/// The diagnostic names the offending items by their own labels, so a
+/// `PinnedSupport` is reported as a `PinnedSupport` (task 6663).
 fn target_node_set(
-    list: &Value,
+    targets: &[(&str, Vec<GeometryHandleId>)],
     boundary: Option<&reify_ir::BoundaryAssociation>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Vec<u32>> {
-    let items = match list {
-        Value::List(items) => items,
-        _ => return None,
-    };
-    let mut faces: Vec<reify_ir::GeometryHandleId> = Vec::new();
-    let mut any_target = false;
-    // Distinct type names of the items that actually carried a target — the
-    // label the SelectorNoMatch diagnostic names below (task 6663).
-    let mut target_bearing_types: Vec<&str> = Vec::new();
-    for item in items {
-        let Value::StructureInstance(data) = item else {
-            continue;
-        };
-        let Some(Value::List(handles)) = data.fields.get("target") else {
-            continue;
-        };
-        any_target = true;
-        if !target_bearing_types.contains(&data.type_name.as_str()) {
-            target_bearing_types.push(data.type_name.as_str());
-        }
-        for hv in handles {
-            if let Some(ghr) = reify_ir::value::GeometryHandleRef::from_geometry_handle(hv)
-                && let Some(id) = ghr.kernel_handle
-            {
-                faces.push(id);
-            }
-        }
-    }
-    if !any_target {
+    if targets.is_empty() {
         return None;
+    }
+    let faces: Vec<GeometryHandleId> = targets
+        .iter()
+        .flat_map(|(_, handles)| handles.iter().copied())
+        .collect();
+    // Distinct labels of the items that carried a target, in order.
+    let mut target_bearing_types: Vec<&str> = Vec::new();
+    for (label, _) in targets {
+        if !target_bearing_types.contains(label) {
+            target_bearing_types.push(label);
+        }
     }
     let nodes = match boundary {
         Some(b) => super::bc_resolve::boundary_node_set(b, &faces),
@@ -2089,17 +2097,8 @@ fn target_node_set(
         // `selector` string names the side and the resolved face handles for
         // debuggability; `nearest` stays None (no nearest-match heuristic here).
         //
-        // The label comes from the offending item's OWN `type_name` so a
+        // The label comes from the offending item's OWN structure name so a
         // `PinnedSupport` is not reported as a `FixedSupport` (task 6663).
-        //
-        // Non-empty by construction: `any_target` is set on the SAME iteration
-        // that pushes into `target_bearing_types`, and `!any_target` returned
-        // above — so there is no fallback branch to take here, only an invariant
-        // to state.
-        debug_assert!(
-            !target_bearing_types.is_empty(),
-            "any_target implies at least one collected type_name",
-        );
         let label = target_bearing_types.join("/");
         let selector = format!(
             "{label} target resolved to {} face handle(s) {:?} but matched no boundary node \
@@ -8748,16 +8747,11 @@ mod tests {
         ))])
     }
 
-    /// `Value::List` with one `FixedSupport` (fields not inspected; presence clamps).
+    /// `Value::List` with one `FixedSupport(target: face(body, "root"))`, the
+    /// face the synthetic cantilever clamps.
     fn shell9_make_supports() -> Value {
-        Value::List(vec![Value::StructureInstance(Box::new(
-            StructureInstanceData {
-                type_id: StructureTypeId(u32::MAX),
-                type_name: "FixedSupport".to_string(),
-                version: 1,
-                fields: [].into_iter().collect(),
-            },
-        ))])
+        use crate::compute_targets::stdlib_inputs::test_support::{fixed_support, named_target};
+        Value::List(vec![fixed_support(named_target(SYNTHETIC_CLAMP_FACE))])
     }
 
     /// `ElasticOptions` with the given `ShellForce` variant + default

@@ -275,10 +275,16 @@ pub fn point_load_list(force_n: f64) -> Value {
     ))])
 }
 
-/// A single `FixedSupport {}` inside a `Value::List`, as expected by
-/// `solve_elastic_static_trampoline`'s `value_inputs[5]`.
+/// A single `FixedSupport(target: face(body, "root"))` inside a `Value::List`,
+/// as expected by `solve_elastic_static_trampoline`'s `value_inputs[5]`.
 pub fn support_list() -> Value {
+    let target = reify_test_support::selector_fixtures::named_leaf_selector(
+        reify_core::ty::SelectorKind::Face,
+        "root",
+    );
+    let fields: PersistentMap<String, Value> =
+        [("target".to_string(), target)].into_iter().collect();
     Value::List(vec![Value::StructureInstance(Box::new(
-        StructureInstanceData::registry_free("FixedSupport", PersistentMap::new()),
+        StructureInstanceData::registry_free("FixedSupport", fields),
     ))])
 }

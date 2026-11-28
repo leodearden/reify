@@ -60,12 +60,17 @@ fn make_point_load_list(force_n: f64) -> Value {
     }))])
 }
 
+/// One `FixedSupport(target: face(body, "root"))`, the clamped cantilever root.
 fn make_support_list() -> Value {
+    let target = reify_test_support::selector_fixtures::named_leaf_selector(
+        reify_core::ty::SelectorKind::Face,
+        "root",
+    );
     Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: StructureTypeId(u32::MAX),
         type_name: "FixedSupport".to_string(),
         version: 1,
-        fields: [].into_iter().collect(),
+        fields: [("target".to_string(), target)].into_iter().collect(),
     }))])
 }
 

@@ -324,16 +324,10 @@ mod tests {
         ))])
     }
 
-    /// A one-`FixedSupport` supports list.
+    /// A one-`FixedSupport(target: face(body, "root"))` supports list.
     fn fixed_supports() -> Value {
-        Value::List(vec![Value::StructureInstance(Box::new(
-            StructureInstanceData {
-                type_id: StructureTypeId(u32::MAX),
-                type_name: "FixedSupport".to_string(),
-                version: 1,
-                fields: [].into_iter().collect(),
-            },
-        ))])
+        use crate::compute_targets::stdlib_inputs::test_support::{fixed_support, named_target};
+        Value::List(vec![fixed_support(named_target("root"))])
     }
 
     /// A `LoadCase` with one `PointLoad{force}` + one `FixedSupport`.
