@@ -60,9 +60,13 @@ fn compiled(entry: &LoadedEntry, text: &str) -> Result<SourceOutput, Problem> {
     let Some(file) = entry_file(entry) else {
         return Err(Problem::new(&entry.id, "has no one entry file to compile"));
     };
-    let output = compile_entry(&entry.sources.import_root.join(&file.name), text).map_err(
-        |refusal| Problem::new(&entry.id, format!("the second output refused it: {refusal:?}")),
-    )?;
+    let output =
+        compile_entry(&entry.sources.import_root.join(&file.name), text).map_err(|refusal| {
+            Problem::new(
+                &entry.id,
+                format!("the second output refused it: {refusal:?}"),
+            )
+        })?;
     if !rejects_as_written(entry)
         && let Some(error) = output
             .diagnostics
