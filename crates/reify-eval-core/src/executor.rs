@@ -354,7 +354,8 @@ impl Executor {
 
     /// Whether no live request wants `key` and nothing awaits it: a path
     /// its parent's answer released after the reader that awaited it was
-    /// dropped.
+    /// dropped, or a reader whose last waiter was a path it has just taken
+    /// over by declaring it.
     fn unwanted(&self, key: NodeKey) -> bool {
         self.requests.wanting(&key).next().is_none() && !self.waits.is_awaited(key)
     }
@@ -467,10 +468,13 @@ impl Executor {
     /// parent, declared `declaration` and awaits; the declaration depends
     /// on a substitution if what the reader read so far did. The reader's
     /// own declaration, `declarer`, is filed first, so that the child's
-    /// passed bindings can be read through it while the reader runs. A path
-    /// already answered, or already a lookup or a body, is left as it is; a
-    /// path waiting on its parent is taken over, its wait on the parent
-    /// ended, since the parent's run is what declares it.
+    /// passed bindings can be read through it while the reader runs, and
+    /// after it is dropped. A path already answered, or already a lookup or
+    /// a body, is left as it is; a path waiting on its parent is taken
+    /// over, its wait on the parent ended, since the parent's run is what
+    /// declares it. Taking it over can leave the reader with nothing
+    /// waiting on it: the reader is then dropped with whatever only it kept
+    /// (contract 10), before the child is worked out for whoever needs it.
     fn declare(
         &mut self,
         reader: NodeKey,
@@ -487,13 +491,17 @@ impl Executor {
         if self.answered(key) || self.is_reader(key) {
             return;
         }
-        if self.resolving.remove(&key) {
+        let took_over = self.resolving.remove(&key);
+        if took_over {
             self.waits.forget(key);
         }
         let declared = Declared {
             declaration: Outcome::Value(declaration),
             depended: self.depended_so_far(reader),
         };
+        if took_over && self.unwanted(reader) {
+            self.drop_unwanted_work();
+        }
         if let Some(work) = self.work_out(key, declared) {
             self.work(work);
         }
@@ -655,8 +663,11 @@ impl Executor {
     }
 
     /// Drops every node in progress that no live request still waits on,
-    /// directly or through the wait relation (contract 10), in key order.
-    /// A dropped body is abandoned, so a running section it started is told
+    /// directly or through the wait relation (contract 10), in key order:
+    /// once a request ends, a paths budget runs out, rings are broken, a
+    /// failure outside the inputs releases a wait, or a reader loses its
+    /// last waiter by declaring the child that waiter waited through. A
+    /// dropped body is abandoned, so a running section it started is told
     /// through `cancelled`.
     fn drop_unwanted_work(&mut self) {
         let kept = self.waits.reach(self.requests.wanted());

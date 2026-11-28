@@ -800,7 +800,11 @@ fn a_call_under_a_view_is_dropped_once_it_declares_the_child_the_opener_s_read_w
     let at = member("probe");
 
     let request = core.evaluate(&snapshot, toy::demand([&at]), Budget::unlimited());
-    assert_eq!(core.turn(), Turn::Idle, "no section: the shape is never declared");
+    assert_eq!(
+        core.turn(),
+        Turn::Idle,
+        "no section: the shape is never declared"
+    );
     let probed = value_of::<Vec<Saw>>(toy::the_answer(&core.take_events(), &request, &at));
     assert_eq!(probed, vec![saw(Seen::Int(2), false)]);
     assert_eq!(core.counters().body_runs(Shape::ID), 0);
