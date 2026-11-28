@@ -292,6 +292,7 @@ Member {
   ParamDeclaration |
   LetDeclaration |
   ConstraintDeclaration |
+  PurposeApplication |
   SubDeclaration |
   MinimizeDeclaration |
   MaximizeDeclaration |
@@ -483,6 +484,11 @@ LetDeclaration {
 // ── Constraint ──────────────────────────────────────────
 ConstraintDeclaration {
   kw<"constraint"> expression ~where WhereClause?
+}
+
+// grammar.js `purpose_application`: a member line applying a purpose.
+PurposeApplication {
+  kw<"purpose"> Identifier ArgListExpr ~where WhereClause?
 }
 
 // ── Constraint definition ───────────────────────────────
