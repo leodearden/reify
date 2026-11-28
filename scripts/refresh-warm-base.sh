@@ -108,6 +108,13 @@
 #      base's test binaries baked a CARGO_MANIFEST_DIR (or other env!() path macro)
 #      pointing at a build worktree that differs from the consuming lane, so it can
 #      relink the affected test binaries (task 4983, esc-4906-57).
+#   4c.Pin the built-at stamp: the ref refs/reify/warm-base/<base-key>/<N> names
+#      the .basecommit commit, so the object outlives the _merge-verify reflog and
+#      dark-factory's own pin, both of which a reset drops (a seed's delta-touch
+#      diff against a vanished stamp fails closed).  <base-key> is the git
+#      hash-object of the canonical base path (realpath of <base_dir>'s parent,
+#      plus its basename), so two bases in one repository never share a pin.
+#      Written with .basecommit, before the swap; a failed write aborts the refresh.
 #   5. Atomic whole-tree swap: ln -sfn <base_dir>.gen.<N> <base_dir>
 #      (ln -sfn is atomic on Linux: symlink + rename under the hood).
 #   6. Reader-refcount GC: sweep retired <base_dir>.gen.* dirs; rm each whose
@@ -116,8 +123,9 @@
 #      MUST hold flock -s <base_dir>.gen.<N>.lock for the duration of its cp -a
 #      walk of that gen — the flock defers the rm until the clone finishes.
 #      (Separates dir-entry refcount from XFS extent-refcount, which are orthogonal.)
-#      The .basecommit and .buildroot siblings are also removed when their gen is
-#      reaped (no orphans).
+#      The .basecommit and .buildroot siblings and the gen's pin ref (item 4c) are
+#      also removed when their gen is reaped (no orphans); a gen kept for a reader
+#      keeps its pin.
 #   7. Write self-description stamps: <base_dir>.rustflags, <base_dir>.invocation
 #
 # In-flight clone independence (B6 + D10): the atomic symlink swap means readers
@@ -293,6 +301,16 @@ fi
 # directory — yielding foo/foo/bar.gen.N (wrong). Using absolute paths avoids this.
 # NB: the parent dir was just verified to exist, so 'cd <parent> && pwd' is safe.
 BASE_DIR="$(cd "$(dirname "$BASE_DIR")" && pwd)/$(basename "$BASE_DIR")"
+
+# Header item 4c: the per-gen pin refs of this base live under one key, the hash
+# of its canonical path. Not realpath of BASE_DIR itself, which is the gen symlink.
+readonly GEN_PIN_REF_ROOT="refs/reify/warm-base"
+BASE_KEY="$(printf '%s' "$(realpath -m "$(dirname "$BASE_DIR")")/$(basename "$BASE_DIR")" \
+    | git hash-object --stdin)"
+readonly BASE_KEY
+_gen_pin_ref() {
+    printf '%s/%s/%s\n' "$GEN_PIN_REF_ROOT" "$BASE_KEY" "$1"
+}
 
 # ── PROVENANCE GUARD (inv.9) ──────────────────────────────────────────────────
 # Required for the normal refresh path (not --check-frag).
@@ -596,6 +614,11 @@ printf '%s' "$BUILT_AT" > "${_new_gen_dir}.basecommit"
 # test/bench binaries (task 4983, esc-4906-57).
 printf '%s' "$(realpath -m "$_prov_wt")" > "${_new_gen_dir}.buildroot"
 
+# Step 4c: pin the built-at stamp (header item 4c). Called plainly, so set -e
+# aborts the refresh, and the EXIT trap restores the prior base, if it fails.
+git -C "$_prov_wt" update-ref -m "refresh-warm-base: pin gen.${_next_gen} built-at" \
+    "$(_gen_pin_ref "$_next_gen")" "$BUILT_AT"
+
 # Step 5: atomic whole-tree symlink swap.
 # ln -sfn is atomic on Linux: symlink(2) to temp + rename(2) replaces the link.
 # No compiled renameat2 helper needed — shell-only, FS-agnostic default.
@@ -640,6 +663,8 @@ for _gc_gen in "${BASE_DIR}.gen."*; do
         rm -f "${_gc_gen}.basecommit" 2>/dev/null || true
         # Also reap the .buildroot sibling for the same reason (no orphans).
         rm -f "${_gc_gen}.buildroot" 2>/dev/null || true
+        # And its pin ref (header item 4c), so the stamp can be collected with it.
+        git -C "$_prov_wt" update-ref -d "$(_gen_pin_ref "$_gc_n")" 2>/dev/null || true
         info "GC: reaping retired gen (no active reader): $_gc_gen"
     else
         info "GC: skipping retired gen (reader in-flight): $_gc_gen"
