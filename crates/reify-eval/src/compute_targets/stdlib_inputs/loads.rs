@@ -1,3 +1,222 @@
+//! The decode of a solver's `loads : List<Load>` input.
+//!
+//! Undef policy (PRD `dimension-checked-readers.md` decision 2 / row B6,
+//! deciding #7793 question 2): a load with ANY unresolved read position
+//! (the item, a magnitude, the whole direction, a single direction
+//! component, a pressure's face or direction, a point load's build-time
+//! target) is omitted, quietly. Applying it along a direction the author
+//! never fully specified would be a plausible wrong number. [`decode_loads`]
+//! states that once, as its one fold.
+//!
+//! An unknown load kind and a non-structure item are omitted too: those
+//! skips, and the per-solver kind sets, are γ3 #5802's.
+
+use reify_ir::{StructureInstanceData, Value};
+
+use super::{
+    DecodeFailure, InputDecodeError, Target, decode_optional_target, read_vec3,
+    required_field_or_bare, required_value,
+};
+use crate::arg_acceptance::{acceleration_spec, dimensionless_spec, force_spec, pressure_spec};
+
+/// The trait every load conforms to: the path of a load whose kind is the
+/// fault.
+const LOAD: &str = "Load";
+const POINT_LOAD: &str = "PointLoad";
+const PRESSURE_LOAD: &str = "PressureLoad";
+const GRAVITY: &str = "Gravity";
+
+/// One declared load.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LoadSpec {
+    Point(PointLoadSpec),
+    Pressure(PressureLoadSpec),
+    Gravity(GravitySpec),
+}
+
+/// A `PointLoad`: `force` newtons along `direction`, a vector whose length
+/// scales the force.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PointLoadSpec {
+    pub force: f64,
+    pub direction: [f64; 3],
+    /// The face handles the build resolved the load to (the task-4092
+    /// realized-mesh seam), an undeclared field.
+    pub target: Option<Target>,
+}
+
+/// A `PressureLoad`: `magnitude` pascals on `face`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PressureLoadSpec {
+    pub magnitude: f64,
+    pub face: Option<Target>,
+    pub direction: PressureDirection,
+}
+
+/// A `Gravity` load: `magnitude` m·s⁻² along `direction`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GravitySpec {
+    pub magnitude: f64,
+    pub direction: [f64; 3],
+}
+
+/// The direction a `PressureLoad` pushes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PressureDirection {
+    /// Along the face's inward normal.
+    Normal,
+}
+
+/// The `.ri` spelling of each [`PressureDirection`]: the one statement of
+/// that fact.
+const PRESSURE_DIRECTIONS: [(&str, PressureDirection); 1] = [("normal", PressureDirection::Normal)];
+
+const PRESSURE_DIRECTION_SPELLINGS: [&str; PRESSURE_DIRECTIONS.len()] = {
+    let mut spellings = [""; PRESSURE_DIRECTIONS.len()];
+    let mut i = 0;
+    while i < PRESSURE_DIRECTIONS.len() {
+        spellings[i] = PRESSURE_DIRECTIONS[i].0;
+        i += 1;
+    }
+    spellings
+};
+
+/// The positional `loads` input, one [`LoadSpec`] per decoded item in order.
+pub(crate) fn decode_loads(value: &Value) -> Result<Vec<LoadSpec>, InputDecodeError> {
+    let Value::List(items) = value else {
+        return Err(InputDecodeError::wrong_shape(
+            "loads",
+            None,
+            "List",
+            format!("{value:?}"),
+        ));
+    };
+    items
+        .iter()
+        .filter_map(|item| match decode_load(item) {
+            Ok(load) => load.map(Ok),
+            Err(err) if err.is_unresolved() => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect()
+}
+
+/// One item: `None` for an item that is no load this decoder knows.
+fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
+    let data = match item {
+        Value::StructureInstance(data) => data,
+        Value::Undef => {
+            return Err(InputDecodeError::new(LOAD, None, DecodeFailure::Unresolved));
+        }
+        _ => return Ok(None),
+    };
+    let load = match data.type_name.as_str() {
+        POINT_LOAD => LoadSpec::Point(PointLoadSpec {
+            force: required_field_or_bare(data, POINT_LOAD, "force", &force_spec())?,
+            direction: direction(data, POINT_LOAD)?,
+            target: point_load_target(data)?,
+        }),
+        PRESSURE_LOAD => LoadSpec::Pressure(PressureLoadSpec {
+            magnitude: required_field_or_bare(data, PRESSURE_LOAD, "magnitude", &pressure_spec())?,
+            face: resolved_or_unresolved(
+                decode_optional_target(data, PRESSURE_LOAD, "face")?,
+                PRESSURE_LOAD,
+                "face",
+            )?,
+            direction: pressure_direction(data)?,
+        }),
+        GRAVITY => LoadSpec::Gravity(GravitySpec {
+            magnitude: required_field_or_bare(data, GRAVITY, "magnitude", &acceleration_spec())?,
+            direction: direction(data, GRAVITY)?,
+        }),
+        kind @ ("TractionLoad" | "BodyForce") => {
+            return Err(InputDecodeError::new(
+                LOAD,
+                None,
+                DecodeFailure::UnsupportedKind {
+                    kind: kind.to_string(),
+                },
+            ));
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(load))
+}
+
+/// The dimensionless `direction` vector of the load structure `input`.
+fn direction(
+    data: &StructureInstanceData,
+    input: &'static str,
+) -> Result<[f64; 3], InputDecodeError> {
+    read_vec3(
+        required_value(data, input, "direction")?,
+        input,
+        Some("direction"),
+        &dimensionless_spec(),
+    )
+}
+
+/// A `PointLoad`'s undeclared `target`, read only as the resolved handle
+/// list the realized-mesh node set reads (or `Undef`, its unresolved form):
+/// any other value is not this seam's.
+fn point_load_target(data: &StructureInstanceData) -> Result<Option<Target>, InputDecodeError> {
+    match data.fields.get("target") {
+        Some(Value::List(_) | Value::Undef) => resolved_or_unresolved(
+            decode_optional_target(data, POINT_LOAD, "target")?,
+            POINT_LOAD,
+            "target",
+        ),
+        _ => Ok(None),
+    }
+}
+
+/// `target`, with a [`Target::Unresolved`] made the `Unresolved` decode
+/// error the loads' Undef policy omits.
+fn resolved_or_unresolved(
+    target: Option<Target>,
+    input: &'static str,
+    field: &'static str,
+) -> Result<Option<Target>, InputDecodeError> {
+    match target {
+        Some(Target::Unresolved) => Err(InputDecodeError::new(
+            input,
+            Some(field),
+            DecodeFailure::Unresolved,
+        )),
+        target => Ok(target),
+    }
+}
+
+fn pressure_direction(data: &StructureInstanceData) -> Result<PressureDirection, InputDecodeError> {
+    match required_value(data, PRESSURE_LOAD, "direction")? {
+        Value::String(spelling) => PRESSURE_DIRECTIONS
+            .iter()
+            .find(|(known, _)| known == spelling)
+            .map(|(_, direction)| *direction)
+            .ok_or_else(|| {
+                InputDecodeError::new(
+                    PRESSURE_LOAD,
+                    Some("direction"),
+                    DecodeFailure::UnknownVariant {
+                        got: spelling.clone(),
+                        supported: &PRESSURE_DIRECTION_SPELLINGS,
+                    },
+                )
+            }),
+        Value::Undef => Err(InputDecodeError::new(
+            PRESSURE_LOAD,
+            Some("direction"),
+            DecodeFailure::Unresolved,
+        )),
+        other => Err(InputDecodeError::wrong_shape(
+            PRESSURE_LOAD,
+            Some("direction"),
+            "String",
+            format!("{other:?}"),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use reify_core::{DiagnosticCode, DimensionVector};
@@ -128,7 +347,11 @@ mod tests {
     #[test]
     fn a_pressure_load_with_no_face_decodes_with_no_face() {
         assert_eq!(
-            decode(vec![pressure_load(pascals(1.0), Value::Option(None), normal())]),
+            decode(vec![pressure_load(
+                pascals(1.0),
+                Value::Option(None),
+                normal()
+            )]),
             Ok(vec![LoadSpec::Pressure(PressureLoadSpec {
                 magnitude: 1.0,
                 face: None,
@@ -186,10 +409,7 @@ mod tests {
     #[test]
     fn a_wrong_dimension_magnitude_is_rejected_naming_its_field() {
         let length = || scalar(2.0, DimensionVector::LENGTH);
-        assert_rejected_at(
-            &decode_err(point_load(length(), down())),
-            "PointLoad.force",
-        );
+        assert_rejected_at(&decode_err(point_load(length(), down())), "PointLoad.force");
         assert_rejected_at(
             &decode_err(pressure_load(length(), named_target("x_max"), normal())),
             "PressureLoad.magnitude",
@@ -243,7 +463,11 @@ mod tests {
     #[test]
     fn an_absent_declared_field_is_missing() {
         let cases = [
-            (structure("PointLoad", vec![("direction", down())]), "PointLoad", "force"),
+            (
+                structure("PointLoad", vec![("direction", down())]),
+                "PointLoad",
+                "force",
+            ),
             (
                 structure("PointLoad", vec![("force", newtons(1.0))]),
                 "PointLoad",
@@ -265,8 +489,16 @@ mod tests {
                 "PressureLoad",
                 "direction",
             ),
-            (structure("Gravity", vec![("direction", down())]), "Gravity", "magnitude"),
-            (structure("Gravity", vec![("magnitude", g())]), "Gravity", "direction"),
+            (
+                structure("Gravity", vec![("direction", down())]),
+                "Gravity",
+                "magnitude",
+            ),
+            (
+                structure("Gravity", vec![("magnitude", g())]),
+                "Gravity",
+                "direction",
+            ),
         ];
         for (load, input, field) in cases {
             assert_eq!(

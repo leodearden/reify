@@ -58,7 +58,10 @@ pub(crate) fn pinned_support(target: Value) -> Value {
 
 /// A `PointLoad` carrying every field the load decoder reads.
 pub(crate) fn point_load(force: Value, direction: Value) -> Value {
-    structure("PointLoad", vec![("force", force), ("direction", direction)])
+    structure(
+        "PointLoad",
+        vec![("force", force), ("direction", direction)],
+    )
 }
 
 /// A `PressureLoad` carrying every field the load decoder reads.
