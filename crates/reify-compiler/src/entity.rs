@@ -2629,6 +2629,9 @@ pub(crate) fn compile_entity(
             reify_ast::MemberDecl::Sketch(sketch) => {
                 diagnostics.push(sketch_unsupported::diagnostic(sketch.span));
             }
+            // Refused once per line, wherever it is written, by
+            // `compile_builder::purpose_application`.
+            reify_ast::MemberDecl::PurposeApplication(_) => {}
             reify_ast::MemberDecl::Relate(relate) => {
                 relations.extend(check_relate_relations(
                     &relate.relations,

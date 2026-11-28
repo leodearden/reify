@@ -591,6 +591,8 @@ pub(crate) fn compile_purpose(
             // here, with the user-facing wording supplied by
             // `unsupported_purpose_member_info` below (task α 5506).
             reify_ast::MemberDecl::Sketch(_) => {}
+            // Refused once per line by `compile_builder::purpose_application`.
+            reify_ast::MemberDecl::PurposeApplication(_) => {}
             reify_ast::MemberDecl::Constraint(constraint) => {
                 // Desugar determinacy intrinsics before compiling (task-4197 α).
                 // If the constraint is AllParamsDetermined(X) or AllGeometryDetermined(X)
@@ -766,6 +768,9 @@ pub(crate) fn compile_purpose(
                                 });
                                 scope.register(&let_decl.name, expr.result_type);
                             }
+                            // Refused once per line by `compile_builder::purpose_application`,
+                            // so it gets no "not supported in purpose" message here.
+                            reify_ast::MemberDecl::PurposeApplication(_) => {}
                             unsupported => {
                                 // Any member kind that is not Constraint or Let is unsupported
                                 // inside a purpose guarded block; emit the same pattern used by
@@ -1013,8 +1018,9 @@ pub(crate) fn compile_purpose(
 /// inside a purpose-body guarded block (task ε).  Mirrors the wording used by the top-level
 /// reject arms in `compile_purpose` so all "not supported in purpose" errors look identical.
 ///
-/// Panics (unreachable!) for `Constraint` and `Let` — those are the two supported kinds that
-/// callers must have already handled before reaching this helper.
+/// Panics (unreachable!) for `Constraint` and `Let` — the two supported kinds — and for a
+/// purpose application, which `compile_builder::purpose_application` reports; callers handle
+/// all three before reaching this helper.
 fn unsupported_purpose_member_info(m: &reify_ast::MemberDecl) -> (String, SourceSpan) {
     use reify_ast::MemberDecl;
     match m {
@@ -1088,10 +1094,10 @@ fn unsupported_purpose_member_info(m: &reify_ast::MemberDecl) -> (String, Source
             "fn declarations in purpose bodies are not supported".to_string(),
             f.span,
         ),
-        MemberDecl::Constraint(_) | MemberDecl::Let(_) => {
+        MemberDecl::Constraint(_) | MemberDecl::Let(_) | MemberDecl::PurposeApplication(_) => {
             unreachable!(
-                "unsupported_purpose_member_info called with a Constraint or Let — \
-                 these are supported and must be handled by the caller"
+                "unsupported_purpose_member_info called with a Constraint, Let or purpose \
+                 application — the caller handles these"
             )
         }
     }

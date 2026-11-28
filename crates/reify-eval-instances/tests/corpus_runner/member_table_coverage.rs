@@ -36,7 +36,8 @@ fn written_name(decl: &MemberDecl) -> Option<&str> {
         | MemberDecl::ForallConnect(_)
         | MemberDecl::ForallConstraint(_)
         | MemberDecl::MatchArmDeclGroup(_)
-        | MemberDecl::Relate(_) => None,
+        | MemberDecl::Relate(_)
+        | MemberDecl::PurposeApplication(_) => None,
     }
 }
 
@@ -50,6 +51,7 @@ fn allowed_kinds(decl: &MemberDecl) -> &'static [MemberKind] {
         MemberDecl::Minimize(_) | MemberDecl::Maximize(_) => &[MemberKind::Objective],
         MemberDecl::Constraint(_) => &[MemberKind::Constraint],
         MemberDecl::ConstraintInst(_) => &[MemberKind::AppliedConstraintDefinition],
+        MemberDecl::PurposeApplication(_) => &[MemberKind::AppliedPurpose],
         MemberDecl::GuardedGroup(_) => &[MemberKind::GuardedGroup],
         MemberDecl::AssociatedType(_) => &[MemberKind::AssociatedType],
         MemberDecl::Fn(_) => &[MemberKind::AssociatedFunction],

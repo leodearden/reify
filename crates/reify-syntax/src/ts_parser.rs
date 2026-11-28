@@ -2726,6 +2726,13 @@ impl<'a> Lowering<'a> {
                 self.lower_constraint_inst(child)
                     .map(MemberDecl::ConstraintInst)
             ),
+            "purpose_application" => check_and_lower!(
+                self,
+                child,
+                "purpose application",
+                self.lower_purpose_application(child)
+                    .map(MemberDecl::PurposeApplication)
+            ),
             "meta_block" => check_and_lower!(
                 self,
                 child,
@@ -4169,6 +4176,19 @@ impl<'a> Lowering<'a> {
             name,
             args,
             where_clause,
+            span: self.span(node),
+            content_hash: self.content_hash(node),
+        })
+    }
+
+    fn lower_purpose_application(&self, node: tree_sitter::Node) -> Option<PurposeApplicationDecl> {
+        let name_node = node.child_by_field_name("name")?;
+        let (args, arg_names) = self.lower_call_arguments(node);
+        Some(PurposeApplicationDecl {
+            name: self.node_text(name_node).to_string(),
+            args,
+            arg_names,
+            where_clause: self.lower_where_clause(node),
             span: self.span(node),
             content_hash: self.content_hash(node),
         })
