@@ -38,11 +38,7 @@ since task 10027) are unchanged. Its consequences:
   the `*` (`subject.label > 0` against a String reports "`*` is undefined for these operands:
   String, Int");
 - an Enum `TypeParam` sibling's `== 0` is now that refusal rather than `false`;
-- an aggregate `TypeParam` sibling adopts in additive position: `subject.v + 0` on a Vector is
-  `v`, and `subject.p - 0` on a Point is `p - origin`, a Vector (both were Undef). A comparison
-  against an aggregate still has no verdict; its refusal names the comparison operator. This
-  widens type-hygiene PRD §3 decision 4 ("no adoption against tensor operands") for runtime-typed
-  siblings only: a concrete aggregate sibling still never adopts.
+- an aggregate `TypeParam` sibling adopts in additive position (`subject.v + 0` is `v`; `subject.p - 0` is a Vector); comparisons against an aggregate still refuse. Type-hygiene PRD §3 decision 4 states this widening as the rule of record (confirmed by Leo, esc-10746-2).
 
 It covers:
 
