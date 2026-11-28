@@ -308,20 +308,17 @@ mod tests {
         }))
     }
 
-    /// A one-`PointLoad{force}` loads list.
+    /// A one-`PointLoad{force, direction: -Z}` loads list.
     fn point_loads(force_n: f64) -> Value {
         point_load_list(Value::Real(force_n))
     }
 
     fn point_load_list(force: Value) -> Value {
-        Value::List(vec![Value::StructureInstance(Box::new(
-            StructureInstanceData {
-                type_id: StructureTypeId(u32::MAX),
-                type_name: "PointLoad".to_string(),
-                version: 1,
-                fields: [("force".to_string(), force)].into_iter().collect(),
-            },
-        ))])
+        use crate::compute_targets::stdlib_inputs::test_support::point_load;
+        Value::List(vec![point_load(
+            force,
+            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+        )])
     }
 
     /// A one-`FixedSupport(target: face(body, "root"))` supports list.

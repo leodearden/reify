@@ -53,7 +53,7 @@ use crate::arg_acceptance::{
 };
 use crate::compute_targets::result_topology::carried_topology_from_result;
 use crate::compute_targets::stdlib_inputs::{
-    DecodeFailure, DecodeStdlibInput, InputDecodeError, SupportSpec, Target, decode_supports,
+    DecodeFailure, DecodeStdlibInput, InputDecodeError, Target, decode_supports,
     positional, read_list, read_positional, read_vec3, required_field, required_field_or_bare,
     required_value, structure_fields, support_structure_name,
 };
@@ -4570,16 +4570,11 @@ fn support_targets(options: &Value) -> Result<Vec<(SupportKind, String)>, InputD
         return Ok(Vec::new());
     };
     let mut targets = Vec::new();
-    for SupportSpec { kind, target } in decode_supports(boundary_conditions)? {
-        match target {
+    for support in decode_supports(boundary_conditions)? {
+        let kind = support.kind;
+        match support.target {
             Target::Named(face) => targets.push((kind, face)),
-            Target::Unresolved => {
-                return Err(InputDecodeError::new(
-                    support_structure_name(kind),
-                    Some("target"),
-                    DecodeFailure::Unresolved,
-                ));
-            }
+            Target::Unresolved => return Err(support.unresolved_target()),
             unread @ (Target::Resolved(_) | Target::Unreadable(_)) => {
                 let structure = support_structure_name(kind);
                 tracing::warn!(

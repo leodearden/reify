@@ -49,9 +49,17 @@ fn make_length_scalar(metres: f64) -> Value {
     Value::Scalar { si_value: metres, dimension: DimensionVector::LENGTH }
 }
 
+/// One `PointLoad` of `force_n` along −Z.
 fn make_point_load_list(force_n: f64) -> Value {
-    let fields: PersistentMap<String, Value> =
-        [("force".to_string(), Value::Real(force_n))].into_iter().collect();
+    let fields: PersistentMap<String, Value> = [
+        ("force".to_string(), Value::Real(force_n)),
+        (
+            "direction".to_string(),
+            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+        ),
+    ]
+    .into_iter()
+    .collect();
     Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: StructureTypeId(u32::MAX),
         type_name: "PointLoad".to_string(),
@@ -287,12 +295,12 @@ fn six_element_value_inputs_field_overload_routes_to_defaults_and_completes() {
 /// `Severity::Warning` diagnostic (per-zone density not yet supported → body
 /// force silently zero).  The same field with a `PointLoad` only must emit
 /// FEWER warnings (zero, given the test geometry avoids other advisory triggers),
-/// confirming the branch condition (`d.type_name == "Gravity"`) is correct.
+/// confirming the branch condition (a decoded `Gravity` load) is correct.
 ///
 /// Does NOT pin the warning prose — only `Severity::Warning` presence/absence.
 ///
-/// Regression guard: wrong index (`value_inputs[3]` vs `[4]`), wrong type_name
-/// (`"GravityLoad"` vs `"Gravity"`), or inverted logic would all fail here.
+/// Regression guard: wrong index (`value_inputs[3]` vs `[4]`), the wrong load
+/// kind, or inverted logic would all fail here.
 #[test]
 fn heterogeneous_field_with_gravity_load_emits_warning_absent_for_point_load() {
     const L: f64 = 0.8;

@@ -113,12 +113,18 @@ fn make_length_scalar(metres: f64) -> Value {
     }
 }
 
-/// Build a `Value::List` containing one `PointLoad` with the given force (N).
-/// The trampoline's `extract_tip_force` reads the `force: Value::Real` field.
+/// Build a `Value::List` containing one `PointLoad` with the given force (N)
+/// along −Z, carrying both of the fields the load decoder reads.
 fn make_point_load_list(force_n: f64) -> Value {
-    let fields: PersistentMap<String, Value> = [("force".to_string(), Value::Real(force_n))]
-        .into_iter()
-        .collect();
+    let fields: PersistentMap<String, Value> = [
+        ("force".to_string(), Value::Real(force_n)),
+        (
+            "direction".to_string(),
+            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+        ),
+    ]
+    .into_iter()
+    .collect();
     let point_load = Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: StructureTypeId(u32::MAX),
         type_name: "PointLoad".to_string(),

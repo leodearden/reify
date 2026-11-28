@@ -17,6 +17,9 @@ use super::{DecodeFailure, InputDecodeError, Target, decode_target, structure_fi
 /// not known.
 const SUPPORT: &str = "Support";
 
+/// The declared field that places a support.
+const TARGET_FIELD: &str = "target";
+
 /// The stdlib structure that declares each support kind: the one statement
 /// of that fact.
 const SUPPORT_KINDS: [(&str, SupportKind); 2] = [
@@ -39,6 +42,18 @@ const SUPPORT_STRUCTURES: [&str; SUPPORT_KINDS.len()] = {
 pub(crate) struct SupportSpec {
     pub kind: SupportKind,
     pub target: Target,
+}
+
+impl SupportSpec {
+    /// The quiet `Unresolved` failure at this support's `target`, for a
+    /// solver that refuses a support whose place is not known yet.
+    pub(crate) fn unresolved_target(&self) -> InputDecodeError {
+        InputDecodeError::new(
+            support_structure_name(self.kind),
+            Some(TARGET_FIELD),
+            DecodeFailure::Unresolved,
+        )
+    }
 }
 
 /// The positional `supports` input, one [`SupportSpec`] per item in order.
@@ -86,7 +101,7 @@ fn decode_support(item: &Value) -> Result<SupportSpec, InputDecodeError> {
         })?;
     Ok(SupportSpec {
         kind,
-        target: decode_target(data, structure, "target")?,
+        target: decode_target(data, structure, TARGET_FIELD)?,
     })
 }
 

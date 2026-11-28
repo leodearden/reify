@@ -360,14 +360,11 @@ mod tests {
     ///
     /// The trampoline sums all point loads as a tip force applied at x=length.
     fn make_point_loads(force_n: f64) -> Value {
-        let fields: PersistentMap<String, Value> =
-            [("force".to_string(), Value::Real(force_n))].into_iter().collect();
-        Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "PointLoad".to_string(),
-            version: 1,
-            fields,
-        }))])
+        use crate::compute_targets::stdlib_inputs::test_support::point_load;
+        Value::List(vec![point_load(
+            Value::Real(force_n),
+            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+        )])
     }
 
     /// `Value::List` containing one `FixedSupport(target: face(body, "root"))`,
