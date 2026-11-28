@@ -6,7 +6,10 @@
 //! component, a pressure's face or direction, a point load's build-time
 //! target) is omitted, quietly. Applying it along a direction the author
 //! never fully specified would be a plausible wrong number. [`decode_loads`]
-//! states that once, as its one fold.
+//! states that once, as its one fold. An unresolved `loads` list has no
+//! load to omit: it is `Unresolved`, which
+//! [`InputDecodeError::into_failed`] turns into the quiet `Failed`, as an
+//! unresolved `supports` list is.
 //!
 //! An unknown load kind and a non-structure item are omitted too: those
 //! skips, and the per-solver kind sets, are γ3 #5802's.
@@ -83,13 +86,23 @@ const PRESSURE_DIRECTION_SPELLINGS: [&str; PRESSURE_DIRECTIONS.len()] = {
 
 /// The positional `loads` input, one [`LoadSpec`] per decoded item in order.
 pub(crate) fn decode_loads(value: &Value) -> Result<Vec<LoadSpec>, InputDecodeError> {
-    let Value::List(items) = value else {
-        return Err(InputDecodeError::wrong_shape(
-            "loads",
-            None,
-            "List",
-            format!("{value:?}"),
-        ));
+    let items = match value {
+        Value::List(items) => items,
+        Value::Undef => {
+            return Err(InputDecodeError::new(
+                "loads",
+                None,
+                DecodeFailure::Unresolved,
+            ));
+        }
+        other => {
+            return Err(InputDecodeError::wrong_shape(
+                "loads",
+                None,
+                "List",
+                format!("{other:?}"),
+            ));
+        }
     };
     items
         .iter()
@@ -568,6 +581,18 @@ mod tests {
     fn a_non_list_loads_is_a_wrong_shape() {
         let err = decode_loads(&point_load(newtons(1.0), down())).expect_err("not a list");
         assert_wrong_shape_at(&err, "loads", None);
+    }
+
+    /// Undef in, Undef out: an unresolved `loads` list is the quiet `Failed`,
+    /// exactly as an unresolved `supports` list is.
+    #[test]
+    fn an_undef_loads_list_is_unresolved() {
+        let err = decode_loads(&Value::Undef).expect_err("an Undef list has no loads");
+        assert!(err.is_unresolved(), "{err:?}");
+        assert_eq!(
+            err,
+            InputDecodeError::new("loads", None, DecodeFailure::Unresolved)
+        );
     }
 
     /// dimension-checked-readers decision 2 / row B6, #7793 question 2: an
