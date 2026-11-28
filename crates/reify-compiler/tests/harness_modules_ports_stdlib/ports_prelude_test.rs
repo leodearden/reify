@@ -8,7 +8,7 @@
 //! removed each of the three names draws `E_STD_NAME_NOT_IMPORTED`.
 
 use reify_compiler::EntityKind;
-use reify_core::{DiagnosticCode, Severity};
+use reify_core::{Diagnostic, DiagnosticCode, Severity};
 use reify_test_support::strict_compile;
 
 /// The committed example compiles clean and declares `PreludeCoupling`; the
@@ -56,12 +56,11 @@ fn ports_names_resolve_only_through_the_files_std_imports() {
         .collect();
     let stripped = strict_compile::compile_entry_source(&example_path, &without_std_imports)
         .expect("ports_prelude.ri without its std imports should still parse");
-    let not_imported: Vec<&str> = stripped
+    let not_imported: Vec<&Diagnostic> = stripped
         .entry()
         .diagnostics
         .iter()
         .filter(|d| d.code == Some(DiagnosticCode::StdNameNotImported))
-        .map(|d| d.message.as_str())
         .collect();
 
     for (name, module) in [
@@ -70,13 +69,12 @@ fn ports_names_resolve_only_through_the_files_std_imports() {
         ("Directionality", "std.ports"),
     ] {
         let quoted = format!("'{name}'");
-        let fixit = format!("`import {module}`");
         assert!(
-            not_imported
-                .iter()
-                .any(|message| message.contains(&quoted) && message.contains(&fixit)),
+            not_imported.iter().any(|d| d.message.contains(&quoted)
+                && d.candidates.iter().any(|candidate| candidate == module)),
             "without its std imports, ports_prelude.ri should draw E_STD_NAME_NOT_IMPORTED \
-             for {quoted} naming {fixit}; E_STD_NAME_NOT_IMPORTED messages: {not_imported:#?}"
+             for {quoted} offering {module}; E_STD_NAME_NOT_IMPORTED diagnostics: \
+             {not_imported:#?}"
         );
     }
 }
