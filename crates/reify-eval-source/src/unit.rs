@@ -1,11 +1,13 @@
 //! A definition's units of source: each expression the second output
 //! compiles on its own, kept beside the member table, which names each unit
-//! by its id.
+//! by its id; and how the table lowering compiles a member's units.
 
+use reify_ast::MemberDecl;
 use reify_compiler::CompiledSourceUnit;
-use reify_core::PathName;
+use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, Type};
 use reify_ir::CompiledExpr;
 
+use crate::local_scope::LocalScope;
 use crate::reference_table::ReferenceTable;
 use crate::unit_content::UnitContent;
 
@@ -103,6 +105,19 @@ pub enum ArgumentScope {
 /// against the program's tables.
 pub(crate) struct PendingUnit {
     pub(crate) compiled: CompiledSourceUnit,
+    pub(crate) frame: UnitFrame,
+}
+
+/// Where a unit stands, as its references are typed.
+pub(crate) struct UnitFrame {
+    /// The definition of the instance the unit is about: its own names, and
+    /// `self` outside braces, read that instance.
+    pub(crate) instance: DefinitionName,
+    /// The definition whose text wrote the sub's braces the unit is written
+    /// in; `None` for a unit written in its instance's own text.
+    pub(crate) writer: Option<DefinitionName>,
+    /// The module whose text the unit is.
+    pub(crate) text: Option<ModuleName>,
 }
 
 /// The units one definition's table lowering compiles, each given the id of
@@ -122,6 +137,37 @@ impl UnitSink {
     pub(crate) fn into_pending(self) -> Vec<PendingUnit> {
         self.pending
     }
+}
+
+/// The unit of the member `decl`'s own expression, compiled in `local`: a
+/// param's default, expected to be of the param's `declared_type`; a let's
+/// value, expected to be of its type when one is written; a constraint's
+/// verdict, a `Bool`. `compiled` is a let's value already compiled for its
+/// type, which is not compiled again. `None` for a form with no expression of
+/// its own.
+pub(crate) fn own_unit(
+    decl: &MemberDecl,
+    declared_type: Option<&Type>,
+    compiled: Option<CompiledSourceUnit>,
+    local: &LocalScope<'_, '_>,
+    frame: UnitFrame,
+    diagnostics: &mut Vec<Diagnostic>,
+    sink: &mut UnitSink,
+) -> Option<UnitId> {
+    let compiled = match (compiled, decl) {
+        (Some(compiled), _) => compiled,
+        (None, MemberDecl::Param(param)) => {
+            local.compile(param.default.as_ref()?, declared_type, diagnostics)
+        }
+        (None, MemberDecl::Let(binding)) => {
+            local.compile(&binding.value, declared_type, diagnostics)
+        }
+        (None, MemberDecl::Constraint(constraint)) => {
+            local.compile(&constraint.expr, Some(&Type::Bool), diagnostics)
+        }
+        (None, _) => return None,
+    };
+    Some(sink.push(PendingUnit { compiled, frame }))
 }
 
 fn unit_id(index: usize) -> UnitId {

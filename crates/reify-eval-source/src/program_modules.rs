@@ -139,11 +139,14 @@ impl ProgramModules {
 
     /// The definitions of every user module, the entry's first, each module
     /// resolving against `stdlib` and then its own imports; the traits they
-    /// conform to may be declared in any user module or in `stdlib_contexts`.
+    /// conform to may be declared in any user module or in `stdlib_contexts`,
+    /// and what their units read in any user module or in
+    /// `stdlib_definitions`.
     pub(crate) fn lower(
         &self,
         stdlib: &[CompiledModule],
         stdlib_contexts: &[ModuleContext<'_>],
+        stdlib_definitions: &[Definition],
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<Vec<Definition>, SourceRefusal> {
         let contexts: Vec<ModuleContext<'_>> = self
@@ -166,7 +169,11 @@ impl ProgramModules {
                 diagnostics,
             )?);
         }
-        Ok(definition_units::finish(lowered))
+        Ok(definition_units::finish(
+            lowered,
+            stdlib_definitions,
+            &modules,
+        ))
     }
 }
 

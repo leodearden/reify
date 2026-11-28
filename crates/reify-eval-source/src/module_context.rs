@@ -126,6 +126,11 @@ impl<'m> ModuleContext<'m> {
         &self.units
     }
 
+    /// The module's name; `None` for the entry file.
+    pub(crate) fn name(&self) -> Option<&ModuleName> {
+        self.name.as_ref()
+    }
+
     pub(crate) fn parsed(&self) -> &'m ParsedModule {
         self.parsed
     }
@@ -200,6 +205,14 @@ pub(crate) struct ResolvedTrait<'p, 'm> {
 impl<'p, 'm> ModuleSet<'p, 'm> {
     pub(crate) fn new(modules: Vec<&'p ModuleContext<'m>>) -> Self {
         Self { modules }
+    }
+
+    /// The module named `name`; `None` names the entry file.
+    pub(crate) fn module(&self, name: Option<&ModuleName>) -> Option<&'p ModuleContext<'m>> {
+        self.modules
+            .iter()
+            .copied()
+            .find(|module| module.name.as_ref() == name)
     }
 
     /// The trait `written` names in `module`, bound as the existing compile

@@ -11,6 +11,7 @@ mod definition_list;
 mod definition_scope;
 mod definition_units;
 mod inherited_members;
+mod local_scope;
 mod member_kind;
 mod member_table;
 mod module_context;
@@ -47,14 +48,19 @@ pub struct SourceOutput {
 // G-allow: the instance kind (ε₁, #10644) and the session layer (#10551) call this; the corpus runner exercises it until then
 pub fn compile_entry(entry_path: &Path, entry_source: &str) -> Result<SourceOutput, SourceRefusal> {
     let program = program_modules::ProgramModules::compile(entry_path, entry_source)?;
+    let stdlib = if program.binds_against_stdlib() {
+        Some(stdlib_modules::lowered().as_ref().map_err(Clone::clone)?)
+    } else {
+        None
+    };
     let mut diagnostics = Vec::new();
     let mut definitions = program.lower(
         stdlib_modules::compiled(),
         stdlib_modules::contexts()?,
+        stdlib.map_or(&[], |stdlib| stdlib.definitions.as_slice()),
         &mut diagnostics,
     )?;
-    if program.binds_against_stdlib() {
-        let stdlib = stdlib_modules::lowered().as_ref().map_err(Clone::clone)?;
+    if let Some(stdlib) = stdlib {
         definitions.extend(stdlib.definitions.iter().cloned());
         diagnostics.extend(stdlib.errors.iter().cloned());
     }

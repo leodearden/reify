@@ -4,8 +4,8 @@
 
 use reify_ast::{LetDecl, MemberDecl, SubDecl, TraitBoundRef, TypeExprKind};
 use reify_compiler::{
-    CompilationScope, CompiledTrait, DefaultKind, RequirementKind, SourceUnitNames, SourceUnitSpec,
-    TopologyTemplate, compile_source_unit,
+    CompilationScope, CompiledSourceUnit, CompiledTrait, DefaultKind, RequirementKind,
+    SourceUnitNames, TopologyTemplate,
 };
 use reify_core::{
     DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathName, SourceSpan, Type,
@@ -13,9 +13,10 @@ use reify_core::{
 
 use crate::definition_scope::DefinitionNames;
 use crate::inherited_members::inherited_members;
+use crate::local_scope::LocalScope;
 use crate::member_kind::{self, MemberKind};
 use crate::module_context::{ModuleContext, ModuleSet, identifier};
-use crate::unit::{Argument, PendingUnit, UnitId, UnitSink};
+use crate::unit::{self, Argument, PendingUnit, UnitFrame, UnitId, UnitSink};
 
 /// One member of a definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +145,6 @@ pub(crate) fn lower_definition<'p, 'm>(
         definition: definition.name,
         template,
         scope: &scope,
-        module,
         units: UnitSink::default(),
         diagnostics,
     };
@@ -205,7 +205,8 @@ impl<'l, 'm> WrittenIn<'l, 'm> {
 struct WrittenMember {
     guarded: bool,
     declared_type: DeclaredType,
-    unit: Option<UnitId>,
+    /// A let's value, compiled to find its type, which is its unit.
+    compiled: Option<CompiledSourceUnit>,
     branches: Vec<MemberTable>,
 }
 
@@ -214,7 +215,7 @@ impl WrittenMember {
         Self {
             guarded,
             declared_type,
-            unit: None,
+            compiled: None,
             branches: Vec::new(),
         }
     }
@@ -224,26 +225,23 @@ impl WrittenMember {
         Self {
             guarded: false,
             declared_type: DeclaredType::None,
-            unit: None,
+            compiled: None,
             branches,
         }
     }
 }
 
 /// What lowering one definition's members reads and reports into.
-struct Lowering<'l, 'm> {
+struct Lowering<'l> {
     definition: &'l DefinitionName,
     template: &'l TopologyTemplate,
     /// The scope the definition's expressions compile in.
     scope: &'l CompilationScope<'l>,
-    /// The module declaring the definition, whose enums and functions its
-    /// expressions compile against.
-    module: &'l ModuleContext<'m>,
     units: UnitSink,
     diagnostics: &'l mut Vec<Diagnostic>,
 }
 
-impl Lowering<'_, '_> {
+impl Lowering<'_> {
     fn table(&mut self, members: &[MemberDecl], written: &WrittenIn<'_, '_>) -> MemberTable {
         MemberTable {
             members: members
@@ -262,6 +260,22 @@ impl Lowering<'_, '_> {
         };
         let existing_type = name.and_then(|name| template_cell_type(self.template, name));
         let kind = member_kind::kind(decl, table_type.into_iter().chain(existing_type));
+        let expected_type = table_type.filter(|ty| **ty != Type::Error).cloned();
+        let unit = if written.top_level && !form.guarded {
+            let local = own_scope(self.scope, written);
+            let frame = self.own_frame(written);
+            unit::own_unit(
+                decl,
+                expected_type.as_ref(),
+                form.compiled,
+                &local,
+                frame,
+                self.diagnostics,
+                &mut self.units,
+            )
+        } else {
+            None
+        };
         Member {
             name: name.map(identifier),
             kind,
@@ -269,9 +283,19 @@ impl Lowering<'_, '_> {
             origin: written.origin.clone(),
             guarded: form.guarded,
             visibility: visibility(decl),
-            unit: form.unit,
+            unit,
             arguments: Vec::new(),
             branches: form.branches,
+        }
+    }
+
+    /// The frame of a unit written `written` about the definition's own
+    /// instance.
+    fn own_frame(&self, written: &WrittenIn<'_, '_>) -> UnitFrame {
+        UnitFrame {
+            instance: self.definition.clone(),
+            writer: None,
+            text: written.names.name().cloned(),
         }
     }
 
@@ -368,28 +392,15 @@ impl Lowering<'_, '_> {
         }
     }
 
-    /// A `let` written with no type: its value compiled once, as its unit,
-    /// whose result type is the let's declared type. A guarded let, or one a
-    /// group holds, keeps only the type.
+    /// A `let` written with no type: its value compiled once, with the
+    /// result type as the let's declared type. The compile is the let's
+    /// unit, if it has one.
     fn untyped_let(&mut self, binding: &LetDecl, written: &WrittenIn<'_, '_>) -> WrittenMember {
-        let spec = SourceUnitSpec {
-            names: SourceUnitNames::Own,
-            expected_type: None,
-        };
-        let compiled = compile_source_unit(
-            &binding.value,
-            self.scope,
-            &spec,
-            self.module.enums(),
-            self.module.functions(),
-            self.diagnostics,
-        );
-        let guarded = binding.where_clause.is_some();
+        let compiled =
+            own_scope(self.scope, written).compile(&binding.value, None, self.diagnostics);
         let declared_type = DeclaredType::Value(compiled.expr.result_type.clone());
-        let mut form = WrittenMember::new(guarded, declared_type);
-        if written.top_level && !guarded {
-            form.unit = Some(self.units.push(PendingUnit { compiled }));
-        }
+        let mut form = WrittenMember::new(binding.where_clause.is_some(), declared_type);
+        form.compiled = Some(compiled);
         form
     }
 
@@ -424,6 +435,19 @@ impl Lowering<'_, '_> {
                 .with_code(code)
                 .with_label(DiagnosticLabel::new(span, "this member")),
         );
+    }
+}
+
+/// The scope a unit written `written` compiles in when its names are those
+/// of the definition `scope` describes.
+fn own_scope<'s, 'm>(
+    scope: &'s CompilationScope<'s>,
+    written: &'s WrittenIn<'_, 'm>,
+) -> LocalScope<'s, 'm> {
+    LocalScope {
+        scope,
+        names: SourceUnitNames::Own,
+        text: written.names,
     }
 }
 
