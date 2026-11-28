@@ -10,6 +10,11 @@ a landed commit without a rebuild otherwise promotes artifacts built from
 another tree under the landed commit's name. A target with no such stamp is
 refused too, since nothing then says what it was built from.
 
+PINNED BUILT-AT: on a rebased landing _merge-verify built and verified a
+candidate commit, then was reset to the landed commit, whose tree differs.
+dark_factory pins that candidate at BUILT_AT_PIN_REF; the refresh then checks
+the recorded tree against the pinned commit's tree and stamps the gen with it.
+
 WHAT RUNS THIS: run_all.sh discovers `test_*.sh` only, so the discovered member
 is the thin wrapper tests/infra/test_refresh_warm_base_built_tree.sh.
 
@@ -36,6 +41,8 @@ from refresh_warm_base_harness import SIDECAR, env_without, sidecar_body  # noqa
 REPO_ROOT = INFRA_DIR.parents[1]
 VERIFY = REPO_ROOT / "scripts" / "verify.sh"
 ABSENT_OID = "0123456789abcdef0123456789abcdef01234567"
+# dark_factory 6696's contract: the commit _merge-verify's target was built and verified at.
+BUILT_AT_PIN_REF = "refs/dark-factory/warm-base/merge-verify-built-at"
 
 
 def merge_attempt0_plan():
@@ -192,6 +199,70 @@ class Promotion(BuiltTreeHarness):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.basecommit_of(self.live_gen()), c)
+
+
+class PinnedBuiltAt(BuiltTreeHarness):
+    """The rebased-landing shape: x is the candidate _merge-verify built, and the
+    lane was then reset onto main and landed a rebase of it, so x is not an
+    ancestor of main and its tree differs from the landed commit's."""
+
+    def setUp(self):
+        super().setUp()
+        self.x = self.commit_units("v2-candidate")
+        self.git("reset", "-q", "--hard", self.a)
+        self.landed = self.commit_units("v2-landed")
+        self.assertNotEqual(self.tree_of(self.x), self.tree_of(self.landed))
+        self.git("update-ref", BUILT_AT_PIN_REF, self.x)
+
+    def test_a_rebased_landing_with_the_pin_is_promoted_and_stamped_with_the_pinned_commit(self):
+        self.write_sidecar(self.tree_of(self.x))
+
+        result = self.run_refresh(self.landed)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        gen = self.live_gen()
+        self.assertEqual(self.basecommit_of(gen), self.x)
+        self.assertTrue((gen / self.artifact).is_file(), f"{self.artifact} missing from {gen}")
+
+    def test_a_pin_whose_tree_is_not_the_built_tree_is_refused(self):
+        self.write_sidecar(self.tree_of(self.landed))
+
+        result = self.run_refresh(self.landed)
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.lexists(self.base), "the base advanced against the pin")
+        self.assertEqual(self.gen_entries(), [])
+        self.assertIn(self.tree_of(self.x), result.stderr)
+        self.assertIn(self.tree_of(self.landed), result.stderr)
+        self.assertIn(BUILT_AT_PIN_REF, result.stderr)
+
+    def test_without_a_pin_the_stamp_falls_back_to_the_landed_commit(self):
+        self.git("update-ref", "-d", BUILT_AT_PIN_REF)
+        self.write_sidecar(self.tree_of(self.landed))
+
+        result = self.run_refresh(self.landed)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.basecommit_of(self.live_gen()), self.landed)
+
+    def test_a_pin_that_names_no_commit_falls_back_to_the_landed_commit(self):
+        blob = self.git("hash-object", "-w", "--", "unchanged.txt")
+        self.git("update-ref", BUILT_AT_PIN_REF, blob)
+        self.assertEqual(self.git("cat-file", "-t", BUILT_AT_PIN_REF), "blob")
+        self.write_sidecar(self.tree_of(self.landed))
+
+        result = self.run_refresh(self.landed)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.basecommit_of(self.live_gen()), self.landed)
+
+    def test_the_pin_does_not_relax_the_anti_wip_arm(self):
+        self.write_sidecar(self.tree_of(self.x))
+
+        result = self.run_refresh(self.x)
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.lexists(self.base), "the base advanced from an unlanded HEAD")
 
 
 class WriterParity(BuiltTreeHarness):
