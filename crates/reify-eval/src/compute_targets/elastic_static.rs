@@ -239,7 +239,8 @@ use super::stdlib_inputs::{
 };
 use crate::arg_acceptance::{dimensionless_spec, length_spec, pressure_spec};
 use reify_solver_elastic::{
-    DegenerateTet, FeaFailure, classify_convergence, find_degenerate_tet, thin_body_advisory,
+    DegenerateTet, FeaFailure, SupportKind, classify_convergence, find_degenerate_tet,
+    thin_body_advisory,
 };
 // Task 4802 (R3b-1): structured FEA diagnostic channel.
 use crate::StructuredComputeDetail;
@@ -375,6 +376,33 @@ fn any_support_targets(supports: &[SupportSpec], face: &str) -> bool {
     supports
         .iter()
         .any(|support| matches!(&support.target, Target::Named(name) if name == face))
+}
+
+/// One `FeaShellSupportDropped` Warning per declared support the shell route
+/// does not honour. The shell solve clamps its own synthesized root edge and
+/// reads no user support, so only a `FixedSupport` naming
+/// [`SYNTHETIC_CLAMP_FACE`] coincides with what it applies; a `PinnedSupport`
+/// there is dropped too, since the clamp also fixes the rotations it leaves
+/// free.
+fn shell_dropped_support_warnings(
+    supports: &[SupportSpec],
+) -> impl Iterator<Item = Diagnostic> + '_ {
+    supports
+        .iter()
+        .filter(|support| {
+            !(support.kind == SupportKind::Fixed
+                && matches!(&support.target, Target::Named(face) if face == SYNTHETIC_CLAMP_FACE))
+        })
+        .map(|support| {
+            Diagnostic::warning(format!(
+                "{} targeting {} is not applied on the shell route: the shell solve \
+                 clamps its own root edge ({SYNTHETIC_CLAMP_FACE:?}) and reads no declared \
+                 support",
+                support_structure_name(support.kind),
+                support.target,
+            ))
+            .with_code(DiagnosticCode::FeaShellSupportDropped)
+        })
 }
 
 /// Trampoline for `solver::elastic_static`.
@@ -570,7 +598,7 @@ pub fn solve_elastic_static_trampoline(
     );
     let (tip_force, pressures, body_force) =
         gate_or_fail!(extract_loads(&value_inputs[4], density));
-    let supports = gate_or_fail!(decode_supports(&value_inputs[5]));
+    let supports: &[SupportSpec] = &gate_or_fail!(decode_supports(&value_inputs[5]));
 
     // ── (3b) Shell-route dispatch (task 3594/δ) ──────────────────────────────
     //
@@ -669,7 +697,7 @@ pub fn solve_elastic_static_trampoline(
         if let Some(detail) = failure.structured_detail() {
             structured_detail.push(StructuredComputeDetail::Fea(detail));
         }
-    } else if !any_support_targets(&supports, SYNTHETIC_CLAMP_FACE) {
+    } else if !any_support_targets(supports, SYNTHETIC_CLAMP_FACE) {
         let failure = FeaFailure::UnderConstrained { support_count: supports.len() };
         let span = first_instance_source_span(&value_inputs[5]);
         route_diagnostics.push(fea_diagnostic_to_core(&failure, span));
@@ -824,6 +852,8 @@ pub fn solve_elastic_static_trampoline(
                 tip_force[0], tip_force[1], tip_force[2],
             )));
         }
+        // Retired by #9119, which refuses these supports before routing.
+        route_diagnostics.extend(shell_dropped_support_warnings(supports));
         let shell_tip_force = -tip_force[2];
         let (channels, mid_field, max_von_mises, converged, iterations) =
             super::shell_solve::solve_shell_static(length, width, height, iso, shell_tip_force);
@@ -882,7 +912,8 @@ pub fn solve_elastic_static_trampoline(
 
         // One-shot shell solve: the shell kernel runs its own cold CG, so no
         // `CgWarmState` is donated back (warm-state caching is tet-only in v0.4).
-        // `route_diagnostics` carries any XY-force-on-shell warning emitted above.
+        // `route_diagnostics` carries any XY-force-on-shell or dropped-support
+        // warning emitted above.
         return ComputeOutcome::Completed {
             result,
             new_warm_state: None,
@@ -981,8 +1012,7 @@ pub fn solve_elastic_static_trampoline(
     // (production today — the dormant activation seam), `bc_override` is `None`
     // and the coordinate path runs unchanged (byte-identical, backward compatible).
     let bc_override = if let Some(h) = realized_handle {
-        let (clamp, load, bc_diags) =
-            loads_supports_to_bc_node_sets(h, &value_inputs[4], &supports);
+        let (clamp, load, bc_diags) = loads_supports_to_bc_node_sets(h, &value_inputs[4], supports);
         // A present target that matched no boundary node is a genuinely
         // unsatisfiable BC (FeaFailure::SelectorNoMatch, Error severity). Surface
         // it and Fail — never silently apply an empty boundary condition (task

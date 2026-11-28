@@ -3824,6 +3824,21 @@ pub enum DiagnosticCode {
     /// (severity convention: `W_*` → Warning, `E_*` → Error).
     FeaThinBody,
 
+    /// Origin: `crates/reify-eval/src/compute_targets/elastic_static.rs`, the
+    /// shell route (S15 γ #8683). `Severity::Warning`, emitted once per
+    /// declared support the shell route cannot honour: every support other
+    /// than a `FixedSupport` naming the synthetic clamp face (`"root"`).
+    /// `shell_solve` clamps a synthesized `x == 0` root edge and reads no
+    /// user support, so the solve runs without the dropped support; the
+    /// message names the support's structure and target.
+    ///
+    /// Retired by S16 μ #9119, which refuses such a support before routing
+    /// as `FeaSupportNotRealized`.
+    ///
+    /// The PRD-prose mnemonic for this code is `W_FEA_SHELL_SUPPORT_DROPPED`
+    /// (severity convention: `W_*` → Warning, `E_*` → Error).
+    FeaShellSupportDropped,
+
 
     /// Origin: `crates/reify-compiler/src/compile_builder/entities_phase.rs`
     /// (ambient-default collection pre-pass — ambient-default-material task B).
