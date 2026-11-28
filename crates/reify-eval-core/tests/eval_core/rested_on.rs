@@ -1,0 +1,697 @@
+//! What a view-opener's trials rested on (contract 6, sixth bullet): a
+//! solve is filed with the record of what its trials read outside the
+//! substitution, found again where that record still holds, and run again
+//! where it does not.
+
+use reify_eval_core::{
+    Answer, Binding, Budget, Builder, Core, Cx, Declaration, Erased, Failure, Hash128, Input,
+    InputKey, Kind, KindId, Outcome, Path, Produced, Ref, Snapshot,
+};
+
+use crate::toy::{self, Contented, Measure, Part, Shape, Solution, Solve, Watch};
+
+/// What a test-local kind's read of the i64 at `name` gives it: the value,
+/// or none where it reads absent; a failure makes it blocked by the ref.
+async fn read_int(cx: &Cx, name: &str) -> Result<Option<i64>, Failure> {
+    let r = Ref::binding(name);
+    match cx.read::<i64>(&r).await {
+        Outcome::Value(value) => Ok(Some(*value)),
+        Outcome::Absent => Ok(None),
+        Outcome::Failure(_) => Err(Failure::BlockedBy { at: r }),
+    }
+}
+
+/// Reads the i64 at "x", then at "factor" and at "offset", and answers
+/// x * factor + offset; a factor that reads absent is 1 and an offset 0.
+/// Absent at "x" is its answer, and a failed read makes it blocked by the
+/// ref it read. Its formula's factor and offset are often snapshot inputs.
+struct Formula;
+
+async fn formula(cx: &Cx) -> Result<Option<i64>, Failure> {
+    let Some(x) = read_int(cx, "x").await? else {
+        return Ok(None);
+    };
+    let factor = read_int(cx, "factor").await?.unwrap_or(1);
+    let offset = read_int(cx, "offset").await?.unwrap_or(0);
+    Ok(Some(x * factor + offset))
+}
+
+impl Kind for Formula {
+    type Out = i64;
+    const ID: KindId = KindId("rested_on.formula");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        Produced::Outcome(match formula(cx).await {
+            Ok(Some(value)) => Outcome::of(value),
+            Ok(None) => Outcome::Absent,
+            Err(failure) => Outcome::Failure(failure),
+        })
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// `x * factor + offset`, with each binding as given; `None` leaves it
+/// unbound.
+fn formula_of(x: Binding, factor: Option<Binding>, offset: Option<Binding>) -> Declaration {
+    let declaration = Declaration::new(Formula::ID).bind("x", x);
+    let declaration = match factor {
+        Some(factor) => declaration.bind("factor", factor),
+        None => declaration,
+    };
+    match offset {
+        Some(offset) => declaration.bind("offset", offset),
+        None => declaration,
+    }
+}
+
+/// Reads the bool at "flag", then the i64 at "then" where it holds and at
+/// "else" where it does not, and answers what that read gave. Absent at
+/// "flag" is its answer, and a failed read makes it blocked by its ref.
+struct Choose;
+
+async fn chosen(cx: &Cx) -> Result<Option<i64>, Failure> {
+    let flag = Ref::binding("flag");
+    let holds = match cx.read::<bool>(&flag).await {
+        Outcome::Value(holds) => *holds,
+        Outcome::Absent => return Ok(None),
+        Outcome::Failure(_) => return Err(Failure::BlockedBy { at: flag }),
+    };
+    read_int(cx, if holds { "then" } else { "else" }).await
+}
+
+impl Kind for Choose {
+    type Out = i64;
+    const ID: KindId = KindId("rested_on.choose");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        Produced::Outcome(match chosen(cx).await {
+            Ok(Some(value)) => Outcome::of(value),
+            Ok(None) => Outcome::Absent,
+            Err(failure) => Outcome::Failure(failure),
+        })
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// `if flag then then_ else else_`.
+fn choose(flag: Binding, then_: Binding, else_: Binding) -> Declaration {
+    Declaration::new(Choose::ID)
+        .bind("flag", flag)
+        .bind("then", then_)
+        .bind("else", else_)
+}
+
+/// The toy solve, its solved kinds, the toy structure kinds and this
+/// file's kinds.
+fn with_rested_on_kinds() -> Builder {
+    toy::with_solve()
+        .kind::<Formula>()
+        .and_then(|builder| builder.kind::<Choose>())
+        .expect("distinct kinds")
+}
+
+/// As `with_rested_on_kinds`, with the toy shape and measure.
+fn with_shapes() -> Builder {
+    with_rested_on_kinds()
+        .kind::<Shape>()
+        .and_then(|builder| builder.kind::<Measure>())
+        .expect("distinct kinds")
+}
+
+/// A problem of one int unknown, tried at each of `values` in order, with
+/// `constraints` constraints.
+fn ints(values: impl IntoIterator<Item = i64>, constraints: u64) -> toy::Problem {
+    toy::problem(
+        values.into_iter().map(|value| vec![Part::Int(value)]),
+        constraints,
+    )
+}
+
+/// A toy solve of the problem at input `problem` over the unknown at
+/// sibling `unknown`, whose constraints are the siblings `constraints`.
+fn solve_over(problem: &str, unknown: &[&str], constraints: &[&[&str]]) -> Declaration {
+    toy::solve(
+        toy::input(problem),
+        [toy::sibling(unknown)],
+        constraints.iter().map(|steps| toy::sibling(steps)),
+    )
+}
+
+/// The int part of the solution `answer` holds.
+fn solved(answer: Answer<Erased>) -> i64 {
+    match toy::value_of::<Solution>(answer).0.as_slice() {
+        [Part::Int(value)] => *value,
+        other => panic!("a solution of one int, not {other:?}"),
+    }
+}
+
+/// The answers at `paths` to one request for them on `snapshot`, run until
+/// no section is.
+fn run_to_rest(core: &mut Core, snapshot: &Snapshot, paths: &[&Path]) -> Vec<Answer<Erased>> {
+    let request = core.evaluate(
+        snapshot,
+        toy::demand(paths.iter().copied()),
+        Budget::unlimited(),
+    );
+    core.run();
+    let events = core.take_events();
+    paths
+        .iter()
+        .map(|path| toy::answer_at(&events, &request, path))
+        .collect()
+}
+
+/// The answers at `paths` of a fresh core built with `kinds`, on `inputs`.
+fn fresh(kinds: fn() -> Builder, inputs: &[(InputKey, Input)], paths: &[&Path]) -> Vec<String> {
+    let mut core = toy::ungated(kinds(), &Watch::default());
+    let snapshot = core.snapshot(inputs.iter().cloned());
+    rendered(run_to_rest(&mut core, &snapshot, paths))
+}
+
+/// Answers, rendered so that two cores' answers compare.
+fn rendered(answers: Vec<Answer<Erased>>) -> Vec<String> {
+    answers
+        .into_iter()
+        .map(|answer| match answer.clone().downcast::<Solution>() {
+            Answer::Final(Outcome::Value(solution)) => format!("{solution:?}"),
+            _ => match answer.downcast::<i64>() {
+                Answer::Final(Outcome::Value(value)) => format!("{value}"),
+                other => format!("{other:?}"),
+            },
+        })
+        .collect()
+}
+
+/// `inputs` with each of `changed` set.
+fn edited(
+    inputs: &[(InputKey, Input)],
+    changed: impl IntoIterator<Item = (InputKey, Input)>,
+) -> Vec<(InputKey, Input)> {
+    let mut inputs = inputs.to_vec();
+    for (key, input) in changed {
+        inputs.retain(|(held, _)| *held != key);
+        inputs.push((key, input));
+    }
+    inputs
+}
+
+/// The members of a scope of model (1) of the first test: an unknown u, a
+/// toy solve minimising it with u >= 0 and u + other >= 10, and those two
+/// constraints. `other` is a plain member, a cell of that value; with
+/// none, it is the scope's own binding, read through a passed-along one.
+fn solve_members(other: Option<i64>) -> toy::Members {
+    let at_least_ten =
+        |other: Binding| toy::cell_over([toy::sibling(&["u"]), other, toy::constant(-10)]);
+    let mut members = vec![
+        ("solve", solve_over("problem", &["u"], &[&["c0"], &["c1"]])),
+        ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+        ("c0", toy::cell_over([toy::sibling(&["u"])])),
+    ];
+    match other {
+        Some(value) => members.extend([
+            ("other", toy::cell_over([toy::constant(value)])),
+            ("c1", at_least_ten(toy::sibling(&["other"]))),
+        ]),
+        None => members.push(("c1", at_least_ten(Binding::Passed(Ref::binding("other"))))),
+    }
+    toy::members(members)
+}
+
+/// Model (1) of the first test: scopes a1 and a2 of root, other being 5
+/// in a1 and 2 in a2. With `argument`, other is each scope's own binding
+/// and both scopes have one source of members; without, each scope's
+/// source holds other as a plain member.
+fn two_scopes(argument: bool) -> Vec<(InputKey, Input)> {
+    let mut inputs = vec![toy::named("problem", ints(0..=10, 2))];
+    let mut scopes = Vec::new();
+    for (name, other) in [("a1", 5), ("a2", 2)] {
+        let source = if argument {
+            String::from("shared.members")
+        } else {
+            format!("{name}.members")
+        };
+        let scope = Declaration::new(toy::Scope::ID).bind("members", toy::input(&source));
+        if argument {
+            scopes.push((name, scope.bind("other", toy::constant(other))));
+        } else {
+            scopes.push((name, scope));
+            inputs.push(toy::named(&source, solve_members(Some(other))));
+        }
+    }
+    if argument {
+        inputs.push(toy::named("shared.members", solve_members(None)));
+    }
+    let [members, root] = toy::root_scope("root", toy::members(scopes));
+    inputs.extend([members, root]);
+    inputs
+}
+
+/// Model (2) of the first test: a toy solve minimising t with t >= w / 10,
+/// where w is a cell over the input "w".
+fn tenth_of_w(w: i64) -> Vec<(InputKey, Input)> {
+    let minus_tenth = toy::divided(toy::cell_over([toy::sibling(&["w"])]), toy::constant(-10));
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["t"], &[&["c"]])),
+            ("t", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("w", toy::cell(&["w"])),
+            ("minus_tenth", minus_tenth),
+            (
+                "c",
+                toy::cell_over([toy::sibling(&["t"]), toy::sibling(&["minus_tenth"])]),
+            ),
+        ]),
+    );
+    vec![
+        members,
+        root,
+        toy::named("w", w),
+        toy::named("problem", ints(0..=10, 1)),
+    ]
+}
+
+#[test]
+fn solve_rests_on_ordinary_values_its_constraints_read_under_trial() {
+    let (a1, a2) = (
+        toy::below("root", &["a1", "u"]),
+        toy::below("root", &["a2", "u"]),
+    );
+    for argument in [false, true] {
+        for order in [[&a1, &a2], [&a2, &a1]] {
+            let mut core = with_rested_on_kinds().build();
+            let snapshot = core.snapshot(two_scopes(argument));
+            let answers = toy::answers_to(&mut core, &snapshot, &order);
+            let by_path: Vec<_> = order.iter().zip(answers).collect();
+            for (path, answer) in by_path {
+                let expected = if **path == a1 { 5 } else { 8 };
+                assert_eq!(
+                    toy::value_of::<i64>(answer),
+                    expected,
+                    "{path:?}, other as an argument: {argument}"
+                );
+            }
+        }
+    }
+
+    let mut core = with_rested_on_kinds().build();
+    let t = toy::member("t");
+    let snapshot = core.snapshot(tenth_of_w(40));
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &t)),
+        4
+    );
+    let snapshot = core.snapshot(tenth_of_w(60));
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &t)),
+        6
+    );
+}
+
+#[test]
+fn a_solve_is_found_in_the_store_after_an_edit_it_did_not_rest_on() {
+    let mut core = with_rested_on_kinds().build();
+    let t = toy::member("t");
+    let inputs = tenth_of_w(40);
+    let snapshot = core.snapshot(inputs.clone());
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &t)),
+        4
+    );
+    assert_eq!(core.counters().body_runs(Solve::ID), 1);
+
+    let snapshot = core.snapshot(edited(&inputs, [toy::named("unrelated", 1_i64)]));
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &t)),
+        4
+    );
+    assert_eq!(
+        core.counters().body_runs(Solve::ID),
+        1,
+        "nothing the trials rested on changed, so the solve is found in the store"
+    );
+
+    let snapshot = core.snapshot(edited(&inputs, [toy::named("w", 60_i64)]));
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &t)),
+        6
+    );
+    assert_eq!(core.counters().body_runs(Solve::ID), 2);
+}
+
+/// Cells flag, m = if flag then x else the input "m.else", and c = (m <=
+/// 10); a toy solve over x, solved in x, whose constraint is c.
+fn else_literal(otherwise: i64) -> Vec<(InputKey, Input)> {
+    let at_most_ten = formula_of(
+        toy::sibling(&["m"]),
+        Some(toy::constant(-1)),
+        Some(toy::constant(10)),
+    );
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["x"], &[&["c"]])),
+            ("x", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            (
+                "m",
+                choose(
+                    toy::input("flag"),
+                    toy::sibling(&["x"]),
+                    toy::input("m.else"),
+                ),
+            ),
+            ("c", at_most_ten),
+        ]),
+    );
+    vec![
+        members,
+        root,
+        toy::named("flag", false),
+        toy::named("m.else", otherwise),
+        toy::named("problem", ints(1..=5, 1)),
+    ]
+}
+
+#[test]
+fn rests_on_member_with_changed_content_invalidates_stored_solve() {
+    let solve = toy::member("solve");
+    let mut core = with_rested_on_kinds().build();
+    let snapshot = core.snapshot(else_literal(5));
+    assert_eq!(solved(toy::answer_alone(&mut core, &snapshot, &solve)), 1);
+
+    let snapshot = core.snapshot(else_literal(15));
+    let answer = rendered(vec![toy::answer_alone(&mut core, &snapshot, &solve)]);
+    assert_eq!(
+        answer,
+        fresh(with_rested_on_kinds, &else_literal(15), &[&solve])
+    );
+    assert_eq!(
+        toy::failed(toy::answer_alone(&mut core, &snapshot, &solve)),
+        Failure::OfKind {
+            kind: Solve::ID,
+            code: toy::NO_CANDIDATE_HOLDS
+        }
+    );
+}
+
+/// The members of a scope `name` of root: a toy solve minimising u with
+/// y >= 100, where y = u * the input "`name`.y" and the constraint's
+/// offset is the input "`name`.c".
+fn scaled_scope(name: &str) -> (InputKey, Input) {
+    let y = formula_of(
+        toy::sibling(&["u"]),
+        Some(toy::input(&format!("{name}.y"))),
+        None,
+    );
+    let c = formula_of(
+        toy::sibling(&["y"]),
+        None,
+        Some(toy::input(&format!("{name}.c"))),
+    );
+    toy::named(
+        &format!("{name}.members"),
+        toy::members([
+            ("solve", solve_over("problem", &["u"], &[&["c"]])),
+            ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("y", y),
+            ("c", c),
+        ]),
+    )
+}
+
+/// Root scopes "`name`" for each of `scopes`, with its factor, each a
+/// scaled scope; its constraint offsets are equal.
+fn scaled(scopes: &[(&str, i64)]) -> Vec<(InputKey, Input)> {
+    let declared = scopes
+        .iter()
+        .map(|(name, _)| (*name, toy::scope(&format!("{name}.members"))));
+    let [members, root] = toy::root_scope("root", toy::members(declared));
+    let mut inputs = vec![members, root, toy::named("problem", ints(1..=60, 1))];
+    for (name, factor) in scopes {
+        inputs.push(scaled_scope(name));
+        inputs.push(toy::named(&format!("{name}.y"), *factor));
+        inputs.push(toy::named(&format!("{name}.c"), -100_i64));
+    }
+    inputs
+}
+
+#[test]
+fn solve_rests_on_inputs_its_trial_nodes_read_after_edit_and_across_places() {
+    let (a, b) = (
+        toy::below("root", &["A", "u"]),
+        toy::below("root", &["B", "u"]),
+    );
+    let mut core = with_rested_on_kinds().build();
+    let snapshot = core.snapshot(scaled(&[("A", 2)]));
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &a)),
+        50
+    );
+    let snapshot = core.snapshot(scaled(&[("A", 4)]));
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &a)),
+        25
+    );
+
+    for order in [[&a, &b], [&b, &a]] {
+        let mut core = with_rested_on_kinds().build();
+        let snapshot = core.snapshot(scaled(&[("A", 2), ("B", 4)]));
+        let answers = toy::answers_to(&mut core, &snapshot, &order);
+        for (path, answer) in order.iter().zip(answers) {
+            let expected = if **path == a { 50 } else { 25 };
+            assert_eq!(toy::value_of::<i64>(answer), expected, "{path:?}");
+        }
+    }
+}
+
+/// A toy solve over u with u + m >= 10, where m = if the input
+/// "m.measures" then k else the input "m0", and k is a toy measure of the
+/// toy shape K, whose side is the input "side".
+fn measured_member(measures: bool) -> Vec<(InputKey, Input)> {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["u"], &[&["c"]])),
+            ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            (
+                "m",
+                choose(
+                    toy::input("m.measures"),
+                    toy::sibling(&["k"]),
+                    toy::input("m0"),
+                ),
+            ),
+            ("k", toy::measure(toy::sibling(&["K"]))),
+            ("K", toy::shape("side")),
+            (
+                "c",
+                toy::cell_over([
+                    toy::sibling(&["u"]),
+                    toy::sibling(&["m"]),
+                    toy::constant(-10),
+                ]),
+            ),
+        ]),
+    );
+    vec![
+        members,
+        root,
+        toy::named("m.measures", measures),
+        toy::named("m0", 3_i64),
+        toy::named("side", 2_i64),
+        toy::named("problem", ints(0..=20, 1)),
+    ]
+}
+
+#[test]
+fn rests_on_check_evaluates_members_as_ordinary_answers_of_the_snapshot() {
+    let (solve, m) = (toy::member("solve"), toy::member("m"));
+    let mut core = toy::ungated(with_shapes(), &Watch::default());
+    let snapshot = core.snapshot(measured_member(false));
+    let [answer] = <[_; 1]>::try_from(run_to_rest(&mut core, &snapshot, &[&solve])).expect("one");
+    assert_eq!(solved(answer), 7);
+
+    let snapshot = core.snapshot(measured_member(true));
+    let solve_answer = rendered(run_to_rest(&mut core, &snapshot, &[&solve]));
+    let m_answer = rendered(run_to_rest(&mut core, &snapshot, &[&m]));
+    let expected = fresh(with_shapes, &measured_member(true), &[&solve, &m]);
+    assert_eq!(
+        [solve_answer, m_answer].concat(),
+        expected,
+        "the member and the solve answer as a fresh evaluation of the snapshot does"
+    );
+}
+
+/// A toy solve over u, minimising it, whose constraint is the cell c =
+/// (u * k >= 10) that the toy guard gc declares under the condition
+/// "use"; k is a toy measure of the toy shape K, whose side is the input
+/// "mesh". The guard's members read u and k through its own bindings.
+fn guarded_constraint(using: bool, mesh: i64) -> Vec<(InputKey, Input)> {
+    let c = formula_of(
+        Binding::Passed(Ref::binding("u")),
+        Some(Binding::Passed(Ref::binding("k"))),
+        Some(toy::constant(-10)),
+    );
+    let gc = toy::guard(toy::input("use"), "gc.members")
+        .bind("u", toy::sibling(&["u"]))
+        .bind("k", toy::sibling(&["k"]));
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["u"], &[&["gc", "c"]])),
+            ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("gc", gc),
+            ("k", toy::measure(toy::sibling(&["K"]))),
+            ("K", toy::shape("mesh")),
+        ]),
+    );
+    vec![
+        members,
+        root,
+        toy::named("use", using),
+        toy::named("mesh", mesh),
+        toy::named("gc.members", toy::members([("c", c)])),
+        toy::named("problem", ints(1..=5, 1)),
+    ]
+}
+
+#[test]
+fn rests_on_check_stops_at_first_changed_member_in_first_read_order() {
+    let solve = toy::member("solve");
+    let mut core = toy::ungated(with_shapes(), &Watch::default());
+    let snapshot = core.snapshot(guarded_constraint(true, 2));
+    let [answer] = <[_; 1]>::try_from(run_to_rest(&mut core, &snapshot, &[&solve])).expect("one");
+    assert_eq!(solved(answer), 2);
+    let (shapes, solves) = (
+        core.counters().body_runs(Shape::ID),
+        core.counters().body_runs(Solve::ID),
+    );
+
+    let snapshot = core.snapshot(guarded_constraint(false, 3));
+    let [answer] = <[_; 1]>::try_from(run_to_rest(&mut core, &snapshot, &[&solve])).expect("one");
+    assert_eq!(solved(answer), 1, "the guarded constraint is absent");
+    assert_eq!(
+        core.counters().body_runs(Shape::ID) - shapes,
+        0,
+        "the check stops at the guard, read before the measure of K"
+    );
+    assert_eq!(core.counters().body_runs(Solve::ID) - solves, 1);
+}
+
+/// A toy solve over x, minimising it, with x + c >= 8, where c = if the
+/// input "flag" then x else 5 and x is solved.
+fn reads_its_reader(flag: bool) -> Vec<(InputKey, Input)> {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["x"], &[&["k"]])),
+            ("x", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            (
+                "c",
+                choose(toy::input("flag"), toy::sibling(&["x"]), toy::constant(5)),
+            ),
+            (
+                "k",
+                toy::cell_over([
+                    toy::sibling(&["x"]),
+                    toy::sibling(&["c"]),
+                    toy::constant(-8),
+                ]),
+            ),
+        ]),
+    );
+    vec![
+        members,
+        root,
+        toy::named("flag", flag),
+        toy::named("problem", ints(1..=8, 1)),
+    ]
+}
+
+#[test]
+fn rests_on_check_that_waits_on_a_running_reader_misses_instead_of_cycling() {
+    let (x, c) = (toy::member("x"), toy::member("c"));
+    for order in [[&x, &c], [&c, &x]] {
+        let mut core = with_rested_on_kinds().build();
+        let snapshot = core.snapshot(reads_its_reader(false));
+        let answers = toy::answers_to(&mut core, &snapshot, &[&x, &c]);
+        let values: Vec<i64> = answers.into_iter().map(toy::value_of::<i64>).collect();
+        assert_eq!(values, vec![3, 5]);
+
+        let snapshot = core.snapshot(reads_its_reader(true));
+        let answers = toy::answers_to(&mut core, &snapshot, &order);
+        let values: Vec<i64> = answers.into_iter().map(toy::value_of::<i64>).collect();
+        assert_eq!(values, vec![4, 4], "{order:?}: no cycle");
+    }
+}
+
+/// Cell n over the input "n0", z = if the input "g" then 5 else n + 1, and
+/// c = (z <= 3); a toy solve tries n := 1..8 through its views and returns
+/// the first for which c holds.
+fn comes_to_depend(g: bool) -> Vec<(InputKey, Input)> {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["n"], &[&["c"]])),
+            ("n", toy::cell(&["n0"])),
+            (
+                "n_plus_one",
+                toy::cell_over([toy::sibling(&["n"]), toy::constant(1)]),
+            ),
+            (
+                "z",
+                choose(
+                    toy::input("g"),
+                    toy::constant(5),
+                    toy::sibling(&["n_plus_one"]),
+                ),
+            ),
+            (
+                "c",
+                formula_of(
+                    toy::sibling(&["z"]),
+                    Some(toy::constant(-1)),
+                    Some(toy::constant(3)),
+                ),
+            ),
+        ]),
+    );
+    vec![
+        members,
+        root,
+        toy::named("n0", 4_i64),
+        toy::named("g", g),
+        toy::named("problem", ints(1..=8, 1)),
+    ]
+}
+
+#[test]
+fn stored_solve_is_not_found_when_a_rested_on_member_comes_to_depend_on_a_substituted_path() {
+    let solve = toy::member("solve");
+    let mut core = with_rested_on_kinds().build();
+    let snapshot = core.snapshot(comes_to_depend(true));
+    assert_eq!(
+        toy::failed(toy::answer_alone(&mut core, &snapshot, &solve)),
+        Failure::OfKind {
+            kind: Solve::ID,
+            code: toy::NO_CANDIDATE_HOLDS
+        }
+    );
+    let runs = core.counters().body_runs(Solve::ID);
+
+    let snapshot = core.snapshot(comes_to_depend(false));
+    assert_eq!(solved(toy::answer_alone(&mut core, &snapshot, &solve)), 1);
+    assert_eq!(
+        core.counters().body_runs(Solve::ID) - runs,
+        1,
+        "c now depends on n under the trial, so the stored failure does not apply"
+    );
+}

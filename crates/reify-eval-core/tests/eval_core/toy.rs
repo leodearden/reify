@@ -1354,6 +1354,29 @@ pub fn the_value<T: Value + Debug>(events: &[Event], request: &Request, at: &Pat
     }
 }
 
+/// The value of `answer`, which must be a final value of `T`.
+pub fn value_of<T: Value + Clone + Debug>(answer: Answer<Erased>) -> T {
+    match answer.downcast::<T>() {
+        Answer::Final(Outcome::Value(value)) => (*value).clone(),
+        other => panic!("expected a final value, got {other:?}"),
+    }
+}
+
+/// The path of member `name` of root scope "root".
+pub fn member(name: &str) -> Path {
+    below("root", &[name])
+}
+
+/// A binding to the i64 `value`, held in the declaration itself.
+pub fn constant(value: i64) -> Binding {
+    Binding::Constant(input_of(value))
+}
+
+/// The i64 `value`, as an outcome a view supposes.
+pub fn supposed(value: i64) -> Outcome<Input> {
+    Outcome::of(input_of(value))
+}
+
 /// The failure a final answer holds.
 pub fn failed(answer: Answer<Erased>) -> Failure {
     match answer {

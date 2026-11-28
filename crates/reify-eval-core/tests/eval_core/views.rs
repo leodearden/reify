@@ -8,7 +8,7 @@ use std::fmt::Debug;
 
 use reify_eval_core::{
     Answer, Binding, Budget, Builder, Core, Cx, Declaration, Description, Erased, Failure, Hash128,
-    Input, InputKey, Kind, KindId, Outcome, OutsideFailure, Path, Produced, Ref, Snapshot, Step,
+    Input, InputKey, Kind, KindId, Outcome, OutsideFailure, Produced, Ref, Snapshot, Step,
     Substitution, Turn, Value, View,
 };
 
@@ -128,14 +128,6 @@ impl Kind for Exceeds {
     }
 }
 
-fn constant(value: i64) -> Binding {
-    Binding::Constant(toy::input_of(value))
-}
-
-fn supposed(value: i64) -> Outcome<Input> {
-    Outcome::of(toy::input_of(value))
-}
-
 fn int(name: &str) -> Read {
     Read::Int(Ref::binding(name))
 }
@@ -166,7 +158,10 @@ fn x_y_z(probe: Declaration) -> [(InputKey, Input); 4] {
         "root",
         toy::members([
             ("x", toy::cell(&["x0"])),
-            ("y", toy::cell_over([toy::sibling(&["x"]), constant(1)])),
+            (
+                "y",
+                toy::cell_over([toy::sibling(&["x"]), toy::constant(1)]),
+            ),
             ("z", toy::cell(&["five"])),
             ("probe", probe),
         ]),
@@ -186,7 +181,7 @@ impl Plan for ThreeForX {
 
     fn trials() -> Vec<Trial> {
         vec![Trial {
-            substitution: Substitution::of([(Ref::binding("x"), supposed(3))]),
+            substitution: Substitution::of([(Ref::binding("x"), toy::supposed(3))]),
             reads: vec![int("y"), int("z")],
         }]
     }
@@ -235,8 +230,8 @@ impl Plan for ThinTrials {
             .into_iter()
             .map(|x| Trial {
                 substitution: Substitution::of([
-                    (Ref::binding("x"), supposed(x)),
-                    (t.clone(), supposed(3)),
+                    (Ref::binding("x"), toy::supposed(x)),
+                    (t.clone(), toy::supposed(3)),
                 ]),
                 reads: vec![
                     Read::Members(Ref::binding("thin")),
@@ -256,7 +251,7 @@ fn a_substitution_under_an_absent_parent_answers_absent() {
     let mut core = with_probe::<ThinTrials>(builder).build();
     let exceeds = Declaration::new(Exceeds::ID)
         .bind("x", toy::sibling(&["x"]))
-        .bind("than", constant(5));
+        .bind("than", toy::constant(5));
     let constraint = toy::cell_over([toy::sibling(&["thin", "t"]), toy::sibling(&["x"])]);
     let [members, root] = toy::root_scope(
         "root",
@@ -300,7 +295,7 @@ impl Plan for FourElements {
     fn trials() -> Vec<Trial> {
         let element = |index| Read::Int(Ref::binding("items").step(Step::index(index)));
         vec![Trial {
-            substitution: Substitution::of([(Ref::binding("n"), supposed(4))]),
+            substitution: Substitution::of([(Ref::binding("n"), toy::supposed(4))]),
             reads: vec![element(3), element(4)],
         }]
     }
@@ -339,7 +334,7 @@ impl Plan for SupposesAnInput {
 
     fn trials() -> Vec<Trial> {
         vec![Trial {
-            substitution: Substitution::of([(Ref::binding("five"), supposed(3))]),
+            substitution: Substitution::of([(Ref::binding("five"), toy::supposed(3))]),
             reads: vec![int("y")],
         }]
     }
@@ -352,7 +347,7 @@ impl Plan for SupposesNothing {
 
     fn trials() -> Vec<Trial> {
         vec![Trial {
-            substitution: Substitution::of([(Ref::binding("unset"), supposed(3))]),
+            substitution: Substitution::of([(Ref::binding("unset"), toy::supposed(3))]),
             reads: vec![int("y")],
         }]
     }
@@ -366,8 +361,8 @@ impl Plan for SupposesOnePlaceTwice {
     fn trials() -> Vec<Trial> {
         vec![Trial {
             substitution: Substitution::of([
-                (Ref::binding("x"), supposed(3)),
-                (Ref::binding("also_x"), supposed(4)),
+                (Ref::binding("x"), toy::supposed(3)),
+                (Ref::binding("also_x"), toy::supposed(4)),
             ]),
             reads: vec![int("y")],
         }]
@@ -409,7 +404,7 @@ impl Plan for Inner {
 
     fn trials() -> Vec<Trial> {
         vec![Trial {
-            substitution: Substitution::of([(Ref::binding("x"), supposed(1))]),
+            substitution: Substitution::of([(Ref::binding("x"), toy::supposed(1))]),
             reads: vec![int("y")],
         }]
     }
@@ -422,7 +417,7 @@ impl Plan for Outer {
 
     fn trials() -> Vec<Trial> {
         vec![Trial {
-            substitution: Substitution::of([(Ref::binding("x"), supposed(3))]),
+            substitution: Substitution::of([(Ref::binding("x"), toy::supposed(3))]),
             reads: vec![int("inner")],
         }]
     }
@@ -436,7 +431,10 @@ fn a_view_opened_under_a_view_ends_outside_the_inputs() {
         "root",
         toy::members([
             ("x", toy::cell(&["x0"])),
-            ("y", toy::cell_over([toy::sibling(&["x"]), constant(1)])),
+            (
+                "y",
+                toy::cell_over([toy::sibling(&["x"]), toy::constant(1)]),
+            ),
             ("inner", probe::<Inner>(&["x", "y"])),
             ("probe", probe::<Outer>(&["x", "inner"])),
         ]),
@@ -445,18 +443,6 @@ fn a_view_opened_under_a_view_ends_outside_the_inputs() {
 
     let answer = toy::answer_alone(&mut core, &snapshot, &toy::below("root", &["probe"]));
     assert_eq!(toy::pending(answer), OutsideFailure::ViewInsideView);
-}
-
-/// The value of `answer`, which must be a final value of `T`.
-fn value_of<T: Value + Clone + Debug>(answer: Answer<Erased>) -> T {
-    match answer.downcast::<T>() {
-        Answer::Final(Outcome::Value(value)) => (*value).clone(),
-        other => panic!("expected a final value, got {other:?}"),
-    }
-}
-
-fn member(name: &str) -> Path {
-    toy::below("root", &[name])
 }
 
 /// Scenario K8: a solve over an int unknown n, the count of the collection
@@ -482,10 +468,10 @@ fn count_and_guard(problem: toy::Problem) -> Vec<(InputKey, Input)> {
                 toy::collection(toy::sibling(&["n"]), toy::input("element")),
             ),
             ("g", toy::guard(toy::sibling(&["f"]), "g.members")),
-            ("c0", toy::cell_over([constant(-7), element_2])),
+            ("c0", toy::cell_over([toy::constant(-7), element_2])),
             (
                 "c1",
-                toy::cell_over([constant(-5), toy::sibling(&["g", "m"])]),
+                toy::cell_over([toy::constant(-5), toy::sibling(&["g", "m"])]),
             ),
         ]),
     );
@@ -511,21 +497,25 @@ fn count_and_guard_candidates() -> toy::Problem {
 fn a_solve_over_a_cell_a_guard_and_a_count_answers_its_first_holding_candidate() {
     let mut core = toy::with_solve().build();
     let snapshot = core.snapshot(count_and_guard(count_and_guard_candidates()));
-    let element_2 = member("items").child(Step::index(2));
-    let (solve, n, f) = (member("solve"), member("n"), member("f"));
-    let (m, c0, c1) = (toy::below("root", &["g", "m"]), member("c0"), member("c1"));
+    let element_2 = toy::member("items").child(Step::index(2));
+    let (solve, n, f) = (toy::member("solve"), toy::member("n"), toy::member("f"));
+    let (m, c0, c1) = (
+        toy::below("root", &["g", "m"]),
+        toy::member("c0"),
+        toy::member("c1"),
+    );
 
     let answers = toy::answers_to(&mut core, &snapshot, &[&solve, &n, &f]);
     let [solution, n_answer, f_answer] = <[_; 3]>::try_from(answers).expect("three answers");
     assert_eq!(
-        value_of::<Solution>(solution),
+        toy::value_of::<Solution>(solution),
         Solution(vec![Part::Int(3), Part::Flag(true)])
     );
-    assert_eq!(value_of::<i64>(n_answer), 3);
-    assert!(value_of::<bool>(f_answer));
+    assert_eq!(toy::value_of::<i64>(n_answer), 3);
+    assert!(toy::value_of::<bool>(f_answer));
 
     let real = toy::answers_to(&mut core, &snapshot, &[&element_2, &m, &c0, &c1]);
-    let real: Vec<i64> = real.into_iter().map(value_of::<i64>).collect();
+    let real: Vec<i64> = real.into_iter().map(toy::value_of::<i64>).collect();
     assert_eq!(real, vec![7, 7, 0, 2]);
 }
 
@@ -537,7 +527,7 @@ fn a_solve_over_a_call_declares_the_call_s_child_under_each_trial() {
     let mut core = builder.build();
     let child = toy::call_step(&[1], None);
     let at_least_three = toy::cell_over([
-        constant(-3),
+        toy::constant(-3),
         Binding::Declarer(vec![Step::named("call"), child.clone()]),
     ]);
     let calls = toy::Calls(vec![toy::site(&[1], false, 0, Declaration::new(Cell::ID))]);
@@ -568,21 +558,24 @@ fn a_solve_over_a_call_declares_the_call_s_child_under_each_trial() {
         toy::named("calls", calls),
     ]);
 
-    let (solve, call) = (member("solve"), member("call"));
+    let (solve, call) = (toy::member("solve"), toy::member("call"));
     let answers = toy::answers_to(&mut core, &snapshot, &[&solve, &call]);
     let [solution, call_answer] = <[_; 2]>::try_from(answers).expect("two answers");
-    assert_eq!(value_of::<Solution>(solution), Solution(vec![Part::Int(3)]));
-    assert_eq!(value_of::<i64>(call_answer), 6);
+    assert_eq!(
+        toy::value_of::<Solution>(solution),
+        Solution(vec![Part::Int(3)])
+    );
+    assert_eq!(toy::value_of::<i64>(call_answer), 6);
     let child_answer = toy::answer_alone(&mut core, &snapshot, &call.child(child));
-    assert_eq!(value_of::<i64>(child_answer), 3);
+    assert_eq!(toy::value_of::<i64>(child_answer), 3);
 }
 
 #[test]
-fn a_view_opener_runs_again_in_each_new_snapshot() {
+fn a_view_opener_is_found_in_the_store_after_an_unrelated_edit() {
     let mut core = toy::with_solve().build();
     let inputs = count_and_guard(count_and_guard_candidates());
     let snapshot = core.snapshot(inputs.clone());
-    let (solve, n, f) = (member("solve"), member("n"), member("f"));
+    let (solve, n, f) = (toy::member("solve"), toy::member("n"), toy::member("f"));
 
     toy::answers_to(&mut core, &snapshot, &[&solve, &n, &f]);
     toy::answer_alone(&mut core, &snapshot, &solve);
@@ -590,8 +583,16 @@ fn a_view_opener_runs_again_in_each_new_snapshot() {
 
     let edited = inputs.into_iter().chain([toy::named("unrelated", 1_i64)]);
     let snapshot = core.snapshot(edited);
-    toy::answer_alone(&mut core, &snapshot, &solve);
-    assert_eq!(core.counters().body_runs(Solve::ID), 2);
+    let solution = toy::answer_alone(&mut core, &snapshot, &solve);
+    assert_eq!(
+        toy::value_of::<Solution>(solution),
+        Solution(vec![Part::Int(3), Part::Flag(true)])
+    );
+    assert_eq!(
+        core.counters().body_runs(Solve::ID),
+        1,
+        "nothing its trials rested on changed"
+    );
 }
 
 #[test]
@@ -603,7 +604,7 @@ fn results_under_a_view_are_stored_only_when_they_did_not_depend() {
     let plain = Declaration::new(Pair::ID)
         .bind("0", toy::input("five"))
         .bind("1", toy::input("five"));
-    let at_least_two = toy::cell_over([toy::sibling(&["u"]), constant(-2)]);
+    let at_least_two = toy::cell_over([toy::sibling(&["u"]), toy::constant(-2)]);
     let constraints = [toy::sibling(&["plain"]), toy::sibling(&["at_least_two"])];
     let [members, root] = toy::root_scope(
         "root",
@@ -624,11 +625,14 @@ fn results_under_a_view_are_stored_only_when_they_did_not_depend() {
         toy::named("five", 5_i64),
         toy::named("problem", toy::problem(candidates, 2)),
     ];
-    let solve = member("solve");
+    let solve = toy::member("solve");
 
     let snapshot = core.snapshot(inputs.clone());
     let solution = toy::answer_alone(&mut core, &snapshot, &solve);
-    assert_eq!(value_of::<Solution>(solution), Solution(vec![Part::Int(2)]));
+    assert_eq!(
+        toy::value_of::<Solution>(solution),
+        Solution(vec![Part::Int(2)])
+    );
     let counters = core.counters();
     assert_eq!(
         (counters.body_runs(Pair::ID), counters.body_runs(Cell::ID)),
@@ -660,7 +664,7 @@ impl Kind for Peek {
     const VERSION: u32 = 1;
 
     async fn run(cx: &Cx) -> Produced<Peeked> {
-        let view = cx.suppose(Substitution::of([(Ref::binding("u"), supposed(0))]));
+        let view = cx.suppose(Substitution::of([(Ref::binding("u"), toy::supposed(0))]));
         Produced::Outcome(
             match view.read::<i64>(&Ref::binding("seen")).await.outcome {
                 Outcome::Value(seen) => Outcome::of(Peeked(*seen)),
@@ -722,10 +726,10 @@ fn an_opaque_view_opener_result_has_a_content_covering_what_its_trials_read() {
             toy::named("k", k),
         ]
     };
-    let reader = member("reader");
+    let reader = toy::member("reader");
     let answer = |core: &mut Core, inputs: Vec<(InputKey, Input)>| {
         let snapshot = core.snapshot(inputs);
-        value_of::<i64>(toy::answer_alone(core, &snapshot, &reader))
+        toy::value_of::<i64>(toy::answer_alone(core, &snapshot, &reader))
     };
 
     assert_eq!(answer(&mut core, inputs(1)), 1);
@@ -750,7 +754,7 @@ impl Plan for FirstChild {
 
     fn trials() -> Vec<Trial> {
         vec![Trial {
-            substitution: Substitution::of([(Ref::binding("x"), supposed(3))]),
+            substitution: Substitution::of([(Ref::binding("x"), toy::supposed(3))]),
             reads: vec![int("r")],
         }]
     }
@@ -795,11 +799,11 @@ fn work_under_a_view_ends_with_the_run_that_opened_it() {
         toy::named("v", 2_i64),
         toy::named("calls", calls),
     ]);
-    let at = member("probe");
+    let at = toy::member("probe");
 
     let request = core.evaluate(&snapshot, toy::demand([&at]), Budget::unlimited());
     assert_eq!(core.turn(), Turn::SectionsRunning(1));
-    let probed = value_of::<Vec<Saw>>(toy::the_answer(&core.take_events(), &request, &at));
+    let probed = toy::value_of::<Vec<Saw>>(toy::the_answer(&core.take_events(), &request, &at));
     assert_eq!(probed, vec![saw(Seen::Int(2), false)]);
 
     keeper.let_one_through();
@@ -863,7 +867,7 @@ fn read_outside_view_after_opening_it_fails_the_run() {
         toy::named("x0", 1_i64),
         toy::named("problem", toy::problem(candidates, 1)),
     ];
-    let (solve, u) = (member("solve"), member("u"));
+    let (solve, u) = (toy::member("solve"), toy::member("u"));
 
     let mut first = with_variant().build();
     let snapshot = first.snapshot(inputs.clone());
@@ -898,7 +902,7 @@ impl Kind for ChildAfterView {
     const VERSION: u32 = 1;
 
     async fn run(cx: &Cx) -> Produced<i64> {
-        let _view = cx.suppose(Substitution::of([(Ref::binding("x"), supposed(1))]));
+        let _view = cx.suppose(Substitution::of([(Ref::binding("x"), toy::supposed(1))]));
         let child = toy::cell(&["x0"]);
         Produced::Outcome(cx.child::<i64>(Step::named("c"), child).await)
     }
@@ -917,7 +921,7 @@ fn declaring_a_child_after_opening_a_view_fails_the_run() {
     );
     let snapshot = core.snapshot([members, root, toy::named("x0", 1_i64)]);
 
-    let answer = toy::answer_alone(&mut core, &snapshot, &member("opener"));
+    let answer = toy::answer_alone(&mut core, &snapshot, &toy::member("opener"));
     assert_eq!(toy::failed(answer), Failure::ReadOutsideView);
 }
 
@@ -931,7 +935,7 @@ impl Kind for SectionBetween {
     const VERSION: u32 = 1;
 
     async fn run(cx: &Cx) -> Produced<i64> {
-        let view = cx.suppose(Substitution::of([(Ref::binding("x"), supposed(3))]));
+        let view = cx.suppose(Substitution::of([(Ref::binding("x"), toy::supposed(3))]));
         let made = cx
             .exclusive(|kernel: &mut toy::ToyKernel, _section| kernel.is_marked(0))
             .await;
@@ -950,12 +954,12 @@ fn a_section_after_opening_a_view_is_not_a_read_outside_it() {
         .bind("x", toy::sibling(&["x"]))
         .bind("y", toy::sibling(&["y"]));
     let snapshot = core.snapshot(x_y_z(opener));
-    let at = member("probe");
+    let at = toy::member("probe");
 
     let request = core.evaluate(&snapshot, toy::demand([&at]), Budget::unlimited());
     core.run();
     let answer = toy::the_answer(&core.take_events(), &request, &at);
-    assert_eq!(value_of::<i64>(answer), 4);
+    assert_eq!(toy::value_of::<i64>(answer), 4);
 }
 
 /// A solve S at root/solves/u over the unknown x, both members of the scope
@@ -1015,7 +1019,10 @@ fn solve_reached_again_under_its_own_view_is_a_cycle_and_terminates() {
 
     let snapshot = second.snapshot(solve_in_solves(toy::cell_over([toy::sibling(&["x"])])));
     let answer = toy::answer_alone(&mut second, &snapshot, &solve);
-    assert_eq!(value_of::<Solution>(answer), Solution(vec![Part::Int(1)]));
+    assert_eq!(
+        toy::value_of::<Solution>(answer),
+        Solution(vec![Part::Int(1)])
+    );
 }
 
 /// Reads the bools at "p" and then "q", whatever the first is, and
@@ -1111,7 +1118,7 @@ fn owned_unknowns<P: Plan>() -> Answer<Erased> {
         ]),
     );
     let snapshot = core.snapshot([members, root]);
-    let at = member("probe");
+    let at = toy::member("probe");
     let request = core.evaluate(&snapshot, toy::demand([&at]), Budget::unlimited());
     core.run();
     toy::the_answer(&core.take_events(), &request, &at)
@@ -1119,7 +1126,7 @@ fn owned_unknowns<P: Plan>() -> Answer<Erased> {
 
 #[test]
 fn an_unassigned_unknown_inside_its_own_solve_never_reaches_the_solve() {
-    let assigned = value_of::<Vec<Saw>>(owned_unknowns::<AssignsOneAtATime>());
+    let assigned = toy::value_of::<Vec<Saw>>(owned_unknowns::<AssignsOneAtATime>());
     let blocked_by = |operand: &str| {
         let at = Ref::binding(operand);
         saw(Seen::Failed(Failure::BlockedBy { at }), true)
@@ -1145,7 +1152,7 @@ impl Plan for ReadsRings {
 
     fn trials() -> Vec<Trial> {
         vec![Trial {
-            substitution: Substitution::of([(Ref::binding("x"), supposed(3))]),
+            substitution: Substitution::of([(Ref::binding("x"), toy::supposed(3))]),
             reads: vec![int("r1"), int("s1")],
         }]
     }
@@ -1213,7 +1220,7 @@ fn a_solve_s_own_path_under_its_view_follows_the_structure_its_unknowns_give() {
 
     let answer = toy::answer_alone(&mut core, &snapshot, &solve);
     assert_eq!(
-        value_of::<Solution>(answer),
+        toy::value_of::<Solution>(answer),
         Solution(vec![Part::Flag(false)]),
         "under the view g is absent, so S's own path is too, which c reads as nothing"
     );
@@ -1303,7 +1310,7 @@ impl Kind for DropsViewThenBuilds {
     const VERSION: u32 = 1;
 
     async fn run(cx: &Cx) -> Produced<i64> {
-        let view = cx.suppose(Substitution::of([(Ref::binding("x"), supposed(3))]));
+        let view = cx.suppose(Substitution::of([(Ref::binding("x"), toy::supposed(3))]));
         let read = view.read::<toy::BoxShape>(&Ref::binding("shape")).await;
         if !matches!(read.outcome, Outcome::Value(_)) {
             return Produced::Outcome(Outcome::Absent);
@@ -1338,7 +1345,7 @@ fn a_view_closes_once_its_body_drops_its_handle() {
         ]),
     );
     let snapshot = core.snapshot([members, root, toy::named("x0", 1_i64)]);
-    let at = member("probe");
+    let at = toy::member("probe");
 
     let request = core.evaluate(&snapshot, toy::demand([&at]), Budget::unlimited());
     assert_eq!(
@@ -1358,7 +1365,7 @@ fn a_view_closes_once_its_body_drops_its_handle() {
     keeper.open();
     core.run();
     let answer = toy::the_answer(&core.take_events(), &request, &at);
-    assert_eq!(value_of::<i64>(answer), 8);
+    assert_eq!(toy::value_of::<i64>(answer), 8);
     core.drain();
     assert_eq!(watch.live_boxes(), 0);
 }
