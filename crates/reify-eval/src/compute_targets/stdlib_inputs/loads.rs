@@ -1,0 +1,389 @@
+#[cfg(test)]
+mod tests {
+    use reify_core::{DiagnosticCode, DimensionVector};
+    use reify_ir::{GeometryHandleId, Value};
+
+    use super::*;
+    use crate::arg_acceptance::FieldRejection;
+    use crate::compute_targets::stdlib_inputs::test_support::{
+        assert_one_coded_error, gravity_load, named_target, point_load, pressure_load,
+    };
+    use crate::compute_targets::stdlib_inputs::{DecodeFailure, InputDecodeError, Target};
+    use crate::compute_targets::{scalar, structure};
+
+    const TARGET: &str = "solve_elastic_static_trampoline";
+
+    fn decode(items: Vec<Value>) -> Result<Vec<LoadSpec>, InputDecodeError> {
+        decode_loads(&Value::List(items))
+    }
+
+    fn vec3(x: f64, y: f64, z: f64) -> Value {
+        Value::Vector(vec![Value::Real(x), Value::Real(y), Value::Real(z)])
+    }
+
+    fn down() -> Value {
+        vec3(0.0, 0.0, -1.0)
+    }
+
+    fn newtons(n: f64) -> Value {
+        scalar(n, DimensionVector::FORCE)
+    }
+
+    fn pascals(p: f64) -> Value {
+        scalar(p, DimensionVector::PRESSURE)
+    }
+
+    fn g() -> Value {
+        scalar(9.81, DimensionVector::ACCELERATION)
+    }
+
+    fn normal() -> Value {
+        Value::String("normal".into())
+    }
+
+    fn some(value: Value) -> Value {
+        Value::Option(Some(Box::new(value)))
+    }
+
+    fn point(force: f64, direction: [f64; 3]) -> LoadSpec {
+        LoadSpec::Point(PointLoadSpec {
+            force,
+            direction,
+            target: None,
+        })
+    }
+
+    /// `load` with the undeclared build-time `target` field set to `target`.
+    fn with_target(load: Value, target: Value) -> Value {
+        let Value::StructureInstance(mut data) = load else {
+            unreachable!("the load builders mint a StructureInstance, got {load:?}");
+        };
+        data.fields.insert("target".to_string(), target);
+        Value::StructureInstance(data)
+    }
+
+    /// The one decode error of a single-item `loads` list.
+    fn decode_err(item: Value) -> InputDecodeError {
+        decode(vec![item]).expect_err("the load must be refused")
+    }
+
+    fn assert_rejected_at(err: &InputDecodeError, path: &str) {
+        assert!(
+            matches!(
+                &err.failure,
+                DecodeFailure::Rejected(FieldRejection { path: got, .. }) if got == path
+            ),
+            "expected a rejection naming {path}, got {err:?}"
+        );
+    }
+
+    fn assert_wrong_shape_at(err: &InputDecodeError, input: &str, field: Option<&str>) {
+        assert!(
+            err.input == input
+                && err.field == field
+                && matches!(err.failure, DecodeFailure::WrongShape { .. }),
+            "expected a WrongShape at {input}.{field:?}, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn each_load_kind_decodes_in_order() {
+        let handle = |id| Value::GeometryHandle {
+            realization_ref: reify_core::RealizationNodeId::new("TestBody", 0),
+            upstream_values_hash: [0u8; 32],
+            kernel_handle: Some(GeometryHandleId(id)),
+        };
+        let tip = with_target(
+            point_load(newtons(1000.0), down()),
+            Value::List(vec![handle(301)]),
+        );
+        assert_eq!(
+            decode(vec![
+                point_load(newtons(1000.0), vec3(1.0, 0.0, 0.0)),
+                pressure_load(pascals(5.0e6), some(named_target("x_max")), normal()),
+                gravity_load(g(), down()),
+                tip,
+            ]),
+            Ok(vec![
+                point(1000.0, [1.0, 0.0, 0.0]),
+                LoadSpec::Pressure(PressureLoadSpec {
+                    magnitude: 5.0e6,
+                    face: Some(Target::Named("x_max".into())),
+                    direction: PressureDirection::Normal,
+                }),
+                LoadSpec::Gravity(GravitySpec {
+                    magnitude: 9.81,
+                    direction: [0.0, 0.0, -1.0],
+                }),
+                LoadSpec::Point(PointLoadSpec {
+                    force: 1000.0,
+                    direction: [0.0, 0.0, -1.0],
+                    target: Some(Target::Resolved(vec![GeometryHandleId(301)])),
+                }),
+            ])
+        );
+    }
+
+    /// The decoder types the face; whether it is applicable is the solver's.
+    #[test]
+    fn a_pressure_load_with_no_face_decodes_with_no_face() {
+        assert_eq!(
+            decode(vec![pressure_load(pascals(1.0), Value::Option(None), normal())]),
+            Ok(vec![LoadSpec::Pressure(PressureLoadSpec {
+                magnitude: 1.0,
+                face: None,
+                direction: PressureDirection::Normal,
+            })])
+        );
+    }
+
+    #[test]
+    fn a_magnitude_scalar_and_the_legacy_bare_spellings_read_alike() {
+        for force in [newtons(250.0), Value::Real(250.0), Value::Int(250)] {
+            assert_eq!(
+                decode(vec![point_load(force.clone(), down())]),
+                Ok(vec![point(250.0, [0.0, 0.0, -1.0])]),
+                "{force:?}"
+            );
+        }
+        for magnitude in [pascals(3.0), Value::Real(3.0), Value::Int(3)] {
+            assert!(
+                matches!(
+                    decode(vec![pressure_load(magnitude.clone(), named_target("x_min"), normal())])
+                        .as_deref(),
+                    Ok([LoadSpec::Pressure(PressureLoadSpec { magnitude: m, .. })]) if *m == 3.0
+                ),
+                "{magnitude:?}"
+            );
+        }
+        for magnitude in [g(), Value::Real(9.81)] {
+            assert!(
+                matches!(
+                    decode(vec![gravity_load(magnitude.clone(), down())]).as_deref(),
+                    Ok([LoadSpec::Gravity(GravitySpec { magnitude: m, .. })]) if *m == 9.81
+                ),
+                "{magnitude:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_direction_reads_from_a_vector_or_a_list_of_any_dimensionless_spelling() {
+        let list = Value::List(vec![
+            Value::Int(0),
+            scalar(1.0, DimensionVector::DIMENSIONLESS),
+            Value::Real(0.0),
+        ]);
+        for direction in [vec3(0.0, 1.0, 0.0), list] {
+            assert_eq!(
+                decode(vec![point_load(newtons(1.0), direction.clone())]),
+                Ok(vec![point(1.0, [0.0, 1.0, 0.0])]),
+                "{direction:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrong_dimension_magnitude_is_rejected_naming_its_field() {
+        let length = || scalar(2.0, DimensionVector::LENGTH);
+        assert_rejected_at(
+            &decode_err(point_load(length(), down())),
+            "PointLoad.force",
+        );
+        assert_rejected_at(
+            &decode_err(pressure_load(length(), named_target("x_max"), normal())),
+            "PressureLoad.magnitude",
+        );
+        assert_rejected_at(
+            &decode_err(gravity_load(length(), down())),
+            "Gravity.magnitude",
+        );
+    }
+
+    #[test]
+    fn a_dimensioned_or_non_numeric_direction_component_is_rejected() {
+        let dimensioned = Value::Vector(vec![
+            Value::Real(0.0),
+            Value::Real(0.0),
+            scalar(-1.0, DimensionVector::LENGTH),
+        ]);
+        let non_numeric = Value::Vector(vec![
+            Value::Real(0.0),
+            Value::String("down".into()),
+            Value::Real(0.0),
+        ]);
+        for direction in [dimensioned, non_numeric] {
+            assert_rejected_at(
+                &decode_err(point_load(newtons(1.0), direction.clone())),
+                "PointLoad.direction",
+            );
+            assert_rejected_at(
+                &decode_err(gravity_load(g(), direction)),
+                "Gravity.direction",
+            );
+        }
+    }
+
+    /// The −Z fallback for a malformed direction is gone: a wrong container is
+    /// a WrongShape.
+    #[test]
+    fn a_wrong_arity_or_non_vector_direction_is_a_wrong_shape() {
+        let two = Value::Vector(vec![Value::Real(0.0), Value::Real(-1.0)]);
+        for direction in [two, Value::Real(-1.0)] {
+            assert_wrong_shape_at(
+                &decode_err(point_load(newtons(1.0), direction.clone())),
+                "PointLoad",
+                Some("direction"),
+            );
+        }
+    }
+
+    /// PRD D1: ctor lowering fills every declared param, so an absent one is
+    /// a malformed hand-built input, never a default restated in Rust.
+    #[test]
+    fn an_absent_declared_field_is_missing() {
+        let cases = [
+            (structure("PointLoad", vec![("direction", down())]), "PointLoad", "force"),
+            (
+                structure("PointLoad", vec![("force", newtons(1.0))]),
+                "PointLoad",
+                "direction",
+            ),
+            (
+                structure(
+                    "PressureLoad",
+                    vec![("face", named_target("x_max")), ("direction", normal())],
+                ),
+                "PressureLoad",
+                "magnitude",
+            ),
+            (
+                structure(
+                    "PressureLoad",
+                    vec![("magnitude", pascals(1.0)), ("face", named_target("x_max"))],
+                ),
+                "PressureLoad",
+                "direction",
+            ),
+            (structure("Gravity", vec![("direction", down())]), "Gravity", "magnitude"),
+            (structure("Gravity", vec![("magnitude", g())]), "Gravity", "direction"),
+        ];
+        for (load, input, field) in cases {
+            assert_eq!(
+                decode_err(load),
+                InputDecodeError::missing(input, field),
+                "{input}.{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pressure_direction_outside_the_supported_set_is_an_unknown_variant() {
+        let err = decode_err(pressure_load(
+            pascals(1.0),
+            named_target("x_max"),
+            Value::String("tangential".into()),
+        ));
+        assert_eq!(
+            err,
+            InputDecodeError::new(
+                "PressureLoad",
+                Some("direction"),
+                DecodeFailure::UnknownVariant {
+                    got: "tangential".into(),
+                    supported: &["normal"],
+                },
+            )
+        );
+        assert_one_coded_error(
+            &err.into_failed(TARGET),
+            DiagnosticCode::ComputeInputMalformed,
+            "PressureLoad.direction",
+        );
+    }
+
+    #[test]
+    fn a_non_string_pressure_direction_is_a_wrong_shape() {
+        assert_wrong_shape_at(
+            &decode_err(pressure_load(
+                pascals(1.0),
+                named_target("x_max"),
+                Value::Real(1.0),
+            )),
+            "PressureLoad",
+            Some("direction"),
+        );
+    }
+
+    #[test]
+    fn a_traction_load_or_body_force_is_an_unsupported_kind() {
+        for kind in ["TractionLoad", "BodyForce"] {
+            let err = decode_err(structure(kind, vec![]));
+            assert_eq!(
+                err.failure,
+                DecodeFailure::UnsupportedKind { kind: kind.into() },
+                "{kind}"
+            );
+            assert_one_coded_error(
+                &err.into_failed(TARGET),
+                DiagnosticCode::FeaLoadKindUnsupported,
+                kind,
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_list_loads_is_a_wrong_shape() {
+        let err = decode_loads(&point_load(newtons(1.0), down())).expect_err("not a list");
+        assert_wrong_shape_at(&err, "loads", None);
+    }
+
+    /// dimension-checked-readers decision 2 / row B6, #7793 question 2: an
+    /// unresolved read position omits its whole load, quietly. A mixed
+    /// `[1, Undef, 0]` direction no longer applies the full force along +X.
+    #[test]
+    fn a_load_with_any_unresolved_position_is_omitted_quietly() {
+        let mixed = Value::Vector(vec![Value::Real(1.0), Value::Undef, Value::Real(0.0)]);
+        let unresolved = [
+            Value::Undef,
+            point_load(Value::Undef, down()),
+            point_load(newtons(1.0), Value::Undef),
+            point_load(newtons(1.0), mixed.clone()),
+            with_target(point_load(newtons(1.0), down()), Value::Undef),
+            pressure_load(Value::Undef, named_target("x_max"), normal()),
+            pressure_load(pascals(1.0), Value::Undef, normal()),
+            pressure_load(pascals(1.0), named_target("x_max"), Value::Undef),
+            gravity_load(Value::Undef, down()),
+            gravity_load(g(), mixed),
+        ];
+        for load in unresolved {
+            assert_eq!(
+                decode(vec![load.clone(), point_load(newtons(7.0), down())]),
+                Ok(vec![point(7.0, [0.0, 0.0, -1.0])]),
+                "{load:?} must be omitted and its neighbour kept"
+            );
+        }
+    }
+
+    /// Kept skips, owned by γ3 #5802: an unknown load kind and a
+    /// non-structure item are omitted.
+    #[test]
+    fn an_unknown_load_kind_or_non_structure_item_is_omitted() {
+        assert_eq!(
+            decode(vec![
+                structure("PointLaod", vec![("force", newtons(1.0))]),
+                Value::Real(1.0),
+                point_load(newtons(7.0), down()),
+            ]),
+            Ok(vec![point(7.0, [0.0, 0.0, -1.0])])
+        );
+    }
+
+    /// The undeclared `target` seam (task 4092) is read only as the resolved
+    /// handle list the realized-mesh node set reads.
+    #[test]
+    fn a_point_load_target_that_is_not_a_handle_list_is_no_target() {
+        let named = with_target(point_load(newtons(1.0), down()), named_target("tip"));
+        assert_eq!(decode(vec![named]), Ok(vec![point(1.0, [0.0, 0.0, -1.0])]));
+    }
+}

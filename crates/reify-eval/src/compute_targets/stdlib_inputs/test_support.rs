@@ -56,6 +56,31 @@ pub(crate) fn pinned_support(target: Value) -> Value {
     structure("PinnedSupport", vec![("target", target)])
 }
 
+/// A `PointLoad` carrying every field the load decoder reads.
+pub(crate) fn point_load(force: Value, direction: Value) -> Value {
+    structure("PointLoad", vec![("force", force), ("direction", direction)])
+}
+
+/// A `PressureLoad` carrying every field the load decoder reads.
+pub(crate) fn pressure_load(magnitude: Value, face: Value, direction: Value) -> Value {
+    structure(
+        "PressureLoad",
+        vec![
+            ("magnitude", magnitude),
+            ("face", face),
+            ("direction", direction),
+        ],
+    )
+}
+
+/// A `Gravity` load carrying every field the load decoder reads.
+pub(crate) fn gravity_load(magnitude: Value, direction: Value) -> Value {
+    structure(
+        "Gravity",
+        vec![("magnitude", magnitude), ("direction", direction)],
+    )
+}
+
 /// `outcome` is `Failed` with exactly one diagnostic: an Error carrying
 /// `code` whose message names `path`.
 pub(crate) fn assert_one_coded_error(outcome: &ComputeOutcome, code: DiagnosticCode, path: &str) {
