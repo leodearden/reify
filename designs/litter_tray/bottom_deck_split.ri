@@ -1,5 +1,10 @@
 module bottom_deck_split
 
+import std.io
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // Two-deck cat litter tray — BOTTOM DECK, two-part split (v2, round 3).
 //
 // Joint decisions (2026-07-14, with Leo): shiplap-family + adhesive (PU/epoxy

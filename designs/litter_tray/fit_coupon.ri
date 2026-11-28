@@ -1,5 +1,10 @@
 module fit_coupon
 
+import std.io
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // Fit-test print coupon #2: the +x+y CORNER of both litter-tray decks, so the
 // printed pair tests fit_clearance at the corner radii (where PETG shrinkage
 // bites) rather than on straight walls.
