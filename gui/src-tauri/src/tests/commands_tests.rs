@@ -1952,26 +1952,35 @@ fn create_new_file_impl_writes_the_template_and_loads_clean() {
     );
 }
 
-#[test]
-fn a_new_file_design_uses_a_std_prelude_name_without_writing_an_import() {
+/// A design using GPa, which comes from the generated std.si_units and is no
+/// builtin unit, so it resolves only through an import.
+const PLATE_BODY: &str = "structure def Plate {\n    param e : Pressure = 200GPa\n}\n";
+
+/// Create `file_name` in `dir` through New…, append [`PLATE_BODY`] to what New…
+/// wrote, open it, and return the Error diagnostics.
+fn errors_of_a_new_file_using_gpa(dir: &std::path::Path, file_name: &str) -> Vec<String> {
     use crate::commands::{create_new_file_impl, open_file_engine_impl};
 
-    // GPa comes from the generated std.si_units and is no builtin unit, so it
-    // resolves only through an import.
-    const PLATE_BODY: &str = "structure def Plate {\n    param e : Pressure = 200GPa\n}\n";
-
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("plate_part.ri");
+    let target = dir.join(file_name);
     let created = create_new_file_impl(target.to_str().unwrap()).expect("create should succeed");
     std::fs::write(&target, format!("{}{PLATE_BODY}", created.content)).unwrap();
 
     let engine = Mutex::new(make_session());
     let state = open_file_engine_impl(&engine, &created.path).expect("the new file must load");
-    let errors: Vec<_> = state
+    state
         .compile_diagnostics
         .iter()
         .filter(|d| d.severity == "Error")
-        .collect();
+        .map(|d| format!("{d:?}"))
+        .collect()
+}
+
+#[test]
+fn a_new_file_design_uses_a_std_prelude_name_without_writing_an_import() {
+    use crate::commands::open_file_engine_impl;
+
+    let dir = tempfile::tempdir().unwrap();
+    let errors = errors_of_a_new_file_using_gpa(dir.path(), "plate_part.ri");
     assert!(
         errors.is_empty(),
         "a New… file's design must see std.prelude's GPa, got: {errors:?}"
@@ -1991,6 +2000,16 @@ fn a_new_file_design_uses_a_std_prelude_name_without_writing_an_import() {
             bare_state.compile_diagnostics
         ),
     }
+}
+
+#[test]
+fn a_new_file_whose_stem_cannot_be_declared_still_sees_std_prelude() {
+    let dir = tempfile::tempdir().unwrap();
+    let errors = errors_of_a_new_file_using_gpa(dir.path(), "my-part.ri");
+    assert!(
+        errors.is_empty(),
+        "a New… file with no module line must still see std.prelude's GPa, got: {errors:?}"
+    );
 }
 
 #[test]
