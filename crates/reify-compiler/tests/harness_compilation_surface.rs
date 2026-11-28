@@ -32,6 +32,8 @@
 mod compile_api_tests;
 #[path = "harness_compilation_surface/compile_builder_smoke_tests.rs"]
 mod compile_builder_smoke_tests;
+#[path = "harness_compilation_surface/design_trees_smoke.rs"]
+mod design_trees_smoke;
 #[path = "harness_compilation_surface/direction_form_corpus_compile.rs"]
 mod direction_form_corpus_compile;
 #[path = "harness_compilation_surface/doc_propagation_tests.rs"]
