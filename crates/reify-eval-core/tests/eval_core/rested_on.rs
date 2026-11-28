@@ -865,14 +865,17 @@ fn solves_at_places(values: &[i64]) -> Vec<(InputKey, Input)> {
 }
 
 /// How many Solve bodies a core keeping `alternatives` records per prefix
-/// runs answering u as m goes through `values`, one snapshot each.
+/// runs answering u as m goes through `values`, one snapshot each. An
+/// unrelated input counts the edits, so that no two snapshots are the
+/// same snapshot (contract 3.1) and each answer comes through the store.
 fn solve_runs_through(alternatives: usize, values: &[i64]) -> u64 {
     let mut core = with_rested_on_kinds()
         .rested_on_alternatives(alternatives)
         .build();
     let u = toy::member("u");
-    for m in values {
-        let snapshot = core.snapshot(reads_m(*m));
+    for (edit, m) in (0_i64..).zip(values) {
+        let inputs = edited(&reads_m(*m), [toy::named("edit", edit)]);
+        let snapshot = core.snapshot(inputs);
         assert_eq!(
             toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &u)),
             10 - m

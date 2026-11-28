@@ -71,29 +71,43 @@ impl Store {
     /// Files `result`, which a view-opener's run produced, after `rested_on`,
     /// the record of what its trials rested on: each request of `chain`
     /// before its first read through a view, the record at the key of that
-    /// read, and the result at the key after the record. The first record
-    /// filed at a key stays, and a result after another record is not
-    /// filed.
+    /// read, and the result at the key after the record. A record is added
+    /// after those already at the key unless an equal one is there; past
+    /// `alternatives` records the oldest leave, each with its result. With
+    /// none kept, nothing is filed.
     pub(crate) fn file_rested_on(
         &mut self,
         chain: Chain,
         rested_on: RestedOn,
         result: StoredResult,
+        alternatives: Option<usize>,
     ) {
+        if alternatives == Some(0) {
+            return;
+        }
         let (passed, viewed_at) = chain.into_parts();
         let parent = self.file_passed(passed);
         let after = rested_on.key_after(viewed_at);
-        let records = Stored::RestedOn(vec![Arc::new(rested_on)]);
-        self.insert(viewed_at, parent, records);
-        let Some(Stored::RestedOn(records)) = self.probe(viewed_at) else {
+        let entry = self.tree.entry(viewed_at).or_insert(Entry {
+            parent,
+            stored: Stored::RestedOn(Vec::new()),
+        });
+        let Stored::RestedOn(records) = &mut entry.stored else {
             return;
         };
-        if records
+        let mut displaced = Vec::new();
+        if !records
             .iter()
             .any(|record| record.key_after(viewed_at) == after)
         {
-            self.insert(after, Some(viewed_at), Stored::Result(result));
+            records.push(Arc::new(rested_on));
+            let past = alternatives.map_or(0, |kept| records.len().saturating_sub(kept));
+            displaced = records.drain(..past).collect();
         }
+        for record in displaced {
+            self.tree.remove(&record.key_after(viewed_at));
+        }
+        self.insert(after, Some(viewed_at), Stored::Result(result));
     }
 
     /// Files each request of `passed` at its key, in order, returning the

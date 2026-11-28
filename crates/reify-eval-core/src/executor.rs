@@ -83,6 +83,9 @@ pub(crate) struct Executor {
     snapshots: Arc<SnapshotTokens>,
     indexes: Indexes,
     store: Store,
+    /// How many records of what a view-opener's trials rested on the store
+    /// keeps for the same earlier reads; unset, every one.
+    rested_on_alternatives: Option<usize>,
     /// The nodes following the store for a result filed for them.
     lookups: BTreeMap<NodeKey, Lookup>,
     tasks: BTreeMap<NodeKey, Task>,
@@ -103,7 +106,7 @@ pub(crate) struct Executor {
 }
 
 impl Executor {
-    pub fn new(kinds: Kinds, store: Store) -> Self {
+    pub fn new(kinds: Kinds, store: Store, rested_on_alternatives: Option<usize>) -> Self {
         let core = CoreId::fresh();
         Self {
             core,
@@ -112,6 +115,7 @@ impl Executor {
             snapshots: Arc::default(),
             indexes: Indexes::default(),
             store,
+            rested_on_alternatives,
             lookups: BTreeMap::new(),
             tasks: BTreeMap::new(),
             resolving: BTreeSet::new(),
@@ -1204,6 +1208,7 @@ impl Executor {
             path: key.path,
             paths: &self.paths,
             limits: self.indexes.of(key.state).limits(),
+            alternatives: self.rested_on_alternatives,
         };
         let entry = finish::filed(task.finish(), outcome, &self.kinds, &mut self.store, place);
         self.work(Work::Answered(key, entry));

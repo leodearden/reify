@@ -17,11 +17,13 @@ use crate::task::Finished;
 use crate::waits::Waits;
 
 /// Where a finished body's node is: its path, among the core's paths, in
-/// a state with these limit settings.
+/// a state with these limit settings; and how many records of what a
+/// view-opener's trials rested on the store keeps per prefix.
 pub(crate) struct Place<'a> {
     pub path: PathId,
     pub paths: &'a PathTable,
     pub limits: &'a Limits,
+    pub alternatives: Option<usize>,
 }
 
 /// Files `outcome`, which the body `finished` left produced at `place`, in
@@ -66,7 +68,7 @@ pub(crate) fn filed(
         let rested_on =
             recording.finish(place.path, declaration.content(), place.limits, place.paths);
         if let Some(rested_on) = rested_on {
-            store.file_rested_on(chain, rested_on, result);
+            store.file_rested_on(chain, rested_on, result, place.alternatives);
         }
     }
     Entry {
