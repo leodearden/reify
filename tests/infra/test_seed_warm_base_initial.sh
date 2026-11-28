@@ -23,8 +23,11 @@
 #   B-e2e — full happy path: preflight gated, exits 0, stdout empty
 #   E — failure propagation: not-mounted / not-reflink → non-zero at FS pre-check (before build)
 #   H — stale foreign build-provenance sidecar: refresh's Step 2 refusal propagates,
-#       the seed names the cold-seed remedy (only while a sidecar exists), and that
-#       remedy seeds the base
+#       the seed names the cold-seed remedy (only for a target that held a prior
+#       build), and that remedy seeds the base
+#   I — cold seed: a target/ absent or empty before Step 1 gets a sidecar naming
+#       the tree the seed built, unless the build wrote its own
+#   J — a non-cold target/ with no sidecar is refused before Step 1
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -531,7 +534,7 @@ H_BASE="$H_MNT/base/target"
 
 # A tree that exists in the repo and is not HEAD^{tree}: what an earlier merge
 # verify of some other commit would have stamped.  Body shape: sidecar_body() in
-# tests/infra/test_refresh_warm_base_built_tree.py.
+# tests/infra/refresh_warm_base_harness.py.
 H_BLOB="$(printf 'candidate\n' | git -C "$H_LANE" hash-object -w --stdin)"
 H_FOREIGN_TREE="$(printf '100644 blob %s\tcandidate.txt\n' "$H_BLOB" | git -C "$H_LANE" mktree)"
 H_SIDECAR="$H_LANE/target/reify-verify-attempt.json"
@@ -591,17 +594,112 @@ assert "H6: re-run seeded <base-dir> (symlink)" \
 assert "H6: 'warm-lane-preflight: all checks passed' on stderr (preflight ran)" \
     bash -c 'printf "%s\n" "$1" | grep -qF -- "warm-lane-preflight: all checks passed"' _ "$ERR_OUT"
 
-# H7: a refusal with no build stamp to blame must not offer to delete the build.
-# H6's rebuilt target/ carries no sidecar, so a wrong --landed-commit is refused by
-# refresh's HEAD-mismatch guard, which removing target/ cannot cure.  The seed still
+# H7: a refusal of the seed's OWN cold build must not offer to delete that build.
+# The seed stamps what it built from an absent target/ (Block I), so a stamp exists
+# on this refusal too; but a wrong --landed-commit is refused by refresh's
+# HEAD-mismatch guard, which removing target/ cannot cure.  So the remedy follows
+# "target/ held a prior build before Step 1", not "a stamp exists".  The seed still
 # prints its refusal line.  The remedy pattern is H5's, so H5 proves the seed does
-# print it when a stamp exists.
-assert "H7: premise: the rebuilt target/ carries no sidecar" test ! -e "$H_SIDECAR"
+# print it for a prior build.
+rm -rf "$H_LANE/target"
 run_h_seed "0000000000000000000000000000000000000000"
 assert "H7: wrong --landed-commit exits non-zero" test "$RC" -ne 0
+assert "H7: premise: the seed stamped its own cold build before Step 2" test -f "$H_SIDECAR"
 assert "H7: stderr still carries the seed's own Step 2 refusal line" \
     bash -c 'printf "%s\n" "$1" | grep -qF -- "Step 2 refused"' _ "$ERR_OUT"
-assert "H7: no cold-seed remedy when no stamp exists" \
+assert "H7: no cold-seed remedy for the seed's own cold build" \
     bash -c '! printf "%s\n" "$1" | grep -qF -- "rm -rf \"$2/target\""' _ "$ERR_OUT" "$H_LANE"
+
+# ── shared by Blocks I and J ─────────────────────────────────────────────────
+# run_seed_default_commit <lane> <mount> <build-cmd>: a mounted, reflink-capable
+# run with no --landed-commit, so the seed resolves it to <lane>'s HEAD.
+run_seed_default_commit() {
+    reset_calls
+    REIFY_TEST_MOUNTED=1 REIFY_TEST_REFLINK_OK=1 RUSTFLAGS="" \
+        run_helper \
+        --mount "$2" \
+        --base-dir "$2/base/target" \
+        --merge-verify "$1" \
+        --build-cmd "$3" \
+        --rustflags "" \
+        --invocation "sha256:seed-default-commit"
+}
+
+# sidecar_tree_oid <sidecar>: the tree_oid it records; fails unless it is JSON.
+sidecar_tree_oid() {
+    python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["tree_oid"])' "$1"
+}
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block I — a cold seed stamps its own build
+# refresh refuses a target with no reify-verify-attempt.json.  A target/ that is
+# absent or empty before Step 1 holds only what the seed itself built from HEAD,
+# so the seed records that tree when the build left no sidecar, and keeps the
+# build's own sidecar when it wrote one.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block I: a cold seed stamps its own build ---"
+
+I_TMP="$(mktemp -d /tmp/test-seed-warm-base-i-XXXXXX)"
+_TMPDIRS+=("$I_TMP")
+I_LANE="$(mk_git_advancing "$I_TMP")"
+I_MNT="$I_TMP/mount"
+mkdir -p "$I_MNT"
+I_SIDECAR="$I_LANE/target/reify-verify-attempt.json"
+
+assert "I1: premise: <merge-verify>/target is empty before the run" \
+    bash -c '[ -d "$1" ] && [ -z "$(ls -A "$1")" ]' _ "$I_LANE/target"
+run_seed_default_commit "$I_LANE" "$I_MNT" "mkdir -p target && printf 'x' > target/rustc"
+assert "I1: cold seed exits 0" test "$RC" -eq 0
+assert "I1: cold seed seeded <base-dir> (symlink)" test -L "$I_MNT/base/target"
+assert "I1: the seed left a build-provenance sidecar in <merge-verify>/target" \
+    test -f "$I_SIDECAR"
+I1_TREE="$(sidecar_tree_oid "$I_SIDECAR" 2>/dev/null || true)"
+assert "I1: the sidecar names the tree the seed built (HEAD:)" \
+    test "$I1_TREE" = "$(git -C "$I_LANE" rev-parse HEAD:)"
+
+# I2: a build that writes its own sidecar keeps it byte-for-byte.
+I2_TMP="$(mktemp -d /tmp/test-seed-warm-base-i2-XXXXXX)"
+_TMPDIRS+=("$I2_TMP")
+I2_LANE="$(mk_git_advancing "$I2_TMP")"
+I2_MNT="$I2_TMP/mount"
+mkdir -p "$I2_MNT"
+I2_OWN="$I2_TMP/build-own-sidecar.json"
+printf '{"tree_oid":"%s","profiles":"release","timestamp":"2026-11-02T03:04:05Z"}\n' \
+    "$(git -C "$I2_LANE" rev-parse HEAD:)" > "$I2_OWN"
+run_seed_default_commit "$I2_LANE" "$I2_MNT" \
+    "mkdir -p target && printf 'x' > target/rustc && cat '$I2_OWN' > target/reify-verify-attempt.json"
+assert "I2: a cold seed whose build stamped itself exits 0" test "$RC" -eq 0
+assert "I2: the build's own sidecar is kept byte-for-byte" \
+    cmp -s "$I2_OWN" "$I2_LANE/target/reify-verify-attempt.json"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block J — a non-cold target/ with no sidecar is refused before Step 1
+# refresh would refuse it after the multi-hour build, so the seed refuses first,
+# as Step 0b does for the preflight's mount checks.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block J: a non-cold unstamped target/ is refused before the build ---"
+
+J_TMP="$(mktemp -d /tmp/test-seed-warm-base-j-XXXXXX)"
+_TMPDIRS+=("$J_TMP")
+J_LANE="$(mk_git_advancing "$J_TMP")"
+J_MNT="$J_TMP/mount"
+mkdir -p "$J_MNT"
+J_BASE="$J_MNT/base/target"
+J_MARKER="$J_TMP/j-build-ran"
+printf 'prior build\n' > "$J_LANE/target/rustc"
+
+run_seed_default_commit "$J_LANE" "$J_MNT" \
+    "touch '$J_MARKER' && mkdir -p target && printf 'x' > target/rustc"
+assert "J1: a non-cold target/ with no sidecar exits non-zero" test "$RC" -ne 0
+assert "J2: build-cmd did NOT run (refused before Step 1)" test ! -e "$J_MARKER"
+assert "J3: no base seeded (no symlink)" test ! -L "$J_BASE"
+assert "J3: no <base>.gen.* entry created" \
+    bash -c '_n=0; for _g in "${1}".gen.*; do { [ -e "$_g" ] || [ -L "$_g" ]; } && _n=$((_n+1)); done; [ "$_n" -eq 0 ]' _ "$J_BASE"
+assert "J4: stderr names the missing sidecar's path" \
+    bash -c 'printf "%s\n" "$1" | grep -qF -- "$2/target/reify-verify-attempt.json"' _ "$ERR_OUT" "$J_LANE"
+assert "J4: stderr names the cold-seed remedy: rm -rf \"<merge-verify>/target\"" \
+    bash -c 'printf "%s\n" "$1" | grep -qF -- "rm -rf \"$2/target\""' _ "$ERR_OUT" "$J_LANE"
 
 test_summary
