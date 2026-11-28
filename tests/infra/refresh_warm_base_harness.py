@@ -121,5 +121,6 @@ def stamp_built_tree(lane, target, rev="HEAD"):
     """Stamp `target` as built from the tree `rev` holds in `lane`; returns that
     tree's oid."""
     tree_oid = git(lane, "rev-parse", f"{rev}^{{tree}}")
+    Path(target).mkdir(parents=True, exist_ok=True)
     (Path(target) / SIDECAR).write_text(sidecar_body(tree_oid))
     return tree_oid

@@ -928,6 +928,7 @@ class RefreshDelegation(PruneHarness):
         refresh_harness.install_cp_stub(self.stub_dir)
         self.lane = self.make_git_lane(self.tmp / "lane")
         self.advancing = self.lane / "advancing"
+        refresh_harness.stamp_built_tree(self.lane, self.advancing)
         make_anchor(self.advancing / "debug")
         self.dead = make_unit(self.advancing / "debug", "dead", "deadbeef00009246",
                               ANCHOR - 37 * DAY, ["libdead-deadbeef00009246.rlib"])
