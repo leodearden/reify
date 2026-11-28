@@ -139,8 +139,8 @@ pub(crate) fn crack_dimensioned_scalar(
 /// overload selection "does NOT apply Int→Real (or any other) widening"), so
 /// there is no value-level coercion and an integer ratio literal such as
 /// `form_find(net, [1, 1, 1, 1], anchors)` arrives here as `Value::Int`
-/// verbatim. `elastic_static.rs::dimensionless_component` records the same
-/// reasoning for a load's dimensionless `direction`.
+/// verbatim. A load's dimensionless `direction` takes the same acceptance set,
+/// `arg_acceptance::dimensionless_spec`, for the same reason.
 ///
 /// The dimensionless counterpart of [`crack_dimensioned_scalar`]: that one wants
 /// one PARTICULAR unit, this one wants no unit at all, so the acceptance sets
@@ -807,9 +807,8 @@ mod tests {
     /// codebase is a TYPE-level rule only (`type_compat.rs`; `coerce.rs` states
     /// overload selection "does NOT apply Int→Real … widening"), so there is no
     /// value-level coercion and `form_find(net, [1, 1, 1, 1], anchors)` reaches
-    /// this reader as `Value::Int` verbatim. Same reasoning
-    /// `elastic_static.rs::dimensionless_component` records for a load's
-    /// dimensionless `direction`, and the same acceptance set the PRD
+    /// this reader as `Value::Int` verbatim. A load's dimensionless
+    /// `direction` reads the same way, through the acceptance set the PRD
     /// states for `dimensionless_spec`: `Real | Int | Scalar{DIMENSIONLESS}`.
     #[test]
     fn crack_dimensionless_scalar_accepts_int() {

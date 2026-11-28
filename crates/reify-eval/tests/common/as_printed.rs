@@ -265,20 +265,34 @@ pub fn elastic_options(deterministic: bool) -> Value {
     )))
 }
 
-/// A single `PointLoad { force: Real(force_n) }` inside a `Value::List`, as
-/// expected by `solve_elastic_static_trampoline`'s `value_inputs[4]`.
+/// A single `PointLoad { force: Real(force_n), direction: −Z }` inside a
+/// `Value::List`, as expected by `solve_elastic_static_trampoline`'s
+/// `value_inputs[4]`.
 pub fn point_load_list(force_n: f64) -> Value {
-    let fields: PersistentMap<String, Value> =
-        [("force".to_string(), Value::Real(force_n))].into_iter().collect();
+    let fields: PersistentMap<String, Value> = [
+        ("force".to_string(), Value::Real(force_n)),
+        (
+            "direction".to_string(),
+            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+        ),
+    ]
+    .into_iter()
+    .collect();
     Value::List(vec![Value::StructureInstance(Box::new(
         StructureInstanceData::registry_free("PointLoad", fields),
     ))])
 }
 
-/// A single `FixedSupport {}` inside a `Value::List`, as expected by
-/// `solve_elastic_static_trampoline`'s `value_inputs[5]`.
+/// A single `FixedSupport(target: face(body, "root"))` inside a `Value::List`,
+/// as expected by `solve_elastic_static_trampoline`'s `value_inputs[5]`.
 pub fn support_list() -> Value {
+    let target = reify_test_support::selector_fixtures::named_leaf_selector(
+        reify_core::ty::SelectorKind::Face,
+        "root",
+    );
+    let fields: PersistentMap<String, Value> =
+        [("target".to_string(), target)].into_iter().collect();
     Value::List(vec![Value::StructureInstance(Box::new(
-        StructureInstanceData::registry_free("FixedSupport", PersistentMap::new()),
+        StructureInstanceData::registry_free("FixedSupport", fields),
     ))])
 }
