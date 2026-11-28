@@ -596,7 +596,7 @@ fn a_view_opener_is_found_in_the_store_after_an_unrelated_edit() {
 }
 
 #[test]
-fn results_under_a_view_are_stored_only_when_they_did_not_depend() {
+fn results_under_a_view_are_stored_like_any_others() {
     let builder = toy::with_solve()
         .kind::<Pair>()
         .expect("toy kind ids are distinct");
@@ -648,8 +648,9 @@ fn results_under_a_view_are_stored_only_when_they_did_not_depend() {
     let counters = core.counters();
     assert_eq!(
         (counters.body_runs(Pair::ID), counters.body_runs(Cell::ID)),
-        (1, 4),
-        "the plain constraint is found in the store; the one that read u runs per trial"
+        (1, 2),
+        "the solve runs again, and its trials, which repeat the earlier run's \
+         substitutions, find both constraints in the store"
     );
 }
 

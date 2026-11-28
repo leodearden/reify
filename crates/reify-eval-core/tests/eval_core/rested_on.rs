@@ -5,7 +5,7 @@
 
 use reify_eval_core::{
     Answer, Binding, Budget, Builder, Core, Cx, Declaration, Erased, Failure, Hash128, Input,
-    InputKey, Kind, KindId, Outcome, Path, Produced, Ref, Snapshot,
+    InputKey, Kind, KindId, Outcome, Path, Produced, Ref, Snapshot, Substitution,
 };
 
 use crate::toy::{self, Contented, Measure, Part, Shape, Solution, Solve, Watch};
@@ -694,4 +694,116 @@ fn stored_solve_is_not_found_when_a_rested_on_member_comes_to_depend_on_a_substi
         1,
         "c now depends on n under the trial, so the stored failure does not apply"
     );
+}
+
+/// Reads the i64 at "x" and answers it: a node of its own kind, so that
+/// its body runs are counted apart.
+struct Relay;
+
+impl Kind for Relay {
+    type Out = i64;
+    const ID: KindId = KindId("rested_on.relay");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        Produced::Outcome(match read_int(cx, "x").await {
+            Ok(Some(value)) => Outcome::of(value),
+            Ok(None) => Outcome::Absent,
+            Err(failure) => Outcome::Failure(failure),
+        })
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// The toy solve, except that each value it supposes has a content other
+/// than the one the solved node's result will have: its value only.
+struct ValueOnlySolve;
+
+impl Kind for ValueOnlySolve {
+    type Out = Solution;
+    const ID: KindId = KindId("rested_on.value_only_solve");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<Solution> {
+        let problem = match cx.read::<toy::Problem>(&Ref::binding("problem")).await {
+            Outcome::Value(problem) => problem,
+            other => panic!("the test's problem is a value, and is {other:?}"),
+        };
+        for candidate in &problem.candidates {
+            let [Part::Int(value)] = candidate.as_slice() else {
+                panic!("the test's candidates are one int each");
+            };
+            let content = Hash128::of_bytes(format!("value only {value}").as_bytes());
+            let supposed = Outcome::of(Input::of(*value, content));
+            let view = cx.suppose(Substitution::of([(Ref::binding("u0"), supposed)]));
+            let held = match view.read::<i64>(&Ref::binding("c0")).await.outcome {
+                Outcome::Value(value) => *value >= 0,
+                Outcome::Absent => true,
+                Outcome::Failure(_) => false,
+            };
+            if held {
+                return Produced::Outcome(Outcome::of(Solution(candidate.clone())));
+            }
+        }
+        Produced::Outcome(Outcome::Absent)
+    }
+
+    fn content(out: &Solution) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// A solve of kind `solve` over u, solved in u, whose constraint is c =
+/// r - 3 with r a relay of u between them.
+fn relayed(solve: KindId) -> Vec<(InputKey, Input)> {
+    let solve = Declaration::new(solve)
+        .bind("problem", toy::input("problem"))
+        .bind("u0", toy::sibling(&["u"]))
+        .bind("c0", toy::sibling(&["c"]));
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve),
+            ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            (
+                "r",
+                Declaration::new(Relay::ID).bind("x", toy::sibling(&["u"])),
+            ),
+            (
+                "c",
+                toy::cell_over([toy::sibling(&["r"]), toy::constant(-3)]),
+            ),
+        ]),
+    );
+    vec![members, root, toy::named("problem", ints(1..=5, 1))]
+}
+
+#[test]
+fn final_state_finds_trial_results_when_solver_substitutes_final_content() {
+    let builder = || {
+        with_rested_on_kinds()
+            .kind::<Relay>()
+            .and_then(|builder| builder.kind::<ValueOnlySolve>())
+            .expect("distinct kinds")
+    };
+    let (solve, r, c) = (toy::member("solve"), toy::member("r"), toy::member("c"));
+    for (kind, runs_in_final_state) in [(Solve::ID, 0), (ValueOnlySolve::ID, 1)] {
+        let mut core = builder().build();
+        let snapshot = core.snapshot(relayed(kind));
+        assert_eq!(solved(toy::answer_alone(&mut core, &snapshot, &solve)), 3);
+        let relays = core.counters().body_runs(Relay::ID);
+
+        let answers = toy::answers_to(&mut core, &snapshot, &[&r, &c]);
+        let values: Vec<i64> = answers.into_iter().map(toy::value_of::<i64>).collect();
+        assert_eq!(values, vec![3, 0]);
+        assert_eq!(
+            core.counters().body_runs(Relay::ID) - relays,
+            runs_in_final_state,
+            "{kind:?}: the final state finds what the trial at the final point computed \
+             only where the solve supposed the content its result gives"
+        );
+    }
 }
