@@ -1,3 +1,92 @@
+//! The decode of a solver's `supports : List<Support>` input.
+//!
+//! Undef policy: an unresolved item or target propagates as `Unresolved`,
+//! which [`InputDecodeError::into_failed`] turns into the quiet `Failed`
+//! (Undef in, Undef out), so a solve never runs without a support the author
+//! declared.
+
+use reify_ir::Value;
+use reify_solver_elastic::SupportKind;
+
+use super::{DecodeFailure, InputDecodeError, Target, decode_target, structure_fields};
+
+/// The trait every support conforms to: the path of a support whose kind is
+/// not known.
+const SUPPORT: &str = "Support";
+
+/// The stdlib structure that declares each support kind: the one statement
+/// of that fact.
+const SUPPORT_KINDS: [(&str, SupportKind); 2] = [
+    ("FixedSupport", SupportKind::Fixed),
+    ("PinnedSupport", SupportKind::Pinned),
+];
+
+const SUPPORT_STRUCTURES: [&str; SUPPORT_KINDS.len()] = {
+    let mut names = [""; SUPPORT_KINDS.len()];
+    let mut i = 0;
+    while i < SUPPORT_KINDS.len() {
+        names[i] = SUPPORT_KINDS[i].0;
+        i += 1;
+    }
+    names
+};
+
+/// One declared support: what it constrains and where.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SupportSpec {
+    pub kind: SupportKind,
+    pub target: Target,
+}
+
+/// The positional `supports` input, one [`SupportSpec`] per item in order.
+pub(crate) fn decode_supports(value: &Value) -> Result<Vec<SupportSpec>, InputDecodeError> {
+    match value {
+        Value::List(items) => items.iter().map(decode_support).collect(),
+        Value::Undef => Err(InputDecodeError::new(
+            "supports",
+            None,
+            DecodeFailure::Unresolved,
+        )),
+        other => Err(InputDecodeError::wrong_shape(
+            "supports",
+            None,
+            "List",
+            format!("{other:?}"),
+        )),
+    }
+}
+
+/// The stdlib structure that declares `kind`.
+pub(crate) fn support_structure_name(kind: SupportKind) -> &'static str {
+    SUPPORT_KINDS
+        .iter()
+        .find(|(_, declared)| *declared == kind)
+        .map(|(structure, _)| *structure)
+        .expect("SUPPORT_KINDS lists every SupportKind")
+}
+
+fn decode_support(item: &Value) -> Result<SupportSpec, InputDecodeError> {
+    let data = structure_fields(item, SUPPORT)?;
+    let (structure, kind) = SUPPORT_KINDS
+        .iter()
+        .find(|(structure, _)| *structure == data.type_name)
+        .copied()
+        .ok_or_else(|| {
+            InputDecodeError::new(
+                SUPPORT,
+                None,
+                DecodeFailure::UnknownVariant {
+                    got: data.type_name.clone(),
+                    supported: &SUPPORT_STRUCTURES,
+                },
+            )
+        })?;
+    Ok(SupportSpec {
+        kind,
+        target: decode_target(data, structure, "target")?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

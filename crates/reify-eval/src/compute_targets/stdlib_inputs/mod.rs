@@ -23,6 +23,7 @@ mod target;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub(crate) use supports::{SupportSpec, decode_supports, support_structure_name};
 pub(crate) use target::{Target, decode_optional_target, decode_target};
 
 /// A stdlib structure (or trait) a trampoline decodes from one input `Value`.
