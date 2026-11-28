@@ -409,7 +409,12 @@ bump the THROUGHPUT-COUNTS sentinel in-diff.
   and must byte-equal the committed file. Its one hand-header exclusion is
   `examples/material_appearance_library.ri`: the tool cannot attribute
   std.materials.appearance, which is reached only through `.appearance.color.r` member
-  access. (3) The GUI New… template opens with `import std.prelude` (D-4).
+  access. (3) The GUI New… template opens with `import std.prelude` (D-4). Known gap,
+  filed against ε's `import_headers::header_edit`: the tool's before-body anchor puts
+  new imports between a declaration's leading comment and the declaration when a blank
+  line follows that comment. Four examples' comments were reflowed by hand around it
+  (process/std_process_dfm*.ri, stdlib/ports_breadth.ri), and the round trip pins the
+  corpus to that placement.
 
 **N4 — qualified references**
 
