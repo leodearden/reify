@@ -5059,6 +5059,52 @@ mod tests {
         }
     }
 
+    // ── S15 γ T8 (task 8683): free vibration decodes its supports ──
+
+    fn run_free_vibration_with_supports(supports: Vec<Value>) -> ComputeOutcome {
+        let mut inputs = modal_inputs(0.5, 0.05, 0.05, 7850.0, 2, None);
+        inputs[4] = with_field(
+            inputs[4].clone(),
+            "boundary_conditions",
+            Some(Value::List(supports)),
+        );
+        solve_modal_analysis_trampoline(
+            &inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    /// A support kind the solver does not know is refused naming it and the
+    /// trait, never realized as a clamp.
+    #[test]
+    fn free_vibration_fails_an_unknown_support_type_name_as_unknown_variant() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        let roller = struct_instance(
+            "RollerSupport",
+            vec![("target".to_string(), face_target("x_min"))],
+        );
+        assert_one_coded_error(
+            &run_free_vibration_with_supports(vec![roller]),
+            reify_core::DiagnosticCode::ComputeInputMalformed,
+            "Support: unknown variant \"RollerSupport\"",
+        );
+    }
+
+    /// A support with no target is refused naming its own field, never
+    /// silently dropped.
+    #[test]
+    fn free_vibration_fails_a_support_without_a_target_as_missing() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        assert_one_coded_error(
+            &run_free_vibration_with_supports(vec![struct_instance("FixedSupport", vec![])]),
+            reify_core::DiagnosticCode::ComputeInputMalformed,
+            "FixedSupport.target",
+        );
+    }
+
     /// An unresolved modulus fails quietly: Undef in, Undef out.
     #[test]
     fn free_vibration_fails_an_unresolved_youngs_modulus_quietly() {
@@ -8390,15 +8436,6 @@ mod tests {
         assert!(
             !cantilever.is_empty(),
             "the reference cantilever clamp must constrain something",
-        );
-
-        // A support carrying no `target` at all — what a bare `FixedSupport()`
-        // evaluates to until #7874 makes the required field a compile error.
-        assert_eq!(
-            dof_set(vec![pinned_support("x_min"), struct_instance("FixedSupport", vec![])]),
-            cantilever,
-            "a support with no target selects no node, so it must not flip Pinned(x_min) \
-             from a clamp to a simple support",
         );
 
         // A typo / a static-path selector name that means nothing to the modal
