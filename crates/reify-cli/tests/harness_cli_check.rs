@@ -36,6 +36,8 @@ mod cli_check_joint_dof_gates;
 mod cli_check_parametric_rate;
 #[path = "harness_cli_check/cli_check_parametric_vec3.rs"]
 mod cli_check_parametric_vec3;
+#[path = "harness_cli_check/cli_check_purpose_application.rs"]
+mod cli_check_purpose_application;
 #[path = "harness_cli_check/cli_check_qualified_ref_positions.rs"]
 mod cli_check_qualified_ref_positions;
 #[path = "harness_cli_check/cli_check_relate_family_exit.rs"]
