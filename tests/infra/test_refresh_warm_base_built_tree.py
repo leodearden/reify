@@ -7,7 +7,8 @@ A merge-role verify stamps target/reify-verify-attempt.json with the tree the
 target was built FROM. The refresh must not label a gen with --landed-commit
 unless that recorded tree is the landed commit's tree: a _merge-verify reset to
 a landed commit without a rebuild otherwise promotes artifacts built from
-another tree under the landed commit's name.
+another tree under the landed commit's name. A target with no such stamp is
+refused too, since nothing then says what it was built from.
 
 WHAT RUNS THIS: run_all.sh discovers `test_*.sh` only, so the discovered member
 is the thin wrapper tests/infra/test_refresh_warm_base_built_tree.sh.
@@ -192,18 +193,6 @@ class Promotion(BuiltTreeHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.basecommit_of(self.live_gen()), c)
 
-    def test_a_target_with_no_sidecar_advances_with_a_warning(self):
-        b = self.commit_units("v2")
-
-        result = self.run_refresh(b)
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.basecommit_of(self.live_gen()), b)
-        self.assertEqual(result.stdout, "")
-        warnings = [line for line in result.stderr.splitlines()
-                    if "[warn]" in line and SIDECAR in line]
-        self.assertNotEqual(warnings, [], result.stderr)
-
 
 class WriterParity(BuiltTreeHarness):
     """The sidecar verify.sh's merge-role attempt-0 writes, at the path and in the
@@ -245,6 +234,16 @@ class WriterParity(BuiltTreeHarness):
 
 
 class UnusableClaim(BuiltTreeHarness):
+    def test_a_target_with_no_sidecar_is_refused(self):
+        b = self.commit_units("v2")
+
+        result = self.run_refresh(b)
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.lexists(self.base), "the base advanced over an unstamped build")
+        self.assertEqual(self.gen_entries(), [])
+        self.assertIn(str(self.target / SIDECAR), result.stderr)
+
     def test_a_sidecar_naming_no_usable_tree_is_refused(self):
         bodies = {
             "unknown": sidecar_body("unknown"),
