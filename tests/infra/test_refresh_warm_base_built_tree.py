@@ -30,11 +30,10 @@ from pathlib import Path
 INFRA_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA_DIR))
 import refresh_warm_base_harness as refresh_harness  # noqa: E402
-from refresh_warm_base_harness import env_without  # noqa: E402
+from refresh_warm_base_harness import SIDECAR, env_without, sidecar_body  # noqa: E402
 
 REPO_ROOT = INFRA_DIR.parents[1]
 VERIFY = REPO_ROOT / "scripts" / "verify.sh"
-SIDECAR = "reify-verify-attempt.json"
 ABSENT_OID = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -44,12 +43,6 @@ def merge_attempt0_plan():
     return subprocess.run(["bash", str(VERIFY), "test", "--profile", "debug", "--scope", "all",
                            "--print-plan"],
                           cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
-
-
-def sidecar_body(tree_oid):
-    """The shape of verify.sh's attempt-0 stamp; WriterParity runs the writer itself."""
-    return (f'{{"tree_oid":"{tree_oid}","profiles":"debug release",'
-            f'"timestamp":"2026-11-01T06:20:01Z"}}\n')
 
 
 class BuiltTreeHarness(unittest.TestCase):
