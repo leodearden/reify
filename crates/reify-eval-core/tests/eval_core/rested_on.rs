@@ -927,3 +927,338 @@ fn a_rested_on_alternative_past_the_setting_displaces_the_oldest() {
     );
     assert_eq!(solve_runs_through(2, &[3, 5, 3]), 2);
 }
+
+/// A model of the probe of instance arguments: its inputs, the solved path
+/// demanded, and that path's answer.
+struct Probe {
+    model: &'static str,
+    inputs: Vec<(InputKey, Input)>,
+    solved: Path,
+    answer: i64,
+}
+
+/// `inputs` with the problem of every probe: one int unknown tried at
+/// 0..=10, with one constraint.
+fn probed(mut inputs: Vec<(InputKey, Input)>) -> Vec<(InputKey, Input)> {
+    inputs.push(toy::named("problem", ints(0..=10, 1)));
+    inputs
+}
+
+/// A scope over the members at the input "`name`.members", with
+/// `bindings`.
+fn instance(
+    name: &str,
+    bindings: impl IntoIterator<Item = (&'static str, Binding)>,
+) -> Declaration {
+    bindings.into_iter().fold(
+        toy::scope(&format!("{name}.members")),
+        |instance, (name, binding)| instance.bind(name, binding),
+    )
+}
+
+/// The members of slot in A and A2: a toy solve minimising u with u +
+/// width >= 10, where width is slot's argument, read through a passed-along
+/// binding.
+fn slot_reading_width() -> (InputKey, Input) {
+    toy::named(
+        "slot.members",
+        toy::members([
+            ("solve", solve_over("problem", &["u"], &[&["c1"]])),
+            ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            (
+                "c1",
+                toy::cell_over([
+                    toy::sibling(&["u"]),
+                    Binding::Passed(Ref::binding("width")),
+                    toy::constant(-10),
+                ]),
+            ),
+        ]),
+    )
+}
+
+/// A: a sub root/slot whose argument width is bound to its declarer's
+/// member w = 4; the solve inside slot reads it in its constraint. Stored:
+/// the passed hop ends at root, whose answer is a member.
+fn argument_in_slot() -> Probe {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("slot", instance("slot", [("width", toy::sibling(&["w"]))])),
+            ("w", toy::cell_over([toy::constant(4)])),
+        ]),
+    );
+    Probe {
+        model: "A",
+        inputs: probed(vec![members, root, slot_reading_width()]),
+        solved: toy::below("root", &["slot", "u"]),
+        answer: 6,
+    }
+}
+
+/// A2: A one level deeper, slot and w being members of root/outer.
+/// Stored, as A is.
+fn argument_in_slot_one_level_deeper() -> Probe {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([("outer", toy::scope("outer.members"))]),
+    );
+    let outer = toy::members([
+        ("slot", instance("slot", [("width", toy::sibling(&["w"]))])),
+        ("w", toy::cell_over([toy::constant(4)])),
+    ]);
+    Probe {
+        model: "A2",
+        inputs: probed(vec![
+            members,
+            root,
+            toy::named("outer.members", outer),
+            slot_reading_width(),
+        ]),
+        solved: toy::below("root", &["outer", "slot", "u"]),
+        answer: 6,
+    }
+}
+
+/// B: a solve over root/w whose only constraint, root/slot/c = width - 3,
+/// reads w as slot's argument width. Stored: the passed hop ends at root,
+/// whose answer is a member.
+fn outer_solve_through_argument() -> Probe {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["w"], &[&["slot", "c"]])),
+            ("w", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("slot", instance("slot", [("width", toy::sibling(&["w"]))])),
+        ]),
+    );
+    let slot = toy::members([(
+        "c",
+        toy::cell_over([Binding::Passed(Ref::binding("width")), toy::constant(-3)]),
+    )]);
+    Probe {
+        model: "B",
+        inputs: probed(vec![members, root, toy::named("slot.members", slot)]),
+        solved: toy::member("w"),
+        answer: 3,
+    }
+}
+
+/// C (PRD 13.2 row 30): as B, the argument passed on two levels: root/outer
+/// binds a to w, its member inner binds b to its own a passed along, and
+/// inner/c = b - 3 is the solve's constraint. Stored: each passed hop ends
+/// at a declarer whose parent's answer is a member.
+fn argument_passed_on_two_levels() -> Probe {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            (
+                "solve",
+                solve_over("problem", &["w"], &[&["outer", "inner", "c"]]),
+            ),
+            ("w", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("outer", instance("outer", [("a", toy::sibling(&["w"]))])),
+        ]),
+    );
+    let outer = toy::members([(
+        "inner",
+        instance("inner", [("b", Binding::Passed(Ref::binding("a")))]),
+    )]);
+    let inner = toy::members([(
+        "c",
+        toy::cell_over([Binding::Passed(Ref::binding("b")), toy::constant(-3)]),
+    )]);
+    Probe {
+        model: "C",
+        inputs: probed(vec![
+            members,
+            root,
+            toy::named("outer.members", outer),
+            toy::named("inner.members", inner),
+        ]),
+        solved: toy::member("w"),
+        answer: 3,
+    }
+}
+
+#[test]
+fn a_solve_reading_instance_arguments_is_found_in_the_store_after_an_unrelated_edit() {
+    for probe in [
+        argument_in_slot(),
+        argument_in_slot_one_level_deeper(),
+        outer_solve_through_argument(),
+        argument_passed_on_two_levels(),
+    ] {
+        assert_eq!(
+            solve_runs_before_and_after_an_unrelated_edit(&probe),
+            [1, 1],
+            "{}: the argument is pinned by a member, so the solve is found in the store",
+            probe.model
+        );
+    }
+}
+
+/// The members of a scope whose own binding k is 4: a toy solve minimising
+/// u with u + k >= 10, k read through a passed-along binding.
+fn reading_k() -> toy::Members {
+    toy::members([
+        ("solve", solve_over("problem", &["u"], &[&["c"]])),
+        ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+        (
+            "c",
+            toy::cell_over([
+                toy::sibling(&["u"]),
+                Binding::Passed(Ref::binding("k")),
+                toy::constant(-10),
+            ]),
+        ),
+    ])
+}
+
+/// The root whose own declaration binds k to the input "k" = 4.
+fn binding_k(members: toy::Members) -> Vec<(InputKey, Input)> {
+    vec![
+        toy::root("root", instance("root", [("k", toy::input("k"))])),
+        toy::named("root.members", members),
+        toy::named("k", 4_i64),
+    ]
+}
+
+/// D: the root's own declaration binds k, read through a passed-along
+/// binding by the solve's constraint. Refused: the passed hop ends at a
+/// root's declaration, which no member's answer holds (src/recorder.rs
+/// `reads`, its `None` arm). The shape of reify-eval-instances'
+/// declarations.rs `member`, whose MEMBER_KINDS binding is passed down from
+/// the root's Input binding.
+fn binding_of_the_root() -> Probe {
+    Probe {
+        model: "D",
+        inputs: probed(binding_k(reading_k())),
+        solved: toy::member("u"),
+        answer: 6,
+    }
+}
+
+/// D2: D's k passed on through root/slot, which binds its own k to the
+/// root's passed along; the solve and its constraint are slot's. Refused
+/// as D: the second hop ends at the root's declaration.
+fn binding_of_the_root_passed_on() -> Probe {
+    let root = toy::members([(
+        "slot",
+        instance("slot", [("k", Binding::Passed(Ref::binding("k")))]),
+    )]);
+    let mut inputs = binding_k(root);
+    inputs.push(toy::named("slot.members", reading_k()));
+    Probe {
+        model: "D2",
+        inputs: probed(inputs),
+        solved: toy::below("root", &["slot", "u"]),
+        answer: 6,
+    }
+}
+
+/// E: the solve's constraint is a sub argument: root/slot binds limit to
+/// root/c = slot/u - 6, and slot's solve binds its constraint to limit
+/// passed along. Refused: the opener's own view read goes through a passed
+/// binding (src/task.rs `answer_read`).
+fn constraint_as_argument() -> Probe {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("slot", instance("slot", [("limit", toy::sibling(&["c"]))])),
+            (
+                "c",
+                toy::cell_over([toy::sibling(&["slot", "u"]), toy::constant(-6)]),
+            ),
+        ]),
+    );
+    let slot = toy::members([
+        (
+            "solve",
+            toy::solve(
+                toy::input("problem"),
+                [toy::sibling(&["u"])],
+                [Binding::Passed(Ref::binding("limit"))],
+            ),
+        ),
+        ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+    ]);
+    Probe {
+        model: "E",
+        inputs: probed(vec![members, root, toy::named("slot.members", slot)]),
+        solved: toy::below("root", &["slot", "u"]),
+        answer: 6,
+    }
+}
+
+/// F: the solve's unknown is a sub argument: root/slot binds x to root/x,
+/// solved by slot's solve, which binds its unknown to x passed along; its
+/// constraint slot/c = x - 6 reads x so too. Refused: the substitution
+/// names its place through a passed binding (`through_passed` of
+/// serve::view_read::open, refused in executor.rs `read_through_view`).
+fn unknown_as_argument() -> Probe {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("slot", instance("slot", [("x", toy::sibling(&["x"]))])),
+            ("x", toy::solved_int(toy::sibling(&["slot", "solve"]), 0)),
+        ]),
+    );
+    let slot = toy::members([
+        (
+            "solve",
+            toy::solve(
+                toy::input("problem"),
+                [Binding::Passed(Ref::binding("x"))],
+                [toy::sibling(&["c"])],
+            ),
+        ),
+        (
+            "c",
+            toy::cell_over([Binding::Passed(Ref::binding("x")), toy::constant(-6)]),
+        ),
+    ]);
+    Probe {
+        model: "F",
+        inputs: probed(vec![members, root, toy::named("slot.members", slot)]),
+        solved: toy::member("x"),
+        answer: 6,
+    }
+}
+
+#[test]
+fn a_solve_resting_on_a_binding_no_member_pins_runs_again() {
+    for probe in [
+        binding_of_the_root(),
+        binding_of_the_root_passed_on(),
+        constraint_as_argument(),
+        unknown_as_argument(),
+    ] {
+        assert_eq!(
+            solve_runs_before_and_after_an_unrelated_edit(&probe),
+            [1, 2],
+            "{}: the record is refused, so the solve runs again (rule 1)",
+            probe.model
+        );
+    }
+}
+
+/// The Solve body runs of one core after it answers the probe's solved
+/// path on its inputs, and again on them edited by an unrelated input;
+/// each answer is the probe's, as a fresh core's is.
+fn solve_runs_before_and_after_an_unrelated_edit(probe: &Probe) -> [u64; 2] {
+    let mut core = with_rested_on_kinds().build();
+    let unrelated = edited(&probe.inputs, [toy::named("unrelated", 1_i64)]);
+    [&probe.inputs, &unrelated].map(|inputs| {
+        let snapshot = core.snapshot(inputs.iter().cloned());
+        let answer = rendered(run_to_rest(&mut core, &snapshot, &[&probe.solved]));
+        assert_eq!(
+            answer,
+            fresh(with_rested_on_kinds, inputs, &[&probe.solved]),
+            "{}",
+            probe.model
+        );
+        assert_eq!(answer, [probe.answer.to_string()], "{}", probe.model);
+        core.counters().body_runs(Solve::ID)
+    })
+}
