@@ -33,7 +33,9 @@ pub(crate) struct Place<'a> {
 /// filed after the record of what its trials rested on, at the key of its
 /// first such read, and not at all where that cannot be recorded; a run
 /// that opened a view and never read through one is not filed. A result
-/// that depended on a substitution is not filed.
+/// that depended on a substitution is filed like any other (contract 6):
+/// the supposed contents it read are in its key, so a lookup finds it
+/// wherever what it reads has those contents.
 pub(crate) fn filed(
     finished: Finished,
     outcome: Outcome<Erased>,
@@ -58,9 +60,9 @@ pub(crate) fn filed(
         outcome: outcome.clone(),
         content,
     };
-    if !depended && !opened_view {
+    if !opened_view {
         store.file(chain, result);
-    } else if !depended && chain.has_read_through_view() {
+    } else if chain.has_read_through_view() {
         let rested_on =
             recording.finish(place.path, declaration.content(), place.limits, place.paths);
         if let Some(rested_on) = rested_on {

@@ -1362,14 +1362,14 @@ fn a_view_closes_once_its_body_drops_its_handle() {
     keeper.entered();
     assert_eq!(
         watch.live_boxes(),
-        0,
-        "the box the view's shape holds, which depended on x and is stored nowhere, \
-         went with the view before the opener's own section ran"
+        1,
+        "the box the view's shape holds, which depended on x, is held by the store, \
+         where a result under a view is filed like any other"
     );
     keeper.open();
     core.run();
     let answer = toy::the_answer(&core.take_events(), &request, &at);
     assert_eq!(toy::value_of::<i64>(answer), 8);
     core.drain();
-    assert_eq!(watch.live_boxes(), 0);
+    assert_eq!(watch.live_boxes(), 1, "the opener let its own box go");
 }
