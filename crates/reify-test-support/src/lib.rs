@@ -6,6 +6,7 @@
 
 pub mod adoption_ratchet;
 pub mod bare_scalar;
+pub mod bin_run;
 pub mod builders;
 pub mod ctor_conformance;
 pub mod ctor_conformance_debt;
@@ -50,6 +51,7 @@ pub mod workspace_sweep;
 // would turn a future same-named item in any other glob-exported module into an
 // E0659 ambiguity at every such use site. Their readers spell the module path.
 // - `adoption_ratchet`
+// - `bin_run`
 // - `ctor_conformance_debt`
 // - `design_files`
 // - `examples_corpus`

@@ -4,10 +4,12 @@
 //! real `reify` process re-derives the headers, and every result must
 //! byte-equal the committed file.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 
+use reify_test_support::bin_run::{describe, run_bin};
 use reify_test_support::examples_corpus::{discover_ri_files, relative_to};
 use reify_test_support::missing_paths_under;
 use reify_test_support::workspace_root::workspace_root;
@@ -17,7 +19,7 @@ use tempfile::tempdir;
 const CORPUS_ROOTS: &[&str] = &["examples", "prj", "designs"];
 
 /// Corpus files whose std header is hand-written, each with why the tool
-/// cannot reproduce it.
+/// refuses to write it.
 const HAND_HEADERS: &[(&str, &str)] = &[(
     "examples/material_appearance_library.ri",
     "the tool cannot attribute std.materials.appearance, whose types are reached only \
@@ -60,9 +62,7 @@ fn fix_imports_on_every_stripped_corpus_file_reproduces_its_committed_header() {
         corpus.len()
     );
 
-    let mut args: Vec<&std::ffi::OsStr> = vec!["fix".as_ref(), "--imports".as_ref()];
-    args.extend(copies.iter().map(|copy| copy.as_os_str()));
-    let output = run_reify(&args);
+    let output = fix_imports(copies.iter().map(|copy| copy.as_os_str()));
     assert!(
         output.status.success(),
         "`reify fix --imports` over the stripped corpus must succeed:\n{}",
@@ -98,15 +98,22 @@ fn hand_header_exclusions_exist_and_are_still_needed() {
 
     for (rel, reason) in HAND_HEADERS {
         let committed = fs::read_to_string(root.join(rel)).expect("read the hand-header file");
-        let scratch = tempdir().expect("tempdir");
-        let copy = write_copy(scratch.path(), rel, &strip_std_runs(&committed));
-        let output = run_reify(&["fix".as_ref(), "--imports".as_ref(), copy.as_os_str()]);
-        let fixed = fs::read_to_string(&copy).expect("read the fixed copy");
+        let stripped = strip_std_runs(&committed);
         assert_ne!(
-            fixed,
-            committed,
-            "HAND_HEADERS entry '{rel}' is stale: `reify fix --imports` now reproduces its \
-             header (reason was: {reason}). Delete the entry.\n{}",
+            stripped, committed,
+            "HAND_HEADERS entry '{rel}' carries no `import std.*` run to strip"
+        );
+        let scratch = tempdir().expect("tempdir");
+        let copy = write_copy(scratch.path(), rel, &stripped);
+        let output = fix_imports([copy.as_os_str()]);
+        let fixed = fs::read_to_string(&copy).expect("read the fixed copy");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("not writing") && fixed == stripped,
+            "HAND_HEADERS entry '{rel}' no longer matches its reason ({reason}): \
+             `reify fix --imports` on the stripped file was expected to refuse it, \
+             leaving it unwritten. Re-examine the reason; if the tool now writes the \
+             committed header, delete the entry.\n{}",
             describe(&output)
         );
     }
@@ -209,21 +216,8 @@ fn line_diff(committed: &str, fixed: &str) -> String {
     diff.join("\n")
 }
 
-fn run_reify(args: &[&std::ffi::OsStr]) -> Output {
-    Command::new(reify_test_support::test_package::bin_exe("reify"))
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("failed to execute reify binary")
-}
-
-fn describe(output: &Output) -> String {
-    format!(
-        "status {:?}\nstdout: {}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+/// One `reify fix --imports` process over `files`.
+fn fix_imports<'a>(files: impl IntoIterator<Item = &'a OsStr>) -> Output {
+    let flags = ["fix", "--imports"].map(OsStr::new);
+    run_bin("reify", flags.into_iter().chain(files))
 }
