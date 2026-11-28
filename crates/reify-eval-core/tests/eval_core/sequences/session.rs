@@ -455,10 +455,14 @@ impl Session {
     /// more paths resolved than its budget allows, and, for the first
     /// request on its snapshot, whose resolutions no other request shares,
     /// always then. What the demand needs is what a fresh reference
-    /// resolves answering it. A call may run on once nothing waits on it,
-    /// so what it reaches then may be charged to no request: the demand
-    /// needs at least what is surely charged, and which of the rest are
-    /// charged depends on the order of the core's work.
+    /// resolves answering it, give or take its trials: a solve found in the
+    /// store resolves only the view that checks what its trials rested on,
+    /// and one whose check misses resolves that view and then its trials,
+    /// so the trials' resolutions are not surely charged and may be charged
+    /// once more. A call may run on once nothing waits on it, so what it
+    /// reaches then may be charged to no request: the demand needs at
+    /// least what is surely charged, and which of the rest are charged
+    /// depends on the order of the core's work.
     fn within_budget(&mut self, at: usize, request: RequestId) -> Result<(), Mismatch> {
         let opened = &self.requests[&request];
         let Some(budget) = opened.budget else {
@@ -474,9 +478,10 @@ impl Session {
             })?;
         }
         let count = |count: usize| u64::try_from(count).expect("a count fits u64");
-        let needed = count(fresh.paths_resolved());
+        let in_trials: usize = fresh.every_trial().map(Trial::paths_resolved).sum();
+        let needed = count(fresh.paths_resolved() + in_trials);
         let demanded: Vec<ModelPath> = opened.demanded.values().cloned().collect();
-        let least = count(surely_charged(&fresh, &demanded));
+        let least = count(surely_charged(&fresh, &demanded).saturating_sub(in_trials));
         let allowed = match (opened.first_on_snapshot, ended) {
             (_, true) => budget < needed,
             (true, false) => budget >= least,
@@ -916,9 +921,12 @@ mod tests {
         assert!(reach.count(Shape::BlockedBy) > 0, "{reach:?}");
     }
 
-    /// The snapshot resolves r and r/s, and each of the two trials r, r/k
-    /// and the supposed r/n: eight paths, which a budget of seven cannot
-    /// hold and one of eight does.
+    /// On a cold store the snapshot resolves r and r/s, and each of the two
+    /// trials r, r/k and the supposed r/n: eight paths, which a budget of
+    /// seven cannot hold and one of eight does. Found in the store after an
+    /// unrelated edit, the solve resolves r and r/s, and r in the view that
+    /// checks what its trials rested on: three paths, which a budget of
+    /// three holds, though a fresh reference resolves eight.
     #[test]
     fn a_budgeted_request_for_a_solve_is_judged_with_the_trials_resolutions() {
         let k = cell([declarer([step("n")]), input("minus")]);
@@ -930,6 +938,24 @@ mod tests {
             let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
             assert_eq!(reach.count(shape), 1, "budget {budget}: {reach:?}");
         }
+        let case = Case {
+            inputs: one_unknown_solve(k),
+            events: vec![
+                evaluate(vec![r(&["s"])], None),
+                HostEvent::Edit {
+                    from: 0,
+                    changes: vec![(named("unrelated"), Some(int(1)))],
+                },
+                HostEvent::Evaluate {
+                    on: 1,
+                    paths: vec![r(&["s"])],
+                    budget: Some(3),
+                    then: Then::End,
+                },
+            ],
+        };
+        let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        assert_eq!(reach.count(Shape::AnsweredWithinBudget), 1, "{reach:?}");
     }
 
     #[test]

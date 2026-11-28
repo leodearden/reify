@@ -26,40 +26,43 @@ pub(crate) enum Target {
 /// input, a constant or a place. An unset binding names nothing; a
 /// snapshot input or a constant declares no children, so steps below one
 /// name nothing; a binding relative to the declarer names nothing on a
-/// root, which has no declarer.
+/// root, which has no declarer. With the place comes each declarer whose
+/// declaration a passed binding was read through, in order.
 pub(crate) fn target<'a>(
     reader: PathId,
     declaration: &'a Declaration,
     r: &'a Ref,
     paths: &mut PathTable,
     index: &'a Index,
-) -> Target {
+) -> (Target, Vec<PathId>) {
     let (mut node, mut declaration, mut name) = (reader, declaration, r.binding_name());
     let mut steps = r.steps().to_vec();
+    let mut through = Vec::new();
     loop {
         let declarer = paths.parent(node).map(|(declarer, _)| declarer);
-        match (declaration.binding(name), declarer) {
-            (Some(Binding::Input(key)), _) if steps.is_empty() => {
-                return Target::Input(key.clone());
-            }
+        let place = match (declaration.binding(name), declarer) {
+            (Some(Binding::Input(key)), _) if steps.is_empty() => Target::Input(key.clone()),
             (Some(Binding::Constant(constant)), _) if steps.is_empty() => {
-                return Target::Constant(constant.clone());
+                Target::Constant(constant.clone())
             }
             (None | Some(Binding::Input(_) | Binding::Constant(_)), _)
-            | (Some(Binding::Declarer(_) | Binding::Passed(_)), None) => return Target::Absent,
+            | (Some(Binding::Declarer(_) | Binding::Passed(_)), None) => Target::Absent,
             (Some(Binding::Declarer(place)), Some(declarer)) => {
                 let below = place.iter().chain(&steps);
-                return Target::Node(below.fold(declarer, |at, step| paths.child(at, step)));
+                Target::Node(below.fold(declarer, |at, step| paths.child(at, step)))
             }
             (Some(Binding::Passed(passed)), Some(declarer)) => {
+                through.push(declarer);
                 declaration = index
                     .declaration(declarer)
                     .expect("a declarer's answer or its run's first child filed its declaration");
                 steps = passed.steps().iter().chain(&steps).cloned().collect();
                 name = passed.binding_name();
                 node = declarer;
+                continue;
             }
-        }
+        };
+        return (place, through);
     }
 }
 

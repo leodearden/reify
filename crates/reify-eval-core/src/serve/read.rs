@@ -14,6 +14,7 @@ use crate::path_table::{PathId, PathTable};
 use crate::record::Reading;
 use crate::reference::Ref;
 use crate::resolve::{Target, target};
+use crate::rested_on::Read;
 use crate::serve::child;
 use crate::wanted::Wanted;
 
@@ -49,29 +50,33 @@ fn serve_ref(
     index: &Index,
     reading: &mut Reading,
 ) {
-    settle(target(reader, declaration, r, paths, index), reading, index);
+    let (place, through) = target(reader, declaration, r, paths, index);
+    settle(place, through, reading, index);
 }
 
-/// Settles what `place` holds in `index` where it is known: an input, a
-/// constant and nothing never depend on a substitution. A node not yet
-/// answered there is awaited.
-pub(crate) fn settle(place: Target, reading: &mut Reading, index: &Index) {
+/// Settles what `place`, reached through the declarers `through`, holds in
+/// `index` where it is known: an input, a constant and nothing never
+/// depend on a substitution. A node not yet answered there is awaited.
+pub(crate) fn settle(place: Target, through: Vec<PathId>, reading: &mut Reading, index: &Index) {
     match place {
-        Target::Absent => absent(reading),
-        Target::Input(key) => match index.input(&key) {
-            Some(input) => reading.settled(input.outcome(), Content::of_input(input), false),
-            None => absent(reading),
-        },
+        Target::Absent => reading.settled(Outcome::Absent, Content::absent(), false, None, through),
+        Target::Input(key) => {
+            let (outcome, content) = match index.input(&key) {
+                Some(input) => (input.outcome(), Content::of_input(input)),
+                None => (Outcome::Absent, Content::absent()),
+            };
+            reading.settled(outcome, content, false, Some(Read::Input(key)), through);
+        }
         Target::Constant(constant) => {
-            reading.settled(constant.outcome(), Content::of_input(&constant), false);
+            let content = Content::of_input(&constant);
+            reading.settled(constant.outcome(), content, false, None, through);
         }
         Target::Node(node) => match index.entry(node) {
-            Some(entry) => reading.settled(entry.outcome.clone(), entry.content, entry.depended),
-            None => reading.awaits(node),
+            Some(entry) => {
+                let (outcome, read) = (entry.outcome.clone(), Some(Read::Node(node)));
+                reading.settled(outcome, entry.content, entry.depended, read, through);
+            }
+            None => reading.awaits(node, through),
         },
     }
-}
-
-fn absent(reading: &mut Reading) {
-    reading.settled(Outcome::Absent, Content::absent(), false);
 }

@@ -639,7 +639,10 @@ fn results_under_a_view_are_stored_only_when_they_did_not_depend() {
         (1, 2)
     );
 
-    let edited = inputs.into_iter().chain([toy::named("unrelated", 1_i64)]);
+    let more_candidates = [1, 2, 3].map(|u| vec![Part::Int(u)]);
+    let edited = inputs
+        .into_iter()
+        .chain([toy::named("problem", toy::problem(more_candidates, 2))]);
     let snapshot = core.snapshot(edited);
     toy::answer_alone(&mut core, &snapshot, &solve);
     let counters = core.counters();

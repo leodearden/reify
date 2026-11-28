@@ -12,6 +12,7 @@ use crate::declared_children::{Conflict, DeclaredChildren};
 use crate::index::Index;
 use crate::path_table::{PathId, PathTable};
 use crate::record::Reading;
+use crate::rested_on::Read;
 use crate::step::Step;
 
 /// Serves the child `declaration` at `step` below `reader`, whose run has
@@ -29,7 +30,10 @@ pub(crate) fn serve(
     reading.declare(step, declaration)?;
     let child = paths.child(reader, step);
     match index.entry(child) {
-        Some(entry) => reading.settled(entry.outcome.clone(), entry.content, entry.depended),
+        Some(entry) => {
+            let (outcome, read) = (entry.outcome.clone(), Some(Read::Node(child)));
+            reading.settled(outcome, entry.content, entry.depended, read, Vec::new());
+        }
         None => reading.awaits_child(child, Arc::clone(declaration)),
     }
     Ok(())

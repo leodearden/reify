@@ -29,10 +29,18 @@ pub(crate) struct Opener<'a> {
 }
 
 impl Opener<'_> {
-    /// The place `r` names when the opener reads it.
-    fn target(&self, r: &Ref, paths: &mut PathTable) -> Target {
+    /// The place `r` names when the opener reads it, and the declarers a
+    /// passed binding was read through on the way.
+    fn target(&self, r: &Ref, paths: &mut PathTable) -> (Target, Vec<PathId>) {
         target(self.path, self.declaration, r, paths, self.index)
     }
+}
+
+/// What a view supposes: the outcome at each place, and whether a ref of
+/// its substitution named its place through a passed binding.
+pub(crate) struct Opened {
+    pub supposed: BTreeMap<PathId, Supposed>,
+    pub through_passed: bool,
 }
 
 /// The outcome supposed at each place `substitution` names, read by
@@ -43,13 +51,15 @@ pub(crate) fn open(
     opener: &Opener<'_>,
     substitution: &Substitution,
     paths: &mut PathTable,
-) -> Result<BTreeMap<PathId, Supposed>, Failure> {
+) -> Result<Opened, Failure> {
     let mut supposed = BTreeMap::new();
+    let mut through_passed = false;
     for (r, outcome) in substitution.items() {
         let not_supposable = || Failure::NotSupposable { at: r.clone() };
-        let Target::Node(place) = opener.target(r, paths) else {
+        let (Target::Node(place), through) = opener.target(r, paths) else {
             return Err(not_supposable());
         };
+        through_passed |= !through.is_empty();
         if supposed.contains_key(&place) {
             return Err(not_supposable());
         }
@@ -67,7 +77,10 @@ pub(crate) fn open(
             },
         );
     }
-    Ok(supposed)
+    Ok(Opened {
+        supposed,
+        through_passed,
+    })
 }
 
 /// The reading of `wanted` through the view `view`, which supposes
@@ -85,7 +98,8 @@ pub(crate) fn serve(
         let Wanted::Ref(r) = item else {
             unreachable!("a read through a view names a place, and declares no child")
         };
-        read::settle(opener.target(r, paths), &mut reading, view_index);
+        let (place, through) = opener.target(r, paths);
+        read::settle(place, through, &mut reading, view_index);
     }
     reading
 }
