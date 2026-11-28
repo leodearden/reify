@@ -61,7 +61,6 @@ import std.units
 // min_feature_size = 2.0mm: thin subjects at t ≈ 1mm violate (t < 2mm).
 // No max_overhang_angle / draft_angle → only thickness arm fires (no overhang
 // or draft noise in this example).
-
 structure def CNCMilling : Subtracting {
     param duration          : Time   = 45min
     param cost              : Money  = 80USD

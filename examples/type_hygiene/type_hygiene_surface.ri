@@ -19,7 +19,6 @@
 
 import std.materials.mechanical
 import std.si_units
-import std.units
 
 // ── §10 row 11 (η): trait with a tensor-typed defaulted member ───────────────
 //
