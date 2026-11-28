@@ -356,3 +356,111 @@ fn assigning_purpose_in_a_subs_braces_no_longer_parses() {
         "structure def S {\n  sub b : Bracket { purpose = 5mm }\n}\n",
     );
 }
+
+// ── Corpus conformance: `test/corpus/purpose_application.txt` ──────────────
+//
+// The reader is a verbatim copy of the one in `sketch_grammar_tests.rs`, kept
+// faithful so the copies can be diffed and folded into one shared helper.
+
+/// One `tree-sitter test` corpus case: name, source, expected S-expression.
+struct CorpusCase {
+    name: String,
+    source: String,
+    expected_sexp: String,
+}
+
+/// True when `line` is a corpus rule line — three or more repetitions of `c`
+/// and nothing else.
+fn is_rule_line(line: &str, c: char) -> bool {
+    let t = line.trim_end();
+    t.len() >= 3 && t.chars().all(|ch| ch == c)
+}
+
+/// True when a `=` header block starts at `i` (`===` / name / `===`).
+fn is_header_start(lines: &[&str], i: usize) -> bool {
+    is_rule_line(lines[i], '=') && i + 2 < lines.len() && is_rule_line(lines[i + 2], '=')
+}
+
+/// Parse the `tree-sitter test` corpus format into cases, asserting on
+/// anything malformed rather than skipping it. Leading `;` comment lines
+/// before the first header are ignored, as `tree-sitter test` ignores them.
+fn parse_corpus(text: &str) -> Vec<CorpusCase> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut cases = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !is_header_start(&lines, i) {
+            i += 1;
+            continue;
+        }
+        let name = lines[i + 1].trim().to_string();
+        let mut j = i + 3;
+        let mut source = String::new();
+        while j < lines.len() && !is_rule_line(lines[j], '-') {
+            source.push_str(lines[j]);
+            source.push('\n');
+            j += 1;
+        }
+        assert!(
+            j < lines.len(),
+            "corpus case `{name}` has no `---` divider between source and \
+             expected S-expression"
+        );
+        j += 1; // consume the `---` divider
+        let mut expected_sexp = String::new();
+        while j < lines.len() && !is_header_start(&lines, j) {
+            expected_sexp.push_str(lines[j]);
+            expected_sexp.push('\n');
+            j += 1;
+        }
+        assert!(
+            !source.trim().is_empty(),
+            "corpus case `{name}` has an empty source block"
+        );
+        assert!(
+            !expected_sexp.trim().is_empty(),
+            "corpus case `{name}` has an empty expected S-expression block"
+        );
+        cases.push(CorpusCase {
+            name,
+            source,
+            expected_sexp,
+        });
+        i = j;
+    }
+    cases
+}
+
+/// Collapse all whitespace runs to single spaces so a multi-line corpus
+/// S-expression compares equal to `Node::to_sexp()`'s single-line form.
+fn normalize_sexp(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn corpus_cases_match_the_live_parser() {
+    const CORPUS: &str = include_str!("../test/corpus/purpose_application.txt");
+    let cases = parse_corpus(CORPUS);
+    assert_eq!(
+        cases.len(),
+        4,
+        "expected 4 corpus cases in test/corpus/purpose_application.txt \
+         (structure body with a guard, a sub's braces, a purpose body, a \
+         trait body), got {}: {:?}",
+        cases.len(),
+        cases.iter().map(|c| &c.name).collect::<Vec<_>>()
+    );
+
+    for case in &cases {
+        let label = format!("corpus case `{}`", case.name);
+        assert_parses_clean(&label, &case.source);
+        let actual = normalize_sexp(&parse(&case.source).root_node().to_sexp());
+        let expected = normalize_sexp(&case.expected_sexp);
+        assert_eq!(
+            actual, expected,
+            "{label}: the corpus S-expression has drifted from the live parser.\n\
+             expected (from the corpus file):\n{expected}\n\
+             actual (from the grammar):\n{actual}"
+        );
+    }
+}

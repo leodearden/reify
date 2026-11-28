@@ -1,6 +1,6 @@
 ; ── Task 10637 (instances-on-the-core γ₁): the member line `purpose Name(args)` ──
-; Supplementary: no gate runs this corpus. The contract lives in
-; tests/purpose_application_grammar_tests.rs.
+; tests/purpose_application_grammar_tests.rs checks every case against the
+; live parser (corpus_cases_match_the_live_parser).
 
 ================================================================================
 Purpose application in a structure body, with a guard
