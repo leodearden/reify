@@ -1913,6 +1913,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_call_stops_at_the_child_asked_before_it_ran_and_runs_again_for_its_value() {
+        let calls = calls_value([
+            site(&[1], false, 1, cell([])),
+            site(&[2], false, 2, cell([])),
+        ]);
+        let design = call_r(over_a_and_b(), calls, &[("a", 2), ("b", 3)]);
+        let p = at("r", &["p"]);
+        let mut reference = Reference::new(design.clone());
+        assert_eq!(
+            reference.answer(&p_child(call_step(&[1], None))),
+            int_of(ToyKind::Cell, 6)
+        );
+        assert_eq!(
+            reference.paths_resolved(),
+            3,
+            "r, r/p and the child; not r/p/[2], as the call stops once it has declared the child"
+        );
+        assert_eq!(reference.answer(&p), answer(&design, &p));
+        assert_eq!(
+            reference.paths_resolved(),
+            4,
+            "the call's second run adds only r/p/[2]"
+        );
+    }
+
     /// A site [1] declaring `callee`, its argument bound at "given", which
     /// the cell reads nowhere.
     fn given(callee: Decl) -> Site {

@@ -228,12 +228,12 @@ mod tests {
     }
 
     #[test]
-    fn what_a_call_reads_before_its_demanded_child_is_charged_and_its_later_child_is_not() {
+    fn a_call_stops_at_its_demanded_child_and_what_it_read_before_is_charged() {
         let child = at([step("m0"), call_step(&[1], None)]);
         assert_eq!(
             charged(&[child]),
-            (5, 4),
-            "r, m0, m1 and the child; not the second child"
+            (4, 4),
+            "r, m0, m1 and the child; the second child is never resolved"
         );
     }
 
@@ -243,8 +243,8 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_reading_a_child_of_a_call_that_runs_on_is_not_charged_with_the_later_child() {
-        assert_eq!(charged(&[at([step("m3")])]), (6, 5));
+    fn a_cell_reading_a_child_of_a_call_is_charged_with_the_call_up_to_that_child() {
+        assert_eq!(charged(&[at([step("m3")])]), (5, 5));
     }
 
     /// Root scope "r": the solve "s" of the int unknown "n", whose one
@@ -273,19 +273,19 @@ mod tests {
     }
 
     #[test]
-    fn a_call_in_a_trial_that_runs_on_is_not_charged_with_its_later_child() {
+    fn a_call_in_a_trial_stops_at_the_child_read_and_is_charged_up_to_it() {
         let s = at([step("s")]);
         let mut reference = Reference::new(solve_over_a_call_s_child());
         reference.answer(&s).expect("the design is valid");
         assert_eq!(
             (reference.paths_resolved(), surely_charged(&reference, &[s])),
-            (7, 6),
-            "r and s; in the trial r, c, n, the child read and not the second child"
+            (6, 6),
+            "r and s; in the trial r, c, n and the child read; the second child is never resolved"
         );
     }
 
     #[test]
-    fn a_demanded_child_declared_last_leaves_the_call_nothing_to_run_on() {
+    fn a_call_whose_demanded_child_is_declared_last_is_charged_with_every_child() {
         let second = at([step("m0"), call_step(&[2], None)]);
         assert_eq!(charged(&[second]), (5, 5));
     }
