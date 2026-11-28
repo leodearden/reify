@@ -1,7 +1,8 @@
 //! Integration-test harness for the declared surface of shipped std modules: each
-//! member loads one of them (`std.ports` and its mechanical/electrical/thermal/fluid
-//! submodules, `std.io`, `std.stock`, the standard joint library, the `std.prelude`
-//! facade) and pins what it declares.
+//! member loads one or more of them (`std.ports` and its mechanical/electrical/
+//! thermal/fluid submodules, `std.io`, `std.stock`, `std.tolerancing`,
+//! `std.structural.physical`, the standard joint library, the `std.prelude` facade)
+//! and pins what it declares.
 //!
 //! Split out of `harness_modules_ports` by task #9503, when that unit crossed the
 //! advisory warn line of `tests/infra/test_harness_kloc_cap.sh`. The layout contract

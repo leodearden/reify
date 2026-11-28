@@ -1,13 +1,15 @@
-//! The stdlib `let`s that code outside the stdlib reads are declared `pub`.
+//! Pins the rows of the #10789 census, the class behind esc-10643-4: each
+//! stdlib `let` that census found read from outside the stdlib is declared
+//! `pub`.
 //!
 //! D13 item 14 of `docs/prds/instances-on-the-core.md` makes a read of a
 //! non-`pub` `let` from another definition's text a compile error, so each row
-//! below names one file outside the stdlib whose read of the `let` relies on
-//! its `pub`. The rows were found by a compiler rename census (introduced by
-//! #10789, the class behind esc-10643-4): every other stdlib `let` is read only
-//! inside its own definition.
+//! names one file outside the stdlib whose read relies on the `let`'s `pub`.
+//! The table is the census as taken, not a corpus-wide guard: a read added
+//! later is reported by the D13 item 14 rule itself, which #10643 brings in.
 
 use reify_compiler::{CompiledModule, DefaultKind, ValueCellKind, Visibility, stdlib_loader};
+use reify_test_support::workspace_root::workspace_root;
 
 struct LetReadOutside {
     module: &'static str,
@@ -18,7 +20,7 @@ struct LetReadOutside {
 
 const STD_TOLERANCING_SURFACE: &str = "examples/tolerancing/std_tolerancing_surface.ri";
 
-const LETS_READ_OUTSIDE_THE_STDLIB: [LetReadOutside; 7] = [
+const CENSUS_LETS_READ_OUTSIDE_THE_STDLIB: [LetReadOutside; 7] = [
     LetReadOutside {
         module: "std.io",
         definition: "Costed",
@@ -35,6 +37,8 @@ const LETS_READ_OUTSIDE_THE_STDLIB: [LetReadOutside; 7] = [
         module: "std.ports.mechanical",
         definition: "ThreadSpec",
         let_name: "tap_drill",
+        // At census time this fixture lacked `import std.ports.mechanical`, so the
+        // census reached its read on a copy with the import added.
         reader: "docs/prds/v0_6/fixtures/thread_spec_ctor_derived_lets.ri",
     },
     LetReadOutside {
@@ -112,6 +116,12 @@ fn failure(row: &LetReadOutside) -> Option<String> {
         "{}.{}.{} (read by {})",
         row.module, row.definition, row.let_name, row.reader
     );
+    if !workspace_root().join(row.reader).is_file() {
+        return Some(format!(
+            "{subject}: the reader file does not exist; point the row at the file that now \
+             holds the read"
+        ));
+    }
     match declared_pub(row) {
         Ok(true) => None,
         Ok(false) => Some(format!(
@@ -123,8 +133,8 @@ fn failure(row: &LetReadOutside) -> Option<String> {
 }
 
 #[test]
-fn every_stdlib_let_read_outside_the_stdlib_is_pub() {
-    let failures: Vec<String> = LETS_READ_OUTSIDE_THE_STDLIB
+fn each_census_let_read_outside_the_stdlib_is_pub() {
+    let failures: Vec<String> = CENSUS_LETS_READ_OUTSIDE_THE_STDLIB
         .iter()
         .filter_map(failure)
         .collect();
