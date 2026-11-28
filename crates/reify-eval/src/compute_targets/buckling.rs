@@ -92,8 +92,9 @@ use reify_solver_elastic::{
     resample_multi_nodal_to_grid, solve_buckling_kernel, solve_buckling_kernel_p2, tet_volume_p1,
 };
 
-use super::fea_loads::{load_items, point_load_force};
-use super::stdlib_inputs::{DecodeStdlibInput, InputDecodeError, read_positional};
+use super::stdlib_inputs::{
+    DecodeStdlibInput, InputDecodeError, LoadSpec, decode_loads, read_positional,
+};
 use crate::arg_acceptance::length_spec;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 
@@ -690,20 +691,16 @@ fn read_buckling_inputs(value_inputs: &[Value]) -> Result<BucklingInputs, InputD
     })
 }
 
-/// Sum the `force` of every `PointLoad` in the `loads` list, read by
-/// `fea_loads`; other load kinds do not contribute. Falls back to 1.0 N when
-/// the total is zero.
+/// Sum the `force` of every `PointLoad` the `loads` list decodes to; other
+/// load kinds do not contribute. Falls back to 1.0 N when the total is zero.
 fn total_point_load(val: &Value) -> Result<f64, InputDecodeError> {
-    let mut total = 0.0f64;
-    for item in load_items(val)? {
-        if let Value::StructureInstance(data) = item
-            && data.type_name == "PointLoad"
-            && let Some(force) =
-                point_load_force(data).map_err(|r| InputDecodeError::refused("PointLoad", r))?
-        {
-            total += force;
-        }
-    }
+    let total: f64 = decode_loads(val)?
+        .iter()
+        .map(|load| match load {
+            LoadSpec::Point(point) => point.force,
+            LoadSpec::Pressure(_) | LoadSpec::Gravity(_) => 0.0,
+        })
+        .sum();
     // Guard: fall back to 1.0 N when no load magnitude was extracted.
     //
     // This is intentionally chosen as a non-zero sentinel, NOT an arbitrary
