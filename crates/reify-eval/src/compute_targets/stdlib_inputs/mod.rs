@@ -22,6 +22,8 @@ mod target;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub(crate) use target::{Target, decode_optional_target, decode_target};
+
 /// A stdlib structure (or trait) a trampoline decodes from one input `Value`.
 pub(crate) trait DecodeStdlibInput: Sized {
     /// The name every path the decoder emits starts with: the trait name for

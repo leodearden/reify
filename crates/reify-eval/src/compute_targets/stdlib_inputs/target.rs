@@ -1,3 +1,99 @@
+//! The decode of a typed FEA load or support target: a `Selector` position
+//! (`FixedSupport.target`, `PressureLoad.face`), or the face-handle list the
+//! build resolves such a selector to (the task-4092 realized-mesh seam).
+//!
+//! The read is kernel-less: the trampoline sees the `Value::Selector` the
+//! named-leaf ctor minted, never a live kernel. Bmig2-consume (#5313, PRD
+//! `docs/prds/v0_6/fea-load-support-selector-migration.md` D9) replaces the
+//! name read with real selector → FE node-set resolution.
+
+use std::fmt;
+
+use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorNode, SelectorValue};
+use reify_ir::{GeometryHandleId, StructureInstanceData, Value};
+
+use super::{DecodeFailure, InputDecodeError, required_value};
+
+/// What a load or support target names.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Target {
+    /// The single `Named` leaf of a selector of any kind: `face(body, "root")`
+    /// is `Named("root")`.
+    Named(String),
+    /// The kernel handles the build resolved the selector to.
+    Resolved(Vec<GeometryHandleId>),
+    /// A selector no kernel-less read can name (a predicate or a composed
+    /// selector), shown for diagnostics.
+    Unreadable(String),
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Target::Named(name) => write!(f, "{name:?}"),
+            Target::Resolved(handles) => {
+                write!(f, "{} resolved handle(s) {handles:?}", handles.len())
+            }
+            Target::Unreadable(selector) => f.write_str(selector),
+        }
+    }
+}
+
+/// The target at the required field `field` of `data`, part of `input`:
+/// absent or `none` is `Missing`, `Undef` is `Unresolved`, and any value that
+/// is neither a selector nor a handle list, a bare `String` included (D8), is
+/// a `WrongShape`.
+pub(crate) fn decode_target(
+    data: &StructureInstanceData,
+    input: &'static str,
+    field: &'static str,
+) -> Result<Target, InputDecodeError> {
+    match required_value(data, input, field)? {
+        Value::Selector(SelectorValue {
+            node:
+                SelectorNode::Leaf {
+                    query: LeafQuery::Named(name),
+                    ..
+                },
+            ..
+        }) => Ok(Target::Named(name.clone())),
+        Value::Selector(selector) => Ok(Target::Unreadable(format!("{selector:?}"))),
+        Value::List(items) => Ok(Target::Resolved(
+            items.iter().filter_map(kernel_handle).collect(),
+        )),
+        Value::Undef => Err(InputDecodeError::new(
+            input,
+            Some(field),
+            DecodeFailure::Unresolved,
+        )),
+        other => Err(InputDecodeError::wrong_shape(
+            input,
+            Some(field),
+            "Selector",
+            format!("{other:?}"),
+        )),
+    }
+}
+
+/// [`decode_target`] for an `Option`-typed position: absent or `none` is no
+/// target.
+pub(crate) fn decode_optional_target(
+    data: &StructureInstanceData,
+    input: &'static str,
+    field: &'static str,
+) -> Result<Option<Target>, InputDecodeError> {
+    match data.fields.get(field) {
+        None | Some(Value::Option(None)) => Ok(None),
+        Some(_) => decode_target(data, input, field).map(Some),
+    }
+}
+
+/// The live kernel handle of a realized `Value::GeometryHandle`; `None` for
+/// any other value or an unrealized handle.
+fn kernel_handle(value: &Value) -> Option<GeometryHandleId> {
+    GeometryHandleRef::from_geometry_handle(value)?.kernel_handle
+}
+
 #[cfg(test)]
 mod tests {
     use reify_core::ty::SelectorKind;

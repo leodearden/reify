@@ -50,11 +50,11 @@ use crate::arg_acceptance::{
     angle_spec, dimensionless_spec, force_spec, frequency_spec, impulse_spec, length_spec,
     time_spec,
 };
-use crate::compute_targets::bc_resolve::named_leaf_target;
 use crate::compute_targets::result_topology::carried_topology_from_result;
 use crate::compute_targets::stdlib_inputs::{
-    DecodeFailure, DecodeStdlibInput, InputDecodeError, positional, read_list, read_positional,
-    read_vec3, required_field, required_field_or_bare, required_value, structure_fields,
+    DecodeFailure, DecodeStdlibInput, InputDecodeError, Target, decode_target, positional,
+    read_list, read_positional, read_vec3, required_field, required_field_or_bare,
+    required_value, structure_fields,
 };
 use crate::topology_selectors::{nodes_for_faces, resolve_against_carried_topology};
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
@@ -4572,7 +4572,7 @@ fn face_realization(kind: DeclaredSupport, target: &str, company: &FaceCompany) 
 /// Collect the `(declared kind, target face name)` pairs from the options'
 /// `boundary_conditions` list. The face name is the `Named` leaf of the typed
 /// `target` selector (`face(beam, "x_min")` → `"x_min"`), read by
-/// [`named_leaf_target`]. Non-StructureInstance entries and entries without a
+/// [`decode_target`]. Non-StructureInstance entries and entries without a
 /// target are skipped. An entry whose target is not a Named-leaf selector — a
 /// predicate or composed selector the kind-agnostic `Selector` field admits
 /// (`faces(beam)`, a union), or a bare `Value::String` (D8) — is skipped with a
@@ -4600,7 +4600,7 @@ fn support_targets(options: &Value) -> Vec<(DeclaredSupport, String)> {
             let Some(target_val) = support.fields.get("target") else {
                 continue;
             };
-            let Some(target) = named_leaf_target(target_val) else {
+            let Ok(Target::Named(target)) = decode_target(support, "Support", "target") else {
                 tracing::warn!(
                     support = %support.type_name,
                     target = ?target_val,
@@ -4615,7 +4615,7 @@ fn support_targets(options: &Value) -> Vec<(DeclaredSupport, String)> {
             } else {
                 DeclaredSupport::Fixed
             };
-            targets.push((kind, target.to_owned()));
+            targets.push((kind, target));
         }
     }
     targets

@@ -226,15 +226,14 @@ use super::shell_solve::{
     resolve_extraction_failure,
 };
 
-use super::bc_resolve;
 // Task 2929: FEA diagnostic mapping glue.
 use super::fea_diagnostics::fea_diagnostic_to_core;
 use super::fea_loads::{
     gravity_magnitude, load_items, material_density, point_load_force, pressure_load_magnitude,
 };
 use super::stdlib_inputs::{
-    ComponentRead, DecodeFailure, DecodeStdlibInput, InputDecodeError, read_component,
-    read_positional, required_field,
+    ComponentRead, DecodeFailure, DecodeStdlibInput, InputDecodeError, Target,
+    decode_optional_target, decode_target, read_component, read_positional, required_field,
 };
 use crate::arg_acceptance::{dimensionless_spec, length_spec, pressure_spec};
 use reify_solver_elastic::{
@@ -370,16 +369,16 @@ const SYNTHETIC_CLAMP_FACE: &str = "root";
 ///
 /// A name read, NOT topology selector resolution: the kernel-less trampoline
 /// receives the target as the `Value::Selector` the named-leaf ctor minted,
-/// and [`bc_resolve::named_leaf_target`] reads its name. A bare
+/// and [`decode_target`] reads its name. A bare
 /// `Value::String` is never a target (D8). Interim name read; Bmig2-consume
 /// (#5313, PRD D9) replaces it with node-set resolution.
 fn any_support_targets(supports: &[Value], face: &str) -> bool {
-    supports.iter().any(|s| {
-        matches!(
-            s,
-            Value::StructureInstance(data)
-                if data.fields.get("target").and_then(bc_resolve::named_leaf_target) == Some(face)
-        )
+    supports.iter().any(|s| match s {
+        Value::StructureInstance(data) => matches!(
+            decode_target(data, "Support", "target"),
+            Ok(Target::Named(name)) if name == face
+        ),
+        _ => false,
     })
 }
 
@@ -4942,7 +4941,7 @@ pub(crate) struct PressureSpec {
 /// - `face` is absent, or is the `= none` default (`Value::Option(None)`): a
 ///   `PressureLoad` with no face applies no traction, and this is skipped
 ///   *quietly* — it is the field's post-migration default, not an error;
-/// - `face` carries a value that [`bc_resolve::named_leaf_target`] cannot map to
+/// - `face` carries a value that [`decode_optional_target`] cannot map to
 ///   one of the six named box faces — a non-`Named` selector leaf (e.g.
 ///   `faces(b)`) or a composed Union/Intersect/Difference. Because the field is
 ///   typed `Option<FaceSelector>` a user can readily write such a selector, so
@@ -4959,28 +4958,24 @@ fn parse_pressure_spec(
     let Some(magnitude) = magnitude else {
         return Ok(None);
     };
-    let face = match data.fields.get("face") {
-        Some(face_val) => match bc_resolve::named_leaf_target(face_val) {
-            Some(name) => name.to_owned(),
-            None => {
-                // The `= none` default materialises as `Value::Option(None)` and
-                // means "no face specified" → skip quietly. Any *other*
-                // unresolvable shape is a face the author did specify but which
-                // `box_face_plane` cannot map to a named box face → surface it
-                // instead of dropping traction with no trace.
-                if !matches!(face_val, Value::Option(None)) {
-                    tracing::warn!(
-                        magnitude,
-                        face = ?face_val,
-                        "PressureLoad.face does not resolve to one of the six named \
-                         box faces (x_min/x_max/y_min/y_max/z_min/z_max); dropping \
-                         this pressure load",
-                    );
-                }
-                return Ok(None);
-            }
-        },
-        None => return Ok(None),
+    let face = match decode_optional_target(data, "PressureLoad", "face") {
+        // The `= none` default materialises as `Value::Option(None)` and means
+        // "no face specified" → skip quietly.
+        Ok(None) => return Ok(None),
+        Ok(Some(Target::Named(name))) => name,
+        // Any *other* shape is a face the author did specify but which
+        // `box_face_plane` cannot map to a named box face → surface it instead
+        // of dropping traction with no trace.
+        _ => {
+            tracing::warn!(
+                magnitude,
+                face = ?data.fields.get("face"),
+                "PressureLoad.face does not resolve to one of the six named \
+                 box faces (x_min/x_max/y_min/y_max/z_min/z_max); dropping \
+                 this pressure load",
+            );
+            return Ok(None);
+        }
     };
     let direction = match data.fields.get("direction") {
         Some(Value::String(s)) => s.clone(),
