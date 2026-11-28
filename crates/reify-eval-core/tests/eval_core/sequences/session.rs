@@ -16,7 +16,7 @@ use reify_eval_core::{
 };
 
 use super::case::{Case, HostEvent, Then};
-use super::charge::surely_charged;
+use super::charge::charged;
 use super::design::{Inputs, Key, ModelPath, ModelRef, ToyKind, Val, to_core};
 use super::expected::{Expect, Expected, Out};
 use super::fresh::{Answered, FreshMismatch, Order, fresh_check};
@@ -454,11 +454,12 @@ impl Session {
     /// is idle, did: the core ends a request only when its demand needs
     /// more paths resolved than its budget allows, and, for the first
     /// request on its snapshot, whose resolutions no other request shares,
-    /// always then. What the demand needs is what a fresh reference
-    /// resolves answering it. A call may run on once nothing waits on it,
-    /// so what it reaches then may be charged to no request: the demand
-    /// needs at least what is surely charged, and which of the rest are
-    /// charged depends on the order of the core's work.
+    /// always then. What the demand needs is at least what a fresh
+    /// reference resolves answering it. A call dropped once nothing waits
+    /// on it and needed again in the same request is resolved again, and
+    /// whether that need comes after the drop depends on the order of the
+    /// core's work: so the demand needs at most that and one more for each
+    /// arrival at such a call after its first.
     fn within_budget(&mut self, at: usize, request: RequestId) -> Result<(), Mismatch> {
         let opened = &self.requests[&request];
         let Some(budget) = opened.budget else {
@@ -474,9 +475,9 @@ impl Session {
             })?;
         }
         let count = |count: usize| u64::try_from(count).expect("a count fits u64");
-        let needed = count(fresh.paths_resolved());
         let demanded: Vec<ModelPath> = opened.demanded.values().cloned().collect();
-        let least = count(surely_charged(&fresh, &demanded));
+        let charged = charged(&fresh, &demanded);
+        let (needed, least) = (count(charged.most), count(charged.least));
         let allowed = match (opened.first_on_snapshot, ended) {
             (_, true) => budget < needed,
             (true, false) => budget >= least,

@@ -112,22 +112,6 @@ enum Declared {
     Settled(Expect),
 }
 
-/// A place a node's work reached: one a read named, or a child its run
-/// declared and read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Reached {
-    Read(ModelPath),
-    Child(ModelPath),
-}
-
-impl Reached {
-    pub fn path(&self) -> &ModelPath {
-        match self {
-            Reached::Read(path) | Reached::Child(path) => path,
-        }
-    }
-}
-
 /// What a ref names: an outcome settled without a node (nothing, an input
 /// or a constant), or a place.
 enum Target {
@@ -201,8 +185,8 @@ pub struct Reference {
     /// The distinct steps each call's furthest run declared a child at, in
     /// the order it first declared them.
     run_children: BTreeMap<ModelPath, Vec<Step>>,
-    /// What each node's work reached, in order.
-    reached: BTreeMap<ModelPath, Vec<Reached>>,
+    /// Every place a read named.
+    read: BTreeSet<ModelPath>,
     work_outs: usize,
     /// What this reference supposes, if it is a trial.
     supposition: Option<Supposition>,
@@ -225,7 +209,7 @@ impl Reference {
             in_progress: BTreeSet::new(),
             resolving: BTreeSet::new(),
             run_children: BTreeMap::new(),
-            reached: BTreeMap::new(),
+            read: BTreeSet::new(),
             work_outs: 0,
             supposition,
             trials: BTreeMap::new(),
@@ -357,26 +341,17 @@ impl Reference {
         self.run_children.get(call).map_or(&[], Vec::as_slice)
     }
 
-    /// Each node whose work reached a place, with what it reached in order.
-    pub fn reaches(&self) -> impl Iterator<Item = (&ModelPath, &[Reached])> {
-        self.reached
+    /// Each call whose run declared a child.
+    pub fn calls_that_declared(&self) -> impl Iterator<Item = &ModelPath> {
+        self.run_children
             .iter()
-            .map(|(node, reached)| (node, reached.as_slice()))
+            .filter(|(_, steps)| !steps.is_empty())
+            .map(|(call, _)| call)
     }
 
-    /// What the work of the node at `node` reached, in order.
-    pub fn reached_by(&self, node: &ModelPath) -> &[Reached] {
-        self.reached.get(node).map_or(&[], Vec::as_slice)
-    }
-
-    fn reach(&mut self, node: &ModelPath, reached: Reached) {
-        self.reached.entry(node.clone()).or_default().push(reached);
-    }
-
-    /// Whether the reference has worked out the declaration of `path`,
-    /// resolving it.
-    pub fn resolved(&self, path: &ModelPath) -> bool {
-        self.declared.contains_key(path)
+    /// Every place a read of the reference named.
+    pub fn places_read(&self) -> impl Iterator<Item = &ModelPath> {
+        self.read.iter()
     }
 
     /// The declaration of the node at `path`, if one is declared there.
@@ -532,7 +507,7 @@ impl Reference {
         match self.target(reader, decl, r)? {
             Target::Settled(outcome) => Ok(outcome),
             Target::Path(target) => {
-                self.reach(reader, Reached::Read(target.clone()));
+                self.read.insert(target.clone());
                 Ok(self.shared(&target)?.outcome.clone())
             }
         }
@@ -807,7 +782,6 @@ impl Reference {
                 if self.resolving.contains(&child) {
                     return Err(Halt::Dropped);
                 }
-                self.reach(at, Reached::Child(child.clone()));
                 match typed_int(self.shared(&child)?.outcome.clone()) {
                     Typed::Value(value) => total = add(total, value, at)?,
                     Typed::Absent => {}

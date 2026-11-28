@@ -1,171 +1,77 @@
 //! How many resolutions a correct core charges to a request's paths budget
-//! whatever the order of its work (contract 7.6): every path a fresh
-//! reference resolves answering the demand, but for one the run of a call
-//! may reach first once nothing waits on the call.
+//! (contract 7.6): a range, within which the order of the core's work
+//! moves the charge.
 //!
-//! A resolution is charged to a request while one of its demanded paths
-//! that is not yet answered waits on the node resolving it, directly or
-//! through other waits. A wait ends when what it waits on is answered, or
-//! when a call declares the child whose path was waiting on it, and from
-//! then the call waits on its child. So once a call's first child is
-//! answered, and the last child a demanded path waits through, the call
-//! may run on with nothing waiting on it, and what its later work reaches
-//! first is charged to no request. That work cannot reach first what is
-//! surely resolved before it: the call and the paths above it, and each
-//! place the call read before its first child, all answered, with what
-//! their work reached and the paths above each.
+//! Nothing runs that nothing waits on: a body whose last waiter goes is
+//! dropped then (contract 10; Leo's ruling of 2026-11-28, esc-10729-2). So
+//! every resolution on the first request's snapshot is charged to it, and
+//! it is charged at least every path a fresh reference resolves answering
+//! the demand, its trials included.
 //!
-//! A call is waited on until it is answered where a demanded path is the
-//! call, or waits on it through a step its run does not declare, or where
-//! nothing reads a place below it and no demanded path is below it: then
-//! whatever reached the call reads its value.
+//! The order moves the charge only through a call dropped and needed again
+//! in the same request: it is resolved again, and its body runs again from
+//! its start. A call is dropped only as it takes over a path that waited on
+//! it, by declaring the child at that path. It then holds nothing but that
+//! child, since toy calls await one thing at a time, so a drop cascades
+//! nowhere. Each later start of a call needs an arrival the earlier starts
+//! did not serve, and each costs one resolution of the call. An arrival is
+//! a needed place at or below the call: a demanded path, or a place some
+//! read named. For a call its parent's run declared, it is also that run,
+//! declaring the call again. So the core charges at most the least plus,
+//! over every call whose run declared a child, one fewer than its distinct
+//! arrivals, whatever its order.
 //!
-//! A trial of a solve is charged to the request the solve's resolution
-//! is, by the same rule, its demand being the places the solve read
-//! through its view: a call inside a trial may run on there too.
+//! A trial of a solve is charged to the request the solve's resolution is,
+//! by the same rule, its demand being the places the solve read through
+//! its view.
 
 use std::collections::BTreeSet;
-use std::iter::successors;
 
 use super::design::ModelPath;
-use super::reference::{Reached, Reference};
+use super::reference::Reference;
 
-/// How many of the paths `reference` and its trials resolved answering
-/// `demanded` every order of a correct core's work charges to the request.
-pub fn surely_charged(reference: &Reference, demanded: &[ModelPath]) -> usize {
-    reference.paths_resolved() - uncharged(reference, demanded)
+/// The least and the most resolutions a correct core charges a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Charged {
+    pub least: usize,
+    pub most: usize,
 }
 
-/// How many of the paths `reference` and its trials resolved answering
-/// `demanded` some order of a correct core's work charges to no request:
-/// those a call reaches first once it runs on with nothing waiting on it.
-fn uncharged(reference: &Reference, demanded: &[ModelPath]) -> usize {
-    let demand = Demand::of(reference, demanded);
-    let mut reached_running_on = BTreeSet::new();
-    for (call, reached) in reference.reaches() {
-        let Some(after) = demand.runs_on_from(call, reached) else {
-            continue;
-        };
-        let before = reached
-            .iter()
-            .take_while(|reached| matches!(reached, Reached::Read(_)));
-        let settled = settled_before(reference, call, before);
-        reached_running_on.extend(reach_from(reference, &reached[after..], &settled));
+/// What a correct core charges the first request on a snapshot whose
+/// demand is `demanded`, which `reference` answered.
+pub fn charged(reference: &Reference, demanded: &[ModelPath]) -> Charged {
+    let least = reference.paths_resolved();
+    Charged {
+        least,
+        most: least + reruns(reference, demanded),
     }
-    let here = reached_running_on
-        .iter()
-        .filter(|path| reference.resolved(path) && !demand.chains.contains(*path))
-        .count();
+}
+
+/// How many more resolutions than one some order of a correct core's work
+/// gives the calls `reference` and its trials ran answering `demanded`.
+fn reruns(reference: &Reference, demanded: &[ModelPath]) -> usize {
+    let needed: BTreeSet<&ModelPath> = demanded.iter().chain(reference.places_read()).collect();
+    let here: usize = reference
+        .calls_that_declared()
+        .map(|call| arrivals(reference, &needed, call).saturating_sub(1))
+        .sum();
     let in_trials: usize = reference
         .every_trial()
-        .map(|trial| uncharged(trial.reference(), trial.demand()))
+        .map(|trial| reruns(trial.reference(), trial.demand()))
         .sum();
     here + in_trials
 }
 
-/// A demand's paths, each with the paths above it, which it waits through
-/// from its start; and every place a read in the reference named.
-struct Demand<'a> {
-    demanded: &'a [ModelPath],
-    chains: BTreeSet<ModelPath>,
-    read: BTreeSet<&'a ModelPath>,
-}
-
-impl<'a> Demand<'a> {
-    fn of(reference: &'a Reference, demanded: &'a [ModelPath]) -> Self {
-        let read = reference
-            .reaches()
-            .flat_map(|(_, reached)| reached)
-            .filter_map(|reached| match reached {
-                Reached::Read(path) => Some(path),
-                Reached::Child(_) => None,
-            })
-            .collect();
-        Self {
-            demanded,
-            chains: demanded.iter().flat_map(ancestors_or_self).collect(),
-            read,
-        }
-    }
-
-    /// Where the work of the node at `node`, which reached `reached`, may
-    /// go on with nothing waiting on it: past its first child and past the
-    /// last child a demanded path waits through. None where it declares no
-    /// child, or is waited on until it is answered.
-    fn runs_on_from(&self, node: &ModelPath, reached: &[Reached]) -> Option<usize> {
-        let is_child = |reached: &Reached| matches!(reached, Reached::Child(_));
-        let first_child = reached.iter().position(is_child)?;
-        if self.waits_to_the_end(node, reached) {
-            return None;
-        }
-        let on_a_chain = |reached: &Reached| match reached {
-            Reached::Child(child) => self.chains.contains(child),
-            Reached::Read(_) => false,
-        };
-        let last_on_a_chain = reached.iter().rposition(on_a_chain);
-        Some(last_on_a_chain.map_or(first_child, |last| last.max(first_child)) + 1)
-    }
-
-    /// Whether something waits on the call at `call`, whose work reached
-    /// `reached`, until it is answered.
-    fn waits_to_the_end(&self, call: &ModelPath, reached: &[Reached]) -> bool {
-        let below = |path: &ModelPath| is_below(path, call);
-        let undeclared_step = |path: &ModelPath| {
-            path.parent().is_some_and(|(parent, _)| parent == *call)
-                && !reached.contains(&Reached::Child(path.clone()))
-        };
-        self.demanded.contains(call)
-            || self.chains.iter().any(undeclared_step)
-            || !(self.chains.iter().any(below) || self.read.iter().any(|path| below(path)))
-    }
-}
-
-/// What is surely resolved before the work of the call at `call` goes past
-/// `before`, the reads it made before its first child.
-fn settled_before<'a>(
-    reference: &Reference,
-    call: &ModelPath,
-    before: impl Iterator<Item = &'a Reached>,
-) -> BTreeSet<ModelPath> {
-    let mut settled: BTreeSet<ModelPath> = ancestors_or_self(call).collect();
-    let mut answered = BTreeSet::new();
-    let mut todo: Vec<ModelPath> = before.map(|reached| reached.path().clone()).collect();
-    while let Some(path) = todo.pop() {
-        if !answered.insert(path.clone()) {
-            continue;
-        }
-        settled.extend(ancestors_or_self(&path));
-        let its_work = reference.reached_by(&path).iter();
-        todo.extend(its_work.map(|reached| reached.path().clone()));
-    }
-    settled
-}
-
-/// Every place work that reaches `from` may reach first: each place in
-/// `from` not in `settled`, the path above it, and what its own work
-/// reached, in turn.
-fn reach_from(
-    reference: &Reference,
-    from: &[Reached],
-    settled: &BTreeSet<ModelPath>,
-) -> BTreeSet<ModelPath> {
-    let mut reached = BTreeSet::new();
-    let mut todo: Vec<ModelPath> = from.iter().map(|from| from.path().clone()).collect();
-    while let Some(path) = todo.pop() {
-        if settled.contains(&path) || !reached.insert(path.clone()) {
-            continue;
-        }
-        todo.extend(path.parent().map(|(parent, _)| parent));
-        let its_work = reference.reached_by(&path).iter();
-        todo.extend(its_work.map(|reached| reached.path().clone()));
-    }
-    reached
-}
-
-fn ancestors_or_self(path: &ModelPath) -> impl Iterator<Item = ModelPath> {
-    successors(Some(path.clone()), |path| {
-        path.parent().map(|(parent, _)| parent)
-    })
+/// How many distinct arrivals may start the call at `call`: each of the
+/// `needed` places at or below it and, where its parent's run declared it,
+/// that run.
+fn arrivals(reference: &Reference, needed: &BTreeSet<&ModelPath>, call: &ModelPath) -> usize {
+    let at_or_below = needed
+        .iter()
+        .filter(|path| **path == call || is_below(path, call))
+        .count();
+    let by_its_parent = reference.declared_by_run(call) && !needed.contains(call);
+    at_or_below + usize::from(by_its_parent)
 }
 
 /// Whether `path` is strictly below `above`.
