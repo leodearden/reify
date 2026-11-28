@@ -5337,8 +5337,10 @@ mod tests {
     }
 
     /// The trampoline's load step on a raw `loads` input: the decode gate,
-    /// then the collection pass.
-    fn extract_loads(loads: &Value, density: f64) -> Result<ExtractedLoads, InputDecodeError> {
+    /// then the collection pass. What the decode accepts or refuses is
+    /// `stdlib_inputs::loads`' contract, pinned there; the tests here pin what
+    /// the collection does with the decoded loads.
+    fn decode_and_collect_loads(loads: &Value, density: f64) -> Result<ExtractedLoads, InputDecodeError> {
         Ok(collect_loads(&decode_loads(loads)?, density))
     }
 
@@ -7228,14 +7230,14 @@ mod tests {
 
     // ── task 4264: PressureLoad bridge ────────────────────────────────────────
 
-    /// task 4264: extract_loads reads a PressureLoad item into a PressureSpec,
-    /// and a PointLoad in the same list contributes no PressureSpec.
+    /// task 4264: the load collection turns a PressureLoad item into a
+    /// PressureSpec, and a PointLoad in the same list contributes none.
     ///
     /// Fixture: a Value::List containing one PressureLoad and one PointLoad.
     /// Expected: exactly one PressureSpec whose fields match the PressureLoad
     /// input.
     #[test]
-    fn extract_loads_reads_a_pressure_beside_a_point_load() {
+    fn collect_loads_reads_a_pressure_beside_a_point_load() {
         use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
 
         // Build a PressureLoad StructureInstance
@@ -7272,7 +7274,7 @@ mod tests {
 
         let loads = Value::List(vec![pressure_load, point_load]);
 
-        let specs = extract_loads(&loads, 0.0)
+        let specs = decode_and_collect_loads(&loads, 0.0)
             .map(|loads| loads.pressures)
             .expect("a bare magnitude reads");
 
@@ -7288,175 +7290,8 @@ mod tests {
 
         // Also assert that a bare empty list → empty Vec.
         let empty_specs =
-            extract_loads(&Value::List(vec![]), 0.0).map(|loads| loads.pressures).expect("an empty list reads");
+            decode_and_collect_loads(&Value::List(vec![]), 0.0).map(|loads| loads.pressures).expect("an empty list reads");
         assert!(empty_specs.is_empty(), "empty list should return empty Vec");
-    }
-
-    /// step-7 RED (task 4370): `extract_loads` reads a
-    /// `PressureLoad.face` carried as a symbolic `Value::Selector` — the runtime
-    /// shape produced once `PressureLoad.face` migrates String→typed-Selector and
-    /// the nested `face(b, "x_max")` ctor is hoisted (step-6) and minted to a
-    /// named-leaf selector by the symbolic stand-in (step-2).
-    ///
-    /// Fixture: a `PressureLoad` StructureInstance whose `face` field is
-    /// `Value::Selector(Leaf { query: Named("x_max"), target.kernel_handle: None })`.
-    /// Expected: both extractors yield exactly one `PressureSpec` whose `face`
-    /// equals the `LeafQuery::Named` name `"x_max"`, preserving `magnitude`.
-    ///
-    /// RED on main: both extractors match the `face` field only against
-    /// `Value::String`; a `Value::Selector` falls through the `_ => continue` arm
-    /// and the pressure load is silently dropped (0 specs). GREENed by step-8.
-    #[test]
-    fn extract_loads_reads_selector_face_named_leaf() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        // A symbolic (kernel_handle=None) Face selector naming "x_max" — exactly
-        // the shape the named-leaf stand-in mints for `face(b, "x_max")` (step-2).
-        let face_val = named_face("x_max");
-
-        let pressure_fields: PersistentMap<String, Value> = [
-            ("magnitude".to_string(), Value::Real(1.0e6)),
-            ("face".to_string(), face_val),
-            ("direction".to_string(), Value::String("normal".to_string())),
-        ]
-        .into_iter()
-        .collect();
-        let pressure_load = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "PressureLoad".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields: pressure_fields,
-        }));
-        let loads = Value::List(vec![pressure_load]);
-
-        let ExtractedLoads { pressures, .. } = extract_loads(&loads, 0.0).unwrap();
-        assert_eq!(
-            pressures.len(),
-            1,
-            "selector-typed face must yield exactly 1 PressureSpec, got {}",
-            pressures.len()
-        );
-        assert_eq!(pressures[0].magnitude, 1.0e6);
-        assert_eq!(
-            pressures[0].face, "x_max",
-            "LeafQuery::Named name must be read into PressureSpec.face"
-        );
-    }
-
-    /// Build a one-item list holding a `PressureLoad` whose `face` field is
-    /// `face_val`, the shape `solve_elastic_static`'s `loads` argument carries.
-    fn pressure_load_list(face_val: Value) -> Value {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-        let fields: PersistentMap<String, Value> = [
-            ("magnitude".to_string(), Value::Real(1.0e6)),
-            ("face".to_string(), face_val),
-            ("direction".to_string(), Value::String("normal".to_string())),
-        ]
-        .into_iter()
-        .collect();
-        Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "PressureLoad".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields,
-        }))])
-    }
-
-    /// amend (task 4370): pin the two `Value::Option` shapes of the
-    /// `PressureLoad.face : Option<FaceSelector>` field. After migration the
-    /// *production* runtime shape is `Value::Option(Some(Value::Selector(..)))`,
-    /// with `Value::Option(None)` the `= none` default.
-    ///
-    /// - `Value::Option(Some(Value::Selector(Named)))` → unwrapped → 1 spec.
-    /// - `Value::Option(None)` (the `= none` default) → skipped → 0 specs (never a
-    ///   spurious empty-face load).
-    #[test]
-    fn extract_loads_handles_option_face_arms() {
-        // (a) Value::Option(Some(Value::Selector(Named))) — the wrapped, migrated
-        // production shape — must unwrap to exactly one spec naming the leaf.
-        let wrapped = Value::Option(Some(Box::new(named_face("x_max"))));
-        let specs =
-            extract_loads(&pressure_load_list(wrapped), 0.0).map(|loads| loads.pressures).expect("a bare magnitude reads");
-        assert_eq!(
-            specs.len(),
-            1,
-            "Option(Some(Selector(Named))) face must yield exactly 1 PressureSpec, got {}",
-            specs.len()
-        );
-        assert_eq!(specs[0].face, "x_max");
-        assert_eq!(specs[0].magnitude, 1.0e6);
-
-        // (b) Value::Option(None) — the `= none` default — must be skipped
-        // (0 specs, no empty-face load).
-        let none_specs = extract_loads(&pressure_load_list(Value::Option(None)), 0.0)
-            .map(|loads| loads.pressures)
-            .expect("a face-less load is skipped, not rejected");
-        assert!(
-            none_specs.is_empty(),
-            "Option(None) face (the `= none` default) must skip the load, got {} spec(s)",
-            none_specs.len()
-        );
-    }
-
-    /// task 6922 γ1: a pressure magnitude of the wrong dimension is refused,
-    /// never dropped.
-    #[test]
-    fn extract_loads_rejects_a_force_pressure_magnitude() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let fields: PersistentMap<String, Value> = [
-            (
-                "magnitude".to_string(),
-                Value::Scalar {
-                    si_value: 1.0e6,
-                    dimension: DimensionVector::FORCE,
-                },
-            ),
-            ("face".to_string(), named_face("x_max")),
-        ]
-        .into_iter()
-        .collect();
-        let loads = Value::List(vec![Value::StructureInstance(Box::new(
-            StructureInstanceData {
-                type_name: "PressureLoad".to_string(),
-                type_id: StructureTypeId(u32::MAX),
-                version: 0,
-                fields,
-            },
-        ))]);
-
-        let res = extract_loads(&loads, 0.0).map(|loads| loads.pressures);
-        assert!(
-            matches!(
-                res,
-                Err(InputDecodeError {
-                    failure: DecodeFailure::Rejected(_),
-                    ..
-                })
-            ),
-            "got {res:?}"
-        );
-    }
-
-    /// Bmig2 (task 5312, D8): the retired `face: "x_max"` String form is no
-    /// longer read. Since S15 γ (task 8683) a bare `Value::String` face is a
-    /// `WrongShape` at `PressureLoad.face`, a coded failure rather than a
-    /// silently dropped load.
-    #[test]
-    fn pressure_load_with_bare_string_face_is_a_wrong_shape() {
-        let loads = pressure_load_list(Value::String("x_max".to_string()));
-        let err = extract_loads(&loads, 0.0).expect_err("a String face is refused");
-        assert!(
-            matches!(
-                err,
-                InputDecodeError {
-                    input: "PressureLoad",
-                    field: Some("face"),
-                    failure: DecodeFailure::WrongShape { .. },
-                }
-            ),
-            "got {err:?}"
-        );
     }
 
     // ── S15 γ (task 8683): the elastic consumer of the decoded loads ──────────
@@ -7480,7 +7315,7 @@ mod tests {
     /// does not have) is not applied, and says so with one coded Warning
     /// naming `PressureLoad.face`. It does not fail the solve.
     #[test]
-    fn extract_loads_warns_once_for_each_pressure_face_the_box_lacks() {
+    fn collect_loads_warns_once_for_each_pressure_face_the_box_lacks() {
         use reify_test_support::selector_fixtures::leaf_selector;
         let faces = [
             leaf_selector(reify_core::ty::SelectorKind::Face, reify_ir::value::LeafQuery::All),
@@ -7488,7 +7323,7 @@ mod tests {
             named_face("nonexistent"),
         ];
         for face in faces {
-            let extracted = extract_loads(&one_pressure_on(face.clone()), 0.0)
+            let extracted = decode_and_collect_loads(&one_pressure_on(face.clone()), 0.0)
                 .unwrap_or_else(|err| panic!("{face:?} must not fail the solve, got {err:?}"));
             assert!(
                 extracted.pressures.is_empty(),
@@ -7515,12 +7350,12 @@ mod tests {
     /// The `= none` default is a pressure with no face by design: it applies
     /// nothing and says nothing. A box face applies, and says nothing too.
     #[test]
-    fn extract_loads_is_silent_for_a_faceless_pressure_and_applies_a_box_face() {
-        let faceless = extract_loads(&one_pressure_on(Value::Option(None)), 0.0).unwrap();
+    fn collect_loads_is_silent_for_a_faceless_pressure_and_applies_a_box_face() {
+        let faceless = decode_and_collect_loads(&one_pressure_on(Value::Option(None)), 0.0).unwrap();
         assert!(faceless.pressures.is_empty(), "{:?}", faceless.pressures);
         assert!(faceless.diagnostics.is_empty(), "{:?}", faceless.diagnostics);
 
-        let on_box = extract_loads(&one_pressure_on(named_face("x_max")), 0.0).unwrap();
+        let on_box = decode_and_collect_loads(&one_pressure_on(named_face("x_max")), 0.0).unwrap();
         assert!(on_box.diagnostics.is_empty(), "{:?}", on_box.diagnostics);
         assert_eq!(
             on_box.pressures,
@@ -9260,19 +9095,14 @@ mod tests {
 
     // ── task 4245 — directional PointLoad ──────────────────────────────────────
 
-    /// step-3 RED (task 4245): `extract_loads` must return a per-axis [f64;3]
-    /// force vector instead of a scalar f64.
+    /// task 4245: the collection sums each PointLoad's `force · direction`
+    /// into a per-axis tip force.
     ///
     /// Cases:
     ///   (a) PointLoad{force:1000, direction:[0,-1,0]}  → [0,-1000,0]
-    ///   (b) PointLoad{force:500}  (no direction field) → Missing (S15 γ #8683:
-    ///       the -Z default restated a declared .ri default in Rust, PRD D1)
     ///   (c) two orthogonal loads: [0,0,-1]*1000 + [0,-1,0]*500 → [0,-500,-1000]
-    ///
-    /// RED: `extract_loads` currently returns `(f64, Vec<PressureSpec>)`;
-    /// destructuring as `([fx,fy,fz], _)` is a compile-fail until step-4.
     #[test]
-    fn extract_loads_accumulates_per_axis_force_vector() {
+    fn collect_loads_accumulates_per_axis_force_vector() {
         use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
 
         fn make_point_load_with_dir(force: f64, dir: [f64; 3]) -> Value {
@@ -9297,37 +9127,18 @@ mod tests {
             }))
         }
 
-        fn make_point_load_no_dir(force: f64) -> Value {
-            let fields: PersistentMap<String, Value> = [("force".to_string(), Value::Real(force))]
-                .into_iter()
-                .collect();
-            Value::StructureInstance(Box::new(StructureInstanceData {
-                type_name: "PointLoad".to_string(),
-                type_id: StructureTypeId(u32::MAX),
-                version: 0,
-                fields,
-            }))
-        }
-
         // (a) explicit direction [0,-1,0] with force 1000 → [0,-1000,0]
         let loads_a = Value::List(vec![make_point_load_with_dir(1000.0, [0.0, -1.0, 0.0])]);
         let ExtractedLoads {
             tip_force: [fx, fy, fz],
             ..
-        } = extract_loads(&loads_a, 0.0).unwrap();
+        } = decode_and_collect_loads(&loads_a, 0.0).unwrap();
         assert!((fx).abs() < 1e-9, "(a) expected fx≈0, got {fx}");
         assert!(
             (fy - (-1000.0)).abs() < 1e-9,
             "(a) expected fy=-1000, got {fy}"
         );
         assert!((fz).abs() < 1e-9, "(a) expected fz≈0, got {fz}");
-
-        // (b) no direction field → Missing, never a -Z default
-        let loads_b = Value::List(vec![make_point_load_no_dir(500.0)]);
-        assert_eq!(
-            extract_loads(&loads_b, 0.0).err(),
-            Some(InputDecodeError::missing("PointLoad", "direction")),
-        );
 
         // (c) two orthogonal loads: [0,0,-1]*1000 + [0,-1,0]*500 → [0,-500,-1000]
         let loads_c = Value::List(vec![
@@ -9337,7 +9148,7 @@ mod tests {
         let ExtractedLoads {
             tip_force: [fx, fy, fz],
             ..
-        } = extract_loads(&loads_c, 0.0).unwrap();
+        } = decode_and_collect_loads(&loads_c, 0.0).unwrap();
         assert!((fx).abs() < 1e-9, "(c) expected fx≈0, got {fx}");
         assert!(
             (fy - (-500.0)).abs() < 1e-9,
@@ -9349,357 +9160,9 @@ mod tests {
         );
     }
 
-    /// amendment (task 4245 esc): `extract_loads` direction elements carried as
-    /// `Value::Scalar` (e.g. structure-def defaults materialising as dimensionless
-    /// scalars) are handled by the `Value::Scalar { si_value, .. }` branch.
-    ///
-    /// This test covers suggestion-3 from the code-review: the Scalar branch was
-    /// claimed as the path for structure-def defaults, but had no dedicated
-    /// regression test.  A PointLoad whose direction list contains `Value::Scalar`
-    /// elements must behave identically to one with `Value::Real` elements.
-    #[test]
-    fn extract_loads_direction_scalar_elements_handled() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        // Build a PointLoad where direction elements are Value::Scalar
-        // (dimensionless), mirroring structure-def default materialisation.
-        let dir_scalars: Vec<Value> = [-0.0_f64, -1.0_f64, 0.0_f64]
-            .iter()
-            .map(|&v| Value::Scalar {
-                si_value: v,
-                dimension: DimensionVector::DIMENSIONLESS,
-            })
-            .collect();
-        let fields: PersistentMap<String, Value> = [
-            ("force".to_string(), Value::Real(800.0)),
-            ("direction".to_string(), Value::List(dir_scalars)),
-        ]
-        .into_iter()
-        .collect();
-        let point_load = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "PointLoad".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields,
-        }));
-
-        let loads = Value::List(vec![point_load]);
-        let ExtractedLoads {
-            tip_force: [fx, fy, fz],
-            ..
-        } = extract_loads(&loads, 0.0).unwrap();
-        // force=800, direction=[0,-1,0] → tip_force_vec=[0,-800,0]
-        assert!((fx).abs() < 1e-9, "expected fx≈0, got {fx}");
-        assert!((fy - (-800.0)).abs() < 1e-9, "expected fy=-800, got {fy}");
-        assert!((fz).abs() < 1e-9, "expected fz≈0, got {fz}");
-    }
-
-    /// PRD invariant I2 ("no coercion: a reader never substitutes a
-    /// default, a `0.0` floor, or a `1.0` sentinel for a *present* value",
-    /// `dimension-checked-readers.md`) applied to a PRESENT,
-    /// correctly-SHAPED `direction` component that carries a unit: it must
-    /// be rejected, not silently coerced.
-    ///
-    /// Why the (since-retired) MaterialFrame axis gate and this fix had to land in one
-    /// commit: gating `dimensionless_component` alone, without also
-    /// Result-ifying `read_direction_or_neg_z`'s old `.unwrap_or(0.0)`,
-    /// would have turned a unit-strip (this component's SI magnitude read
-    /// as the bare component, `fy == -800.0`) into something strictly
-    /// worse — the stale `.unwrap_or` would have coerced the now-rejected
-    /// component to `0.0`, silently deleting the whole load direction
-    /// instead of just stripping a unit from one axis.
-    #[test]
-    fn extract_loads_rejects_a_dimensioned_direction_component() {
-        let dir = Value::Vector(vec![
-            Value::Real(0.0),
-            Value::Scalar {
-                si_value: -1.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Value::Real(0.0),
-        ]);
-        let point_load = point_load_with_direction_value(800.0, dir);
-
-        let res = extract_loads(&Value::List(vec![point_load]), 0.0);
-        assert!(
-            matches!(
-                &res,
-                Err(InputDecodeError {
-                    failure: DecodeFailure::Rejected(FieldRejection { path, rejection }),
-                    ..
-                }) if path == "PointLoad.direction" && rejection.expected == "Real"
-            ),
-            "expected a Rejected PointLoad.direction expecting \"Real\" for a \
-             PRESENT, correctly-shaped direction component carrying a unit — \
-             without the gate the unit is silently stripped and this reads \
-             as fy=-800.0; without also Result-ifying read_direction_or_neg_z \
-             the same input would instead give fy=0.0, silently deleting the \
-             whole load direction. Asserting the variant (not just is_err) \
-             pins that this is a real dimension check, not a fluke \
-             WrongShape; got: {:?}",
-            res
-        );
-    }
-
-    /// [reviewer_comprehensive] test-coverage (task #7019): the sibling
-    /// REJECT case to the dimensioned-Scalar test above. One refusal rule: a
-    /// DEFINED, non-numeric direction component inside an otherwise
-    /// correctly-shaped 3-element direction is refused by the position's
-    /// spec exactly as a wrong-dimension Scalar is, so it is `Rejected` at
-    /// `PointLoad.direction`. A `Value::String` replacing the WHOLE
-    /// `direction` field is a `WrongShape` instead (pinned by
-    /// `extract_loads_refuses_a_malformed_or_absent_direction`); this one
-    /// plants it as one of three elements.
-    #[test]
-    fn extract_loads_rejects_a_non_numeric_direction_component() {
-        let dir = Value::Vector(vec![
-            Value::Real(0.0),
-            Value::String("up".to_string()),
-            Value::Real(0.0),
-        ]);
-        let loads = Value::List(vec![point_load_with_direction_value(800.0, dir)]);
-        let res = extract_loads(&loads, 0.0);
-        assert!(
-            matches!(
-                &res,
-                Err(InputDecodeError {
-                    failure: DecodeFailure::Rejected(FieldRejection { path, rejection }),
-                    ..
-                }) if path == "PointLoad.direction" && rejection.expected == "Real"
-            ),
-            "expected a Rejected PointLoad.direction expecting \"Real\" for a \
-             non-numeric direction component inside an otherwise \
-             correctly-shaped 3-element direction — distinct from a \
-             mis-shaped WHOLE direction field, which is a WrongShape; got: {:?}",
-            res
-        );
-    }
-
-    /// An Undef direction component is unresolved solver state, never a
-    /// fault, so it must not fail the solve (PRD `dimension-checked-readers.md`
-    /// decision 2, row B6; the task #7019 regression). Since S15 γ (task 8683,
-    /// deciding #7793 question 2) the load it belongs to is omitted whole:
-    /// applying a load along a direction the author never fully specified
-    /// would be a plausible wrong number.
-    ///
-    /// Four legs, covering both `PointLoad` and `Gravity` and both the
-    /// `Value::Vector` and `Value::List` direction spellings. Leg (b), a MIXED
-    /// direction, is where omission differs from the retired per-component
-    /// 0.0 read, which applied the full force along +X.
-    #[test]
-    fn extract_loads_omits_a_load_with_an_undef_direction_component() {
-        let omitted = |loads: Value, density: f64| {
-            let extracted = extract_loads(&loads, density).unwrap_or_else(|err| {
-                panic!("an Undef direction component must not fail the solve, got {err:?}")
-            });
-            assert_eq!(extracted.tip_force, [0.0; 3], "{loads:?}");
-            assert_eq!(extracted.body_force, [0.0; 3], "{loads:?}");
-            assert!(extracted.pressures.is_empty(), "{loads:?}");
-            assert!(extracted.diagnostics.is_empty(), "omission is quiet: {loads:?}");
-        };
-
-        // (a) PointLoad, [0, Undef, 0].
-        let dir_a = Value::Vector(vec![Value::Real(0.0), Value::Undef, Value::Real(0.0)]);
-        omitted(Value::List(vec![point_load_with_direction_value(800.0, dir_a)]), 0.0);
-
-        // (b) PointLoad, MIXED [1, Undef, 0]: no force along +X.
-        let dir_b = Value::Vector(vec![Value::Real(1.0), Value::Undef, Value::Real(0.0)]);
-        omitted(Value::List(vec![point_load_with_direction_value(800.0, dir_b)]), 0.0);
-
-        // (c) Gravity, [0, 0, Undef].
-        let dir_c = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Undef]);
-        omitted(Value::List(vec![gravity_with_direction_value(9.81, dir_c)]), 7850.0);
-
-        // (d) the Value::List spelling of leg (a).
-        let dir_d = Value::List(vec![Value::Real(0.0), Value::Undef, Value::Real(0.0)]);
-        omitted(Value::List(vec![point_load_with_direction_value(800.0, dir_d)]), 0.0);
-
-        // Only the unresolved load is omitted: a resolved one beside it still
-        // applies.
-        let dir_e = Value::Vector(vec![Value::Real(1.0), Value::Undef, Value::Real(0.0)]);
-        let dir_f = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
-        let mixed = Value::List(vec![
-            point_load_with_direction_value(800.0, dir_e),
-            point_load_with_direction_value(300.0, dir_f),
-        ]);
-        assert_eq!(extract_loads(&mixed, 0.0).unwrap().tip_force, [0.0, 0.0, -300.0]);
-    }
-
-    // ── task 5905: `direction` retyped to Vector3<Dimensionless> ─────────────
-
-    /// Build a `PointLoad` whose `direction` field is the supplied `Value`
-    /// verbatim, so a test can vary the outer Value variant (List vs Vector).
-    fn point_load_with_direction_value(force: f64, direction: Value) -> Value {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-        let fields: PersistentMap<String, Value> = [
-            ("force".to_string(), Value::Real(force)),
-            ("direction".to_string(), direction),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "PointLoad".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields,
-        }))
-    }
-
-    /// Build a `Gravity` whose `direction` field is the supplied `Value`
-    /// verbatim (`magnitude` is a dimensioned `Value::Scalar`, as always).
-    fn gravity_with_direction_value(magnitude_si: f64, direction: Value) -> Value {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-        let fields: PersistentMap<String, Value> = [
-            (
-                "magnitude".to_string(),
-                Value::Scalar {
-                    si_value: magnitude_si,
-                    dimension: DimensionVector::ACCELERATION,
-                },
-            ),
-            ("direction".to_string(), direction),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "Gravity".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields,
-        }))
-    }
-
-    /// task 5905: `PointLoad.direction` is declared `Vector3<Dimensionless>`, so
-    /// a `.ri`-authored `vec3(...)` materialises as `Value::Vector`, NOT
-    /// `Value::List`.  The reader must accept it.
-    ///
-    /// This is the one failure mode no other gate catches: a `Value::Vector`
-    /// that falls through to the `_ => [0.0, 0.0, -1.0]` arm produces a
-    /// perfectly plausible -Z load with NO diagnostic anywhere, silently
-    /// discarding the author's direction.
-    ///
-    /// RED before the reader learns `Value::Vector`: a +X direction is read as
-    /// the -Z fallback, so `fz` is -1000 instead of `fx`.
-    #[test]
-    fn extract_loads_accepts_vector_direction_for_point_load() {
-        let dir = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
-        let loads = Value::List(vec![point_load_with_direction_value(1000.0, dir)]);
-        let ExtractedLoads {
-            tip_force: [fx, fy, fz],
-            ..
-        } = extract_loads(&loads, 0.0).unwrap();
-        assert!(
-            (fx - 1000.0).abs() < 1e-9,
-            "Value::Vector direction [1,0,0] with force 1000 should give \
-             fx=1000, got {fx} (fell through to the -Z fallback?)"
-        );
-        assert!((fy).abs() < 1e-9, "expected fy≈0, got {fy}");
-        assert!(
-            (fz).abs() < 1e-9,
-            "expected fz≈0, got {fz} — a non-zero fz means the +X direction \
-             was silently replaced by the -Z fallback"
-        );
-    }
-
-    /// task 5905, Gravity arm: same contract as the PointLoad arm above — a
-    /// `Value::Vector` direction must reach `body_force`, not the -Z fallback.
-    ///
-    /// ρ=2000, magnitude=10, direction=[1,0,0] → body_force=[20000, 0, 0].
-    #[test]
-    fn extract_loads_accepts_vector_direction_for_gravity() {
-        let dir = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
-        let loads = Value::List(vec![gravity_with_direction_value(10.0, dir)]);
-        let ExtractedLoads {
-            body_force: [bx, by, bz],
-            ..
-        } = extract_loads(&loads, 2000.0).unwrap();
-        assert!(
-            (bx - 20000.0).abs() < 1e-6,
-            "Value::Vector direction [1,0,0] with ρ=2000, m=10 should give \
-             body_force x=20000, got {bx} (fell through to the -Z fallback?)"
-        );
-        assert!((by).abs() < 1e-9, "expected body_force y≈0, got {by}");
-        assert!(
-            (bz).abs() < 1e-9,
-            "expected body_force z≈0, got {bz} — a non-zero z means the +X \
-             direction was silently replaced by the -Z fallback"
-        );
-    }
-
-    /// task 5905, component spelling: a `Vector3<Dimensionless>` default
-    /// declared in `.ri` can materialise with dimensionless `Value::Scalar`
-    /// components rather than bare `Value::Real` (the same split
-    /// `extract_loads_direction_scalar_elements_handled` covers for the List
-    /// encoding).  Both spellings must read identically inside a
-    /// `Value::Vector`.
-    #[test]
-    fn extract_loads_accepts_vector_direction_with_scalar_components() {
-        let dir = Value::Vector(
-            [0.0_f64, 1.0_f64, 0.0_f64]
-                .iter()
-                .map(|&v| Value::Scalar {
-                    si_value: v,
-                    dimension: DimensionVector::DIMENSIONLESS,
-                })
-                .collect(),
-        );
-        let loads = Value::List(vec![point_load_with_direction_value(750.0, dir)]);
-        let ExtractedLoads {
-            tip_force: [fx, fy, fz],
-            ..
-        } = extract_loads(&loads, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "expected fx≈0, got {fx}");
-        assert!(
-            (fy - 750.0).abs() < 1e-9,
-            "Value::Vector of dimensionless Value::Scalar components [0,1,0] \
-             with force 750 should give fy=750, got {fy}"
-        );
-        assert!(
-            (fz).abs() < 1e-9,
-            "expected fz≈0, got {fz} — a non-zero fz means the +Y direction \
-             was silently replaced by the -Z fallback"
-        );
-    }
-
-    /// S15 γ (task 8683, PRD D1): the retired -Z fallback is gone. A
-    /// malformed `direction` (wrong arity, a non-vector) is a `WrongShape` at
-    /// `PointLoad.direction` and an absent one is `Missing`, so the solve
-    /// fails coded instead of loading along a direction nobody wrote.
-    #[test]
-    fn extract_loads_refuses_a_malformed_or_absent_direction() {
-        let short_dir = Value::List(vec![Value::Real(0.0), Value::Real(-1.0)]);
-        let str_dir = Value::String("neg_z".to_string());
-        for direction in [short_dir, str_dir] {
-            let loads = Value::List(vec![point_load_with_direction_value(300.0, direction)]);
-            let err = extract_loads(&loads, 0.0).expect_err("a malformed direction is refused");
-            assert!(
-                matches!(
-                    err,
-                    InputDecodeError {
-                        input: "PointLoad",
-                        field: Some("direction"),
-                        failure: DecodeFailure::WrongShape { .. },
-                    }
-                ),
-                "got {err:?}"
-            );
-        }
-
-        let directionless = Value::List(vec![crate::compute_targets::structure(
-            "PointLoad",
-            vec![("force", Value::Real(300.0))],
-        )]);
-        assert_eq!(
-            extract_loads(&directionless, 0.0).err(),
-            Some(InputDecodeError::missing("PointLoad", "direction")),
-        );
-    }
-
     // ── task 4440 β: Gravity arm → body_force ────────────────────────────────
 
-    /// step-1 RED (task 4440 β): `extract_loads` must accept a `density: f64`
-    /// second argument and return a 3-tuple `([f64;3], Vec<PressureSpec>, [f64;3])`
-    /// where the third element is the accumulated gravity body-force vector
+    /// task 4440 β: the collection accumulates the gravity body-force vector
     /// `Σ ρ·magnitude·direction` over all `Gravity` items.
     ///
     /// Cases:
@@ -9709,12 +9172,8 @@ mod tests {
     ///   (d) mixed [Gravity, PointLoad] → Gravity→body_force AND PointLoad→tip_force
     ///       (both accumulate, disjoint)
     ///   (e) two Gravity items accumulate (sum)
-    ///
-    /// RED: `extract_loads` currently has signature `(val: &Value) ->
-    /// ([f64;3], Vec<PressureSpec>)` (1 arg, 2-tuple); calling it with a
-    /// density argument and destructuring as a 3-tuple is a compile-fail.
     #[test]
-    fn extract_loads_gravity_arm_computes_body_force() {
+    fn collect_loads_gravity_arm_computes_body_force() {
         use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
 
         fn make_gravity(magnitude_si: f64, direction: [f64; 3]) -> Value {
@@ -9776,7 +9235,7 @@ mod tests {
             pressures: pressures_a,
             body_force: [bfx, bfy, bfz],
             ..
-        } = extract_loads(&loads_a, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_a, DENSITY).unwrap();
         assert!(pressures_a.is_empty(), "(a) no pressures expected");
         assert!((tfx).abs() < 1e-9, "(a) tip_force x must be 0, got {tfx}");
         assert!((tfy).abs() < 1e-9, "(a) tip_force y must be 0, got {tfy}");
@@ -9793,7 +9252,7 @@ mod tests {
         let ExtractedLoads {
             body_force: [bfx, bfy, bfz],
             ..
-        } = extract_loads(&loads_b, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_b, DENSITY).unwrap();
         assert!((bfx).abs() < 1e-9, "(b) body_force x must be 0, got {bfx}");
         assert!((bfy).abs() < 1e-9, "(b) body_force y must be 0, got {bfy}");
         assert!((bfz).abs() < 1e-9, "(b) body_force z must be 0, got {bfz}");
@@ -9803,7 +9262,7 @@ mod tests {
         let ExtractedLoads {
             body_force: [bfx, bfy, bfz],
             ..
-        } = extract_loads(&loads_c, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_c, DENSITY).unwrap();
         assert!(
             (bfx - (DENSITY * GRAV)).abs() < TOL,
             "(c) body_force x must be ≈{:.1}, got {bfx}",
@@ -9821,7 +9280,7 @@ mod tests {
             tip_force: [tfx, tfy, tfz],
             body_force: [bfx, bfy, bfz],
             ..
-        } = extract_loads(&loads_d, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_d, DENSITY).unwrap();
         // PointLoad along -Z → tip_force = [0, 0, -500]
         assert!((tfx).abs() < 1e-9, "(d) tip_force x must be 0, got {tfx}");
         assert!((tfy).abs() < 1e-9, "(d) tip_force y must be 0, got {tfy}");
@@ -9845,7 +9304,7 @@ mod tests {
         let ExtractedLoads {
             body_force: [_, _, bfz],
             ..
-        } = extract_loads(&loads_e, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_e, DENSITY).unwrap();
         let expected_double = 2.0 * expected_bfz;
         assert!(
             (bfz - expected_double).abs() < TOL,
@@ -9854,16 +9313,15 @@ mod tests {
     }
 
     /// Pins the density=0 + Gravity-present fallback: when `density` resolves to
-    /// `0.0`, `extract_loads` silently returns a zero body-force vector.
+    /// `0.0`, the collection silently returns a zero body-force vector.
     ///
     /// Combined with the all-zero guard in `assemble_body_force`, a scene with a
     /// `Gravity` load whose material density is missing/malformed produces
     /// zero gravitational displacement — indistinguishable from a gravity-free
-    /// solve.  This behavior is intentional and matches `extract_loads`' silent-
-    /// skip convention; it is covered here so the fallback is documented rather
-    /// than a hidden side-effect.
+    /// solve.  This behavior is intentional; it is covered here so the
+    /// fallback is documented rather than a hidden side-effect.
     #[test]
-    fn extract_loads_gravity_zero_density_produces_zero_body_force() {
+    fn collect_loads_gravity_zero_density_produces_zero_body_force() {
         use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
 
         let fields: PersistentMap<String, Value> = [
@@ -9890,43 +9348,12 @@ mod tests {
         let loads = Value::List(vec![gravity]);
 
         // density=0.0 → body_force = ρ·magnitude·direction = 0·anything = [0,0,0]
-        let ExtractedLoads { body_force, .. } = extract_loads(&loads, 0.0).unwrap();
+        let ExtractedLoads { body_force, .. } = decode_and_collect_loads(&loads, 0.0).unwrap();
         assert_eq!(
             body_force,
             [0.0, 0.0, 0.0],
             "density=0 + Gravity → body_force must be [0,0,0] (intentional silent fallback)"
         );
-    }
-
-    /// Guard (task 5083, PRD compute-fea-hardening D8): `extract_loads`
-    /// rejects a non-`Value::List` argument with
-    /// a `WrongShape` at `loads` instead of panicking.
-    #[test]
-    fn extract_loads_non_list_value_returns_err() {
-        let res = extract_loads(&Value::Real(1.0), 0.0);
-        assert!(
-            matches!(
-                res,
-                Err(InputDecodeError {
-                    input: "loads",
-                    failure: DecodeFailure::WrongShape { .. },
-                    ..
-                })
-            ),
-            "non-List load value must yield a WrongShape at loads, got {res:?}"
-        );
-    }
-
-    /// Guard (task 5083, PRD compute-fea-hardening D8): a non-`StructureInstance`
-    /// list element is silently skipped, not treated as a shape error (see PRD
-    /// for the D8/D9 boundary rationale).
-    #[test]
-    fn extract_loads_non_structure_item_is_silently_skipped() {
-        let ExtractedLoads { tip_force: tip, pressures, body_force: body, .. } =
-            extract_loads(&Value::List(vec![Value::Real(1.0)]), 0.0).unwrap();
-        assert_eq!(tip, [0.0, 0.0, 0.0]);
-        assert!(pressures.is_empty());
-        assert_eq!(body, [0.0, 0.0, 0.0]);
     }
 
     /// Guard (task 5083, PRD compute-fea-hardening D8): an unrecognized
@@ -9951,7 +9378,7 @@ mod tests {
             pressures,
             body_force: body,
             ..
-        } = extract_loads(&Value::List(vec![unrecognized]), 0.0).unwrap();
+        } = decode_and_collect_loads(&Value::List(vec![unrecognized]), 0.0).unwrap();
         assert_eq!(
             tip,
             [0.0, 0.0, 0.0],
@@ -9968,94 +9395,12 @@ mod tests {
         );
     }
 
-    // ── task 6922 γ1: load magnitudes are dimension-checked, bare still read ──
+    // ── task 6922 γ1: a wrong-dimension input fails the trampoline, coded ─────
 
     use crate::arg_acceptance::{
         Acceptance, FieldRejection, accept_arg, density_spec, force_spec, read_field_or_bare,
     };
     use crate::compute_targets::{scalar, structure};
-
-    fn down_direction() -> Value {
-        Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)])
-    }
-
-    fn point_load_tip_force(force: Value) -> [f64; 3] {
-        use crate::compute_targets::stdlib_inputs::test_support::point_load;
-        let loads = Value::List(vec![point_load(force, down_direction())]);
-        extract_loads(&loads, 0.0).unwrap().tip_force
-    }
-
-    #[test]
-    fn extract_loads_reads_a_force_dimensioned_point_load_like_the_bare_spelling() {
-        let bare = point_load_tip_force(Value::Real(1000.0));
-        assert_eq!(bare, [0.0, 0.0, -1000.0]);
-        assert_eq!(
-            point_load_tip_force(scalar(1000.0, DimensionVector::FORCE)),
-            bare,
-            "a FORCE Scalar must apply exactly the force the bare spelling does"
-        );
-    }
-
-    #[test]
-    fn extract_loads_keeps_dimensioned_pressure_and_gravity_magnitudes() {
-        use crate::compute_targets::stdlib_inputs::test_support::{gravity_load, pressure_load};
-        let pressure = pressure_load(
-            scalar(5.0e6, DimensionVector::PRESSURE),
-            named_face("x_max"),
-            Value::String("normal".to_string()),
-        );
-        let gravity = gravity_load(scalar(9.8, DimensionVector::ACCELERATION), down_direction());
-        let ExtractedLoads { pressures, body_force: body, .. } =
-            extract_loads(&Value::List(vec![pressure, gravity]), 1000.0).unwrap();
-        assert_eq!(pressures.len(), 1);
-        assert_eq!(pressures[0].magnitude, 5.0e6);
-        assert_eq!(body, [0.0, 0.0, -9800.0]);
-    }
-
-    /// Each load kind's magnitude is dimension-checked by the load decoder;
-    /// every position must surface its rejection, never skip the load.
-    #[test]
-    fn extract_loads_surfaces_a_magnitude_rejection_at_each_load_position() {
-        let cases = [
-            ("PointLoad", "force", DimensionVector::LENGTH),
-            ("PressureLoad", "magnitude", DimensionVector::FORCE),
-            ("Gravity", "magnitude", DimensionVector::FORCE),
-        ];
-        for (type_name, field, wrong) in cases {
-            let mut fields = vec![(field, scalar(2.0, wrong))];
-            if type_name == "PressureLoad" {
-                fields.push(("face", named_face("x_max")));
-            }
-            let loads = Value::List(vec![structure(type_name, fields)]);
-            let res = extract_loads(&loads, 7850.0);
-            assert!(
-                matches!(
-                    &res,
-                    Err(InputDecodeError {
-                        failure: DecodeFailure::Rejected(FieldRejection { path, .. }),
-                        ..
-                    }) if *path == format!("{type_name}.{field}")
-                ),
-                "{type_name}.{field}: a wrong-dimension Scalar must fail \
-                 extract_loads with Err(Rejected), got {res:?}"
-            );
-        }
-    }
-
-    /// An Undef force omits its load quietly; an absent one is Missing (PRD
-    /// D1: ctor lowering fills every declared param).
-    #[test]
-    fn extract_loads_omits_an_undef_force_and_refuses_an_absent_one() {
-        assert_eq!(point_load_tip_force(Value::Undef), [0.0, 0.0, 0.0]);
-        let no_force = Value::List(vec![structure(
-            "PointLoad",
-            vec![("direction", down_direction())],
-        )]);
-        assert_eq!(
-            extract_loads(&no_force, 0.0).err(),
-            Some(InputDecodeError::missing("PointLoad", "force")),
-        );
-    }
 
     #[test]
     fn trampoline_fails_a_wrong_dimension_force_with_the_dimensioned_arg_code() {
@@ -14134,7 +13479,7 @@ mod tests {
             ADAPTIVE_STEEL.poisson_ratio,
         );
         let density = material_density(&material).expect("the steel density is dimensioned");
-        extract_loads(&shell9_make_point_loads(1000.0), density)
+        decode_and_collect_loads(&shell9_make_point_loads(1000.0), density)
             .expect("a PointLoad list is a well-formed load list")
     }
 

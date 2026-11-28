@@ -410,7 +410,12 @@ mod tests {
             scalar(1.0, DimensionVector::DIMENSIONLESS),
             Value::Real(0.0),
         ]);
-        for direction in [vec3(0.0, 1.0, 0.0), list] {
+        let scalar_vector = Value::Vector(
+            [0.0, 1.0, 0.0]
+                .map(|c| scalar(c, DimensionVector::DIMENSIONLESS))
+                .to_vec(),
+        );
+        for direction in [vec3(0.0, 1.0, 0.0), list, scalar_vector] {
             assert_eq!(
                 decode(vec![point_load(newtons(1.0), direction.clone())]),
                 Ok(vec![point(1.0, [0.0, 1.0, 0.0])]),
@@ -462,7 +467,9 @@ mod tests {
     #[test]
     fn a_wrong_arity_or_non_vector_direction_is_a_wrong_shape() {
         let two = Value::Vector(vec![Value::Real(0.0), Value::Real(-1.0)]);
-        for direction in [two, Value::Real(-1.0)] {
+        let two_listed = Value::List(vec![Value::Real(0.0), Value::Real(-1.0)]);
+        let named = Value::String("neg_z".into());
+        for direction in [two, two_listed, Value::Real(-1.0), named] {
             assert_wrong_shape_at(
                 &decode_err(point_load(newtons(1.0), direction.clone())),
                 "PointLoad",
@@ -547,6 +554,21 @@ mod tests {
         );
     }
 
+    /// Bmig2 (task 5312, D8): the retired `face: "x_max"` String form is a
+    /// WrongShape at `PressureLoad.face`, never a silently dropped load.
+    #[test]
+    fn a_bare_string_pressure_face_is_a_wrong_shape() {
+        assert_wrong_shape_at(
+            &decode_err(pressure_load(
+                pascals(1.0),
+                Value::String("x_max".into()),
+                normal(),
+            )),
+            "PressureLoad",
+            Some("face"),
+        );
+    }
+
     #[test]
     fn a_non_string_pressure_direction_is_a_wrong_shape() {
         assert_wrong_shape_at(
@@ -601,11 +623,13 @@ mod tests {
     #[test]
     fn a_load_with_any_unresolved_position_is_omitted_quietly() {
         let mixed = Value::Vector(vec![Value::Real(1.0), Value::Undef, Value::Real(0.0)]);
+        let listed = Value::List(vec![Value::Real(0.0), Value::Undef, Value::Real(0.0)]);
         let unresolved = [
             Value::Undef,
             point_load(Value::Undef, down()),
             point_load(newtons(1.0), Value::Undef),
             point_load(newtons(1.0), mixed.clone()),
+            point_load(newtons(1.0), listed),
             with_target(point_load(newtons(1.0), down()), Value::Undef),
             pressure_load(Value::Undef, named_target("x_max"), normal()),
             pressure_load(pascals(1.0), Value::Undef, normal()),
