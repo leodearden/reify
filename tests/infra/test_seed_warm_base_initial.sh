@@ -28,6 +28,9 @@
 #   I — cold seed: a target/ absent or empty before Step 1 gets a sidecar naming
 #       the tree the seed built, unless the build wrote its own
 #   J — a non-cold target/ with no sidecar is refused before Step 1
+#   K — rebased landing: with the default --landed-commit (HEAD), the gen is
+#       stamped with the commit dark-factory pinned as built-at, which the real
+#       refresh resolves from disk; a non-cold target's sidecar is not re-stamped
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -701,5 +704,72 @@ assert "J4: stderr names the missing sidecar's path" \
     bash -c 'printf "%s\n" "$1" | grep -qF -- "$2/target/reify-verify-attempt.json"' _ "$ERR_OUT" "$J_LANE"
 assert "J4: stderr names the cold-seed remedy: rm -rf \"<merge-verify>/target\"" \
     bash -c 'printf "%s\n" "$1" | grep -qF -- "rm -rf \"$2/target\""' _ "$ERR_OUT" "$J_LANE"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block K — rebased landing: the gen is stamped with the pinned built-at commit
+# _merge-verify built and verified candidate X, then was reset to L, a rebase of
+# X onto main whose tree differs; dark-factory pins X.  The seed passes HEAD (L)
+# and the real refresh resolves X from the pin on disk.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block K: rebased landing stamps the pinned built-at commit ---"
+
+# dark_factory 6696's contract: the commit _merge-verify's target was built and verified at.
+BUILT_AT_PIN_REF="refs/dark-factory/warm-base/merge-verify-built-at"
+
+# _commit_units <lane> <text>: commit units.md holding <text>; prints the new HEAD.
+_commit_units() {
+    printf '%s\n' "$2" > "$1/units.md"
+    git -C "$1" add -- units.md
+    git -C "$1" \
+        -c user.email="warm-lane-test@localhost" \
+        -c user.name="Warm Lane Test" \
+        -c commit.gpgsign=false \
+        commit -q --no-verify -m "fixture: units $2"
+    git -C "$1" rev-parse HEAD
+}
+
+# mk_rebased_merge_verify <parent_dir>
+# A _merge-verify worktree after a rebased landing: main holds A then L, and X,
+# a candidate commit off A that main does not contain, has a tree other than L's.
+# The worktree is clean at L; target/ holds an artifact and a sidecar naming X's
+# tree (body shape: sidecar_body() in tests/infra/refresh_warm_base_harness.py);
+# BUILT_AT_PIN_REF names X. Prints the lane dir.
+mk_rebased_merge_verify() {
+    local lane="$1/lane" a x
+    mkdir -p "$lane"
+    git -C "$lane" init -q -b main
+    a="$(_commit_units "$lane" v1)"
+    x="$(_commit_units "$lane" v2-candidate)"
+    git -C "$lane" reset -q --hard "$a"
+    _commit_units "$lane" v2-landed >/dev/null
+    git -C "$lane" update-ref "$BUILT_AT_PIN_REF" "$x"
+    mkdir -p "$lane/target"
+    printf 'warm artifact\n' > "$lane/target/rustc"
+    printf '{"tree_oid":"%s","profiles":"debug release","timestamp":"2026-11-01T06:20:01Z"}\n' \
+        "$(git -C "$lane" rev-parse "$x^{tree}")" > "$lane/target/reify-verify-attempt.json"
+    echo "$lane"
+}
+
+K_TMP="$(mktemp -d /tmp/test-seed-warm-base-k-XXXXXX)"
+_TMPDIRS+=("$K_TMP")
+K_LANE="$(mk_rebased_merge_verify "$K_TMP")"
+K_X="$(git -C "$K_LANE" rev-parse "$BUILT_AT_PIN_REF")"
+K_MNT="$K_TMP/mount"
+mkdir -p "$K_MNT"
+K_BASE="$K_MNT/base/target"
+K_SIDECAR_BEFORE="$K_TMP/sidecar-before.json"
+cat "$K_LANE/target/reify-verify-attempt.json" > "$K_SIDECAR_BEFORE"
+assert "K1: premise: the pinned commit is not on main" \
+    bash -c '! git -C "$1" merge-base --is-ancestor "$2" refs/heads/main' _ "$K_LANE" "$K_X"
+
+run_seed_default_commit "$K_LANE" "$K_MNT" "printf 'y' > target/added-by-build"
+assert "K1: the rebased landing seeds and exits 0" test "$RC" -eq 0
+assert "K1: 'warm-lane-preflight: all checks passed' on stderr (preflight ran)" \
+    bash -c 'printf "%s\n" "$1" | grep -qF -- "warm-lane-preflight: all checks passed"' _ "$ERR_OUT"
+assert "K1: the live gen's .basecommit is the pinned built-at commit" \
+    bash -c '[ -L "$1" ] && [ "$(cat "$(readlink "$1").basecommit")" = "$2" ]' _ "$K_BASE" "$K_X"
+assert "K2: the non-cold target's own sidecar is unchanged (not re-stamped)" \
+    cmp -s "$K_SIDECAR_BEFORE" "$K_LANE/target/reify-verify-attempt.json"
 
 test_summary
