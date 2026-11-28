@@ -983,7 +983,7 @@ Note the asymmetry: declaring `: Closed + Manifold` separately does **not** shor
 trait Physical {
     param geometry : Solid
     param material : Material
-    let mass = volume(geometry) * material.density
+    pub let mass = volume(geometry) * material.density
     let centroid = centroid(geometry)
     constraint material.density > 0
 }
@@ -1088,7 +1088,7 @@ structure def ThreadSpec {
 
     let minor_diameter = nominal_diameter - pitch * 1.0825
     let pitch_diameter = nominal_diameter - pitch * 0.6495
-    let tap_drill = nominal_diameter - pitch
+    pub let tap_drill = nominal_diameter - pitch
     let clearance_hole = nominal_diameter + pitch * 0.5
 }
 
@@ -1471,8 +1471,8 @@ structure def Fit {
     param hole_tolerance : DimensionalTolerance
     param shaft_tolerance : DimensionalTolerance
     param fit_type : FitCategory
-    let max_clearance = hole_tolerance.upper_limit - shaft_tolerance.lower_limit
-    let min_clearance = hole_tolerance.lower_limit - shaft_tolerance.upper_limit
+    pub let max_clearance = hole_tolerance.upper_limit - shaft_tolerance.lower_limit
+    pub let min_clearance = hole_tolerance.lower_limit - shaft_tolerance.upper_limit
 }
 enum FitCategory { Clearance, Transition, Interference }
 
@@ -1480,7 +1480,7 @@ structure def ISOToleranceGrade {
     param grade : Int
     param nominal_min : Length
     param nominal_max : Length
-    let tolerance_value = iso_it_tolerance(nominal_min, nominal_max, grade)  // ISO 286-1 IT5–IT18, nominal ≤500mm
+    pub let tolerance_value = iso_it_tolerance(nominal_min, nominal_max, grade)  // ISO 286-1 IT5–IT18, nominal ≤500mm
 }
 ```
 
@@ -1491,7 +1491,7 @@ trait GeometricTolerance {
     param tolerance_value : Length
     param feature : Geometry
     param material_condition : MaterialCondition = MaterialCondition.RFS
-    let nominal_zone = ...  // scalar effective zone SIZE (Length) = effective_tolerance_zone(tolerance_value, material_condition, departure); geometric-region form deferred (needs zone-construction kernel op — out of scope)
+    pub let nominal_zone = ...  // scalar effective zone SIZE (Length) = effective_tolerance_zone(tolerance_value, material_condition, departure); geometric-region form deferred (needs zone-construction kernel op — out of scope)
 }
 enum MaterialCondition { MMC, LMC, RFS }
 
