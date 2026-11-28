@@ -1032,29 +1032,7 @@ psi_admission:            # PRD dark_factory plans/load-throttle-harmonisation-p
 # `drift_check_every_n_lands` key would have been silently dropped (extra='ignore').
 # K = 1 + enabled runners = 2 (LocalRunner trust-anchor on the workstation +
 # leo-laptop). Fail-safe: an unreachable laptop falls back to local, never stalls.
-verify_runners:
-  - name: laptop
-    ssh_host: leo-laptop
-    git_remote: leo-laptop
-    config_path: /home/leo/.config/orchestrator/reify-laptop.yaml
-    # INV-2 contract-currency auto-sync (dark_factory task 2884; reify #7470).
-    # Path to the remote's DARK-FACTORY CODE checkout -- the tree whose
-    # 'orchestrator verify-merge' gate this runner executes over ssh. Distinct
-    # from git_remote, which is the PROJECT checkout the merge sha is pushed to.
-    # OPT-IN PER RUNNER: merge_queue.py passes df_remote_checkout=r.df_checkout_path,
-    # and while this was UNSET (until 2026-09-12) sync_if_stale returned
-    # configured=False/ok=True and made ZERO ssh/git calls -- so the laptop could
-    # run merge verifies from an arbitrarily stale DF checkout and nothing benched
-    # it. Measured 2026-09-12 at 752 commits behind the dispatcher (laptop
-    # 39676b3c00, last fetch 09-07, vs workstation 99ca5323be), with no second net
-    # because verify_cross_check_remote_green:false (2026-08-21) adopts a remote
-    # green without a local cross-check. That is not theoretical: task 6934's
-    # head-of-line verify died on the laptop ~10 min in without returning a
-    # verdict and left the merge queue on a dead lease for 66+ min.
-    # Set so a stale checkout is pulled --ff-only + uv sync'd before dispatch, and
-    # a FAILED sync BENCHES the runner instead of silently trusting its verdict.
-    df_checkout_path: /home/leo/src/dark-factory
-    enabled: true
+# Remote verify hosts come from the private roster file (dark-factory SETUP.md §12), not from this file.
 # verify_host_policy: prefer_remote — 2026-09-30 (task 7269; dark_factory 5097).
 # Take the laptop first when it is free, fall back to local otherwise (the queue never
 # stalls). Measured 2026-09-03: the laptop runs verifies ~2.5x faster (p50 17.4 vs 43.4
