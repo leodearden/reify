@@ -7740,6 +7740,9 @@ mod tests {
             DiagnosticCode::ShellMeshQuality,
             DiagnosticCode::ShellTooThick,
             DiagnosticCode::ShellNoMedial,
+            DiagnosticCode::ShellNoBodySdf,
+            DiagnosticCode::ShellMalformedVoxelGrid,
+            DiagnosticCode::ShellPipelineInvariantViolated,
         ];
         for code in codes {
             let d = Diagnostic::error("x").with_code(code);
@@ -7761,6 +7764,9 @@ mod tests {
             (DiagnosticCode::ShellMeshQuality,   "\"ShellMeshQuality\""),
             (DiagnosticCode::ShellTooThick,      "\"ShellTooThick\""),
             (DiagnosticCode::ShellNoMedial,      "\"ShellNoMedial\""),
+            (DiagnosticCode::ShellNoBodySdf,     "\"ShellNoBodySdf\""),
+            (DiagnosticCode::ShellMalformedVoxelGrid, "\"ShellMalformedVoxelGrid\""),
+            (DiagnosticCode::ShellPipelineInvariantViolated, "\"ShellPipelineInvariantViolated\""),
         ];
         for (code, expected) in cases {
             let s = serde_json::to_string(&code).unwrap();
