@@ -4941,8 +4941,10 @@ pub enum DiagnosticCode {
     /// a list or vector, the wrong arity, a non-finite datum, a frame that
     /// does not decode, a Rust-minted payload element of the wrong variant or
     /// an `Undef` inside one) or a scalar positional input that is not a
-    /// number. β #8679 / γ #8683 add `UnknownVariant` together with its first
-    /// producer.
+    /// number, or holds a value outside a string- or kind-typed position's
+    /// closed set (`UnknownVariant`: an unknown `Support` type name, an
+    /// unknown `PressureLoad.direction` spelling), naming the value and every
+    /// supported spelling.
     ///
     /// Ctor lowering fills every declared param, so a ctor-built value of the
     /// decoded structure never reaches the `Missing` arm. It is still

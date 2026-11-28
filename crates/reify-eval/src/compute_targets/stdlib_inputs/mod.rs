@@ -81,6 +81,12 @@ pub(crate) enum DecodeFailure {
     Rejected(FieldRejection),
     /// A structure whose kind the trampoline does not support.
     UnsupportedKind { kind: String },
+    /// A string- or kind-typed position holding a value outside its closed
+    /// set: never a fallthrough to a default variant (C1 inv 4).
+    UnknownVariant {
+        got: String,
+        supported: &'static [&'static str],
+    },
 }
 
 impl InputDecodeError {
@@ -148,7 +154,8 @@ impl InputDecodeError {
             ),
             DecodeFailure::NotAStructure { .. }
             | DecodeFailure::Missing
-            | DecodeFailure::WrongShape { .. } => Some(
+            | DecodeFailure::WrongShape { .. }
+            | DecodeFailure::UnknownVariant { .. } => Some(
                 Diagnostic::error(format!("{target}: {self}"))
                     .with_code(DiagnosticCode::ComputeInputMalformed),
             ),
@@ -179,6 +186,11 @@ impl std::fmt::Display for InputDecodeError {
                 write!(f, ": expected {expected}, got {got}")
             }
             DecodeFailure::UnsupportedKind { kind } => write!(f, ": unsupported kind '{kind}'"),
+            DecodeFailure::UnknownVariant { got, supported } => write!(
+                f,
+                ": unknown variant {got:?}, expected one of {}",
+                supported.join(", ")
+            ),
             DecodeFailure::Rejected(_) => Ok(()),
         }
     }
