@@ -947,6 +947,12 @@ tests/infra/test_cargo_test_tally.py    tests/infra/test_cargo_test_tally.sh
 # raise) is pinned by a .py suite behind a thin .sh wrapper, same pair shape.
 scripts/pprdstatus-escalate.py    tests/infra/test_reify_audit_pprdstatus_wiring.sh
 tests/infra/test_reify_audit_pprdstatus_wiring.py    tests/infra/test_reify_audit_pprdstatus_wiring.sh
+# Task 7192: scripts/reify_audit_build_record.py (the installed reify-audit's
+# build record and source-closure predicate) is pinned by a .py suite behind a
+# thin .sh wrapper, same pair shape; the shared closure fixture selects it too.
+scripts/reify_audit_build_record.py    tests/infra/test_reify_audit_build_record.sh
+tests/infra/test_reify_audit_build_record.py    tests/infra/test_reify_audit_build_record.sh
+tests/infra/reify_audit_closure_fixture.py    tests/infra/test_reify_audit_build_record.sh
 # Task 6347: scripts/docs-truth-sweep.py (the recurring docs-truth sweep that
 # books one L2 adjudication sitting) is pinned by a .py suite behind a thin .sh
 # wrapper, same pair shape. The two modules it shares with
