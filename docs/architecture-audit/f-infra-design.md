@@ -643,11 +643,27 @@ the installer inert. Operators opt out through the usual switch resolver
   `git clone --shared` under `~/.cache/reify-audit-install/src`. It never
   builds the main checkout's work in progress, adds no worktree or config to
   the shared `.git`, and keeps its `target/` between runs, so a rebuild is
-  incremental.
+  incremental. A build checkout it cannot detach at main (absent, or left
+  broken by an interrupted clone) is cloned afresh once, so a broken cache
+  heals on the next run rather than failing every run until an operator
+  deletes it.
 - It builds `--release --locked -p reify-audit --bin reify-audit` (the
   detector only, not the baseline generators). The build goes through the
   tree's own `scripts/canon_run.py`, as the canon trampoline does, under
-  `nice -n 10`, `ionice -c 2 -n 7` and sccache.
+  `nice -n 10` and `ionice -c 2 -n 7`.
+- It uses sccache only through a server that already answers at the sccache
+  client's address (`SCCACHE_SERVER_UDS`, else
+  `127.0.0.1:${SCCACHE_SERVER_PORT:-4226}`, which `sccache.service` holds),
+  probed by a bare connect; with none answering the build runs uncached. It
+  never starts a server: one started inside the transient unit would be
+  killed with the unit's cgroup when the run ends (the default
+  `KillMode=control-group`), under every lane build connected to it
+  meanwhile, and would run at sccache's default cache cap instead of the
+  unit's (the 2026-06-08 regression recorded in the `sccache.service` unit
+  that `scripts/setup-dev.sh` writes). An
+  inherited `RUSTC_WRAPPER` is dropped for the same reason. On a host whose
+  CANON policy runs a private server, `canon_run.py` composes the wrapper
+  itself.
 - It installs atomically (temp file and `mv`), writes the build record only
   after the install succeeds, and prunes the crate's other bins that an
   earlier `cargo install` left in `~/.cargo/bin`.
@@ -694,8 +710,10 @@ record). A baseline-only landing on a broken main therefore files nothing new,
 and a success clears the key. The previously installed binary stays in place.
 
 **Operator surface.** `journalctl --user -u reify-audit-reinstall`;
-`~/.cache/reify-audit-install/build.log`; a manual run is
-`bash scripts/reify-audit-reinstall.sh` from the main checkout.
+`~/.cache/reify-audit-install/build.log`, which holds the stage output of the
+last run that installed or failed (a run that finds the binary current leaves
+it in place); a manual run is `bash scripts/reify-audit-reinstall.sh` from the
+main checkout.
 
 ### 11.2 The one task-corpus adapter and the `updatedAt`→`done_at` proxy
 

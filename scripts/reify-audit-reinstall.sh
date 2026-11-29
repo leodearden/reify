@@ -66,9 +66,24 @@ for _var in $REIFY_GIT_ENV_SCRUB_VARS; do
 done
 # A systemd --user transient unit need not carry the login PATH.
 PATH="$HOME/.cargo/bin:$PATH"
-unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_TARGET
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_TARGET RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER
 export CARGO_INCREMENTAL=0
-if command -v sccache >/dev/null 2>&1; then
+
+# sccache_server_answers — whether an sccache server already accepts clients at
+# the address an sccache client would use. Probes only; never starts a server.
+sccache_server_answers() {
+    if [ -n "${SCCACHE_SERVER_UDS:-}" ]; then
+        python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' \
+            "$SCCACHE_SERVER_UDS" 2>/dev/null
+    else
+        timeout 5 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' _ "${SCCACHE_SERVER_PORT:-4226}" 2>/dev/null
+    fi
+}
+
+# Use the host's running sccache server, never start one: a server this run
+# started would die with the unit's cgroup when the run ends, under every other
+# build connected to it, and would run at sccache's default cache cap.
+if command -v sccache >/dev/null 2>&1 && sccache_server_answers; then
     export RUSTC_WRAPPER=sccache
 fi
 
@@ -113,8 +128,8 @@ resolve_main() {
 
 resolve_main_or_fail() {
     local sha
-    if ! sha="$(resolve_main 2>"$LOG")"; then
-        echo "cannot resolve refs/heads/main in $MAIN" >>"$LOG"
+    if ! sha="$(resolve_main 2>>"$LOG")"; then
+        echo "== resolve-main: cannot resolve refs/heads/main in $MAIN" >>"$LOG"
         fail resolve-main ""
     fi
     printf '%s\n' "$sha"
@@ -136,20 +151,32 @@ cargo_in_source() {
     if [ -f "$SRC/Cargo.lock" ] && [ -f "$SRC/scripts/canon_run.py" ]; then
         cargo=(/usr/bin/python3 -I "$SRC/scripts/canon_run.py" cargo)
     fi
-    # 9>&-: a daemon the build starts (the sccache server) must not inherit,
-    # and so hold, the run lock.
+    # 9>&-: no process the build leaves behind may inherit, and so hold, the
+    # run lock.
     (cd "$SRC" && "${prefix[@]}" "${cargo[@]}" "$@") 9>&-
 }
 
+# An explicit --git-dir: a broken $SRC/.git must fail here, never send git up
+# the directory tree to force a checkout in some enclosing repository.
+detach_source_at() {
+    git --git-dir="$SRC/.git" --work-tree="$SRC" \
+        -c core.hooksPath=/dev/null -c gc.auto=0 -c advice.detachedHead=false \
+        checkout --quiet --force --detach "$1"
+}
+
+# checkout_source <target> — the build checkout, detached at <target>. A
+# checkout that cannot get there (absent, or left broken by an interrupted
+# clone) is cloned afresh, once, so a broken cache heals on the next run.
 checkout_source() {
     local target="$1"
-    if [ ! -e "$SRC/.git" ]; then
-        rm -rf "$SRC"
-        git -c core.hooksPath=/dev/null clone --quiet --shared --no-checkout --single-branch \
-            --branch main "$MAIN" "$SRC" || return 1
+    if [ -e "$SRC/.git" ] && detach_source_at "$target"; then
+        return 0
     fi
-    git -C "$SRC" -c core.hooksPath=/dev/null -c gc.auto=0 -c advice.detachedHead=false \
-        checkout --quiet --force --detach "$target"
+    echo "cloning $MAIN afresh into $SRC"
+    rm -rf "$SRC"
+    git -c core.hooksPath=/dev/null clone --quiet --shared --no-checkout --single-branch \
+        --branch main "$MAIN" "$SRC" || return 1
+    detach_source_at "$target"
 }
 
 build_release() {

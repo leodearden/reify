@@ -24,7 +24,9 @@ the installed binary and its build record, and the requests the stub server
 received.
 """
 
+import contextlib
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -60,7 +62,24 @@ _AMBIENT_KNOBS = (
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_TARGET",
+    "RUSTC_WRAPPER",
+    "SCCACHE_SERVER_PORT",
+    "SCCACHE_SERVER_UDS",
 )
+
+
+def unused_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@contextlib.contextmanager
+def listening_port():
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        yield server.getsockname()[1]
 
 
 class ReinstallTest(unittest.TestCase):
@@ -72,8 +91,7 @@ class ReinstallTest(unittest.TestCase):
         make_workspace(self.ws)
         self.server = StubEscalationServer()
         self.addCleanup(self.server.close)
-        mcp_config = {"mcpServers": {"escalation": {"type": "http", "url": self.server.url}}}
-        (self.ws / ".mcp.json").write_text(json.dumps(mcp_config))
+        self.point_mcp_config_at(self.server)
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.bin_dir = self.home / ".cargo" / "bin"
@@ -133,6 +151,18 @@ class ReinstallTest(unittest.TestCase):
 
     def escalations(self):
         return self.server.calls_to("escalate_info")
+
+    def stub_sccache(self):
+        """An `sccache` beside the stub cargo that only logs that it ran."""
+        log = self.tmp / "sccache.log"
+        stub = self.cargo.bin_dir / "sccache"
+        stub.write_text(f'#!/bin/sh\necho "$*" >>"{log}"\n')
+        stub.chmod(0o755)
+        return log
+
+    def point_mcp_config_at(self, server):
+        mcp_config = {"mcpServers": {"escalation": {"type": "http", "url": server.url}}}
+        (self.ws / ".mcp.json").write_text(json.dumps(mcp_config))
 
     # ── cases ────────────────────────────────────────────────────────────────
 
@@ -276,6 +306,64 @@ class ReinstallTest(unittest.TestCase):
         self.install_ok()
         self.assertEqual(len(self.cargo.builds()), 1)
         self.assertEqual(self.installed_output(), f"stub-reify-audit {self.main_sha()}")
+
+    # 14
+    def test_a_failed_filing_writes_no_dedupe_state_so_the_next_failure_files(self):
+        refusing = StubEscalationServer(error_tools=("escalate_info",))
+        self.addCleanup(refusing.close)
+        self.point_mcp_config_at(refusing)
+        self.cargo.set_fail(True)
+        failed = self.run_installer()
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertEqual(len(refusing.calls_to("escalate_info")), 1)
+        self.assertIn("could not be escalated", failed.stderr)
+        self.assertFalse((self.cache / "escalated").exists())
+
+        self.point_mcp_config_at(self.server)
+        self.assertEqual(self.run_installer().returncode, 1)
+        self.assertEqual(len(self.escalations()), 1)
+
+    # 15
+    def test_a_missing_escalation_endpoint_is_reported_and_only_the_install_fails(self):
+        (self.ws / ".mcp.json").unlink()
+        self.cargo.set_fail(True)
+        failed = self.run_installer()
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("could not be escalated", failed.stderr)
+        self.assertEqual(self.server.tool_calls(), [])
+
+    # 16
+    def test_without_a_running_sccache_server_the_build_starts_none_and_runs_uncached(self):
+        sccache_log = self.stub_sccache()
+        self.install_ok(SCCACHE_SERVER_PORT=str(unused_port()), RUSTC_WRAPPER="sccache")
+        (build,) = self.cargo.builds()
+        self.assertIsNone(build["rustc_wrapper"])
+        self.assertFalse(sccache_log.exists(), sccache_log.read_text() if sccache_log.exists() else "")
+
+    # 17
+    def test_a_running_sccache_server_is_used(self):
+        self.stub_sccache()
+        with listening_port() as port:
+            self.install_ok(SCCACHE_SERVER_PORT=str(port))
+        (build,) = self.cargo.builds()
+        self.assertEqual(build["rustc_wrapper"], "sccache")
+
+    # 18
+    def test_a_build_checkout_left_broken_by_an_interrupted_clone_heals(self):
+        (self.cache / "src" / ".git").mkdir(parents=True)
+        self.install_ok()
+        (build,) = self.cargo.builds()
+        self.assertEqual(build["head"], self.main_sha())
+        self.assertEqual(self.installed_output(), f"stub-reify-audit {self.main_sha()}")
+
+    # 19
+    def test_the_build_log_survives_a_run_that_installs_nothing(self):
+        self.install_ok()
+        log = self.cache / "build.log"
+        installed_log = log.read_text()
+        self.assertIn("== build", installed_log)
+        self.install_ok()
+        self.assertEqual(log.read_text(), installed_log)
 
 
 if __name__ == "__main__":

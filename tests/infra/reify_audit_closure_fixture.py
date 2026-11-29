@@ -359,8 +359,15 @@ def _target_dir(argv, cwd, tree):
 def _record_build(config, argv, cwd, tree):
     tree_head = git(tree, "rev-parse", "HEAD")
     dirty = bool(git(tree, "status", "--porcelain"))
+    entry = {
+        "argv": argv,
+        "cwd": str(cwd),
+        "head": tree_head,
+        "dirty": dirty,
+        "rustc_wrapper": os.environ.get("RUSTC_WRAPPER"),
+    }
     with open(config["log"], "a") as log:
-        log.write(json.dumps({"argv": argv, "cwd": str(cwd), "head": tree_head, "dirty": dirty}) + "\n")
+        log.write(json.dumps(entry) + "\n")
     return tree_head
 
 
