@@ -51,9 +51,7 @@ EXPECTED_CLOSURE = (
     "crates/build-helper/src",
     "crates/dep-a/Cargo.toml",
     "crates/dep-a/src",
-    "crates/dep-b/Cargo.toml",
-    "crates/dep-b/build.rs",
-    "crates/dep-b/src",
+    "crates/dep-b",
     "crates/reify-audit/Cargo.toml",
     "crates/reify-audit/src",
 )
@@ -163,6 +161,7 @@ class BuildRecordTest(unittest.TestCase):
             "crates/reify-audit/Cargo.toml",
             "crates/dep-a/src/lib.rs",
             "crates/dep-b/build.rs",
+            "crates/dep-b/grammar.js",
             "crates/build-helper/src/lib.rs",
             "Cargo.lock",
             "Cargo.toml",

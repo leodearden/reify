@@ -3,10 +3,12 @@
 reify_audit_build_record.py — the build record of an installed reify-audit,
 and the source-closure predicate over it. The record (`<binary>.build-record`,
 JSON) names the commit the binary was built from and the closure pathspecs
-derived from `cargo metadata` at build time: the manifests, `src/` trees and
-out-of-`src` build targets (build.rs) of every path package reachable from
-reify-audit over normal and build edges, plus the workspace Cargo.toml and
-Cargo.lock. The binary is current at a later commit exactly when
+derived from `cargo metadata` at build time. For every path package reachable
+from reify-audit over normal and build edges: the whole package directory when
+it has a build script (a build script may read any file there, as
+tree-sitter-reify's reads grammar.js), otherwise its manifest, `src/` tree and
+out-of-`src` non-test targets. Plus the workspace Cargo.toml and Cargo.lock.
+The binary is judged current at a later commit when
 `git diff --name-only <recorded commit> <later commit> -- <pathspecs>` is empty.
 `check` exits 0 CURRENT, 1 CHANGED, 2 NO_RECORD, 3 BAD_RECORD, 4 UNCOMPARABLE.
 Rationale and limits: docs/architecture-audit/f-infra-design.md §11.1.6.
@@ -161,6 +163,8 @@ def _package_pathspecs(package, workspace_root):
                 f"path package {package['name']!r} reaches {path}, outside the workspace root {workspace_root}"
             ) from None
 
+    if any("custom-build" in target["kind"] for target in package["targets"]):
+        return {relative(package_dir)}
     specs = {relative(package_dir / "Cargo.toml"), relative(src_dir)}
     for target in package["targets"]:
         if _NOT_BUILT_INTO_THE_BINARY.intersection(target["kind"]):

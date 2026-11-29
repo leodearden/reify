@@ -659,20 +659,28 @@ script.
 **The build record and its predicate.** `<binary>.build-record` (JSON) names
 the commit the binary was built from and the closure pathspecs derived from
 `cargo metadata` at build time: for every path package reachable from
-reify-audit over normal and build edges (never dev), its `Cargo.toml`, its
-`src/`, and any non-test target outside `src/` (`build.rs`), plus the
-workspace `Cargo.toml` and `Cargo.lock`. The binary is current at a commit when
+reify-audit over normal and build edges (never dev): the whole package
+directory when the package has a build script, because a build script may read
+any file in its package (tree-sitter-reify's generates the parser from
+`grammar.js` and `include!`s `build_support.rs`); otherwise its `Cargo.toml`,
+its `src/`, and any non-test target outside `src/`. Plus the workspace
+`Cargo.toml` and `Cargo.lock`. The binary is current at a commit when
 `git diff --name-only <recorded> <commit> -- <pathspecs>` is empty
 (`scripts/reify_audit_build_record.py`). Both the installer's skip decision and
 the wrapper's guard use this one implementation, the guard through
 `reify_audit_record_verdict`, so the hot path pays one `python3` and one
-`git diff` and never runs cargo. Recording the pathspecs is sound. Any change
-to the closure set itself (a new path dependency, a moved crate) must edit a
-manifest or `Cargo.lock`, and those files are already in the recorded set.
-Known limit: a non-test `include_str!` of a file outside `src/` would be
-missed; none exists today (every `include_str!` in `crates/reify-audit/src`
-sits in a `#[cfg(test)]` module). The guard uses the record only for a binary
-that has one. Only the installer writes records, so every `target/release`
+`git diff` and never runs cargo. Recording the pathspecs keeps the set itself
+current: any change to the closure set (a new path dependency, a moved
+crate) must edit a manifest or `Cargo.lock`, and those files are already in
+the recorded set.
+Known limits: in a package with no build script, a non-test `include_str!`
+(or `include!`, `#[path]`) of a file outside `src/` would be missed; none
+exists today (every such `include_str!` in `crates/reify-audit/src` sits in a
+`#[cfg(test)]` module). A build script that reads a file outside its own
+package directory would be missed too, as would a change of an external tool
+it runs: tree-sitter-reify's reads its own package and `OUT_DIR`, and runs the
+`tree-sitter` CLI found on `PATH`, whose version no commit records. The guard
+uses the record only for a binary that has one. Only the installer writes records, so every `target/release`
 consumer keeps the mtime predicate until #6642 lands. An advisory for a
 recorded binary carries the verdict line, which names the recorded commit and
 the changed paths, in place of mtime and crate epoch.
