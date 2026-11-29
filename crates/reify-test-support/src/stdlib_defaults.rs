@@ -121,3 +121,66 @@ fn evaluate(ctor_expr: &str) -> Value {
     );
     cell_value(&result, PROBE_STRUCTURE, PROBE_MEMBER)
 }
+
+#[cfg(test)]
+mod tests {
+    use reify_ir::Value;
+
+    use super::{stdlib_default_instance, stdlib_instance, with_fields, without_field};
+
+    const TYPE_NAME: &str = "ElasticOptions";
+    const FIELD: &str = "max_iter";
+
+    fn fields(instance: &Value) -> &reify_ir::PersistentMap<String, Value> {
+        match instance {
+            Value::StructureInstance(data) => &data.fields,
+            other => panic!("expected a StructureInstance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_default_instance_carries_each_declared_field() {
+        let defaults = stdlib_default_instance(TYPE_NAME);
+        let Value::StructureInstance(data) = &defaults else {
+            panic!("{TYPE_NAME}() must evaluate to a structure, got {defaults:?}");
+        };
+        assert_eq!(data.type_name.as_str(), TYPE_NAME);
+        assert!(data.fields.get(FIELD).is_some(), "{:?}", data.fields);
+    }
+
+    #[test]
+    fn a_repeated_ctor_expression_evaluates_to_an_equal_value() {
+        assert_eq!(
+            stdlib_instance(&format!("{TYPE_NAME}()")),
+            stdlib_default_instance(TYPE_NAME)
+        );
+    }
+
+    #[test]
+    fn without_field_removes_that_field_only() {
+        let defaults = stdlib_default_instance(TYPE_NAME);
+        let removed = without_field(defaults.clone(), FIELD);
+        assert!(fields(&removed).get(FIELD).is_none());
+        assert_eq!(fields(&removed).len() + 1, fields(&defaults).len());
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a field of this instance")]
+    fn without_field_refuses_a_field_the_instance_lacks() {
+        without_field(stdlib_default_instance(TYPE_NAME), "max_itter");
+    }
+
+    #[test]
+    fn with_fields_replaces_a_present_field_and_adds_an_absent_one() {
+        let defaults = stdlib_default_instance(TYPE_NAME);
+        let replacement = Value::Int(-7);
+        assert_ne!(fields(&defaults).get(FIELD), Some(&replacement));
+        let changed = with_fields(
+            defaults.clone(),
+            &[(FIELD, replacement.clone()), ("added", Value::Bool(true))],
+        );
+        assert_eq!(fields(&changed).get(FIELD), Some(&replacement));
+        assert_eq!(fields(&changed).get("added"), Some(&Value::Bool(true)));
+        assert_eq!(fields(&changed).len(), fields(&defaults).len() + 1);
+    }
+}
