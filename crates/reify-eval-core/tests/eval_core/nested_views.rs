@@ -1134,3 +1134,71 @@ fn a_read_of_the_outer_solve_s_path_under_a_view_nested_in_its_own_is_a_cycle() 
          that path awaits the running outer solve"
     );
 }
+
+/// Scope o under root: the outer toy solve a over n, trying 1 to 6, whose
+/// one constraint holds where b/m >= 5; and the scope b passed n, whose
+/// solve reads n first, so that it follows each of a's trials, and owns m
+/// over 0 to 10 under m == q, a cell over n and the input "k", which
+/// nothing else reads.
+fn outer_over_what_inner_trials_read(k: i64) -> Vec<(InputKey, Input)> {
+    let b = toy::members([
+        ("m", toy::solved_int(sib(&["s"]), 0)),
+        (
+            "s",
+            given_first(
+                passed("n"),
+                toy::input("m.problem"),
+                [sib(&["m"])],
+                [sib(&["c0"]), sib(&["c1"])],
+            ),
+        ),
+        ("q", toy::cell_over([passed("n"), toy::input("k")])),
+        ("c0", linear(&[(1, sib(&["m"])), (-1, sib(&["q"]))], 0)),
+        ("c1", linear(&[(1, sib(&["q"])), (-1, sib(&["m"]))], 0)),
+    ]);
+    let o = toy::members([
+        ("n", toy::solved_int(sib(&["a"]), 0)),
+        (
+            "a",
+            toy::solve(toy::input("a.problem"), [sib(&["n"])], [sib(&["c"])]),
+        ),
+        ("c", linear(&[(1, sib(&["b", "m"]))], -5)),
+        ("b", toy::scope("b.members").bind("n", sib(&["n"]))),
+    ]);
+    under_root(
+        "o",
+        o,
+        [
+            toy::named("b.members", b),
+            toy::named("a.problem", ints(1..=6, 1)),
+            toy::named("m.problem", ints(0..=10, 2)),
+            toy::named("k", k),
+        ],
+    )
+}
+
+#[test]
+fn an_outer_solve_runs_again_after_an_edit_only_its_inner_solve_s_trials_read() {
+    let n = named(&["o", "n"]);
+    let mut core = core();
+    let snapshot = core.snapshot(outer_over_what_inner_trials_read(2));
+    assert_eq!(
+        ask(&mut core, &snapshot, &[&n]),
+        vec![Got::Int(3)],
+        "the first n with n + 2 >= 5"
+    );
+    let runs = core.counters().body_runs(Solve::ID);
+
+    let edited = outer_over_what_inner_trials_read(3);
+    let snapshot = core.snapshot(edited.iter().cloned());
+    assert_eq!(
+        ask(&mut core, &snapshot, &[&n]),
+        vec![Got::Int(2)],
+        "k reaches the outer solve only through what its inner solve's trials read"
+    );
+    assert_eq!(ask(&mut core, &snapshot, &[&n]), fresh(&edited, &[&n]));
+    assert!(
+        core.counters().body_runs(Solve::ID) > runs,
+        "the outer solve ran again after the edit"
+    );
+}
