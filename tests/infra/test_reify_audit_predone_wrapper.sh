@@ -416,51 +416,7 @@ assert "7d: ABSENT binary — wrapper exits 125 (fail-open did not become fail-s
 assert "7d: ABSENT-binary refusal carries E_AUDIT_BIN_MISSING (not the stale token)" \
     bash -c 'printf "%s" "$1" | grep -qF "E_AUDIT_BIN_MISSING"' -- "$MISSING_STDERR_7D"
 
-# ==============================================================================
-# Check 8: the deploy script's end-to-end probe is not fooled by fail-open
-#          (task #7139)
-#
-# WHY THIS IS A REAL DEFECT, not housekeeping. scripts/deploy-reify-audit-
-# predone-hook.sh step 6 once died only on an rc-125 refusal. Now that a
-# present-but-stale binary makes the wrapper exit 0, such a probe
-# would fall straight into the success branch and print "probe exit 0 —
-# freshness guard passed, detector ran". The deploy would report SUCCESS while
-# leaving the fleet on a stale binary — silently undoing the assertion its
-# step 3 exists to make.
-#
-# That false green is consequential: the deploy script is the before_done
-# action of deterministic task #6939, where exit 0 drives a real done-flip with
-# done_provenance.kind='deterministic-deploy'.
-#
-# Fail-open is the right policy for the unattended done-flip hot path. It is
-# the WRONG answer for an ATTENDED deploy that just claimed to have installed a
-# fresh binary — so the two consumers must diverge, and this check pins that.
-#
-# Same cross-script structural-contract idiom as Check 6a: a
-# behavioural-contract pin on another script's control flow, not a prose or
-# docstring pin.
-# ==============================================================================
-echo ""
-echo "--- Check 8: deploy probe detects a fail-open advisory ---"
-
-DEPLOY_SCRIPT="$REPO_ROOT/scripts/deploy-reify-audit-predone-hook.sh"
-
-assert "8-precondition: the deploy script exists" \
-    bash -c '[ -f "$1" ]' -- "$DEPLOY_SCRIPT"
-
-# 8a: the probe must branch on the machine TOKEN, per the
-# jcodemunch_index.rs:522 convention that "Consumers must branch on this rather
-# than on message prose".
-assert "8a: deploy script branches on the E_AUDIT_BIN_STALE token" \
-    bash -c 'grep -qF "$2" "$1"' -- "$DEPLOY_SCRIPT" 'E_AUDIT_BIN_STALE'
-
-# 8b: the rc-125 unrunnable-binary leg keys on its token too (task #7192), by
-# the same convention 8a cites, rather than on the remedy's prose. Anchored on
-# the executed branch itself: the script's header prose also names the token,
-# so a bare grep would pass with the branch deleted.
-assert "8b: deploy script's rc-125 branch keys on the E_AUDIT_BIN_MISSING token" \
-    bash -c 'grep -qE "$2" "$1"' -- "$DEPLOY_SCRIPT" \
-    '^[[:space:]]*if \[ "\$probe_rc" = "125" \] && grep -qF .?E_AUDIT_BIN_MISSING.? "\$probe_err"'
+# Check 8 (the deploy's step-6 probe): tests/infra/test_deploy_reify_audit_predone_hook.py.
 
 # ==============================================================================
 # Check 9: the fail-open advisory reaches a channel that survives rc 0
@@ -567,8 +523,8 @@ assert "9g: an UNWRITABLE sentinel path does not block the flip (best-effort)" \
 # 9h: STRUCTURAL — the journal is the channel an operator actually watches on
 # the live host (the wrapper's parent is fused-memory.service), but asserting on
 # journald from a test would need a live journal and a writable syslog socket.
-# Pinned structurally instead, the same idiom as Check 6a (:209-211) and Check
-# 8a: a contract pin on the script's control flow, not on prose.
+# Pinned structurally instead, the same idiom as Check 6a (:209-211): a
+# contract pin on the script's control flow, not on prose.
 assert "9h: the wrapper also emits the advisory to the journal via logger" \
     bash -c 'grep -qE "logger[^|]*-t[[:space:]]+reify-audit-predone" "$1"' \
     -- "$REPO_ROOT/scripts/reify-audit-predone-wrapper.sh"
