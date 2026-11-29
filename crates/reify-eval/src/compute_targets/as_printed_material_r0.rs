@@ -64,8 +64,8 @@ use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 /// Returns [`ComputeOutcome::Completed`] with a `Value::Field { source:
 /// AsPrintedZones }`; R0 has no degraded path. A faulty `FDMProcess` is a
 /// coded [`ComputeOutcome::Failed`], exactly as on the R-fast rung, and so is
-/// G-code that does not parse, lays no bead or has a non-finite bead width: a
-/// `ComputeInputMalformed` naming `gcode`. An unresolved input is a quiet
+/// G-code that [`decode_toolpath`] refuses: a `ComputeInputMalformed` naming
+/// `gcode`. An unresolved input is a quiet
 /// `Failed`; every failure goes through [`InputDecodeError::into_failed`].
 pub fn as_printed_material_r0_trampoline(
     value_inputs: &[Value],
@@ -112,14 +112,6 @@ fn build_r0_field(value_inputs: &[Value]) -> Result<Value, InputDecodeError> {
 
     // line_width derives from the measured wall bead width (already SI metres).
     let line_width = regions.wall.mean_width_m;
-    if !line_width.is_finite() {
-        return Err(InputDecodeError::wrong_shape(
-            GCODE,
-            None,
-            "a finite bead width",
-            line_width.to_string(),
-        ));
-    }
 
     // ── Per-zone orthotropic AnisotropicMaterial values (bead-direction frame) ──
     let mat_wall = r0_zone_material(&regions.wall, build);
@@ -147,8 +139,9 @@ fn build_r0_field(value_inputs: &[Value]) -> Result<Value, InputDecodeError> {
 }
 
 /// The positional `gcode` input: a PrusaSlicer G-code `String` that parses to
-/// a toolpath laying at least one bead, with that toolpath's bead-centerline
-/// AABB in SI metres.
+/// a toolpath laying at least one bead, with bead widths of finite total, so
+/// every zone's mean bead width is finite. Returns the toolpath and its
+/// bead-centerline AABB in SI metres.
 fn decode_toolpath(gcode: &Value) -> Result<(Toolpath, [[f64; 3]; 2]), InputDecodeError> {
     let source = match gcode {
         Value::String(source) => source,
@@ -179,6 +172,15 @@ fn decode_toolpath(gcode: &Value) -> Result<(Toolpath, [[f64; 3]; 2]), InputDeco
             "no bead".to_string(),
         )
     })?;
+    let total_width: f64 = toolpath.beads.iter().map(|bead| bead.width.abs()).sum();
+    if !total_width.is_finite() {
+        return Err(InputDecodeError::wrong_shape(
+            GCODE,
+            None,
+            "bead widths of finite total",
+            format!("a total bead width of {total_width} mm"),
+        ));
+    }
     Ok((toolpath, aabb))
 }
 
