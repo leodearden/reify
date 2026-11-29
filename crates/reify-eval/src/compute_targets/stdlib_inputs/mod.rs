@@ -18,6 +18,7 @@ use crate::arg_acceptance::{
 };
 
 mod elastic_material;
+mod fdm;
 mod loads;
 mod supports;
 mod target;
