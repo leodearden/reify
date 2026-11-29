@@ -2,15 +2,19 @@
 //! description (contract 5.2): a hash of everything a reader can see of the
 //! value (O7). Every content is std `Hash` fed to one xxh3 hasher.
 //!
-//! A member table's content is hashed field by field: `Member`, `DeclaredType`
-//! and `MemberOrigin` are destructured with no `..` and matched with no `_`,
-//! so a field or variant the second output adds is a compile error here
-//! rather than a content that silently stops covering it.
+//! A member table's content is hashed field by field: `Member`, `Argument`,
+//! `DeclaredType`, `MemberOrigin`, `Visibility` and `ArgumentScope` are
+//! destructured with no `..` and matched with no `_`, so a field or variant
+//! the second output adds is a compile error here rather than a content that
+//! silently stops covering it. A unit is hashed as its id: its tree and its
+//! content are not the table's.
 
 use std::hash::{Hash, Hasher};
 
 use reify_eval_core::Hash128;
-use reify_eval_source::{DeclaredType, Member, MemberOrigin, MemberTable};
+use reify_eval_source::{
+    Argument, ArgumentScope, DeclaredType, Member, MemberOrigin, MemberTable, UnitId, Visibility,
+};
 use xxhash_rust::xxh3::Xxh3;
 
 /// The content of `value`: its std `Hash`, through xxh3.
@@ -44,6 +48,9 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
         declared_type,
         origin,
         guarded,
+        visibility,
+        unit,
+        arguments,
         branches,
     } = member;
     name.hash(state);
@@ -51,10 +58,43 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
     hash_declared_type(declared_type, state);
     hash_origin(origin, state);
     guarded.hash(state);
+    hash_visibility(*visibility, state);
+    hash_unit(*unit, state);
+    state.write_usize(arguments.len());
+    for argument in arguments {
+        hash_argument(argument, state);
+    }
     state.write_usize(branches.len());
     for branch in branches {
         Table(branch).hash(state);
     }
+}
+
+fn hash_argument<H: Hasher>(argument: &Argument, state: &mut H) {
+    let Argument {
+        parameter,
+        written,
+        guarded,
+        unit,
+    } = argument;
+    parameter.hash(state);
+    match written {
+        ArgumentScope::Call => state.write_u8(0),
+        ArgumentScope::Braces => state.write_u8(1),
+    }
+    guarded.hash(state);
+    hash_unit(*unit, state);
+}
+
+fn hash_visibility<H: Hasher>(visibility: Visibility, state: &mut H) {
+    match visibility {
+        Visibility::Public => state.write_u8(0),
+        Visibility::Private => state.write_u8(1),
+    }
+}
+
+fn hash_unit<H: Hasher>(unit: Option<UnitId>, state: &mut H) {
+    unit.map(UnitId::index).hash(state);
 }
 
 fn hash_declared_type<H: Hasher>(declared_type: &DeclaredType, state: &mut H) {

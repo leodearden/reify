@@ -9,13 +9,19 @@
 
 mod definition_list;
 mod definition_scope;
+mod definition_units;
 mod inherited_members;
+mod local_scope;
 mod member_kind;
 mod member_table;
 mod module_context;
 mod program_modules;
+mod reference_table;
 mod refusal;
 mod stdlib_modules;
+mod unit;
+mod unit_content;
+mod uses;
 
 use std::path::Path;
 
@@ -23,8 +29,11 @@ use reify_core::Diagnostic;
 
 pub use definition_list::{Definition, DefinitionList};
 pub use member_kind::MemberKind;
-pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable};
+pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable, Visibility};
+pub use reference_table::{InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable};
 pub use refusal::SourceRefusal;
+pub use unit::{Argument, ArgumentScope, Unit, UnitId, Units};
+pub use unit_content::UnitContent;
 
 /// What the second output makes of a program.
 #[derive(Debug, Clone)]
@@ -37,17 +46,22 @@ pub struct SourceOutput {
 
 /// Lower the program rooted at `entry_path`, whose text is `entry_source`
 /// (`entry_path` need not exist; imports resolve from its directory).
-// G-allow: the instance kind (ε₁, #10644) and the session layer (#10551) call this; the corpus runner exercises it until then
+// G-allow: the session layer (#10551) calls this in production; reify-eval-instances' unit tests and the corpus runner call it until then
 pub fn compile_entry(entry_path: &Path, entry_source: &str) -> Result<SourceOutput, SourceRefusal> {
     let program = program_modules::ProgramModules::compile(entry_path, entry_source)?;
+    let stdlib = if program.binds_against_stdlib() {
+        Some(stdlib_modules::lowered().as_ref().map_err(Clone::clone)?)
+    } else {
+        None
+    };
     let mut diagnostics = Vec::new();
     let mut definitions = program.lower(
         stdlib_modules::compiled(),
         stdlib_modules::contexts()?,
+        stdlib.map_or(&[], |stdlib| stdlib.definitions.as_slice()),
         &mut diagnostics,
     )?;
-    if program.binds_against_stdlib() {
-        let stdlib = stdlib_modules::lowered().as_ref().map_err(Clone::clone)?;
+    if let Some(stdlib) = stdlib {
         definitions.extend(stdlib.definitions.iter().cloned());
         diagnostics.extend(stdlib.errors.iter().cloned());
     }

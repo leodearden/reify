@@ -17,6 +17,7 @@ use reify_ir::{
 };
 
 use crate::definition_list::{self, Definition};
+use crate::definition_units;
 use crate::module_context::{ModuleContext, ModuleSet, has_no_prelude, module_name};
 use crate::refusal::SourceRefusal;
 
@@ -138,34 +139,47 @@ impl ProgramModules {
 
     /// The definitions of every user module, the entry's first, each module
     /// resolving against `stdlib` and then its own imports; the traits they
-    /// conform to may be declared in any user module or in `stdlib_contexts`.
+    /// conform to may be declared in any user module or in `stdlib_contexts`,
+    /// and what their units read in any user module or in
+    /// `stdlib_definitions`.
     pub(crate) fn lower(
         &self,
         stdlib: &[CompiledModule],
         stdlib_contexts: &[ModuleContext<'_>],
+        stdlib_definitions: &[Definition],
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<Vec<Definition>, SourceRefusal> {
         let contexts: Vec<ModuleContext<'_>> = self
             .modules
             .iter()
             .map(|module| {
-                let tier = stdlib
-                    .iter()
-                    .chain(module.imports.iter().map(|unit| &unit.module))
-                    .collect();
-                ModuleContext::new(module.name.clone(), &module.parsed, &module.compiled, tier)
+                let imports: Vec<&CompiledModule> =
+                    module.imports.iter().map(|unit| &unit.module).collect();
+                let tier = stdlib.iter().chain(imports.iter().copied()).collect();
+                ModuleContext::new(
+                    module.name.clone(),
+                    &module.parsed,
+                    &module.compiled,
+                    tier,
+                    &imports,
+                )
             })
             .collect();
         let modules = ModuleSet::new(contexts.iter().chain(stdlib_contexts).collect());
-        let mut definitions = Vec::new();
+        let mut lowered = Vec::new();
         for context in &contexts {
-            definitions.extend(definition_list::lower_module(
+            lowered.extend(definition_list::lower_module(
                 context,
                 &modules,
                 diagnostics,
             )?);
         }
-        Ok(definitions)
+        Ok(definition_units::finish(
+            lowered,
+            stdlib_definitions,
+            &modules,
+            diagnostics,
+        ))
     }
 }
 

@@ -1,18 +1,26 @@
 //! The definition list: every structure and occurrence definition of the
-//! program, each with its member table, keyed by its qualified name.
+//! program, each with its member table, its units of source and the
+//! definitions it uses, keyed by its qualified name.
 
 use reify_ast::{Declaration, MemberDecl, TraitBoundRef};
 use reify_core::{DefinitionName, Diagnostic};
 
-use crate::member_table::{self, DefinitionBody, MemberTable};
+use crate::member_table::{self, DefinitionBody, LoweredTable, MemberTable};
 use crate::module_context::{ModuleContext, ModuleSet};
 use crate::refusal::SourceRefusal;
+use crate::unit::Units;
 
 /// One structure or occurrence definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
     pub name: DefinitionName,
     pub members: MemberTable,
+    /// The units its member table names by id.
+    pub units: Units,
+    /// The definitions it uses, each once, in the order first used. A
+    /// constructor call counts only where it is written in a unit, so one in
+    /// a member or an argument that has none is absent.
+    pub uses: Vec<DefinitionName>,
 }
 
 /// The program's definitions: the entry module's, then the user modules',
@@ -79,13 +87,20 @@ impl<'a> DefinitionSource<'a> {
     }
 }
 
+/// A definition as its module's lowering leaves it: its table, with units
+/// compiled whose references are not yet typed.
+pub(crate) struct LoweredDefinition {
+    pub(crate) name: DefinitionName,
+    pub(crate) table: LoweredTable,
+}
+
 /// The definitions `module` declares, in source order; the traits they
 /// conform to may be declared in any of `modules`.
 pub(crate) fn lower_module<'p, 'm>(
     module: &'p ModuleContext<'m>,
     modules: &ModuleSet<'p, 'm>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Result<Vec<Definition>, SourceRefusal> {
+) -> Result<Vec<LoweredDefinition>, SourceRefusal> {
     module
         .parsed()
         .declarations
@@ -101,9 +116,9 @@ pub(crate) fn lower_module<'p, 'm>(
                 bounds: source.bounds,
                 members: source.members,
             };
-            let members =
+            let table =
                 member_table::lower_definition(&body, template, module, modules, diagnostics);
-            Ok(Definition { name, members })
+            Ok(LoweredDefinition { name, table })
         })
         .collect()
 }

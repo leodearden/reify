@@ -1,3 +1,5 @@
+import std.tolerancing
+
 structure def FlatnessCallout : GeometricTolerance {
     param tolerance_value : Length = 0mm
     param feature : Geometry = box(1mm, 1mm, 1mm)

@@ -1367,168 +1367,32 @@ pub(crate) fn compile_entity(
     scope.set_template_registry(&entity_template_registry);
     scope.mark_pending_stubs(calls);
 
-    // Collect the set of trait names actually referenced by this structure's
-    // type-param bounds.  Only these traits need a (member_name → Type) map;
-    // the full trait_registry may be large and building a HashMap per trait for
-    // every entity would be avoidable allocation.
+    // The trait contracts of the module's scope: the trait member index for
+    // qualified access, the instance assoc-fn dispatch candidates, and
+    // type_param_bounds with the bound traits' member types for TypeParam
+    // member-access type resolution (task 4596). Only the traits this
+    // structure's type-param bounds reference need a (member_name → Type) map.
     let bound_trait_names: HashSet<&str> = structure
         .type_params
         .iter()
         .flat_map(|tp| tp.bounds.iter().map(|b| b.as_str()))
         .collect();
-
-    // Populate trait member index for qualified access resolution,
-    // and trait_member_types for TypeParam member-access type resolution (task 4596).
-    for (trait_name, compiled_trait) in trait_registry {
-        let mut members: HashSet<String> = compiled_trait
-            .required_members
+    let contracts = crate::trait_contracts::TraitContracts::build(
+        trait_registry,
+        crate::trait_contracts::ResolutionNames {
+            aliases: alias_registry,
+            structures: structure_names,
+            traits: trait_names,
+        },
+        |trait_name| bound_trait_names.contains(trait_name),
+    );
+    contracts.apply(
+        &mut scope,
+        structure
+            .type_params
             .iter()
-            .map(|m| m.name.clone())
-            .collect();
-        for default in &compiled_trait.defaults {
-            if let Some(n) = &default.name {
-                members.insert(n.clone());
-            }
-        }
-        scope.trait_members.insert(trait_name.clone(), members);
-
-        // Populate trait_assoc_fn_overloads: (trait, method) → Vec<AssocFnDispatchCandidate>
-        // so the `obj.(Trait::fn)(…)` dispatch arm (expr.rs, ε #3943) can resolve
-        // the correct overload by arg types and type the lowered call from the
-        // RESOLVED candidate — registration-order independent (the
-        // per-conformer CompiledFunction is injected into ctx.functions only by
-        // the post-entity pass).
-        //
-        // Required (bodyless) fns carry an already-resolved `CompiledAssocFnSig`
-        // (non-self params + return_type), resolved with no type params in scope.
-        // Default-providing fns carry a raw `FnDef` whose params and return type
-        // are re-resolved here against a throwaway diagnostics sink (the trait fn
-        // was already compiled in `phase_traits`; re-reporting errors would
-        // double-diagnose); their candidate is generic iff that resolution's
-        // type-param scope is non-empty.
-        //
-        // Accumulates ALL overloads into per-method Vecs (replaces the old
-        // name-keyed `assoc_fn_returns: HashMap<String, Type>` which was
-        // last-write-wins). Required fns and defaults with the same name push
-        // independently; the dispatch arm resolves by arity + param types.
-        let mut assoc_fn_overloads: HashMap<String, Vec<AssocFnDispatchCandidate>> = HashMap::new();
-        for req in &compiled_trait.required_members {
-            if let RequirementKind::Fn(sig) = &req.kind
-                && sig.has_self
-            {
-                assoc_fn_overloads
-                    .entry(sig.name.clone())
-                    .or_default()
-                    .push(AssocFnDispatchCandidate::new(sig.clone(), &HashSet::new()));
-            }
-        }
-        for default in &compiled_trait.defaults {
-            if let DefaultKind::Fn(fn_def) = &default.kind
-                && fn_def.params.iter().any(|p| p.is_self)
-            {
-                // Thread BOTH the fn's own type-params AND the trait's own
-                // type-params into the kinded resolution. A default fn whose
-                // declared return type references a TRAIT-level type-parameter
-                // (rather than a fn-level one) would otherwise resolve via
-                // `unwrap_or(Type::Error)` to `Type::Error` — silently mistyping
-                // the `obj.(Trait::fn)()` call site. Including the trait's params
-                // keeps such a return type a resolvable `Type::TypeParam`, matching
-                // how phase_traits resolved the fn's body. Required (bodyless) fns
-                // avoid this by reusing the already-resolved `sig.return_type`
-                // above; the default branch is the only one that re-resolves from
-                // the raw FnDef, so the trait params must be re-supplied here
-                // (reviewer amendment, correctness).
-                let sig_type_params: HashSet<String> = fn_def
-                    .type_params
-                    .iter()
-                    .map(|tp| tp.name.clone())
-                    .chain(compiled_trait.type_params.iter().map(|tp| tp.name.clone()))
-                    .collect();
-                let sig_dim_params: HashSet<String> = fn_def
-                    .type_params
-                    .iter()
-                    .filter(|tp| tp.bounds.iter().any(|b| b == "Dimension"))
-                    .map(|tp| tp.name.clone())
-                    .chain(
-                        compiled_trait
-                            .type_params
-                            .iter()
-                            .filter(|tp| tp.bounds.iter().any(|b| b.trait_ref.name == "Dimension"))
-                            .map(|tp| tp.name.clone()),
-                    )
-                    .collect();
-                let return_type = match &fn_def.return_type {
-                    Some(te) => resolve_type_expr_with_aliases_kinded(
-                        te,
-                        &sig_type_params,
-                        &sig_dim_params,
-                        alias_registry,
-                        &mut Vec::new(),
-                        structure_names,
-                        trait_names,
-                    )
-                    .unwrap_or(Type::Error),
-                    None => Type::dimensionless_scalar(),
-                };
-                // Resolve non-self param types for overload matching.
-                let params: Vec<Type> = fn_def
-                    .params
-                    .iter()
-                    .filter(|p| !p.is_self)
-                    .map(|p| {
-                        resolve_type_expr_with_aliases_kinded(
-                            &p.type_expr,
-                            &sig_type_params,
-                            &sig_dim_params,
-                            alias_registry,
-                            &mut Vec::new(),
-                            structure_names,
-                            trait_names,
-                        )
-                        .unwrap_or(Type::Error)
-                    })
-                    .collect();
-                assoc_fn_overloads
-                    .entry(fn_def.name.clone())
-                    .or_default()
-                    .push(AssocFnDispatchCandidate::new(
-                        CompiledAssocFnSig {
-                            name: fn_def.name.clone(),
-                            has_self: true,
-                            params,
-                            return_type,
-                        },
-                        &sig_type_params,
-                    ));
-            }
-        }
-        if !assoc_fn_overloads.is_empty() {
-            scope
-                .trait_assoc_fn_overloads
-                .insert(trait_name.clone(), assoc_fn_overloads);
-        }
-
-        // Build the (member_name → Type) map only for traits that appear in
-        // some type-param bound on this structure — avoids cloning every trait's
-        // value-bearing member types when they will never be queried.
-        if bound_trait_names.contains(trait_name.as_str()) {
-            let member_types: HashMap<String, Type> = compiled_trait
-                .value_bearing_members()
-                .map(|(name, ty)| (name.to_owned(), ty.clone()))
-                .collect();
-            scope
-                .trait_member_types
-                .insert(trait_name.clone(), member_types);
-        }
-    }
-
-    // Populate type_param_bounds so the TypeParam member-access branch (task 4596)
-    // can look up which bound traits a type-param carries.
-    for tp in structure.type_params.iter() {
-        scope
-            .type_param_bounds
-            .insert(tp.name.clone(), tp.bounds.clone());
-    }
+            .map(|tp| (tp.name.clone(), tp.bounds.clone())),
+    );
 
     let mut value_cells = Vec::new();
     let mut constraints = Vec::new();
@@ -2156,7 +2020,7 @@ pub(crate) fn compile_entity(
                                 // keys for the task 3941 ζ dispatch conformance gate.
                                 scope.sub_assoc_fn_keys.insert(
                                     sub.structure_name.clone(),
-                                    assoc_fn_key_set_from_template(child_tmpl),
+                                    crate::trait_contracts::assoc_fn_keys(child_tmpl),
                                 );
                                 scope.sub_member_types.insert(
                                     sub.name.clone(),
@@ -2337,7 +2201,7 @@ pub(crate) fn compile_entity(
                     // (StructureRef name == the element structure for `coll["k"]`).
                     scope.sub_assoc_fn_keys.insert(
                         effective_structure_name.clone(),
-                        assoc_fn_key_set_from_template(child_tmpl),
+                        crate::trait_contracts::assoc_fn_keys(child_tmpl),
                     );
                     // Populate sub_member_types for self.sub.member resolution.
                     // After GHR-γ (task 3605): geometry-typed params now appear in
@@ -5249,25 +5113,6 @@ fn cluster_declared_member_names(
             names.extend(declared_member_names_from_template((*child)?));
             Some(names)
         })
-}
-
-/// Collect the `(declaring_trait, fn_name)` keys of a conformer template's
-/// instance associated functions — the exact set the post-entity registration
-/// pass emits a per-conformer symbol for (task 3941 ζ).
-///
-/// Mirrors `member_type_map_from_template` / `realization_name_set_from_template`:
-/// a category-specific projection of the child template, copied into the parent's
-/// `CompilationScope` during the Sub pre-pass so the `TraitMethodCall` dispatch arm
-/// can verify the receiver's conformer genuinely provides the called assoc fn
-/// before lowering to its symbol (otherwise a non-conformance lowers to an
-/// unregistered symbol → silent `Value::Undef`). Keyed by `CompiledAssocFn.trait_name`
-/// (the declaring trait, resolved across refinement chains by the conformance
-/// checker), so refinement-inherited calls validate correctly.
-fn assoc_fn_key_set_from_template(tmpl: &TopologyTemplate) -> HashSet<(String, String)> {
-    tmpl.assoc_fns
-        .iter()
-        .map(|af| (af.trait_name.clone(), af.fn_name.clone()))
-        .collect()
 }
 
 /// Compile a `MatchArmDeclGroupDecl` into a `GuardedDeclGroup` cluster (task 2372).

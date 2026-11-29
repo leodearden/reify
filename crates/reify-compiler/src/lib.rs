@@ -77,6 +77,7 @@ mod source_unit_tables;
 pub mod stdlib_loader;
 pub(crate) mod stdlib_topo;
 mod termination;
+mod trait_contracts;
 mod trait_requirements;
 mod traits;
 mod trajectory_signatures;
@@ -107,6 +108,8 @@ pub use source_unit_tables::{
     CompiledSourceUnit, InstanceRequest, LOCAL_REFERENCE_ENTITY, LocalReference, ReferenceRead,
     ReferenceRoot, RequestArgument, SourceStep, StructuralQuery,
 };
+#[doc(hidden)]
+pub use trait_contracts::{TraitContracts, assoc_fn_keys, assoc_fn_symbol};
 pub use type_compat::{implicitly_converts_to, type_compatible};
 pub use types::*;
 
@@ -645,81 +648,16 @@ pub fn compile_with_prelude_context_checked_with_config(
     compile_builder::sketch_unsupported::validate_module(parsed, &mut compile_ctx.diagnostics);
     compile_builder::purpose_application::validate_module(parsed, &mut compile_ctx.diagnostics);
 
-    // Respect #no_prelude: if the pragma is present, treat as empty prelude.
-    let prelude_refs: &[&CompiledModule] =
-        compile_builder::pre_pass::effective_prelude(parsed, ctx.modules());
-
-    let decl_refs = compile_builder::pre_pass::collect_decl_refs(&mut compile_ctx, parsed);
-
-    // #5429 / PRD docs/prds/v0_6/uniform-member-access.md §4 M5, D8: a MODULE-LOCAL
-    // `enum N` shadows a PRELUDE `structure def N` in declared-type positions, so
-    // `enum Fit` + `param fit : Fit` lowers to Type::Enum("Fit") rather than being
-    // conflated with std.tolerancing's `structure def Fit` (stdlib/tolerancing.ri:268).
-    // The set-construction rules (local-only, minus local structure names) live in ONE
-    // place — see `enums_phase::build_local_enum_shadow_set`. Oracles:
-    // tests/harness_langcore/enum_ctor_param_binding_tests.rs.
-    //
-    // WHOLE-MODULE RAII binding, deliberately not per-phase. Every phase below that
-    // lowers a declared type name must agree on what `Fit` means: `phase_fn_signatures`
-    // and `phase_traits` run BEFORE `phase_entities`, so scoping this to
-    // `phase_entities` alone made a trait requirement / fn signature param keep
-    // `Type::StructureRef("Fit")` while the conforming structure's param became
-    // `Type::Enum("Fit")` — conformance and overload resolution then rejected the
-    // pair, turning a previously-WARNING module into a hard ERROR (esc-5429-1).
-    //
-    // Installed immediately after `collect_decl_refs`, the earliest point at which
-    // both set inputs are final, so the scope also covers `resolve_enum_variant_payloads`:
-    // outside it a payload field typed by a shadowed name lowers to
-    // `Type::StructureRef(N)` (#6394; PRD docs/prds/v0_6/enum-shadow-coherence.md §2 R4,
-    // §3 D1). Interim policy: stdlib-namespace α #5493 folds this install into its
-    // shared policy point (same PRD §3 D8, §5 C4).
-    //
-    // Bound to a leading-underscore NAME, never `let _ = …` (which would drop the
-    // guard immediately and make the scope a silent no-op). It drops at the end of
-    // this function, leaving the ambient set empty for every other caller. This is
-    // orthogonal to the `EnumNameScope` guards that `functions.rs`/`entity.rs`
-    // install: that set is a LAST-RESORT fallback consulted only after the
-    // structure-name arm fails, whereas this one OVERRIDES that arm's result — they
-    // are separate thread-locals and compose without interfering.
-    let _local_enum_shadow_scope = crate::type_resolution::LocalEnumShadowScope::new(
-        compile_builder::enums_phase::build_local_enum_shadow_set(&compile_ctx),
-    );
-
-    compile_builder::units_phase::phase_units(&mut compile_ctx, prelude_refs, &decl_refs.unit_refs);
-    // Mirror the resolution_enums gate (lib.rs:270-277): when prelude_refs is
-    // empty (#no_prelude pragma or empty prelude), pass &[] so prelude aliases
-    // are not seeded — consistent with how units, enums, traits, and functions
-    // suppress prelude contribution when the pragma is active.
-    let prelude_aliases = if prelude_refs.is_empty() {
-        &[][..]
-    } else {
-        // Prelude-vs-prelude pub alias collisions, as `name_env` bound them when
-        // the PreludeContext was built (`prelude_context` § "Cross-prelude
-        // collision policy").
-        compile_ctx
-            .diagnostics
-            .extend_from_slice(ctx.pub_alias_collision_warnings());
-        ctx.pub_aliases()
-    };
-    compile_builder::aliases_phase::phase_aliases(
-        &mut compile_ctx,
-        prelude_aliases,
-        &decl_refs.alias_refs,
-    );
-
-    // Pre-compute the structure/trait name sets BEFORE resolving enum-variant
-    // payloads and before cloning enum_defs into resolution_enums: a variant
-    // field type may name a structure or trait (not just an alias), and
-    // `resolve_enum_variant_payloads` reads `ctx.resolution_structure_names` /
-    // `ctx.resolution_trait_names`. `build_resolution_names` has no dependency
-    // on `resolution_enums`, so running it ahead of the enum clone is
-    // order-safe (its consumers — phase_fn_signatures/phase_traits — run later).
-    compile_builder::names_phase::build_resolution_names(
-        &mut compile_ctx,
+    // The resolution context, the same one `module_trait_contracts` builds.
+    // The enum-shadow guard is bound to a leading-underscore NAME, never
+    // `_` (which would drop it at the end of this statement): it stays live
+    // to the end of this function.
+    let compile_builder::resolution_context::ResolutionContext {
+        ctx: mut compile_ctx,
+        decl_refs,
         prelude_refs,
-        &decl_refs.trait_refs,
-        &decl_refs.fn_refs,
-    );
+        local_enum_shadow_scope: _local_enum_shadow_scope,
+    } = compile_builder::resolution_context::resolution_context(compile_ctx, parsed, ctx);
 
     // Resolve each enum variant's named-field payload TypeExprs into the IR
     // `VariantPayload::Named` (task δ #3942). An enum-typed payload field
@@ -938,6 +876,49 @@ pub fn compile_with_stdlib_with_config(
         stdlib_loader::load_stdlib_context(),
         &compile_builder::auto_type_param_phase::CompileTimeIndeterminateChecker,
         auto_cfg,
+    )
+}
+
+/// The trait contracts `compile_entity` gives the entities of `parsed`, a
+/// module whose compile against `prelude` is `compiled`: every trait its scope
+/// binds, each with its member types. The module's resolution context is
+/// built as the full compile builds it, and its structure and trait names are
+/// those the entities phase resolves against.
+#[doc(hidden)]
+// G-allow: reify-eval-source's ModuleContext::new calls this, reached in production from the session layer (#10551); the corpus runner exercises it until then
+pub fn module_trait_contracts(
+    parsed: &reify_ast::ParsedModule,
+    prelude: &PreludeContext,
+    compiled: &CompiledModule,
+) -> TraitContracts {
+    let resolution = compile_builder::resolution_context::resolution_context(
+        compile_builder::ctx::CompilationCtx::new(),
+        parsed,
+        prelude,
+    );
+    let structure_names: HashSet<String> = resolution
+        .ctx
+        .local_entity_names()
+        .into_iter()
+        .chain(
+            resolution
+                .prelude_refs
+                .iter()
+                .flat_map(|m| m.templates.iter().map(|t| t.name.clone())),
+        )
+        .collect();
+    let trait_registry = compile_builder::traits_phase::build_trait_registry(
+        &compiled.trait_defs,
+        resolution.prelude_refs,
+    );
+    TraitContracts::build(
+        &trait_registry,
+        trait_contracts::ResolutionNames {
+            aliases: &resolution.ctx.alias_registry,
+            structures: &structure_names,
+            traits: &resolution.ctx.resolution_trait_names,
+        },
+        |_| true,
     )
 }
 
