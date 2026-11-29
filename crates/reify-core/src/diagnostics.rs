@@ -5053,11 +5053,13 @@ pub enum DiagnosticCode {
     /// carries a value of the wrong shape for its position (`WrongShape`: not
     /// a list or vector, the wrong arity, a non-finite datum, a frame that
     /// does not decode, a Rust-minted payload element of the wrong variant or
-    /// an `Undef` inside one) or a scalar positional input that is not a
-    /// number, or holds a value outside a string- or kind-typed position's
-    /// closed set (`UnknownVariant`: an unknown `Support` type name, an
-    /// unknown `PressureLoad.direction` spelling), naming the value and every
-    /// supported spelling.
+    /// an `Undef` inside one, a zero direction, a negative count, a G-code
+    /// toolpath that does not parse or lays no bead) or a scalar positional
+    /// input that is not a number, or holds a value outside a string- or
+    /// kind-typed position's closed set (`UnknownVariant`: an unknown
+    /// `Support` type name, an unknown `PressureLoad.direction` spelling, an
+    /// unknown `FDMProcess.infill_pattern` variant), naming the value and
+    /// every supported spelling.
     ///
     /// Ctor lowering fills every declared param, so a ctor-built value of the
     /// decoded structure never reaches the `Missing` arm. It is still

@@ -156,6 +156,17 @@ impl InputDecodeError { pub(crate) fn into_failed(self, target: &str) -> Compute
 - **Unsupported kinds.** `TractionLoad` and `BodyForce` are `UnsupportedKind` (`FeaLoadKindUnsupported`) on elastic and buckling. #5802 owns the per-path set (Pressure and Gravity on buckling) and the #5800/#7081 citations in the message. An unknown load `type_name` and a non-structure load item are still omitted, pending #5802.
 - **Two Warning codes.** `FeaPressureFaceUnresolved` fires once per `PressureLoad` whose face is set but is not one of the synthetic box's six faces. The load is not applied, and a face-less (`none`) pressure is silent. `FeaShellSupportDropped` fires once per declared support the shell route drops, since that route clamps a synthesized root edge and reads no user support. S16 μ #9119 owns it and replaces it with a `FeaSupportNotRealized` refusal.
 
+**[Amended by υ #9293, 2026-11-29]** The landed shape of the FDM decoders.
+
+- **Where the types live.** `stdlib_inputs/fdm.rs` holds `FdmProcess`, `AsPrintedOptions` and the `FDMCouponOverride` decoder (`impl DecodeStdlibInput for reify_fdm::CouponOverride`). Both as-printed rungs and `fdm::slice` decode through them.
+- **Generic readers for β.** `optional_field`, `required_structure`, `required_count`, `required_bool`, `required_variant` and `required_finite_field` live in `stdlib_inputs/mod.rs`, beside `required_field`, for β #8679 to reuse.
+- **A further `UnknownVariant` producer.** An unknown `FDMProcess.infill_pattern` variant is `UnknownVariant` over the five `InfillPattern` spellings; before υ it was read as `Gyroid`.
+- **The FDM Undef policy is `Unresolved` everywhere**, the quiet `Failed`. `as_printed_material` no longer intercepts an `Unresolved` material read, which supersedes α's C2 `Unresolved` bullet above.
+- **One degraded path.** Body-not-yet-realized is R-fast's only degraded path. R0 has none: a G-code that does not parse, lays no bead or has a non-finite bead width is `ComputeInputMalformed` naming `gcode`.
+- **`fdm::slice` validates more.** It decodes the same `FdmProcess`, so it now also refuses a zero or non-finite `build_direction` and a malformed `material`.
+- **`compute_targets::rejected_input_outcome` is deleted**, which supersedes α's C2 bullet that it "stays only for `fdm_slice` (υ #9293)".
+- **Density naming.** The FDM base-material density read names `ElasticMaterial.density`, which settles α's density bullet for as-printed.
+
 ### C3: the builder
 
 ```rust
@@ -431,5 +442,5 @@ Rulings from the attended retro-critic sitting over the wave-1 PRDs (Leo, 2026-1
   - β #8679: `eigen-knob-fallbacks-gone` now matches `fn extract_eigen_knobs\(`.
   - γ #8683: the doc-prose check `support-unknown-variant-no-fallback` is dropped.
   - ν #8714: `validation-variants-moved` is anchored on the variant declaration `^\s*DataLengthMismatch\b`.
-  - υ #9293 keeps its check, and its note says to re-anchor it on the removed slice-settings fields before landing.
+  - υ #9293 keeps its check, and its note says to re-anchor it on the removed slice-settings fields before landing. [υ #9293 re-anchored it on the five removed slice-settings literals: `unwrap_or\((0\.2|3|4|InfillPattern::Gyroid)\)`.]
 - **§10 ο correction.** ο #8718 is no longer held. S6 released it on 2026-10-13 by wiring #8845, #8847 and #8839.
