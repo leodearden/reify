@@ -1828,7 +1828,8 @@ pub enum UnitResolveError {
 /// Centralises diagnostic messaging for compound unit resolution failures so
 /// that both call sites (`expr.rs` and `type_resolution.rs`) emit consistent
 /// error messages, and each `UnitResolveError` variant is handled in exactly
-/// one place.
+/// one place. `expr.rs` also renders a bare quantity literal's unknown unit
+/// through here, so `5xyz` and `5xyz/m` report it identically.
 ///
 /// The span embedded in each error variant is used as the diagnostic label
 /// location — it equals the `expr.span` threaded into `resolve_unit_expr` at

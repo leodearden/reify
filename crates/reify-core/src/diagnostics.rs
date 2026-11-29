@@ -2890,18 +2890,25 @@ pub enum DiagnosticCode {
     DimensionExponentOverflow,
     /// Origin: `crates/reify-compiler/src/units.rs`
     /// (`unit_resolve_error_to_diagnostic`, the `UnitResolveError::UnknownUnit`
-    /// arm), reached from `expr.rs` (the `ExprKind::QuantityLiteral` compound
-    /// arm) and from `type_resolution.rs` (a unit declaration's compound
-    /// conversion expression).
+    /// arm), reached from `expr.rs` (the `ExprKind::QuantityLiteral` arm, for
+    /// a bare unit and for a compound one alike) and from `type_resolution.rs`
+    /// (a unit declaration's compound conversion expression). Second origin:
+    /// `crates/reify-compiler/src/type_resolution.rs` (`evaluate_const_expr`,
+    /// the bare-unit arm of a unit declaration's conversion expression), which
+    /// keeps its own message.
     ///
-    /// Emitted as a `Severity::Error` when an atom of a compound unit literal
-    /// (`5kgg/m`) names no unit. An atom resolves against the module's unit
-    /// registry first and then the builtin unit table (`lookup_unit_atom`), so
-    /// this fires only when the name is in neither.
+    /// Emitted as a `Severity::Error` when a quantity literal's unit, or an
+    /// atom of a compound unit (`5xyz`, `5kgg/m`), names no unit. A name
+    /// resolves against the module's unit registry first and then the builtin
+    /// unit table (`lookup_unit_atom` for a compound atom), so this fires only
+    /// when the name is in neither.
     ///
     /// Canonical message form:
     ///   `"unknown unit: <name>"`
-    /// with a label `"unrecognized unit"` on the quantity literal.
+    /// with a label `"unrecognized unit"` on the quantity literal. The bare
+    /// conversion-expression arm instead says
+    ///   `"unknown unit '<name>' in unit conversion expression"`
+    /// with the same label.
     ///
     /// The PRD-prose mnemonic for this code is `E_UNKNOWN_UNIT`
     /// (severity convention: `E_*` → Error).
