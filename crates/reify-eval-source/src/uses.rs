@@ -6,7 +6,6 @@
 
 use reify_core::{DefinitionName, Type};
 
-use crate::definition_scope;
 use crate::member_table::{DeclaredType, MemberTable};
 use crate::module_context::{ModuleContext, ModuleSet};
 use crate::unit::PendingUnit;
@@ -19,8 +18,8 @@ use crate::unit::PendingUnit;
 ///
 /// A value type's structure name resolves as the definition's declaring
 /// module binds a sub's target; one that names no definition there is no use.
-/// A constructor call resolves as the scope its unit compiled in bound it, so
-/// one that does not resolve is a defect of this crate and panics.
+/// A constructor call is the definition the scope its unit compiled in bound
+/// it to.
 pub(crate) fn uses(
     definition: &DefinitionName,
     members: &MemberTable,
@@ -35,7 +34,7 @@ pub(crate) fn uses(
         uses.add(name.clone());
     }
     for unit in pending {
-        uses.of_constructor_calls(unit, definition, modules);
+        uses.of_constructor_calls(unit);
     }
     uses.names
 }
@@ -74,36 +73,11 @@ impl Uses {
         }
     }
 
-    /// The definitions the constructor calls of `unit`, a unit of
-    /// `definition`, make instances of. The unit compiled in the scope of
-    /// the definition its frame's instance is.
-    fn of_constructor_calls(
-        &mut self,
-        unit: &PendingUnit,
-        definition: &DefinitionName,
-        modules: &ModuleSet<'_, '_>,
-    ) {
-        let instance = &unit.frame.instance;
-        let module = declaring_module(modules, instance);
-        let template = module
-            .own_template(instance.name().as_str())
-            .unwrap_or_else(|| {
-                panic!(
-                    "the definition `{}` has a template in its module",
-                    instance.name().as_str()
-                )
-            });
-        for request in &unit.compiled.instance_requests {
-            let made = definition_scope::constructed(template, module, &request.definition)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "the constructor call of `{}` in a unit of `{}` names a definition \
-                         its scope binds",
-                        request.definition,
-                        definition.name().as_str()
-                    )
-                });
-            self.add(made);
+    /// The definitions the constructor calls of `unit` make instances of, as
+    /// the scope it compiled in bound them.
+    fn of_constructor_calls(&mut self, unit: &PendingUnit) {
+        for made in &unit.constructs {
+            self.add(made.clone());
         }
     }
 }

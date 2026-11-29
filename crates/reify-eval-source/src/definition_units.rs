@@ -84,6 +84,7 @@ fn finished(
 ) -> Unit {
     let PendingUnit {
         compiled,
+        constructs: _,
         frame,
         reader,
         span,

@@ -144,11 +144,12 @@ pub(crate) fn lower_definition<'p, 'm>(
         modules,
         diagnostics,
     );
-    let names = DefinitionNames::new(template, module);
+    let names = DefinitionNames::own(template, module);
     let scope = names.scope();
     let mut lowering = Lowering {
         definition: definition.name,
         template,
+        names: &names,
         scope: &scope,
         modules,
         units: UnitSink::default(),
@@ -243,6 +244,8 @@ impl WrittenMember {
 struct Lowering<'l> {
     definition: &'l DefinitionName,
     template: &'l TopologyTemplate,
+    /// What `scope` is built on.
+    names: &'l DefinitionNames<'l, 'l>,
     /// The scope the definition's expressions compile in.
     scope: &'l CompilationScope<'l>,
     /// Where the definitions a sub's braces are about are declared.
@@ -274,6 +277,7 @@ impl Lowering<'_> {
         let expected_type = table_type.filter(|ty| **ty != Type::Error).cloned();
         let own = UnitScope {
             local: own_scope(self.scope, written),
+            definitions: self.names,
             frame: self.own_frame(written),
         };
         let own = (written.top_level && !form.guarded).then_some(&own);
@@ -330,9 +334,11 @@ impl Lowering<'_> {
     /// The arguments of the single sub `sub`. A call-form argument is the
     /// caller's expression (D10(g)), on the definition's own names. A braces
     /// assignment follows the braces' rule (PRD 5.4): its names are the sub
-    /// target's members, then the writer's, and `self` is the writer. The
-    /// assignments of braces that also declare a `let` get no unit: what
-    /// they read of the let is typed only once braces lets are lowered.
+    /// target's members, then the writer's, and `self` is the writer; the
+    /// definitions it names bind as [`DefinitionNames::braces`] binds them.
+    /// The assignments of braces that also declare a `let` get no unit: what
+    /// they read of the let is typed only once braces lets are lowered. Nor
+    /// do those of braces whose names no one scope can bind.
     fn sub_arguments(
         &mut self,
         sub: &SubDecl,
@@ -351,19 +357,23 @@ impl Lowering<'_> {
             .iter()
             .flatten()
             .any(|member| matches!(member, MemberDecl::Let(_)));
-        let target_names = match (&target, own.is_some() && !braces_let) {
-            (Some(target), true) => self
-                .modules
-                .module(target.name.module())
-                .map(|declaring| DefinitionNames::new(target.template, declaring)),
-            _ => None,
-        };
-        let target_scope = target_names.as_ref().map(DefinitionNames::scope);
-        let lets = BTreeMap::new();
-        let braces = target_scope
+        let braces_units_built = own.is_some() && !braces_let;
+        let braces_names = target
             .as_ref()
-            .zip(target.as_ref())
-            .map(|(scope, target)| UnitScope {
+            .filter(|_| braces_units_built)
+            .and_then(|target| {
+                let declaring = self.modules.module(target.name.module())?;
+                let names =
+                    DefinitionNames::braces(target, declaring, self.template, written.names)?;
+                Some((target, names))
+            });
+        let braces_scope = braces_names
+            .as_ref()
+            .map(|(target, names)| (*target, names, names.scope()));
+        let lets = BTreeMap::new();
+        let braces = braces_scope
+            .as_ref()
+            .map(|(target, names, scope)| UnitScope {
                 local: LocalScope {
                     scope,
                     names: SourceUnitNames::Braces {
@@ -372,6 +382,7 @@ impl Lowering<'_> {
                     },
                     text: written.names,
                 },
+                definitions: names,
                 frame: UnitFrame {
                     instance: target.name.clone(),
                     writer: Some(self.definition.clone()),

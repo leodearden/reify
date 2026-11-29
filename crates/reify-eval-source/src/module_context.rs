@@ -121,19 +121,16 @@ impl<'m> ModuleContext<'m> {
         }
     }
 
-    /// The templates the module's constructor calls can name, for a
-    /// definition's compile scope.
-    pub(crate) fn templates(&self) -> impl Iterator<Item = (&str, &'m TopologyTemplate)> {
-        self.templates
-            .iter()
-            .map(|(name, (template, _))| (name.as_str(), *template))
-    }
-
-    /// The definition a constructor call of `written` makes an instance of,
-    /// as [`Self::templates`] binds it.
-    pub(crate) fn constructed(&self, written: &str) -> Option<DefinitionName> {
-        let (_, origin) = self.templates.get(written)?;
-        Some(self.qualified(*origin, written))
+    /// Each name the module's constructor calls can name, with the
+    /// definition it binds to, for a definition's compile scope.
+    pub(crate) fn constructors(&self) -> impl Iterator<Item = (&str, SubTarget<'m>)> {
+        self.templates.iter().map(|(written, (template, origin))| {
+            let definition = SubTarget {
+                name: self.qualified(*origin, written),
+                template,
+            };
+            (written.as_str(), definition)
+        })
     }
 
     pub(crate) fn enums(&self) -> &[EnumDef] {
@@ -202,8 +199,8 @@ impl<'m> ModuleContext<'m> {
     }
 }
 
-/// The definition a sub's written target binds to, and its existing-compile
-/// template.
+/// The definition a written name binds to, as a sub's target or a
+/// constructor call's definition, and its existing-compile template.
 pub(crate) struct SubTarget<'m> {
     pub(crate) name: DefinitionName,
     pub(crate) template: &'m TopologyTemplate,

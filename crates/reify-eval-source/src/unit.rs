@@ -7,6 +7,7 @@ use reify_compiler::CompiledSourceUnit;
 use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, SourceSpan, Type};
 use reify_ir::CompiledExpr;
 
+use crate::definition_scope::DefinitionNames;
 use crate::local_scope::LocalScope;
 use crate::module_context::identifier;
 use crate::reference_table::ReferenceTable;
@@ -106,6 +107,9 @@ pub enum ArgumentScope {
 /// against the program's tables.
 pub(crate) struct PendingUnit {
     pub(crate) compiled: CompiledSourceUnit,
+    /// The definition each of `compiled`'s instance requests makes an
+    /// instance of, in request order, as the unit's scope bound it.
+    pub(crate) constructs: Vec<DefinitionName>,
     pub(crate) frame: UnitFrame,
     pub(crate) reader: Reader,
     /// The unit's expression.
@@ -171,6 +175,9 @@ impl UnitSink {
 /// Where units compile, and the frame each gets.
 pub(crate) struct UnitScope<'l, 'm> {
     pub(crate) local: LocalScope<'l, 'm>,
+    /// What `local`'s compile scope was built on, which binds each
+    /// constructor call a unit makes.
+    pub(crate) definitions: &'l DefinitionNames<'l, 'l>,
     pub(crate) frame: UnitFrame,
 }
 
@@ -196,11 +203,34 @@ impl UnitScope<'_, '_> {
         sink: &mut UnitSink,
     ) -> UnitId {
         sink.push(PendingUnit {
+            constructs: self.constructs(&compiled),
             compiled,
             frame: self.frame.clone(),
             reader,
             span,
         })
+    }
+
+    /// The definition each constructor call of `compiled` makes an instance
+    /// of, in request order. The scope bound each call it compiled, so one
+    /// that does not resolve is a defect of this crate and panics.
+    fn constructs(&self, compiled: &CompiledSourceUnit) -> Vec<DefinitionName> {
+        compiled
+            .instance_requests
+            .iter()
+            .map(|request| {
+                self.definitions
+                    .constructed(&request.definition)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "the constructor call of `{}` in a unit about `{}` names a \
+                             definition its scope binds",
+                            request.definition,
+                            self.frame.instance.name().as_str()
+                        )
+                    })
+            })
+            .collect()
     }
 }
 
