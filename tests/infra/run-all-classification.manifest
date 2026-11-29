@@ -124,6 +124,8 @@ test_copy_list_preflight.sh pool
 test_cpu_admit.sh pool
 test_cpu_governance_config.sh pool
 test_cpu_governed_exec.sh pool
+# pool: the real deploy script against a temp unit file, a stub cargo, a stub systemctl and a stub MCP server; HOME in its own temp dir.
+test_deploy_reify_audit_predone_hook.sh pool
 test_docker_create_probe.sh pool
 # pool: stub reify-audit + stub MCP server; its entrypoint cases run reify_audit_guard only over a non-git temp root, where it fails open before any cargo build.
 test_docs_truth_sweep.sh pool

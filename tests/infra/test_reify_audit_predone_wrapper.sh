@@ -421,9 +421,8 @@ assert "7d: ABSENT-binary refusal carries E_AUDIT_BIN_MISSING (not the stale tok
 #          (task #7139)
 #
 # WHY THIS IS A REAL DEFECT, not housekeeping. scripts/deploy-reify-audit-
-# predone-hook.sh step 6 dies only when
-#   [ "$probe_rc" = "125" ] && grep -q 'reinstall with: cargo install'
-# Now that a present-but-stale binary makes the wrapper exit 0, that probe
+# predone-hook.sh step 6 once died only on an rc-125 refusal. Now that a
+# present-but-stale binary makes the wrapper exit 0, such a probe
 # would fall straight into the success branch and print "probe exit 0 —
 # freshness guard passed, detector ran". The deploy would report SUCCESS while
 # leaving the fleet on a stale binary — silently undoing the assertion its
@@ -455,11 +454,13 @@ assert "8-precondition: the deploy script exists" \
 assert "8a: deploy script branches on the E_AUDIT_BIN_STALE token" \
     bash -c 'grep -qF "$2" "$1"' -- "$DEPLOY_SCRIPT" 'E_AUDIT_BIN_STALE'
 
-# 8b: REGRESSION PIN — the legacy substring leg must survive. It is what still
-# catches the rc-125 unrunnable-binary case, so replacing rather than adding
-# would lose coverage.
-assert "8b: deploy script still greps the legacy 'reinstall with: cargo install' substring" \
-    bash -c 'grep -qF "$2" "$1"' -- "$DEPLOY_SCRIPT" 'reinstall with: cargo install'
+# 8b: the rc-125 unrunnable-binary leg keys on its token too (task #7192), by
+# the same convention 8a cites, rather than on the remedy's prose. Anchored on
+# the executed branch itself: the script's header prose also names the token,
+# so a bare grep would pass with the branch deleted.
+assert "8b: deploy script's rc-125 branch keys on the E_AUDIT_BIN_MISSING token" \
+    bash -c 'grep -qE "$2" "$1"' -- "$DEPLOY_SCRIPT" \
+    '^[[:space:]]*if \[ "\$probe_rc" = "125" \] && grep -qF .?E_AUDIT_BIN_MISSING.? "\$probe_err"'
 
 # ==============================================================================
 # Check 9: the fail-open advisory reaches a channel that survives rc 0
