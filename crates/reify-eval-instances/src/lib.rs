@@ -16,6 +16,7 @@ mod member_table;
 mod step_map;
 #[cfg(test)]
 mod test_support;
+mod unit_key;
 mod unsupplied;
 
 pub use adapter::Unbuilt;

@@ -9,11 +9,11 @@ use crate::content::{content_of, member_table_content};
 use crate::declarations::{self, AtRoot};
 use crate::definition_table::DefinitionNames;
 use crate::member_kinds::MemberKinds;
-use crate::step_map;
+use crate::{step_map, unit_key};
 
 /// The table of member kinds, the root marker, the definition names, one
-/// member table per definition, and one root declaration for each of
-/// `roots` in the list. A root not in the list gets no input, so it answers
+/// member table and one input per unit of source for each definition, and
+/// one root declaration for each of `roots` in the list. A root not in the list gets no input, so it answers
 /// absent.
 pub(crate) fn inputs(
     definitions: &DefinitionList,
@@ -41,6 +41,14 @@ pub(crate) fn inputs(
             declarations::member_table_key(&definition.name),
             Input::of(definition.members.clone(), content),
         )
+    }));
+    inputs.extend(definitions.iter().flat_map(|definition| {
+        definition.units.iter().map(|(id, unit)| {
+            (
+                unit_key::of(&definition.name, id),
+                Input::of(unit.clone(), content_of(&unit.content)),
+            )
+        })
     }));
     inputs.extend(
         roots
@@ -85,10 +93,12 @@ mod tests {
     #[test]
     fn every_unit_is_an_input_under_its_definition_and_index() {
         let (definitions, inputs) = loaded(TWINS);
-        let mut units = 0;
+        let mut entry_units = 0;
         for definition in &definitions {
             for (id, unit) in definition.units.iter() {
-                units += 1;
+                if [in_entry("A"), in_entry("B")].contains(&definition.name) {
+                    entry_units += 1;
+                }
                 assert_eq!(
                     inputs.get(&unit_key::of(&definition.name, id)),
                     Some(&Input::of(unit.clone(), content_of(&unit.content))),
@@ -98,7 +108,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(units, 4, "each definition has a unit per value written");
+        assert_eq!(
+            entry_units, 4,
+            "each entry definition has a unit per value written"
+        );
     }
 
     #[test]
