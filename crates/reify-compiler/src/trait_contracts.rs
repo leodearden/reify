@@ -10,7 +10,8 @@ use reify_core::Type;
 use crate::scope::{AssocFnDispatchCandidate, CompilationScope};
 use crate::type_resolution::{TypeAliasRegistry, resolve_type_expr_with_aliases_kinded};
 use crate::types::{
-    CompiledAssocFnSig, CompiledTrait, DefaultKind, RequirementKind, TopologyTemplate,
+    CompiledAssocFn, CompiledAssocFnSig, CompiledTrait, DefaultKind, RequirementKind,
+    TopologyTemplate,
 };
 
 /// The names a trait fn's written types resolve against: the module's type
@@ -121,12 +122,21 @@ impl TraitContracts {
 /// unregistered symbol → silent `Value::Undef`). Keyed by `CompiledAssocFn.trait_name`
 /// (the declaring trait, resolved across refinement chains by the conformance
 /// checker), so refinement-inherited calls validate correctly.
+// G-allow: the second output's unit scopes in reify-eval-source call this (#10643)
 pub fn assoc_fn_keys(template: &TopologyTemplate) -> HashSet<(String, String)> {
     template
         .assoc_fns
         .iter()
         .map(|af| (af.trait_name.clone(), af.fn_name.clone()))
         .collect()
+}
+
+/// The symbol a call of `assoc_fn`, an instance associated function of the
+/// conformer `conformer`, lowers to: the one the post-entity registration
+/// pass names its per-conformer function by.
+// G-allow: the second output's unit content in reify-eval-source calls this (#10643)
+pub fn assoc_fn_symbol(conformer: &str, assoc_fn: &CompiledAssocFn) -> String {
+    crate::expr::instance_assoc_fn_symbol(conformer, &assoc_fn.trait_name, &assoc_fn.fn_name)
 }
 
 /// The names of `compiled_trait`'s members: each it requires, and each
