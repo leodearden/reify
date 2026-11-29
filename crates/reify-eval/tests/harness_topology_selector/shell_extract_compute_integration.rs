@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use reify_core::{ContentHash, DiagnosticCode, RealizationNodeId, Severity};
+use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId, Severity};
 use reify_eval::{
     CancellationHandle, ComputeFn, ComputeOutcome, RealizationReadHandle, RealizedContent,
     register_shell_extract_compute_fns, shell_extract_compute_fn,
@@ -16,7 +16,9 @@ use reify_ir::{
     InterpolationKind, OpaqueState, PersistentMap, SampledField, SampledGridKind,
     StructureInstanceData, StructureTypeId, Value,
 };
+use reify_shell_extract::{PruneOptions, SegmentationOptions};
 use reify_test_support::make_simple_engine;
+use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
 
 /// Shared builder for synthetic thin-slab `SampledField` fixtures (5×5×3 grid).
 ///
@@ -260,6 +262,106 @@ fn shell_extract_invalid_prune_ratio_fails_with_shell_prune_failed() {
     );
     assert_eq!(diagnostics[0].severity, Severity::Error);
     assert_eq!(diagnostics[0].code, Some(DiagnosticCode::ShellPruneFailed));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// S15 β (task 8679): the options are decoded, never defaulted
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Run the trampoline on the synthetic slab with `options` at [0].
+fn extract_slab_with(options: Value) -> ComputeOutcome {
+    shell_extract_compute_fn(
+        &[options, Value::SampledField(synthetic_slab_field())],
+        &[],
+        &Value::Undef,
+        None,
+        &CancellationHandle::new(),
+    )
+}
+
+/// The ctor-built `ElasticOptions()` extracts what the producer's own
+/// defaults extract, so reading the `.ri` defaults where the library's
+/// stood in changes no extraction.
+#[test]
+fn shell_extract_with_the_ctor_built_defaults_extracts_as_the_producer_defaults() {
+    let defaults = stdlib_default_instance("ElasticOptions");
+    let producer_defaults = with_fields(
+        defaults.clone(),
+        &[
+            (
+                "shell_threshold",
+                Value::Real(SegmentationOptions::default().shell_threshold),
+            ),
+            (
+                "shell_branch_prune_ratio",
+                Value::Real(PruneOptions::default().shell_branch_prune_ratio),
+            ),
+        ],
+    );
+    let extracted = |options: Value| match extract_slab_with(options) {
+        ComputeOutcome::Completed {
+            result: Value::StructureInstance(data),
+            ..
+        } => data,
+        other => panic!("expected a ShellExtractionResult, got {other:?}"),
+    };
+    let (by_ri, by_producer) = (extracted(defaults), extracted(producer_defaults));
+    for key in ["mid_surface", "segmentation", "naming"] {
+        assert_eq!(
+            by_ri.fields.get(&key.to_string()),
+            by_producer.fields.get(&key.to_string()),
+            "{key}"
+        );
+    }
+}
+
+/// Unresolved options fail quietly instead of extracting on producer
+/// defaults.
+#[test]
+fn shell_extract_with_undef_options_fails_quietly() {
+    match extract_slab_with(Value::Undef) {
+        ComputeOutcome::Failed {
+            diagnostics,
+            structured_detail,
+        } => {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            assert!(structured_detail.is_empty(), "{structured_detail:?}");
+        }
+        other => panic!("expected a quiet Failed, got {other:?}"),
+    }
+}
+
+/// A dimensioned `shell_branch_prune_ratio` is the shared rejection naming
+/// the field, never ignored in favour of the producer default.
+#[test]
+fn shell_extract_rejects_a_dimensioned_prune_ratio_naming_it() {
+    let options = with_fields(
+        stdlib_default_instance("ElasticOptions"),
+        &[(
+            "shell_branch_prune_ratio",
+            Value::Scalar {
+                si_value: 1.0,
+                dimension: DimensionVector::LENGTH,
+            },
+        )],
+    );
+    let ComputeOutcome::Failed { diagnostics, .. } = extract_slab_with(options) else {
+        panic!("a Length prune ratio must fail the extraction");
+    };
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.severity, Severity::Error);
+    assert_eq!(
+        diagnostic.code,
+        Some(DiagnosticCode::DimensionedArgRejected)
+    );
+    assert!(
+        diagnostic
+            .message
+            .contains("ElasticOptions.shell_branch_prune_ratio"),
+        "{diagnostic:?}"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

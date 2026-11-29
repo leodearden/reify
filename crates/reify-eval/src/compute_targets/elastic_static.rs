@@ -7477,173 +7477,6 @@ mod tests {
         );
     }
 
-    /// step-9 RED (task 2926): extract_execution_params reads `deterministic`
-    /// (Value::Bool, default false) and `threads` (Option<Int>, default None)
-    /// from an ElasticOptions-shaped StructureInstance, mirroring
-    /// `extract_shell_route_params`' missing-field fallback discipline.
-    ///
-    /// `threads : Option<Int>` materialises at runtime as a `Value::Option`, so
-    /// the helper must unwrap `Value::Option(Some(Value::Int))` in addition to
-    /// accepting a bare `Value::Int`. Missing fields (or a non-StructureInstance)
-    /// fall back to the stdlib defaults `(deterministic = false, threads = none)`.
-    ///
-    /// RED: `extract_execution_params` does not exist yet → compile-fail.
-    #[test]
-    fn extract_execution_params_reads_deterministic_and_threads() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        // Wrap a field map as an ElasticOptions-shaped StructureInstance.
-        let make_options = |fields: PersistentMap<String, Value>| {
-            Value::StructureInstance(Box::new(StructureInstanceData {
-                type_name: "ElasticOptions".to_string(),
-                type_id: StructureTypeId(u32::MAX),
-                version: 0,
-                fields,
-            }))
-        };
-
-        // (a) deterministic = true, threads = 4 (bare Int) → (true, Some(4)).
-        let opts_a = make_options(
-            [
-                ("deterministic".to_string(), Value::Bool(true)),
-                ("threads".to_string(), Value::Int(4)),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        assert_eq!(extract_execution_params(&opts_a), (true, Some(4)));
-
-        // (b) deterministic = false, threads stored in the real runtime
-        //     Option<Int> representation `Value::Option(Some(Int(8)))` → (false, Some(8)).
-        let opts_b = make_options(
-            [
-                ("deterministic".to_string(), Value::Bool(false)),
-                (
-                    "threads".to_string(),
-                    Value::Option(Some(Box::new(Value::Int(8)))),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        assert_eq!(extract_execution_params(&opts_b), (false, Some(8)));
-
-        // (c) threads = none (`Value::Option(None)`), `deterministic` field absent
-        //     → both fall back to defaults (false, None).
-        let opts_c = make_options(
-            [("threads".to_string(), Value::Option(None))]
-                .into_iter()
-                .collect(),
-        );
-        assert_eq!(extract_execution_params(&opts_c), (false, None));
-
-        // (d) instance carrying only an unrelated field (neither `deterministic`
-        //     nor `threads` present) → defaults (false, None).
-        let opts_d = make_options(
-            [("require_hex_wedge".to_string(), Value::Bool(false))]
-                .into_iter()
-                .collect(),
-        );
-        assert_eq!(extract_execution_params(&opts_d), (false, None));
-
-        // (e) non-StructureInstance → defaults (false, None).
-        assert_eq!(extract_execution_params(&Value::Real(1.0)), (false, None));
-    }
-
-    /// step-1 RED (task 4902): `extract_adaptive_params` reads the adaptive
-    /// opt-in gate + the three budget knobs from an `ElasticOptions`-shaped
-    /// `Value`, mirroring `extract_execution_params`'s missing-field fallback
-    /// discipline. Also derives `knobs_are_nondefault` (true iff any knob
-    /// differs from its stdlib default), which the silent-no-op warning
-    /// (step-17/18) keys on.
-    ///
-    /// Stdlib defaults (`solver_elastic.ri:301-303,325`): `adaptive = false`,
-    /// `target_accuracy = 0.05`, `max_refinement_iterations = 5`,
-    /// `max_dofs = 5000000`.
-    ///
-    /// RED: `extract_adaptive_params` / `AdaptiveParams` do not exist yet →
-    /// compile-fail.
-    #[test]
-    fn extract_adaptive_params_reads_gate_and_knobs() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let make_options = |fields: PersistentMap<String, Value>| {
-            Value::StructureInstance(Box::new(StructureInstanceData {
-                type_name: "ElasticOptions".to_string(),
-                type_id: StructureTypeId(u32::MAX),
-                version: 0,
-                fields,
-            }))
-        };
-
-        // (a) all knobs explicit and non-default, adaptive = true.
-        let opts_a = make_options(
-            [
-                ("adaptive".to_string(), Value::Bool(true)),
-                ("target_accuracy".to_string(), Value::Real(0.01)),
-                ("max_refinement_iterations".to_string(), Value::Int(3)),
-                ("max_dofs".to_string(), Value::Int(1_000)),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        let params_a = extract_adaptive_params(&opts_a);
-        assert!(params_a.adaptive, "adaptive must read true");
-        assert_eq!(params_a.target_accuracy, 0.01);
-        assert_eq!(params_a.max_refinement_iterations, 3);
-        assert_eq!(params_a.max_dofs, 1_000);
-        assert!(
-            params_a.knobs_are_nondefault,
-            "all three knobs differ from default → nondefault"
-        );
-
-        // (b) missing fields (non-StructureInstance) → stdlib defaults, and
-        //     the defaults themselves must NOT count as nondefault.
-        let params_b = extract_adaptive_params(&Value::Real(1.0));
-        assert!(!params_b.adaptive);
-        assert_eq!(params_b.target_accuracy, 0.05);
-        assert_eq!(params_b.max_refinement_iterations, 5);
-        assert_eq!(params_b.max_dofs, 5_000_000);
-        assert!(
-            !params_b.knobs_are_nondefault,
-            "stdlib defaults must not be flagged nondefault"
-        );
-
-        // (c) a bare ElasticOptions()-shaped instance (no fields set at all)
-        //     must resolve identically to (b) — an empty field map is the
-        //     runtime shape when every ctor arg took its default.
-        let opts_c = make_options([].into_iter().collect());
-        let params_c = extract_adaptive_params(&opts_c);
-        assert!(!params_c.adaptive);
-        assert_eq!(params_c.target_accuracy, 0.05);
-        assert_eq!(params_c.max_refinement_iterations, 5);
-        assert_eq!(params_c.max_dofs, 5_000_000);
-        assert!(!params_c.knobs_are_nondefault);
-
-        // (d) adaptive=false but ONE knob nondefault → knobs_are_nondefault.
-        let opts_d = make_options(
-            [("max_dofs".to_string(), Value::Int(42))]
-                .into_iter()
-                .collect(),
-        );
-        let params_d = extract_adaptive_params(&opts_d);
-        assert!(!params_d.adaptive);
-        assert_eq!(params_d.max_dofs, 42);
-        assert!(
-            params_d.knobs_are_nondefault,
-            "a single nondefault knob must still flag knobs_are_nondefault"
-        );
-
-        // (e) negative/absent max_refinement_iterations → falls back to the
-        //     default (5), not a panic or a wrapped/truncated value.
-        let opts_e = make_options(
-            [("max_refinement_iterations".to_string(), Value::Int(-1))]
-                .into_iter()
-                .collect(),
-        );
-        assert_eq!(extract_adaptive_params(&opts_e).max_refinement_iterations, 5);
-    }
-
     /// step-3 RED (task 4902): `budget_reason_to_value` maps each
     /// `BudgetReason` variant to a bare (empty-payload) `Value::Enum` whose
     /// `variant` string matches the DSL `enum BudgetReason`
@@ -8710,39 +8543,35 @@ mod tests {
     /// no-op footgun — the knob has no effect on a non-adaptive solve.
     /// Assert the trampoline still returns the trivial non-adaptive
     /// a-posteriori fields AND emits a Warning diagnostic naming the no-op.
-    /// A bare `ElasticOptions()` (every knob at its stdlib default, adaptive
-    /// false) must emit NO such warning — the RATIFIED silent-no-op guard
-    /// fires only on an explicit non-default assignment (see
-    /// `extract_adaptive_params`'s `knobs_are_nondefault` detector,
-    /// step-1/2).
+    /// An `ElasticOptions()` with every knob at its declared default
+    /// (adaptive false) must emit NO such warning — the RATIFIED silent-no-op
+    /// guard fires only on a non-default value (`knobs_are_nondefault`).
     ///
     /// RED: the step-16 wiring does not push this warning yet → fails until
     /// step-18.
     #[test]
     fn knobs_set_without_adaptive_emits_warning() {
-        // (a) isotropic material, a load present, target_accuracy set to a
-        // NON-DEFAULT value (0.01 != the stdlib default 0.05), `adaptive`
-        // absent (defaults false), shell_force explicitly Off (force the tet
-        // path regardless of the body's aspect ratio) → must warn.
-        let options_nondefault_fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("target_accuracy".to_string(), Value::Real(0.01)),
-        ]
-        .into_iter()
-        .collect();
-        let options_nondefault = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields: options_nondefault_fields,
-        }));
+        // (a) isotropic material, a load present, target_accuracy spelled
+        // away from its declared default (half of it, read off the ctor-built
+        // instance), `adaptive` at its default false, shell_force explicitly
+        // Off (force the tet path regardless of the body's aspect ratio) →
+        // must warn.
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        let solid = with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[("shell_force", Value::enum_unit("ShellForce", "Off"))],
+        );
+        let declared_accuracy = match &solid {
+            Value::StructureInstance(data) => match data.fields.get("target_accuracy") {
+                Some(Value::Real(r)) => *r,
+                other => panic!("ElasticOptions().target_accuracy must be a Real, got {other:?}"),
+            },
+            other => panic!("ElasticOptions() must be a structure, got {other:?}"),
+        };
+        let options_nondefault = with_fields(
+            solid.clone(),
+            &[("target_accuracy", Value::Real(declared_accuracy / 2.0))],
+        );
 
         let value_inputs = [
             shell9_make_isotropic_material(205e9, 0.29),
@@ -8784,23 +8613,9 @@ mod tests {
              adaptive is false, got: {diagnostics:?}"
         );
 
-        // (b) bare ElasticOptions() (every knob default, adaptive false) →
-        // NO such warning.
-        let options_default = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields: [(
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            )]
-            .into_iter()
-            .collect(),
-        }));
+        // (b) ElasticOptions(shell_force: Off), every other knob at its
+        // declared default and adaptive false → NO such warning.
+        let options_default = solid;
         let value_inputs_default = [
             shell9_make_isotropic_material(205e9, 0.29),
             shell9_make_len(1.0),
@@ -12070,43 +11885,6 @@ mod tests {
         }
     }
 
-    /// Shared assertion for the two "outside the gate's scope" tests below:
-    /// `options` and `supports` are read AFTER the gate by extractors that
-    /// fall back to stdlib defaults on a shape mismatch instead of erroring
-    /// (see the "Scope" comment above `gate_or_fail!`). Asserts the
-    /// trampoline does not panic and, specifically, that it is not the GATE
-    /// that rejected the input — a `Failed` outcome is only acceptable if
-    /// none of its diagnostics carry the gate's own
-    /// `"solve_elastic_static_trampoline: {label}:"` prefix for any of the
-    /// five gated args.
-    ///
-    /// D9 review amendment (task #5087, follow-up round, suggestion 2): this
-    /// previously required `ComputeOutcome::Completed`, which additionally
-    /// coupled the test to the FEA solver actually converging on the
-    /// baseline geometry — an unrelated solver regression would then fail
-    /// these tests with a misleading "malformed field caused a panic/
-    /// Failed" message. This narrower check pins only the contract these
-    /// tests are actually named for (the malformed field does not panic and
-    /// is not rejected by the gate) and stays agnostic to solver
-    /// convergence.
-    fn assert_gate_does_not_reject(value_inputs: [Value; 7]) {
-        const GATE_LABELS: [&str; 5] = ["material", "length", "width", "height", "loads"];
-        let cancellation = CancellationHandle::new();
-        let outcome =
-            solve_elastic_static_trampoline(&value_inputs, &[], &Value::Undef, None, &cancellation);
-        if let ComputeOutcome::Failed { diagnostics, .. } = outcome {
-            for label in GATE_LABELS {
-                let gate_prefix = format!("solve_elastic_static_trampoline: {label}:");
-                assert!(
-                    !diagnostics.iter().any(|d| d.message.starts_with(&gate_prefix)),
-                    "a malformed-but-structurally-valid field outside the gate's scope \
-                     must not be rejected BY THE GATE, got a diagnostic with prefix \
-                     {gate_prefix:?}: {diagnostics:?}"
-                );
-            }
-        }
-    }
-
     /// step-1 RED: a malformed `material` arg ([0] = `Value::Real`, not a
     /// `StructureInstance`) must produce `ComputeOutcome::Failed` with an
     /// Error diagnostic naming "material" — not panic.
@@ -12230,35 +12008,149 @@ mod tests {
         }
     }
 
-    /// D9 review amendment (task #5087, suggestion 1): the gate above only
-    /// covers material/length/width/height/loads — `options` ([6]) is read
-    /// later by `extract_shell_route_params`/`extract_execution_params`/
-    /// `extract_adaptive_params`, which fall back to stdlib defaults for any
-    /// field that fails to match its expected `Value` variant. Pin that a
-    /// *structurally valid* `ElasticOptions` instance with malformed field
-    /// VALUES (a non-`Enum` `shell_force`, a non-`Real` `shell_threshold` —
-    /// the review's own example) does not panic and is not rejected by the
-    /// validate-all-inputs gate (see `assert_gate_does_not_reject`): the
-    /// residual hole the original review flagged is not actually reachable,
-    /// because these extractors read every field via
-    /// `if let Some(Value::X(_)) = ...`, never `.unwrap()`.
-    #[test]
-    fn validate_all_inputs_gate_does_not_panic_on_malformed_options_field() {
-        let malformed_options_fields: PersistentMap<String, Value> = [
-            ("shell_force".to_string(), Value::Real(1.0)), // malformed: must be Value::Enum
-            ("shell_threshold".to_string(), Value::Bool(true)), // malformed: must be Value::Real
-        ]
-        .into_iter()
-        .collect();
-        let malformed_options = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields: malformed_options_fields,
-        }));
+    // ── S15 β (task 8679): `ElasticOptions` is decoded, never defaulted ──────
+
+    /// The trampoline on `shell9_valid_inputs()` with `options` at [6].
+    fn shell9_solve_with_options(options: Value) -> ComputeOutcome {
         let mut value_inputs = shell9_valid_inputs();
-        value_inputs[6] = malformed_options;
-        assert_gate_does_not_reject(value_inputs);
+        value_inputs[6] = options;
+        solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    /// `(severity, code, message)` of each diagnostic: `Diagnostic` has no
+    /// `PartialEq`.
+    fn diagnostic_keys(
+        diagnostics: &[Diagnostic],
+    ) -> Vec<(reify_core::Severity, Option<DiagnosticCode>, String)> {
+        diagnostics
+            .iter()
+            .map(|d| (d.severity, d.code, d.message.clone()))
+            .collect()
+    }
+
+    /// T4: the ctor-built `ElasticOptions()` and an instance spelling a
+    /// field's declared default as an argument solve identically, so the
+    /// default reaches the solve from the `.ri` alone. Each spelled value is
+    /// read off the default instance, never restated here.
+    #[test]
+    fn a_declared_default_reaches_the_solve_unrestated() {
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, stdlib_instance};
+        let defaults = stdlib_default_instance("ElasticOptions");
+        let Value::StructureInstance(data) = &defaults else {
+            panic!("ElasticOptions() must evaluate to a structure, got {defaults:?}");
+        };
+        for field in ["max_iter", "shell_threshold"] {
+            let spelling = match data.fields.get(field) {
+                Some(Value::Int(n)) => n.to_string(),
+                Some(Value::Real(r)) => r.to_string(),
+                other => panic!("ElasticOptions().{field} must be a number, got {other:?}"),
+            };
+            let spelled = stdlib_instance(&format!("ElasticOptions({field}: {spelling})"));
+            match (
+                shell9_solve_with_options(defaults.clone()),
+                shell9_solve_with_options(spelled),
+            ) {
+                (
+                    ComputeOutcome::Completed {
+                        result: by_default,
+                        diagnostics: default_diagnostics,
+                        ..
+                    },
+                    ComputeOutcome::Completed {
+                        result: by_spelling,
+                        diagnostics: spelled_diagnostics,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(by_default, by_spelling, "{field}");
+                    assert_eq!(
+                        diagnostic_keys(&default_diagnostics),
+                        diagnostic_keys(&spelled_diagnostics),
+                        "{field}"
+                    );
+                }
+                other => panic!("both solves must complete ({field}), got {other:?}"),
+            }
+        }
+    }
+
+    /// `options` ([6]) runs through the gate: a malformed field fails as ONE
+    /// coded Error naming `ElasticOptions.<field>`, the first in decode
+    /// order, where it used to fall back to the stdlib default.
+    #[test]
+    fn validate_all_inputs_gate_fails_a_malformed_options_field() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        let malformed = with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[
+                ("shell_force", Value::Real(1.0)), // must be a ShellForce variant
+                ("shell_threshold", Value::Bool(true)), // must be a ratio
+            ],
+        );
+        assert_one_coded_error(
+            &shell9_solve_with_options(malformed),
+            DiagnosticCode::ComputeInputMalformed,
+            "ElasticOptions.shell_force",
+        );
+    }
+
+    /// A non-number `shell_threshold` alone is the shared rejection, naming
+    /// the field.
+    #[test]
+    fn validate_all_inputs_gate_rejects_a_non_number_shell_threshold() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        let malformed = with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[("shell_threshold", Value::Bool(true))],
+        );
+        assert_one_coded_error(
+            &shell9_solve_with_options(malformed),
+            DiagnosticCode::DimensionedArgRejected,
+            "ElasticOptions.shell_threshold",
+        );
+    }
+
+    /// Unresolved options fail quietly: no diagnostic, no solve on
+    /// substituted defaults.
+    #[test]
+    fn undef_options_fail_quietly() {
+        crate::compute_targets::stdlib_inputs::test_support::assert_quiet_failure(
+            &shell9_solve_with_options(Value::Undef),
+        );
+    }
+
+    /// The 6-param `solve_elastic_static(Field<…>, …)` overload declares no
+    /// options, so no `ElasticOptions` knob applies: a thick body takes the
+    /// tet route with no shell classification, hence no `ShellTooThick`
+    /// advisory, which would tell the author to pass an `ElasticOptions` this
+    /// overload cannot take (#8307 gives it one).
+    #[test]
+    fn the_options_free_overload_applies_no_shell_classification() {
+        let value_inputs = shell9_valid_inputs();
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs[..6],
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let ComputeOutcome::Completed { diagnostics, .. } = outcome else {
+            panic!("the options-free overload must solve, got {outcome:?}");
+        };
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::ShellTooThick)),
+            "no shell classification without options, got {diagnostics:?}"
+        );
     }
 
     /// `supports` ([5]) runs through the gate (PRD

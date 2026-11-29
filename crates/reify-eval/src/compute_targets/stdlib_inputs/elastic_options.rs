@@ -249,10 +249,14 @@ mod tests {
                 ("threads", some(Value::Int(4))),
                 ("deterministic", Value::Bool(true)),
                 ("adaptive", Value::Bool(true)),
+                ("target_accuracy", Value::Real(0.01)),
+                ("max_refinement_iterations", Value::Int(3)),
                 ("max_dofs", Value::Int(1234)),
             ],
         );
         let decoded = ElasticOptions::decode(&options).expect("the spelled options decode");
+        assert_eq!(decoded.adaptive.target_accuracy, 0.01);
+        assert_eq!(decoded.adaptive.max_refinement_iterations, 3);
         assert_eq!(decoded.shell_route.shell_force, ShellForce::On);
         assert_eq!(decoded.execution.threads, Some(4));
         assert!(decoded.execution.deterministic);
