@@ -24,7 +24,9 @@ use super::mismatch::Mismatch;
 use super::reach::{Reach, Shape};
 use super::reference::{Reference, Trial};
 use super::seen::Seen;
-use super::trials_rested_on::{Member, RestedOn, edit_shapes};
+use super::trials_rested_on::{
+    Member, RestedOn, SolveAt, at_sibling_instances, before_view, declared_otherwise, edit_shapes,
+};
 use crate::toy;
 
 /// What the cell at `cell` reads at `at`, the ref it is blocked by: one of
@@ -184,6 +186,14 @@ struct Opened {
     told: BTreeSet<Path>,
 }
 
+/// A solve answer the session checked.
+struct ToldSolve {
+    /// The host event after which it was told.
+    event: usize,
+    snapshot: usize,
+    path: ModelPath,
+}
+
 struct Session {
     core: Core,
     models: Vec<Inputs>,
@@ -199,6 +209,8 @@ struct Session {
     /// The first final answer at each path of each snapshot, in order.
     first: Vec<Answered<Seen>>,
     answered: BTreeSet<(usize, Path)>,
+    /// Every solve answer checked, in order.
+    told_solves: Vec<ToldSolve>,
     reach: Reach,
 }
 
@@ -220,6 +232,7 @@ impl Session {
             opened_on: BTreeMap::new(),
             first: Vec::new(),
             answered: BTreeSet::new(),
+            told_solves: Vec::new(),
             reach: Reach::default(),
         }
     }
@@ -557,7 +570,8 @@ impl Session {
                 path,
             });
         }
-        let late_for_left_live = opened.left_live && opened.event < at;
+        let opened_at = opened.event;
+        let late_for_left_live = opened.left_live && opened_at < at;
         let Some(model_path) = opened.demanded.get(&path).cloned() else {
             return Err(Mismatch::Unasked {
                 event: at,
@@ -612,8 +626,40 @@ impl Session {
             if first {
                 self.rested_on_census(snapshot, &model_path);
             }
+            self.sibling_census(opened_at, snapshot, &model_path);
+            self.told_solves.push(ToldSolve {
+                event: at,
+                snapshot,
+                path: model_path,
+            });
         }
         Ok(())
+    }
+
+    /// Counts the solve at `solve`, told on `snapshot` to a request opened
+    /// at event `opened_at`, where it is the same member of a sibling
+    /// instance as a solve told before that event, declared otherwise as
+    /// the reference decides it.
+    fn sibling_census(&mut self, opened_at: usize, snapshot: usize, solve: &ModelPath) {
+        let earlier: Vec<(usize, ModelPath)> = self
+            .told_solves
+            .iter()
+            .filter(|told| told.event < opened_at && at_sibling_instances(&told.path, solve))
+            .map(|told| (told.snapshot, told.path.clone()))
+            .collect();
+        if earlier.is_empty() {
+            return;
+        }
+        let Some(later) = SolveAt::of(self.reference(snapshot), solve) else {
+            return;
+        };
+        let found = earlier.into_iter().any(|(at, path)| {
+            SolveAt::of(self.reference(at), &path)
+                .is_some_and(|earlier| declared_otherwise(&earlier, &later))
+        });
+        if found {
+            self.reach.reached(Shape::SolveAtSiblingDeclaredOtherwise);
+        }
     }
 
     /// Counts the shapes the edit that made `snapshot` reached for the
@@ -629,14 +675,9 @@ impl Session {
         if self.models[from] == self.models[snapshot] {
             return;
         }
-        let problem = read_of(String::from("problem"));
-        let mut before_view = |at: usize| {
-            let reference = self.reference(at);
-            reference.answer(solve).ok()?;
-            let declaration = reference.declaration_at(solve).ok();
-            Some((declaration, reference.read_at(solve, &problem).ok()))
-        };
-        let (Some(earlier), Some(later)) = (before_view(from), before_view(snapshot)) else {
+        let earlier = before_view(self.reference(from), solve);
+        let later = before_view(self.reference(snapshot), solve);
+        let (Some(earlier), Some(later)) = (earlier, later) else {
             return;
         };
         if earlier != later || self.reference(from).trials(solve).is_empty() {

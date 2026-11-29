@@ -14,12 +14,16 @@
 //! path read: each with what it answered. A set is not filed where a path
 //! which depended answered "cycle" or a limit failure, facts about paths
 //! no later check re-derives.
+//!
+//! The census also compares a solve with the same member of a sibling
+//! instance answered earlier: alike before their views, but declared
+//! otherwise on the path a trial read a passed argument through.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use reify_eval_core::Failure;
 
-use super::design::{Key, ModelPath};
+use super::design::{Decl, Key, ModelPath, ModelRef};
 use super::expected::{Expect, Expected};
 use super::reach::Shape;
 use super::reference::{Reference, Trial};
@@ -173,4 +177,86 @@ pub fn edit_shapes(
         shapes.push(Shape::RestedOnMemberChanged);
     }
     shapes
+}
+
+/// What a store lookup of a solve compares before its view: the solve's
+/// declaration and what it reads at "problem".
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeforeView {
+    declaration: Option<Option<Decl>>,
+    problem: Option<Expect>,
+}
+
+/// The reads before the view of the solve at `solve` in `reference`; none
+/// where the solve's answer cannot be judged.
+pub fn before_view(reference: &mut Reference, solve: &ModelPath) -> Option<BeforeView> {
+    reference.answer(solve).ok()?;
+    let problem = ModelRef {
+        binding: String::from("problem"),
+        steps: Vec::new(),
+    };
+    Some(BeforeView {
+        declaration: reference.declaration_at(solve).ok(),
+        problem: reference.read_at(solve, &problem).ok(),
+    })
+}
+
+/// Whether `a` and `b` are the same member of two sibling instances: they
+/// share their last step, and their parents differ but share a parent.
+pub fn at_sibling_instances(a: &ModelPath, b: &ModelPath) -> bool {
+    let (Some((a_instance, a_step)), Some((b_instance, b_step))) = (a.parent(), b.parent()) else {
+        return false;
+    };
+    let above = |instance: &ModelPath| instance.parent().map(|(above, _)| above);
+    a_step == b_step
+        && a_instance != b_instance
+        && above(&a_instance).is_some_and(|above_a| above(&b_instance) == Some(above_a))
+}
+
+/// A solve as the sibling comparison sees it, in one reference.
+#[derive(Debug, Clone)]
+pub struct SolveAt {
+    before_view: BeforeView,
+    /// The declaration of the instance the solve is a member of.
+    instance: Option<Decl>,
+    answer: Expect,
+    /// Whether a trial read a passed binding through that instance.
+    reads_through_instance: bool,
+}
+
+impl SolveAt {
+    /// The solve at `solve` in `reference`; none for a root, or where an
+    /// answer cannot be judged.
+    pub fn of(reference: &mut Reference, solve: &ModelPath) -> Option<Self> {
+        let (instance_path, _) = solve.parent()?;
+        let answer = reference.answer(solve).ok()?.outcome;
+        let before_view = before_view(reference, solve)?;
+        let instance = reference.declaration_at(&instance_path).ok()?;
+        let reads_through_instance = reference.trials(solve).iter().any(|trial| {
+            let through = trial.reference();
+            trial.answers().any(|(path, _)| {
+                through
+                    .read_through_by(path)
+                    .any(|declarer| *declarer == instance_path)
+            })
+        });
+        Some(SolveAt {
+            before_view,
+            instance,
+            answer,
+            reads_through_instance,
+        })
+    }
+}
+
+/// Whether a record of the `earlier` solve, at a sibling instance, would
+/// be found at the `later` one wrongly unless the instance's declaration
+/// were a member of what its trials rested on: alike before their views,
+/// the instances declared otherwise, the answers differing, and a trial of
+/// the later one reading a passed binding through its instance.
+pub fn declared_otherwise(earlier: &SolveAt, later: &SolveAt) -> bool {
+    earlier.before_view == later.before_view
+        && earlier.instance != later.instance
+        && earlier.answer != later.answer
+        && later.reads_through_instance
 }
