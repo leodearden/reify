@@ -2874,8 +2874,9 @@ pub enum DiagnosticCode {
     /// for a `sqrt`, `dot`, `cross`, `outer`, `determinant` or `inverse` call
     /// whose result dimension has an exponent that does not fit `Rational`.
     /// Example: `sqrt(sqrt(1m^1/127 * 1m^1/126))`, whose Length exponent needs
-    /// denominator 64008. Canonical message form:
-    ///   `"the result dimension of `<name>` has an exponent out of range"`
+    /// denominator 64008. Canonical message form, naming the builtin and its
+    /// argument types:
+    ///   `"the result dimension of `<name>(<arg type>, …)` has an exponent out of range"`
     /// with a label `"result dimension out of range"` on the call node. The
     /// result type is poisoned to `Type::Error`; the eval-side builtin yields
     /// `Undef`.

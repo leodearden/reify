@@ -123,6 +123,25 @@ fn builtin_inverse_whose_dimension_overflows_is_one_located_error() {
 }
 
 #[test]
+fn builtin_overflow_names_the_builtin_and_its_argument_types() {
+    for (body, message) in [
+        (
+            "let s = sqrt(1m^1/127 * 1m^1/126)  let r = sqrt(s)",
+            "the result dimension of `sqrt(Scalar[m^253/32004])` has an exponent out of range",
+        ),
+        (
+            "let x = 1m^1/31 * 1m^1/37  let y = 1m^1/41  let r = dot(vec3(x,x,x), vec3(y,y,y))",
+            "the result dimension of `dot(Vector3<Scalar[m^68/1147]>, Vector3<Scalar[m^1/41]>)` \
+             has an exponent out of range",
+        ),
+    ] {
+        let (_, errors) = compile_errors(body);
+        assert_eq!(errors.len(), 1, "`{body}`: want one error, got {errors:?}");
+        assert_eq!(errors[0].message, message, "`{body}`");
+    }
+}
+
+#[test]
 fn an_overflowed_builtin_does_not_cascade() {
     let (_, errors) = compile_errors("let s = sqrt(sqrt(1m^1/127 * 1m^1/126))  let w = s * 2");
     assert_eq!(errors.len(), 1, "want one error, got {errors:?}");

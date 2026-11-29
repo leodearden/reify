@@ -239,17 +239,23 @@ fn poison_dimension_overflow(
 
 /// Emit the `DimensionExponentOverflow` diagnostic for a math builtin call
 /// whose result dimension has an exponent that does not fit `Rational`,
-/// labeled on the call node, via [`make_poison_type`], poisoning to
-/// `Type::Error`.
+/// naming the builtin and its argument types, labeled on the call node, via
+/// [`make_poison_type`], poisoning to `Type::Error`.
 fn poison_builtin_dimension_overflow(
     diagnostics: &mut Vec<Diagnostic>,
     name: &str,
+    args: &[CompiledExpr],
     span: reify_core::SourceSpan,
 ) -> Type {
+    let arg_types = args
+        .iter()
+        .map(|arg| arg.result_type.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     make_poison_type(
         diagnostics,
         Diagnostic::error(format!(
-            "the result dimension of `{name}` has an exponent out of range"
+            "the result dimension of `{name}({arg_types})` has an exponent out of range"
         ))
         .with_code(DiagnosticCode::DimensionExponentOverflow)
         .with_label(DiagnosticLabel::new(span, "result dimension out of range")),
@@ -3956,9 +3962,12 @@ fn compile_expr_guarded_with_expected_inner(
                         // only Tensor/Matrix determinant args reach here.
                         match math_fn_result_type(name, &compiled_args) {
                             Ok(t) => t,
-                            Err(ResultDimensionOverflow) => {
-                                poison_builtin_dimension_overflow(diagnostics, name, expr.span)
-                            }
+                            Err(ResultDimensionOverflow) => poison_builtin_dimension_overflow(
+                                diagnostics,
+                                name,
+                                &compiled_args,
+                                expr.span,
+                            ),
                         }
                     } else if is_joint_typed_fn(name) {
                         // §13 mechanism/joint constructor family (mechanism β,
