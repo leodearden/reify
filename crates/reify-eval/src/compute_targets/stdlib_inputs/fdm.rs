@@ -1,3 +1,185 @@
+//! The FDM structure family's decoders: `FDMProcess`, `AsPrintedOptions`
+//! and `FDMCouponOverride`.
+//!
+//! Undef policy (ruling R5 B1; PRD `dimension-checked-readers.md` decision 2
+//! / row B6): every position is `Unresolved` on `Undef`, so a trampoline fails
+//! quietly through `into_failed`.
+
+use reify_fdm::{BaseElastic, CouponOverride, InfillPattern};
+use reify_ir::{StructureInstanceData, UnitVec3};
+use reify_solver_elastic::IsotropicElastic;
+
+use super::{
+    DecodeFailure, DecodeStdlibInput, InputDecodeError, optional_field, read_vec3, required_bool,
+    required_count, required_field, required_finite_field, required_structure, required_value,
+    required_variant,
+};
+use crate::arg_acceptance::{density_spec, dimensionless_spec, length_spec, pressure_spec};
+
+/// The `FDMProcess` params the FDM trampolines read, in SI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FdmProcess {
+    /// A unit vector.
+    pub(crate) build_direction: [f64; 3],
+    pub(crate) layer_height: f64,
+    pub(crate) walls: u32,
+    pub(crate) top_bottom_layers: u32,
+    pub(crate) infill_density: f64,
+    pub(crate) infill_pattern: InfillPattern,
+    pub(crate) material: BaseElastic,
+}
+
+impl DecodeStdlibInput for FdmProcess {
+    const STRUCTURE: &'static str = "FDMProcess";
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        Ok(FdmProcess {
+            build_direction: build_direction(data)?,
+            layer_height: required_finite_field(
+                data,
+                Self::STRUCTURE,
+                "layer_height",
+                &length_spec(),
+            )?,
+            walls: required_count(data, Self::STRUCTURE, "walls")?,
+            top_bottom_layers: required_count(data, Self::STRUCTURE, "top_bottom_layers")?,
+            infill_density: required_field(
+                data,
+                Self::STRUCTURE,
+                "infill_density",
+                &dimensionless_spec(),
+            )?,
+            infill_pattern: infill_pattern(data)?,
+            material: base_material(required_structure(data, Self::STRUCTURE, "material")?)?,
+        })
+    }
+}
+
+/// `FDMProcess.build_direction`, normalised: a zero or non-finite direction
+/// is a `WrongShape`.
+fn build_direction(process: &StructureInstanceData) -> Result<[f64; 3], InputDecodeError> {
+    const KEY: &str = "build_direction";
+    let input = FdmProcess::STRUCTURE;
+    let vector = read_vec3(
+        required_value(process, input, KEY)?,
+        input,
+        Some(KEY),
+        &dimensionless_spec(),
+    )?;
+    UnitVec3::from_vector(vector)
+        .map(|unit| unit.components())
+        .map_err(|fault| {
+            InputDecodeError::wrong_shape(
+                input,
+                Some(KEY),
+                "a non-zero, finite direction",
+                format!("{vector:?} ({fault})"),
+            )
+        })
+}
+
+/// The `.ri` spelling of each [`InfillPattern`]: the one statement of that
+/// fact.
+const INFILL_PATTERNS: [(&str, InfillPattern); 5] = [
+    ("Gyroid", InfillPattern::Gyroid),
+    ("Cubic", InfillPattern::Cubic),
+    ("Grid", InfillPattern::Grid),
+    ("Triangular", InfillPattern::Triangular),
+    ("Honeycomb", InfillPattern::Honeycomb),
+];
+
+const INFILL_PATTERN_NAMES: [&str; INFILL_PATTERNS.len()] = {
+    let mut names = [""; INFILL_PATTERNS.len()];
+    let mut i = 0;
+    while i < INFILL_PATTERNS.len() {
+        names[i] = INFILL_PATTERNS[i].0;
+        i += 1;
+    }
+    names
+};
+
+/// `FDMProcess.infill_pattern`: a variant outside [`INFILL_PATTERNS`] is an
+/// `UnknownVariant`.
+fn infill_pattern(process: &StructureInstanceData) -> Result<InfillPattern, InputDecodeError> {
+    const KEY: &str = "infill_pattern";
+    let name = required_variant(process, FdmProcess::STRUCTURE, KEY)?;
+    INFILL_PATTERNS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, pattern)| *pattern)
+        .ok_or_else(|| {
+            InputDecodeError::new(
+                FdmProcess::STRUCTURE,
+                Some(KEY),
+                DecodeFailure::UnknownVariant {
+                    got: name.to_string(),
+                    supported: &INFILL_PATTERN_NAMES,
+                },
+            )
+        })
+}
+
+/// `FDMProcess.material`: the isotropic pair plus `density`, every path named
+/// by the `ElasticMaterial` trait.
+fn base_material(material: &StructureInstanceData) -> Result<BaseElastic, InputDecodeError> {
+    let elastic = IsotropicElastic::decode_fields(material)?;
+    Ok(BaseElastic {
+        youngs_modulus: elastic.youngs_modulus,
+        poisson_ratio: elastic.poisson_ratio,
+        density: required_field(
+            material,
+            IsotropicElastic::STRUCTURE,
+            "density",
+            &density_spec(),
+        )?,
+    })
+}
+
+/// The `AsPrintedOptions` params the as-printed trampolines read, in SI.
+/// `target_fidelity` is not decoded (#7087).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AsPrintedOptions {
+    pub(crate) line_width: f64,
+    pub(crate) coupon: CouponOverride,
+    pub(crate) orthotropic: bool,
+}
+
+impl DecodeStdlibInput for AsPrintedOptions {
+    const STRUCTURE: &'static str = "AsPrintedOptions";
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        Ok(AsPrintedOptions {
+            line_width: required_finite_field(data, Self::STRUCTURE, "line_width", &length_spec())?,
+            coupon: CouponOverride::decode_fields(required_structure(
+                data,
+                Self::STRUCTURE,
+                "coupon",
+            )?)?,
+            orthotropic: required_bool(data, Self::STRUCTURE, "orthotropic")?,
+        })
+    }
+}
+
+/// `FDMCouponOverride`: each `none` field is no override.
+impl DecodeStdlibInput for CouponOverride {
+    const STRUCTURE: &'static str = "FDMCouponOverride";
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        let modulus =
+            |key: &'static str| optional_field(data, Self::STRUCTURE, key, &pressure_spec());
+        let coefficient =
+            |key: &'static str| optional_field(data, Self::STRUCTURE, key, &dimensionless_spec());
+        Ok(CouponOverride {
+            ex: modulus("ex")?,
+            ey: modulus("ey")?,
+            ez: modulus("ez")?,
+            gxy: modulus("gxy")?,
+            infill_c: coefficient("infill_gibson_ashby_c")?,
+            infill_n: coefficient("infill_gibson_ashby_n")?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use reify_core::{DiagnosticCode, DimensionVector};
