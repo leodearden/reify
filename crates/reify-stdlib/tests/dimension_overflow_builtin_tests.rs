@@ -88,6 +88,33 @@ fn assert_builtin(name: &str, args: &[Value], expected: Value) {
     assert_eq!(eval_builtin(name, args), expected, "{name}({args:?})");
 }
 
+/// Assert `name(args)` evaluates to a `Value::Complex` within `1e-12` of
+/// `re + im·i` that carries exactly `dimension`.
+#[track_caller]
+fn assert_complex_builtin(
+    name: &str,
+    args: &[Value],
+    re: f64,
+    im: f64,
+    dimension: DimensionVector,
+) {
+    const TOLERANCE: f64 = 1e-12;
+    let actual = eval_builtin(name, args);
+    let Value::Complex {
+        re: actual_re,
+        im: actual_im,
+        dimension: actual_dimension,
+    } = actual
+    else {
+        panic!("{name}({args:?}): expected Complex, got {actual:?}");
+    };
+    assert!(
+        (actual_re - re).abs() < TOLERANCE && (actual_im - im).abs() < TOLERANCE,
+        "{name}({args:?}): expected {re}+{im}i, got {actual_re}+{actual_im}i"
+    );
+    assert_eq!(actual_dimension, dimension, "{name}({args:?})");
+}
+
 // ── Overflow rows ────────────────────────────────────────────────────────────
 
 #[test]
@@ -124,6 +151,34 @@ fn stress_invariants_whose_dimension_overflows_is_undef() {
             Value::Undef,
         );
     }
+}
+
+#[test]
+fn complex_builtins_whose_dimension_overflows_are_undef() {
+    assert_builtin("complex_mul", &[complex(a()), complex(b())], Value::Undef);
+    assert_builtin(
+        "complex_div",
+        &[complex(a()), complex(b_neg())],
+        Value::Undef,
+    );
+    // Length^(16129·3) = Length^48387.
+    assert_builtin(
+        "complex_pow",
+        &[complex(length_pow(16129, 1)), Value::Int(3)],
+        Value::Undef,
+    );
+    // The reciprocal `0 - i16::MIN` does not fit.
+    assert_builtin(
+        "complex_pow",
+        &[complex(length_min()), Value::Int(-1)],
+        Value::Undef,
+    );
+    // An exponent beyond i16 on a dimensioned base.
+    assert_builtin(
+        "complex_pow",
+        &[complex(DimensionVector::LENGTH), Value::Int(40000)],
+        Value::Undef,
+    );
 }
 
 // ── Boundary rows ────────────────────────────────────────────────────────────
@@ -197,5 +252,38 @@ fn stress_invariants_at_boundary_stays_defined() {
             si_value: 8.0,
             dimension: length_pow(30000, 1),
         }),
+    );
+}
+
+#[test]
+fn complex_builtins_at_boundary_stay_defined() {
+    assert_complex_builtin(
+        "complex_mul",
+        &[complex(length_pow(1, 127)), complex(length_pow(1, 126))],
+        -7.0,
+        24.0,
+        widest(),
+    );
+    // (3+4i)^3 = -117+44i. Length^30000 fits, and no unused intermediate
+    // dimension (such as Length^40000) is computed on the way.
+    assert_complex_builtin(
+        "complex_pow",
+        &[complex(length_pow(10000, 1)), Value::Int(3)],
+        -117.0,
+        44.0,
+        length_pow(30000, 1),
+    );
+    // A dimensionless base stays defined for any in-range |n|.
+    let one = Value::Complex {
+        re: 1.0,
+        im: 0.0,
+        dimension: DimensionVector::DIMENSIONLESS,
+    };
+    assert_complex_builtin(
+        "complex_pow",
+        &[one, Value::Int(40000)],
+        1.0,
+        0.0,
+        DimensionVector::DIMENSIONLESS,
     );
 }
