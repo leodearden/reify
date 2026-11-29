@@ -330,16 +330,29 @@ pub(crate) fn required_structure<'a>(
 }
 
 /// The count-typed required field `key` of `data`, part of `input`: a
-/// non-negative `Int`.
-pub(crate) fn required_count(
+/// non-negative `Int`, in `C`, the integer type its consumer counts in. A
+/// count `C` cannot hold is a `WrongShape`.
+pub(crate) fn required_count<C: TryFrom<i64>>(
     data: &StructureInstanceData,
     input: &'static str,
     key: &'static str,
-) -> Result<u32, InputDecodeError> {
+) -> Result<C, InputDecodeError> {
     const EXPECTED: &str = "a non-negative Int";
     match required_value(data, input, key)? {
-        Value::Int(n) => u32::try_from(*n)
-            .map_err(|_| InputDecodeError::wrong_shape(input, Some(key), EXPECTED, n.to_string())),
+        Value::Int(n) if *n < 0 => Err(InputDecodeError::wrong_shape(
+            input,
+            Some(key),
+            EXPECTED,
+            n.to_string(),
+        )),
+        Value::Int(n) => C::try_from(*n).map_err(|_| {
+            InputDecodeError::wrong_shape(
+                input,
+                Some(key),
+                "a count within its consumer's range",
+                n.to_string(),
+            )
+        }),
         other => Err(unexpected_value(other, input, key, EXPECTED)),
     }
 }
@@ -369,21 +382,22 @@ pub(crate) fn required_variant<'a>(
     }
 }
 
-/// The count-typed required field `key` of `data`, part of `input`, whose
-/// declaration constrains it `> 0`: zero is a `WrongShape`.
-pub(crate) fn required_positive_count(
+/// The count-typed required field `key` of `data`, part of `input`, read as
+/// [`required_count`] reads it, except that zero is a `WrongShape`. Whether a
+/// `.ri` constraint declares that refusal is the caller's to state.
+pub(crate) fn required_positive_count<C: TryFrom<i64>>(
     data: &StructureInstanceData,
     input: &'static str,
     key: &'static str,
-) -> Result<u32, InputDecodeError> {
-    match required_count(data, input, key)? {
-        0 => Err(InputDecodeError::wrong_shape(
+) -> Result<C, InputDecodeError> {
+    match required_value(data, input, key)? {
+        Value::Int(0) => Err(InputDecodeError::wrong_shape(
             input,
             Some(key),
             "a positive Int",
             "0".to_string(),
         )),
-        count => Ok(count),
+        _ => required_count(data, input, key),
     }
 }
 
@@ -1216,7 +1230,7 @@ mod tests {
     #[test]
     fn a_required_count_reads_a_non_negative_int_only() {
         assert_eq!(
-            required_count(&owner("walls", Value::Int(3)), OWNER, "walls"),
+            required_count::<u32>(&owner("walls", Value::Int(3)), OWNER, "walls"),
             Ok(3)
         );
         for wrong in [
@@ -1225,17 +1239,32 @@ mod tests {
             Value::Real(3.0),
         ] {
             assert_wrong_shape(
-                required_count(&owner("walls", wrong), OWNER, "walls"),
+                required_count::<u32>(&owner("walls", wrong), OWNER, "walls"),
                 "walls",
             );
         }
         assert_eq!(
-            required_count(&owner("walls", Value::Undef), OWNER, "walls"),
+            required_count::<u32>(&owner("walls", Value::Undef), OWNER, "walls"),
             Err(at("walls", DecodeFailure::Unresolved))
         );
         assert_eq!(
-            required_count(&data("HandBuilt", vec![]), OWNER, "walls"),
+            required_count::<u32>(&data("HandBuilt", vec![]), OWNER, "walls"),
             Err(at("walls", DecodeFailure::Missing))
+        );
+    }
+
+    #[test]
+    fn a_required_count_holds_what_its_consumer_type_holds() {
+        let past_u32 = i64::from(u32::MAX) + 1;
+        let count = owner("walls", Value::Int(past_u32));
+        assert_eq!(
+            required_count::<usize>(&count, OWNER, "walls"),
+            Ok(usize::try_from(past_u32).expect("a 64-bit usize holds it"))
+        );
+        assert_wrong_shape(required_count::<u32>(&count, OWNER, "walls"), "walls");
+        assert_wrong_shape(
+            required_count::<usize>(&owner("walls", Value::Int(-1)), OWNER, "walls"),
+            "walls",
         );
     }
 
@@ -1295,17 +1324,17 @@ mod tests {
     #[test]
     fn a_required_positive_count_refuses_zero_as_a_wrong_shape() {
         assert_eq!(
-            required_positive_count(&owner("n_modes", Value::Int(3)), OWNER, "n_modes"),
+            required_positive_count::<usize>(&owner("n_modes", Value::Int(3)), OWNER, "n_modes"),
             Ok(3)
         );
         for wrong in [Value::Int(0), Value::Int(-1)] {
             assert_wrong_shape(
-                required_positive_count(&owner("n_modes", wrong), OWNER, "n_modes"),
+                required_positive_count::<usize>(&owner("n_modes", wrong), OWNER, "n_modes"),
                 "n_modes",
             );
         }
         assert_eq!(
-            required_positive_count(&data("HandBuilt", vec![]), OWNER, "n_modes"),
+            required_positive_count::<usize>(&data("HandBuilt", vec![]), OWNER, "n_modes"),
             Err(at("n_modes", DecodeFailure::Missing))
         );
     }

@@ -64,15 +64,24 @@ impl DecodeStdlibInput for ShellRouteParams {
     }
 }
 
-/// The solver's execution mode. Its `Default` is the solver's own
-/// no-request state, for a solve whose overload declares no options; it is
-/// not the `.ri`'s `ElasticOptions()`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// The solver's execution mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ExecutionParams {
     /// Single-threaded, fixed-order reductions for bit-stable results.
     pub(crate) deterministic: bool,
     /// `None` resolves to the host CPU count.
     pub(crate) threads: Option<usize>,
+}
+
+impl ExecutionParams {
+    /// The mode a solve runs in when its overload declares no options to ask
+    /// for one: the solver's own choice. It is not the `.ri`'s
+    /// `ElasticOptions()`, and never stands in for an options value that
+    /// failed to decode.
+    pub(crate) const NO_REQUEST: ExecutionParams = ExecutionParams {
+        deterministic: false,
+        threads: None,
+    };
 }
 
 impl DecodeStdlibInput for ExecutionParams {
@@ -100,7 +109,7 @@ impl DecodeStdlibInput for AdaptiveParams {
     const STRUCTURE: &'static str = STRUCTURE;
 
     fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
-        let count = |key| required_count(data, STRUCTURE, key).map(|n| n as usize);
+        let count = |key| required_count(data, STRUCTURE, key);
         Ok(AdaptiveParams {
             adaptive: required_bool(data, STRUCTURE, "adaptive")?,
             target_accuracy: required_field(
@@ -168,12 +177,14 @@ fn shell_threshold(data: &StructureInstanceData) -> Result<f64, InputDecodeError
 }
 
 /// `ElasticOptions.threads : Option<Int>`: absent or `none` is `None`, and a
-/// count must be positive.
+/// pinned count of zero is refused. No `.ri` constraint declares that
+/// refusal: it is this decoder's rule, where the old reader silently swapped
+/// a non-positive count for the host CPU count.
 fn thread_count(data: &StructureInstanceData) -> Result<Option<usize>, InputDecodeError> {
     const KEY: &str = "threads";
     match data.fields.get(KEY) {
         None | Some(Value::Option(None)) => Ok(None),
-        Some(_) => required_positive_count(data, STRUCTURE, KEY).map(|n| Some(n as usize)),
+        Some(_) => required_positive_count(data, STRUCTURE, KEY).map(Some),
     }
 }
 
@@ -406,7 +417,7 @@ mod tests {
         );
     }
 
-    // ── (f) counts refuse what their declared constraint refuses ────────────
+    // ── (f) counts: what each refuses, and what each holds ──────────────────
 
     #[test]
     fn a_zero_thread_count_is_a_wrong_shape() {
@@ -421,6 +432,16 @@ mod tests {
         assert_wrong_shape_at(
             ElasticOptions::decode(&defaults_with("max_refinement_iterations", Value::Int(-1))),
             "max_refinement_iterations",
+        );
+    }
+
+    #[test]
+    fn a_dof_budget_past_u32_reads_whole() {
+        let budget = i64::from(u32::MAX) + 1;
+        assert_eq!(
+            ElasticOptions::decode(&defaults_with("max_dofs", Value::Int(budget)))
+                .map(|decoded| decoded.adaptive.max_dofs),
+            Ok(usize::try_from(budget).expect("a 64-bit usize holds it"))
         );
     }
 

@@ -49,7 +49,7 @@ const ELEMENT_ORDER_NAMES: [&str; ELEMENT_ORDERS.len()] = spellings_of(&ELEMENT_
 /// The transverse direction a slender beam bends in: the participation
 /// direction when the author gives no usable `reference_direction`. It is not
 /// a declared default, since `reference_direction` declares none (#7874).
-pub(crate) const SLENDER_BEAM_BENDING_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
+const SLENDER_BEAM_BENDING_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
 
 /// The `ModalOptions` params the FEA free-vibration solve reads, in SI.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,7 +189,7 @@ fn positive_count(
     input: &'static str,
     key: &'static str,
 ) -> Result<usize, InputDecodeError> {
-    required_positive_count(data, input, key).map(|count| count as usize)
+    required_positive_count(data, input, key)
 }
 
 /// The eigensolver tolerance, a finite ratio its declaration constrains
@@ -360,7 +360,7 @@ pub(crate) enum DampingKind {
 /// `RayleighDamping`'s `alpha : Frequency` and `beta : Time` are required, and
 /// read under the transitional bare rule (`accept_field_or_bare`): a legacy
 /// bare number still reads as SI, a wrong dimension is refused.
-pub(crate) fn classify_descriptor(val: &Value) -> Result<DampingKind, InputDecodeError> {
+fn classify_descriptor(val: &Value) -> Result<DampingKind, InputDecodeError> {
     let Value::StructureInstance(descriptor) = val else {
         return Ok(DampingKind::Absent);
     };

@@ -987,7 +987,7 @@ pub fn solve_elastic_static_trampoline(
     let ExecutionParams {
         deterministic,
         threads: threads_opt,
-    } = options.map_or_else(ExecutionParams::default, |options| options.execution);
+    } = options.map_or(ExecutionParams::NO_REQUEST, |options| options.execution);
 
     // ── (6a) Realized-mesh consumption (task 4091) ────────────────────────────
     //
