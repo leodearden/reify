@@ -100,13 +100,14 @@ fn a_self_dispatched_trait_call_holds_the_body_it_runs() {
 }
 
 /// Two conformers of one trait with the same body, which dispatches on the
-/// instance itself a trait fn that takes a parameter besides `self`.
-fn conformers_dispatching_with_a_parameter() -> String {
+/// instance itself a trait fn that takes a parameter besides `self` and whose
+/// body is `fn_body`.
+fn conformers_dispatching_with_a_parameter(fn_body: &str) -> String {
     let body = "    param d : Length = 1mm\n    let w = self.(Sc::scaled)(2mm)\n";
     format!(
         "trait Sc {{\n    \
              param d : Length\n    \
-             fn scaled(self, k : Length) -> Length {{ k * 2 }}\n\
+             fn scaled(self, k : Length) -> Length {fn_body}\n\
          }}\n\
          structure def A : Sc {{\n{body}}}\n\
          structure def B : Sc {{\n{body}}}\n"
@@ -115,10 +116,22 @@ fn conformers_dispatching_with_a_parameter() -> String {
 
 #[test]
 fn a_self_dispatched_trait_call_with_a_parameter_holds_no_definition_name() {
-    let output = lowered(&conformers_dispatching_with_a_parameter());
+    let output = lowered(&conformers_dispatching_with_a_parameter("{ k * 2 }"));
     assert_eq!(
         member_content(&output, "A", "w"),
         member_content(&output, "B", "w"),
         "the fn's own parameter is read by meaning, not in the conformer's symbol"
+    );
+}
+
+#[test]
+fn a_self_dispatched_trait_call_whose_body_has_a_let_holds_no_definition_name() {
+    let output = lowered(&conformers_dispatching_with_a_parameter(
+        "{ let twice = k * 2; twice }",
+    ));
+    assert_eq!(
+        member_content(&output, "A", "w"),
+        member_content(&output, "B", "w"),
+        "the fn body's own let is read by meaning, not in the conformer's symbol"
     );
 }
