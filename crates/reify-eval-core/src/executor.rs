@@ -29,17 +29,19 @@ use crate::job::Report;
 use crate::key::Key;
 use crate::kinds::Kinds;
 use crate::limit_check;
-use crate::lookup::Lookup;
+use crate::lookup::{CheckStep, Lookup};
 use crate::mailbox::{Ask, Posted};
 use crate::outcome::{Erased, Outcome};
 use crate::path::Path;
 use crate::path_table::{PathId, PathTable};
 use crate::produced::Produced;
 use crate::ready::ReadyQueue;
-use crate::record::Reading;
+use crate::record::{Answers, Reading};
+use crate::recorder;
 use crate::requests::{Request, Requests};
-use crate::resolve::declaration_of;
+use crate::resolve::{Target, declaration_of};
 use crate::resource::Resources;
+use crate::rested_on::{Read, RestedOn};
 use crate::serve;
 use crate::serve::section::{Delivery, InFlight};
 use crate::serve::view_read::Opener;
@@ -81,6 +83,9 @@ pub(crate) struct Executor {
     snapshots: Arc<SnapshotTokens>,
     indexes: Indexes,
     store: Store,
+    /// How many records of what a view-opener's trials rested on the store
+    /// keeps for the same earlier reads; unset, every one.
+    rested_on_alternatives: Option<usize>,
     /// The nodes following the store for a result filed for them.
     lookups: BTreeMap<NodeKey, Lookup>,
     tasks: BTreeMap<NodeKey, Task>,
@@ -101,7 +106,7 @@ pub(crate) struct Executor {
 }
 
 impl Executor {
-    pub fn new(kinds: Kinds, store: Store) -> Self {
+    pub fn new(kinds: Kinds, store: Store, rested_on_alternatives: Option<usize>) -> Self {
         let core = CoreId::fresh();
         Self {
             core,
@@ -110,6 +115,7 @@ impl Executor {
             snapshots: Arc::default(),
             indexes: Indexes::default(),
             store,
+            rested_on_alternatives,
             lookups: BTreeMap::new(),
             tasks: BTreeMap::new(),
             resolving: BTreeSet::new(),
@@ -329,6 +335,7 @@ impl Executor {
                 Work::Answered(key, entry) => {
                     let limits = self.indexes.of(key.state).limits();
                     let entry = limit_check::children(entry, limits, &self.kinds);
+                    recorder::answered(key, &entry, &self.indexes, &self.paths, &mut self.tasks);
                     let answer = Answer::Final(entry.outcome.clone());
                     let answered = finish::answered(
                         key,
@@ -389,6 +396,7 @@ impl Executor {
                 }
             }
         };
+        recorder::resolved(key, &self.indexes, &self.paths, &mut self.tasks);
         self.work_out(key, declared)
     }
 
@@ -495,9 +503,13 @@ impl Executor {
         if took_over {
             self.waits.forget(key);
         }
+        let depended = self.depended_so_far(reader);
+        if !depended {
+            recorder::declared_by_independent_run(key, &self.indexes, &mut self.tasks);
+        }
         let declared = Declared {
             declaration: Outcome::Value(declaration),
-            depended: self.depended_so_far(reader),
+            depended,
         };
         if took_over && self.unwanted(reader) {
             self.drop_unwanted_work();
@@ -552,11 +564,17 @@ impl Executor {
     }
 
     /// Removes the lookup or body at `key`, with the read it waits on, if
-    /// any, returning the body. The views the body's run opened and still
-    /// holds close.
+    /// any, returning the body. The view a lookup checks a record in, and
+    /// the views the body's run opened and still holds, close.
     fn remove_reader(&mut self, key: NodeKey) -> Option<Task> {
         self.readings.remove(&key);
-        self.lookups.remove(&key);
+        if let Some(view) = self
+            .lookups
+            .remove(&key)
+            .and_then(|lookup| lookup.check_view())
+        {
+            self.close(view);
+        }
         let task = self.tasks.remove(&key)?;
         for view in task.views() {
             self.close(view);
@@ -622,18 +640,20 @@ impl Executor {
         self.queue(key);
     }
 
-    /// Drops the lookup at `key`, with the read it waits on and its waits,
-    /// and starts the body of its node from the beginning; whatever waits on
-    /// the node waits on that body.
+    /// Drops the lookup at `key`, with the read it waits on, its waits and
+    /// the view it checks a record in, and starts the body of its node from
+    /// the beginning; whatever waits on the node waits on that body.
     fn miss(&mut self, key: NodeKey) {
         self.readings.remove(&key);
         self.waits.forget(key);
-        let declared = self
+        let lookup = self
             .lookups
             .remove(&key)
-            .expect("a lookup that misses is in progress")
-            .miss();
-        self.start(key, declared);
+            .expect("a lookup that misses is in progress");
+        if let Some(view) = lookup.check_view() {
+            self.close(view);
+        }
+        self.start(key, lookup.miss());
     }
 
     /// Starts the body of the node at `key`, `declared` so, whose lookup
@@ -706,7 +726,9 @@ impl Executor {
             return false;
         }
         for key in broken.missed {
-            self.miss(key);
+            if self.lookups.contains_key(&key) {
+                self.miss(key);
+            }
         }
         let rings: Vec<_> = broken
             .answered
@@ -785,6 +807,7 @@ impl Executor {
             .expect("closing a body's views leaves the body");
         match posted {
             Posted::Ask(Ask::Read(_)) if task.has_opened_view() => {
+                task.recording().refuse();
                 self.finish(key, Outcome::Failure(Failure::ReadOutsideView));
             }
             Posted::Ask(Ask::Read(wanted)) => {
@@ -809,8 +832,8 @@ impl Executor {
                 };
                 let awaited = reading.awaited();
                 if awaited.is_empty() {
-                    task.answer_read(reading.reply(index));
-                    return self.queue(key);
+                    let answers = reading.reply(index);
+                    return self.reply_to_body(key, answers);
                 }
                 let declaration = Arc::clone(declaration);
                 self.await_reading(key, reading, awaited, &declaration);
@@ -862,13 +885,20 @@ impl Executor {
                     index: self.indexes.of(key.state),
                 };
                 match serve::view_read::open(&opener, substitution, &mut self.paths) {
-                    Ok(supposed) => {
+                    Ok(opened) => {
                         let snapshot = key.state.snapshot;
-                        let view = self.indexes.open_view(snapshot, key.path, supposed);
+                        let view = self.indexes.open_view(snapshot, key.path, opened.supposed);
                         task.opened(ordinal, view);
+                        task.recording().supposes(substitution);
+                        if opened.through_passed {
+                            task.recording().refuse();
+                        }
                         view
                     }
-                    Err(failure) => return self.finish(key, Outcome::Failure(failure)),
+                    Err(failure) => {
+                        task.recording().refuse();
+                        return self.finish(key, Outcome::Failure(failure));
+                    }
                 }
             }
         };
@@ -882,8 +912,8 @@ impl Executor {
             serve::view_read::serve(&opener, substitution, wanted, paths, view, view_index);
         let awaited = reading.awaited();
         if awaited.is_empty() {
-            task.answer_read(reading.reply(self.indexes.of(view)));
-            return self.queue(key);
+            let answers = reading.reply(self.indexes.of(view));
+            return self.reply_to_body(key, answers);
         }
         let declaration = Arc::clone(task.declaration());
         self.await_reading(key, reading, awaited, &declaration);
@@ -899,7 +929,11 @@ impl Executor {
     /// beginning, and so would a request in conflict with the children the
     /// lookup declared. Only keys that collide could file one: a key hashes
     /// every child item of the requests on the way to it, so those requests
-    /// are one run's, and that run met no conflict among them.
+    /// are one run's, and that run met no conflict among them. At records
+    /// of what a view-opener's trials rested on it checks them
+    /// (`step_check`), and a lookup in a view misses there, as views do not
+    /// nest. A lookup checking a record resumes with the member it awaited,
+    /// answered in the view that checks it.
     fn step_lookup(&mut self, key: NodeKey) {
         let Some(lookup) = self.lookups.get_mut(&key) else {
             return;
@@ -907,27 +941,47 @@ impl Executor {
         if !lookup.take_queued() {
             return;
         }
-        let index = self.indexes.of(key.state);
         if let Some(reading) = self.readings.remove(&key) {
-            lookup.advance(reading.reply(index));
+            let state = reading.state();
+            let answers = reading.reply(self.indexes.of(state));
+            if lookup.is_checking() {
+                return self.step_check(key, Some(answers));
+            }
+            self.advance_lookup(key, answers);
         }
+        self.follow(key);
+    }
+
+    /// Notes what the lookup at `key` read, as `answers` give it, in the
+    /// record of the opener of its view, if any, then moves it past the
+    /// request it read.
+    fn advance_lookup(&mut self, key: NodeKey, answers: Answers) {
+        recorder::reads(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
+        self.lookups
+            .get_mut(&key)
+            .expect("a lookup advanced is held")
+            .advance(answers);
+    }
+
+    /// Follows the store for the lookup at `key` from where it stands.
+    fn follow(&mut self, key: NodeKey) {
         loop {
+            let index = self.indexes.of(key.state);
+            let lookup = self
+                .lookups
+                .get_mut(&key)
+                .expect("a lookup followed is held");
             self.counters.count_store_lookup();
             let wanted = match self.store.probe(lookup.key()) {
                 Some(Stored::Next(wanted)) => Arc::clone(wanted),
+                Some(Stored::RestedOn(_)) if key.state.view.is_some() => return self.miss(key),
+                Some(Stored::RestedOn(records)) => {
+                    lookup.check(records.clone());
+                    return self.step_check(key, None);
+                }
                 Some(Stored::Result(result)) => {
                     let (outcome, content) = (result.outcome.clone(), result.content);
-                    let found = self.lookups.remove(&key);
-                    let (declaration, children, depended) =
-                        found.expect("a lookup stepped is held").found();
-                    let entry = Entry {
-                        outcome,
-                        declaration: Some(declaration),
-                        content,
-                        children_declared: children,
-                        depended,
-                    };
-                    return self.work(Work::Answered(key, entry));
+                    return self.found(key, outcome, content);
                 }
                 None => return self.miss(key),
             };
@@ -948,7 +1002,158 @@ impl Executor {
                 let declaration = Arc::clone(lookup.declaration());
                 return self.await_reading(key, reading, awaited, &declaration);
             }
-            lookup.advance(reading.reply(index));
+            let answers = reading.reply(index);
+            self.advance_lookup(key, answers);
+        }
+    }
+
+    /// Answers the node of the lookup at `key` with the result it found,
+    /// `outcome` of `content`, with the node's own declaration; no body
+    /// runs. The view it checked a record in closes.
+    fn found(&mut self, key: NodeKey, outcome: Outcome<Erased>, content: Content) {
+        let lookup = self
+            .lookups
+            .remove(&key)
+            .expect("a lookup that finds is held");
+        if let Some(view) = lookup.check_view() {
+            self.close(view);
+        }
+        let (declaration, children, depended) = lookup.found();
+        let entry = Entry {
+            outcome,
+            declaration: Some(declaration),
+            content,
+            children_declared: children,
+            depended,
+        };
+        self.work(Work::Answered(key, entry));
+    }
+
+    /// Goes on with the lookup at `key`'s check of the records of what a
+    /// view-opener's trials rested on, `answered` being the answer to the
+    /// member it awaited, if any. A record applies if it frames the
+    /// lookup's node, a view at the node's path supposing what the trials
+    /// supposed opens, and each member, answered there in turn, did not
+    /// depend on the substitution and has the content recorded, a
+    /// declaration member being compared at once with the declaration the
+    /// lookup's own snapshot holds for its node; the check stops at the
+    /// first that differs. The result after a record that applies is the
+    /// node's answer; nothing filed there, or no record that applies, is a
+    /// miss.
+    fn step_check(&mut self, key: NodeKey, mut answered: Option<Answers>) {
+        loop {
+            let lookup = self
+                .lookups
+                .get_mut(&key)
+                .expect("a lookup checked is held");
+            let step = lookup.check_step().expect("a lookup checked is checking");
+            if let Some(answers) = answered.take() {
+                let CheckStep::Member(record, member, _) = &step else {
+                    unreachable!("a check awaits only a member");
+                };
+                let recorded = record.members()[*member].1;
+                let held = answers
+                    .items()
+                    .all(|item| !item.depended && item.content == recorded);
+                if held {
+                    lookup.member_held();
+                } else {
+                    self.next_record(key);
+                }
+                continue;
+            }
+            match step {
+                CheckStep::Exhausted => return self.miss(key),
+                CheckStep::Held(after) => {
+                    self.counters.count_store_lookup();
+                    let Some(Stored::Result(result)) = self.store.probe(after) else {
+                        return self.miss(key);
+                    };
+                    let (outcome, content) = (result.outcome.clone(), result.content);
+                    return self.found(key, outcome, content);
+                }
+                CheckStep::Open(record) => {
+                    if !self.open_check(key, &record) {
+                        self.next_record(key);
+                    }
+                }
+                CheckStep::Member(record, member, view) => {
+                    let (recorded, content) = &record.members()[member];
+                    let read = recorded.read_from(key.path, &mut self.paths);
+                    let place = match read {
+                        Some(Read::Input(input)) => Target::Input(input),
+                        Some(Read::Node(path)) => Target::Node(path),
+                        Some(Read::Declaration(path)) => {
+                            let declaration = if path == key.path {
+                                Some(&**lookup.declaration())
+                            } else {
+                                self.indexes.of(key.state).declaration(path)
+                            };
+                            if declaration.map(Content::of_declaration) == Some(*content) {
+                                lookup.member_held();
+                            } else {
+                                self.next_record(key);
+                            }
+                            continue;
+                        }
+                        None => {
+                            self.next_record(key);
+                            continue;
+                        }
+                    };
+                    let mut reading = Reading::check(view);
+                    serve::read::settle(place, Vec::new(), &mut reading, self.indexes.of(view));
+                    let awaited = reading.awaited();
+                    if awaited.is_empty() {
+                        answered = Some(reading.reply(self.indexes.of(view)));
+                        continue;
+                    }
+                    let declaration = Arc::clone(lookup.declaration());
+                    return self.await_reading(key, reading, awaited, &declaration);
+                }
+            }
+        }
+    }
+
+    /// Opens the view in which the lookup at `key` checks `record`, if the
+    /// record frames its node: at the node's path, supposing what the
+    /// record's trials supposed. Whether it opened.
+    fn open_check(&mut self, key: NodeKey, record: &RestedOn) -> bool {
+        let lookup = &self.lookups[&key];
+        let index = self.indexes.of(key.state);
+        let declaration = lookup.declaration();
+        let depth = self.paths.depth(key.path);
+        if !record.frames(declaration.content(), index.limits(), depth) {
+            return false;
+        }
+        let opener = Opener {
+            path: key.path,
+            declaration,
+            index,
+        };
+        let opened = serve::view_read::open(&opener, record.substitution(), &mut self.paths);
+        let Some(opened) = opened.ok().filter(|opened| !opened.through_passed) else {
+            return false;
+        };
+        let view = self
+            .indexes
+            .open_view(key.state.snapshot, key.path, opened.supposed);
+        self.lookups
+            .get_mut(&key)
+            .expect("a lookup checked is held")
+            .opened_check(view);
+        true
+    }
+
+    /// Moves the lookup at `key` on to its next record, closing the view
+    /// that checked the one that did not apply.
+    fn next_record(&mut self, key: NodeKey) {
+        let lookup = self
+            .lookups
+            .get_mut(&key)
+            .expect("a lookup checked is held");
+        if let Some(view) = lookup.next_record() {
+            self.close(view);
         }
     }
 
@@ -1007,14 +1212,23 @@ impl Executor {
         if self.lookups.contains_key(&key) {
             return self.queue(key);
         }
-        let Some(task) = self.tasks.get_mut(&key) else {
+        if !self.tasks.contains_key(&key) {
             return;
-        };
-        if let Some(reading) = self.readings.remove(&key) {
-            let index = self.indexes.of(reading.state());
-            task.answer_read(reading.reply(index));
-            self.queue(key);
         }
+        if let Some(reading) = self.readings.remove(&key) {
+            let state = reading.state();
+            let answers = reading.reply(self.indexes.of(state));
+            self.reply_to_body(key, answers);
+        }
+    }
+
+    /// Replies `answers` to the body at `key`, noting what it read in the
+    /// record of the opener of its view, if any, and queues it.
+    fn reply_to_body(&mut self, key: NodeKey, answers: Answers) {
+        recorder::reads(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
+        let task = self.tasks.get_mut(&key).expect("a body replied to is held");
+        task.answer_read(answers);
+        self.queue(key);
     }
 
     /// Ends a node whose body produced `outcome`, filing it in the store.
@@ -1022,7 +1236,13 @@ impl Executor {
         let Some(task) = self.remove_reader(key) else {
             return;
         };
-        let entry = finish::filed(task.finish(), outcome, &self.kinds, &mut self.store);
+        let place = finish::Place {
+            path: key.path,
+            paths: &self.paths,
+            limits: self.indexes.of(key.state).limits(),
+            alternatives: self.rested_on_alternatives,
+        };
+        let entry = finish::filed(task.finish(), outcome, &self.kinds, &mut self.store, place);
         self.work(Work::Answered(key, entry));
     }
 

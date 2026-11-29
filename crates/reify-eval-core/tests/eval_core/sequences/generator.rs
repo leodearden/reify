@@ -19,7 +19,8 @@
 //! With solve on, the first level drawn ends, after the blocked pair, in
 //! the case's one solve group, one view deep (`solve_draws`); an
 //! evaluation's demand may gain the solve or a solved part, and an edit
-//! may change a problem. The solve reads the group's other nodes only
+//! may change a problem or an input the group holds for what a stored
+//! solve's trials rested on. The solve reads the group's other nodes only
 //! through its view, where its unknowns are supposed, so the group forms
 //! no ring of waits: the one exception to the ordinal rule. A feature that
 //! is off draws nothing from the rng, so a later leaf's feature leaves this
@@ -797,7 +798,7 @@ impl Generator {
         for _ in 0..1 + self.rng.below(2) {
             changes.extend(self.change(current));
         }
-        changes.extend(self.solve.edit());
+        changes.extend(self.solve.edit(current));
         HostEvent::Edit { from, changes }
     }
 

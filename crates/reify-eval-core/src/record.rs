@@ -15,14 +15,33 @@ use crate::index::{Index, StateId};
 use crate::mailbox::Viewed;
 use crate::outcome::{Erased, Outcome};
 use crate::path_table::PathId;
+use crate::rested_on::Read;
 use crate::step::Step;
 use crate::substitution::Substitution;
 use crate::wanted::Wanted;
 
-enum Slot {
+enum Answer {
     Settled(Outcome<Erased>, Content, bool),
     /// The answer at a node of the reading's state.
     Awaits(PathId),
+}
+
+/// One item's answer, with the place it read, if that has a name, and the
+/// declarer of each passed-along binding its ref walked through.
+struct Slot {
+    answer: Answer,
+    read: Option<Read>,
+    through: Vec<PathId>,
+}
+
+/// What one item of a read request read: the place, if it has a name, its
+/// content, whether it depended on a substitution, and the declarers its
+/// ref walked through.
+pub(crate) struct ItemRead<'a> {
+    pub read: Option<&'a Read>,
+    pub content: Content,
+    pub depended: bool,
+    pub through: &'a [PathId],
 }
 
 pub(crate) struct Reading {
@@ -47,11 +66,26 @@ pub(crate) struct Answers {
     outcomes: Vec<Outcome<Erased>>,
     contents: Vec<Content>,
     depended: Vec<bool>,
+    reads: Vec<(Option<Read>, Vec<PathId>)>,
     declared: DeclaredChildren,
     through_view: Option<Substitution>,
 }
 
 impl Answers {
+    /// What each item read, in order.
+    pub fn items(&self) -> impl Iterator<Item = ItemRead<'_>> {
+        self.reads
+            .iter()
+            .zip(&self.contents)
+            .zip(&self.depended)
+            .map(|(((read, through), content), depended)| ItemRead {
+                read: read.as_ref(),
+                content: *content,
+                depended: *depended,
+                through,
+            })
+    }
+
     pub fn wanted(&self) -> &Arc<[Wanted]> {
         &self.wanted
     }
@@ -118,12 +152,38 @@ impl Reading {
         self.state
     }
 
-    pub fn settled(&mut self, outcome: Outcome<Erased>, content: Content, depended: bool) {
-        self.slots.push(Slot::Settled(outcome, content, depended));
+    /// A read that checks one member of a record of what a view-opener's
+    /// trials rested on, in the view `state` that checks it.
+    pub fn check(state: StateId) -> Self {
+        Self::new(Arc::new([]), state)
     }
 
-    pub fn awaits(&mut self, node: PathId) {
-        self.slots.push(Slot::Awaits(node));
+    /// Settles the next item: it read `read`, reached through the declarers
+    /// `through`, as `outcome` of `content`, which `depended` on a
+    /// substitution or not.
+    pub fn settled(
+        &mut self,
+        outcome: Outcome<Erased>,
+        content: Content,
+        depended: bool,
+        read: Option<Read>,
+        through: Vec<PathId>,
+    ) {
+        self.slots.push(Slot {
+            answer: Answer::Settled(outcome, content, depended),
+            read,
+            through,
+        });
+    }
+
+    /// The next item awaits the node at `node`, reached through the
+    /// declarers `through`.
+    pub fn awaits(&mut self, node: PathId, through: Vec<PathId>) {
+        self.slots.push(Slot {
+            answer: Answer::Awaits(node),
+            read: Some(Read::Node(node)),
+            through,
+        });
     }
 
     /// Notes that the request declares the child `declaration` at `step`,
@@ -134,7 +194,7 @@ impl Reading {
 
     /// Awaits the child at `node`, which is to be declared `declaration`.
     pub fn awaits_child(&mut self, node: PathId, declaration: Arc<Declaration>) {
-        self.awaits(node);
+        self.awaits(node, Vec::new());
         self.to_declare.push((node, declaration));
     }
 
@@ -147,9 +207,9 @@ impl Reading {
     pub fn awaited(&self) -> BTreeSet<PathId> {
         self.slots
             .iter()
-            .filter_map(|slot| match slot {
-                Slot::Awaits(node) => Some(*node),
-                Slot::Settled(..) => None,
+            .filter_map(|slot| match slot.answer {
+                Answer::Awaits(node) => Some(node),
+                Answer::Settled(..) => None,
             })
             .collect()
     }
@@ -158,10 +218,12 @@ impl Reading {
     /// awaits is answered in `index`, its state's.
     pub fn reply(self, index: &Index) -> Answers {
         let (mut outcomes, mut contents, mut depended) = (Vec::new(), Vec::new(), Vec::new());
+        let mut reads = Vec::new();
         for slot in self.slots {
-            let (outcome, content, dependent) = match slot {
-                Slot::Settled(outcome, content, dependent) => (outcome, content, dependent),
-                Slot::Awaits(node) => {
+            reads.push((slot.read, slot.through));
+            let (outcome, content, dependent) = match slot.answer {
+                Answer::Settled(outcome, content, dependent) => (outcome, content, dependent),
+                Answer::Awaits(node) => {
                     let entry = index
                         .entry(node)
                         .expect("a reading is answered once every node it awaits is");
@@ -177,6 +239,7 @@ impl Reading {
             outcomes,
             contents,
             depended,
+            reads,
             declared: self.declared,
             through_view: self.through_view,
         }

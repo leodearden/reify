@@ -22,6 +22,7 @@ mod must_not_compile;
 mod outside;
 mod outside_kinds;
 mod reading;
+mod rested_on;
 mod roots;
 mod sections;
 mod seeding;

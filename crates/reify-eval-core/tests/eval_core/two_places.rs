@@ -15,15 +15,14 @@ use crate::toy::{
 };
 
 /// One kind's case: the subject's declaration, the members beside it it
-/// reads, the snapshot inputs it needs, how its kind compares two of its
-/// answers, and whether its body opens a view.
+/// reads, the snapshot inputs it needs, and how its kind compares two of
+/// its answers.
 pub struct Entry {
     pub kind: KindId,
     pub subject: Declaration,
     pub siblings: Vec<(&'static str, Declaration)>,
     pub inputs: Vec<(InputKey, Input)>,
     pub same: fn(Answer<Erased>, Answer<Erased>) -> bool,
-    pub opens_view: bool,
 }
 
 /// Two answers compared by `T`'s own equality on its values.
@@ -40,7 +39,6 @@ fn table() -> Vec<Entry> {
             siblings: vec![("x", toy::cell(&["v"]))],
             inputs: vec![toy::named("v", 3_i64)],
             same: same_as::<i64>,
-            opens_view: false,
         },
         Entry {
             kind: Scope::ID,
@@ -51,7 +49,6 @@ fn table() -> Vec<Entry> {
                 toy::members([("m", toy::cell(&["v"]))]),
             )],
             same: same_as::<toy::Members>,
-            opens_view: false,
         },
         Entry {
             kind: Guard::ID,
@@ -62,7 +59,6 @@ fn table() -> Vec<Entry> {
                 toy::named("inner", toy::members([("m", toy::cell(&["v"]))])),
             ],
             same: same_as::<toy::Members>,
-            opens_view: false,
         },
         Entry {
             kind: Collection::ID,
@@ -73,7 +69,6 @@ fn table() -> Vec<Entry> {
                 toy::named("element", toy::cell(&["v"])),
             ],
             same: same_as::<toy::Elements>,
-            opens_view: false,
         },
         shape_entry(),
         Entry {
@@ -82,7 +77,6 @@ fn table() -> Vec<Entry> {
             siblings: vec![("s", toy::shape("side"))],
             inputs: vec![toy::named("side", 2_i64)],
             same: same_as::<i64>,
-            opens_view: false,
         },
         Entry {
             kind: Call::ID,
@@ -96,7 +90,6 @@ fn table() -> Vec<Entry> {
                 ),
             ],
             same: same_as::<i64>,
-            opens_view: false,
         },
     ]
     .into_iter()
@@ -111,7 +104,6 @@ fn shape_entry() -> Entry {
         siblings: Vec::new(),
         inputs: vec![toy::named("side", 2_i64)],
         same: same_as::<toy::BoxShape>,
-        opens_view: false,
     }
 }
 
@@ -153,7 +145,6 @@ fn solve_entries() -> [Entry; 3] {
             siblings: solve_siblings(&["subject"]),
             inputs: vec![ints_problem()],
             same: same_as::<toy::Solution>,
-            opens_view: true,
         },
         Entry {
             kind: Solved::<i64>::ID,
@@ -161,7 +152,6 @@ fn solve_entries() -> [Entry; 3] {
             siblings: with_solve.clone(),
             inputs: vec![ints_problem()],
             same: same_as::<i64>,
-            opens_view: false,
         },
         Entry {
             kind: Solved::<bool>::ID,
@@ -176,7 +166,6 @@ fn solve_entries() -> [Entry; 3] {
                 toy::named("problem", toy::problem(flags, 1)),
             ],
             same: same_as::<bool>,
-            opens_view: false,
         },
     ]
 }
@@ -187,9 +176,7 @@ pub enum Mismatch {
     /// The two places, in two cores, answered otherwise by the kind's own
     /// equality.
     Differs { kind: KindId },
-    /// In one core, the second place ran the subject's body again, or, for
-    /// a subject that opens a view, other than once more: leaf ι stores no
-    /// result of a run that opened a view (κ, #10562, stores it).
+    /// In one core, the second place ran the subject's body again.
     SecondPlaceRan { kind: KindId },
 }
 
@@ -247,8 +234,7 @@ fn run_alone(core: &mut Core, snapshot: &Snapshot, at: &Path) -> Answer<Erased> 
 /// `kinds`, the toy kernel and `Place`: core 1 answers place A; core 2
 /// first does unrelated work on the toy kernel, then answers place B; the
 /// two answers are compared by the kind's own equality. And in core 1,
-/// place B after place A costs no body run of the subject's kind, or
-/// exactly one for a subject that opens a view.
+/// place B after place A costs no body run of the subject's kind.
 fn check(entry: &Entry, kinds: fn() -> Builder) -> Result<(), Mismatch> {
     let make = || {
         let builder = kinds().kind::<Place>().expect("Place is not a toy kind");
@@ -265,7 +251,7 @@ fn check(entry: &Entry, kinds: fn() -> Builder) -> Result<(), Mismatch> {
     let runs = first.counters().body_runs(entry.kind);
     run_alone(&mut first, &snapshot, &b);
     let second_runs = first.counters().body_runs(entry.kind) - runs;
-    let second_place_ran = second_runs != u64::from(entry.opens_view);
+    let second_place_ran = second_runs != 0;
 
     let mut second = make();
     let snapshot = second.snapshot(places(entry));
@@ -359,7 +345,6 @@ fn two_places_check_catches_resource_minted_id_in_result() {
         siblings: Vec::new(),
         inputs: vec![toy::named("side", 2_i64)],
         same: same_as::<LeakyBox>,
-        opens_view: false,
     };
     assert_eq!(
         check(&leaky, with_leaky_shape),

@@ -24,6 +24,7 @@ use super::mismatch::Mismatch;
 use super::reach::{Reach, Shape};
 use super::reference::{Reference, Trial};
 use super::seen::Seen;
+use super::trials_rested_on::{Member, RestedOn, edit_shapes};
 use crate::toy;
 
 /// What the cell at `cell` reads at `at`, the ref it is blocked by: one of
@@ -172,8 +173,13 @@ struct Opened {
     budget: Option<u64>,
     /// Whether it was the first request opened on its core snapshot.
     first_on_snapshot: bool,
+    /// How many Solve bodies the core had started when a request was
+    /// first opened on its core snapshot.
+    solve_runs_at_first_open: u64,
     /// Whether the core ended it when its budget ran out.
     ended_by_budget: bool,
+    /// Whether it was told the answer of a solve.
+    told_solve: bool,
     demanded: BTreeMap<Path, ModelPath>,
     told: BTreeSet<Path>,
 }
@@ -181,12 +187,15 @@ struct Opened {
 struct Session {
     core: Core,
     models: Vec<Inputs>,
+    /// The snapshot each snapshot was edited from; none for the first.
+    edited_from: Vec<Option<usize>>,
     snapshots: Vec<Snapshot>,
     references: Vec<Option<Reference>>,
     requests: BTreeMap<RequestId, Opened>,
-    /// Every core snapshot a request has been opened on. Model snapshots
-    /// with equal inputs are one core snapshot, with one index.
-    opened_on: BTreeSet<SnapshotId>,
+    /// Every core snapshot a request has been opened on, with how many
+    /// Solve bodies the core had started when the first was. Model
+    /// snapshots with equal inputs are one core snapshot, with one index.
+    opened_on: BTreeMap<SnapshotId, u64>,
     /// The first final answer at each path of each snapshot, in order.
     first: Vec<Answered<Seen>>,
     answered: BTreeSet<(usize, Path)>,
@@ -197,13 +206,18 @@ impl Session {
     fn new(case: &Case, mut core: Core) -> Self {
         let models = case.snapshots();
         let initial = core.snapshot(to_core(&models[0]));
+        let edits = case.events.iter().filter_map(|event| match event {
+            HostEvent::Edit { from, .. } => Some(Some(*from)),
+            _ => None,
+        });
         Self {
             references: models.iter().map(|_| None).collect(),
+            edited_from: [None].into_iter().chain(edits).collect(),
             models,
             snapshots: vec![initial],
             core,
             requests: BTreeMap::new(),
-            opened_on: BTreeSet::new(),
+            opened_on: BTreeMap::new(),
             first: Vec::new(),
             answered: BTreeSet::new(),
             reach: Reach::default(),
@@ -237,6 +251,10 @@ impl Session {
                 self.close(request, *then);
                 self.take_events(at)?;
                 self.complete(at, Some(request))?;
+                let opened = &self.requests[&request];
+                if opened.told_solve && self.solve_runs() == opened.solve_runs_at_first_open {
+                    self.reach.reached(Shape::SolveFoundInStore);
+                }
                 self.within_budget(at, request)
             }
             HostEvent::Drive {
@@ -256,6 +274,11 @@ impl Session {
                 self.take_events(at)
             }
         }
+    }
+
+    /// How many Solve bodies the core has started.
+    fn solve_runs(&self) -> u64 {
+        self.core.counters().body_runs(toy::Solve::ID)
     }
 
     /// After the last event: runs what is left, checks it, and ends every
@@ -375,7 +398,9 @@ impl Session {
             .map(|path| (path.to_core(), path.clone()))
             .collect();
         let snapshot = self.snapshot(at, on).clone();
-        let first_on_snapshot = self.opened_on.insert(snapshot.id());
+        let solve_runs = self.solve_runs();
+        let first_on_snapshot = !self.opened_on.contains_key(&snapshot.id());
+        let solve_runs_at_first_open = *self.opened_on.entry(snapshot.id()).or_insert(solve_runs);
         let handle = self.core.evaluate(
             &snapshot,
             Demand::of(demanded.keys().cloned()),
@@ -389,7 +414,9 @@ impl Session {
             left_live,
             budget,
             first_on_snapshot,
+            solve_runs_at_first_open,
             ended_by_budget: false,
+            told_solve: false,
             demanded,
             told: BTreeSet::new(),
         };
@@ -455,8 +482,12 @@ impl Session {
     /// more paths resolved than its budget allows, and, for the first
     /// request on its snapshot, whose resolutions no other request shares,
     /// always then. What the demand needs is at least what a fresh
-    /// reference resolves answering it. A call dropped once nothing waits
-    /// on it and needed again in the same request is resolved again, and
+    /// reference resolves answering it, give or take its trials: a solve
+    /// found in the store resolves only the view that checks what its
+    /// trials rested on, and one whose check misses resolves that view and
+    /// then its trials, so the trials' resolutions are not surely charged
+    /// and may be charged once more. A call dropped once nothing waits on
+    /// it and needed again in the same request is resolved again, and
     /// whether that need comes after the drop depends on the order of the
     /// core's work: so the demand needs at most that and one more for each
     /// arrival at such a call after its first.
@@ -475,9 +506,11 @@ impl Session {
             })?;
         }
         let count = |count: usize| u64::try_from(count).expect("a count fits u64");
+        let in_trials: usize = fresh.every_trial().map(Trial::paths_resolved).sum();
         let demanded: Vec<ModelPath> = opened.demanded.values().cloned().collect();
         let charged = charged(&fresh, &demanded);
-        let (needed, least) = (count(charged.most), count(charged.least));
+        let needed = count(charged.most + in_trials);
+        let least = count(charged.least.saturating_sub(in_trials));
         let allowed = match (opened.first_on_snapshot, ended) {
             (_, true) => budget < needed,
             (true, false) => budget >= least,
@@ -565,7 +598,8 @@ impl Session {
         if late_for_left_live {
             self.reach.reached(Shape::LeftLiveAnswer);
         }
-        if self.answered.insert((snapshot, path.clone())) {
+        let first = self.answered.insert((snapshot, path.clone()));
+        if first {
             self.reach.path_answered();
             self.first.push(Answered {
                 snapshot,
@@ -573,7 +607,51 @@ impl Session {
                 seen: core,
             });
         }
+        if expected.node == Some(ToyKind::Solve) {
+            self.opened(request).told_solve = true;
+            if first {
+                self.rested_on_census(snapshot, &model_path);
+            }
+        }
         Ok(())
+    }
+
+    /// Counts the shapes the edit that made `snapshot` reached for the
+    /// solve at `solve`, first answered there: where the edit changed an
+    /// input but neither the solve's declaration nor its problem, the reads
+    /// before its view, and its trials there read through a view, what
+    /// they rested on in the snapshot edited from against what they rest on
+    /// now, as the reference decides them.
+    fn rested_on_census(&mut self, snapshot: usize, solve: &ModelPath) {
+        let Some(from) = self.edited_from[snapshot] else {
+            return;
+        };
+        if self.models[from] == self.models[snapshot] {
+            return;
+        }
+        let problem = read_of(String::from("problem"));
+        let mut before_view = |at: usize| {
+            let reference = self.reference(at);
+            reference.answer(solve).ok()?;
+            let declaration = reference.declaration_at(solve).ok();
+            Some((declaration, reference.read_at(solve, &problem).ok()))
+        };
+        let (Some(earlier), Some(later)) = (before_view(from), before_view(snapshot)) else {
+            return;
+        };
+        if earlier != later || self.reference(from).trials(solve).is_empty() {
+            return;
+        }
+        let earlier = RestedOn::of(self.reference(from), solve);
+        let reference = self.reference(snapshot);
+        let later = RestedOn::of(reference, solve);
+        let shapes = edit_shapes(&earlier, &later, |member| match member {
+            Member::Node(path) => reference.answer(path).ok().map(|answer| answer.outcome),
+            Member::Input(key) => Some(reference.input(key)),
+        });
+        for shape in shapes {
+            self.reach.reached(shape);
+        }
     }
 
     /// Counts the shapes the answer `expected` at `path` reached: from the
@@ -704,7 +782,7 @@ mod tests {
     use super::super::design::*;
     use super::super::expected::Invalid;
     use super::super::mismatch::Mismatch;
-    use super::super::reach::Shape;
+    use super::super::reach::{Reach, Shape};
     use super::super::seen::Seen;
     use super::{check, toy_core};
     use crate::toy;
@@ -918,9 +996,12 @@ mod tests {
         assert!(reach.count(Shape::BlockedBy) > 0, "{reach:?}");
     }
 
-    /// The snapshot resolves r and r/s, and each of the two trials r, r/k
-    /// and the supposed r/n: eight paths, which a budget of seven cannot
-    /// hold and one of eight does.
+    /// On a cold store the snapshot resolves r and r/s, and each of the two
+    /// trials r, r/k and the supposed r/n: eight paths, which a budget of
+    /// seven cannot hold and one of eight does. Found in the store after an
+    /// unrelated edit, the solve resolves r and r/s, and r in the view that
+    /// checks what its trials rested on: three paths, which a budget of
+    /// three holds, though a fresh reference resolves eight.
     #[test]
     fn a_budgeted_request_for_a_solve_is_judged_with_the_trials_resolutions() {
         let k = cell([declarer([step("n")]), input("minus")]);
@@ -932,6 +1013,129 @@ mod tests {
             let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
             assert_eq!(reach.count(shape), 1, "budget {budget}: {reach:?}");
         }
+        let case = Case {
+            inputs: one_unknown_solve(k),
+            events: vec![
+                evaluate(vec![r(&["s"])], None),
+                HostEvent::Edit {
+                    from: 0,
+                    changes: vec![(named("unrelated"), Some(int(1)))],
+                },
+                HostEvent::Evaluate {
+                    on: 1,
+                    paths: vec![r(&["s"])],
+                    budget: Some(3),
+                    then: Then::End,
+                },
+            ],
+        };
+        let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        assert_eq!(reach.count(Shape::AnsweredWithinBudget), 1, "{reach:?}");
+    }
+
+    /// Root scope "r" holding the solve s of the int unknown n over the
+    /// candidates n = 1 and n = 4, whose one constraint is the cell k: n,
+    /// the cell z and the input "w" added. z adds the member v, 2, of the
+    /// guard g on the input "flag", then n, so it reads n only while "flag"
+    /// reads true; it reads false, and "w" reads -3, so the solve is n = 4.
+    fn solve_resting_on_z_and_w() -> Inputs {
+        let held = members([
+            (
+                step("s"),
+                solve(
+                    input("problem"),
+                    [declarer([step("n")])],
+                    [declarer([step("k")])],
+                ),
+            ),
+            (step("n"), solved_int(declarer([step("s")]), 0)),
+            (
+                step("k"),
+                cell([declarer([step("n")]), declarer([step("z")]), input("w")]),
+            ),
+            (
+                step("z"),
+                cell([declarer([step("g"), step("v")]), declarer([step("n")])]),
+            ),
+            (step("g"), guard(input("flag"), "g.m")),
+        ]);
+        inputs([
+            (root("r"), declaration(scope("r.m"))),
+            (named("r.m"), held),
+            (
+                named("g.m"),
+                members([(step("v"), cell([constant(int(2))]))]),
+            ),
+            (named("flag"), flag(false)),
+            (named("w"), int(-3)),
+            (
+                named("problem"),
+                problem([1, 4].map(|n| vec![Part::Int(n)]), 1),
+            ),
+        ])
+    }
+
+    /// The solve of `solve_resting_on_z_and_w` evaluated, then evaluated
+    /// again on the snapshot `changes` make of it.
+    fn solve_after_edit(changes: Vec<(Key, Option<Val>)>) -> Reach {
+        let case = Case {
+            inputs: solve_resting_on_z_and_w(),
+            events: vec![
+                evaluate(vec![r(&["s"])], None),
+                HostEvent::Edit { from: 0, changes },
+                HostEvent::Evaluate {
+                    on: 1,
+                    paths: vec![r(&["s"]), r(&["n"])],
+                    budget: None,
+                    then: Then::End,
+                },
+            ],
+        };
+        check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"))
+    }
+
+    /// With "w" at 0, k reads another content for the input w, which its
+    /// trials rested on: the solve runs again, and is n = 1.
+    #[test]
+    fn an_edit_to_an_input_a_trial_read_beside_the_unknown_is_counted_as_a_member_changed() {
+        let reach = solve_after_edit(vec![(named("w"), Some(int(0)))]);
+        assert_eq!(reach.count(Shape::RestedOnMemberChanged), 1, "{reach:?}");
+        assert_eq!(reach.count(Shape::RestedOnUnchanged), 0, "{reach:?}");
+        assert_eq!(
+            reach.count(Shape::RestedOnMemberCameToDepend),
+            0,
+            "{reach:?}"
+        );
+        assert_eq!(reach.count(Shape::SolveFoundInStore), 0, "{reach:?}");
+    }
+
+    /// An input nothing reads: the trials rested on the same members, and
+    /// the solve is found in the store.
+    #[test]
+    fn an_edit_outside_what_the_trials_read_is_counted_unchanged_and_found_in_the_store() {
+        let reach = solve_after_edit(vec![(named("unrelated"), Some(int(1)))]);
+        assert_eq!(reach.count(Shape::RestedOnUnchanged), 1, "{reach:?}");
+        assert_eq!(reach.count(Shape::RestedOnMemberChanged), 0, "{reach:?}");
+        assert_eq!(
+            reach.count(Shape::RestedOnMemberCameToDepend),
+            0,
+            "{reach:?}"
+        );
+        assert_eq!(reach.count(Shape::SolveFoundInStore), 1, "{reach:?}");
+    }
+
+    /// With "flag" true, z, a member while it read only the absent v,
+    /// reads n under each trial: the solve runs again, and is n = 1.
+    #[test]
+    fn an_edit_after_which_a_member_reads_the_unknown_is_counted_as_a_member_come_to_depend() {
+        let reach = solve_after_edit(vec![(named("flag"), Some(flag(true)))]);
+        assert_eq!(
+            reach.count(Shape::RestedOnMemberCameToDepend),
+            1,
+            "{reach:?}"
+        );
+        assert_eq!(reach.count(Shape::RestedOnUnchanged), 0, "{reach:?}");
+        assert_eq!(reach.count(Shape::SolveFoundInStore), 0, "{reach:?}");
     }
 
     #[test]

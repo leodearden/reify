@@ -1,6 +1,7 @@
 //! The content of an outcome (contract 5.2): what a reader sees of it,
 //! hashed. Every content the core uses is computed here.
 
+use crate::declaration::Declaration;
 use crate::erased_kind::ErasedKind;
 use crate::failure::Failure;
 use crate::hash::{Encoder, Hash128};
@@ -40,6 +41,12 @@ impl Content {
             Outcome::Failure(failure) => Self::of_failure(failure),
             Outcome::Absent => Self::absent(),
         }
+    }
+
+    /// A node's declaration: what it says, as its content hashes it.
+    pub fn of_declaration(declaration: &Declaration) -> Self {
+        let content = declaration.content();
+        Self(Encoder::new("content.declaration").hash(content).finish())
     }
 
     pub fn of_failure(failure: &Failure) -> Self {

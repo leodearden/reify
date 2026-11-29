@@ -2,16 +2,20 @@
 //! its recipe's key through the contents of what each stored request
 //! reads, until it reaches a result or a key where nothing is filed. A
 //! stored request that declares children declares them again, at the
-//! lookup's own path (contract 7.1).
+//! lookup's own path (contract 7.1). At the records of what a
+//! view-opener's trials rested on (contract 6) it checks each in turn, in
+//! a view of its own that supposes what the trials supposed, member by
+//! member in the order they were first read.
 
 use std::mem;
 use std::sync::Arc;
 
 use crate::declaration::Declaration;
 use crate::declared_children::{ChildSteps, DeclaredChildren};
-use crate::index::Declared;
+use crate::index::{Declared, StateId};
 use crate::key::Key;
 use crate::record::Answers;
+use crate::rested_on::RestedOn;
 
 pub(crate) struct Lookup {
     declared: Declared,
@@ -23,6 +27,32 @@ pub(crate) struct Lookup {
     children: DeclaredChildren,
     /// Whether it is queued to be stepped; as a task's `owed_poll`.
     queued: bool,
+    /// The check of the records filed where it stands, once it reaches
+    /// them.
+    check: Option<Check>,
+}
+
+/// A lookup's check of the records at the key `at`: the record it is
+/// checking, how many of its members held, and the view it checks them
+/// in, once open.
+struct Check {
+    at: Key,
+    records: Vec<Arc<RestedOn>>,
+    record: usize,
+    held: usize,
+    view: Option<StateId>,
+}
+
+/// What a check does next.
+pub(crate) enum CheckStep {
+    /// Open a view for this record, if it can apply.
+    Open(Arc<RestedOn>),
+    /// Answer the member of the record at this position in the view.
+    Member(Arc<RestedOn>, usize, StateId),
+    /// Every member held: the result is filed at the key.
+    Held(Key),
+    /// No record is left to check.
+    Exhausted,
 }
 
 impl Lookup {
@@ -34,6 +64,7 @@ impl Lookup {
             key,
             children: DeclaredChildren::default(),
             queued: false,
+            check: None,
         }
     }
 
@@ -74,6 +105,65 @@ impl Lookup {
         self.depended |= answers.depended();
         answers.record_children(&mut self.children);
         self.key = self.key.then(answers.wanted(), answers.contents());
+    }
+
+    /// Starts checking `records`, filed where it stands, oldest first.
+    pub fn check(&mut self, records: Vec<Arc<RestedOn>>) {
+        self.check = Some(Check {
+            at: self.key,
+            records,
+            record: 0,
+            held: 0,
+            view: None,
+        });
+    }
+
+    /// Whether it is checking records.
+    pub fn is_checking(&self) -> bool {
+        self.check.is_some()
+    }
+
+    /// What its check does next; none if it is not checking.
+    pub fn check_step(&self) -> Option<CheckStep> {
+        let check = self.check.as_ref()?;
+        let Some(record) = check.records.get(check.record) else {
+            return Some(CheckStep::Exhausted);
+        };
+        Some(match check.view {
+            None => CheckStep::Open(Arc::clone(record)),
+            Some(_) if check.held == record.members().len() => {
+                CheckStep::Held(record.key_after(check.at))
+            }
+            Some(view) => CheckStep::Member(Arc::clone(record), check.held, view),
+        })
+    }
+
+    /// Records that the view `view` checks the current record.
+    pub fn opened_check(&mut self, view: StateId) {
+        if let Some(check) = &mut self.check {
+            check.view = Some(view);
+        }
+    }
+
+    /// Records that the member it answered held.
+    pub fn member_held(&mut self) {
+        if let Some(check) = &mut self.check {
+            check.held += 1;
+        }
+    }
+
+    /// Moves on to the next record, the current one not applying, and
+    /// gives up the view that checked it, to be closed.
+    pub fn next_record(&mut self) -> Option<StateId> {
+        let check = self.check.as_mut()?;
+        check.record += 1;
+        check.held = 0;
+        check.view.take()
+    }
+
+    /// The view its check holds open, to be closed when it ends.
+    pub fn check_view(&self) -> Option<StateId> {
+        self.check.as_ref()?.view
     }
 
     /// Marks it queued: `false` if it already was.

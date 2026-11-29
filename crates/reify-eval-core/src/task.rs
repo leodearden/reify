@@ -11,13 +11,14 @@ use crate::cx::Cx;
 use crate::declaration::Declaration;
 use crate::declared_children::{ChildSteps, DeclaredChildren};
 use crate::erased_kind::{Body, ErasedKind};
-use crate::index::{Declared, StateId};
+use crate::index::{Declared, NodeKey, StateId};
 use crate::job::Product;
 use crate::key::Chain;
 use crate::mailbox::{Mailbox, Posted, Reply};
 use crate::outcome::Erased;
 use crate::produced::Produced;
 use crate::record::Answers;
+use crate::rested_on::Recording;
 
 /// What a finished body leaves for its node's answer.
 pub(crate) struct Finished {
@@ -30,6 +31,8 @@ pub(crate) struct Finished {
     pub depended: bool,
     /// Whether its run opened a view.
     pub opened_view: bool,
+    /// What the trials of its views rested on.
+    pub recording: Recording<NodeKey>,
 }
 
 pub(crate) struct Task {
@@ -44,6 +47,8 @@ pub(crate) struct Task {
     chain: Chain,
     /// The children its answered reads declared.
     children: DeclaredChildren,
+    /// What the trials of its views have rested on so far.
+    recording: Recording<NodeKey>,
     mailbox: Arc<Mailbox>,
     cancel: Cancel,
     /// The section the body waits on, if it waits on one.
@@ -71,6 +76,7 @@ impl Task {
             views: BTreeMap::new(),
             chain: Chain::new(kind.recipe()),
             children: DeclaredChildren::default(),
+            recording: Recording::default(),
             mailbox,
             cancel,
             section: None,
@@ -126,6 +132,11 @@ impl Task {
             .collect()
     }
 
+    /// What the trials of its views have rested on so far.
+    pub fn recording(&mut self) -> &mut Recording<NodeKey> {
+        &mut self.recording
+    }
+
     /// The flag a section this body starts reads as `cancelled`.
     pub fn cancel_flag(&self) -> Cancel {
         self.cancel.clone()
@@ -148,9 +159,19 @@ impl Task {
     /// declared; its answer depends on a substitution from then on if any
     /// answer did. A read through a view it opened is replied to with what
     /// depended on that view's substitution, which its own answer does not
-    /// depend on: its run is in the state that opened the view.
+    /// depend on: its run is in the state that opened the view. Each item
+    /// of such a read that did not depend is what the trials rested on,
+    /// and one read through a passed binding cannot be recorded.
     pub fn answer_read(&mut self, mut answers: Answers) {
         if let Some(substitution) = answers.through_view() {
+            for item in answers.items() {
+                if !item.through.is_empty() {
+                    self.recording.refuse();
+                }
+                if let (Some(read), false) = (item.read, item.depended) {
+                    self.recording.rested_on(read.clone(), item.content);
+                }
+            }
             let (wanted, contents) = (answers.wanted(), answers.contents());
             self.chain.read_through_view(substitution, wanted, contents);
             self.mailbox.reply(Reply::Viewed(answers.into_viewed()));
@@ -204,6 +225,7 @@ impl Task {
             depended,
             chain,
             children,
+            recording,
             mailbox,
             body,
             ..
@@ -216,6 +238,7 @@ impl Task {
             children: children.into_steps(),
             depended,
             opened_view,
+            recording,
         }
     }
 

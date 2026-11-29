@@ -8,25 +8,42 @@ use crate::content::Content;
 use crate::event::RequestId;
 use crate::index::{Entry, Indexes, NodeKey};
 use crate::kinds::Kinds;
+use crate::limits::Limits;
 use crate::outcome::{Erased, Outcome};
+use crate::path_table::{PathId, PathTable};
 use crate::requests::Requests;
 use crate::store::{Store, StoredResult};
 use crate::task::Finished;
 use crate::waits::Waits;
 
-/// Files `outcome`, which the body `finished` left produced, in `store` at
-/// the end of the chain its reads took it through, and returns the node's
-/// final answer with its content, the steps of the children its run
-/// declared and whether it depended on a substitution. The content of a
-/// value not hashed by value is that of the chain's key, which covers what
-/// the run read through its views. A result is filed unless its run opened
-/// a view or it depended on a substitution: this is leaf ι's rule, and
-/// leaf κ (#10562) files both sorts with what their trials rested on.
+/// Where a finished body's node is: its path, among the core's paths, in
+/// a state with these limit settings; and how many records of what a
+/// view-opener's trials rested on the store keeps per prefix.
+pub(crate) struct Place<'a> {
+    pub path: PathId,
+    pub paths: &'a PathTable,
+    pub limits: &'a Limits,
+    pub alternatives: Option<usize>,
+}
+
+/// Files `outcome`, which the body `finished` left produced at `place`, in
+/// `store` at the end of the chain its reads took it through, and returns
+/// the node's final answer with its content, the steps of the children
+/// its run declared and whether it depended on a substitution. The content
+/// of a value not hashed by value is that of the chain's key, which covers
+/// what the run read through its views. A run that read through a view is
+/// filed after the record of what its trials rested on, at the key of its
+/// first such read, and not at all where that cannot be recorded; a run
+/// that opened a view and never read through one is not filed. A result
+/// that depended on a substitution is filed like any other (contract 6):
+/// the supposed contents it read are in its key, so a lookup finds it
+/// wherever what it reads has those contents.
 pub(crate) fn filed(
     finished: Finished,
     outcome: Outcome<Erased>,
     kinds: &Kinds,
     store: &mut Store,
+    place: Place<'_>,
 ) -> Entry {
     let Finished {
         declaration,
@@ -34,6 +51,7 @@ pub(crate) fn filed(
         children,
         depended,
         opened_view,
+        recording,
     } = finished;
     let kind = kinds
         .get(declaration.kind())
@@ -44,8 +62,14 @@ pub(crate) fn filed(
         outcome: outcome.clone(),
         content,
     };
-    if !opened_view && !depended {
+    if !opened_view {
         store.file(chain, result);
+    } else if chain.has_read_through_view() {
+        let rested_on =
+            recording.finish(place.path, declaration.content(), place.limits, place.paths);
+        if let Some(rested_on) = rested_on {
+            store.file_rested_on(chain, rested_on, result, place.alternatives);
+        }
     }
     Entry {
         outcome,

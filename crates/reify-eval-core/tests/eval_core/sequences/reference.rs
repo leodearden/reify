@@ -112,6 +112,22 @@ enum Declared {
     Settled(Expect),
 }
 
+/// A place a node's work reached: one a read named, or a child its run
+/// declared and read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reached {
+    Read(ModelPath),
+    Child(ModelPath),
+}
+
+impl Reached {
+    pub fn path(&self) -> &ModelPath {
+        match self {
+            Reached::Read(path) | Reached::Child(path) => path,
+        }
+    }
+}
+
 /// What a ref names: an outcome settled without a node (nothing, an input
 /// or a constant), or a place.
 enum Target {
@@ -154,6 +170,14 @@ impl Trial {
         &self.demand
     }
 
+    /// The places the trial's view substitutes.
+    pub fn supposed(&self) -> impl Iterator<Item = &ModelPath> {
+        self.reference
+            .supposition
+            .iter()
+            .flat_map(|supposition| supposition.supposed.keys())
+    }
+
     /// Each path the trial answered, with its answer.
     pub fn answers(&self) -> impl Iterator<Item = (&ModelPath, &Expected)> {
         self.reference
@@ -187,6 +211,12 @@ pub struct Reference {
     run_children: BTreeMap<ModelPath, Vec<Step>>,
     /// Every place a read named.
     read: BTreeSet<ModelPath>,
+    /// What each node's work reached, in order.
+    reached: BTreeMap<ModelPath, Vec<Reached>>,
+    /// The snapshot inputs each node's reads named.
+    inputs_read: BTreeMap<ModelPath, BTreeSet<Key>>,
+    /// The declarers each node's passed bindings were read through.
+    read_through: BTreeMap<ModelPath, BTreeSet<ModelPath>>,
     work_outs: usize,
     /// What this reference supposes, if it is a trial.
     supposition: Option<Supposition>,
@@ -210,6 +240,9 @@ impl Reference {
             resolving: BTreeSet::new(),
             run_children: BTreeMap::new(),
             read: BTreeSet::new(),
+            reached: BTreeMap::new(),
+            inputs_read: BTreeMap::new(),
+            read_through: BTreeMap::new(),
             work_outs: 0,
             supposition,
             trials: BTreeMap::new(),
@@ -354,6 +387,26 @@ impl Reference {
         self.read.iter()
     }
 
+    /// What the work of the node at `node` reached, in order.
+    pub fn reached_by(&self, node: &ModelPath) -> &[Reached] {
+        self.reached.get(node).map_or(&[], Vec::as_slice)
+    }
+
+    fn reach(&mut self, node: &ModelPath, reached: Reached) {
+        self.reached.entry(node.clone()).or_default().push(reached);
+    }
+
+    /// The snapshot inputs the reads of the node at `node` named.
+    pub fn inputs_read_by(&self, node: &ModelPath) -> impl Iterator<Item = &Key> {
+        self.inputs_read.get(node).into_iter().flatten()
+    }
+
+    /// The declarers the passed bindings the node at `node` read were read
+    /// through.
+    pub fn read_through_by(&self, node: &ModelPath) -> impl Iterator<Item = &ModelPath> {
+        self.read_through.get(node).into_iter().flatten()
+    }
+
     /// The declaration of the node at `path`, if one is declared there.
     pub fn declaration_at(&mut self, path: &ModelPath) -> Result<Option<Decl>, Invalid> {
         Ok(match self.declaration(path).map_err(Halt::invalid)? {
@@ -496,7 +549,8 @@ impl Reference {
         }
     }
 
-    fn input(&self, key: &Key) -> Expect {
+    /// What the snapshot input at `key` reads.
+    pub fn input(&self, key: &Key) -> Expect {
         self.inputs
             .get(key)
             .map_or(Expect::Absent, |value| Expect::Value(out_of(value)))
@@ -508,6 +562,7 @@ impl Reference {
             Target::Settled(outcome) => Ok(outcome),
             Target::Path(target) => {
                 self.read.insert(target.clone());
+                self.reach(reader, Reached::Read(target.clone()));
                 Ok(self.shared(&target)?.outcome.clone())
             }
         }
@@ -530,7 +585,13 @@ impl Reference {
             let declarer = node.parent().map(|(declarer, _)| declarer);
             match (decl.bindings.get(&name).cloned(), declarer) {
                 (Some(Bind::Input(input)), _) if steps.is_empty() => {
-                    return Ok(Target::Settled(self.input(&Key::Named(input))));
+                    let key = Key::Named(input);
+                    let read = self.input(&key);
+                    self.inputs_read
+                        .entry(reader.clone())
+                        .or_default()
+                        .insert(key);
+                    return Ok(Target::Settled(read));
                 }
                 (Some(Bind::Constant(value)), _) if steps.is_empty() => {
                     return Ok(Target::Settled(Expect::Value(out_of(&value))));
@@ -546,6 +607,8 @@ impl Reference {
                     let Declared::Node(declarer_decl) = self.declaration(&declarer)? else {
                         unreachable!("a node's declarer is a node: its value declared it")
                     };
+                    let through = self.read_through.entry(reader.clone()).or_default();
+                    through.insert(declarer.clone());
                     steps = passed.steps.iter().chain(&steps).cloned().collect();
                     name = passed.binding;
                     decl = declarer_decl;
@@ -782,6 +845,7 @@ impl Reference {
                 if self.resolving.contains(&child) {
                     return Err(Halt::Dropped);
                 }
+                self.reach(at, Reached::Child(child.clone()));
                 match typed_int(self.shared(&child)?.outcome.clone()) {
                     Typed::Value(value) => total = add(total, value, at)?,
                     Typed::Absent => {}
