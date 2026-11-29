@@ -968,6 +968,7 @@ mod tests {
     use super::super::design::{Bind, Decl, Key, ModelPath, PartType, ToyKind, Val};
     use super::super::expected::{Expect, Invalid};
     use super::super::reference::{Reference, first_invalid};
+    use super::super::trials_rested_on::at_sibling_instances;
     use super::{
         BLOCKED_PAIR_ZERO, Features, GATE_EVENTS, GATE_SEEDS, gate_case, gate_cases, generate,
         is_group_step,
@@ -1264,6 +1265,68 @@ mod tests {
             );
         }
         assert!(with_a_group > 0, "no gate case draws a solve group");
+    }
+
+    /// Whether the instances declared `a` and `b` bind the same members.
+    fn same_members(a: &Option<Decl>, b: &Option<Decl>) -> bool {
+        let members = |instance: &Option<Decl>| {
+            let decl = instance.as_ref()?;
+            decl.bindings.get("members").cloned()
+        };
+        members(a).is_some() && members(a) == members(b)
+    }
+
+    /// The route the sibling-instance census needs, core-free: a solve
+    /// demanded by an unbudgeted Evaluate at a sibling instance of one an
+    /// earlier unbudgeted Evaluate demanded, the instances binding the same
+    /// members but declared otherwise.
+    #[test]
+    fn the_gate_cases_demand_the_solves_of_sibling_instances_declared_otherwise_in_evaluations_of_their_own()
+     {
+        let mut counted = 0;
+        for (_, case) in gate_cases() {
+            let snapshots = case.snapshots();
+            let mut earlier: Vec<(ModelPath, Option<Decl>)> = Vec::new();
+            let mut reached = false;
+            for event in &case.events {
+                let HostEvent::Evaluate {
+                    on,
+                    paths,
+                    budget: None,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                let mut reference = Reference::new(snapshots[*on].clone());
+                let mut solves = Vec::new();
+                for path in paths {
+                    let answer = reference.answer(path).expect("the case is valid");
+                    let Some((instance, _)) = path.parent() else {
+                        continue;
+                    };
+                    if answer.node == Some(ToyKind::Solve) {
+                        let declared = reference.declaration_at(&instance);
+                        solves.push((path.clone(), declared.expect("the case is valid")));
+                    }
+                }
+                reached |= solves.iter().any(|(later, later_instance)| {
+                    earlier.iter().any(|(earlier, earlier_instance)| {
+                        at_sibling_instances(earlier, later)
+                            && earlier_instance != later_instance
+                            && same_members(earlier_instance, later_instance)
+                    })
+                });
+                earlier.extend(solves);
+            }
+            counted += usize::from(reached);
+        }
+        assert!(
+            counted > 0,
+            "no gate case demands, in an unbudgeted Evaluate after another's, the solves of two \
+             sibling instances over one members source declared otherwise: the sibling-instance \
+             route is missing"
+        );
     }
 
     #[test]
