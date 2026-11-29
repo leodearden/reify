@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use reify_compiler::{CompilationScope, TopologyTemplate, UnitRegistry};
-use reify_core::Type;
+use reify_core::{DefinitionName, Type};
 
 use crate::module_context::ModuleContext;
 
@@ -25,21 +25,11 @@ pub(crate) struct DefinitionNames<'t, 'm> {
 impl<'t, 'm> DefinitionNames<'t, 'm> {
     /// The names of the definition `own`, declared in `module`.
     pub(crate) fn new(own: &'t TopologyTemplate, module: &'t ModuleContext<'m>) -> Self {
-        let arms = own
-            .match_arm_groups
-            .iter()
-            .flat_map(|group| &group.arms)
-            .filter_map(|arm| match &arm.arm_type {
-                Type::StructureRef(arm_def) => Some(arm_def.as_str()),
-                _ => None,
-            });
-        let mut registry = module.templates().clone();
-        for written in own
-            .sub_components
-            .iter()
-            .map(|sub| sub.element_structure_name())
-            .chain(arms)
-        {
+        let mut registry: HashMap<String, &'m TopologyTemplate> = module
+            .templates()
+            .map(|(name, template)| (name.to_string(), template))
+            .collect();
+        for written in sub_bound_names(own) {
             if let Some(target) = module.sub_target(written) {
                 registry.insert(written.to_string(), target.template);
             }
@@ -55,6 +45,42 @@ impl<'t, 'm> DefinitionNames<'t, 'm> {
     pub(crate) fn scope(&self) -> CompilationScope<'_> {
         scope_over(self.own, &self.registry, self.units)
     }
+}
+
+/// The definition a constructor call of `written` makes an instance of, in a
+/// unit compiled in the scope [`DefinitionNames::new`] builds for `own` in
+/// `module`: a name one of `own`'s subs or match arms writes binds as that
+/// sub's target, any other as the module's constructor view binds it.
+pub(crate) fn constructed(
+    own: &TopologyTemplate,
+    module: &ModuleContext<'_>,
+    written: &str,
+) -> Option<DefinitionName> {
+    let sub_bound = sub_bound_names(own)
+        .any(|name| name == written)
+        .then(|| module.sub_target(written))
+        .flatten();
+    match sub_bound {
+        Some(target) => Some(target.name),
+        None => module.constructed(written),
+    }
+}
+
+/// The names `own`'s subs and match arms write, each of which its scope binds
+/// as a sub's target in place of the constructor view's entry.
+fn sub_bound_names(own: &TopologyTemplate) -> impl Iterator<Item = &str> {
+    let arms = own
+        .match_arm_groups
+        .iter()
+        .flat_map(|group| &group.arms)
+        .filter_map(|arm| match &arm.arm_type {
+            Type::StructureRef(arm_def) => Some(arm_def.as_str()),
+            _ => None,
+        });
+    own.sub_components
+        .iter()
+        .map(|sub| sub.element_structure_name())
+        .chain(arms)
 }
 
 /// The scope the expressions of `own` compile in, over `registry` and

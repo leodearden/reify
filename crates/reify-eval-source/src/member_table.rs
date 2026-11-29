@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use reify_ast::{LetDecl, MemberDecl, SubDecl, TraitBoundRef, TypeExprKind};
+use reify_ast::{LetDecl, MemberDecl, SubDecl, TraitBoundRef, TypeExpr, TypeExprKind};
 use reify_compiler::{
     CompilationScope, CompiledSourceUnit, CompiledTrait, DefaultKind, RequirementKind,
     SourceUnitNames, TopologyTemplate,
@@ -120,6 +120,9 @@ pub(crate) struct DefinitionBody<'a> {
 pub(crate) struct LoweredTable {
     pub(crate) members: MemberTable,
     pub(crate) pending: Vec<PendingUnit>,
+    /// The definitions its subs' type arguments name, in the order written,
+    /// each resolved where its sub is written.
+    pub(crate) type_arguments: Vec<DefinitionName>,
 }
 
 /// The table of `definition`, declared in `module`, whose existing-compile
@@ -149,6 +152,7 @@ pub(crate) fn lower_definition<'p, 'm>(
         scope: &scope,
         modules,
         units: UnitSink::default(),
+        type_arguments: Vec::new(),
         diagnostics,
     };
     let own_names: Vec<&str> = definition.members.iter().filter_map(member_name).collect();
@@ -175,6 +179,7 @@ pub(crate) fn lower_definition<'p, 'm>(
     LoweredTable {
         members: MemberTable { members },
         pending: lowering.units.into_pending(),
+        type_arguments: lowering.type_arguments,
     }
 }
 
@@ -243,6 +248,7 @@ struct Lowering<'l> {
     /// Where the definitions a sub's braces are about are declared.
     modules: &'l ModuleSet<'l, 'l>,
     units: UnitSink,
+    type_arguments: Vec<DefinitionName>,
     diagnostics: &'l mut Vec<Diagnostic>,
 }
 
@@ -417,10 +423,15 @@ impl Lowering<'_> {
                 applied.where_clause.is_some(),
                 DeclaredType::Written(identifier(&applied.name)),
             ),
-            MemberDecl::Sub(sub) => WrittenMember::new(
-                sub.where_clause.is_some(),
-                self.sub_definition(sub, written.names),
-            ),
+            MemberDecl::Sub(sub) => {
+                for argument in &sub.type_args {
+                    definitions_named(argument, written.names, &mut self.type_arguments);
+                }
+                WrittenMember::new(
+                    sub.where_clause.is_some(),
+                    self.sub_definition(sub, written.names),
+                )
+            }
             MemberDecl::Minimize(objective) => {
                 WrittenMember::new(objective.where_clause.is_some(), DeclaredType::None)
             }
@@ -647,6 +658,39 @@ fn trait_cell_type<'t>(declared: &'t CompiledTrait, name: &str) -> Option<&'t Ty
                 DefaultKind::Constraint(_) | DefaultKind::Fn(_) | DefaultKind::AssocType(_) => None,
             })
     })
+}
+
+/// Each definition the type `written`, written in a body of the module
+/// `names`, names, as a sub's target binds there: the type itself, or one it
+/// is applied to or built from.
+fn definitions_named(
+    written: &TypeExpr,
+    names: &ModuleContext<'_>,
+    into: &mut Vec<DefinitionName>,
+) {
+    match &written.kind {
+        TypeExprKind::Named { name, type_args } => {
+            into.extend(names.sub_target(name).map(|target| target.name));
+            for argument in type_args {
+                definitions_named(argument, names, into);
+            }
+        }
+        TypeExprKind::DimensionalOp { left, right, .. } => {
+            definitions_named(left, names, into);
+            definitions_named(right, names, into);
+        }
+        TypeExprKind::QualifiedAssoc { base, .. } => definitions_named(base, names, into),
+        TypeExprKind::Function {
+            params,
+            return_type,
+        } => {
+            for param in params {
+                definitions_named(param, names, into);
+            }
+            definitions_named(return_type, names, into);
+        }
+        TypeExprKind::IntegerLiteral(_) | TypeExprKind::Auto { .. } => {}
+    }
 }
 
 /// The element a keyed sub `name : Keyed<Element>` holds.

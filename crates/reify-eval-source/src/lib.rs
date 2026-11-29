@@ -21,6 +21,7 @@ mod refusal;
 mod stdlib_modules;
 mod unit;
 mod unit_content;
+mod uses;
 
 use std::path::Path;
 

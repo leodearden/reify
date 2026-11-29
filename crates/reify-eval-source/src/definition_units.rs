@@ -1,7 +1,7 @@
 //! The second pass of the lowering. Once every definition's table of the
 //! program exists, each definition's compiled units are finished into its
 //! units of source: their references typed against the tables, and their
-//! content computed.
+//! content computed; and what it uses is recorded.
 
 use std::collections::HashMap;
 
@@ -9,29 +9,43 @@ use reify_core::{DefinitionName, Diagnostic, ModuleName, Type};
 
 use crate::definition_list::{Definition, LoweredDefinition};
 use crate::member_kind::MemberKind;
-use crate::member_table::{DeclaredType, Member, MemberTable, Visibility};
+use crate::member_table::{DeclaredType, LoweredTable, Member, MemberTable, Visibility};
 use crate::module_context::{ModuleContext, ModuleSet};
 use crate::reference_table::{self, MemberView, PrivateReads, Roots, Standing, Tables};
 use crate::unit::{PendingUnit, Unit, Units};
 use crate::unit_content;
+use crate::uses;
 
-/// The definitions `lowered`, each with its units finished. The steps of a
-/// reference may reach a definition of `stdlib`, the standard library's
-/// finished part; every definition's module is one of `modules`. A defect
-/// found typing a unit's references goes to `diagnostics`.
+/// The definitions `lowered`, each with its units finished and its uses
+/// recorded. The steps of a reference may reach a definition of `stdlib`, the
+/// standard library's finished part; every definition's module is one of
+/// `modules`. A defect found typing a unit's references goes to
+/// `diagnostics`.
 pub(crate) fn finish(
     lowered: Vec<LoweredDefinition>,
     stdlib: &[Definition],
     modules: &ModuleSet<'_, '_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Definition> {
-    let (tables, pending): (Vec<(DefinitionName, MemberTable)>, Vec<Vec<PendingUnit>>) = lowered
-        .into_iter()
-        .map(|definition| {
-            let LoweredDefinition { name, table } = definition;
-            ((name, table.members), table.pending)
-        })
-        .unzip();
+    let mut tables = Vec::with_capacity(lowered.len());
+    let mut pending = Vec::with_capacity(lowered.len());
+    let mut used = Vec::with_capacity(lowered.len());
+    for LoweredDefinition { name, table } in lowered {
+        let LoweredTable {
+            members,
+            pending: units,
+            type_arguments,
+        } = table;
+        used.push(uses::uses(
+            &name,
+            &members,
+            &type_arguments,
+            &units,
+            modules,
+        ));
+        tables.push((name, members));
+        pending.push(units);
+    }
     let index = Index::new(
         tables
             .iter()
@@ -53,11 +67,12 @@ pub(crate) fn finish(
     tables
         .into_iter()
         .zip(units)
-        .map(|((name, members), units)| Definition {
+        .zip(used)
+        .map(|(((name, members), units), uses)| Definition {
             name,
             members,
             units,
-            uses: Vec::new(),
+            uses,
         })
         .collect()
 }

@@ -24,9 +24,10 @@ pub(crate) struct ModuleContext<'m> {
     sub_targets: HashMap<&'m str, (&'m TopologyTemplate, Origin<'m>)>,
     /// The trait each name binds to, and where it is declared.
     traits: HashMap<&'m str, (&'m CompiledTrait, Origin<'m>)>,
-    /// The templates an expression's constructor call can name: the
-    /// module's own, and every prelude structure that wins its name.
-    templates: HashMap<String, &'m TopologyTemplate>,
+    /// The templates an expression's constructor call can name, each with
+    /// where it is declared: the module's own, and every prelude structure
+    /// that wins its name.
+    templates: HashMap<String, (&'m TopologyTemplate, Origin<'m>)>,
     enums: Vec<EnumDef>,
     /// The functions an expression of the module can call, in binding
     /// precedence order, each with where it is declared.
@@ -77,7 +78,10 @@ impl<'m> ModuleContext<'m> {
                 candidate.origin == Origin::Local
                     || candidate.definition.entity_kind == EntityKind::Structure
             })
-            .map(|candidate| (candidate.definition.name.clone(), candidate.definition))
+            .map(|candidate| {
+                let template = candidate.definition;
+                (template.name.clone(), (template, candidate.origin))
+            })
             .collect();
         let traits =
             name_env::bind::<CompiledTrait, _>(&compiled.trait_defs, prelude.iter().copied())
@@ -119,8 +123,17 @@ impl<'m> ModuleContext<'m> {
 
     /// The templates the module's constructor calls can name, for a
     /// definition's compile scope.
-    pub(crate) fn templates(&self) -> &HashMap<String, &'m TopologyTemplate> {
-        &self.templates
+    pub(crate) fn templates(&self) -> impl Iterator<Item = (&str, &'m TopologyTemplate)> {
+        self.templates
+            .iter()
+            .map(|(name, (template, _))| (name.as_str(), *template))
+    }
+
+    /// The definition a constructor call of `written` makes an instance of,
+    /// as [`Self::templates`] binds it.
+    pub(crate) fn constructed(&self, written: &str) -> Option<DefinitionName> {
+        let (_, origin) = self.templates.get(written)?;
+        Some(self.qualified(*origin, written))
     }
 
     pub(crate) fn enums(&self) -> &[EnumDef] {
