@@ -34,6 +34,30 @@ fn of<'a>(
     tasks.get_mut(&opener).map(Task::recording)
 }
 
+/// Refuses the record of each running body whose trials hold `state`,
+/// where a body has just opened a view: the opener of `state`'s view and
+/// of each view that view was opened inside. What a view opened inside
+/// their trials reads, no record of theirs sees (contract 6), so their
+/// runs are filed nowhere; the new view's opener's own record is filed as
+/// any record.
+pub(crate) fn opened_inside(
+    state: StateId,
+    indexes: &Indexes,
+    tasks: &mut BTreeMap<NodeKey, Task>,
+) {
+    let mut index = indexes.of(state);
+    while let (Some(parent), Some(opener)) = (index.parent(), index.opener()) {
+        let opener = NodeKey {
+            state: parent,
+            path: opener,
+        };
+        if let Some(task) = tasks.get_mut(&opener) {
+            task.recording().refuse();
+        }
+        index = indexes.of(parent);
+    }
+}
+
 /// Notes what the lookup or body at `reader` read in its own state, as
 /// `answers` give it: each item that did not depend, and the declaration
 /// of each declarer a passed binding was read through, which its parent's

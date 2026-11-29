@@ -888,9 +888,7 @@ impl Executor {
 
     /// Serves the read of `wanted` that the body at `key` made through its
     /// run's view `ordinal`, which supposes `substitution`, opening the view
-    /// on its first read. A substitution that names no place of its own is
-    /// the body's answer. A body under a view opens its view inside that
-    /// view, or defers, by the rule of `serve::view_read::opens`.
+    /// on its first read.
     fn read_through_view(
         &mut self,
         key: NodeKey,
@@ -898,36 +896,12 @@ impl Executor {
         substitution: &Substitution,
         wanted: Arc<[Wanted]>,
     ) {
-        let task = self.tasks.get_mut(&key).expect("a body that asked is held");
-        let view = match task.view(ordinal) {
-            Some(view) => view,
-            None => {
-                let index = self.indexes.of(key.state);
-                if let Opens::Defers(parent) = serve::view_read::opens(index, task.dependence()) {
-                    return self.defer(key, parent);
-                }
-                let opener = Opener {
-                    path: key.path,
-                    declaration: task.declaration(),
-                    index: self.indexes.of(key.state),
-                };
-                match serve::view_read::open(&opener, substitution, &mut self.paths) {
-                    Ok(opened) => {
-                        let view = self.indexes.open_view(key.state, key.path, opened.supposed);
-                        task.opened(ordinal, view);
-                        task.recording().supposes(substitution);
-                        if opened.through_passed {
-                            task.recording().refuse();
-                        }
-                        view
-                    }
-                    Err(failure) => {
-                        task.recording().refuse();
-                        return self.finish(key, Outcome::Failure(failure));
-                    }
-                }
-            }
+        let task = self.tasks.get(&key).expect("a body that asked is held");
+        let opened = task.view(ordinal);
+        let Some(view) = opened.or_else(|| self.open_view(key, ordinal, substitution)) else {
+            return;
         };
+        let task = &self.tasks[&key];
         let opener = Opener {
             path: key.path,
             declaration: task.declaration(),
@@ -943,6 +917,48 @@ impl Executor {
         }
         let declaration = Arc::clone(task.declaration());
         self.await_reading(key, reading, awaited, &declaration);
+    }
+
+    /// Opens the view `ordinal` of the run of the body at `key`, which
+    /// supposes `substitution`, on the run's first read through it, and
+    /// returns its state; none where the body ends or defers instead. A
+    /// body under a view opens its view inside that view, or defers, by the
+    /// rule of `serve::view_read::opens`; a substitution that names no
+    /// place of its own is the body's answer. A view opened inside a view
+    /// leaves the records of the enclosing openers unfileable.
+    fn open_view(
+        &mut self,
+        key: NodeKey,
+        ordinal: u32,
+        substitution: &Substitution,
+    ) -> Option<StateId> {
+        let task = self.tasks.get_mut(&key).expect("a body that asked is held");
+        let index = self.indexes.of(key.state);
+        if let Opens::Defers(parent) = serve::view_read::opens(index, task.dependence()) {
+            self.defer(key, parent);
+            return None;
+        }
+        let opener = Opener {
+            path: key.path,
+            declaration: task.declaration(),
+            index,
+        };
+        let opened = match serve::view_read::open(&opener, substitution, &mut self.paths) {
+            Ok(opened) => opened,
+            Err(failure) => {
+                task.recording().refuse();
+                self.finish(key, Outcome::Failure(failure));
+                return None;
+            }
+        };
+        let view = self.indexes.open_view(key.state, key.path, opened.supposed);
+        task.opened(ordinal, view);
+        task.recording().supposes(substitution);
+        if opened.through_passed {
+            task.recording().refuse();
+        }
+        recorder::opened_inside(key.state, &self.indexes, &mut self.tasks);
+        Some(view)
     }
 
     /// Discards the body at `key`, which opened a view under its state's
