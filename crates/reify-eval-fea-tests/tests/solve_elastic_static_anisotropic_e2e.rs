@@ -152,16 +152,9 @@ fn make_support_list() -> Value {
     Value::List(vec![support])
 }
 
-/// Build a minimal `ElasticOptions` instance (fields are not inspected;
-/// defaults are applied inside the trampoline).
+/// The ctor-built `ElasticOptions()`: every option at its declared default.
 fn make_elastic_options() -> Value {
-    let fields: PersistentMap<String, Value> = [].into_iter().collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "ElasticOptions".to_string(),
-        version: 1,
-        fields,
-    }))
+    reify_test_support::stdlib_defaults::stdlib_default_instance("ElasticOptions")
 }
 
 // ── step-5 RED test ───────────────────────────────────────────────────────────

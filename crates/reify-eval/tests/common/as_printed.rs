@@ -251,19 +251,16 @@ pub const FEA_W: f64 = 0.1;
 /// Cantilever height (SI metres).
 pub const FEA_H: f64 = 0.1;
 
-/// `ElasticOptions` StructureInstance with the `deterministic` flag set as
-/// requested.  The `threads` field is absent (→ stdlib default: host CPU count).
+/// The ctor-built `ElasticOptions(deterministic: <deterministic>)`: every
+/// other knob at its declared default (`threads` none → host CPU count).
 ///
 /// For bit-stability tests pass `deterministic: true`; for warm-start tests
-/// pass `deterministic: false` (the default).
+/// pass `deterministic: false`.
 pub fn elastic_options(deterministic: bool) -> Value {
-    let fields: PersistentMap<String, Value> = [("deterministic".to_string(), Value::Bool(deterministic))]
-        .into_iter()
-        .collect();
-    Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
-        "ElasticOptions",
-        fields,
-    )))
+    reify_test_support::stdlib_defaults::with_fields(
+        reify_test_support::stdlib_defaults::stdlib_default_instance("ElasticOptions"),
+        &[("deterministic", Value::Bool(deterministic))],
+    )
 }
 
 /// A single `PointLoad { force: Real(force_n), direction: −Z }` inside a

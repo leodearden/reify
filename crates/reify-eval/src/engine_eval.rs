@@ -9881,7 +9881,7 @@ impl Engine {
         let width = scalar_si(&arg_values[2])?;
         let height = scalar_si(&arg_values[3])?;
 
-        let (shell_force, shell_threshold) = extract_shell_route_params(&arg_values[6]);
+        let (shell_force, shell_threshold) = extract_shell_route_params(&arg_values[6]).ok()?;
         if classify_shell(shell_force, length, width, height, shell_threshold) != ShellRoute::Shell
         {
             return None;

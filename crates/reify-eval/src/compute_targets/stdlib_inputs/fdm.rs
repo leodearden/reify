@@ -10,9 +10,9 @@ use reify_ir::{StructureInstanceData, UnitVec3};
 use reify_solver_elastic::IsotropicElastic;
 
 use super::{
-    DecodeFailure, DecodeStdlibInput, InputDecodeError, optional_field, read_vec3, required_bool,
-    required_count, required_field, required_finite_field, required_structure, required_value,
-    required_variant,
+    DecodeStdlibInput, InputDecodeError, optional_field, read_vec3, required_bool, required_count,
+    required_enum, required_field, required_finite_field, required_structure, required_value,
+    spellings_of,
 };
 use crate::arg_acceptance::{density_spec, dimensionless_spec, length_spec, pressure_spec};
 
@@ -98,35 +98,18 @@ const INFILL_PATTERNS: [(&str, InfillPattern); 5] = [
     ("Honeycomb", InfillPattern::Honeycomb),
 ];
 
-const INFILL_PATTERN_NAMES: [&str; INFILL_PATTERNS.len()] = {
-    let mut names = [""; INFILL_PATTERNS.len()];
-    let mut i = 0;
-    while i < INFILL_PATTERNS.len() {
-        names[i] = INFILL_PATTERNS[i].0;
-        i += 1;
-    }
-    names
-};
+const INFILL_PATTERN_NAMES: [&str; INFILL_PATTERNS.len()] = spellings_of(&INFILL_PATTERNS);
 
 /// `FDMProcess.infill_pattern`: a variant outside [`INFILL_PATTERNS`] is an
 /// `UnknownVariant`.
 fn infill_pattern(process: &StructureInstanceData) -> Result<InfillPattern, InputDecodeError> {
-    const KEY: &str = "infill_pattern";
-    let name = required_variant(process, FdmProcess::STRUCTURE, KEY)?;
-    INFILL_PATTERNS
-        .iter()
-        .find(|(known, _)| *known == name)
-        .map(|(_, pattern)| *pattern)
-        .ok_or_else(|| {
-            InputDecodeError::new(
-                FdmProcess::STRUCTURE,
-                Some(KEY),
-                DecodeFailure::UnknownVariant {
-                    got: name.to_string(),
-                    supported: &INFILL_PATTERN_NAMES,
-                },
-            )
-        })
+    required_enum(
+        process,
+        FdmProcess::STRUCTURE,
+        "infill_pattern",
+        &INFILL_PATTERNS,
+        &INFILL_PATTERN_NAMES,
+    )
 }
 
 /// `FDMProcess.material`: the isotropic pair plus `density`, every path named

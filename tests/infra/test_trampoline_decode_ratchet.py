@@ -70,6 +70,15 @@ FDM_PROCESS_PARAMS = ("build_direction", "layer_height", "walls", "top_bottom_la
 AS_PRINTED_OPTIONS_PARAMS = ("line_width", "coupon", "orthotropic")
 FDM_COUPON_OVERRIDE_PARAMS = ("ex", "ey", "ez", "gxy",
                               "infill_gibson_ashby_c", "infill_gibson_ashby_n")
+ELASTIC_OPTIONS_PARAMS = ("element_order", "mesh_size", "max_iter", "cg_tolerance", "threads",
+                          "shell_threshold", "shell_voxel_size", "shell_branch_prune_ratio",
+                          "shell_force", "force_tet", "require_hex_wedge", "deterministic",
+                          "target_accuracy", "max_refinement_iterations", "max_dofs",
+                          "target_quantity_of_interest", "adaptive")
+MODAL_OPTIONS_PARAMS = ("n_modes", "boundary_conditions", "damping", "shift_frequency", "tol",
+                        "max_iters", "reference_direction", "element_order")
+BUCKLING_OPTIONS_PARAMS = ("n_modes", "mode", "sigma", "tol", "max_iters", "auto_dense",
+                           "element_order")
 # One decoded-param-read row per (structure, param): (slug, params, lowered_by).
 DECODED_PARAM_STRUCTURES = (
     ("elastic-material", ELASTIC_MATERIAL_PARAMS, "α #8674"),
@@ -78,6 +87,9 @@ DECODED_PARAM_STRUCTURES = (
     ("fdm-process", FDM_PROCESS_PARAMS, "υ #9293"),
     ("as-printed-options", AS_PRINTED_OPTIONS_PARAMS, "υ #9293"),
     ("fdm-coupon-override", FDM_COUPON_OVERRIDE_PARAMS, "υ #9293"),
+    ("elastic-options", ELASTIC_OPTIONS_PARAMS, "β #8679"),
+    ("modal-options", MODAL_OPTIONS_PARAMS, "β #8679"),
+    ("buckling-options", BUCKLING_OPTIONS_PARAMS, "β #8679"),
 )
 GEOMETRY_OPS = "crates/reify-eval/src/geometry_ops.rs"
 PARAM_LABEL_ALLOWLIST = {
@@ -90,6 +102,9 @@ PARAM_LABEL_ALLOWLIST = {
                  "crates/reify-eval/src/appearance.rs",
                  "crates/reify-eval/src/dynamics_ops.rs",
                  "crates/reify-eval/src/engine_build.rs"),
+    # Builtin argument names, not options params.
+    "tol": (GEOMETRY_OPS,),
+    "adaptive": (GEOMETRY_OPS,),
 }
 
 REGISTRY_FREE_LITERAL = re.compile(r"StructureTypeId\(\s*(?:u32::MAX|0)\s*\)")
@@ -152,24 +167,39 @@ def decoded_param_row_id(structure_slug, param):
     return f"decoded-param-read-{structure_slug}-{param.replace('_', '-')}"
 
 
+# The rows a measured residual holds above 0: row id -> (baseline, lowered_by).
+# modal_ops.rs spells `damping` and `boundary_conditions` 3 times each as
+# ModalResult keys it writes. The row counts them rather than exempting the
+# file, so a ModalOptions read added there still reds it.
+MODAL_RESULT_KEY_WRITES = (3, "ζ #8693: the ModalResult builder takes modal_ops.rs's key writes")
+DECODED_PARAM_RESIDUALS = {
+    decoded_param_row_id("modal-options", "damping"): MODAL_RESULT_KEY_WRITES,
+    decoded_param_row_id("modal-options", "boundary_conditions"): MODAL_RESULT_KEY_WRITES,
+}
+
+
 # (row id, param, lowered_by) for every decoded-param-read row, in table order.
 DECODED_PARAMS = tuple((decoded_param_row_id(slug, param), param, lowered_by)
                        for slug, params, lowered_by in DECODED_PARAM_STRUCTURES
                        for param in params)
 
 
-def decoded_param_read_row(root, row_id, param, lowered_by):
-    """C1 inv 1: a declared param is read only by its decoder in stdlib_inputs."""
+def decoded_param_read_row(production, row_id, param, lowered_by):
+    """C1 inv 1: a declared param is read only by its decoder in stdlib_inputs.
+    `production` is reify-eval's production files outside stdlib_inputs."""
+    baseline, lowered_by = DECODED_PARAM_RESIDUALS.get(row_id, (0, lowered_by))
     return rcr.Row(row_id=row_id,
                    construct=param_literal(param),
                    view=rcr.View.STARTS_IN_CODE,
-                   paths=reify_eval_production(
-                       root, (STDLIB_INPUTS,) + PARAM_LABEL_ALLOWLIST.get(param, ())),
-                   baseline=0, target=0, lowered_by=lowered_by)
+                   paths=tuple(path for path in production
+                               if not _is_excluded(path, PARAM_LABEL_ALLOWLIST.get(param, ()), ())),
+                   baseline=baseline, target=0, lowered_by=lowered_by)
 
 
 def decoded_param_rows(root):
-    return tuple(decoded_param_read_row(root, row_id, param, lowered_by)
+    # One scan for every row: the rows differ only by their param's allowlist.
+    production = reify_eval_production(root, (STDLIB_INPUTS,))
+    return tuple(decoded_param_read_row(production, row_id, param, lowered_by)
                  for row_id, param, lowered_by in DECODED_PARAMS)
 
 
@@ -215,8 +245,8 @@ def rows(root):
                 construct=SILENT_ZERO,
                 view=rcr.View.CODE,
                 paths=(MODAL_OPS,),
-                baseline=4, target=3,
-                lowered_by="β #8679 (ModalOptions.shift_frequency); the rest are "
+                baseline=3, target=3,
+                lowered_by="β #8679 removed ModalOptions.shift_frequency's; the rest are "
                            "non-input index/sampler residuals"),
         rcr.Row(row_id="inline-failed",
                 construct=INLINE_FAILED,
@@ -525,6 +555,16 @@ DECODED_PARAM_EXTRA_COUNTED = {
     ),
     "decoded-param-read-fdm-process-layer-height": (
         (1, Case(rust_fn('    let h = data.fields.get("layer_height");'), rel=ELASTIC_STATIC)),
+    ),
+    "decoded-param-read-modal-options-n-modes": (
+        (1, Case(rust_fn('    let n = data.fields.get("n_modes");'), rel=GEOMETRY_OPS)),
+    ),
+    "decoded-param-read-modal-options-damping": (
+        (1, Case(rust_fn('    let d = data.fields.get("damping");'), rel=MODAL_OPS)),
+    ),
+    "decoded-param-read-modal-options-boundary-conditions": (
+        (1, Case(rust_fn('    let b = field_or(options, "boundary_conditions", none);'),
+                 rel=MODAL_OPS)),
     ),
 }
 

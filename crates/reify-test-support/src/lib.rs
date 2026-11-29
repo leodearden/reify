@@ -31,6 +31,9 @@ pub mod sampled_field_fixtures;
 pub mod selector_fixtures;
 pub mod skip_sets;
 pub mod specialization_fixtures;
+// Evaluates through a real Engine, so it needs `eval-helpers` throughout.
+#[cfg(feature = "eval-helpers")]
+pub mod stdlib_defaults;
 pub mod stdlib_prelude;
 pub mod stl_bytes;
 pub mod strict_compile;
@@ -59,6 +62,7 @@ pub mod workspace_sweep;
 // - `result_parity`
 // - `rust_fixture_scan`
 // - `selector_fixtures`
+// - `stdlib_defaults`
 // - `stdlib_prelude`
 // - `stl_bytes`
 // - `strict_compile`

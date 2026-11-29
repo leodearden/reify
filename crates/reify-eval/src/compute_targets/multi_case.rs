@@ -337,27 +337,13 @@ mod tests {
         load_case_value(name, point_loads(force_n), Value::List(vec![]))
     }
 
-    /// A shared-default `ElasticOptions(shell_force: Off)`.
+    /// A shared-default `ElasticOptions(shell_force: Off)`, ctor-built.
     fn make_options() -> Value {
-        let fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("shell_threshold".to_string(), Value::Real(0.2)),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields,
-        }))
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[("shell_force", Value::enum_unit("ShellForce", "Off"))],
+        )
     }
 
     /// Extract the per-case `ElasticResult` field map from the
