@@ -696,7 +696,8 @@ impl Session {
 
 mod tests {
     use reify_eval_core::{
-        Builder, Core, Cx, Kind, KindId, Outcome, OutsideFailure, Produced, Ref, Store,
+        Budget, Builder, Core, Cx, Demand, Kind, KindId, Outcome, OutsideFailure, Produced, Ref,
+        Store,
     };
 
     use super::super::case::{Case, HostEvent, Then};
@@ -1156,12 +1157,34 @@ mod tests {
         }
     }
 
+    /// What a toy core counts answering `case`'s one request with no
+    /// budget: the paths it resolved and the call bodies it started.
+    fn resolved_and_call_runs_unbounded(case: &Case) -> (u64, u64) {
+        let HostEvent::Evaluate { paths, .. } = &case.events[0] else {
+            unreachable!("the case evaluates once")
+        };
+        let mut core = toy_core(Store::default());
+        let snapshot = core.snapshot(to_core(&case.inputs));
+        let demand = Demand::of(paths.iter().map(ModelPath::to_core));
+        let request = core.evaluate(&snapshot, demand, Budget::unlimited());
+        core.run();
+        core.end(request);
+        let counters = core.counters();
+        (counters.paths_resolved(), counters.body_runs(toy::Call::ID))
+    }
+
     /// The reference resolves five paths: r, m0, its child, m2 and m3. The
     /// core reaches m0's child before m2 reads m0, so it drops m0 there and
-    /// resolves it again for m2: six, as the core's counters showed once.
-    /// So a budget of five may end the request, and one of six answers it.
+    /// resolves it again for m2: six, with m0's body run twice. So a budget
+    /// of five may end the request, and one of six answers it.
     #[test]
     fn a_call_dropped_and_wanted_again_in_one_request_needs_one_resolution_more() {
+        assert_eq!(
+            resolved_and_call_runs_unbounded(&dropped_and_wanted_again(5)),
+            (6, 2),
+            "this test's premise moved, not the budget check: it needs the core's order \
+             of work to reach m0's child, dropping m0, before m2 reads m0"
+        );
         let case = dropped_and_wanted_again(5);
         let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
         assert_eq!(reach.count(Shape::EndedByBudget), 1, "{reach:?}");

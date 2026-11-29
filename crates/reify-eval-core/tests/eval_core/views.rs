@@ -808,9 +808,7 @@ fn a_call_under_a_view_is_dropped_once_it_declares_the_child_the_opener_s_read_w
     let probed = value_of::<Vec<Saw>>(toy::the_answer(&core.take_events(), &request, &at));
     assert_eq!(probed, vec![saw(Seen::Int(2), false)]);
     assert_eq!(core.counters().body_runs(Shape::ID), 0);
-
-    core.drain();
-    assert_eq!(watch.live_boxes(), 0);
+    assert_eq!(core.counters().sections(), 0);
 }
 
 /// The toy solve's trials, then a plain read of the i64 at "after".
