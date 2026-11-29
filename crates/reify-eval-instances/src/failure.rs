@@ -53,7 +53,7 @@ pub enum Unbuilt {
     /// A reflective list of cells (#10650).
     ReflectiveList,
     /// A meta access, which the evaluator cannot answer without the meta
-    /// blocks no cell is given.
+    /// blocks no cell is given (#10865).
     MetaAccess,
     /// `present(..)` (#10647).
     Presence,
