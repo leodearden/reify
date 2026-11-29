@@ -144,7 +144,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # portable_mtime() — the house helper; see scripts/lib_portable.sh.
 # shellcheck source=scripts/lib_portable.sh
 source "$REPO_ROOT/scripts/lib_portable.sh"
-# reify_audit_is_stale() — the wrapper guard's own predicate (step 3).
+# reify_audit_is_stale() — the wrapper guard's own predicate (step 3) — and the
+# guard's REIFY_AUDIT_E_* token variables (step 6).
 # shellcheck source=scripts/reify-audit-freshness.sh
 source "$REPO_ROOT/scripts/reify-audit-freshness.sh"
 
@@ -405,13 +406,11 @@ else
         probe_rc=0
         "$WRAPPER" --task "$PROBE_TASK_ID" --pre-done >/dev/null 2>"$probe_err" || probe_rc=$?
 
-        # Task #7139: the wrapper now FAILS OPEN on a stale-but-runnable binary
-        # (rc 0 + an E_AUDIT_BIN_STALE advisory on stderr), so an rc-only test
-        # would fall through to the success branch below and report a green
-        # deploy over a stale fleet.  Check the token regardless of rc, and
-        # branch on the TOKEN rather than message prose (the convention in
-        # crates/reify-audit/src/jcodemunch_index.rs:522).
-        if grep -qF 'E_AUDIT_BIN_STALE' "$probe_err"; then
+        # The wrapper FAILS OPEN on a stale-but-runnable binary (task #7139: rc 0
+        # plus a stale advisory), so the stale token is checked regardless of rc.
+        # The probe branches on the guard's token variables, never on message
+        # prose: see the token block in scripts/reify-audit-freshness.sh.
+        if grep -qF "$REIFY_AUDIT_E_BIN_STALE" "$probe_err"; then
             msg="$(head -8 "$probe_err")"
             rm -f "$probe_err"
             die "the wrapper judges '$AUDIT_BIN' STALE after the deploy (exit $probe_rc):
@@ -422,7 +421,7 @@ else
      not blocked, but every one of them is now running a stale detector."
         fi
 
-        if [ "$probe_rc" = "125" ] && grep -qF 'E_AUDIT_BIN_MISSING' "$probe_err"; then
+        if [ "$probe_rc" = "125" ] && grep -qF "$REIFY_AUDIT_E_BIN_MISSING" "$probe_err"; then
             msg="$(head -5 "$probe_err")"
             rm -f "$probe_err"
             die "the wrapper finds no runnable reify-audit at '$AUDIT_BIN' after the deploy (exit 125):
