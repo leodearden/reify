@@ -5019,6 +5019,95 @@ mod tests {
         }
     }
 
+    // ── S15 β T5 (task 8679): both modal producers decode their ModalOptions ──
+
+    /// `ModalOptions()` evaluated from the `.ri`, with the three params it
+    /// declares without a default supplied, as an author must until #7874.
+    fn declared_modal_options() -> Value {
+        reify_test_support::stdlib_defaults::with_fields(
+            reify_test_support::stdlib_defaults::stdlib_default_instance("ModalOptions"),
+            &[
+                ("damping", struct_instance("NoDamping", vec![])),
+                (
+                    "reference_direction",
+                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                ),
+                (
+                    "boundary_conditions",
+                    Value::List(vec![fixed_support("x_min")]),
+                ),
+            ],
+        )
+    }
+
+    fn run_one_body_mechanism(options: Value) -> ComputeOutcome {
+        solve_mechanism_modal_trampoline(
+            &[
+                one_body_mechanism(mass_props_solid(0.5), flexure_joint(1_000.0)),
+                options,
+            ],
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    /// A hand-built `ModalOptions` without `n_modes` is refused naming it,
+    /// never solved for a restated count of 10.
+    #[test]
+    fn free_vibration_fails_a_modal_options_without_n_modes_naming_it() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        let mut inputs = modal_inputs(0.5, 0.05, 0.05, STEEL_DENSITY, 2, None);
+        inputs[4] =
+            reify_test_support::stdlib_defaults::without_field(declared_modal_options(), "n_modes");
+        let run = run_modal_analysis(&inputs, None, &CancellationHandle::new());
+        assert_one_coded_error(
+            &run.outcome,
+            reify_core::DiagnosticCode::ComputeInputMalformed,
+            "modal_analysis: ModalOptions.n_modes: missing",
+        );
+    }
+
+    /// The mechanism solve reads `n_modes` too, so its absence is refused the
+    /// same way.
+    #[test]
+    fn mechanism_modal_fails_a_modal_options_without_n_modes_naming_it() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        assert_one_coded_error(
+            &run_one_body_mechanism(reify_test_support::stdlib_defaults::without_field(
+                declared_modal_options(),
+                "n_modes",
+            )),
+            reify_core::DiagnosticCode::ComputeInputMalformed,
+            "mechanism_modal_analysis: ModalOptions.n_modes: missing",
+        );
+    }
+
+    /// The mechanism solve's read set is `n_modes`, `shift_frequency` and
+    /// `damping`: a malformed `tol`, `reference_direction` or `element_order`,
+    /// which only the FEA solve reads, does not fail it.
+    #[test]
+    fn mechanism_modal_does_not_read_the_fea_only_modal_options() {
+        for (key, malformed) in [
+            ("tol", Value::Real(-1.0)),
+            (
+                "reference_direction",
+                Value::Vector(vec![length_value(1.0), length_value(0.0), length_value(0.0)]),
+            ),
+            ("element_order", Value::enum_unit("ElementOrder", "P3")),
+        ] {
+            let options = reify_test_support::stdlib_defaults::with_fields(
+                declared_modal_options(),
+                &[(key, malformed)],
+            );
+            match run_one_body_mechanism(options) {
+                ComputeOutcome::Completed { .. } => {}
+                other => panic!("a malformed {key} must not fail the mechanism solve: {other:?}"),
+            }
+        }
+    }
+
     /// Number of `Mode`s in a `Completed` `ModalResult` outcome (panics if the
     /// outcome is not a well-shaped Completed ModalResult).
     fn modes_len(outcome: &ComputeOutcome) -> usize {

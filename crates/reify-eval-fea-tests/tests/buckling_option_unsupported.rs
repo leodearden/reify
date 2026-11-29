@@ -23,6 +23,7 @@
 use reify_core::{DiagnosticCode, DimensionVector, Severity};
 use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields, without_field};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -102,6 +103,42 @@ fn run_trampoline_with_opts(opts: Value) -> ComputeOutcome {
     )
 }
 
+/// `BucklingOptions()` evaluated from the `.ri`, with the tiny harness's
+/// solve knobs (`n_modes: 1`, `tol: 1e-4`, `max_iters: 500`), then `overrides`.
+fn declared_buckling_options(overrides: &[(&str, Value)]) -> Value {
+    let harness = with_fields(
+        stdlib_default_instance("BucklingOptions"),
+        &[
+            ("n_modes", Value::Int(1)),
+            ("tol", Value::Real(1e-4)),
+            ("max_iters", Value::Int(500)),
+        ],
+    );
+    with_fields(harness, overrides)
+}
+
+/// Assert `outcome` failed with exactly one `ComputeInputMalformed` Error
+/// whose message contains `needle`.
+fn assert_malformed(outcome: ComputeOutcome, needle: &str) {
+    let ComputeOutcome::Failed { diagnostics, .. } = outcome else {
+        panic!("expected ComputeOutcome::Failed naming {needle}, got: {outcome:?}");
+    };
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected exactly one diagnostic naming {needle}, got: {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.severity, Severity::Error, "{diagnostic:?}");
+    assert_eq!(
+        diagnostic.code,
+        Some(DiagnosticCode::ComputeInputMalformed),
+        "{diagnostic:?}"
+    );
+    assert!(
+        diagnostic.message.contains(needle),
+        "the message must contain {needle:?}: {:?}",
+        diagnostic.message
+    );
+}
+
 /// Extract the `W_BucklingOptionUnsupported` diagnostics from a completed outcome.
 fn extract_unsupported_diags(outcome: ComputeOutcome) -> Vec<reify_core::Diagnostic> {
     let diagnostics = match outcome {
@@ -131,28 +168,39 @@ fn buckling_option_unsupported_defaults_no_diagnostic() {
     );
 }
 
-/// (b) `mode: "bogus"` (non-default, out-of-allowlist string) → exactly one Warning
-/// whose message contains "mode".
+/// (b) `mode: "bogus"` is not a mode the `.ri` declares, so the solve is
+/// refused naming the field and the three it does declare. An unknown variant
+/// is never a fallthrough (PRD C1 inv 4): before S15 β it solved as
+/// `"shift_invert"` under a W_BucklingOptionUnsupported warning.
 #[test]
-fn buckling_option_unsupported_mode_bogus_emits_one_warning() {
-    let opts = make_buckling_options(&[("mode", Value::String("bogus".to_string()))]);
-    let diags = extract_unsupported_diags(run_trampoline_with_opts(opts));
-    assert_eq!(
-        diags.len(),
-        1,
-        "expected exactly 1 W_BucklingOptionUnsupported for mode:bogus, got: {:?}",
-        diags
+fn buckling_option_mode_bogus_fails_as_an_unknown_variant() {
+    let opts = declared_buckling_options(&[("mode", Value::String("bogus".to_string()))]);
+    assert_malformed(
+        run_trampoline_with_opts(opts),
+        "solve_buckling_trampoline: BucklingOptions.mode: unknown variant \"bogus\", \
+         expected one of shift_invert, dense, lanczos_no_shift",
     );
-    assert_eq!(
-        diags[0].severity,
-        Severity::Warning,
-        "expected Warning severity, got: {:?}",
-        diags[0].severity
+}
+
+/// A hand-built `BucklingOptions` without `element_order` is refused naming
+/// it, never solved as P1.
+#[test]
+fn buckling_options_without_element_order_fails_naming_it() {
+    let opts = without_field(declared_buckling_options(&[]), "element_order");
+    assert_malformed(
+        run_trampoline_with_opts(opts),
+        "solve_buckling_trampoline: BucklingOptions.element_order: missing",
     );
+}
+
+/// `BucklingOptions()` as the `.ri` declares it gives no
+/// W_BucklingOptionUnsupported.
+#[test]
+fn buckling_option_unsupported_declared_defaults_no_diagnostic() {
+    let diags = extract_unsupported_diags(run_trampoline_with_opts(declared_buckling_options(&[])));
     assert!(
-        diags[0].message.contains("mode"),
-        "expected diagnostic message to contain 'mode', got: {:?}",
-        diags[0].message
+        diags.is_empty(),
+        "expected zero W_BucklingOptionUnsupported for the declared defaults, got: {diags:?}"
     );
 }
 
