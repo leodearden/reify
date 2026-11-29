@@ -228,15 +228,57 @@ pub(crate) fn required_field_or_bare(
     decoded_field(accept_field_or_bare(data, key, spec), input, key)
 }
 
-/// The decode of field `key` of `input` from its classification.
+/// [`required_field`] that also refuses a non-finite value as a `WrongShape`.
+pub(crate) fn required_finite_field(
+    data: &StructureInstanceData,
+    input: &'static str,
+    key: &'static str,
+    spec: &ArgSpec,
+) -> Result<f64, InputDecodeError> {
+    let si = required_field(data, input, key, spec)?;
+    if si.is_finite() {
+        Ok(si)
+    } else {
+        Err(InputDecodeError::wrong_shape(
+            input,
+            Some(key),
+            "a finite number",
+            si.to_string(),
+        ))
+    }
+}
+
+/// The `Option<T>` field `key` of `data`, read through `spec` as part of
+/// `input`: absent or `none` is `None`, otherwise as [`required_field`].
+pub(crate) fn optional_field(
+    data: &StructureInstanceData,
+    input: &'static str,
+    key: &'static str,
+    spec: &ArgSpec,
+) -> Result<Option<f64>, InputDecodeError> {
+    decoded_optional_field(accept_field(data, key, spec), input, key)
+}
+
+/// The decode of the required field `key` of `input` from its classification.
 fn decoded_field(
     acceptance: FieldAcceptance,
     input: &'static str,
     key: &'static str,
 ) -> Result<f64, InputDecodeError> {
+    decoded_optional_field(acceptance, input, key)?
+        .ok_or_else(|| InputDecodeError::missing(input, key))
+}
+
+/// The decode of field `key` of `input` from its classification, an absent
+/// one `None`.
+fn decoded_optional_field(
+    acceptance: FieldAcceptance,
+    input: &'static str,
+    key: &'static str,
+) -> Result<Option<f64>, InputDecodeError> {
     match acceptance {
-        FieldAcceptance::Accepted(si) => Ok(si),
-        FieldAcceptance::Absent => Err(InputDecodeError::missing(input, key)),
+        FieldAcceptance::Accepted(si) => Ok(Some(si)),
+        FieldAcceptance::Absent => Ok(None),
         FieldAcceptance::Undefined => Err(InputDecodeError::new(
             input,
             Some(key),
@@ -257,6 +299,77 @@ pub(crate) fn required_value<'a>(
         None | Some(Value::Option(None)) => Err(InputDecodeError::missing(input, key)),
         Some(Value::Option(Some(inner))) => Ok(inner),
         Some(value) => Ok(value),
+    }
+}
+
+/// The structure-typed required field `key` of `data`, part of `input`.
+pub(crate) fn required_structure<'a>(
+    data: &'a StructureInstanceData,
+    input: &'static str,
+    key: &'static str,
+) -> Result<&'a StructureInstanceData, InputDecodeError> {
+    match required_value(data, input, key)? {
+        Value::StructureInstance(inner) => Ok(inner),
+        Value::Undef => Err(InputDecodeError::new(
+            input,
+            Some(key),
+            DecodeFailure::Unresolved,
+        )),
+        other => Err(InputDecodeError::not_a_structure(input, Some(key), other)),
+    }
+}
+
+/// The count-typed required field `key` of `data`, part of `input`: a
+/// non-negative `Int`.
+pub(crate) fn required_count(
+    data: &StructureInstanceData,
+    input: &'static str,
+    key: &'static str,
+) -> Result<u32, InputDecodeError> {
+    const EXPECTED: &str = "a non-negative Int";
+    match required_value(data, input, key)? {
+        Value::Int(n) => u32::try_from(*n)
+            .map_err(|_| InputDecodeError::wrong_shape(input, Some(key), EXPECTED, n.to_string())),
+        other => Err(unexpected_value(other, input, key, EXPECTED)),
+    }
+}
+
+/// The `Bool` required field `key` of `data`, part of `input`.
+pub(crate) fn required_bool(
+    data: &StructureInstanceData,
+    input: &'static str,
+    key: &'static str,
+) -> Result<bool, InputDecodeError> {
+    match required_value(data, input, key)? {
+        Value::Bool(b) => Ok(*b),
+        other => Err(unexpected_value(other, input, key, "Bool")),
+    }
+}
+
+/// The variant name of the enum-typed required field `key` of `data`, part
+/// of `input`.
+pub(crate) fn required_variant<'a>(
+    data: &'a StructureInstanceData,
+    input: &'static str,
+    key: &'static str,
+) -> Result<&'a str, InputDecodeError> {
+    match required_value(data, input, key)? {
+        Value::Enum { variant, .. } => Ok(variant),
+        other => Err(unexpected_value(other, input, key, "an enum variant")),
+    }
+}
+
+/// The failure of a present field `key` of `input` that is not `expected`:
+/// `Undef` is `Unresolved`, anything else a `WrongShape`.
+fn unexpected_value(
+    value: &Value,
+    input: &'static str,
+    key: &'static str,
+    expected: &'static str,
+) -> InputDecodeError {
+    match value {
+        Value::Undef => InputDecodeError::new(input, Some(key), DecodeFailure::Unresolved),
+        other => InputDecodeError::wrong_shape(input, Some(key), expected, format!("{other:?}")),
     }
 }
 
@@ -937,7 +1050,12 @@ mod tests {
             Ok(None)
         );
         assert_eq!(
-            optional_field(&owner("ex", Value::Option(None)), OWNER, "ex", &pressure_spec()),
+            optional_field(
+                &owner("ex", Value::Option(None)),
+                OWNER,
+                "ex",
+                &pressure_spec()
+            ),
             Ok(None)
         );
         let some = Value::Option(Some(Box::new(scalar(2.0e9, DimensionVector::PRESSURE))));
@@ -976,19 +1094,19 @@ mod tests {
             Ok("Inner")
         );
         assert_eq!(
-            required_structure(&data("HandBuilt", vec![]), OWNER, "coupon"),
-            Err(at("coupon", DecodeFailure::Missing))
+            required_structure(&data("HandBuilt", vec![]), OWNER, "coupon").err(),
+            Some(at("coupon", DecodeFailure::Missing))
         );
         assert_eq!(
-            required_structure(&owner("coupon", Value::Option(None)), OWNER, "coupon"),
-            Err(at("coupon", DecodeFailure::Missing))
+            required_structure(&owner("coupon", Value::Option(None)), OWNER, "coupon").err(),
+            Some(at("coupon", DecodeFailure::Missing))
         );
         assert_eq!(
-            required_structure(&owner("coupon", Value::Undef), OWNER, "coupon"),
-            Err(at("coupon", DecodeFailure::Unresolved))
+            required_structure(&owner("coupon", Value::Undef), OWNER, "coupon").err(),
+            Some(at("coupon", DecodeFailure::Unresolved))
         );
-        match required_structure(&owner("coupon", Value::Real(1.0)), OWNER, "coupon") {
-            Err(InputDecodeError {
+        match required_structure(&owner("coupon", Value::Real(1.0)), OWNER, "coupon").err() {
+            Some(InputDecodeError {
                 input: OWNER,
                 field: Some("coupon"),
                 failure: DecodeFailure::NotAStructure { .. },
@@ -1059,7 +1177,11 @@ mod tests {
             "infill_pattern",
         );
         assert_eq!(
-            required_variant(&owner("infill_pattern", Value::Undef), OWNER, "infill_pattern"),
+            required_variant(
+                &owner("infill_pattern", Value::Undef),
+                OWNER,
+                "infill_pattern"
+            ),
             Err(at("infill_pattern", DecodeFailure::Unresolved))
         );
         assert_eq!(
