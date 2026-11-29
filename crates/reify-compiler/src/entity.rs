@@ -1386,8 +1386,7 @@ pub(crate) fn compile_entity(
         },
         |trait_name| bound_trait_names.contains(trait_name),
     );
-    contracts.apply_calls(&mut scope);
-    contracts.apply_bounds(
+    contracts.apply(
         &mut scope,
         structure
             .type_params

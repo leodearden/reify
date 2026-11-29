@@ -73,6 +73,21 @@ impl TraitContracts {
         contracts
     }
 
+    /// Fill `scope` as [`Self::apply_calls`] and [`Self::apply_bounds`] do,
+    /// moving the contracts into it rather than copying them, for a scope
+    /// built with its own contracts.
+    pub(crate) fn apply(
+        mut self,
+        scope: &mut CompilationScope<'_>,
+        type_params: impl IntoIterator<Item = (String, Vec<String>)>,
+    ) {
+        fill_bounds(scope, type_params, |bound| self.member_types.remove(bound));
+        scope.trait_members.extend(self.members);
+        scope
+            .trait_assoc_fn_overloads
+            .extend(self.assoc_fn_overloads);
+    }
+
     /// Fill `scope`'s trait member index, for qualified access, and its
     /// instance assoc-fn dispatch candidates.
     pub fn apply_calls(&self, scope: &mut CompilationScope<'_>) {
@@ -97,16 +112,26 @@ impl TraitContracts {
         scope: &mut CompilationScope<'_>,
         type_params: impl IntoIterator<Item = (String, Vec<String>)>,
     ) {
-        for (name, bounds) in type_params {
-            for bound in &bounds {
-                if let Some(member_types) = self.member_types.get(bound) {
-                    scope
-                        .trait_member_types
-                        .insert(bound.clone(), member_types.clone());
-                }
+        fill_bounds(scope, type_params, |bound| {
+            self.member_types.get(bound).cloned()
+        });
+    }
+}
+
+/// Fill `scope`'s type-parameter bounds from `type_params`, and the member
+/// types `member_types` gives each bound trait, asked once per bound written.
+fn fill_bounds(
+    scope: &mut CompilationScope<'_>,
+    type_params: impl IntoIterator<Item = (String, Vec<String>)>,
+    mut member_types: impl FnMut(&str) -> Option<HashMap<String, Type>>,
+) {
+    for (name, bounds) in type_params {
+        for bound in &bounds {
+            if let Some(types) = member_types(bound) {
+                scope.trait_member_types.insert(bound.clone(), types);
             }
-            scope.type_param_bounds.insert(name, bounds);
         }
+        scope.type_param_bounds.insert(name, bounds);
     }
 }
 
