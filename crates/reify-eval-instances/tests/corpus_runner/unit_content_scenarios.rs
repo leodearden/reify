@@ -548,8 +548,7 @@ fn with_number_changed(text: &str, span: SourceSpan) -> Option<String> {
         .unwrap_or(number.len());
     let (at, digit) = number[..mantissa]
         .char_indices()
-        .filter(|(_, c)| c.is_ascii_digit())
-        .last()?;
+        .rfind(|(_, c)| c.is_ascii_digit())?;
     let changed = if digit == '9' {
         '8'
     } else {
