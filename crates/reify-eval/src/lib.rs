@@ -116,6 +116,7 @@ mod engine_viewport_attribution;
 mod unmeasured_attribution;
 mod geometry_ops;
 mod op_env;
+mod realized_world;
 mod sub_instance_scope;
 pub(crate) mod kernel_owner;
 pub(crate) mod volume_mesh_sources;
