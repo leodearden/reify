@@ -2,6 +2,7 @@
 //! into a snapshot and answers typed paths in this crate's own terms.
 
 mod answer;
+mod body_runs;
 mod core_calls;
 mod demand;
 mod load;
@@ -11,6 +12,7 @@ use reify_eval_core::Snapshot;
 use reify_eval_source::DefinitionList;
 
 pub use answer::{AnswerFailure, HostAnswer};
+pub use body_runs::BodyRuns;
 pub use demand::DemandError;
 
 use crate::member_kinds::MemberKinds;
@@ -56,6 +58,12 @@ impl Host {
             self.on_core
                 .snapshot(load::inputs(definitions, member_kinds, roots, settings)),
         )
+    }
+
+    /// How many bodies each kind has run on this host so far.
+    // G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
+    pub fn body_runs(&self) -> BodyRuns {
+        self.on_core.body_runs()
     }
 
     /// The answer at `path` of the program `loaded`.

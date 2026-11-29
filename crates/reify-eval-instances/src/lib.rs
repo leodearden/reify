@@ -23,5 +23,5 @@ mod written_arguments;
 
 pub use adapter::Unbuilt;
 pub use failure::InstanceFailure;
-pub use host::{AnswerFailure, DemandError, Host, HostAnswer, Loaded, Settings};
+pub use host::{AnswerFailure, BodyRuns, DemandError, Host, HostAnswer, Loaded, Settings};
 pub use member_kinds::MemberKinds;

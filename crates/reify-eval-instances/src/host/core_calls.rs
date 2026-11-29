@@ -7,20 +7,23 @@
 //! - `new`: a core built with every kind of this crate;
 //! - `snapshot`: the snapshot of the inputs given;
 //! - `answer`: the answer at one path, in a request of its own, run to idle
-//!   and ended.
+//!   and ended;
+//! - `body_runs`: the core's count of body runs of each kind `new`
+//!   registers, so far.
 //!
 //! The claim of determinism: the same snapshot answers the same path alike,
 //! whatever was asked before.
 
 use reify_eval_core::{
-    Answer, Budget, Builder, Core, Demand, Erased, Event, Failure, Input, InputKey, Outcome, Path,
-    Snapshot,
+    Answer, Budget, Builder, Core, Demand, Erased, Event, Failure, Input, InputKey, Kind, KindId,
+    Outcome, Path, Snapshot,
 };
 
 use crate::cell::CellKind;
 use crate::definition_table::DefinitionTableKind;
 use crate::failure::InstanceFailure;
 use crate::host::answer::{self, AnswerFailure, HostAnswer};
+use crate::host::body_runs::BodyRuns;
 use crate::instance::InstanceKind;
 use crate::member_table::MemberTableKind;
 use crate::unsupplied::UnsuppliedKind;
@@ -28,6 +31,15 @@ use crate::unsupplied::UnsuppliedKind;
 pub(crate) struct OnCore {
     core: Core,
 }
+
+/// The kind of each body `new` registers.
+const REGISTERED: [KindId; 5] = [
+    CellKind::ID,
+    DefinitionTableKind::ID,
+    InstanceKind::ID,
+    MemberTableKind::ID,
+    UnsuppliedKind::ID,
+];
 
 impl OnCore {
     pub(crate) fn new() -> Self {
@@ -45,6 +57,11 @@ impl OnCore {
 
     pub(crate) fn snapshot(&mut self, inputs: Vec<(InputKey, Input)>) -> Snapshot {
         self.core.snapshot(inputs)
+    }
+
+    pub(crate) fn body_runs(&self) -> BodyRuns {
+        let counters = self.core.counters();
+        BodyRuns::of(REGISTERED.map(|kind| (kind.0, counters.body_runs(kind))))
     }
 
     /// # Panics

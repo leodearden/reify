@@ -76,7 +76,7 @@ pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
 
 /// The rows about a path of the source as written, and a problem for each
 /// row this step cannot check. Compile rows are the compile step's.
-fn path_rows(entry: &LoadedEntry) -> (Vec<(&InstancePath, &Form)>, Vec<Problem>) {
+pub fn path_rows(entry: &LoadedEntry) -> (Vec<(&InstancePath, &Form)>, Vec<Problem>) {
     let problem = |what: String| Problem::new(&entry.id, what);
     let mut rows = Vec::new();
     let mut problems = Vec::new();
@@ -100,7 +100,7 @@ fn path_rows(entry: &LoadedEntry) -> (Vec<(&InstancePath, &Form)>, Vec<Problem>)
 }
 
 /// Each row's path, then its `same_as` path, each once, in row order.
-fn demanded<'e>(rows: &[(&'e InstancePath, &'e Form)]) -> Vec<&'e InstancePath> {
+pub fn demanded<'e>(rows: &[(&'e InstancePath, &'e Form)]) -> Vec<&'e InstancePath> {
     let mut paths = Vec::new();
     for (path, form) in rows {
         let same_as = match form {
@@ -117,7 +117,7 @@ fn demanded<'e>(rows: &[(&'e InstancePath, &'e Form)]) -> Vec<&'e InstancePath> 
 }
 
 /// The roots `paths` name, each once.
-fn roots(paths: &[&InstancePath]) -> Vec<DefinitionName> {
+pub fn roots(paths: &[&InstancePath]) -> Vec<DefinitionName> {
     let mut roots = Vec::new();
     for path in paths {
         if !roots.contains(path.root()) {
