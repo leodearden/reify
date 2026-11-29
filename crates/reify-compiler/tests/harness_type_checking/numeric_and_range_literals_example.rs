@@ -25,7 +25,7 @@ fn example_path() -> std::path::PathBuf {
 ///   (a) parse with zero errors, and
 ///   (b) compile under the stdlib prelude with zero Error-severity diagnostics.
 ///
-/// The bulk `all_examples_parse_and_compile_with_stdlib` test in
+/// The bulk `all_examples_parse_and_compile_strict` test in
 /// `examples_smoke.rs` also auto-discovers and exercises this file via its
 /// recursive walk of `examples/`.  The overlap is intentional and permanent:
 /// this focused gate provides a targeted, descriptive failure message scoped

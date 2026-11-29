@@ -1,5 +1,10 @@
 module probe_5318_unit_spacing
 
+import std.io
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // 5318 probe P11: identical to P7 (minimal top_deck replica — nested
 // fillet base, union of two patterns) but with unit-ful spacings.
 // 13 holes if the nested composition is innocent and units are the bug.

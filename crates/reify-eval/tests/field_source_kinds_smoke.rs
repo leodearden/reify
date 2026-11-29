@@ -27,7 +27,7 @@ fn example_path() -> std::path::PathBuf {
 /// Read `examples/fields/composed_stiffness.ri` and verify it parses without errors.
 ///
 /// Note: test #1 is intentionally a strict subset of test #2 (`composed_stiffness_compiles_with_stdlib`)
-/// and is also covered by `all_examples_parse_and_compile_with_stdlib`. It is kept as a separate
+/// and is also covered by `all_examples_parse_and_compile_strict`. It is kept as a separate
 /// fast-failing entry point consistent with the `m11_field_calculus.rs` convention: a parse-only
 /// failure surfaces immediately without running the compiler, making it unambiguous whether a
 /// regression is in the parser or downstream. See plan design decision #7.

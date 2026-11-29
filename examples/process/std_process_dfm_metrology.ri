@@ -25,7 +25,6 @@ import std.units
 // Used by the three overhang rules (Info / Warning / Error).
 // Boxes have a bottom face with 90° dip past horizontal → always exceeds 45°
 // threshold → DFM_OVERHANG fires at the rule's declared severity.
-
 structure def FDMPrinterA : Adding {
     param duration           : Time   = 60min
     param cost               : Money  = 5USD

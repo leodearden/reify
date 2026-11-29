@@ -192,11 +192,22 @@ reset_calls() {
     > "$CALLS_FILE"
 }
 
+# stamp_built_tree <lane_dir> <advancing_dir> [<rev>]
+# Writes <advancing_dir>/reify-verify-attempt.json naming <rev>^{tree} (default
+# HEAD) as the tree the target was built from, as a merge-role verify does.
+# Body shape: sidecar_body() in tests/infra/refresh_warm_base_harness.py.
+stamp_built_tree() {
+    local lane_dir="$1" advancing_dir="$2" rev="${3:-HEAD}"
+    printf '{"tree_oid":"%s","profiles":"debug release","timestamp":"2026-11-01T06:20:01Z"}\n' \
+        "$(git -C "$lane_dir" rev-parse "${rev}^{tree}")" > "$advancing_dir/reify-verify-attempt.json"
+}
+
 # mk_git_advancing <parent_dir> [<subdir>]
 # Creates a hermetic git worktree at <parent_dir>/lane with a committed tracked
 # placeholder (.placeholder) so `git status --porcelain --untracked-files=no` is
 # clean (empty).  Creates <parent_dir>/lane/<subdir> (default: advancing) as an
-# UNtracked subdirectory (like Cargo target/).  Prints the lane dir to stdout.
+# UNtracked subdirectory (like Cargo target/), stamped as built from HEAD's
+# tree (stamp_built_tree).  Prints the lane dir to stdout.
 #
 # Usage:
 #   LANE="$(mk_git_advancing "$MY_TMP")"
@@ -223,6 +234,7 @@ mk_git_advancing() {
         -c commit.gpgsign=false \
         commit -q --no-verify -m "fixture: hermetic advancing lane"
     mkdir -p "$lane_dir/$subdir"
+    stamp_built_tree "$lane_dir" "$lane_dir/$subdir"
     echo "$lane_dir"
 }
 
@@ -693,6 +705,7 @@ git -C "$G4_LANE" \
     -c commit.gpgsign=false \
     commit -q --no-verify -m "fixture: advance HEAD"
 G4_HEAD2="$(git -C "$G4_LANE" rev-parse HEAD)"
+stamp_built_tree "$G4_LANE" "$G4_ADV"
 echo "v2" > "$G4_ADV/file.txt"
 
 # Second refresh with HEAD2
@@ -866,6 +879,7 @@ LAND1_C1="$(git -C "$LAND1_LANE" rev-parse HEAD)"
 git -C "$LAND1_LANE" switch -q -c task/unlanded
 _commit_tracked_change "$LAND1_LANE" "fixture: committed but unlanded task work"
 LAND1_C2="$(git -C "$LAND1_LANE" rev-parse HEAD)"
+stamp_built_tree "$LAND1_LANE" "$LAND1_LANE/advancing"
 echo "content" > "$LAND1_LANE/advancing/file.txt"
 LAND1_BASE="$LAND1_TMP/base"
 

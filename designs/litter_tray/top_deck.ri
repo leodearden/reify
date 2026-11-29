@@ -1,5 +1,10 @@
 module top_deck
 
+import std.io
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // Two-deck cat litter tray — TOP DECK (sieve tray), v2 (round 3, 2026-09-03).
 //
 // Function: holds the fresh compressed-wood pellets (Ø6mm). Cats use it;

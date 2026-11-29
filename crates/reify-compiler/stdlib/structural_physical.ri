@@ -29,7 +29,7 @@ import std.si_units
 //     slot (Material is a struct now; the prior `MaterialSpec` trait edge has
 //     been removed — see materials_mechanical.ri §Trait Resolution Policy
 //     and SIR-α / task 3540 for the migration to struct-slot composition).
-//   - `let mass = volume(geometry) * material.density` — computed via the
+//   - `pub let mass = volume(geometry) * material.density` — computed via the
 //     PRD §1 frozen geometry-query family (Phase 1 typecheck-only; eval-time
 //     dispatch arrives in Phase 6 / GHR-ζ, currently produces `Value::Undef`).
 //   - `let centroid = centroid(geometry)` — same status as `mass`.
@@ -55,7 +55,7 @@ import std.si_units
 trait Physical {
     param geometry : Solid
     param material : Material
-    let mass = volume(geometry) * material.density
+    pub let mass = volume(geometry) * material.density
     let centroid = centroid(geometry)
     constraint material.density > 0kg/m^3
 }

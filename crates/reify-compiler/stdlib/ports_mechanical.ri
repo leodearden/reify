@@ -75,7 +75,7 @@ structure def ThreadSpec {
 
     let minor_diameter = nominal_diameter - pitch * 1.0825
     let pitch_diameter = nominal_diameter - pitch * 0.6495
-    let tap_drill = nominal_diameter - pitch
+    pub let tap_drill = nominal_diameter - pitch
     let clearance_hole = nominal_diameter + pitch * 0.5
 }
 

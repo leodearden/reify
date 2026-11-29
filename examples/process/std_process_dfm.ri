@@ -35,7 +35,7 @@ import std.units
 //   - Process base params: duration (Time) and cost (Money).
 //   - Category capability params (the DFM evaluation surface from task β).
 // Pattern mirrors examples/stdlib/process.ri (MilledPart : Subtracting).
-
+//
 // Material-removal: CNC aluminium milling.
 structure def MilledAluminium : Subtracting {
     param duration          : Time   = 45min

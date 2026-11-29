@@ -22,19 +22,32 @@
 #        scripts/warm-lane-preflight.sh --mount <mount> \
 #          --base-dir <mount>/base/target --invocation "$INVOCATION"
 #
-# Fail-closed ordering: validate _merge-verify worktree → cold-build →
-# assert target/ non-empty → refresh-warm-base → warm-lane-preflight.
+# Fail-closed ordering: validate _merge-verify worktree → require a build stamp
+# on a prior build, or refresh's acceptance of HEAD's tree for a cold one →
+# cold-build → assert target/ non-empty → stamp a cold build →
+# refresh-warm-base → warm-lane-preflight.
 # The script's exit status is the preflight result.  A base is NEVER seeded
 # from a failed or empty build.
 #
-# Stale build stamp: a <merge-verify>/target left by an earlier merge verify keeps
-# that verify's reify-verify-attempt.json.  When it names another tree,
-# refresh-warm-base.sh's inv.9 built-tree guard (added by #9765) refuses Step 2,
-# because a cold `cargo build --release` neither rewrites the stamp nor rebuilds the
-# debug artifacts it describes.  So look for that file BEFORE the multi-hour Step 1.
-# Remedies: run the merge gate in <merge-verify> (command: see --help, Prerequisites),
-# which re-stamps it; or, for a genuinely cold seed, remove <merge-verify>/target.
-# Block H of tests/infra/test_seed_warm_base_initial.sh is the executable spec.
+# Build stamp: refresh-warm-base.sh's inv.9 built-tree guard (added by #9765)
+# refuses Step 2 unless <merge-verify>/target/reify-verify-attempt.json exists and
+# names the tree the target was built from.
+#   - Cold seed: a target/ absent or empty before Step 1 holds only what Step 1
+#     builds from HEAD, so when the build leaves no stamp the seed writes one
+#     naming HEAD's tree (profiles "": the build command is arbitrary).  Before
+#     the build, `refresh-warm-base.sh --check-build-tree` must accept HEAD's
+#     tree; a built-at pin outliving the target/ it described names another
+#     tree, and the seed refuses rather than build what Step 2 would refuse.
+#   - Prior build: a target/ left by an earlier merge verify keeps that verify's
+#     stamp, which a cold `cargo build --release` neither rewrites nor matches (it
+#     does not rebuild the debug artifacts the stamp describes); when it names
+#     another tree, refresh refuses Step 2.  With no stamp at all the seed refuses
+#     before the multi-hour Step 1, since refresh certainly would after it.
+# Remedies for a prior build: run the merge gate in <merge-verify> (command: see
+# --help, Prerequisites), which re-stamps it; or, for a genuinely cold seed,
+# remove <merge-verify>/target.  A cold seed refused for a stale pin takes the
+# remedy refresh names.  Blocks H, I, J and L of
+# tests/infra/test_seed_warm_base_initial.sh are the executable spec.
 #
 # Options:
 #   --mount DIR         Warm-lane mount point
@@ -50,7 +63,10 @@
 #   --landed-commit SHA Assert advancing HEAD == SHA AND that SHA has landed (is an
 #                       ancestor of refs/heads/main) (passed to refresh-warm-base.sh
 #                       inv.9 provenance guard; default: HEAD of the --merge-verify
-#                       worktree (git -C <merge-verify> rev-parse HEAD))
+#                       worktree (git -C <merge-verify> rev-parse HEAD)).  It binds
+#                       refresh's anti-WIP checks only: the gen is stamped with the
+#                       built-at commit refresh resolves from dark-factory's on-disk
+#                       pin, else SHA
 #   --rustflags VALUE   RUSTFLAGS stamp for the base (default: ${RUSTFLAGS:-})
 #   --invocation FP     Invocation fingerprint stamp (default: '')
 #   -h, --help          Print this message and exit.
@@ -121,7 +137,10 @@ Usage: $(basename "$0") [OPTIONS]
     --landed-commit SHA Assert advancing HEAD == SHA AND that SHA has landed
                         (is an ancestor of refs/heads/main)
                         (default: HEAD of the --merge-verify worktree:
-                         git -C <merge-verify> rev-parse HEAD)
+                         git -C <merge-verify> rev-parse HEAD). It binds refresh's
+                        anti-WIP checks only: the gen is stamped with the built-at
+                        commit refresh-warm-base.sh resolves from dark-factory's
+                        on-disk pin, else SHA
     --rustflags VALUE   RUSTFLAGS stamp (default: \${RUSTFLAGS:-})
     --invocation FP     Invocation fingerprint stamp (default: '')
     -h, --help          Print this message and exit.
@@ -133,9 +152,14 @@ Usage: $(basename "$0") [OPTIONS]
     - XFS mount at <mount> with reflink support (provision-warm-lane-fs.sh)
     - _merge-verify worktree on XFS (relocate-worktrees-to-warm-lane.sh)
     - _merge-verify must be a clean git worktree at a commit already on refs/heads/main
-    - <merge-verify>/target/reify-verify-attempt.json, if present, must name the landed
-      commit's tree, because Step 2 refuses a build stamped for another tree: remove
-      <merge-verify>/target for a cold seed, or re-stamp it with the merge gate
+    - <merge-verify>/target is absent or empty (a cold seed, whose build the seed
+      stamps with HEAD's tree when the build writes no reify-verify-attempt.json,
+      refused before the build when refresh-warm-base.sh --check-build-tree
+      rejects HEAD's tree, as it does against a stale built-at pin),
+      or it carries a reify-verify-attempt.json naming the built-at commit's tree
+      (see --landed-commit), because Step 2 refuses an unstamped build or one
+      stamped for another tree: remove <merge-verify>/target for a cold seed, or
+      re-stamp it with the merge gate
       (DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all)
 EOF
 }
@@ -248,6 +272,40 @@ fi
 rm -rf "$_probe_dir" 2>/dev/null || true
 ok "Pre-check: mount and reflink OK."
 
+# ── Step 0c: cold seed, or a prior build that carries its build stamp ─────────
+# Header "Build stamp": an absent or empty target/ is a cold seed whose build this
+# script stamps after Step 1; a cold seed whose HEAD tree refresh would refuse,
+# and a prior build with no stamp, are refused here, before the multi-hour
+# build, as refresh would refuse them after.
+_SIDECAR="$MERGE_VERIFY/target/reify-verify-attempt.json"
+_COLD_SEED=0
+_COLD_TREE=""
+if [ -z "$(ls -A "$MERGE_VERIFY/target" 2>/dev/null)" ]; then
+    _COLD_SEED=1
+    if ! _COLD_TREE="$(git -C "$MERGE_VERIFY" rev-parse --verify --quiet HEAD:)"; then
+        err "Cold seed: HEAD of the _merge-verify worktree does not resolve to a tree: $MERGE_VERIFY"
+        exit 1
+    fi
+    info "Cold seed: $MERGE_VERIFY/target is absent or empty; Step 1 builds tree $_COLD_TREE."
+    # Step 2's anti-WIP check passes only for --landed-commit == HEAD, so the
+    # question is asked at HEAD.
+    if ! "$_SCRIPT_DIR/refresh-warm-base.sh" --check-build-tree "$_COLD_TREE" \
+            --landed-commit "$(git -C "$MERGE_VERIFY" rev-parse HEAD)" "$MERGE_VERIFY/target"; then
+        err "Cold seed refused before the cold build: Step 2's refresh-warm-base.sh would refuse"
+        err "the tree Step 1 builds ($_COLD_TREE), for the reason it gives above."
+        exit 1
+    fi
+elif [ ! -e "$_SIDECAR" ]; then
+    err "$MERGE_VERIFY/target holds a prior build but no build-provenance sidecar: $_SIDECAR"
+    err "Step 2's refresh-warm-base.sh refuses a target with no sidecar (inv.9), so the base"
+    err "cannot be seeded from this build; refusing before the cold build."
+    err "For a genuinely cold seed (no merge verify in flight), remove it and re-run this script:"
+    err "    rm -rf \"$MERGE_VERIFY/target\""
+    err "or re-stamp it by running the merge gate in $MERGE_VERIFY:"
+    err "    DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all"
+    exit 1
+fi
+
 # ── Step 1: cold-build the _merge-verify target/ ──────────────────────────────
 info "Step 1: cold-building _merge-verify target/ (cmd: $BUILD_CMD; RUSTFLAGS=${RUSTFLAGS:-<empty>}) ..."
 if ! (cd "$MERGE_VERIFY" && "$_SCRIPT_DIR/canon_run.py" exec -- bash -c "$BUILD_CMD"); then
@@ -267,11 +325,21 @@ if [ ! -d "$MERGE_VERIFY/target" ] || [ -z "$(ls -A "$MERGE_VERIFY/target" 2>/de
 fi
 ok "target/ non-empty — advancing source ready."
 
+# Stamp a cold build (Step 0c) unless the build stamped itself. After the
+# non-empty assertion, so the stamp can never make an empty build look built.
+if [ "$_COLD_SEED" = "1" ] && [ ! -e "$_SIDECAR" ]; then
+    printf '{"tree_oid":"%s","profiles":"","timestamp":"%s"}\n' \
+        "$_COLD_TREE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$_SIDECAR"
+    ok "Stamped the cold build as built from tree $_COLD_TREE: $_SIDECAR"
+fi
+
 # ── Step 2: initialize the gen-dir base via refresh-warm-base.sh ──────────────
 # Ensure <mount>/base (parent of base-dir) exists so refresh can resolve it.
 mkdir -p "$(dirname "$BASE_DIR")"
 
 # Resolve landed commit: --landed-commit flag takes precedence; else use worktree HEAD.
+# It feeds refresh's anti-WIP checks; refresh resolves the built-at commit it
+# stamps the gen with (dark-factory's on-disk pin, else this commit).
 if [ -z "$LANDED_COMMIT" ]; then
     LANDED_COMMIT="$(git -C "$MERGE_VERIFY" rev-parse HEAD)"
 fi
@@ -290,9 +358,10 @@ _refresh_rc=0
 if [ "$_refresh_rc" -ne 0 ]; then
     err "Step 2 refused: refresh-warm-base.sh exited $_refresh_rc."
     err "See its message above for the state of the base."
-    # The remedy deletes the cold build, so name it only when refresh's built-tree guard
-    # can have refused (a build stamp exists); the tree comparison stays in refresh.
-    if [ -e "$MERGE_VERIFY/target/reify-verify-attempt.json" ]; then
+    # The remedy deletes target/, which can cure a refusal only when target/ held a
+    # prior build before Step 1 (Step 0c); this script's own cold build is never
+    # offered for deletion. The tree comparison stays in refresh.
+    if [ "$_COLD_SEED" = "0" ]; then
         err "If the refusal above is a built-tree mismatch, $MERGE_VERIFY/target still holds a"
         err "prior merge verify's stamped build: Step 1's build does not replace that stamp or"
         err "the debug artifacts it describes."

@@ -1,5 +1,10 @@
 module sieve_coupon
 
+import std.io
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // Fit-test print coupon #1: the top deck's hex sieve field on a 60 x 60 x 5
 // plate. Print at hole_d = 2.8 / 3.0 / 3.2 and pick the diameter that lets
 // sawdust through while holding the O6 pellets (PETG shrinkage closes holes).

@@ -1,4 +1,6 @@
-//! The source a design created by New… starts with (task 9730).
+//! The source a design created by New… starts with (task 9730). It imports
+//! std.prelude as a UI default, not a language mode
+//! (docs/prds/v0_6/stdlib-namespace.md D-4).
 
 use reify_core::ModulePath;
 
@@ -21,16 +23,21 @@ structure def Flange {
 }
 ";
 
+/// The import that makes std.prelude's curated core visible to what the user
+/// writes next.
+const PRELUDE_IMPORT: &str = "import std.prelude";
+
 /// The starter source for a new `<stem>.ri`, opened by `module <stem>` when the
 /// parser accepts that declaration for a file of that stem. A stem it does not
-/// accept gets the body alone, which costs only a `W_MODULE_DECL_MISSING`
-/// warning where a bad module line would be an error.
+/// accept gets no module line, which costs only a `W_MODULE_DECL_MISSING`
+/// warning where a bad module line would be an error. Either way the body
+/// follows `import std.prelude` (stdlib-namespace D-4).
 pub fn new_file_template(stem: &str) -> String {
-    let declared = format!("module {stem}\n\n{STARTER_BODY}");
+    let declared = format!("module {stem}\n\n{PRELUDE_IMPORT}\n\n{STARTER_BODY}");
     if declares_cleanly(&declared, stem) {
         declared
     } else {
-        STARTER_BODY.to_string()
+        format!("{PRELUDE_IMPORT}\n\n{STARTER_BODY}")
     }
 }
 

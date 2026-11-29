@@ -21,6 +21,9 @@ seed_warm_lane_harness.py reuses it for the members that run the real seed
 scripts.
 LANES: init_lane() and commit() make a git repository on main under an env
 with no GIT_* variables and a fixed test identity.
+SIDECAR: sidecar_body() is the shape of verify.sh's merge-role attempt-0 stamp,
+target/SIDECAR, which the refresh's provenance guard reads; stamp_built_tree()
+writes it into an advancing target for the tree a lane commit holds.
 """
 
 import os
@@ -38,6 +41,7 @@ REAL_SIBLING_SOURCES = {
     "tree-sitter-freshness.sh": ("lib.sh", "lib_portable.sh"),
 }
 NO_OP_SIBLING = "#!/bin/sh\nexit 0\n"
+SIDECAR = "reify-verify-attempt.json"
 
 
 def env_without(*prefixes):
@@ -104,3 +108,19 @@ def commit(lane, *args):
     git(lane, "-c", "user.email=warm-lane-test@localhost", "-c", "user.name=Warm Lane Test",
         "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", *args)
     return git(lane, "rev-parse", "HEAD")
+
+
+def sidecar_body(tree_oid):
+    """The shape of verify.sh's attempt-0 stamp; test_refresh_warm_base_built_tree.py
+    WriterParity runs the writer itself."""
+    return (f'{{"tree_oid":"{tree_oid}","profiles":"debug release",'
+            f'"timestamp":"2026-11-01T06:20:01Z"}}\n')
+
+
+def stamp_built_tree(lane, target, rev="HEAD"):
+    """Stamp `target` as built from the tree `rev` holds in `lane`; returns that
+    tree's oid."""
+    tree_oid = git(lane, "rev-parse", f"{rev}^{{tree}}")
+    Path(target).mkdir(parents=True, exist_ok=True)
+    (Path(target) / SIDECAR).write_text(sidecar_body(tree_oid))
+    return tree_oid

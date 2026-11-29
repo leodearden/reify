@@ -20,6 +20,11 @@
 //   - All three prisms share corner-cylinder centres: offsetting a rounded
 //     rect inward by d shrinks its corner radius by d but keeps the centres.
 
+import std.io
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 structure def BottomDeck : Rigid {
     // ── Overall envelope ────────────────────────────────────────────────
     param outer_length  : Length = 480mm   // X — split into two prints
