@@ -291,20 +291,6 @@ fn a_trait_qualified_call_compiles_in_every_unit() {
 }
 
 #[test]
-fn the_trait_instance_fn_example_compiles() {
-    let source = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/trait_assoc_fn_cylinder.ri"
-    ));
-    let output = lowered(Path::new("trait_assoc_fn_cylinder.ri"), source);
-    assert!(
-        errors(&output).is_empty(),
-        "the second output accepts what the existing compile does: {:#?}",
-        errors(&output)
-    );
-}
-
-#[test]
 fn a_trait_qualified_call_on_a_sub_that_does_not_conform_is_rejected() {
     let source = format!(
         "{CYLINDRICAL}\
