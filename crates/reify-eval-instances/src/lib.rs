@@ -21,7 +21,6 @@ mod unit_key;
 mod unsupplied;
 mod written_arguments;
 
-pub use adapter::Unbuilt;
-pub use failure::InstanceFailure;
+pub use failure::{InstanceFailure, Unbuilt};
 pub use host::{AnswerFailure, BodyRuns, DemandError, Host, HostAnswer, Loaded, Settings};
 pub use member_kinds::MemberKinds;

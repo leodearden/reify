@@ -20,13 +20,12 @@ use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, Kind, KindId, Produced, Ref, Step};
 use reify_eval_source::{ArgumentScope, DeclaredType, Member, MemberTable};
 
-use crate::adapter::Unbuilt;
 use crate::content::content_of;
 use crate::core_seam;
 use crate::declarations::{
     self, ARGUMENTS, AT_ROOT, AtRoot, CellSource, DEFINITION, Instantiation, MEMBER_KINDS, TABLE,
 };
-use crate::failure::InstanceFailure;
+use crate::failure::{InstanceFailure, Unbuilt};
 use crate::kind_ids;
 use crate::member_kinds::MemberKinds;
 use crate::step_map;

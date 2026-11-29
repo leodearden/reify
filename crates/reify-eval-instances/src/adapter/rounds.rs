@@ -22,9 +22,10 @@ use reify_ir::{CompiledExpr, Value, ValueMap};
 
 use super::reader::Reader;
 use super::state_tests::{DeterminedReads, rewritten};
-use super::unbuilt::{Unbuilt, census};
+use super::unbuilt::census;
 use crate::cell_result::CellResult;
 use crate::core_seam::Answered;
+use crate::failure::Unbuilt;
 
 pub(crate) struct Rounds<'u> {
     unit: &'u Unit,
@@ -148,9 +149,9 @@ mod tests {
     use reify_ir::Value;
 
     use super::{Next, Rounds};
-    use crate::adapter::unbuilt::Unbuilt;
     use crate::core_seam::Answered;
     use crate::declarations::{INSTANCE, WRITER};
+    use crate::failure::Unbuilt;
     use crate::test_support::{argument_unit, compiled, member_step, member_unit};
 
     /// The core ref of a read rooted at `binding`, through members `steps`.

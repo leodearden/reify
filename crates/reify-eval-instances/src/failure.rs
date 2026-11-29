@@ -10,7 +10,6 @@
 use reify_eval_core::Hash128;
 use reify_eval_source::MemberKind;
 
-use crate::adapter::Unbuilt;
 use crate::content::content_of;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -34,4 +33,41 @@ impl InstanceFailure {
     pub(crate) fn content(&self) -> Hash128 {
         content_of(self)
     }
+}
+
+/// What a cell's unit may ask that no kind of this crate evaluates yet,
+/// each with the leaf that builds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unbuilt {
+    /// A constructor call, which makes an instance (#10651).
+    MakingAnInstance,
+    /// A call of a function written in source, the standard library's
+    /// included (#10651).
+    UserFunction,
+    /// `undetermined`, `constrained` or `partially_determined` (#10661).
+    StateTest,
+    /// A selector, or a node typed geometry, feature or selector (#10611).
+    SelectorOrGeometry,
+    /// A purpose's reflective query on its subject (#10657).
+    PurposeReflection,
+    /// A reflective list of cells (#10650).
+    ReflectiveList,
+    /// A meta access, which the evaluator cannot answer without the meta
+    /// blocks no cell is given.
+    MetaAccess,
+    /// `present(..)` (#10647).
+    Presence,
+    /// `children`, `members` or `descendants` (#10650).
+    StructuralQuery,
+    /// An instance read as a value (#10650).
+    InstanceAsValue,
+    /// A read through a binder or a value (#10652).
+    ReadThroughBinder,
+    /// A path step other than a member, such as an element (#10649).
+    ElementStep,
+    /// The unknown an `auto` argument stands for (#10655, #10656).
+    ArgumentUnknown,
+    /// An argument the second output built no unit for: one in braces that
+    /// also declare a `let`, or whose names no one scope binds (#10653).
+    ArgumentWithNoUnit,
 }

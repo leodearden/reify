@@ -1,6 +1,6 @@
-//! What a cell's unit may ask that no kind of this crate evaluates yet,
-//! each with the leaf that builds it. A cell that asks one answers this
-//! crate's failure under `no-kind-supplied`, naming it: never a default.
+//! Finding what a cell's unit asks that no kind of this crate evaluates
+//! yet (`Unbuilt`). A cell that asks one answers this crate's failure under
+//! `no-kind-supplied`, naming it: never a default.
 //!
 //! Forms of the tree are found by one census before the first round: the
 //! evaluator has no hook for them, and some panic without engine context.
@@ -13,40 +13,7 @@ use std::ops::ControlFlow;
 use reify_core::Type;
 use reify_ir::{CompiledExpr, CompiledExprKind, DeterminacyPredicateKind};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Unbuilt {
-    /// A constructor call, which makes an instance (#10651).
-    MakingAnInstance,
-    /// A call of a function written in source, the standard library's
-    /// included (#10651).
-    UserFunction,
-    /// `undetermined`, `constrained` or `partially_determined` (#10661).
-    StateTest,
-    /// A selector, or a node typed geometry, feature or selector (#10611).
-    SelectorOrGeometry,
-    /// A purpose's reflective query on its subject (#10657).
-    PurposeReflection,
-    /// A reflective list of cells (#10650).
-    ReflectiveList,
-    /// A meta access, which the evaluator cannot answer without the meta
-    /// blocks no cell is given.
-    MetaAccess,
-    /// `present(..)` (#10647).
-    Presence,
-    /// `children`, `members` or `descendants` (#10650).
-    StructuralQuery,
-    /// An instance read as a value (#10650).
-    InstanceAsValue,
-    /// A read through a binder or a value (#10652).
-    ReadThroughBinder,
-    /// A path step other than a member, such as an element (#10649).
-    ElementStep,
-    /// The unknown an `auto` argument stands for (#10655, #10656).
-    ArgumentUnknown,
-    /// An argument the second output built no unit for: one in braces that
-    /// also declare a `let`, or whose names no one scope binds (#10653).
-    ArgumentWithNoUnit,
-}
+use crate::failure::Unbuilt;
 
 /// The first form of `tree`, in pre-order, that no kind evaluates yet.
 pub(crate) fn census(tree: &CompiledExpr) -> Option<Unbuilt> {
@@ -112,7 +79,8 @@ fn unbuilt_form(node: &CompiledExpr) -> Option<Unbuilt> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Unbuilt, census};
+    use super::census;
+    use crate::failure::Unbuilt;
     use crate::test_support::{compiled, member_unit};
 
     const SOURCE: &str = "structure def Plate { param t : Length = 1mm }\n\

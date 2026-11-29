@@ -17,8 +17,8 @@ use reify_expr::{CellRead, PendingReader};
 use reify_ir::Value;
 
 use super::state_tests::DeterminedReads;
-use super::unbuilt::Unbuilt;
 use crate::declarations::{INSTANCE, WRITER};
+use crate::failure::Unbuilt;
 use crate::step_map;
 
 pub(super) struct Reader<'r> {
