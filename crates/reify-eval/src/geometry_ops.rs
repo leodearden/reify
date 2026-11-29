@@ -13,8 +13,9 @@ use reify_ir::{
 };
 use reify_solver_elastic::DEGENERATE_RING_AREA_TOLERANCE;
 
-use crate::op_env::{MetaMap, OpEnv};
 use crate::kernel_owner::resolve_owning_kernel_name;
+use crate::op_env::{MetaMap, OpEnv};
+use crate::realized_world::{CapabilityRoute, first_leaf_target, route_capability};
 
 pub(crate) mod symbolic_cell_mint;
 
@@ -34,116 +35,6 @@ pub(crate) const DEGENERATE_LENGTH_M: f64 = 1e-12;
 /// well-defined revolved solid. Boundary semantics are pinned by
 /// `build_revolve_angle_*_threshold_*` tests.
 pub(crate) const DEGENERATE_ANGLE_RAD: f64 = 1e-12;
-
-/// Routing outcome returned by [`gate_query_capability`].
-///
-/// Maps directly to the downstream dispatcher choice:
-/// - `Occt` → invoke the OCCT BRep kernel
-/// - `Manifold` → invoke the Manifold Mesh kernel
-/// - `Unsupported` → fail closed; the caller maps this to `None` so the cell
-///   retains `Value::Undef` (the existing fall-through-is-preservation
-///   contract invariant).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // used in #[cfg(test)] and by downstream dispatcher tasks (KGQ-ο/π/ρ)
-pub(crate) enum CapabilityRoute {
-    /// Route to the OCCT BRep kernel.
-    Occt,
-    /// Route to the Manifold Mesh kernel.
-    Manifold,
-    /// Query is unsupported for this repr; fail closed.
-    ///
-    /// The gate has already pushed a `Diagnostic::error` carrying
-    /// [`reify_types::DiagnosticCode::QueryNotSupportedOnRepr`] onto the
-    /// diagnostics vec.
-    Unsupported,
-}
-
-/// Capability-gating decision + diagnostic helper (PRD §5.4).
-///
-/// Maps `(produced_repr, query.capability_kind())` to a [`CapabilityRoute`]:
-///
-/// | repr          | capability    | route       | diagnostic |
-/// |---------------|---------------|-------------|------------|
-/// | BRep          | BRepOnly      | Occt        | —          |
-/// | BRep          | BRepAndMesh   | Occt        | —          |
-/// | BRep          | MeshOnly      | Unsupported | Error      |
-/// | Mesh          | MeshOnly      | Manifold    | —          |
-/// | Mesh          | BRepAndMesh   | Manifold    | —          |
-/// | Mesh          | BRepOnly      | Unsupported | Error      |
-/// | Sdf/Voxel/VolumeMesh | any    | Unsupported | Error      |
-///
-/// # Fail-closed contract
-///
-/// Every `Unsupported` branch pushes exactly one
-/// `Diagnostic::error(...).with_code(DiagnosticCode::QueryNotSupportedOnRepr)`
-/// onto `diagnostics`, then returns `Unsupported`. The caller must map
-/// `Unsupported` → `None` → `Value::Undef` (the existing fall-through-
-/// is-preservation contract). This function never panics.
-///
-/// # Message text
-///
-/// The 'requires' clause is derived from the query's capability kind:
-/// - `BRepOnly` → `'<name>' requires BRep representation; this geometry is realized as <repr>`
-/// - `MeshOnly` → `'<name>' requires Mesh representation; this geometry is realized as <repr>`
-/// - `BRepAndMesh` → `'<name>' requires BRep or Mesh representation; this geometry is realized as <repr>`
-///
-/// `query_display_name` is the user-written `.ri` helper name (e.g.
-/// `"curvature"`, `"edge_length"`) — thread it like existing `&function.name`
-/// callers. `produced_repr` is rendered via `{:?}` (`"Mesh"`, `"BRep"`, …).
-///
-/// # Exhaustiveness
-///
-/// The inner `match produced_repr` covers all five [`reify_types::ReprKind`]
-/// variants explicitly (no `_` wildcard) so a future repr addition is a
-/// compile error at this site.
-/// Core `(QueryCapability, ReprKind)` → `CapabilityRoute` decision + diagnostic
-/// push (task #4812, P0β refactor).
-///
-/// Shared by the geometry-query path ([`gate_query_capability`]) and the new
-/// region-selector path (`resolve_selector_to_list`).  Pushes exactly one
-/// `Diagnostic::error(...).with_code(QueryNotSupportedOnRepr)` on
-/// `Unsupported`; the caller maps `Unsupported` → `Value::Undef`.
-#[allow(dead_code)] // used by gate_query_capability + region path; KGQ-ο/π/ρ will use directly
-pub(crate) fn route_capability(
-    capability: reify_ir::QueryCapability,
-    produced_repr: reify_ir::ReprKind,
-    query_display_name: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> CapabilityRoute {
-    use reify_core::DiagnosticCode;
-    use reify_ir::{QueryCapability, ReprKind};
-
-    let requires_clause = match capability {
-        QueryCapability::BRepOnly => "requires BRep representation",
-        QueryCapability::MeshOnly => "requires Mesh representation",
-        QueryCapability::BRepAndMesh => "requires BRep or Mesh representation",
-    };
-
-    let unsupported = |diagnostics: &mut Vec<Diagnostic>| {
-        diagnostics.push(
-            Diagnostic::error(format!(
-                "'{query_display_name}' {requires_clause}; \
-                 this geometry is realized as {produced_repr:?}"
-            ))
-            .with_code(DiagnosticCode::QueryNotSupportedOnRepr),
-        );
-        CapabilityRoute::Unsupported
-    };
-
-    match produced_repr {
-        ReprKind::BRep => match capability {
-            QueryCapability::BRepOnly | QueryCapability::BRepAndMesh => CapabilityRoute::Occt,
-            QueryCapability::MeshOnly => unsupported(diagnostics),
-        },
-        ReprKind::Mesh => match capability {
-            QueryCapability::MeshOnly | QueryCapability::BRepAndMesh => CapabilityRoute::Manifold,
-            QueryCapability::BRepOnly => unsupported(diagnostics),
-        },
-        ReprKind::Sdf => unsupported(diagnostics),
-        ReprKind::Voxel => unsupported(diagnostics),
-        ReprKind::VolumeMesh => unsupported(diagnostics),
-    }
-}
 
 #[allow(dead_code)]
 // G-allow: no production caller yet (unit tests in geometry_ops/tests.rs only; the region path calls route_capability directly); wiring it into try_eval_geometry_query per PRD §5.4, or deleting it, is owned by #8192
@@ -5471,8 +5362,8 @@ pub(crate) fn project_handle_to_feature(
 
     let Some((realization_ref, handle_id)) = resolved else {
         // Fail-closed (OQ#2): the argument did not resolve to a realized
-        // `Value::GeometryHandle`. Mirrors `route_capability`'s construction
-        // (geometry_ops.rs:118-127), reusing P0 β's code rather than adding a
+        // `Value::GeometryHandle`. Mirrors the diagnostic construction in
+        // `realized_world::route_capability`, reusing P0 β's code rather than adding a
         // dedicated variant. The caller maps `None` → the cell's compiled
         // default `Value::Undef`.
         diagnostics.push(
@@ -7510,16 +7401,11 @@ pub(crate) fn try_eval_resolve_selector(
             )? {
                 reify_ir::Value::List(elems) => {
                     let idx = resolve_index_usize(index, values)?;
-                    match elems.get(idx) {
-                        Some(v) => Some(v.clone()),
-                        None => {
-                            diagnostics.push(Diagnostic::warning(format!(
-                                "selector index {idx} out of bounds (len {}); cell left at Undef",
-                                elems.len()
-                            )));
-                            Some(reify_ir::Value::Undef)
-                        }
-                    }
+                    Some(crate::realized_world::index_selected_element(
+                        elems,
+                        idx,
+                        diagnostics,
+                    ))
                 }
                 // resolve_selector_to_list downgraded to Undef (kernel error) —
                 // propagate so the cell is visibly degraded rather than skipped.
@@ -7556,25 +7442,6 @@ pub(crate) fn try_eval_resolve_selector(
                 // owned by the pure eval_expr path — skip.
                 _ => return None,
             };
-            // Shared helper: unwrap a 1-element list, or push a Warning and return
-            // Undef for any other cardinality. Extracted to avoid duplicating the
-            // cardinality contract and warning message across the selector-value path
-            // and the relational-selector fallback below — a single edit point for
-            // future changes to either (#4873 amendment).
-            let unwrap_single_list =
-                |mut elems: Vec<reify_ir::Value>,
-                 diags: &mut Vec<Diagnostic>|
-                 -> Option<reify_ir::Value> {
-                    if elems.len() == 1 {
-                        Some(elems.remove(0))
-                    } else {
-                        diags.push(Diagnostic::warning(format!(
-                            "single(...) expected exactly 1 element, got {}; cell left at Undef",
-                            elems.len()
-                        )));
-                        Some(reify_ir::Value::Undef)
-                    }
-                };
             match resolve_selector_to_list(
                 selector_expr,
                 named_steps,
@@ -7584,7 +7451,9 @@ pub(crate) fn try_eval_resolve_selector(
                 realized_reprs,
                 diagnostics,
             ) {
-                Some(reify_ir::Value::List(elems)) => unwrap_single_list(elems, diagnostics),
+                Some(reify_ir::Value::List(elems)) => Some(
+                    crate::realized_world::unwrap_single_list(elems, diagnostics),
+                ),
                 // resolve_selector_to_list downgraded to Undef (kernel error) —
                 // propagate so the cell is visibly degraded rather than skipped.
                 Some(other) => Some(other),
@@ -7602,7 +7471,9 @@ pub(crate) fn try_eval_resolve_selector(
                     kernel,
                     diagnostics,
                 ) {
-                    Some(reify_ir::Value::List(elems)) => unwrap_single_list(elems, diagnostics),
+                    Some(reify_ir::Value::List(elems)) => Some(
+                        crate::realized_world::unwrap_single_list(elems, diagnostics),
+                    ),
                     // Topology selector resolved to a non-List value or None —
                     // propagate unchanged (non-List) or fall through to pure eval (None).
                     other => other,
@@ -7618,9 +7489,9 @@ pub(crate) fn try_eval_resolve_selector(
 /// [`DatumMember`]. LOCKSTEP with the compiler typing table
 /// (`datum_projection.rs` `Type::Geometry`/`Selector` arm) — these are exactly
 /// the members `datum_projection_result_type` resolves for a feature receiver.
-/// Used to gate [`try_eval_feature_datum_projection`] so it only intercepts
-/// feature→datum projection `MethodCall`s, leaving β's pure datum→datum
-/// projections (and any other method call) to the pure eval path.
+/// Used by [`is_feature_datum_projection_call`] to recognise feature→datum
+/// projection `MethodCall`s, leaving β's pure datum→datum projections (and any
+/// other method call) to the pure eval path.
 const FEATURE_DATUM_PROJECTION_MEMBERS: [&str; 4] = {
     let [axis, plane, point, dir] = DatumMember::ALL;
     [axis.as_str(), plane.as_str(), point.as_str(), dir.as_str()]
@@ -7704,9 +7575,7 @@ pub(crate) fn try_eval_feature_datum_projection(
             object,
             method,
             args,
-        } if args.is_empty() && FEATURE_DATUM_PROJECTION_MEMBERS.contains(&method.as_str()) => {
-            (object.as_ref(), method.as_str())
-        }
+        } if args.is_empty() => (object.as_ref(), DatumMember::from_method(method)?),
         _ => return None,
     };
 
@@ -7734,7 +7603,7 @@ pub(crate) fn try_eval_feature_datum_projection(
                     _ => None,
                 };
                 if let Some(sv) = maybe_sv {
-                    return Some(eval_selector_feature_datum(
+                    return Some(crate::realized_world::eval_selector_feature_datum(
                         &sv,
                         member,
                         kernel,
@@ -7747,9 +7616,10 @@ pub(crate) fn try_eval_feature_datum_projection(
                 // leaving the cell a silent `Value::Undef`.
                 diagnostics.push(
                     Diagnostic::error(format!(
-                        "feature→datum projection '.{member}' over a topology selector \
+                        "feature→datum projection '.{}' over a topology selector \
                          requires a resolved selector; select a single sub-feature \
-                         (e.g. `single(...)`) or project from the realized feature instead"
+                         (e.g. `single(...)`) or project from the realized feature instead",
+                        member.as_str()
                     ))
                     .with_code(reify_core::DiagnosticCode::FeatureDatumAmbiguous),
                 );
@@ -7765,83 +7635,13 @@ pub(crate) fn try_eval_feature_datum_projection(
     let Some(handle_id) = handle else {
         return Some(reify_ir::Value::Undef);
     };
-    let history = swept_kinds.lookup(handle_id);
-    let bundle = crate::feature_datum::feature_datum_bundle(handle_id, kernel, history);
-    Some(crate::feature_datum::feature_datum_projection(
-        &bundle,
+    Some(crate::realized_world::resolve_feature_datum(
+        handle_id,
         member,
+        kernel,
+        swept_kinds,
         diagnostics,
     ))
-}
-
-/// Resolve a hydrated `Value::Selector` to its sub-handle ids via
-/// [`crate::topology_selectors::resolve`], build a per-handle
-/// [`crate::feature_datum::FeatureDatumBundle`] for each, union the four groups
-/// across all handles, re-dedup the union at the confusion-floor tolerance
-/// (so coaxial/coplanar/coincident datums from different sub-handles collapse to
-/// one), and finally project via [`crate::feature_datum::feature_datum_projection`]
-/// — the same select-one-or-diagnose refinement the `GeometryHandle` arm uses.
-///
-/// On `topology_selectors::resolve` returning `Err`, pushes a `Severity::Warning`
-/// and returns `Value::Undef` (mirroring `try_eval_resolve_selector` @3471-3476).
-///
-/// Called from `try_eval_feature_datum_projection` in the `None` branch of
-/// `resolve_selector_target` when a hydrated `Value::Selector` cell is present.
-fn eval_selector_feature_datum(
-    sv: &reify_ir::value::SelectorValue,
-    member: &str,
-    kernel: &mut dyn reify_ir::GeometryKernel,
-    swept_kinds: &crate::sweep_classifier::SweptKindTable,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> reify_ir::Value {
-    // (a) Resolve the selector to a list of sub-handle ids.
-    let ids = match crate::topology_selectors::resolve(sv, kernel, diagnostics) {
-        Ok(ids) => ids,
-        Err(err) => {
-            diagnostics.push(Diagnostic::warning(format!(
-                "feature→datum projection over selector: kernel error resolving selector: \
-                 {err}; cell left at Undef"
-            )));
-            return reify_ir::Value::Undef;
-        }
-    };
-
-    // (b) Union per-handle FeatureDatumBundles into one combined bundle.
-    let mut combined = crate::feature_datum::FeatureDatumBundle::default();
-    for id in ids {
-        let b = crate::feature_datum::feature_datum_bundle(id, kernel, swept_kinds.lookup(id));
-        combined.axes.extend(b.axes);
-        combined.planes.extend(b.planes);
-        combined.points.extend(b.points);
-        combined.directions.extend(b.directions);
-    }
-
-    // (c) Re-dedup each group at the confusion-floor tolerance so N coaxial /
-    // coplanar / coincident sub-handle datums collapse to one.
-    //
-    // V1 DESIGN NOTE — floor-only tolerance (deliberate):
-    // `dedup_tolerance(0.0, 0.0)` uses the geometric confusion floor with no
-    // per-sub-shape local modelling tolerance added.  The `Datum` carrier that
-    // flows through `feature_datum_bundle` does not retain each sub-shape's
-    // local lin_tol, so we cannot fold per-handle tolerances here without a
-    // Datum API change.  For clean analytic primitives (all local tols at the
-    // floor) this is equivalent to `max(local_tols)`, making it correct for the
-    // v1 target.  A coarse/imprecise sub-shape whose local tol exceeds the
-    // floor could in theory yield a spurious FeatureDatumAmbiguous where the
-    // single-GeometryHandle arm would merge; that narrowing is accepted as a v1
-    // limitation and documented here so future readers do not mistake it for a
-    // bug.  Threading per-handle lin_tol into the cross-handle re-dedup (e.g.
-    // fold the max of per-handle bundle lin_tols) would fix it at the cost of
-    // a `FeatureDatumBundle::lin_tol` field — left to a follow-up if coarse
-    // models are encountered in practice.
-    let tol = crate::feature_datum::dedup_tolerance(0.0, 0.0);
-    combined.axes = crate::feature_datum::dedup_datums(combined.axes, tol);
-    combined.planes = crate::feature_datum::dedup_datums(combined.planes, tol);
-    combined.points = crate::feature_datum::dedup_datums(combined.points, tol);
-    combined.directions = crate::feature_datum::dedup_datums(combined.directions, tol);
-
-    // (d) Project: unique → datum Value; zero/many → FeatureDatumAmbiguous + Undef.
-    crate::feature_datum::feature_datum_projection(&combined, member, diagnostics)
 }
 
 /// Reconstruct a `SelectorValue` from a single compiled arg expression.
@@ -7985,22 +7785,14 @@ fn eval_named_leaf_selector_ctor(
     )
 }
 
-/// Reconstruct the `Value::Selector` denoted by `selector_expr`, resolve it via
-/// `topology_selectors::resolve`, and wrap the canonical-order handle ids as a
-/// `Value::List` of `Value::GeometryHandle` sub-handles. Shared by the
-/// `ResolveSelector` and `IndexAccess`-over-selector arms of
+/// Reconstruct the `Value::Selector` denoted by `selector_expr` and resolve it
+/// to its sub-handle list via
+/// [`resolve_selector_value_to_list`](crate::realized_world::resolve_selector_value_to_list).
+/// Shared by the `ResolveSelector` and `IndexAccess`-over-selector arms of
 /// [`try_eval_resolve_selector`].
 ///
 /// Returns `None` when the inner expr is not a selector we can reconstruct (so
-/// the caller skips the cell); `Some(Value::Undef)` + a Warning when `resolve()`
-/// fails at the kernel.
-///
-/// NOTE (sub-handle indexing): the resolved ids are enumerated by FILTERED
-/// position, so a predicate leaf's `[i]` does not preserve the parent's canonical
-/// TopExp index. For the call-site-transparent shapes in scope here — `All`-leaf
-/// indexing (`faces(b)[i]`, filtered == canonical) and single-element
-/// `single(predicate(...))` — filtered position equals the intended element.
-/// Canonical-index recovery for multi-element predicate `[i]` is a follow-up.
+/// the caller skips the cell).
 pub(crate) fn resolve_selector_to_list(
     selector_expr: &reify_ir::CompiledExpr,
     named_steps: &HashMap<String, KernelHandle>,
@@ -8010,191 +7802,14 @@ pub(crate) fn resolve_selector_to_list(
     realized_reprs: &HashMap<reify_core::identity::RealizationNodeId, reify_ir::ReprKind>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<reify_ir::Value> {
-    // (1) Obtain the Value::Selector via the shared helper (task 4119 δ, step-6).
     let sv = reconstruct_selector_value(selector_expr, named_steps, values, kernel, diagnostics)?;
-
-    // (2) Parent identity for sub-handle hashing: the (first) leaf target.
-    let target = first_leaf_target(&sv)?;
-    let sub_kind = match sv.kind {
-        reify_core::ty::SelectorKind::Face => crate::topology_selectors::SubKind::Face,
-        reify_core::ty::SelectorKind::Edge => crate::topology_selectors::SubKind::Edge,
-        reify_core::ty::SelectorKind::Body => crate::topology_selectors::SubKind::Solid,
-        // Vertex sub-handles use the 0x04 domain byte (task 4368).
-        reify_core::ty::SelectorKind::Vertex => crate::topology_selectors::SubKind::Vertex,
-    };
-    let parent_rr = target.realization_ref.clone();
-    let parent_hash = target.upstream_values_hash;
-
-    // (2b) Fail-closed capability gate (task #4812, P0β): if the selector has a
-    // gated capability (region_query_capability returns Some) AND the body's
-    // realized repr is known (present in realized_reprs), route through
-    // route_capability. On Unsupported the gate already pushed a structured
-    // QueryNotSupportedOnRepr Error — return Undef immediately without calling
-    // the kernel. Named selectors return None from region_query_capability and
-    // are un-gated (PRD §7). Unknown repr (absent from map) skips the gate
-    // (fail-open: preserves today's behavior for symbolic/unrealized handles).
-    //
-    // P0β scope note (composite selectors): the gate keys on the FIRST-LEAF
-    // target only (via `first_leaf_target` above, mirrored by
-    // `region_query_capability`'s left-most walk). A Union/Intersect over
-    // operands realized as different reprs is therefore gated on the first
-    // leaf's repr alone — later operands with a non-supporting repr (e.g.
-    // Sdf) would pass the gate and reach the kernel, where they fall back to
-    // today's generic-error path. Full per-leaf gating for composite
-    // mixed-repr selectors is out of scope for P0β (task #4812); the
-    // foundational single-leaf signal covers the common single-body case.
-    if let Some(cap) = crate::topology_selectors::region_query_capability(&sv)
-        && let Some(&repr) = realized_reprs.get(&target.realization_ref)
-    {
-        let display = crate::topology_selectors::region_selector_display_name(&sv);
-        if route_capability(cap, repr, &display, diagnostics) == CapabilityRoute::Unsupported {
-            return Some(reify_ir::Value::Undef);
-        }
-    }
-
-    // (3) Resolve via the single executor — the kernel-bearing query happens HERE,
-    // not at construction (K2/BT7). `resolve_with_attributes` is the
-    // table-threaded twin of `resolve` (task 4536): a `ByRole` leaf (e.g.
-    // `mid_surface(body)`) filters the realized body's `TopologyAttributeTable`,
-    // while every other leaf/composite behaves exactly as `resolve`.
-    match crate::topology_selectors::resolve_with_attributes(&sv, kernel, table, diagnostics) {
-        Ok(ids) => {
-            // task 4536: an attribute-role leaf (e.g. `mid_surface(body)`) that
-            // matched NO entities means NO body in this design recorded that role
-            // — the threaded table is build-global, so this is a per-DESIGN, not
-            // a per-body, statement (see the SCOPE note on the `ByRole` arm in
-            // topology_selectors.rs). The contract is `Value::Undef` + a
-            // diagnostic in that case, NOT a silent empty list. Generic empty
-            // selections (a `faces_by_area` window with no match, a ByRole leaf
-            // nested in a 4119 composite, …) keep returning an empty
-            // `Value::List`.
-            if ids.is_empty()
-                && let Some(role) = selector_is_attribute_role_leaf(&sv)
-            {
-                // Role-GENERIC wording: phrased in terms of the matched `role`
-                // (not a hardcoded "mid-surface"), because
-                // `selector_is_attribute_role_leaf` admits ANY ByRole leaf, and
-                // as a per-DESIGN claim ("no body in this design"), because the
-                // build-global table spans every body in the build.
-                diagnostics.push(Diagnostic::warning(format!(
-                    "topology-attribute selector matched no entities with role \
-                     {role:?}; no body in this design carries a {role:?} \
-                     attribute; result undefined"
-                )));
-                return Some(reify_ir::Value::Undef);
-            }
-            // Task 4831 (P3β / PRD §3 D3 sub-case b): a provenance leaf
-            // (`created_by_feature`/`split_by_feature`) that matched NO faces
-            // means no recorded construction history names the queried
-            // feature (e.g. imported geometry, or a feature that created/
-            // split nothing) — same "never a silent empty" contract as the
-            // ByRole branch above, sibling predicate since provenance leaves
-            // carry a FeatureId, not a Role. Non-BRep reprs are already
-            // fail-closed upstream by `region_query_capability` => BRepOnly
-            // (step-4) via the `route_capability` gate above, so the two
-            // branches are mutually exclusive — exactly one diagnostic fires.
-            if ids.is_empty()
-                && let Some(fid) = selector_is_provenance_leaf(&sv)
-            {
-                diagnostics.push(Diagnostic::warning(format!(
-                    "feature-provenance selector matched no faces for feature \
-                     {fid}; result undefined"
-                )));
-                return Some(reify_ir::Value::Undef);
-            }
-            let elements = ids
-                .into_iter()
-                .enumerate()
-                .map(|(i, id)| {
-                    crate::topology_selectors::make_sub_handle(
-                        &parent_rr,
-                        &parent_hash,
-                        sub_kind,
-                        i as u32,
-                        id,
-                    )
-                })
-                .collect();
-            Some(reify_ir::Value::List(elements))
-        }
-        Err(err) => {
-            diagnostics.push(Diagnostic::warning(format!(
-                "resolve_selector: kernel error resolving selector: {err}; cell left at Undef"
-            )));
-            Some(reify_ir::Value::Undef)
-        }
-    }
-}
-
-/// First `Leaf` target reached by a left-most walk of the selector tree — the
-/// parent solid handle used for sub-handle identity. The 7 re-typed constructors
-/// only build `Leaf` nodes; composites walk to their first child for robustness.
-fn first_leaf_target(
-    sv: &reify_ir::value::SelectorValue,
-) -> Option<&reify_ir::value::GeometryHandleRef> {
-    fn walk(node: &reify_ir::value::SelectorNode) -> Option<&reify_ir::value::GeometryHandleRef> {
-        match node {
-            reify_ir::value::SelectorNode::Leaf { target, .. } => Some(target),
-            reify_ir::value::SelectorNode::Union(children)
-            | reify_ir::value::SelectorNode::Intersect(children) => {
-                children.first().and_then(|c| walk(&c.node))
-            }
-            reify_ir::value::SelectorNode::Difference(a, _) => walk(&a.node),
-        }
-    }
-    walk(&sv.node)
-}
-
-/// Returns `Some(role)` iff `sv` is a single `ByRole(role)` leaf — i.e. a
-/// `mid_surface(body)`-style attribute-role selector (task 4536).
-///
-/// Used by [`resolve_selector_to_list`] to distinguish a genuinely-empty role
-/// match (no body in this design carries the matched role → the contract is
-/// `Value::Undef` + a diagnostic) from a generic empty selection (e.g. a
-/// `faces_by_area` window matching nothing → an empty `Value::List`). Composite
-/// selectors (`Union`/`Intersect`/`Difference`) and every other leaf query
-/// return `None`, so a ByRole leaf nested inside a 4119 composition still
-/// follows the generic empty-list path rather than collapsing the whole
-/// composition to `Undef`.
-///
-/// Role-GENERIC: returns whatever [`reify_ir::Role`] the leaf carries, not just
-/// `MidSurfaceFace`. The empty→`Undef` contract it gates is per-DESIGN (the
-/// `ByRole` resolution table is build-global), NOT per-body — see the SCOPE
-/// note on the `ByRole` arm in `topology_selectors.rs`.
-fn selector_is_attribute_role_leaf(sv: &reify_ir::value::SelectorValue) -> Option<reify_ir::Role> {
-    match &sv.node {
-        reify_ir::value::SelectorNode::Leaf {
-            query: reify_ir::value::LeafQuery::ByRole(role),
-            ..
-        } => Some(*role),
-        _ => None,
-    }
-}
-
-/// Returns `Some(&fid)` iff `sv` is a single `CreatedByFeature(fid)` or
-/// `SplitByFeature(fid)` leaf (task 4831, P3β / PRD §3 D3 sub-case b).
-///
-/// Sibling to [`selector_is_attribute_role_leaf`]: provenance leaves carry a
-/// [`reify_ir::FeatureId`], not a [`reify_ir::Role`], so they need their own
-/// predicate to gate the same "never a silent empty" empty→`Undef` contract
-/// in [`resolve_selector_to_list`]. Composite selectors
-/// (`Union`/`Intersect`/`Difference`) and every other leaf query return
-/// `None`, so a provenance leaf nested inside a 4119 composition still
-/// follows the generic empty-list path rather than collapsing the whole
-/// composition to `Undef` — same non-collapsing discipline as the ByRole
-/// sibling.
-fn selector_is_provenance_leaf(
-    sv: &reify_ir::value::SelectorValue,
-) -> Option<&reify_ir::FeatureId> {
-    match &sv.node {
-        reify_ir::value::SelectorNode::Leaf {
-            query:
-                reify_ir::value::LeafQuery::CreatedByFeature(fid)
-                | reify_ir::value::LeafQuery::SplitByFeature(fid),
-            ..
-        } => Some(fid),
-        _ => None,
-    }
+    crate::realized_world::resolve_selector_value_to_list(
+        &sv,
+        kernel,
+        table,
+        realized_reprs,
+        diagnostics,
+    )
 }
 
 /// Resolve an `IndexAccess` index expr to a `usize`. Accepts an `Int` literal or

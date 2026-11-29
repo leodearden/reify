@@ -52,7 +52,10 @@ fn assert_axis_on_world_z(v: &Value) {
         panic!("axis direction must be a Direction; got {direction:?}");
     };
     let d = d.components();
-    assert!(o[0].abs() < 1e-9 && o[1].abs() < 1e-9, "origin off the Z line: {o:?}");
+    assert!(
+        o[0].abs() < 1e-9 && o[1].abs() < 1e-9,
+        "origin off the Z line: {o:?}"
+    );
     assert!(
         d[0].abs() < 1e-9 && d[1].abs() < 1e-9 && (d[2].abs() - 1.0).abs() < 1e-9,
         "direction not parallel to Z: {d:?}"
@@ -77,8 +80,12 @@ fn target(realization: &str, kernel_handle: Option<GeometryHandleId>) -> Geometr
 
 fn all_faces_of(realization: &str, kernel_handle: Option<GeometryHandleId>) -> Value {
     Value::Selector(
-        SelectorValue::leaf(SelectorKind::Face, target(realization, kernel_handle), LeafQuery::All)
-            .expect("Face/All leaf"),
+        SelectorValue::leaf(
+            SelectorKind::Face,
+            target(realization, kernel_handle),
+            LeafQuery::All,
+        )
+        .expect("Face/All leaf"),
     )
 }
 
@@ -127,7 +134,11 @@ impl Fixture {
         let kernel = MockGeometryKernel::new()
             .with_extracted_faces(
                 feature,
-                vec![GeometryHandleId(10), GeometryHandleId(11), GeometryHandleId(12)],
+                vec![
+                    GeometryHandleId(10),
+                    GeometryHandleId(11),
+                    GeometryHandleId(12),
+                ],
             )
             .with_extracted_edges(feature, vec![GeometryHandleId(20), GeometryHandleId(21)])
             .with_face_analytic_datum_result(
@@ -183,7 +194,10 @@ impl Fixture {
             MockGeometryKernel::new()
                 .with_extracted_faces(body, vec![face])
                 .with_extracted_faces(face, vec![face])
-                .with_face_analytic_datum_result(face, axis_value([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])),
+                .with_face_analytic_datum_result(
+                    face,
+                    axis_value([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                ),
         )
     }
 
@@ -301,7 +315,10 @@ fn a_success_is_answered_again_from_the_walk_memo() {
     let second = resolve_realized(&AXIS, &args, &emptied.world(&walk));
 
     assert!(matches!(first, RealizedAnswer::Value(_)), "{first:?}");
-    assert_eq!(first, second, "a memoized success must not query the kernel again");
+    assert_eq!(
+        first, second,
+        "a memoized success must not query the kernel again"
+    );
 }
 
 // ── (c) a receiver with no kernel handle: the walk's realization outcomes ───
@@ -413,7 +430,10 @@ fn realized_determined_values() {
         all_faces_of("Body", Some(GeometryHandleId(1))),
     ];
     for value in &determined {
-        assert!(is_realized_determined(value), "{value:?} must count as determined");
+        assert!(
+            is_realized_determined(value),
+            "{value:?} must count as determined"
+        );
     }
 }
 
@@ -433,10 +453,16 @@ fn values_holding_undef_or_an_unrealized_handle_are_not_realized_determined() {
         instance,
         handle("A", None),
         all_faces_of("Body", None),
-        Value::List(vec![handle("A", Some(GeometryHandleId(1))), handle("B", None)]),
+        Value::List(vec![
+            handle("A", Some(GeometryHandleId(1))),
+            handle("B", None),
+        ]),
     ];
     for value in &undetermined {
-        assert!(!is_realized_determined(value), "{value:?} must not count as determined");
+        assert!(
+            !is_realized_determined(value),
+            "{value:?} must not count as determined"
+        );
     }
 }
 
@@ -454,7 +480,11 @@ fn route_capability_routes_each_repr_and_fails_closed_with_one_diagnostic() {
         (BRepOnly, ReprKind::Mesh, CapabilityRoute::Unsupported),
         (BRepAndMesh, ReprKind::Sdf, CapabilityRoute::Unsupported),
         (BRepAndMesh, ReprKind::Voxel, CapabilityRoute::Unsupported),
-        (BRepAndMesh, ReprKind::VolumeMesh, CapabilityRoute::Unsupported),
+        (
+            BRepAndMesh,
+            ReprKind::VolumeMesh,
+            CapabilityRoute::Unsupported,
+        ),
     ];
     for (capability, repr, expected) in cases {
         let mut diagnostics = Vec::new();
@@ -465,7 +495,10 @@ fn route_capability_routes_each_repr_and_fails_closed_with_one_diagnostic() {
             .filter(|d| d.code == Some(DiagnosticCode::QueryNotSupportedOnRepr))
             .count();
         let expected_count = usize::from(expected == CapabilityRoute::Unsupported);
-        assert_eq!(coded, expected_count, "{capability:?} on {repr:?}: {diagnostics:?}");
+        assert_eq!(
+            coded, expected_count,
+            "{capability:?} on {repr:?}: {diagnostics:?}"
+        );
         assert_eq!(diagnostics.len(), expected_count);
     }
 }
@@ -507,9 +540,12 @@ fn selector_is_provenance_leaf_classifies_leaf_kinds() {
         "a single CreatedByFeature leaf must classify as a provenance leaf"
     );
 
-    let split =
-        SelectorValue::leaf(SelectorKind::Face, target.clone(), LeafQuery::SplitByFeature(fid))
-            .expect("leaf");
+    let split = SelectorValue::leaf(
+        SelectorKind::Face,
+        target.clone(),
+        LeafQuery::SplitByFeature(fid),
+    )
+    .expect("leaf");
     assert!(
         selector_is_provenance_leaf(&split).is_some(),
         "a single SplitByFeature leaf must classify as a provenance leaf"
@@ -526,7 +562,8 @@ fn selector_is_provenance_leaf_classifies_leaf_kinds() {
         "a ByRole leaf must NOT classify as a provenance leaf"
     );
 
-    let all = SelectorValue::leaf(SelectorKind::Face, target.clone(), LeafQuery::All).expect("leaf");
+    let all =
+        SelectorValue::leaf(SelectorKind::Face, target.clone(), LeafQuery::All).expect("leaf");
     assert!(
         selector_is_provenance_leaf(&all).is_none(),
         "an All leaf must NOT classify as a provenance leaf"
