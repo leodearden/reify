@@ -51,7 +51,7 @@
 //! table entry moved.
 
 use reify_compiler::{CompiledModule, UnitEntry, UnitRegistry, seed_prelude_units, stdlib_loader};
-use reify_core::DimensionVector;
+use reify_core::{DiagnosticCode, DimensionVector};
 use reify_ir::Value;
 use reify_ir::ri_literal::{RiLiteralError, value_to_ri_literal, value_to_ri_literal_with_unit};
 use reify_test_support::{cell_value, eval_source};
@@ -1310,9 +1310,11 @@ fn a_refused_dimensions_spelling_does_not_compile_without_its_import() {
             .filter(|d| d.severity == reify_core::Severity::Error)
             .collect();
         assert!(
-            errors.iter().any(|d| d.message.contains("unknown unit")),
+            errors
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::UnknownUnit)),
             "{name}: the serializer refuses it, but `1{unit}` does not fail with \
-             `unknown unit` in a module that imports nothing — the refusal no longer \
+             DiagnosticCode::UnknownUnit in a module that imports nothing — the refusal no longer \
              guards a real failure, so the serializer can widen to {name}. \
              Errors: {errors:?}\nSource:\n{source}"
         );

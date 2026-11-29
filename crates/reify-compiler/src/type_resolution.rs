@@ -779,6 +779,7 @@ pub(crate) fn evaluate_const_expr(
                         "unknown unit '{}' in unit conversion expression",
                         unit
                     ))
+                    .with_code(DiagnosticCode::UnknownUnit)
                     .with_label(DiagnosticLabel::new(expr.span, "unrecognized unit")),
                 );
                 None

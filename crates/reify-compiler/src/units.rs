@@ -1795,14 +1795,20 @@ impl Default for UnitRegistry {
 
 // --- UnitExpr resolver (task 3803 / PRD §4.2) ---
 
-/// Error returned by [`resolve_unit_expr`] when a `UnitExpr` cannot be folded.
+/// Why a quantity literal's unit failed to resolve.
+///
+/// [`resolve_unit_expr`] returns it when a `UnitExpr` cannot be folded, and
+/// `expr.rs` builds an [`UnitResolveError::UnknownUnit`] directly for a bare
+/// literal such as `5xyz`; both render through the compiler's
+/// `unit_resolve_error_to_diagnostic`.
 ///
 /// All variants carry the *use-site* `span` that was threaded into the call —
 /// the `UnitExpr` AST nodes carry no spans of their own, and the §3.1
 /// contiguity invariant means the entire unit-expression is one source region.
 #[derive(Debug, PartialEq)]
 pub enum UnitResolveError {
-    /// No entry for this unit name in the registry.
+    /// The unit name is in neither the module's unit registry nor the builtin
+    /// unit table.
     UnknownUnit { name: String, span: SourceSpan },
     /// The unit has an additive offset (`UnitEntry.offset.is_some()`) and
     /// therefore cannot be used inside a compound expression.  Route bare
@@ -1828,15 +1834,20 @@ pub enum UnitResolveError {
 /// Centralises diagnostic messaging for compound unit resolution failures so
 /// that both call sites (`expr.rs` and `type_resolution.rs`) emit consistent
 /// error messages, and each `UnitResolveError` variant is handled in exactly
-/// one place.
+/// one place. `expr.rs` also renders a bare quantity literal's unknown unit
+/// through here, so `5xyz` and `5xyz/m` report it identically.
 ///
 /// The span embedded in each error variant is used as the diagnostic label
 /// location — it equals the `expr.span` threaded into `resolve_unit_expr` at
 /// the call site, which covers the entire quantity literal source region.
+///
+/// Each arm carries its own [`DiagnosticCode`], so consumers filter unit
+/// resolution failures by code rather than by message text.
 pub(crate) fn unit_resolve_error_to_diagnostic(err: &UnitResolveError) -> Diagnostic {
     match err {
         UnitResolveError::UnknownUnit { name, span } => {
             Diagnostic::error(format!("unknown unit: {}", name))
+                .with_code(DiagnosticCode::UnknownUnit)
                 .with_label(DiagnosticLabel::new(*span, "unrecognized unit"))
         }
 
@@ -1844,16 +1855,19 @@ pub(crate) fn unit_resolve_error_to_diagnostic(err: &UnitResolveError) -> Diagno
             "affine (offset) unit '{}' cannot be used in a compound unit expression",
             name
         ))
+        .with_code(DiagnosticCode::AffineUnitInCompound)
         .with_label(DiagnosticLabel::new(*span, "affine unit in compound")),
 
         UnitResolveError::ExponentOutOfRange { exponent, span } => {
             Diagnostic::error(format!("unit exponent {} out of range", exponent))
+                .with_code(DiagnosticCode::UnitExponentOutOfRange)
                 .with_label(DiagnosticLabel::new(*span, "exponent out of range"))
         }
 
-        UnitResolveError::DimensionOverflow { span } => Diagnostic::error( // pdiag:allow — #9755 mints codes for all four UnitResolveError arms together
+        UnitResolveError::DimensionOverflow { span } => Diagnostic::error(
             "the unit expression's combined dimension has an exponent out of range",
         )
+        .with_code(DiagnosticCode::UnitDimensionOverflow)
         .with_label(DiagnosticLabel::new(
             *span,
             "dimension exponent out of range",

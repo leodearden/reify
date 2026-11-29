@@ -8,6 +8,7 @@ use crate::common;
 
 use std::fs;
 
+use reify_core::DiagnosticCode;
 use reify_test_support::{
     TempDir, compile_source, compile_source_named, compile_source_with_prelude, errors_only,
 };
@@ -34,8 +35,9 @@ fn write_transitive_unit_chain(dir: &std::path::Path) {
     .unwrap();
 }
 
-/// Assert that `errors` contains at least one diagnostic whose lowercased message
-/// contains both "unknown unit" and "mil". Used to pin the one-hop limitation.
+/// Assert that `errors` contains at least one diagnostic coded
+/// `DiagnosticCode::UnknownUnit` whose lowercased message names "mil". Used to
+/// pin the one-hop limitation.
 fn assert_unknown_unit_mil(errors: &[&reify_core::Diagnostic]) {
     assert!(
         !errors.is_empty(),
@@ -43,10 +45,9 @@ fn assert_unknown_unit_mil(errors: &[&reify_core::Diagnostic]) {
     );
     assert!(
         errors.iter().any(|d| {
-            let msg = d.message.to_lowercase();
-            msg.contains("unknown unit") && msg.contains("mil")
+            d.code == Some(DiagnosticCode::UnknownUnit) && d.message.to_lowercase().contains("mil")
         }),
-        "error should mention 'unknown unit' and 'mil'; got: {:?}",
+        "expected an UnknownUnit-coded error naming 'mil'; got: {:?}",
         errors
     );
 }
@@ -205,9 +206,8 @@ fn cross_module_private_unit_not_visible_via_compile_with_prelude() {
     assert!(
         errors
             .iter()
-            .any(|d| d.message.to_lowercase().contains("unknown unit")
-                && d.message.contains("privmil")),
-        "error should mention 'unknown unit' and 'privmil'; got: {:?}",
+            .any(|d| d.code == Some(DiagnosticCode::UnknownUnit) && d.message.contains("privmil")),
+        "expected an UnknownUnit-coded error naming 'privmil'; got: {:?}",
         errors
     );
 }
@@ -351,8 +351,8 @@ fn compile_project_entry_does_not_see_imported_private_unit() {
     assert!(
         errors
             .iter()
-            .any(|d| d.message.contains("unknown") || d.message.contains("privmil")),
-        "error should mention unknown unit or 'privmil'; got: {:?}",
+            .any(|d| d.code == Some(DiagnosticCode::UnknownUnit) && d.message.contains("privmil")),
+        "expected an UnknownUnit-coded error naming 'privmil'; got: {:?}",
         errors
     );
 }

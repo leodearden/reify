@@ -11,8 +11,9 @@ use reify_compiler::{
 };
 use reify_core::{DiagnosticCode, DimensionVector, ModulePath, SourceSpan};
 use reify_test_support::{
-    compile_source, compile_source_allow_parse_errors, compile_source_with_stdlib,
-    compile_source_with_stdlib_allow_parse_errors, errors_only,
+    assert_error_code_present, compile_source, compile_source_allow_parse_errors,
+    compile_source_with_stdlib, compile_source_with_stdlib_allow_parse_errors, diags_with_code,
+    errors_only,
 };
 
 // ─── step-1: UnitEntry and UnitRegistry data structures ───────────────────────
@@ -2233,81 +2234,90 @@ fn evaluate_const_expr_compound_mul_kn_m_energy_factor() {
     );
 }
 
-/// `unit bad : Length = 1mm*zzz` with unknown unit `zzz` → Error naming "zzz".
+/// The Error diagnostics in `source`'s compiled module that carry `code`.
+fn error_messages_with_code(source: &str, code: DiagnosticCode) -> Vec<String> {
+    let module = compile_source_with_stdlib(source);
+    diags_with_code(&module.diagnostics, code)
+        .into_iter()
+        .filter(|d| d.severity == reify_core::Severity::Error)
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+/// `unit bad : Length = 1mm*zzz` with unknown unit `zzz` → an Error coded
+/// `UnknownUnit` whose message names "zzz".
 ///
-/// Guards that evaluate_const_expr's compound arm emits the offender name
-/// (not the old generic "compound unit expressions are not yet supported" message).
+/// Guards that evaluate_const_expr's compound arm codes the failure and names
+/// the offender (not the old generic "compound unit expressions are not yet
+/// supported" message).
 #[test]
 fn evaluate_const_expr_compound_unknown_unit_names_offender() {
-    let module = compile_source_with_stdlib("unit bad : Length = 1mm*zzz");
-    let errors: Vec<_> = module
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == reify_core::Severity::Error)
-        .collect();
+    let coded =
+        error_messages_with_code("unit bad : Length = 1mm*zzz", DiagnosticCode::UnknownUnit);
     assert!(
-        !errors.is_empty(),
-        "expected an Error diagnostic for unknown unit 'zzz', got none"
-    );
-    let names_zzz = errors.iter().any(|d| d.message.contains("zzz"));
-    assert!(
-        names_zzz,
-        "expected an Error naming 'zzz'; got: {:?}",
-        errors.iter().map(|d| &d.message).collect::<Vec<_>>()
+        coded.iter().any(|m| m.contains("zzz")),
+        "expected an UnknownUnit-coded Error naming 'zzz'; coded errors: {coded:?}"
     );
 }
 
 /// `unit bad2 : Temperature = 1degC*m` with affine unit `degC` in compound
-/// → Error naming "degC".
+/// → an Error coded `AffineUnitInCompound` whose message names "degC".
 ///
 /// Guards that evaluate_const_expr's compound arm routes through
-/// `unit_resolve_error_to_diagnostic` so AffineUnitInCompound carries the name.
+/// `unit_resolve_error_to_diagnostic`, which codes the failure and names it.
 #[test]
 fn evaluate_const_expr_compound_affine_unit_names_offender() {
-    let module = compile_source_with_stdlib("unit bad2 : Temperature = 1degC*m");
-    let errors: Vec<_> = module
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == reify_core::Severity::Error)
-        .collect();
-    assert!(
-        !errors.is_empty(),
-        "expected an Error diagnostic for affine unit 'degC' in compound, got none"
+    let coded = error_messages_with_code(
+        "unit bad2 : Temperature = 1degC*m",
+        DiagnosticCode::AffineUnitInCompound,
     );
-    let names_degc = errors.iter().any(|d| d.message.contains("degC"));
     assert!(
-        names_degc,
-        "expected an Error naming 'degC'; got: {:?}",
-        errors.iter().map(|d| &d.message).collect::<Vec<_>>()
+        coded.iter().any(|m| m.contains("degC")),
+        "expected an AffineUnitInCompound-coded Error naming 'degC'; coded errors: {coded:?}"
     );
 }
 
-/// `unit bad_exp : Area = 1mm^200` with exponent 200 out of i8 range → Error.
+/// `unit bad_exp : Area = 1mm^200` with exponent 200 out of the unit-exponent
+/// range → an Error coded `UnitExponentOutOfRange`.
 ///
-/// Exercises the ExponentOutOfRange variant of unit_resolve_error_to_diagnostic
-/// through evaluate_const_expr's compound arm.  The message must mention the
-/// exponent (200) or describe it as out of range.
+/// Exercises the ExponentOutOfRange arm of unit_resolve_error_to_diagnostic
+/// through evaluate_const_expr's compound arm.
 #[test]
 fn evaluate_const_expr_compound_exponent_out_of_range_error() {
     let module = compile_source_with_stdlib("unit bad_exp : Area = 1mm^200");
-    let errors: Vec<_> = module
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == reify_core::Severity::Error)
-        .collect();
-    assert!(
-        !errors.is_empty(),
-        "expected an Error diagnostic for exponent 200 out of i8 range, got none"
+    assert_error_code_present(
+        &module.diagnostics,
+        DiagnosticCode::UnitExponentOutOfRange,
+        "unit bad_exp : Area = 1mm^200",
     );
-    let mentions_exponent = errors.iter().any(|d| {
-        d.message.contains("200")
-            || d.message.contains("exponent")
-            || d.message.contains("out of range")
-    });
+}
+
+/// `unit bad_dim : Length = 1m^1/127*m^1/126*m^1/125` folds to a length
+/// exponent that overflows → an Error coded `UnitDimensionOverflow`.
+///
+/// Exercises the DimensionOverflow arm of unit_resolve_error_to_diagnostic
+/// through evaluate_const_expr's compound arm.
+#[test]
+fn evaluate_const_expr_compound_dimension_overflow_is_coded() {
+    let module = compile_source_with_stdlib("unit bad_dim : Length = 1m^1/127*m^1/126*m^1/125");
+    assert_error_code_present(
+        &module.diagnostics,
+        DiagnosticCode::UnitDimensionOverflow,
+        "unit bad_dim : Length = 1m^1/127*m^1/126*m^1/125",
+    );
+}
+
+/// `unit bad : Length = 1zzz` names an unknown BARE unit in the conversion
+/// expression → an Error coded `UnknownUnit` whose message names "zzz".
+///
+/// The bare path keeps its own context-specific message, so only the code and
+/// the offender name are pinned.
+#[test]
+fn evaluate_const_expr_bare_unknown_unit_is_coded() {
+    let coded = error_messages_with_code("unit bad : Length = 1zzz", DiagnosticCode::UnknownUnit);
     assert!(
-        mentions_exponent,
-        "expected an Error message mentioning the out-of-range exponent; got: {:?}",
-        errors.iter().map(|d| &d.message).collect::<Vec<_>>()
+        coded.iter().any(|m| m.contains("zzz")),
+        "expected an UnknownUnit-coded Error naming 'zzz'; coded errors: {coded:?}"
     );
 }
 

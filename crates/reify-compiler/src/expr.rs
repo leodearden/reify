@@ -1752,10 +1752,12 @@ fn compile_expr_guarded_with_expected_inner(
                     CompiledExpr::literal(scalar_val, ty)
                 }
                 None => {
-                    diagnostics.push(
-                        Diagnostic::error(format!("unknown unit: {}", unit))
-                            .with_label(DiagnosticLabel::new(expr.span, "unrecognized unit")),
-                    );
+                    diagnostics.push(unit_resolve_error_to_diagnostic(
+                        &UnitResolveError::UnknownUnit {
+                            name: unit.clone(),
+                            span: expr.span,
+                        },
+                    ));
                     // Return an undef literal with dimensionless scalar type as a fallback.
                     // Using Scalar (not Real) keeps the type system consistent for quantity expressions.
                     CompiledExpr::literal(
