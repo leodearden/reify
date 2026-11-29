@@ -23,14 +23,13 @@ use std::time::{Duration, Instant};
 
 use reify_core::{Diagnostic, DiagnosticCode};
 use reify_fdm::{
-    Bead, BeadRole, InfillPattern, Layer, SliceError, SliceSettings, Toolpath, infill_pattern_arg,
+    Bead, BeadRole, Layer, SliceError, SliceSettings, Toolpath, infill_pattern_arg,
     serialize_toolpath_canonical, slice_body,
 };
 use reify_ir::{OpaqueState, Value};
 
-use super::as_printed_material::field_int;
-use super::{rejected_input_outcome, struct_data, structure};
-use crate::arg_acceptance::{FieldRejection, dimensionless_spec, length_spec, read_field};
+use super::stdlib_inputs::{DecodeStdlibInput, FdmProcess, InputDecodeError, positional};
+use super::structure;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 
 /// Marshal a [`Toolpath`] into a `Value::StructureInstance` named `"Toolpath"`
@@ -231,11 +230,11 @@ pub(crate) fn fdm_slice_dispatch(
     prior_warm_state: Option<&OpaqueState>,
     cancellation: &CancellationHandle,
 ) -> ComputeOutcome {
-    // A wrong-dimension FDMProcess field fails the node whether or not a slicer
-    // is installed.
+    // A faulty FDMProcess fails the node whether or not a slicer is installed,
+    // and an unresolved one fails quietly.
     let settings = match read_slice_settings(value_inputs) {
         Ok(settings) => settings,
-        Err(rejection) => return rejected_input_outcome(rejection.to_error("fdm_slice")),
+        Err(err) => return err.into_failed("fdm_slice"),
     };
     let Some(bin) = slicer_bin else {
         return ComputeOutcome::Completed {
@@ -337,56 +336,21 @@ pub(crate) fn fdm_slice_dispatch(
 /// cancellation (the child is always reaped — no orphan/zombie).
 const SLICE_CANCEL_GRACE: Duration = Duration::from_millis(500);
 
-/// Read the mechanically-relevant [`SliceSettings`] off the `FDMProcess` value
-/// (`value_inputs[1]`, mirroring the stdlib `fdm_slice(body, process, options)`
-/// arg order). Missing / `Undef` fields fall back to conventional defaults so a
-/// partial process still yields a deterministic, sliceable profile; a numeric
-/// field of the wrong dimension is an `Err`.
-fn read_slice_settings(value_inputs: &[Value]) -> Result<SliceSettings, FieldRejection> {
-    let process = value_inputs.get(1).and_then(struct_data);
-    let layer_height_m = match process {
-        Some(p) => read_field(p, "layer_height", &length_spec())?,
-        None => None,
-    };
-    let infill_density = match process {
-        Some(p) => read_field(p, "infill_density", &dimensionless_spec())?,
-        None => None,
-    };
+/// The mechanically-relevant [`SliceSettings`] of the `FDMProcess` at
+/// `value_inputs[1]` (the stdlib `fdm_slice(body, process, options)` arg
+/// order), decoded once through [`FdmProcess`]: no field falls back to a
+/// default.
+fn read_slice_settings(value_inputs: &[Value]) -> Result<SliceSettings, InputDecodeError> {
+    let process = FdmProcess::decode(positional(value_inputs, 1, "process")?)?;
     Ok(SliceSettings {
-        // `read_field` yields the SI-metre magnitude of the `Length` field
-        // (`0.2mm` -> 0.0002 m); `SliceSettings.layer_height` is documented in mm
-        // and passed verbatim to PrusaSlicer `--layer-height` (which expects mm),
-        // so convert m -> mm (×1000). The `.unwrap_or(0.2)` Undef fallback is
-        // already mm, so the real-process and Undef paths now agree.
-        layer_height: layer_height_m.map(|m| m * 1000.0).unwrap_or(0.2),
-        // Undef-path fallbacks mirror the stdlib `FDMProcess` defaults
-        // (walls = 3, top_bottom_layers = 4) so an Undef process yields the same
-        // profile `FDMProcess()` would, all in one consistent (mm) unit system.
-        walls: process.and_then(|p| field_int(p, "walls")).unwrap_or(3).max(0) as u32,
-        top_bottom_layers: process
-            .and_then(|p| field_int(p, "top_bottom_layers"))
-            .unwrap_or(4)
-            .max(0) as u32,
-        infill_density: infill_density.unwrap_or(0.2),
-        infill_pattern: process
-            .map(read_infill_pattern)
-            .unwrap_or(InfillPattern::Gyroid),
+        // `SliceSettings.layer_height` is in mm, passed verbatim to PrusaSlicer
+        // `--layer-height`: the outbound m -> mm boundary.
+        layer_height: process.layer_height * 1000.0,
+        walls: process.walls,
+        top_bottom_layers: process.top_bottom_layers,
+        infill_density: process.infill_density,
+        infill_pattern: process.infill_pattern,
     })
-}
-
-/// Map the `FDMProcess.infill_pattern` enum value to an [`InfillPattern`];
-/// unknown / absent → `Gyroid` (mirrors `as_printed_material::read_pattern`).
-fn read_infill_pattern(process: &reify_ir::StructureInstanceData) -> InfillPattern {
-    match process.fields.get("infill_pattern") {
-        Some(Value::Enum { variant, .. }) => match variant.as_str() {
-            "Cubic" => InfillPattern::Cubic,
-            "Grid" => InfillPattern::Grid,
-            "Triangular" => InfillPattern::Triangular,
-            "Honeycomb" => InfillPattern::Honeycomb,
-            _ => InfillPattern::Gyroid,
-        },
-        _ => InfillPattern::Gyroid,
-    }
 }
 
 /// Deterministic hash of the slicing-relevant settings — the "composed-settings

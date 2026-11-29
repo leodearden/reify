@@ -46,7 +46,7 @@ use reify_fdm::{
     TransverseIsoConstants, Zone, ZoneProcessParams, effective_orthotropic,
     effective_transverse_isotropic, zone_solid_fraction,
 };
-use reify_ir::{FieldSourceKind, OpaqueState, StructureInstanceData, Value};
+use reify_ir::{FieldSourceKind, OpaqueState, Value};
 
 use super::stdlib_inputs::{
     AsPrintedOptions, DecodeStdlibInput, FdmProcess, InputDecodeError, positional,
@@ -230,17 +230,6 @@ fn aabb_from_vertices(vertices: &[f32]) -> Option<AxisAlignedBox> {
         }
     }
     any.then_some(AxisAlignedBox { min, max })
-}
-
-// ── FDMProcess field marshalling ───────────────────────────────────────────
-
-/// Read an `Int` field; also accepts a `Real` (truncated).
-pub(crate) fn field_int(data: &StructureInstanceData, key: &str) -> Option<i64> {
-    match data.fields.get(key) {
-        Some(Value::Int(i)) => Some(*i),
-        Some(Value::Real(r)) => Some(*r as i64),
-        _ => None,
-    }
 }
 
 // ── AnisotropicMaterial value construction ──────────────────────────────────
