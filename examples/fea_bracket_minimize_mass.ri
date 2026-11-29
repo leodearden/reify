@@ -97,7 +97,7 @@ structure FeaBracketMinimizeMass {
     // ── Loads and supports ───────────────────────────────────────────────────
     //
     // A 750 N service load at the free end, bending the bracket about its weak
-    // axis. `PointLoad.direction` defaults to vec3(0, 0, -1) — straight down the
+    // axis. `PointLoad.direction` defaults to dir(0, 0, -1) — straight down the
     // -Z axis, i.e. across the thickness — which is the canonical bending case
     // and the one the sizing basis above assumes.
     //

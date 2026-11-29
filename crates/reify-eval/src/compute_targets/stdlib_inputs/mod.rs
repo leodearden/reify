@@ -9,7 +9,7 @@
 //! `arg_acceptance` spec constructors, passed down by the caller.
 
 use reify_core::{Diagnostic, DiagnosticCode};
-use reify_ir::{StructureInstanceData, Value};
+use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use crate::ComputeOutcome;
 use crate::arg_acceptance::{
@@ -570,6 +570,26 @@ pub(crate) fn read_vec3(
             "Vector3",
             format!("{other:?}"),
         )),
+    }
+}
+
+/// The one `Direction` reader for trampoline inputs: the unit vector a
+/// `Value::Direction` at `input[.field]` holds. `Undef` is `Unresolved`, and
+/// any other value is the `NotADatum` refusal of `reify_ir::decode_direction`
+/// (a raw vector is not a direction).
+pub(crate) fn read_direction(
+    value: &Value,
+    input: &'static str,
+    field: Option<&'static str>,
+) -> Result<UnitVec3, InputDecodeError> {
+    match value {
+        Value::Undef => Err(InputDecodeError::new(
+            input,
+            field,
+            DecodeFailure::Unresolved,
+        )),
+        defined => reify_ir::decode_direction(defined)
+            .map_err(|error| InputDecodeError::new(input, field, DecodeFailure::NotADatum(error))),
     }
 }
 

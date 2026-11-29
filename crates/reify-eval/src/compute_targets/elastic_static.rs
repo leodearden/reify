@@ -4797,7 +4797,7 @@ fn annotate_law_type(err: InputDecodeError, type_name: &str) -> InputDecodeError
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractedLoads {
     /// `Σ force · direction` over the point loads (N), spread over the tip
-    /// face. A direction's length scales its force.
+    /// face.
     pub(crate) tip_force: [f64; 3],
     /// One per pressure load on a box face.
     pub(crate) pressures: Vec<PressureSpec>,
@@ -4837,8 +4837,8 @@ fn collect_loads(loads: &[LoadSpec], density: f64) -> ExtractedLoads {
 }
 
 /// `sum += scale · direction`, per axis.
-fn add_along(sum: &mut [f64; 3], scale: f64, direction: &[f64; 3]) {
-    for (total, component) in sum.iter_mut().zip(direction) {
+fn add_along(sum: &mut [f64; 3], scale: f64, direction: &reify_ir::UnitVec3) {
+    for (total, component) in sum.iter_mut().zip(direction.components()) {
         *total += scale * component;
     }
 }
@@ -6679,7 +6679,7 @@ mod tests {
                 ("force".to_string(), Value::Real(1000.0)),
                 (
                     "direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
                 ),
                 ("target".to_string(), Value::List(vec![geom_handle(face)])),
             ]
@@ -7054,7 +7054,7 @@ mod tests {
                 ("force".to_string(), Value::Real(1000.0)),
                 (
                     "direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
                 ),
                 ("target".to_string(), Value::List(handles)),
             ]
@@ -7144,7 +7144,7 @@ mod tests {
             ("force".to_string(), Value::Real(500.0)),
             (
                 "direction".to_string(),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ]
         .into_iter()
@@ -7258,7 +7258,7 @@ mod tests {
     /// material has no scalar density, so the Gravity alone loads nothing.)
     #[test]
     fn as_printed_zones_gravity_advisory_fires_off_the_decoded_gravity() {
-        use crate::compute_targets::stdlib_inputs::test_support::{gravity_load, point_load};
+        use crate::compute_targets::stdlib_inputs::test_support::{down, gravity_load, point_load};
         let (l, w, h) = (0.8, 0.1, 0.1);
         let material = het_as_printed_field(
             [0.0, 0.0, 0.0],
@@ -7271,7 +7271,6 @@ mod tests {
             200e9,
             40e9,
         );
-        let down = || Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
         let warnings = |loads: Vec<Value>| {
             let value_inputs = [
                 material.clone(),
@@ -7331,7 +7330,7 @@ mod tests {
         value_inputs[4] = Value::List(vec![
             point_load(
                 crate::compute_targets::scalar(1000.0, DimensionVector::FORCE),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
             crate::compute_targets::structure(
                 "TractionLoad",
@@ -8345,7 +8344,7 @@ mod tests {
         Value::List(vec![
             crate::compute_targets::stdlib_inputs::test_support::point_load(
                 Value::Real(force_n),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ])
     }

@@ -326,38 +326,21 @@ structure def MultiCaseResult {
 structure def PointLoad : Load {
     param point : VertexSelector
     param force : Force = 0N
-    // Applied-force direction vector.  The total force contribution from this
-    // load is `force * direction` component-wise (see elastic_static.rs
-    // `extract_loads`); callers are expected to supply a unit vector so that
-    // `force` retains its physical magnitude meaning.  Non-unit vectors
-    // silently scale the applied force by |direction| — e.g. vec3(0, 0, -2)
-    // doubles the -Z force.  Default vec3(0, 0, -1) (−Z, the canonical
-    // bending/gravity direction) preserves backward compatibility — a
-    // PointLoad without `direction` contributes [0, 0, -force],
-    // byte-identical to the pre-4245 hardcoded -Z path.
+    // The direction the force acts along, a unit `Direction` by construction
+    // (docs/prds/v0_6/direction-typing.md C1-C3); `force` is the magnitude
+    // along it. Defaults to −Z, the canonical bending/gravity direction.
     //
     // `direction` is declared LAST. Ctor args bind BY NAME (task 4522), and
     // every call site in the corpus today is fully labelled
     // (`PointLoad(point: ..., force: ...)`), so none of them depends on
     // where `direction` sits in the declaration — a directional caller just
-    // appends `direction: vec3(...)` (task 3015's non-colinear
+    // appends `direction: dir(...)` (task 3015's non-colinear
     // superposition) wherever it likes. Declaration order governs only
     // UNLABELLED args, which fill the remaining slots in order: promoting
     // `direction` ahead of `point`/`force` would silently rebind an
     // all-positional `PointLoad(p, f)` so that `p` lands in `direction`.
     // Declaring it last keeps both spellings meaning what they read as.
-    //
-    // `direction` is `Vector3<Dimensionless>`. Which Q a stdlib 3-vector field
-    // takes is decided by what the field DENOTES (the RULING at trajectory.ri's
-    // Vec3<Q> header, task 5848): a DIRECTION takes a dimensionless slot, a
-    // POSITION or DISPLACEMENT takes Length. An applied-force direction is a
-    // unit vector, so it is genuinely dimensionless — the Length slot
-    // (`Vec3<Length>` = `Vector3<Length>`) would be the wrong type, and the
-    // former `List<Real>` spelling was only ever a stand-in from before a
-    // dimensionless 3-tuple could be spelled at all.
-    // Sibling precedents: `ModalOptions.reference_direction` (modal_analysis.ri)
-    // and `FDMProcess.build_direction` (fdm.ri).
-    param direction : Vector3<Dimensionless> = vec3(0.0, 0.0, -1.0)
+    param direction : Direction = dir(0.0, 0.0, -1.0)
 }
 
 // FixedSupport — wave-1 replacement for the `FixedSupport` builtin
@@ -487,12 +470,11 @@ structure def BodyForce : Load {
 // Gravity — typed home for self-weight (body-gravity) loads (typed-fea-authoring α,
 // docs/prds/v0_6/typed-fea-authoring-surface.md §4.1).
 //
-// Shape mirrors PointLoad: scalar dimensional magnitude + dimensionless
-// `direction : Vector3<Dimensionless>`.  NOT `Vector3<Acceleration>` —
-// `vec3(0 m/s^2, …)` fails to parse (acceleration has no compound m/s²
-// literal; only the `1m/(1s*1s)` build form works).  The scalar form composes
-// cleanly with `STANDARD_GRAVITY()` / `5 * STANDARD_GRAVITY()` and keeps
-// `direction` general (centrifuge, lateral-g).
+// Shape mirrors PointLoad: a scalar dimensional magnitude along a unit
+// `direction : Direction`, not one `Vector3<Acceleration>` (acceleration has no
+// compound m/s² literal). The scalar form composes cleanly with
+// `STANDARD_GRAVITY()` / `5 * STANDARD_GRAVITY()` and keeps `direction`
+// general (centrifuge, lateral-g).
 //
 //   `magnitude`  — gravitational acceleration applied to the body.
 //                  `Acceleration` resolves to the built-in `DimensionVector::ACCELERATION`
@@ -500,19 +482,9 @@ structure def BodyForce : Load {
 //                  `STANDARD_GRAVITY()` (units.ri) = 9.80665 m/s²
 //                  (standard Earth surface gravity, ISO 80000-3).
 //                  Override with e.g. `5 * STANDARD_GRAVITY()` for 5 g loads.
-//   `direction`  — unit vector pointing in the direction gravity acts.
-//                  `Vector3<Dimensionless>` — NOT the Length slot
-//                  `Vec3<Length>` (= `Vector3<Length>`).
-//                  Which Q a stdlib 3-vector field takes is decided by what the
-//                  field DENOTES (the RULING at trajectory.ri's Vec3<Q> header,
-//                  task 5848): a DIRECTION takes a dimensionless slot, a POSITION
-//                  or DISPLACEMENT takes Length. A gravity direction is a unit
-//                  vector, so it is genuinely dimensionless (cf.
-//                  `PointLoad.direction` above and `ModalOptions.reference_direction`
-//                  in modal_analysis.ri).
-//                  Default vec3(0, 0, -1) = −Z (canonical downward direction).
-//                  Caller is responsible for supplying a unit vector; non-unit
-//                  vectors silently scale effective gravity by |direction|.
+//   `direction`  — the direction gravity acts along, a unit `Direction` by
+//                  construction (docs/prds/v0_6/direction-typing.md C1-C3);
+//                  `magnitude` is the acceleration along it. Defaults to −Z.
 //                  `direction` is declared LAST for the same reason as
 //                  `PointLoad.direction`: ctor args bind BY NAME (task 4522),
 //                  and declaration order governs only UNLABELLED args, so a
@@ -524,7 +496,7 @@ structure def BodyForce : Load {
 // PRD: docs/prds/v0_6/typed-fea-authoring-surface.md §4.1 task α.
 structure def Gravity : Load {
     param magnitude : Acceleration            = STANDARD_GRAVITY()
-    param direction : Vector3<Dimensionless>  = vec3(0.0, 0.0, -1.0)
+    param direction : Direction               = dir(0.0, 0.0, -1.0)
 }
 
 // ── SIR-β-mlcfea wave-2 closure ──────────────────────────────────────────────

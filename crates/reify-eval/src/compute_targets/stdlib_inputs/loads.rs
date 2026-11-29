@@ -2,25 +2,24 @@
 //!
 //! Undef policy (PRD `dimension-checked-readers.md` decision 2 / row B6,
 //! deciding #7793 question 2): a load with ANY unresolved read position
-//! (the item, a magnitude, the whole direction, a single direction
-//! component, a pressure's face or direction, a point load's build-time
-//! target) is omitted, quietly. Applying it along a direction the author
-//! never fully specified would be a plausible wrong number. [`decode_loads`]
-//! states that once, as its one fold. An unresolved `loads` list has no
-//! load to omit: it is `Unresolved`, which
+//! (the item, a magnitude, the direction, a pressure's face or direction, a
+//! point load's build-time target) is omitted, quietly. Applying it along a
+//! direction the author never fully specified would be a plausible wrong
+//! number. [`decode_loads`] states that once, as its one fold. An unresolved
+//! `loads` list has no load to omit: it is `Unresolved`, which
 //! [`InputDecodeError::into_failed`] turns into the quiet `Failed`, as an
 //! unresolved `supports` list is.
 //!
 //! An unknown load kind and a non-structure item are omitted too: those
 //! skips, and the per-solver kind sets, are γ3 #5802's.
 
-use reify_ir::{StructureInstanceData, Value};
+use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use super::{
-    DecodeFailure, InputDecodeError, Target, decode_optional_target, read_vec3,
+    DecodeFailure, InputDecodeError, Target, decode_optional_target, read_direction,
     required_field_or_bare, required_value,
 };
-use crate::arg_acceptance::{acceleration_spec, dimensionless_spec, force_spec, pressure_spec};
+use crate::arg_acceptance::{acceleration_spec, force_spec, pressure_spec};
 
 /// The trait every load conforms to: the path of a load whose kind is the
 /// fault.
@@ -37,12 +36,11 @@ pub(crate) enum LoadSpec {
     Gravity(GravitySpec),
 }
 
-/// A `PointLoad`: `force` newtons along `direction`, a vector whose length
-/// scales the force.
+/// A `PointLoad`: `force` newtons along the unit `direction`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PointLoadSpec {
     pub force: f64,
-    pub direction: [f64; 3],
+    pub direction: UnitVec3,
     /// The face handles the build resolved the load to (the task-4092
     /// realized-mesh seam), an undeclared field.
     pub target: Option<Target>,
@@ -56,11 +54,11 @@ pub(crate) struct PressureLoadSpec {
     pub direction: PressureDirection,
 }
 
-/// A `Gravity` load: `magnitude` m·s⁻² along `direction`.
+/// A `Gravity` load: `magnitude` m·s⁻² along the unit `direction`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GravitySpec {
     pub magnitude: f64,
-    pub direction: [f64; 3],
+    pub direction: UnitVec3,
 }
 
 /// The direction a `PressureLoad` pushes.
@@ -156,16 +154,15 @@ fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
     Ok(Some(load))
 }
 
-/// The dimensionless `direction` vector of the load structure `input`.
+/// The unit `direction` of the load structure `input`.
 fn direction(
     data: &StructureInstanceData,
     input: &'static str,
-) -> Result<[f64; 3], InputDecodeError> {
-    read_vec3(
+) -> Result<UnitVec3, InputDecodeError> {
+    read_direction(
         required_value(data, input, "direction")?,
         input,
         Some("direction"),
-        &dimensionless_spec(),
     )
 }
 
