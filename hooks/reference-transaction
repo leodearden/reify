@@ -71,20 +71,23 @@ load_gate_lib() {
 
 # ── 'committed': launch the reify-audit reinstall (task 7192) ─────────────────
 # A post-facto notification: git ignores the exit code, and this arm always
-# exits 0. It reads every line (which also drains stdin, see below) and returns
-# before sourcing anything unless a line is a genuine main move. The installer
+# exits 0. One grep reads every line (which also drains stdin, see below) and
+# keeps the refs/heads/main lines; the arm returns before sourcing anything
+# unless one of those is a genuine main move. The installer
 # is that of the MAIN WORKTREE OF THE REPOSITORY GIT IS UPDATING, taken from the
 # hook's own git context — not scripts/lib_main_checkout.sh, which deliberately
 # strips GIT_DIR. A fixture without an executable installer is therefore inert.
 # The unit is a fixed-name single instance: a launch while a run is active
 # collides by design, and that run re-checks main before it exits.
 if [ "$STATE" = "committed" ]; then
+    _main_lines="$(grep ' refs/heads/main$')"
+    [ -n "$_main_lines" ] || exit 0
     _main_new=""
     while read -r _old _new _ref; do
         if is_genuine_main_move "$_old" "$_new" "$_ref"; then
             _main_new="$_new"
         fi
-    done
+    done <<<"$_main_lines"
     [ -n "$_main_new" ] || exit 0
     load_gate_lib || exit 0
     audit_reinstall_disabled && exit 0
