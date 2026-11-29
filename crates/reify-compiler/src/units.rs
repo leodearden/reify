@@ -1795,14 +1795,20 @@ impl Default for UnitRegistry {
 
 // --- UnitExpr resolver (task 3803 / PRD §4.2) ---
 
-/// Error returned by [`resolve_unit_expr`] when a `UnitExpr` cannot be folded.
+/// Why a quantity literal's unit failed to resolve.
+///
+/// [`resolve_unit_expr`] returns it when a `UnitExpr` cannot be folded, and
+/// `expr.rs` builds an [`UnitResolveError::UnknownUnit`] directly for a bare
+/// literal such as `5xyz`; both render through the compiler's
+/// `unit_resolve_error_to_diagnostic`.
 ///
 /// All variants carry the *use-site* `span` that was threaded into the call —
 /// the `UnitExpr` AST nodes carry no spans of their own, and the §3.1
 /// contiguity invariant means the entire unit-expression is one source region.
 #[derive(Debug, PartialEq)]
 pub enum UnitResolveError {
-    /// No entry for this unit name in the registry.
+    /// The unit name is in neither the module's unit registry nor the builtin
+    /// unit table.
     UnknownUnit { name: String, span: SourceSpan },
     /// The unit has an additive offset (`UnitEntry.offset.is_some()`) and
     /// therefore cannot be used inside a compound expression.  Route bare
