@@ -5,7 +5,7 @@ use std::path::Path;
 
 use reify_core::{DefinitionName, InstancePath, PathName};
 use reify_eval_instances::{
-    AnswerFailure, Host, HostAnswer, InstanceFailure, MemberKinds, Unbuilt,
+    AnswerFailure, Host, HostAnswer, InstanceFailure, MemberKinds, Settings, Unbuilt,
 };
 use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
 
@@ -130,7 +130,12 @@ fn a_sub_of_no_definition_answers_no_kind_supplied() {
 
 /// The answers at `paths` of `source` loaded with a root at `root`, asked
 /// in order on a fresh host.
-fn answers(source: &str, root: &str, member_kinds: &MemberKinds, paths: &[&str]) -> Vec<HostAnswer> {
+fn answers(
+    source: &str,
+    root: &str,
+    member_kinds: &MemberKinds,
+    paths: &[&str],
+) -> Vec<HostAnswer> {
     let definitions = compiled(source);
     let mut host = Host::new();
     let loaded = host.load(&definitions, member_kinds, &[in_entry(root)]);
@@ -204,7 +209,9 @@ fn scenario_g1() {
     const SOURCE: &str = "structure def Block { param w : Length = 10mm  \
                           let body = box(w, w, w)  let vol = volume(body)  let half = w / 2 }\n";
     let definitions = compiled(SOURCE);
-    let block = definitions.get(&in_entry("Block")).expect("SOURCE defines Block");
+    let block = definitions
+        .get(&in_entry("Block"))
+        .expect("SOURCE defines Block");
     let kind_of = |name: &str| {
         block
             .members
@@ -213,7 +220,11 @@ fn scenario_g1() {
             .map(|member| member.kind)
     };
     assert_eq!(kind_of("body"), Some(MemberKind::GeometryMember));
-    assert_eq!(kind_of("vol"), Some(MemberKind::Cell), "`vol` reads the geometry as a cell");
+    assert_eq!(
+        kind_of("vol"),
+        Some(MemberKind::Cell),
+        "`vol` reads the geometry as a cell"
+    );
 
     let answered = answers(
         SOURCE,
@@ -221,7 +232,10 @@ fn scenario_g1() {
         &MemberKinds::built(),
         &["Block.body", "Block.vol", "Block.w", "Block.half", "Block"],
     );
-    assert_eq!(answered[0], no_kind_supplied(MemberKind::GeometryMember, false));
+    assert_eq!(
+        answered[0],
+        no_kind_supplied(MemberKind::GeometryMember, false)
+    );
     assert_eq!(answered[1], failed(AnswerFailure::Blocked));
     assert_value("Block.w", &answered[2], "10 mm");
     assert_value("Block.half", &answered[3], "5 mm");
@@ -280,7 +294,12 @@ const PLATE_ASM: &str = "structure def Plate { param t : Length = 3mm }\n\
 /// a parameter given no argument takes its default in its own instance.
 #[test]
 fn a_call_form_argument_is_read_at_its_caller() {
-    let answered = answers(PLATE_ASM, "Asm", &MemberKinds::built(), &["Asm.p.t", "Asm.q.t"]);
+    let answered = answers(
+        PLATE_ASM,
+        "Asm",
+        &MemberKinds::built(),
+        &["Asm.p.t", "Asm.q.t"],
+    );
     assert_value("Asm.p.t", &answered[0], "5 mm");
     assert_value("Asm.q.t", &answered[1], "3 mm");
 }
@@ -289,7 +308,12 @@ fn a_call_form_argument_is_read_at_its_caller() {
 /// member.
 #[test]
 fn in_braces_self_is_the_writer_and_a_bare_name_the_instances_own() {
-    let answered = answers(PLATE_ASM, "Asm", &MemberKinds::built(), &["Asm.r.t", "Asm.s.a"]);
+    let answered = answers(
+        PLATE_ASM,
+        "Asm",
+        &MemberKinds::built(),
+        &["Asm.r.t", "Asm.s.a"],
+    );
     assert_value("Asm.r.t", &answered[0], "2.5 mm");
     assert_value("Asm.s.a", &answered[1], "6 mm");
 }
@@ -335,4 +359,34 @@ fn an_argument_reading_a_ring_is_blocked_and_its_sub_present() {
     );
     assert_eq!(answered[0], failed(AnswerFailure::Blocked));
     assert_eq!(answered[1], HostAnswer::Present);
+}
+
+/// A path deeper than the snapshot's path depth fails `limit`, and the
+/// paths above it are answered (a signal PRD 12.2 defers to θ₁, built here
+/// at the host).
+#[test]
+fn a_path_deeper_than_the_path_depth_is_limit() {
+    let definitions = compiled(
+        "structure def Tree { param depth : Int = 10  \
+         sub left : Tree { depth = self.depth - 1 } }\n",
+    );
+    let mut host = Host::new();
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("Tree")],
+        &Settings {
+            path_depth: Some(3),
+        },
+    );
+    let answer = |at: &str| {
+        host.answer(&loaded, &path(at))
+            .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
+    };
+    assert_value("Tree.left.left.depth", &answer("Tree.left.left.depth"), "8");
+    assert_eq!(answer("Tree.left.left.left"), HostAnswer::Present);
+    assert_eq!(
+        answer("Tree.left.left.left.left"),
+        failed(AnswerFailure::Limit)
+    );
 }

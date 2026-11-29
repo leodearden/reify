@@ -233,6 +233,28 @@ path = "A"
 same_as = "A.nothing"
 "#;
 
+/// A sub's member two steps below its root, under a path depth of one:
+/// the root and the sub are answered, the member fails `limit`.
+const EXPECTS_LIMIT_UNDER_A_SETTING: &str = r#"tests = "seeded"
+rule = "seeded"
+provenance = "PRD 12.1 rule 10"
+needs = ["instance"]
+answer_basis = "seeded"
+
+[settings]
+path_depth = 1
+
+[[expect]]
+path = "H.b"
+presence = "present"
+
+[[expect]]
+path = "H.b.u"
+failure = "limit"
+"#;
+
+const HOLDING: &str = "structure def B { param u : Length = 2mm }\nstructure def H { sub b : B }\n";
+
 /// The problems `entry` gives, as text.
 fn listed(entry: &LoadedEntry) -> Vec<String> {
     evaluate_problems(entry)
@@ -294,5 +316,19 @@ fn a_same_as_row_answered_unequal_is_a_problem_naming_both_paths() {
             && problem.contains("`A`")
             && problem.contains("`A.nothing`"),
         "the problem names the entry and both paths: {problem}"
+    );
+}
+
+#[test]
+fn an_entrys_path_depth_setting_reaches_the_snapshot() {
+    let entry = seeded(
+        "seeded-limit-under-a-path-depth",
+        EXPECTS_LIMIT_UNDER_A_SETTING,
+        HOLDING,
+    );
+    let problems = listed(&entry);
+    assert!(
+        problems.is_empty(),
+        "a path below the entry's path depth answers `limit`: {problems:#?}"
     );
 }
