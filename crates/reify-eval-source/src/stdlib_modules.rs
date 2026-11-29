@@ -35,11 +35,13 @@ pub(crate) fn contexts() -> Result<&'static [ModuleContext<'static>], SourceRefu
         parsed
             .iter()
             .map(|(module, compiled)| {
+                let imports = imports_of(compiled);
                 ModuleContext::new(
                     Some(module_name(&module.path)),
                     module,
                     compiled,
-                    imports_of(compiled),
+                    imports.clone(),
+                    &imports,
                 )
             })
             .collect()

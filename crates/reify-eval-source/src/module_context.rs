@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use reify_ast::{Declaration, ParsedModule, TraitDecl};
 use reify_compiler::name_env::{self, Origin, Tier};
 use reify_compiler::{
-    CompiledModule, CompiledTrait, EntityKind, TopologyTemplate, UnitEntry, UnitRegistry,
-    seed_prelude_units,
+    CompiledModule, CompiledTrait, EntityKind, PreludeContext, TopologyTemplate, TraitContracts,
+    UnitEntry, UnitRegistry, module_trait_contracts, seed_prelude_units,
 };
 use reify_core::{DefinitionName, ModuleName, ModulePath, PathName};
 use reify_ir::{CompiledFunction, EnumDef};
@@ -37,17 +37,25 @@ pub(crate) struct ModuleContext<'m> {
     /// The units a quantity written in the module can name: each prelude
     /// unit that wins its name, then the module's own.
     units: UnitRegistry,
+    /// What the trait contracts in the module's scope give its expressions,
+    /// as the existing compile gives them to its entities.
+    trait_contracts: TraitContracts,
 }
 
 impl<'m> ModuleContext<'m> {
     /// `tier` is the modules the module's compile binds against when it does
-    /// not opt out with `#no_prelude`; `name` is `None` for the entry file.
+    /// not opt out with `#no_prelude`; `compiled_against` is the prelude the
+    /// existing compile compiled it against, in that order; `name` is `None`
+    /// for the entry file.
     pub(crate) fn new(
         name: Option<ModuleName>,
         parsed: &'m ParsedModule,
         compiled: &'m CompiledModule,
         tier: Vec<&'m CompiledModule>,
+        compiled_against: &[&'m CompiledModule],
     ) -> Self {
+        let trait_contracts =
+            module_trait_contracts(parsed, &PreludeContext::new(compiled_against), compiled);
         let prelude = if has_no_prelude(parsed) {
             Vec::new()
         } else {
@@ -118,6 +126,7 @@ impl<'m> ModuleContext<'m> {
             bound_functions,
             functions,
             units,
+            trait_contracts,
         }
     }
 
@@ -144,6 +153,11 @@ impl<'m> ModuleContext<'m> {
     /// The units the module's quantities can name.
     pub(crate) fn unit_registry(&self) -> &UnitRegistry {
         &self.units
+    }
+
+    /// The trait contracts in the module's scope.
+    pub(crate) fn trait_contracts(&self) -> &TraitContracts {
+        &self.trait_contracts
     }
 
     /// The module's name; `None` for the entry file.

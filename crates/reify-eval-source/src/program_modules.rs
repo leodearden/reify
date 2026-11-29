@@ -153,11 +153,16 @@ impl ProgramModules {
             .modules
             .iter()
             .map(|module| {
-                let tier = stdlib
-                    .iter()
-                    .chain(module.imports.iter().map(|unit| &unit.module))
-                    .collect();
-                ModuleContext::new(module.name.clone(), &module.parsed, &module.compiled, tier)
+                let imports: Vec<&CompiledModule> =
+                    module.imports.iter().map(|unit| &unit.module).collect();
+                let tier = stdlib.iter().chain(imports.iter().copied()).collect();
+                ModuleContext::new(
+                    module.name.clone(),
+                    &module.parsed,
+                    &module.compiled,
+                    tier,
+                    &imports,
+                )
             })
             .collect();
         let modules = ModuleSet::new(contexts.iter().chain(stdlib_contexts).collect());

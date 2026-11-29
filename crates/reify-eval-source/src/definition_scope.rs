@@ -4,18 +4,27 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use reify_compiler::{CompilationScope, TopologyTemplate, UnitRegistry};
+use reify_compiler::{
+    CompilationScope, TopologyTemplate, TraitContracts, UnitRegistry, assoc_fn_keys,
+};
 use reify_core::{DefinitionName, Type};
 
 use crate::module_context::{ModuleContext, SubTarget};
 
 /// What one unit's expressions resolve names against: the existing compile's
 /// template of the definition whose instance its own names read, the
-/// definition each bare name binds to, and the units its quantities name,
-/// held together so that a scope is never built over another registry.
+/// definition each bare name binds to, the units its quantities name and the
+/// trait contracts its calls and type parameters read, held together so that
+/// a scope is never built over another registry.
 pub(crate) struct DefinitionNames<'t, 'm> {
     own: &'t TopologyTemplate,
     units: &'t UnitRegistry,
+    /// The contracts of the module whose text the unit is: a trait-qualified
+    /// call names a trait there.
+    calls: &'t TraitContracts,
+    /// The contracts of the module that declares `own`, where its type
+    /// parameters' bounds are written.
+    bounds: &'t TraitContracts,
     /// The definition each bare name binds to: as a constructor call's
     /// definition, or as the target a read through a sub walks into.
     bound: HashMap<String, SubTarget<'m>>,
@@ -30,9 +39,10 @@ impl<'t, 'm> DefinitionNames<'t, 'm> {
     /// The names of a unit written in the text of the definition `own`,
     /// declared in `module`: the module's constructor view, with the target
     /// each of `own`'s subs and match arms binds to in `module` in place of
-    /// its name's entry. Its quantities name `module`'s units.
+    /// its name's entry. Its quantities name `module`'s units, and its calls
+    /// and type parameters read `module`'s trait contracts.
     pub(crate) fn own(own: &'t TopologyTemplate, module: &'t ModuleContext<'m>) -> Self {
-        Self::over(own, module.unit_registry(), own_bindings(own, module))
+        Self::over(own, module, module, own_bindings(own, module))
     }
 
     /// The names of a unit written in a sub's braces: in the text of
@@ -43,14 +53,16 @@ impl<'t, 'm> DefinitionNames<'t, 'm> {
     /// arms binds to in `text`, which a read through `self` reaches. Over
     /// that, a name the target's subs and match arms write binds as
     /// `target_module` binds it, which a read through the target's own
-    /// members reaches. Its quantities name `text`'s units.
+    /// members reaches. Its quantities name `text`'s units, its calls read
+    /// `text`'s trait contracts, and the target's type parameters read
+    /// `target_module`'s.
     ///
     /// `None` when the target's module binds a name to another definition
     /// than the writer's text does: the compile scope holds one registry for
     /// both.
     pub(crate) fn braces(
         target: &SubTarget<'m>,
-        target_module: &ModuleContext<'m>,
+        target_module: &'t ModuleContext<'m>,
         writer: &TopologyTemplate,
         text: &'t ModuleContext<'m>,
     ) -> Option<Self> {
@@ -64,12 +76,15 @@ impl<'t, 'm> DefinitionNames<'t, 'm> {
             }
             bound.insert(written.to_string(), definition);
         }
-        Some(Self::over(target.template, text.unit_registry(), bound))
+        Some(Self::over(target.template, text, target_module, bound))
     }
 
+    /// The names of a unit about an instance of `own`, declared in
+    /// `declaring`, written in the text of `text`, with `bound` its bindings.
     fn over(
         own: &'t TopologyTemplate,
-        units: &'t UnitRegistry,
+        text: &'t ModuleContext<'m>,
+        declaring: &'t ModuleContext<'m>,
         bound: HashMap<String, SubTarget<'m>>,
     ) -> Self {
         let registry = bound
@@ -78,7 +93,9 @@ impl<'t, 'm> DefinitionNames<'t, 'm> {
             .collect();
         Self {
             own,
-            units,
+            units: text.unit_registry(),
+            calls: text.trait_contracts(),
+            bounds: declaring.trait_contracts(),
             bound,
             registry,
         }
@@ -86,7 +103,11 @@ impl<'t, 'm> DefinitionNames<'t, 'm> {
 
     /// The scope the unit's expressions compile in.
     pub(crate) fn scope(&self) -> CompilationScope<'_> {
-        scope_over(self.own, &self.registry, self.units)
+        let mut scope = scope_over(self.own, &self.registry, self.units);
+        self.calls.apply_calls(&mut scope);
+        self.bounds
+            .apply_bounds(&mut scope, type_param_bounds(self.own));
+        scope
     }
 
     /// The definition a constructor call of `written`, compiled in
@@ -140,8 +161,20 @@ fn sub_bound_names(own: &TopologyTemplate) -> impl Iterator<Item = &str> {
         .chain(arms)
 }
 
+/// Each of `own`'s type parameters, with the names of the traits bounding it.
+fn type_param_bounds(own: &TopologyTemplate) -> impl Iterator<Item = (String, Vec<String>)> {
+    own.type_params.iter().map(|param| {
+        let bounds = param
+            .bounds
+            .iter()
+            .map(|bound| bound.trait_ref.name.clone())
+            .collect();
+        (param.name.clone(), bounds)
+    })
+}
+
 /// The scope the expressions of `own` compile in, over `registry` and
-/// `units`.
+/// `units`, before its trait contracts are applied.
 fn scope_over<'u>(
     own: &'u TopologyTemplate,
     registry: &'u HashMap<String, &'u TopologyTemplate>,
@@ -185,6 +218,9 @@ fn scope_over<'u>(
             scope
                 .sub_member_types
                 .insert(sub.name.clone(), member_types(child));
+            scope
+                .sub_assoc_fn_keys
+                .insert(element.clone(), assoc_fn_keys(child));
             scope
                 .sub_structure_traits
                 .insert(element, child.trait_bounds.clone());
