@@ -43,6 +43,9 @@ pub enum Unbuilt {
     ElementStep,
     /// The unknown an `auto` argument stands for (#10655, #10656).
     ArgumentUnknown,
+    /// An argument the second output built no unit for: one in braces that
+    /// also declare a `let`, or whose names no one scope binds (#10653).
+    ArgumentWithNoUnit,
 }
 
 /// The first form of `tree`, in pre-order, that no kind evaluates yet.

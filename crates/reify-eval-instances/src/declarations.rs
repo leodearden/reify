@@ -3,9 +3,11 @@
 //! root's declaration alone binds. One function builds each input key, and
 //! nothing parses one back.
 //!
-//! An instance, a root or a sub, holds its definition as a constant. A cell
-//! binds its unit and the instance its unit's names are read through, or,
-//! with no unit, the root marker passed from its instance.
+//! An instance, a root or a sub, holds its definition as a constant; a sub
+//! also holds the arguments its declarer wrote, and binds that declarer as
+//! its writer. A cell binds its unit and the instance its unit's names are
+//! read through, or, with no unit, the root marker passed from its
+//! instance.
 
 use reify_core::DefinitionName;
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref};
@@ -14,6 +16,7 @@ use crate::content::content_of;
 use crate::failure::InstanceFailure;
 use crate::kind_ids;
 use crate::step_map;
+use crate::written_arguments::WrittenArguments;
 
 /// A definition's member table.
 pub(crate) const TABLE: &str = "table";
@@ -36,6 +39,8 @@ pub(crate) const WRITER: &str = "writer";
 pub(crate) const UNIT: &str = "unit";
 /// The definition an instance is of.
 pub(crate) const DEFINITION: &str = "definition";
+/// The arguments a sub's declarer wrote.
+pub(crate) const ARGUMENTS: &str = "arguments";
 
 pub(crate) fn member_kinds_key() -> InputKey {
     InputKey::named("instances.member-kinds")
@@ -78,22 +83,44 @@ fn definition_constant(definition: &DefinitionName) -> Binding {
 /// Where a cell's value comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum CellSource {
-    /// The unit at `unit`, read at its own instance.
+    /// The unit at `unit`, its names read at the cell's own instance.
     Own { unit: InputKey },
+    /// A call-form argument: the writer's unit at `unit`, the caller's
+    /// expression, its names read at the writer.
+    Call { unit: InputKey },
+    /// A braces assignment: the writer's unit at `unit`, a bare name read at
+    /// the cell's own instance and `self` at the writer.
+    Braces { unit: InputKey },
     /// No unit: no value is given.
     Nothing,
 }
 
-/// A cell, declared by its instance. With a unit, it reads the unit and
-/// its names through its instance; with none, it reads the root marker.
+/// A cell, declared by its instance, as `source` says.
 pub(crate) fn cell(source: &CellSource) -> Declaration {
     let declaration = Declaration::new(kind_ids::CELL);
+    let own_instance = Binding::Declarer(Vec::new());
+    let writer = Binding::Passed(Ref::binding(WRITER));
     match source {
         CellSource::Own { unit } => declaration
             .bind(UNIT, Binding::Input(unit.clone()))
-            .bind(INSTANCE, Binding::Declarer(Vec::new())),
+            .bind(INSTANCE, own_instance),
+        CellSource::Call { unit } => declaration
+            .bind(UNIT, Binding::Input(unit.clone()))
+            .bind(INSTANCE, writer),
+        CellSource::Braces { unit } => declaration
+            .bind(UNIT, Binding::Input(unit.clone()))
+            .bind(INSTANCE, own_instance)
+            .bind(WRITER, writer),
         CellSource::Nothing => declaration.bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT))),
     }
+}
+
+/// What a sub instantiates: its definition, and the arguments its declarer
+/// wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Instantiation {
+    pub(crate) definition: DefinitionName,
+    pub(crate) arguments: WrittenArguments,
 }
 
 /// The definition table a root declares at `defs`.
@@ -113,15 +140,12 @@ pub(crate) fn unsupplied(failure: &InstanceFailure) -> Declaration {
     Declaration::new(kind_ids::UNSUPPLIED).bind(FAILURE, Binding::Constant(failure))
 }
 
-/// A member evaluated by `kind`, instantiating `definition` where it is a
+/// A member evaluated by `kind`, instantiating as `sub` says where it is a
 /// sub, declared by an instance that is a root or not. Under a root, `defs`
 /// and the table are places below the root; below one, they are passed on
-/// from the declarer, as is the table of member kinds.
-pub(crate) fn member(
-    kind: KindId,
-    definition: Option<&DefinitionName>,
-    at_root: bool,
-) -> Declaration {
+/// from the declarer, as is the table of member kinds. A sub's writer is
+/// its declarer.
+pub(crate) fn member(kind: KindId, sub: Option<&Instantiation>, at_root: bool) -> Declaration {
     let defs = if at_root {
         Binding::Declarer(vec![step_map::defs()])
     } else {
@@ -130,7 +154,11 @@ pub(crate) fn member(
     let declaration = Declaration::new(kind)
         .bind(DEFS, defs)
         .bind(MEMBER_KINDS, Binding::Passed(Ref::binding(MEMBER_KINDS)));
-    let Some(definition) = definition else {
+    let Some(Instantiation {
+        definition,
+        arguments,
+    }) = sub
+    else {
         return declaration;
     };
     let table = if at_root {
@@ -141,4 +169,9 @@ pub(crate) fn member(
     declaration
         .bind(TABLE, table)
         .bind(DEFINITION, definition_constant(definition))
+        .bind(
+            ARGUMENTS,
+            Binding::Constant(Input::of(arguments.clone(), arguments.content())),
+        )
+        .bind(WRITER, Binding::Declarer(Vec::new()))
 }
