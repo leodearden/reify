@@ -679,24 +679,30 @@ reify-audit over normal and build edges (never dev): the whole package
 directory when the package has a build script, because a build script may read
 any file in its package (tree-sitter-reify's generates the parser from
 `grammar.js` and `include!`s `build_support.rs`); otherwise its `Cargo.toml`,
-its `src/`, and any non-test target outside `src/`. Plus the workspace
-`Cargo.toml` and `Cargo.lock`. The binary is current at a commit when
+its `src/`, any non-test target outside `src/`, and its package-root
+`build.rs`, recorded although absent because cargo adopts one without a
+manifest edit. Plus the workspace's `Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml` (the toolchain pin) and `.cargo/config.toml`. The binary
+is current at a commit when
 `git diff --name-only <recorded> <commit> -- <pathspecs>` is empty
 (`scripts/reify_audit_build_record.py`). Both the installer's skip decision and
 the wrapper's guard use this one implementation, the guard through
 `reify_audit_record_verdict`, so the hot path pays one `python3` and one
 `git diff` and never runs cargo. Recording the pathspecs keeps the set itself
-current: any change to the closure set (a new path dependency, a moved
-crate) must edit a manifest or `Cargo.lock`, and those files are already in
-the recorded set.
+current: a change to the closure set (a new path dependency, a moved crate, a
+build script added to a package) edits a manifest, `Cargo.lock` or a
+package-root `build.rs`, all of which are already in the recorded set.
 Known limits: in a package with no build script, a non-test `include_str!`
 (or `include!`, `#[path]`) of a file outside `src/` would be missed; none
 exists today (every such `include_str!` in `crates/reify-audit/src` sits in a
 `#[cfg(test)]` module). A build script that reads a file outside its own
 package directory would be missed too, as would a change of an external tool
 it runs: tree-sitter-reify's reads its own package and `OUT_DIR`, and runs the
-`tree-sitter` CLI found on `PATH`, whose version no commit records. The guard
-uses the record only for a binary that has one. Only the installer writes records, so every `target/release`
+`tree-sitter` CLI found on `PATH`, whose version no commit records. Cargo
+configuration from outside the workspace (`$CARGO_HOME/config.toml`, a parent
+directory's `.cargo/`) and the legacy extensionless `rust-toolchain` and
+`.cargo/config` names are not recorded either; reify uses neither name today.
+The guard uses the record only for a binary that has one. Only the installer writes records, so every `target/release`
 consumer keeps the mtime predicate until #6642 lands. An advisory for a
 recorded binary carries the verdict line, which names the recorded commit and
 the changed paths, in place of mtime and crate epoch.

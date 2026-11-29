@@ -6,8 +6,10 @@ JSON) names the commit the binary was built from and the closure pathspecs
 derived from `cargo metadata` at build time. For every path package reachable
 from reify-audit over normal and build edges: the whole package directory when
 it has a build script (a build script may read any file there, as
-tree-sitter-reify's reads grammar.js), otherwise its manifest, `src/` tree and
-out-of-`src` non-test targets. Plus the workspace Cargo.toml and Cargo.lock.
+tree-sitter-reify's reads grammar.js), otherwise its manifest, `src/` tree,
+out-of-`src` non-test targets and package-root build.rs (recorded although
+absent, since cargo adopts one unasked). Plus the workspace Cargo.toml,
+Cargo.lock, rust-toolchain.toml and .cargo/config.toml.
 The binary is judged current at a later commit when
 `git diff --name-only <recorded commit> <later commit> -- <pathspecs>` is empty.
 `check` exits 0 CURRENT, 1 CHANGED, 2 NO_RECORD, 3 BAD_RECORD, 4 UNCOMPARABLE.
@@ -29,6 +31,9 @@ RECORD_SUFFIX = ".build-record"
 RECORD_FORMAT = 1
 DEFAULT_PACKAGE = "reify-audit"
 CHANGED_PATHS_SHOWN = 3
+# Workspace-root files that decide every package's build: the manifest, the
+# lock, the toolchain pin and cargo's config.
+WORKSPACE_BUILD_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
 
 # The bash mirror of these is REIFY_GIT_ENV_SCRUB_VARS in
 # scripts/lib_git_env_scrub.sh: each redirects which repository an explicit
@@ -165,7 +170,8 @@ def _package_pathspecs(package, workspace_root):
 
     if any("custom-build" in target["kind"] for target in package["targets"]):
         return {relative(package_dir)}
-    specs = {relative(package_dir / "Cargo.toml"), relative(src_dir)}
+    # build.rs although absent: cargo adopts a package-root build.rs unasked.
+    specs = {relative(package_dir / "Cargo.toml"), relative(src_dir), relative(package_dir / "build.rs")}
     for target in package["targets"]:
         if _NOT_BUILT_INTO_THE_BINARY.intersection(target["kind"]):
             continue
@@ -180,7 +186,7 @@ def closure_pathspecs(metadata, package):
     workspace_root = Path(os.path.normpath(metadata["workspace_root"]))
     start = _path_package_named(metadata, package)
     packages = {p["id"]: p for p in metadata["packages"]}
-    specs = {"Cargo.toml", "Cargo.lock"}
+    specs = set(WORKSPACE_BUILD_INPUTS)
     for package_id in _reachable_package_ids(metadata, start["id"]):
         reached = packages[package_id]
         if reached["source"] is None:

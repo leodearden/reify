@@ -45,15 +45,20 @@ from reify_audit_build_record import (  # noqa: E402
 CURRENT, CHANGED, NO_RECORD, BAD_RECORD, UNCOMPARABLE = 0, 1, 2, 3, 4
 
 EXPECTED_CLOSURE = (
+    ".cargo/config.toml",
     "Cargo.lock",
     "Cargo.toml",
     "crates/build-helper/Cargo.toml",
+    "crates/build-helper/build.rs",
     "crates/build-helper/src",
     "crates/dep-a/Cargo.toml",
+    "crates/dep-a/build.rs",
     "crates/dep-a/src",
     "crates/dep-b",
     "crates/reify-audit/Cargo.toml",
+    "crates/reify-audit/build.rs",
     "crates/reify-audit/src",
+    "rust-toolchain.toml",
 )
 
 
@@ -163,8 +168,11 @@ class BuildRecordTest(unittest.TestCase):
             "crates/dep-b/build.rs",
             "crates/dep-b/grammar.js",
             "crates/build-helper/src/lib.rs",
+            "crates/dep-a/build.rs",
             "Cargo.lock",
             "Cargo.toml",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
         ):
             with self.subTest(relpath=relpath):
                 recorded = head(self.repo)
