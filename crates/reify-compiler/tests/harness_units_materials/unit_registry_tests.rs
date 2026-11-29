@@ -2235,7 +2235,7 @@ fn evaluate_const_expr_compound_mul_kn_m_energy_factor() {
 }
 
 /// The Error diagnostics in `source`'s compiled module that carry `code`.
-fn unit_decl_error_messages_with_code(source: &str, code: DiagnosticCode) -> Vec<String> {
+fn error_messages_with_code(source: &str, code: DiagnosticCode) -> Vec<String> {
     let module = compile_source_with_stdlib(source);
     diags_with_code(&module.diagnostics, code)
         .into_iter()
@@ -2252,10 +2252,8 @@ fn unit_decl_error_messages_with_code(source: &str, code: DiagnosticCode) -> Vec
 /// supported" message).
 #[test]
 fn evaluate_const_expr_compound_unknown_unit_names_offender() {
-    let coded = unit_decl_error_messages_with_code(
-        "unit bad : Length = 1mm*zzz",
-        DiagnosticCode::UnknownUnit,
-    );
+    let coded =
+        error_messages_with_code("unit bad : Length = 1mm*zzz", DiagnosticCode::UnknownUnit);
     assert!(
         coded.iter().any(|m| m.contains("zzz")),
         "expected an UnknownUnit-coded Error naming 'zzz'; coded errors: {coded:?}"
@@ -2269,7 +2267,7 @@ fn evaluate_const_expr_compound_unknown_unit_names_offender() {
 /// `unit_resolve_error_to_diagnostic`, which codes the failure and names it.
 #[test]
 fn evaluate_const_expr_compound_affine_unit_names_offender() {
-    let coded = unit_decl_error_messages_with_code(
+    let coded = error_messages_with_code(
         "unit bad2 : Temperature = 1degC*m",
         DiagnosticCode::AffineUnitInCompound,
     );
@@ -2316,8 +2314,7 @@ fn evaluate_const_expr_compound_dimension_overflow_is_coded() {
 /// the offender name are pinned.
 #[test]
 fn evaluate_const_expr_bare_unknown_unit_is_coded() {
-    let coded =
-        unit_decl_error_messages_with_code("unit bad : Length = 1zzz", DiagnosticCode::UnknownUnit);
+    let coded = error_messages_with_code("unit bad : Length = 1zzz", DiagnosticCode::UnknownUnit);
     assert!(
         coded.iter().any(|m| m.contains("zzz")),
         "expected an UnknownUnit-coded Error naming 'zzz'; coded errors: {coded:?}"
