@@ -2,10 +2,10 @@
 //! each `MemberKind`. It is a snapshot input the root binds and passes down,
 //! so it is part of what every result below a root is stored under.
 //!
-//! `built()` holds the rows this crate builds: only `sub`, to the instance
-//! kind, so one kind makes every instance, a root or a sub. Every other row
-//! is empty, the geometry and `solves` rows included, and a member whose row
-//! is empty answers `no-kind-supplied`.
+//! `built()` holds the rows this crate builds: `sub`, to the instance kind,
+//! so one kind makes every instance, a root or a sub; and `cell`, to the
+//! cell kind. Every other row is empty, the geometry and `solves` rows
+//! included, and a member whose row is empty answers `no-kind-supplied`.
 
 use reify_eval_core::{Hash128, KindId};
 use reify_eval_source::MemberKind;
@@ -23,7 +23,10 @@ impl MemberKinds {
     // G-allow: the table Host::load is given; the session layer (#10551) loads it in production, and the corpus runner does until then
     pub fn built() -> Self {
         Self {
-            rows: vec![(MemberKind::Sub, kind_ids::INSTANCE)],
+            rows: vec![
+                (MemberKind::Sub, kind_ids::INSTANCE),
+                (MemberKind::Cell, kind_ids::CELL),
+            ],
         }
     }
 

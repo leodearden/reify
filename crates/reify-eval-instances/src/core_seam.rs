@@ -15,13 +15,30 @@
 //!   blocked by the ref where it failed;
 //! - `value` and `passed_on`: the body answers a value it made, or one it
 //!   read, unchanged;
+//! - `read_cells`: what each of a batch of refs gave, read as cells in one
+//!   request: a cell's value, absent, a node that is no cell, or failed;
+//! - `blocked_by`: the body answers that what it read at a ref failed;
 //! - `failed`: the body answers this crate's own failure, described.
+//!
+//! `Answered` is what one read of a cell gave, in the adapter's terms: a
+//! value, nothing there, a failure the reader is blocked by, or a node that
+//! is no cell.
 
 use std::sync::Arc;
 
-use reify_eval_core::{Cx, Description, Failure, KindId, Outcome, Produced, Ref, Value};
+use reify_eval_core::{Cx, Description, Failure, KindId, Outcome, Produced, Ref, Value, Wanted};
 
+use crate::cell_result::CellResult;
 use crate::failure::InstanceFailure;
+
+/// What one read of a cell gave.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Answered {
+    Value(reify_ir::Value),
+    Absent,
+    Failed,
+    NotACell,
+}
 
 pub(crate) async fn need<T: Value, Out: Value>(cx: &Cx, at: &Ref) -> Result<Arc<T>, Produced<Out>> {
     match optional::<T, Out>(cx, at).await? {
@@ -37,10 +54,26 @@ pub(crate) async fn optional<T: Value, Out: Value>(
     match cx.read::<T>(at).await {
         Outcome::Value(value) => Ok(Some(value)),
         Outcome::Absent => Ok(None),
-        Outcome::Failure(_) => Err(Produced::Outcome(Outcome::Failure(Failure::BlockedBy {
-            at: at.clone(),
-        }))),
+        Outcome::Failure(_) => Err(blocked_by(at.clone())),
     }
+}
+
+pub(crate) async fn read_cells(cx: &Cx, at: &[Ref]) -> Vec<Answered> {
+    let wanted: Vec<Wanted> = at.iter().cloned().map(Wanted::Ref).collect();
+    cx.read_all::<CellResult>(&wanted)
+        .await
+        .into_iter()
+        .map(|outcome| match outcome {
+            Outcome::Value(cell) => Answered::Value(cell.value.clone()),
+            Outcome::Absent => Answered::Absent,
+            Outcome::Failure(Failure::WrongType { .. }) => Answered::NotACell,
+            Outcome::Failure(_) => Answered::Failed,
+        })
+        .collect()
+}
+
+pub(crate) fn blocked_by<T: Value>(at: Ref) -> Produced<T> {
+    Produced::Outcome(Outcome::Failure(Failure::BlockedBy { at }))
 }
 
 pub(crate) fn value<T: Value>(value: T) -> Produced<T> {

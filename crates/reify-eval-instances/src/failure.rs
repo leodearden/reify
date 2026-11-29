@@ -4,7 +4,8 @@
 //! The first code is `no-kind-supplied` (PRD 5.4): a member that no kind
 //! evaluates, because its row of the table of member kinds is empty, or
 //! because it is declared under a guard, which no kind of this crate reads
-//! yet (PRD 5.2).
+//! yet (PRD 5.2); or a cell whose unit asks something no kind of this crate
+//! evaluates yet, which names it (PRD 5.5).
 
 use reify_eval_core::Hash128;
 use reify_eval_source::MemberKind;
@@ -17,16 +18,61 @@ pub enum InstanceFailure {
         member: MemberKind,
         under_guard: bool,
     },
+    NotBuilt(Unbuilt),
 }
 
 impl InstanceFailure {
     pub fn code(&self) -> &'static str {
         match self {
-            InstanceFailure::NoKindSupplied { .. } => "no-kind-supplied",
+            InstanceFailure::NoKindSupplied { .. } | InstanceFailure::NotBuilt(_) => {
+                "no-kind-supplied"
+            }
         }
     }
 
     pub(crate) fn content(&self) -> Hash128 {
         content_of(self)
     }
+}
+
+/// What a cell's unit may ask that no kind of this crate evaluates yet,
+/// each with the leaf that builds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unbuilt {
+    /// A constructor call, which makes an instance (#10651).
+    MakingAnInstance,
+    /// A call of a function written in source, the standard library's
+    /// included (#10651).
+    UserFunction,
+    /// `undetermined`, `constrained` or `partially_determined` (#10661).
+    StateTest,
+    /// A selector, or a node typed geometry, feature or selector (#10611).
+    SelectorOrGeometry,
+    /// A purpose's reflective query on its subject (#10657).
+    PurposeReflection,
+    /// A reflective list of cells (#10650).
+    ReflectiveList,
+    /// A meta access, which the evaluator cannot answer without the meta
+    /// blocks no cell is given (#10865).
+    MetaAccess,
+    /// `present(..)` (#10647).
+    Presence,
+    /// `children`, `members` or `descendants` (#10650).
+    StructuralQuery,
+    /// An instance read as a value (#10650).
+    InstanceAsValue,
+    /// A read through a binder (#10652).
+    ReadThroughBinder,
+    /// A step that opens a cell's value as an instance (#10652).
+    OpeningAValue,
+    /// A step to an element of a collection (#10649).
+    ElementStep,
+    /// A step to what is written in a sub's braces, such as a `let`
+    /// declared there (#10653).
+    BracesStep,
+    /// The unknown an `auto` argument stands for (#10655, #10656).
+    ArgumentUnknown,
+    /// An argument the second output built no unit for: one in braces that
+    /// also declare a `let`, or whose names no one scope binds (#10653).
+    ArgumentWithNoUnit,
 }

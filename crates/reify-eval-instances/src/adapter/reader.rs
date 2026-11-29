@@ -1,0 +1,135 @@
+//! One round's store (PRD 5.5): the answers a unit's reads have so far. An
+//! answered reference reads its value, an absent one `Undef`; an unanswered
+//! one is not here yet and is recorded missing, once, in first-asked order,
+//! with the core ref it reads. An id outside the reference table reads
+//! `Undef` (reify-expr's reader contract). A stand-in for `determined(x)`
+//! reads whether `x` is defined once `x` is answered, and is not here yet,
+//! with `x` missing, before. A read no kind builds yet is not here yet, and
+//! the first one asked is recorded.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use reify_core::{PathStep, ValueCellId};
+use reify_eval_core::Ref;
+use reify_eval_source::{Reference, ReferenceRead, ReferenceRoot, ReferenceTable};
+use reify_expr::{CellRead, PendingReader};
+use reify_ir::Value;
+
+use super::state_tests::DeterminedReads;
+use crate::declarations::{INSTANCE, WRITER};
+use crate::failure::Unbuilt;
+use crate::step_map;
+
+pub(super) struct Reader<'r> {
+    references: &'r ReferenceTable,
+    determined: &'r DeterminedReads,
+    answers: &'r HashMap<ValueCellId, Value>,
+    asked: RefCell<Asked>,
+}
+
+/// What a round asked and found no answer to.
+#[derive(Default)]
+pub(super) struct Asked {
+    /// Each reference missing, with the core ref it reads, in first-asked
+    /// order.
+    pub(super) missing: Vec<(ValueCellId, Ref)>,
+    /// The first read asked that no kind builds yet.
+    pub(super) unbuilt: Option<Unbuilt>,
+}
+
+impl<'r> Reader<'r> {
+    pub(super) fn new(
+        references: &'r ReferenceTable,
+        determined: &'r DeterminedReads,
+        answers: &'r HashMap<ValueCellId, Value>,
+    ) -> Self {
+        Self {
+            references,
+            determined,
+            answers,
+            asked: RefCell::default(),
+        }
+    }
+
+    pub(super) fn asked(self) -> Asked {
+        self.asked.into_inner()
+    }
+
+    fn not_here_yet(&self, reference: &Reference) -> CellRead {
+        let mut asked = self.asked.borrow_mut();
+        match core_ref(reference) {
+            Ok(at) => {
+                if !asked.missing.iter().any(|(id, _)| *id == reference.id) {
+                    asked.missing.push((reference.id.clone(), at));
+                }
+            }
+            Err(unbuilt) => {
+                asked.unbuilt.get_or_insert(unbuilt);
+            }
+        }
+        CellRead::NotHereYet
+    }
+}
+
+impl PendingReader for Reader<'_> {
+    fn read(&self, id: &ValueCellId) -> CellRead {
+        let read = self.determined.cell_of(id).unwrap_or(id);
+        let Some(reference) = self.references.get(read) else {
+            return CellRead::Here(Value::Undef);
+        };
+        let Some(value) = self.answers.get(read) else {
+            return self.not_here_yet(reference);
+        };
+        if read == id {
+            CellRead::Here(value.clone())
+        } else {
+            CellRead::Here(Value::Bool(!value.is_undef()))
+        }
+    }
+}
+
+/// The core ref `reference` reads: its root's binding, then one member step
+/// per path step; or the part of it no kind builds yet.
+///
+/// A unit's reference holds only member, element, open and braces steps
+/// (reify-eval-source's reference walk); any other step is a broken table.
+fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
+    match &reference.read {
+        ReferenceRead::Value => {}
+        ReferenceRead::Presence => return Err(Unbuilt::Presence),
+        ReferenceRead::Query(_) => return Err(Unbuilt::StructuralQuery),
+        ReferenceRead::ArgumentUnknown { .. } => return Err(Unbuilt::ArgumentUnknown),
+    }
+    let binding = match reference.root {
+        ReferenceRoot::Instance => INSTANCE,
+        ReferenceRoot::Writer => WRITER,
+        ReferenceRoot::Binder(_) => return Err(Unbuilt::ReadThroughBinder),
+    };
+    reference
+        .steps
+        .iter()
+        .try_fold(Ref::binding(binding), |at, step| match step {
+            PathStep::Member(name) => Ok(at.step(step_map::member(name))),
+            PathStep::Element(_) => Err(Unbuilt::ElementStep),
+            PathStep::Open(_) => Err(Unbuilt::OpeningAValue),
+            PathStep::Braces => Err(Unbuilt::BracesStep),
+            PathStep::Summary
+            | PathStep::AsValue
+            | PathStep::Defs(_)
+            | PathStep::Constraint(_)
+            | PathStep::Purpose(_)
+            | PathStep::Arguments
+            | PathStep::Guard(_)
+            | PathStep::Count(_)
+            | PathStep::At(_)
+            | PathStep::Auto(_)
+            | PathStep::MadeList
+            | PathStep::Made(_)
+            | PathStep::Problem
+            | PathStep::Solves => panic!(
+                "a unit's reference holds only member, element, open and braces steps, \
+                 not {step:?}"
+            ),
+        })
+}

@@ -7,7 +7,8 @@
 //! destructured with no `..` and matched with no `_`, so a field or variant
 //! the second output adds is a compile error here rather than a content that
 //! silently stops covering it. A unit is hashed as its id: its tree and its
-//! content are not the table's.
+//! content are not the table's. The arguments a sub's declarer wrote are
+//! hashed the same way.
 
 use std::hash::{Hash, Hasher};
 
@@ -60,13 +61,18 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
     guarded.hash(state);
     hash_visibility(*visibility, state);
     hash_unit(*unit, state);
-    state.write_usize(arguments.len());
-    for argument in arguments {
-        hash_argument(argument, state);
-    }
+    hash_arguments(arguments, state);
     state.write_usize(branches.len());
     for branch in branches {
         Table(branch).hash(state);
+    }
+}
+
+/// A list of arguments, hashed as its count, then each argument in order.
+pub(crate) fn hash_arguments<H: Hasher>(arguments: &[Argument], state: &mut H) {
+    state.write_usize(arguments.len());
+    for argument in arguments {
+        hash_argument(argument, state);
     }
 }
 

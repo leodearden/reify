@@ -7,21 +7,30 @@
 //! of this crate reads a guard (PRD 5.2). Otherwise the name's last
 //! declaration decides, which is the definition's own where it re-declares
 //! an inherited member, and its row of the table of member kinds gives the
-//! kind that evaluates it; an empty row answers no-kind-supplied. A member
-//! with no name gets no child here: its steps belong to the kind that
-//! evaluates it. A root also declares `defs`, the definition table.
+//! kind that evaluates it; an empty row answers no-kind-supplied. A cell
+//! is declared with the unit of the argument its declarer wrote for it,
+//! where one was written, keyed by the writer's definition; else with its
+//! own unit, keyed by the instance's definition; else with none. A guarded
+//! argument answers no-kind-supplied under a guard, and one with no unit
+//! the failure naming it. A member with no name gets no child here: its
+//! steps belong to the kind that evaluates it. A root also declares `defs`,
+//! the definition table.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, Kind, KindId, Produced, Ref, Step};
-use reify_eval_source::{DeclaredType, Member, MemberTable};
+use reify_eval_source::{ArgumentScope, DeclaredType, Member, MemberTable};
 
 use crate::content::content_of;
 use crate::core_seam;
-use crate::declarations::{self, AT_ROOT, AtRoot, MEMBER_KINDS, TABLE};
-use crate::failure::InstanceFailure;
+use crate::declarations::{
+    self, ARGUMENTS, AT_ROOT, AtRoot, CellSource, DEFINITION, Instantiation, MEMBER_KINDS, TABLE,
+};
+use crate::failure::{InstanceFailure, Unbuilt};
 use crate::kind_ids;
 use crate::member_kinds::MemberKinds;
 use crate::step_map;
+use crate::unit_key;
+use crate::written_arguments::{WrittenArgument, WrittenArguments};
 
 pub(crate) struct InstanceKind;
 
@@ -41,12 +50,14 @@ struct DeclaredMember {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Evaluation {
-    /// By the kind its row gives, instantiating `definition` where the
+    /// By the kind its row gives, instantiating as `sub` says where the
     /// member is a sub.
     Kind {
         kind: KindId,
-        definition: Option<DefinitionName>,
+        sub: Option<Instantiation>,
     },
+    /// By the cell kind, from `source`.
+    Cell(CellSource),
     /// By no kind: the member answers this failure.
     Failure(InstanceFailure),
 }
@@ -54,7 +65,7 @@ enum Evaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -90,9 +101,8 @@ impl DeclaredMember {
     /// The member's child, declared by an instance that is a root or not.
     fn declaration(&self, at_root: bool) -> Declaration {
         match &self.evaluated_by {
-            Evaluation::Kind { kind, definition } => {
-                declarations::member(*kind, definition.as_ref(), at_root)
-            }
+            Evaluation::Kind { kind, sub } => declarations::member(*kind, sub.as_ref(), at_root),
+            Evaluation::Cell(source) => declarations::cell(source),
             Evaluation::Failure(failure) => declarations::unsupplied(failure),
         }
     }
@@ -106,10 +116,24 @@ async fn instance(cx: &Cx) -> Result<PresentInstance, Produced<PresentInstance>>
         .is_some();
     let table = core_seam::need::<MemberTable, _>(cx, &Ref::binding(TABLE)).await?;
     let member_kinds = core_seam::need::<MemberKinds, _>(cx, &Ref::binding(MEMBER_KINDS)).await?;
+    let definition = core_seam::need::<DefinitionName, _>(cx, &Ref::binding(DEFINITION)).await?;
+    let arguments =
+        core_seam::optional::<WrittenArguments, _>(cx, &Ref::binding(ARGUMENTS)).await?;
+    let scope = Scope {
+        definition: &definition,
+        arguments: arguments.as_deref(),
+    };
     Ok(PresentInstance {
         at_root,
-        members: declared_members(&table, &member_kinds),
+        members: declared_members(&table, &member_kinds, &scope),
     })
+}
+
+/// What an instance's members are evaluated in: its definition, and the
+/// arguments its declarer wrote, which a root has none of.
+struct Scope<'s> {
+    definition: &'s DefinitionName,
+    arguments: Option<&'s WrittenArguments>,
 }
 
 /// Every declaration of one name, in table order, each with whether it is
@@ -119,15 +143,19 @@ struct Written<'t> {
     declarations: Vec<(&'t Member, bool)>,
 }
 
-/// One member per name `table` declares, in the order of each name's first
-/// declaration.
-fn declared_members(table: &MemberTable, member_kinds: &MemberKinds) -> Vec<DeclaredMember> {
+/// One member per name `table`, the member table of the instance `scope`
+/// says, declares, in the order of each name's first declaration.
+fn declared_members(
+    table: &MemberTable,
+    member_kinds: &MemberKinds,
+    scope: &Scope<'_>,
+) -> Vec<DeclaredMember> {
     let mut written = Vec::new();
     collect_written(table, false, &mut written);
     written
         .into_iter()
         .map(|written| DeclaredMember {
-            evaluated_by: evaluation(&written.declarations, member_kinds),
+            evaluated_by: evaluation(&written.name, &written.declarations, member_kinds, scope),
             name: written.name,
         })
         .collect()
@@ -153,9 +181,15 @@ fn collect_written<'t>(table: &'t MemberTable, in_branch: bool, written: &mut Ve
     }
 }
 
-/// How a name with `declarations` is evaluated. A sub whose definition did
-/// not resolve has no table to make an instance of, so no kind evaluates it.
-fn evaluation(declarations: &[(&Member, bool)], member_kinds: &MemberKinds) -> Evaluation {
+/// How `name`, with `declarations`, is evaluated in `scope`. A sub whose
+/// definition did not resolve has no table to make an instance of, so no
+/// kind evaluates it.
+fn evaluation(
+    name: &PathName,
+    declarations: &[(&Member, bool)],
+    member_kinds: &MemberKinds,
+    scope: &Scope<'_>,
+) -> Evaluation {
     if let Some((guarded, _)) = declarations.iter().find(|(_, under_guard)| *under_guard) {
         return no_kind_supplied(guarded, true);
     }
@@ -165,14 +199,52 @@ fn evaluation(declarations: &[(&Member, bool)], member_kinds: &MemberKinds) -> E
     let Some(kind) = member_kinds.recipe(deciding.kind) else {
         return no_kind_supplied(deciding, false);
     };
-    let definition = match &deciding.declared_type {
-        DeclaredType::Definition(definition) => Some(definition.clone()),
+    if kind == kind_ids::CELL {
+        return cell_evaluation(name, deciding, scope);
+    }
+    let sub = match &deciding.declared_type {
+        DeclaredType::Definition(definition) => Some(Instantiation {
+            definition: definition.clone(),
+            arguments: WrittenArguments::new(scope.definition.clone(), deciding.arguments.clone()),
+        }),
         DeclaredType::None | DeclaredType::Value(_) | DeclaredType::Written(_) => None,
     };
-    if kind == kind_ids::INSTANCE && definition.is_none() {
+    if kind == kind_ids::INSTANCE && sub.is_none() {
         return no_kind_supplied(deciding, false);
     }
-    Evaluation::Kind { kind, definition }
+    Evaluation::Kind { kind, sub }
+}
+
+/// How the cell `name`, declared by `member`, is evaluated in `scope`: from
+/// the argument written for it, else from its own unit, else from nothing.
+fn cell_evaluation(name: &PathName, member: &Member, scope: &Scope<'_>) -> Evaluation {
+    let Some(arguments) = scope.arguments else {
+        return Evaluation::Cell(own_source(member, scope.definition));
+    };
+    match arguments.for_parameter(name) {
+        None => Evaluation::Cell(own_source(member, scope.definition)),
+        Some(WrittenArgument::Guarded) => no_kind_supplied(member, true),
+        Some(WrittenArgument::NoUnit) => {
+            Evaluation::Failure(InstanceFailure::NotBuilt(Unbuilt::ArgumentWithNoUnit))
+        }
+        Some(WrittenArgument::Unit { written_in, unit }) => {
+            let unit = unit_key::of(arguments.writer(), unit);
+            Evaluation::Cell(match written_in {
+                ArgumentScope::Call => CellSource::Call { unit },
+                ArgumentScope::Braces => CellSource::Braces { unit },
+            })
+        }
+    }
+}
+
+/// The cell `member` of `definition` from its own unit, or from nothing.
+fn own_source(member: &Member, definition: &DefinitionName) -> CellSource {
+    match member.unit {
+        Some(unit) => CellSource::Own {
+            unit: unit_key::of(definition, unit),
+        },
+        None => CellSource::Nothing,
+    }
 }
 
 fn no_kind_supplied(member: &Member, under_guard: bool) -> Evaluation {
@@ -187,7 +259,7 @@ mod tests {
     use reify_core::PathName;
     use reify_eval_core::{Kind, Step};
 
-    use super::{InstanceKind, PresentInstance, declared_members};
+    use super::{InstanceKind, PresentInstance, Scope, declared_members};
     use crate::member_kinds::MemberKinds;
     use crate::step_map;
     use crate::test_support::{compiled, declared_steps, in_entry};
@@ -203,7 +275,14 @@ mod tests {
         let a = definitions.get(&in_entry("A")).expect("SOURCE defines A");
         PresentInstance {
             at_root,
-            members: declared_members(&a.members, &MemberKinds::built()),
+            members: declared_members(
+                &a.members,
+                &MemberKinds::built(),
+                &Scope {
+                    definition: &in_entry("A"),
+                    arguments: None,
+                },
+            ),
         }
     }
 

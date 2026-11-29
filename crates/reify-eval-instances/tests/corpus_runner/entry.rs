@@ -24,8 +24,7 @@ pub struct EntryRecord {
     /// The entry file of a multi-file entry, whose sources sit in a
     /// directory named after the entry.
     pub entry_file: Option<String>,
-    #[expect(dead_code, reason = "read once entries run")]
-    pub settings: Option<Settings>, // debt: ticket tkt_0RXF3RZ3T23TSSXGWCWN0S20BF
+    pub settings: Option<Settings>,
     pub candidates: Option<Candidates>,
     #[serde(default)]
     pub edits: Vec<Edit>,
@@ -35,7 +34,6 @@ pub struct EntryRecord {
 /// A limit that changes answers.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(dead_code, reason = "read once entries run")] // debt: ticket tkt_0RXF3RZ3T23TSSXGWCWN0S20BF
 pub struct Settings {
     pub path_depth: u32,
 }

@@ -4,8 +4,13 @@
 use std::path::Path;
 
 use reify_core::{DefinitionName, InstancePath, PathName};
-use reify_eval_instances::{AnswerFailure, Host, HostAnswer, InstanceFailure, MemberKinds};
+use reify_eval_instances::{
+    AnswerFailure, Host, HostAnswer, InstanceFailure, MemberKinds, Settings, Unbuilt,
+};
 use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
+
+use crate::expected_value;
+use crate::value_match::value_mismatch;
 
 /// The definition list of `source`, compiled as an entry file.
 fn compiled(source: &str) -> DefinitionList {
@@ -32,7 +37,12 @@ fn scenario_h2() {
         "structure def A { param t : Length = 1mm }\nstructure def B { param u : Length = 2mm }\n",
     );
     let mut host = Host::new();
-    let loaded = host.load(&definitions, &MemberKinds::built(), &[in_entry("A")]);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("A")],
+        &Settings::default(),
+    );
 
     assert_eq!(host.answer(&loaded, &path("B")), Ok(HostAnswer::Absent));
     assert_eq!(host.answer(&loaded, &path("B.u")), Ok(HostAnswer::Absent));
@@ -63,7 +73,12 @@ fn scenario_c6_no_kind_supplied() {
     let definitions = compiled(&format!("{PLATE}{BLOCK}"));
     let roots = [in_entry("Block")];
     let mut host = Host::new();
-    let loaded = host.load(&definitions, &MemberKinds::built(), &roots);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &roots,
+        &Settings::default(),
+    );
     let mut answer = |at: &str| {
         host.answer(&loaded, &path(at))
             .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
@@ -80,12 +95,22 @@ fn scenario_c6_no_kind_supplied() {
     assert_ne!(answer("Block.p.c.x"), HostAnswer::Absent);
     assert_eq!(answer("Block.nothing"), HostAnswer::Absent);
 
-    let emptied = host.load(&definitions, &MemberKinds::empty(), &roots);
+    let emptied = host.load(
+        &definitions,
+        &MemberKinds::empty(),
+        &roots,
+        &Settings::default(),
+    );
     assert_eq!(
         host.answer(&emptied, &path("Block.p")),
         Ok(no_kind_supplied(MemberKind::Sub, false))
     );
-    let refilled = host.load(&definitions, &MemberKinds::built(), &roots);
+    let refilled = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &roots,
+        &Settings::default(),
+    );
     assert_eq!(
         host.answer(&refilled, &path("Block.p")),
         Ok(HostAnswer::Present)
@@ -100,7 +125,12 @@ fn guarded_member_answers_no_kind_supplied() {
         "{PLATE}structure def Block {{ param w : Length = 10mm  sub q : Plate where w > 5mm }}\n"
     ));
     let mut host = Host::new();
-    let loaded = host.load(&definitions, &MemberKinds::built(), &[in_entry("Block")]);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("Block")],
+        &Settings::default(),
+    );
 
     assert_eq!(
         host.answer(&loaded, &path("Block.q")),
@@ -115,10 +145,310 @@ fn guarded_member_answers_no_kind_supplied() {
 fn a_sub_of_no_definition_answers_no_kind_supplied() {
     let definitions = compiled("structure def Block { sub p : Nope }\n");
     let mut host = Host::new();
-    let loaded = host.load(&definitions, &MemberKinds::built(), &[in_entry("Block")]);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("Block")],
+        &Settings::default(),
+    );
 
     assert_eq!(
         host.answer(&loaded, &path("Block.p")),
         Ok(no_kind_supplied(MemberKind::Sub, false))
+    );
+}
+
+/// The answers at `paths` of `source` loaded with a root at `root`, asked
+/// in order on a fresh host.
+fn answers(
+    source: &str,
+    root: &str,
+    member_kinds: &MemberKinds,
+    paths: &[&str],
+) -> Vec<HostAnswer> {
+    let definitions = compiled(source);
+    let mut host = Host::new();
+    let loaded = host.load(
+        &definitions,
+        member_kinds,
+        &[in_entry(root)],
+        &Settings::default(),
+    );
+    paths
+        .iter()
+        .map(|at| {
+            host.answer(&loaded, &path(at))
+                .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
+        })
+        .collect()
+}
+
+/// Asserts `answer` is a value meeting `expected`, in the catalogue's
+/// notation.
+fn assert_value(at: &str, answer: &HostAnswer, expected: &str) {
+    let expected = expected_value::parse(expected).expect("a test expectation parses");
+    match answer {
+        HostAnswer::Value(value) => {
+            if let Some(mismatch) = value_mismatch(&expected, value) {
+                panic!("`{at}`: {mismatch}");
+            }
+        }
+        other => panic!("`{at}` answers a value, not {other:?}"),
+    }
+}
+
+fn failed(failure: AnswerFailure) -> HostAnswer {
+    HostAnswer::Failed(failure)
+}
+
+fn not_built(unbuilt: Unbuilt) -> HostAnswer {
+    HostAnswer::Failed(AnswerFailure::Instance(InstanceFailure::NotBuilt(unbuilt)))
+}
+
+/// A cell evaluates its own unit over the cells of its instance.
+#[test]
+fn cells_evaluate_over_their_own_instance() {
+    let paths = ["A.t", "A.u", "A.w"];
+    let answered = answers(
+        "structure def A { param t : Length = 2mm  let u = t * 3  let w = u + t }\n",
+        "A",
+        &MemberKinds::built(),
+        &paths,
+    );
+    for ((at, answer), expected) in paths.iter().zip(&answered).zip(["2 mm", "6 mm", "8 mm"]) {
+        assert_value(at, answer, expected);
+    }
+}
+
+/// The first answer at a cell path runs bodies, and the host counts them.
+#[test]
+fn a_first_answer_counts_body_runs() {
+    let definitions = compiled("structure def A { param t : Length = 2mm  let u = t * 3 }\n");
+    let mut host = Host::new();
+    assert_eq!(host.body_runs().total(), 0);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("A")],
+        &Settings::default(),
+    );
+    let before = host.body_runs();
+
+    let answer = host.answer(&loaded, &path("A.u"));
+
+    assert!(
+        matches!(answer, Ok(HostAnswer::Value(_))),
+        "`A.u` answers a value, not {answer:?}"
+    );
+    let runs = host.body_runs().since(&before);
+    assert!(
+        runs.total() > 0,
+        "answering `A.u` first counts body runs: {runs:?}"
+    );
+}
+
+/// A ring of `let`s fails `cycle` at every node on it, and a reader of the
+/// ring is blocked, whichever is asked first.
+#[test]
+fn a_ring_of_lets_is_a_cycle_and_its_readers_blocked() {
+    const RING: &str = "structure def R { let a = b * 2.0  let b = a * 2.0  let c = a + 1.0 }\n";
+    let in_order = answers(RING, "R", &MemberKinds::built(), &["R.a", "R.b", "R.c"]);
+    let reversed = answers(RING, "R", &MemberKinds::built(), &["R.c", "R.b", "R.a"]);
+    let expected = [
+        failed(AnswerFailure::Cycle),
+        failed(AnswerFailure::Cycle),
+        failed(AnswerFailure::Blocked),
+    ];
+    assert_eq!(in_order, expected);
+    assert_eq!(reversed, expected.into_iter().rev().collect::<Vec<_>>());
+}
+
+/// Scenario G1: a member of a kind nobody supplied is loud. The geometry
+/// member answers no-kind-supplied, its reader is blocked, and the
+/// instance's other members are answered.
+#[test]
+fn scenario_g1() {
+    const SOURCE: &str = "structure def Block { param w : Length = 10mm  \
+                          let body = box(w, w, w)  let vol = volume(body)  let half = w / 2 }\n";
+    let definitions = compiled(SOURCE);
+    let block = definitions
+        .get(&in_entry("Block"))
+        .expect("SOURCE defines Block");
+    let kind_of = |name: &str| {
+        block
+            .members
+            .iter()
+            .find(|member| member.name.as_ref().map(PathName::as_str) == Some(name))
+            .map(|member| member.kind)
+    };
+    assert_eq!(kind_of("body"), Some(MemberKind::GeometryMember));
+    assert_eq!(
+        kind_of("vol"),
+        Some(MemberKind::Cell),
+        "`vol` reads the geometry as a cell"
+    );
+
+    let answered = answers(
+        SOURCE,
+        "Block",
+        &MemberKinds::built(),
+        &["Block.body", "Block.vol", "Block.w", "Block.half", "Block"],
+    );
+    assert_eq!(
+        answered[0],
+        no_kind_supplied(MemberKind::GeometryMember, false)
+    );
+    assert_eq!(answered[1], failed(AnswerFailure::Blocked));
+    assert_value("Block.w", &answered[2], "10 mm");
+    assert_value("Block.half", &answered[3], "5 mm");
+    assert_eq!(answered[4], HostAnswer::Present);
+}
+
+/// A root's parameter with no default has no value given: undefined (a
+/// signal PRD 12.2 defers to η, built here at the host).
+#[test]
+fn a_root_parameter_with_no_default_is_undefined() {
+    let answered = answers(
+        "structure def Bolt { param d : Length }\n",
+        "Bolt",
+        &MemberKinds::built(),
+        &["Bolt.d"],
+    );
+    assert_eq!(answered, [HostAnswer::Value(reify_ir::Value::Undef)]);
+}
+
+/// A cell whose unit makes an instance answers no-kind-supplied, naming
+/// making an instance.
+#[test]
+fn a_cell_making_an_instance_is_not_built() {
+    let answered = answers(
+        "structure def Plate { param t : Length = 1mm }\n\
+         structure def A { let c = Plate() }\n",
+        "A",
+        &MemberKinds::built(),
+        &["A.c"],
+    );
+    assert_eq!(answered, [not_built(Unbuilt::MakingAnInstance)]);
+    if let HostAnswer::Failed(AnswerFailure::Instance(failure)) = &answered[0] {
+        assert_eq!(failure.code(), "no-kind-supplied");
+    }
+}
+
+/// With no row for cells, a cell answers no-kind-supplied.
+#[test]
+fn with_no_cell_row_a_cell_is_not_supplied() {
+    let answered = answers(
+        "structure def A { param t : Length = 2mm }\n",
+        "A",
+        &MemberKinds::empty(),
+        &["A.t"],
+    );
+    assert_eq!(answered, [no_kind_supplied(MemberKind::Cell, false)]);
+}
+
+const PLATE_ASM: &str = "structure def Plate { param t : Length = 3mm }\n\
+                         structure def Pair { param a : Length = 1mm  param b : Length = 3mm }\n\
+                         structure def Asm { param t : Length = 10mm  \
+                         sub p = Plate(t: t / 2)  sub q : Plate  \
+                         sub r : Plate { t = self.t / 4 }  sub s : Pair { a = b * 2 } }\n";
+
+/// A call-form argument is the caller's expression, read at the caller;
+/// a parameter given no argument takes its default in its own instance.
+#[test]
+fn a_call_form_argument_is_read_at_its_caller() {
+    let answered = answers(
+        PLATE_ASM,
+        "Asm",
+        &MemberKinds::built(),
+        &["Asm.p.t", "Asm.q.t"],
+    );
+    assert_value("Asm.p.t", &answered[0], "5 mm");
+    assert_value("Asm.q.t", &answered[1], "3 mm");
+}
+
+/// In braces, `self` is the writer and a bare name the instance's own
+/// member.
+#[test]
+fn in_braces_self_is_the_writer_and_a_bare_name_the_instances_own() {
+    let answered = answers(
+        PLATE_ASM,
+        "Asm",
+        &MemberKinds::built(),
+        &["Asm.r.t", "Asm.s.a"],
+    );
+    assert_value("Asm.r.t", &answered[0], "2.5 mm");
+    assert_value("Asm.s.a", &answered[1], "6 mm");
+}
+
+/// An argument read at a sub of a sub is read at its own writer.
+#[test]
+fn an_argument_below_a_sub_is_read_at_its_writer() {
+    let answered = answers(
+        "structure def Kid { param w : Length = 1mm }\n\
+         structure def Mid { param x : Length = 7mm  sub k = Kid(w: x) }\n\
+         structure def Parent { sub m = Mid() }\n",
+        "Parent",
+        &MemberKinds::built(),
+        &["Parent.m.k.w"],
+    );
+    assert_value("Parent.m.k.w", &answered[0], "7 mm");
+}
+
+/// A guarded braces assignment is under a guard no kind reads yet.
+#[test]
+fn a_guarded_argument_is_not_supplied() {
+    let answered = answers(
+        "structure def Plate { param t : Length = 3mm }\n\
+         structure def G { param big : Bool = true  sub r : Plate { t = 6mm where big } }\n",
+        "G",
+        &MemberKinds::built(),
+        &["G.r.t", "G.r"],
+    );
+    assert_eq!(answered[0], no_kind_supplied(MemberKind::Cell, true));
+    assert_eq!(answered[1], HostAnswer::Present);
+}
+
+/// An argument reading a ring of `let`s is blocked; the sub it is written
+/// on is present all the same.
+#[test]
+fn an_argument_reading_a_ring_is_blocked_and_its_sub_present() {
+    let answered = answers(
+        "structure def Kid { param w : Real = 1.0 }\n\
+         structure def Mid { let a = b * 2.0  let b = a * 2.0  sub k = Kid(w: a) }\n",
+        "Mid",
+        &MemberKinds::built(),
+        &["Mid.k.w", "Mid.k"],
+    );
+    assert_eq!(answered[0], failed(AnswerFailure::Blocked));
+    assert_eq!(answered[1], HostAnswer::Present);
+}
+
+/// A path deeper than the snapshot's path depth fails `limit`, and the
+/// paths above it are answered (a signal PRD 12.2 defers to θ₁, built here
+/// at the host).
+#[test]
+fn a_path_deeper_than_the_path_depth_is_limit() {
+    let definitions = compiled(
+        "structure def Tree { param depth : Int = 10  \
+         sub left : Tree { depth = self.depth - 1 } }\n",
+    );
+    let mut host = Host::new();
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("Tree")],
+        &Settings {
+            path_depth: Some(3),
+        },
+    );
+    let mut answer = |at: &str| {
+        host.answer(&loaded, &path(at))
+            .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
+    };
+    assert_value("Tree.left.left.depth", &answer("Tree.left.left.depth"), "8");
+    assert_eq!(answer("Tree.left.left.left"), HostAnswer::Present);
+    assert_eq!(
+        answer("Tree.left.left.left.left"),
+        failed(AnswerFailure::Limit)
     );
 }
