@@ -188,7 +188,7 @@ mod tests {
 
     use super::super::test_support::{
         as_printed_options, assert_one_coded_error, coupon_none, fdm_process, hand_built_material,
-        with_field,
+        with_field, without_field,
     };
     use super::super::{DecodeFailure, DecodeStdlibInput, InputDecodeError};
     use super::{AsPrintedOptions, FdmProcess};
@@ -201,14 +201,6 @@ mod tests {
 
     fn process_with(key: &str, field: Value) -> Value {
         with_field(fdm_process(), key, field)
-    }
-
-    fn without(value: Value, key: &str) -> Value {
-        let Value::StructureInstance(mut data) = value else {
-            unreachable!("the fixtures are StructureInstances");
-        };
-        data.fields.remove(&key.to_string());
-        Value::StructureInstance(data)
     }
 
     fn vec3(x: f64, y: f64, z: f64) -> Value {
@@ -272,7 +264,7 @@ mod tests {
     #[test]
     fn a_missing_layer_height_is_missing_and_an_undef_one_unresolved() {
         assert_eq!(
-            FdmProcess::decode(&without(fdm_process(), "layer_height")),
+            FdmProcess::decode(&without_field(fdm_process(), "layer_height")),
             Err(at("FDMProcess", "layer_height", DecodeFailure::Missing))
         );
         assert_eq!(
@@ -373,7 +365,7 @@ mod tests {
     #[test]
     fn a_missing_or_incomplete_material_is_missing_at_its_path() {
         assert_eq!(
-            FdmProcess::decode(&without(fdm_process(), "material")),
+            FdmProcess::decode(&without_field(fdm_process(), "material")),
             Err(at("FDMProcess", "material", DecodeFailure::Missing))
         );
         let no_density = hand_built_material(vec![
@@ -436,7 +428,7 @@ mod tests {
     #[test]
     fn a_missing_non_finite_or_bare_line_width_fails_at_its_path() {
         assert_eq!(
-            AsPrintedOptions::decode(&without(as_printed_options(), "line_width")),
+            AsPrintedOptions::decode(&without_field(as_printed_options(), "line_width")),
             Err(at("AsPrintedOptions", "line_width", DecodeFailure::Missing))
         );
         assert_wrong_shape_at(
@@ -456,7 +448,7 @@ mod tests {
     #[test]
     fn a_missing_coupon_is_missing_and_an_undef_one_unresolved() {
         assert_eq!(
-            AsPrintedOptions::decode(&without(as_printed_options(), "coupon")),
+            AsPrintedOptions::decode(&without_field(as_printed_options(), "coupon")),
             Err(at("AsPrintedOptions", "coupon", DecodeFailure::Missing))
         );
         assert_eq!(
@@ -513,7 +505,7 @@ mod tests {
 
     #[test]
     fn a_bare_infill_coefficient_reads_and_an_absent_modulus_is_no_override() {
-        let coupon = without(
+        let coupon = without_field(
             coupon_with("infill_gibson_ashby_c", Value::Real(2.0)),
             "gxy",
         );

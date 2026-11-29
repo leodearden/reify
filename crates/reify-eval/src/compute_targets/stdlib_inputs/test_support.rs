@@ -95,6 +95,17 @@ pub(crate) fn with_field(value: Value, key: &str, field: Value) -> Value {
     }
 }
 
+/// `value`, a StructureInstance fixture, without its `key` field.
+pub(crate) fn without_field(value: Value, key: &str) -> Value {
+    match value {
+        Value::StructureInstance(mut data) => {
+            data.fields.remove(&key.to_string());
+            Value::StructureInstance(data)
+        }
+        other => panic!("without_field expects a StructureInstance, got {other:?}"),
+    }
+}
+
 /// An `FDMCouponOverride` overriding nothing: every field `none`.
 pub(crate) fn coupon_none() -> Value {
     structure(

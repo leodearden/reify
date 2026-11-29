@@ -19,10 +19,10 @@
 use std::sync::Arc;
 
 use crate::common::as_printed::{
-    BOX_MAX, BOX_MIN, as_printed_options, assert_degraded_field, box_mesh, coupon_default,
+    BOX_MAX, BOX_MIN, as_printed_options, assert_coded_failure, box_mesh, coupon_default,
     fdm_process, length, scalar, vec3_dimensionless, with_field,
 };
-use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId, Severity, Type};
+use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId, Type};
 use reify_eval::compute_targets::as_printed_material::as_printed_material_r_fast_trampoline;
 use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle, RealizedContent};
 use reify_ir::{FieldSourceKind, Value};
@@ -173,25 +173,13 @@ fn run_r_fast_with(process: Value, options: Value) -> ComputeOutcome {
 /// `outcome` is `Failed` with exactly one `DimensionedArgRejected` Error
 /// naming `path` (the code is the contract; the path is a naming check).
 fn assert_rejects(outcome: ComputeOutcome, path: &str) {
-    let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
-        panic!("a refused {path} must yield Failed, got {outcome:?}");
-    };
-    assert_eq!(
-        diagnostics.len(),
-        1,
-        "exactly one diagnostic, got {diagnostics:?}"
-    );
-    let diagnostic = &diagnostics[0];
-    assert_eq!(diagnostic.severity, Severity::Error);
-    assert_eq!(
-        diagnostic.code,
-        Some(DiagnosticCode::DimensionedArgRejected)
-    );
-    assert!(
-        diagnostic.message.contains(path),
-        "the rejection must name {path:?}, got {:?}",
-        diagnostic.message
-    );
+    assert_coded_failure(&outcome, DiagnosticCode::DimensionedArgRejected, path);
+}
+
+/// `outcome` is `Failed` with exactly one `ComputeInputMalformed` Error
+/// naming `path`.
+fn assert_malformed(outcome: ComputeOutcome, path: &str) {
+    assert_coded_failure(&outcome, DiagnosticCode::ComputeInputMalformed, path);
 }
 
 /// The infill zone's in-plane modulus of a `Completed` run with no diagnostics.
@@ -249,71 +237,53 @@ fn as_printed_trampoline_types_the_zone_param_lengths() {
     }
 }
 
-/// The result of a `Completed` run.
-fn completed_result(outcome: ComputeOutcome) -> Value {
-    match outcome {
-        ComputeOutcome::Completed { result, .. } => result,
-        other => panic!("expected ComputeOutcome::Completed, got {other:?}"),
-    }
-}
-
-/// task 6940: a non-finite `line_width` has no meaningful wall band, so the
-/// field degrades to its Undef lambda rather than carrying it into the params.
+/// task 6940 → υ #9293: a non-finite `line_width` has no meaningful wall band,
+/// so it is a coded `Failed` naming the field rather than a degraded field.
 #[test]
-fn as_printed_trampoline_degrades_on_a_non_finite_line_width() {
+fn as_printed_trampoline_fails_on_a_non_finite_line_width() {
     let options = with_field(as_printed_options(), "line_width", length(f64::NAN));
-    assert_degraded_field(&completed_result(run_r_fast(options)));
+    assert_malformed(run_r_fast(options), "AsPrintedOptions.line_width");
 }
 
-/// task 6940: likewise for a non-finite `layer_height` (the skin band).
+/// task 6940 → υ #9293: likewise for a non-finite `layer_height` (the skin
+/// band).
 #[test]
-fn as_printed_trampoline_degrades_on_a_non_finite_layer_height() {
+fn as_printed_trampoline_fails_on_a_non_finite_layer_height() {
     let process = with_field(fdm_process(), "layer_height", length(f64::INFINITY));
-    assert_degraded_field(&completed_result(run_r_fast_with(
-        process,
-        as_printed_options(),
-    )));
+    assert_malformed(
+        run_r_fast_with(process, as_printed_options()),
+        "FDMProcess.layer_height",
+    );
 }
 
-/// task 6940: a non-finite `build_direction` component names no build axis, so
-/// the field degrades rather than silently classifying against +Z.
+/// task 6940 → υ #9293: a non-finite `build_direction` component names no
+/// build axis, so it is a coded `Failed` rather than a classification
+/// against +Z.
 #[test]
-fn as_printed_trampoline_degrades_on_a_non_finite_build_direction() {
+fn as_printed_trampoline_fails_on_a_non_finite_build_direction() {
     let process = with_field(
         fdm_process(),
         "build_direction",
         vec3_dimensionless([0.0, f64::NAN, 1.0]),
     );
-    assert_degraded_field(&completed_result(run_r_fast_with(
-        process,
-        as_printed_options(),
-    )));
+    assert_malformed(
+        run_r_fast_with(process, as_printed_options()),
+        "FDMProcess.build_direction",
+    );
 }
 
-/// task 6940: a finite but zero-length `build_direction` is the deliberate
-/// degenerate case — it falls back to +Z instead of degrading.
+/// υ #9293: a zero-length `build_direction` names no build axis either; it
+/// no longer falls back to +Z.
 #[test]
-fn as_printed_trampoline_falls_back_to_plus_z_for_a_zero_build_direction() {
+fn as_printed_trampoline_fails_on_a_zero_build_direction() {
     let process = with_field(
         fdm_process(),
         "build_direction",
         vec3_dimensionless([0.0, 0.0, 0.0]),
     );
-    let Value::Field { lambda, .. } =
-        completed_result(run_r_fast_with(process, as_printed_options()))
-    else {
-        panic!("expected a Field");
-    };
-    let Value::List(items) = lambda.as_ref() else {
-        panic!("a zero build_direction must not degrade, got {lambda:?}");
-    };
-    let Value::List(p) = &items[2] else {
-        panic!("expected the params list at items[2], got {:?}", items[2]);
-    };
-    assert_eq!(
-        p[4..],
-        [Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)],
-        "zero build_direction must fall back to +Z"
+    assert_malformed(
+        run_r_fast_with(process, as_printed_options()),
+        "FDMProcess.build_direction",
     );
 }
 

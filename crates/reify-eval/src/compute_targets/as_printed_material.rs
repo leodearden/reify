@@ -604,18 +604,18 @@ mod iota_tests {
 
 #[cfg(test)]
 mod tests {
-    use reify_ir::StructureTypeId;
-
     use super::*;
 
-    // ── S15 α T1/T2 (task 8674): the base material decodes as an ElasticMaterial
+    // ── S15 α T1/T2 (task 8674) and υ (task 9293): a faulty FDM input fails
+    //    through `into_failed` on both rungs
 
     use reify_core::DiagnosticCode;
 
     use super::super::as_printed_material_r0::as_printed_material_r0_trampoline;
     use super::super::stdlib_inputs::test_support::{
-        assert_one_coded_error, hand_built_material, material_missing_poisson_ratio,
-        material_with_length_youngs_modulus, steel_density,
+        as_printed_options, assert_one_coded_error, assert_quiet_failure, fdm_process,
+        hand_built_material, material_missing_poisson_ratio, material_with_length_youngs_modulus,
+        steel_density, with_field, without_field,
     };
 
     type Trampoline = fn(
@@ -626,18 +626,33 @@ mod tests {
         &CancellationHandle,
     ) -> ComputeOutcome;
 
-    /// Both rungs, each fed `[_, FDMProcess, AsPrintedOptions]`. The material
-    /// read runs before the realization and G-code lookups, so neither needs
-    /// one.
+    /// Both rungs, each fed `[gcode, FDMProcess, AsPrintedOptions]` and no
+    /// realization: R-fast ignores the G-code, R0 reads no realization.
     const RUNGS: [(&str, Trampoline); 2] = [
         ("R-fast", as_printed_material_r_fast_trampoline),
         ("R0", as_printed_material_r0_trampoline),
     ];
 
+    /// One external-perimeter bead, which R0 parses to a non-empty toolpath.
+    const ONE_BEAD_GCODE: &str = "\
+M83
+;LAYER_CHANGE
+;Z:0.2
+;HEIGHT:0.2
+G1 Z0.2 F7200
+;TYPE:External perimeter
+;WIDTH:0.45
+G1 X0 Y0 F9000
+G1 X40 Y0 E2.0
+";
+
     fn run(rung: Trampoline, process: Value) -> ComputeOutcome {
-        let options = structure("AsPrintedOptions", vec![]);
         rung(
-            &[Value::Undef, process, options],
+            &[
+                Value::String(ONE_BEAD_GCODE.to_string()),
+                process,
+                as_printed_options(),
+            ],
             &[],
             &Value::Undef,
             None,
@@ -645,22 +660,12 @@ mod tests {
         )
     }
 
-    fn process_with_material(material: Value) -> Value {
-        structure("FDMProcess", vec![("material", material)])
+    fn process_with(key: &str, field: Value) -> Value {
+        with_field(fdm_process(), key, field)
     }
 
-    fn assert_degraded(rung: &str, outcome: ComputeOutcome) {
-        match outcome {
-            ComputeOutcome::Completed {
-                result: Value::Field { lambda, .. },
-                diagnostics,
-                ..
-            } => {
-                assert!(matches!(*lambda, Value::Undef), "{rung}: {lambda:?}");
-                assert!(diagnostics.is_empty(), "{rung}: {diagnostics:?}");
-            }
-            other => panic!("{rung}: expected the degraded Completed field, got {other:?}"),
-        }
+    fn process_with_material(material: Value) -> Value {
+        process_with("material", material)
     }
 
     #[test]
@@ -693,56 +698,80 @@ mod tests {
         }
     }
 
-    /// as_printed's documented Undef policy is unchanged: an unresolved
-    /// modulus, or no material struct at all, degrades to the Undef-lambda
-    /// field rather than failing.
     #[test]
-    fn an_undef_base_modulus_or_no_material_still_degrades() {
+    fn a_none_or_missing_layer_height_fails_naming_its_path() {
+        for (_, trampoline) in RUNGS {
+            for process in [
+                process_with("layer_height", Value::Option(None)),
+                without_field(fdm_process(), "layer_height"),
+            ] {
+                assert_one_coded_error(
+                    &run(trampoline, process),
+                    DiagnosticCode::ComputeInputMalformed,
+                    "FDMProcess.layer_height",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_build_direction_fails_naming_its_path() {
+        let zero = reify_test_support::vec3_dimensionless(0.0, 0.0, 0.0);
+        for (_, trampoline) in RUNGS {
+            assert_one_coded_error(
+                &run(trampoline, process_with("build_direction", zero.clone())),
+                DiagnosticCode::ComputeInputMalformed,
+                "FDMProcess.build_direction",
+            );
+        }
+    }
+
+    #[test]
+    fn a_process_without_a_material_fails_naming_its_path() {
+        for (_, trampoline) in RUNGS {
+            assert_one_coded_error(
+                &run(trampoline, without_field(fdm_process(), "material")),
+                DiagnosticCode::ComputeInputMalformed,
+                "FDMProcess.material",
+            );
+        }
+    }
+
+    /// Undef in, a quiet `Failed` out: an unresolved modulus, material or
+    /// process is no Error, and no degraded field either.
+    #[test]
+    fn an_unresolved_modulus_material_or_process_fails_quietly() {
         let undef_modulus = hand_built_material(vec![
             ("youngs_modulus", Value::Undef),
             ("poisson_ratio", Value::Real(0.35)),
             ("density", steel_density()),
         ]);
-        for (rung, trampoline) in RUNGS {
-            assert_degraded(
-                rung,
-                run(trampoline, process_with_material(undef_modulus.clone())),
-            );
-            assert_degraded(rung, run(trampoline, structure("FDMProcess", vec![])));
-            assert_degraded(rung, run(trampoline, process_with_material(Value::Undef)));
+        for (_, trampoline) in RUNGS {
+            for process in [
+                process_with_material(undef_modulus.clone()),
+                process_with_material(Value::Undef),
+                Value::Undef,
+            ] {
+                assert_quiet_failure(&run(trampoline, process));
+            }
         }
     }
 
-    /// Task 5848 retypes `FDMProcess.build_direction` from `Vec3<Length>` to a
-    /// dimensionless 3-vector, moving its default from `vec3(0mm, 0mm, 1mm)` to
-    /// `vec3(0, 0, 1)`. That is behaviour-preserving for the knockdown path
-    /// because [`field_vec3`] reads components through `as_f64()` — blind to
-    /// the dimension AND to the `Value` variant — and [`unit3`] normalises
-    /// immediately, so `[0, 0, 0.001]` and `[0, 0, 1]` both reduce to the same
-    /// `build_unit`.
+    /// R-fast's one degraded path: complete inputs whose body has not
+    /// realized yet.
     #[test]
-    fn build_unit_is_identical_for_the_length_and_dimensionless_spellings() {
-        let process = |build_direction: Value| StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "FDMProcess".to_string(),
-            version: 1,
-            fields: [("build_direction".to_string(), build_direction)]
-                .into_iter()
-                .collect(),
-        };
-        let millimetres = Value::Vector(vec![
-            Value::Scalar { si_value: 0.0, dimension: DimensionVector::LENGTH },
-            Value::Scalar { si_value: 0.0, dimension: DimensionVector::LENGTH },
-            Value::Scalar { si_value: 1e-3, dimension: DimensionVector::LENGTH },
-        ]);
-        let dimensionless = vec3_dimensionless([0.0, 0.0, 1.0]);
-
-        let build_unit = |v: Value| {
-            unit3(field_vec3(&process(v), "build_direction").expect("build_direction must read"))
-                .expect("a non-degenerate build direction must normalise")
-        };
-        assert_eq!(build_unit(millimetres), build_unit(dimensionless));
-        assert_eq!(build_unit(vec3_dimensionless([0.0, 0.0, 1.0])), [0.0, 0.0, 1.0]);
+    fn complete_inputs_on_an_unrealized_body_degrade_on_r_fast() {
+        match run(as_printed_material_r_fast_trampoline, fdm_process()) {
+            ComputeOutcome::Completed {
+                result: Value::Field { lambda, .. },
+                diagnostics,
+                ..
+            } => {
+                assert!(matches!(*lambda, Value::Undef), "{lambda:?}");
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            }
+            other => panic!("expected the degraded Completed field, got {other:?}"),
+        }
     }
 
     #[test]
