@@ -83,6 +83,10 @@ pub struct Features {
     pub call: bool,
     /// Solve groups, one view deep.
     pub solve: bool,
+    /// Solve groups nested in another solve's trials, and with cycles on,
+    /// pairs of solves that read each other's unknowns through their
+    /// views.
+    pub nested: bool,
 }
 
 impl Features {
@@ -99,6 +103,7 @@ impl Features {
             budgets: false,
             call: false,
             solve: false,
+            nested: false,
         }
     }
 
@@ -112,6 +117,7 @@ impl Features {
             budgets: true,
             call: true,
             solve: true,
+            nested: true,
             ..Self::structure()
         }
     }
@@ -1071,6 +1077,7 @@ mod tests {
             budgets: true,
             call: true,
             solve: true,
+            nested: true,
         };
         assert_eq!(Features::every(), every);
         assert!(!Features::structure().cycles);
@@ -1110,6 +1117,7 @@ mod tests {
             budgets: false,
             call: false,
             solve: false,
+            nested: false,
         };
         let every = Features::every();
         let some_off = [
