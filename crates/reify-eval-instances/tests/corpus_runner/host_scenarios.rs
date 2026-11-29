@@ -220,6 +220,33 @@ fn cells_evaluate_over_their_own_instance() {
     }
 }
 
+/// The first answer at a cell path runs bodies, and the host counts them.
+#[test]
+fn a_first_answer_counts_body_runs() {
+    let definitions = compiled("structure def A { param t : Length = 2mm  let u = t * 3 }\n");
+    let mut host = Host::new();
+    assert_eq!(host.body_runs().total(), 0);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("A")],
+        &Settings::default(),
+    );
+    let before = host.body_runs();
+
+    let answer = host.answer(&loaded, &path("A.u"));
+
+    assert!(
+        matches!(answer, Ok(HostAnswer::Value(_))),
+        "`A.u` answers a value, not {answer:?}"
+    );
+    let runs = host.body_runs().since(&before);
+    assert!(
+        runs.total() > 0,
+        "answering `A.u` first counts body runs: {runs:?}"
+    );
+}
+
 /// A ring of `let`s fails `cycle` at every node on it, and a reader of the
 /// ring is blocked, whichever is asked first.
 #[test]
