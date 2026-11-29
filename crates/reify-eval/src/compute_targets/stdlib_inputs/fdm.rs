@@ -19,8 +19,7 @@ use crate::arg_acceptance::{density_spec, dimensionless_spec, length_spec, press
 /// The `FDMProcess` params the FDM trampolines read, in SI.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FdmProcess {
-    /// A unit vector.
-    pub(crate) build_direction: [f64; 3],
+    pub(crate) build_direction: UnitVec3,
     pub(crate) layer_height: f64,
     pub(crate) walls: u32,
     pub(crate) top_bottom_layers: u32,
@@ -52,7 +51,7 @@ impl DecodeStdlibInput for FdmProcess {
 
 /// `FDMProcess.build_direction`, normalised: a zero or non-finite direction
 /// is a `WrongShape`.
-fn build_direction(process: &StructureInstanceData) -> Result<[f64; 3], InputDecodeError> {
+fn build_direction(process: &StructureInstanceData) -> Result<UnitVec3, InputDecodeError> {
     const KEY: &str = "build_direction";
     let input = FdmProcess::STRUCTURE;
     let vector = read_vec3(
@@ -61,16 +60,14 @@ fn build_direction(process: &StructureInstanceData) -> Result<[f64; 3], InputDec
         Some(KEY),
         &dimensionless_spec(),
     )?;
-    UnitVec3::from_vector(vector)
-        .map(|unit| unit.components())
-        .map_err(|fault| {
-            InputDecodeError::wrong_shape(
-                input,
-                Some(KEY),
-                "a non-zero, finite direction",
-                format!("{vector:?} ({fault})"),
-            )
-        })
+    UnitVec3::from_vector(vector).map_err(|fault| {
+        InputDecodeError::wrong_shape(
+            input,
+            Some(KEY),
+            "a non-zero, finite direction",
+            format!("{vector:?} ({fault})"),
+        )
+    })
 }
 
 /// `FDMProcess.infill_density`, a volume fraction in (0, 1]: any other value,
@@ -197,7 +194,7 @@ impl DecodeStdlibInput for CouponOverride {
 mod tests {
     use reify_core::{DiagnosticCode, DimensionVector};
     use reify_fdm::{BaseElastic, CouponOverride, InfillPattern};
-    use reify_ir::Value;
+    use reify_ir::{UnitVec3, Value};
 
     use super::super::test_support::{
         as_printed_options, assert_one_coded_error, coupon_none, fdm_process, hand_built_material,
@@ -252,7 +249,7 @@ mod tests {
         assert_eq!(
             FdmProcess::decode(&fdm_process()),
             Ok(FdmProcess {
-                build_direction: [0.0, 0.0, 1.0],
+                build_direction: UnitVec3::from_vector([0.0, 0.0, 1.0]).expect("+Z is a direction"),
                 layer_height: 2.0e-4,
                 walls: 3,
                 top_bottom_layers: 4,
@@ -271,7 +268,7 @@ mod tests {
     fn the_build_direction_decodes_as_a_unit_vector() {
         let decoded = FdmProcess::decode(&process_with("build_direction", vec3(0.0, 0.0, 2.0)))
             .expect("a non-zero build direction decodes");
-        assert_eq!(decoded.build_direction, [0.0, 0.0, 1.0]);
+        assert_eq!(decoded.build_direction.components(), [0.0, 0.0, 1.0]);
     }
 
     #[test]

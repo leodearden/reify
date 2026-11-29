@@ -46,7 +46,7 @@ use reify_fdm::{
     TransverseIsoConstants, Zone, ZoneProcessParams, effective_orthotropic,
     effective_transverse_isotropic, zone_solid_fraction,
 };
-use reify_ir::{FieldSourceKind, OpaqueState, Value};
+use reify_ir::{FieldSourceKind, OpaqueState, UnitVec3, Value};
 
 use super::stdlib_inputs::{
     AsPrintedOptions, DecodeStdlibInput, FdmProcess, InputDecodeError, positional,
@@ -100,9 +100,8 @@ fn build_as_printed_field(
 
     // The build axis is the (weak) axial direction; align the material frame's
     // z-axis with it so build-Z is the weakest axis (PRD C4 invariant).
-    let build_unit = process.build_direction;
     let cos_threshold = DEFAULT_TOP_BOTTOM_NORMAL_THRESHOLD;
-    let frame = material_frame(build_unit);
+    let frame = material_frame(process.build_direction);
     let (base, pattern, coupon) = (process.material, process.infill_pattern, &options.coupon);
 
     // ── Per-zone β correlation: dense (Wall & Skin) vs infill ──────────────────
@@ -143,7 +142,7 @@ fn build_as_printed_field(
         top_bottom_layers: process.top_bottom_layers,
         layer_height: process.layer_height,
         line_width: options.line_width,
-        build_direction: build_unit,
+        build_direction: process.build_direction.components(),
     });
     let lambda = Value::List(vec![
         super::point3_length(aabb.min),
@@ -160,8 +159,10 @@ fn build_as_printed_field(
 /// The positional `params` slot of the `AsPrintedZones` lambda,
 /// `[walls, top_bottom_layers, layer_height, line_width, bx, by, bz]`: the two
 /// band widths are typed `Length` (SI metres); the counts and the unit build
-/// direction are dimensionless `Value::Real`. Every input is decoded finite.
+/// direction are dimensionless `Value::Real`. Both rungs pass decoded, hence
+/// finite, params; debug builds assert it.
 pub(crate) fn zone_params_value(params: &ZoneProcessParams) -> Value {
+    debug_assert!(params.is_finite(), "non-finite zone params {params:?}");
     let [bx, by, bz] = params.build_direction;
     Value::List(vec![
         Value::Real(f64::from(params.walls)),
@@ -296,9 +297,10 @@ fn anisotropic_material(law: Value, frame: &Value) -> Value {
 /// in-plane x/y axes are an arbitrary orthonormal complement (the
 /// transverse-isotropic isotropy plane makes their in-plane orientation
 /// observationally irrelevant).
-fn material_frame(build_z: [f64; 3]) -> Value {
-    let (x_axis, y_axis) = orthonormal_complement(build_z);
-    material_frame_value([x_axis, y_axis, build_z])
+fn material_frame(build_z: UnitVec3) -> Value {
+    let z = build_z.components();
+    let (x_axis, y_axis) = orthonormal_complement(z);
+    material_frame_value([x_axis, y_axis, z])
 }
 
 /// The `Frame` datum at the origin whose x, y and z axes are `axes`, as
@@ -353,12 +355,6 @@ fn mass_density(si: f64) -> Value {
     }
 }
 
-/// Normalize a 3-vector to unit length; `None` if degenerate/non-finite.
-fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
-    let mag = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    (mag.is_finite() && mag > 1e-12).then(|| [v[0] / mag, v[1] / mag, v[2] / mag])
-}
-
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -375,7 +371,7 @@ fn orthonormal_complement(z: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     } else {
         [0.0, 1.0, 0.0]
     };
-    let x = unit3(cross(reference, z)).unwrap_or([1.0, 0.0, 0.0]);
+    let x = UnitVec3::from_vector(cross(reference, z)).map_or([1.0, 0.0, 0.0], |x| x.components());
     let y = cross(z, x);
     (x, y)
 }
@@ -618,7 +614,8 @@ G1 X40 Y0 E2.0
     fn material_frame_is_a_frame_datum_carrying_the_build_direction_and_its_complement() {
         let n = 14.0_f64.sqrt();
         for build_z in [[0.0, 0.0, 1.0], [1.0 / n, 2.0 / n, 3.0 / n]] {
-            let frame = material_frame(build_z);
+            let frame =
+                material_frame(UnitVec3::from_vector(build_z).expect("a unit build direction"));
             assert!(
                 matches!(frame, Value::Frame { .. }),
                 "the as-printed frame must be the Frame datum, not a MaterialFrame \

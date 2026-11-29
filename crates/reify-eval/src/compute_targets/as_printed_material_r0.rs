@@ -47,7 +47,7 @@ use reify_fdm::{
     DEFAULT_TOP_BOTTOM_NORMAL_THRESHOLD, R0Options, R0Region, Toolpath, ZoneProcessParams,
     parse_prusaslicer_gcode, r0_region_materials,
 };
-use reify_ir::{OpaqueState, Value};
+use reify_ir::{OpaqueState, UnitVec3, Value};
 
 use super::MM_TO_M;
 use super::as_printed_material::{
@@ -98,14 +98,14 @@ fn build_r0_field(value_inputs: &[Value]) -> Result<Value, InputDecodeError> {
     let (toolpath, [aabb_min, aabb_max]) = decode_toolpath(positional(value_inputs, 0, GCODE)?)?;
 
     // The build axis is the frame z-axis / weakest axis.
-    let build_unit = process.build_direction;
+    let build = process.build_direction;
 
     let opts = R0Options {
         // The inert default fibre keeps the Halpin-Tsai factor at exactly 1.0
         // (no fibre fields in FDMProcess yet).
         infill_density: process.infill_density,
         fibre: None,
-        build_direction: build_unit,
+        build_direction: build.components(),
         ..R0Options::default()
     };
     let regions = r0_region_materials(&toolpath, process.material, &opts);
@@ -122,9 +122,9 @@ fn build_r0_field(value_inputs: &[Value]) -> Result<Value, InputDecodeError> {
     }
 
     // ── Per-zone orthotropic AnisotropicMaterial values (bead-direction frame) ──
-    let mat_wall = r0_zone_material(&regions.wall, build_unit);
-    let mat_skin = r0_zone_material(&regions.skin, build_unit);
-    let mat_infill = r0_zone_material(&regions.infill, build_unit);
+    let mat_wall = r0_zone_material(&regions.wall, build);
+    let mat_skin = r0_zone_material(&regions.skin, build);
+    let mat_infill = r0_zone_material(&regions.infill, build);
 
     // ── Pack the AsPrintedZones lambda (same 7-element contract as R-fast) ───────
     let params_list = zone_params_value(&ZoneProcessParams {
@@ -132,7 +132,7 @@ fn build_r0_field(value_inputs: &[Value]) -> Result<Value, InputDecodeError> {
         top_bottom_layers: process.top_bottom_layers,
         layer_height: process.layer_height,
         line_width,
-        build_direction: build_unit,
+        build_direction: build.components(),
     });
     let lambda = Value::List(vec![
         super::point3_length(aabb_min),
@@ -185,12 +185,12 @@ fn decode_toolpath(gcode: &Value) -> Result<(Toolpath, [[f64; 3]; 2]), InputDeco
 /// Build one zone's `AnisotropicMaterial { law: OrthotropicMaterial, frame }`
 /// from its R0 constants + a frame whose z-axis is the build direction and
 /// x-axis is the zone's dominant bead direction.
-fn r0_zone_material(region: &R0Region, build_unit: [f64; 3]) -> Value {
-    let frame = r0_material_frame(build_unit, region.bead_direction);
+fn r0_zone_material(region: &R0Region, build: UnitVec3) -> Value {
+    let frame = r0_material_frame(build, region.bead_direction);
     orthotropic_material(region.constants, &frame)
 }
 
-/// The R0 material frame (Contract C3): z-axis = the unit build direction
+/// The R0 material frame (Contract C3): z-axis = the build direction
 /// (build-Z weakest), x-axis = the zone's dominant bead-centerline direction projected
 /// into the plane ⊥ z, y = z × x. A bead direction parallel to z (degenerate)
 /// falls back to an arbitrary in-plane complement.
@@ -199,9 +199,10 @@ fn r0_zone_material(region: &R0Region, build_unit: [f64; 3]) -> Value {
 /// normalising scales by 1/|x_perp|, so a bead within ~1e-10 rad of z would
 /// leave x more than 1e-6 off perpendicular and the basis would not be a
 /// rotation; the second pass reduces the residue to rounding.
-fn r0_material_frame(z: [f64; 3], bead_dir: [f64; 3]) -> Value {
+fn r0_material_frame(build: UnitVec3, bead_dir: [f64; 3]) -> Value {
+    let z = build.components();
     let x_perp = reject(reject(bead_dir, z), z);
-    let x = unit3(x_perp).unwrap_or_else(|| complement_x(z));
+    let x = UnitVec3::from_vector(x_perp).map_or_else(|_| complement_x(z), |x| x.components());
     let y = cross(z, x);
     material_frame_value([x, y, z])
 }
@@ -238,12 +239,6 @@ fn toolpath_aabb(toolpath: &Toolpath) -> Option<[[f64; 3]; 2]> {
 
 // ── small geometry helpers (frame math) ─────────────────────────────────────
 
-/// Normalize a 3-vector to unit length; `None` if degenerate / non-finite.
-fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
-    let mag = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    (mag.is_finite() && mag > 1e-12).then(|| [v[0] / mag, v[1] / mag, v[2] / mag])
-}
-
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -266,7 +261,7 @@ fn complement_x(z: [f64; 3]) -> [f64; 3] {
     } else {
         [0.0, 1.0, 0.0]
     };
-    unit3(cross(reference, z)).unwrap_or([1.0, 0.0, 0.0])
+    UnitVec3::from_vector(cross(reference, z)).map_or([1.0, 0.0, 0.0], |x| x.components())
 }
 
 #[cfg(test)]
@@ -283,11 +278,12 @@ mod tests {
     /// be minted, with its x-axis following the bead.
     #[test]
     fn a_bead_nearly_parallel_to_the_build_axis_still_mints_a_frame_along_the_bead() {
-        let z = unit3([0.3, -0.5, 0.8]).expect("a non-zero build axis");
+        let build = UnitVec3::from_vector([0.3, -0.5, 0.8]).expect("a non-zero build axis");
+        let z = build.components();
         let toward = cross(z, complement_x(z));
         for angle in [1e-4_f64, 1e-8, 1e-10, 1e-11] {
             let bead = std::array::from_fn(|k| z[k] * angle.cos() + toward[k] * angle.sin());
-            let frame = r0_material_frame(z, bead);
+            let frame = r0_material_frame(build, bead);
             let rows = reify_ir::frame_basis(&frame)
                 .unwrap_or_else(|e| panic!("bead {angle} rad off the build axis: {e}"));
             assert!(
