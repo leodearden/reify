@@ -291,10 +291,10 @@ The pre-done gating loop is **active** on the Reify host as of 2026-05-16 (F-inf
 - **Systemd unit:** `/home/leo/.config/systemd/user/fused-memory.service`
 - **Env var (live, as measured 2026-08-30 — see §11.1.3):** `FUSED_MEMORY_PREDONE_HOOK_REIFY=/home/leo/src/reify/scripts/reify-audit-predone-wrapper.sh --task {id} --pre-done`
 - **Wrapper (freshness guard + invoke):** `/home/leo/src/reify/scripts/reify-audit-predone-wrapper.sh` — runs the freshness guard, then `reify-audit --runs-db … --project-root … "$@"`, so on `--pre-done` the binary's live loader fetches the one flipping task with `get_task` (task 9269). The endpoint is the binary's alone (`FUSED_MEMORY_URL`, else its built-in default): the wrapper passes no `--fused-memory-url`, so the env var reaches the binary unshadowed. Before task 9269 the wrapper pulled the whole corpus with `get_tasks` and mapped it through a jq filter into a `--tasks-file` snapshot; under load that fetch measured 87 MB and 12.4 s, past its 10 s curl budget. See §11.2 for the one task-corpus adapter and the `done_at` proxy.
-- **Binary:** `/home/leo/.cargo/bin/reify-audit` (installed via `cargo install --path crates/reify-audit --root ~/.cargo --force`). With no `--tasks-file` it loads live from fused-memory MCP at `--fused-memory-url` (env `FUSED_MEMORY_URL`) via `load_tasks_from_fused_memory` in `crates/reify-audit/src/bin/reify-audit.rs` and the adapter in `crates/reify-audit/src/fused_memory_client.rs`. `--tasks-file` reads TaskMetadata test fixtures only, per the binary's own `--help`. The raw-binary measurement already recorded in §11.1.3 (`0 findings`, exit 0, no `--tasks-file` needed) corroborates this.
+- **Binary:** `/home/leo/.cargo/bin/reify-audit` (installed by `scripts/reify-audit-reinstall.sh` whenever main advances, §11.1.6). With no `--tasks-file` it loads live from fused-memory MCP at `--fused-memory-url` (env `FUSED_MEMORY_URL`) via `load_tasks_from_fused_memory` in `crates/reify-audit/src/bin/reify-audit.rs` and the adapter in `crates/reify-audit/src/fused_memory_client.rs`. `--tasks-file` reads TaskMetadata test fixtures only, per the binary's own `--help`. The raw-binary measurement already recorded in §11.1.3 (`0 findings`, exit 0, no `--tasks-file` needed) corroborates this.
 - **Smoke test:** `bash scripts/smoke-predone-hook.sh` (exits 0 when wiring AND wrapper round-trip both succeed; assertion 2.6 catches re-drift back to the raw binary; assertion 4 round-trips the binary directly with an explicit `--tasks-file` — 4a checks a known-pass case exits 0, 4b checks a known-fail case exits non-zero and not 125 — so per §11.1.3 it exercises neither the wrapper nor the live loader and cannot evidence the rewire on its own). Gated hermetically on every merge by `tests/infra/test_smoke_predone_hook.sh`.
 - **Reload command:** `systemctl --user daemon-reload && systemctl --user restart fused-memory`
-- **Re-deploy path:** `bash scripts/deploy-reify-audit-predone-hook.sh` (task 6939) — idempotent: installs the binary, asserts freshness, rewrites the systemd `Environment=` line (backing the unit up and refusing ambiguous or duplicated hook lines), reloads + restarts, and re-probes end-to-end. Use it rather than hand-editing the unit; confirm with `bash scripts/smoke-predone-hook.sh`. What the wrapper still uniquely buys over pointing the hook straight at the raw binary is one thing: the freshness guard (`scripts/reify-audit-freshness.sh`), bypassed entirely by a raw invocation, which under the current warn-open policy (§11.1.5) emits an `E_AUDIT_BIN_STALE` advisory and still runs the detector against a stale-but-runnable binary, exiting 125 only for an unrunnable binary (`E_AUDIT_BIN_MISSING`) or an operator-armed `REIFY_AUDIT_FRESHNESS_STRICT=1` — so the raw path's loss is no staleness signal at all, not a lost refusal. Its former second purchase, a stderr WARNING for snapshot rows with `status=="done"` and `done_at==null`, went with the snapshot in task 9269, and dropping it loses nothing: the pre-done path loads only the flipping task, whose pre-transition status is not `done`, so `done_at` is never consulted there, and dark-factory discards the stderr of an rc-0 hook run anyway (§11.1.4). (The `.metadata.done_at` precedence tier, formerly a third item here, has been implemented by the live loader since task 7233 — §11.2.)
+- **Re-deploy path:** `bash scripts/deploy-reify-audit-predone-hook.sh` (task 6939) — idempotent: installs the binary by delegating to `scripts/reify-audit-reinstall.sh --no-escalate` (§11.1.6), asserts freshness, rewrites the systemd `Environment=` line (backing the unit up and refusing ambiguous or duplicated hook lines), reloads + restarts, and re-probes end-to-end. Use it rather than hand-editing the unit; confirm with `bash scripts/smoke-predone-hook.sh`. What the wrapper still uniquely buys over pointing the hook straight at the raw binary is one thing: the freshness guard (`scripts/reify-audit-freshness.sh`), bypassed entirely by a raw invocation, which under the current warn-open policy (§11.1.5) emits an `E_AUDIT_BIN_STALE` advisory and still runs the detector against a stale-but-runnable binary, exiting 125 only for an unrunnable binary (`E_AUDIT_BIN_MISSING`) or an operator-armed `REIFY_AUDIT_FRESHNESS_STRICT=1` — so the raw path's loss is no staleness signal at all, not a lost refusal. Its former second purchase, a stderr WARNING for snapshot rows with `status=="done"` and `done_at==null`, went with the snapshot in task 9269, and dropping it loses nothing: the pre-done path loads only the flipping task, whose pre-transition status is not `done`, so `done_at` is never consulted there, and dark-factory discards the stderr of an rc-0 hook run anyway (§11.1.4). (The `.metadata.done_at` precedence tier, formerly a third item here, has been implemented by the live loader since task 7233 — §11.2.)
 - **Procedural memory:** entry keyed `FUSED_MEMORY_PREDONE_HOOK_REIFY systemd activation` in fused-memory memory store
 
 #### 11.1.1 Why the snapshot wrapper? (task 3731; superseded by task 3736)
@@ -523,6 +523,8 @@ tree-sitter-cli) or is a hint string inside a diagnostic message
 `smoke-predone-hook.sh`, `tree-sitter-generate.sh`). And `hooks/` contains only
 `main-gate-lib.sh`, `pre-commit`, `pre-merge-commit`, `project-checks` and
 `reference-transaction` — there is no post-merge hook to hang a reinstall on.
+(Superseded by §11.1.6: since task 7192, `reference-transaction`'s committed
+state launches a reinstall whenever main advances.)
 
 **Why the tokens are self-describing.** The outage produced three escalations —
 esc-7042-2, esc-6315-2, esc-6120-5 — and all three misattributed it: they
@@ -536,11 +538,14 @@ epoch) — all inside `pre_done_hook.py`'s `_STDERR_CLIP = 2000` (:51), which is
 what bounds what a triager actually sees.
 
 **Why not auto-reinstall instead.** The hook runs INSIDE fused-memory's
-per-project write lock with a 30s timeout (:25-31, :151), while
-`cargo install --path crates/reify-audit` pulls the whole reify compiler stack
-via `reify-test-support`. Inline reinstall would convert a refusal into a
-*timeout* refusal and serialize every task mutation on the project behind a 30s
-stall per flip. `scripts/release-sensitive-crates.txt` is likewise the wrong
+per-project write lock with a 30s timeout (:25-31, :151), and a release build
+of reify-audit does not fit in it: measured for task 7192, 182 s cold and
+12.8 s wall incremental at host load 130-220. Inline reinstall would convert a
+refusal into a *timeout* refusal and serialize every task mutation on the
+project behind a 30s stall per flip. (This paragraph first said the install
+pulls the whole reify compiler stack via `reify-test-support`; that was wrong:
+`reify-test-support` is a dev-dependency of reify-audit only.) The reinstall
+now runs out of band instead, §11.1.6. `scripts/release-sensitive-crates.txt` is likewise the wrong
 lever: it declares debug-vs-release TEST scope, never invokes `cargo install`,
 and is set-equality-gated by `tests/infra/test_release_scoped_scope.sh`.
 
@@ -593,10 +598,96 @@ now treats an `E_AUDIT_BIN_STALE` advisory as fatal *regardless of rc* — witho
 that, a fail-open probe would have reported a green deploy over a stale fleet,
 and that script is the `before_done` action of deterministic task #6939.
 
-**Not closed by this task:** sibling task 6642 replaces the mtime PREDICATE with
-a content-derived one (the case where a stale binary looks FRESH). This task
-changes the POLICY applied once staleness is detected. They are orthogonal and
-compose.
+**Not closed by this task:** a content-derived PREDICATE (the case where a
+stale binary looks FRESH). This task changes the POLICY applied once staleness
+is detected; the two are orthogonal and compose. Since task 7192 the INSTALLED
+binary has a content-derived predicate, its build record (§11.1.6); sibling
+task 6642 still owns `target/release`, whose consumers keep the mtime
+predicate.
+
+#### 11.1.6 Reinstall when main advances (task 7192, ruled by Leo 2026-11-29)
+
+**Why.** Under §11.1.5's warn-open policy a stale binary no longer blocks
+anything, but nothing reinstalled it either, and the mtime predicate was wrong
+in both directions. Measured for this task: `E_AUDIT_BIN_STALE` fired 55-229
+times a day over 2026-11-14..29, and 22 of the 26 `crates/reify-audit`
+landings in the preceding 30 days touched only baselines or tests, which change
+nothing in the binary but advance the crate epoch. Meanwhile a fix in a path
+dependency (`reify-syntax`, `reify-git-env`, `workspace-feature-union`) never
+advanced it.
+
+**The launch.** `hooks/reference-transaction` has a third arm, in the
+`committed` state. It reads every ref line and acts only when one is a genuine
+`refs/heads/main` move (the same `is_genuine_main_move` test the `prepared`
+tripwire applies: old != new, neither all-zero). It then launches the
+installer of the main worktree of the repository being updated
+(`dirname` of `git rev-parse --path-format=absolute --git-common-dir`, plus
+`scripts/reify-audit-reinstall.sh`), only if that file is executable. It runs
+`timeout 10 systemd-run --user --no-block --collect --quiet
+--unit=reify-audit-reinstall -p RuntimeMaxSec=7200`, logs the launch or its
+failure to `reify-main-gate.log` with an `audit-reinstall:` prefix, and always
+exits 0. `--no-block` and the timeout keep the merge worker's `update-ref` off
+a slow user bus. `--collect` and `RuntimeMaxSec` stop a failed or hung run from
+holding the fixed unit name forever. A landing while a run is active collides
+on that name by design, and the active run re-checks main before it exits. The
+installer-presence test keeps every hook fixture that copies `hooks/` without
+the installer inert. Operators opt out through the usual switch resolver
+(`gate_switch_on`): `REIFY_AUDIT_REINSTALL_DISABLE=1`,
+`git config reify.auditReinstall.disable true`, or the flag file
+`<git-common-dir>/reify-audit-reinstall-disable`.
+
+**The installer** (`scripts/reify-audit-reinstall.sh`, idempotent):
+- It takes a blocking `flock`, resolves `refs/heads/main`, and does nothing
+  when the installed binary's build record is current there.
+- Otherwise it checks committed main out, detached, in a dedicated
+  `git clone --shared` under `~/.cache/reify-audit-install/src`. It never
+  builds the main checkout's work in progress, adds no worktree or config to
+  the shared `.git`, and keeps its `target/` between runs, so a rebuild is
+  incremental.
+- It builds `--release --locked -p reify-audit --bin reify-audit` (the
+  detector only, not the baseline generators). The build goes through the
+  tree's own `scripts/canon_run.py`, as the canon trampoline does, under
+  `nice -n 10`, `ionice -c 2 -n 7` and sccache.
+- It installs atomically (temp file and `mv`), writes the build record only
+  after the install succeeds, and prunes the crate's other bins that an
+  earlier `cargo install` left in `~/.cargo/bin`.
+- It then re-resolves main and loops (at most 5 passes) while main moved.
+
+`scripts/deploy-reify-audit-predone-hook.sh` delegates its install to the same
+script.
+
+**The build record and its predicate.** `<binary>.build-record` (JSON) names
+the commit the binary was built from and the closure pathspecs derived from
+`cargo metadata` at build time: for every path package reachable from
+reify-audit over normal and build edges (never dev), its `Cargo.toml`, its
+`src/`, and any non-test target outside `src/` (`build.rs`), plus the
+workspace `Cargo.toml` and `Cargo.lock`. The binary is current at a commit when
+`git diff --name-only <recorded> <commit> -- <pathspecs>` is empty
+(`scripts/reify_audit_build_record.py`). Both the installer's skip decision and
+the wrapper's guard use this one implementation, the guard through
+`reify_audit_record_verdict`, so the hot path pays one `python3` and one
+`git diff` and never runs cargo. Recording the pathspecs is sound. Any change
+to the closure set itself (a new path dependency, a moved crate) must edit a
+manifest or `Cargo.lock`, and those files are already in the recorded set.
+Known limit: a non-test `include_str!` of a file outside `src/` would be
+missed; none exists today (every `include_str!` in `crates/reify-audit/src`
+sits in a `#[cfg(test)]` module). The guard uses the record only for a binary
+that has one. Only the installer writes records, so every `target/release`
+consumer keeps the mtime predicate until #6642 lands. An advisory for a
+recorded binary carries the verdict line, which names the recorded commit and
+the changed paths, in place of mtime and crate epoch.
+
+**Failure.** A failed stage exits 1 and files ONE `escalate_info` per failing
+source version through `scripts/reify-audit-reinstall-escalate.py`: subject
+`audit`, `infra_issue`, `terminal_state_is_the_bug`, endpoint from the main
+checkout's `.mcp.json`. The dedupe key is the newest commit at or before the
+failing main that touched the recorded closure (`unrecorded` without a usable
+record). A baseline-only landing on a broken main therefore files nothing new,
+and a success clears the key. The previously installed binary stays in place.
+
+**Operator surface.** `journalctl --user -u reify-audit-reinstall`;
+`~/.cache/reify-audit-install/build.log`; a manual run is
+`bash scripts/reify-audit-reinstall.sh` from the main checkout.
 
 ### 11.2 The one task-corpus adapter and the `updatedAt`→`done_at` proxy
 

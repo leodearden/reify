@@ -68,15 +68,18 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # incomplete evidence, and binary age is weaker evidence than a degraded git
 # leg, so fail-closed here was an inversion.
 #
-# WHY NOT REBUILD either: auto-install on the per-done-flip hot path cannot fit.
-# The hook runs INSIDE fused-memory's per-project write lock with a 30s timeout
-# (pre_done_hook.py:25-31, :151), while `cargo install --path
-# crates/reify-audit` pulls the whole reify compiler stack via
-# reify-test-support. It would convert a refusal into a TIMEOUT refusal and
-# serialize every task mutation on the project behind a 30s stall per flip.
+# WHY NOT REBUILD either: an inline rebuild on the per-done-flip hot path cannot
+# fit. The hook runs INSIDE fused-memory's per-project write lock with a 30s
+# timeout (pre_done_hook.py:25-31, :151), and a release build of reify-audit
+# takes minutes. It would convert a refusal into a TIMEOUT refusal and serialize
+# every task mutation on the project behind a 30s stall per flip. The binary is
+# rebuilt OUT OF BAND instead, whenever main advances (hooks/reference-transaction
+# -> systemd-run -> scripts/reify-audit-reinstall.sh), and the guard judges it
+# by the build record that install writes
+# (docs/architecture-audit/f-infra-design.md §11.1.6).
 #
 # The operator reinstall command:
-#   cargo install --path crates/reify-audit --root ~/.cargo --force
+#   bash scripts/reify-audit-reinstall.sh
 #
 # The advisory that fail-open emits is NOT delivered on stderr alone — see
 # "Durable advisory channel" below for why stderr is a dead channel on an rc-0
@@ -229,8 +232,8 @@ reify_audit_record_advisory() {
     local msg_1line
     # Collapse to ONE line: the guard's messages are deliberately multi-line for
     # a human reading stderr, but both channels here want a single record, and
-    # the remedy ("cargo install ...") lives on a later line than the token — so
-    # truncating to the first line would drop the fix.
+    # the remedy lives on a later line than the token — so truncating to the
+    # first line would drop the fix.
     msg_1line=$(tr '\n' ' ' < "$msg_file" 2>/dev/null | tr -s ' ' || true)
     [ -n "$msg_1line" ] || return 0
 
