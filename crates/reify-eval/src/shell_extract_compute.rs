@@ -1421,4 +1421,32 @@ mod tests {
         let id_other = synthetic_mid_surface_handle_id("other/mid_surface", false, 3);
         assert_ne!(id_face.0, id_other.0);
     }
+
+    /// An author-set `shell_voxel_size` reaches the medial distance tolerance
+    /// in metres; `none` leaves the extractor's own medial options.
+    #[test]
+    fn a_pinned_voxel_size_sets_the_medial_distance_tolerance() {
+        use reify_core::DimensionVector;
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        let options_with_voxel_size = |voxel_size: Value| {
+            with_fields(
+                stdlib_default_instance("ElasticOptions"),
+                &[("shell_voxel_size", voxel_size)],
+            )
+        };
+        let medial_options = |options: Value| {
+            parse_elastic_options_from_value(&options)
+                .expect("the options decode")
+                .0
+        };
+
+        let pinned = options_with_voxel_size(Value::Option(Some(Box::new(Value::Scalar {
+            si_value: 0.002,
+            dimension: DimensionVector::LENGTH,
+        }))));
+        assert_eq!(medial_options(pinned).distance_tolerance, 0.002);
+
+        let unpinned = options_with_voxel_size(Value::Option(None));
+        assert_eq!(medial_options(unpinned), MedialOptions::default());
+    }
 }

@@ -11883,23 +11883,12 @@ mod tests {
         )
     }
 
-    /// `(severity, code, message)` of each diagnostic: `Diagnostic` has no
-    /// `PartialEq`.
-    fn diagnostic_keys(
-        diagnostics: &[Diagnostic],
-    ) -> Vec<(reify_core::Severity, Option<DiagnosticCode>, String)> {
-        diagnostics
-            .iter()
-            .map(|d| (d.severity, d.code, d.message.clone()))
-            .collect()
-    }
-
-    /// T4: the ctor-built `ElasticOptions()` and an instance spelling a
-    /// field's declared default as an argument solve identically, so the
-    /// default reaches the solve from the `.ri` alone. Each spelled value is
-    /// read off the default instance, never restated here.
+    /// T4, the ctor half: an instance that spells a field's declared default
+    /// as an argument IS the ctor-built `ElasticOptions()`, so the two solve
+    /// identically by construction. Each spelled value is read off the default
+    /// instance, never restated here.
     #[test]
-    fn a_declared_default_reaches_the_solve_unrestated() {
+    fn spelling_a_declared_default_builds_the_default_instance() {
         use reify_test_support::stdlib_defaults::{stdlib_default_instance, stdlib_instance};
         let defaults = stdlib_default_instance("ElasticOptions");
         let Value::StructureInstance(data) = &defaults else {
@@ -11912,32 +11901,59 @@ mod tests {
                 other => panic!("ElasticOptions().{field} must be a number, got {other:?}"),
             };
             let spelled = stdlib_instance(&format!("ElasticOptions({field}: {spelling})"));
-            match (
-                shell9_solve_with_options(defaults.clone()),
-                shell9_solve_with_options(spelled),
-            ) {
-                (
-                    ComputeOutcome::Completed {
-                        result: by_default,
-                        diagnostics: default_diagnostics,
-                        ..
-                    },
-                    ComputeOutcome::Completed {
-                        result: by_spelling,
-                        diagnostics: spelled_diagnostics,
-                        ..
-                    },
-                ) => {
-                    assert_eq!(by_default, by_spelling, "{field}");
-                    assert_eq!(
-                        diagnostic_keys(&default_diagnostics),
-                        diagnostic_keys(&spelled_diagnostics),
-                        "{field}"
-                    );
-                }
-                other => panic!("both solves must complete ({field}), got {other:?}"),
-            }
+            assert_eq!(spelled, defaults, "{field}");
         }
+    }
+
+    /// T4, the decode half: `Auto` routes by the DECODED `shell_threshold`. A
+    /// body whose thickness ratio is half the declared default takes the shell
+    /// route under `ElasticOptions()`, and the tet route once the threshold is
+    /// spelled at a quarter of that default. A restated Rust threshold would
+    /// route both solves the same way.
+    #[test]
+    fn the_decoded_shell_threshold_picks_the_route() {
+        use reify_test_support::stdlib_defaults::with_fields;
+        let options =
+            elastic_options_with(&[("shell_force", Value::enum_unit("ShellForce", "Auto"))]);
+        let declared = ShellRouteParams::decode(&options)
+            .expect("ElasticOptions() decodes")
+            .shell_threshold;
+        let in_plane = 0.01;
+        let route_shell_channels = |options: Value| {
+            let value_inputs = [
+                shell9_make_isotropic_material(205e9, 0.29),
+                shell9_make_len(5.0 * in_plane),
+                shell9_make_len(in_plane),
+                shell9_make_len(in_plane * declared / 2.0),
+                shell9_make_point_loads(10.0),
+                shell9_make_supports(),
+                options,
+            ];
+            let outcome = solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            shell9_result_fields(outcome)
+                .get("shell_channels")
+                .cloned()
+                .expect("ElasticResult must carry a shell_channels field")
+        };
+
+        match route_shell_channels(options.clone()) {
+            Value::StructureInstance(channels) => {
+                assert_eq!(channels.type_name.as_str(), "ShellStress");
+            }
+            other => panic!("the declared threshold must route Shell, got {other:?}"),
+        }
+        let tightened = with_fields(options, &[("shell_threshold", Value::Real(declared / 4.0))]);
+        assert_eq!(
+            route_shell_channels(tightened),
+            Value::Undef,
+            "a quarter of the declared threshold must route Tet"
+        );
     }
 
     /// `options` ([6]) runs through the gate: a malformed field fails as ONE
