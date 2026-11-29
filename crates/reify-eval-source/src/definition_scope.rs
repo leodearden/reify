@@ -20,7 +20,8 @@ pub(crate) struct DefinitionNames<'t, 'm> {
     own: &'t TopologyTemplate,
     units: &'t UnitRegistry,
     /// The contracts of the module whose text the unit is: a trait-qualified
-    /// call names a trait there.
+    /// call names a trait there. For a member inherited from a trait, the
+    /// conformer's module's instead (see [`Self::own`]).
     calls: &'t TraitContracts,
     /// The contracts of the module that declares `own`, where its type
     /// parameters' bounds are written.
@@ -41,6 +42,11 @@ impl<'t, 'm> DefinitionNames<'t, 'm> {
     /// each of `own`'s subs and match arms binds to in `module` in place of
     /// its name's entry. Its quantities name `module`'s units, and its calls
     /// and type parameters read `module`'s trait contracts.
+    ///
+    /// A member `own` inherits from a trait compiles on these names too, so
+    /// its unit binds its constructor names and quantities, and reads its
+    /// trait calls, in `module`, the conformer's module. The functions and
+    /// enums it names bind in its text's module, the trait's.
     pub(crate) fn own(own: &'t TopologyTemplate, module: &'t ModuleContext<'m>) -> Self {
         Self::over(own, module, module, own_bindings(own, module))
     }

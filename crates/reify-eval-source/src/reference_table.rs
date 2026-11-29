@@ -7,6 +7,12 @@
 //! steps as written; [`typed`] walks them against the member tables. That walk
 //! is where a name is resolved against another definition's members, so it is
 //! where a read of a `let` that is not `pub` is reported (PRD D13 item 14).
+//!
+//! The rule sees only what the walk types. A match arm's binder has no type
+//! here, so a read through it stands at nothing and is taken as written; and
+//! a member with no unit, a guarded one say, is not walked at all. A read of a
+//! private `let` along either path is therefore not reported yet: it is once
+//! the binder is typed, or the member has a unit, since both reach [`typed`].
 
 use reify_compiler::{
     LocalReference, ReferenceRead as WrittenRead, ReferenceRoot as WrittenRoot, SourceStep,
