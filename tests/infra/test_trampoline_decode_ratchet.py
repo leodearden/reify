@@ -105,9 +105,6 @@ PARAM_LABEL_ALLOWLIST = {
     # Builtin argument names, not options params.
     "tol": (GEOMETRY_OPS,),
     "adaptive": (GEOMETRY_OPS,),
-    # ModalResult key writes (ζ #8693's builder), not ModalOptions reads.
-    "damping": (MODAL_OPS,),
-    "boundary_conditions": (MODAL_OPS,),
 }
 
 REGISTRY_FREE_LITERAL = re.compile(r"StructureTypeId\(\s*(?:u32::MAX|0)\s*\)")
@@ -170,6 +167,17 @@ def decoded_param_row_id(structure_slug, param):
     return f"decoded-param-read-{structure_slug}-{param.replace('_', '-')}"
 
 
+# The rows a measured residual holds above 0: row id -> (baseline, lowered_by).
+# modal_ops.rs spells `damping` and `boundary_conditions` 3 times each as
+# ModalResult keys it writes. The row counts them rather than exempting the
+# file, so a ModalOptions read added there still reds it.
+MODAL_RESULT_KEY_WRITES = (3, "ζ #8693: the ModalResult builder takes modal_ops.rs's key writes")
+DECODED_PARAM_RESIDUALS = {
+    decoded_param_row_id("modal-options", "damping"): MODAL_RESULT_KEY_WRITES,
+    decoded_param_row_id("modal-options", "boundary_conditions"): MODAL_RESULT_KEY_WRITES,
+}
+
+
 # (row id, param, lowered_by) for every decoded-param-read row, in table order.
 DECODED_PARAMS = tuple((decoded_param_row_id(slug, param), param, lowered_by)
                        for slug, params, lowered_by in DECODED_PARAM_STRUCTURES
@@ -179,12 +187,13 @@ DECODED_PARAMS = tuple((decoded_param_row_id(slug, param), param, lowered_by)
 def decoded_param_read_row(production, row_id, param, lowered_by):
     """C1 inv 1: a declared param is read only by its decoder in stdlib_inputs.
     `production` is reify-eval's production files outside stdlib_inputs."""
+    baseline, lowered_by = DECODED_PARAM_RESIDUALS.get(row_id, (0, lowered_by))
     return rcr.Row(row_id=row_id,
                    construct=param_literal(param),
                    view=rcr.View.STARTS_IN_CODE,
                    paths=tuple(path for path in production
                                if not _is_excluded(path, PARAM_LABEL_ALLOWLIST.get(param, ()), ())),
-                   baseline=0, target=0, lowered_by=lowered_by)
+                   baseline=baseline, target=0, lowered_by=lowered_by)
 
 
 def decoded_param_rows(root):
@@ -549,6 +558,13 @@ DECODED_PARAM_EXTRA_COUNTED = {
     ),
     "decoded-param-read-modal-options-n-modes": (
         (1, Case(rust_fn('    let n = data.fields.get("n_modes");'), rel=GEOMETRY_OPS)),
+    ),
+    "decoded-param-read-modal-options-damping": (
+        (1, Case(rust_fn('    let d = data.fields.get("damping");'), rel=MODAL_OPS)),
+    ),
+    "decoded-param-read-modal-options-boundary-conditions": (
+        (1, Case(rust_fn('    let b = field_or(options, "boundary_conditions", none);'),
+                 rel=MODAL_OPS)),
     ),
 }
 
