@@ -46,19 +46,20 @@ pub(crate) enum Member {
 }
 
 impl Member {
-    /// The path this member names from the opener at `opener`; none where
-    /// there are fewer than `up` steps above it.
-    pub fn path_from(
-        up: usize,
-        down: &[Step],
-        opener: PathId,
-        paths: &mut PathTable,
-    ) -> Option<PathId> {
+    /// The place this member names from the opener at `opener`, the
+    /// inverse of `named`; none where there are fewer than `up` steps
+    /// above it.
+    pub fn read_from(&self, opener: PathId, paths: &mut PathTable) -> Option<Read> {
+        let (up, down) = match self {
+            Member::Input(key) => return Some(Read::Input(key.clone())),
+            Member::Node { up, down } => (*up, down),
+        };
         let mut at = opener;
         for _ in 0..up {
             at = paths.parent(at)?.0;
         }
-        Some(down.iter().fold(at, |at, step| paths.child(at, step)))
+        let node = down.iter().fold(at, |at, step| paths.child(at, step));
+        Some(Read::Node(node))
     }
 
     fn encode(&self, encoder: &mut Encoder) {

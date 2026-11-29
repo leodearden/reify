@@ -41,7 +41,7 @@ use crate::recorder;
 use crate::requests::{Request, Requests};
 use crate::resolve::{Target, declaration_of};
 use crate::resource::Resources;
-use crate::rested_on::{Member, RestedOn};
+use crate::rested_on::{Read, RestedOn};
 use crate::serve;
 use crate::serve::section::{Delivery, InFlight};
 use crate::serve::view_read::Opener;
@@ -947,19 +947,26 @@ impl Executor {
             if lookup.is_checking() {
                 return self.step_check(key, Some(answers));
             }
-            recorder::reads(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
-            self.lookups
-                .get_mut(&key)
-                .expect("a lookup stepped is held")
-                .advance(answers);
+            self.advance_lookup(key, answers);
         }
         self.follow(key);
     }
 
+    /// Notes what the lookup at `key` read, as `answers` give it, in the
+    /// record of the opener of its view, if any, then moves it past the
+    /// request it read.
+    fn advance_lookup(&mut self, key: NodeKey, answers: Answers) {
+        recorder::reads(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
+        self.lookups
+            .get_mut(&key)
+            .expect("a lookup advanced is held")
+            .advance(answers);
+    }
+
     /// Follows the store for the lookup at `key` from where it stands.
     fn follow(&mut self, key: NodeKey) {
-        let index = self.indexes.of(key.state);
         loop {
+            let index = self.indexes.of(key.state);
             let lookup = self
                 .lookups
                 .get_mut(&key)
@@ -996,11 +1003,7 @@ impl Executor {
                 return self.await_reading(key, reading, awaited, &declaration);
             }
             let answers = reading.reply(index);
-            recorder::reads(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
-            self.lookups
-                .get_mut(&key)
-                .expect("a lookup followed is held")
-                .advance(answers);
+            self.advance_lookup(key, answers);
         }
     }
 
@@ -1073,16 +1076,14 @@ impl Executor {
                     }
                 }
                 CheckStep::Member(record, member, view) => {
-                    let place = match &record.members()[member].0 {
-                        Member::Input(input) => Some(Target::Input(input.clone())),
-                        Member::Node { up, down } => {
-                            Member::path_from(*up, down, key.path, &mut self.paths)
-                                .map(Target::Node)
+                    let read = record.members()[member].0.read_from(key.path, &mut self.paths);
+                    let place = match read {
+                        Some(Read::Input(input)) => Target::Input(input),
+                        Some(Read::Node(path)) => Target::Node(path),
+                        None => {
+                            self.next_record(key);
+                            continue;
                         }
-                    };
-                    let Some(place) = place else {
-                        self.next_record(key);
-                        continue;
                     };
                     let mut reading = Reading::check(view);
                     serve::read::settle(place, Vec::new(), &mut reading, self.indexes.of(view));

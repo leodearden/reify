@@ -647,6 +647,11 @@ fn results_under_a_view_are_stored_like_any_others() {
     toy::answer_alone(&mut core, &snapshot, &solve);
     let counters = core.counters();
     assert_eq!(
+        counters.body_runs(Solve::ID),
+        2,
+        "the solve reads the edited problem, so it runs again"
+    );
+    assert_eq!(
         (counters.body_runs(Pair::ID), counters.body_runs(Cell::ID)),
         (1, 2),
         "the solve runs again, and its trials, which repeat the earlier run's \
