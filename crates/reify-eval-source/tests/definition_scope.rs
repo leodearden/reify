@@ -18,7 +18,10 @@ use reify_ir::{
 };
 
 mod common;
-use common::{accepted, entry_definition, module_definition};
+#[path = "common/modules.rs"]
+mod modules;
+use common::{accepted, entry_definition};
+use modules::module_definition;
 
 /// Every constraint indeterminate, as the second output's own program compile
 /// is handed.

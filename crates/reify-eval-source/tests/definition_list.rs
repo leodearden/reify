@@ -10,7 +10,10 @@ use reify_core::{DefinitionName, DimensionVector, ModulePath, PathName, Severity
 use reify_eval_source::{DeclaredType, DefinitionList, MemberKind, SourceRefusal, compile_entry};
 
 mod common;
-use common::{accepted, entry_definition, module_definition, name};
+#[path = "common/modules.rs"]
+mod modules;
+use common::{accepted, entry_definition, name};
+use modules::module_definition;
 
 fn names(list: &DefinitionList) -> Vec<DefinitionName> {
     list.iter()
