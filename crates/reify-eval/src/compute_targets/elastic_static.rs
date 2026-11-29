@@ -4586,8 +4586,8 @@ fn extract_zone_process_params(val: &Value) -> Result<ZoneProcessParams, InputDe
 /// Convert an `AnisotropicMaterial { law: ConstitutiveLaw, frame: Frame }`
 /// Value to a Rust `AnisotropicMaterial`, honouring the frame's x/y/z axes as
 /// the local → global rotation (columns = local basis in global). A `frame`
-/// that is not the Frame datum is a `WrongShape` carrying
-/// `reify_ir::frame_basis`'s own reason.
+/// that is not the Frame datum is a `NotADatum` carrying
+/// `reify_ir::frame_basis`'s own error.
 ///
 /// PRD compute-fea-hardening D5: Result-ified leaf extractor. Returns
 /// `Err(InputDecodeError)` instead of panicking on a malformed `Value`:
@@ -4639,7 +4639,7 @@ fn anisotropic_material_from_value(val: &Value) -> Result<AnisotropicMaterial, I
     // local→global matrix whose COLUMNS are those axes, i.e. the transpose:
     // frame[row][col] = global-row component of local-col axis.
     let rows = reify_ir::frame_basis(frame_val).map_err(|error| {
-        InputDecodeError::wrong_shape(ANISOTROPIC_MATERIAL, Some("frame"), "Frame", error.to_string())
+        InputDecodeError::new(ANISOTROPIC_MATERIAL, Some("frame"), DecodeFailure::NotADatum(error))
     })?;
     let frame: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| rows[c][r]));
 

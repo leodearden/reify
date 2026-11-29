@@ -92,9 +92,13 @@ pub(crate) enum DecodeFailure {
     /// A value that has not resolved yet (`Undef`): not a mistake.
     Unresolved,
     /// A value of the wrong shape: a scalar positional input that is not a
-    /// number, the wrong arity, a non-finite datum, a frame that does not
-    /// decode, an `Undef` inside a Rust-minted payload.
+    /// number, the wrong arity, a non-finite datum, an `Undef` inside a
+    /// Rust-minted payload.
     WrongShape { expected: &'static str, got: String },
+    /// A value the shared datum decoder (`reify_ir::decode_direction` /
+    /// `frame_basis`) refused, rendered in that decoder's own message, which
+    /// for a direction ends in its fix hint.
+    NotADatum(reify_ir::DecodeDirectionError),
     /// Any present value the position's `ArgSpec` refuses, a wrong dimension
     /// or not a number at all; the rejection names its own path.
     Rejected(FieldRejection),
@@ -174,6 +178,7 @@ impl InputDecodeError {
             DecodeFailure::NotAStructure { .. }
             | DecodeFailure::Missing
             | DecodeFailure::WrongShape { .. }
+            | DecodeFailure::NotADatum(_)
             | DecodeFailure::UnknownVariant { .. } => Some(
                 Diagnostic::error(format!("{target}: {self}"))
                     .with_code(DiagnosticCode::ComputeInputMalformed),
@@ -204,6 +209,7 @@ impl std::fmt::Display for InputDecodeError {
             DecodeFailure::WrongShape { expected, got } => {
                 write!(f, ": expected {expected}, got {got}")
             }
+            DecodeFailure::NotADatum(error) => write!(f, ": {error}"),
             DecodeFailure::UnsupportedKind { kind } => write!(f, ": unsupported kind '{kind}'"),
             DecodeFailure::UnknownVariant { got, supported } => write!(
                 f,
