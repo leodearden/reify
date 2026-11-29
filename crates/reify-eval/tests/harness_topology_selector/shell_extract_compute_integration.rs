@@ -12,10 +12,7 @@ use reify_eval::{
     CancellationHandle, ComputeFn, ComputeOutcome, RealizationReadHandle, RealizedContent,
     register_shell_extract_compute_fns, shell_extract_compute_fn,
 };
-use reify_ir::{
-    InterpolationKind, OpaqueState, PersistentMap, SampledField, SampledGridKind,
-    StructureInstanceData, StructureTypeId, Value,
-};
+use reify_ir::{InterpolationKind, OpaqueState, SampledField, SampledGridKind, Value};
 use reify_shell_extract::{PruneOptions, SegmentationOptions};
 use reify_test_support::make_simple_engine;
 use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
@@ -65,6 +62,11 @@ fn synthetic_large_slab_field() -> SampledField {
     slab_field("synthetic_large_slab", 0.5)
 }
 
+/// The ctor-built `ElasticOptions()`: every option at its declared default.
+fn default_options() -> Value {
+    stdlib_default_instance("ElasticOptions")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Step-1 test (registration)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -93,7 +95,8 @@ fn register_shell_extract_compute_fns_registers_extract_target() {
 /// with the five expected top-level keys.
 ///
 /// PRD §8.1 row 3 ("Synthetic-geometry extraction"):
-/// - Dispatching with `Value::Undef` options exercises the default-options path.
+/// - Dispatching with the ctor-built `ElasticOptions()` exercises the
+///   default-options path.
 /// - The result must carry `type_name == "ShellExtractionResult"`.
 /// - The field map must contain `mid_surface`, `segmentation`, `naming`,
 ///   `solve_time_ms`, and `diagnostics`.
@@ -108,7 +111,7 @@ fn shell_extract_dispatch_on_synthetic_slab_materializes_shell_extraction_result
     register_shell_extract_compute_fns(&mut engine);
 
     let field = synthetic_slab_field();
-    let options = Value::Undef;
+    let options = default_options();
     let sdf_value = Value::SampledField(field);
 
     let outcome = engine.dispatch_compute_node(
@@ -184,12 +187,7 @@ fn shell_extract_invalid_threshold_returns_failed_with_e_shell_bad_threshold_cod
     register_shell_extract_compute_fns(&mut engine);
 
     // Build ElasticOptions with an invalid shell_threshold = 0.0 (must be > 0).
-    let bad_options = Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(0),
-        type_name: "ElasticOptions".to_string(),
-        version: 1,
-        fields: PersistentMap::from_iter([("shell_threshold".to_string(), Value::Real(0.0))]),
-    }));
+    let bad_options = with_fields(default_options(), &[("shell_threshold", Value::Real(0.0))]);
 
     let field = synthetic_slab_field();
     let sdf_value = Value::SampledField(field);
@@ -235,15 +233,10 @@ fn shell_extract_invalid_prune_ratio_fails_with_shell_prune_failed() {
     let mut engine = make_simple_engine();
     register_shell_extract_compute_fns(&mut engine);
 
-    let bad_options = Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(0),
-        type_name: "ElasticOptions".to_string(),
-        version: 1,
-        fields: PersistentMap::from_iter([(
-            "shell_branch_prune_ratio".to_string(),
-            Value::Real(0.0),
-        )]),
-    }));
+    let bad_options = with_fields(
+        default_options(),
+        &[("shell_branch_prune_ratio", Value::Real(0.0))],
+    );
 
     let result = engine.dispatch_compute_node(
         "shell-extract::extract",
@@ -284,7 +277,7 @@ fn extract_slab_with(options: Value) -> ComputeOutcome {
 /// stood in changes no extraction.
 #[test]
 fn shell_extract_with_the_ctor_built_defaults_extracts_as_the_producer_defaults() {
-    let defaults = stdlib_default_instance("ElasticOptions");
+    let defaults = default_options();
     let producer_defaults = with_fields(
         defaults.clone(),
         &[
@@ -336,7 +329,7 @@ fn shell_extract_with_undef_options_fails_quietly() {
 #[test]
 fn shell_extract_rejects_a_dimensioned_prune_ratio_naming_it() {
     let options = with_fields(
-        stdlib_default_instance("ElasticOptions"),
+        default_options(),
         &[(
             "shell_branch_prune_ratio",
             Value::Scalar {
@@ -451,7 +444,7 @@ fn shell_extract_cache_entry_is_byte_stable_across_redispatches() {
     );
 
     let field = synthetic_slab_field();
-    let options = Value::Undef;
+    let options = default_options();
     let sdf_value = Value::SampledField(field);
     let value_inputs = vec![options, sdf_value];
 
@@ -667,7 +660,7 @@ fn empty_axis_grid_field() -> SampledField {
 #[test]
 fn shell_extract_empty_axis_grid_returns_failed_with_shell_no_voxel_grid_code() {
     let field = empty_axis_grid_field();
-    let options_value = Value::Undef;
+    let options_value = default_options();
     let sdf_value = Value::SampledField(field);
 
     let outcome = shell_extract_compute_fn(
@@ -718,7 +711,7 @@ fn shell_extract_malformed_voxel_grid_fails_with_one_shell_malformed_voxel_grid_
         mutate(&mut field);
 
         let outcome = shell_extract_compute_fn(
-            &[Value::Undef, Value::SampledField(field)],
+            &[default_options(), Value::SampledField(field)],
             &[],
             &Value::Undef,
             None,
@@ -791,7 +784,7 @@ fn solid_no_medial_field() -> SampledField {
 #[test]
 fn shell_extract_empty_medial_mask_returns_failed_with_shell_no_medial_code() {
     let field = solid_no_medial_field();
-    let options_value = Value::Undef;
+    let options_value = default_options();
     let sdf_value = Value::SampledField(field);
 
     let outcome = shell_extract_compute_fn(
@@ -924,7 +917,7 @@ fn shell_extract_dual_source_prefers_realization_sdf_over_slab() {
     let small_slab = Value::SampledField(synthetic_slab_field());
 
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef, small_slab],
+        &[default_options(), small_slab],
         &[handle],
         &Value::Undef,
         None,
@@ -972,7 +965,7 @@ fn shell_extract_uses_realization_sdf_when_value_input_slab_absent() {
 
     // value_inputs = [options only]; no index 1 (no slab value).
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef],
+        &[default_options()],
         &[handle],
         &Value::Undef,
         None,
@@ -1009,7 +1002,7 @@ fn shell_extract_uses_realization_sdf_when_value_input_slab_absent() {
 fn shell_extract_fails_when_neither_realization_nor_slab_present() {
     // No realization handle (empty slice), no value_inputs[1] slab.
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef],
+        &[default_options()],
         &[],
         &Value::Undef,
         None,
@@ -1070,7 +1063,7 @@ fn shell_extract_falls_back_to_slab_when_realization_sdf_none() {
     let slab = Value::SampledField(synthetic_slab_field());
 
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef, slab],
+        &[default_options(), slab],
         &[none_handle],
         &Value::Undef,
         None,
@@ -1104,7 +1097,10 @@ fn shell_extract_pre_cancelled_handle_returns_cancelled() {
     cancellation.cancel();
 
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef, Value::SampledField(synthetic_slab_field())],
+        &[
+            default_options(),
+            Value::SampledField(synthetic_slab_field()),
+        ],
         &[],
         &Value::Undef,
         None,

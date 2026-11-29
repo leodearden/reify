@@ -374,28 +374,14 @@ mod tests {
         Value::List(vec![fixed_support(named_target("root"))])
     }
 
-    /// `ElasticOptions` with `shell_force=Off` (forces the tet path regardless
-    /// of geometry aspect ratio) and `shell_threshold=0.2`.
+    /// The ctor-built `ElasticOptions(shell_force: Off)`: forces the tet path
+    /// regardless of geometry aspect ratio.
     fn make_options_tet() -> Value {
-        let fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("shell_threshold".to_string(), Value::Real(0.2)),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields,
-        }))
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[("shell_force", Value::enum_unit("ShellForce", "Off"))],
+        )
     }
 
     /// Build a minimal cantilever FEA `value_inputs` slice (tet path).

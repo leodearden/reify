@@ -46,6 +46,9 @@ use reify_shell_extract::{
 };
 
 use crate::Engine;
+use crate::compute_targets::stdlib_inputs::{
+    DecodeStdlibInput, InputDecodeError, ShellExtractOptions,
+};
 use crate::engine_compute::{ComputeFn, ComputeOutcome, RealizationReadHandle};
 use crate::graph::CancellationHandle;
 
@@ -493,28 +496,42 @@ pub(crate) fn value_to_shell_extraction_result(
 
 // ── Options parsing helper ───────────────────────────────────────────────────
 
-/// Parse `shell_threshold`, `shell_voxel_size`, and `shell_branch_prune_ratio`
-/// from a `Value::StructureInstance("ElasticOptions")` or fall back to
-/// producer defaults on `Value::Undef` / missing fields.
+/// The producer options for an `ElasticOptions` value: the three params
+/// `shell-extract::extract` reads, decoded by [`ShellExtractOptions`], over
+/// the producer defaults for every knob `ElasticOptions` does not declare.
 ///
 /// Mapping per PRD §5:
 /// - `shell_threshold` → `SegmentationOptions.shell_threshold`
-/// - `shell_voxel_size` → `MedialOptions.distance_tolerance` (proxy)
+/// - `shell_voxel_size` → `MedialOptions.distance_tolerance` (proxy), when
+///   `some`
 /// - `shell_branch_prune_ratio` → `PruneOptions.shell_branch_prune_ratio`
 ///
 /// Returns the five option structs needed by the producer pipeline.
 fn parse_elastic_options_from_value(
     opts: &Value,
-) -> (
-    MedialOptions,
-    MidSurfaceOptions,
-    PruneOptions,
-    MesherOptions,
-    SegmentationOptions,
-) {
+) -> Result<
+    (
+        MedialOptions,
+        MidSurfaceOptions,
+        PruneOptions,
+        MesherOptions,
+        SegmentationOptions,
+    ),
+    InputDecodeError,
+> {
+    let ShellExtractOptions {
+        shell_threshold,
+        shell_voxel_size,
+        shell_branch_prune_ratio,
+    } = ShellExtractOptions::decode(opts)?;
     let mut medial_opts = MedialOptions::default();
-    let mid_surf_opts = MidSurfaceOptions::default();
-    let mut prune_opts = PruneOptions::default();
+    if let Some(voxel_size) = shell_voxel_size {
+        medial_opts.distance_tolerance = voxel_size;
+    }
+    let prune_opts = PruneOptions {
+        shell_branch_prune_ratio,
+        ..PruneOptions::default()
+    };
     // γ-trampoline default: relax the angle gate to 10° (vs. the producer's
     // strict 20° FEA default). The trampoline processes arbitrary SDF geometry
     // including coarse synthetic grids; 10° still rejects near-degenerate
@@ -525,28 +542,17 @@ fn parse_elastic_options_from_value(
         min_angle_degrees: 10.0,
         ..MesherOptions::default()
     };
-    let mut seg_opts = SegmentationOptions::default();
-
-    if let Value::StructureInstance(data) = opts {
-        if let Some(Value::Real(v)) = data.fields.get("shell_threshold") {
-            seg_opts.shell_threshold = *v;
-        }
-        if let Some(Value::Real(v)) = data.fields.get("shell_voxel_size") {
-            medial_opts.distance_tolerance = *v;
-        }
-        if let Some(Value::Real(v)) = data.fields.get("shell_branch_prune_ratio") {
-            prune_opts.shell_branch_prune_ratio = *v;
-        }
-    }
-    // Value::Undef or any other variant → all defaults (correct per PRD §5).
-
-    (
+    let seg_opts = SegmentationOptions {
+        shell_threshold,
+        ..SegmentationOptions::default()
+    };
+    Ok((
         medial_opts,
-        mid_surf_opts,
+        MidSurfaceOptions::default(),
         prune_opts,
         mesher_opts,
         seg_opts,
-    )
+    ))
 }
 
 // ── Trampoline ───────────────────────────────────────────────────────────────
@@ -555,6 +561,14 @@ fn parse_elastic_options_from_value(
 enum Halt {
     Cancelled,
     Failed(Diagnostic),
+    /// The options did not decode.
+    Decode(InputDecodeError),
+}
+
+impl From<InputDecodeError> for Halt {
+    fn from(err: InputDecodeError) -> Self {
+        Halt::Decode(err)
+    }
 }
 
 impl From<Diagnostic> for Halt {
@@ -595,7 +609,7 @@ fn extract_shell(
     cancellation: &CancellationHandle,
 ) -> Result<ShellExtractionResult, Halt> {
     let (medial_opts, mid_surf_opts, prune_opts, mesher_opts, seg_opts) =
-        parse_elastic_options_from_value(opts);
+        parse_elastic_options_from_value(opts)?;
 
     let t_start = std::time::Instant::now();
 
@@ -641,9 +655,10 @@ fn extract_shell(
 ///
 /// # Inputs
 ///
-/// - `value_inputs[0]`: `Value::StructureInstance("ElasticOptions")` or
-///   `Value::Undef` (use producer defaults); the `options` parameter stands
-///   in when `value_inputs` is empty.
+/// - `value_inputs[0]`: `Value::StructureInstance("ElasticOptions")`,
+///   decoded as [`ShellExtractOptions`]: a missing or malformed param fails
+///   coded, and an `Undef` one, or `Undef` options, fails quietly; the
+///   `options` parameter stands in when `value_inputs` is empty.
 /// - `realization_inputs[0]` *(preferred)*: a [`RealizationReadHandle`] whose
 ///   `sdf()` returns `Some(&SampledField)` — the body geometry SDF sourced
 ///   from the realization pipeline (task ε, #4511 / realization-read-api.md §9).
@@ -653,7 +668,8 @@ fn extract_shell(
 ///
 /// At least one of the two SDF sources must be present; if neither is, the
 /// trampoline returns `ComputeOutcome::Failed` with a dual-source diagnostic.
-/// Every failure carries exactly one coded `Severity::Error` diagnostic.
+/// Every failure but an unresolved input carries exactly one coded
+/// `Severity::Error` diagnostic.
 ///
 /// # Cancellation
 ///
@@ -690,6 +706,7 @@ pub fn shell_extract_compute_fn(
             diagnostics: vec![diagnostic],
             structured_detail: vec![],
         },
+        Err(Halt::Decode(err)) => err.into_failed("shell-extract::extract"),
     }
 }
 

@@ -26,6 +26,9 @@ mod target;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub(crate) use elastic_options::{
+    AdaptiveParams, ElasticOptions, ExecutionParams, ShellExtractOptions, ShellRouteParams,
+};
 pub(crate) use fdm::{AsPrintedOptions, FdmProcess};
 pub(crate) use loads::{
     GravitySpec, LoadSpec, PointLoadSpec, PressureDirection, PressureLoadSpec, decode_loads,

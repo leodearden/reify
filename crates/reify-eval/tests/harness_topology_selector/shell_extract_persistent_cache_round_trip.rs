@@ -25,6 +25,7 @@ use reify_ir::{
     Freshness, InterpolationKind, Role, SampledField, SampledGridKind, Value,
 };
 use reify_test_support::make_simple_engine;
+use reify_test_support::stdlib_defaults::stdlib_default_instance;
 
 // ── Shared fixture (copied verbatim from mid_surface_fold_e2e.rs) ────────────
 
@@ -102,7 +103,10 @@ fn dispatch_and_collect(
     version: u64,
     cache_key: ContentHash,
 ) -> (Vec<(u64, Role, u32, String)>, Value) {
-    let value_inputs = vec![Value::Undef, Value::SampledField(synthetic_slab_field())];
+    let value_inputs = vec![
+        stdlib_default_instance("ElasticOptions"),
+        Value::SampledField(synthetic_slab_field()),
+    ];
     let c_id = ComputeNodeId::new("ShellExtractCacheRoundTrip", 0);
     let cell = ValueCellId::new("ShellExtractCacheRoundTrip", "result");
 

@@ -64,8 +64,10 @@ impl DecodeStdlibInput for ShellRouteParams {
     }
 }
 
-/// The solver's execution mode.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The solver's execution mode. Its `Default` is the solver's own
+/// no-request state, for a solve whose overload declares no options; it is
+/// not the `.ri`'s `ElasticOptions()`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct ExecutionParams {
     /// Single-threaded, fixed-order reductions for bit-stable results.
     pub(crate) deterministic: bool,

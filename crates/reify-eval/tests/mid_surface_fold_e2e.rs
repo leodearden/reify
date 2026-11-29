@@ -21,6 +21,7 @@ use reify_ir::{
     Freshness, InterpolationKind, Role, SampledField, SampledGridKind, StructureInstanceData, Value,
 };
 use reify_test_support::make_simple_engine;
+use reify_test_support::stdlib_defaults::stdlib_default_instance;
 
 // ── Shared fixture ────────────────────────────────────────────────────────────
 
@@ -91,7 +92,7 @@ fn naming_value_carries_face_records_and_edges_lists() {
     register_shell_extract_compute_fns(&mut engine);
 
     let field_sdf = synthetic_slab_field();
-    let options = Value::Undef;
+    let options = stdlib_default_instance("ElasticOptions");
     let sdf_value = Value::SampledField(field_sdf);
 
     let (result, _diags) = engine
@@ -222,7 +223,10 @@ fn run_compute_dispatch_folds_mid_surface_attributes_into_engine_table() {
     register_shell_extract_compute_fns(&mut engine);
 
     let field_sdf = synthetic_slab_field();
-    let value_inputs = vec![Value::Undef, Value::SampledField(field_sdf)];
+    let value_inputs = vec![
+        stdlib_default_instance("ElasticOptions"),
+        Value::SampledField(field_sdf),
+    ];
 
     let c_id = ComputeNodeId::new("MidSurfaceFoldFixture", 0);
     let cell = ValueCellId::new("MidSurfaceFoldFixture", "result");
@@ -305,7 +309,10 @@ fn mid_surface_fold_table_entries_are_deterministic_across_fresh_engines() {
         register_shell_extract_compute_fns(&mut engine);
 
         let field_sdf = synthetic_slab_field();
-        let value_inputs = vec![Value::Undef, Value::SampledField(field_sdf)];
+        let value_inputs = vec![
+            stdlib_default_instance("ElasticOptions"),
+            Value::SampledField(field_sdf),
+        ];
         let c_id = ComputeNodeId::new("RoundTripFixture", 0);
         let cell = ValueCellId::new("RoundTripFixture", "result");
 

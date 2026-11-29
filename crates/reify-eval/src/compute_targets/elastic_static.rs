@@ -17,8 +17,8 @@
 //!
 //! # Determinism contract (PRD task #18)
 //!
-//! The `ElasticOptions.deterministic : Bool = false` field (read here via
-//! `extract_execution_params`, alongside the runtime `threads` knob) selects the
+//! The `ElasticOptions.deterministic : Bool = false` field (decoded here as
+//! [`ExecutionParams`], alongside the runtime `threads` knob) selects the
 //! assembly + solve execution modes inside `solve_cantilever_fea` through the
 //! pure policy fn `reify_solver_elastic::resolve_execution_modes`:
 //!
@@ -231,9 +231,10 @@ use super::shell_solve::{
 use super::fea_diagnostics::fea_diagnostic_to_core;
 use super::fea_loads::material_density;
 use super::stdlib_inputs::{
-    ComponentRead, DecodeFailure, DecodeStdlibInput, GravitySpec, InputDecodeError, LoadSpec,
-    PointLoadSpec, PressureDirection, PressureLoadSpec, SupportSpec, Target, decode_loads,
-    decode_supports, read_component, read_positional, required_field, support_structure_name,
+    AdaptiveParams, ComponentRead, DecodeFailure, DecodeStdlibInput, ElasticOptions,
+    ExecutionParams, GravitySpec, InputDecodeError, LoadSpec, PointLoadSpec, PressureDirection,
+    PressureLoadSpec, ShellRouteParams, SupportSpec, Target, decode_loads, decode_supports,
+    read_component, read_positional, required_field, support_structure_name,
 };
 use crate::arg_acceptance::{dimensionless_spec, length_spec, pressure_spec};
 use reify_solver_elastic::{
@@ -542,12 +543,9 @@ pub fn solve_elastic_static_trampoline(
     // missing or malformed target is a coded Failed, PRD
     // `trampoline-decode-and-result-build.md` D1; an Undef target is a
     // support the cantilever does not realize, reported by the
-    // UnderConstrained advisory below, esc-8683-2). `options` ([6]) is not run
-    // through `gate_or_fail!` yet: its readers (`extract_shell_route_params`,
-    // `extract_execution_params`, `extract_adaptive_params`) read each field
-    // via `if let Some(Value::X(_)) = data.fields.get(name)` and fall back to
-    // the stdlib default on a malformed VALUE; pinned by
-    // `validate_all_inputs_gate_does_not_panic_on_malformed_options_field`.
+    // UnderConstrained advisory below, esc-8683-2), then `options` ([6], the
+    // §(3b) `ElasticOptions::decode`: a missing or malformed field is a coded
+    // Failed, an Undef one a quiet Failed, never a stdlib default, S15 β).
     //
     // Each error names the input it was decoded from, so the arm takes no arg
     // label.
@@ -617,23 +615,26 @@ pub fn solve_elastic_static_trampoline(
     // `shell-extract::extract` graph dependency is wired by the engine_eval
     // lowering (step-12), not here (PRD §11 OQ-2).
     //
-    // When called through the 6-param Field overload (task ε/#4757, no options
-    // parameter), value_inputs has only 6 elements.  Both extract_* functions
-    // return stdlib defaults for any non-StructureInstance value, so Value::Undef
-    // is the correct no-options signal (mirrors the i-3 "honest absence"
-    // discipline used elsewhere in this file, e.g. the Undef shell_channels at
-    // L567).
-    let options_undef_default = Value::Undef;
-    let options_vi = value_inputs.get(6).unwrap_or(&options_undef_default);
-    let (shell_force, shell_threshold) = extract_shell_route_params(options_vi);
+    // The 6-param Field overload (task ε/#4757) declares no options, so
+    // value_inputs has only 6 elements and `options` is `None`: no
+    // `ElasticOptions` knob applies, so no shell classification, the solver's
+    // no-request execution state and no adaptive loop (#8307 gives that
+    // overload an options param).
+    let options = match value_inputs.get(6) {
+        Some(options) => Some(gate_or_fail!(ElasticOptions::decode(options))),
+        None => None,
+    };
+    let shell_params = options.map(|options| options.shell_route);
     // Body overload (task 4870): force the tet/solid route. Shells on arbitrary
     // geometry are out of scope (loads/supports/BCs stay placeholders per task
     // scope), and classify_shell would otherwise read the placeholder dims. On
     // the dims path this is byte-identical to the pre-4870 `classify_shell` call.
-    let shell_route = if body_path {
-        ShellRoute::Tet
-    } else {
-        classify_shell(shell_force, length, width, height, shell_threshold)
+    let shell_route = match shell_params {
+        Some(ShellRouteParams {
+            shell_force,
+            shell_threshold,
+        }) if !body_path => classify_shell(shell_force, length, width, height, shell_threshold),
+        _ => ShellRoute::Tet,
     };
 
     // Diagnostics accrued by the shell-route material-compatibility policy
@@ -738,7 +739,10 @@ pub fn solve_elastic_static_trampoline(
         route_diagnostics.push(fea_diagnostic_to_core(&advisory, None));
     }
 
-    if shell_route == ShellRoute::Shell && !matches!(model, MaterialModel::Isotropic(_)) {
+    if shell_route == ShellRoute::Shell
+        && !matches!(model, MaterialModel::Isotropic(_))
+        && let Some(ShellRouteParams { shell_force, .. }) = shell_params
+    {
         let policy = resolve_extraction_failure(shell_force);
         let msg = format!(
             "shell solve requested (shell_force={shell_force:?}) but the material is \
@@ -783,6 +787,10 @@ pub fn solve_elastic_static_trampoline(
     // and its placeholder dims would spuriously trip the too-thick metric under
     // default options; the dims path is unchanged.
     if !body_path
+        && let Some(ShellRouteParams {
+            shell_force,
+            shell_threshold,
+        }) = shell_params
         && let Some(ratio) = is_too_thick_for_shell(length, width, height, shell_threshold)
     {
         let policy = resolve_extraction_failure(shell_force);
@@ -974,11 +982,12 @@ pub fn solve_elastic_static_trampoline(
     // Execution-mode knobs (task 2926): `ElasticOptions.deterministic` + `threads`
     // (value_inputs[6]) select the assembly/CG SolverMode inside the helper via
     // `resolve_execution_modes`. The flag is intentionally excluded from the FEA
-    // cache key (the trampoline does not hash ElasticOptions).
-    // `options_vi` is the options value defined in §(3b) above; it is
-    // `value_inputs[6]` when present, or `Value::Undef` for the 6-param Field
-    // overload path (extract_execution_params returns stdlib defaults for Undef).
-    let (deterministic, threads_opt) = extract_execution_params(options_vi);
+    // cache key (the trampoline does not hash ElasticOptions). The 6-param
+    // Field overload requests nothing: the solver's own no-request state.
+    let ExecutionParams {
+        deterministic,
+        threads: threads_opt,
+    } = options.map_or_else(ExecutionParams::default, |options| options.execution);
 
     // ── (6a) Realized-mesh consumption (task 4091) ────────────────────────────
     //
@@ -1120,7 +1129,7 @@ pub fn solve_elastic_static_trampoline(
     // refinement — see `CantileverAdaptiveProblem`'s module docs + the plan
     // design decisions) ────────────────────────────────────────────────────
     //
-    // Three-way branch on `(adaptive_params.adaptive, model)`:
+    // Three-way branch on `(adaptive, model)`:
     //   - `adaptive && Isotropic`  → run the real refinement loop.
     //   - `adaptive && !Isotropic` → `compute_zz_indicator` is P1-isotropic-
     //     only, so the request cannot be honoured; warn and fall back to the
@@ -1195,9 +1204,12 @@ pub fn solve_elastic_static_trampoline(
     // check below returns `ComputeOutcome::Cancelled`, so a long adaptive body
     // solve is interruptible at CG granularity (the gmsh remesh itself is an
     // FFI call and is not).
-    let adaptive_params = extract_adaptive_params(options_vi);
+    let adaptive_request = options.map(|options| options.adaptive);
     let (aposteriori_fields, refined_solve): ([(String, Value); 3], Option<CantileverFeaSolve>) =
-        if adaptive_params.adaptive && let MaterialModel::Isotropic(iso) = &model {
+        if let Some(adaptive_params) = adaptive_request
+            && adaptive_params.adaptive
+            && let MaterialModel::Isotropic(iso) = &model
+        {
             let budget = RefinementBudget {
                 target_accuracy: adaptive_params.target_accuracy,
                 max_refinement_iterations: adaptive_params.max_refinement_iterations,
@@ -1456,7 +1468,7 @@ pub fn solve_elastic_static_trampoline(
                 aposteriori_adaptive_fields(&status, global_relative_energy_error, error_indicator),
                 refined_solve,
             )
-        } else if adaptive_params.adaptive {
+        } else if adaptive_request.is_some_and(|params| params.adaptive) {
             // step-19/20: `adaptive: true` on a non-isotropic material
             // (anisotropic or heterogeneous) — `compute_zz_indicator` is
             // P1-isotropic-only, so the request cannot be honoured. Rather
@@ -1474,7 +1486,7 @@ pub fn solve_elastic_static_trampoline(
                 "a-posteriori adaptive refinement is supported for isotropic materials only in \
                  v0.4; falling back to a single-shot non-adaptive solve",
             );
-            if adaptive_params.knobs_are_nondefault {
+            if adaptive_request.as_ref().is_some_and(knobs_are_nondefault) {
                 material_warning.push_str(
                     "; the adaptive refinement knobs (target_accuracy / \
                      max_refinement_iterations / max_dofs) were also ignored",
@@ -1487,10 +1499,10 @@ pub fn solve_elastic_static_trampoline(
             // budget knob set to a non-default value without `adaptive:
             // true` has NO effect on a non-adaptive solve — warn so the
             // caller is not silently surprised. This arm only runs when
-            // `!adaptive_params.adaptive` (the `adaptive && !isotropic` case
-            // is handled by the sibling arm above), so the no-op wording
-            // ("adaptive is false") is always accurate here.
-            if adaptive_params.knobs_are_nondefault {
+            // `!adaptive` (the `adaptive && !isotropic` case is handled by the
+            // sibling arm above), so the no-op wording ("adaptive is false") is
+            // always accurate here.
+            if adaptive_request.as_ref().is_some_and(knobs_are_nondefault) {
                 route_diagnostics.push(Diagnostic::warning(
                     "adaptive refinement knobs (target_accuracy / max_refinement_iterations / \
                      max_dofs) were set but adaptive is false; they have no effect — set \
@@ -3792,7 +3804,7 @@ struct AdaptiveLaneOutcome {
 /// Why both adaptive lanes need one (reviewer_comprehensive/performance
 /// amendment): the trampoline's §6b cancel check fires ONCE, before the
 /// adaptive branch, so without this a single `adaptive: true` request runs its
-/// whole refinement budget — up to `DEFAULT_MAX_REFINEMENT_ITERATIONS`
+/// whole refinement budget — up to `max_refinement_iterations`
 /// refinements plus that many + 1 full CG solves, each on a strictly larger
 /// mesh — with no way to interrupt it. Cancellation rides the ambient
 /// `solver_progress` dispatch context rather than the trampoline's
@@ -5007,162 +5019,34 @@ fn assemble_body_force(
     }
 }
 
-/// Extract `(ShellForce, shell_threshold)` from the `ElasticOptions`
-/// `Value::StructureInstance` at `value_inputs[6]` for shell-route classification
-/// (task 3594/δ).
-///
-/// - `shell_force` is a `Value::Enum { type_name: "ShellForce", variant }`
-///   (`Off` / `Auto` / `On`); any unknown variant is treated as `Auto`.
-/// - `shell_threshold` is a dimensionless ratio, which per Invariant V always
-///   arrives as `Value::Real`. Any `Value::Scalar` is therefore dimensioned —
-///   e.g. PRESSURE — and is treated as an upstream type error: it is ignored,
-///   falling back to the `0.2` default (per esc-3594 suggestion 2).
-///
-/// A missing options instance or missing/garbled fields fall back to the stdlib
-/// defaults (`ShellForce::Auto`, `0.2`), so a bare `ElasticOptions()` classifies
-/// exactly as `solver_elastic.ri` declares.
+/// The shell-route pair `(shell_force, shell_threshold)` of an
+/// `ElasticOptions` value (task 3594/δ), decoded by [`ShellRouteParams`].
 ///
 /// `pub(crate)` so the `@optimized`→ComputeNode lowering in `engine_eval.rs`
-/// (task 3594/δ step-12) reuses the *exact* same options-parse + classification
-/// helpers this trampoline uses — the graph wiring (upstream shell-extract node)
-/// and the trampoline's own Shell/Tet routing must always agree.
-pub(crate) fn extract_shell_route_params(options: &Value) -> (ShellForce, f64) {
-    // stdlib defaults (solver_elastic.ri:173,176).
-    let mut shell_force = ShellForce::Auto;
-    let mut shell_threshold = 0.2_f64;
-    if let Value::StructureInstance(data) = options {
-        if let Some(Value::Enum { variant, .. }) = data.fields.get("shell_force") {
-            shell_force = match variant.as_str() {
-                "Off" => ShellForce::Off,
-                "On" => ShellForce::On,
-                _ => ShellForce::Auto, // "Auto" or any unknown variant
-            };
-        }
-        // `shell_threshold` is a dimensionless ratio, which per Invariant V
-        // always arrives as `Value::Real`. Any `Value::Scalar` is therefore
-        // dimensioned (e.g. PRESSURE) — an upstream type error — and is
-        // ignored, keeping the default rather than silently consuming a
-        // mis-dimensioned magnitude as the ratio (esc-3594 suggestion 2).
-        if let Some(Value::Real(r)) = data.fields.get("shell_threshold") {
-            shell_threshold = *r;
-        }
-    }
-    (shell_force, shell_threshold)
+/// (task 3594/δ step-12) routes through the same decoder as this trampoline:
+/// the graph wiring (upstream shell-extract node) and the trampoline's own
+/// Shell/Tet routing must always agree.
+pub(crate) fn extract_shell_route_params(
+    options: &Value,
+) -> Result<(ShellForce, f64), InputDecodeError> {
+    let route = ShellRouteParams::decode(options)?;
+    Ok((route.shell_force, route.shell_threshold))
 }
 
-/// Read the execution-mode knobs from an `ElasticOptions`-shaped `Value`
-/// (`value_inputs[6]`), mirroring [`extract_shell_route_params`]' missing-field
-/// fallback discipline (task 2926).
-///
-/// Returns `(deterministic, threads)`:
-/// - `deterministic` — `ElasticOptions.deterministic` (`Value::Bool`). When
-///   `true`, the FEA assembly + CG solve are forced single-threaded with
-///   fixed-order pairwise-tree reductions for bit-stable, cross-machine results
-///   (PRD task #18). Defaults to `false` (stdlib `solver_elastic.ri:193`).
-/// - `threads` — `ElasticOptions.threads : Option<Int>`. `none` (the default)
-///   materialises at runtime as `Value::Option(None)` → `None`, and the caller
-///   then resolves it to the host CPU count; an explicit value arrives as
-///   `Value::Option(Some(Value::Int))`, while a bare `Value::Int` is also
-///   accepted defensively. Only a positive count is honoured — `0`, negative,
-///   or a mis-typed cell falls back to the `none`/auto default.
-///
-/// A non-`StructureInstance` (or one missing both fields) yields the stdlib
-/// defaults `(false, None)`.
-pub(crate) fn extract_execution_params(options: &Value) -> (bool, Option<usize>) {
-    let mut deterministic = false;
-    let mut threads: Option<usize> = None;
-    if let Value::StructureInstance(data) = options {
-        if let Some(Value::Bool(b)) = data.fields.get("deterministic") {
-            deterministic = *b;
-        }
-        // Unwrap the runtime `Option<Int>` representation, tolerating a bare Int.
-        let threads_value = match data.fields.get("threads") {
-            Some(Value::Option(inner)) => inner.as_deref(),
-            other => other,
-        };
-        if let Some(Value::Int(n)) = threads_value {
-            // `usize::try_from` rejects negatives; `filter` rejects 0 → auto.
-            threads = usize::try_from(*n).ok().filter(|&n| n > 0);
-        }
-    }
-    (deterministic, threads)
-}
-
-/// The a-posteriori adaptive-refinement opt-in gate + budget knobs read from
-/// an `ElasticOptions`-shaped `Value` (task 4902).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct AdaptiveParams {
-    /// `ElasticOptions.adaptive` — opts into the a-posteriori refinement loop.
-    /// Default `false` (stdlib `solver_elastic.ri:325`).
-    pub(crate) adaptive: bool,
-    /// `ElasticOptions.target_accuracy` — relative energy-norm error target.
-    /// Default `0.05` (`solver_elastic.ri:301`).
-    pub(crate) target_accuracy: f64,
-    /// `ElasticOptions.max_refinement_iterations`. Default `5`
-    /// (`solver_elastic.ri:302`).
-    pub(crate) max_refinement_iterations: usize,
-    /// `ElasticOptions.max_dofs`. Default `5_000_000` (`solver_elastic.ri:303`).
-    pub(crate) max_dofs: usize,
-    /// `true` iff any of the three budget knobs above differs from its
-    /// stdlib default — the sole available signal that the caller explicitly
-    /// assigned a knob (an omitted field and a user-typed default value are
-    /// byte-identical once materialised; see the silent-no-op warning at the
-    /// step-16 wiring site, task 4902).
-    pub(crate) knobs_are_nondefault: bool,
-}
-
-/// Stdlib default for `ElasticOptions.target_accuracy` (`solver_elastic.ri:301`).
+// The declared defaults of the three adaptive budget knobs, restated as the
+// comparands of the silent-no-op advisory only, never as a fallback: #7079 C3
+// replaces them with the ctor-evaluated declared defaults.
 const DEFAULT_TARGET_ACCURACY: f64 = 0.05;
-/// Stdlib default for `ElasticOptions.max_refinement_iterations` (`solver_elastic.ri:302`).
 const DEFAULT_MAX_REFINEMENT_ITERATIONS: usize = 5;
-/// Stdlib default for `ElasticOptions.max_dofs` (`solver_elastic.ri:303`).
 const DEFAULT_MAX_DOFS: usize = 5_000_000;
 
-/// Read the a-posteriori adaptive-refinement gate + budget knobs from an
-/// `ElasticOptions`-shaped `Value` (`value_inputs[6]`), mirroring
-/// [`extract_execution_params`]'s missing-field fallback discipline (task
-/// 4902).
-///
-/// A non-`StructureInstance` (or one missing some/all of the four fields)
-/// falls back to the stdlib defaults for the missing fields:
-/// `adaptive = false`, `target_accuracy = 0.05`,
-/// `max_refinement_iterations = 5`, `max_dofs = 5_000_000`
-/// (`solver_elastic.ri:301-303,325`). `max_refinement_iterations` and
-/// `max_dofs` reject a negative/non-`Int` value via `usize::try_from` and
-/// keep the default rather than panicking or wrapping.
-pub(crate) fn extract_adaptive_params(options: &Value) -> AdaptiveParams {
-    let mut adaptive = false;
-    let mut target_accuracy = DEFAULT_TARGET_ACCURACY;
-    let mut max_refinement_iterations = DEFAULT_MAX_REFINEMENT_ITERATIONS;
-    let mut max_dofs = DEFAULT_MAX_DOFS;
-    if let Value::StructureInstance(data) = options {
-        if let Some(Value::Bool(b)) = data.fields.get("adaptive") {
-            adaptive = *b;
-        }
-        if let Some(Value::Real(r)) = data.fields.get("target_accuracy") {
-            target_accuracy = *r;
-        }
-        if let Some(Value::Int(n)) = data.fields.get("max_refinement_iterations")
-            && let Ok(u) = usize::try_from(*n)
-        {
-            max_refinement_iterations = u;
-        }
-        if let Some(Value::Int(n)) = data.fields.get("max_dofs")
-            && let Ok(u) = usize::try_from(*n)
-        {
-            max_dofs = u;
-        }
-    }
-    let knobs_are_nondefault = target_accuracy != DEFAULT_TARGET_ACCURACY
-        || max_refinement_iterations != DEFAULT_MAX_REFINEMENT_ITERATIONS
-        || max_dofs != DEFAULT_MAX_DOFS;
-    AdaptiveParams {
-        adaptive,
-        target_accuracy,
-        max_refinement_iterations,
-        max_dofs,
-        knobs_are_nondefault,
-    }
+/// Whether any adaptive budget knob differs from its declared default: the
+/// one signal that the author set it, since an omitted field and a spelled
+/// default are identical once materialised (task 4902).
+fn knobs_are_nondefault(params: &AdaptiveParams) -> bool {
+    params.target_accuracy != DEFAULT_TARGET_ACCURACY
+        || params.max_refinement_iterations != DEFAULT_MAX_REFINEMENT_ITERATIONS
+        || params.max_dofs != DEFAULT_MAX_DOFS
 }
 
 /// Map a Rust [`BudgetReason`] to the DSL `enum BudgetReason` bare (empty-
@@ -8473,28 +8357,19 @@ mod tests {
         Value::List(vec![fixed_support(named_target(SYNTHETIC_CLAMP_FACE))])
     }
 
-    /// `ElasticOptions` with the given `ShellForce` variant + default
-    /// `shell_threshold = 0.2`. `shell_force` is a `Value::Enum`.
+    /// The ctor-built `ElasticOptions(shell_force: <variant>)`: every other
+    /// knob at its declared default.
     fn shell9_make_options(shell_force_variant: &str) -> Value {
-        let fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: shell_force_variant.to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("shell_threshold".to_string(), Value::Real(0.2)),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields,
-        }))
+        elastic_options_with(&[(
+            "shell_force",
+            Value::enum_unit("ShellForce", shell_force_variant),
+        )])
+    }
+
+    /// The ctor-built `ElasticOptions()` with `overrides` spelled.
+    fn elastic_options_with(overrides: &[(&str, Value)]) -> Value {
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        with_fields(stdlib_default_instance("ElasticOptions"), overrides)
     }
 
     /// Extract the `SampledField.data` vec from a `Value::Field { Sampled }`.
@@ -8691,25 +8566,10 @@ mod tests {
             fields: aniso_material_fields,
         }));
 
-        let options_adaptive_fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("adaptive".to_string(), Value::Bool(true)),
-        ]
-        .into_iter()
-        .collect();
-        let options_adaptive = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields: options_adaptive_fields,
-        }));
+        let options_adaptive = elastic_options_with(&[
+            ("shell_force", Value::enum_unit("ShellForce", "Off")),
+            ("adaptive", Value::Bool(true)),
+        ]);
 
         let value_inputs = [
             aniso_material,
@@ -12732,31 +12592,16 @@ mod tests {
     /// [`adaptive_options`] with the iteration cap set to
     /// `max_refinement_iterations`; `0` means one solve and no refine.
     fn adaptive_options_with_iterations(max_refinement_iterations: i64) -> Value {
-        let fields: PersistentMap<String, Value> = [
+        elastic_options_with(&[
+            ("shell_force", Value::enum_unit("ShellForce", "Off")),
+            ("adaptive", Value::Bool(true)),
+            ("target_accuracy", Value::Real(1.0e-6)),
             (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("adaptive".to_string(), Value::Bool(true)),
-            ("target_accuracy".to_string(), Value::Real(1.0e-6)),
-            (
-                "max_refinement_iterations".to_string(),
+                "max_refinement_iterations",
                 Value::Int(max_refinement_iterations),
             ),
-            ("max_dofs".to_string(), Value::Int(2_000_000)),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields,
-        }))
+            ("max_dofs", Value::Int(2_000_000)),
+        ])
     }
 
     /// Drive the trampoline on the dims layout with `adaptive: true` and the

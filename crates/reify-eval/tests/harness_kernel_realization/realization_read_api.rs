@@ -44,6 +44,7 @@ use reify_ir::{
     ElementOrderTag, InterpolationKind, OpaqueState, SampledField, SampledGridKind, Value,
     VolumeConnectivity, VolumeMesh,
 };
+use reify_test_support::stdlib_defaults::stdlib_default_instance;
 use reify_test_support::{make_simple_engine, parse_and_compile_with_stdlib};
 
 use std::sync::Arc;
@@ -600,7 +601,7 @@ fn shell_extract_prefers_real_body_sdf_tracks_real_extents() {
     );
 
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef],
+        &[stdlib_default_instance("ElasticOptions")],
         &[handle],
         &Value::Undef,
         None,
@@ -642,7 +643,7 @@ fn shell_extract_falls_back_to_slab_when_realization_absent() {
     let slab = Value::SampledField(slab_field());
 
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef, slab],
+        &[stdlib_default_instance("ElasticOptions"), slab],
         &[],
         &Value::Undef,
         None,
@@ -671,7 +672,7 @@ fn shell_extract_falls_back_to_slab_when_realization_absent() {
 #[test]
 fn shell_extract_both_absent_fails_with_dual_source_diagnostic() {
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef],
+        &[stdlib_default_instance("ElasticOptions")],
         &[],
         &Value::Undef,
         None,
@@ -951,7 +952,7 @@ fn ri_box_realizes_with_nonzero_hash_and_shell_extract_consumes_real_openvdb_sdf
             Some(RealizedContent::Sdf(Arc::new(real_sdf))),
         );
         let outcome = shell_extract_compute_fn(
-            &[Value::Undef],
+            &[stdlib_default_instance("ElasticOptions")],
             &[handle],
             &Value::Undef,
             None,
@@ -977,7 +978,7 @@ fn ri_box_realizes_with_nonzero_hash_and_shell_extract_consumes_real_openvdb_sdf
     {
         let slab = Value::SampledField(slab_field());
         let outcome = shell_extract_compute_fn(
-            &[Value::Undef, slab],
+            &[stdlib_default_instance("ElasticOptions"), slab],
             &[],
             &Value::Undef,
             None,

@@ -82,13 +82,9 @@ fn make_support_list() -> Value {
     }))])
 }
 
+/// The ctor-built `ElasticOptions()`: every option at its declared default.
 fn make_elastic_options() -> Value {
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "ElasticOptions".to_string(),
-        version: 1,
-        fields: [].into_iter().collect(),
-    }))
+    reify_test_support::stdlib_defaults::stdlib_default_instance("ElasticOptions")
 }
 
 /// Extract the displacement data from a `Value::Field { source: Sampled }` lambda.
@@ -243,17 +239,17 @@ fn heterogeneous_trampoline_e2e_deflection_differs_from_homogeneous() {
 }
 
 /// Six-element `value_inputs` — no `options` argument — exercises the
-/// `value_inputs.get(6).unwrap_or(&Value::Undef)` fallback added in task ε/#4757.
+/// options-free path of the 6-param Field overload (task ε/#4757).
 ///
 /// The 6-param `.ri` overload `solve_elastic_static(material: Field<…>, …)` omits
-/// `options: ElasticOptions`, so the trampoline receives only 6 elements.  Both
-/// `extract_shell_route_params` and `extract_execution_params` must return stdlib
-/// defaults for `Value::Undef`; the solve must complete without panic.
+/// `options: ElasticOptions`, so the trampoline receives only 6 elements and
+/// applies no `ElasticOptions` knob (#8307 gives that overload an options
+/// param); the solve must complete without panic.
 ///
 /// This is a **regression guard**: a revert to `value_inputs[6]` (index OOB → panic)
 /// would be caught here before any field-path test in CI notices.
 #[test]
-fn six_element_value_inputs_field_overload_routes_to_defaults_and_completes() {
+fn six_element_value_inputs_field_overload_completes_with_no_options() {
     const L: f64 = 0.8;
     const W: f64 = 0.1;
     const H: f64 = 0.1;
