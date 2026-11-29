@@ -91,6 +91,9 @@ impl PendingReader for Reader<'_> {
 
 /// The core ref `reference` reads: its root's binding, then one member step
 /// per path step; or the part of it no kind builds yet.
+///
+/// A unit's reference holds only member, element, open and braces steps
+/// (reify-eval-source's reference walk); any other step is a broken table.
 fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
     match &reference.read {
         ReferenceRead::Value => {}
@@ -108,6 +111,25 @@ fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
         .iter()
         .try_fold(Ref::binding(binding), |at, step| match step {
             PathStep::Member(name) => Ok(at.step(step_map::member(name))),
-            _ => Err(Unbuilt::ElementStep),
+            PathStep::Element(_) => Err(Unbuilt::ElementStep),
+            PathStep::Open(_) => Err(Unbuilt::OpeningAValue),
+            PathStep::Braces => Err(Unbuilt::BracesStep),
+            PathStep::Summary
+            | PathStep::AsValue
+            | PathStep::Defs(_)
+            | PathStep::Constraint(_)
+            | PathStep::Purpose(_)
+            | PathStep::Arguments
+            | PathStep::Guard(_)
+            | PathStep::Count(_)
+            | PathStep::At(_)
+            | PathStep::Auto(_)
+            | PathStep::MadeList
+            | PathStep::Made(_)
+            | PathStep::Problem
+            | PathStep::Solves => panic!(
+                "a unit's reference holds only member, element, open and braces steps, \
+                 not {step:?}"
+            ),
         })
 }

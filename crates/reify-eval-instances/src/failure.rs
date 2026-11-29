@@ -61,10 +61,15 @@ pub enum Unbuilt {
     StructuralQuery,
     /// An instance read as a value (#10650).
     InstanceAsValue,
-    /// A read through a binder or a value (#10652).
+    /// A read through a binder (#10652).
     ReadThroughBinder,
-    /// A path step other than a member, such as an element (#10649).
+    /// A step that opens a cell's value as an instance (#10652).
+    OpeningAValue,
+    /// A step to an element of a collection (#10649).
     ElementStep,
+    /// A step to what is written in a sub's braces, such as a `let`
+    /// declared there (#10653).
+    BracesStep,
     /// The unknown an `auto` argument stands for (#10655, #10656).
     ArgumentUnknown,
     /// An argument the second output built no unit for: one in braces that
