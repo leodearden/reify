@@ -37,7 +37,12 @@ fn scenario_h2() {
         "structure def A { param t : Length = 1mm }\nstructure def B { param u : Length = 2mm }\n",
     );
     let mut host = Host::new();
-    let loaded = host.load(&definitions, &MemberKinds::built(), &[in_entry("A")]);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("A")],
+        &Settings::default(),
+    );
 
     assert_eq!(host.answer(&loaded, &path("B")), Ok(HostAnswer::Absent));
     assert_eq!(host.answer(&loaded, &path("B.u")), Ok(HostAnswer::Absent));
@@ -68,7 +73,12 @@ fn scenario_c6_no_kind_supplied() {
     let definitions = compiled(&format!("{PLATE}{BLOCK}"));
     let roots = [in_entry("Block")];
     let mut host = Host::new();
-    let loaded = host.load(&definitions, &MemberKinds::built(), &roots);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &roots,
+        &Settings::default(),
+    );
     let mut answer = |at: &str| {
         host.answer(&loaded, &path(at))
             .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
@@ -85,12 +95,22 @@ fn scenario_c6_no_kind_supplied() {
     assert_ne!(answer("Block.p.c.x"), HostAnswer::Absent);
     assert_eq!(answer("Block.nothing"), HostAnswer::Absent);
 
-    let emptied = host.load(&definitions, &MemberKinds::empty(), &roots);
+    let emptied = host.load(
+        &definitions,
+        &MemberKinds::empty(),
+        &roots,
+        &Settings::default(),
+    );
     assert_eq!(
         host.answer(&emptied, &path("Block.p")),
         Ok(no_kind_supplied(MemberKind::Sub, false))
     );
-    let refilled = host.load(&definitions, &MemberKinds::built(), &roots);
+    let refilled = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &roots,
+        &Settings::default(),
+    );
     assert_eq!(
         host.answer(&refilled, &path("Block.p")),
         Ok(HostAnswer::Present)
@@ -105,7 +125,12 @@ fn guarded_member_answers_no_kind_supplied() {
         "{PLATE}structure def Block {{ param w : Length = 10mm  sub q : Plate where w > 5mm }}\n"
     ));
     let mut host = Host::new();
-    let loaded = host.load(&definitions, &MemberKinds::built(), &[in_entry("Block")]);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("Block")],
+        &Settings::default(),
+    );
 
     assert_eq!(
         host.answer(&loaded, &path("Block.q")),
@@ -120,7 +145,12 @@ fn guarded_member_answers_no_kind_supplied() {
 fn a_sub_of_no_definition_answers_no_kind_supplied() {
     let definitions = compiled("structure def Block { sub p : Nope }\n");
     let mut host = Host::new();
-    let loaded = host.load(&definitions, &MemberKinds::built(), &[in_entry("Block")]);
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("Block")],
+        &Settings::default(),
+    );
 
     assert_eq!(
         host.answer(&loaded, &path("Block.p")),
@@ -138,7 +168,12 @@ fn answers(
 ) -> Vec<HostAnswer> {
     let definitions = compiled(source);
     let mut host = Host::new();
-    let loaded = host.load(&definitions, member_kinds, &[in_entry(root)]);
+    let loaded = host.load(
+        &definitions,
+        member_kinds,
+        &[in_entry(root)],
+        &Settings::default(),
+    );
     paths
         .iter()
         .map(|at| {
@@ -379,7 +414,7 @@ fn a_path_deeper_than_the_path_depth_is_limit() {
             path_depth: Some(3),
         },
     );
-    let answer = |at: &str| {
+    let mut answer = |at: &str| {
         host.answer(&loaded, &path(at))
             .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
     };

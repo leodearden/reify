@@ -2,9 +2,10 @@
 //! read.
 
 use reify_core::DefinitionName;
-use reify_eval_core::{Input, InputKey};
+use reify_eval_core::{Input, InputKey, Limit};
 use reify_eval_source::DefinitionList;
 
+use super::Settings;
 use crate::content::{content_of, member_table_content};
 use crate::declarations::{self, AtRoot};
 use crate::definition_table::DefinitionNames;
@@ -12,13 +13,15 @@ use crate::member_kinds::MemberKinds;
 use crate::{step_map, unit_key};
 
 /// The table of member kinds, the root marker, the definition names, one
-/// member table and one input per unit of source for each definition, and
-/// one root declaration for each of `roots` in the list. A root not in the list gets no input, so it answers
-/// absent.
+/// member table and one input per unit of source for each definition, one
+/// root declaration for each of `roots` in the list, and the core's depth
+/// setting where `settings` bound the path depth. A root not in the list
+/// gets no input, so it answers absent.
 pub(crate) fn inputs(
     definitions: &DefinitionList,
     member_kinds: &MemberKinds,
     roots: &[DefinitionName],
+    settings: &Settings,
 ) -> Vec<(InputKey, Input)> {
     let mut inputs = vec![
         (
@@ -63,6 +66,13 @@ pub(crate) fn inputs(
                 )
             }),
     );
+    inputs.extend(settings.path_depth.map(|depth| {
+        let depth = u64::from(depth);
+        (
+            InputKey::Limit(Limit::Depth),
+            Input::of(depth, content_of(&depth)),
+        )
+    }));
     inputs
 }
 
@@ -74,6 +84,7 @@ mod tests {
     use reify_eval_source::DefinitionList;
 
     use super::inputs;
+    use crate::Settings;
     use crate::content::content_of;
     use crate::member_kinds::MemberKinds;
     use crate::test_support::{compiled, in_entry, member_of};
@@ -81,9 +92,14 @@ mod tests {
 
     fn loaded(source: &str) -> (DefinitionList, HashMap<InputKey, Input>) {
         let definitions = compiled(source);
-        let inputs = inputs(&definitions, &MemberKinds::built(), &[])
-            .into_iter()
-            .collect();
+        let inputs = inputs(
+            &definitions,
+            &MemberKinds::built(),
+            &[],
+            &Settings::default(),
+        )
+        .into_iter()
+        .collect();
         (definitions, inputs)
     }
 

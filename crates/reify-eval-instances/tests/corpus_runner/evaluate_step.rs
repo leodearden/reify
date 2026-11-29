@@ -2,7 +2,8 @@
 //! section 5.8): the source as written is compiled and loaded, with a root
 //! at each root its rows' paths name; every path the rows name is asked;
 //! each answer is compared with its row; and the paths asked again in
-//! reverse order on a fresh host must answer alike.
+//! reverse order on a fresh host must answer alike. An entry's
+//! `[settings]` bound the snapshot it is loaded into.
 //!
 //! Each path is a request of its own, so the order of asking is real. A
 //! row after an edit and a `roots` row are problems until the leaves that
@@ -12,7 +13,7 @@
 use std::collections::HashMap;
 
 use reify_core::{DefinitionName, InstancePath};
-use reify_eval_instances::{DemandError, Host, HostAnswer, MemberKinds};
+use reify_eval_instances::{DemandError, Host, HostAnswer, MemberKinds, Settings};
 use reify_eval_source::{DefinitionList, compile_entry};
 
 use crate::answer_check;
@@ -49,8 +50,9 @@ pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
     };
     let paths = demanded(&rows);
     let roots = roots(&paths);
-    let forward = asked(&definitions, &roots, paths.iter().copied());
-    let reverse = asked(&definitions, &roots, paths.iter().rev().copied());
+    let settings = settings(entry);
+    let forward = asked(&definitions, &roots, &settings, paths.iter().copied());
+    let reverse = asked(&definitions, &roots, &settings, paths.iter().rev().copied());
 
     for path in &paths {
         if let Err(error) = &forward[path] {
@@ -125,14 +127,27 @@ fn roots(paths: &[&InstancePath]) -> Vec<DefinitionName> {
     roots
 }
 
-/// Each of `paths` asked in the order given, on a fresh host.
+/// The limits `entry`'s `[settings]` set, none where it has none.
+fn settings(entry: &LoadedEntry) -> Settings {
+    Settings {
+        path_depth: entry
+            .record
+            .settings
+            .as_ref()
+            .map(|settings| settings.path_depth),
+    }
+}
+
+/// Each of `paths` asked in the order given, on a fresh host loaded under
+/// `settings`.
 fn asked<'p>(
     definitions: &DefinitionList,
     roots: &[DefinitionName],
+    settings: &Settings,
     paths: impl Iterator<Item = &'p InstancePath>,
 ) -> HashMap<&'p InstancePath, Asked> {
     let mut host = Host::new();
-    let loaded = host.load(definitions, &MemberKinds::built(), roots);
+    let loaded = host.load(definitions, &MemberKinds::built(), roots, settings);
     paths
         .map(|path| (path, host.answer(&loaded, path)))
         .collect()
@@ -233,8 +248,10 @@ path = "A"
 same_as = "A.nothing"
 "#;
 
-/// A sub's member two steps below its root, under a path depth of one:
-/// the root and the sub are answered, the member fails `limit`.
+/// A member three steps below its root, under a path depth of two: the
+/// sub two steps down is answered, the member fails `limit`. (Every
+/// definition's member table is two steps below the root, so a depth of
+/// one blocks every sub.)
 const EXPECTS_LIMIT_UNDER_A_SETTING: &str = r#"tests = "seeded"
 rule = "seeded"
 provenance = "PRD 12.1 rule 10"
@@ -242,18 +259,20 @@ needs = ["instance"]
 answer_basis = "seeded"
 
 [settings]
-path_depth = 1
+path_depth = 2
 
 [[expect]]
-path = "H.b"
+path = "H.b.c"
 presence = "present"
 
 [[expect]]
-path = "H.b.u"
+path = "H.b.c.u"
 failure = "limit"
 "#;
 
-const HOLDING: &str = "structure def B { param u : Length = 2mm }\nstructure def H { sub b : B }\n";
+const HOLDING: &str = "structure def C { param u : Length = 2mm }\n\
+                       structure def B { sub c : C }\n\
+                       structure def H { sub b : B }\n";
 
 /// The problems `entry` gives, as text.
 fn listed(entry: &LoadedEntry) -> Vec<String> {

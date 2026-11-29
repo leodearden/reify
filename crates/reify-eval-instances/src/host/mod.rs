@@ -24,6 +24,15 @@ pub struct Host {
 /// on that host only.
 pub struct Loaded(Snapshot);
 
+/// The limits a program is loaded under. By default nothing is bounded.
+// G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// How many steps below its root a path may reach; a deeper one fails
+    /// `limit`.
+    pub path_depth: Option<u32>,
+}
+
 impl Host {
     // G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
     pub fn new() -> Self {
@@ -33,17 +42,19 @@ impl Host {
     }
 
     /// The program of `definitions`, its members evaluated by
-    /// `member_kinds`, with an instance at each of `roots` it defines.
+    /// `member_kinds`, with an instance at each of `roots` it defines,
+    /// under the limits of `settings`.
     // G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
     pub fn load(
         &mut self,
         definitions: &DefinitionList,
         member_kinds: &MemberKinds,
         roots: &[DefinitionName],
+        settings: &Settings,
     ) -> Loaded {
         Loaded(
             self.on_core
-                .snapshot(load::inputs(definitions, member_kinds, roots)),
+                .snapshot(load::inputs(definitions, member_kinds, roots, settings)),
         )
     }
 
