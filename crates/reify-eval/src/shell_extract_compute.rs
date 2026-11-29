@@ -28,6 +28,8 @@
 //! sub-100ms synthetic-slab runs; tighter inner-loop granularity can land in
 //! a follow-up task without interface breakage.
 
+mod phase_diagnostics;
+
 use std::hash::{Hash, Hasher};
 
 use reify_core::Diagnostic;
@@ -37,11 +39,10 @@ use reify_ir::{
     SampledField, StructureInstanceData, TopologyAttribute, TopologyAttributeTable, Value,
 };
 use reify_shell_extract::{
-    GridValidationError, MedialError, MedialOptions, MesherError, MesherOptions, MidSurfaceError,
-    MidSurfaceOptions, MidSurfaceAttributes, MidSurfaceEdgeRecord, MidSurfaceMesh,
-    PruneOptions, SegmentationError, SegmentationOptions, SegmentationResult, SingleBodyMask,
-    compute_medial_mask, extract_mid_surface, mesh_mid_surface, populate_mid_surface_attributes,
-    prune_branches, segment_regions,
+    MedialOptions, MesherOptions, MidSurfaceAttributes, MidSurfaceEdgeRecord, MidSurfaceMesh,
+    MidSurfaceOptions, PruneOptions, SegmentationOptions, SegmentationResult,
+    ShellExtractionResult, SingleBodyMask, compute_medial_mask, extract_mid_surface,
+    mesh_mid_surface, populate_mid_surface_attributes, prune_branches, segment_regions,
 };
 
 use crate::Engine;
@@ -550,12 +551,99 @@ fn parse_elastic_options_from_value(
 
 // ── Trampoline ───────────────────────────────────────────────────────────────
 
+/// Why the extraction pipeline stopped before producing a result.
+enum Halt {
+    Cancelled,
+    Failed(Diagnostic),
+}
+
+impl From<Diagnostic> for Halt {
+    fn from(diagnostic: Diagnostic) -> Self {
+        Halt::Failed(diagnostic)
+    }
+}
+
+fn poll(cancellation: &CancellationHandle) -> Result<(), Halt> {
+    if cancellation.is_cancelled() {
+        Err(Halt::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Dual-source SDF read: prefer `realization_inputs[0].sdf()`, fall back to
+/// `value_inputs[1]` (`Value::SampledField`) (realization-read-api.md §9 ε /
+/// D3, task #4511).
+fn select_body_sdf<'a>(
+    value_inputs: &'a [Value],
+    realization_inputs: &'a [RealizationReadHandle],
+) -> Result<&'a SampledField, Diagnostic> {
+    if let Some(sdf) = realization_inputs.first().and_then(|h| h.sdf()) {
+        return Ok(sdf);
+    }
+    match value_inputs.get(1) {
+        Some(Value::SampledField(sdf)) => Ok(sdf),
+        _ => Err(phase_diagnostics::no_body_sdf()),
+    }
+}
+
+/// Run the five extraction phases over `sdf`, polling `cancellation` before
+/// each one.
+fn extract_shell(
+    sdf: &SampledField,
+    opts: &Value,
+    cancellation: &CancellationHandle,
+) -> Result<ShellExtractionResult, Halt> {
+    let (medial_opts, mid_surf_opts, prune_opts, mesher_opts, seg_opts) =
+        parse_elastic_options_from_value(opts);
+
+    let t_start = std::time::Instant::now();
+
+    poll(cancellation)?;
+    let medial_mask = compute_medial_mask(sdf, &medial_opts).map_err(phase_diagnostics::medial)?;
+
+    poll(cancellation)?;
+    if medial_mask.voxels.is_empty() {
+        return Err(phase_diagnostics::no_medial_axis(&sdf.name).into());
+    }
+    let raw_mesh = extract_mid_surface(sdf, &medial_mask, &mid_surf_opts)
+        .map_err(phase_diagnostics::mid_surface)?;
+
+    poll(cancellation)?;
+    let pruned_mesh = prune_branches(&raw_mesh, &prune_opts)
+        .map_err(phase_diagnostics::prune)?
+        .mesh;
+
+    poll(cancellation)?;
+    let meshed = mesh_mid_surface(&pruned_mesh, &mesher_opts)
+        .map_err(phase_diagnostics::mesh)?
+        .mesh;
+
+    poll(cancellation)?;
+    let single_body = SingleBodyMask::new(medial_mask);
+    let segmentation = segment_regions(&single_body, &meshed, &seg_opts)
+        .map_err(phase_diagnostics::segmentation)?;
+
+    let naming = populate_mid_surface_attributes(
+        &FeatureId::realization("synthetic", 0),
+        &meshed,
+        &segmentation,
+    );
+
+    let solve_time_ms = t_start.elapsed().as_millis() as u64;
+
+    let result = ShellExtractionResult::new(meshed, segmentation, naming, solve_time_ms, vec![])
+        .map_err(phase_diagnostics::result_assembly)?;
+    Ok(result)
+}
+
 /// Synchronous compute trampoline for `"shell-extract::extract"`.
 ///
 /// # Inputs
 ///
 /// - `value_inputs[0]`: `Value::StructureInstance("ElasticOptions")` or
-///   `Value::Undef` (use producer defaults)
+///   `Value::Undef` (use producer defaults); the `options` parameter stands
+///   in when `value_inputs` is empty.
 /// - `realization_inputs[0]` *(preferred)*: a [`RealizationReadHandle`] whose
 ///   `sdf()` returns `Some(&SampledField)` — the body geometry SDF sourced
 ///   from the realization pipeline (task ε, #4511 / realization-read-api.md §9).
@@ -565,6 +653,7 @@ fn parse_elastic_options_from_value(
 ///
 /// At least one of the two SDF sources must be present; if neither is, the
 /// trampoline returns `ComputeOutcome::Failed` with a dual-source diagnostic.
+/// Every failure carries exactly one coded `Severity::Error` diagnostic.
 ///
 /// # Cancellation
 ///
@@ -579,267 +668,28 @@ pub fn shell_extract_compute_fn(
     _prior_warm_state: Option<&OpaqueState>,
     cancellation: &CancellationHandle,
 ) -> ComputeOutcome {
-    // ── Dual-source SDF read: prefer realization_inputs[0].sdf(), fall back to
-    // value_inputs[1] Value::SampledField (realization-read-api.md §9 ε / D3,
-    // task ε=#4511). ──────────────────────────────────────────────────────────
-    let sdf: &SampledField = match realization_inputs.first().and_then(|h| h.sdf()) {
-        Some(sf) => sf,
-        None => match value_inputs.get(1) {
-            Some(Value::SampledField(sf)) => sf,
-            _ => {
-                return ComputeOutcome::Failed {
-                    diagnostics: vec![Diagnostic::error(
-                        "shell-extract::extract: no body SDF available — neither \
-                         realization_inputs[0].sdf() nor value_inputs[1] \
-                         (Value::SampledField) is present. Provide the body geometry \
-                         SDF via one of these two sources \
-                         (realization-read-api.md §9 ε / D3, task #4511).",
-                    )],
-                    structured_detail: vec![],
-                };
+    let extracted = select_body_sdf(value_inputs, realization_inputs)
+        .map_err(Halt::from)
+        .and_then(|sdf| extract_shell(sdf, value_inputs.first().unwrap_or(options), cancellation));
+
+    match extracted {
+        Ok(result) => {
+            // `.max(1)` guards the division on an empty result.
+            let uncompressed_bytes = result.uncompressed_byte_size().max(1);
+            let cost_per_byte = (result.solve_time_ms as f64) / (uncompressed_bytes as f64);
+            ComputeOutcome::Completed {
+                result: shell_extraction_result_to_value(&result),
+                new_warm_state: None,
+                cost_per_byte: Some(cost_per_byte),
+                diagnostics: vec![],
+                structured_detail: vec![],
             }
-        },
-    };
-
-    // ── Parse options ─────────────────────────────────────────────────────────
-    // value_inputs[0] takes priority; fall back to the `options` parameter.
-    let opts_value = value_inputs.first().unwrap_or(options);
-    let (medial_opts, mid_surf_opts, prune_opts, mesher_opts, seg_opts) =
-        parse_elastic_options_from_value(opts_value);
-
-    let t_start = std::time::Instant::now();
-
-    // ── Phase 1: medial mask ───────────────────────────────────────────────
-    if cancellation.is_cancelled() {
-        return ComputeOutcome::Cancelled;
-    }
-    let medial_mask = match compute_medial_mask(sdf, &medial_opts) {
-        Ok(m) => m,
-        // PRD §7 row 1 — E_SHELL_NO_VOXEL_GRID: empty axis grid in medial-mask
-        // phase. Maps the GridValidationError::EmptyAxisGrid variant with the
-        // §7 canonical message template. Other MedialError variants fall through
-        // to the generic coded-less arm.
-        Err(MedialError::GridValidation(GridValidationError::EmptyAxisGrid { axis })) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![
-                    Diagnostic::error(format!(
-                        "shell-extract::extract: voxel grid is empty on axis {axis}; \
-                     cannot compute medial mask. Verify the body geometry produces \
-                     a valid voxel grid."
-                    ))
-                    .with_code(reify_core::DiagnosticCode::ShellNoVoxelGrid),
-                ],
-                structured_detail: vec![],
-            };
         }
-        Err(e) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![Diagnostic::error(format!(
-                    "shell-extract::extract: medial-mask phase: {e}"
-                ))],
-                structured_detail: vec![],
-            };
-        }
-    };
-
-    // ── Phase 2: mid-surface extraction ───────────────────────────────────
-    if cancellation.is_cancelled() {
-        return ComputeOutcome::Cancelled;
-    }
-
-    // PRD §7 row 6 — E_SHELL_NO_MEDIAL: medial-mask phase succeeded but
-    // produced zero medial voxels. The body is fully solid (every voxel lies
-    // outside the narrow band) or the voxel resolution is too coarse to
-    // detect any interior surface. Short-circuit before Phase 2 so that
-    // extract_mid_surface never receives an empty mask.
-    // Cancellation check precedes this guard so Cancelled always wins.
-    if medial_mask.voxels.is_empty() {
-        return ComputeOutcome::Failed {
-            diagnostics: vec![
-                Diagnostic::error(format!(
-                    "shell-extract::extract: medial-mask phase: no medial axis found \
-                     — body '{}' may be too degenerate for shell extraction \
-                     (geometry fully solid or voxel resolution too coarse)",
-                    sdf.name
-                ))
-                .with_code(reify_core::DiagnosticCode::ShellNoMedial),
-            ],
+        Err(Halt::Cancelled) => ComputeOutcome::Cancelled,
+        Err(Halt::Failed(diagnostic)) => ComputeOutcome::Failed {
+            diagnostics: vec![diagnostic],
             structured_detail: vec![],
-        };
-    }
-    let raw_mesh = match extract_mid_surface(sdf, &medial_mask, &mid_surf_opts) {
-        Ok(m) => m,
-        // PRD §7 row 1 — E_SHELL_NO_VOXEL_GRID: empty axis grid in mid-surface
-        // phase (same root cause as medial-mask EmptyAxisGrid).
-        Err(MidSurfaceError::GridValidation(GridValidationError::EmptyAxisGrid { axis })) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![
-                    Diagnostic::error(format!(
-                        "shell-extract::extract: voxel grid is empty on axis {axis}; \
-                     cannot extract mid-surface. Verify the body geometry produces \
-                     a valid voxel grid."
-                    ))
-                    .with_code(reify_core::DiagnosticCode::ShellNoVoxelGrid),
-                ],
-                structured_detail: vec![],
-            };
-        }
-        // PRD §7 row 2 — E_SHELL_MEDIAL_MASK_OOB: a medial-mask voxel lies
-        // outside the SDF grid extent.
-        Err(MidSurfaceError::MaskVoxelOutOfBounds { voxel, grid_extent }) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![
-                    Diagnostic::error(format!(
-                        "shell-extract::extract: medial-mask voxel [{}, {}, {}] is \
-                     outside the SDF grid extent [{}, {}, {}].",
-                        voxel[0],
-                        voxel[1],
-                        voxel[2],
-                        grid_extent[0],
-                        grid_extent[1],
-                        grid_extent[2],
-                    ))
-                    .with_code(reify_core::DiagnosticCode::ShellMedialMaskOob),
-                ],
-                structured_detail: vec![],
-            };
-        }
-        Err(e) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![Diagnostic::error(format!(
-                    "shell-extract::extract: mid-surface phase: {e}"
-                ))],
-                structured_detail: vec![],
-            };
-        }
-    };
-
-    // ── Phase 3: branch pruning ────────────────────────────────────────────
-    if cancellation.is_cancelled() {
-        return ComputeOutcome::Cancelled;
-    }
-    let pruned_mesh = match prune_branches(&raw_mesh, &prune_opts) {
-        Ok(pr) => pr.mesh,
-        // PRD §7 row 4 — E_SHELL_PRUNE_FAILED: any branch-pruning failure
-        // (invalid ratio, invalid max-iterations, invalid alignment tolerance)
-        // maps to ShellPruneFailed. All PruneError variants indicate a
-        // configuration or geometry constraint violation.
-        Err(e) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![
-                    Diagnostic::error(format!(
-                        "shell-extract::extract: branch-pruning failed: {e}"
-                    ))
-                    .with_code(reify_core::DiagnosticCode::ShellPruneFailed),
-                ],
-                structured_detail: vec![],
-            };
-        }
-    };
-
-    // ── Phase 4: meshing ────────────────────────────────────────────────────
-    if cancellation.is_cancelled() {
-        return ComputeOutcome::Cancelled;
-    }
-    let meshed = match mesh_mid_surface(&pruned_mesh, &mesher_opts) {
-        Ok(m) => m.mesh,
-        // PRD §7 row 5 — E_SHELL_MESH_QUALITY: quality gate fails after all
-        // remesh iterations. Maps MesherError::QualityBelowThreshold with the
-        // §7 canonical message template. Other MesherError variants (invalid
-        // parameters) fall through to the generic coded-less arm.
-        Err(MesherError::QualityBelowThreshold { metrics, .. }) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![
-                    Diagnostic::error(format!(
-                        "shell-extract::extract: mid-surface mesh quality is below threshold \
-                     (worst aspect ratio: {:.4}, worst min angle: {:.2}°). \
-                     The shell geometry may be too complex or degenerate for meshing.",
-                        metrics.min_aspect_ratio, metrics.min_angle_degrees,
-                    ))
-                    .with_code(reify_core::DiagnosticCode::ShellMeshQuality),
-                ],
-                structured_detail: vec![],
-            };
-        }
-        Err(e) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![Diagnostic::error(format!(
-                    "shell-extract::extract: mesh phase: {e}"
-                ))],
-                structured_detail: vec![],
-            };
-        }
-    };
-
-    // ── Phase 5: segmentation ───────────────────────────────────────────────
-    if cancellation.is_cancelled() {
-        return ComputeOutcome::Cancelled;
-    }
-    let single_body = SingleBodyMask::new(medial_mask);
-    let segmentation = match segment_regions(&single_body, &meshed, &seg_opts) {
-        Ok(s) => s,
-        Err(SegmentationError::InvalidThreshold { value }) => {
-            // PRD §7 row 3 — E_SHELL_BAD_THRESHOLD mapping.
-            // `DiagnosticCode::ShellBadThreshold` added in step-6 (task γ,
-            // #3834). Message template matches the PRD §7 canonical form.
-            return ComputeOutcome::Failed {
-                diagnostics: vec![
-                    Diagnostic::error(format!("shell_threshold = {value} must be in (0.0, 1.0)."))
-                        .with_code(reify_core::DiagnosticCode::ShellBadThreshold),
-                ],
-                structured_detail: vec![],
-            };
-        }
-        Err(e) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![Diagnostic::error(format!(
-                    "shell-extract::extract: segmentation phase: {e}"
-                ))],
-                structured_detail: vec![],
-            };
-        }
-    };
-
-    // ── Phase 6: naming (fast in-memory; no cancellation poll needed) ────────
-    let naming =
-        populate_mid_surface_attributes(&FeatureId::realization("synthetic", 0), &meshed, &segmentation);
-
-    let solve_time_ms = t_start.elapsed().as_millis() as u64;
-
-    // ── Build ShellExtractionResult ────────────────────────────────────────
-    let result = match reify_shell_extract::ShellExtractionResult::new(
-        meshed,
-        segmentation,
-        naming,
-        solve_time_ms,
-        vec![],
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            return ComputeOutcome::Failed {
-                diagnostics: vec![Diagnostic::error(format!(
-                    "shell-extract::extract: length invariant violated: {e}"
-                ))],
-                structured_detail: vec![],
-            };
-        }
-    };
-
-    // Uncompressed byte size for cost_per_byte; guard against zero with .max(1)
-    // to avoid division by zero on empty results. The `.max(1)` means the
-    // effective cost floor is solve_time_ms nanoseconds-per-byte — acceptable
-    // for LRU heuristics.
-    let uncompressed_bytes = result.uncompressed_byte_size().max(1);
-    let cost_per_byte = (solve_time_ms as f64) / (uncompressed_bytes as f64);
-
-    let result_value = shell_extraction_result_to_value(&result);
-
-    ComputeOutcome::Completed {
-        result: result_value,
-        new_warm_state: None,
-        cost_per_byte: Some(cost_per_byte),
-        diagnostics: vec![],
-        structured_detail: vec![],
+        },
     }
 }
 
