@@ -26,7 +26,10 @@
 //! with solve on also declares, under a root of their own, two sibling
 //! instances over one members source whose solves answer otherwise, and
 //! every unbudgeted evaluation demands the solve of one instance,
-//! alternating between the two. A feature that
+//! alternating between the two. With nested on as well, the same level
+//! holds a group whose solve's trials meet solves of their own, one that
+//! follows them and one they defer, and with cycles on at times a pair of
+//! solves reading each other's unknowns (`nested_draws`). A feature that
 //! is off draws nothing from the rng, so a later leaf's feature leaves this
 //! feature set's stream unchanged; the solve feature draws only from a
 //! stream of its own and names its inputs apart, so with it on the other
@@ -44,6 +47,7 @@ use super::design::{
     cell, collection, constant, declaration, declarer, divided, flag, guard, index, input, int,
     measure, members, named, passed, path, picker, root, scope, shape, site, step, when,
 };
+use super::nested_draws::NestedDraws;
 use super::rng::XorShift64Star;
 use super::solve_draws::{SolveDraws, is_group_step, is_instances_root};
 
@@ -139,6 +143,7 @@ pub fn generate(seed: u64, features: Features, events: usize) -> Case {
         paths: Vec::new(),
         named: 0,
         solve: SolveDraws::new(seed, features.cycles, features.call),
+        nested: NestedDraws::new(seed, features.cycles),
     };
     let inputs = generator.design();
     let events = generator.events(&inputs, events);
@@ -242,6 +247,8 @@ struct Generator {
     named: usize,
     /// The solve feature's draws, from a stream of their own.
     solve: SolveDraws,
+    /// The nested feature's draws, from a stream of their own.
+    nested: NestedDraws,
 }
 
 impl Generator {
@@ -648,6 +655,10 @@ impl Generator {
             let (at, group) = self.solve.group(&level.at, needed);
             held.insert(at, group);
         }
+        if self.features.solve && self.features.nested && !self.nested.drawn() {
+            let (at, group) = self.nested.group(&level.at, needed);
+            held.insert(at, group);
+        }
         needed.push((named(&level.input), members(held)));
         level
     }
@@ -810,6 +821,7 @@ impl Generator {
             .map(|_| self.rng.choose(&self.paths).clone())
             .collect();
         paths.extend(self.solve.demand());
+        paths.extend(self.nested.demand());
         paths
     }
 
@@ -820,6 +832,7 @@ impl Generator {
             changes.extend(self.change(current));
         }
         changes.extend(self.solve.edit(current));
+        changes.extend(self.nested.edit(current));
         HostEvent::Edit { from, changes }
     }
 
@@ -859,7 +872,10 @@ impl Generator {
             Change::Remove => {
                 let present: Vec<_> = current
                     .keys()
-                    .filter(|key| matches!(key, Key::Named(name) if !self.solve.owns(name)))
+                    .filter(|key| {
+                        let owned = |name: &str| self.solve.owns(name) || self.nested.owns(name);
+                        matches!(key, Key::Named(name) if !owned(name))
+                    })
                     .collect();
                 match present.is_empty() {
                     true => Vec::new(),
@@ -1385,9 +1401,14 @@ mod tests {
     }
 
     #[test]
-    fn every_solve_the_gate_draws_is_one_view_deep() {
+    fn with_nested_off_every_solve_the_gate_seeds_draw_is_one_view_deep() {
+        let nested_off = Features {
+            nested: false,
+            ..Features::every()
+        };
         let mut trials = 0;
-        for (seed, case) in gate_cases() {
+        for seed in GATE_SEEDS {
+            let case = generate(seed, nested_off, GATE_EVENTS);
             assert_eq!(first_invalid(&case), None, "seed {seed}");
             let demanded: BTreeSet<_> = case.demanded().collect();
             for (snapshot, inputs) in case.snapshots().into_iter().enumerate() {

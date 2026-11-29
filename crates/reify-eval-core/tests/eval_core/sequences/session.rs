@@ -21,6 +21,7 @@ use super::design::{Inputs, Key, ModelPath, ModelRef, ToyKind, Val, to_core};
 use super::expected::{Expect, Expected, Out};
 use super::fresh::{Answered, FreshMismatch, Order, fresh_check};
 use super::mismatch::Mismatch;
+use super::nested_shapes;
 use super::reach::{Reach, Shape};
 use super::reference::{Reference, Trial};
 use super::seen::Seen;
@@ -779,6 +780,7 @@ impl Session {
         }
         if expected.node == Some(ToyKind::Solve) {
             reached.extend(trial_shapes(reference, path));
+            reached.extend(nested_shapes::shapes(reference, path));
         }
         for shape in reached {
             self.reach.reached(shape);

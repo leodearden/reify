@@ -9,14 +9,62 @@
 
 use std::collections::BTreeSet;
 
+use reify_eval_core::Failure;
+
 use super::design::ModelPath;
+use super::expected::Expect;
 use super::reach::Shape;
-use super::reference::Reference;
+use super::reference::{Reference, Trial};
 
 /// The shapes of nesting that the trials of the solve at `solve`, answered
 /// in `reference`, reached.
-pub fn shapes(_reference: &mut Reference, _solve: &ModelPath) -> BTreeSet<Shape> {
-    BTreeSet::new()
+pub fn shapes(reference: &mut Reference, solve: &ModelPath) -> BTreeSet<Shape> {
+    let mut reached = BTreeSet::new();
+    let mut deferred = BTreeSet::new();
+    for trial in reference.trials(solve) {
+        if follows(trial) {
+            reached.insert(Shape::InnerSolveFollowedOuterTrial);
+        }
+        for deferral in trial.deferrals() {
+            let answered = deferral.answer.as_ref();
+            if answered.is_some_and(|answer| !matches!(answer.outcome, Expect::Failure(_))) {
+                reached.insert(Shape::InnerSolveDeferred);
+            }
+            deferred.insert(deferral.path.clone());
+        }
+    }
+    let mutual = deferred.iter().any(|other| {
+        other != solve
+            && is_cycle(reference, solve)
+            && is_cycle(reference, other)
+            && defers(reference, other, solve)
+    });
+    if mutual {
+        reached.insert(Shape::MutuallyDependentSolves);
+    }
+    reached
+}
+
+/// Whether a solve answered in `trial` ran trials of its own there: what
+/// it took in before its trials depended on the trial's own supposition.
+fn follows(trial: &Trial) -> bool {
+    let mut inner = trial.reference().solves_tried();
+    inner.any(|(solve, _)| trial.answers().any(|(path, _)| path == solve))
+}
+
+/// Whether the solve at `solve` answers "cycle" in `reference`.
+fn is_cycle(reference: &mut Reference, solve: &ModelPath) -> bool {
+    let answer = reference.answer(solve);
+    answer.is_ok_and(|answer| answer.outcome == Expect::Failure(Failure::Cycle))
+}
+
+/// Whether a trial of the solve at `solve` in `reference` deferred the
+/// solve at `other`.
+fn defers(reference: &Reference, solve: &ModelPath, other: &ModelPath) -> bool {
+    let trials = reference.trials(solve).iter();
+    trials
+        .flat_map(Trial::deferrals)
+        .any(|deferral| deferral.path == *other)
 }
 
 #[cfg(test)]

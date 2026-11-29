@@ -13,7 +13,9 @@
 //! depended, or of a declarer such a path read through; or an input such a
 //! path read: each with what it answered. A set is not filed where a path
 //! which depended answered "cycle" or a limit failure, facts about paths
-//! no later check re-derives.
+//! no later check re-derives, nor where a solve ran trials inside a trial,
+//! whose reads the outer trial's set does not see (contract 6, a view
+//! inside a view).
 //!
 //! The census also compares a solve with the same member of a sibling
 //! instance answered earlier: alike before their views, but declared
@@ -65,6 +67,9 @@ impl RestedOn {
         let answers: BTreeMap<&ModelPath, &Expected> = trial.answers().collect();
         let depended = depended(trial, solve, &answers);
         let reference = trial.reference();
+        if reference.solves_tried().next().is_some() {
+            self.filed = false;
+        }
         let mut nodes: Vec<&ModelPath> = trial.demand().iter().collect();
         let mut parents = Vec::new();
         for path in &depended {

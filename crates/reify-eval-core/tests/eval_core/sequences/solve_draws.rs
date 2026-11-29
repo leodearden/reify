@@ -79,6 +79,11 @@ pub fn is_group_step(at: &Step) -> bool {
     at.space() == SOLVE_SPACE
 }
 
+/// The step a group of solves named `name` is drawn at.
+pub fn group_step(name: &str) -> Step {
+    Step::new(SOLVE_SPACE, StepKey::Name(name.into()))
+}
+
 /// The draws of the solve feature for one case. It draws nothing until its
 /// group is drawn.
 pub struct SolveDraws {
@@ -222,7 +227,7 @@ impl SolveDraws {
         group.insert(n, solved_int(read(&solved), 0));
         group.insert(f, solved_flag(read(&solved), 1));
         let group_input = self.input("pq", members(group), needed);
-        let at_group = Step::new(SOLVE_SPACE, StepKey::Name("group".into()));
+        let at_group = group_step("group");
         self.scope = Some(at.child(at_group.clone()));
         (at_group, scope(&group_input))
     }

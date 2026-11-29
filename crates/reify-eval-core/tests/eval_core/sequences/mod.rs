@@ -11,6 +11,7 @@ mod fresh;
 mod g0;
 mod generator;
 mod mismatch;
+mod nested_draws;
 mod nested_shapes;
 mod order;
 mod print;
