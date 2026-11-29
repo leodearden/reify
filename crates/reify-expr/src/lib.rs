@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use reify_ast::QuantifierKind;
-use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, FIELD_ENTITY_PREFIX, SourceSpan, Type, ValueCellId};
+use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, FIELD_ENTITY_PREFIX, Rational, SourceSpan, Type, ValueCellId};
 use reify_core::overload::{slot_matches_head_tier, slot_matches_wildcard_tier};
 use reify_core::scalar_tolerance::scalars_equal;
 use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, CompiledPattern, CtorGeometryLet, DeterminacyPredicateKind, DeterminacyState, FieldSourceKind, InterpolationKind, PersistentMap, SampledField, SampledGridKind, SelectorKind, StructureInstanceData, StructureTypeId, UnOp, UndefCause, Value, ValueMap, quaternion_is_finite};
@@ -5068,9 +5068,13 @@ pub(crate) fn eval_pow(lv: &Value, rv: &Value) -> Value {
             Value::Int(n),
         ) => match i8::try_from(*n) {
             // Route through the value-layer chokepoint: a zero exponent cancels
-            // the dimension (dimension.pow(0) = DIMENSIONLESS) and collapses to
-            // Value::Real (Invariant V). The outer sanitize_value wrap stays.
-            Ok(n_i8) => Value::from_real_scalar(si_value.powi(n_i8 as i32), dimension.pow(n_i8)),
+            // the dimension (dimension^0 = DIMENSIONLESS) and collapses to
+            // Value::Real (Invariant V); a dimension exponent that overflows
+            // `Rational` is Undef. The outer sanitize_value wrap stays.
+            Ok(n_i8) => dimensioned_or_undef(
+                dimension.checked_pow_rational(Rational::new(i16::from(n_i8), 1)),
+                |d| Value::from_real_scalar(si_value.powi(n_i8 as i32), d),
+            ),
             Err(_) => Value::Undef,
         },
         _ => Value::Undef,
