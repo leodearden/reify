@@ -22,7 +22,6 @@ import http.client
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,7 +32,13 @@ from escalation_mcp import (  # noqa: E402  (after sys.path manipulation)
     McpSession,
     escalation_url_from_mcp_config,
 )
-from reify_audit_build_record import RecordError, parse_record, record_path, source_commit  # noqa: E402
+from reify_audit_build_record import (  # noqa: E402
+    RecordError,
+    parse_record,
+    record_path,
+    source_commit,
+    write_atomically,
+)
 
 CLIENT_NAME = "reify-audit-reinstall"
 UNRECORDED = "unrecorded"
@@ -74,15 +79,7 @@ def read_state(state_file):
 
 
 def write_state(state_file, state):
-    path = Path(state_file)
-    handle = tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False)
-    try:
-        with handle:
-            handle.write(json.dumps(state) + "\n")
-        os.replace(handle.name, path)
-    except BaseException:
-        os.unlink(handle.name)
-        raise
+    write_atomically(state_file, json.dumps(state) + "\n")
 
 
 def escalation_arguments(args, key):

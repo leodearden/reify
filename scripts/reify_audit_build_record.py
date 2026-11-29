@@ -39,7 +39,7 @@ WORKSPACE_BUILD_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".c
 # scripts/lib_git_env_scrub.sh: each redirects which repository an explicit
 # `git -C` reads. The pathspec-magic variables would contradict
 # --literal-pathspecs.
-_GIT_ENV_REMOVED = (
+GIT_ENV_REMOVED = (
     "GIT_DIR",
     "GIT_INDEX_FILE",
     "GIT_WORK_TREE",
@@ -204,7 +204,7 @@ def other_bin_targets(metadata, package, keep):
 
 
 def _git(repo, *args):
-    env = {name: value for name, value in os.environ.items() if name not in _GIT_ENV_REMOVED}
+    env = {name: value for name, value in os.environ.items() if name not in GIT_ENV_REMOVED}
     return subprocess.run(
         ["git", "--literal-pathspecs", "-C", str(repo), *args],
         env=env,
@@ -271,7 +271,9 @@ def source_commit(repo, record_file, rev):
 # ── Writing a record ──────────────────────────────────────────────────────────
 
 
-def _write_atomically(path, text):
+def write_atomically(path, text):
+    """Replace `path` with `text` in one rename, synced first; on failure leave it as it was."""
+    path = Path(path)
     handle = tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False)
     try:
         with handle:
@@ -291,7 +293,7 @@ def _load_metadata(metadata_file):
 def write_record(binary, commit, metadata_file, package):
     metadata = _load_metadata(metadata_file)
     record = BuildRecord(package=package, commit=commit, pathspecs=closure_pathspecs(metadata, package))
-    _write_atomically(record_path(binary), render_record(record))
+    write_atomically(record_path(binary), render_record(record))
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

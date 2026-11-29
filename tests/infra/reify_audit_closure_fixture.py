@@ -27,21 +27,13 @@ import sys
 from pathlib import Path
 
 FIXTURE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(FIXTURE_DIR.parents[1] / "scripts"))
 
-# The repository-redirect variables of scripts/lib_git_env_scrub.sh, plus the
-# variables through which an invoking `git -c` reaches a child git.
-_GIT_ENV_REMOVED = (
-    "GIT_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_WORK_TREE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-)
+from reify_audit_build_record import GIT_ENV_REMOVED  # noqa: E402  (after sys.path manipulation)
+
+# The record module's scrub list, plus the variables through which an invoking
+# `git -c` reaches a child git.
+_GIT_ENV_REMOVED = GIT_ENV_REMOVED + ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
 _GIT_IDENTITY = {
     "GIT_AUTHOR_NAME": "Fixture Author",
     "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
