@@ -6,6 +6,10 @@
 //! function the unit reaches, since editing one changes what the unit
 //! computes (docs/prds/instances-on-the-core.md Part 11, item 5).
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use reify_compiler::{TopologyTemplate, assoc_fn_symbol};
 use reify_core::hash::ContentHash;
 use reify_core::{DefinitionName, InstancePath, PathName, PathStep, Type, ValueCellId};
@@ -36,19 +40,22 @@ impl UnitContent {
 /// among `modules`. A function the tree reaches, calling it or through a
 /// function that does, is folded in once, in the order a depth-first walk in
 /// tree order first calls it; a call with no body here, a built-in's, is the
-/// built-in code's version.
+/// built-in code's version. A function's content is taken from `functions`,
+/// computed there the first time any unit reaches it.
 pub(crate) fn content<'p, 'm>(
     tree: &CompiledExpr,
     references: &ReferenceTable,
     roots: &Roots<'_>,
     text: &'p ModuleContext<'m>,
     modules: &ModuleSet<'p, 'm>,
+    functions: &mut FunctionContents<'m>,
 ) -> UnitContent {
     let own = InstanceReads::of_unit(references, roots, modules);
     let mut callees = Callees {
         modules,
         own: &own,
-        folded: Vec::new(),
+        functions,
+        folded: HashSet::new(),
         contents: Vec::new(),
     };
     callees.visit(tree, text);
@@ -62,12 +69,85 @@ pub(crate) fn content<'p, 'm>(
     UnitContent(ContentHash::combine_all(parts))
 }
 
+/// The content of each function the units of one lowering reach, with its
+/// body by meaning, each computed once: a body per function, a content per
+/// function and the conformer a call of it is dispatched on, if any.
+#[derive(Default)]
+pub(crate) struct FunctionContents<'m> {
+    bodies: HashMap<ByAddress<'m, CompiledFunction>, Rc<FunctionBody>>,
+    contents: HashMap<
+        (
+            ByAddress<'m, CompiledFunction>,
+            Option<ByAddress<'m, TopologyTemplate>>,
+        ),
+        ContentHash,
+    >,
+}
+
+impl<'m> FunctionContents<'m> {
+    fn body(&mut self, function: &'m CompiledFunction) -> Rc<FunctionBody> {
+        Rc::clone(
+            self.bodies
+                .entry(ByAddress(function))
+                .or_insert_with(|| Rc::new(FunctionBody::of(function))),
+        )
+    }
+
+    /// The content of `function`, whose body is `body`, called by a unit
+    /// whose reads of the instance itself are `own`.
+    fn content(
+        &mut self,
+        function: &'m CompiledFunction,
+        body: &FunctionBody,
+        own: &InstanceReads<'m>,
+    ) -> ContentHash {
+        let conformer = own.conformer_of(function);
+        let key = (
+            ByAddress(function),
+            conformer
+                .as_ref()
+                .map(|conformer| ByAddress(conformer.template)),
+        );
+        *self
+            .contents
+            .entry(key)
+            .or_insert_with(|| body.content(&InstanceReads::in_body(function, conformer)))
+    }
+}
+
+/// A reference compared and hashed by the address it holds: each function and
+/// template of the program is one value, borrowed for the whole lowering.
+struct ByAddress<'m, T>(&'m T);
+
+impl<T> Clone for ByAddress<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for ByAddress<'_, T> {}
+
+impl<T> PartialEq for ByAddress<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl<T> Eq for ByAddress<'_, T> {}
+
+impl<T> Hash for ByAddress<'_, T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.0, state);
+    }
+}
+
 /// The functions a unit reaches, each folded once, at its first call.
 struct Callees<'s, 'p, 'm> {
     modules: &'s ModuleSet<'p, 'm>,
     /// The unit's reads of the instance itself.
     own: &'s InstanceReads<'m>,
-    folded: Vec<&'m CompiledFunction>,
+    functions: &'s mut FunctionContents<'m>,
+    folded: HashSet<ByAddress<'m, CompiledFunction>>,
     contents: Vec<ContentHash>,
 }
 
@@ -77,17 +157,12 @@ impl<'p, 'm> Callees<'_, 'p, 'm> {
     fn visit(&mut self, expr: &CompiledExpr, module: &'p ModuleContext<'m>) {
         if let CompiledExprKind::UserFunctionCall { function_name, .. } = &expr.kind {
             for (function, declaring) in self.modules.functions_called(module, function_name) {
-                if self
-                    .folded
-                    .iter()
-                    .any(|folded| std::ptr::eq(*folded, function))
-                {
+                if !self.folded.insert(ByAddress(function)) {
                     continue;
                 }
-                self.folded.push(function);
-                let body = FunctionBody::of(function);
+                let body = self.functions.body(function);
                 self.contents
-                    .push(body.content(&self.own.of_conformer_fn(function)));
+                    .push(self.functions.content(function, &body, self.own));
                 for written in body.expressions() {
                     self.visit(written, declaring);
                 }
@@ -111,15 +186,15 @@ impl FunctionBody {
             defaults: function
                 .param_defaults
                 .iter()
-                .map(|default| default.clone().map(by_meaning))
+                .map(|default| default.clone().map(without_copied_members))
                 .collect(),
             lets: function
                 .body
                 .let_bindings
                 .iter()
-                .map(|(name, value)| (name.clone(), by_meaning(value.clone())))
+                .map(|(name, value)| (name.clone(), without_copied_members(value.clone())))
                 .collect(),
-            result: by_meaning(function.body.result_expr.clone()),
+            result: without_copied_members(function.body.result_expr.clone()),
         }
     }
 
@@ -151,12 +226,12 @@ impl FunctionBody {
     }
 }
 
-/// `expr` by meaning: each constructor in it without the existing compile's
-/// copy of the constructed definition's members (its defaults, lets and
-/// geometry lets), which the new mode's constructor does not carry, and every
-/// hash rebuilt. So editing a definition's default changes that default's
-/// unit, not a function that constructs the definition.
-fn by_meaning(mut expr: CompiledExpr) -> CompiledExpr {
+/// `expr` with each constructor in it without the existing compile's copy of
+/// the constructed definition's members (its defaults, lets and geometry
+/// lets), which the new mode's constructor does not carry, and every hash
+/// rebuilt. So editing a definition's default changes that default's unit,
+/// not a function that constructs the definition.
+fn without_copied_members(mut expr: CompiledExpr) -> CompiledExpr {
     drop_copied_members(&mut expr);
     expr.map_value_refs(&mut |id| id)
 }
@@ -193,6 +268,13 @@ struct MintedIds {
     by_meaning: String,
 }
 
+/// The definition a trait call is dispatched on, by its template, and the
+/// call's name by meaning ([`dispatched_by_meaning`]).
+struct Conformer<'m> {
+    template: &'m TopologyTemplate,
+    by_meaning: String,
+}
+
 impl<'m> InstanceReads<'m> {
     /// The reads of a unit whose roots are `roots`: each reference with no steps
     /// that reads the value of the instance the unit is about, or in a sub's
@@ -222,16 +304,28 @@ impl<'m> InstanceReads<'m> {
         }
     }
 
-    /// The reads of its `self` parameter in `function`'s body, when
-    /// `function` is the per-conformer function of a trait call dispatched on
-    /// one of these reads; else none. Every parameter's and let's id in such
-    /// a body is minted in the function's own symbol, so each is renamed.
-    fn of_conformer_fn(&self, function: &CompiledFunction) -> InstanceReads<'m> {
-        let conformer = self.reads.iter().find_map(|(_, template)| {
-            dispatched_by_meaning(template, &function.name).map(|name| (*template, name))
-        });
+    /// The conformer a call of `function` is dispatched on, when `function`
+    /// is the per-conformer function of a trait call dispatched on one of
+    /// these reads.
+    fn conformer_of(&self, function: &CompiledFunction) -> Option<Conformer<'m>> {
+        self.reads.iter().find_map(|(_, template)| {
+            dispatched_by_meaning(template, &function.name).map(|by_meaning| Conformer {
+                template,
+                by_meaning,
+            })
+        })
+    }
+
+    /// The reads of its `self` parameter in `function`'s body, when a call of
+    /// it is dispatched on an instance of `conformer`; else none. Every
+    /// parameter's and let's id in such a body is minted in the function's
+    /// own symbol, so each is renamed.
+    fn in_body(function: &CompiledFunction, conformer: Option<Conformer<'m>>) -> Self {
         match conformer {
-            Some((template, by_meaning)) => InstanceReads {
+            Some(Conformer {
+                template,
+                by_meaning,
+            }) => InstanceReads {
                 reads: vec![(ValueCellId::new(&function.name, "self"), template)],
                 minted: Some(MintedIds {
                     symbol: function.name.clone(),

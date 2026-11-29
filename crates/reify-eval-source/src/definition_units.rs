@@ -13,7 +13,7 @@ use crate::member_table::{DeclaredType, LoweredTable, Member, MemberTable, Visib
 use crate::module_context::{ModuleContext, ModuleSet};
 use crate::reference_table::{self, MemberView, PrivateReads, Roots, Standing, Tables};
 use crate::unit::{PendingUnit, Unit, Units};
-use crate::unit_content;
+use crate::unit_content::{self, FunctionContents};
 use crate::uses;
 
 /// The definitions `lowered`, each with its units finished and its uses
@@ -21,10 +21,10 @@ use crate::uses;
 /// standard library's finished part; every definition's module is one of
 /// `modules`. A defect found typing a unit's references goes to
 /// `diagnostics`.
-pub(crate) fn finish(
+pub(crate) fn finish<'p, 'm>(
     lowered: Vec<LoweredDefinition>,
     stdlib: &[Definition],
-    modules: &ModuleSet<'_, '_>,
+    modules: &ModuleSet<'p, 'm>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Definition> {
     let mut tables = Vec::with_capacity(lowered.len());
@@ -53,13 +53,14 @@ pub(crate) fn finish(
             .chain(stdlib.iter().map(|d| (&d.name, &d.members))),
         modules,
     );
+    let mut functions = FunctionContents::default();
     let units: Vec<Units> = pending
         .into_iter()
         .map(|units| {
             Units::new(
                 units
                     .into_iter()
-                    .map(|unit| finished(unit, &index, diagnostics))
+                    .map(|unit| finished(unit, &index, &mut functions, diagnostics))
                     .collect(),
             )
         })
@@ -77,9 +78,10 @@ pub(crate) fn finish(
         .collect()
 }
 
-fn finished(
+fn finished<'m>(
     pending: PendingUnit,
-    index: &Index<'_, '_, '_>,
+    index: &Index<'_, '_, 'm>,
+    functions: &mut FunctionContents<'m>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Unit {
     let PendingUnit {
@@ -116,7 +118,14 @@ fn finished(
             )
         });
     Unit {
-        content: unit_content::content(&compiled.expr, &references, &roots, text, index.modules),
+        content: unit_content::content(
+            &compiled.expr,
+            &references,
+            &roots,
+            text,
+            index.modules,
+            functions,
+        ),
         references,
         tree: compiled.expr,
     }

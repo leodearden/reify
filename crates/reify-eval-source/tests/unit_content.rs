@@ -135,3 +135,35 @@ fn a_self_dispatched_trait_call_whose_body_has_a_let_holds_no_definition_name() 
         "the fn body's own let is read by meaning, not in the conformer's symbol"
     );
 }
+
+#[test]
+fn a_functions_content_does_not_depend_on_which_unit_reached_it_first() {
+    let conformer = "structure def A : Sc {\n    \
+                         param d : Length = 1mm\n    \
+                         let w = self.(Sc::scaled)(2mm)\n\
+                     }\n";
+    let caller = "structure def Asm {\n    \
+                      sub a : A\n    \
+                      let v = a.(Sc::scaled)(2mm)\n\
+                  }\n";
+    let program = |first: &str, second: &str| {
+        format!(
+            "trait Sc {{\n    \
+                 param d : Length\n    \
+                 fn scaled(self, k : Length) -> Length {{ k * 2 }}\n\
+             }}\n\
+             {first}{second}"
+        )
+    };
+    let conformer_first = lowered(&program(conformer, caller));
+    let caller_first = lowered(&program(caller, conformer));
+    for (definition, member) in [("A", "w"), ("Asm", "v")] {
+        assert_eq!(
+            member_content(&conformer_first, definition, member),
+            member_content(&caller_first, definition, member),
+            "`{definition}.{member}` calls one per-conformer fn, dispatched on the \
+             instance itself in `A.w` and on a sub in `Asm.v`: its content is the \
+             same whichever of them the lowering reaches first"
+        );
+    }
+}
