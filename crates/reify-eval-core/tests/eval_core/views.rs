@@ -1330,15 +1330,38 @@ impl Kind for DropsViewThenBuilds {
     }
 }
 
+/// Reads the shape at "shape" through a view supposing x := 3, and answers
+/// its volume. It makes no section.
+struct ReadsShapeSupposingThree;
+
+impl Kind for ReadsShapeSupposingThree {
+    type Out = i64;
+    const ID: KindId = KindId("views.reads_shape_supposing_three");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let view = cx.suppose(Substitution::of([(Ref::binding("x"), toy::supposed(3))]));
+        let read = view.read::<toy::BoxShape>(&Ref::binding("shape")).await;
+        match read.outcome {
+            Outcome::Value(shape) => Produced::Outcome(Outcome::of(shape.volume)),
+            _ => Produced::Outcome(Outcome::Absent),
+        }
+    }
+}
+
 #[test]
-fn a_view_closes_once_its_body_drops_its_handle() {
+fn a_dependent_shape_under_a_dropped_view_is_kept_by_the_store() {
     let builder = toy::with_scope()
         .kind::<toy::Shape>()
         .and_then(|builder| builder.kind::<DropsViewThenBuilds>())
+        .and_then(|builder| builder.kind::<ReadsShapeSupposingThree>())
         .expect("distinct kinds");
     let watch = Watch::default();
     let (mut core, keeper) = toy::gated(builder, &watch);
     let opener = Declaration::new(DropsViewThenBuilds::ID)
+        .bind("x", toy::sibling(&["x"]))
+        .bind("shape", toy::sibling(&["shape"]));
+    let again = Declaration::new(ReadsShapeSupposingThree::ID)
         .bind("x", toy::sibling(&["x"]))
         .bind("shape", toy::sibling(&["shape"]));
     let over_x = Declaration::new(toy::Shape::ID).bind("side", toy::sibling(&["x"]));
@@ -1348,6 +1371,7 @@ fn a_view_closes_once_its_body_drops_its_handle() {
             ("x", toy::cell(&["x0"])),
             ("shape", over_x),
             ("probe", opener),
+            ("again", again),
         ]),
     );
     let snapshot = core.snapshot([members, root, toy::named("x0", 1_i64)]);
@@ -1365,13 +1389,36 @@ fn a_view_closes_once_its_body_drops_its_handle() {
     assert_eq!(
         watch.live_boxes(),
         1,
-        "the box the view's shape holds, which depended on x, is held by the store, \
-         where a result under a view is filed like any other"
+        "the shape's box, which outlived the dropped view; the opener's own \
+         is counted only once made, after the gate"
     );
     keeper.open();
     core.run();
     let answer = toy::the_answer(&core.take_events(), &request, &at);
     assert_eq!(toy::value_of::<i64>(answer), 8);
     core.drain();
-    assert_eq!(watch.live_boxes(), 1, "the opener let its own box go");
+    assert_eq!(
+        watch.live_boxes(),
+        1,
+        "the opener let its own box go and the shape's stays"
+    );
+
+    drop(keeper);
+    let shapes_run = core.counters().body_runs(toy::Shape::ID);
+    let again_at = toy::member("again");
+    let request = core.evaluate(&snapshot, toy::demand([&again_at]), Budget::unlimited());
+    core.run();
+    let answer = toy::the_answer(&core.take_events(), &request, &again_at);
+    assert_eq!(toy::value_of::<i64>(answer), 27);
+    assert_eq!(
+        core.counters().body_runs(toy::Shape::ID),
+        shapes_run,
+        "a second view supposing x := 3 finds the shape the first view filed"
+    );
+    core.drain();
+    assert_eq!(
+        watch.live_boxes(),
+        1,
+        "the store holds the one shape both views read"
+    );
 }
