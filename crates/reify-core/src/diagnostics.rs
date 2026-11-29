@@ -2094,8 +2094,10 @@ pub enum DiagnosticCode {
     /// outright, at which point an unrecognised arg shape becomes an ordinary
     /// signature mismatch against the builtin's registry row.
     BuiltinArgShapeUnrecognized,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (γ trampoline
-    /// mapping of [`reify_shell_extract::SegmentationError::InvalidThreshold`]).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::segmentation`, the
+    /// [`reify_shell_extract::SegmentationError::InvalidThreshold`] arm), reached
+    /// from `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the `shell_threshold` option supplied
     /// to `"shell-extract::extract"` is ≤ 0 or ≥ 1. The producer's
@@ -2109,9 +2111,10 @@ pub enum DiagnosticCode {
     ///
     /// The PRD-prose mnemonic for this code is `E_SHELL_BAD_THRESHOLD`.
     ShellBadThreshold,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (ε trampoline,
-    /// medial-mask / mid-surface phase, `GridValidationError::EmptyAxisGrid`
-    /// arm).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::medial` / `phase_diagnostics::mid_surface`, the
+    /// `GridValidationError::EmptyAxisGrid` arm), reached from
+    /// `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the `SampledField` supplied to the
     /// `"shell-extract::extract"` trampoline has an empty axis grid along one
@@ -2128,8 +2131,10 @@ pub enum DiagnosticCode {
     /// programmatically. The PRD-prose mnemonic for this code is
     /// `E_SHELL_NO_VOXEL_GRID` (severity convention: `W_*` → Warning, `E_*` → Error).
     ShellNoVoxelGrid,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (ε trampoline,
-    /// mid-surface phase, `MidSurfaceError::MaskVoxelOutOfBounds` arm).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::mid_surface`, the
+    /// `MidSurfaceError::MaskVoxelOutOfBounds` arm), reached from
+    /// `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the medial-axis mask contains a voxel
     /// index that falls outside the SDF grid bounds during mid-surface
@@ -2142,8 +2147,9 @@ pub enum DiagnosticCode {
     /// programmatically. The PRD-prose mnemonic for this code is
     /// `E_SHELL_MEDIAL_MASK_OOB` (severity convention: `W_*` → Warning, `E_*` → Error).
     ShellMedialMaskOob,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (ε trampoline,
-    /// branch-pruning phase, any `PruneError` arm).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::prune`, any `PruneError`), reached from
+    /// `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the branch-pruning step on the raw
     /// mid-surface mesh fails. Pruning removes dangling branches from the
@@ -2157,8 +2163,9 @@ pub enum DiagnosticCode {
     /// programmatically. The PRD-prose mnemonic for this code is
     /// `E_SHELL_PRUNE_FAILED` (severity convention: `W_*` → Warning, `E_*` → Error).
     ShellPruneFailed,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (ε trampoline,
-    /// meshing phase, `MesherError::QualityBelowThreshold` arm).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::mesh`, the `MesherError::QualityBelowThreshold`
+    /// arm), reached from `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the mid-surface mesher produces a mesh
     /// whose worst-element quality falls below the configured `min_angle_degrees`
@@ -2191,8 +2198,9 @@ pub enum DiagnosticCode {
     /// The PRD-prose mnemonic for this code is `E_SHELL_TOO_THICK` /
     /// `W_SHELL_TOO_THICK` depending on severity.
     ShellTooThick,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs`
-    /// (`shell_extract_compute_fn`, medial-mask phase, empty-mask guard).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::no_medial_axis`), reached from
+    /// `shell_extract_compute_fn`'s empty-medial-mask guard.
     ///
     /// Emitted as `Severity::Error` when `compute_medial_mask` succeeds but
     /// returns a mask with zero medial voxels (geometry fully solid or voxel

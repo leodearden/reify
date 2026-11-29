@@ -251,9 +251,13 @@ fn shell_extract_invalid_prune_ratio_fails_with_shell_prune_failed() {
         None,
     );
 
-    let diagnostics = result
-        .expect_err("dispatch_compute_node returned Ok; expected Err for prune ratio 0.0");
-    assert_eq!(diagnostics.len(), 1, "expected one diagnostic; got: {diagnostics:?}");
+    let diagnostics =
+        result.expect_err("dispatch_compute_node returned Ok; expected Err for prune ratio 0.0");
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "expected one diagnostic; got: {diagnostics:?}"
+    );
     assert_eq!(diagnostics[0].severity, Severity::Error);
     assert_eq!(diagnostics[0].code, Some(DiagnosticCode::ShellPruneFailed));
 }
@@ -593,7 +597,9 @@ fn shell_extract_empty_axis_grid_returns_failed_with_shell_no_voxel_grid_code() 
 fn shell_extract_malformed_voxel_grid_fails_with_one_shell_malformed_voxel_grid_error() {
     type Mutation = fn(&mut SampledField);
     let mutations: [(&str, Mutation); 4] = [
-        ("unsupported grid kind", |f| f.kind = SampledGridKind::Regular2D),
+        ("unsupported grid kind", |f| {
+            f.kind = SampledGridKind::Regular2D
+        }),
         ("axis length mismatch", |f| f.spacing = vec![0.25, 0.25]),
         ("zero spacing", |f| f.spacing[0] = 0.0),
         ("short data", |f| {
@@ -618,7 +624,11 @@ fn shell_extract_malformed_voxel_grid_fails_with_one_shell_malformed_voxel_grid_
             other => panic!("{label}: expected ComputeOutcome::Failed, got: {other:?}"),
         };
         assert_eq!(diagnostics.len(), 1, "{label}: got {diagnostics:?}");
-        assert_eq!(diagnostics[0].severity, Severity::Error, "{label}: severity");
+        assert_eq!(
+            diagnostics[0].severity,
+            Severity::Error,
+            "{label}: severity"
+        );
         assert_eq!(
             diagnostics[0].code,
             Some(DiagnosticCode::ShellMalformedVoxelGrid),
@@ -922,7 +932,11 @@ fn shell_extract_fails_when_neither_realization_nor_slab_present() {
     );
 
     // (3) Exactly one diagnostic, an Error coded ShellNoBodySdf.
-    assert_eq!(diagnostics.len(), 1, "expected one diagnostic; got: {diagnostics:?}");
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "expected one diagnostic; got: {diagnostics:?}"
+    );
     assert_eq!(diagnostics[0].severity, Severity::Error);
     assert_eq!(diagnostics[0].code, Some(DiagnosticCode::ShellNoBodySdf));
 }
