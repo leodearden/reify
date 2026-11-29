@@ -12,9 +12,9 @@
 //! where one was written, keyed by the writer's definition; else with its
 //! own unit, keyed by the instance's definition; else with none. A guarded
 //! argument answers no-kind-supplied under a guard, and one with no unit
-//! the failure naming it. A member with no name gets no child here: its steps belong to
-//! the kind that evaluates it. A root also declares `defs`, the definition
-//! table.
+//! the failure naming it. A member with no name gets no child here: its
+//! steps belong to the kind that evaluates it. A root also declares `defs`,
+//! the definition table.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, Kind, KindId, Produced, Ref, Step};
@@ -219,35 +219,33 @@ fn evaluation(
 /// How the cell `name`, declared by `member`, is evaluated in `scope`: from
 /// the argument written for it, else from its own unit, else from nothing.
 fn cell_evaluation(name: &PathName, member: &Member, scope: &Scope<'_>) -> Evaluation {
-    let written = scope
-        .arguments
-        .and_then(|arguments| Some((arguments.writer(), arguments.for_parameter(name)?)));
-    let source = match written {
-        Some((_, WrittenArgument::Guarded)) => return no_kind_supplied(member, true),
-        Some((_, WrittenArgument::NoUnit)) => {
-            return Evaluation::Failure(InstanceFailure::NotBuilt(Unbuilt::ArgumentWithNoUnit));
+    let Some(arguments) = scope.arguments else {
+        return Evaluation::Cell(own_source(member, scope.definition));
+    };
+    match arguments.for_parameter(name) {
+        None => Evaluation::Cell(own_source(member, scope.definition)),
+        Some(WrittenArgument::Guarded) => no_kind_supplied(member, true),
+        Some(WrittenArgument::NoUnit) => {
+            Evaluation::Failure(InstanceFailure::NotBuilt(Unbuilt::ArgumentWithNoUnit))
         }
-        Some((
-            writer,
-            WrittenArgument::Unit {
-                scope: written_in,
-                unit,
-            },
-        )) => {
-            let unit = unit_key::of(writer, unit);
-            match written_in {
+        Some(WrittenArgument::Unit { written_in, unit }) => {
+            let unit = unit_key::of(arguments.writer(), unit);
+            Evaluation::Cell(match written_in {
                 ArgumentScope::Call => CellSource::Call { unit },
                 ArgumentScope::Braces => CellSource::Braces { unit },
-            }
+            })
         }
-        None => match member.unit {
-            Some(unit) => CellSource::Own {
-                unit: unit_key::of(scope.definition, unit),
-            },
-            None => CellSource::Nothing,
+    }
+}
+
+/// The cell `member` of `definition` from its own unit, or from nothing.
+fn own_source(member: &Member, definition: &DefinitionName) -> CellSource {
+    match member.unit {
+        Some(unit) => CellSource::Own {
+            unit: unit_key::of(definition, unit),
         },
-    };
-    Evaluation::Cell(source)
+        None => CellSource::Nothing,
+    }
 }
 
 fn no_kind_supplied(member: &Member, under_guard: bool) -> Evaluation {
