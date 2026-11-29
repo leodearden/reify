@@ -906,6 +906,192 @@ mod tests {
         }
     }
 
+    // ── the generic field readers ────────────────────────────────────────────
+
+    const OWNER: &str = "Owner";
+
+    fn owner(key: &'static str, field: Value) -> StructureInstanceData {
+        data("HandBuilt", vec![(key, field)])
+    }
+
+    fn at(key: &'static str, failure: DecodeFailure) -> InputDecodeError {
+        InputDecodeError::new(OWNER, Some(key), failure)
+    }
+
+    fn assert_wrong_shape<T: std::fmt::Debug>(read: Result<T, InputDecodeError>, key: &str) {
+        match read {
+            Err(InputDecodeError {
+                input: OWNER,
+                field: Some(field),
+                failure: DecodeFailure::WrongShape { .. },
+            }) => assert_eq!(field, key),
+            other => panic!("expected WrongShape at {OWNER}.{key}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_optional_field_reads_absent_and_none_as_none_and_some_through_its_spec() {
+        let absent = data("HandBuilt", vec![]);
+        assert_eq!(
+            optional_field(&absent, OWNER, "ex", &pressure_spec()),
+            Ok(None)
+        );
+        assert_eq!(
+            optional_field(&owner("ex", Value::Option(None)), OWNER, "ex", &pressure_spec()),
+            Ok(None)
+        );
+        let some = Value::Option(Some(Box::new(scalar(2.0e9, DimensionVector::PRESSURE))));
+        assert_eq!(
+            optional_field(&owner("ex", some), OWNER, "ex", &pressure_spec()),
+            Ok(Some(2.0e9))
+        );
+    }
+
+    #[test]
+    fn an_undef_optional_field_is_unresolved_and_a_refused_one_rejected_at_its_path() {
+        let unresolved = Err(at("ex", DecodeFailure::Unresolved));
+        for undef in [Value::Undef, Value::Option(Some(Box::new(Value::Undef)))] {
+            assert_eq!(
+                optional_field(&owner("ex", undef.clone()), OWNER, "ex", &pressure_spec()),
+                unresolved,
+                "{undef:?}"
+            );
+        }
+        let err = optional_field(
+            &owner("ex", scalar(2.0e9, DimensionVector::LENGTH)),
+            OWNER,
+            "ex",
+            &pressure_spec(),
+        )
+        .expect_err("a LENGTH ex is refused");
+        assert_rejected_at(&err, "Owner.ex", "Pressure");
+    }
+
+    #[test]
+    fn a_required_structure_reads_an_instance_and_names_every_failure_at_its_field() {
+        let inner = structure("Inner", vec![("x", Value::Int(1))]);
+        let read = owner("coupon", inner);
+        assert_eq!(
+            required_structure(&read, OWNER, "coupon").map(|d| d.type_name.as_str()),
+            Ok("Inner")
+        );
+        assert_eq!(
+            required_structure(&data("HandBuilt", vec![]), OWNER, "coupon"),
+            Err(at("coupon", DecodeFailure::Missing))
+        );
+        assert_eq!(
+            required_structure(&owner("coupon", Value::Option(None)), OWNER, "coupon"),
+            Err(at("coupon", DecodeFailure::Missing))
+        );
+        assert_eq!(
+            required_structure(&owner("coupon", Value::Undef), OWNER, "coupon"),
+            Err(at("coupon", DecodeFailure::Unresolved))
+        );
+        match required_structure(&owner("coupon", Value::Real(1.0)), OWNER, "coupon") {
+            Err(InputDecodeError {
+                input: OWNER,
+                field: Some("coupon"),
+                failure: DecodeFailure::NotAStructure { .. },
+            }) => {}
+            other => panic!("a Real must be NotAStructure at Owner.coupon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_required_count_reads_a_non_negative_int_only() {
+        assert_eq!(
+            required_count(&owner("walls", Value::Int(3)), OWNER, "walls"),
+            Ok(3)
+        );
+        for wrong in [Value::Int(-1), Value::Real(3.0)] {
+            assert_wrong_shape(
+                required_count(&owner("walls", wrong), OWNER, "walls"),
+                "walls",
+            );
+        }
+        assert_eq!(
+            required_count(&owner("walls", Value::Undef), OWNER, "walls"),
+            Err(at("walls", DecodeFailure::Unresolved))
+        );
+        assert_eq!(
+            required_count(&data("HandBuilt", vec![]), OWNER, "walls"),
+            Err(at("walls", DecodeFailure::Missing))
+        );
+    }
+
+    #[test]
+    fn a_required_bool_reads_a_bool_only() {
+        for b in [true, false] {
+            assert_eq!(
+                required_bool(&owner("orthotropic", Value::Bool(b)), OWNER, "orthotropic"),
+                Ok(b)
+            );
+        }
+        assert_wrong_shape(
+            required_bool(&owner("orthotropic", Value::Int(1)), OWNER, "orthotropic"),
+            "orthotropic",
+        );
+        assert_eq!(
+            required_bool(&owner("orthotropic", Value::Undef), OWNER, "orthotropic"),
+            Err(at("orthotropic", DecodeFailure::Unresolved))
+        );
+        assert_eq!(
+            required_bool(&data("HandBuilt", vec![]), OWNER, "orthotropic"),
+            Err(at("orthotropic", DecodeFailure::Missing))
+        );
+    }
+
+    #[test]
+    fn a_required_variant_reads_an_enum_variant_name_whatever_its_type() {
+        for type_name in ["InfillPattern", "SomethingElse"] {
+            let pattern = owner("infill_pattern", Value::enum_unit(type_name, "Cubic"));
+            assert_eq!(
+                required_variant(&pattern, OWNER, "infill_pattern"),
+                Ok("Cubic")
+            );
+        }
+        assert_wrong_shape(
+            required_variant(
+                &owner("infill_pattern", Value::String("Cubic".to_string())),
+                OWNER,
+                "infill_pattern",
+            ),
+            "infill_pattern",
+        );
+        assert_eq!(
+            required_variant(&owner("infill_pattern", Value::Undef), OWNER, "infill_pattern"),
+            Err(at("infill_pattern", DecodeFailure::Unresolved))
+        );
+        assert_eq!(
+            required_variant(&data("HandBuilt", vec![]), OWNER, "infill_pattern"),
+            Err(at("infill_pattern", DecodeFailure::Missing))
+        );
+    }
+
+    #[test]
+    fn a_required_finite_field_refuses_a_non_finite_value_as_a_wrong_shape() {
+        assert_eq!(
+            required_finite_field(
+                &owner("layer_height", scalar(2.0e-4, DimensionVector::LENGTH)),
+                OWNER,
+                "layer_height",
+                &length_spec(),
+            ),
+            Ok(2.0e-4)
+        );
+        for non_finite in [f64::NAN, f64::INFINITY] {
+            assert_wrong_shape(
+                required_finite_field(
+                    &owner("layer_height", scalar(non_finite, DimensionVector::LENGTH)),
+                    OWNER,
+                    "layer_height",
+                    &length_spec(),
+                ),
+                "layer_height",
+            );
+        }
+    }
+
     #[test]
     fn any_other_defined_positional_is_a_wrong_shape_naming_the_spec() {
         for wrong in [Value::Real(2.5), Value::Bool(true)] {
