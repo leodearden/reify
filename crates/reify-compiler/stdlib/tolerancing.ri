@@ -37,9 +37,9 @@ structure def DimensionalTolerance {
     param nominal : Length
     param upper_deviation : Length
     param lower_deviation : Length
-    let upper_limit = nominal + upper_deviation
-    let lower_limit = nominal + lower_deviation
-    let tolerance_band = upper_deviation - lower_deviation
+    pub let upper_limit = nominal + upper_deviation
+    pub let lower_limit = nominal + lower_deviation
+    pub let tolerance_band = upper_deviation - lower_deviation
     constraint upper_deviation >= lower_deviation
 }
 
