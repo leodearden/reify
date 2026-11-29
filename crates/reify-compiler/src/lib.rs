@@ -879,20 +879,13 @@ pub fn compile_with_stdlib_with_config(
     )
 }
 
-/// Compile a parsed module with prelude definitions provided as references.
-///
-/// This is the inner implementation used by the module DAG to avoid cloning
-/// already-compiled modules. The `prelude` slice contains references to
-/// compiled modules whose exported definitions (units, traits, enums,
-/// constraint defs) are visible during compilation.
-///
 /// The trait contracts `compile_entity` gives the entities of `parsed`, a
 /// module whose compile against `prelude` is `compiled`: every trait its scope
 /// binds, each with its member types. The module's resolution context is
 /// built as the full compile builds it, and its structure and trait names are
 /// those the entities phase resolves against.
 #[doc(hidden)]
-// G-allow: the second output's unit scopes in reify-eval-source call this (#10643)
+// G-allow: reify-eval-source's ModuleContext::new calls this, for the instance kind (ε₁, #10644) and the session layer (#10551); the corpus runner exercises it until then
 pub fn module_trait_contracts(
     parsed: &reify_ast::ParsedModule,
     prelude: &PreludeContext,
@@ -929,6 +922,13 @@ pub fn module_trait_contracts(
     )
 }
 
+/// Compile a parsed module with prelude definitions provided as references.
+///
+/// This is the inner implementation used by the module DAG to avoid cloning
+/// already-compiled modules. The `prelude` slice contains references to
+/// compiled modules whose exported definitions (units, traits, enums,
+/// constraint defs) are visible during compilation.
+///
 /// Delegates to [`compile_with_prelude_refs_checked`] with the default stub.
 /// Internal callers that need to inject a real checker use
 /// [`compile_with_prelude_refs_checked`] directly.

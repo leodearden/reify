@@ -122,7 +122,7 @@ impl<'u> SourceUnitRecorder<'u> {
 /// Compile `expr`, written as `spec` says, on the scope of the definition it
 /// belongs to, minting references local to the unit.
 #[doc(hidden)]
-// G-allow: the second output's unit lowering in reify-eval-source calls this (#10643)
+// G-allow: reify-eval-source's LocalScope::compile calls this, for the instance kind (ε₁, #10644) and the session layer (#10551); the corpus runner exercises it until then
 pub fn compile_source_unit(
     expr: &reify_ast::Expr,
     scope: &CompilationScope,

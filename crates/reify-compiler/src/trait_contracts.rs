@@ -122,7 +122,7 @@ impl TraitContracts {
 /// unregistered symbol → silent `Value::Undef`). Keyed by `CompiledAssocFn.trait_name`
 /// (the declaring trait, resolved across refinement chains by the conformance
 /// checker), so refinement-inherited calls validate correctly.
-// G-allow: the second output's unit scopes in reify-eval-source call this (#10643)
+// G-allow: reify-eval-source's definition_scope::scope_over calls this, for the instance kind (ε₁, #10644) and the session layer (#10551); the corpus runner exercises it until then
 pub fn assoc_fn_keys(template: &TopologyTemplate) -> HashSet<(String, String)> {
     template
         .assoc_fns
@@ -134,7 +134,7 @@ pub fn assoc_fn_keys(template: &TopologyTemplate) -> HashSet<(String, String)> {
 /// The symbol a call of `assoc_fn`, an instance associated function of the
 /// conformer `conformer`, lowers to: the one the post-entity registration
 /// pass names its per-conformer function by.
-// G-allow: the second output's unit content in reify-eval-source calls this (#10643)
+// G-allow: reify-eval-source's unit_content::dispatched_by_meaning calls this, for the instance kind (ε₁, #10644) and the session layer (#10551); the corpus runner exercises it until then
 pub fn assoc_fn_symbol(conformer: &str, assoc_fn: &CompiledAssocFn) -> String {
     crate::expr::instance_assoc_fn_symbol(conformer, &assoc_fn.trait_name, &assoc_fn.fn_name)
 }
