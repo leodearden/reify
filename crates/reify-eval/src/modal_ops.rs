@@ -27,7 +27,8 @@ use reify_solver_elastic::{
     AssemblyElement, AssemblyMode, DirichletBc, EigenSolverOptions, EigenSolverResult,
     ElementOrder, ElementStiffness, IsotropicElastic, JointStiffness, add_joint_stiffness,
     assemble_global_stiffness, consistent_element_mass_tet_p1, consistent_element_mass_tet_p2,
-    ShiftInvertFailure, element_stiffness, solve_eigen_dense, try_solve_eigen_shift_invert,
+    ShiftInvertFailure, SupportKind, element_stiffness, solve_eigen_dense,
+    try_solve_eigen_shift_invert,
 };
 // Not re-exported from the crate root: the shift-contract C5 rule belongs beside
 // the other shift helpers, and this is the module path to it.
@@ -50,11 +51,11 @@ use crate::arg_acceptance::{
     angle_spec, dimensionless_spec, force_spec, frequency_spec, impulse_spec, length_spec,
     time_spec,
 };
-use crate::compute_targets::bc_resolve::named_leaf_target;
 use crate::compute_targets::result_topology::carried_topology_from_result;
 use crate::compute_targets::stdlib_inputs::{
-    DecodeFailure, DecodeStdlibInput, InputDecodeError, positional, read_list, read_positional,
-    read_vec3, required_field, required_field_or_bare, required_value, structure_fields,
+    DecodeFailure, DecodeStdlibInput, InputDecodeError, Target, decode_supports,
+    positional, read_list, read_positional, read_vec3, required_field, required_field_or_bare,
+    required_value, structure_fields, support_structure_name,
 };
 use crate::topology_selectors::{nodes_for_faces, resolve_against_carried_topology};
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
@@ -1554,6 +1555,10 @@ pub(crate) fn run_modal_analysis(
         Ok(direction) => direction,
         Err(err) => return ModalTrampolineRun::decode_failed(err),
     };
+    let supports = match support_targets(options) {
+        Ok(supports) => supports,
+        Err(err) => return ModalTrampolineRun::decode_failed(err),
+    };
     // Task #6878: `plan` / `damping_diagnostics` are already resolved at (1b)
     // above — genuinely above the mesh build, not merely above the assembly —
     // because the planner's rejection arm must short-circuit before any of it.
@@ -1585,7 +1590,7 @@ pub(crate) fn run_modal_analysis(
     // slice directly (no half-populated `BeamMesh` sentinel): the P1 mesh nodes or
     // the promoted P2 node set, whichever `modal_mesh` carries.
     let DirichletRealization { bcs, diagnostics: bc_diagnostics } =
-        build_dirichlet_bcs(options, modal_mesh.nodes(), length, width, height);
+        build_dirichlet_bcs(&supports, modal_mesh.nodes(), length, width, height);
     let eigen_opts = EigenSolverOptions {
         n_modes,
         tol,
@@ -3940,22 +3945,20 @@ fn extract_element_order(val: &Value) -> ElementOrder {
 /// [`pinned_end_face_realization_diagnostics`]. Numbers are unaffected; this
 /// is a reporting channel only.
 fn build_dirichlet_bcs(
-    options: &Value,
+    targets: &[(SupportKind, String)],
     nodes: &[[f64; 3]],
     length: f64,
     width: f64,
     height: f64,
 ) -> DirichletRealization {
-    let targets = support_targets(options);
     // Each target's realization is decided from its own [`FaceCompany`] — a
     // face-LOCAL fact, not a model-wide count. Two hazards fall out of that one
     // choice, and both are mechanism classes:
     //
     //   * A support whose target names NO recognized face constrains nothing
     //     (`per_face_bcs` skips it through this same [`face_bound`] predicate),
-    //     so it must not give another face company — otherwise a typo'd name,
-    //     or a support carrying no target at all, flips a
-    //     `PinnedSupport` on a beam end from a clamp to a lone simple support,
+    //     so it must not give another face company — otherwise a typo'd name
+    //     flips a `PinnedSupport` on a beam end from a clamp to a lone simple support,
     //     turning a well-posed cantilever into a mechanism. Pinned by
     //     `build_dirichlet_bcs_ignores_supports_that_name_no_face`.
     //   * DUPLICATES collapse. `[Pinned("x_min"), Pinned("x_min")]` — the
@@ -3992,7 +3995,7 @@ fn build_dirichlet_bcs(
     // `pinned_end_face_realization_diagnostics`'s "One pass, two consumers".
     let companies: Vec<FaceCompany> = targets
         .iter()
-        .map(|(_, target)| face_company(target, &targets))
+        .map(|(_, target)| face_company(target, targets))
         .collect();
     let faces: Vec<(FaceRealization, &str)> = targets
         .iter()
@@ -4011,11 +4014,11 @@ fn build_dirichlet_bcs(
     let end_face_supports_all_pinned = targets
         .iter()
         .filter(|(_, t)| is_beam_axis_end_face(t))
-        .all(|(kind, _)| *kind == DeclaredSupport::Pinned);
+        .all(|(kind, _)| *kind == SupportKind::Pinned);
     let simply_supported =
         names_face("x_min") && names_face("x_max") && end_face_supports_all_pinned;
     let diagnostics =
-        pinned_end_face_realization_diagnostics(&targets, &companies, simply_supported);
+        pinned_end_face_realization_diagnostics(targets, &companies, simply_supported);
 
     let mut bcs = per_face_bcs(&faces, nodes, length, width, height);
     if simply_supported {
@@ -4102,14 +4105,14 @@ const PINNED_BEAM_END_REALIZATION: &str = "a transverse (Z) pin across the face 
 /// clamps). A `PinnedSupport` whose target names no recognized face is silent
 /// because it selects nothing at all.
 fn pinned_end_face_realization_diagnostics(
-    targets: &[(DeclaredSupport, String)],
+    targets: &[(SupportKind, String)],
     companies: &[FaceCompany],
     simply_supported: bool,
 ) -> Vec<Diagnostic> {
     let mut seen: BTreeSet<(usize, bool)> = BTreeSet::new();
     let mut out = Vec::new();
     for ((kind, target), company) in targets.iter().zip(companies.iter()) {
-        if *kind != DeclaredSupport::Pinned || !is_beam_axis_end_face(target) {
+        if *kind != SupportKind::Pinned || !is_beam_axis_end_face(target) {
             continue;
         }
         let Some(bound) = face_bound(target) else {
@@ -4351,31 +4354,6 @@ fn nearest_node(nodes: &[[f64; 3]], target: [f64; 3]) -> usize {
     nearest
 }
 
-/// The support kind as **declared in the DSL**, read off
-/// `StructureInstance.type_name` by [`support_targets`].
-///
-/// `FixedSupport` and `PinnedSupport` are declared with IDENTICAL field shapes
-/// (`param target : Selector`, crates/reify-compiler/stdlib/fea_multi_case.ri),
-/// so the `target` field alone cannot tell them apart — the kind has to be read
-/// off the instance's `type_name` (task 6663).
-///
-/// **Deliberately NOT named `SupportKind`.** `reify_solver_elastic::SupportKind`
-/// (re-exported from that crate's `lib.rs`, and this module already imports
-/// several items from it) has the same two variant names but different
-/// semantics: there, `Pinned` on a tet body IS a 3-DOF clamp
-/// (`shell_boundary.rs`, `(Tet, Pinned) => (3, 3, PinnedOnTetEquivalentToFixed)`).
-/// Here the variant records only what the author WROTE; what it constrains is
-/// [`FaceRealization`], decided by [`face_realization`]. Keeping the two names
-/// distinct stops a future reader from folding this enum into the existing
-/// `use reify_solver_elastic::{…}` list and silently changing the meaning.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DeclaredSupport {
-    /// `FixedSupport` (and every unrecognized support type name).
-    Fixed,
-    /// `PinnedSupport`.
-    Pinned,
-}
-
 /// What a support actually constrains on its target face, after
 /// [`face_realization`] has interpreted the declared kind in context.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4486,7 +4464,7 @@ enum FaceCompany {
 /// "another face" (it resolves to the same bound as `target`'s own) and an
 /// unrecognized or empty target no face at all (`face_bound` returns `None`,
 /// which cannot equal anything).
-fn face_company(target: &str, targets: &[(DeclaredSupport, String)]) -> FaceCompany {
+fn face_company(target: &str, targets: &[(SupportKind, String)]) -> FaceCompany {
     let own = face_bound(target);
     match targets
         .iter()
@@ -4556,69 +4534,59 @@ fn face_company(target: &str, targets: &[(DeclaredSupport, String)]) -> FaceComp
 /// leaves NO reachable `PinTransverse` configuration that is a mechanism: a
 /// second distinct face is either the other beam end (pin-pin special case, or
 /// `Fixed` and therefore clamped) or a non-end face, which always clamps.
-fn face_realization(kind: DeclaredSupport, target: &str, company: &FaceCompany) -> FaceRealization {
+fn face_realization(kind: SupportKind, target: &str, company: &FaceCompany) -> FaceRealization {
     match kind {
-        DeclaredSupport::Fixed => FaceRealization::ClampAllDofs,
-        DeclaredSupport::Pinned
+        SupportKind::Fixed => FaceRealization::ClampAllDofs,
+        SupportKind::Pinned
             if is_beam_axis_end_face(target)
                 && matches!(company, FaceCompany::WithAnotherFace(_)) =>
         {
             FaceRealization::PinTransverse
         }
-        DeclaredSupport::Pinned => FaceRealization::ClampAllDofs,
+        SupportKind::Pinned => FaceRealization::ClampAllDofs,
     }
 }
 
-/// Collect the `(declared kind, target face name)` pairs from the options'
-/// `boundary_conditions` list. The face name is the `Named` leaf of the typed
-/// `target` selector (`face(beam, "x_min")` → `"x_min"`), read by
-/// [`named_leaf_target`]. Non-StructureInstance entries and entries without a
-/// target are skipped. An entry whose target is not a Named-leaf selector — a
-/// predicate or composed selector the kind-agnostic `Selector` field admits
-/// (`faces(beam)`, a union), or a bare `Value::String` (D8) — is skipped with a
-/// `tracing::warn!`, as `parse_pressure_spec` does for a dropped pressure load,
-/// because the solve then runs without that support. Interim name read;
-/// Bmig2-consume (#5313, PRD D9) replaces it with node-set resolution.
+/// The `(declared kind, target face name)` pair of every support in the
+/// options' `boundary_conditions` list, decoded by [`decode_supports`]: an
+/// unknown support kind, a support with no target and a malformed target are
+/// decode errors. The face name is the `Named` leaf of the typed `target`
+/// selector (`face(beam, "x_min")` → `"x_min"`). A support whose target is not
+/// a Named leaf — a predicate or composed selector the kind-agnostic
+/// `Selector` field admits (`faces(beam)`, a union), or a resolved handle list
+/// — is skipped with a `tracing::warn!`, because the solve then runs without
+/// that support. Interim name read; Bmig2-consume (#5313, PRD D9) replaces it
+/// with node-set resolution. An `Undef` target is `Unresolved`, never
+/// skipped: frequencies computed without a declared support would be
+/// plausible wrong numbers, so the solve fails quietly instead (esc-8683-2).
 ///
-/// The kind is read off `StructureInstance.type_name`: `"PinnedSupport"` maps to
-/// [`DeclaredSupport::Pinned`], and EVERY other type name to
-/// [`DeclaredSupport::Fixed`].
-/// Defaulting unknown names to `Fixed` is what keeps every pre-task-6663
-/// configuration bit-for-bit identical except the two-`FixedSupport` one that was
-/// the bug. Note that `RollerSupport`/`DisplacementSupport` are still name-
-/// dispatched builtins returning a `Value::Map`, which this function already
-/// skips because it requires a `Value::StructureInstance`.
-fn support_targets(options: &Value) -> Vec<(DeclaredSupport, String)> {
+/// The declared kind is what the author WROTE; what it constrains on a face
+/// is [`FaceRealization`], decided by [`face_realization`].
+fn support_targets(options: &Value) -> Result<Vec<(SupportKind, String)>, InputDecodeError> {
+    let Value::StructureInstance(data) = options else {
+        return Ok(Vec::new());
+    };
+    let Some(boundary_conditions) = data.fields.get("boundary_conditions") else {
+        return Ok(Vec::new());
+    };
     let mut targets = Vec::new();
-    if let Value::StructureInstance(data) = options
-        && let Some(Value::List(items)) = data.fields.get("boundary_conditions")
-    {
-        for item in items {
-            let Value::StructureInstance(support) = item else {
-                continue;
-            };
-            let Some(target_val) = support.fields.get("target") else {
-                continue;
-            };
-            let Some(target) = named_leaf_target(target_val) else {
+    for support in decode_supports(boundary_conditions)? {
+        let kind = support.kind;
+        match support.target {
+            Target::Named(face) => targets.push((kind, face)),
+            Target::Unresolved => return Err(support.unresolved_target()),
+            unread @ (Target::Resolved(_) | Target::Unreadable(_)) => {
+                let structure = support_structure_name(kind);
                 tracing::warn!(
-                    support = %support.type_name,
-                    target = ?target_val,
-                    "{}.target is not a single Named-leaf selector; the modal solve \
-                     does not realize this support",
-                    support.type_name,
+                    support = structure,
+                    target = %unread,
+                    "{structure}.target is not a single Named-leaf selector; the modal \
+                     solve does not realize this support",
                 );
-                continue;
-            };
-            let kind = if support.type_name == "PinnedSupport" {
-                DeclaredSupport::Pinned
-            } else {
-                DeclaredSupport::Fixed
-            };
-            targets.push((kind, target.to_owned()));
+            }
         }
     }
-    targets
+    Ok(targets)
 }
 
 /// Reshape a full-DOF mode shape `phi_full` (length `3·n_nodes`, `0.0` at
@@ -4675,9 +4643,9 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        BeamMesh, DENSE_FALLBACK_MAX_DIM, DampingKind, DeclaredSupport, FaceCompany,
+        BeamMesh, DENSE_FALLBACK_MAX_DIM, DampingKind, FaceCompany,
         FaceRealization,
-        ModalAnalysisCache, ModalAssembly,
+        ModalAnalysisCache, ModalAssembly, SupportKind,
         ModalCoreResult, ModalDampingPlan, ModalMesh, ModalTrampolineRun, TransientCache,
         assemble_mechanism_km,
         assemble_modal_km, build_beam_mesh, build_dirichlet_bcs, classify_damping,
@@ -5056,6 +5024,70 @@ mod tests {
                 }
                 other => panic!("an Undef {arg} must fail quietly, got {other:?}"),
             }
+        }
+    }
+
+    // ── S15 γ T8 (task 8683): free vibration decodes its supports ──
+
+    fn run_free_vibration_with_supports(supports: Vec<Value>) -> ComputeOutcome {
+        let mut inputs = modal_inputs(0.5, 0.05, 0.05, 7850.0, 2, None);
+        inputs[4] = with_field(
+            inputs[4].clone(),
+            "boundary_conditions",
+            Some(Value::List(supports)),
+        );
+        solve_modal_analysis_trampoline(
+            &inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    /// A support kind the solver does not know is refused naming it and the
+    /// trait, never realized as a clamp.
+    #[test]
+    fn free_vibration_fails_an_unknown_support_type_name_as_unknown_variant() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        let roller = struct_instance(
+            "RollerSupport",
+            vec![("target".to_string(), face_target("x_min"))],
+        );
+        assert_one_coded_error(
+            &run_free_vibration_with_supports(vec![roller]),
+            reify_core::DiagnosticCode::ComputeInputMalformed,
+            "Support: unknown variant \"RollerSupport\"",
+        );
+    }
+
+    /// A support with no target is refused naming its own field, never
+    /// silently dropped.
+    #[test]
+    fn free_vibration_fails_a_support_without_a_target_as_missing() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        assert_one_coded_error(
+            &run_free_vibration_with_supports(vec![struct_instance("FixedSupport", vec![])]),
+            reify_core::DiagnosticCode::ComputeInputMalformed,
+            "FixedSupport.target",
+        );
+    }
+
+    /// A support whose target is Undef fails quietly rather than being
+    /// skipped: frequencies without a declared support are wrong numbers
+    /// (esc-8683-2).
+    #[test]
+    fn free_vibration_fails_a_support_with_an_unresolved_target_quietly() {
+        use crate::compute_targets::stdlib_inputs::test_support::fixed_support;
+        match run_free_vibration_with_supports(vec![fixed_support(Value::Undef)]) {
+            ComputeOutcome::Failed {
+                diagnostics,
+                structured_detail,
+            } => {
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                assert!(structured_detail.is_empty());
+            }
+            other => panic!("an Undef support target must fail quietly, got {other:?}"),
         }
     }
 
@@ -7075,23 +7107,19 @@ mod tests {
     /// The `target` a support authored as `face(beam, "<target>")` evaluates
     /// to: a Face selector whose single Named leaf is `target`.
     fn face_target(target: &str) -> Value {
-        reify_test_support::selector_fixtures::named_leaf_selector(
-            reify_core::ty::SelectorKind::Face,
-            target,
-        )
+        crate::compute_targets::stdlib_inputs::test_support::named_target(target)
     }
 
-    /// A `FixedSupport { target }` instance — the runtime support shape
-    /// `support_targets` reads to discriminate the BC realization.
+    /// `FixedSupport(target: face(beam, "<target>"))`.
     fn fixed_support(target: &str) -> Value {
-        struct_instance("FixedSupport", vec![("target".to_string(), face_target(target))])
+        crate::compute_targets::stdlib_inputs::test_support::fixed_support(face_target(target))
     }
 
-    /// A `PinnedSupport { target }` instance — same field shape as
+    /// `PinnedSupport(target: face(beam, "<target>"))`: the same field shape as
     /// [`fixed_support`], differing ONLY in `type_name`, which is exactly why
-    /// `support_targets` has to read the kind off `type_name` (task 6663).
+    /// the support decode reads the kind off `type_name` (task 6663).
     fn pinned_support(target: &str) -> Value {
-        struct_instance("PinnedSupport", vec![("target".to_string(), face_target(target))])
+        crate::compute_targets::stdlib_inputs::test_support::pinned_support(face_target(target))
     }
 
     /// `ModalOptions { boundary_conditions: supports }`, the only field
@@ -7118,7 +7146,7 @@ mod tests {
 
         let (subscriber, capture) = warn_capturing_subscriber();
         let targets = tracing::subscriber::with_default(subscriber, || {
-            support_targets(&modal_options_with_supports(vec![unread]))
+            support_targets(&modal_options_with_supports(vec![unread])).expect("decodes")
         });
         assert!(
             targets.is_empty(),
@@ -7129,25 +7157,32 @@ mod tests {
         let (subscriber, capture) = warn_capturing_subscriber();
         tracing::subscriber::with_default(subscriber, || {
             support_targets(&modal_options_with_supports(vec![fixed_support("x_min")]))
+                .expect("decodes")
         });
         capture.assert_count(0);
     }
 
-    /// Task 5312 (D8): the retired `target: "x_min"` String form is never read;
-    /// only the typed Named-leaf target names a face.
+    /// Task 5312 (D8): the retired `target: "x_min"` String form is never read
+    /// as a face: it is a malformed target. Only the typed Named-leaf target
+    /// names a face.
     #[test]
-    fn support_targets_ignores_a_bare_string_target() {
+    fn support_targets_refuses_a_bare_string_target() {
+        use crate::compute_targets::stdlib_inputs::{DecodeFailure, InputDecodeError};
         let string_target = struct_instance(
             "FixedSupport",
             vec![("target".to_string(), Value::String("x_min".to_string()))],
         );
-        assert!(
-            support_targets(&modal_options_with_supports(vec![string_target])).is_empty(),
-            "a bare String target must contribute no support target"
-        );
+        match support_targets(&modal_options_with_supports(vec![string_target])) {
+            Err(InputDecodeError {
+                input: "FixedSupport",
+                field: Some("target"),
+                failure: DecodeFailure::WrongShape { expected, .. },
+            }) => assert_eq!(expected, "Selector"),
+            other => panic!("a bare String target must be a WrongShape, got {other:?}"),
+        }
         assert_eq!(
             support_targets(&modal_options_with_supports(vec![fixed_support("x_min")])),
-            vec![(DeclaredSupport::Fixed, "x_min".to_string())],
+            Ok(vec![(SupportKind::Fixed, "x_min".to_string())]),
             "the typed Named-leaf target names its face"
         );
     }
@@ -7238,7 +7273,7 @@ mod tests {
                 Value::List(supports),
             )]);
             build_dirichlet_bcs(
-                &opts,
+                &support_targets(&opts).expect("these supports decode"),
                 &self.mesh.nodes,
                 self.length,
                 self.width,
@@ -7258,7 +7293,7 @@ mod tests {
                 Value::List(supports),
             )]);
             build_dirichlet_bcs(
-                &opts,
+                &support_targets(&opts).expect("these supports decode"),
                 &self.mesh.nodes,
                 self.length,
                 self.width,
@@ -8392,15 +8427,6 @@ mod tests {
             "the reference cantilever clamp must constrain something",
         );
 
-        // A support carrying no `target` at all — what a bare `FixedSupport()`
-        // evaluates to until #7874 makes the required field a compile error.
-        assert_eq!(
-            dof_set(vec![pinned_support("x_min"), struct_instance("FixedSupport", vec![])]),
-            cantilever,
-            "a support with no target selects no node, so it must not flip Pinned(x_min) \
-             from a clamp to a simple support",
-        );
-
         // A typo / a static-path selector name that means nothing to the modal
         // coordinate selector.
         assert_eq!(
@@ -8509,28 +8535,28 @@ mod tests {
     fn face_realization_decides_from_its_own_faces_company() {
         let with_another = FaceCompany::WithAnotherFace("y_min".to_string());
         assert_eq!(
-            face_realization(DeclaredSupport::Pinned, "x_min", &FaceCompany::Alone),
+            face_realization(SupportKind::Pinned, "x_min", &FaceCompany::Alone),
             FaceRealization::ClampAllDofs,
             "a lone pinned beam end must clamp — a simple support alone is a mechanism",
         );
         assert_eq!(
-            face_realization(DeclaredSupport::Pinned, "x_min", &with_another),
+            face_realization(SupportKind::Pinned, "x_min", &with_another),
             FaceRealization::PinTransverse,
             "a pinned beam end WITH another recognized face must pin transversely",
         );
         assert_eq!(
-            face_realization(DeclaredSupport::Pinned, "y_min", &with_another),
+            face_realization(SupportKind::Pinned, "y_min", &with_another),
             FaceRealization::ClampAllDofs,
             "a non-beam-axis face clamps regardless of company — only a beam-axis end face \
              is ever eligible for a simple support",
         );
         assert_eq!(
-            face_realization(DeclaredSupport::Fixed, "x_min", &FaceCompany::Alone),
+            face_realization(SupportKind::Fixed, "x_min", &FaceCompany::Alone),
             FaceRealization::ClampAllDofs,
             "FixedSupport clamps unconditionally when alone",
         );
         assert_eq!(
-            face_realization(DeclaredSupport::Fixed, "x_min", &with_another),
+            face_realization(SupportKind::Fixed, "x_min", &with_another),
             FaceRealization::ClampAllDofs,
             "FixedSupport clamps unconditionally WithAnotherFace too — the kind, not the \
              company, decides for Fixed",
@@ -8554,8 +8580,8 @@ mod tests {
     /// front of this function.
     #[test]
     fn face_company_identifies_faces_by_bound() {
-        let pinned_target = |t: &str| (DeclaredSupport::Pinned, t.to_string());
-        let fixed_target = |t: &str| (DeclaredSupport::Fixed, t.to_string());
+        let pinned_target = |t: &str| (SupportKind::Pinned, t.to_string());
+        let fixed_target = |t: &str| (SupportKind::Fixed, t.to_string());
 
         assert_eq!(
             face_company("x_min", &[pinned_target("x_min")]),
@@ -8605,7 +8631,8 @@ mod tests {
             "boundary_conditions".to_string(),
             Value::List(vec![fixed_support("x_min"), fixed_support("y_min")]),
         )]);
-        let bcs = build_dirichlet_bcs(&opts, &f.mesh.nodes, f.length, f.width, f.height).bcs;
+        let targets = support_targets(&opts).expect("these supports decode");
+        let bcs = build_dirichlet_bcs(&targets, &f.mesh.nodes, f.length, f.width, f.height).bcs;
 
         let mut seen = HashSet::new();
         let dups: Vec<usize> = bcs

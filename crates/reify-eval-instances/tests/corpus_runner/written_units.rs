@@ -196,7 +196,8 @@ fn written_name(decl: &MemberDecl) -> Option<&str> {
         | MemberDecl::MetaBlock(_)
         | MemberDecl::ForallConnect(_)
         | MemberDecl::ForallConstraint(_)
-        | MemberDecl::Relate(_) => None,
+        | MemberDecl::Relate(_)
+        | MemberDecl::PurposeApplication(_) => None,
     }
 }
 

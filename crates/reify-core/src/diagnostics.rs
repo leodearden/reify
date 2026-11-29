@@ -3824,6 +3824,33 @@ pub enum DiagnosticCode {
     /// (severity convention: `W_*` → Warning, `E_*` → Error).
     FeaThinBody,
 
+    /// Origin: `crates/reify-eval/src/compute_targets/elastic_static.rs`, the
+    /// shell route (S15 γ #8683). `Severity::Warning`, emitted once per
+    /// declared support the shell route cannot honour: every support other
+    /// than a `FixedSupport` naming the synthetic clamp face (`"root"`).
+    /// `shell_solve` clamps a synthesized `x == 0` root edge and reads no
+    /// user support, so the solve runs without the dropped support; the
+    /// message names the support's structure and target.
+    ///
+    /// Retired by S16 μ #9119, which refuses such a support before routing
+    /// as `FeaSupportNotRealized`.
+    ///
+    /// The PRD-prose mnemonic for this code is `W_FEA_SHELL_SUPPORT_DROPPED`
+    /// (severity convention: `W_*` → Warning, `E_*` → Error).
+    FeaShellSupportDropped,
+
+    /// Origin: `crates/reify-eval/src/compute_targets/elastic_static.rs`,
+    /// load collection (S15 γ #8683). `Severity::Warning`, emitted once per
+    /// `PressureLoad` whose `face` is set but is not one of the synthetic
+    /// box's six named faces (`x_min` … `z_max`): an unreadable selector, a
+    /// resolved handle list, or a `Named` leaf the box does not have. The
+    /// load is not applied; the message names `PressureLoad.face` and the
+    /// target. A face-less (`none`) `PressureLoad` is silent by design.
+    ///
+    /// The PRD-prose mnemonic for this code is `W_FEA_PRESSURE_FACE_UNRESOLVED`
+    /// (severity convention: `W_*` → Warning, `E_*` → Error).
+    FeaPressureFaceUnresolved,
+
 
     /// Origin: `crates/reify-compiler/src/compile_builder/entities_phase.rs`
     /// (ambient-default collection pre-pass — ambient-default-material task B).
@@ -4941,8 +4968,10 @@ pub enum DiagnosticCode {
     /// a list or vector, the wrong arity, a non-finite datum, a frame that
     /// does not decode, a Rust-minted payload element of the wrong variant or
     /// an `Undef` inside one) or a scalar positional input that is not a
-    /// number. β #8679 / γ #8683 add `UnknownVariant` together with its first
-    /// producer.
+    /// number, or holds a value outside a string- or kind-typed position's
+    /// closed set (`UnknownVariant`: an unknown `Support` type name, an
+    /// unknown `PressureLoad.direction` spelling), naming the value and every
+    /// supported spelling.
     ///
     /// Ctor lowering fills every declared param, so a ctor-built value of the
     /// decoded structure never reaches the `Missing` arm. It is still

@@ -1,5 +1,6 @@
 built = [
     "compile-error",
+    "grammar-purpose",
     "paths",
     "two-files",
 ]

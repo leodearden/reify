@@ -63,8 +63,8 @@ pub enum DeclaredType {
     Value(Type),
     /// The definition a sub instantiates, or a collection's element.
     Definition(DefinitionName),
-    /// A port's type or an applied constraint definition's name, as written;
-    /// the leaf that lowers the member resolves it.
+    /// A port's type, or an applied constraint definition's or applied
+    /// purpose's name, as written; the leaf that lowers the member resolves it.
     Written(PathName),
 }
 
@@ -413,6 +413,10 @@ impl Lowering<'_> {
                 applied.where_clause.is_some(),
                 DeclaredType::Written(identifier(&applied.name)),
             ),
+            MemberDecl::PurposeApplication(applied) => WrittenMember::new(
+                applied.where_clause.is_some(),
+                DeclaredType::Written(identifier(&applied.name)),
+            ),
             MemberDecl::Sub(sub) => WrittenMember::new(
                 sub.where_clause.is_some(),
                 self.sub_definition(sub, written.names),
@@ -552,6 +556,7 @@ fn visibility(decl: &MemberDecl) -> Visibility {
         MemberDecl::Let(_)
         | MemberDecl::Constraint(_)
         | MemberDecl::ConstraintInst(_)
+        | MemberDecl::PurposeApplication(_)
         | MemberDecl::Minimize(_)
         | MemberDecl::Maximize(_)
         | MemberDecl::GuardedGroup(_)
@@ -590,7 +595,8 @@ fn member_name(decl: &MemberDecl) -> Option<&str> {
         | MemberDecl::MetaBlock(_)
         | MemberDecl::ForallConnect(_)
         | MemberDecl::ForallConstraint(_)
-        | MemberDecl::Relate(_) => None,
+        | MemberDecl::Relate(_)
+        | MemberDecl::PurposeApplication(_) => None,
     }
 }
 

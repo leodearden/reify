@@ -92,8 +92,9 @@ use reify_solver_elastic::{
     resample_multi_nodal_to_grid, solve_buckling_kernel, solve_buckling_kernel_p2, tet_volume_p1,
 };
 
-use super::fea_loads::{load_items, point_load_force};
-use super::stdlib_inputs::{DecodeStdlibInput, InputDecodeError, read_positional};
+use super::stdlib_inputs::{
+    DecodeStdlibInput, InputDecodeError, LoadSpec, decode_loads, read_positional,
+};
 use crate::arg_acceptance::length_spec;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 
@@ -690,20 +691,16 @@ fn read_buckling_inputs(value_inputs: &[Value]) -> Result<BucklingInputs, InputD
     })
 }
 
-/// Sum the `force` of every `PointLoad` in the `loads` list, read by
-/// `fea_loads`; other load kinds do not contribute. Falls back to 1.0 N when
-/// the total is zero.
+/// Sum the `force` of every `PointLoad` the `loads` list decodes to; other
+/// load kinds do not contribute. Falls back to 1.0 N when the total is zero.
 fn total_point_load(val: &Value) -> Result<f64, InputDecodeError> {
-    let mut total = 0.0f64;
-    for item in load_items(val)? {
-        if let Value::StructureInstance(data) = item
-            && data.type_name == "PointLoad"
-            && let Some(force) =
-                point_load_force(data).map_err(|r| InputDecodeError::refused("PointLoad", r))?
-        {
-            total += force;
-        }
-    }
+    let total: f64 = decode_loads(val)?
+        .iter()
+        .map(|load| match load {
+            LoadSpec::Point(point) => point.force,
+            LoadSpec::Pressure(_) | LoadSpec::Gravity(_) => 0.0,
+        })
+        .sum();
     // Guard: fall back to 1.0 N when no load magnitude was extracted.
     //
     // This is intentionally chosen as a non-zero sentinel, NOT an arbitrary
@@ -1393,24 +1390,35 @@ mod tests {
     // ── task 6922 γ1: loads read through fea_loads; malformed inputs fail ─────
 
     use crate::arg_acceptance::FieldRejection;
+    use crate::compute_targets::stdlib_inputs::test_support::{
+        gravity_load, named_target, pressure_load,
+    };
     use crate::compute_targets::stdlib_inputs::{DecodeFailure, InputDecodeError};
     use crate::compute_targets::{scalar, structure};
     use crate::{CancellationHandle, ComputeOutcome};
 
-    fn point_load(force: Value) -> Value {
-        structure("PointLoad", vec![("force", force)])
+    fn down() -> Value {
+        Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)])
     }
 
+    /// A `PointLoad` of `force` along −Z.
+    fn point_load(force: Value) -> Value {
+        crate::compute_targets::stdlib_inputs::test_support::point_load(force, down())
+    }
+
+    /// Pressure and Gravity contribute nothing: honouring them is #7081's,
+    /// refusing them on buckling #5802's.
     #[test]
     fn total_point_load_sums_bare_and_force_dimensioned_point_loads_only() {
         let loads = Value::List(vec![
             point_load(Value::Real(600.0)),
             point_load(scalar(400.0, DimensionVector::FORCE)),
-            structure(
-                "Gravity",
-                vec![("magnitude", scalar(9.8, DimensionVector::ACCELERATION))],
+            gravity_load(scalar(9.8, DimensionVector::ACCELERATION), down()),
+            pressure_load(
+                Value::Real(5.0e6),
+                named_target("x_max"),
+                Value::String("normal".into()),
             ),
-            structure("PressureLoad", vec![("magnitude", Value::Real(5.0e6))]),
         ]);
         assert_eq!(
             super::total_point_load(&loads),
@@ -1425,6 +1433,36 @@ mod tests {
         assert_eq!(
             super::total_point_load(&Value::List(vec![point_load(Value::Real(0.0))])),
             Ok(1.0)
+        );
+    }
+
+    /// S15 γ (task 8683): no solver supports a `TractionLoad`, so buckling
+    /// refuses it with a code instead of solving without it.
+    #[test]
+    fn buckling_fails_a_traction_load_as_an_unsupported_kind() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        let mut inputs = buckling_inputs();
+        inputs[4] = Value::List(vec![
+            point_load(Value::Real(1000.0)),
+            structure(
+                "TractionLoad",
+                vec![
+                    ("face", named_target("x_max")),
+                    ("traction", scalar(1.0e3, DimensionVector::PRESSURE)),
+                ],
+            ),
+        ]);
+        let outcome = super::solve_buckling_trampoline(
+            &inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        assert_one_coded_error(
+            &outcome,
+            reify_core::DiagnosticCode::FeaLoadKindUnsupported,
+            "TractionLoad",
         );
     }
 

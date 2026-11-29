@@ -14,6 +14,8 @@ pub enum MemberKind {
     Constraint,
     /// `constraint Name(..)`, applying a `constraint def`.
     AppliedConstraintDefinition,
+    /// `purpose Name(..)`, applying a purpose.
+    AppliedPurpose,
     /// A single `sub`.
     Sub,
     /// A list or keyed `sub`.
@@ -61,6 +63,7 @@ pub(crate) fn kind<'t>(
         }
         MemberDecl::Constraint(_) => MemberKind::Constraint,
         MemberDecl::ConstraintInst(_) => MemberKind::AppliedConstraintDefinition,
+        MemberDecl::PurposeApplication(_) => MemberKind::AppliedPurpose,
         MemberDecl::Sub(sub) => {
             if sub.is_collection || !sub.keyed_members.is_empty() {
                 MemberKind::Collection

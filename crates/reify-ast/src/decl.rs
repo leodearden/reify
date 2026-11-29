@@ -214,6 +214,21 @@ pub enum MemberDecl {
     /// constrained-2d-sketch γ replaces those rejections with the real
     /// `SketchTemplate` lowering and the coded `E_SKETCH_*` diagnostics.
     Sketch(SketchDecl),
+    /// `purpose Name(args)`: applies a purpose to the entity it is written in
+    /// (PRD `docs/prds/instances-on-the-core.md`, decision D2).
+    PurposeApplication(PurposeApplicationDecl),
+}
+
+/// `purpose robust(self.bracket) where thick`. `args` and `arg_names` are
+/// parallel, as on a call: `arg_names[i]` is `None` for a positional argument.
+#[derive(Debug, Clone)]
+pub struct PurposeApplicationDecl {
+    pub name: String,
+    pub args: Vec<Expr>,
+    pub arg_names: Vec<Option<String>>,
+    pub where_clause: Option<WhereClause>,
+    pub span: SourceSpan,
+    pub content_hash: ContentHash,
 }
 
 /// A `relate { concentric(…)  flush(…) }` member block (task δ 4384).
@@ -1239,7 +1254,8 @@ where
             | MemberDecl::MetaBlock(_)
             | MemberDecl::ForallConnect(_)
             | MemberDecl::ForallConstraint(_)
-            | MemberDecl::Relate(_) => {}
+            | MemberDecl::Relate(_)
+            | MemberDecl::PurposeApplication(_) => {}
         }
     }
     ControlFlow::Continue(())
@@ -3665,6 +3681,7 @@ mod member_walker_contract_tests {
             MemberDecl::MatchArmDeclGroup(_) => DescendKind::Always,
             MemberDecl::Relate(_) => DescendKind::Never,
             MemberDecl::Sketch(_) => DescendKind::IfSketchBody,
+            MemberDecl::PurposeApplication(_) => DescendKind::Never,
         }
     }
 

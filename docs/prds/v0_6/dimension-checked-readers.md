@@ -440,6 +440,8 @@ compute-target work stays inside the existing `@optimized` ComputeNode trampolin
 2. **`Undef` in ⇒ `Undef` out, quietly.** `Acceptance::Undefined` keeps its existing quiet
    degradation. Undef inputs are expected transient state during solver iteration; only
    *defined-but-wrong* values are rejected. This is unchanged `accept_arg` semantics.
+   How the FEA load and support decoders apply it: `trampoline-decode-and-result-build.md`
+   §4 C2, the "[Amended by γ #8683]" block.
 3. **Absent ≠ wrong.** `field_f64`'s current behaviour conflates "field absent" with "field
    present but unreadable" and substitutes a default for both. An absent **optional** field
    keeps its declared default; a **present but wrong-dimension** field is a rejection; an

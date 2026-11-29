@@ -18,8 +18,17 @@ use crate::arg_acceptance::{
 };
 
 mod elastic_material;
+mod loads;
+mod supports;
+mod target;
 #[cfg(test)]
 pub(crate) mod test_support;
+
+pub(crate) use loads::{
+    GravitySpec, LoadSpec, PointLoadSpec, PressureDirection, PressureLoadSpec, decode_loads,
+};
+pub(crate) use supports::{SupportSpec, decode_supports, support_structure_name};
+pub(crate) use target::{Target, decode_optional_target, decode_target};
 
 /// A stdlib structure (or trait) a trampoline decodes from one input `Value`.
 pub(crate) trait DecodeStdlibInput: Sized {
@@ -81,6 +90,12 @@ pub(crate) enum DecodeFailure {
     Rejected(FieldRejection),
     /// A structure whose kind the trampoline does not support.
     UnsupportedKind { kind: String },
+    /// A string- or kind-typed position holding a value outside its closed
+    /// set: never a fallthrough to a default variant (C1 inv 4).
+    UnknownVariant {
+        got: String,
+        supported: &'static [&'static str],
+    },
 }
 
 impl InputDecodeError {
@@ -148,7 +163,8 @@ impl InputDecodeError {
             ),
             DecodeFailure::NotAStructure { .. }
             | DecodeFailure::Missing
-            | DecodeFailure::WrongShape { .. } => Some(
+            | DecodeFailure::WrongShape { .. }
+            | DecodeFailure::UnknownVariant { .. } => Some(
                 Diagnostic::error(format!("{target}: {self}"))
                     .with_code(DiagnosticCode::ComputeInputMalformed),
             ),
@@ -179,6 +195,11 @@ impl std::fmt::Display for InputDecodeError {
                 write!(f, ": expected {expected}, got {got}")
             }
             DecodeFailure::UnsupportedKind { kind } => write!(f, ": unsupported kind '{kind}'"),
+            DecodeFailure::UnknownVariant { got, supported } => write!(
+                f,
+                ": unknown variant {got:?}, expected one of {}",
+                supported.join(", ")
+            ),
             DecodeFailure::Rejected(_) => Ok(()),
         }
     }
@@ -514,6 +535,23 @@ mod tests {
             },
             "length",
         );
+    }
+
+    #[test]
+    fn an_unknown_variant_fails_as_one_malformed_input_error_naming_the_supported_set() {
+        let err = InputDecodeError {
+            input: "PressureLoad",
+            field: Some("direction"),
+            failure: DecodeFailure::UnknownVariant {
+                got: "tangential".into(),
+                supported: &["normal"],
+            },
+        };
+        let message = only_diagnostic(err.clone().into_failed(TARGET)).message;
+        assert_malformed(err, "PressureLoad.direction");
+        for named in ["tangential", "normal"] {
+            assert!(message.contains(named), "names {named}: {message:?}");
+        }
     }
 
     #[test]

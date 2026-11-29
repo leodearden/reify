@@ -342,6 +342,7 @@ fn collect_body_frame_into(members: &[reify_ast::MemberDecl], frame: &mut Frame,
             // the no-op behavior.
             MemberDecl::Constraint(_)
             | MemberDecl::ConstraintInst(_)
+            | MemberDecl::PurposeApplication(_)
             | MemberDecl::Minimize(_)
             | MemberDecl::Maximize(_)
             | MemberDecl::AssociatedType(_)
@@ -425,6 +426,14 @@ fn walk_members_depth(
                     walk_expr(expr, frames, diagnostics);
                 }
                 if let Some(wc) = &c.where_clause {
+                    walk_expr(&wc.condition, frames, diagnostics);
+                }
+            }
+            MemberDecl::PurposeApplication(p) => {
+                for expr in &p.args {
+                    walk_expr(expr, frames, diagnostics);
+                }
+                if let Some(wc) = &p.where_clause {
                     walk_expr(&wc.condition, frames, diagnostics);
                 }
             }
