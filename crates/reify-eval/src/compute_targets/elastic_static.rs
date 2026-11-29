@@ -11065,8 +11065,9 @@ mod tests {
 
     /// `anisotropic_material_from_value` must reject a `frame` field that is
     /// not the Frame datum — a legacy `MaterialFrame` StructureInstance
-    /// included — with a `WrongShape` at `AnisotropicMaterial.frame` carrying
-    /// `frame_basis`'s own `NotAFrame` reason naming the kind received.
+    /// included — with a `NotADatum` at `AnisotropicMaterial.frame` carrying
+    /// `frame_basis`'s own `NotAFrame` error naming the kind received, and
+    /// rendered in that decoder's own wording after the path.
     #[test]
     fn anisotropic_material_from_value_rejects_a_frame_that_is_not_the_frame_datum() {
         let axis = |v: [f64; 3]| Value::Vector(v.map(Value::Real).to_vec());
@@ -11092,14 +11093,24 @@ mod tests {
             ]
             .into_iter()
             .collect();
+            let err = anisotropic_material_from_value(&anisotropic_material(fields))
+                .expect_err("a frame that is not the Frame datum must be refused");
             assert_eq!(
-                anisotropic_material_from_value(&anisotropic_material(fields)),
-                Err(InputDecodeError::wrong_shape(
+                err,
+                InputDecodeError::new(
                     "AnisotropicMaterial",
                     Some("frame"),
-                    "Frame",
-                    reify_ir::DecodeDirectionError::NotAFrame { got }.to_string(),
-                ))
+                    DecodeFailure::NotADatum(reify_ir::DecodeDirectionError::NotAFrame { got }),
+                )
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("AnisotropicMaterial.frame: expected a Frame, got {got}")
+            );
+            crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error(
+                &err.into_failed("solve_elastic_static_trampoline"),
+                DiagnosticCode::ComputeInputMalformed,
+                "AnisotropicMaterial.frame",
             );
         }
     }
