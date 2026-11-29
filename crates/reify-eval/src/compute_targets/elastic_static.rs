@@ -8785,11 +8785,7 @@ mod tests {
                 ("force".to_string(), Value::Real(force)),
                 (
                     "direction".to_string(),
-                    Value::List(vec![
-                        Value::Real(dir[0]),
-                        Value::Real(dir[1]),
-                        Value::Real(dir[2]),
-                    ]),
+                    reify_test_support::values::direction_val(dir[0], dir[1], dir[2]),
                 ),
             ]
             .into_iter()
@@ -8802,36 +8798,29 @@ mod tests {
             }))
         }
 
+        // PRD direction-typing B9 row 1: a basis Direction normalises by
+        // exactly 1.0, so the summed force is bit-exact.
+        let bits = |v: [f64; 3]| v.map(f64::to_bits);
+
         // (a) explicit direction [0,-1,0] with force 1000 → [0,-1000,0]
         let loads_a = Value::List(vec![make_point_load_with_dir(1000.0, [0.0, -1.0, 0.0])]);
-        let ExtractedLoads {
-            tip_force: [fx, fy, fz],
-            ..
-        } = decode_and_collect_loads(&loads_a, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(a) expected fx≈0, got {fx}");
-        assert!(
-            (fy - (-1000.0)).abs() < 1e-9,
-            "(a) expected fy=-1000, got {fy}"
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_a, 0.0).unwrap();
+        assert_eq!(
+            bits(tip_force),
+            bits([0.0, -1000.0, 0.0]),
+            "(a) {tip_force:?}"
         );
-        assert!((fz).abs() < 1e-9, "(a) expected fz≈0, got {fz}");
 
         // (c) two orthogonal loads: [0,0,-1]*1000 + [0,-1,0]*500 → [0,-500,-1000]
         let loads_c = Value::List(vec![
             make_point_load_with_dir(1000.0, [0.0, 0.0, -1.0]),
             make_point_load_with_dir(500.0, [0.0, -1.0, 0.0]),
         ]);
-        let ExtractedLoads {
-            tip_force: [fx, fy, fz],
-            ..
-        } = decode_and_collect_loads(&loads_c, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(c) expected fx≈0, got {fx}");
-        assert!(
-            (fy - (-500.0)).abs() < 1e-9,
-            "(c) expected fy=-500, got {fy}"
-        );
-        assert!(
-            (fz - (-1000.0)).abs() < 1e-9,
-            "(c) expected fz=-1000, got {fz}"
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_c, 0.0).unwrap();
+        assert_eq!(
+            bits(tip_force),
+            bits([0.0, -500.0, -1000.0]),
+            "(c) {tip_force:?}"
         );
     }
 
@@ -8862,11 +8851,11 @@ mod tests {
                 ),
                 (
                     "direction".to_string(),
-                    Value::List(vec![
-                        Value::Real(direction[0]),
-                        Value::Real(direction[1]),
-                        Value::Real(direction[2]),
-                    ]),
+                    reify_test_support::values::direction_val(
+                        direction[0],
+                        direction[1],
+                        direction[2],
+                    ),
                 ),
             ]
             .into_iter()
@@ -8884,7 +8873,7 @@ mod tests {
                 ("force".to_string(), Value::Real(force)),
                 (
                     "direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
                 ),
             ]
             .into_iter()
@@ -9009,7 +8998,7 @@ mod tests {
             ),
             (
                 "direction".to_string(),
-                Value::List(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ]
         .into_iter()
@@ -12072,6 +12061,47 @@ mod tests {
             DiagnosticCode::ComputeInputMalformed,
             "FixedSupport.target",
         );
+    }
+
+    /// Direction-typing ζ-b (#9641), the solve-level form of the retired −Z
+    /// default: a load whose `direction` is a raw vector, not a `Direction`,
+    /// fails the solve as one coded Error naming that field and ending in the
+    /// fix hint.
+    #[test]
+    fn elastic_fails_a_load_whose_direction_is_not_a_direction_naming_the_field() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, gravity_load, point_load,
+        };
+        let vector = || Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
+        let gravity = crate::compute_targets::scalar(9.80665, DimensionVector::ACCELERATION);
+        for (load, path) in [
+            (
+                point_load(Value::Real(1000.0), vector()),
+                "PointLoad.direction",
+            ),
+            (gravity_load(gravity, vector()), "Gravity.direction"),
+        ] {
+            let mut value_inputs = shell9_valid_inputs();
+            value_inputs[4] = Value::List(vec![load]);
+            let outcome = solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            assert_one_coded_error(&outcome, DiagnosticCode::ComputeInputMalformed, path);
+            let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
+                unreachable!("assert_one_coded_error checked Failed");
+            };
+            assert!(
+                diagnostics[0]
+                    .message
+                    .ends_with(reify_core::direction::DIRECTION_MIGRATION_HINT),
+                "{path}: the message ends in the fix hint: {:?}",
+                diagnostics[0].message
+            );
+        }
     }
 
     /// S15 γ T8 (task 8683): a support kind the solver does not know is

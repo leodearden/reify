@@ -1137,6 +1137,79 @@ mod tests {
         }
     }
 
+    // ── the direction reader ─────────────────────────────────────────────────
+
+    fn read_load_direction(value: &Value) -> Result<reify_ir::UnitVec3, InputDecodeError> {
+        read_direction(value, "PointLoad", Some("direction"))
+    }
+
+    #[test]
+    fn a_direction_reads_as_the_unit_vector_it_holds() {
+        assert_eq!(
+            read_load_direction(&reify_test_support::values::direction_val(0.0, -1.0, 0.0)),
+            Ok(reify_ir::UnitVec3::from_vector([0.0, -1.0, 0.0]).unwrap())
+        );
+    }
+
+    #[test]
+    fn an_undef_direction_is_unresolved() {
+        assert_eq!(
+            read_load_direction(&Value::Undef),
+            Err(InputDecodeError::new(
+                "PointLoad",
+                Some("direction"),
+                DecodeFailure::Unresolved
+            ))
+        );
+    }
+
+    /// C3: a raw vector is not a direction, whatever its components; the
+    /// decoder's own verdict reaches the error whole.
+    #[test]
+    fn any_defined_value_that_is_not_a_direction_is_the_decoders_refusal() {
+        let reals = |c: [f64; 3]| c.map(Value::Real).to_vec();
+        let vector = Value::Vector(reals([0.0, 0.0, -1.0]));
+        let not_directions = [
+            vector.clone(),
+            Value::List(reals([0.0, 0.0, -1.0])),
+            Value::Vector(
+                [0.0, 0.0, -1.0]
+                    .map(|c| scalar(c, DimensionVector::DIMENSIONLESS))
+                    .to_vec(),
+            ),
+            Value::Real(-1.0),
+            Value::String("neg_z".into()),
+        ];
+        for value in not_directions {
+            assert_eq!(
+                read_load_direction(&value),
+                Err(InputDecodeError::new(
+                    "PointLoad",
+                    Some("direction"),
+                    DecodeFailure::NotADatum(reify_ir::decode_direction(&value).unwrap_err()),
+                )),
+                "{value:?}"
+            );
+        }
+        let err = read_load_direction(&vector).expect_err("a Vector is not a Direction");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "PointLoad.direction: expected a Direction, got Vector; {}",
+                reify_core::direction::DIRECTION_MIGRATION_HINT
+            )
+        );
+        let d = only_diagnostic(err.into_failed(TARGET));
+        assert_eq!(d.code, Some(DiagnosticCode::ComputeInputMalformed));
+        assert!(d.message.contains("PointLoad.direction"), "{:?}", d.message);
+        assert!(
+            d.message
+                .ends_with(reify_core::direction::DIRECTION_MIGRATION_HINT),
+            "the message ends in the fix hint: {:?}",
+            d.message
+        );
+    }
+
     // ── the generic field readers ────────────────────────────────────────────
 
     const OWNER: &str = "Owner";

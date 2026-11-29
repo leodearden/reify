@@ -597,12 +597,12 @@ structure def FEABodyMultiCase {
     );
 }
 
-// ─── Task 5905: load direction fields are dimensionless 3-vectors ────────────
+// ─── load direction fields are Direction (direction-typing ζ-b, #9641) ───────
 
 /// Unwrap a numeric literal expression to its `f64` magnitude.
 ///
 /// Mirrors the identically-named helper in `fdm_stdlib_compile.rs:502` — a
-/// `vec3(...)` default's components lower to `Literal(Int | Real | Scalar)`
+/// datum ctor default's components lower to `Literal(Int | Real | Scalar)`
 /// depending on how the source spelled them — and additionally unwraps a
 /// leading unary negation. There is no negative-literal token: `-1.0` lowers to
 /// `UnOp { op: Neg, operand: Literal(Real(1.0)) }`. The fdm.ri precedent never
@@ -625,13 +625,13 @@ fn extract_numeric_literal(expr: &CompiledExpr) -> f64 {
     }
 }
 
-/// Assert that `<structure>.direction` is a dimensionless 3-vector declared
-/// LAST, defaulting to the `vec3(0, 0, -1)` unit −Z direction.
-fn assert_direction_is_dimensionless_neg_z_vec3(structure: &str) {
+/// Assert that `<structure>.direction` is a `Direction` declared LAST,
+/// defaulting to `dir(0, 0, -1)`, the unit −Z direction.
+fn assert_direction_is_a_neg_z_direction(structure: &str) {
     let template = find_structure(structure);
 
-    // (1) Declared type: a DIRECTION takes a dimensionless quantity slot
-    //     (trajectory.ri's direction-field rule, task 5848).
+    // (1) Declared type: the RESOLVED type is `Direction` (PRD
+    //     docs/prds/v0_6/direction-typing.md C3), never a vector.
     let cell = template
         .value_cells
         .iter()
@@ -639,12 +639,10 @@ fn assert_direction_is_dimensionless_neg_z_vec3(structure: &str) {
         .unwrap_or_else(|| panic!("{} missing 'direction' param cell", structure));
     assert_eq!(
         cell.cell_type,
-        Type::vec3(Type::Scalar {
-            dimension: DimensionVector::DIMENSIONLESS
-        }),
-        "{}.direction denotes a DIRECTION, so it should be \
-         Type::vec3(Dimensionless) (direction field, task 5848)",
-        structure
+        Type::Direction,
+        "{}.direction denotes a DIRECTION; got: {:?}",
+        structure,
+        cell.cell_type
     );
 
     // (2) Positional-binding guard: structure-def ctors bind arguments by
@@ -662,69 +660,115 @@ fn assert_direction_is_dimensionless_neg_z_vec3(structure: &str) {
         names
     );
 
-    // (3) Default: `vec3(0.0, 0.0, -1.0)` — a FunctionCall, NOT a list literal
-    //     (a list literal cannot satisfy a Vector3 annotation at all).
-    //     Assertion shape mirrors fdm_stdlib_compile.rs:337-400.
+    // (3) Default: `dir(0.0, 0.0, -1.0)`, the datum ctor call.
     let expr = require_default(template, "direction");
     match &expr.kind {
         CompiledExprKind::FunctionCall { function, args } => {
             assert_eq!(
-                function.name, "vec3",
-                "{}.direction default should call 'vec3', got function.name: {}",
+                function.name, "dir",
+                "{}.direction default should call 'dir', got function.name: {}",
                 structure, function.name
             );
+            let components: Vec<f64> = args.iter().map(extract_numeric_literal).collect();
             assert_eq!(
-                args.len(),
-                3,
-                "vec3 call in {}.direction default should have 3 args, got {}",
-                structure,
-                args.len()
-            );
-            let tol = 1e-9_f64;
-            let x = extract_numeric_literal(&args[0]);
-            let y = extract_numeric_literal(&args[1]);
-            let z = extract_numeric_literal(&args[2]);
-            assert!(
-                (z + 1.0).abs() <= tol,
-                "{}.direction z-component (vec3 arg[2]) should be -1 (canonical \
-                 downward/bending direction), got {}",
-                structure,
-                z
-            );
-            assert!(
-                x.abs() <= tol,
-                "{}.direction x-component should be 0, got {}",
-                structure,
-                x
-            );
-            assert!(
-                y.abs() <= tol,
-                "{}.direction y-component should be 0, got {}",
-                structure,
-                y
+                components,
+                vec![0.0, 0.0, -1.0],
+                "{}.direction default should be dir(0, 0, -1), the canonical \
+                 downward/bending direction",
+                structure
             );
         }
         other => panic!(
-            "{}.direction default should be FunctionCall {{ name: \"vec3\", .. }}, \
+            "{}.direction default should be FunctionCall {{ name: \"dir\", .. }}, \
              got: {:?}",
             structure, other
         ),
     }
 }
 
-/// `PointLoad.direction` and `Gravity.direction` both denote a unit DIRECTION,
-/// so under trajectory.ri's direction-field ruling (task 5848) their quantity
-/// slot is DIMENSIONLESS, not `List<Real>` and not `Vector3<Length>`.
+/// `PointLoad.direction` and `Gravity.direction` are unit DIRECTIONS by
+/// construction (PRD docs/prds/v0_6/direction-typing.md C1-C3).
 ///
-/// Three things are pinned per structure: the declared `Type::vec3(Dimensionless)`,
-/// the `vec3(0, 0, -1)` default (a list literal cannot satisfy a Vector3
-/// annotation, so the default has to move in lockstep with the type), and
-/// `direction` remaining the LAST declared param.
+/// Three things are pinned per structure: the resolved `Type::Direction`, the
+/// `dir(0, 0, -1)` default, and `direction` remaining the LAST declared param.
 ///
-/// Assertion shape copied from `joint_direction_params_are_dimensionless_vec3`
+/// Assertion shape copied from `joint_direction_params_are_direction`
 /// (kinematic_stdlib_compile.rs) so the two ruling-conformance pins read alike.
 #[test]
-fn load_direction_params_are_dimensionless_vec3() {
-    assert_direction_is_dimensionless_neg_z_vec3("PointLoad");
-    assert_direction_is_dimensionless_neg_z_vec3("Gravity");
+fn load_direction_params_are_direction() {
+    assert_direction_is_a_neg_z_direction("PointLoad");
+    assert_direction_is_a_neg_z_direction("Gravity");
+}
+
+/// The user-visible fix hint, hard-coded on purpose: this file is a DRIFT
+/// PIN, so reading `DIRECTION_MIGRATION_HINT` here would make it a tautology.
+const DIRECTION_HINT: &str = "write dir(x, y, z)";
+
+/// The Error diagnostics of `let`-lines compiled inside one structure that
+/// also owns a `body` to load.
+fn load_errors(lets: &str, module: &str) -> Vec<Diagnostic> {
+    let source = format!(
+        "structure def LoadDirectionFixture {{\n    let body = box(1m, 0.1m, 0.1m)\n    {lets}\n}}\n"
+    );
+    let parsed = parse_with_stdlib(
+        &source,
+        ModulePath::from_dotted(module).expect("valid dotted path"),
+    );
+    assert!(
+        parsed.errors.is_empty(),
+        "{lets}: should parse without errors: {:?}",
+        parsed.errors
+    );
+    compile_with_stdlib(&parsed)
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect()
+}
+
+/// C3 / B6: a vector at a load direction is a static mismatch, whatever its
+/// length (a non-unit and a zero vector alike), carrying the `dir(...)` hint.
+#[test]
+fn a_vector_at_a_load_direction_is_one_mismatch_with_the_dir_hint() {
+    for lets in [
+        r#"let p = PointLoad(point: vertex(body, "tip"), force: 100N, direction: vec3(0.0, 0.0, -2.0))"#,
+        "let g = Gravity(direction: vec3(0, 0, 0))",
+    ] {
+        let errors = load_errors(lets, "test.load_direction_vector");
+        let [diagnostic] = errors.as_slice() else {
+            panic!("{lets}: expected exactly one Error, got {errors:?}");
+        };
+        assert_eq!(
+            diagnostic.code,
+            Some(DiagnosticCode::ArgTypeMismatch),
+            "{lets}: {diagnostic:?}"
+        );
+        for named in ["'direction'", "Direction"] {
+            assert!(
+                diagnostic.message.contains(named),
+                "{lets}: the mismatch must name {named}: {diagnostic:?}"
+            );
+        }
+        assert!(
+            diagnostic.message.ends_with(DIRECTION_HINT),
+            "{lets}: a Vector3 direction must carry the dir(...) fix hint: {:?}",
+            diagnostic.message
+        );
+    }
+}
+
+#[test]
+fn direction_typed_load_directions_check_clean() {
+    for lets in [
+        r#"let p = PointLoad(point: vertex(body, "tip"), force: 100N, direction: dir(0, 0, -1))"#,
+        "let g = Gravity(direction: dir(0, -1, 0))",
+        r#"let p = PointLoad(point: vertex(body, "tip"))"#,
+        "let g = Gravity()",
+    ] {
+        let errors = load_errors(lets, "test.load_direction_clean");
+        assert!(
+            errors.is_empty(),
+            "{lets:?} must check clean, got {errors:?}"
+        );
+    }
 }

@@ -56,6 +56,11 @@ pub(crate) fn pinned_support(target: Value) -> Value {
     structure("PinnedSupport", vec![("target", target)])
 }
 
+/// The unit −Z `Direction`, every load fixture's default.
+pub(crate) fn down() -> Value {
+    reify_test_support::values::direction_val(0.0, 0.0, -1.0)
+}
+
 /// A `PointLoad` carrying every field the load decoder reads.
 pub(crate) fn point_load(force: Value, direction: Value) -> Value {
     structure(
