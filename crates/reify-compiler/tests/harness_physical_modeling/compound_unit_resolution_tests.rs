@@ -11,8 +11,11 @@
 
 use crate::common;
 
-use reify_core::{DimensionVector, Severity};
-use reify_test_support::{compile_source_with_stdlib, errors_only};
+use reify_core::{DiagnosticCode, DimensionVector, Severity};
+use reify_test_support::{
+    assert_error_code_absent, assert_error_code_present, compile_source_with_stdlib,
+    diags_with_code, errors_only,
+};
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
@@ -157,49 +160,80 @@ fn compound_mm_pow2_is_area_zero() {
     assert_eq!(dim, DimensionVector::AREA, "0mm^2 dimension should be AREA");
 }
 
-// ─── ERROR: unknown unit in compound → Severity::Error naming the offender ───
+// ─── ERROR: each compound-unit failure carries its own DiagnosticCode ────────
 
-/// `5kgg/m` with unknown unit `kgg` → Error diagnostic naming "kgg".
+/// The Error diagnostics in `source`'s compiled module that carry `code`.
+fn error_messages_with_code(source: &str, code: DiagnosticCode) -> Vec<String> {
+    let module = compile_source_with_stdlib(source);
+    diags_with_code(&module.diagnostics, code)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+/// `5kgg/m` with unknown unit `kgg` → an Error coded `UnknownUnit` whose
+/// message names "kgg".
 #[test]
 fn compound_unknown_unit_kgg_emits_error_naming_kgg() {
-    let source = "structure def S { param x : Length = 5kgg/m }";
-    let module = compile_source_with_stdlib(source);
-    let errors: Vec<_> = module
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect();
-    assert!(
-        !errors.is_empty(),
-        "expected an Error diagnostic for unknown unit 'kgg', got none"
+    let coded = error_messages_with_code(
+        "structure def S { param x : Length = 5kgg/m }",
+        DiagnosticCode::UnknownUnit,
     );
-    let names_kgg = errors.iter().any(|d| d.message.contains("kgg"));
     assert!(
-        names_kgg,
-        "expected an Error naming 'kgg'; got: {:?}",
-        errors.iter().map(|d| &d.message).collect::<Vec<_>>()
+        coded.iter().any(|m| m.contains("kgg")),
+        "expected an UnknownUnit-coded Error naming 'kgg'; coded errors: {coded:?}"
     );
 }
 
-/// `5degC/m` with affine unit `degC` in compound → Error diagnostic naming "degC".
+/// `5degC/m` with affine unit `degC` in compound → an Error coded
+/// `AffineUnitInCompound` whose message names "degC".
 #[test]
 fn compound_affine_unit_degc_emits_error_naming_degc() {
-    let source = "structure def S { param x : Length = 5degC/m }";
-    let module = compile_source_with_stdlib(source);
-    let errors: Vec<_> = module
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect();
-    assert!(
-        !errors.is_empty(),
-        "expected an Error diagnostic for affine unit 'degC' in compound, got none"
+    let coded = error_messages_with_code(
+        "structure def S { param x : Length = 5degC/m }",
+        DiagnosticCode::AffineUnitInCompound,
     );
-    let names_degc = errors.iter().any(|d| d.message.contains("degC"));
     assert!(
-        names_degc,
-        "expected an Error naming 'degC'; got: {:?}",
-        errors.iter().map(|d| &d.message).collect::<Vec<_>>()
+        coded.iter().any(|m| m.contains("degC")),
+        "expected an AffineUnitInCompound-coded Error naming 'degC'; coded errors: {coded:?}"
+    );
+}
+
+/// `5mm^200` is a contiguous unit literal, so its out-of-range exponent is
+/// coded `UnitExponentOutOfRange` and never the value-level `^`'s
+/// `ExponentOutOfRange`.
+#[test]
+fn compound_unit_exponent_out_of_range_is_coded() {
+    let module = compile_source_with_stdlib("structure def S { let v = 5mm^200 }");
+    assert_error_code_present(
+        &module.diagnostics,
+        DiagnosticCode::UnitExponentOutOfRange,
+        "5mm^200 unit literal",
+    );
+    assert_error_code_absent(
+        &module.diagnostics,
+        DiagnosticCode::ExponentOutOfRange,
+        "5mm^200 unit literal",
+    );
+}
+
+/// `1m^1/127*m^1/126*m^1/125` folds to a length exponent that overflows, so
+/// the unit literal is coded `UnitDimensionOverflow` and never the value-level
+/// `DimensionExponentOverflow`.
+#[test]
+fn compound_unit_dimension_overflow_is_coded() {
+    let module =
+        compile_source_with_stdlib("structure def S { let v = 1m^1/127*m^1/126*m^1/125 }");
+    assert_error_code_present(
+        &module.diagnostics,
+        DiagnosticCode::UnitDimensionOverflow,
+        "1m^1/127*m^1/126*m^1/125 unit literal",
+    );
+    assert_error_code_absent(
+        &module.diagnostics,
+        DiagnosticCode::DimensionExponentOverflow,
+        "1m^1/127*m^1/126*m^1/125 unit literal",
     );
 }
 
