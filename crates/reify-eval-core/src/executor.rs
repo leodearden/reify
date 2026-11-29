@@ -1034,10 +1034,12 @@ impl Executor {
     /// member it awaited, if any. A record applies if it frames the
     /// lookup's node, a view at the node's path supposing what the trials
     /// supposed opens, and each member, answered there in turn, did not
-    /// depend on the substitution and has the content recorded; the check
-    /// stops at the first that differs. The result after a record that
-    /// applies is the node's answer; nothing filed there, or no record
-    /// that applies, is a miss.
+    /// depend on the substitution and has the content recorded, a
+    /// declaration member being compared at once with the declaration the
+    /// lookup's own snapshot holds for its node; the check stops at the
+    /// first that differs. The result after a record that applies is the
+    /// node's answer; nothing filed there, or no record that applies, is a
+    /// miss.
     fn step_check(&mut self, key: NodeKey, mut answered: Option<Answers>) {
         loop {
             let lookup = self
@@ -1076,10 +1078,24 @@ impl Executor {
                     }
                 }
                 CheckStep::Member(record, member, view) => {
-                    let read = record.members()[member].0.read_from(key.path, &mut self.paths);
+                    let (recorded, content) = &record.members()[member];
+                    let read = recorded.read_from(key.path, &mut self.paths);
                     let place = match read {
                         Some(Read::Input(input)) => Target::Input(input),
                         Some(Read::Node(path)) => Target::Node(path),
+                        Some(Read::Declaration(path)) => {
+                            let declaration = if path == key.path {
+                                Some(&**lookup.declaration())
+                            } else {
+                                self.indexes.of(key.state).declaration(path)
+                            };
+                            if declaration.map(Content::of_declaration) == Some(*content) {
+                                lookup.member_held();
+                            } else {
+                                self.next_record(key);
+                            }
+                            continue;
+                        }
                         None => {
                             self.next_record(key);
                             continue;

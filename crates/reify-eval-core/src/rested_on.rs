@@ -5,14 +5,18 @@
 //! snapshot input such a reader read. A declaration read counts: a path's
 //! declaration is read from its parent's answer, and a passed-along
 //! binding reads the declaration of each declarer it walks through, which
-//! that declarer's parent's answer holds.
+//! that declarer's parent's answer holds. Where the declarer is the opener
+//! or above it, the step from its parent to it is the opener's own path
+//! step, which no member pins, so its declaration is itself a member.
 //!
 //! A node member is named from the opener: steps up to the nearest place
-//! above both, then steps down, so a record applies at another place. An
-//! input is named by its key, which the member its reader's declaration
-//! came from pins. The record's frame pins what members do not: the
-//! opener's own declaration, the limit settings, and how far from the
-//! opener the nodes that depended lie.
+//! above both, then steps down, so a record applies at another place. A
+//! declaration member is named by the steps up from the opener to its
+//! node. An input is named by its key, which the member its reader's
+//! declaration came from pins, or that declaration where it is itself a
+//! member. The record's frame pins what members do not: the opener's own
+//! declaration, the limit settings, and how far from the opener the nodes
+//! that depended lie.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,10 +31,12 @@ use crate::reference::Ref;
 use crate::step::Step;
 use crate::substitution::Substitution;
 
-/// A place a reader read: a node of its state, or a snapshot input.
+/// A place a reader read: a node of its state, the declaration of a node
+/// of its state, or a snapshot input.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Read {
     Node(PathId),
+    Declaration(PathId),
     Input(InputKey),
 }
 
@@ -42,6 +48,10 @@ pub(crate) enum Member {
         up: usize,
         down: Vec<Step>,
     },
+    /// The declaration of the node `up` steps above the opener.
+    Declaration {
+        up: usize,
+    },
     Input(InputKey),
 }
 
@@ -50,16 +60,18 @@ impl Member {
     /// inverse of `named`; none where there are fewer than `up` steps
     /// above it.
     pub fn read_from(&self, opener: PathId, paths: &mut PathTable) -> Option<Read> {
-        let (up, down) = match self {
-            Member::Input(key) => return Some(Read::Input(key.clone())),
-            Member::Node { up, down } => (*up, down),
+        let above = |up: usize, paths: &PathTable| {
+            (0..up).try_fold(opener, |at, _| Some(paths.parent(at)?.0))
         };
-        let mut at = opener;
-        for _ in 0..up {
-            at = paths.parent(at)?.0;
+        match self {
+            Member::Input(key) => Some(Read::Input(key.clone())),
+            Member::Declaration { up } => above(*up, paths).map(Read::Declaration),
+            Member::Node { up, down } => {
+                let at = above(*up, paths)?;
+                let node = down.iter().fold(at, |at, step| paths.child(at, step));
+                Some(Read::Node(node))
+            }
         }
-        let node = down.iter().fold(at, |at, step| paths.child(at, step));
-        Some(Read::Node(node))
     }
 
     fn encode(&self, encoder: &mut Encoder) {
@@ -69,6 +81,9 @@ impl Member {
                     .tag("member.node")
                     .number(*up as u64)
                     .sequence(down.iter(), |encoder, step| step.encode(encoder));
+            }
+            Member::Declaration { up } => {
+                encoder.tag("member.declaration").number(*up as u64);
             }
             Member::Input(key) => {
                 encoder.tag("member.input");
@@ -323,10 +338,15 @@ impl<N: Ord + Copy> Recording<N> {
 }
 
 /// `read` named from the opener at `opener`; none for a node under
-/// another root.
+/// another root, or for the declaration of a node that is neither the
+/// opener nor above it.
 fn named(read: Read, opener: PathId, paths: &PathTable) -> Option<Member> {
     let node = match read {
         Read::Input(key) => return Some(Member::Input(key)),
+        Read::Declaration(node) => {
+            let up = paths.steps_up(opener, node)?;
+            return Some(Member::Declaration { up });
+        }
         Read::Node(node) => node,
     };
     let (mut above, mut below) = (opener, node);

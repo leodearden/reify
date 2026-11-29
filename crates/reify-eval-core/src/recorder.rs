@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::content::Content;
 use crate::failure::Failure;
-use crate::index::{Entry, Indexes, NodeKey, StateId};
+use crate::index::{Entry, Index, Indexes, NodeKey, StateId};
 use crate::input::InputKey;
 use crate::outcome::Outcome;
 use crate::path_table::{PathId, PathTable};
@@ -34,7 +34,9 @@ fn of<'a>(
 
 /// Notes what the lookup or body at `reader` read, as `answers` give it:
 /// each item that did not depend, and the declaration of each declarer a
-/// passed binding was read through, which its parent's answer holds.
+/// passed binding was read through, which its parent's answer holds; a
+/// declarer that is the opener or above it has its declaration noted too,
+/// since its step from its parent is the opener's own path step.
 pub(crate) fn reads(
     reader: NodeKey,
     answers: &Answers,
@@ -58,7 +60,10 @@ pub(crate) fn reads(
                     recording.note_unpinned(reader);
                 }
                 None => recording.note_unpinned(reader),
-                Some(parent) => note_answer(recording, reader, parent, index.entry(parent)),
+                Some(parent) => {
+                    note_answer(recording, reader, parent, index.entry(parent));
+                    note_declaration_on_path(recording, reader, *declarer, index, paths);
+                }
             }
         }
         if let (Some(read), false) = (item.read, item.depended) {
@@ -78,6 +83,28 @@ fn note_answer(
     if let Some(entry) = entry.filter(|entry| !entry.depended) {
         recording.note(reader, Read::Node(path), entry.content);
     }
+}
+
+/// Notes that the reader at `reader` read the declaration of the declarer
+/// at `declarer`, where it is the opener of `index`'s view or above it.
+fn note_declaration_on_path(
+    recording: &mut Recording<NodeKey>,
+    reader: NodeKey,
+    declarer: PathId,
+    index: &Index,
+    paths: &PathTable,
+) {
+    let Some(opener) = index.opener() else {
+        return;
+    };
+    if paths.steps_up(opener, declarer).is_none() {
+        return;
+    }
+    let declaration = index
+        .declaration(declarer)
+        .expect("a declarer a passed binding was read through has its declaration filed");
+    let content = Content::of_declaration(declaration);
+    recording.note(reader, Read::Declaration(declarer), content);
 }
 
 /// Notes the declaration read that works out the path at `key`: a root's

@@ -75,6 +75,17 @@ impl PathTable {
         self.depths[id.0]
     }
 
+    /// How many steps `upper` is above `lower`, 0 where they are one path;
+    /// none where `upper` is neither `lower` nor above it.
+    pub fn steps_up(&self, lower: PathId, upper: PathId) -> Option<usize> {
+        let (mut at, mut up) = (lower, 0);
+        while self.depth(at) > self.depth(upper) {
+            at = self.parent(at)?.0;
+            up += 1;
+        }
+        (at == upper).then_some(up)
+    }
+
     pub fn path(&self, id: PathId) -> Path {
         let mut steps = Vec::new();
         let mut at = id;
