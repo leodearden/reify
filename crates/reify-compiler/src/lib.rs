@@ -885,7 +885,7 @@ pub fn compile_with_stdlib_with_config(
 /// built as the full compile builds it, and its structure and trait names are
 /// those the entities phase resolves against.
 #[doc(hidden)]
-// G-allow: reify-eval-source's ModuleContext::new calls this, for the instance kind (ε₁, #10644) and the session layer (#10551); the corpus runner exercises it until then
+// G-allow: reify-eval-source's ModuleContext::new calls this, reached in production from the session layer (#10551); the corpus runner exercises it until then
 pub fn module_trait_contracts(
     parsed: &reify_ast::ParsedModule,
     prelude: &PreludeContext,
