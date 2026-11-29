@@ -631,6 +631,63 @@ fn rests_on_check_that_waits_on_a_running_reader_misses_instead_of_cycling() {
         let values: Vec<i64> = answers.into_iter().map(toy::value_of::<i64>).collect();
         assert_eq!(values, vec![4, 4], "{order:?}: no cycle");
     }
+
+    let (solve, y) = (toy::member("solve"), toy::member("y"));
+    let paths = [&solve, &y, &c];
+    let mut core = with_rested_on_kinds().build();
+    let snapshot = core.snapshot(reads_the_solve(false));
+    let answers = rendered(run_to_rest(&mut core, &snapshot, &paths));
+    assert_eq!(
+        answers,
+        fresh(with_rested_on_kinds, &reads_the_solve(false), &paths)
+    );
+    let runs = core.counters().body_runs(Solve::ID);
+
+    let snapshot = core.snapshot(reads_the_solve(true));
+    let answers = rendered(run_to_rest(&mut core, &snapshot, &paths));
+    assert_eq!(
+        answers,
+        fresh(with_rested_on_kinds, &reads_the_solve(true), &paths),
+        "the check's member c comes to read the lookup's own path through y"
+    );
+    assert_eq!(
+        core.counters().body_runs(Solve::ID) - runs,
+        1,
+        "the check misses and the body runs: the cycle answered is the body's own, not the check's"
+    );
+}
+
+/// As `reads_its_reader`, with c = if the input "flag" then y else 5,
+/// where y reads the solve's answer but is not one of its unknowns: with
+/// the flag set, a check of the stored solve waits on the lookup itself,
+/// and the solve's body then meets a real cycle through y.
+fn reads_the_solve(flag: bool) -> Vec<(InputKey, Input)> {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["x"], &[&["k"]])),
+            ("x", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("y", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            (
+                "c",
+                choose(toy::input("flag"), toy::sibling(&["y"]), toy::constant(5)),
+            ),
+            (
+                "k",
+                toy::cell_over([
+                    toy::sibling(&["x"]),
+                    toy::sibling(&["c"]),
+                    toy::constant(-8),
+                ]),
+            ),
+        ]),
+    );
+    vec![
+        members,
+        root,
+        toy::named("flag", flag),
+        toy::named("problem", ints(1..=8, 1)),
+    ]
 }
 
 /// Cell n over the input "n0", z = if the input "g" then 5 else n + 1, and
