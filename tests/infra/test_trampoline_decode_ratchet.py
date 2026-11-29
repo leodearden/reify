@@ -54,6 +54,9 @@ COMPUTE_TARGETS = "crates/reify-eval/src/compute_targets/"
 STDLIB_INPUTS = COMPUTE_TARGETS + "stdlib_inputs/"
 MODAL_OPS = "crates/reify-eval/src/modal_ops.rs"
 SHELL_EXTRACT = "crates/reify-eval/src/shell_extract_compute.rs"
+SHELL_EXTRACT_DIR = "crates/reify-eval/src/shell_extract_compute/"
+SHELL_EXTRACT_CHILDREN = SHELL_EXTRACT_DIR + "**/*.rs"
+SHELL_EXTRACT_PHASE_DIAGNOSTICS = SHELL_EXTRACT_DIR + "phase_diagnostics.rs"
 STDLIB_INPUTS_CONSUMERS = tuple(
     COMPUTE_TARGETS + name for name in
     ("elastic_static.rs", "buckling.rs", "as_printed_material.rs", "as_printed_material_r0.rs")
@@ -199,7 +202,7 @@ def rows(root):
         rcr.Row(row_id="inline-failed-shell-extract",
                 construct=INLINE_FAILED,
                 view=rcr.View.CODE,
-                paths=(SHELL_EXTRACT,),
+                paths=(SHELL_EXTRACT, SHELL_EXTRACT_CHILDREN),
                 baseline=1, target=1, lowered_by="λ #8706"),
     )
 
@@ -261,7 +264,8 @@ def sample_file(row_id):
 
 def write_clean_twin(root):
     """Every row's scope, holding exactly `baseline` samples per row."""
-    for rel in ((PRODUCER, GUI_FILE, MASS_PROPERTIES_OWNER, EVAL_TRAMPOLINE, SHELL_EXTRACT)
+    for rel in ((PRODUCER, GUI_FILE, MASS_PROPERTIES_OWNER, EVAL_TRAMPOLINE, SHELL_EXTRACT,
+                 SHELL_EXTRACT_PHASE_DIAGNOSTICS)
                 + CTOR_EQUIVALENT_PLACEHOLDERS + STDLIB_INPUTS_CONSUMERS):
         write_file(root, rel, rust_fn())
     for row in rows(root):
@@ -580,7 +584,9 @@ COUNTED = {
     "inline-failed": INLINE_FAILED_COUNTED + (
         (1, Case(rust_fn(FAILED_CONSTRUCTION), rel=STDLIB_INPUTS_CONSUMERS[1])),
     ),
-    "inline-failed-shell-extract": INLINE_FAILED_COUNTED,
+    "inline-failed-shell-extract": INLINE_FAILED_COUNTED + (
+        (1, Case(rust_fn(FAILED_CONSTRUCTION), rel=SHELL_EXTRACT_PHASE_DIAGNOSTICS)),
+    ),
 }
 
 
