@@ -2,6 +2,7 @@
 //! are built under: docs/prds/instances-on-the-core.md section 5.1.
 
 mod adapter;
+mod cell;
 mod cell_result;
 mod content;
 mod core_seam;

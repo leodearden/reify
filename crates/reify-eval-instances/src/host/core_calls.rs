@@ -17,6 +17,7 @@ use reify_eval_core::{
     Snapshot,
 };
 
+use crate::cell::CellKind;
 use crate::definition_table::DefinitionTableKind;
 use crate::failure::InstanceFailure;
 use crate::host::answer::{self, AnswerFailure, HostAnswer};
@@ -31,7 +32,8 @@ pub(crate) struct OnCore {
 impl OnCore {
     pub(crate) fn new() -> Self {
         let builder = Builder::new()
-            .kind::<DefinitionTableKind>()
+            .kind::<CellKind>()
+            .and_then(Builder::kind::<DefinitionTableKind>)
             .and_then(Builder::kind::<InstanceKind>)
             .and_then(Builder::kind::<MemberTableKind>)
             .and_then(Builder::kind::<UnsuppliedKind>);

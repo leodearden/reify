@@ -59,11 +59,16 @@ pub(crate) fn census(tree: &CompiledExpr) -> Option<Unbuilt> {
     }
 }
 
+/// A read is the reader's to answer, whatever its type: a read of a
+/// geometry member no kind supplies is blocked (scenario G1).
 fn unbuilt_form(node: &CompiledExpr) -> Option<Unbuilt> {
-    if matches!(
-        node.result_type,
-        Type::Geometry | Type::Feature | Type::Selector(_)
-    ) {
+    let read = matches!(node.kind, CompiledExprKind::ValueRef(_));
+    if !read
+        && matches!(
+            node.result_type,
+            Type::Geometry | Type::Feature | Type::Selector(_)
+        )
+    {
         return Some(Unbuilt::SelectorOrGeometry);
     }
     match &node.kind {

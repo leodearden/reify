@@ -7,9 +7,11 @@
 //! of this crate reads a guard (PRD 5.2). Otherwise the name's last
 //! declaration decides, which is the definition's own where it re-declares
 //! an inherited member, and its row of the table of member kinds gives the
-//! kind that evaluates it; an empty row answers no-kind-supplied. A member
-//! with no name gets no child here: its steps belong to the kind that
-//! evaluates it. A root also declares `defs`, the definition table.
+//! kind that evaluates it; an empty row answers no-kind-supplied. A cell
+//! is declared with its own unit, keyed by the instance's definition, or
+//! with none. A member with no name gets no child here: its steps belong to
+//! the kind that evaluates it. A root also declares `defs`, the definition
+//! table.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, Kind, KindId, Produced, Ref, Step};
@@ -17,11 +19,12 @@ use reify_eval_source::{DeclaredType, Member, MemberTable};
 
 use crate::content::content_of;
 use crate::core_seam;
-use crate::declarations::{self, AT_ROOT, AtRoot, MEMBER_KINDS, TABLE};
+use crate::declarations::{self, AT_ROOT, AtRoot, CellSource, DEFINITION, MEMBER_KINDS, TABLE};
 use crate::failure::InstanceFailure;
 use crate::kind_ids;
 use crate::member_kinds::MemberKinds;
 use crate::step_map;
+use crate::unit_key;
 
 pub(crate) struct InstanceKind;
 
@@ -47,6 +50,8 @@ enum Evaluation {
         kind: KindId,
         definition: Option<DefinitionName>,
     },
+    /// By the cell kind, from `source`.
+    Cell(CellSource),
     /// By no kind: the member answers this failure.
     Failure(InstanceFailure),
 }
@@ -54,7 +59,7 @@ enum Evaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -93,6 +98,7 @@ impl DeclaredMember {
             Evaluation::Kind { kind, definition } => {
                 declarations::member(*kind, definition.as_ref(), at_root)
             }
+            Evaluation::Cell(source) => declarations::cell(source),
             Evaluation::Failure(failure) => declarations::unsupplied(failure),
         }
     }
@@ -106,9 +112,10 @@ async fn instance(cx: &Cx) -> Result<PresentInstance, Produced<PresentInstance>>
         .is_some();
     let table = core_seam::need::<MemberTable, _>(cx, &Ref::binding(TABLE)).await?;
     let member_kinds = core_seam::need::<MemberKinds, _>(cx, &Ref::binding(MEMBER_KINDS)).await?;
+    let definition = core_seam::need::<DefinitionName, _>(cx, &Ref::binding(DEFINITION)).await?;
     Ok(PresentInstance {
         at_root,
-        members: declared_members(&table, &member_kinds),
+        members: declared_members(&table, &member_kinds, &definition),
     })
 }
 
@@ -119,15 +126,19 @@ struct Written<'t> {
     declarations: Vec<(&'t Member, bool)>,
 }
 
-/// One member per name `table` declares, in the order of each name's first
-/// declaration.
-fn declared_members(table: &MemberTable, member_kinds: &MemberKinds) -> Vec<DeclaredMember> {
+/// One member per name `table`, the member table of `definition`,
+/// declares, in the order of each name's first declaration.
+fn declared_members(
+    table: &MemberTable,
+    member_kinds: &MemberKinds,
+    definition: &DefinitionName,
+) -> Vec<DeclaredMember> {
     let mut written = Vec::new();
     collect_written(table, false, &mut written);
     written
         .into_iter()
         .map(|written| DeclaredMember {
-            evaluated_by: evaluation(&written.declarations, member_kinds),
+            evaluated_by: evaluation(&written.declarations, member_kinds, definition),
             name: written.name,
         })
         .collect()
@@ -153,9 +164,14 @@ fn collect_written<'t>(table: &'t MemberTable, in_branch: bool, written: &mut Ve
     }
 }
 
-/// How a name with `declarations` is evaluated. A sub whose definition did
-/// not resolve has no table to make an instance of, so no kind evaluates it.
-fn evaluation(declarations: &[(&Member, bool)], member_kinds: &MemberKinds) -> Evaluation {
+/// How a name with `declarations` in `definition` is evaluated. A sub whose
+/// definition did not resolve has no table to make an instance of, so no
+/// kind evaluates it.
+fn evaluation(
+    declarations: &[(&Member, bool)],
+    member_kinds: &MemberKinds,
+    definition: &DefinitionName,
+) -> Evaluation {
     if let Some((guarded, _)) = declarations.iter().find(|(_, under_guard)| *under_guard) {
         return no_kind_supplied(guarded, true);
     }
@@ -165,6 +181,9 @@ fn evaluation(declarations: &[(&Member, bool)], member_kinds: &MemberKinds) -> E
     let Some(kind) = member_kinds.recipe(deciding.kind) else {
         return no_kind_supplied(deciding, false);
     };
+    if kind == kind_ids::CELL {
+        return Evaluation::Cell(cell_source(deciding, definition));
+    }
     let definition = match &deciding.declared_type {
         DeclaredType::Definition(definition) => Some(definition.clone()),
         DeclaredType::None | DeclaredType::Value(_) | DeclaredType::Written(_) => None,
@@ -173,6 +192,16 @@ fn evaluation(declarations: &[(&Member, bool)], member_kinds: &MemberKinds) -> E
         return no_kind_supplied(deciding, false);
     }
     Evaluation::Kind { kind, definition }
+}
+
+/// Where the value of the cell `member` of `definition` comes from.
+fn cell_source(member: &Member, definition: &DefinitionName) -> CellSource {
+    match member.unit {
+        Some(unit) => CellSource::Own {
+            unit: unit_key::of(definition, unit),
+        },
+        None => CellSource::Nothing,
+    }
 }
 
 fn no_kind_supplied(member: &Member, under_guard: bool) -> Evaluation {
@@ -203,7 +232,7 @@ mod tests {
         let a = definitions.get(&in_entry("A")).expect("SOURCE defines A");
         PresentInstance {
             at_root,
-            members: declared_members(&a.members, &MemberKinds::built()),
+            members: declared_members(&a.members, &MemberKinds::built(), &in_entry("A")),
         }
     }
 

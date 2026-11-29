@@ -2,10 +2,15 @@
 //! bindings, the snapshot inputs and places they name, and the marker a
 //! root's declaration alone binds. One function builds each input key, and
 //! nothing parses one back.
+//!
+//! An instance, a root or a sub, holds its definition as a constant. A cell
+//! binds its unit and the instance its unit's names are read through, or,
+//! with no unit, the root marker passed from its instance.
 
 use reify_core::DefinitionName;
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref};
 
+use crate::content::content_of;
 use crate::failure::InstanceFailure;
 use crate::kind_ids;
 use crate::step_map;
@@ -27,6 +32,10 @@ pub(crate) const INSTANCE: &str = "instance";
 /// The instance that wrote a sub's arguments, which a unit's `self` names
 /// in braces.
 pub(crate) const WRITER: &str = "writer";
+/// The unit of source a cell evaluates.
+pub(crate) const UNIT: &str = "unit";
+/// The definition an instance is of.
+pub(crate) const DEFINITION: &str = "definition";
 
 pub(crate) fn member_kinds_key() -> InputKey {
     InputKey::named("instances.member-kinds")
@@ -58,6 +67,33 @@ pub(crate) fn root_instance(definition: &DefinitionName) -> Declaration {
         .bind(TABLE, Binding::Input(member_table_key(definition)))
         .bind(MEMBER_KINDS, Binding::Input(member_kinds_key()))
         .bind(AT_ROOT, Binding::Input(at_root_key()))
+        .bind(DEFINITION, definition_constant(definition))
+}
+
+/// The definition an instance is of, as a constant its declaration holds.
+fn definition_constant(definition: &DefinitionName) -> Binding {
+    Binding::Constant(Input::of(definition.clone(), content_of(definition)))
+}
+
+/// Where a cell's value comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CellSource {
+    /// The unit at `unit`, read at its own instance.
+    Own { unit: InputKey },
+    /// No unit: no value is given.
+    Nothing,
+}
+
+/// A cell, declared by its instance. With a unit, it reads the unit and
+/// its names through its instance; with none, it reads the root marker.
+pub(crate) fn cell(source: &CellSource) -> Declaration {
+    let declaration = Declaration::new(kind_ids::CELL);
+    match source {
+        CellSource::Own { unit } => declaration
+            .bind(UNIT, Binding::Input(unit.clone()))
+            .bind(INSTANCE, Binding::Declarer(Vec::new())),
+        CellSource::Nothing => declaration.bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT))),
+    }
 }
 
 /// The definition table a root declares at `defs`.
@@ -102,5 +138,7 @@ pub(crate) fn member(
     } else {
         Binding::Passed(Ref::binding(DEFS).step(step_map::definition(definition)))
     };
-    declaration.bind(TABLE, table)
+    declaration
+        .bind(TABLE, table)
+        .bind(DEFINITION, definition_constant(definition))
 }
