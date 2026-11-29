@@ -40,6 +40,7 @@ pub mod persistent;
 pub mod product_tree;
 pub mod provenance;
 pub mod ranked;
+pub mod realized_query;
 pub mod resolution_profile;
 pub mod ri_literal;
 pub mod sampled;

@@ -814,6 +814,16 @@ mod format_undef_cause_tests {
         assert_eq!(format_undef_cause(&cause), "explicit undef");
     }
 
+    /// AwaitingRealization: a realization-dependent member read with no
+    /// realized world renders as "awaiting realization".
+    #[test]
+    fn awaiting_realization_renders_awaiting_realization() {
+        assert_eq!(
+            format_undef_cause(&UndefCause::AwaitingRealization),
+            "awaiting realization"
+        );
+    }
+
     /// OpContractFailed (γ forward-compat): non-empty and contains "contract".
     #[test]
     fn op_contract_failed_is_nonempty_and_contains_contract() {
