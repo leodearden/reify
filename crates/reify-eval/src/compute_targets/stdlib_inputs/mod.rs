@@ -17,6 +17,7 @@ use crate::arg_acceptance::{
     accept_field_or_bare,
 };
 
+mod eigen_options;
 mod elastic_material;
 mod elastic_options;
 mod fdm;
