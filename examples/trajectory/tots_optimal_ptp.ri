@@ -1,6 +1,5 @@
 import std.si_units
 import std.trajectory
-import std.units
 
 // Time-Optimal Trajectory Shaping (TOTS) example  (task λ — 3872)
 //
@@ -34,7 +33,7 @@ import std.units
 // literal so JointLimit.max_force > 0 ctor constraint is always exercised.
 //
 // Verification: the reify-compiler examples_smoke gate
-// (`all_examples_parse_and_compile_with_stdlib`) auto-discovers this file and
+// (`all_examples_parse_and_compile_strict`) auto-discovers this file and
 // requires it to compile with ZERO Error-severity diagnostics.  The dedicated
 // regression test at
 //   crates/reify-compiler/tests/tots_optimal_ptp_example_tests.rs

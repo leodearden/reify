@@ -16,13 +16,14 @@
 //
 // This file is auto-covered by examples_smoke.rs (directory walk).
 
-// All types here come from the stdlib prelude with no inline redeclaration:
-// std.ports and its three submodules supply the port traits, ThreadSpec, and
-// the thread/fluid enums; a port frame is the built-in `Frame` datum.
-import std.ports
+// All types here come from the std imports below, with no inline
+// redeclaration: the three std.ports submodules supply the port traits,
+// ThreadSpec, and the thread/fluid enums; a port frame is the built-in
+// `Frame` datum.
+
+import std.ports.fluid
 import std.ports.mechanical
 import std.ports.thermal
-import std.ports.fluid
 import std.si_units
 import std.units
 
@@ -32,7 +33,6 @@ import std.units
 //   minor_diameter ≈ 0.0049175m  (6mm − 1mm·1.0825)
 //   pitch_diameter ≈ 0.0053505m  (6mm − 1mm·0.6495)
 //   tap_drill      == 0.005m     (6mm − 1mm)
-
 structure def ThreadAssembly {
     sub spec = ThreadSpec(
         system: ThreadSystem.ISO_Metric,

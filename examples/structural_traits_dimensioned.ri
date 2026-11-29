@@ -12,7 +12,6 @@
 import std.materials.mechanical
 import std.si_units
 import std.structural.physical
-import std.units
 
 // ── (1) Rigid : Physical ─────────────────────────────────────────────────────
 //

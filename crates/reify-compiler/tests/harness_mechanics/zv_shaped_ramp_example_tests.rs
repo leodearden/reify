@@ -26,7 +26,7 @@ use reify_core::Severity;
 /// (`ZVShaper`, `PiecewisePolynomialProfile`) in the source text.
 ///
 /// The template-presence and source-text assertions distinguish this test from
-/// `examples_smoke.rs::all_examples_parse_and_compile_with_stdlib`, which only
+/// `examples_smoke.rs::all_examples_parse_and_compile_strict`, which only
 /// checks compile-clean across all examples without inspecting the resulting
 /// template set or source content.
 ///

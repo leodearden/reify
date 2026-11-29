@@ -1,5 +1,10 @@
 module top_deck_split
 
+import std.io
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // Two-deck cat litter tray — TOP DECK, two-part split (v1, round 3, 2026-09-03).
 //
 // Joint (Leo, 2026-09-03): GLUE-ONLY. The 2.4mm walls cannot take M3 inserts
