@@ -405,6 +405,7 @@ fn with_copy(text: &str, written: &WrittenDefinition, copy: &str) -> Option<Stri
 fn scenario_c1() {
     let (sources, mut problems) = scenario_sources();
     let mut covered = 0usize;
+    let mut compared = 0usize;
     for entry in &sources {
         let text = entry_text(entry);
         let mut source_problems = Vec::new();
@@ -435,6 +436,7 @@ fn scenario_c1() {
                 .get(&DefinitionName::new(None, identifier(&copy)));
             match (original, copied) {
                 (Some(original), Some(copied)) => {
+                    compared += 1;
                     let differing: Vec<&str> = definition_differences(original, copied)
                         .into_iter()
                         .filter(|part| *part != "name")
@@ -455,10 +457,14 @@ fn scenario_c1() {
         }
         problems.extend(source_problems);
     }
-    println!("C1: {covered} sources covered of {}", sources.len());
+    println!(
+        "C1: {covered} sources covered of {}; {compared} definitions compared with their copies",
+        sources.len()
+    );
     assert_no_problems("C1", &problems);
     assert_eq!(covered, sources.len(), "C1 covers every source of its set");
     assert!(covered > 0, "C1 covers some source");
+    assert!(compared > 0, "C1 compares some definition with its copy");
 }
 
 /// Each unit of the entry file's definitions in `output`, with the
