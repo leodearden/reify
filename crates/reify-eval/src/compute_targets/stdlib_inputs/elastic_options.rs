@@ -1,8 +1,187 @@
+//! The `ElasticOptions` decoders, one per consuming read set (PRD C1 inv 5):
+//!
+//! - [`ElasticOptions`]: what `solver::elastic_static` reads, the
+//!   [`ShellRouteParams`], [`ExecutionParams`] and [`AdaptiveParams`];
+//! - [`ShellRouteParams`] alone: what the engine's shell-extract graph wiring
+//!   reads, so wiring and trampoline route the same way;
+//! - [`ShellExtractOptions`]: what `shell-extract::extract` reads.
+//!
+//! `max_iter`, `cg_tolerance`, `mesh_size`, `element_order`, `force_tet`,
+//! `require_hex_wedge` and `target_quantity_of_interest` are declared but read
+//! by no trampoline, so no decoder reads them: honoring them is PDROP's
+//! (#7080 for `max_iter` / `cg_tolerance`; #7074, #7075, #7457, #4746), and
+//! #7079 attaches its declaration of each read set here.
+//!
+//! Every declared field is read as declared, and none falls back to a value
+//! restated from the `.ri`: an absent non-`Option` field is `Missing`.
+//!
+//! Undef policy (ruling R5 B1; PRD `dimension-checked-readers.md` decision 2
+//! / row B6): every position, the options value included, is `Unresolved` on
+//! `Undef`, so a trampoline fails quietly through `into_failed`.
+
+use reify_ir::{StructureInstanceData, Value};
+
+use super::{
+    DecodeStdlibInput, InputDecodeError, optional_field, required_bool, required_count,
+    required_enum, required_field, required_positive_count, spellings_of,
+};
+use crate::arg_acceptance::{dimensionless_spec, length_spec};
+use crate::compute_targets::shell_solve::ShellForce;
+
+const STRUCTURE: &str = "ElasticOptions";
+
+/// The `.ri` spelling of each [`ShellForce`]: the one statement of that fact.
+const SHELL_FORCES: [(&str, ShellForce); 3] = [
+    ("Off", ShellForce::Off),
+    ("Auto", ShellForce::Auto),
+    ("On", ShellForce::On),
+];
+
+const SHELL_FORCE_NAMES: [&str; SHELL_FORCES.len()] = spellings_of(&SHELL_FORCES);
+
+/// The two params that pick the shell or tet route.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShellRouteParams {
+    pub(crate) shell_force: ShellForce,
+    /// The thickness/extent ratio below which `Auto` takes the shell route.
+    pub(crate) shell_threshold: f64,
+}
+
+impl DecodeStdlibInput for ShellRouteParams {
+    const STRUCTURE: &'static str = STRUCTURE;
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        Ok(ShellRouteParams {
+            shell_force: required_enum(
+                data,
+                STRUCTURE,
+                "shell_force",
+                &SHELL_FORCES,
+                &SHELL_FORCE_NAMES,
+            )?,
+            shell_threshold: shell_threshold(data)?,
+        })
+    }
+}
+
+/// The solver's execution mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ExecutionParams {
+    /// Single-threaded, fixed-order reductions for bit-stable results.
+    pub(crate) deterministic: bool,
+    /// `None` resolves to the host CPU count.
+    pub(crate) threads: Option<usize>,
+}
+
+impl DecodeStdlibInput for ExecutionParams {
+    const STRUCTURE: &'static str = STRUCTURE;
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        Ok(ExecutionParams {
+            deterministic: required_bool(data, STRUCTURE, "deterministic")?,
+            threads: thread_count(data)?,
+        })
+    }
+}
+
+/// The a-posteriori refinement gate and its budget knobs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AdaptiveParams {
+    pub(crate) adaptive: bool,
+    /// The relative energy-norm error target.
+    pub(crate) target_accuracy: f64,
+    pub(crate) max_refinement_iterations: usize,
+    pub(crate) max_dofs: usize,
+}
+
+impl DecodeStdlibInput for AdaptiveParams {
+    const STRUCTURE: &'static str = STRUCTURE;
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        let count = |key| required_count(data, STRUCTURE, key).map(|n| n as usize);
+        Ok(AdaptiveParams {
+            adaptive: required_bool(data, STRUCTURE, "adaptive")?,
+            target_accuracy: required_field(
+                data,
+                STRUCTURE,
+                "target_accuracy",
+                &dimensionless_spec(),
+            )?,
+            max_refinement_iterations: count("max_refinement_iterations")?,
+            max_dofs: count("max_dofs")?,
+        })
+    }
+}
+
+/// The `ElasticOptions` params `solver::elastic_static` reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ElasticOptions {
+    pub(crate) shell_route: ShellRouteParams,
+    pub(crate) execution: ExecutionParams,
+    pub(crate) adaptive: AdaptiveParams,
+}
+
+impl DecodeStdlibInput for ElasticOptions {
+    const STRUCTURE: &'static str = STRUCTURE;
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        Ok(ElasticOptions {
+            shell_route: ShellRouteParams::decode_fields(data)?,
+            execution: ExecutionParams::decode_fields(data)?,
+            adaptive: AdaptiveParams::decode_fields(data)?,
+        })
+    }
+}
+
+/// The `ElasticOptions` params `shell-extract::extract` reads, in SI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShellExtractOptions {
+    pub(crate) shell_threshold: f64,
+    /// The medial-surface voxel size in metres; `None` leaves it to the
+    /// extractor.
+    pub(crate) shell_voxel_size: Option<f64>,
+    pub(crate) shell_branch_prune_ratio: f64,
+}
+
+impl DecodeStdlibInput for ShellExtractOptions {
+    const STRUCTURE: &'static str = STRUCTURE;
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        Ok(ShellExtractOptions {
+            shell_threshold: shell_threshold(data)?,
+            shell_voxel_size: optional_field(data, STRUCTURE, "shell_voxel_size", &length_spec())?,
+            shell_branch_prune_ratio: required_field(
+                data,
+                STRUCTURE,
+                "shell_branch_prune_ratio",
+                &dimensionless_spec(),
+            )?,
+        })
+    }
+}
+
+/// `ElasticOptions.shell_threshold`, a dimensionless ratio.
+fn shell_threshold(data: &StructureInstanceData) -> Result<f64, InputDecodeError> {
+    required_field(data, STRUCTURE, "shell_threshold", &dimensionless_spec())
+}
+
+/// `ElasticOptions.threads : Option<Int>`: absent or `none` is `None`, and a
+/// count must be positive.
+fn thread_count(data: &StructureInstanceData) -> Result<Option<usize>, InputDecodeError> {
+    const KEY: &str = "threads";
+    match data.fields.get(KEY) {
+        None | Some(Value::Option(None)) => Ok(None),
+        Some(_) => required_positive_count(data, STRUCTURE, KEY).map(|n| Some(n as usize)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use reify_core::{DiagnosticCode, DimensionVector};
     use reify_ir::Value;
-    use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields, without_field};
+    use reify_test_support::stdlib_defaults::{
+        stdlib_default_instance, with_fields, without_field,
+    };
 
     use super::super::test_support::assert_one_coded_error;
     use super::super::{DecodeFailure, DecodeStdlibInput, InputDecodeError};
@@ -88,8 +267,10 @@ mod tests {
             ("Auto", ShellForce::Auto),
             ("On", ShellForce::On),
         ] {
-            let decoded =
-                ShellRouteParams::decode(&defaults_with("shell_force", Value::enum_unit("ShellForce", name)));
+            let decoded = ShellRouteParams::decode(&defaults_with(
+                "shell_force",
+                Value::enum_unit("ShellForce", name),
+            ));
             assert_eq!(decoded.map(|route| route.shell_force), Ok(force), "{name}");
         }
     }
@@ -153,9 +334,18 @@ mod tests {
     #[test]
     fn undef_options_and_an_undef_field_are_unresolved() {
         let unresolved = InputDecodeError::new(INPUT, None, DecodeFailure::Unresolved);
-        assert_eq!(ElasticOptions::decode(&Value::Undef).map(|_| ()), Err(unresolved.clone()));
-        assert_eq!(ShellRouteParams::decode(&Value::Undef).map(|_| ()), Err(unresolved.clone()));
-        assert_eq!(ShellExtractOptions::decode(&Value::Undef).map(|_| ()), Err(unresolved));
+        assert_eq!(
+            ElasticOptions::decode(&Value::Undef).map(|_| ()),
+            Err(unresolved.clone())
+        );
+        assert_eq!(
+            ShellRouteParams::decode(&Value::Undef).map(|_| ()),
+            Err(unresolved.clone())
+        );
+        assert_eq!(
+            ShellExtractOptions::decode(&Value::Undef).map(|_| ()),
+            Err(unresolved)
+        );
         assert_eq!(
             ElasticOptions::decode(&defaults_with("max_dofs", Value::Undef)).map(|_| ()),
             Err(at("max_dofs", DecodeFailure::Unresolved))
@@ -241,7 +431,10 @@ mod tests {
             Ok(Some(0.002))
         );
         assert_rejected_at(
-            ShellExtractOptions::decode(&defaults_with("shell_voxel_size", some(Value::Real(0.002)))),
+            ShellExtractOptions::decode(&defaults_with(
+                "shell_voxel_size",
+                some(Value::Real(0.002)),
+            )),
             "shell_voxel_size",
         );
     }
