@@ -7,8 +7,9 @@ use reify_ast::ParsedModule;
 
 use crate::compile_builder::ctx::CompilationCtx;
 use crate::compile_builder::pre_pass::DeclRefs;
+use crate::prelude_context::PreludeContext;
 use crate::type_resolution::LocalEnumShadowScope;
-use crate::{CompiledModule, PreludeContext};
+use crate::types::CompiledModule;
 
 /// A module's resolution context, with the module-local enum shadow installed
 /// for as long as the caller keeps `local_enum_shadow_scope`.

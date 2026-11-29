@@ -13,9 +13,8 @@ use reify_ir::{CompiledExpr, CompiledExprKind, CompiledFunction};
 
 use crate::module_context::{ModuleContext, ModuleSet};
 use crate::reference_table::{
-    InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable,
+    InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable, Roots,
 };
-use crate::unit::UnitFrame;
 
 /// The version of the built-in code a unit's operators and built-in
 /// functions run, folded into every unit's content. Bump it when what a
@@ -33,7 +32,7 @@ impl UnitContent {
 }
 
 /// The content of the unit whose compiled tree is `tree`, whose references
-/// are `references`, which stands at `frame` and whose text is `text`'s,
+/// are `references`, whose roots are `roots` and whose text is `text`'s,
 /// among `modules`. A function the tree reaches, calling it or through a
 /// function that does, is folded in once, in the order a depth-first walk in
 /// tree order first calls it; a call with no body here, a built-in's, is the
@@ -41,11 +40,11 @@ impl UnitContent {
 pub(crate) fn content<'p, 'm>(
     tree: &CompiledExpr,
     references: &ReferenceTable,
-    frame: &UnitFrame,
+    roots: &Roots<'_>,
     text: &'p ModuleContext<'m>,
     modules: &ModuleSet<'p, 'm>,
 ) -> UnitContent {
-    let own = InstanceReads::of_unit(references, frame, modules);
+    let own = InstanceReads::of_unit(references, roots, modules);
     let mut callees = Callees {
         modules,
         own: &own,
@@ -188,12 +187,12 @@ struct InstanceReads<'m> {
 }
 
 impl<'m> InstanceReads<'m> {
-    /// The reads of a unit standing at `frame`: each reference with no steps
+    /// The reads of a unit whose roots are `roots`: each reference with no steps
     /// that reads the value of the instance the unit is about, or in a sub's
     /// braces of the writer. Their ids are local to the unit already.
     fn of_unit(
         references: &ReferenceTable,
-        frame: &UnitFrame,
+        roots: &Roots<'_>,
         modules: &ModuleSet<'_, 'm>,
     ) -> Self {
         let reads = references
@@ -203,8 +202,8 @@ impl<'m> InstanceReads<'m> {
             })
             .filter_map(|reference| {
                 let definition = match &reference.root {
-                    ReferenceRoot::Instance => &frame.instance,
-                    ReferenceRoot::Writer => frame.writer.as_ref()?,
+                    ReferenceRoot::Instance => roots.instance,
+                    ReferenceRoot::Writer => roots.writer?,
                     ReferenceRoot::Binder(_) => return None,
                 };
                 Some((reference.id.clone(), template_of(definition, modules)))

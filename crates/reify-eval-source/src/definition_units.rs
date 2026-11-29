@@ -116,7 +116,7 @@ fn finished(
             )
         });
     Unit {
-        content: unit_content::content(&compiled.expr, &references, &frame, text, index.modules),
+        content: unit_content::content(&compiled.expr, &references, &roots, text, index.modules),
         references,
         tree: compiled.expr,
     }
