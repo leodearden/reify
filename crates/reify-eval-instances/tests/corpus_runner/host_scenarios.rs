@@ -4,8 +4,13 @@
 use std::path::Path;
 
 use reify_core::{DefinitionName, InstancePath, PathName};
-use reify_eval_instances::{AnswerFailure, Host, HostAnswer, InstanceFailure, MemberKinds};
+use reify_eval_instances::{
+    AnswerFailure, Host, HostAnswer, InstanceFailure, MemberKinds, Unbuilt,
+};
 use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
+
+use crate::expected_value;
+use crate::value_match::value_mismatch;
 
 /// The definition list of `source`, compiled as an entry file.
 fn compiled(source: &str) -> DefinitionList {
@@ -121,4 +126,146 @@ fn a_sub_of_no_definition_answers_no_kind_supplied() {
         host.answer(&loaded, &path("Block.p")),
         Ok(no_kind_supplied(MemberKind::Sub, false))
     );
+}
+
+/// The answers at `paths` of `source` loaded with a root at `root`, asked
+/// in order on a fresh host.
+fn answers(source: &str, root: &str, member_kinds: &MemberKinds, paths: &[&str]) -> Vec<HostAnswer> {
+    let definitions = compiled(source);
+    let mut host = Host::new();
+    let loaded = host.load(&definitions, member_kinds, &[in_entry(root)]);
+    paths
+        .iter()
+        .map(|at| {
+            host.answer(&loaded, &path(at))
+                .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
+        })
+        .collect()
+}
+
+/// Asserts `answer` is a value meeting `expected`, in the catalogue's
+/// notation.
+fn assert_value(at: &str, answer: &HostAnswer, expected: &str) {
+    let expected = expected_value::parse(expected).expect("a test expectation parses");
+    match answer {
+        HostAnswer::Value(value) => {
+            if let Some(mismatch) = value_mismatch(&expected, value) {
+                panic!("`{at}`: {mismatch}");
+            }
+        }
+        other => panic!("`{at}` answers a value, not {other:?}"),
+    }
+}
+
+fn failed(failure: AnswerFailure) -> HostAnswer {
+    HostAnswer::Failed(failure)
+}
+
+fn not_built(unbuilt: Unbuilt) -> HostAnswer {
+    HostAnswer::Failed(AnswerFailure::Instance(InstanceFailure::NotBuilt(unbuilt)))
+}
+
+/// A cell evaluates its own unit over the cells of its instance.
+#[test]
+fn cells_evaluate_over_their_own_instance() {
+    let paths = ["A.t", "A.u", "A.w"];
+    let answered = answers(
+        "structure def A { param t : Length = 2mm  let u = t * 3  let w = u + t }\n",
+        "A",
+        &MemberKinds::built(),
+        &paths,
+    );
+    for ((at, answer), expected) in paths.iter().zip(&answered).zip(["2 mm", "6 mm", "8 mm"]) {
+        assert_value(at, answer, expected);
+    }
+}
+
+/// A ring of `let`s fails `cycle` at every node on it, and a reader of the
+/// ring is blocked, whichever is asked first.
+#[test]
+fn a_ring_of_lets_is_a_cycle_and_its_readers_blocked() {
+    const RING: &str = "structure def R { let a = b * 2.0  let b = a * 2.0  let c = a + 1.0 }\n";
+    let in_order = answers(RING, "R", &MemberKinds::built(), &["R.a", "R.b", "R.c"]);
+    let reversed = answers(RING, "R", &MemberKinds::built(), &["R.c", "R.b", "R.a"]);
+    let expected = [
+        failed(AnswerFailure::Cycle),
+        failed(AnswerFailure::Cycle),
+        failed(AnswerFailure::Blocked),
+    ];
+    assert_eq!(in_order, expected);
+    assert_eq!(reversed, expected.into_iter().rev().collect::<Vec<_>>());
+}
+
+/// Scenario G1: a member of a kind nobody supplied is loud. The geometry
+/// member answers no-kind-supplied, its reader is blocked, and the
+/// instance's other members are answered.
+#[test]
+fn scenario_g1() {
+    const SOURCE: &str = "structure def Block { param w : Length = 10mm  \
+                          let body = box(w, w, w)  let vol = volume(body)  let half = w / 2 }\n";
+    let definitions = compiled(SOURCE);
+    let block = definitions.get(&in_entry("Block")).expect("SOURCE defines Block");
+    let kind_of = |name: &str| {
+        block
+            .members
+            .iter()
+            .find(|member| member.name.as_ref().map(PathName::as_str) == Some(name))
+            .map(|member| member.kind)
+    };
+    assert_eq!(kind_of("body"), Some(MemberKind::GeometryMember));
+    assert_eq!(kind_of("vol"), Some(MemberKind::Cell), "`vol` reads the geometry as a cell");
+
+    let answered = answers(
+        SOURCE,
+        "Block",
+        &MemberKinds::built(),
+        &["Block.body", "Block.vol", "Block.w", "Block.half", "Block"],
+    );
+    assert_eq!(answered[0], no_kind_supplied(MemberKind::GeometryMember, false));
+    assert_eq!(answered[1], failed(AnswerFailure::Blocked));
+    assert_value("Block.w", &answered[2], "10 mm");
+    assert_value("Block.half", &answered[3], "5 mm");
+    assert_eq!(answered[4], HostAnswer::Present);
+}
+
+/// A root's parameter with no default has no value given: undefined (a
+/// signal PRD 12.2 defers to η, built here at the host).
+#[test]
+fn a_root_parameter_with_no_default_is_undefined() {
+    let answered = answers(
+        "structure def Bolt { param d : Length }\n",
+        "Bolt",
+        &MemberKinds::built(),
+        &["Bolt.d"],
+    );
+    assert_eq!(answered, [HostAnswer::Value(reify_ir::Value::Undef)]);
+}
+
+/// A cell whose unit makes an instance answers no-kind-supplied, naming
+/// making an instance.
+#[test]
+fn a_cell_making_an_instance_is_not_built() {
+    let answered = answers(
+        "structure def Plate { param t : Length = 1mm }\n\
+         structure def A { let c = Plate() }\n",
+        "A",
+        &MemberKinds::built(),
+        &["A.c"],
+    );
+    assert_eq!(answered, [not_built(Unbuilt::MakingAnInstance)]);
+    if let HostAnswer::Failed(AnswerFailure::Instance(failure)) = &answered[0] {
+        assert_eq!(failure.code(), "no-kind-supplied");
+    }
+}
+
+/// With no row for cells, a cell answers no-kind-supplied.
+#[test]
+fn with_no_cell_row_a_cell_is_not_supplied() {
+    let answered = answers(
+        "structure def A { param t : Length = 2mm }\n",
+        "A",
+        &MemberKinds::empty(),
+        &["A.t"],
+    );
+    assert_eq!(answered, [no_kind_supplied(MemberKind::Cell, false)]);
 }
