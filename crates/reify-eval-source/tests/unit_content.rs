@@ -98,3 +98,27 @@ fn a_self_dispatched_trait_call_holds_the_body_it_runs() {
         "a conformer that overrides the fn runs another body"
     );
 }
+
+/// Two conformers of one trait with the same body, which dispatches on the
+/// instance itself a trait fn that takes a parameter besides `self`.
+fn conformers_dispatching_with_a_parameter() -> String {
+    let body = "    param d : Length = 1mm\n    let w = self.(Sc::scaled)(2mm)\n";
+    format!(
+        "trait Sc {{\n    \
+             param d : Length\n    \
+             fn scaled(self, k : Length) -> Length {{ k * 2 }}\n\
+         }}\n\
+         structure def A : Sc {{\n{body}}}\n\
+         structure def B : Sc {{\n{body}}}\n"
+    )
+}
+
+#[test]
+fn a_self_dispatched_trait_call_with_a_parameter_holds_no_definition_name() {
+    let output = lowered(&conformers_dispatching_with_a_parameter());
+    assert_eq!(
+        member_content(&output, "A", "w"),
+        member_content(&output, "B", "w"),
+        "the fn's own parameter is read by meaning, not in the conformer's symbol"
+    );
+}
