@@ -31,6 +31,11 @@
 #        after a baseline-only crates/reify-audit commit), and only there: a
 #        FAILED build, or the same success against a non-cargo path, stays 125
 #        (task #7691)
+#  21:   a binary WITH a build record (written by scripts/reify-audit-reinstall.sh)
+#        is judged by its source closure, not by mtime: a baseline-only commit
+#        leaves it fresh, a src or path-dependency commit makes it stale, an
+#        unreadable record is stale, and the warn-open policy (strict, missing)
+#        is unchanged on that predicate (task #7192)
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -598,20 +603,14 @@ WO_MSG_REFUSAL=$(env REIFY_AUDIT_FRESHNESS_STRICT=1 bash -c \
 WO_MSG_MISSING=$(bash -c "source '$FRESHNESS_LIB' && reify_audit_guard '$WO_TMPDIR/does-not-exist' warn-open '$REPO_ROOT'" 2>&1 >/dev/null)
 set -e
 
-# 19a: the LEGACY substring. Load-bearing, not cosmetic —
-# scripts/deploy-reify-audit-predone-hook.sh:402 greps for exactly this, so
-# preserving it keeps that probe working across this change.
+# 19a/19b: the remedy, so the reader can paste one line and be done: the
+# installer that also writes the binary's build record (task #7192).
 for _form in ADVISORY REFUSAL MISSING; do
     eval "_msg=\$WO_MSG_$_form"
-    assert "19a [$_form]: message contains the legacy substring 'reinstall with: cargo install'" \
-        bash -c 'printf "%s" "$1" | grep -qF "reinstall with: cargo install"' -- "$_msg"
-done
-
-# 19b: the FULL remedy, so the reader can paste one line and be done.
-for _form in ADVISORY REFUSAL MISSING; do
-    eval "_msg=\$WO_MSG_$_form"
-    assert "19b [$_form]: message contains the full remedy command" \
-        bash -c 'printf "%s" "$1" | grep -qF "cargo install --path crates/reify-audit --root ~/.cargo --force"' -- "$_msg"
+    assert "19a [$_form]: message contains 'reinstall with:'" \
+        bash -c 'printf "%s" "$1" | grep -qF "reinstall with:"' -- "$_msg"
+    assert "19b [$_form]: message names the installer scripts/reify-audit-reinstall.sh" \
+        bash -c 'printf "%s" "$1" | grep -qF "scripts/reify-audit-reinstall.sh"' -- "$_msg"
 done
 
 # 19c: the NEGATIVE disambiguator — the message must name what it is NOT.
@@ -722,6 +721,115 @@ assert "20d: successful cargo build but a NON-cargo path (installed copy) → st
     test "$CA_COPY_RC" -eq 125
 assert "20e: successful cargo build REDIRECTED by CARGO_BUILD_TARGET_DIR → still rc 125 (target/release is not where cargo wrote)" \
     test "$CA_REDIRECTED_RC" -eq 125
+
+# ==============================================================================
+# Check 21: a binary with a build record is judged by its source closure (task #7192)
+# ==============================================================================
+# The fixture workspace's crates/reify-audit has commits dated NOW and the
+# binary is stamped 2000-01-01, so the mtime predicate would call it stale in
+# every scenario below: a fresh verdict can only come from the record.
+echo ""
+echo "--- Check 21: a binary with a build record is judged by its source closure ---"
+
+CLOSURE_FIXTURE="$SCRIPT_DIR/reify_audit_closure_fixture.py"
+BUILD_RECORD="$REPO_ROOT/scripts/reify_audit_build_record.py"
+RA="$TMPDIR_FRESHNESS/record-arm"
+RA_WS="$RA/ws"
+RA_BIN="$RA/bin/reify-audit"
+mkdir -p "$RA/bin"
+RA_HEAD0=$(python3 "$CLOSURE_FIXTURE" workspace "$RA_WS")
+python3 "$CLOSURE_FIXTURE" metadata "$RA_WS" > "$RA/metadata.json"
+printf '#!/bin/sh\nexit 0\n' > "$RA_BIN"
+chmod +x "$RA_BIN"
+touch -t 200001010000 "$RA_BIN"
+
+ra_write_record() {
+    python3 "$BUILD_RECORD" write --bin "$RA_BIN" --commit "$1" --metadata "$RA/metadata.json"
+}
+ra_commit() {
+    python3 "$CLOSURE_FIXTURE" commit "$RA_WS" "$1" "$2" "$3"
+}
+ra_warn_open() {
+    bash -c "source '$FRESHNESS_LIB' && reify_audit_guard '$RA_BIN' warn-open '$RA_WS'"
+}
+
+ra_write_record "$RA_HEAD0"
+
+# 21a: the acceptance case — a baseline-only landing raises no advisory.
+ra_commit crates/reify-audit/ptodo-baseline.txt "baseline-row-2" "baseline only" >/dev/null
+set +e
+RA_A_ERR=$(ra_warn_open 2>&1 >/dev/null)
+RA_A_RC=$?
+bash -c "source '$FRESHNESS_LIB' && reify_audit_is_stale '$RA_BIN' '$RA_WS'" 2>/dev/null
+RA_A_STALE_RC=$?
+set -e
+assert "21a: baseline-only commit after the recorded one → warn-open rc 0" \
+    test "$RA_A_RC" -eq 0
+assert "21a: baseline-only commit → warn-open stderr is EMPTY (no E_AUDIT_BIN_STALE despite the 2000 mtime)" \
+    test -z "$RA_A_ERR"
+assert "21a: baseline-only commit → reify_audit_is_stale reports fresh (rc 1)" \
+    test "$RA_A_STALE_RC" -eq 1
+
+# 21b: a source commit makes it stale, and the advisory names the evidence.
+RA_HEAD_B=$(ra_commit crates/reify-audit/src/lib.rs "pub fn audit() { /* changed */ }" "src change")
+set +e
+RA_B_ERR=$(ra_warn_open 2>&1 >/dev/null)
+RA_B_RC=$?
+set -e
+assert "21b: src commit → warn-open still falls open (rc 0)" \
+    test "$RA_B_RC" -eq 0
+assert "21b: src commit → stderr carries E_AUDIT_BIN_STALE" \
+    bash -c 'printf "%s" "$1" | grep -qF "E_AUDIT_BIN_STALE"' -- "$RA_B_ERR"
+assert "21b: src commit → stderr names the recorded commit ($RA_HEAD0)" \
+    bash -c 'printf "%s" "$1" | grep -qF "$2"' -- "$RA_B_ERR" "$RA_HEAD0"
+assert "21b: src commit → stderr names the changed path crates/reify-audit/src/lib.rs" \
+    bash -c 'printf "%s" "$1" | grep -qF "crates/reify-audit/src/lib.rs"' -- "$RA_B_ERR"
+
+# 21c: a path-dependency commit is stale too (the mtime predicate missed these).
+ra_write_record "$RA_HEAD_B"
+RA_HEAD_C=$(ra_commit crates/dep-a/src/lib.rs "pub fn a() { /* changed */ }" "dep-a change")
+set +e
+RA_C_ERR=$(ra_warn_open 2>&1 >/dev/null)
+set -e
+assert "21c: path-dependency (crates/dep-a) commit → stderr carries E_AUDIT_BIN_STALE" \
+    bash -c 'printf "%s" "$1" | grep -qF "E_AUDIT_BIN_STALE"' -- "$RA_C_ERR"
+
+# 21d: an unreadable record is stale, and says which record.
+printf 'not json at all\n' > "$RA_BIN.build-record"
+set +e
+RA_D_ERR=$(ra_warn_open 2>&1 >/dev/null)
+RA_D_RC=$?
+set -e
+assert "21d: non-JSON record → warn-open rc 0" \
+    test "$RA_D_RC" -eq 0
+assert "21d: non-JSON record → stderr carries E_AUDIT_BIN_STALE" \
+    bash -c 'printf "%s" "$1" | grep -qF "E_AUDIT_BIN_STALE"' -- "$RA_D_ERR"
+assert "21d: non-JSON record → stderr names the record path" \
+    bash -c 'printf "%s" "$1" | grep -qF "$2"' -- "$RA_D_ERR" "$RA_BIN.build-record"
+
+# 21e: the strict knob refuses on the new predicate exactly as on the old.
+ra_write_record "$RA_HEAD_B"
+set +e
+RA_E_ERR=$(env REIFY_AUDIT_FRESHNESS_STRICT=1 \
+    bash -c "source '$FRESHNESS_LIB' && reify_audit_guard '$RA_BIN' warn-open '$RA_WS'" 2>&1 >/dev/null)
+RA_E_RC=$?
+set -e
+assert "21e: stale record + REIFY_AUDIT_FRESHNESS_STRICT=1 → rc 125" \
+    test "$RA_E_RC" -eq 125
+assert "21e: stale record + strict → stderr carries E_AUDIT_BIN_STALE" \
+    bash -c 'printf "%s" "$1" | grep -qF "E_AUDIT_BIN_STALE"' -- "$RA_E_ERR"
+
+# 21f: a current record cannot vouch for a binary that is not there.
+ra_write_record "$RA_HEAD_C"
+rm -f "$RA_BIN"
+set +e
+RA_F_ERR=$(ra_warn_open 2>&1 >/dev/null)
+RA_F_RC=$?
+set -e
+assert "21f: current record but binary deleted → rc 125" \
+    test "$RA_F_RC" -eq 125
+assert "21f: current record but binary deleted → stderr carries E_AUDIT_BIN_MISSING" \
+    bash -c 'printf "%s" "$1" | grep -qF "E_AUDIT_BIN_MISSING"' -- "$RA_F_ERR"
 
 # -- Summary ------------------------------------------------------------------
 test_summary

@@ -17,6 +17,9 @@
 #                 pins that an ABSENT binary still refuses; Check 9 pins that
 #                 the rc-0 advisory reaches a channel fused-memory does not
 #                 drop, so fail-open is not fail-SILENT)
+#      task 7192 (Check 10: a binary whose build record is current raises no
+#                 advisory despite an old mtime; the remedy names
+#                 scripts/reify-audit-reinstall.sh)
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -357,8 +360,8 @@ assert "7b-iii: falling open is loud — stderr carries E_AUDIT_BIN_STALE" \
 
 # 7b-iv: and the operator's fix survives into the hook's captured stderr, which
 # dark-factory clips to 2000 chars and surfaces to the MCP caller.
-assert "7b-iv: fail-open stderr still tells the operator to 'cargo install'" \
-    bash -c 'printf "%s" "$1" | grep -qF "cargo install"' -- "$STALE_STDERR_7B"
+assert "7b-iv: fail-open stderr still tells the operator to run scripts/reify-audit-reinstall.sh" \
+    bash -c 'printf "%s" "$1" | grep -qF "scripts/reify-audit-reinstall.sh"' -- "$STALE_STDERR_7B"
 
 # 7c: Regression — re-verify 6b/6c still pass now that the shim is touched
 # to a FRESH mtime (so the guard passes and child exit codes propagate normally).
@@ -513,7 +516,7 @@ assert "9c: the sentinel carries the stable token E_AUDIT_BIN_STALE" \
 
 # 9d: and the operator's remedy, so the sentinel is self-describing standalone.
 assert "9d: the sentinel carries the reinstall remedy" \
-    bash -c 'grep -qF "cargo install" "$1" 2>/dev/null' -- "$ADVISORY_SENTINEL"
+    bash -c 'grep -qF "scripts/reify-audit-reinstall.sh" "$1" 2>/dev/null' -- "$ADVISORY_SENTINEL"
 
 # 9e: BOUNDED. The condition persists for hours-to-days across every done-flip
 # in the project, so the record must be truncate-written, never appended — an
@@ -568,6 +571,46 @@ assert "9g: an UNWRITABLE sentinel path does not block the flip (best-effort)" \
 assert "9h: the wrapper also emits the advisory to the journal via logger" \
     bash -c 'grep -qE "logger[^|]*-t[[:space:]]+reify-audit-predone" "$1"' \
     -- "$REPO_ROOT/scripts/reify-audit-predone-wrapper.sh"
+
+# ==============================================================================
+# Check 10: a current build record silences the advisory (task #7192)
+#
+# The installed binary carries a build record written by
+# scripts/reify-audit-reinstall.sh. When the record's source closure is
+# unchanged at this checkout's HEAD the binary is current, whatever its mtime,
+# so the wrapper must neither warn nor stamp the durable sentinel. The record
+# names this checkout's own HEAD; the fixture metadata's pathspecs are
+# repo-relative, so they are valid here.
+# ==============================================================================
+echo ""
+echo "--- Check 10: a binary whose build record is current raises no advisory ---"
+
+REC_TMPDIR="$BEHAVIORAL_TMPDIR/record-arm"
+mkdir -p "$REC_TMPDIR"
+cp "$BEHAVIORAL_TMPDIR/reify-audit" "$REC_TMPDIR/reify-audit"
+chmod +x "$REC_TMPDIR/reify-audit"
+touch -t 200001010000 "$REC_TMPDIR/reify-audit"
+python3 "$SCRIPT_DIR/reify_audit_closure_fixture.py" metadata "$REC_TMPDIR/ws" > "$REC_TMPDIR/metadata.json"
+python3 "$REPO_ROOT/scripts/reify_audit_build_record.py" write \
+    --bin "$REC_TMPDIR/reify-audit" \
+    --commit "$(git -C "$REPO_ROOT" rev-parse HEAD)" \
+    --metadata "$REC_TMPDIR/metadata.json"
+
+set +e
+REC_STDERR=$(PATH="$REC_TMPDIR:$PATH" \
+    FAKE_RC=7 \
+    REIFY_AUDIT_BIN="$REC_TMPDIR/reify-audit" \
+    REIFY_AUDIT_ADVISORY_SENTINEL="$REC_TMPDIR/sentinel" \
+    bash "$WRAPPER" --task abc --pre-done 2>&1 >/dev/null)
+actual_rc_10=$?
+set -e
+
+assert "10a: current record + 2000 mtime → no E_AUDIT_BIN_STALE on stderr" \
+    bash -c '! printf "%s" "$1" | grep -qF "E_AUDIT_BIN_STALE"' -- "$REC_STDERR"
+assert "10b: current record → the durable sentinel is NOT created" \
+    bash -c '[ ! -e "$1" ]' -- "$REC_TMPDIR/sentinel"
+assert "10c: current record → the wrapper's rc is the stub detector's own (7)" \
+    bash -c 'test "$1" -eq 7' -- "$actual_rc_10"
 
 # -- Summary ------------------------------------------------------------------
 test_summary
