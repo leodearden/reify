@@ -498,8 +498,9 @@ impl Session {
     /// reference resolves answering it, give or take its trials: a solve
     /// found in the store resolves only the view that checks what its
     /// trials rested on, and one whose check misses resolves that view and
-    /// then its trials, so the trials' resolutions are not surely charged
-    /// and may be charged once more. A call dropped once nothing waits on
+    /// then its trials, so the trials' resolutions, and those of the solves
+    /// they deferred to the snapshot, are not surely charged and may be
+    /// charged once more. A call dropped once nothing waits on
     /// it and needed again in the same request is resolved again, and
     /// whether that need comes after the drop depends on the order of the
     /// core's work: so the demand needs at most that and one more for each
@@ -519,7 +520,7 @@ impl Session {
             })?;
         }
         let count = |count: usize| u64::try_from(count).expect("a count fits u64");
-        let in_trials: usize = fresh.every_trial().map(Trial::paths_resolved).sum();
+        let in_trials = fresh.resolved_for_trials();
         let demanded: Vec<ModelPath> = opened.demanded.values().cloned().collect();
         let charged = charged(&fresh, &demanded);
         let needed = count(charged.most + in_trials);

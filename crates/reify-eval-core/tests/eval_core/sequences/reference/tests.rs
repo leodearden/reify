@@ -1349,6 +1349,9 @@ fn an_inner_solve_declared_under_an_outer_trial_follows_each_outer_trial() {
             inner_trials,
             "under n = {n} t tries each m up to {solved} in a trial of its own"
         );
+        let tried: Vec<_> = trial.reference().solves_tried().map(|(at, _)| at).collect();
+        assert_eq!(tried, [&t], "n = {n}");
+        assert!(trial.deferrals().is_empty(), "n = {n}: t follows");
     }
     assert_eq!(reference.answer(&m), int_of(SOLVED_INT, 2));
     assert_eq!(
@@ -1456,6 +1459,12 @@ fn an_inner_solve_independent_of_the_outer_trial_is_answered_in_the_snapshot() {
                 trial.reference().trials(&t).is_empty(),
                 "{first:?} first: t ran no trial under s's"
             );
+            let deferred: Vec<_> = trial
+                .deferrals()
+                .iter()
+                .map(|deferral| (&deferral.path, deferral.answer.clone()))
+                .collect();
+            assert_eq!(deferred, [(&t, solved_t.clone().ok())], "{first:?} first");
         }
     }
     let case = evaluating(&independent_r(), [s, t, j]);
@@ -1506,6 +1515,20 @@ fn two_solves_each_reading_the_other_s_unknown_answer_cycle_whichever_is_asked_f
                     }),
                 }),
                 "{unknown}, {first:?} first"
+            );
+        }
+        for (solve, other) in [("a", "b"), ("b", "a")] {
+            let deferred: Vec<_> = reference
+                .trials(&at("r", &[solve]))
+                .iter()
+                .flat_map(Trial::deferrals)
+                .map(|deferral| (&deferral.path, deferral.answer.is_some()))
+                .collect();
+            assert_eq!(
+                deferred,
+                [(&at("r", &[other]), false)],
+                "{solve}'s trial defers {other}, whose working out halts \
+                 on the ring, {first:?} first"
             );
         }
     }
