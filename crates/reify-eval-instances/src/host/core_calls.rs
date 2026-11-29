@@ -8,15 +8,17 @@
 //! - `snapshot`: the snapshot of the inputs given;
 //! - `answer`: the answer at one path, in a request of its own, run to idle
 //!   and ended;
-//! - `body_runs`: the core's count of body runs of each kind `new`
-//!   registers, so far.
+//! - `body_runs`: the core's count of body runs so far of each kind `new`
+//!   registers, through the one `Registered::kind` call that adds it; a
+//!   later kind leaf adds its kind with one more
+//!   `.and_then(Registered::kind::<NewKind>)`.
 //!
 //! The claim of determinism: the same snapshot answers the same path alike,
 //! whatever was asked before.
 
 use reify_eval_core::{
-    Answer, Budget, Builder, Core, Demand, Erased, Event, Failure, Input, InputKey, Kind, KindId,
-    Outcome, Path, Snapshot,
+    Answer, Budget, Builder, Core, Demand, DuplicateKind, Erased, Event, Failure, Input, InputKey,
+    Kind, KindId, Outcome, Path, Snapshot,
 };
 
 use crate::cell::CellKind;
@@ -30,28 +32,41 @@ use crate::unsupplied::UnsuppliedKind;
 
 pub(crate) struct OnCore {
     core: Core,
+    /// The kinds the core was built with.
+    kinds: Vec<KindId>,
 }
 
-/// The kind of each body `new` registers.
-const REGISTERED: [KindId; 5] = [
-    CellKind::ID,
-    DefinitionTableKind::ID,
-    InstanceKind::ID,
-    MemberTableKind::ID,
-    UnsuppliedKind::ID,
-];
+/// A core's builder and the id of each kind added to it, so a kind
+/// registered is a kind counted.
+#[derive(Default)]
+struct Registered {
+    builder: Builder,
+    kinds: Vec<KindId>,
+}
+
+impl Registered {
+    fn kind<K: Kind>(self) -> Result<Self, DuplicateKind> {
+        let mut kinds = self.kinds;
+        kinds.push(K::ID);
+        Ok(Self {
+            builder: self.builder.kind::<K>()?,
+            kinds,
+        })
+    }
+}
 
 impl OnCore {
     pub(crate) fn new() -> Self {
-        let builder = Builder::new()
+        let registered = Registered::default()
             .kind::<CellKind>()
-            .and_then(Builder::kind::<DefinitionTableKind>)
-            .and_then(Builder::kind::<InstanceKind>)
-            .and_then(Builder::kind::<MemberTableKind>)
-            .and_then(Builder::kind::<UnsuppliedKind>);
-        let builder = builder.expect("this crate's kind ids are distinct");
+            .and_then(Registered::kind::<DefinitionTableKind>)
+            .and_then(Registered::kind::<InstanceKind>)
+            .and_then(Registered::kind::<MemberTableKind>)
+            .and_then(Registered::kind::<UnsuppliedKind>)
+            .expect("this crate's kind ids are distinct");
         Self {
-            core: builder.build(),
+            core: registered.builder.build(),
+            kinds: registered.kinds,
         }
     }
 
@@ -61,7 +76,11 @@ impl OnCore {
 
     pub(crate) fn body_runs(&self) -> BodyRuns {
         let counters = self.core.counters();
-        BodyRuns::of(REGISTERED.map(|kind| (kind.0, counters.body_runs(kind))))
+        BodyRuns::of(
+            self.kinds
+                .iter()
+                .map(|kind| (kind.0, counters.body_runs(*kind))),
+        )
     }
 
     /// # Panics
