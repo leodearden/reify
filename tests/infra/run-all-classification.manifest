@@ -245,6 +245,8 @@ test_reify_audit_ptodo_budget_skip.sh pool
 test_reify_audit_ptodo_orphan_hardgate.sh pool
 test_reify_audit_ptodo_ratchet_superset.sh pool
 test_reify_audit_ptodo_ratchet_vacuity.sh pool
+# pool: a fixture workspace, a stub cargo and a stub MCP server under HOME in its own temp dir; no real build, no live queue.
+test_reify_audit_reinstall.sh pool
 test_reify_bin_freshness.sh pool
 test_reify_overlap_deploy_smoke.sh pool
 test_reify_overlap_detector.sh pool

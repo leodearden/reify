@@ -953,6 +953,15 @@ tests/infra/test_reify_audit_pprdstatus_wiring.py    tests/infra/test_reify_audi
 scripts/reify_audit_build_record.py    tests/infra/test_reify_audit_build_record.sh
 tests/infra/test_reify_audit_build_record.py    tests/infra/test_reify_audit_build_record.sh
 tests/infra/reify_audit_closure_fixture.py    tests/infra/test_reify_audit_build_record.sh
+# Task 7192: scripts/reify-audit-reinstall.sh (the hook-launched installer of
+# ~/.cargo/bin/reify-audit) and its escalation helper are pinned by a .py
+# suite behind a thin .sh wrapper, same pair shape; the record module and the
+# shared closure fixture it builds on select it too.
+scripts/reify-audit-reinstall.sh    tests/infra/test_reify_audit_reinstall.sh
+scripts/reify-audit-reinstall-escalate.py    tests/infra/test_reify_audit_reinstall.sh
+scripts/reify_audit_build_record.py    tests/infra/test_reify_audit_reinstall.sh
+tests/infra/test_reify_audit_reinstall.py    tests/infra/test_reify_audit_reinstall.sh
+tests/infra/reify_audit_closure_fixture.py    tests/infra/test_reify_audit_reinstall.sh
 # Task 6347: scripts/docs-truth-sweep.py (the recurring docs-truth sweep that
 # books one L2 adjudication sitting) is pinned by a .py suite behind a thin .sh
 # wrapper, same pair shape. The two modules it shares with
