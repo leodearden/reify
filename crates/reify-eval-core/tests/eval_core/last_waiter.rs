@@ -11,12 +11,12 @@ use reify_eval_core::{
 
 use crate::toy::{self, Call, Calls, Cell, Contented};
 
-/// The space of `Pair`'s child steps.
-const PAIR: Space = Space::Named("test.last_waiter.pair");
+/// The space of `DeclaresTwoChildren`'s child steps.
+const TWO_CHILDREN: Space = Space::Named("test.last_waiter.declares_two_children");
 
-/// `Pair`'s child step `name`.
-fn pair_step(name: &str) -> Step {
-    Step::new(PAIR, StepKey::Name(name.into()))
+/// `DeclaresTwoChildren`'s child step `name`.
+fn child_step(name: &str) -> Step {
+    Step::new(TWO_CHILDREN, StepKey::Name(name.into()))
 }
 
 /// A cell over the constant `value`.
@@ -27,17 +27,17 @@ fn constant_cell(value: i64) -> Declaration {
 /// Declares, in one `read_all`, two cell children at steps of its own:
 /// "first", over the constant 1, and "second", over the constant 2. It
 /// answers their sum.
-struct Pair;
+struct DeclaresTwoChildren;
 
-impl Kind for Pair {
+impl Kind for DeclaresTwoChildren {
     type Out = i64;
-    const ID: KindId = KindId("test.last_waiter.pair");
+    const ID: KindId = KindId("test.last_waiter.declares_two_children");
     const VERSION: u32 = 1;
 
     async fn run(cx: &Cx) -> Produced<i64> {
         let both = [
-            Wanted::child(pair_step("first"), constant_cell(1)),
-            Wanted::child(pair_step("second"), constant_cell(2)),
+            Wanted::child(child_step("first"), constant_cell(1)),
+            Wanted::child(child_step("second"), constant_cell(2)),
         ];
         let mut sum = 0;
         for read in cx.read_all::<i64>(&both).await {
@@ -57,22 +57,22 @@ impl Kind for Pair {
 #[test]
 fn a_body_is_dropped_as_it_declares_the_child_its_last_waiter_waited_through() {
     let mut core = toy::with_scope()
-        .kind::<Pair>()
+        .kind::<DeclaresTwoChildren>()
         .expect("a kind of the test's own")
         .build();
     let snapshot = core.snapshot(toy::root_scope(
         "R",
-        toy::members([("pair", Declaration::new(Pair::ID))]),
+        toy::members([("parent", Declaration::new(DeclaresTwoChildren::ID))]),
     ));
-    let first = toy::below("R", &["pair"]).child(pair_step("first"));
+    let first = toy::below("R", &["parent"]).child(child_step("first"));
 
     let answer = toy::answer_alone(&mut core, &snapshot, &first);
     assert_eq!(answer.downcast::<i64>(), Answer::Final(Outcome::of(1)));
     assert_eq!(
         core.counters().paths_resolved(),
         3,
-        "R, R/pair and the first child: the second is never declared, as the pair is \
-         dropped when it declares the first, before that child is answered"
+        "R, R/parent and the first child: the second is never declared, as the parent \
+         is dropped when it declares the first, before that child is answered"
     );
     assert_eq!(core.counters().body_runs(Cell::ID), 1);
 }

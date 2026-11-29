@@ -17,9 +17,12 @@
 //! did not serve, and each costs one resolution of the call. An arrival is
 //! a needed place at or below the call: a demanded path, or a place some
 //! read named. For a call its parent's run declared, it is also that run,
-//! declaring the call again. So the core charges at most the least plus,
-//! over every call whose run declared a child, one fewer than its distinct
-//! arrivals, whatever its order.
+//! declaring the call again, unless the call is itself a needed place: a
+//! demand or read of the call and its parent's run declaring it each start
+//! a run that its starter awaits to its answer, so whichever comes first
+//! answers the call and the other starts nothing. So the core charges at
+//! most the least plus, over every call whose run declared a child, one
+//! fewer than its distinct arrivals, whatever its order.
 //!
 //! A trial of a solve is charged to the request the solve's resolution is,
 //! by the same rule, its demand being the places the solve read through
@@ -64,7 +67,9 @@ fn reruns(reference: &Reference, demanded: &[ModelPath]) -> usize {
 
 /// How many distinct arrivals may start the call at `call`: each of the
 /// `needed` places at or below it and, where its parent's run declared it,
-/// that run.
+/// that run, unless `call` is itself needed: a demand or read of it and
+/// that run each start a run awaited to its answer, so they start the call
+/// once.
 fn arrivals(reference: &Reference, needed: &BTreeSet<&ModelPath>, call: &ModelPath) -> usize {
     let at_or_below = needed
         .iter()

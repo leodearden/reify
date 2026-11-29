@@ -668,7 +668,11 @@ impl Executor {
     /// failure outside the inputs releases a wait, or a reader loses its
     /// last waiter by declaring the child that waiter waited through. A
     /// dropped body is abandoned, so a running section it started is told
-    /// through `cancelled`.
+    /// through `cancelled`. Each run walks every node a live request waits
+    /// on, directly or through other waits, and every node in progress; the
+    /// last of those occasions comes once per reader dropped, so a demand
+    /// reached through d nested calls, each dropped as it declares the
+    /// next, costs on the order of d times the nodes in progress.
     fn drop_unwanted_work(&mut self) {
         let kept = self.waits.reach(self.requests.wanted());
         let unwanted: BTreeSet<_> = self
