@@ -16,12 +16,23 @@
 //! - `value` and `passed_on`: the body answers a value it made, or one it
 //!   read, unchanged;
 //! - `failed`: the body answers this crate's own failure, described.
+//!
+//! `Answered` is what one read of a cell gave, in the adapter's terms: a
+//! value, nothing there, or a failure the reader is blocked by.
 
 use std::sync::Arc;
 
 use reify_eval_core::{Cx, Description, Failure, KindId, Outcome, Produced, Ref, Value};
 
 use crate::failure::InstanceFailure;
+
+/// What one read of a cell gave.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Answered {
+    Value(reify_ir::Value),
+    Absent,
+    Failed,
+}
 
 pub(crate) async fn need<T: Value, Out: Value>(cx: &Cx, at: &Ref) -> Result<Arc<T>, Produced<Out>> {
     match optional::<T, Out>(cx, at).await? {

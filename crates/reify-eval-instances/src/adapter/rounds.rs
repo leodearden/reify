@@ -1,3 +1,162 @@
+//! A cell's unit evaluated in rounds (PRD 5.5), as a pure state machine:
+//! `next` runs a round over the answers so far and gives the reads still
+//! missing as one need, or the end; `answer` takes the need's answers in
+//! need order. The cell kind answers each need with one batched read.
+//!
+//! A round asks for every cell its walk reaches, every operand and every
+//! element of a quantifier included, but no arm of an `if` or a `match`
+//! its condition does not take (rule A). A failed answer blocks the cell at
+//! the first failed read in need order. Each round has a fresh sink of
+//! runtime diagnostics, and only the last round's are kept. Nothing else is
+//! attached to the evaluation: no functions, no determinacy map, no
+//! undef-cause sink, no selector hook and no compute dispatch.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use reify_core::{PathStep, ValueCellId};
+use reify_eval_core::Ref;
+use reify_eval_source::{Reference, ReferenceRead, ReferenceRoot, Unit};
+use reify_expr::{EvalContext, Evaluated, eval_expr_or_pending};
+use reify_ir::{CompiledExpr, Value, ValueMap};
+
+use super::reader::Reader;
+use super::state_tests::{DeterminedReads, rewritten};
+use crate::cell_result::CellResult;
+use crate::core_seam::Answered;
+use crate::declarations::{INSTANCE, WRITER};
+use crate::step_map;
+
+pub(crate) struct Rounds<'u> {
+    unit: &'u Unit,
+    tree: CompiledExpr,
+    determined: DeterminedReads,
+    answers: HashMap<ValueCellId, Value>,
+    need: Vec<Needed>,
+    blocked_by: Option<Ref>,
+}
+
+/// One read of a need: the core ref, and the references it answers.
+struct Needed {
+    at: Ref,
+    references: Vec<ValueCellId>,
+}
+
+/// What a cell's rounds ask next, or how they end.
+#[derive(Debug)]
+pub(crate) enum Next {
+    /// The reads still missing, in first-asked order, each once.
+    Need(Vec<Ref>),
+    Finished(CellResult),
+    Blocked(Ref),
+}
+
+impl<'u> Rounds<'u> {
+    pub(crate) fn new(unit: &'u Unit) -> Self {
+        let (tree, determined) = rewritten(&unit.tree);
+        Self {
+            unit,
+            tree,
+            determined,
+            answers: HashMap::new(),
+            need: Vec::new(),
+            blocked_by: None,
+        }
+    }
+
+    pub(crate) fn next(&mut self) -> Next {
+        assert!(
+            self.need.is_empty(),
+            "a need is answered before the next round"
+        );
+        if let Some(at) = &self.blocked_by {
+            return Next::Blocked(at.clone());
+        }
+        let sink = RefCell::new(Vec::new());
+        let values = ValueMap::new();
+        let context = EvalContext::new(&values, &[]).with_runtime_diagnostics(&sink);
+        let reader = Reader::new(&self.unit.references, &self.determined, &self.answers);
+        match eval_expr_or_pending(&self.tree, &context, &reader) {
+            Evaluated::Value(value) => Next::Finished(CellResult::new(value, &sink.into_inner())),
+            Evaluated::Pending => {
+                let missing = reader.missing();
+                assert!(
+                    !missing.is_empty(),
+                    "a round of the unit {:?} is pending with no read missing",
+                    self.unit.content
+                );
+                self.need = self.needed(missing);
+                Next::Need(self.need.iter().map(|needed| needed.at.clone()).collect())
+            }
+        }
+    }
+
+    /// Takes the answers to the last need, in need order.
+    pub(crate) fn answer(&mut self, answers: Vec<Answered>) {
+        assert_eq!(
+            answers.len(),
+            self.need.len(),
+            "a need is answered read for read"
+        );
+        for (needed, answered) in std::mem::take(&mut self.need).into_iter().zip(answers) {
+            let value = match answered {
+                Answered::Value(value) => value,
+                Answered::Absent => Value::Undef,
+                Answered::Failed => {
+                    self.blocked_by.get_or_insert(needed.at);
+                    continue;
+                }
+            };
+            for reference in needed.references {
+                self.answers.insert(reference, value.clone());
+            }
+        }
+    }
+
+    /// The core reads of `missing`, each core ref once.
+    fn needed(&self, missing: Vec<ValueCellId>) -> Vec<Needed> {
+        let mut need: Vec<Needed> = Vec::new();
+        for id in missing {
+            let reference = self
+                .unit
+                .references
+                .get(&id)
+                .expect("a missing read is a reference of the unit");
+            let Some(at) = core_ref(reference) else {
+                continue;
+            };
+            match need.iter_mut().find(|needed| needed.at == at) {
+                Some(needed) => needed.references.push(id),
+                None => need.push(Needed {
+                    at,
+                    references: vec![id],
+                }),
+            }
+        }
+        need
+    }
+}
+
+/// The core ref a reference reads: its root's binding, then one member
+/// step per path step.
+fn core_ref(reference: &Reference) -> Option<Ref> {
+    let binding = match reference.root {
+        ReferenceRoot::Instance => INSTANCE,
+        ReferenceRoot::Writer => WRITER,
+        ReferenceRoot::Binder(_) => return None,
+    };
+    if !matches!(reference.read, ReferenceRead::Value) {
+        return None;
+    }
+    reference
+        .steps
+        .iter()
+        .try_fold(Ref::binding(binding), |at, step| match step {
+            PathStep::Member(name) => Some(at.step(step_map::member(name))),
+            _ => None,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use reify_core::DimensionVector;

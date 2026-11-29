@@ -22,6 +22,11 @@ pub(crate) const AT_ROOT: &str = "at_root";
 pub(crate) const NAMES: &str = "names";
 /// The failure an unsupplied member answers.
 pub(crate) const FAILURE: &str = "failure";
+/// The instance a cell's unit reads its own names through.
+pub(crate) const INSTANCE: &str = "instance";
+/// The instance that wrote a sub's arguments, which a unit's `self` names
+/// in braces.
+pub(crate) const WRITER: &str = "writer";
 
 pub(crate) fn member_kinds_key() -> InputKey {
     InputKey::named("instances.member-kinds")
