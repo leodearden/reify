@@ -16,7 +16,7 @@ use reify_eval_core::{
 };
 
 use super::case::{Case, HostEvent, Then};
-use super::charge::surely_charged;
+use super::charge::charged;
 use super::design::{Inputs, Key, ModelPath, ModelRef, ToyKind, Val, to_core};
 use super::expected::{Expect, Expected, Out};
 use super::fresh::{Answered, FreshMismatch, Order, fresh_check};
@@ -454,11 +454,12 @@ impl Session {
     /// is idle, did: the core ends a request only when its demand needs
     /// more paths resolved than its budget allows, and, for the first
     /// request on its snapshot, whose resolutions no other request shares,
-    /// always then. What the demand needs is what a fresh reference
-    /// resolves answering it. A call may run on once nothing waits on it,
-    /// so what it reaches then may be charged to no request: the demand
-    /// needs at least what is surely charged, and which of the rest are
-    /// charged depends on the order of the core's work.
+    /// always then. What the demand needs is at least what a fresh
+    /// reference resolves answering it. A call dropped once nothing waits
+    /// on it and needed again in the same request is resolved again, and
+    /// whether that need comes after the drop depends on the order of the
+    /// core's work: so the demand needs at most that and one more for each
+    /// arrival at such a call after its first.
     fn within_budget(&mut self, at: usize, request: RequestId) -> Result<(), Mismatch> {
         let opened = &self.requests[&request];
         let Some(budget) = opened.budget else {
@@ -474,9 +475,9 @@ impl Session {
             })?;
         }
         let count = |count: usize| u64::try_from(count).expect("a count fits u64");
-        let needed = count(fresh.paths_resolved());
         let demanded: Vec<ModelPath> = opened.demanded.values().cloned().collect();
-        let least = count(surely_charged(&fresh, &demanded));
+        let charged = charged(&fresh, &demanded);
+        let (needed, least) = (count(charged.most), count(charged.least));
         let allowed = match (opened.first_on_snapshot, ended) {
             (_, true) => budget < needed,
             (true, false) => budget >= least,
@@ -695,7 +696,8 @@ impl Session {
 
 mod tests {
     use reify_eval_core::{
-        Builder, Core, Cx, Kind, KindId, Outcome, OutsideFailure, Produced, Ref, Store,
+        Budget, Builder, Core, Cx, Demand, Kind, KindId, Outcome, OutsideFailure, Produced, Ref,
+        Store,
     };
 
     use super::super::case::{Case, HostEvent, Then};
@@ -1053,7 +1055,7 @@ mod tests {
     /// Root scope "r1" whose one member is a call over "i2" with two
     /// looping sites, the second declaring a call: demanding the first
     /// site's child, with `budget`, as G0 found at seed 1362.
-    fn child_demanded_before_its_call_runs_on(budget: u64) -> Case {
+    fn child_demanded_before_its_call_ran(budget: u64) -> Case {
         let sites = calls_value([
             site(&[2, 7], true, -2, cell([constant(int(0)), input("i4")])),
             site(&[1], true, 2, call([constant(int(0))], input("k9"))),
@@ -1077,21 +1079,21 @@ mod tests {
         }
     }
 
-    /// The child is answered once r1, its call and the child are resolved;
-    /// the call then declares its second child for no request, so a budget
-    /// of three is enough though answering the call needs four.
+    /// The child is answered once r1, its call and the child are resolved.
+    /// The call is dropped once it has declared the child, so its second
+    /// child is never resolved, and a budget of three is enough.
     #[test]
-    fn a_child_answered_before_its_call_runs_on_is_answered_within_the_paths_before_it() {
-        let case = child_demanded_before_its_call_runs_on(3);
+    fn a_child_demanded_before_its_call_ran_is_answered_within_the_paths_up_to_it() {
+        let case = child_demanded_before_its_call_ran(3);
         let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
         assert_eq!(reach.count(Shape::AnsweredWithinBudget), 1, "{reach:?}");
     }
 
-    /// `child_demanded_before_its_call_runs_on`'s design with a member
-    /// cell "m1" reading the call's first child: demanding the cell, with
+    /// `child_demanded_before_its_call_ran`'s design with a member cell
+    /// "m1" reading the call's first child: demanding the cell, with
     /// `budget`.
-    fn cell_reading_a_child_before_its_call_runs_on(budget: u64) -> Case {
-        let mut case = child_demanded_before_its_call_runs_on(budget);
+    fn cell_reading_a_child_before_its_call_ran(budget: u64) -> Case {
+        let mut case = child_demanded_before_its_call_ran(budget);
         let reader = cell([declarer([step("m0"), call_step(&[2, 7], Some(0))])]);
         let Some(Val::Members(members)) = case.inputs.get_mut(&named("s7")) else {
             unreachable!("the design's root scope holds its members at s7")
@@ -1105,25 +1107,90 @@ mod tests {
     }
 
     /// The cell is answered once r1, the cell, the call and its first
-    /// child are resolved; the call then declares its second child for no
-    /// request, so a budget of four is enough though answering the cell
-    /// and the call needs five (found while tightening the budget check).
+    /// child are resolved. The call is dropped once it has declared the
+    /// child, so its second child is never resolved, and a budget of four
+    /// is enough while one of three is not (found while tightening the
+    /// budget check).
     #[test]
-    fn a_cell_reading_a_child_answered_before_its_call_runs_on_is_answered_within_the_paths_before_it()
-     {
-        let case = cell_reading_a_child_before_its_call_runs_on(4);
+    fn a_cell_reading_a_child_before_its_call_ran_is_answered_within_the_paths_up_to_it() {
+        let case = cell_reading_a_child_before_its_call_ran(4);
         let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
         assert_eq!(reach.count(Shape::AnsweredWithinBudget), 1, "{reach:?}");
-        let case = cell_reading_a_child_before_its_call_runs_on(3);
+        let case = cell_reading_a_child_before_its_call_ran(3);
         let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
         assert_eq!(reach.count(Shape::EndedByBudget), 1, "{reach:?}");
     }
 
     #[test]
     fn a_child_whose_own_paths_exceed_the_budget_ends_the_first_request() {
-        let case = child_demanded_before_its_call_runs_on(2);
+        let case = child_demanded_before_its_call_ran(2);
         let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
         assert_eq!(reach.count(Shape::EndedByBudget), 1, "{reach:?}");
+    }
+
+    /// Root scope "r": a call "m0" over "i" whose one site [1] declares a
+    /// plain cell, a cell "m2" reading the cell "m3" and then the call, and
+    /// "m3", a cell over "i". One request for m0's child and m2, with
+    /// `budget`.
+    fn dropped_and_wanted_again(budget: u64) -> Case {
+        let m2 = cell([declarer([step("m3")]), declarer([step("m0")])]);
+        Case {
+            inputs: inputs([
+                (root("r"), declaration(scope("r.m"))),
+                (
+                    named("r.m"),
+                    members([
+                        (step("m0"), call([input("i")], input("k"))),
+                        (step("m2"), m2),
+                        (step("m3"), cell([input("i")])),
+                    ]),
+                ),
+                (named("i"), int(1)),
+                (named("k"), calls_value([site(&[1], false, 0, cell([]))])),
+            ]),
+            events: vec![HostEvent::Evaluate {
+                on: 0,
+                paths: vec![path("r", [step("m0"), call_step(&[1], None)]), r(&["m2"])],
+                budget: Some(budget),
+                then: Then::End,
+            }],
+        }
+    }
+
+    /// What a toy core counts answering `case`'s one request with no
+    /// budget: the paths it resolved and the call bodies it started.
+    fn resolved_and_call_runs_unbounded(case: &Case) -> (u64, u64) {
+        let HostEvent::Evaluate { paths, .. } = &case.events[0] else {
+            unreachable!("the case evaluates once")
+        };
+        let mut core = toy_core(Store::default());
+        let snapshot = core.snapshot(to_core(&case.inputs));
+        let demand = Demand::of(paths.iter().map(ModelPath::to_core));
+        let request = core.evaluate(&snapshot, demand, Budget::unlimited());
+        core.run();
+        core.end(request);
+        let counters = core.counters();
+        (counters.paths_resolved(), counters.body_runs(toy::Call::ID))
+    }
+
+    /// The reference resolves five paths: r, m0, its child, m2 and m3. The
+    /// core reaches m0's child before m2 reads m0, so it drops m0 there and
+    /// resolves it again for m2: six, with m0's body run twice. So a budget
+    /// of five may end the request, and one of six answers it.
+    #[test]
+    fn a_call_dropped_and_wanted_again_in_one_request_needs_one_resolution_more() {
+        assert_eq!(
+            resolved_and_call_runs_unbounded(&dropped_and_wanted_again(5)),
+            (6, 2),
+            "this test's premise moved, not the budget check: it needs the core's order \
+             of work to reach m0's child, dropping m0, before m2 reads m0"
+        );
+        let case = dropped_and_wanted_again(5);
+        let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        assert_eq!(reach.count(Shape::EndedByBudget), 1, "{reach:?}");
+        let case = dropped_and_wanted_again(6);
+        let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        assert_eq!(reach.count(Shape::AnsweredWithinBudget), 1, "{reach:?}");
     }
 
     /// Root cell "c" over two inputs, evaluated with `budgets` in turn.

@@ -757,16 +757,18 @@ impl Plan for FirstChild {
 }
 
 /// The probe reads, through its view, cell r over the first child of a
-/// call whose second child is a shape on the gated kernel. Reading the
-/// child through r lets the call go on to start the shape's section before
-/// the probe's read is answered, which reading it directly would not.
+/// call whose second child is a shape on the gated kernel. Under the view
+/// the call is waited on only for that first child, through r's read, so
+/// once it declares that child nothing waits on it and it is dropped
+/// (contract 10; Leo's ruling of 2026-11-28, esc-10729-2): the shape is
+/// never declared and no section starts.
 #[test]
-fn work_under_a_view_ends_with_the_run_that_opened_it() {
+fn a_call_under_a_view_is_dropped_once_it_declares_the_child_the_opener_s_read_waits_through() {
     let builder = toy::with_calls()
         .kind::<Shape>()
         .expect("toy kind ids are distinct");
     let watch = Watch::default();
-    let (mut core, keeper) = toy::gated(with_probe::<FirstChild>(builder), &watch);
+    let (mut core, _keeper) = toy::gated(with_probe::<FirstChild>(builder), &watch);
     let shape = toy::CallSite {
         sites: vec![2],
         each: false,
@@ -798,15 +800,15 @@ fn work_under_a_view_ends_with_the_run_that_opened_it() {
     let at = member("probe");
 
     let request = core.evaluate(&snapshot, toy::demand([&at]), Budget::unlimited());
-    assert_eq!(core.turn(), Turn::SectionsRunning(1));
+    assert_eq!(
+        core.turn(),
+        Turn::Idle,
+        "no section: the shape is never declared"
+    );
     let probed = value_of::<Vec<Saw>>(toy::the_answer(&core.take_events(), &request, &at));
     assert_eq!(probed, vec![saw(Seen::Int(2), false)]);
-
-    keeper.let_one_through();
-    core.drain();
-    assert_eq!(watch.live_boxes(), 0);
-    assert_eq!(core.turn(), Turn::Idle);
-    core.drain();
+    assert_eq!(core.counters().body_runs(Shape::ID), 0);
+    assert_eq!(core.counters().sections(), 0);
 }
 
 /// The toy solve's trials, then a plain read of the i64 at "after".

@@ -10,10 +10,11 @@
 //! A call declares its children as it runs (contract 7.1), so each child is
 //! answered before its call, with its own outcome. A child path asked
 //! before its call ran is resolving, waiting on its call's answer, when
-//! the call declares it: the call takes it over and works it out in its own
-//! frame, as the core takes a waiting path over, and a ring the child then
-//! closes through a frame outside the resolution is finished from the
-//! child's own frame once its call has read the child's "cycle".
+//! the call declares it. That child is the call's only waiter, since a
+//! second on the recursion would have re-entered the call and halted as a
+//! ring first. So the call stops there, as the core drops a call nothing
+//! waits on any more (contract 10), and the child is worked out in its own
+//! frame. The call runs again from its start if it is wanted again.
 //!
 //! A solve tries each candidate in a trial of its own (contract 6): a
 //! reference over the same inputs whose memo is its own, as the core's
@@ -51,11 +52,16 @@ use crate::toy;
 /// In a trial, the recursion may instead have reached the node of the
 /// solve that opened it, which is in progress outside the trial: every
 /// path of the trial worked out from there up is on a ring through that
-/// solve, and the trial hands the solve's own frame that ring.
+/// solve, and the trial hands the solve's own frame that ring. Or the call
+/// whose frame it leaves was dropped: it stopped once it declared the child
+/// whose resolution entered it, as the core drops a call nothing waits on
+/// any more (contract 10). The child's own frame works the child out, and
+/// the call runs again from its start if it is wanted again.
 enum Halt {
     Invalid(Invalid),
     Ring { entered: ModelPath },
     Reopened,
+    Dropped,
 }
 
 impl From<Invalid> for Halt {
@@ -71,7 +77,9 @@ impl Halt {
     ///
     /// On a ring: the path it re-entered was entered within the same call,
     /// whose own frame answers it, and a trial, whose halt at its opener is
-    /// a ring of the opener's, is called by no public call.
+    /// a ring of the opener's, is called by no public call. On a dropped
+    /// call: the child that entered it was resolving within the same call,
+    /// and that child's frame takes the halt.
     fn invalid(self) -> Invalid {
         match self {
             Halt::Invalid(invalid) => invalid,
@@ -79,6 +87,7 @@ impl Halt {
                 unreachable!("the ring entered at {entered:?} is answered by that path's frame")
             }
             Halt::Reopened => unreachable!("a trial's halt at its opener is the opener's ring"),
+            Halt::Dropped => unreachable!("a dropped call's halt is taken by its child's frame"),
         }
     }
 }
@@ -101,22 +110,6 @@ pub fn first_invalid(case: &Case) -> Option<Invalid> {
 enum Declared {
     Node(Rc<Decl>),
     Settled(Expect),
-}
-
-/// A place a node's work reached: one a read named, or a child its run
-/// declared and read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Reached {
-    Read(ModelPath),
-    Child(ModelPath),
-}
-
-impl Reached {
-    pub fn path(&self) -> &ModelPath {
-        match self {
-            Reached::Read(path) | Reached::Child(path) => path,
-        }
-    }
 }
 
 /// What a ref names: an outcome settled without a node (nothing, an input
@@ -185,20 +178,15 @@ pub struct Reference {
     children: Option<u64>,
     answers: BTreeMap<ModelPath, Result<Rc<Expected>, Invalid>>,
     declared: BTreeMap<ModelPath, Declared>,
-    /// Each path whose answer is being worked out, at its height in the
-    /// recursion: the number of such paths when it was entered.
-    in_progress: BTreeMap<ModelPath, usize>,
-    /// Each path whose declaration waits on its parent's answer, at the
-    /// height its resolution began.
-    resolving: BTreeMap<ModelPath, usize>,
-    /// Each child taken over whose ring is still to be finished from its
-    /// own frame, with the path the ring entered.
-    deferred: BTreeMap<ModelPath, ModelPath>,
-    /// The distinct steps each call's run declared a child at, in the
-    /// order it first declared them.
+    /// Each path whose answer is being worked out.
+    in_progress: BTreeSet<ModelPath>,
+    /// Each path whose declaration waits on its parent's answer.
+    resolving: BTreeSet<ModelPath>,
+    /// The distinct steps each call's furthest run declared a child at, in
+    /// the order it first declared them.
     run_children: BTreeMap<ModelPath, Vec<Step>>,
-    /// What each node's work reached, in order.
-    reached: BTreeMap<ModelPath, Vec<Reached>>,
+    /// Every place a read named.
+    read: BTreeSet<ModelPath>,
     work_outs: usize,
     /// What this reference supposes, if it is a trial.
     supposition: Option<Supposition>,
@@ -218,11 +206,10 @@ impl Reference {
             inputs,
             answers: BTreeMap::new(),
             declared: BTreeMap::new(),
-            in_progress: BTreeMap::new(),
-            resolving: BTreeMap::new(),
-            deferred: BTreeMap::new(),
+            in_progress: BTreeSet::new(),
+            resolving: BTreeSet::new(),
             run_children: BTreeMap::new(),
-            reached: BTreeMap::new(),
+            read: BTreeSet::new(),
             work_outs: 0,
             supposition,
             trials: BTreeMap::new(),
@@ -241,19 +228,18 @@ impl Reference {
     /// path's own frame returns that answer to its reader. In a trial, the
     /// solve that opened it is in progress outside it: a halt there passes
     /// back through every frame of the trial, each but the solve's own path
-    /// answering "cycle". A child its call took over with a ring still to
-    /// finish passes the halt on from here.
+    /// answering "cycle". A call that stopped at a child asked before it
+    /// ran passes that on to the child's frame, and nothing is memoised.
     fn shared(&mut self, path: &ModelPath) -> Result<Rc<Expected>, Halt> {
         if let Some(known) = self.answers.get(path) {
             return Ok(Rc::clone(known.as_ref().map_err(Invalid::clone)?));
         }
-        if self.in_progress.contains_key(path) {
+        if self.in_progress.contains(path) {
             return Err(Halt::Ring {
                 entered: path.clone(),
             });
         }
-        self.in_progress
-            .insert(path.clone(), self.in_progress.len());
+        self.in_progress.insert(path.clone());
         let worked = self.work_out(path);
         self.in_progress.remove(path);
         let answer = match worked {
@@ -268,11 +254,9 @@ impl Reference {
                 };
             }
             Err(Halt::Reopened) => return Err(self.reopened(path)),
+            Err(Halt::Dropped) => return Err(Halt::Dropped),
         };
         self.answers.insert(path.clone(), answer.clone());
-        if let Some(entered) = self.deferred.remove(path) {
-            return Err(Halt::Ring { entered });
-        }
         answer.map_err(Halt::from)
     }
 
@@ -357,26 +341,17 @@ impl Reference {
         self.run_children.get(call).map_or(&[], Vec::as_slice)
     }
 
-    /// Each node whose work reached a place, with what it reached in order.
-    pub fn reaches(&self) -> impl Iterator<Item = (&ModelPath, &[Reached])> {
-        self.reached
+    /// Each call whose run declared a child.
+    pub fn calls_that_declared(&self) -> impl Iterator<Item = &ModelPath> {
+        self.run_children
             .iter()
-            .map(|(node, reached)| (node, reached.as_slice()))
+            .filter(|(_, steps)| !steps.is_empty())
+            .map(|(call, _)| call)
     }
 
-    /// What the work of the node at `node` reached, in order.
-    pub fn reached_by(&self, node: &ModelPath) -> &[Reached] {
-        self.reached.get(node).map_or(&[], Vec::as_slice)
-    }
-
-    fn reach(&mut self, node: &ModelPath, reached: Reached) {
-        self.reached.entry(node.clone()).or_default().push(reached);
-    }
-
-    /// Whether the reference has worked out the declaration of `path`,
-    /// resolving it.
-    pub fn resolved(&self, path: &ModelPath) -> bool {
-        self.declared.contains_key(path)
+    /// Every place a read of the reference named.
+    pub fn places_read(&self) -> impl Iterator<Item = &ModelPath> {
+        self.read.iter()
     }
 
     /// The declaration of the node at `path`, if one is declared there.
@@ -398,14 +373,10 @@ impl Reference {
         read.map_err(Halt::invalid)
     }
 
-    /// The answer at `path`: what its declaration works out to, or, where
-    /// its call took it over while it was resolving, the answer given then.
+    /// The answer at `path`: what its declaration works out to.
     fn work_out(&mut self, path: &ModelPath) -> Result<Expected, Halt> {
         self.work_outs += 1;
         let declared = self.declaration(path)?;
-        if let Some(taken) = self.answers.get(path) {
-            return Ok(Expected::clone(taken.as_ref().map_err(Invalid::clone)?));
-        }
         self.run(path, &declared)
     }
 
@@ -451,9 +422,10 @@ impl Reference {
     }
 
     /// A root from its snapshot input, read as a declaration; a child its
-    /// parent's run declared as that run declared it; any other path from
-    /// what its parent's answer declares at its step. A node deeper than
-    /// the depth setting is that failure instead.
+    /// parent's run declared as that run declared it, the run that stopped
+    /// at it included; any other path from what its parent's answer
+    /// declares at its step. A node deeper than the depth setting is that
+    /// failure instead.
     fn declaration(&mut self, path: &ModelPath) -> Result<Declared, Halt> {
         if let Some(known) = self.declared.get(path) {
             return Ok(known.clone());
@@ -465,13 +437,16 @@ impl Reference {
                 Typed::Failure(failure) => Declared::Settled(Expect::Failure(failure)),
             },
             Some((parent, step)) => {
-                self.resolving.insert(path.clone(), self.in_progress.len());
+                self.resolving.insert(path.clone());
                 let above = self.shared(&parent);
                 self.resolving.remove(path);
-                let above = above?;
-                if let Some(by_run) = self.declared.get(path) {
-                    return Ok(by_run.clone());
-                }
+                let above = match above {
+                    Err(Halt::Dropped) => {
+                        let by_run = self.declared.get(path);
+                        return Ok(by_run.expect("a call stops at a child it declared").clone());
+                    }
+                    above => above?,
+                };
                 match (above.node, &above.outcome) {
                     (_, Expect::Failure(failure)) => {
                         Declared::Settled(Expect::Failure(failure.clone()))
@@ -532,7 +507,7 @@ impl Reference {
         match self.target(reader, decl, r)? {
             Target::Settled(outcome) => Ok(outcome),
             Target::Path(target) => {
-                self.reach(reader, Reached::Read(target.clone()));
+                self.read.insert(target.clone());
                 Ok(self.shared(&target)?.outcome.clone())
             }
         }
@@ -767,14 +742,20 @@ impl Reference {
         };
         let mut run = Vec::new();
         let called = self.call_children(at, &sites, &terms, sum, &mut run);
-        let steps = run.into_iter().map(|(step, _)| step).collect();
+        let steps: Vec<Step> = run.into_iter().map(|(step, _)| step).collect();
+        let earlier = self.steps_declared_by(at);
+        debug_assert!(
+            steps.starts_with(earlier),
+            "a later run of {at:?} reaches at least as far as an earlier one"
+        );
         self.run_children.insert(at.clone(), steps);
         called
     }
 
     /// The call at `at`'s sum plus what the children of `sites` add, each
     /// declared and read in turn; `run` holds the children its run has
-    /// declared, with their steps, in order.
+    /// declared, with their steps, in order. The run stops at a child that
+    /// is resolving, as soon as it has declared it.
     fn call_children(
         &mut self,
         at: &ModelPath,
@@ -798,8 +779,10 @@ impl Reference {
                         self.declare_child(&child, callee);
                     }
                 }
-                self.reach(at, Reached::Child(child.clone()));
-                match typed_int(self.child_answer(&child)?.outcome.clone()) {
+                if self.resolving.contains(&child) {
+                    return Err(Halt::Dropped);
+                }
+                match typed_int(self.shared(&child)?.outcome.clone()) {
                     Typed::Value(value) => total = add(total, value, at)?,
                     Typed::Absent => {}
                     Typed::Failure(wrong @ Failure::WrongType { .. }) => {
@@ -984,57 +967,6 @@ impl Reference {
             None => Declared::Node(Rc::new(decl)),
         };
         self.declared.insert(path.clone(), declared);
-    }
-
-    /// The answer of the child its call declared at `path`: taken over if
-    /// the path is resolving, otherwise shared as any path's.
-    fn child_answer(&mut self, path: &ModelPath) -> Result<Rc<Expected>, Halt> {
-        match self.resolving.get(path) {
-            Some(&began) if !self.answers.contains_key(path) => self.take_over(path, began),
-            _ => self.shared(path),
-        }
-    }
-
-    /// Works out the child at `path`, whose resolution began at height
-    /// `began` and waits on its call, in the call's frame. On a ring the
-    /// child answers "cycle": a ring it closes at itself ends here; one
-    /// through its call halts on; one through a frame outside the
-    /// resolution is left for the child's own frame to finish, once its
-    /// call has read the cycle.
-    fn take_over(&mut self, path: &ModelPath, began: usize) -> Result<Rc<Expected>, Halt> {
-        let declared = self
-            .declared
-            .get(path)
-            .cloned()
-            .expect("a child taken over was declared by its call's run");
-        let framed = self.in_progress.contains_key(path);
-        if !framed {
-            self.in_progress
-                .insert(path.clone(), self.in_progress.len());
-        }
-        let worked = self.run(path, &declared);
-        if !framed {
-            self.in_progress.remove(path);
-        }
-        let answer = match worked {
-            Ok(answer) => Ok(Rc::new(answer)),
-            Err(Halt::Invalid(invalid)) => Err(invalid),
-            Err(Halt::Reopened) => return Err(self.reopened(path)),
-            Err(Halt::Ring { entered }) => {
-                let on_ring = self.on_ring(path);
-                if entered == *path {
-                    return Ok(on_ring);
-                }
-                let outside = self.in_progress.get(&entered);
-                if outside.is_none_or(|&height| height < began) {
-                    self.deferred.insert(path.clone(), entered);
-                    return Ok(on_ring);
-                }
-                return Err(Halt::Ring { entered });
-            }
-        };
-        self.answers.insert(path.clone(), answer.clone());
-        answer.map_err(Halt::from)
     }
 }
 
@@ -1910,6 +1842,32 @@ mod tests {
         assert_eq!(
             reference.answer(&at("r", &["p"])),
             int_of(ToyKind::Call, 11)
+        );
+    }
+
+    #[test]
+    fn a_call_stops_at_the_child_asked_before_it_ran_and_runs_again_for_its_value() {
+        let calls = calls_value([
+            site(&[1], false, 1, cell([])),
+            site(&[2], false, 2, cell([])),
+        ]);
+        let design = call_r(over_a_and_b(), calls, &[("a", 2), ("b", 3)]);
+        let p = at("r", &["p"]);
+        let mut reference = Reference::new(design.clone());
+        assert_eq!(
+            reference.answer(&p_child(call_step(&[1], None))),
+            int_of(ToyKind::Cell, 6)
+        );
+        assert_eq!(
+            reference.paths_resolved(),
+            3,
+            "r, r/p and the child; not r/p/[2], as the call stops once it has declared the child"
+        );
+        assert_eq!(reference.answer(&p), answer(&design, &p));
+        assert_eq!(
+            reference.paths_resolved(),
+            4,
+            "the call's second run adds only r/p/[2]"
         );
     }
 

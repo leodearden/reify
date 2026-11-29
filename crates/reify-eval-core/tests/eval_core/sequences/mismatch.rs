@@ -52,11 +52,12 @@ pub enum Mismatch {
         snapshot: usize,
         path: Path,
     },
-    /// An Evaluate given a budget of `budget` paths, whose demand needs
-    /// `needed` resolved, of which at least `least` whatever the order of
-    /// the core's work, was `ended` by the core, or answered, when the
-    /// budget does not allow it: ended within `needed`, or, as the first
-    /// request on its snapshot, answered past `least`.
+    /// An Evaluate given a budget of `budget` paths, whose demand needs at
+    /// most `needed` resolved and at least `least`, the order of the core's
+    /// work moving it between the two, was `ended` by the core, or
+    /// answered, when the budget does not allow it: ended within `needed`,
+    /// the most a correct core may charge, or, as the first request on its
+    /// snapshot, answered past `least`.
     Budget {
         event: usize,
         snapshot: usize,
@@ -212,8 +213,8 @@ impl fmt::Display for Mismatch {
                 write!(
                     f,
                     "after event {event}, a request on snapshot {snapshot} given a budget of \
-                     {budget} paths, whose demand needs {needed} resolved, at least {least} \
-                     in any order, was {outcome}"
+                     {budget} paths, whose demand needs at most {needed} resolved and at least \
+                     {least}, was {outcome}"
                 )
             }
             Mismatch::Fresh {
