@@ -27,6 +27,10 @@ mod target;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub(crate) use eigen_options::{
+    BucklingMode, BucklingOptions, DampingKind, MechanismModalOptions, ModalOptions,
+    SLENDER_BEAM_BENDING_AXIS, classify_descriptor,
+};
 pub(crate) use elastic_options::{
     AdaptiveParams, ElasticOptions, ExecutionParams, ShellExtractOptions, ShellRouteParams,
 };

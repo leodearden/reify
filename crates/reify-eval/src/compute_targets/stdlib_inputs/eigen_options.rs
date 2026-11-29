@@ -1,3 +1,395 @@
+//! The `ModalOptions` and `BucklingOptions` decoders, one per consuming read
+//! set (PRD C1 inv 5):
+//!
+//! - [`ModalOptions`]: what `modal_analysis`, the FEA free-vibration solve,
+//!   reads: all eight params;
+//! - [`MechanismModalOptions`]: what the mechanism modal solve reads:
+//!   `n_modes`, `shift_frequency` and `damping`;
+//! - [`BucklingOptions`]: what `solver::buckling` reads: all seven params.
+//!
+//! #7079 and #7084 attach their declaration of each read set here.
+//!
+//! Every field declared with a default is read as declared, and none falls
+//! back to a value restated from the `.ri`: an absent one is `Missing`.
+//!
+//! The three `ModalOptions` params declared WITHOUT a default keep their
+//! absent semantics, because a ctor that omits one drops the field (#7874)
+//! and the stdlib's own `ModalOptions()` reaches the solvers that way:
+//! - `damping` absent, `Undef` or not a structure is [`DampingKind::Absent`];
+//! - `boundary_conditions` absent is no supports;
+//! - `reference_direction` absent, `Undef`, not a `Vector3` or of zero norm is
+//!   [`SLENDER_BEAM_BENDING_AXIS`].
+//!
+//! #7874 declares their defaults, after which each absence is `Missing`.
+//!
+//! Undef policy (ruling R5 B1; PRD `dimension-checked-readers.md` decision 2
+//! / row B6): every other position, the options value included, is
+//! `Unresolved` on `Undef`, so a trampoline fails quietly through `into_failed`.
+
+use reify_ir::{StructureInstanceData, Value};
+use reify_solver_elastic::ElementOrder;
+use reify_stdlib::modal::free_vibration::frequency_hz_to_eigenvalue;
+
+use super::{
+    DecodeStdlibInput, InputDecodeError, SupportSpec, closed_set_member, decode_supports,
+    read_vec3, required_bool, required_enum, required_field, required_field_or_bare,
+    required_finite_field, required_positive_count, required_string, spellings_of,
+};
+use crate::arg_acceptance::{dimensionless_spec, frequency_spec, time_spec};
+
+const MODAL: &str = "ModalOptions";
+const BUCKLING: &str = "BucklingOptions";
+
+/// The `.ri` spelling of each [`ElementOrder`]: the one statement of that fact.
+const ELEMENT_ORDERS: [(&str, ElementOrder); 2] =
+    [("P1", ElementOrder::P1), ("P2", ElementOrder::P2)];
+
+const ELEMENT_ORDER_NAMES: [&str; ELEMENT_ORDERS.len()] = spellings_of(&ELEMENT_ORDERS);
+
+/// The transverse direction a slender beam bends in: the participation
+/// direction when the author gives no usable `reference_direction`. It is not
+/// a declared default, since `reference_direction` declares none (#7874).
+pub(crate) const SLENDER_BEAM_BENDING_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// The `ModalOptions` params the FEA free-vibration solve reads, in SI.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ModalOptions {
+    pub(crate) n_modes: usize,
+    pub(crate) tol: f64,
+    pub(crate) max_iters: usize,
+    pub(crate) shift_frequency_hz: f64,
+    /// The shift in eigenvalue (λ) space, the space the eigensolver works in:
+    /// the one Hz → λ crossing (INV-AD-4).
+    pub(crate) sigma: f64,
+    pub(crate) element_order: ElementOrder,
+    /// A unit vector.
+    pub(crate) reference_direction: [f64; 3],
+    pub(crate) damping: DampingKind,
+    /// The `damping` field as given, which `ModalResult.damping` echoes.
+    pub(crate) damping_echo: Value,
+    pub(crate) boundary_conditions: Vec<SupportSpec>,
+    /// The `boundary_conditions` field as given, which
+    /// `ModalResult.boundary_conditions` echoes.
+    pub(crate) boundary_conditions_echo: Value,
+}
+
+impl DecodeStdlibInput for ModalOptions {
+    const STRUCTURE: &'static str = MODAL;
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        let ShiftFrequency { hz, sigma } = shift_frequency(data)?;
+        let Damping { kind, echo } = damping(data)?;
+        let (boundary_conditions, boundary_conditions_echo) = boundary_conditions(data)?;
+        Ok(ModalOptions {
+            n_modes: positive_count(data, MODAL, "n_modes")?,
+            tol: tolerance(data, MODAL)?,
+            max_iters: positive_count(data, MODAL, "max_iters")?,
+            shift_frequency_hz: hz,
+            sigma,
+            element_order: element_order(data, MODAL)?,
+            reference_direction: reference_direction(data)?,
+            damping: kind,
+            damping_echo: echo,
+            boundary_conditions,
+            boundary_conditions_echo,
+        })
+    }
+}
+
+/// The `ModalOptions` params the mechanism modal solve reads.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MechanismModalOptions {
+    pub(crate) n_modes: usize,
+    pub(crate) shift_frequency_hz: f64,
+    pub(crate) damping: DampingKind,
+    /// The `damping` field as given, which `ModalResult.damping` echoes.
+    pub(crate) damping_echo: Value,
+}
+
+impl DecodeStdlibInput for MechanismModalOptions {
+    const STRUCTURE: &'static str = MODAL;
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        let Damping { kind, echo } = damping(data)?;
+        Ok(MechanismModalOptions {
+            n_modes: positive_count(data, MODAL, "n_modes")?,
+            shift_frequency_hz: shift_frequency(data)?.hz,
+            damping: kind,
+            damping_echo: echo,
+        })
+    }
+}
+
+/// The buckling eigensolve strategy `BucklingOptions.mode` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BucklingMode {
+    ShiftInvert,
+    Dense,
+    LanczosNoShift,
+}
+
+/// The `.ri` spelling of each [`BucklingMode`]: the one statement of that fact.
+const BUCKLING_MODES: [(&str, BucklingMode); 3] = [
+    ("shift_invert", BucklingMode::ShiftInvert),
+    ("dense", BucklingMode::Dense),
+    ("lanczos_no_shift", BucklingMode::LanczosNoShift),
+];
+
+const BUCKLING_MODE_NAMES: [&str; BUCKLING_MODES.len()] = spellings_of(&BUCKLING_MODES);
+
+impl BucklingMode {
+    /// How the `.ri` spells this mode.
+    pub(crate) fn spelling(self) -> &'static str {
+        BUCKLING_MODES
+            .iter()
+            .find(|(_, mode)| *mode == self)
+            .map(|(spelling, _)| *spelling)
+            .expect("BUCKLING_MODES lists every BucklingMode")
+    }
+}
+
+/// The `BucklingOptions` params `solver::buckling` reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BucklingOptions {
+    pub(crate) n_modes: usize,
+    pub(crate) tol: f64,
+    pub(crate) max_iters: usize,
+    pub(crate) element_order: ElementOrder,
+    pub(crate) mode: BucklingMode,
+    /// The dimensionless load-multiplier shift.
+    pub(crate) sigma: f64,
+    pub(crate) auto_dense: bool,
+}
+
+impl DecodeStdlibInput for BucklingOptions {
+    const STRUCTURE: &'static str = BUCKLING;
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        Ok(BucklingOptions {
+            n_modes: positive_count(data, BUCKLING, "n_modes")?,
+            tol: tolerance(data, BUCKLING)?,
+            max_iters: positive_count(data, BUCKLING, "max_iters")?,
+            element_order: element_order(data, BUCKLING)?,
+            mode: closed_set_member(
+                required_string(data, BUCKLING, "mode")?,
+                BUCKLING,
+                "mode",
+                &BUCKLING_MODES,
+                &BUCKLING_MODE_NAMES,
+            )?,
+            sigma: required_field(data, BUCKLING, "sigma", &dimensionless_spec())?,
+            auto_dense: required_bool(data, BUCKLING, "auto_dense")?,
+        })
+    }
+}
+
+/// A count whose declaration constrains it `> 0`.
+fn positive_count(
+    data: &StructureInstanceData,
+    input: &'static str,
+    key: &'static str,
+) -> Result<usize, InputDecodeError> {
+    required_positive_count(data, input, key).map(|count| count as usize)
+}
+
+/// The eigensolver tolerance, a finite ratio its declaration constrains
+/// `> 0`.
+fn tolerance(data: &StructureInstanceData, input: &'static str) -> Result<f64, InputDecodeError> {
+    const KEY: &str = "tol";
+    let tol = required_finite_field(data, input, KEY, &dimensionless_spec())?;
+    if tol > 0.0 {
+        Ok(tol)
+    } else {
+        Err(InputDecodeError::wrong_shape(
+            input,
+            Some(KEY),
+            "a positive number",
+            tol.to_string(),
+        ))
+    }
+}
+
+fn element_order(
+    data: &StructureInstanceData,
+    input: &'static str,
+) -> Result<ElementOrder, InputDecodeError> {
+    required_enum(
+        data,
+        input,
+        "element_order",
+        &ELEMENT_ORDERS,
+        &ELEMENT_ORDER_NAMES,
+    )
+}
+
+/// `ModalOptions.shift_frequency` in Hz and in eigenvalue space.
+struct ShiftFrequency {
+    hz: f64,
+    sigma: f64,
+}
+
+/// `ModalOptions.shift_frequency`, a `Frequency` whose eigenvalue
+/// λ = (2π·f)² must be finite, or it would poison `K − σM`. A bare number or
+/// an angular rate is not Hz, so it is refused rather than read as one.
+fn shift_frequency(data: &StructureInstanceData) -> Result<ShiftFrequency, InputDecodeError> {
+    const KEY: &str = "shift_frequency";
+    let hz = required_field(data, MODAL, KEY, &frequency_spec())?;
+    let sigma = frequency_hz_to_eigenvalue(hz);
+    if sigma.is_finite() {
+        Ok(ShiftFrequency { hz, sigma })
+    } else {
+        Err(InputDecodeError::wrong_shape(
+            MODAL,
+            Some(KEY),
+            "a frequency whose eigenvalue (2π·f)² is finite",
+            hz.to_string(),
+        ))
+    }
+}
+
+/// `ModalOptions.damping`, classified, and as given.
+struct Damping {
+    kind: DampingKind,
+    echo: Value,
+}
+
+fn damping(data: &StructureInstanceData) -> Result<Damping, InputDecodeError> {
+    let echo = data.fields.get("damping").cloned().unwrap_or(Value::Undef);
+    Ok(Damping {
+        kind: classify_descriptor(&echo)?,
+        echo,
+    })
+}
+
+/// `ModalOptions.boundary_conditions`, decoded, and as given: absent is no
+/// supports.
+fn boundary_conditions(
+    data: &StructureInstanceData,
+) -> Result<(Vec<SupportSpec>, Value), InputDecodeError> {
+    match data.fields.get("boundary_conditions") {
+        None => Ok((Vec::new(), Value::List(Vec::new()))),
+        Some(supports) => Ok((decode_supports(supports)?, supports.clone())),
+    }
+}
+
+/// `ModalOptions.reference_direction`, normalized. A component of the wrong
+/// dimension is refused; a direction that is not a three-component vector, or
+/// has zero norm, is [`SLENDER_BEAM_BENDING_AXIS`].
+fn reference_direction(data: &StructureInstanceData) -> Result<[f64; 3], InputDecodeError> {
+    const KEY: &str = "reference_direction";
+    let raw = match data.fields.get(KEY) {
+        Some(direction @ Value::Vector(components)) if components.len() == 3 => {
+            read_vec3(direction, MODAL, Some(KEY), &dimensionless_spec())?
+        }
+        _ => return Ok(SLENDER_BEAM_BENDING_AXIS),
+    };
+    let norm = raw
+        .iter()
+        .map(|component| component * component)
+        .sum::<f64>()
+        .sqrt();
+    Ok(if norm > 0.0 {
+        raw.map(|component| component / norm)
+    } else {
+        SLENDER_BEAM_BENDING_AXIS
+    })
+}
+
+/// How a `DampingDescriptor` value classifies against the refinements this
+/// trampoline implements.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DampingKind {
+    /// No `damping` field, or an `Undef` or non-structure one. Undamped, and
+    /// silent: the caller declared no damping intent.
+    Absent,
+    /// An explicit `NoDamping` marker. Undamped, and silent: the caller
+    /// declared an undamped model and got one. Kept distinct from [`Self::Absent`]
+    /// because the two are different author intents even though both give ζ = 0.
+    NoDamping,
+    /// `RayleighDamping { alpha, beta }` — ζ_i = (α + β·ω_i²)/(2·ω_i).
+    Rayleigh { alpha: f64, beta: f64 },
+    /// `MaterialDamping { extra }` — selects the MODAL-STRAIN-ENERGY value
+    /// source for `Mode.damping_ratio` (task #6878). The closed form and its
+    /// derivation are owned by `structure def MaterialDamping`
+    /// (`crates/reify-compiler/stdlib/modal_analysis.ri`) and PRD §C5; the
+    /// near-zero-ω floor is owned by `total_damping_ratio`. This variant only
+    /// SELECTS the value source — it neither evaluates it nor floors it — so
+    /// neither is restated here.
+    ///
+    /// `extra` is the classified ADDITIVE companion descriptor, carried rather
+    /// than pre-flattened to an `(α, β)` pair: the stdlib types that slot as the
+    /// trait `DampingDescriptor`, so it accepts refinements this trampoline does
+    /// not implement, and flattening would lose the difference between "the
+    /// author declared no companion" and "the author declared one we dropped"
+    /// (INV-SF-3, the same lossy-view defect #6875 split this classifier out
+    /// of the old `(α, β)`-only read to fix).
+    ///
+    /// ζ_material is deliberately NOT carried here. This classifier only ever
+    /// sees a `ModalOptions` value, and the loss factor η lives on the
+    /// MATERIAL (`trait Damped { param loss_factor : Real }`,
+    /// `crates/reify-compiler/stdlib/materials_fea.ri`, task #6877) — it is read
+    /// separately by the producer via `modal_ops::extract_loss_factor`. Putting
+    /// η in this variant would require the classifier to take an input it has
+    /// no business knowing about.
+    Material { extra: Box<DampingKind> },
+    /// A `DampingDescriptor` refinement this trampoline does not implement,
+    /// carrying its runtime `type_name` so the producer can name it in a
+    /// diagnostic instead of silently substituting zero (INV-SF-3).
+    Unsupported(String),
+}
+
+/// Classify a `DampingDescriptor` VALUE (not the options wrapping it).
+///
+/// The discriminator is the runtime `type_name`, matching the SIR-α nominal
+/// type-tag the structure-defs document. A non-`StructureInstance` value —
+/// including `Value::Undef` — classifies as [`DampingKind::Absent`], which is
+/// what makes a malformed or defaulted-away descriptor silent rather than an
+/// invented `NoDamping`.
+///
+/// This is the single extension point: a new descriptor adds ONE arm here and
+/// both the FEA (`run_modal_analysis`) and mechanism (`run_mechanism_modal`)
+/// producers inherit it — neither may re-implement the type-name match. The
+/// damped-modal-bonded-heterogeneous PRD's `MaterialDamping` has LANDED as
+/// exactly that one arm (task #6878).
+///
+/// The fn is RECURSIVE by design: `MaterialDamping.extra` is itself a
+/// `DampingDescriptor`, so it is classified by this same code. That is what
+/// guarantees a descriptor added here is automatically understood in `extra`
+/// position too, rather than needing a second, drifting match.
+///
+/// `RayleighDamping`'s `alpha : Frequency` and `beta : Time` are required, and
+/// read under the transitional bare rule (`accept_field_or_bare`): a legacy
+/// bare number still reads as SI, a wrong dimension is refused.
+pub(crate) fn classify_descriptor(val: &Value) -> Result<DampingKind, InputDecodeError> {
+    let Value::StructureInstance(descriptor) = val else {
+        return Ok(DampingKind::Absent);
+    };
+    Ok(match descriptor.type_name.as_str() {
+        "RayleighDamping" => DampingKind::Rayleigh {
+            alpha: required_field_or_bare(
+                descriptor,
+                "RayleighDamping",
+                "alpha",
+                &frequency_spec(),
+            )?,
+            beta: required_field_or_bare(descriptor, "RayleighDamping", "beta", &time_spec())?,
+        },
+        "NoDamping" => DampingKind::NoDamping,
+        // Task #6878. A missing / `Value::Undef` `extra` recurses to `Absent`
+        // through the guard above: the stdlib default
+        // (`param extra : DampingDescriptor = NoDamping()`) means a value that
+        // came through the author surface always supplies `NoDamping`, but the
+        // trampoline must not ASSUME a well-formed value and invent a default
+        // it never saw.
+        "MaterialDamping" => DampingKind::Material {
+            extra: Box::new(classify_descriptor(
+                descriptor.fields.get("extra").unwrap_or(&Value::Undef),
+            )?),
+        },
+        other => DampingKind::Unsupported(other.to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use reify_core::DimensionVector;
@@ -248,12 +640,19 @@ mod tests {
     fn undef_options_are_unresolved() {
         for (decoded, input) in [
             (ModalOptions::decode(&Value::Undef).map(|_| ()), MODAL),
-            (MechanismModalOptions::decode(&Value::Undef).map(|_| ()), MODAL),
+            (
+                MechanismModalOptions::decode(&Value::Undef).map(|_| ()),
+                MODAL,
+            ),
             (BucklingOptions::decode(&Value::Undef).map(|_| ()), BUCKLING),
         ] {
             assert_eq!(
                 decoded,
-                Err(InputDecodeError::new(input, None, DecodeFailure::Unresolved))
+                Err(InputDecodeError::new(
+                    input,
+                    None,
+                    DecodeFailure::Unresolved
+                ))
             );
         }
         assert_eq!(
@@ -412,8 +811,8 @@ mod tests {
         assert_eq!(absent.damping_echo, Value::Undef);
         let undef = modal_decoded(&modal_with("damping", Value::Undef));
         assert_eq!(undef.damping, DampingKind::Absent);
-        let mechanism = MechanismModalOptions::decode(&without_field(modal(), "damping"))
-            .expect("decodes");
+        let mechanism =
+            MechanismModalOptions::decode(&without_field(modal(), "damping")).expect("decodes");
         assert_eq!(mechanism.damping, DampingKind::Absent);
         assert_eq!(mechanism.damping_echo, Value::Undef);
     }
@@ -550,11 +949,7 @@ mod tests {
                 Value::Vector(vec![Value::Real(1.0), Value::Real(0.0)]),
             ),
         ] {
-            assert_eq!(
-                direction(unusable),
-                SLENDER_BEAM_BENDING_AXIS,
-                "{label}"
-            );
+            assert_eq!(direction(unusable), SLENDER_BEAM_BENDING_AXIS, "{label}");
         }
         assert_eq!(
             modal_decoded(&without_field(modal(), "reference_direction")).reference_direction,

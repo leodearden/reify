@@ -53,8 +53,8 @@ use crate::arg_acceptance::{
 };
 use crate::compute_targets::result_topology::carried_topology_from_result;
 use crate::compute_targets::stdlib_inputs::{
-    DecodeFailure, DecodeStdlibInput, InputDecodeError, Target, decode_supports,
-    positional, read_list, read_positional, read_vec3, required_field, required_field_or_bare,
+    DampingKind, DecodeFailure, DecodeStdlibInput, InputDecodeError, Target, classify_descriptor,
+    decode_supports, positional, read_list, read_positional, read_vec3, required_field,
     required_value, structure_fields, support_structure_name,
 };
 use crate::topology_selectors::{nodes_for_faces, resolve_against_carried_topology};
@@ -3541,49 +3541,6 @@ fn extract_reference_direction(options: &Value) -> Result<[f64; 3], InputDecodeE
     })
 }
 
-/// How a `DampingDescriptor` value classifies against the refinements this
-/// trampoline implements.
-#[derive(Debug, Clone, PartialEq)]
-enum DampingKind {
-    /// No `damping` field, or a non-`StructureInstance` options value.
-    /// Undamped, and silent: the caller declared no damping intent.
-    Absent,
-    /// An explicit `NoDamping` marker. Undamped, and silent: the caller
-    /// declared an undamped model and got one. Kept distinct from [`Self::Absent`]
-    /// because the two are different author intents even though both give ζ = 0.
-    NoDamping,
-    /// `RayleighDamping { alpha, beta }` — ζ_i = (α + β·ω_i²)/(2·ω_i).
-    Rayleigh { alpha: f64, beta: f64 },
-    /// `MaterialDamping { extra }` — selects the MODAL-STRAIN-ENERGY value
-    /// source for `Mode.damping_ratio` (task #6878). The closed form and its
-    /// derivation are owned by `structure def MaterialDamping`
-    /// (`crates/reify-compiler/stdlib/modal_analysis.ri`) and PRD §C5; the
-    /// near-zero-ω floor is owned by `total_damping_ratio`. This variant only
-    /// SELECTS the value source — it neither evaluates it nor floors it — so
-    /// neither is restated here.
-    ///
-    /// `extra` is the classified ADDITIVE companion descriptor, carried rather
-    /// than pre-flattened to an `(α, β)` pair: the stdlib types that slot as the
-    /// trait `DampingDescriptor`, so it accepts refinements this trampoline does
-    /// not implement, and flattening would lose the difference between "the
-    /// author declared no companion" and "the author declared one we dropped"
-    /// (INV-SF-3, the same lossy-view defect #6875 split this classifier out
-    /// of the old `(α, β)`-only read to fix).
-    ///
-    /// ζ_material is deliberately NOT carried here. This classifier only ever
-    /// sees a `ModalOptions` value, and the loss factor η lives on the
-    /// MATERIAL (`trait Damped { param loss_factor : Real }`,
-    /// `crates/reify-compiler/stdlib/materials_fea.ri`, task #6877) — it is read
-    /// separately by the producer via [`extract_loss_factor`]. Putting η in this
-    /// variant would require the classifier to take an input it has no business
-    /// knowing about.
-    Material { extra: Box<DampingKind> },
-    /// A `DampingDescriptor` refinement this trampoline does not implement,
-    /// carrying its runtime `type_name` so the producer can name it in a
-    /// diagnostic instead of silently substituting zero (INV-SF-3).
-    Unsupported(String),
-}
-
 /// Classify the `damping` field of a `ModalOptions` StructureInstance.
 ///
 /// A missing `damping` field, a `Value::Undef` payload, a non-structure payload,
@@ -3598,58 +3555,6 @@ fn classify_damping(val: &Value) -> Result<DampingKind, InputDecodeError> {
         return Ok(DampingKind::Absent);
     };
     classify_descriptor(damping)
-}
-
-/// Classify a `DampingDescriptor` VALUE (not the options wrapping it).
-///
-/// The discriminator is the runtime `type_name`, matching the SIR-α nominal
-/// type-tag the structure-defs document. A non-`StructureInstance` value —
-/// including `Value::Undef` — classifies as [`DampingKind::Absent`], which is
-/// what makes a malformed or defaulted-away descriptor silent rather than an
-/// invented `NoDamping`.
-///
-/// This is the single extension point: a new descriptor adds ONE arm here and
-/// both the FEA ([`run_modal_analysis`]) and mechanism ([`run_mechanism_modal`])
-/// producers inherit it — neither may re-implement the type-name match. The
-/// damped-modal-bonded-heterogeneous PRD's `MaterialDamping` has LANDED as
-/// exactly that one arm (task #6878).
-///
-/// The fn is RECURSIVE by design: `MaterialDamping.extra` is itself a
-/// `DampingDescriptor`, so it is classified by this same code. That is what
-/// guarantees a descriptor added here is automatically understood in `extra`
-/// position too, rather than needing a second, drifting match.
-///
-/// `RayleighDamping`'s `alpha : Frequency` and `beta : Time` are required, and
-/// read under the transitional bare rule (`accept_field_or_bare`): a legacy
-/// bare number still reads as SI, a wrong dimension is refused.
-fn classify_descriptor(val: &Value) -> Result<DampingKind, InputDecodeError> {
-    let Value::StructureInstance(descriptor) = val else {
-        return Ok(DampingKind::Absent);
-    };
-    Ok(match descriptor.type_name.as_str() {
-        "RayleighDamping" => DampingKind::Rayleigh {
-            alpha: required_field_or_bare(
-                descriptor,
-                "RayleighDamping",
-                "alpha",
-                &frequency_spec(),
-            )?,
-            beta: required_field_or_bare(descriptor, "RayleighDamping", "beta", &time_spec())?,
-        },
-        "NoDamping" => DampingKind::NoDamping,
-        // Task #6878. A missing / `Value::Undef` `extra` recurses to `Absent`
-        // through the guard above: the stdlib default
-        // (`param extra : DampingDescriptor = NoDamping()`) means a value that
-        // came through the author surface always supplies `NoDamping`, but the
-        // trampoline must not ASSUME a well-formed value and invent a default
-        // it never saw.
-        "MaterialDamping" => DampingKind::Material {
-            extra: Box::new(classify_descriptor(
-                descriptor.fields.get("extra").unwrap_or(&Value::Undef),
-            )?),
-        },
-        other => DampingKind::Unsupported(other.to_string()),
-    })
 }
 
 /// The per-solve damping contributions [`run_modal_analysis`] applies, resolved
