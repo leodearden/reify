@@ -107,10 +107,7 @@ fn build_as_printed_field(
 
     // ── Per-zone β correlation: dense (Wall & Skin) vs infill ──────────────────
     let dense_rho = zone_solid_fraction(Zone::Wall, process.infill_density); // 1.0
-    // Guard the β domain (ρ ∈ (0, 1]) so a malformed infill_density cannot trip
-    // the correlation's debug_assert in test/debug builds.
-    let infill_rho =
-        zone_solid_fraction(Zone::Infill, process.infill_density).clamp(f64::MIN_POSITIVE, 1.0);
+    let infill_rho = zone_solid_fraction(Zone::Infill, process.infill_density);
 
     let (mat_dense, mat_infill) = if options.orthotropic {
         (

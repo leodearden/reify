@@ -323,6 +323,20 @@ fn as_printed_trampoline_rejects_a_length_infill_density() {
     );
 }
 
+/// υ #9293: `infill_density` is a volume fraction in (0, 1]. A value outside
+/// it is a coded `Failed` naming the field; a NaN one never reaches the β
+/// correlation's domain assertion.
+#[test]
+fn as_printed_trampoline_fails_on_an_infill_density_outside_zero_to_one() {
+    for outside in [f64::NAN, 0.0, 1.5] {
+        let process = with_field(fdm_process(), "infill_density", Value::Real(outside));
+        assert_malformed(
+            run_r_fast_with(process, as_printed_options()),
+            "FDMProcess.infill_density",
+        );
+    }
+}
+
 #[test]
 fn as_printed_trampoline_reads_a_bare_gibson_ashby_coefficient() {
     let baseline = infill_e_in_plane(run_r_fast(as_printed_options()));

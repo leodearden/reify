@@ -101,9 +101,9 @@ fn build_r0_field(value_inputs: &[Value]) -> Result<Value, InputDecodeError> {
     let build_unit = process.build_direction;
 
     let opts = R0Options {
-        // Guard the β/R0 domain (ρ ∈ (0, 1]); the inert default fibre keeps the
-        // Halpin-Tsai factor at exactly 1.0 (no fibre fields in FDMProcess yet).
-        infill_density: process.infill_density.clamp(f64::MIN_POSITIVE, 1.0),
+        // The inert default fibre keeps the Halpin-Tsai factor at exactly 1.0
+        // (no fibre fields in FDMProcess yet).
+        infill_density: process.infill_density,
         fibre: None,
         build_direction: build_unit,
         ..R0Options::default()

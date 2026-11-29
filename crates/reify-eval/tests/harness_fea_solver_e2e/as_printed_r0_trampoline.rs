@@ -401,6 +401,24 @@ fn r0_trampoline_fails_on_a_non_finite_build_direction() {
     );
 }
 
+/// υ #9293: `infill_density` is a volume fraction in (0, 1]. A value outside
+/// it is a coded `Failed` naming the field; a NaN one never reaches the R0
+/// laws' domain assertion.
+#[test]
+fn r0_trampoline_fails_on_an_infill_density_outside_zero_to_one() {
+    for outside in [f64::NAN, 0.0, 1.5] {
+        assert_coded_failure(
+            &run_r0_process(with_field(
+                fdm_process(),
+                "infill_density",
+                Value::Real(outside),
+            )),
+            DiagnosticCode::ComputeInputMalformed,
+            "FDMProcess.infill_density",
+        );
+    }
+}
+
 /// The trampoline marshals an arbitrary value graph, so the second input may
 /// not be resolved yet: an `Undef` process fails quietly, never panics.
 #[test]

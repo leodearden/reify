@@ -43,12 +43,7 @@ impl DecodeStdlibInput for FdmProcess {
             )?,
             walls: required_count(data, Self::STRUCTURE, "walls")?,
             top_bottom_layers: required_count(data, Self::STRUCTURE, "top_bottom_layers")?,
-            infill_density: required_field(
-                data,
-                Self::STRUCTURE,
-                "infill_density",
-                &dimensionless_spec(),
-            )?,
+            infill_density: infill_density(data)?,
             infill_pattern: infill_pattern(data)?,
             material: base_material(required_structure(data, Self::STRUCTURE, "material")?)?,
         })
@@ -76,6 +71,24 @@ fn build_direction(process: &StructureInstanceData) -> Result<[f64; 3], InputDec
                 format!("{vector:?} ({fault})"),
             )
         })
+}
+
+/// `FDMProcess.infill_density`, a volume fraction in (0, 1]: any other value,
+/// NaN included, is a `WrongShape`.
+fn infill_density(process: &StructureInstanceData) -> Result<f64, InputDecodeError> {
+    const KEY: &str = "infill_density";
+    let input = FdmProcess::STRUCTURE;
+    let density = required_field(process, input, KEY, &dimensionless_spec())?;
+    if density > 0.0 && density <= 1.0 {
+        Ok(density)
+    } else {
+        Err(InputDecodeError::wrong_shape(
+            input,
+            Some(KEY),
+            "a volume fraction in (0, 1]",
+            density.to_string(),
+        ))
+    }
 }
 
 /// The `.ri` spelling of each [`InfillPattern`]: the one statement of that
@@ -315,6 +328,26 @@ mod tests {
             FdmProcess::decode(&process_with("walls", Value::Int(-1))),
             "FDMProcess",
             "walls",
+        );
+    }
+
+    #[test]
+    fn an_infill_density_outside_its_volume_fraction_domain_is_a_wrong_shape() {
+        for outside in [0.0, -0.1, 1.5, f64::NAN, f64::INFINITY] {
+            assert_wrong_shape_at(
+                FdmProcess::decode(&process_with("infill_density", Value::Real(outside))),
+                "FDMProcess",
+                "infill_density",
+            );
+        }
+    }
+
+    #[test]
+    fn a_solid_infill_density_decodes() {
+        assert_eq!(
+            FdmProcess::decode(&process_with("infill_density", Value::Real(1.0)))
+                .map(|p| p.infill_density),
+            Ok(1.0)
         );
     }
 
