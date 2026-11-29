@@ -223,8 +223,7 @@ fn compound_unit_exponent_out_of_range_is_coded() {
 /// `DimensionExponentOverflow`.
 #[test]
 fn compound_unit_dimension_overflow_is_coded() {
-    let module =
-        compile_source_with_stdlib("structure def S { let v = 1m^1/127*m^1/126*m^1/125 }");
+    let module = compile_source_with_stdlib("structure def S { let v = 1m^1/127*m^1/126*m^1/125 }");
     assert_error_code_present(
         &module.diagnostics,
         DiagnosticCode::UnitDimensionOverflow,

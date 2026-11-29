@@ -1833,10 +1833,14 @@ pub enum UnitResolveError {
 /// The span embedded in each error variant is used as the diagnostic label
 /// location — it equals the `expr.span` threaded into `resolve_unit_expr` at
 /// the call site, which covers the entire quantity literal source region.
+///
+/// Each arm carries its own [`DiagnosticCode`], so consumers filter unit
+/// resolution failures by code rather than by message text.
 pub(crate) fn unit_resolve_error_to_diagnostic(err: &UnitResolveError) -> Diagnostic {
     match err {
         UnitResolveError::UnknownUnit { name, span } => {
             Diagnostic::error(format!("unknown unit: {}", name))
+                .with_code(DiagnosticCode::UnknownUnit)
                 .with_label(DiagnosticLabel::new(*span, "unrecognized unit"))
         }
 
@@ -1844,16 +1848,19 @@ pub(crate) fn unit_resolve_error_to_diagnostic(err: &UnitResolveError) -> Diagno
             "affine (offset) unit '{}' cannot be used in a compound unit expression",
             name
         ))
+        .with_code(DiagnosticCode::AffineUnitInCompound)
         .with_label(DiagnosticLabel::new(*span, "affine unit in compound")),
 
         UnitResolveError::ExponentOutOfRange { exponent, span } => {
             Diagnostic::error(format!("unit exponent {} out of range", exponent))
+                .with_code(DiagnosticCode::UnitExponentOutOfRange)
                 .with_label(DiagnosticLabel::new(*span, "exponent out of range"))
         }
 
-        UnitResolveError::DimensionOverflow { span } => Diagnostic::error( // pdiag:allow — #9755 mints codes for all four UnitResolveError arms together
+        UnitResolveError::DimensionOverflow { span } => Diagnostic::error(
             "the unit expression's combined dimension has an exponent out of range",
         )
+        .with_code(DiagnosticCode::UnitDimensionOverflow)
         .with_label(DiagnosticLabel::new(
             *span,
             "dimension exponent out of range",
