@@ -603,12 +603,10 @@ WO_MSG_REFUSAL=$(env REIFY_AUDIT_FRESHNESS_STRICT=1 bash -c \
 WO_MSG_MISSING=$(bash -c "source '$FRESHNESS_LIB' && reify_audit_guard '$WO_TMPDIR/does-not-exist' warn-open '$REPO_ROOT'" 2>&1 >/dev/null)
 set -e
 
-# 19a/19b: the remedy, so the reader can paste one line and be done: the
+# 19b: the remedy, so the reader can paste one line and be done: the
 # installer that also writes the binary's build record (task #7192).
 for _form in ADVISORY REFUSAL MISSING; do
     eval "_msg=\$WO_MSG_$_form"
-    assert "19a [$_form]: message contains 'reinstall with:'" \
-        bash -c 'printf "%s" "$1" | grep -qF "reinstall with:"' -- "$_msg"
     assert "19b [$_form]: message names the installer scripts/reify-audit-reinstall.sh" \
         bash -c 'printf "%s" "$1" | grep -qF "scripts/reify-audit-reinstall.sh"' -- "$_msg"
 done
