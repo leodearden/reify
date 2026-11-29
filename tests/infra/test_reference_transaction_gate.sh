@@ -502,4 +502,132 @@ else
     b8_seam "B8 yaml" "$MARK_CMD" "$UNMARK_CMD"
 fi
 
+
+# ===========================================================================
+# audit-reinstall arm (task 7192): a genuine refs/heads/main move in the
+# 'committed' state launches scripts/reify-audit-reinstall.sh of the moving
+# repository's main worktree as a systemd --user transient unit, and never
+# affects the ref update. Its OWN fixture carries an executable dummy installer
+# (scenario (f) above keeps describing an installer-less fixture); a stub
+# systemd-run on PATH records each launch's argv as one line.
+# ===========================================================================
+ARFIX="$(cd "$(mktemp -d)" && pwd -P)"; _TMPDIRS+=("$ARFIX")
+AR_STUB="$(mktemp -d)"; _TMPDIRS+=("$AR_STUB")
+git -C "$ARFIX" init -q -b main
+mkdir -p "$ARFIX/hooks" "$ARFIX/scripts"
+cp "$REPO_ROOT/hooks/reference-transaction" "$REPO_ROOT/hooks/main-gate-lib.sh" "$ARFIX/hooks/"
+chmod +x "$ARFIX/hooks/reference-transaction"
+AR_INSTALLER="$ARFIX/scripts/reify-audit-reinstall.sh"
+printf '#!/bin/sh\nexit 0\n' > "$AR_INSTALLER"
+chmod +x "$AR_INSTALLER"
+AR_HOOK="$ARFIX/hooks/reference-transaction"
+AR_LOG="$ARFIX/.git/reify-main-gate.log"
+AR_LAUNCHES="$AR_STUB/launches"
+cat > "$AR_STUB/systemd-run" <<STUB_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> '$AR_LAUNCHES'
+rc="\${STUB_SYSTEMD_RUN_RC:-0}"
+if [ "\$rc" != 0 ]; then
+    echo "Failed to connect to bus: No medium found" >&2
+fi
+exit "\$rc"
+STUB_EOF
+chmod +x "$AR_STUB/systemd-run"
+
+# ar_drive <state> <stdin-lines> [ENV=VAL ...] — run the hook in ARFIX with the
+# stub first on PATH, from a clean launch record and log; sets AR_RC.
+ar_drive() {
+    local state="$1" lines="$2"; shift 2
+    local rc=0
+    rm -f "$AR_LAUNCHES" "$AR_LOG"
+    ( cd "$ARFIX" && printf '%s\n' "$lines" \
+        | env -u REIFY_AUDIT_REINSTALL_DISABLE PATH="$AR_STUB:$PATH" "$@" bash "$AR_HOOK" "$state" ) \
+        >/dev/null 2>&1 || rc=$?
+    AR_RC=$rc
+}
+ar_launch_count() { if [ -f "$AR_LAUNCHES" ]; then wc -l < "$AR_LAUNCHES"; else echo 0; fi; }
+
+echo ""
+echo "--- (AR-a) committed genuine main move -> one systemd-run launch of the installer ---"
+ar_drive committed "$MAIN_LINE"
+assert "(AR-a) exit 0" test "$AR_RC" -eq 0
+assert "(AR-a) systemd-run ran exactly once" test "$(ar_launch_count)" -eq 1
+for _arg in --user --no-block --collect --unit=reify-audit-reinstall "$AR_INSTALLER"; do
+    assert "(AR-a) the launch argv carries $_arg" \
+        bash -c 'tr " " "\n" < "$1" | grep -qxF -- "$2"' -- "$AR_LAUNCHES" "$_arg"
+done
+assert "(AR-a) the main-gate log gains an audit-reinstall: line" \
+    bash -c 'grep -qF "audit-reinstall:" "$1"' -- "$AR_LOG"
+
+echo ""
+echo "--- (AR-b) main + task-branch lines in one transaction -> exactly one launch ---"
+ar_drive committed "$MAIN_LINE"$'\n'"$BRANCH_LINE"
+assert "(AR-b) exit 0" test "$AR_RC" -eq 0
+assert "(AR-b) exactly one launch" test "$(ar_launch_count)" -eq 1
+
+echo ""
+echo "--- (AR-c) committed non-main ref -> no launch, no log ---"
+ar_drive committed "$BRANCH_LINE"
+assert "(AR-c) exit 0" test "$AR_RC" -eq 0
+assert "(AR-c) no launch" test "$(ar_launch_count)" -eq 0
+assert "(AR-c) no log file" bash -c "! test -f '$AR_LOG'"
+
+echo ""
+echo "--- (AR-d) prepared main move -> no launch; the tripwire logs as before ---"
+ar_drive prepared "$MAIN_LINE"
+assert "(AR-d) exit 0" test "$AR_RC" -eq 0
+assert "(AR-d) no launch" test "$(ar_launch_count)" -eq 0
+assert "(AR-d) the prepared tripwire still logs UNSANCTIONED" \
+    bash -c 'grep -qF "UNSANCTIONED main move" "$1"' -- "$AR_LOG"
+
+echo ""
+echo "--- (AR-e) committed housekeeping shapes -> no launch ---"
+for _line in "$ONE $ONE refs/heads/main" "$ZERO $ONE refs/heads/main" "$ONE $ZERO refs/heads/main"; do
+    ar_drive committed "$_line"
+    assert "(AR-e) '$_line' -> exit 0" test "$AR_RC" -eq 0
+    assert "(AR-e) '$_line' -> no launch" test "$(ar_launch_count)" -eq 0
+done
+
+echo ""
+echo "--- (AR-f) the opt-out switch disables the launch from each of its three sources ---"
+ar_drive committed "$MAIN_LINE" REIFY_AUDIT_REINSTALL_DISABLE=1
+assert "(AR-f) env REIFY_AUDIT_REINSTALL_DISABLE=1 -> no launch" test "$(ar_launch_count)" -eq 0
+git -C "$ARFIX" config reify.auditReinstall.disable true
+ar_drive committed "$MAIN_LINE"
+assert "(AR-f) git config reify.auditReinstall.disable true -> no launch" test "$(ar_launch_count)" -eq 0
+git -C "$ARFIX" config --unset reify.auditReinstall.disable
+touch "$ARFIX/.git/reify-audit-reinstall-disable"
+ar_drive committed "$MAIN_LINE"
+assert "(AR-f) flag file <common-git-dir>/reify-audit-reinstall-disable -> no launch" \
+    test "$(ar_launch_count)" -eq 0
+rm -f "$ARFIX/.git/reify-audit-reinstall-disable"
+
+echo ""
+echo "--- (AR-g) no executable installer in the fixture -> inert: no launch, no log ---"
+chmod -x "$AR_INSTALLER"
+ar_drive committed "$MAIN_LINE"
+assert "(AR-g) non-executable installer -> exit 0" test "$AR_RC" -eq 0
+assert "(AR-g) non-executable installer -> no launch" test "$(ar_launch_count)" -eq 0
+assert "(AR-g) non-executable installer -> no log line" bash -c "! test -f '$AR_LOG'"
+rm -f "$AR_INSTALLER"
+ar_drive committed "$MAIN_LINE"
+assert "(AR-g) absent installer -> no launch" test "$(ar_launch_count)" -eq 0
+assert "(AR-g) absent installer -> no log line" bash -c "! test -f '$AR_LOG'"
+printf '#!/bin/sh\nexit 0\n' > "$AR_INSTALLER"
+chmod +x "$AR_INSTALLER"
+
+echo ""
+echo "--- (AR-h) a failing launcher -> still exit 0, the failure and its rc are logged ---"
+ar_drive committed "$MAIN_LINE" STUB_SYSTEMD_RUN_RC=1
+assert "(AR-h) exit 0" test "$AR_RC" -eq 0
+assert "(AR-h) the launcher was tried" test "$(ar_launch_count)" -eq 1
+assert "(AR-h) an audit-reinstall: line carries the launcher's rc" \
+    bash -c 'grep -F "audit-reinstall:" "$1" | grep -qE "rc 1([^0-9]|$)"' -- "$AR_LOG"
+
+echo ""
+echo "--- (AR-aborted) aborted main move -> exit 0, no launch ---"
+ar_drive aborted "$MAIN_LINE"
+assert "(AR-aborted) exit 0" test "$AR_RC" -eq 0
+assert "(AR-aborted) no launch" test "$(ar_launch_count)" -eq 0
+
 test_summary

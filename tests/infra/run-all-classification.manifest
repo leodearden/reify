@@ -124,6 +124,8 @@ test_copy_list_preflight.sh pool
 test_cpu_admit.sh pool
 test_cpu_governance_config.sh pool
 test_cpu_governed_exec.sh pool
+# pool: the real deploy script against a temp unit file, a stub cargo, a stub systemctl and a stub MCP server; HOME in its own temp dir.
+test_deploy_reify_audit_predone_hook.sh pool
 test_docker_create_probe.sh pool
 # pool: stub reify-audit + stub MCP server; its entrypoint cases run reify_audit_guard only over a non-git temp root, where it fails open before any cargo build.
 test_docs_truth_sweep.sh pool
@@ -222,6 +224,8 @@ test_reconciliation_db_gitignored.sh pool
 test_reference_transaction_gate.sh pool
 test_refresh_warm_base.sh pool
 test_refresh_warm_base_built_tree.sh pool
+# pool: a committed fixture workspace and a canned cargo-metadata document; no cargo runs.
+test_reify_audit_build_record.sh pool
 test_reify_audit_freshness.sh pool
 # test_reify_audit_pdiag_budget_skip.sh and test_reify_audit_pdiag_vacuity.sh
 # both NEST test_reify_audit_pdiag.sh, which is intra-run-serial above — but
@@ -243,6 +247,8 @@ test_reify_audit_ptodo_budget_skip.sh pool
 test_reify_audit_ptodo_orphan_hardgate.sh pool
 test_reify_audit_ptodo_ratchet_superset.sh pool
 test_reify_audit_ptodo_ratchet_vacuity.sh pool
+# pool: a fixture workspace, a stub cargo and a stub MCP server under HOME in its own temp dir; no real build, no live queue.
+test_reify_audit_reinstall.sh pool
 test_reify_bin_freshness.sh pool
 test_reify_overlap_deploy_smoke.sh pool
 test_reify_overlap_detector.sh pool

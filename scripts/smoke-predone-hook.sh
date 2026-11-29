@@ -127,7 +127,7 @@ binary=$(echo "$env_value" | awk '{print $1}')
 
 if [[ ! -x "$binary" ]]; then
     echo "FAIL: binary '$binary' is not executable (or does not exist)." >&2
-    echo "      Install via: cargo install --path crates/reify-audit --root ~/.cargo --force" >&2
+    echo "      Install via: bash scripts/reify-audit-reinstall.sh" >&2
     exit 1
 fi
 
@@ -300,7 +300,7 @@ echo "smoke-predone-hook: running seeded fixture round-trips (assertions 4a, 4b)
 
 if [[ ! -x "$RAW_BIN" ]]; then
     echo "FAIL (4-setup): raw reify-audit binary '$RAW_BIN' is not executable (or does not exist)." >&2
-    echo "  Install via: cargo install --path crates/reify-audit --root ~/.cargo --force" >&2
+    echo "  Install via: bash scripts/reify-audit-reinstall.sh" >&2
     echo "  Override the path with REIFY_AUDIT_BIN=<path> if it lives elsewhere." >&2
     exit 1
 fi

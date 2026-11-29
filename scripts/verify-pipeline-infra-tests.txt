@@ -947,6 +947,43 @@ tests/infra/test_cargo_test_tally.py    tests/infra/test_cargo_test_tally.sh
 # raise) is pinned by a .py suite behind a thin .sh wrapper, same pair shape.
 scripts/pprdstatus-escalate.py    tests/infra/test_reify_audit_pprdstatus_wiring.sh
 tests/infra/test_reify_audit_pprdstatus_wiring.py    tests/infra/test_reify_audit_pprdstatus_wiring.sh
+# Task 7192: scripts/reify_audit_build_record.py (the installed reify-audit's
+# build record and source-closure predicate) is pinned by a .py suite behind a
+# thin .sh wrapper, same pair shape; the shared closure fixture selects it too.
+scripts/reify_audit_build_record.py    tests/infra/test_reify_audit_build_record.sh
+tests/infra/test_reify_audit_build_record.py    tests/infra/test_reify_audit_build_record.sh
+tests/infra/reify_audit_closure_fixture.py    tests/infra/test_reify_audit_build_record.sh
+# Task 7192: scripts/reify-audit-reinstall.sh (the hook-launched installer of
+# ~/.cargo/bin/reify-audit) and its escalation helper are pinned by a .py
+# suite behind a thin .sh wrapper, same pair shape; the record module and the
+# shared closure fixture it builds on select it too.
+scripts/reify-audit-reinstall.sh    tests/infra/test_reify_audit_reinstall.sh
+scripts/reify-audit-reinstall-escalate.py    tests/infra/test_reify_audit_reinstall.sh
+scripts/reify_audit_build_record.py    tests/infra/test_reify_audit_reinstall.sh
+tests/infra/test_reify_audit_reinstall.py    tests/infra/test_reify_audit_reinstall.sh
+tests/infra/reify_audit_closure_fixture.py    tests/infra/test_reify_audit_reinstall.sh
+# Task 7192: scripts/deploy-reify-audit-predone-hook.sh delegates its install to
+# the installer; a .py suite behind a thin .sh wrapper pins that delegation and
+# its step-6 probe. That suite drives the wrapper, the freshness guard, the
+# installer and the shared closure fixture end to end, so they select it too.
+scripts/deploy-reify-audit-predone-hook.sh    tests/infra/test_deploy_reify_audit_predone_hook.sh
+tests/infra/test_deploy_reify_audit_predone_hook.py    tests/infra/test_deploy_reify_audit_predone_hook.sh
+scripts/reify-audit-predone-wrapper.sh    tests/infra/test_deploy_reify_audit_predone_hook.sh
+scripts/reify-audit-freshness.sh    tests/infra/test_deploy_reify_audit_predone_hook.sh
+scripts/reify-audit-reinstall.sh    tests/infra/test_deploy_reify_audit_predone_hook.sh
+tests/infra/reify_audit_closure_fixture.py    tests/infra/test_deploy_reify_audit_predone_hook.sh
+scripts/reify_audit_build_record.py    tests/infra/test_deploy_reify_audit_predone_hook.sh
+# Task 7192: the rest of the edges its suites created. The freshness guard's
+# and the wrapper's record checks run the record module and the closure
+# fixture's CLI; the installer sources the freshness guard and its escalation
+# helper speaks escalation_mcp.py to the shared stub server.
+scripts/reify_audit_build_record.py    tests/infra/test_reify_audit_freshness.sh
+tests/infra/reify_audit_closure_fixture.py    tests/infra/test_reify_audit_freshness.sh
+scripts/reify_audit_build_record.py    tests/infra/test_reify_audit_predone_wrapper.sh
+tests/infra/reify_audit_closure_fixture.py    tests/infra/test_reify_audit_predone_wrapper.sh
+scripts/reify-audit-freshness.sh    tests/infra/test_reify_audit_reinstall.sh
+scripts/escalation_mcp.py    tests/infra/test_reify_audit_reinstall.sh
+tests/infra/stub_escalation_mcp.py    tests/infra/test_reify_audit_reinstall.sh
 # Task 6347: scripts/docs-truth-sweep.py (the recurring docs-truth sweep that
 # books one L2 adjudication sitting) is pinned by a .py suite behind a thin .sh
 # wrapper, same pair shape. The two modules it shares with

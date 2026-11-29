@@ -347,7 +347,10 @@ Where it IS observable:
   under `scripts/deploy-reify-audit-predone-hook.sh`'s step-6 probe (which
   treats the advisory as fatal regardless of rc).
 
-Fix either way: `cargo install --path crates/reify-audit --root ~/.cargo --force`.
+Fix either way: `bash scripts/reify-audit-reinstall.sh` from the main checkout. It
+also runs by itself whenever main advances, launched by `hooks/reference-transaction`;
+a bare `cargo install` leaves the binary's build record stale
+(docs/architecture-audit/f-infra-design.md §11.1.6).
 
 A fourth token, `E_AUDIT_GUARD_BAD_MODE`, means a CALLER passed
 `reify_audit_guard` a mode string it does not know (a typo at a call site). The

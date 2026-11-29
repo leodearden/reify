@@ -131,3 +131,9 @@ stash_guard_enforce_on() {
 stash_guard_bypass_on() {
     gate_switch_on REIFY_STASH_GUARD_BYPASS reify.stashGuard.bypass reify-stash-guard-bypass
 }
+
+# audit_reinstall_disabled — a separate switch from the landing/stash rollouts that turns off the
+# reify-audit reinstall launch (task 7192), for operators and for hermetic fixtures carrying the installer.
+audit_reinstall_disabled() {
+    gate_switch_on REIFY_AUDIT_REINSTALL_DISABLE reify.auditReinstall.disable reify-audit-reinstall-disable
+}
