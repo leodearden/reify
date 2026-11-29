@@ -230,28 +230,150 @@ fn solve_members(other: Option<i64>) -> toy::Members {
 /// and both scopes have one source of members; without, each scope's
 /// source holds other as a plain member.
 fn two_scopes(argument: bool) -> Vec<(InputKey, Input)> {
-    let mut inputs = vec![toy::named("problem", ints(0..=10, 2))];
-    let mut scopes = Vec::new();
-    for (name, other) in [("a1", 5), ("a2", 2)] {
-        let source = if argument {
-            String::from("shared.members")
-        } else {
-            format!("{name}.members")
-        };
-        let scope = Declaration::new(toy::Scope::ID).bind("members", toy::input(&source));
-        if argument {
-            scopes.push((name, scope.bind("other", toy::constant(other))));
-        } else {
-            scopes.push((name, scope));
-            inputs.push(toy::named(&source, solve_members(Some(other))));
-        }
-    }
+    let scopes = [("a1", 5), ("a2", 2)];
     if argument {
-        inputs.push(toy::named("shared.members", solve_members(None)));
+        return sibling_instances(Argument::Constant, &scopes);
     }
-    let [members, root] = toy::root_scope("root", toy::members(scopes));
+    let mut inputs = vec![toy::named("problem", ints(0..=10, 2))];
+    for (name, other) in scopes {
+        inputs.push(toy::named(
+            &format!("{name}.members"),
+            solve_members(Some(other)),
+        ));
+    }
+    let declared = scopes.map(|(name, _)| (name, toy::scope(&format!("{name}.members"))));
+    let [members, root] = toy::root_scope("root", toy::members(declared));
     inputs.extend([members, root]);
     inputs
+}
+
+/// What each sibling instance of `sibling_instances` binds as its argument
+/// other.
+#[derive(Debug, Clone, Copy)]
+enum Argument {
+    /// A constant of its value.
+    Constant,
+    /// Root's member w1, w2, ... in the instances' order, a cell over a
+    /// constant of its value.
+    MemberTarget,
+}
+
+/// Model (1) with other as an argument: scopes `name` of root for each of
+/// `scopes`, all over one source of members, "shared.members", each
+/// binding other to its value as `argument` says.
+fn sibling_instances(argument: Argument, scopes: &[(&str, i64)]) -> Vec<(InputKey, Input)> {
+    let mut declared = Vec::new();
+    for (at, (name, other)) in scopes.iter().enumerate() {
+        let binding = match argument {
+            Argument::Constant => toy::constant(*other),
+            Argument::MemberTarget => {
+                let target = format!("w{}", at + 1);
+                let binding = toy::sibling(&[target.as_str()]);
+                declared.push((target, toy::cell_over([toy::constant(*other)])));
+                binding
+            }
+        };
+        let scope = toy::scope("shared.members").bind("other", binding);
+        declared.push((name.to_string(), scope));
+    }
+    let declared = declared
+        .iter()
+        .map(|(name, declaration)| (name.as_str(), declaration.clone()));
+    let [members, root] = toy::root_scope("root", toy::members(declared));
+    vec![
+        members,
+        root,
+        toy::named("shared.members", solve_members(None)),
+        toy::named("problem", ints(0..=10, 2)),
+    ]
+}
+
+/// Two places demanded one after the other on one core, each in a request
+/// of its own, as `one_after_the_other` gives them.
+struct Demanded {
+    /// Each place's answer, rendered.
+    answers: Vec<String>,
+    /// What a fresh core answers at each place on its own request's inputs.
+    fresh: Vec<String>,
+    /// The Solve body runs of the core after both.
+    solve_runs: u64,
+}
+
+/// Demands `first` alone on a snapshot of `inputs`, then `second` alone,
+/// on one core built with `with_rested_on_kinds`: on the same snapshot, or
+/// on one of `inputs` with `edit` set where it is given.
+fn one_after_the_other(
+    inputs: &[(InputKey, Input)],
+    [first, second]: [&Path; 2],
+    edit: Option<(InputKey, Input)>,
+) -> Demanded {
+    let mut core = with_rested_on_kinds().build();
+    let snapshot = core.snapshot(inputs.iter().cloned());
+    let first_answer = toy::answer_alone(&mut core, &snapshot, first);
+    let (second_inputs, second_snapshot) = match edit {
+        Some(changed) => {
+            let changed = edited(inputs, [changed]);
+            let snapshot = core.snapshot(changed.iter().cloned());
+            (changed, snapshot)
+        }
+        None => (inputs.to_vec(), snapshot),
+    };
+    let second_answer = toy::answer_alone(&mut core, &second_snapshot, second);
+    Demanded {
+        answers: rendered(vec![first_answer, second_answer]),
+        fresh: [
+            fresh(with_rested_on_kinds, inputs, &[first]),
+            fresh(with_rested_on_kinds, &second_inputs, &[second]),
+        ]
+        .concat(),
+        solve_runs: core.counters().body_runs(Solve::ID),
+    }
+}
+
+#[test]
+fn a_stored_solve_is_not_found_at_a_sibling_instance_whose_argument_differs() {
+    let (a1, a2) = (
+        toy::below("root", &["a1", "u"]),
+        toy::below("root", &["a2", "u"]),
+    );
+    let expected = |path: &Path| String::from(if *path == a1 { "5" } else { "8" });
+    for argument in [Argument::Constant, Argument::MemberTarget] {
+        let inputs = sibling_instances(argument, &[("a1", 5), ("a2", 2)]);
+        for (order_name, order) in [("a1 then a2", [&a1, &a2]), ("a2 then a1", [&a2, &a1])] {
+            for (case, edit) in [
+                ("on one snapshot", None),
+                (
+                    "across an unrelated edit",
+                    Some(toy::named("unrelated", 1_i64)),
+                ),
+            ] {
+                let case = format!("other as {argument:?}, {order_name}, {case}");
+                let demanded = one_after_the_other(&inputs, order, edit);
+                assert_eq!(demanded.answers, demanded.fresh, "{case}");
+                assert_eq!(demanded.answers, order.map(expected), "{case}");
+                assert_eq!(
+                    demanded.solve_runs, 2,
+                    "{case}: the second place's own solve ran"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stored_solve_is_found_at_a_sibling_instance_whose_declaration_agrees() {
+    let inputs = sibling_instances(Argument::Constant, &[("a1", 5), ("a2", 2), ("a3", 5)]);
+    let (a1, a3) = (
+        toy::below("root", &["a1", "u"]),
+        toy::below("root", &["a3", "u"]),
+    );
+    let demanded = one_after_the_other(&inputs, [&a1, &a3], None);
+    assert_eq!(demanded.answers, demanded.fresh);
+    assert_eq!(demanded.answers, ["5", "5"]);
+    assert_eq!(
+        demanded.solve_runs, 1,
+        "a3's declaration is a1's, so a1's solve is found at a3"
+    );
 }
 
 /// Model (2) of the first test: a toy solve minimising t with t >= w / 10,
@@ -285,20 +407,14 @@ fn solve_rests_on_ordinary_values_its_constraints_read_under_trial() {
         toy::below("root", &["a1", "u"]),
         toy::below("root", &["a2", "u"]),
     );
+    let expected = |path: &Path| String::from(if *path == a1 { "5" } else { "8" });
     for argument in [false, true] {
-        for order in [[&a1, &a2], [&a2, &a1]] {
-            let mut core = with_rested_on_kinds().build();
-            let snapshot = core.snapshot(two_scopes(argument));
-            let answers = toy::answers_to(&mut core, &snapshot, &order);
-            let by_path: Vec<_> = order.iter().zip(answers).collect();
-            for (path, answer) in by_path {
-                let expected = if **path == a1 { 5 } else { 8 };
-                assert_eq!(
-                    toy::value_of::<i64>(answer),
-                    expected,
-                    "{path:?}, other as an argument: {argument}"
-                );
-            }
+        let inputs = two_scopes(argument);
+        for (order_name, order) in [("a1 then a2", [&a1, &a2]), ("a2 then a1", [&a2, &a1])] {
+            let case = format!("{order_name}, other as an argument: {argument}");
+            let demanded = one_after_the_other(&inputs, order, None);
+            assert_eq!(demanded.answers, demanded.fresh, "{case}");
+            assert_eq!(demanded.answers, order.map(expected), "{case}");
         }
     }
 
@@ -461,14 +577,12 @@ fn solve_rests_on_inputs_its_trial_nodes_read_after_edit_and_across_places() {
         25
     );
 
-    for order in [[&a, &b], [&b, &a]] {
-        let mut core = with_rested_on_kinds().build();
-        let snapshot = core.snapshot(scaled(&[("A", 2), ("B", 4)]));
-        let answers = toy::answers_to(&mut core, &snapshot, &order);
-        for (path, answer) in order.iter().zip(answers) {
-            let expected = if **path == a { 50 } else { 25 };
-            assert_eq!(toy::value_of::<i64>(answer), expected, "{path:?}");
-        }
+    let inputs = scaled(&[("A", 2), ("B", 4)]);
+    let expected = |path: &Path| String::from(if *path == a { "50" } else { "25" });
+    for (order_name, order) in [("A then B", [&a, &b]), ("B then A", [&b, &a])] {
+        let demanded = one_after_the_other(&inputs, order, None);
+        assert_eq!(demanded.answers, demanded.fresh, "{order_name}");
+        assert_eq!(demanded.answers, order.map(expected), "{order_name}");
     }
 }
 
