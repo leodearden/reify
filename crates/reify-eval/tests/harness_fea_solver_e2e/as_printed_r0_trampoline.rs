@@ -338,8 +338,8 @@ fn r0_trampoline_fails_naming_gcode_on_malformed_gcode() {
     );
 }
 
-/// task 6940 → υ #9293: every bead width parses to +inf, so the wall
-/// `mean_width_m` and hence `line_width` are non-finite and no zone
+/// task 6940 → υ #9293: every bead width parses to +inf, so no zone's mean
+/// bead width, the `line_width` included, is finite and no zone
 /// classification is meaningful: a coded `Failed` naming `gcode`. Spelled
 /// `inf`, not `NaN`: the parser's width-change test `(new - w).abs() > POS_EPS`
 /// is false for NaN, so a `;WIDTH:NaN` directive is silently dropped and the
@@ -349,6 +349,30 @@ fn r0_trampoline_fails_naming_gcode_on_a_non_finite_bead_width() {
     let gcode = r0_toolpath_gcode().replace(";WIDTH:0.45", ";WIDTH:inf");
     assert_coded_failure(
         &run_r0_outcome(&gcode),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// υ #9293: finite bead widths whose total overflows leave the wall zone's
+/// mean bead width, the `line_width`, non-finite: a coded `Failed` naming
+/// `gcode`.
+#[test]
+fn r0_trampoline_fails_naming_gcode_on_bead_widths_with_no_finite_total() {
+    let gcode = r0_toolpath_gcode().replace(";WIDTH:0.45", ";WIDTH:1e308");
+    assert_coded_failure(
+        &run_r0_outcome(&gcode),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// υ #9293: a defined `gcode` that is not a `String` is a coded `Failed`
+/// naming `gcode`.
+#[test]
+fn r0_trampoline_fails_naming_gcode_on_a_non_string_gcode() {
+    assert_coded_failure(
+        &run_r0_inputs(&[Value::Int(1), fdm_process(), as_printed_options()]),
         DiagnosticCode::ComputeInputMalformed,
         "gcode",
     );

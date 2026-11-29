@@ -1123,7 +1123,11 @@ mod tests {
             required_count(&owner("walls", Value::Int(3)), OWNER, "walls"),
             Ok(3)
         );
-        for wrong in [Value::Int(-1), Value::Real(3.0)] {
+        for wrong in [
+            Value::Int(-1),
+            Value::Int(i64::from(u32::MAX) + 1),
+            Value::Real(3.0),
+        ] {
             assert_wrong_shape(
                 required_count(&owner("walls", wrong), OWNER, "walls"),
                 "walls",
