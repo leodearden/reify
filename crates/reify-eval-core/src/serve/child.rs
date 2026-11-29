@@ -32,7 +32,7 @@ pub(crate) fn serve(
     match index.entry(child) {
         Some(entry) => {
             let (outcome, read) = (entry.outcome.clone(), Some(Read::Node(child)));
-            reading.settled(outcome, entry.content, entry.depended, read, Vec::new());
+            reading.settled(outcome, entry.content, entry.dependence, read, Vec::new());
         }
         None => reading.awaits_child(child, Arc::clone(declaration)),
     }

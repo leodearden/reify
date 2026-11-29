@@ -29,12 +29,13 @@ pub(crate) struct Place<'a> {
 /// Files `outcome`, which the body `finished` left produced at `place`, in
 /// `store` at the end of the chain its reads took it through, and returns
 /// the node's final answer with its content, the steps of the children
-/// its run declared and whether it depended on a substitution. The content
-/// of a value not hashed by value is that of the chain's key, which covers
-/// what the run read through its views. A run that read through a view is
-/// filed after the record of what its trials rested on, at the key of its
-/// first such read, and not at all where that cannot be recorded; a run
-/// that opened a view and never read through one is not filed. A result
+/// its run declared and the level of the deepest substitution it depended
+/// on. The content of a value not hashed by value is that of the chain's
+/// key, which covers what the run read through its views. A run that read
+/// through a view is filed after the record of what its trials rested on,
+/// at the key of its first such read, and not at all where that cannot be
+/// recorded; a run that opened a view and never read through one is not
+/// filed. A result
 /// that depended on a substitution is filed like any other (contract 6):
 /// the supposed contents it read are in its key, so a lookup finds it
 /// wherever what it reads has those contents.
@@ -49,7 +50,7 @@ pub(crate) fn filed(
         declaration,
         chain,
         children,
-        depended,
+        dependence,
         opened_view,
         recording,
     } = finished;
@@ -76,7 +77,7 @@ pub(crate) fn filed(
         declaration: Some(declaration),
         content,
         children_declared: children,
-        depended,
+        dependence,
     }
 }
 

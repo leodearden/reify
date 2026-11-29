@@ -61,7 +61,7 @@ pub(crate) fn reads(
                 }
                 None => recording.note_unpinned(reader),
                 Some(parent) => {
-                    note_answer(recording, reader, parent, index.entry(parent));
+                    note_answer(recording, reader, parent, index);
                     note_declaration_on_path(recording, reader, *declarer, index, paths);
                 }
             }
@@ -73,14 +73,11 @@ pub(crate) fn reads(
 }
 
 /// Notes that the reader at `reader` read the answer at `path`, if it is
-/// there and did not depend on the substitution.
-fn note_answer(
-    recording: &mut Recording<NodeKey>,
-    reader: NodeKey,
-    path: PathId,
-    entry: Option<&Entry>,
-) {
-    if let Some(entry) = entry.filter(|entry| !entry.depended) {
+/// there in `index`, the view's, and did not depend on the view's own
+/// substitution.
+fn note_answer(recording: &mut Recording<NodeKey>, reader: NodeKey, path: PathId, index: &Index) {
+    let depended = |entry: &&Entry| entry.dependence.is_own(index.level());
+    if let Some(entry) = index.entry(path).filter(|entry| !depended(entry)) {
         recording.note(reader, Read::Node(path), entry.content);
     }
 }
@@ -120,7 +117,7 @@ pub(crate) fn resolved(
     };
     let index = indexes.of(key.state);
     match paths.parent(key.path) {
-        Some((parent, _)) => note_answer(recording, key, parent, index.entry(parent)),
+        Some((parent, _)) => note_answer(recording, key, parent, index),
         None => {
             let root = paths
                 .as_root(key.path)
@@ -161,6 +158,7 @@ pub(crate) fn answered(
         )
     );
     if let Some(recording) = of(key.state, indexes, tasks) {
-        recording.answered(key, entry.depended, paths.depth(key.path), about_paths);
+        let depended = entry.dependence.is_own(indexes.of(key.state).level());
+        recording.answered(key, depended, paths.depth(key.path), about_paths);
     }
 }

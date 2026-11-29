@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::Content;
+use crate::dependence::Dependence;
 use crate::failure::Failure;
 use crate::index::{Entry, NodeKey};
 use crate::outcome::Outcome;
@@ -68,13 +69,13 @@ fn rings(waits: &Waits, from: impl IntoIterator<Item = NodeKey>) -> Vec<BTreeSet
     walk.rings
 }
 
-/// The final answer of a node on a ring, which `depended` on a
-/// substitution or not. No body produced it, so it has no declaration.
-pub(crate) fn entry(depended: bool) -> Entry {
+/// The final answer of a node on a ring, which depended on substitutions
+/// as deep as `dependence`. No body produced it, so it has no declaration.
+pub(crate) fn entry(dependence: Dependence) -> Entry {
     Entry::settled(
         Outcome::Failure(Failure::Cycle),
         Content::of_failure(&Failure::Cycle),
-        depended,
+        dependence,
     )
 }
 

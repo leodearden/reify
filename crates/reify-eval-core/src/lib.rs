@@ -13,6 +13,7 @@ mod cycle;
 mod declaration;
 mod declared_children;
 mod demand;
+mod dependence;
 mod description;
 mod erased_kind;
 mod event;

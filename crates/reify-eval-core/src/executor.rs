@@ -20,6 +20,7 @@ use crate::cycle;
 use crate::declaration::Declaration;
 use crate::declared_children::Conflict;
 use crate::demand::Demand;
+use crate::dependence::Dependence;
 use crate::event::{Event, RequestError, RequestId};
 use crate::failure::{Failure, OutsideFailure, panic_message};
 use crate::finish;
@@ -369,8 +370,8 @@ impl Executor {
 
     /// Works out what the path at `key` is: a root from its snapshot input,
     /// read with the typed read a body uses (decision D11); any other path
-    /// from its parent's final answer, on whose dependence on a
-    /// substitution its declaration depends.
+    /// from its parent's final answer, whose dependence on substitutions
+    /// its declaration has.
     fn resolve(&mut self, key: NodeKey) -> Option<Work> {
         let index = self.indexes.of(key.state);
         let declared = match self.paths.parent(key.path) {
@@ -383,7 +384,7 @@ impl Executor {
                 let declared = input.map_or(Outcome::Absent, Input::outcome);
                 Declared {
                     declaration: declared.downcast::<Declaration>(),
-                    depended: false,
+                    dependence: Dependence::NONE,
                 }
             }
             Some((parent, step)) => {
@@ -392,7 +393,7 @@ impl Executor {
                     .expect("a path is worked out once its parent is answered");
                 Declared {
                     declaration: declaration_of(step, entry, &self.kinds),
-                    depended: entry.depended,
+                    dependence: entry.dependence,
                 }
             }
         };
@@ -415,7 +416,7 @@ impl Executor {
         self.counters.count_path_resolved();
         let Declared {
             declaration,
-            depended,
+            dependence,
         } = declared;
         let declaration = match declaration {
             Outcome::Value(_) => {
@@ -431,12 +432,13 @@ impl Executor {
                 return None;
             }
             Outcome::Value(declaration) => {
-                if let Some(supposed) = self.indexes.of(key.state).supposed(key.path) {
-                    return Some(Work::Answered(key, Entry::supposed(supposed, declaration)));
+                if let Some((supposed, level)) = self.indexes.of(key.state).supposed(key.path) {
+                    let entry = Entry::supposed(supposed, level, declaration);
+                    return Some(Work::Answered(key, entry));
                 }
                 let declared = Declared {
                     declaration,
-                    depended,
+                    dependence,
                 };
                 self.look_up(key, declared);
                 return None;
@@ -446,7 +448,7 @@ impl Executor {
         };
         Some(Work::Answered(
             key,
-            Entry::settled(outcome, content, depended),
+            Entry::settled(outcome, content, dependence),
         ))
     }
 
@@ -474,7 +476,7 @@ impl Executor {
 
     /// Works out the child at `path`, which the reader at `reader`, its
     /// parent, declared `declaration` and awaits; the declaration depends
-    /// on a substitution if what the reader read so far did. The reader's
+    /// on each substitution what the reader read so far did. The reader's
     /// own declaration, `declarer`, is filed first, so that the child's
     /// passed bindings can be read through it while the reader runs, and
     /// after it is dropped. A path already answered, or already a lookup or
@@ -503,13 +505,13 @@ impl Executor {
         if took_over {
             self.waits.forget(key);
         }
-        let depended = self.depended_so_far(reader);
-        if !depended {
+        let dependence = self.dependence_so_far(reader);
+        if !dependence.is_own(self.indexes.of(reader.state).level()) {
             recorder::declared_by_independent_run(key, &self.indexes, &mut self.tasks);
         }
         let declared = Declared {
             declaration: Outcome::Value(declaration),
-            depended,
+            dependence,
         };
         if took_over && self.unwanted(reader) {
             self.drop_unwanted_work();
@@ -519,14 +521,14 @@ impl Executor {
         }
     }
 
-    /// Whether the answer of the node in progress at `key` depends on a
-    /// substitution by what it has read so far: a lookup's or a body's
-    /// flag; a path waiting on its parent has read nothing.
-    fn depended_so_far(&self, key: NodeKey) -> bool {
+    /// The level of the deepest substitution the answer of the node in
+    /// progress at `key` depends on by what it has read so far: a lookup's
+    /// or a body's; a path waiting on its parent has read nothing.
+    fn dependence_so_far(&self, key: NodeKey) -> Dependence {
         match (self.lookups.get(&key), self.tasks.get(&key)) {
-            (Some(lookup), _) => lookup.depended(),
-            (None, Some(task)) => task.depended(),
-            (None, None) => false,
+            (Some(lookup), _) => lookup.dependence(),
+            (None, Some(task)) => task.dependence(),
+            (None, None) => Dependence::NONE,
         }
     }
 
@@ -714,9 +716,9 @@ impl Executor {
     /// Every node that answers leaves the nodes in progress before any
     /// answers, so no answer on a ring resumes a node on it or works out a
     /// path on it. Withdrawing a view's opener closes the view, whose nodes
-    /// then answer nothing. A ring's nodes in a view depended on its
-    /// substitution if any node on the ring had read an answer that did; in
-    /// a snapshot nothing does.
+    /// then answer nothing. A ring's nodes depended on each substitution any
+    /// node on the ring had read an answer that depended on, as deep as
+    /// their own state sees; in a snapshot on none.
     fn break_rings(&mut self) -> bool {
         let lookups = &self.lookups;
         let broken = cycle::broken(&self.waits, self.requests.wanted(), |key| {
@@ -730,24 +732,22 @@ impl Executor {
                 self.miss(key);
             }
         }
-        let rings: Vec<_> = broken
-            .answered
-            .into_iter()
-            .map(|ring| {
-                let depended = ring.iter().any(|key| self.depended_so_far(*key));
-                (ring, depended)
-            })
-            .collect();
-        for key in rings.iter().flat_map(|(ring, _)| ring) {
+        let mut cycles = Vec::new();
+        for ring in broken.answered {
+            let reached = ring.iter().map(|key| self.dependence_so_far(*key)).max();
+            let reached = reached.unwrap_or(Dependence::NONE);
+            for key in ring {
+                let level = self.indexes.of(key.state).level();
+                cycles.push((key, cycle::entry(reached.min(level))));
+            }
+        }
+        for (key, _) in &cycles {
             if let Some(task) = self.withdraw(*key) {
                 task.discard();
             }
         }
-        for (ring, depended) in rings {
-            for key in ring {
-                let in_view = key.state.view.is_some();
-                self.work(Work::Answered(key, cycle::entry(depended && in_view)));
-            }
+        for (key, entry) in cycles {
+            self.work(Work::Answered(key, entry));
         }
         self.drop_unwanted_work();
         true
@@ -1018,13 +1018,13 @@ impl Executor {
         if let Some(view) = lookup.check_view() {
             self.close(view);
         }
-        let (declaration, children, depended) = lookup.found();
+        let (declaration, children, dependence) = lookup.found();
         let entry = Entry {
             outcome,
             declaration: Some(declaration),
             content,
             children_declared: children,
-            depended,
+            dependence,
         };
         self.work(Work::Answered(key, entry));
     }

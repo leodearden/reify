@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::content::Content;
 use crate::declaration::Declaration;
 use crate::declared_children::{Conflict, DeclaredChildren};
+use crate::dependence::Dependence;
 use crate::index::{Index, StateId};
 use crate::outcome::Outcome;
 use crate::path_table::{PathId, PathTable};
@@ -59,22 +60,26 @@ fn serve_ref(
 /// depend on a substitution. A node not yet answered there is awaited.
 pub(crate) fn settle(place: Target, through: Vec<PathId>, reading: &mut Reading, index: &Index) {
     match place {
-        Target::Absent => reading.settled(Outcome::Absent, Content::absent(), false, None, through),
+        Target::Absent => {
+            let content = Content::absent();
+            reading.settled(Outcome::Absent, content, Dependence::NONE, None, through);
+        }
         Target::Input(key) => {
             let (outcome, content) = match index.input(&key) {
                 Some(input) => (input.outcome(), Content::of_input(input)),
                 None => (Outcome::Absent, Content::absent()),
             };
-            reading.settled(outcome, content, false, Some(Read::Input(key)), through);
+            let read = Some(Read::Input(key));
+            reading.settled(outcome, content, Dependence::NONE, read, through);
         }
         Target::Constant(constant) => {
             let content = Content::of_input(&constant);
-            reading.settled(constant.outcome(), content, false, None, through);
+            reading.settled(constant.outcome(), content, Dependence::NONE, None, through);
         }
         Target::Node(node) => match index.entry(node) {
             Some(entry) => {
                 let (outcome, read) = (entry.outcome.clone(), Some(Read::Node(node)));
-                reading.settled(outcome, entry.content, entry.depended, read, through);
+                reading.settled(outcome, entry.content, entry.dependence, read, through);
             }
             None => reading.awaits(node, through),
         },
