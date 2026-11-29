@@ -57,22 +57,15 @@ fn std_fields_loads_clean() {
 // ─── invariant: examples/stdlib/fields.ri compiles clean ────────────────────
 
 /// `examples/stdlib/fields.ri` must parse without errors, compile under stdlib
-/// with zero Error diagnostics, contain `import std.fields`, and declare a
-/// `temp` field whose domain_type starts with "Point3" and codomain_type
-/// contains "Scalar".
+/// with zero Error diagnostics, and declare a `temp` field whose domain_type
+/// starts with "Point3" and codomain_type contains "Scalar".
 #[test]
-fn example_fields_ri_compiles_clean_with_imported_module() {
+fn example_fields_ri_compiles_clean() {
     let example_path = reify_test_support::examples_corpus::examples_dir().join("stdlib/fields.ri");
 
     let src = std::fs::read_to_string(&example_path).expect(
         "failed to read examples/stdlib/fields.ri — \
          check CARGO_MANIFEST_DIR resolution and that the file exists",
-    );
-
-    // Import guard.
-    assert!(
-        src.contains("import std.fields"),
-        "examples/stdlib/fields.ri must contain `import std.fields`"
     );
 
     // Parse.

@@ -8,11 +8,10 @@
 //! what it used to drop. Compiling both trees and comparing the outputs is
 //! therefore the claim itself.
 
-use std::collections::BTreeMap;
-
 use reify_ast::{Declaration, MemberDecl, ParsedModule, WhereClause};
-use reify_compiler::CompiledModule;
 use reify_core::{ModulePath, Severity};
+
+use crate::common::{first_differing_line, render};
 
 /// `thick` is false, so a compile that honoured any of the four guards would
 /// produce something different from one that ignores them.
@@ -70,39 +69,6 @@ fn clear_kept_guards(module: &mut ParsedModule) -> usize {
         }
     }
     cleared
-}
-
-/// The module's full `Debug` render, with each template's two unordered
-/// collections moved into ordered ones so two compiles render alike.
-fn render(module: &CompiledModule) -> String {
-    let mut module = module.clone();
-    let ordered: Vec<_> = module
-        .templates
-        .iter_mut()
-        .map(|template| {
-            let mut controlling: Vec<_> = std::mem::take(&mut template.structure_controlling)
-                .into_iter()
-                .collect();
-            controlling.sort();
-            let meta: BTreeMap<_, _> = std::mem::take(&mut template.meta).into_iter().collect();
-            (template.name.clone(), controlling, meta)
-        })
-        .collect();
-    format!("{module:#?}\n{ordered:#?}")
-}
-
-/// The first line at which two renders differ, as `(line number, kept,
-/// cleared)`. A render that has already ended shows `None` on that side, so a
-/// difference in length alone still names the first extra line.
-fn first_differing_line<'a>(
-    kept: &'a str,
-    cleared: &'a str,
-) -> Option<(usize, Option<&'a str>, Option<&'a str>)> {
-    let (mut kept, mut cleared) = (kept.lines(), cleared.lines());
-    (1..)
-        .map(|number| (number, kept.next(), cleared.next()))
-        .take_while(|(_, kept, cleared)| kept.is_some() || cleared.is_some())
-        .find(|(_, kept, cleared)| kept != cleared)
 }
 
 #[test]

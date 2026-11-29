@@ -226,6 +226,42 @@ fn shell_extract_invalid_threshold_returns_failed_with_e_shell_bad_threshold_cod
     );
 }
 
+/// A non-positive `shell_branch_prune_ratio` is refused by `prune_branches` at
+/// entry, so the trampoline fails with exactly one `ShellPruneFailed` error.
+#[test]
+fn shell_extract_invalid_prune_ratio_fails_with_shell_prune_failed() {
+    let mut engine = make_simple_engine();
+    register_shell_extract_compute_fns(&mut engine);
+
+    let bad_options = Value::StructureInstance(Box::new(StructureInstanceData {
+        type_id: StructureTypeId(0),
+        type_name: "ElasticOptions".to_string(),
+        version: 1,
+        fields: PersistentMap::from_iter([(
+            "shell_branch_prune_ratio".to_string(),
+            Value::Real(0.0),
+        )]),
+    }));
+
+    let result = engine.dispatch_compute_node(
+        "shell-extract::extract",
+        &[bad_options, Value::SampledField(synthetic_slab_field())],
+        &[],
+        &Value::Undef,
+        None,
+    );
+
+    let diagnostics =
+        result.expect_err("dispatch_compute_node returned Ok; expected Err for prune ratio 0.0");
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "expected one diagnostic; got: {diagnostics:?}"
+    );
+    assert_eq!(diagnostics[0].severity, Severity::Error);
+    assert_eq!(diagnostics[0].code, Some(DiagnosticCode::ShellPruneFailed));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Step-7 test (cache short-circuit / second-run cache state)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -465,45 +501,31 @@ fn shell_extract_double_registration_panics_naming_target() {
 //
 // Coverage note (esc-3837 reviewer suggestion 2)
 // ──────────────────────────────────────────────
-// Five of the seven §7 error-code arms are tested by integration tests in this
-// file or the e2e fixture tests:
+// Every shell-extract failure arm a caller-supplied SDF or option can reach is
+// driven through `shell_extract_compute_fn` in this file or the e2e fixtures:
 //
-//   ShellBadThreshold   — step-5 test above (invalid threshold = 0.0)
-//   ShellNoVoxelGrid    — step-9 test below (empty axis grid → Phase 1 fails)
-//   ShellNoMedial       — shell_extract_empty_medial_mask_returns_failed_with_shell_no_medial_code
-//                         below (uniform far-outside SDF → empty medial mask)
-//   ShellTooThick       — shell_too_thick_at_shell_annotation_errors.rs (e2e)
-//                         and shell_too_thick_at_auto_falls_back.rs (e2e)
+//   ShellNoBodySdf          — shell_extract_fails_when_neither_realization_nor_slab_present
+//   ShellNoVoxelGrid        — step-9 test below (empty axis grid → Phase 1 fails)
+//   ShellMalformedVoxelGrid — shell_extract_malformed_voxel_grid_fails_with_one_shell_malformed_voxel_grid_error
+//   ShellNoMedial           — shell_extract_empty_medial_mask_returns_failed_with_shell_no_medial_code
+//   ShellPruneFailed        — shell_extract_invalid_prune_ratio_fails_with_shell_prune_failed
+//   ShellBadThreshold       — step-5 test above (invalid threshold = 0.0)
+//   ShellTooThick           — shell_too_thick_at_shell_annotation_errors.rs (e2e)
+//                             and shell_too_thick_at_auto_falls_back.rs (e2e)
 //
-// Three arms are intentionally NOT driven by integration tests because no clean
-// synthetic SDF input reliably reaches those producer states in the current
-// pipeline (as documented in the task ε design decisions, §"All six §7 codes"):
-//
-//   ShellMedialMaskOob  — requires `medial_mask` to contain indices outside the
-//     (MidSurface::       SDF grid bounds, which indicates an internal
-//      MaskVoxelOut       mask/grid size mismatch — not triggerable by a
-//      OfBounds)          caller-supplied SDF alone; the medial-mask and grid
-//                         are both derived from the same SDF, so they share
-//                         extent by construction.
-//
-//   ShellPruneFailed    — requires the branch-pruning step to fail on the
-//     (any PruneError)    raw mid-surface mesh.  Pruning validates configuration
-//                         parameters (ratio, max-iterations, alignment tolerance)
-//                         AFTER phases 1 and 2 succeed, but passing invalid
-//                         prune options via ElasticOptions currently propagates
-//                         no PruneError (the default options are always valid
-//                         and the parser clamps/ignores out-of-range values).
-//
-//   ShellMeshQuality    — requires the mesher to produce a mesh whose worst
-//     (Mesher::Quality    element quality is below threshold.  This is a property
-//      BelowThreshold)    of the SDF geometry, not of the caller-supplied options;
-//                         a synthetically well-behaved slab always produces a
-//                         quality mesh within the default threshold.
-//
-// These three arms are wired by inspection and rely on the `with_code(...)` call
-// being visually verifiable in the source.  A future task that adds shell-extract
-// fuzz/property-based testing may be able to drive them.  The serde/constructible
-// tests in diagnostics.rs confirm the variants exist and serialize correctly.
+// The remaining arms are not driven through the seam here: the medial mask and
+// the grid both derive from the same SDF, the trampoline fixes MesherOptions,
+// and the meshes handed between phases are consistent for an SDF whose
+// axis_grids coordinates are all finite. One exception reaches the seam: grid
+// validation does not check that finiteness, so a non-finite axis_grids
+// coordinate can surface as MesherError::NonFiniteVertex, coded
+// ShellPipelineInvariantViolated. The arms are
+// MidSurfaceError::MaskVoxelOutOfBounds (ShellMedialMaskOob), MaskGridMismatch,
+// every MesherError (ShellMeshQuality and the pipeline-invariant arms),
+// SegmentationError::MeshLengthMismatch and the ShellExtractionResult length
+// invariant. The unit table in
+// `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs` covers
+// each of them by code.
 
 /// Build a `SampledField` whose first axis grid is empty, which triggers
 /// `GridValidationError::EmptyAxisGrid { axis: 0 }` in Phase 1 (medial-mask).
@@ -571,6 +593,52 @@ fn shell_extract_empty_axis_grid_returns_failed_with_shell_no_voxel_grid_code() 
         "expected at least one diagnostic with code=DiagnosticCode::ShellNoVoxelGrid; \
          got: {diagnostics:?}"
     );
+}
+
+/// A present SDF that is not a usable Regular3D voxel grid fails with exactly
+/// one `ShellMalformedVoxelGrid` error, whichever validation it trips.
+#[test]
+fn shell_extract_malformed_voxel_grid_fails_with_one_shell_malformed_voxel_grid_error() {
+    type Mutation = fn(&mut SampledField);
+    let mutations: [(&str, Mutation); 4] = [
+        ("unsupported grid kind", |f| {
+            f.kind = SampledGridKind::Regular2D
+        }),
+        ("axis length mismatch", |f| f.spacing = vec![0.25, 0.25]),
+        ("zero spacing", |f| f.spacing[0] = 0.0),
+        ("short data", |f| {
+            f.data.pop();
+        }),
+    ];
+
+    for (label, mutate) in mutations {
+        let mut field = synthetic_slab_field();
+        mutate(&mut field);
+
+        let outcome = shell_extract_compute_fn(
+            &[Value::Undef, Value::SampledField(field)],
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+
+        let diagnostics = match outcome {
+            ComputeOutcome::Failed { diagnostics, .. } => diagnostics,
+            other => panic!("{label}: expected ComputeOutcome::Failed, got: {other:?}"),
+        };
+        assert_eq!(diagnostics.len(), 1, "{label}: got {diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].severity,
+            Severity::Error,
+            "{label}: severity"
+        );
+        assert_eq!(
+            diagnostics[0].code,
+            Some(DiagnosticCode::ShellMalformedVoxelGrid),
+            "{label}: got {diagnostics:?}"
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -866,6 +934,15 @@ fn shell_extract_fails_when_neither_realization_nor_slab_present() {
          and 'value_inputs[1]' (dual-source contract); got: {diagnostics:?}. \
          (RED until step-4 rewrites the error diagnostic)"
     );
+
+    // (3) Exactly one diagnostic, an Error coded ShellNoBodySdf.
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "expected one diagnostic; got: {diagnostics:?}"
+    );
+    assert_eq!(diagnostics[0].severity, Severity::Error);
+    assert_eq!(diagnostics[0].code, Some(DiagnosticCode::ShellNoBodySdf));
 }
 
 /// Assert that the trampoline falls back to value_inputs[1] and completes
@@ -914,5 +991,26 @@ fn shell_extract_falls_back_to_slab_when_realization_sdf_none() {
         max_x <= 1.01,
         "expected max mid-surface vertex x ≤ 1.01 (slab [0,1.0]² fallback footprint); \
          got max_x = {max_x:.4}. If max_x > 1.0, some other geometry source was used."
+    );
+}
+
+/// A handle cancelled before dispatch stops the trampoline at its first phase
+/// poll, so a valid slab yields `ComputeOutcome::Cancelled`.
+#[test]
+fn shell_extract_pre_cancelled_handle_returns_cancelled() {
+    let cancellation = CancellationHandle::new();
+    cancellation.cancel();
+
+    let outcome = shell_extract_compute_fn(
+        &[Value::Undef, Value::SampledField(synthetic_slab_field())],
+        &[],
+        &Value::Undef,
+        None,
+        &cancellation,
+    );
+
+    assert!(
+        matches!(outcome, ComputeOutcome::Cancelled),
+        "expected ComputeOutcome::Cancelled for a pre-cancelled handle; got: {outcome:?}"
     );
 }

@@ -318,3 +318,78 @@ fn e2e_inline_pressure_load_in_solve_call_is_applied() {
         "inline displacement must have a finite non-zero sample (all-zero means no load)"
     );
 }
+
+// ── S15 γ #8683: the pressure-load decode's coded signals (T6, T7) ────────────
+
+/// T6: a `PressureLoad` direction outside the supported set.
+fn pressure_direction_unknown_source() -> &'static str {
+    include_str!("../../../tests/prd-gate/fixtures/s15_pressure_direction_unknown.ri")
+}
+
+/// T7: a `PressureLoad` on a face the synthetic box does not have.
+fn pressure_face_unresolved_source() -> &'static str {
+    include_str!("../../../tests/prd-gate/fixtures/s15_pressure_face_unresolved.ri")
+}
+
+/// Eval `source`; return every eval diagnostic and `<entity>.result`, if any.
+fn eval_diagnostics_and_result(source: &str, entity: &str) -> (Vec<Diagnostic>, Option<Value>) {
+    let compiled = parse_and_compile_with_stdlib(source);
+    let mut engine = make_simple_engine();
+    reify_eval::compute_targets::register_compute_fns(&mut engine);
+    let mut eval_result = engine.eval(&compiled);
+    let result = eval_result
+        .values
+        .get(&ValueCellId::new(entity, "result"))
+        .cloned();
+    (std::mem::take(&mut eval_result.diagnostics), result)
+}
+
+#[test]
+fn an_unknown_pressure_direction_fails_as_one_malformed_input_naming_the_supported_set() {
+    let (diagnostics, _) = eval_diagnostics_and_result(
+        pressure_direction_unknown_source(),
+        "S15PressureDirectionUnknown",
+    );
+    let errors: Vec<&Diagnostic> = diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    let [error] = errors.as_slice() else {
+        panic!("expected exactly one Error, got {diagnostics:?}");
+    };
+    assert_eq!(error.code, Some(DiagnosticCode::ComputeInputMalformed), "{error:?}");
+    for named in ["PressureLoad.direction", "tangential", "normal"] {
+        assert!(
+            error.message.contains(named),
+            "the Error must name {named}: {:?}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn a_pressure_face_the_box_lacks_warns_once_and_the_solve_completes() {
+    let (diagnostics, result) = eval_diagnostics_and_result(
+        pressure_face_unresolved_source(),
+        "S15PressureFaceUnresolved",
+    );
+    assert!(
+        !diagnostics.iter().any(|d| d.severity == Severity::Error),
+        "an unresolved pressure face is a Warning, not an Error: {diagnostics:?}"
+    );
+    let warnings: Vec<&Diagnostic> = diagnostics
+        .iter()
+        .filter(|d| d.code == Some(DiagnosticCode::FeaPressureFaceUnresolved))
+        .collect();
+    let [warning] = warnings.as_slice() else {
+        panic!("expected exactly one FeaPressureFaceUnresolved, got {diagnostics:?}");
+    };
+    assert_eq!(warning.severity, Severity::Warning, "{warning:?}");
+    assert!(
+        warning.message.contains("PressureLoad.face"),
+        "the Warning must name PressureLoad.face: {:?}",
+        warning.message
+    );
+    let result = result.expect("the solve still produces a result");
+    assert_eq!(extract_field(&result, "converged"), Some(Value::Bool(true)));
+}

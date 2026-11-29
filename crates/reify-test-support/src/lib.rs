@@ -6,6 +6,7 @@
 
 pub mod adoption_ratchet;
 pub mod bare_scalar;
+pub mod bin_run;
 pub mod builders;
 pub mod ctor_conformance;
 pub mod ctor_conformance_debt;
@@ -32,6 +33,7 @@ pub mod skip_sets;
 pub mod specialization_fixtures;
 pub mod stdlib_prelude;
 pub mod stl_bytes;
+pub mod strict_compile;
 pub mod temp_dirs;
 pub mod tensegrity_fixtures;
 pub mod test_package;
@@ -49,6 +51,7 @@ pub mod workspace_sweep;
 // would turn a future same-named item in any other glob-exported module into an
 // E0659 ambiguity at every such use site. Their readers spell the module path.
 // - `adoption_ratchet`
+// - `bin_run`
 // - `ctor_conformance_debt`
 // - `design_files`
 // - `examples_corpus`
@@ -58,6 +61,7 @@ pub mod workspace_sweep;
 // - `selector_fixtures`
 // - `stdlib_prelude`
 // - `stl_bytes`
+// - `strict_compile`
 // - `test_package`
 // - `workspace_root`
 pub use builders::*;

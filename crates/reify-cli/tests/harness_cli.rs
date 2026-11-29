@@ -102,6 +102,8 @@ mod cli_eval_joint_direction_axis;
 mod cli_eval_joint_position_enum;
 #[path = "harness_cli/cli_eval_pattern_primitive_direction_forms.rs"]
 mod cli_eval_pattern_primitive_direction_forms;
+#[path = "harness_cli/cli_eval_pressure_load_decode.rs"]
+mod cli_eval_pressure_load_decode;
 #[path = "harness_cli/cli_eval_registry_determinism.rs"]
 mod cli_eval_registry_determinism;
 #[path = "harness_cli/cli_eval_result_fallback.rs"]

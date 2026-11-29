@@ -17,10 +17,11 @@ use reify_ast::{
     ForallConstraintBody, ForallConstraintDecl, GuardedGroupDecl, ImportDecl, JointDef,
     JointDofField, KeyedSubMemberEntry, LambdaParam, LetDecl, MatchArm, MatchArmDeclArmDecl,
     MatchArmDeclGroupDecl, MatchPattern, MaximizeDecl, MemberDecl, MetaBlockDecl, MinimizeDecl,
-    ModuleDecl, OccurrenceDef, ParamDecl, ParsedModule, PortDecl, PortRef, PurposeDef,
-    PurposeParam, RelateDecl, SketchDecl, StringPart, StructureDef, SubDecl, SubDerivation,
-    SubDerivationKind, SubDisposition, SubParamOverride, TraitBoundRef, TraitDecl, TypeAliasDecl,
-    TypeExpr, TypeExprKind, TypeParamDecl, UnitDecl, UnitExpr, VariantPayload, WhereClause,
+    ModuleDecl, OccurrenceDef, ParamDecl, ParsedModule, PortDecl, PortRef, PurposeApplicationDecl,
+    PurposeDef, PurposeParam, RelateDecl, SketchDecl, StringPart, StructureDef, SubDecl,
+    SubDerivation, SubDerivationKind, SubDisposition, SubParamOverride, TraitBoundRef, TraitDecl,
+    TypeAliasDecl, TypeExpr, TypeExprKind, TypeParamDecl, UnitDecl, UnitExpr, VariantPayload,
+    WhereClause,
 };
 use reify_core::SourceSpan;
 
@@ -596,6 +597,21 @@ impl Collector {
             }) => {
                 self.bind_value(name);
                 self.members(members);
+            }
+            // The purpose's name is not recorded: no NameRole or ExportKind
+            // denotes a purpose.
+            MemberDecl::PurposeApplication(PurposeApplicationDecl {
+                name: _,
+                args,
+                arg_names: _,
+                where_clause,
+                span: _,
+                content_hash: _,
+            }) => {
+                for arg in args {
+                    self.visit_expr(arg);
+                }
+                self.where_clause(where_clause.as_ref());
             }
         }
     }

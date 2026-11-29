@@ -5,11 +5,11 @@
 Operational digest for the syntactic-zero operand coercion landed by **task-4485/β**.
 Implementation authority is `coerce_zero_operand`'s rustdoc in
 `crates/reify-compiler/src/expr.rs` (with `type_compat::is_syntactic_zero_literal`); design
-authority is `docs/prds/v0_6/type-hygiene.md` §7.2 "Polymorphic-zero contract (compile-time
-literal rewrite)". This note exists so the stdlib `.ri` comments that lean on the mechanism can
-point at a **stable path** rather than at one structure's constraint comment — the previous
-canonical statement lived inside `StepForce.magnitude > 0N` in `modal_analysis.ri`, and renaming
-or deleting `StepForce` would have silently broken six pointers.
+authority is `docs/prds/v0_6/type-hygiene.md` §3 decision 4 (§7.2 keeps the as-authored
+contract, superseded by decision 4). This note exists so the stdlib `.ri` comments that lean on
+the mechanism can point at a **stable path** rather than at one structure's constraint comment —
+the previous canonical statement lived inside `StepForce.magnitude > 0N` in `modal_analysis.ri`,
+and renaming or deleting `StepForce` would have silently broken six pointers.
 
 ---
 
@@ -38,11 +38,24 @@ since task 10027) are unchanged. Its consequences:
   the `*` (`subject.label > 0` against a String reports "`*` is undefined for these operands:
   String, Int");
 - an Enum `TypeParam` sibling's `== 0` is now that refusal rather than `false`;
-- an aggregate `TypeParam` sibling adopts in additive position: `subject.v + 0` on a Vector is
-  `v`, and `subject.p - 0` on a Point is `p - origin`, a Vector (both were Undef). A comparison
-  against an aggregate still has no verdict; its refusal names the comparison operator. This
-  widens type-hygiene PRD §3 decision 4 ("no adoption against tensor operands") for runtime-typed
-  siblings only: a concrete aggregate sibling still never adopts.
+- an aggregate `TypeParam` sibling adopts in additive position: type-hygiene PRD §3
+  decision 4(b).
+
+For a CONCRETE sibling, type-hygiene PRD §3 decision 4(a) and 4(c) state the outcomes. The
+symbols behind them:
+
+- the zero is left as written by the `_ => zero` arm of `zero_adopting_sibling`;
+- in a comparison the operand-kind guard is `emit_comparison_operand_diagnostics`;
+- in additive position the only Add/Sub operand-kind guards in `compile_binop` are
+  `direction_operators::add_sub_direction_reject` and
+  `type_compat::add_sub_dimensioned_complex_reject`; past them, `infer_binop_type`'s Add/Sub arm
+  types the result as the left operand, except that a dimensionless `Complex` beside a bare
+  number widens the result to that `Complex`;
+- at run time `eval_add`/`eval_sub` have no aggregate-vs-Int arm (no Vector, Point, Tensor or
+  Matrix arm against an Int), while their Int-vs-`Complex` arms promote the number through
+  `guard_dimensionless_complex`;
+- for an Enum, `is_equatable_kind` accepts both Enum and Int, and `eval_eq` answers `false` for
+  Enum vs non-Enum.
 
 It covers:
 

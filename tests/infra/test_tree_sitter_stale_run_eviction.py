@@ -382,6 +382,7 @@ class RefreshStep(unittest.TestCase):
         refresh_harness.git(self.lane, "add", "--", ".")
         self.head = refresh_harness.commit(self.lane, "-m", "fixture: advancing workspace")
         self.advancing = self.lane / "target"
+        refresh_harness.stamp_built_tree(self.lane, self.advancing)
         fp = fingerprint_of(self.lane / TS_PACKAGE)
         self.current = write_ts_run_dir(self.advancing, "debug", "1111111111111111", fp,
                                         NEWER_NS)
@@ -442,6 +443,8 @@ class SeededLaneEnsure(unittest.TestCase):
         self.pool.commit_build_root()
         build_ts = self.pool.build_root / TS_PACKAGE
         self.advancing = self.pool.build_root / "target"
+        refresh_harness.stamp_built_tree(self.pool.build_root, self.advancing,
+                                         self.pool.base_commit)
         fp = fingerprint_of(build_ts)
         write_ts_run_dir(self.advancing, "debug", "1111111111111111", fp, NEWER_NS)
         self.stale = write_ts_run_dir(self.advancing, "debug", "2222222222222222",

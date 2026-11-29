@@ -1,0 +1,33 @@
+// Fixture: S15 T6, a PressureLoad direction outside the supported set.
+//
+// PRD: docs/prds/v0_6/trampoline-decode-and-result-build.md (S15 γ, task
+// #8683). The load's `direction` is "tangential"; the only direction the
+// elastic solve supports is "normal".
+//
+// Signal: `reify eval` exits 1 with one ComputeInputMalformed Error naming
+// PressureLoad.direction, the value "tangential" and the supported set
+// ("normal"). The solve does not run.
+//
+// Before-image (main 7095cf067a): `reify eval` exits 0 with no diagnostic
+// about the direction. The direction string is never read, so the 1 MPa
+// pressure is applied as an inward normal on x_max.
+
+module s15_pressure_direction_unknown
+
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
+structure S15PressureDirectionUnknown {
+    param length : Length = 1000mm
+    param width  : Length = 100mm
+    param height : Length = 100mm
+    let material = Steel_AISI_1045()
+    let pressure = PressureLoad(magnitude: 1.0e6Pa, face: face(body, "x_max"), direction: "tangential")
+    let mount = FixedSupport(target: face(body, "root"))
+    let result = solve_elastic_static(
+        material, length, width, height, [pressure], [mount], ElasticOptions()
+    )
+    let body = box(length, width, height)
+}

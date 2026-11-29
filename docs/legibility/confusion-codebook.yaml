@@ -12978,6 +12978,13 @@ entries:
     manifested_phase: unknown
     note: A nonexistent path probed with stderr suppressed (2>/dev/null) surfaced only as a bare exit 2. The probe targets a plan.json and a .task directory rather than the scripts subdirectory named in the title, so the match rests on the shared mechanism.
     evidence_quote: ls /home/leo/src/warm-lanes/worktrees/*/.task/plan.json 2>/dev/null | head -50 | xargs -r grep -l '10037' 2>/dev/null | head; ls /home/leo/src/reify/.worktrees/10037/.task 2>/dev/null" ... ) -> [exit 2] Exit code 2
+  - date: '2026-11-28'
+    project: reify
+    session: 268f4601-d6d3-4854-99dc-566d9abd4c76
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A guessed main.rs path under the harness_modules_ports_stdlib tests subdirectory is read with sed, stderr is redirected away, and the failure surfaces only as a bare exit 2. The digest shows the 2>/ redirect but truncates the rest of the command. The entry names a scripts subdirectory and this case is a tests subdirectory, so the match is approximate.
+    evidence_quote: '(record 477) Bash({"command": "ls crates/reify-compiler/tests/ | head -50; ls crates/reify-compiler/tests/harness_modules_ports_stdlib/; sed -n 1,40p crates/reify-compiler/tests/harness_modules_ports_stdlib/main.rs 2>/...) -> [exit 2] Exit code 2'
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/reify

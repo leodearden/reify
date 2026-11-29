@@ -2094,8 +2094,10 @@ pub enum DiagnosticCode {
     /// outright, at which point an unrecognised arg shape becomes an ordinary
     /// signature mismatch against the builtin's registry row.
     BuiltinArgShapeUnrecognized,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (γ trampoline
-    /// mapping of [`reify_shell_extract::SegmentationError::InvalidThreshold`]).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::segmentation`, the
+    /// [`reify_shell_extract::SegmentationError::InvalidThreshold`] arm), reached
+    /// from `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the `shell_threshold` option supplied
     /// to `"shell-extract::extract"` is ≤ 0 or ≥ 1. The producer's
@@ -2109,9 +2111,10 @@ pub enum DiagnosticCode {
     ///
     /// The PRD-prose mnemonic for this code is `E_SHELL_BAD_THRESHOLD`.
     ShellBadThreshold,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (ε trampoline,
-    /// medial-mask / mid-surface phase, `GridValidationError::EmptyAxisGrid`
-    /// arm).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::medial` / `phase_diagnostics::mid_surface`, the
+    /// `GridValidationError::EmptyAxisGrid` arm), reached from
+    /// `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the `SampledField` supplied to the
     /// `"shell-extract::extract"` trampoline has an empty axis grid along one
@@ -2128,8 +2131,10 @@ pub enum DiagnosticCode {
     /// programmatically. The PRD-prose mnemonic for this code is
     /// `E_SHELL_NO_VOXEL_GRID` (severity convention: `W_*` → Warning, `E_*` → Error).
     ShellNoVoxelGrid,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (ε trampoline,
-    /// mid-surface phase, `MidSurfaceError::MaskVoxelOutOfBounds` arm).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::mid_surface`, the
+    /// `MidSurfaceError::MaskVoxelOutOfBounds` arm), reached from
+    /// `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the medial-axis mask contains a voxel
     /// index that falls outside the SDF grid bounds during mid-surface
@@ -2142,8 +2147,9 @@ pub enum DiagnosticCode {
     /// programmatically. The PRD-prose mnemonic for this code is
     /// `E_SHELL_MEDIAL_MASK_OOB` (severity convention: `W_*` → Warning, `E_*` → Error).
     ShellMedialMaskOob,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (ε trampoline,
-    /// branch-pruning phase, any `PruneError` arm).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::prune`, any `PruneError`), reached from
+    /// `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the branch-pruning step on the raw
     /// mid-surface mesh fails. Pruning removes dangling branches from the
@@ -2157,8 +2163,9 @@ pub enum DiagnosticCode {
     /// programmatically. The PRD-prose mnemonic for this code is
     /// `E_SHELL_PRUNE_FAILED` (severity convention: `W_*` → Warning, `E_*` → Error).
     ShellPruneFailed,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs` (ε trampoline,
-    /// meshing phase, `MesherError::QualityBelowThreshold` arm).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::mesh`, the `MesherError::QualityBelowThreshold`
+    /// arm), reached from `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the mid-surface mesher produces a mesh
     /// whose worst-element quality falls below the configured `min_angle_degrees`
@@ -2191,8 +2198,9 @@ pub enum DiagnosticCode {
     /// The PRD-prose mnemonic for this code is `E_SHELL_TOO_THICK` /
     /// `W_SHELL_TOO_THICK` depending on severity.
     ShellTooThick,
-    /// Origin: `crates/reify-eval/src/shell_extract_compute.rs`
-    /// (`shell_extract_compute_fn`, medial-mask phase, empty-mask guard).
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::no_medial_axis`), reached from
+    /// `shell_extract_compute_fn`'s empty-medial-mask guard.
     ///
     /// Emitted as `Severity::Error` when `compute_medial_mask` succeeds but
     /// returns a mask with zero medial voxels (geometry fully solid or voxel
@@ -2204,6 +2212,84 @@ pub enum DiagnosticCode {
     /// The PRD-prose mnemonic for this code is `E_SHELL_NO_MEDIAL`
     /// (severity convention: `W_*` → Warning, `E_*` → Error).
     ShellNoMedial,
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::no_body_sdf`), reached from `shell_extract_compute_fn`.
+    ///
+    /// Emitted as `Severity::Error` when neither `realization_inputs[0].sdf()`
+    /// nor `value_inputs[1]` (`Value::SampledField`) is present, so the
+    /// trampoline has no body SDF to extract a shell from.
+    ///
+    /// Canonical message form:
+    /// `"shell-extract::extract: no body SDF available — neither realization_inputs[0].sdf() nor value_inputs[1] (Value::SampledField) is present. …"`.
+    ///
+    /// The PRD-prose mnemonic for this code is `E_SHELL_NO_BODY_SDF`
+    /// (severity convention: `W_*` → Warning, `E_*` → Error).
+    ///
+    /// Minting rationale: not `ComputeInputMalformed`, whose one origin is
+    /// `InputDecodeError::into_failed` over stdlib input structures; the SDF is
+    /// an engine-wired input, not a stdlib structure. `DiagnosticCode` is
+    /// `#[non_exhaustive]` and never matched exhaustively, so the variant is
+    /// purely additive.
+    ShellNoBodySdf,
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (the catch-all arm of `phase_diagnostics::medial` and the
+    /// `GridValidation(_)` arm of `phase_diagnostics::mid_surface`, each via
+    /// `phase_error`), reached from `shell_extract_compute_fn`.
+    ///
+    /// Emitted as `Severity::Error` when the body SDF is present but is not a
+    /// usable Regular3D voxel grid: any `GridValidationError` other than
+    /// `EmptyAxisGrid` (an unsupported grid kind, an axis-vector length
+    /// mismatch), and any `MedialError` that is not `GridValidation`
+    /// (`InvalidAxisGeometry`, `DataLengthMismatch`, `AxisExtentsOverflow`).
+    /// ν #8714 moves those three into `GridValidationError`; the mapping
+    /// already routes them to this code either way.
+    ///
+    /// Canonical message form:
+    /// `"shell-extract::extract: <phase> phase: {error}"`.
+    ///
+    /// The PRD-prose mnemonic for this code is `E_SHELL_MALFORMED_VOXEL_GRID`
+    /// (severity convention: `W_*` → Warning, `E_*` → Error).
+    ///
+    /// Minting rationale: distinct from `ShellNoVoxelGrid`, which is an empty
+    /// axis, i.e. no grid at all — one code per reason (esc-5791-3).
+    /// `DiagnosticCode` is `#[non_exhaustive]` and never matched exhaustively,
+    /// so the variant is purely additive.
+    ShellMalformedVoxelGrid,
+    /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
+    /// (`phase_diagnostics::mid_surface`, `mesh`, `segmentation` and
+    /// `result_assembly`), reached from `shell_extract_compute_fn`.
+    ///
+    /// Emitted as `Severity::Error` when a shell-extract phase refuses an input
+    /// that an earlier phase, or the trampoline's own fixed options, produced:
+    /// - `MidSurfaceError::MaskGridMismatch`, and any future `MidSurfaceError`
+    ///   that is not `GridValidation` or `MaskVoxelOutOfBounds`;
+    /// - every `MesherError` except `QualityBelowThreshold` (parameter errors
+    ///   on the trampoline-fixed `MesherOptions`, and inconsistent, non-finite
+    ///   or out-of-range meshes handed on by branch pruning);
+    /// - `SegmentationError::MeshLengthMismatch`;
+    /// - any `ShellExtractionResultError`.
+    ///
+    /// This is a reify defect, not an input fault, for every SDF whose
+    /// `axis_grids` coordinates are all finite. Grid validation does not check
+    /// that finiteness, so a caller SDF with a non-finite coordinate (and
+    /// valid spacing and bounds) can reach the mesher as
+    /// `MesherError::NonFiniteVertex` and land here. `ShellMedialMaskOob` and
+    /// `ShellPruneFailed` keep their own arms.
+    ///
+    /// Canonical message forms:
+    /// `"shell-extract::extract: <phase> phase: {error}"`, and
+    /// `"shell-extract::extract: length invariant violated: {error}"` for
+    /// result assembly.
+    ///
+    /// The PRD-prose mnemonic for this code is
+    /// `E_SHELL_PIPELINE_INVARIANT_VIOLATED` (severity convention: `W_*` →
+    /// Warning, `E_*` → Error).
+    ///
+    /// Minting rationale: one code per reason (esc-5791-3). Per-phase
+    /// catch-alls would mix a user-actionable input fault with reify defects
+    /// under one identifier. `DiagnosticCode` is `#[non_exhaustive]` and never
+    /// matched exhaustively, so the variant is purely additive.
+    ShellPipelineInvariantViolated,
     /// Origin: `crates/reify-stdlib/src/stackup.rs` (classifier) +
     ///          `crates/reify-expr/src/lib.rs` (emission site).
     ///
@@ -3824,6 +3910,33 @@ pub enum DiagnosticCode {
     /// (severity convention: `W_*` → Warning, `E_*` → Error).
     FeaThinBody,
 
+    /// Origin: `crates/reify-eval/src/compute_targets/elastic_static.rs`, the
+    /// shell route (S15 γ #8683). `Severity::Warning`, emitted once per
+    /// declared support the shell route cannot honour: every support other
+    /// than a `FixedSupport` naming the synthetic clamp face (`"root"`).
+    /// `shell_solve` clamps a synthesized `x == 0` root edge and reads no
+    /// user support, so the solve runs without the dropped support; the
+    /// message names the support's structure and target.
+    ///
+    /// Retired by S16 μ #9119, which refuses such a support before routing
+    /// as `FeaSupportNotRealized`.
+    ///
+    /// The PRD-prose mnemonic for this code is `W_FEA_SHELL_SUPPORT_DROPPED`
+    /// (severity convention: `W_*` → Warning, `E_*` → Error).
+    FeaShellSupportDropped,
+
+    /// Origin: `crates/reify-eval/src/compute_targets/elastic_static.rs`,
+    /// load collection (S15 γ #8683). `Severity::Warning`, emitted once per
+    /// `PressureLoad` whose `face` is set but is not one of the synthetic
+    /// box's six named faces (`x_min` … `z_max`): an unreadable selector, a
+    /// resolved handle list, or a `Named` leaf the box does not have. The
+    /// load is not applied; the message names `PressureLoad.face` and the
+    /// target. A face-less (`none`) `PressureLoad` is silent by design.
+    ///
+    /// The PRD-prose mnemonic for this code is `W_FEA_PRESSURE_FACE_UNRESOLVED`
+    /// (severity convention: `W_*` → Warning, `E_*` → Error).
+    FeaPressureFaceUnresolved,
+
 
     /// Origin: `crates/reify-compiler/src/compile_builder/entities_phase.rs`
     /// (ambient-default collection pre-pass — ambient-default-material task B).
@@ -4941,8 +5054,10 @@ pub enum DiagnosticCode {
     /// a list or vector, the wrong arity, a non-finite datum, a frame that
     /// does not decode, a Rust-minted payload element of the wrong variant or
     /// an `Undef` inside one) or a scalar positional input that is not a
-    /// number. β #8679 / γ #8683 add `UnknownVariant` together with its first
-    /// producer.
+    /// number, or holds a value outside a string- or kind-typed position's
+    /// closed set (`UnknownVariant`: an unknown `Support` type name, an
+    /// unknown `PressureLoad.direction` spelling), naming the value and every
+    /// supported spelling.
     ///
     /// Ctor lowering fills every declared param, so a ctor-built value of the
     /// decoded structure never reaches the `Missing` arm. It is still
@@ -7711,6 +7826,9 @@ mod tests {
             DiagnosticCode::ShellMeshQuality,
             DiagnosticCode::ShellTooThick,
             DiagnosticCode::ShellNoMedial,
+            DiagnosticCode::ShellNoBodySdf,
+            DiagnosticCode::ShellMalformedVoxelGrid,
+            DiagnosticCode::ShellPipelineInvariantViolated,
         ];
         for code in codes {
             let d = Diagnostic::error("x").with_code(code);
@@ -7732,6 +7850,9 @@ mod tests {
             (DiagnosticCode::ShellMeshQuality,   "\"ShellMeshQuality\""),
             (DiagnosticCode::ShellTooThick,      "\"ShellTooThick\""),
             (DiagnosticCode::ShellNoMedial,      "\"ShellNoMedial\""),
+            (DiagnosticCode::ShellNoBodySdf,     "\"ShellNoBodySdf\""),
+            (DiagnosticCode::ShellMalformedVoxelGrid, "\"ShellMalformedVoxelGrid\""),
+            (DiagnosticCode::ShellPipelineInvariantViolated, "\"ShellPipelineInvariantViolated\""),
         ];
         for (code, expected) in cases {
             let s = serde_json::to_string(&code).unwrap();

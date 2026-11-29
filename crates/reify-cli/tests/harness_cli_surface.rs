@@ -54,6 +54,8 @@ mod cli_check_inline_geometry_constraint;
 mod cli_check_operation_refused;
 #[path = "harness_cli_surface/cli_fix_imports.rs"]
 mod cli_fix_imports;
+#[path = "harness_cli_surface/cli_fix_imports_corpus.rs"]
+mod cli_fix_imports_corpus;
 #[path = "harness_cli_surface/cli_gui.rs"]
 mod cli_gui;
 #[path = "harness_cli_surface/cli_help.rs"]

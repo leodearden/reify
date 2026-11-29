@@ -619,7 +619,9 @@ pub(crate) fn compile_guarded_members(
             | reify_ast::MemberDecl::ConstraintInst(_)
             // task 2372: match-arm decl group members inside a where{} guard are
             // handled in the parent compile_entity loop, not here.
-            | reify_ast::MemberDecl::MatchArmDeclGroup(_) => {
+            | reify_ast::MemberDecl::MatchArmDeclGroup(_)
+            // Refused once per line by `compile_builder::purpose_application`.
+            | reify_ast::MemberDecl::PurposeApplication(_) => {
                 // Not yet handled inside guarded blocks. Enumerated explicitly so
                 // adding a new MemberDecl variant produces a `non-exhaustive match`
                 // compile error here, forcing an intentional decision about how the

@@ -88,7 +88,7 @@ fn indeterminate_ids(result: &CheckResult) -> HashSet<ConstraintNodeId> {
 /// clearance_oracle.ri` (the authority for parameters and expected values;
 /// #5674, filed as an out-of-scope follow-up by #5389): the canonical FORM B
 /// (no-ceremony) interference-oracle idiom was compile-gated only
-/// (`examples_smoke.rs::all_examples_parse_and_compile_with_stdlib`), with no
+/// (`examples_smoke.rs::all_examples_parse_and_compile_strict`), with no
 /// test pinning the values `reify eval` / the GUI actually resolve.
 ///
 /// Derivation: `housing = cylinder_centered(bore_r=10mm, length=40mm)`

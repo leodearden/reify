@@ -42,7 +42,7 @@
 //! # Embedded source convention
 //!
 //! Source strings are embedded (not loaded from `examples/`) to keep tests
-//! self-contained and avoid contaminating the `all_examples_parse_and_compile_with_stdlib`
+//! self-contained and avoid contaminating the `all_examples_parse_and_compile_strict`
 //! sweep (`e2e_meta.rs`), which forbids `Severity::Error`.
 
 use reify_constraints::SimpleConstraintChecker;
