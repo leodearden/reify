@@ -4,5 +4,6 @@
 mod reader;
 mod rounds;
 mod state_tests;
+mod unbuilt;
 
 pub(crate) use rounds::{Next, Rounds};

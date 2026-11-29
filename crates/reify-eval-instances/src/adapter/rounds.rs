@@ -165,6 +165,7 @@ mod tests {
     use reify_ir::Value;
 
     use super::{Next, Rounds};
+    use crate::adapter::unbuilt::Unbuilt;
     use crate::core_seam::Answered;
     use crate::declarations::{INSTANCE, WRITER};
     use crate::test_support::{argument_unit, compiled, member_step, member_unit};
@@ -348,6 +349,72 @@ mod tests {
             }
             other => panic!("a unit with no reads finishes at once, not {other:?}"),
         }
+    }
+
+    const READS: &str = "structure def Fan { param d : Length = 40mm }\n\
+                         structure def Vent { param area : Length = 10mm }\n\
+                         structure def R { param flag : Bool = false  sub s : Fan  \
+                         sub vents : List<Vent>  \
+                         let p = present(self.s)  \
+                         let n = self.children.count  \
+                         let a0 = vents[0].area  \
+                         let untaken = if flag then present(self.s) else false }\n";
+
+    /// How `R.<member>` ends, every read answered `true`.
+    fn read_end(member: &str) -> Next {
+        let definitions = compiled(READS);
+        let unit = member_unit(&definitions, "R", member).clone();
+        driven(&unit, |_| Answered::Value(Value::Bool(true))).0
+    }
+
+    fn unsupplied(end: Next) -> Unbuilt {
+        match end {
+            Next::Unsupplied(unbuilt) => unbuilt,
+            other => panic!("the rounds end unsupplied, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn presence_is_not_built() {
+        assert_eq!(unsupplied(read_end("p")), Unbuilt::Presence);
+    }
+
+    #[test]
+    fn a_structural_query_is_not_built() {
+        assert_eq!(unsupplied(read_end("n")), Unbuilt::StructuralQuery);
+    }
+
+    #[test]
+    fn an_element_step_is_not_built() {
+        assert_eq!(unsupplied(read_end("a0")), Unbuilt::ElementStep);
+    }
+
+    #[test]
+    fn an_unbuilt_read_in_an_untaken_arm_is_never_asked() {
+        let definitions = compiled(READS);
+        let (end, needs) = driven(member_unit(&definitions, "R", "untaken"), |_| {
+            Answered::Value(Value::Bool(false))
+        });
+        assert_eq!(needs, [vec![own(&["flag"])]]);
+        assert_eq!(finished(end), Value::Bool(false));
+    }
+
+    #[test]
+    fn an_instance_read_as_a_value_is_not_built() {
+        let definitions = compiled(P);
+        let (end, _) = driven(member_unit(&definitions, "P", "v"), |_| Answered::NotACell);
+        assert_eq!(unsupplied(end), Unbuilt::InstanceAsValue);
+    }
+
+    #[test]
+    fn a_form_not_built_ends_the_rounds_before_any_read() {
+        let definitions = compiled(
+            "structure def Plate { param t : Length = 1mm }\n\
+             structure def A { param t : Length = 1mm  let c = if t > 0mm then Plate() else Plate() }\n",
+        );
+        let (end, needs) = driven(member_unit(&definitions, "A", "c"), |_| Answered::Absent);
+        assert!(needs.is_empty(), "nothing is read: {needs:?}");
+        assert_eq!(unsupplied(end), Unbuilt::MakingAnInstance);
     }
 
     #[test]
