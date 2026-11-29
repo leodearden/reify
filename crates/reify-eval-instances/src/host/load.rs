@@ -57,3 +57,81 @@ pub(crate) fn inputs(
     );
     inputs
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use reify_eval_core::{Input, InputKey};
+    use reify_eval_source::DefinitionList;
+
+    use super::inputs;
+    use crate::content::content_of;
+    use crate::member_kinds::MemberKinds;
+    use crate::test_support::{compiled, in_entry, member_of};
+    use crate::{declarations, unit_key};
+
+    fn loaded(source: &str) -> (DefinitionList, HashMap<InputKey, Input>) {
+        let definitions = compiled(source);
+        let inputs = inputs(&definitions, &MemberKinds::built(), &[])
+            .into_iter()
+            .collect();
+        (definitions, inputs)
+    }
+
+    const TWINS: &str = "structure def A { param t : Length = 1mm  let u = t * 3 }\n\
+                         structure def B { param t : Length = 1mm  let u = t * 3 }\n";
+
+    #[test]
+    fn every_unit_is_an_input_under_its_definition_and_index() {
+        let (definitions, inputs) = loaded(TWINS);
+        let mut units = 0;
+        for definition in &definitions {
+            for (id, unit) in definition.units.iter() {
+                units += 1;
+                assert_eq!(
+                    inputs.get(&unit_key::of(&definition.name, id)),
+                    Some(&Input::of(unit.clone(), content_of(&unit.content))),
+                    "unit {} of {:?}",
+                    id.index(),
+                    definition.name
+                );
+            }
+        }
+        assert_eq!(units, 4, "each definition has a unit per value written");
+    }
+
+    #[test]
+    fn identical_definitions_give_equal_contents_under_distinct_keys() {
+        let (definitions, inputs) = loaded(TWINS);
+        let u = |name: &str| {
+            let unit = member_of(&definitions, name, "u")
+                .unit
+                .expect("`u` has a unit");
+            unit_key::of(&in_entry(name), unit)
+        };
+        let (a, b) = (u("A"), u("B"));
+        assert_ne!(a, b);
+        assert_eq!(inputs[&a], inputs[&b]);
+    }
+
+    #[test]
+    fn editing_one_literal_changes_one_unit_input_and_not_the_member_table() {
+        let (definitions, before) = loaded(TWINS);
+        let (_, after) = loaded(&TWINS.replacen("t * 3", "t * 4", 1));
+        let a = in_entry("A");
+        let changed: Vec<&InputKey> = before
+            .iter()
+            .filter(|(key, input)| after.get(*key) != Some(*input))
+            .map(|(key, _)| key)
+            .collect();
+        let edited = member_of(&definitions, "A", "u")
+            .unit
+            .expect("`u` has a unit");
+        assert_eq!(changed, [&unit_key::of(&a, edited)]);
+        assert_eq!(
+            before[&declarations::member_table_key(&a)],
+            after[&declarations::member_table_key(&a)]
+        );
+    }
+}
