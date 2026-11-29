@@ -145,6 +145,8 @@ It emits three things:
 
 **One rule waits for another task.** A construction that omits a required argument is a compile error by the ruling recorded in task 7874. The standard library's placeholder bodies omit arguments today, and that task rewrites them. Until it lands the second output does not enforce the rule, and the entries that pin it wait.
 
+**As built (δ₂, #10643).** The member table names each member's units by id: `Member.unit` for its own default, value or verdict, and `Argument.unit` for each argument. It records each argument's parameter, the scope it is written in (`ArgumentScope::Call` or `ArgumentScope::Braces`) and whether it is guarded, and each member's visibility by spec 7.4's default (`Member.visibility`). The definition holds the units themselves (`Definition.units`: each unit's tree, its typed reference table and its content) and the definitions it uses (`Definition.uses`). So editing a literal changes one unit's content and not the member table (scenario C3), and ε₁'s member-table input keeps its content. The private-`let` error (decision D13, item 14) is raised in one place, the typed-step walk of `crates/reify-eval-source/src/reference_table.rs`, the one place a name is resolved against another definition's members.
+
 ### 5.3 Paths
 
 An id is a typed path: a root (a module and a definition), then steps. One module turns a path into text and back, and no other code splits an id string. The text must be one-to-one, which is a test, not an argument.
@@ -1122,6 +1124,10 @@ The plan above was filed on 2026-11-26 by a team: three seats drafted the task r
 **Checks not run.** The overlay's substrate-verification workflow probes premises through the `reify` binary, and no leaf's signal can be observed that way before the switch, so it was not run; section 8 says what the authoring seats ran instead. The documentation leaves the docs-truth rule asks for are not in the batch (decision D6).
 
 **Verify cost.** ρ may have to edit `crates/reify-expr/src/lib.rs`; if it does it verifies most of the workspace, which decision D12 did not count. δ₁ takes δ's place among the leaves that edit the workspace manifest.
+
+**Decision D13, item 14, on the standard library (ruling esc-10643-4, Leo, 2026-11-28, option A+).** When δ₂ built the private-`let` error, it fired on `std.tolerancing`'s `Fit`, which reads `upper_limit` and `lower_limit` of `DimensionalTolerance`, `let`s that were not `pub`; the catalogue entry `imported-definition-checked-on-each-instance` reads its `tolerance_band`, and two free functions of the module read the first two. By the ruling, δ₂ made `upper_limit`, `lower_limit` and `tolerance_band` `pub`, and the rule has no exemption for the standard library. Section 12.1 rule 4 holds: the existing compile reads a `let`'s visibility only for params and autos (`is_declared_param`, `crates/reify-compiler/src/expr.rs:159`; the port-parameter test at `expr.rs:316`; `value_cell_visibility`, `crates/reify-compiler/src/member_path.rs:310-316`), so its output does not change. The wider class, `let`s of the standard library that are not `pub` and are read from outside it, was settled separately: seven such `let`s were made `pub` in `io.ri`, `structural_physical.ri`, `ports_mechanical.ri` and `tolerancing.ri` (introduced by #10789).
+
+**A corpus source gained an import.** Once `grammar-purpose` made purpose lines parse, `waiting-on-geometry/purpose-conforms-is-measured-not-scalar.ri` joined the sources of scenarios C1 to C3, and under strict visibility (#5503) it named `GeometricTolerance`, `MaterialCondition` and `Conforms` without importing them. δ₂ gave it the header `import std.tolerancing`, which is #5503's post-flip import sweep. No expectation changed.
 
 ## 13. What the review found
 
