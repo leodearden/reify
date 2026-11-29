@@ -15,7 +15,8 @@ use crate::rested_on::{Read, Recording};
 use crate::task::Task;
 
 /// The record of the running body that opened the view `state`, if
-/// `state` is an open view a body opened.
+/// `state` is an open view a body opened. The body runs in the state the
+/// view was opened in.
 fn of<'a>(
     state: StateId,
     indexes: &Indexes,
@@ -25,18 +26,21 @@ fn of<'a>(
     if !indexes.is_open(state) {
         return None;
     }
+    let index = indexes.of(state);
     let opener = NodeKey {
-        state: StateId::of(state.snapshot),
-        path: indexes.of(state).opener()?,
+        state: index.parent()?,
+        path: index.opener()?,
     };
     tasks.get_mut(&opener).map(Task::recording)
 }
 
-/// Notes what the lookup or body at `reader` read, as `answers` give it:
-/// each item that did not depend, and the declaration of each declarer a
-/// passed binding was read through, which its parent's answer holds; a
-/// declarer that is the opener or above it has its declaration noted too,
-/// since its step from its parent is the opener's own path step.
+/// Notes what the lookup or body at `reader` read in its own state, as
+/// `answers` give it: each item that did not depend, and the declaration
+/// of each declarer a passed binding was read through, which its parent's
+/// answer holds; a declarer that is the opener or above it has its
+/// declaration noted too, since its step from its parent is the opener's
+/// own path step. What a reader read through a view of its own is not of
+/// its state, and is its own record's.
 pub(crate) fn reads(
     reader: NodeKey,
     answers: &Answers,
@@ -44,6 +48,9 @@ pub(crate) fn reads(
     paths: &PathTable,
     tasks: &mut BTreeMap<NodeKey, Task>,
 ) {
+    if answers.through_view().is_some() {
+        return;
+    }
     let Some(recording) = of(reader.state, indexes, tasks) else {
         return;
     };

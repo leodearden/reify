@@ -2,9 +2,10 @@
 //! requests: a final answer, or a failure outside the inputs. The executor
 //! acts on what each returns.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::Content;
+use crate::dependence::Dependence;
 use crate::event::RequestId;
 use crate::index::{Entry, Indexes, NodeKey};
 use crate::kinds::Kinds;
@@ -82,33 +83,51 @@ pub(crate) fn filed(
 }
 
 /// Who a final answer concerns: the live requests to tell, the paths that
-/// waited on it as their parent and can now be worked out, and the bodies
-/// whose reads it was the last to answer.
+/// waited on it as their parent and can now be worked out, the nodes that
+/// deferred to it, which answer as it does, and the bodies whose reads it
+/// was the last to answer.
 pub(crate) struct Answered {
     pub tell: BTreeSet<RequestId>,
     pub resolve: Vec<NodeKey>,
+    pub follow: Vec<NodeKey>,
     pub resume: Vec<NodeKey>,
 }
 
+/// The nodes waiting on another's answer rather than on reads of their
+/// own: the paths waiting on their parent, and the nodes deferring to the
+/// same path in the state their view was opened in, each with the level
+/// of the deepest substitution it had depended on when it deferred.
+pub(crate) struct Waiting<'a> {
+    pub resolving: &'a mut BTreeSet<NodeKey>,
+    pub deferring: &'a mut BTreeMap<NodeKey, Dependence>,
+}
+
 /// Files `entry` as the final answer at `key`, which no request wants and
-/// nothing awaits from then on. `resolving` holds the paths waiting on
-/// their parent.
+/// nothing awaits from then on; each node of `waiting` that waited on it
+/// stops waiting.
 pub(crate) fn answered(
     key: NodeKey,
     entry: Entry,
     indexes: &mut Indexes,
     waits: &mut Waits,
     requests: &mut Requests,
-    resolving: &mut BTreeSet<NodeKey>,
+    waiting: Waiting<'_>,
 ) -> Answered {
     indexes.file(key.state, key.path, entry);
-    let (resolve, resume) = waits
-        .release(key)
-        .into_iter()
-        .partition(|waiter| resolving.remove(waiter));
+    let (mut resolve, mut follow, mut resume) = (Vec::new(), Vec::new(), Vec::new());
+    for waiter in waits.release(key) {
+        if waiting.resolving.remove(&waiter) {
+            resolve.push(waiter);
+        } else if waiting.deferring.remove(&waiter).is_some() {
+            follow.push(waiter);
+        } else {
+            resume.push(waiter);
+        }
+    }
     Answered {
         tell: requests.settle(&key),
         resolve,
+        follow,
         resume,
     }
 }

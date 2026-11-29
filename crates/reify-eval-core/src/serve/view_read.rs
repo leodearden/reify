@@ -3,12 +3,21 @@
 //! opener, as the opener's own reads do, and no two name one place. Each
 //! read through it is resolved relative to the opener in the same way, and
 //! answered in the view's own index.
+//!
+//! A body evaluated under a view decides, when it opens a view, whether it
+//! follows that view's trial: by what it has taken in, its declaration and
+//! every read before. If any of that depended on the view's own
+//! substitution, it is a different computation under each trial, and its
+//! view opens inside that view. Otherwise it is the same computation as in
+//! the state that view was opened in, and its node defers to its node
+//! there.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::content::Content;
 use crate::declaration::Declaration;
+use crate::dependence::Dependence;
 use crate::failure::Failure;
 use crate::index::{Index, StateId, Supposed};
 use crate::outcome::Outcome;
@@ -33,6 +42,27 @@ impl Opener<'_> {
     /// passed binding was read through on the way.
     fn target(&self, r: &Ref, paths: &mut PathTable) -> (Target, Vec<PathId>) {
         target(self.path, self.declaration, r, paths, self.index)
+    }
+}
+
+/// Where the view a body opens is opened.
+pub(crate) enum Opens {
+    /// In the body's own state: a snapshot, or a view whose own
+    /// substitution what the body took in depended on.
+    Here,
+    /// Nowhere: the body is the same computation as in this state, the one
+    /// its own state's view was opened in, and its node defers to its node
+    /// there.
+    Defers(StateId),
+}
+
+/// Where the view a body of the state whose index is `index` opens, its
+/// run having depended on substitutions as deep as `reached` by what it
+/// took in before.
+pub(crate) fn opens(index: &Index, reached: Dependence) -> Opens {
+    match index.parent() {
+        Some(parent) if !reached.is_own(index.level()) => Opens::Defers(parent),
+        _ => Opens::Here,
     }
 }
 
