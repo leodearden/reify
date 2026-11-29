@@ -361,3 +361,45 @@ fn a_type_parameters_bound_trait_types_its_member_reads() {
         "the constraint's verdict is a unit"
     );
 }
+
+#[test]
+fn an_inherited_members_value_type_binds_in_its_traits_module() {
+    let main = "module main\n\
+                import lib\n\
+                structure def Foo { param x : Length = 1mm }\n\
+                structure def Asm : Holder { }\n";
+    let lib = "module lib\n\
+               pub trait Holder { param fs : List<Foo> = [] }\n\
+               structure def Foo { param y : Length = 5mm }\n";
+    let (_dir, entry) = two_files(main, lib);
+    let output = lowered(&entry, main);
+    let asm = definition(&output, &entry_definition("Asm"));
+    assert!(
+        asm.uses.contains(&module_definition("lib", "Foo")),
+        "the inherited `fs`'s type is written in `lib`, where `Foo` is lib's: {:?}",
+        asm.uses
+    );
+    assert!(
+        !asm.uses.contains(&entry_definition("Foo")),
+        "the entry's `Foo` is not what the trait's text names: {:?}",
+        asm.uses
+    );
+}
+
+#[test]
+fn a_read_through_an_inherited_member_walks_the_definition_its_trait_names() {
+    let main = "module main\n\
+                import lib\n\
+                structure def Foo { let area = 1mm * 1mm }\n\
+                structure def Asm : Holder { let a = self.fs[0].area }\n";
+    let lib = "module lib\n\
+               pub trait Holder { param fs : List<Foo> = [] }\n\
+               structure def Foo { pub let area = 2mm * 2mm }\n";
+    let (_dir, entry) = two_files(main, lib);
+    let output = lowered(&entry, main);
+    assert!(
+        errors(&output).is_empty(),
+        "`fs` holds lib's `Foo`, whose `area` is `pub`: {:#?}",
+        errors(&output)
+    );
+}

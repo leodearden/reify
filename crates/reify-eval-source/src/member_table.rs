@@ -43,6 +43,29 @@ pub struct Member {
     pub branches: Vec<MemberTable>,
 }
 
+impl Member {
+    /// The module whose bindings the names written in this member's form
+    /// resolve in, for a member of a definition declared in `declaring`: the
+    /// declaring trait's module for an inherited member, else `declaring`.
+    pub(crate) fn written_in<'p, 'm>(
+        &self,
+        declaring: &'p ModuleContext<'m>,
+        modules: &ModuleSet<'p, 'm>,
+    ) -> &'p ModuleContext<'m> {
+        match &self.origin {
+            MemberOrigin::Own => declaring,
+            MemberOrigin::Inherited(declared_by) => {
+                modules.module(declared_by.module()).unwrap_or_else(|| {
+                    panic!(
+                        "the trait `{}` is declared in a module of the program",
+                        declared_by.name().as_str()
+                    )
+                })
+            }
+        }
+    }
+}
+
 /// Whether a member is visible from outside the instance that has it, by
 /// spec 7.4's default: a `let` is visible only when written `pub`; a param, a
 /// sub, a collection and a port always are; every other form never is. The

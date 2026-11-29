@@ -148,8 +148,9 @@ impl<'i, 'p, 'm> Index<'i, 'p, 'm> {
         Self { tables, modules }
     }
 
-    /// What `member`, of a definition declared in `module`, stands at.
-    fn standing(&self, member: &Member, module: &ModuleContext<'_>) -> Standing {
+    /// What `member`, of a definition declared in `module`, stands at. Its
+    /// value type is written where the member is.
+    fn standing(&self, member: &Member, module: &'p ModuleContext<'m>) -> Standing {
         match (member.kind, &member.declared_type) {
             (MemberKind::Sub, DeclaredType::Definition(definition)) => {
                 Standing::Instance(definition.clone())
@@ -157,7 +158,9 @@ impl<'i, 'p, 'm> Index<'i, 'p, 'm> {
             (MemberKind::Collection, DeclaredType::Definition(definition)) => {
                 Standing::Collection(definition.clone())
             }
-            (MemberKind::Cell, DeclaredType::Value(ty)) => self.value_in(module, ty),
+            (MemberKind::Cell, DeclaredType::Value(ty)) => {
+                self.value_in(member.written_in(module, self.modules), ty)
+            }
             _ => Standing::Opaque,
         }
     }
@@ -193,7 +196,7 @@ impl<'i, 'p, 'm> Index<'i, 'p, 'm> {
         &self,
         table: &MemberTable,
         name: &str,
-        module: &ModuleContext<'_>,
+        module: &'p ModuleContext<'m>,
     ) -> Option<MemberView> {
         let named = |member: &&Member| member.name.as_ref().is_some_and(|n| n.as_str() == name);
         if let Some(member) = table.iter().find(named) {

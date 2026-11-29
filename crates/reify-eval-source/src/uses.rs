@@ -3,6 +3,12 @@
 //! members' values are typed by, those its subs' type arguments name, and
 //! those its units construct. A function's body and a purpose's body are not
 //! walked, so a use written only there does not count.
+//!
+//! A constructor call counts only from a unit. One written where this output
+//! builds no unit is therefore no use: in a guarded member, a member of a
+//! guarded or match group, a collection's or keyed sub's arguments, or the
+//! assignments of braces that declare a `let` or that no one scope can bind.
+//! A definition constructed only there reads as unused.
 
 use reify_core::{DefinitionName, Type};
 
@@ -16,8 +22,10 @@ use crate::unit::PendingUnit;
 /// resolved; then the constructor calls of its units, in id order. A
 /// definition's use of itself is recorded like any other.
 ///
-/// A value type's structure name resolves as the definition's declaring
-/// module binds a sub's target; one that names no definition there is no use.
+/// A value type's structure name resolves as the module the member is
+/// written in binds a sub's target: the declaring trait's for an inherited
+/// member, else the definition's; one that names no definition there is no
+/// use.
 /// A constructor call is the definition the scope its unit compiled in bound
 /// it to.
 pub(crate) fn uses(
@@ -29,7 +37,7 @@ pub(crate) fn uses(
 ) -> Vec<DefinitionName> {
     let declaring = declaring_module(modules, definition);
     let mut uses = Uses::default();
-    uses.of_members(members, declaring);
+    uses.of_members(members, declaring, modules);
     for name in type_arguments {
         uses.add(name.clone());
     }
@@ -51,16 +59,23 @@ impl Uses {
         }
     }
 
-    /// The uses of each member of `members`, at any depth.
-    fn of_members(&mut self, members: &MemberTable, declaring: &ModuleContext<'_>) {
+    /// The uses of each member of `members`, of a definition declared in
+    /// `declaring`, at any depth.
+    fn of_members<'p, 'm>(
+        &mut self,
+        members: &MemberTable,
+        declaring: &'p ModuleContext<'m>,
+        modules: &ModuleSet<'p, 'm>,
+    ) {
         for member in members {
             match &member.declared_type {
                 DeclaredType::Definition(name) => self.add(name.clone()),
                 DeclaredType::Value(ty) => {
+                    let written_in = member.written_in(declaring, modules);
                     let mut written = Vec::new();
                     structures_named(ty, &mut written);
                     for name in written {
-                        if let Some(target) = declaring.sub_target(name) {
+                        if let Some(target) = written_in.sub_target(name) {
                             self.add(target.name);
                         }
                     }
@@ -68,7 +83,7 @@ impl Uses {
                 DeclaredType::None | DeclaredType::Written(_) => {}
             }
             for branch in &member.branches {
-                self.of_members(branch, declaring);
+                self.of_members(branch, declaring, modules);
             }
         }
     }

@@ -17,7 +17,9 @@ pub struct Definition {
     pub members: MemberTable,
     /// The units its member table names by id.
     pub units: Units,
-    /// The definitions it uses, each once, in the order first used.
+    /// The definitions it uses, each once, in the order first used. A
+    /// constructor call counts only where it is written in a unit, so one in
+    /// a member or an argument that has none is absent.
     pub uses: Vec<DefinitionName>,
 }
 
