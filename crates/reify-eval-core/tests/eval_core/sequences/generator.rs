@@ -25,8 +25,8 @@
 //! no ring of waits: the one exception to the ordinal rule. Every case
 //! with solve on also declares, under a root of their own, two sibling
 //! instances over one members source whose solves answer otherwise, and
-//! every unbudgeted evaluation demands one instance's solve, the other's
-//! than the last. A feature that
+//! every unbudgeted evaluation demands the solve of one instance,
+//! alternating between the two. A feature that
 //! is off draws nothing from the rng, so a later leaf's feature leaves this
 //! feature set's stream unchanged; the solve feature draws only from a
 //! stream of its own and names its inputs apart, so with it on the other

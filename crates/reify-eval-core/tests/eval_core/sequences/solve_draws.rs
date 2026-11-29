@@ -27,13 +27,13 @@
 //! instances under a root of their own: two scopes over one members source
 //! holding a solve whose one constraint reads a passed argument, each
 //! scope binding it to another constant, so that their solves answer
-//! otherwise. Every unbudgeted evaluation demands one instance's solve, the
-//! other's than the last, so each is demanded in a request of its own, one
-//! after the other on one core: a stored solve of one instance is looked up
-//! at the other, which is wrong to find unless the instance's declaration
-//! on its path is a member of what its trials rested on (contract 6). The
-//! pair draws from a stream of its own, so the group's draws stay as they
-//! were.
+//! otherwise. Every unbudgeted evaluation demands the solve of one
+//! instance, alternating between the two, so each is demanded in a request
+//! of its own, one after the other on one core: a stored solve of one
+//! instance is looked up at the other, which is wrong to find unless the
+//! instance's declaration on its path is a member of what its trials
+//! rested on (contract 6). The pair draws from a stream of its own, so the
+//! group's draws stay as they were.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -178,8 +178,8 @@ impl SolveDraws {
         route.next = route.rng.below(2);
     }
 
-    /// Once the instances are drawn, the solve of the one the last call
-    /// did not name.
+    /// Once the instances are drawn, the solve of one of them, alternating
+    /// between the two from the one the stream drew first.
     pub fn instance_demand(&mut self) -> Option<ModelPath> {
         let route = &mut self.instances;
         let solve = route.solves.get(route.next)?.clone();
