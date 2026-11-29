@@ -1,4 +1,4 @@
-use reify_core::DimensionVector;
+use reify_core::{DimensionVector, Rational};
 use reify_ir::Value;
 
 use crate::helpers::{binary, complex_abs, complex_phase, sanitize_value, unary};
@@ -7,6 +7,18 @@ use crate::helpers::{binary, complex_abs, complex_phase, sanitize_value, unary};
 /// Returns (re, im) components; caller wraps in Value::Complex.
 fn complex_mul_parts(ar: f64, ai: f64, br: f64, bi: f64) -> (f64, f64) {
     (ar * br - ai * bi, ar * bi + ai * br)
+}
+
+/// The dimension of `base^n`, or `None` when it overflows `Rational`. A
+/// dimensionless base stays dimensionless for every `n`; a dimensioned base
+/// with `|n|` beyond `i16` has no representable power.
+fn complex_pow_dimension(base: DimensionVector, n: i64) -> Option<DimensionVector> {
+    if base.is_dimensionless() {
+        return Some(base);
+    }
+    i16::try_from(n)
+        .ok()
+        .and_then(|n| base.checked_pow_rational(Rational::new(n, 1)))
 }
 
 /// Compute (ar+ai·i)/(br+bi·i) = ((ar·br+ai·bi) + (ai·br-ar·bi)·i) / (br²+bi²).
@@ -148,8 +160,10 @@ pub(crate) fn eval_complex(name: &str, args: &[Value]) -> Option<Value> {
                     dimension: bd,
                 },
             ) => {
+                let Some(dimension) = ad.checked_mul(bd) else {
+                    return Value::Undef;
+                };
                 let (re, im) = complex_mul_parts(*ar, *ai, *br, *bi);
-                let dimension = ad.mul(bd);
                 sanitize_value(Value::Complex { re, im, dimension })
             }
             _ => Value::Undef,
@@ -174,16 +188,19 @@ pub(crate) fn eval_complex(name: &str, args: &[Value]) -> Option<Value> {
                 if denom == 0.0 {
                     return Value::Undef;
                 }
+                let Some(dimension) = ad.checked_div(bd) else {
+                    return Value::Undef;
+                };
                 let re = (ar * br + ai * bi) / denom;
                 let im = (ai * br - ar * bi) / denom;
-                let dimension = ad.div(bd);
                 sanitize_value(Value::Complex { re, im, dimension })
             }
             _ => Value::Undef,
         }),
 
         // complex_pow(z, n: Int): z^n via exponentiation-by-squaring; O(log |n|).
-        // Accumulates (re, im) via complex_mul_parts and dimension via DimensionVector::mul.
+        // Accumulates (re, im) via complex_mul_parts; the dimension is computed once, up
+        // front, by complex_pow_dimension (base^n; Undef when it overflows).
         // n=0 → 1+0i DIMENSIONLESS (zero iterations, multiplicative identity).
         // n<0 → 1/z^|n| via complex_div_parts; z=0+0i with n<0 → Undef.
         // |n| > 1<<20 → Undef (DoS guard; avoids effectively-infinite loops in the interpreter).
@@ -204,37 +221,35 @@ pub(crate) fn eval_complex(name: &str, args: &[Value]) -> Option<Value> {
                 // Exponents above ~1M are rejected as a DoS guard.
                 return Some(Value::Undef);
             }
+            let Some(dimension) = complex_pow_dimension(base_dim, n) else {
+                return Some(Value::Undef);
+            };
             // Exponentiation by squaring: O(log |n|) complex multiplications.
             // acc accumulates the result; base is squared each iteration.
             let mut acc_re = 1.0_f64;
             let mut acc_im = 0.0_f64;
-            let mut acc_dim = DimensionVector::DIMENSIONLESS;
             let mut base_r = base_re;
             let mut base_i = base_im;
-            let mut base_d = base_dim;
             let mut exp = abs_n;
             while exp > 0 {
                 if exp & 1 != 0 {
                     let (r, i) = complex_mul_parts(acc_re, acc_im, base_r, base_i);
                     acc_re = r;
                     acc_im = i;
-                    acc_dim = acc_dim.mul(&base_d);
                 }
                 let (r, i) = complex_mul_parts(base_r, base_i, base_r, base_i);
                 base_r = r;
                 base_i = i;
-                base_d = base_d.mul(&base_d);
                 exp >>= 1;
             }
             if n < 0 {
                 // 1 / z^|n|; fail on zero denominator
                 match complex_div_parts(1.0, 0.0, acc_re, acc_im) {
                     Some((r, i)) => {
-                        let dim = DimensionVector::DIMENSIONLESS.div(&acc_dim);
                         return Some(sanitize_value(Value::Complex {
                             re: r,
                             im: i,
-                            dimension: dim,
+                            dimension,
                         }));
                     }
                     None => return Some(Value::Undef),
@@ -243,7 +258,7 @@ pub(crate) fn eval_complex(name: &str, args: &[Value]) -> Option<Value> {
             sanitize_value(Value::Complex {
                 re: acc_re,
                 im: acc_im,
-                dimension: acc_dim,
+                dimension,
             })
         }
 
