@@ -455,7 +455,8 @@ mod tests {
             Value::Real(-1.0),
             Value::String("neg_z".into()),
         ];
-        let loads: [(&str, fn(Value) -> Value); 2] = [
+        type LoadWithDirection = fn(Value) -> Value;
+        let loads: [(&str, LoadWithDirection); 2] = [
             ("PointLoad", |direction| point_load(newtons(1.0), direction)),
             ("Gravity", |direction| gravity_load(g(), direction)),
         ];
