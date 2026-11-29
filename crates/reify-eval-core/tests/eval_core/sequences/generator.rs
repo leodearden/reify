@@ -1311,15 +1311,20 @@ mod tests {
     /// The route the sibling-instance census needs, core-free: a solve
     /// demanded by an unbudgeted Evaluate at a sibling instance of one an
     /// earlier unbudgeted Evaluate demanded, the instances binding the same
-    /// members but declared otherwise.
+    /// members but declared otherwise. The route is there by construction,
+    /// so every gate case reaches it but one with fewer than two
+    /// unbudgeted Evaluates, or one whose depth setting of 1 cuts an
+    /// instance's solve, two steps below its root, where it answers "too
+    /// deep" and runs no trial.
     #[test]
     fn the_gate_cases_demand_the_solves_of_sibling_instances_declared_otherwise_in_evaluations_of_their_own()
      {
         let mut counted = 0;
-        for (_, case) in gate_cases() {
+        let (mut too_few, mut cut, mut missed) = (Vec::new(), Vec::new(), Vec::new());
+        for (seed, case) in gate_cases() {
             let snapshots = case.snapshots();
             let mut earlier: Vec<(ModelPath, Option<Decl>)> = Vec::new();
-            let mut reached = false;
+            let (mut reached, mut unbudgeted, mut too_deep) = (false, 0, false);
             for event in &case.events {
                 let HostEvent::Evaluate {
                     on,
@@ -1330,10 +1335,13 @@ mod tests {
                 else {
                     continue;
                 };
+                unbudgeted += 1;
                 let mut reference = Reference::new(snapshots[*on].clone());
                 let mut solves = Vec::new();
                 for path in paths {
                     let answer = reference.answer(path).expect("the case is valid");
+                    too_deep |= is_instances_root(&path.root)
+                        && matches!(answer.outcome, Expect::Failure(Failure::TooDeep { .. }));
                     let Some((instance, _)) = path.parent() else {
                         continue;
                     };
@@ -1351,13 +1359,20 @@ mod tests {
                 });
                 earlier.extend(solves);
             }
-            counted += usize::from(reached);
+            match (reached, unbudgeted, too_deep) {
+                (true, _, _) => counted += 1,
+                (false, 0 | 1, _) => too_few.push(seed),
+                (false, _, true) => cut.push(seed),
+                (false, _, false) => missed.push(seed),
+            }
         }
         assert!(
-            counted > 0,
-            "no gate case demands, in an unbudgeted Evaluate after another's, the solves of two \
-             sibling instances over one members source declared otherwise: the sibling-instance \
-             route is missing"
+            counted > 0 && missed.is_empty(),
+            "the gate cases at seeds {missed:?} hold two unbudgeted Evaluates, but none demands, \
+             after another's, the solve of a sibling instance over one members source declared \
+             otherwise, and no depth setting cuts them: the sibling-instance route is lost \
+             ({counted} cases counted; excused: fewer than two unbudgeted Evaluates at {too_few:?}, \
+             an instance's solve too deep at {cut:?})"
         );
     }
 
