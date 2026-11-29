@@ -24,7 +24,9 @@ use super::mismatch::Mismatch;
 use super::reach::{Reach, Shape};
 use super::reference::{Reference, Trial};
 use super::seen::Seen;
-use super::trials_rested_on::{Member, RestedOn, edit_shapes};
+use super::trials_rested_on::{
+    Member, RestedOn, SolveAt, at_sibling_instances, before_view, declared_otherwise, edit_shapes,
+};
 use crate::toy;
 
 /// What the cell at `cell` reads at `at`, the ref it is blocked by: one of
@@ -184,6 +186,14 @@ struct Opened {
     told: BTreeSet<Path>,
 }
 
+/// A solve answer the session checked.
+struct ToldSolve {
+    /// The host event after which it was told.
+    event: usize,
+    snapshot: usize,
+    path: ModelPath,
+}
+
 struct Session {
     core: Core,
     models: Vec<Inputs>,
@@ -199,6 +209,8 @@ struct Session {
     /// The first final answer at each path of each snapshot, in order.
     first: Vec<Answered<Seen>>,
     answered: BTreeSet<(usize, Path)>,
+    /// Every solve answer checked, in order.
+    told_solves: Vec<ToldSolve>,
     reach: Reach,
 }
 
@@ -220,6 +232,7 @@ impl Session {
             opened_on: BTreeMap::new(),
             first: Vec::new(),
             answered: BTreeSet::new(),
+            told_solves: Vec::new(),
             reach: Reach::default(),
         }
     }
@@ -557,7 +570,8 @@ impl Session {
                 path,
             });
         }
-        let late_for_left_live = opened.left_live && opened.event < at;
+        let opened_at = opened.event;
+        let late_for_left_live = opened.left_live && opened_at < at;
         let Some(model_path) = opened.demanded.get(&path).cloned() else {
             return Err(Mismatch::Unasked {
                 event: at,
@@ -612,8 +626,40 @@ impl Session {
             if first {
                 self.rested_on_census(snapshot, &model_path);
             }
+            self.sibling_census(opened_at, snapshot, &model_path);
+            self.told_solves.push(ToldSolve {
+                event: at,
+                snapshot,
+                path: model_path,
+            });
         }
         Ok(())
+    }
+
+    /// Counts the solve at `solve`, told on `snapshot` to a request opened
+    /// at event `opened_at`, where it is the same member of a sibling
+    /// instance as a solve told before that event, declared otherwise as
+    /// the reference decides it.
+    fn sibling_census(&mut self, opened_at: usize, snapshot: usize, solve: &ModelPath) {
+        let earlier: Vec<(usize, ModelPath)> = self
+            .told_solves
+            .iter()
+            .filter(|told| told.event < opened_at && at_sibling_instances(&told.path, solve))
+            .map(|told| (told.snapshot, told.path.clone()))
+            .collect();
+        if earlier.is_empty() {
+            return;
+        }
+        let Some(later) = SolveAt::of(self.reference(snapshot), solve) else {
+            return;
+        };
+        let found = earlier.into_iter().any(|(at, path)| {
+            SolveAt::of(self.reference(at), &path)
+                .is_some_and(|earlier| declared_otherwise(&earlier, &later))
+        });
+        if found {
+            self.reach.reached(Shape::SolveAtSiblingDeclaredOtherwise);
+        }
     }
 
     /// Counts the shapes the edit that made `snapshot` reached for the
@@ -629,14 +675,9 @@ impl Session {
         if self.models[from] == self.models[snapshot] {
             return;
         }
-        let problem = read_of(String::from("problem"));
-        let mut before_view = |at: usize| {
-            let reference = self.reference(at);
-            reference.answer(solve).ok()?;
-            let declaration = reference.declaration_at(solve).ok();
-            Some((declaration, reference.read_at(solve, &problem).ok()))
-        };
-        let (Some(earlier), Some(later)) = (before_view(from), before_view(snapshot)) else {
+        let earlier = before_view(self.reference(from), solve);
+        let later = before_view(self.reference(snapshot), solve);
+        let (Some(earlier), Some(later)) = (earlier, later) else {
             return;
         };
         if earlier != later || self.reference(from).trials(solve).is_empty() {
@@ -1136,6 +1177,108 @@ mod tests {
         );
         assert_eq!(reach.count(Shape::RestedOnUnchanged), 0, "{reach:?}");
         assert_eq!(reach.count(Shape::SolveFoundInStore), 0, "{reach:?}");
+    }
+
+    /// Root scope "r" over "r.m", holding a scope per entry of `arguments`
+    /// over the one members source "shared.m", each binding "argument" to
+    /// its value. "shared.m" holds the solve s of the int unknown n over
+    /// the candidates 0 to 10, whose one constraint is the cell k: n, the
+    /// passed argument and -10. So an instance binding 5 solves n = 5, and
+    /// one binding 2 solves n = 8.
+    fn sibling_instances(arguments: &[(&str, i64)]) -> Inputs {
+        let instances = arguments.iter().map(|(name, argument)| {
+            let mut instance = scope("shared.m");
+            let bound = constant(int(*argument));
+            instance.bindings.insert(String::from("argument"), bound);
+            (step(name), instance)
+        });
+        let k = cell([
+            declarer([step("n")]),
+            passed("argument", []),
+            constant(int(-10)),
+        ]);
+        let shared = members([
+            (
+                step("s"),
+                solve(
+                    input("problem"),
+                    [declarer([step("n")])],
+                    [declarer([step("k")])],
+                ),
+            ),
+            (step("n"), solved_int(declarer([step("s")]), 0)),
+            (step("k"), k),
+        ]);
+        inputs([
+            (root("r"), declaration(scope("r.m"))),
+            (named("r.m"), members(instances)),
+            (named("shared.m"), shared),
+            (
+                named("problem"),
+                problem((0..=10).map(|n| vec![Part::Int(n)]), 1),
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_solve_at_a_sibling_instance_declared_otherwise_is_counted_after_an_earlier_request() {
+        let on_one_snapshot = Case {
+            inputs: sibling_instances(&[("a1", 5), ("a2", 2)]),
+            events: vec![
+                evaluate(vec![r(&["a1", "s"])], None),
+                evaluate(vec![r(&["a2", "s"])], None),
+            ],
+        };
+        let reach =
+            check(&on_one_snapshot, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        let shape = Shape::SolveAtSiblingDeclaredOtherwise;
+        assert_eq!(reach.count(shape), 1, "on one snapshot: {reach:?}");
+        let across_an_edit = Case {
+            inputs: sibling_instances(&[("a1", 5), ("a2", 2)]),
+            events: vec![
+                evaluate(vec![r(&["a1", "s"])], None),
+                HostEvent::Edit {
+                    from: 0,
+                    changes: vec![(named("unrelated"), Some(int(1)))],
+                },
+                HostEvent::Evaluate {
+                    on: 1,
+                    paths: vec![r(&["a2", "s"])],
+                    budget: None,
+                    then: Then::End,
+                },
+            ],
+        };
+        let reach =
+            check(&across_an_edit, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        assert_eq!(reach.count(shape), 1, "across an edit: {reach:?}");
+    }
+
+    /// One request demands both: they run concurrently, so neither lookup
+    /// meets the other's record.
+    #[test]
+    fn sibling_instances_demanded_in_one_request_are_not_counted() {
+        let case = Case {
+            inputs: sibling_instances(&[("a1", 5), ("a2", 2)]),
+            events: vec![evaluate(vec![r(&["a1", "s"]), r(&["a2", "s"])], None)],
+        };
+        let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        let shape = Shape::SolveAtSiblingDeclaredOtherwise;
+        assert_eq!(reach.count(shape), 0, "{reach:?}");
+    }
+
+    #[test]
+    fn a_sibling_instance_declared_alike_is_not_counted() {
+        let case = Case {
+            inputs: sibling_instances(&[("a1", 5), ("a3", 5)]),
+            events: vec![
+                evaluate(vec![r(&["a1", "s"])], None),
+                evaluate(vec![r(&["a3", "s"])], None),
+            ],
+        };
+        let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        let shape = Shape::SolveAtSiblingDeclaredOtherwise;
+        assert_eq!(reach.count(shape), 0, "{reach:?}");
     }
 
     #[test]

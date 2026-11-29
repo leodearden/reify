@@ -22,7 +22,11 @@
 //! may change a problem or an input the group holds for what a stored
 //! solve's trials rested on. The solve reads the group's other nodes only
 //! through its view, where its unknowns are supposed, so the group forms
-//! no ring of waits: the one exception to the ordinal rule. A feature that
+//! no ring of waits: the one exception to the ordinal rule. Every case
+//! with solve on also declares, under a root of their own, two sibling
+//! instances over one members source whose solves answer otherwise, and
+//! every unbudgeted evaluation demands the solve of one instance,
+//! alternating between the two. A feature that
 //! is off draws nothing from the rng, so a later leaf's feature leaves this
 //! feature set's stream unchanged; the solve feature draws only from a
 //! stream of its own and names its inputs apart, so with it on the other
@@ -41,7 +45,7 @@ use super::design::{
     measure, members, named, passed, path, picker, root, scope, shape, site, step, when,
 };
 use super::rng::XorShift64Star;
-use super::solve_draws::{SolveDraws, is_group_step};
+use super::solve_draws::{SolveDraws, is_group_step, is_instances_root};
 
 /// The seeds the gate runs, each for `GATE_EVENTS` host events.
 pub const GATE_SEEDS: RangeInclusive<u64> = 1..=64;
@@ -267,6 +271,9 @@ impl Generator {
             let decl = self.root_decl(&name, &mut needed);
             needed.push((root(&name), declaration(decl)));
             self.roots.push(name);
+        }
+        if self.features.solve {
+            self.solve.sibling_instances(&mut needed);
         }
         self.paths.push(path("nowhere", []));
         if self.features.limits {
@@ -735,12 +742,20 @@ impl Generator {
                         let from = self.snapshot(snapshots.len());
                         self.edit(from, &snapshots[from])
                     }
-                    2 | 3 => HostEvent::Evaluate {
-                        on: self.snapshot(snapshots.len()),
-                        paths: self.demand(),
-                        budget: self.budget(),
-                        then: *self.rng.choose(&[Then::Leave, Then::End]),
-                    },
+                    2 | 3 => {
+                        let on = self.snapshot(snapshots.len());
+                        let mut paths = self.demand();
+                        let budget = self.budget();
+                        if budget.is_none() {
+                            paths.extend(self.solve.instance_demand());
+                        }
+                        HostEvent::Evaluate {
+                            on,
+                            paths,
+                            budget,
+                            then: *self.rng.choose(&[Then::Leave, Then::End]),
+                        }
+                    }
                     _ => {
                         let on = self.snapshot(snapshots.len());
                         if events.len() + 1 < count {
@@ -968,9 +983,10 @@ mod tests {
     use super::super::design::{Bind, Decl, Key, ModelPath, PartType, ToyKind, Val};
     use super::super::expected::{Expect, Invalid};
     use super::super::reference::{Reference, first_invalid};
+    use super::super::trials_rested_on::at_sibling_instances;
     use super::{
         BLOCKED_PAIR_ZERO, Features, GATE_EVENTS, GATE_SEEDS, gate_case, gate_cases, generate,
-        is_group_step,
+        is_group_step, is_instances_root,
     };
 
     /// Every input value a case sets, initially or by an edit.
@@ -1142,17 +1158,9 @@ mod tests {
         }
     }
 
-    /// The names of the inputs the solve groups of `case` reach, through
-    /// their bindings and the values of the inputs those name: the inputs
-    /// the solve feature drew.
-    fn solve_inputs(case: &Case) -> BTreeSet<String> {
-        let mut named: BTreeMap<&str, Vec<&Val>> = BTreeMap::new();
-        for (key, value) in values(case) {
-            if let Key::Named(name) = key {
-                named.entry(name).or_default().push(value);
-            }
-        }
-        let mut unvisited: Vec<&Decl> = values(case)
+    /// The solve group each members value of `case` holds.
+    fn groups(case: &Case) -> Vec<&Decl> {
+        values(case)
             .into_iter()
             .flat_map(|(_, value)| match value {
                 Val::Members(members) => members
@@ -1162,7 +1170,25 @@ mod tests {
                     .collect(),
                 _ => Vec::new(),
             })
-            .collect();
+            .collect()
+    }
+
+    /// The names of the inputs the solve groups of `case` and the root of
+    /// its sibling instances reach, through their bindings and the values
+    /// of the inputs those name: the inputs the solve feature drew.
+    fn solve_inputs(case: &Case) -> BTreeSet<String> {
+        let mut named: BTreeMap<&str, Vec<&Val>> = BTreeMap::new();
+        for (key, value) in values(case) {
+            if let Key::Named(name) = key {
+                named.entry(name).or_default().push(value);
+            }
+        }
+        let mut unvisited = groups(case);
+        for (key, value) in values(case) {
+            if matches!(key, Key::Root(name) if is_instances_root(name)) {
+                unvisited.extend(within(value));
+            }
+        }
         let mut reached = BTreeSet::new();
         while let Some(decl) = unvisited.pop() {
             for bind in decl.bindings.values() {
@@ -1180,12 +1206,17 @@ mod tests {
     }
 
     /// `case` with what the solve feature drew taken out: each solve group,
-    /// a member at its own step of a members value; the inputs the groups
-    /// reach, and every change to one; and each demanded path at or below
-    /// a group.
+    /// a member at its own step of a members value; the root of the
+    /// sibling instances; the inputs the groups and that root reach, and
+    /// every change to one; and each demanded path at or below a group or
+    /// that root.
     fn without_solve(case: &Case) -> Case {
         let drawn = solve_inputs(case);
-        let kept = |key: &Key| !matches!(key, Key::Named(name) if drawn.contains(name));
+        let kept = |key: &Key| match key {
+            Key::Named(name) => !drawn.contains(name),
+            Key::Root(name) => !is_instances_root(name),
+            Key::Limit(_) => true,
+        };
         let strip = |value: &Val| match value {
             Val::Members(members) => {
                 let outside = members.iter().filter(|(at, _)| !is_group_step(at));
@@ -1195,7 +1226,9 @@ mod tests {
             other => other.clone(),
         };
         let outside = |paths: &[ModelPath]| -> Vec<ModelPath> {
-            let outside = |path: &&ModelPath| !path.steps.iter().any(is_group_step);
+            let outside = |path: &&ModelPath| {
+                !is_instances_root(&path.root) && !path.steps.iter().any(is_group_step)
+            };
             paths.iter().filter(outside).cloned().collect()
         };
         let inputs = case
@@ -1256,7 +1289,7 @@ mod tests {
         let mut with_a_group = 0;
         for seed in GATE_SEEDS {
             let case = generate(seed, Features::every(), GATE_EVENTS);
-            with_a_group += usize::from(!solve_inputs(&case).is_empty());
+            with_a_group += usize::from(!groups(&case).is_empty());
             assert_eq!(
                 without_solve(&case),
                 generate(seed, solve_off, GATE_EVENTS),
@@ -1264,6 +1297,83 @@ mod tests {
             );
         }
         assert!(with_a_group > 0, "no gate case draws a solve group");
+    }
+
+    /// Whether the instances declared `a` and `b` bind the same members.
+    fn same_members(a: &Option<Decl>, b: &Option<Decl>) -> bool {
+        let members = |instance: &Option<Decl>| {
+            let decl = instance.as_ref()?;
+            decl.bindings.get("members").cloned()
+        };
+        members(a).is_some() && members(a) == members(b)
+    }
+
+    /// The route the sibling-instance census needs, core-free: a solve
+    /// demanded by an unbudgeted Evaluate at a sibling instance of one an
+    /// earlier unbudgeted Evaluate demanded, the instances binding the same
+    /// members but declared otherwise. The route is there by construction,
+    /// so every gate case reaches it but one with fewer than two
+    /// unbudgeted Evaluates, or one whose depth setting of 1 cuts an
+    /// instance's solve, two steps below its root, where it answers "too
+    /// deep" and runs no trial.
+    #[test]
+    fn the_gate_cases_demand_the_solves_of_sibling_instances_declared_otherwise_in_evaluations_of_their_own()
+     {
+        let mut counted = 0;
+        let (mut too_few, mut cut, mut missed) = (Vec::new(), Vec::new(), Vec::new());
+        for (seed, case) in gate_cases() {
+            let snapshots = case.snapshots();
+            let mut earlier: Vec<(ModelPath, Option<Decl>)> = Vec::new();
+            let (mut reached, mut unbudgeted, mut too_deep) = (false, 0, false);
+            for event in &case.events {
+                let HostEvent::Evaluate {
+                    on,
+                    paths,
+                    budget: None,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                unbudgeted += 1;
+                let mut reference = Reference::new(snapshots[*on].clone());
+                let mut solves = Vec::new();
+                for path in paths {
+                    let answer = reference.answer(path).expect("the case is valid");
+                    too_deep |= is_instances_root(&path.root)
+                        && matches!(answer.outcome, Expect::Failure(Failure::TooDeep { .. }));
+                    let Some((instance, _)) = path.parent() else {
+                        continue;
+                    };
+                    if answer.node == Some(ToyKind::Solve) {
+                        let declared = reference.declaration_at(&instance);
+                        solves.push((path.clone(), declared.expect("the case is valid")));
+                    }
+                }
+                reached |= solves.iter().any(|(later, later_instance)| {
+                    earlier.iter().any(|(earlier, earlier_instance)| {
+                        at_sibling_instances(earlier, later)
+                            && earlier_instance != later_instance
+                            && same_members(earlier_instance, later_instance)
+                    })
+                });
+                earlier.extend(solves);
+            }
+            match (reached, unbudgeted, too_deep) {
+                (true, _, _) => counted += 1,
+                (false, 0 | 1, _) => too_few.push(seed),
+                (false, _, true) => cut.push(seed),
+                (false, _, false) => missed.push(seed),
+            }
+        }
+        assert!(
+            counted > 0 && missed.is_empty(),
+            "the gate cases at seeds {missed:?} hold two unbudgeted Evaluates, but none demands, \
+             after another's, the solve of a sibling instance over one members source declared \
+             otherwise, and no depth setting cuts them: the sibling-instance route is lost \
+             ({counted} cases counted; excused: fewer than two unbudgeted Evaluates at {too_few:?}, \
+             an instance's solve too deep at {cut:?})"
+        );
     }
 
     #[test]

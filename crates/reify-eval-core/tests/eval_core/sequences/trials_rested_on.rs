@@ -14,12 +14,16 @@
 //! path read: each with what it answered. A set is not filed where a path
 //! which depended answered "cycle" or a limit failure, facts about paths
 //! no later check re-derives.
+//!
+//! The census also compares a solve with the same member of a sibling
+//! instance answered earlier: alike before their views, but declared
+//! otherwise on the path a trial read a passed argument through.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use reify_eval_core::Failure;
 
-use super::design::{Key, ModelPath};
+use super::design::{Decl, Key, ModelPath, ModelRef};
 use super::expected::{Expect, Expected};
 use super::reach::Shape;
 use super::reference::{Reference, Trial};
@@ -173,4 +177,254 @@ pub fn edit_shapes(
         shapes.push(Shape::RestedOnMemberChanged);
     }
     shapes
+}
+
+/// What a store lookup of a solve compares before its view: the solve's
+/// declaration and what it reads at "problem".
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeforeView {
+    declaration: Option<Option<Decl>>,
+    problem: Option<Expect>,
+}
+
+/// The reads before the view of the solve at `solve` in `reference`; none
+/// where the solve's answer cannot be judged.
+pub fn before_view(reference: &mut Reference, solve: &ModelPath) -> Option<BeforeView> {
+    reference.answer(solve).ok()?;
+    let problem = ModelRef {
+        binding: String::from("problem"),
+        steps: Vec::new(),
+    };
+    Some(BeforeView {
+        declaration: reference.declaration_at(solve).ok(),
+        problem: reference.read_at(solve, &problem).ok(),
+    })
+}
+
+/// Whether `a` and `b` are the same member of two sibling instances: they
+/// share their last step, and their parents differ but share a parent.
+pub fn at_sibling_instances(a: &ModelPath, b: &ModelPath) -> bool {
+    let (Some((a_instance, a_step)), Some((b_instance, b_step))) = (a.parent(), b.parent()) else {
+        return false;
+    };
+    let above = |instance: &ModelPath| instance.parent().map(|(above, _)| above);
+    a_step == b_step
+        && a_instance != b_instance
+        && above(&a_instance).is_some_and(|above_a| above(&b_instance) == Some(above_a))
+}
+
+/// A solve as the sibling comparison sees it, in one reference.
+#[derive(Debug, Clone)]
+pub struct SolveAt {
+    before_view: BeforeView,
+    /// The declaration of the instance the solve is a member of.
+    instance: Option<Decl>,
+    answer: Expect,
+    /// Whether a trial read a passed binding through that instance.
+    reads_through_instance: bool,
+}
+
+impl SolveAt {
+    /// The solve at `solve` in `reference`; none for a root, or where an
+    /// answer cannot be judged.
+    pub fn of(reference: &mut Reference, solve: &ModelPath) -> Option<Self> {
+        let (instance_path, _) = solve.parent()?;
+        let answer = reference.answer(solve).ok()?.outcome;
+        let before_view = before_view(reference, solve)?;
+        let instance = reference.declaration_at(&instance_path).ok()?;
+        let reads_through_instance = reference.trials(solve).iter().any(|trial| {
+            let through = trial.reference();
+            trial.answers().any(|(path, _)| {
+                through
+                    .read_through_by(path)
+                    .any(|declarer| *declarer == instance_path)
+            })
+        });
+        Some(SolveAt {
+            before_view,
+            instance,
+            answer,
+            reads_through_instance,
+        })
+    }
+}
+
+/// Whether a record of the `earlier` solve, at a sibling instance, would
+/// be found at the `later` one wrongly unless the instance's declaration
+/// were a member of what its trials rested on: alike before their views,
+/// the instances declared otherwise, the answers differing, and a trial of
+/// the later one reading a passed binding through its instance.
+pub fn declared_otherwise(earlier: &SolveAt, later: &SolveAt) -> bool {
+    earlier.before_view == later.before_view
+        && earlier.instance != later.instance
+        && earlier.answer != later.answer
+        && later.reads_through_instance
+}
+
+mod tests {
+    use super::super::design::*;
+    use super::super::reference::Reference;
+    use super::{SolveAt, at_sibling_instances, declared_otherwise};
+
+    #[test]
+    fn at_sibling_instances_holds_for_one_member_of_two_children_of_one_parent() {
+        let at = |root: &str, steps: &[&str]| path(root, steps.iter().map(|name| step(name)));
+        let table = [
+            (
+                "siblings",
+                at("r", &["a1", "s"]),
+                at("r", &["a2", "s"]),
+                true,
+            ),
+            (
+                "one instance",
+                at("r", &["a1", "s"]),
+                at("r", &["a1", "s"]),
+                false,
+            ),
+            (
+                "another member",
+                at("r", &["a1", "s"]),
+                at("r", &["a2", "n"]),
+                false,
+            ),
+            (
+                "cousins",
+                at("r", &["x", "a1", "s"]),
+                at("r", &["y", "a2", "s"]),
+                false,
+            ),
+            (
+                "under two roots",
+                at("r", &["a1", "s"]),
+                at("q", &["a2", "s"]),
+                false,
+            ),
+            ("members of roots", at("r", &["s"]), at("q", &["s"]), false),
+            ("roots", at("r", &[]), at("q", &[]), false),
+        ];
+        for (name, a, b, expected) in table {
+            assert_eq!(
+                at_sibling_instances(&a, &b),
+                expected,
+                "{name}: {a:?}, {b:?}"
+            );
+        }
+    }
+
+    /// A members source holding the solve s, over the problem input
+    /// `problem`, of the int unknown n, whose one constraint is `k`.
+    fn source(problem: &str, k: Decl) -> Val {
+        let read = |name: &str| declarer([step(name)]);
+        members([
+            (step("s"), solve(input(problem), [read("n")], [read("k")])),
+            (step("n"), solved_int(read("s"), 0)),
+            (step("k"), k),
+        ])
+    }
+
+    /// The cell n, the passed argument and -10: it holds from n = 10 less
+    /// the argument up.
+    fn reading_the_argument() -> Decl {
+        cell([
+            declarer([step("n")]),
+            passed("argument", []),
+            constant(int(-10)),
+        ])
+    }
+
+    /// The cell n and `offset`, reading no passed binding.
+    fn adding(offset: i64) -> Decl {
+        cell([declarer([step("n")]), constant(int(offset))])
+    }
+
+    /// A scope over `source` binding each of `bound` to its constant.
+    fn instance(source: &str, bound: &[(&str, i64)]) -> Decl {
+        let mut instance = scope(source);
+        for (name, value) in bound {
+            let value = constant(int(*value));
+            instance.bindings.insert(String::from(*name), value);
+        }
+        instance
+    }
+
+    /// Whether the solve at r/a2/s is declared otherwise than the one at
+    /// r/a1/s, the root r holding `a1` and `a2` and `sources` naming the
+    /// members sources; "problem" and "problem2" are each the candidates 0
+    /// to 10 against one constraint.
+    fn a2_declared_otherwise_than_a1(a1: Decl, a2: Decl, sources: Vec<(&str, Val)>) -> bool {
+        let candidates = || problem((0..=10).map(|n| vec![Part::Int(n)]), 1);
+        let mut held = inputs([
+            (root("r"), declaration(scope("r.m"))),
+            (named("r.m"), members([(step("a1"), a1), (step("a2"), a2)])),
+            (named("problem"), candidates()),
+            (named("problem2"), candidates()),
+        ]);
+        held.extend(
+            sources
+                .into_iter()
+                .map(|(name, value)| (named(name), value)),
+        );
+        let mut reference = Reference::new(held);
+        let mut solve_at = |instance: &str| {
+            let solve = path("r", [step(instance), step("s")]);
+            SolveAt::of(&mut reference, &solve).expect("the design is valid")
+        };
+        let earlier = solve_at("a1");
+        let later = solve_at("a2");
+        declared_otherwise(&earlier, &later)
+    }
+
+    #[test]
+    fn siblings_over_one_source_binding_the_argument_otherwise_are_declared_otherwise() {
+        let declared_otherwise = a2_declared_otherwise_than_a1(
+            instance("shared", &[("argument", 5)]),
+            instance("shared", &[("argument", 2)]),
+            vec![("shared", source("problem", reading_the_argument()))],
+        );
+        assert!(declared_otherwise, "n = 5 at a1, n = 8 at a2");
+    }
+
+    /// a2 binds besides the argument a name no trial reads: declared
+    /// otherwise, but answering alike, so no reuse could show.
+    #[test]
+    fn siblings_answering_alike_are_not_declared_otherwise() {
+        let declared_otherwise = a2_declared_otherwise_than_a1(
+            instance("shared", &[("argument", 5)]),
+            instance("shared", &[("argument", 5), ("unread", 1)]),
+            vec![("shared", source("problem", reading_the_argument()))],
+        );
+        assert!(!declared_otherwise, "n = 5 at both");
+    }
+
+    /// Each instance over a source of its own, whose constraint adds a
+    /// constant of its own: the answers differ, but no trial reads a
+    /// passed binding through an instance.
+    #[test]
+    fn siblings_whose_trials_read_no_passed_binding_are_not_declared_otherwise() {
+        let declared_otherwise = a2_declared_otherwise_than_a1(
+            instance("m1", &[]),
+            instance("m2", &[]),
+            vec![
+                ("m1", source("problem", adding(-5))),
+                ("m2", source("problem", adding(-8))),
+            ],
+        );
+        assert!(!declared_otherwise, "n = 5 at a1, n = 8 at a2");
+    }
+
+    /// Each instance over a source of its own, whose solve names another
+    /// problem input: a lookup tells them apart before their views.
+    #[test]
+    fn siblings_whose_solves_differ_before_their_views_are_not_declared_otherwise() {
+        let declared_otherwise = a2_declared_otherwise_than_a1(
+            instance("m1", &[("argument", 5)]),
+            instance("m2", &[("argument", 2)]),
+            vec![
+                ("m1", source("problem", reading_the_argument())),
+                ("m2", source("problem2", reading_the_argument())),
+            ],
+        );
+        assert!(!declared_otherwise, "n = 5 at a1, n = 8 at a2");
+    }
 }
