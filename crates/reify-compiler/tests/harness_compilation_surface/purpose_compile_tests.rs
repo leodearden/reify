@@ -5,7 +5,7 @@
 use reify_compiler::*;
 use reify_core::*;
 use reify_ir::*;
-use reify_test_support::parse_and_compile;
+use reify_test_support::{assert_error_code_present, parse_and_compile};
 
 // ── Step 9: basic purpose compilation ───────────────────────────
 
@@ -399,7 +399,7 @@ purpose machining_tolerance(subject : Structure) {
 fn purpose_constraint_with_unknown_unit_emits_error() {
     // A unit name that is neither in the hardcoded unit_to_scalar table nor
     // declared in the module should emit a Severity::Error diagnostic
-    // containing "unknown unit".
+    // coded `DiagnosticCode::UnknownUnit`.
     let source = r#"
 structure Part {
     param x : Length = 1mm
@@ -420,11 +420,10 @@ purpose check(subject : Structure) {
         !errors.is_empty(),
         "expected an error for unknown unit 'parsec', but got none"
     );
-    let has_unknown_unit = errors.iter().any(|d| d.message.contains("unknown unit"));
-    assert!(
-        has_unknown_unit,
-        "expected 'unknown unit' in error message, got: {:?}",
-        errors
+    assert_error_code_present(
+        &module.diagnostics,
+        DiagnosticCode::UnknownUnit,
+        "1parsec in a purpose constraint",
     );
 }
 

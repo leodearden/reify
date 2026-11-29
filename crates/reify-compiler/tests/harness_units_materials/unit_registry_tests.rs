@@ -2309,6 +2309,21 @@ fn evaluate_const_expr_compound_dimension_overflow_is_coded() {
     );
 }
 
+/// `unit bad : Length = 1zzz` names an unknown BARE unit in the conversion
+/// expression → an Error coded `UnknownUnit` whose message names "zzz".
+///
+/// The bare path keeps its own context-specific message, so only the code and
+/// the offender name are pinned.
+#[test]
+fn evaluate_const_expr_bare_unknown_unit_is_coded() {
+    let coded =
+        unit_decl_error_messages_with_code("unit bad : Length = 1zzz", DiagnosticCode::UnknownUnit);
+    assert!(
+        coded.iter().any(|m| m.contains("zzz")),
+        "expected an UnknownUnit-coded Error naming 'zzz'; coded errors: {coded:?}"
+    );
+}
+
 /// Overflow guard: compound conversion expression with a non-finite mantissa.
 ///
 /// A 309-digit numeric value parses as `f64::INFINITY`. As of task #4681 the

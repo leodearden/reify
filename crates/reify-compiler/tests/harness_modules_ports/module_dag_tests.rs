@@ -6,7 +6,7 @@ use std::fs;
 
 use reify_compiler::module_dag::{ModuleDag, ModuleResolver};
 use reify_compiler::stdlib_loader;
-use reify_core::Severity;
+use reify_core::{DiagnosticCode, Severity};
 
 // ── Step 19: Circular import detection ────────────────────────────
 
@@ -890,7 +890,7 @@ fn compile_project_multi_import_prelude() {
 /// dep defines `pub unit myunit : Length = 0.001`.  consumer declares
 /// `#no_prelude`, imports dep, and references `5myunit` in a param.
 /// Because `#no_prelude` shadows the prelude with `&[]` (lib.rs:131), the
-/// unit lookup fails and the consumer module must carry an "unknown unit"
+/// unit lookup fails and the consumer module must carry an `UnknownUnit`-coded
 /// diagnostic for `myunit`.
 ///
 /// This exercises the lib.rs:130-131 empty-slice shadowing path through the
@@ -917,10 +917,11 @@ fn no_prelude_suppresses_import_prelude() {
     let errors = common::compile_errors(&dir, "consumer.ri");
     let unknown_unit_diag = errors
         .iter()
-        .find(|d| d.message.contains("unknown unit") && d.message.contains("myunit"));
+        .find(|d| d.code == Some(DiagnosticCode::UnknownUnit) && d.message.contains("myunit"));
     assert!(
         unknown_unit_diag.is_some(),
-        "expected 'unknown unit: myunit' error (prelude suppressed by #no_prelude), got: {:#?}",
+        "expected an UnknownUnit-coded error naming myunit (prelude suppressed by #no_prelude), \
+         got: {:#?}",
         errors
     );
 
@@ -954,7 +955,7 @@ fn no_prelude_suppresses_import_prelude() {
 /// dep defines a private `unit secret : Length = 0.005` (no pub keyword).
 /// consumer imports dep and references `3secret` in a param.
 /// Because `secret` is not pub, the is_pub filter prevents it from being
-/// seeded, and the consumer module must carry an "unknown unit" diagnostic.
+/// seeded, and the consumer module must carry an `UnknownUnit`-coded diagnostic.
 #[test]
 fn private_unit_not_exported_through_import_prelude() {
     let _tmp = tempfile::tempdir().unwrap();
@@ -977,10 +978,11 @@ fn private_unit_not_exported_through_import_prelude() {
     let errors = common::compile_errors(&dir, "consumer.ri");
     let unknown_unit_diag = errors
         .iter()
-        .find(|d| d.message.contains("unknown unit") && d.message.contains("secret"));
+        .find(|d| d.code == Some(DiagnosticCode::UnknownUnit) && d.message.contains("secret"));
     assert!(
         unknown_unit_diag.is_some(),
-        "expected 'unknown unit: secret' error (private unit not exported), got: {:#?}",
+        "expected an UnknownUnit-coded error naming secret (private unit not exported), \
+         got: {:#?}",
         errors
     );
 
