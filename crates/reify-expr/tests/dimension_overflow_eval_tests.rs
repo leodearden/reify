@@ -1,6 +1,7 @@
-//! Pins the value-layer rule "a `*` or `/` whose combined dimension overflows
-//! `Rational` yields `Undef`, never a panic" for every dimension-combining arm
-//! of `eval_mul` and `eval_div`.
+//! Pins the value-layer rule "a `*`, `/` or `^` whose combined dimension
+//! overflows `Rational` yields `Undef`, never a panic" for every
+//! dimension-combining arm of `eval_mul` and `eval_div`, and for the
+//! `Scalar ^ Int` arm of `eval_pow`.
 //!
 //! Every row drives only the public `reify_expr::eval_expr` seam. Overflow rows
 //! and in-range boundary rows live in separate `#[test]` fns, so a panic in an
@@ -113,6 +114,24 @@ fn reciprocal_whose_dimension_overflows_is_undef() {
     );
 }
 
+#[test]
+fn pow_whose_dimension_overflows_is_undef() {
+    // Length^(16129·3) = Length^48387.
+    assert_binop(
+        BinOp::Pow,
+        scalar(length_pow(16129, 1)),
+        Value::Int(3),
+        Value::Undef,
+    );
+    // Length^(257·-128) = Length^-32896.
+    assert_binop(
+        BinOp::Pow,
+        scalar(length_pow(257, 1)),
+        Value::Int(-128),
+        Value::Undef,
+    );
+}
+
 // ── Boundary rows ────────────────────────────────────────────────────────────
 
 /// `LENGTH^(1/127)` combined with `LENGTH^(±1/126)`: the widest Length
@@ -200,4 +219,27 @@ fn reciprocal_at_boundary_stays_defined() {
         reciprocal.clone(),
     );
     assert_binop(BinOp::Div, Value::Int(1), denominator, reciprocal);
+}
+
+#[test]
+fn pow_at_boundary_stays_defined() {
+    assert_binop(
+        BinOp::Pow,
+        scalar(length_pow(16129, 1)),
+        Value::Int(2),
+        Value::Scalar {
+            si_value: 4.0,
+            dimension: length_pow(32258, 1),
+        },
+    );
+    // Length^(256·-128) = Length^-32768, i16::MIN itself.
+    assert_binop(
+        BinOp::Pow,
+        scalar(length_pow(256, 1)),
+        Value::Int(-128),
+        Value::Scalar {
+            si_value: 2f64.powi(-128),
+            dimension: length_pow(-32768, 1),
+        },
+    );
 }
