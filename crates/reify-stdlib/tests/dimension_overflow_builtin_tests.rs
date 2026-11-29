@@ -102,6 +102,30 @@ fn dot_and_cross_whose_dimension_overflows_are_undef() {
     assert_builtin("cross", &operands, Value::Undef);
 }
 
+#[test]
+fn matrix_builtins_whose_dimension_overflows_are_undef() {
+    assert_builtin("outer", &[vector(a(), 2), vector(b(), 2)], Value::Undef);
+    // Length^(16129·3) = Length^48387.
+    assert_builtin(
+        "determinant",
+        &[matrix(3, 3, length_pow(16129, 1))],
+        Value::Undef,
+    );
+    assert_builtin("inverse", &[matrix(1, 1, length_min())], Value::Undef);
+}
+
+#[test]
+fn stress_invariants_whose_dimension_overflows_is_undef() {
+    // I3 needs Length^48387; I2 of the second needs Length^40000.
+    for exponent in [16129, 20000] {
+        assert_builtin(
+            "stress_invariants",
+            &[matrix(3, 3, length_pow(exponent, 1))],
+            Value::Undef,
+        );
+    }
+}
+
 // ── Boundary rows ────────────────────────────────────────────────────────────
 
 #[test]
@@ -128,4 +152,50 @@ fn sqrt_dot_cross_at_boundary_stay_defined() {
         dimension: widest(),
     };
     assert_builtin("cross", &operands, Value::Vector(vec![zero; 3]));
+}
+
+#[test]
+fn matrix_builtins_at_boundary_stay_defined() {
+    assert_builtin(
+        "determinant",
+        &[matrix(2, 2, length_pow(16129, 1))],
+        Value::Scalar {
+            si_value: 4.0,
+            dimension: length_pow(32258, 1),
+        },
+    );
+    assert_builtin(
+        "inverse",
+        &[matrix(1, 1, length_pow(-32767, 1))],
+        Value::Tensor(vec![Value::Tensor(vec![Value::Scalar {
+            si_value: 0.5,
+            dimension: length_pow(32767, 1),
+        }])]),
+    );
+    let element = Value::Scalar {
+        si_value: 4.0,
+        dimension: widest(),
+    };
+    let row = Value::Tensor(vec![element; 2]);
+    assert_builtin(
+        "outer",
+        &[vector(length_pow(1, 127), 2), vector(length_pow(1, 126), 2)],
+        Value::Tensor(vec![row; 2]),
+    );
+}
+
+#[test]
+fn stress_invariants_at_boundary_stays_defined() {
+    let invariants = eval_builtin("stress_invariants", &[matrix(3, 3, length_pow(10000, 1))]);
+    let Value::StructureInstance(data) = &invariants else {
+        panic!("expected a StressInvariants instance, got {invariants:?}");
+    };
+    assert_eq!(data.type_name, "StressInvariants");
+    assert_eq!(
+        data.fields.get("i3"),
+        Some(&Value::Scalar {
+            si_value: 8.0,
+            dimension: length_pow(30000, 1),
+        }),
+    );
 }
