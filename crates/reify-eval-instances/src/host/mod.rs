@@ -61,7 +61,7 @@ impl Host {
     }
 
     /// How many bodies each kind has run on this host so far.
-    // G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
+    // G-allow: a measurement of the host's core; read by scenario_h6, and by υ (#10664) and φ (#10665)
     pub fn body_runs(&self) -> BodyRuns {
         self.on_core.body_runs()
     }

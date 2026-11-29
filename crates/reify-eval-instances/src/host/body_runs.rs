@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-// G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
+// G-allow: a measurement of the host's core; read by scenario_h6, and by υ (#10664) and φ (#10665)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BodyRuns {
     by_kind: BTreeMap<&'static str, u64>,
@@ -18,7 +18,7 @@ impl BodyRuns {
     }
 
     /// The runs of each kind since `earlier` was counted.
-    // G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
+    // G-allow: a measurement of the host's core; read by scenario_h6, and by υ (#10664) and φ (#10665)
     pub fn since(&self, earlier: &BodyRuns) -> BodyRuns {
         Self::of(self.by_kind.iter().map(|(kind, runs)| {
             let before = earlier.by_kind.get(kind).copied().unwrap_or(0);
@@ -27,7 +27,7 @@ impl BodyRuns {
     }
 
     /// The runs of every kind together.
-    // G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
+    // G-allow: a measurement of the host's core; read by scenario_h6, and by υ (#10664) and φ (#10665)
     pub fn total(&self) -> u64 {
         self.by_kind.values().sum()
     }
