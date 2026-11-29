@@ -19,7 +19,7 @@ use reify_ir::realized_query::{DatumMember, RealizedQueryKind};
 use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
 use reify_ir::{
     CompiledExpr, CompiledExprKind, CtorGeometryLet, DeterminacyState, PersistentMap,
-    ResolvedFunction, StructureInstanceData, UndefCause, UnitVec3, Value, ValueMap,
+    ResolvedFunction, UndefCause, UnitVec3, Value, ValueMap,
 };
 use reify_test_support::builders::{
     compiled_function, conditional_expr, lambda_expr, list_expr, std_call, user_fn_call,
@@ -86,7 +86,11 @@ fn face_selector() -> Value {
 }
 
 fn origin() -> Value {
-    Value::Point(vec![Value::length(0.0), Value::length(0.0), Value::length(0.0)])
+    Value::Point(vec![
+        Value::length(0.0),
+        Value::length(0.0),
+        Value::length(0.0),
+    ])
 }
 
 fn z_direction() -> Value {
@@ -324,7 +328,11 @@ fn the_unselected_branch_of_an_if_never_asks_the_world() {
 
     assert_eq!(got, axis_value());
     assert_eq!(world.calls(), vec![]);
-    assert!(diagnostics.borrow().is_empty(), "{:?}", diagnostics.borrow());
+    assert!(
+        diagnostics.borrow().is_empty(),
+        "{:?}",
+        diagnostics.borrow()
+    );
     assert!(causes.borrow().is_empty(), "{:?}", causes.borrow());
 }
 
@@ -350,9 +358,15 @@ fn a_self_datum_never_asks_the_world() {
     let ctx = EvalContext::new(&values, &[]).with_realized_queries(&world);
     let self_ref = read(cell("__self"), Type::StructureRef(ENTITY.to_string()));
 
-    let got = eval_expr(&project(self_ref, "origin", Type::point3()), &ctx);
+    let got = eval_expr(
+        &project(self_ref, "origin", Type::point3(Type::length())),
+        &ctx,
+    );
 
-    assert!(!got.is_undef(), "self.origin is the identity frame's origin");
+    assert!(
+        !got.is_undef(),
+        "self.origin is the identity frame's origin"
+    );
     assert_eq!(world.calls(), vec![]);
 }
 
@@ -466,17 +480,19 @@ fn ctor_over_cyl(
     )
 }
 
-fn construct(expr: &CompiledExpr, world: Option<&StubWorld>) -> StructureInstanceData {
+fn construct(expr: &CompiledExpr, world: Option<&StubWorld>) -> Value {
     let outer = ValueMap::new();
     let ctx = EvalContext::simple(&outer).with_symbolic_selector_ctor(stub_mint);
     let ctx = match world {
         Some(world) => ctx.with_realized_queries(world),
         None => ctx,
     };
-    match eval_expr(expr, &ctx) {
-        Value::StructureInstance(data) => *data,
-        other => panic!("ctor must build a StructureInstance, got {other:?}"),
-    }
+    let instance = eval_expr(expr, &ctx);
+    assert!(
+        matches!(instance, Value::StructureInstance(_)),
+        "ctor must build a StructureInstance, got {instance:?}"
+    );
+    instance
 }
 
 /// The geometry let `body` hashes `cyl.axis` into its identity, and `tip`
@@ -495,7 +511,10 @@ fn a_ctor_geometry_lets_identity_fold_never_asks_the_world() {
         )],
     };
     let ctor = ctor_over_cyl(
-        vec![("tip".to_string(), stub_sel(member_ref("body", Type::Geometry)))],
+        vec![(
+            "tip".to_string(),
+            stub_sel(member_ref("body", Type::Geometry)),
+        )],
         vec![body],
     );
 
@@ -517,7 +536,9 @@ fn a_ctor_field_member_reading_a_datum_asks_the_world() {
         vec![],
     );
 
-    let instance = construct(&ctor, Some(&world));
+    let Value::StructureInstance(instance) = construct(&ctor, Some(&world)) else {
+        unreachable!("construct asserts a StructureInstance");
+    };
 
     assert_eq!(instance.fields.get("ax"), Some(&axis_value()));
     assert_eq!(

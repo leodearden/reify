@@ -2116,6 +2116,7 @@ pub(crate) fn compile_geometry_op(
         values,
         functions,
         meta_map,
+        realized: None,
     };
     compile_geometry_op_in(op, &env, step_handles, named_steps, diagnostics)
 }

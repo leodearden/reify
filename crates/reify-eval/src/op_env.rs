@@ -1,9 +1,10 @@
 //! The evaluation environment a geometry op's arguments are read in.
 //!
 //! Every per-op compile function evaluates its argument expressions against the
-//! same three inputs: the cell values, the module's user functions and the
-//! entity meta map. `OpEnv` carries them as one value, and `OpEnv::eval` is the
-//! single place that turns them into an evaluation context.
+//! same inputs: the cell values, the module's user functions, the entity meta
+//! map and, at a realize slot, the realized world. `OpEnv` carries them as one
+//! value, and `OpEnv::eval` is the single place that turns them into an
+//! evaluation context.
 
 use std::collections::HashMap;
 
@@ -17,16 +18,20 @@ pub(crate) struct OpEnv<'a> {
     pub values: &'a ValueMap,
     pub functions: &'a [CompiledFunction],
     pub meta_map: &'a MetaMap,
+    pub realized: Option<&'a dyn reify_expr::RealizedQueries>,
 }
 
 impl OpEnv<'_> {
-    /// Evaluate `expr` with the engine's standard context: meta access and the
-    /// kernel-free symbolic selector ctors resolve at any depth.
+    /// Evaluate `expr` with the engine's standard context, so meta access and
+    /// the kernel-free symbolic selector ctors resolve at any depth, plus the
+    /// realized world when one is attached.
     pub(crate) fn eval(&self, expr: &CompiledExpr) -> Value {
-        reify_expr::eval_expr(
-            expr,
-            &crate::eval_ctx_with_meta(self.values, self.functions, self.meta_map),
-        )
+        let ctx = crate::eval_ctx_with_meta(self.values, self.functions, self.meta_map);
+        let ctx = match self.realized {
+            Some(world) => ctx.with_realized_queries(world),
+            None => ctx,
+        };
+        reify_expr::eval_expr(expr, &ctx)
     }
 }
 
@@ -45,6 +50,7 @@ mod tests {
             values,
             functions,
             meta_map,
+            realized: None,
         };
         let reference = reify_expr::eval_expr(
             expr,
@@ -133,5 +139,53 @@ structure W {
 
         assert_eq!(got, reference);
         assert_eq!(got, Value::length(0.006));
+    }
+
+    /// Answers every question with `answer`.
+    struct FixedWorld {
+        answer: Value,
+    }
+
+    impl reify_expr::RealizedQueries for FixedWorld {
+        fn resolve(
+            &self,
+            _: &reify_ir::realized_query::RealizedQueryKind,
+            _: &[Value],
+        ) -> reify_expr::RealizedAnswer {
+            reify_expr::RealizedAnswer::Value(self.answer.clone())
+        }
+    }
+
+    #[test]
+    fn op_env_eval_asks_the_attached_realized_world() {
+        let module = reify_test_support::compile_source(
+            r#"structure W {
+    let body = cylinder(2mm, 5mm)
+    let a = body.axis
+}"#,
+        );
+        let mut values = ValueMap::new();
+        values.insert(
+            ValueCellId::new("W", "body"),
+            Value::GeometryHandle {
+                realization_ref: RealizationNodeId::new("W", 0),
+                upstream_values_hash: [7u8; 32],
+                kernel_handle: None,
+            },
+        );
+        let expr = cell_default(&module, "W", "a");
+        let world = FixedWorld {
+            answer: Value::Bool(true),
+        };
+        let meta_map = HashMap::new();
+        let env = |realized| OpEnv {
+            values: &values,
+            functions: &module.functions,
+            meta_map: &meta_map,
+            realized,
+        };
+
+        assert_eq!(env(Some(&world)).eval(&expr), Value::Bool(true));
+        assert!(env(None).eval(&expr).is_undef());
     }
 }
