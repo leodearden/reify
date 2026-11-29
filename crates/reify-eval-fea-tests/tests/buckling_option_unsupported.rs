@@ -1,24 +1,22 @@
-//! RED test: W_BucklingOptionUnsupported diagnostics from `solve_buckling_trampoline` (task 4149).
+//! W_BucklingOptionUnsupported diagnostics from `solve_buckling_trampoline`
+//! (task 4149), and the `BucklingOptions` decode they sit behind (S15 β #8679).
 //!
-//! Verifies that the trampoline emits a `W_BucklingOptionUnsupported` Warning for each
-//! non-default value of the declared-but-not-yet-honored BucklingOptions params:
-//!   - `mode`       default: `"shift_invert"` — any other string triggers the warning
-//!   - `sigma`      default: `0.0`             — any non-zero value triggers the warning
-//!   - `auto_dense` default: `true`            — `false` triggers the warning
+//! The trampoline emits a `W_BucklingOptionUnsupported` Warning for each
+//! declared-but-not-yet-honored BucklingOptions param whose value differs from
+//! its declared default:
+//!   - `mode`       default: `"shift_invert"` — `"dense"` and `"lanczos_no_shift"` warn
+//!   - `sigma`      default: `0.0`             — any non-zero value warns
+//!   - `auto_dense` default: `true`            — `false` warns
+//!
+//! A `mode` outside the declared set, or an absent declared param, is not a
+//! warning but a refused solve (`ComputeInputMalformed`).
 //!
 //! # Design
 //!
 //! Reuses the tiny-geometry harness from `buckling_element_order_dispatch.rs`
 //! (lz=1mm, lx=ly=10mm, n_modes=1, empty loads/supports) which runs in debug CI
-//! without a release gate (~486 DOFs P1).
-//!
-//! Each test calls `solve_buckling_trampoline`, destructures `ComputeOutcome::Completed`,
-//! and filters `diagnostics` for `d.code == Some(DiagnosticCode::BucklingOptionUnsupported)`.
-//!
-//! # RED status (step-3)
-//!
-//! The trampoline returns `diagnostics: vec![]` unconditionally, so assertions
-//! (b)–(e) fail. GREEN after step-4 implements `buckling_unsupported_option_diagnostics`.
+//! without a release gate (~486 DOFs P1). Options are `BucklingOptions()`
+//! evaluated from the `.ri`, so no declared default is restated here.
 
 use reify_core::{DiagnosticCode, DimensionVector, Severity};
 use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
@@ -53,29 +51,6 @@ fn make_scalar_length(si_value: f64) -> Value {
         si_value,
         dimension: DimensionVector::LENGTH,
     }
-}
-
-/// Build a BucklingOptions StructureInstance with the given field overrides.
-///
-/// Always includes `n_modes: 1`, `tol: 1e-4`, `max_iters: 500`.
-/// The `extra_fields` slice can add/override `mode`, `sigma`, `auto_dense` (or
-/// `element_order`). Fields are applied in order; later entries win on collision.
-fn make_buckling_options(extra_fields: &[(&str, Value)]) -> Value {
-    let mut map: Vec<(String, Value)> = vec![
-        ("n_modes".to_string(), Value::Int(1)),
-        ("tol".to_string(), Value::Real(1e-4)),
-        ("max_iters".to_string(), Value::Int(500)),
-    ];
-    for (name, val) in extra_fields {
-        map.push((name.to_string(), val.clone()));
-    }
-    let fields: PersistentMap<String, Value> = map.into_iter().collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "BucklingOptions".to_string(),
-        version: 1,
-        fields,
-    }))
 }
 
 /// Run the trampoline on the tiny geometry (lz=1mm, lx=ly=10mm) with the given
@@ -153,13 +128,11 @@ fn extract_unsupported_diags(outcome: ComputeOutcome) -> Vec<reify_core::Diagnos
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
-/// (a) All-default / absent options → zero W_BucklingOptionUnsupported diagnostics.
-///
-/// The three params (mode/sigma/auto_dense) are absent from the map; the trampoline
-/// must not emit any unsupported-option warning for the happy-path baseline.
+/// (a) The declared defaults → zero W_BucklingOptionUnsupported diagnostics: the
+/// happy-path baseline.
 #[test]
 fn buckling_option_unsupported_defaults_no_diagnostic() {
-    let opts = make_buckling_options(&[]);
+    let opts = declared_buckling_options(&[]);
     let diags = extract_unsupported_diags(run_trampoline_with_opts(opts));
     assert!(
         diags.is_empty(),
@@ -193,17 +166,6 @@ fn buckling_options_without_element_order_fails_naming_it() {
     );
 }
 
-/// `BucklingOptions()` as the `.ri` declares it gives no
-/// W_BucklingOptionUnsupported.
-#[test]
-fn buckling_option_unsupported_declared_defaults_no_diagnostic() {
-    let diags = extract_unsupported_diags(run_trampoline_with_opts(declared_buckling_options(&[])));
-    assert!(
-        diags.is_empty(),
-        "expected zero W_BucklingOptionUnsupported for the declared defaults, got: {diags:?}"
-    );
-}
-
 /// (b2) `mode: "dense"` (non-default, IN allowlist but still silently dropped) →
 /// exactly one Warning whose message contains "mode".
 ///
@@ -211,7 +173,7 @@ fn buckling_option_unsupported_declared_defaults_no_diagnostic() {
 /// so the user deserves to know.
 #[test]
 fn buckling_option_unsupported_mode_dense_emits_one_warning() {
-    let opts = make_buckling_options(&[("mode", Value::String("dense".to_string()))]);
+    let opts = declared_buckling_options(&[("mode", Value::String("dense".to_string()))]);
     let diags = extract_unsupported_diags(run_trampoline_with_opts(opts));
     assert_eq!(
         diags.len(),
@@ -230,7 +192,7 @@ fn buckling_option_unsupported_mode_dense_emits_one_warning() {
 /// contains "sigma".
 #[test]
 fn buckling_option_unsupported_sigma_nonzero_emits_one_warning() {
-    let opts = make_buckling_options(&[("sigma", Value::Real(1.5))]);
+    let opts = declared_buckling_options(&[("sigma", Value::Real(1.5))]);
     let diags = extract_unsupported_diags(run_trampoline_with_opts(opts));
     assert_eq!(
         diags.len(),
@@ -254,7 +216,7 @@ fn buckling_option_unsupported_sigma_nonzero_emits_one_warning() {
 /// a non-default integer sigma cannot silently bypass the warning.
 #[test]
 fn buckling_option_unsupported_sigma_int_nonzero_emits_one_warning() {
-    let opts = make_buckling_options(&[("sigma", Value::Int(2))]);
+    let opts = declared_buckling_options(&[("sigma", Value::Int(2))]);
     let diags = extract_unsupported_diags(run_trampoline_with_opts(opts));
     assert_eq!(
         diags.len(),
@@ -274,7 +236,7 @@ fn buckling_option_unsupported_sigma_int_nonzero_emits_one_warning() {
 /// contains "auto_dense".
 #[test]
 fn buckling_option_unsupported_auto_dense_false_emits_one_warning() {
-    let opts = make_buckling_options(&[("auto_dense", Value::Bool(false))]);
+    let opts = declared_buckling_options(&[("auto_dense", Value::Bool(false))]);
     let diags = extract_unsupported_diags(run_trampoline_with_opts(opts));
     assert_eq!(
         diags.len(),
@@ -295,7 +257,7 @@ fn buckling_option_unsupported_auto_dense_false_emits_one_warning() {
 /// One per unsupported param; no deduplication.
 #[test]
 fn buckling_option_unsupported_all_three_nondefault_emits_three_warnings() {
-    let opts = make_buckling_options(&[
+    let opts = declared_buckling_options(&[
         ("mode", Value::String("dense".to_string())),
         ("sigma", Value::Real(-1.0)),
         ("auto_dense", Value::Bool(false)),
@@ -323,7 +285,7 @@ fn buckling_option_unsupported_all_three_nondefault_emits_three_warnings() {
 /// values fire the diagnostic.
 #[test]
 fn buckling_option_unsupported_explicit_defaults_no_diagnostic() {
-    let opts = make_buckling_options(&[
+    let opts = declared_buckling_options(&[
         ("mode", Value::String("shift_invert".to_string())),
         ("sigma", Value::Real(0.0)),
         ("auto_dense", Value::Bool(true)),

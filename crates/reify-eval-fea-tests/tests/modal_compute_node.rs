@@ -102,16 +102,18 @@ fn struct_instance(type_name: &str, fields: Vec<(String, Value)>) -> Value {
 /// coarse cantilever geometry (0.02 × 0.05 × 0.1 m) matches the modal_ops
 /// in-module fixture so the dense eigensolve path is taken.
 fn modal_value_inputs(n_modes: i64) -> Vec<Value> {
-    let options = struct_instance(
-        "ModalOptions",
-        vec![
-            ("n_modes".to_string(), Value::Int(n_modes)),
+    // `ModalOptions()` evaluated from the `.ri`; its three params declared
+    // without a default are supplied or left absent, as an author must (#7874).
+    let options = reify_test_support::stdlib_defaults::with_fields(
+        reify_test_support::stdlib_defaults::stdlib_default_instance("ModalOptions"),
+        &[
+            ("n_modes", Value::Int(n_modes)),
             (
-                "boundary_conditions".to_string(),
+                "boundary_conditions",
                 Value::List(vec![fixed_support("x_min")]),
             ),
             (
-                "reference_direction".to_string(),
+                "reference_direction",
                 Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
             ),
         ],

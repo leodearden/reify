@@ -542,10 +542,7 @@ fn parse_elastic_options_from_value(
         min_angle_degrees: 10.0,
         ..MesherOptions::default()
     };
-    let seg_opts = SegmentationOptions {
-        shell_threshold,
-        ..SegmentationOptions::default()
-    };
+    let seg_opts = SegmentationOptions { shell_threshold };
     Ok((
         medial_opts,
         MidSurfaceOptions::default(),

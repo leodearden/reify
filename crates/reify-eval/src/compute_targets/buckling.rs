@@ -93,7 +93,8 @@ use reify_solver_elastic::{
 };
 
 use super::stdlib_inputs::{
-    DecodeStdlibInput, InputDecodeError, LoadSpec, decode_loads, read_positional,
+    BucklingMode, BucklingOptions, DecodeStdlibInput, InputDecodeError, LoadSpec, decode_loads,
+    read_positional,
 };
 use crate::arg_acceptance::length_spec;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
@@ -109,7 +110,7 @@ use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 /// [3] height    : Length             (Value::Scalar { dimension: LENGTH })
 /// [4] loads     : List<…>            (Value::List; PointLoad forces are summed)
 /// [5] supports  : List<…>            (Value::List of FixedSupport StructureInstances)
-/// [6] options   : BucklingOptions    (Value::StructureInstance — solver defaults used)
+/// [6] options   : BucklingOptions    (Value::StructureInstance)
 /// ```
 ///
 /// Returns a `BucklingResult`-shaped `Value::StructureInstance` with:
@@ -141,9 +142,12 @@ pub fn solve_buckling_trampoline(
         Err(err) => return err.into_failed("solve_buckling_trampoline"),
     };
 
-    // ── (4) Extract BucklingOptions ───────────────────────────────────────────
-    let (n_modes, eigen_tol, eigen_max_iters, element_order) =
-        extract_buckling_options(&value_inputs[6]);
+    // ── (4) BucklingOptions ──────────────────────────────────────────────────
+    let options = match BucklingOptions::decode(&value_inputs[6]) {
+        Ok(options) => options,
+        Err(err) => return err.into_failed("solve_buckling_trampoline"),
+    };
+    let element_order = options.element_order;
 
     // ── (4b) supports input — intentionally unused in task-ε slice ────────────
     //
@@ -246,9 +250,9 @@ pub fn solve_buckling_trampoline(
     }
 
     let opts = BucklingKernelOptions {
-        n_modes,
-        eigen_tol,
-        eigen_max_iters,
+        n_modes: options.n_modes,
+        eigen_tol: options.tol,
+        eigen_max_iters: options.max_iters,
         cg_tolerance: 1e-10,
         cg_max_iter: 10_000,
     };
@@ -565,7 +569,7 @@ pub fn solve_buckling_trampoline(
     }));
 
     // ── (13) Return ComputeOutcome::Completed ────────────────────────────────
-    let diagnostics = buckling_unsupported_option_diagnostics(&value_inputs[6]);
+    let diagnostics = buckling_unsupported_option_diagnostics(&options);
     ComputeOutcome::Completed {
         result,
         new_warm_state: None,
@@ -577,90 +581,59 @@ pub fn solve_buckling_trampoline(
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-/// Emit a `W_BucklingOptionUnsupported` Warning for each PRESENT-and-non-default
-/// BucklingOptions field that the trampoline silently ignores.
+/// Emit a `W_BucklingOptionUnsupported` Warning for each declared-but-unhonored
+/// `BucklingOptions` param whose value differs from its declared default; the
+/// solve continues with the kernel's own strategy (advisory Warning only).
 ///
-/// The three declared-but-not-yet-honored params are:
-///   - `mode`       — default `"shift_invert"`; any other string triggers a warning.
-///   - `sigma`      — default `0.0`; any non-zero value triggers a warning.
-///     Handles both `Value::Real` and `Value::Int` (integer literals
-///     such as `sigma: 2` may arrive as `Value::Int` even though the
-///     DSL declares `sigma` as `Real`).
-///   - `auto_dense` — default `true`; `false` triggers a warning.
+/// The three params and the default each is compared with:
+///   - `mode`       — `"shift_invert"`; `"dense"` and `"lanczos_no_shift"` warn.
+///   - `sigma`      — `0.0`; any non-zero value warns.
+///   - `auto_dense` — `true`; `false` warns.
 ///
-/// Absent fields AND default values produce no diagnostic — robust to whether the
-/// eval pipeline materializes defaulted params or omits them.
-///
-/// Firing on ANY non-default value (not just out-of-allowlist values) is more honest
-/// than allowlist validation because even a valid value like `mode:"dense"` is silently
-/// dropped today.  The solve continues with kernel defaults (advisory Warning only).
-fn buckling_unsupported_option_diagnostics(val: &Value) -> Vec<Diagnostic> {
-    /// Central template so the three call sites cannot drift apart.
+/// Firing on any non-default value, even a declared one such as
+/// `mode: "dense"`, is honest because the kernel honors none of them.
+/// The comparands restate the `.ri` defaults; #7079 C3 replaces them with the
+/// ctor-evaluated declared default, and #7179 / #7263 honor the params.
+fn buckling_unsupported_option_diagnostics(options: &BucklingOptions) -> Vec<Diagnostic> {
+    /// Central template so the three call sites cannot drift apart. `path` is
+    /// the param's `BucklingOptions.<param>` path.
     fn unsupported_diag(
-        param: &str,
+        path: &str,
         value_str: &str,
         kernel_note: &str,
         default_str: &str,
     ) -> Diagnostic {
         Diagnostic::warning(format!(
-            "BucklingOptions.{param} = {value_str} is declared but not yet honored by \
+            "{path} = {value_str} is declared but not yet honored by \
              the solver::buckling trampoline ({kernel_note}); solve falls back to the \
              default {default_str}",
         ))
         .with_code(DiagnosticCode::BucklingOptionUnsupported)
     }
 
-    let data = match val {
-        Value::StructureInstance(d) => d,
-        _ => return Vec::new(),
-    };
-
     let mut diags = Vec::new();
 
-    // mode: default "shift_invert" — warn for any other string.
-    if let Some(Value::String(m)) = data.fields.get("mode")
-        && m != "shift_invert"
-    {
+    if options.mode != BucklingMode::ShiftInvert {
         diags.push(unsupported_diag(
-            "mode",
-            &format!("{m:?}"),
+            "BucklingOptions.mode",
+            &format!("{:?}", options.mode.spelling()),
             "the buckling kernel has no mode-select input yet",
-            "\"shift_invert\"",
+            &format!("{:?}", BucklingMode::ShiftInvert.spelling()),
         ));
     }
 
-    // sigma: default 0.0 — warn for any non-zero value.
-    // NOTE: sigma is declared `Real` in the DSL so `Value::Real` is the normal
-    // representation, but integer literals (`sigma: 2`) may arrive as `Value::Int`.
-    // Both non-zero cases are caught here so an integer-valued sigma cannot bypass
-    // the warning — mirroring how `extract_buckling_options` accepts `Value::Int`
-    // for the other numeric fields.
-    match data.fields.get("sigma") {
-        Some(Value::Real(s)) if *s != 0.0 => {
-            diags.push(unsupported_diag(
-                "sigma",
-                &s.to_string(),
-                "the buckling kernel has no shift-origin input yet",
-                "0.0",
-            ));
-        }
-        Some(Value::Int(n)) if *n != 0 => {
-            diags.push(unsupported_diag(
-                "sigma",
-                &n.to_string(),
-                "the buckling kernel has no shift-origin input yet",
-                "0.0",
-            ));
-        }
-        _ => {}
+    if options.sigma != 0.0 {
+        diags.push(unsupported_diag(
+            "BucklingOptions.sigma",
+            &options.sigma.to_string(),
+            "the buckling kernel has no shift-origin input yet",
+            "0.0",
+        ));
     }
 
-    // auto_dense: default true — warn for false.
-    if let Some(Value::Bool(b)) = data.fields.get("auto_dense")
-        && !*b
-    {
+    if !options.auto_dense {
         diags.push(unsupported_diag(
-            "auto_dense",
+            "BucklingOptions.auto_dense",
             "false",
             "the buckling kernel has no dense-fallback toggle yet",
             "true",
@@ -991,60 +964,6 @@ pub(crate) fn value_from_buckling_result(
         version: 1,
         fields: result_fields,
     }))
-}
-
-/// Extract BucklingOptions fields: `(n_modes, eigen_tol, eigen_max_iters, element_order)`.
-///
-/// `element_order` returns [`ElementOrder::P2`] iff the field carries
-/// `Value::Enum { variant: "P2", .. }` — otherwise [`ElementOrder::P1`]
-/// (the default, covering absent fields and the explicit `ElementOrder.P1` variant).
-/// Mirrors `modal_ops::extract_element_order` (modal_ops.rs:1838-1846).
-///
-/// Falls back to kernel defaults for numeric fields if the value is not a
-/// StructureInstance or the fields are missing.
-fn extract_buckling_options(val: &Value) -> (usize, f64, usize, ElementOrder) {
-    let default_n_modes: usize = 10;
-    let default_tol: f64 = 1e-8;
-    let default_max_iters: usize = 1000;
-
-    let data = match val {
-        Value::StructureInstance(d) => d,
-        _ => {
-            return (
-                default_n_modes,
-                default_tol,
-                default_max_iters,
-                ElementOrder::P1,
-            );
-        }
-    };
-
-    let n_modes = match data.fields.get("n_modes") {
-        Some(Value::Int(n)) => (*n).max(1) as usize,
-        _ => default_n_modes,
-    };
-    let eigen_tol = match data.fields.get("tol") {
-        Some(Value::Real(r)) => {
-            let v = *r;
-            if v.is_finite() && v > 0.0 {
-                v
-            } else {
-                default_tol
-            }
-        }
-        _ => default_tol,
-    };
-    let eigen_max_iters = match data.fields.get("max_iters") {
-        Some(Value::Int(n)) => (*n).max(1) as usize,
-        _ => default_max_iters,
-    };
-    // element_order: Enum { variant: "P2" } → P2; absent or any other variant → P1.
-    let element_order = match data.fields.get("element_order") {
-        Some(Value::Enum { variant, .. }) if variant == "P2" => ElementOrder::P2,
-        _ => ElementOrder::P1,
-    };
-
-    (n_modes, eigen_tol, eigen_max_iters, element_order)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
