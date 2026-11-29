@@ -1138,6 +1138,108 @@ mod tests {
         assert_eq!(reach.count(Shape::SolveFoundInStore), 0, "{reach:?}");
     }
 
+    /// Root scope "r" over "r.m", holding a scope per entry of `arguments`
+    /// over the one members source "shared.m", each binding "argument" to
+    /// its value. "shared.m" holds the solve s of the int unknown n over
+    /// the candidates 0 to 10, whose one constraint is the cell k: n, the
+    /// passed argument and -10. So an instance binding 5 solves n = 5, and
+    /// one binding 2 solves n = 8.
+    fn sibling_instances(arguments: &[(&str, i64)]) -> Inputs {
+        let instances = arguments.iter().map(|(name, argument)| {
+            let mut instance = scope("shared.m");
+            let bound = constant(int(*argument));
+            instance.bindings.insert(String::from("argument"), bound);
+            (step(name), instance)
+        });
+        let k = cell([
+            declarer([step("n")]),
+            passed("argument", []),
+            constant(int(-10)),
+        ]);
+        let shared = members([
+            (
+                step("s"),
+                solve(
+                    input("problem"),
+                    [declarer([step("n")])],
+                    [declarer([step("k")])],
+                ),
+            ),
+            (step("n"), solved_int(declarer([step("s")]), 0)),
+            (step("k"), k),
+        ]);
+        inputs([
+            (root("r"), declaration(scope("r.m"))),
+            (named("r.m"), members(instances)),
+            (named("shared.m"), shared),
+            (
+                named("problem"),
+                problem((0..=10).map(|n| vec![Part::Int(n)]), 1),
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_solve_at_a_sibling_instance_declared_otherwise_is_counted_after_an_earlier_request() {
+        let on_one_snapshot = Case {
+            inputs: sibling_instances(&[("a1", 5), ("a2", 2)]),
+            events: vec![
+                evaluate(vec![r(&["a1", "s"])], None),
+                evaluate(vec![r(&["a2", "s"])], None),
+            ],
+        };
+        let reach =
+            check(&on_one_snapshot, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        let shape = Shape::SolveAtSiblingDeclaredOtherwise;
+        assert_eq!(reach.count(shape), 1, "on one snapshot: {reach:?}");
+        let across_an_edit = Case {
+            inputs: sibling_instances(&[("a1", 5), ("a2", 2)]),
+            events: vec![
+                evaluate(vec![r(&["a1", "s"])], None),
+                HostEvent::Edit {
+                    from: 0,
+                    changes: vec![(named("unrelated"), Some(int(1)))],
+                },
+                HostEvent::Evaluate {
+                    on: 1,
+                    paths: vec![r(&["a2", "s"])],
+                    budget: None,
+                    then: Then::End,
+                },
+            ],
+        };
+        let reach =
+            check(&across_an_edit, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        assert_eq!(reach.count(shape), 1, "across an edit: {reach:?}");
+    }
+
+    /// One request demands both: they run concurrently, so neither lookup
+    /// meets the other's record.
+    #[test]
+    fn sibling_instances_demanded_in_one_request_are_not_counted() {
+        let case = Case {
+            inputs: sibling_instances(&[("a1", 5), ("a2", 2)]),
+            events: vec![evaluate(vec![r(&["a1", "s"]), r(&["a2", "s"])], None)],
+        };
+        let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        let shape = Shape::SolveAtSiblingDeclaredOtherwise;
+        assert_eq!(reach.count(shape), 0, "{reach:?}");
+    }
+
+    #[test]
+    fn a_sibling_instance_declared_alike_is_not_counted() {
+        let case = Case {
+            inputs: sibling_instances(&[("a1", 5), ("a3", 5)]),
+            events: vec![
+                evaluate(vec![r(&["a1", "s"])], None),
+                evaluate(vec![r(&["a3", "s"])], None),
+            ],
+        };
+        let reach = check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        let shape = Shape::SolveAtSiblingDeclaredOtherwise;
+        assert_eq!(reach.count(shape), 0, "{reach:?}");
+    }
+
     #[test]
     fn a_ring_is_counted_at_its_nodes_and_at_a_path_that_waited_on_it() {
         let case = Case {

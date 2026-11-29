@@ -120,6 +120,14 @@ shapes! {
     /// A solve answered with no Solve body started since a request was
     /// first opened on its snapshot: found in the store.
     SolveFoundInStore,
+    /// A solve answered at a sibling instance of one whose solve an earlier
+    /// request was told: the two places agree before their views, but the
+    /// instances are declared otherwise, a trial reads a passed argument
+    /// through the instance, and the answers differ. A record of the
+    /// earlier solve would be found there wrongly if the declaration on the
+    /// solve's path were not a member of what its trials rested on
+    /// (contract 6).
+    SolveAtSiblingDeclaredOtherwise,
 }
 
 /// What a run reached.
