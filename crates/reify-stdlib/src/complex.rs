@@ -145,7 +145,8 @@ pub(crate) fn eval_complex(name: &str, args: &[Value]) -> Option<Value> {
             _ => Value::Undef,
         }),
 
-        // complex_mul(a, b): multiply two complex numbers, combining dimensions via mul().
+        // complex_mul(a, b): multiply two complex numbers, multiplying their dimensions;
+        // Undef when the product dimension overflows `Rational`.
         // (a+bi)(c+di) = (ac-bd) + (ad+bc)i
         "complex_mul" => binary(args, |a, b| match (a, b) {
             (
@@ -169,7 +170,8 @@ pub(crate) fn eval_complex(name: &str, args: &[Value]) -> Option<Value> {
             _ => Value::Undef,
         }),
 
-        // complex_div(a, b): divide complex number a by b, combining dimensions via div().
+        // complex_div(a, b): divide complex number a by b, dividing their dimensions;
+        // Undef when the quotient dimension overflows `Rational`.
         // (a+bi)/(c+di) = ((ac+bd)+(bc-ad)i)/(c²+d²)
         "complex_div" => binary(args, |a, b| match (a, b) {
             (

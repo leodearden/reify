@@ -350,11 +350,12 @@ resolution end to end. It is a pure *producer* unblocking downstream consumers:
    `UnitResolveError::DimensionOverflow`, never a panic or a wrapped dimension.
    A value-level `*` or `/` whose combined dimension does not fit `Rational`
    (`1m^1/31 * 1m^1/37 * 1m^1/41`) is the compile error `DimensionExponentOverflow` and
-   evaluates to `Undef`. Only the unit-expression resolver fold and the value-level
-   `*`/`/` have that guarantee. Any other caller of the panicking
+   evaluates to `Undef`. The builtin dimension combiners `sqrt`, `dot`, `cross`,
+   `outer`, `determinant` and `inverse` give the same compile error, labelled on the
+   call (`sqrt(sqrt(1m^1/127 * 1m^1/126))`). Those builtins, `complex_mul`,
+   `complex_div`, `complex_pow`, `stress_invariants` and the eval-side value `^`
+   evaluate to `Undef` (#9796). Any other caller of the panicking
    `DimensionVector::mul`/`div`/`pow`/`root` (or of `Rational`'s `+`/`-`) panics on such
    an overflow, in release builds as well as debug, instead of reporting a diagnostic or
-   `Undef`. Examples, not a complete list: the value-level `^` (#9696); the builtin
-   dimension combiners (`sqrt`, `dot`, `cross`, `outer`, `complex_*`, the stress
-   invariants; #9796); `determinant`; and the `*`/`/` folds of type-level dimension
-   aliases.
+   `Undef`. The known remaining sites are the compile-side value `^` (#9696) and the
+   `*`/`/` folds of type-level dimension aliases (#10241).

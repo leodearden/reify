@@ -2868,6 +2868,18 @@ pub enum DiagnosticCode {
     /// The result type is poisoned to `Type::Error` (anti-cascade); the runtime
     /// `eval_mul`/`eval_div` arm yields `Undef`.
     ///
+    /// Second origin: `crates/reify-compiler/src/expr.rs`
+    /// (`poison_builtin_dimension_overflow`), when
+    /// `math_signatures::math_fn_result_type` returns `ResultDimensionOverflow`
+    /// for a `sqrt`, `dot`, `cross`, `outer`, `determinant` or `inverse` call
+    /// whose result dimension has an exponent that does not fit `Rational`.
+    /// Example: `sqrt(sqrt(1m^1/127 * 1m^1/126))`, whose Length exponent needs
+    /// denominator 64008. Canonical message form:
+    ///   `"the result dimension of `<name>` has an exponent out of range"`
+    /// with a label `"result dimension out of range"` on the call node. The
+    /// result type is poisoned to `Type::Error`; the eval-side builtin yields
+    /// `Undef`.
+    ///
     /// Distinct from [`ExponentOutOfRange`], which is a WRITTEN `^` literal
     /// outside `i8`; this code is a COMPUTED exponent outside `Rational`.
     ///
