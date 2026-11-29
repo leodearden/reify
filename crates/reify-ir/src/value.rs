@@ -4396,6 +4396,10 @@ pub enum UndefCause {
         /// Source span of the `undef` literal in the default expression.
         span: SourceSpan,
     },
+    /// A realization-dependent member (a feature's datum, a selector's
+    /// geometry) was evaluated with no realized world attached, so it has no
+    /// value yet.
+    AwaitingRealization,
 }
 
 /// The satisfaction state of a constraint.

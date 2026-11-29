@@ -1,3 +1,51 @@
+//! The kinds of question an evaluator can ask about realized geometry.
+//!
+//! A value that depends on realized geometry (a feature's datum, a selector's
+//! geometry list) cannot be computed by the kernel-free evaluator alone. The
+//! evaluator names what it needs with a [`RealizedQueryKind`] and asks the
+//! realized world, when one is attached, to answer it.
+
+/// A datum member a realized feature carries: `feature.axis`, `.plane`,
+/// `.point` or `.dir`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DatumMember {
+    Axis,
+    Plane,
+    Point,
+    Dir,
+}
+
+impl DatumMember {
+    pub const ALL: [DatumMember; 4] = [
+        DatumMember::Axis,
+        DatumMember::Plane,
+        DatumMember::Point,
+        DatumMember::Dir,
+    ];
+
+    /// The member a method name projects, or `None` when the name is not a
+    /// datum member. The one place the four member names are spelled.
+    pub fn from_method(name: &str) -> Option<Self> {
+        DatumMember::ALL.into_iter().find(|m| m.as_str() == name)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DatumMember::Axis => "axis",
+            DatumMember::Plane => "plane",
+            DatumMember::Point => "point",
+            DatumMember::Dir => "dir",
+        }
+    }
+}
+
+/// What an evaluator asks the realized world to compute.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RealizedQueryKind {
+    /// The named datum of the realized feature the receiver denotes.
+    FeatureDatum(DatumMember),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

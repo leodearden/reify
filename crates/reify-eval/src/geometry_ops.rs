@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use reify_core::Diagnostic;
+use reify_ir::realized_query::DatumMember;
 use reify_ir::{
     CompiledFunction, GeometryHandleId, GeometryKernel, KernelHandle, KernelId, UnitVec3,
     ValueMap, decode_direction,
@@ -7612,13 +7613,17 @@ pub(crate) fn try_eval_resolve_selector(
 }
 
 /// Feature → datum projection member names (geometric-relations ε): the four
-/// projections a realized feature's trait bundle carries. LOCKSTEP with the
-/// compiler typing table (`datum_projection.rs` `Type::Geometry`/`Selector` arm)
-/// — these are exactly the members `datum_projection_result_type` resolves for a
-/// feature receiver. Used to gate [`try_eval_feature_datum_projection`] so it
-/// only intercepts feature→datum projection `MethodCall`s, leaving β's pure
-/// datum→datum projections (and any other method call) to the pure eval path.
-const FEATURE_DATUM_PROJECTION_MEMBERS: [&str; 4] = ["axis", "plane", "point", "dir"];
+/// projections a realized feature's trait bundle carries, spelled once by
+/// [`DatumMember`]. LOCKSTEP with the compiler typing table
+/// (`datum_projection.rs` `Type::Geometry`/`Selector` arm) — these are exactly
+/// the members `datum_projection_result_type` resolves for a feature receiver.
+/// Used to gate [`try_eval_feature_datum_projection`] so it only intercepts
+/// feature→datum projection `MethodCall`s, leaving β's pure datum→datum
+/// projections (and any other method call) to the pure eval path.
+const FEATURE_DATUM_PROJECTION_MEMBERS: [&str; 4] = {
+    let [axis, plane, point, dir] = DatumMember::ALL;
+    [axis.as_str(), plane.as_str(), point.as_str(), dir.as_str()]
+};
 
 /// `true` iff `expr` is a feature→datum projection `MethodCall` — the
 /// geometric-relations ε `feature.axis`/`.plane`/`.point`/`.dir` family that
