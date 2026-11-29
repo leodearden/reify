@@ -6,34 +6,11 @@ use std::path::Path;
 use reify_ast::Declaration;
 use reify_compiler::parse_with_stdlib;
 use reify_compiler::stdlib_loader::stdlib_sources;
-use reify_core::{
-    DefinitionName, DimensionVector, ModuleName, ModulePath, PathName, Severity, Type,
-};
-use reify_eval_source::{
-    DeclaredType, DefinitionList, MemberKind, SourceOutput, SourceRefusal, compile_entry,
-};
+use reify_core::{DefinitionName, DimensionVector, ModulePath, PathName, Severity, Type};
+use reify_eval_source::{DeclaredType, DefinitionList, MemberKind, SourceRefusal, compile_entry};
 
-fn name(text: &str) -> PathName {
-    PathName::new(text).unwrap_or_else(|e| panic!("`{text}` is not a name: {e:?}"))
-}
-
-fn module(dotted: &str) -> ModuleName {
-    ModuleName::new(dotted.split('.').map(name).collect())
-        .unwrap_or_else(|e| panic!("`{dotted}` is not a module: {e:?}"))
-}
-
-fn entry_definition(text: &str) -> DefinitionName {
-    DefinitionName::new(None, name(text))
-}
-
-fn module_definition(dotted: &str, text: &str) -> DefinitionName {
-    DefinitionName::new(Some(module(dotted)), name(text))
-}
-
-fn accepted(path: &Path, source: &str) -> SourceOutput {
-    compile_entry(path, source)
-        .unwrap_or_else(|refusal| panic!("the source was refused: {refusal:?}\n{source}"))
-}
+mod common;
+use common::{accepted, entry_definition, module_definition, name};
 
 fn names(list: &DefinitionList) -> Vec<DefinitionName> {
     list.iter()
