@@ -182,8 +182,15 @@ fn drop_copied_members(expr: &mut CompiledExpr) {
 /// conformer's symbol; by meaning, neither names the definition.
 struct InstanceReads<'m> {
     reads: Vec<(ValueCellId, &'m TopologyTemplate)>,
-    /// The id a read has by meaning; `None` keeps each read's own id.
-    by_meaning_id: Option<ValueCellId>,
+    /// In a per-conformer function's body, the ids minted in its symbol.
+    minted: Option<MintedIds>,
+}
+
+/// The ids of a per-conformer function's parameters and lets, minted in its
+/// symbol, which names the conformer, and the entity they have by meaning.
+struct MintedIds {
+    symbol: String,
+    by_meaning: String,
 }
 
 impl<'m> InstanceReads<'m> {
@@ -211,31 +218,30 @@ impl<'m> InstanceReads<'m> {
             .collect();
         Self {
             reads,
-            by_meaning_id: None,
+            minted: None,
         }
     }
 
     /// The reads of its `self` parameter in `function`'s body, when
     /// `function` is the per-conformer function of a trait call dispatched on
-    /// one of these reads; else none. Its parameter's id is minted in the
-    /// function's own symbol, so it too is replaced.
+    /// one of these reads; else none. Every parameter's and let's id in such
+    /// a body is minted in the function's own symbol, so each is renamed.
     fn of_conformer_fn(&self, function: &CompiledFunction) -> InstanceReads<'m> {
-        let conformer = self
-            .reads
-            .iter()
-            .map(|(_, template)| *template)
-            .find(|template| {
-                template
-                    .assoc_fns
-                    .iter()
-                    .any(|assoc_fn| assoc_fn_symbol(&template.name, assoc_fn) == function.name)
-            });
-        InstanceReads {
-            reads: conformer
-                .map(|template| (ValueCellId::new(&function.name, "self"), template))
-                .into_iter()
-                .collect(),
-            by_meaning_id: Some(ValueCellId::new("self", "self")),
+        let conformer = self.reads.iter().find_map(|(_, template)| {
+            dispatched_by_meaning(template, &function.name).map(|name| (*template, name))
+        });
+        match conformer {
+            Some((template, by_meaning)) => InstanceReads {
+                reads: vec![(ValueCellId::new(&function.name, "self"), template)],
+                minted: Some(MintedIds {
+                    symbol: function.name.clone(),
+                    by_meaning,
+                }),
+            },
+            None => InstanceReads {
+                reads: Vec::new(),
+                minted: None,
+            },
         }
     }
 
@@ -254,8 +260,10 @@ impl<'m> InstanceReads<'m> {
             return expr;
         }
         self.retype(&mut expr);
-        expr.map_value_refs(&mut |id| match &self.by_meaning_id {
-            Some(by_meaning) if self.template(&id).is_some() => by_meaning.clone(),
+        expr.map_value_refs(&mut |id| match &self.minted {
+            Some(minted) if id.entity == minted.symbol => {
+                ValueCellId::new(&minted.by_meaning, &id.member)
+            }
             _ => id,
         })
     }
