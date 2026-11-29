@@ -24,9 +24,10 @@ use reify_solver_elastic::{
 use crate::cache::{CacheStore, CachedResult, FAILED_REALIZATION_STUB_HANDLE, NodeCache, NodeId};
 use crate::deps::{DependencyTrace, extract_realization_dependencies};
 use crate::dispatcher::{DispatchPlan, dispatch, per_stage_tolerance_for_plan};
-use crate::geometry_ops::compile_geometry_op;
+use crate::geometry_ops::compile_geometry_op_in;
 use crate::journal::{EvalEvent, EventJournal, EventKind};
 use crate::kernel_owner::{export_kernel_for_owners, resolve_owning_kernel_name};
+use crate::op_env::OpEnv;
 use crate::primitive_attribute_seed::{
     is_seedable_primitive, parse_bbox_xyz_min, record_solid_attribute,
     seed_primitive_attributes_for_handle,
@@ -966,12 +967,14 @@ fn realize_overridden_instance_into(
         let child_named_steps: HashMap<String, KernelHandle> = HashMap::new();
 
         for op in &realization.operations {
-            let geom_op = match compile_geometry_op(
+            let geom_op = match compile_geometry_op_in(
                 op,
-                values_override,
+                &OpEnv {
+                    values: values_override,
+                    functions,
+                    meta_map,
+                },
                 &per_instance_step_handles,
-                functions,
-                meta_map,
                 &child_named_steps,
                 diagnostics,
             ) {
@@ -1252,12 +1255,14 @@ pub(crate) fn realize_sub_override_handles(
         let mut realization_ok = true;
 
         for op in &realization.operations {
-            let geom_op = match compile_geometry_op(
+            let geom_op = match compile_geometry_op_in(
                 op,
-                &values_override,
+                &OpEnv {
+                    values: &values_override,
+                    functions,
+                    meta_map,
+                },
                 &per_instance_step_handles,
-                functions,
-                meta_map,
                 &child_named_steps,
                 diagnostics,
             ) {
@@ -6116,9 +6121,11 @@ impl Engine {
                 terminal_handles,
                 geometry_kernels,
                 name,
-                values,
-                functions,
-                meta_map,
+                &OpEnv {
+                    values,
+                    functions,
+                    meta_map,
+                },
                 &skip,
                 pre_filter,
                 &mut export_bodies,
@@ -6143,9 +6150,11 @@ impl Engine {
                 terminal_handles,
                 geometry_kernels,
                 name,
-                values,
-                functions,
-                meta_map,
+                &OpEnv {
+                    values,
+                    functions,
+                    meta_map,
+                },
                 &skip,
                 pre_filter,
                 &mut export_bodies,
@@ -7147,9 +7156,11 @@ impl Engine {
                 geometry_kernels,
                 default_kernel_name,
                 tessellation_budgets,
-                values,
-                functions,
-                meta_map,
+                &OpEnv {
+                    values,
+                    functions,
+                    meta_map,
+                },
                 &mut meshes,
                 diagnostics,
                 capture_repr_tol,
@@ -7184,9 +7195,11 @@ impl Engine {
                 geometry_kernels,
                 default_kernel_name,
                 tessellation_budgets,
-                values,
-                functions,
-                meta_map,
+                &OpEnv {
+                    values,
+                    functions,
+                    meta_map,
+                },
                 &mut meshes,
                 diagnostics,
                 capture_repr_tol,
@@ -7472,7 +7485,7 @@ impl Engine {
     /// on partial failure.
     ///
     /// Captures `handle_start = step_handles.len()` on entry.  For each op in
-    /// `operations`, evaluates it via `compile_geometry_op` and dispatches to
+    /// `operations`, evaluates it via `compile_geometry_op_in` and dispatches to
     /// the kernel:
     ///
     /// - `Ok(geom_op)` — dispatches to the kernel; on success pushes
@@ -7790,9 +7803,11 @@ impl Engine {
                 crate::geometry_ops::prehydrate_inline_curated_selector_args(
                     op,
                     named_steps,
-                    values,
-                    functions,
-                    meta_map,
+                    &OpEnv {
+                        values,
+                        functions,
+                        meta_map,
+                    },
                     k.as_mut(),
                     topology_attribute_table,
                     realized_reprs_for_ops,
@@ -7801,12 +7816,14 @@ impl Engine {
                 )
             });
             let op = prehydrated.as_ref().unwrap_or(op);
-            let geom_op = compile_geometry_op(
+            let geom_op = compile_geometry_op_in(
                 op,
-                values,
+                &OpEnv {
+                    values,
+                    functions,
+                    meta_map,
+                },
                 &realization_step_ids,
-                functions,
-                meta_map,
                 named_steps,
                 diagnostics,
             );
@@ -11277,9 +11294,11 @@ impl Engine {
         if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
             default_expr,
             named_steps,
-            values,
-            functions,
-            meta_map,
+            &OpEnv {
+                values,
+                functions,
+                meta_map,
+            },
             &*kernel,
             diagnostics,
         ) {
@@ -11401,9 +11420,11 @@ impl Engine {
             if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
                 default_expr,
                 named_steps,
-                values,
-                functions,
-                meta_map,
+                &OpEnv {
+                    values,
+                    functions,
+                    meta_map,
+                },
                 kernel,
                 diagnostics,
             ) {
@@ -11862,9 +11883,11 @@ impl Engine {
             if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
                 &rescoped_expr,
                 named_steps,
-                values,
-                functions,
-                meta_map,
+                &OpEnv {
+                    values,
+                    functions,
+                    meta_map,
+                },
                 kernel,
                 diagnostics,
             ) {

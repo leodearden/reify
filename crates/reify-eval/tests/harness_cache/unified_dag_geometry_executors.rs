@@ -107,7 +107,7 @@ pub fn build_with_kernel_stdlib(
 /// resolves to a `List<Geometry>` only in the topology-selector post-process
 /// (legacy "P4"), which the legacy build loop runs AFTER every realization. So
 /// when the fillet realization dispatches (legacy "P2"), `e` is still unresolved
-/// and the 3-arg fillet eval arm (`geometry_ops.rs::compile_geometry_op`,
+/// and the 3-arg fillet eval arm (`geometry_ops.rs::compile_geometry_op_in`,
 /// `ModifyKind::Fillet`) hits its `other => Err("curated edge selection is not
 /// yet available on the current build pipeline …")` branch → the fillet
 /// realization is rolled back (C9) and NO `Fillet` op reaches the kernel.

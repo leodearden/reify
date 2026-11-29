@@ -1,9 +1,39 @@
+//! The evaluation environment a geometry op's arguments are read in.
+//!
+//! Every per-op compile function evaluates its argument expressions against the
+//! same three inputs: the cell values, the module's user functions and the
+//! entity meta map. `OpEnv` carries them as one value, and `OpEnv::eval` is the
+//! single place that turns them into an evaluation context.
+
+use std::collections::HashMap;
+
+use reify_ir::{CompiledExpr, CompiledFunction, Value, ValueMap};
+
+/// Entity name to (meta key to string value), as declared in `meta {}` blocks.
+pub(crate) type MetaMap = HashMap<String, HashMap<String, String>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct OpEnv<'a> {
+    pub values: &'a ValueMap,
+    pub functions: &'a [CompiledFunction],
+    pub meta_map: &'a MetaMap,
+}
+
+impl OpEnv<'_> {
+    /// Evaluate `expr` with the engine's standard context: meta access and the
+    /// kernel-free symbolic selector ctors resolve at any depth.
+    pub(crate) fn eval(&self, expr: &CompiledExpr) -> Value {
+        reify_expr::eval_expr(
+            expr,
+            &crate::eval_ctx_with_meta(self.values, self.functions, self.meta_map),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use reify_core::identity::{RealizationNodeId, ValueCellId};
-    use reify_ir::{CompiledExpr, CompiledFunction, Value, ValueMap};
-    use std::collections::HashMap;
 
     fn eval_both(
         expr: &CompiledExpr,
@@ -16,12 +46,18 @@ mod tests {
             functions,
             meta_map,
         };
-        let reference =
-            reify_expr::eval_expr(expr, &crate::eval_ctx_with_meta(values, functions, meta_map));
+        let reference = reify_expr::eval_expr(
+            expr,
+            &crate::eval_ctx_with_meta(values, functions, meta_map),
+        );
         (env.eval(expr), reference)
     }
 
-    fn cell_default(module: &reify_compiler::CompiledModule, entity: &str, member: &str) -> CompiledExpr {
+    fn cell_default(
+        module: &reify_compiler::CompiledModule,
+        entity: &str,
+        member: &str,
+    ) -> CompiledExpr {
         let id = ValueCellId::new(entity, member);
         module
             .templates

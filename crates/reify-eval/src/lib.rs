@@ -1613,7 +1613,7 @@ fn guard_state_fingerprint(
 ///
 /// Both `&mut self` methods (which previously had to inline the construction to avoid
 /// conflicting borrows) and free-function helpers (e.g. `evaluate_let_bindings`,
-/// `compile_geometry_op`) call this function to produce a consistently-wired context.
+/// `OpEnv::eval`) call this function to produce a consistently-wired context.
 ///
 /// # Arguments
 /// * `values`    — current cell values for the evaluation pass
