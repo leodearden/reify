@@ -18,6 +18,7 @@ mod step_map;
 mod test_support;
 mod unsupplied;
 
+pub use adapter::Unbuilt;
 pub use failure::InstanceFailure;
 pub use host::{AnswerFailure, DemandError, Host, HostAnswer, Loaded};
 pub use member_kinds::MemberKinds;

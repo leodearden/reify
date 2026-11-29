@@ -1,25 +1,41 @@
 //! One round's store (PRD 5.5): the answers a unit's reads have so far. An
 //! answered reference reads its value, an absent one `Undef`; an unanswered
-//! one is not here yet and is recorded missing, once, in first-asked order.
-//! An id outside the reference table reads `Undef` (reify-expr's reader
-//! contract). A stand-in for `determined(x)` reads whether `x` is defined
-//! once `x` is answered, and is not here yet, with `x` missing, before.
+//! one is not here yet and is recorded missing, once, in first-asked order,
+//! with the core ref it reads. An id outside the reference table reads
+//! `Undef` (reify-expr's reader contract). A stand-in for `determined(x)`
+//! reads whether `x` is defined once `x` is answered, and is not here yet,
+//! with `x` missing, before. A read no kind builds yet is not here yet, and
+//! the first one asked is recorded.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use reify_core::ValueCellId;
-use reify_eval_source::ReferenceTable;
+use reify_core::{PathStep, ValueCellId};
+use reify_eval_core::Ref;
+use reify_eval_source::{Reference, ReferenceRead, ReferenceRoot, ReferenceTable};
 use reify_expr::{CellRead, PendingReader};
 use reify_ir::Value;
 
 use super::state_tests::DeterminedReads;
+use super::unbuilt::Unbuilt;
+use crate::declarations::{INSTANCE, WRITER};
+use crate::step_map;
 
 pub(super) struct Reader<'r> {
     references: &'r ReferenceTable,
     determined: &'r DeterminedReads,
     answers: &'r HashMap<ValueCellId, Value>,
-    missing: RefCell<Vec<ValueCellId>>,
+    asked: RefCell<Asked>,
+}
+
+/// What a round asked and found no answer to.
+#[derive(Default)]
+pub(super) struct Asked {
+    /// Each reference missing, with the core ref it reads, in first-asked
+    /// order.
+    pub(super) missing: Vec<(ValueCellId, Ref)>,
+    /// The first read asked that no kind builds yet.
+    pub(super) unbuilt: Option<Unbuilt>,
 }
 
 impl<'r> Reader<'r> {
@@ -32,20 +48,25 @@ impl<'r> Reader<'r> {
             references,
             determined,
             answers,
-            missing: RefCell::default(),
+            asked: RefCell::default(),
         }
     }
 
-    /// The references this round asked for and found no answer to, in
-    /// first-asked order.
-    pub(super) fn missing(self) -> Vec<ValueCellId> {
-        self.missing.into_inner()
+    pub(super) fn asked(self) -> Asked {
+        self.asked.into_inner()
     }
 
-    fn not_here_yet(&self, reference: &ValueCellId) -> CellRead {
-        let mut missing = self.missing.borrow_mut();
-        if !missing.contains(reference) {
-            missing.push(reference.clone());
+    fn not_here_yet(&self, reference: &Reference) -> CellRead {
+        let mut asked = self.asked.borrow_mut();
+        match core_ref(reference) {
+            Ok(at) => {
+                if !asked.missing.iter().any(|(id, _)| *id == reference.id) {
+                    asked.missing.push((reference.id.clone(), at));
+                }
+            }
+            Err(unbuilt) => {
+                asked.unbuilt.get_or_insert(unbuilt);
+            }
         }
         CellRead::NotHereYet
     }
@@ -53,18 +74,40 @@ impl<'r> Reader<'r> {
 
 impl PendingReader for Reader<'_> {
     fn read(&self, id: &ValueCellId) -> CellRead {
-        if let Some(cell) = self.determined.cell_of(id) {
-            return match self.answers.get(cell) {
-                Some(value) => CellRead::Here(Value::Bool(!value.is_undef())),
-                None => self.not_here_yet(cell),
-            };
-        }
-        if self.references.get(id).is_none() {
+        let read = self.determined.cell_of(id).unwrap_or(id);
+        let Some(reference) = self.references.get(read) else {
             return CellRead::Here(Value::Undef);
-        }
-        match self.answers.get(id) {
-            Some(value) => CellRead::Here(value.clone()),
-            None => self.not_here_yet(id),
+        };
+        let Some(value) = self.answers.get(read) else {
+            return self.not_here_yet(reference);
+        };
+        if read == id {
+            CellRead::Here(value.clone())
+        } else {
+            CellRead::Here(Value::Bool(!value.is_undef()))
         }
     }
+}
+
+/// The core ref `reference` reads: its root's binding, then one member step
+/// per path step; or the part of it no kind builds yet.
+fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
+    match &reference.read {
+        ReferenceRead::Value => {}
+        ReferenceRead::Presence => return Err(Unbuilt::Presence),
+        ReferenceRead::Query(_) => return Err(Unbuilt::StructuralQuery),
+        ReferenceRead::ArgumentUnknown { .. } => return Err(Unbuilt::ArgumentUnknown),
+    }
+    let binding = match reference.root {
+        ReferenceRoot::Instance => INSTANCE,
+        ReferenceRoot::Writer => WRITER,
+        ReferenceRoot::Binder(_) => return Err(Unbuilt::ReadThroughBinder),
+    };
+    reference
+        .steps
+        .iter()
+        .try_fold(Ref::binding(binding), |at, step| match step {
+            PathStep::Member(name) => Ok(at.step(step_map::member(name))),
+            _ => Err(Unbuilt::ElementStep),
+        })
 }

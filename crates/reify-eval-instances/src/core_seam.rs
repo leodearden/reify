@@ -18,7 +18,8 @@
 //! - `failed`: the body answers this crate's own failure, described.
 //!
 //! `Answered` is what one read of a cell gave, in the adapter's terms: a
-//! value, nothing there, or a failure the reader is blocked by.
+//! value, nothing there, a failure the reader is blocked by, or a node that
+//! is no cell.
 
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ pub(crate) enum Answered {
     Value(reify_ir::Value),
     Absent,
     Failed,
+    NotACell,
 }
 
 pub(crate) async fn need<T: Value, Out: Value>(cx: &Cx, at: &Ref) -> Result<Arc<T>, Produced<Out>> {
