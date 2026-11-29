@@ -239,6 +239,18 @@ fn matrix_builtins_at_boundary_stay_defined() {
     );
 }
 
+/// A 128×128 Length matrix has a determinant of `Length^128`: an order beyond
+/// `i8` keeps its full power. Only the dimension is pinned, since the LU value
+/// is not exact.
+#[test]
+fn determinant_of_order_beyond_i8_keeps_its_full_power() {
+    let determinant = eval_builtin("determinant", &[matrix(128, 128, DimensionVector::LENGTH)]);
+    let Value::Scalar { dimension, .. } = determinant else {
+        panic!("expected a Scalar, got {determinant:?}");
+    };
+    assert_eq!(dimension, length_pow(128, 1));
+}
+
 #[test]
 fn stress_invariants_at_boundary_stays_defined() {
     let invariants = eval_builtin("stress_invariants", &[matrix(3, 3, length_pow(10000, 1))]);

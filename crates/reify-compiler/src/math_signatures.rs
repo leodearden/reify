@@ -2646,4 +2646,20 @@ mod tests {
             Err(ResultDimensionOverflow)
         );
     }
+
+    /// An order beyond `i8` keeps its full power (a 128×128 Length matrix has
+    /// a determinant of `Length^128`); an order beyond `i16` overflows.
+    #[test]
+    fn determinant_order_is_read_at_i16_width() {
+        let order_128 = typed(tenq(128, DimensionVector::LENGTH));
+        assert_eq!(
+            result_type_of("determinant", &[order_128]),
+            sca(length_pow(128, 1))
+        );
+        let order_32768 = typed(tenq(32768, DimensionVector::LENGTH));
+        assert_eq!(
+            math_fn_result_type("determinant", &[order_32768]),
+            Err(ResultDimensionOverflow)
+        );
+    }
 }
