@@ -162,9 +162,11 @@ impl InputDecodeError { pub(crate) fn into_failed(self, target: &str) -> Compute
 - **Generic readers for β.** `optional_field`, `required_structure`, `required_count`, `required_bool`, `required_variant` and `required_finite_field` live in `stdlib_inputs/mod.rs`, beside `required_field`, for β #8679 to reuse.
 - **A further `UnknownVariant` producer.** An unknown `FDMProcess.infill_pattern` variant is `UnknownVariant` over the five `InfillPattern` spellings; before υ it was read as `Gyroid`.
 - **The FDM Undef policy is `Unresolved` everywhere**, the quiet `Failed`. `as_printed_material` no longer intercepts an `Unresolved` material read, which supersedes α's C2 `Unresolved` bullet above.
-- **One degraded path.** Body-not-yet-realized is R-fast's only degraded path. R0 has none: a G-code that does not parse, lays no bead or has a non-finite bead width is `ComputeInputMalformed` naming `gcode`.
+- **One degraded path.** A body with no realized mesh content is R-fast's only degraded path, with no diagnostic. That covers every case `body_aabb` reads as `None`: no realization handle, no surface or volume mesh, or an empty vertex buffer. R0 has none: a G-code that does not parse, lays no bead or has bead widths of no finite total is `ComputeInputMalformed` naming `gcode`.
+- **`infill_density` is a volume fraction.** The decoder refuses a value outside (0, 1], NaN included, as `WrongShape`. Both rungs' clamps to `[f64::MIN_POSITIVE, 1]` are gone.
 - **`fdm::slice` validates more.** It decodes the same `FdmProcess`, so it now also refuses a zero or non-finite `build_direction` and a malformed `material`.
 - **`compute_targets::rejected_input_outcome` is deleted**, which supersedes α's C2 bullet that it "stays only for `fdm_slice` (υ #9293)".
+- **No as-printed `refused` call remains.** Both rungs read `FDMProcess` and `AsPrintedOptions` through their decoders, which build the error directly. This supersedes the as-printed clause of α's "The `refused` lift" bullet.
 - **Density naming.** The FDM base-material density read names `ElasticMaterial.density`, which settles α's density bullet for as-printed.
 
 ### C3: the builder

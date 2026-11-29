@@ -58,9 +58,9 @@ use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 ///
 /// Returns [`ComputeOutcome::Completed`] with a
 /// `Value::Field { source: AsPrintedZones }`, or the [`degraded_field`] while
-/// the body has not realized yet. A faulty `FDMProcess` or `AsPrintedOptions`
-/// is a coded [`ComputeOutcome::Failed`], and an unresolved one a quiet
-/// `Failed`, through [`InputDecodeError::into_failed`].
+/// the body has no realized mesh content. A faulty `FDMProcess` or
+/// `AsPrintedOptions` is a coded [`ComputeOutcome::Failed`], and an unresolved
+/// one a quiet `Failed`, through [`InputDecodeError::into_failed`].
 pub fn as_printed_material_r_fast_trampoline(
     value_inputs: &[Value],
     realization_inputs: &[RealizationReadHandle],
@@ -85,13 +85,13 @@ pub fn as_printed_material_r_fast_trampoline(
 pub(crate) const AS_PRINTED_MATERIAL: &str = "as_printed_material";
 
 /// Build the `AsPrintedZones` material field from the decoded inputs, or the
-/// [`degraded_field`] while the body has not realized yet.
+/// [`degraded_field`] while the body has no realized mesh content.
 fn build_as_printed_field(
     value_inputs: &[Value],
     realization_inputs: &[RealizationReadHandle],
 ) -> Result<Value, InputDecodeError> {
     // Both decodes run before the realization lookup, so a fault never
-    // depends on whether the body has realized yet.
+    // depends on whether the body has mesh content yet.
     let process = FdmProcess::decode(positional(value_inputs, 1, "process")?)?;
     let options = AsPrintedOptions::decode(positional(value_inputs, 2, "options")?)?;
     let Some(aabb) = body_aabb(realization_inputs) else {
@@ -186,9 +186,11 @@ pub(crate) fn as_printed_field_value(lambda: Value) -> Value {
     }
 }
 
-/// The body-not-yet-realized transient: a well-typed `AsPrintedZones` field
+/// The field for a body with no realized mesh content, which is every case
+/// [`body_aabb`] reads as `None`: no realization handle, no surface or volume
+/// mesh, or an empty vertex buffer. It is a well-typed `AsPrintedZones` field
 /// whose lambda is `Undef`, so every `sample_field_at` falls through to
-/// `Undef`.
+/// `Undef`, and it carries no diagnostic.
 fn degraded_field() -> Value {
     as_printed_field_value(Value::Undef)
 }
@@ -593,8 +595,8 @@ G1 X40 Y0 E2.0
         }
     }
 
-    /// R-fast's one degraded path: complete inputs whose body has not
-    /// realized yet.
+    /// R-fast's one degraded path: complete inputs whose body has no
+    /// realized mesh content (here, no realization handle at all).
     #[test]
     fn complete_inputs_on_an_unrealized_body_degrade_on_r_fast() {
         match run(as_printed_material_r_fast_trampoline, fdm_process()) {
