@@ -479,8 +479,12 @@ pub(crate) fn stress_invariants(args: &[Value]) -> Value {
         // Build correctly-dimensioned scalars: I1 ∝ dim, I2 ∝ dim², I3 ∝ dim³.
         // Value::from_real_scalar(v, DIMENSIONLESS) → Value::Real(v), so the
         // dimensionless case produces Real fields automatically.
-        let dim2 = dim.mul(&dim);
-        let dim3 = dim2.mul(&dim);
+        let Some(dim2) = dim.checked_mul(&dim) else {
+            return Value::Undef;
+        };
+        let Some(dim3) = dim2.checked_mul(&dim) else {
+            return Value::Undef;
+        };
 
         let fields: PersistentMap<String, Value> = [
             (
