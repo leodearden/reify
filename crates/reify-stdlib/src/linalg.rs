@@ -88,7 +88,9 @@ pub(crate) fn eval_linalg(name: &str, args: &[Value]) -> Option<Value> {
                 [a_vals[0], a_vals[1], a_vals[2]],
                 [b_vals[0], b_vals[1], b_vals[2]],
             );
-            let result_dim = a_dim.mul(&b_dim);
+            let Some(result_dim) = a_dim.checked_mul(&b_dim) else {
+                return Value::Undef;
+            };
             let make_component = |v: f64| -> Value {
                 if result_dim == DimensionVector::DIMENSIONLESS {
                     sanitize_value(Value::Real(v))
@@ -124,7 +126,9 @@ pub(crate) fn eval_linalg(name: &str, args: &[Value]) -> Option<Value> {
                 return Value::Undef;
             }
             let sum: f64 = a_vals.iter().zip(b_vals.iter()).map(|(x, y)| x * y).sum();
-            let result_dim = a_dim.mul(&b_dim);
+            let Some(result_dim) = a_dim.checked_mul(&b_dim) else {
+                return Value::Undef;
+            };
             if result_dim == DimensionVector::DIMENSIONLESS {
                 sanitize_value(Value::Real(sum))
             } else {

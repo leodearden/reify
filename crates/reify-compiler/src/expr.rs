@@ -237,6 +237,31 @@ fn poison_dimension_overflow(
     )
 }
 
+/// Emit the `DimensionExponentOverflow` diagnostic for a math builtin call
+/// whose result dimension has an exponent that does not fit `Rational`,
+/// naming the builtin and its argument types, labeled on the call node, via
+/// [`make_poison_type`], poisoning to `Type::Error`.
+fn poison_builtin_dimension_overflow(
+    diagnostics: &mut Vec<Diagnostic>,
+    name: &str,
+    args: &[CompiledExpr],
+    span: reify_core::SourceSpan,
+) -> Type {
+    let arg_types = args
+        .iter()
+        .map(|arg| arg.result_type.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    make_poison_type(
+        diagnostics,
+        Diagnostic::error(format!(
+            "the result dimension of `{name}({arg_types})` has an exponent out of range"
+        ))
+        .with_code(DiagnosticCode::DimensionExponentOverflow)
+        .with_label(DiagnosticLabel::new(span, "result dimension out of range")),
+    )
+}
+
 /// Return a `CompiledExpr` poison literal for **consumer-propagation** sites.
 ///
 /// Unlike [`make_poison_literal`], this helper takes no diagnostic argument and
@@ -3913,8 +3938,9 @@ fn compile_expr_guarded_with_expected_inner(
                         // from `Literal(Value::Int)` — since `Type::List` carries
                         // no length; for operations it computes the §3 DIMENSIONAL
                         // return type from the args' quantity dimensions via the
-                        // `DimensionVector` algebra (e.g. sqrt=Q.root(2),
-                        // dot=Q1·Q2, determinant=Q^N, inverse=Q⁻¹).
+                        // `DimensionVector` algebra (e.g. sqrt=Q^(1/2),
+                        // dot=Q1·Q2, determinant=Q^N, inverse=Q⁻¹); a result
+                        // exponent outside `Rational` is reported on the call.
                         // Setting `vec(...)` → `Vector{n,..}`,
                         // matrix/diag/identity → `Tensor{rank:2,n,..}`, and the
                         // operations → their Scalar/Vector/Tensor/List/Complex
@@ -3934,7 +3960,15 @@ fn compile_expr_guarded_with_expected_inner(
                         // NOTE: `determinant(AffineMap)` → Real is served by the
                         // earlier `affine_map_algebra_result_type` arm above, so
                         // only Tensor/Matrix determinant args reach here.
-                        math_fn_result_type(name, &compiled_args)
+                        match math_fn_result_type(name, &compiled_args) {
+                            Ok(t) => t,
+                            Err(ResultDimensionOverflow) => poison_builtin_dimension_overflow(
+                                diagnostics,
+                                name,
+                                &compiled_args,
+                                expr.span,
+                            ),
+                        }
                     } else if is_joint_typed_fn(name) {
                         // §13 mechanism/joint constructor family (mechanism β,
                         // task 4311). Set the cell type up-front to the nominal

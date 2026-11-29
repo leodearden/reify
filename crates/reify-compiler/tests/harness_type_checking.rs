@@ -59,6 +59,8 @@ mod builtin_arg_signature_tests;
 mod chained_comparison_tests;
 #[path = "harness_type_checking/comparison_operand_guard_tests.rs"]
 mod comparison_operand_guard_tests;
+#[path = "harness_type_checking/dimension_overflow_compile_tests.rs"]
+mod dimension_overflow_compile_tests;
 #[path = "harness_type_checking/direction_operator_table_tests.rs"]
 mod direction_operator_table_tests;
 #[path = "harness_type_checking/expr_error_sentinel_tests.rs"]
@@ -73,8 +75,6 @@ mod frame_at_direction_slot_tests;
 mod implies_type_check_tests;
 #[path = "harness_type_checking/joint_flexure_direction_slot_tests.rs"]
 mod joint_flexure_direction_slot_tests;
-#[path = "harness_type_checking/mul_div_dimension_overflow_compile_tests.rs"]
-mod mul_div_dimension_overflow_compile_tests;
 #[path = "harness_type_checking/mul_div_operand_guard_tests.rs"]
 mod mul_div_operand_guard_tests;
 #[path = "harness_type_checking/mul_div_static_runtime_parity.rs"]
