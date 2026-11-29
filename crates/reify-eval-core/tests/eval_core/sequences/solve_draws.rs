@@ -22,6 +22,18 @@
 //! unknown: while it reads false, the constraint reading `z` reads absent,
 //! independent of the unknown, so toggling it on makes `z`, a member of
 //! what the trials rested on, come to depend on the unknown.
+//!
+//! Beside the group, with solve on, every case declares a pair of sibling
+//! instances under a root of their own: two scopes over one members source
+//! holding a solve whose one constraint reads a passed argument, each
+//! scope binding it to another constant, so that their solves answer
+//! otherwise. Every unbudgeted evaluation demands one instance's solve, the
+//! other's than the last, so each is demanded in a request of its own, one
+//! after the other on one core: a stored solve of one instance is looked up
+//! at the other, which is wrong to find unless the instance's declaration
+//! on its path is a member of what its trials rested on (contract 6). The
+//! pair draws from a stream of its own, so the group's draws stay as they
+//! were.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,13 +41,34 @@ use reify_eval_core::{Space, Step, StepKey};
 
 use super::design::{
     Bind, Decl, Inputs, Key, ModelPath, Part, Val, call, calls_value, cell, collection, constant,
-    declaration, declarer, flag, guard, index, input, int, members, named, passed, problem, scope,
-    site, solve, solved_flag, solved_int, step,
+    declaration, declarer, flag, guard, index, input, int, members, named, passed, path, problem,
+    root, scope, site, solve, solved_flag, solved_int, step,
 };
 use super::rng::XorShift64Star;
 
 /// What the solve stream's seed is the case seed mixed with.
 const SOLVE_STREAM: u64 = 0x5017_E5EE_D5EE_D501;
+
+/// What the sibling instances' stream's seed is the case seed mixed with.
+const INSTANCES_STREAM: u64 = 0x1257_A2CE_5EED_1257;
+
+/// The root the sibling instances are declared under, apart from the
+/// generator's roots.
+const INSTANCES_ROOT: &str = "instances";
+
+/// The members input of the instances' root: the two instances.
+const INSTANCES_AT_ROOT: &str = "instances.root";
+
+/// The one members source both instances are scopes over.
+const INSTANCES_MEMBERS: &str = "instances.members";
+
+/// The problem of the instances' solve.
+const INSTANCES_PROBLEM: &str = "instances.problem";
+
+/// Whether `root` is the root the sibling instances are declared under.
+pub fn is_instances_root(root: &str) -> bool {
+    root == INSTANCES_ROOT
+}
 
 /// The space of the step a solve group is at, apart from the ordinals of a
 /// level's other members.
@@ -65,6 +98,16 @@ pub struct SolveDraws {
     condition: Option<String>,
     /// The path of the group's scope, once drawn.
     scope: Option<ModelPath>,
+    instances: SiblingInstances,
+}
+
+/// The sibling instances, drawn from a stream of their own.
+struct SiblingInstances {
+    rng: XorShift64Star,
+    /// Each instance's solve, once drawn.
+    solves: Vec<ModelPath>,
+    /// Which of them is demanded next.
+    next: usize,
 }
 
 impl SolveDraws {
@@ -81,7 +124,67 @@ impl SolveDraws {
             offset: None,
             condition: None,
             scope: None,
+            instances: SiblingInstances {
+                rng: XorShift64Star::new(seed ^ INSTANCES_STREAM),
+                solves: Vec::new(),
+                next: 0,
+            },
         }
+    }
+
+    /// The sibling instances: pushes to `needed` their root, its two
+    /// scopes over one members source, each binding "argument" to another
+    /// constant, and that source, holding a solve of the int unknown n
+    /// whose one constraint is the cell k: n, the passed argument and -10.
+    /// Its candidates are 10 less each argument, the larger argument's
+    /// first, so the instances' solves answer 10 less their own arguments,
+    /// which differ, in at most two trials.
+    pub fn sibling_instances(&mut self, needed: &mut Vec<(Key, Val)>) {
+        let route = &mut self.instances;
+        let first = route.rng.below(4) as i64;
+        let second = first + 1 + route.rng.below(3) as i64;
+        let names = [step("a1"), step("a2")];
+        let instances = names.iter().zip([first, second]).map(|(name, argument)| {
+            let mut instance = scope(INSTANCES_MEMBERS);
+            let bound = constant(int(argument));
+            instance.bindings.insert(String::from("argument"), bound);
+            (name.clone(), instance)
+        });
+        let (solved, n, k) = (step("solve"), step("n"), step("k"));
+        let read = |step: &Step| declarer([step.clone()]);
+        let held = members([
+            (
+                solved.clone(),
+                solve(input(INSTANCES_PROBLEM), [read(&n)], [read(&k)]),
+            ),
+            (n.clone(), solved_int(read(&solved), 0)),
+            (
+                k,
+                cell([read(&n), passed("argument", []), constant(int(-10))]),
+            ),
+        ]);
+        let candidates = [second, first].map(|argument| vec![Part::Int(10 - argument)]);
+        needed.extend([
+            (root(INSTANCES_ROOT), declaration(scope(INSTANCES_AT_ROOT))),
+            (named(INSTANCES_AT_ROOT), members(instances)),
+            (named(INSTANCES_MEMBERS), held),
+            (named(INSTANCES_PROBLEM), problem(candidates, 1)),
+        ]);
+        let owned = [INSTANCES_AT_ROOT, INSTANCES_MEMBERS, INSTANCES_PROBLEM];
+        self.inputs.extend(owned.map(String::from));
+        let at = path(INSTANCES_ROOT, []);
+        let solves = names.map(|name| at.child(name).child(solved.clone()));
+        route.solves = solves.to_vec();
+        route.next = route.rng.below(2);
+    }
+
+    /// Once the instances are drawn, the solve of the one the last call
+    /// did not name.
+    pub fn instance_demand(&mut self) -> Option<ModelPath> {
+        let route = &mut self.instances;
+        let solve = route.solves.get(route.next)?.clone();
+        route.next = 1 - route.next;
+        Some(solve)
     }
 
     /// Whether the case's group is drawn.

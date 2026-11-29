@@ -22,7 +22,11 @@
 //! may change a problem or an input the group holds for what a stored
 //! solve's trials rested on. The solve reads the group's other nodes only
 //! through its view, where its unknowns are supposed, so the group forms
-//! no ring of waits: the one exception to the ordinal rule. A feature that
+//! no ring of waits: the one exception to the ordinal rule. Every case
+//! with solve on also declares, under a root of their own, two sibling
+//! instances over one members source whose solves answer otherwise, and
+//! every unbudgeted evaluation demands one instance's solve, the other's
+//! than the last. A feature that
 //! is off draws nothing from the rng, so a later leaf's feature leaves this
 //! feature set's stream unchanged; the solve feature draws only from a
 //! stream of its own and names its inputs apart, so with it on the other
@@ -41,7 +45,7 @@ use super::design::{
     measure, members, named, passed, path, picker, root, scope, shape, site, step, when,
 };
 use super::rng::XorShift64Star;
-use super::solve_draws::{SolveDraws, is_group_step};
+use super::solve_draws::{SolveDraws, is_group_step, is_instances_root};
 
 /// The seeds the gate runs, each for `GATE_EVENTS` host events.
 pub const GATE_SEEDS: RangeInclusive<u64> = 1..=64;
@@ -267,6 +271,9 @@ impl Generator {
             let decl = self.root_decl(&name, &mut needed);
             needed.push((root(&name), declaration(decl)));
             self.roots.push(name);
+        }
+        if self.features.solve {
+            self.solve.sibling_instances(&mut needed);
         }
         self.paths.push(path("nowhere", []));
         if self.features.limits {
@@ -735,12 +742,20 @@ impl Generator {
                         let from = self.snapshot(snapshots.len());
                         self.edit(from, &snapshots[from])
                     }
-                    2 | 3 => HostEvent::Evaluate {
-                        on: self.snapshot(snapshots.len()),
-                        paths: self.demand(),
-                        budget: self.budget(),
-                        then: *self.rng.choose(&[Then::Leave, Then::End]),
-                    },
+                    2 | 3 => {
+                        let on = self.snapshot(snapshots.len());
+                        let mut paths = self.demand();
+                        let budget = self.budget();
+                        if budget.is_none() {
+                            paths.extend(self.solve.instance_demand());
+                        }
+                        HostEvent::Evaluate {
+                            on,
+                            paths,
+                            budget,
+                            then: *self.rng.choose(&[Then::Leave, Then::End]),
+                        }
+                    }
                     _ => {
                         let on = self.snapshot(snapshots.len());
                         if events.len() + 1 < count {
@@ -971,7 +986,7 @@ mod tests {
     use super::super::trials_rested_on::at_sibling_instances;
     use super::{
         BLOCKED_PAIR_ZERO, Features, GATE_EVENTS, GATE_SEEDS, gate_case, gate_cases, generate,
-        is_group_step,
+        is_group_step, is_instances_root,
     };
 
     /// Every input value a case sets, initially or by an edit.
@@ -1143,17 +1158,9 @@ mod tests {
         }
     }
 
-    /// The names of the inputs the solve groups of `case` reach, through
-    /// their bindings and the values of the inputs those name: the inputs
-    /// the solve feature drew.
-    fn solve_inputs(case: &Case) -> BTreeSet<String> {
-        let mut named: BTreeMap<&str, Vec<&Val>> = BTreeMap::new();
-        for (key, value) in values(case) {
-            if let Key::Named(name) = key {
-                named.entry(name).or_default().push(value);
-            }
-        }
-        let mut unvisited: Vec<&Decl> = values(case)
+    /// The solve group each members value of `case` holds.
+    fn groups(case: &Case) -> Vec<&Decl> {
+        values(case)
             .into_iter()
             .flat_map(|(_, value)| match value {
                 Val::Members(members) => members
@@ -1163,7 +1170,25 @@ mod tests {
                     .collect(),
                 _ => Vec::new(),
             })
-            .collect();
+            .collect()
+    }
+
+    /// The names of the inputs the solve groups of `case` and the root of
+    /// its sibling instances reach, through their bindings and the values
+    /// of the inputs those name: the inputs the solve feature drew.
+    fn solve_inputs(case: &Case) -> BTreeSet<String> {
+        let mut named: BTreeMap<&str, Vec<&Val>> = BTreeMap::new();
+        for (key, value) in values(case) {
+            if let Key::Named(name) = key {
+                named.entry(name).or_default().push(value);
+            }
+        }
+        let mut unvisited = groups(case);
+        for (key, value) in values(case) {
+            if matches!(key, Key::Root(name) if is_instances_root(name)) {
+                unvisited.extend(within(value));
+            }
+        }
         let mut reached = BTreeSet::new();
         while let Some(decl) = unvisited.pop() {
             for bind in decl.bindings.values() {
@@ -1181,12 +1206,17 @@ mod tests {
     }
 
     /// `case` with what the solve feature drew taken out: each solve group,
-    /// a member at its own step of a members value; the inputs the groups
-    /// reach, and every change to one; and each demanded path at or below
-    /// a group.
+    /// a member at its own step of a members value; the root of the
+    /// sibling instances; the inputs the groups and that root reach, and
+    /// every change to one; and each demanded path at or below a group or
+    /// that root.
     fn without_solve(case: &Case) -> Case {
         let drawn = solve_inputs(case);
-        let kept = |key: &Key| !matches!(key, Key::Named(name) if drawn.contains(name));
+        let kept = |key: &Key| match key {
+            Key::Named(name) => !drawn.contains(name),
+            Key::Root(name) => !is_instances_root(name),
+            Key::Limit(_) => true,
+        };
         let strip = |value: &Val| match value {
             Val::Members(members) => {
                 let outside = members.iter().filter(|(at, _)| !is_group_step(at));
@@ -1196,7 +1226,9 @@ mod tests {
             other => other.clone(),
         };
         let outside = |paths: &[ModelPath]| -> Vec<ModelPath> {
-            let outside = |path: &&ModelPath| !path.steps.iter().any(is_group_step);
+            let outside = |path: &&ModelPath| {
+                !is_instances_root(&path.root) && !path.steps.iter().any(is_group_step)
+            };
             paths.iter().filter(outside).cloned().collect()
         };
         let inputs = case
@@ -1257,7 +1289,7 @@ mod tests {
         let mut with_a_group = 0;
         for seed in GATE_SEEDS {
             let case = generate(seed, Features::every(), GATE_EVENTS);
-            with_a_group += usize::from(!solve_inputs(&case).is_empty());
+            with_a_group += usize::from(!groups(&case).is_empty());
             assert_eq!(
                 without_solve(&case),
                 generate(seed, solve_off, GATE_EVENTS),
