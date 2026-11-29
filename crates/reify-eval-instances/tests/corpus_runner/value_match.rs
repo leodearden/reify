@@ -1,6 +1,147 @@
 //! Whether an evaluator's value meets a row's expected value, in the
 //! catalogue's notation (docs/prds/instances-on-the-core.md section 15 item
 //! 3, decided by the first comparing leaf, ε₂ #10645).
+//!
+//! A number with a unit resolves through the built-in unit table to SI;
+//! dimensions compare exactly and SI magnitudes within a relative
+//! tolerance. A unit the table lacks is a mismatch, never a skip.
+
+use reify_core::DimensionVector;
+use reify_core::units::unit_symbol_to_si;
+use reify_ir::Value;
+
+use crate::expected_value::ExpectedValue;
+
+/// The relative tolerance on SI magnitudes: the corpus's values are products
+/// and quotients of a few decimal literals, whose float error is ~1e-16.
+const RELATIVE_TOLERANCE: f64 = 1e-9;
+/// The tolerance when the expected magnitude is zero.
+const ABSOLUTE_TOLERANCE: f64 = 1e-12;
+
+/// How `answered` misses `expected`, as text naming both; none where it
+/// meets it.
+pub fn value_mismatch(expected: &ExpectedValue, answered: &Value) -> Option<String> {
+    let why = why_missed(expected, answered)?;
+    Some(format!(
+        "expected {}, answered {answered:?}: {why}",
+        notation(expected)
+    ))
+}
+
+fn why_missed(expected: &ExpectedValue, answered: &Value) -> Option<String> {
+    match expected {
+        ExpectedValue::Undefined => {
+            (!matches!(answered, Value::Undef)).then(|| "the answer is defined".to_string())
+        }
+        ExpectedValue::Bool(want) => match answered {
+            Value::Bool(got) if got == want => None,
+            _ => Some("not that bool".to_string()),
+        },
+        ExpectedValue::Number { magnitude, unit } => {
+            number_missed(*magnitude, unit.as_deref(), answered)
+        }
+        ExpectedValue::List(items) => list_missed(items, answered),
+        ExpectedValue::Structure { .. } => {
+            Some("structure values are not compared until as-value (#10650)".to_string())
+        }
+    }
+}
+
+fn number_missed(magnitude: f64, unit: Option<&str>, answered: &Value) -> Option<String> {
+    let (si_value, dimension) = match unit {
+        None => (magnitude, DimensionVector::DIMENSIONLESS),
+        Some(unit) => match in_si(unit) {
+            Some((factor, dimension)) => (magnitude * factor, dimension),
+            None => {
+                return Some(format!(
+                    "the unit `{unit}` is not in the built-in unit table"
+                ));
+            }
+        },
+    };
+    let (got, got_dimension) = match answered {
+        Value::Scalar {
+            si_value,
+            dimension,
+        } => (*si_value, *dimension),
+        Value::Int(got) if unit.is_none() => (*got as f64, DimensionVector::DIMENSIONLESS),
+        Value::Real(got) if unit.is_none() => (*got, DimensionVector::DIMENSIONLESS),
+        _ => return Some("the answer is not a number of that kind".to_string()),
+    };
+    if got_dimension != dimension {
+        return Some(format!(
+            "the dimension differs: expected {dimension}, answered {got_dimension}"
+        ));
+    }
+    (!close(si_value, got))
+        .then(|| format!("the SI magnitude differs: expected {si_value}, answered {got}"))
+}
+
+/// The SI factor and dimension of `name` or `name^power`.
+fn in_si(unit: &str) -> Option<(f64, DimensionVector)> {
+    let (name, power) = match unit.split_once('^') {
+        Some((name, power)) => (name, power.parse::<i8>().ok()?),
+        None => (unit, 1),
+    };
+    let (factor, dimension) = unit_symbol_to_si(name)?;
+    Some((factor.powi(i32::from(power)), dimension.pow(power)))
+}
+
+fn close(expected: f64, got: f64) -> bool {
+    let difference = (expected - got).abs();
+    if expected == 0.0 {
+        difference <= ABSOLUTE_TOLERANCE
+    } else {
+        difference <= RELATIVE_TOLERANCE * expected.abs()
+    }
+}
+
+fn list_missed(items: &[ExpectedValue], answered: &Value) -> Option<String> {
+    let Value::List(got) = answered else {
+        return Some("the answer is not a list".to_string());
+    };
+    if got.len() != items.len() {
+        return Some(format!(
+            "expected {} elements, answered {}",
+            items.len(),
+            got.len()
+        ));
+    }
+    items
+        .iter()
+        .zip(got)
+        .enumerate()
+        .find_map(|(index, (item, got))| {
+            why_missed(item, got).map(|why| format!("element {index}: {why}"))
+        })
+}
+
+/// `expected` in the catalogue's notation.
+fn notation(expected: &ExpectedValue) -> String {
+    match expected {
+        ExpectedValue::Undefined => "undefined".to_string(),
+        ExpectedValue::Bool(value) => value.to_string(),
+        ExpectedValue::Number {
+            magnitude,
+            unit: Some(unit),
+        } => format!("{magnitude} {unit}"),
+        ExpectedValue::Number {
+            magnitude,
+            unit: None,
+        } => magnitude.to_string(),
+        ExpectedValue::List(items) => {
+            let items: Vec<String> = items.iter().map(notation).collect();
+            format!("[{}]", items.join(", "))
+        }
+        ExpectedValue::Structure { type_name, fields } => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(name, value)| format!("{name}: {}", notation(value)))
+                .collect();
+            format!("{type_name}{{{}}}", fields.join(", "))
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
