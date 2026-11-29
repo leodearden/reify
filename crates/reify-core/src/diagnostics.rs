@@ -2232,8 +2232,9 @@ pub enum DiagnosticCode {
     /// purely additive.
     ShellNoBodySdf,
     /// Origin: `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs`
-    /// (`phase_diagnostics::medial` / `phase_diagnostics::mid_surface`, through
-    /// their shared grid mapping), reached from `shell_extract_compute_fn`.
+    /// (the catch-all arm of `phase_diagnostics::medial` and the
+    /// `GridValidation(_)` arm of `phase_diagnostics::mid_surface`, each via
+    /// `phase_error`), reached from `shell_extract_compute_fn`.
     ///
     /// Emitted as `Severity::Error` when the body SDF is present but is not a
     /// usable Regular3D voxel grid: any `GridValidationError` other than
@@ -2268,7 +2269,11 @@ pub enum DiagnosticCode {
     /// - `SegmentationError::MeshLengthMismatch`;
     /// - any `ShellExtractionResultError`.
     ///
-    /// This is a reify defect, not an input fault. `ShellMedialMaskOob` and
+    /// This is a reify defect, not an input fault, for every SDF whose
+    /// `axis_grids` coordinates are all finite. Grid validation does not check
+    /// that finiteness, so a caller SDF with a non-finite coordinate (and
+    /// valid spacing and bounds) can reach the mesher as
+    /// `MesherError::NonFiniteVertex` and land here. `ShellMedialMaskOob` and
     /// `ShellPruneFailed` keep their own arms.
     ///
     /// Canonical message forms:

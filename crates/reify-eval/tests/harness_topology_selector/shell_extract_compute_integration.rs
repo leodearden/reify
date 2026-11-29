@@ -513,9 +513,13 @@ fn shell_extract_double_registration_panics_naming_target() {
 //   ShellTooThick           — shell_too_thick_at_shell_annotation_errors.rs (e2e)
 //                             and shell_too_thick_at_auto_falls_back.rs (e2e)
 //
-// The remaining arms cannot be reached from the seam: the medial mask and the
-// grid both derive from the same SDF, the trampoline fixes MesherOptions, and
-// the meshes handed between phases are consistent by construction. They are
+// The remaining arms are not driven through the seam here: the medial mask and
+// the grid both derive from the same SDF, the trampoline fixes MesherOptions,
+// and the meshes handed between phases are consistent for an SDF whose
+// axis_grids coordinates are all finite. One exception reaches the seam: grid
+// validation does not check that finiteness, so a non-finite axis_grids
+// coordinate can surface as MesherError::NonFiniteVertex, coded
+// ShellPipelineInvariantViolated. The arms are
 // MidSurfaceError::MaskVoxelOutOfBounds (ShellMedialMaskOob), MaskGridMismatch,
 // every MesherError (ShellMeshQuality and the pipeline-invariant arms),
 // SegmentationError::MeshLengthMismatch and the ShellExtractionResult length
