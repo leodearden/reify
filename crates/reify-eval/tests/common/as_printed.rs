@@ -2,8 +2,9 @@
 
 //! Shared FDM as-printed fixture builders for `reify-eval` integration tests.
 
-use reify_core::{DimensionVector, Type};
-use reify_ir::{FieldSourceKind, Mesh, PersistentMap, StructureInstanceData, Value};
+use reify_core::{DiagnosticCode, DimensionVector, Severity};
+use reify_eval::ComputeOutcome;
+use reify_ir::{Mesh, PersistentMap, StructureInstanceData, Value};
 
 // 40×40×10 mm box (SI metres); Z is the build axis.
 pub const BOX_MIN: [f64; 3] = [0.0, 0.0, 0.0];
@@ -46,34 +47,35 @@ pub fn vec3_dimensionless(v: [f64; 3]) -> Value {
     Value::Vector(vec![Value::Real(v[0]), Value::Real(v[1]), Value::Real(v[2])])
 }
 
-/// Assert `result` is a well-typed, honestly-degraded `AsPrintedZones` field:
-/// codomain `AnisotropicMaterial`, source `AsPrintedZones`, and an `Undef`
-/// lambda (so every `sample_field_at` falls through to `Undef`) — never a panic
-/// and never a malformed field.
-pub fn assert_degraded_field(result: &Value) {
-    match result {
-        Value::Field {
-            codomain_type,
-            source,
-            lambda,
-            ..
-        } => {
-            assert!(
-                matches!(source, FieldSourceKind::AsPrintedZones),
-                "degraded field is still well-typed AsPrintedZones, got {source:?}"
-            );
-            assert_eq!(
-                *codomain_type,
-                Type::StructureRef("AnisotropicMaterial".to_string()),
-                "degraded field codomain must be AnisotropicMaterial"
-            );
-            assert!(
-                matches!(lambda.as_ref(), Value::Undef),
-                "degrade must yield an Undef lambda, got {lambda:?}"
-            );
-        }
-        other => panic!("expected Value::Field even on degrade, got {other:?}"),
-    }
+/// `outcome` is `Failed` with exactly one diagnostic: an Error carrying
+/// `code` whose message names `path`.
+pub fn assert_coded_failure(outcome: &ComputeOutcome, code: DiagnosticCode, path: &str) {
+    let ComputeOutcome::Failed { diagnostics, .. } = outcome else {
+        panic!("expected Failed with one {code:?} naming {path}, got {outcome:?}");
+    };
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected exactly one diagnostic naming {path}, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.severity, Severity::Error, "{diagnostic:?}");
+    assert_eq!(diagnostic.code, Some(code), "{diagnostic:?}");
+    assert!(
+        diagnostic.message.contains(path),
+        "the message must name {path}: {:?}",
+        diagnostic.message
+    );
+}
+
+/// `outcome` is `Failed` quietly: no diagnostic and no structured detail.
+pub fn assert_quiet_failure(outcome: &ComputeOutcome) {
+    let ComputeOutcome::Failed {
+        diagnostics,
+        structured_detail,
+    } = outcome
+    else {
+        panic!("expected a quiet Failed, got {outcome:?}");
+    };
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(structured_detail.is_empty(), "{structured_detail:?}");
 }
 
 /// A box surface mesh covering `[BOX_MIN, BOX_MAX]`. Only the vertex extent
@@ -152,8 +154,7 @@ pub fn fdm_process() -> Value {
     structure(
         "FDMProcess",
         vec![
-            // A DIRECTION, so dimensionless (task 5848). `unit3` normalises it
-            // anyway, so this reads identically to the former [0, 0, 0.001].
+            // A DIRECTION, so dimensionless (task 5848).
             ("build_direction", vec3_dimensionless([0.0, 0.0, 1.0])),
             ("layer_height", length(0.0002)),
             ("walls", Value::Int(3)),

@@ -427,17 +427,6 @@ pub(crate) fn sampled_error_indicator_field(sf: SampledField) -> Value {
     }
 }
 
-// ── Rejected-input outcome ──────────────────────────────────────────────────
-
-/// The `Failed` outcome of a trampoline whose input gate rejected an argument:
-/// exactly that one `error`, no structured detail.
-pub(crate) fn rejected_input_outcome(error: reify_core::Diagnostic) -> crate::ComputeOutcome {
-    crate::ComputeOutcome::Failed {
-        diagnostics: vec![error],
-        structured_detail: vec![],
-    }
-}
-
 // ── Registry-free StructureInstance helpers ─────────────────────────────────
 
 /// A registry-free `Value::StructureInstance` of `type_name` carrying `fields`.
@@ -449,14 +438,6 @@ fn structure(type_name: &str, fields: Vec<(&str, Value)>) -> Value {
     Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
         type_name, fields,
     )))
-}
-
-/// The instance data of a `Value::StructureInstance`; `None` for any other value.
-fn struct_data(v: &Value) -> Option<&StructureInstanceData> {
-    match v {
-        Value::StructureInstance(d) => Some(d),
-        _ => None,
-    }
 }
 
 // ── Scalar / point / list builders (form-find result encoding) ──────────────

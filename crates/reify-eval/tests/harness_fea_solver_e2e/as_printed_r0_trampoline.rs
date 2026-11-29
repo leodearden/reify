@@ -24,8 +24,8 @@
 use std::sync::Arc;
 
 use crate::common::as_printed::{
-    as_printed_options, assert_degraded_field, box_mesh, fdm_process, length, r0_toolpath_gcode,
-    structure, vec3_dimensionless, with_field,
+    as_printed_options, assert_coded_failure, assert_quiet_failure, box_mesh, fdm_process, length,
+    r0_toolpath_gcode, structure, vec3_dimensionless, with_field,
 };
 use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId, Severity, Type};
 use reify_eval::compute_targets::as_printed_material::as_printed_material_r_fast_trampoline;
@@ -48,25 +48,39 @@ fn body_handle() -> RealizationReadHandle {
 
 /// Run the R0 trampoline on arbitrary `value_inputs` (no realization handles —
 /// the R0 rung derives its field domain from the toolpath, not a body mesh).
-fn run_r0_inputs(value_inputs: &[Value]) -> Value {
-    let outcome = as_printed_material_r0_trampoline(
+fn run_r0_inputs(value_inputs: &[Value]) -> ComputeOutcome {
+    as_printed_material_r0_trampoline(
         value_inputs,
         &[],
         &Value::Undef,
         None,
         &CancellationHandle::new(),
-    );
-    match outcome {
+    )
+}
+
+/// Run the R0 trampoline on `gcode` + default process/options.
+fn run_r0_outcome(gcode: &str) -> ComputeOutcome {
+    run_r0_inputs(&[
+        Value::String(gcode.to_string()),
+        fdm_process(),
+        as_printed_options(),
+    ])
+}
+
+/// The result of a `Completed` R0 run on `gcode` + default process/options.
+fn run_r0(gcode: &str) -> Value {
+    match run_r0_outcome(gcode) {
         ComputeOutcome::Completed { result, .. } => result,
         other => panic!("expected ComputeOutcome::Completed, got {other:?}"),
     }
 }
 
-/// Run the R0 trampoline on the multi-role gcode + default process/options.
-fn run_r0(gcode: &str) -> Value {
+/// The R0 run on the multi-role gcode with `process` in place of the
+/// default.
+fn run_r0_process(process: Value) -> ComputeOutcome {
     run_r0_inputs(&[
-        Value::String(gcode.to_string()),
-        fdm_process(),
+        Value::String(r0_toolpath_gcode().to_string()),
+        process,
         as_printed_options(),
     ])
 }
@@ -312,77 +326,139 @@ fn r0_trampoline_types_the_zone_param_lengths() {
     }
 }
 
+/// υ #9293: a `;WIDTH:` directive with a non-numeric value is a hard toolpath
+/// parse error, a coded `Failed` naming the `gcode` input; never a panic and no
+/// longer a degraded field.
 #[test]
-fn r0_trampoline_degrades_to_undef_lambda_on_malformed_gcode() {
-    // A `;WIDTH:` directive with a non-numeric value is a hard toolpath parse
-    // error → the trampoline must degrade honestly to an Undef-lambda field
-    // (every sample falls through to Undef), never panic.
-    assert_degraded_field(&run_r0(";WIDTH:notanumber\n"));
+fn r0_trampoline_fails_naming_gcode_on_malformed_gcode() {
+    assert_coded_failure(
+        &run_r0_outcome(";WIDTH:notanumber\n"),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
 }
 
-/// task 6940: every bead width parses to +inf, so the wall `mean_width_m` and
-/// hence `line_width` are non-finite and no zone classification is meaningful
-/// — the field degrades. Spelled `inf`, not `NaN`: the parser's width-change
-/// test `(new - w).abs() > POS_EPS` is false for NaN, so a `;WIDTH:NaN`
-/// directive is silently dropped and the width never becomes non-finite.
+/// task 6940 → υ #9293: every bead width parses to +inf, so no zone's mean
+/// bead width, the `line_width` included, is finite and no zone
+/// classification is meaningful: a coded `Failed` naming `gcode`. Spelled
+/// `inf`, not `NaN`: the parser's width-change test `(new - w).abs() > POS_EPS`
+/// is false for NaN, so a `;WIDTH:NaN` directive is silently dropped and the
+/// width never becomes non-finite.
 #[test]
-fn r0_trampoline_degrades_on_a_non_finite_bead_width() {
+fn r0_trampoline_fails_naming_gcode_on_a_non_finite_bead_width() {
     let gcode = r0_toolpath_gcode().replace(";WIDTH:0.45", ";WIDTH:inf");
-    assert_degraded_field(&run_r0(&gcode));
+    assert_coded_failure(
+        &run_r0_outcome(&gcode),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
 }
 
-/// task 6940: a non-finite `layer_height` has no meaningful skin band, so the
-/// field degrades rather than carrying it into the zone params.
+/// υ #9293: finite bead widths whose total overflows leave the wall zone's
+/// mean bead width, the `line_width`, non-finite: a coded `Failed` naming
+/// `gcode`.
 #[test]
-fn r0_trampoline_degrades_on_a_non_finite_layer_height() {
-    assert_degraded_field(&run_r0_inputs(&[
-        Value::String(r0_toolpath_gcode().to_string()),
-        with_field(fdm_process(), "layer_height", length(f64::NAN)),
+fn r0_trampoline_fails_naming_gcode_on_bead_widths_with_no_finite_total() {
+    let gcode = r0_toolpath_gcode().replace(";WIDTH:0.45", ";WIDTH:1e308");
+    assert_coded_failure(
+        &run_r0_outcome(&gcode),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// υ #9293: a defined `gcode` that is not a `String` is a coded `Failed`
+/// naming `gcode`.
+#[test]
+fn r0_trampoline_fails_naming_gcode_on_a_non_string_gcode() {
+    assert_coded_failure(
+        &run_r0_inputs(&[Value::Int(1), fdm_process(), as_printed_options()]),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// υ #9293: a toolpath that lays no bead defines no field domain: a coded
+/// `Failed` naming `gcode`.
+#[test]
+fn r0_trampoline_fails_naming_gcode_on_a_beadless_toolpath() {
+    assert_coded_failure(
+        &run_r0_outcome("M83\n"),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// υ #9293: an unresolved `gcode` fails quietly.
+#[test]
+fn r0_trampoline_fails_quietly_on_an_undef_gcode() {
+    assert_quiet_failure(&run_r0_inputs(&[
+        Value::Undef,
+        fdm_process(),
         as_printed_options(),
     ]));
 }
 
-/// task 6940: a non-finite `build_direction` component names no build axis, so
-/// the field degrades rather than silently classifying against +Z.
+/// task 6940 → υ #9293: a non-finite `layer_height` has no meaningful skin
+/// band: a coded `Failed` naming the field.
 #[test]
-fn r0_trampoline_degrades_on_a_non_finite_build_direction() {
-    assert_degraded_field(&run_r0_inputs(&[
-        Value::String(r0_toolpath_gcode().to_string()),
-        with_field(
+fn r0_trampoline_fails_on_a_non_finite_layer_height() {
+    assert_coded_failure(
+        &run_r0_process(with_field(fdm_process(), "layer_height", length(f64::NAN))),
+        DiagnosticCode::ComputeInputMalformed,
+        "FDMProcess.layer_height",
+    );
+}
+
+/// task 6940 → υ #9293: a non-finite `build_direction` component names no
+/// build axis: a coded `Failed` naming the field.
+#[test]
+fn r0_trampoline_fails_on_a_non_finite_build_direction() {
+    assert_coded_failure(
+        &run_r0_process(with_field(
             fdm_process(),
             "build_direction",
             vec3_dimensionless([0.0, 0.0, f64::INFINITY]),
-        ),
-        as_printed_options(),
-    ]));
+        )),
+        DiagnosticCode::ComputeInputMalformed,
+        "FDMProcess.build_direction",
+    );
 }
 
-/// The trampoline marshals an arbitrary value graph, so the second input may not
-/// be an `FDMProcess` `StructureInstance` at all. A non-struct second input must
-/// degrade honestly (the `struct_data(..)?` bail in `build_r0_field`), never
-/// panic — even though the gcode itself parses cleanly.
+/// υ #9293: `infill_density` is a volume fraction in (0, 1]. A value outside
+/// it is a coded `Failed` naming the field; a NaN one never reaches the R0
+/// laws' domain assertion.
 #[test]
-fn r0_trampoline_degrades_when_fdm_process_not_a_struct() {
-    assert_degraded_field(&run_r0_inputs(&[
-        Value::String(r0_toolpath_gcode().to_string()),
-        Value::Undef, // not an FDMProcess StructureInstance
-        as_printed_options(),
-    ]));
+fn r0_trampoline_fails_on_an_infill_density_outside_zero_to_one() {
+    for outside in [f64::NAN, 0.0, 1.5] {
+        assert_coded_failure(
+            &run_r0_process(with_field(
+                fdm_process(),
+                "infill_density",
+                Value::Real(outside),
+            )),
+            DiagnosticCode::ComputeInputMalformed,
+            "FDMProcess.infill_density",
+        );
+    }
 }
 
-/// A second input that IS an `FDMProcess` struct but is missing its required
-/// fields (here every field — no `walls` / `layer_height` / `build_direction` /
-/// `infill_density` / `material`) must also degrade honestly: the per-field `?`
-/// reads in `build_r0_field` bail to the Undef-lambda field rather than
-/// panicking or emitting a malformed field.
+/// The trampoline marshals an arbitrary value graph, so the second input may
+/// not be resolved yet: an `Undef` process fails quietly, never panics.
 #[test]
-fn r0_trampoline_degrades_when_fdm_process_missing_fields() {
-    let empty_process = structure("FDMProcess", vec![]);
-    assert_degraded_field(&run_r0_inputs(&[
-        Value::String(r0_toolpath_gcode().to_string()),
-        empty_process,
-        as_printed_options(),
-    ]));
+fn r0_trampoline_fails_quietly_on_an_undef_process() {
+    assert_quiet_failure(&run_r0_process(Value::Undef));
+}
+
+/// An `FDMProcess` struct missing every field fails on the first one the
+/// decoder reads, as a coded `Failed` naming an `FDMProcess.` path.
+#[test]
+fn r0_trampoline_fails_on_an_fdm_process_missing_its_fields() {
+    assert_coded_failure(
+        &run_r0_process(structure("FDMProcess", vec![])),
+        DiagnosticCode::ComputeInputMalformed,
+        "FDMProcess.",
+    );
 }
 
 /// step-11: `register_compute_fns` installs the R0 rung under

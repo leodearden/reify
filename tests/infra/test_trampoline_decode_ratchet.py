@@ -59,11 +59,26 @@ SHELL_EXTRACT_CHILDREN = SHELL_EXTRACT_DIR + "**/*.rs"
 SHELL_EXTRACT_PHASE_DIAGNOSTICS = SHELL_EXTRACT_DIR + "phase_diagnostics.rs"
 STDLIB_INPUTS_CONSUMERS = tuple(
     COMPUTE_TARGETS + name for name in
-    ("elastic_static.rs", "buckling.rs", "as_printed_material.rs", "as_printed_material_r0.rs")
+    ("elastic_static.rs", "buckling.rs", "as_printed_material.rs", "as_printed_material_r0.rs",
+     "fdm_slice.rs")
 ) + (MODAL_OPS,)
 ELASTIC_MATERIAL_PARAMS = ("youngs_modulus", "poisson_ratio")
 FEA_LOAD_PARAMS = ("force", "magnitude", "direction", "face")
 SUPPORT_PARAMS = ("target",)
+FDM_PROCESS_PARAMS = ("build_direction", "layer_height", "walls", "top_bottom_layers",
+                      "infill_density", "infill_pattern", "material")
+AS_PRINTED_OPTIONS_PARAMS = ("line_width", "coupon", "orthotropic")
+FDM_COUPON_OVERRIDE_PARAMS = ("ex", "ey", "ez", "gxy",
+                              "infill_gibson_ashby_c", "infill_gibson_ashby_n")
+# One decoded-param-read row per (structure, param): (slug, params, lowered_by).
+DECODED_PARAM_STRUCTURES = (
+    ("elastic-material", ELASTIC_MATERIAL_PARAMS, "α #8674"),
+    ("fea-loads", FEA_LOAD_PARAMS, "γ #8683"),
+    ("support", SUPPORT_PARAMS, "γ #8683"),
+    ("fdm-process", FDM_PROCESS_PARAMS, "υ #9293"),
+    ("as-printed-options", AS_PRINTED_OPTIONS_PARAMS, "υ #9293"),
+    ("fdm-coupon-override", FDM_COUPON_OVERRIDE_PARAMS, "υ #9293"),
+)
 GEOMETRY_OPS = "crates/reify-eval/src/geometry_ops.rs"
 PARAM_LABEL_ALLOWLIST = {
     "youngs_modulus": (COMPUTE_TARGETS + "membrane_load.rs",
@@ -71,6 +86,10 @@ PARAM_LABEL_ALLOWLIST = {
     "magnitude": (MODAL_OPS,),
     "direction": (GEOMETRY_OPS, MODAL_OPS),
     "face": (GEOMETRY_OPS, "crates/reify-eval/src/topology_attribute_propagation.rs"),
+    "material": (COMPUTE_TARGETS + "elastic_static.rs",
+                 "crates/reify-eval/src/appearance.rs",
+                 "crates/reify-eval/src/dynamics_ops.rs",
+                 "crates/reify-eval/src/engine_build.rs"),
 }
 
 REGISTRY_FREE_LITERAL = re.compile(r"StructureTypeId\(\s*(?:u32::MAX|0)\s*\)")
@@ -129,9 +148,19 @@ def param_literal(param):
     return re.compile('"' + re.escape(param) + '"')
 
 
-def decoded_param_read_row(root, structure_slug, param, lowered_by):
+def decoded_param_row_id(structure_slug, param):
+    return f"decoded-param-read-{structure_slug}-{param.replace('_', '-')}"
+
+
+# (row id, param, lowered_by) for every decoded-param-read row, in table order.
+DECODED_PARAMS = tuple((decoded_param_row_id(slug, param), param, lowered_by)
+                       for slug, params, lowered_by in DECODED_PARAM_STRUCTURES
+                       for param in params)
+
+
+def decoded_param_read_row(root, row_id, param, lowered_by):
     """C1 inv 1: a declared param is read only by its decoder in stdlib_inputs."""
-    return rcr.Row(row_id=f"decoded-param-read-{structure_slug}-{param.replace('_', '-')}",
+    return rcr.Row(row_id=row_id,
                    construct=param_literal(param),
                    view=rcr.View.STARTS_IN_CODE,
                    paths=reify_eval_production(
@@ -140,12 +169,8 @@ def decoded_param_read_row(root, structure_slug, param, lowered_by):
 
 
 def decoded_param_rows(root):
-    return (tuple(decoded_param_read_row(root, "elastic-material", param, "α #8674")
-                  for param in ELASTIC_MATERIAL_PARAMS)
-            + tuple(decoded_param_read_row(root, "fea-loads", param, "γ #8683")
-                    for param in FEA_LOAD_PARAMS)
-            + tuple(decoded_param_read_row(root, "support", param, "γ #8683")
-                    for param in SUPPORT_PARAMS))
+    return tuple(decoded_param_read_row(root, row_id, param, lowered_by)
+                 for row_id, param, lowered_by in DECODED_PARAMS)
 
 
 def rows(root):
@@ -197,7 +222,7 @@ def rows(root):
                 construct=INLINE_FAILED,
                 view=rcr.View.CODE,
                 paths=STDLIB_INPUTS_CONSUMERS,
-                baseline=6, target=6,
+                baseline=8, target=8,
                 lowered_by="hold: non-decode outcomes, S16 trampoline factoring"),
         rcr.Row(row_id="inline-failed-shell-extract",
                 construct=INLINE_FAILED,
@@ -219,15 +244,7 @@ FIXTURE_LINES = {
     "registry-free-gui": "    let id = StructureTypeId(u32::MAX);",
     "registry-meta-by-id": "    let m = registry.meta(data.type_id);",
     "result-type-literal-mass-properties": '    let v = mint_instance("MassProperties", fields);',
-    "decoded-param-read-elastic-material-youngs-modulus":
-        '    let e = data.fields.get("youngs_modulus");',
-    "decoded-param-read-elastic-material-poisson-ratio":
-        '    let nu = data.fields.get("poisson_ratio");',
-    "decoded-param-read-fea-loads-force": '    let f = data.fields.get("force");',
-    "decoded-param-read-fea-loads-magnitude": '    let m = data.fields.get("magnitude");',
-    "decoded-param-read-fea-loads-direction": '    let d = data.fields.get("direction");',
-    "decoded-param-read-fea-loads-face": '    let f = data.fields.get("face");',
-    "decoded-param-read-support-target": '    let t = data.fields.get("target");',
+    **{row_id: f'    let v = data.fields.get("{param}");' for row_id, param, _ in DECODED_PARAMS},
     "read-scalar-si": "    let x = read_scalar_si(v);",
     "modal-silent-zero": "    let m = masses.get(i).copied().unwrap_or(0.0);",
     "inline-failed": FAILED_CONSTRUCTION,
@@ -249,13 +266,7 @@ def sample_file(row_id):
             "registry-free-gui": GUI_FILE,
             "registry-meta-by-id": GUI_FILE,
             "result-type-literal-mass-properties": PRODUCER,
-            "decoded-param-read-elastic-material-youngs-modulus": EVAL_TRAMPOLINE,
-            "decoded-param-read-elastic-material-poisson-ratio": EVAL_TRAMPOLINE,
-            "decoded-param-read-fea-loads-force": EVAL_TRAMPOLINE,
-            "decoded-param-read-fea-loads-magnitude": EVAL_TRAMPOLINE,
-            "decoded-param-read-fea-loads-direction": EVAL_TRAMPOLINE,
-            "decoded-param-read-fea-loads-face": EVAL_TRAMPOLINE,
-            "decoded-param-read-support-target": EVAL_TRAMPOLINE,
+            **{row_id: EVAL_TRAMPOLINE for row_id, _, _ in DECODED_PARAMS},
             "read-scalar-si": MODAL_OPS,
             "modal-silent-zero": MODAL_OPS,
             "inline-failed": ELASTIC_STATIC,
@@ -295,6 +306,10 @@ class EveryRowHasAFlagClearFixture(TempRoot):
     def test_fixture_ids_match_row_ids(self):
         write_clean_twin(self.root)
         self.assertEqual(sorted(row.row_id for row in rows(self.root)), sorted(FIXTURE_LINES))
+
+    def test_every_extra_counted_case_names_a_decoded_param_row(self):
+        row_ids = {row_id for row_id, _, _ in DECODED_PARAMS}
+        self.assertLessEqual(set(DECODED_PARAM_EXTRA_COUNTED), row_ids)
 
 
 class ScanSet(TempRoot):
@@ -440,15 +455,7 @@ NOT_COUNTED = {
         Case(rust_fn('    let v = mint_instance("MassProperties", fields);'),
              rel=MASS_PROPERTIES_OWNER),
     ),
-    "decoded-param-read-elastic-material-youngs-modulus":
-        decoded_param_not_counted("youngs_modulus"),
-    "decoded-param-read-elastic-material-poisson-ratio":
-        decoded_param_not_counted("poisson_ratio"),
-    "decoded-param-read-fea-loads-force": decoded_param_not_counted("force"),
-    "decoded-param-read-fea-loads-magnitude": decoded_param_not_counted("magnitude"),
-    "decoded-param-read-fea-loads-direction": decoded_param_not_counted("direction"),
-    "decoded-param-read-fea-loads-face": decoded_param_not_counted("face"),
-    "decoded-param-read-support-target": decoded_param_not_counted("target"),
+    **{row_id: decoded_param_not_counted(param) for row_id, param, _ in DECODED_PARAMS},
     "read-scalar-si": (
         Case(rust_fn("    // read_scalar_si(v) is gone")),
         Case(rust_fn('    let s = "read_scalar_si";')),
@@ -502,6 +509,26 @@ def decoded_param_counted(param):
         "    );"))),)
 
 
+# A read in a file the scan keeps, beside an allowlisted label of another param.
+DECODED_PARAM_EXTRA_COUNTED = {
+    "decoded-param-read-elastic-material-poisson-ratio": (
+        (1, Case(rust_fn('    let nu = data.fields.get("poisson_ratio");'), rel=MEMBRANE_LOAD)),
+    ),
+    "decoded-param-read-fea-loads-direction": (
+        (1, Case(rust_fn('    let d = data.fields.get("direction");'), rel=ELASTIC_STATIC)),
+    ),
+    "decoded-param-read-fea-loads-face": (
+        (1, Case(rust_fn('    let f = data.fields.get("face");'), rel=MODAL_OPS)),
+    ),
+    "decoded-param-read-support-target": (
+        (1, Case(rust_fn('    let t = data.fields.get("target");'), rel=MODAL_OPS)),
+    ),
+    "decoded-param-read-fdm-process-layer-height": (
+        (1, Case(rust_fn('    let h = data.fields.get("layer_height");'), rel=ELASTIC_STATIC)),
+    ),
+}
+
+
 INLINE_FAILED_COUNTED = ((2, Case(rust_fn(
     "    return ComputeOutcome::Failed {",
     "        diagnostics: vec![d],",
@@ -544,21 +571,8 @@ COUNTED = {
             "        f,",
             "    );"))),
     ),
-    "decoded-param-read-elastic-material-youngs-modulus": decoded_param_counted("youngs_modulus"),
-    "decoded-param-read-elastic-material-poisson-ratio": decoded_param_counted("poisson_ratio") + (
-        (1, Case(rust_fn('    let nu = data.fields.get("poisson_ratio");'), rel=MEMBRANE_LOAD)),
-    ),
-    "decoded-param-read-fea-loads-force": decoded_param_counted("force"),
-    "decoded-param-read-fea-loads-magnitude": decoded_param_counted("magnitude"),
-    "decoded-param-read-fea-loads-direction": decoded_param_counted("direction") + (
-        (1, Case(rust_fn('    let d = data.fields.get("direction");'), rel=ELASTIC_STATIC)),
-    ),
-    "decoded-param-read-fea-loads-face": decoded_param_counted("face") + (
-        (1, Case(rust_fn('    let f = data.fields.get("face");'), rel=MODAL_OPS)),
-    ),
-    "decoded-param-read-support-target": decoded_param_counted("target") + (
-        (1, Case(rust_fn('    let t = data.fields.get("target");'), rel=MODAL_OPS)),
-    ),
+    **{row_id: decoded_param_counted(param) + DECODED_PARAM_EXTRA_COUNTED.get(row_id, ())
+       for row_id, param, _ in DECODED_PARAMS},
     "read-scalar-si": (
         (2, Case("fn read_scalar_si(v: &Value) -> f64 {\n    1.0\n}\n"
                  + rust_fn("    let x = read_scalar_si(v);"))),

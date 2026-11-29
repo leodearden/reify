@@ -501,11 +501,11 @@ tasks:
     title: "FDM input decoders (FDMProcess, AsPrintedOptions, FDMCouponOverride); missing field into_failed; read_slice_settings decodes once with no default literals; degenerate build_direction a coded Error (gap-fill 2026-10-16 K5-6)"
     capabilities:
       - name: "slice-settings-default-literals-gone"
-        binding: "grep: fdm_slice::read_slice_settings restates FDMProcess .ri defaults with unwrap_or literals at main (layer height 0.2 mm and others). R5 polarity: also matches a comment (fdm_slice.rs:343) and, after #6922, infill_density.unwrap_or(0.2); υ re-anchors this check on the slice-settings fields it removes before landing (three writes)"
+        binding: "grep: fdm_slice::read_slice_settings restates FDMProcess .ri defaults with unwrap_or literals at main (layer height 0.2 mm and others). R5 polarity: also matches a comment (fdm_slice.rs:343) and, after #6922, infill_density.unwrap_or(0.2); υ re-anchors this check on the slice-settings fields it removes before landing (three writes). [υ #9293 re-anchored it on the five removed slice-settings literals: 0.2 layer height, 3 walls, 4 top_bottom_layers, 0.2 infill_density, InfillPattern::Gyroid.]"
         verdict: PASS
         delivered_check:
           kind: "grep"
-          pattern: "unwrap_or\\(0\\.2\\)"
+          pattern: "unwrap_or\\((0\\.2|3|4|InfillPattern::Gyroid)\\)"
           paths: ["crates/reify-eval/src/compute_targets/fdm_slice.rs"]
           expect: "absent"
       - name: "decoded-param-read-fdm"
