@@ -1234,36 +1234,312 @@ fn a_substitution_naming_no_place_of_its_own_fails_the_solve_once_a_trial_reads(
     }
 }
 
-#[test]
-fn a_trial_that_reaches_another_solve_is_invalid_and_first_invalid_finds_it() {
-    let held = members([
-        (step("s"), solve_over(&["n"], &["k"])),
-        (step("n"), solved_int(sibling_s(), 0)),
-        (step("t"), solve_over(&["m"], &[])),
-        (step("m"), solved_int(declarer([step("t")]), 0)),
-        (step("k"), cell([declarer([step("m")])])),
-    ]);
-    let design = solve_r(held, problem([vec![Part::Int(1)]], 1), &[]);
-    let inside = Invalid::ViewInsideView {
-        path: at("r", &["t"]),
-    };
-    assert_eq!(answer(&design, &at("r", &["s"])), Err(inside.clone()));
-    let evaluate = |path: ModelPath| Case {
+/// A case evaluating `paths` of `design` on its one snapshot.
+fn evaluating(design: &Inputs, paths: impl IntoIterator<Item = ModelPath>) -> Case {
+    Case {
         inputs: design.clone(),
         events: vec![HostEvent::Evaluate {
             on: 0,
-            paths: vec![path],
+            paths: paths.into_iter().collect(),
             budget: None,
             then: Then::End,
         }],
-    };
-    assert_eq!(first_invalid(&evaluate(at("r", &["s"]))), Some(inside));
-    assert_eq!(
-        first_invalid(&evaluate(at("r", &["k"]))),
-        None,
-        "t opens its view in the snapshot"
+    }
+}
+
+/// The path of the element `index` of r's collection elems, then `steps`.
+fn in_element(element: u64, steps: &[&str]) -> ModelPath {
+    let element = at("r", &["elems"]).child(index(element));
+    steps
+        .iter()
+        .fold(element, |path, name| path.child(step(name)))
+}
+
+/// Root scope `r` holding the solve s of the int unknown n over the
+/// candidates 4, 3 and 2, whose constraint k is elems/[0]/m - 2, beside
+/// elems, a collection counting n. Each element is a scope passing the
+/// count and s on, holding the solve t of its int unknown m over the
+/// candidates 0 to 5, whose constraint q is m + count - 5, and then each
+/// of `more` as a further constraint of t, the element's members.
+fn solve_in_elements_r(more: impl IntoIterator<Item = (Step, Decl)>) -> Inputs {
+    let more: Vec<_> = more.into_iter().collect();
+    let constraints = std::iter::once(declarer([step("q")]))
+        .chain(more.iter().map(|(member, _)| declarer([member.clone()])));
+    let inner = solve(input("pt"), [declarer([step("m")])], constraints);
+    let mut element_members = vec![
+        (step("t"), inner),
+        (step("m"), solved_int(declarer([step("t")]), 0)),
+        (
+            step("q"),
+            cell([declarer([step("m")]), passed("count", []), input("off")]),
+        ),
+    ];
+    element_members.extend(more.iter().cloned());
+    let mut element = scope("el.m");
+    element
+        .bindings
+        .insert(String::from("count"), passed("count", []));
+    element
+        .bindings
+        .insert(String::from("outer"), passed("outer", []));
+    let mut elems = collection(declarer([step("n")]), input("el"));
+    elems.bindings.insert(String::from("outer"), sibling_s());
+    let held = members([
+        (step("s"), solve_over(&["n"], &["k"])),
+        (step("n"), solved_int(sibling_s(), 0)),
+        (step("elems"), elems),
+        (
+            step("k"),
+            cell([
+                declarer([step("elems"), index(0), step("m")]),
+                input("minus"),
+            ]),
+        ),
+    ]);
+    let outer = [4, 3, 2].map(|n| vec![Part::Int(n)]);
+    let mut design = solve_r(held, problem(outer, 1), &[("minus", -2), ("off", -5)]);
+    let inner = (0..=5).map(|m| vec![Part::Int(m)]);
+    let constraints = 1 + u64::try_from(more.len()).expect("a few constraints");
+    design.insert(named("pt"), problem(inner, constraints));
+    design.insert(named("el"), declaration(element));
+    design.insert(named("el.m"), members(element_members));
+    design
+}
+
+/// The paths of `solve_in_elements_r` a test demands.
+fn solve_in_elements_paths() -> [ModelPath; 4] {
+    [
+        at("r", &["s"]),
+        at("r", &["k"]),
+        in_element(0, &["t"]),
+        in_element(0, &["m"]),
+    ]
+}
+
+#[test]
+fn an_inner_solve_declared_under_an_outer_trial_follows_each_outer_trial() {
+    let design = solve_in_elements_r([]);
+    let (s, t, m) = (
+        at("r", &["s"]),
+        in_element(0, &["t"]),
+        in_element(0, &["m"]),
     );
-    assert_eq!(answer(&design, &at("r", &["k"])), int_of(ToyKind::Cell, 1));
+    let mut reference = Reference::new(design.clone());
+    assert_eq!(
+        reference.answer(&s),
+        value(ToyKind::Solve, Out::Solution(vec![Part::Int(3)])),
+        "under n = 4 the element's m is 1, under n = 3 it is 2"
+    );
+    let [four, three] = reference.trials(&s) else {
+        panic!("n = 4 fails, n = 3 holds")
+    };
+    for (trial, (n, solved, inner_trials)) in [(four, (4, 1, 2)), (three, (3, 2, 3))] {
+        assert_eq!(
+            in_trial(trial, &m),
+            int_of(SOLVED_INT, solved).ok(),
+            "n = {n}"
+        );
+        assert_eq!(
+            in_trial(trial, &t),
+            value(ToyKind::Solve, Out::Solution(vec![Part::Int(solved)])).ok(),
+            "n = {n}"
+        );
+        assert_eq!(
+            trial.reference().trials(&t).len(),
+            inner_trials,
+            "under n = {n} t tries each m up to {solved} in a trial of its own"
+        );
+    }
+    assert_eq!(reference.answer(&m), int_of(SOLVED_INT, 2));
+    assert_eq!(
+        reference.trials(&t).len(),
+        3,
+        "in the snapshot n is 3, and t tries m = 0, 1 and 2 there"
+    );
+    assert_eq!(
+        first_invalid(&evaluating(&design, solve_in_elements_paths())),
+        None
+    );
+}
+
+#[test]
+fn a_supposed_place_of_the_outer_trial_answers_its_candidate_inside_the_inner_trial() {
+    let (s, n) = (at("r", &["s"]), at("r", &["n"]));
+    let (t, m) = (in_element(0, &["t"]), in_element(0, &["m"]));
+    let mut reference = Reference::new(solve_in_elements_r([]));
+    reference.answer(&s).expect("the design is valid");
+    for (outer, candidate) in reference.trials(&s).iter().zip([4, 3]) {
+        let inner_trials = outer.reference().trials(&t);
+        assert!(!inner_trials.is_empty(), "n = {candidate}");
+        for (inner, own) in inner_trials.iter().zip(0..) {
+            assert_eq!(
+                in_trial(inner, &n),
+                int_of(SOLVED_INT, candidate).ok(),
+                "the inner trial of m = {own} under n = {candidate}"
+            );
+            assert_eq!(
+                in_trial(inner, &m),
+                int_of(SOLVED_INT, own).ok(),
+                "the inner trial of m = {own} under n = {candidate}"
+            );
+            let supposed: Vec<_> = inner.supposed().collect();
+            assert_eq!(supposed, [&m], "a trial's own places are its solve's");
+        }
+    }
+}
+
+/// Root scope `r` holding the solve s of the int unknown n over the
+/// candidates 1, 2 and 3, whose constraint k is n + d/j - 5, beside the
+/// scope d, which holds the solve t of its int unknown j over the
+/// candidates 1, 2 and 3, whose constraint c is j - 2 and reads nothing
+/// of n.
+fn independent_r() -> Inputs {
+    let held = members([
+        (step("s"), solve_over(&["n"], &["k"])),
+        (step("n"), solved_int(sibling_s(), 0)),
+        (step("d"), scope("d.m")),
+        (
+            step("k"),
+            cell([
+                declarer([step("n")]),
+                declarer([step("d"), step("j")]),
+                input("minus"),
+            ]),
+        ),
+    ]);
+    let candidates = || [1, 2, 3].map(|n| vec![Part::Int(n)]);
+    let mut design = solve_r(held, problem(candidates(), 1), &[("minus", -5)]);
+    let inner = solve(
+        input("pt"),
+        [declarer([step("j")])],
+        [declarer([step("c")])],
+    );
+    let d = members([
+        (step("t"), inner),
+        (step("j"), solved_int(declarer([step("t")]), 0)),
+        (step("c"), cell([declarer([step("j")]), input("minus_j")])),
+    ]);
+    design.insert(named("d.m"), d);
+    design.insert(named("pt"), problem(candidates(), 1));
+    design.insert(named("minus_j"), int(-2));
+    design
+}
+
+#[test]
+fn an_inner_solve_independent_of_the_outer_trial_is_answered_in_the_snapshot() {
+    let (s, t, j) = (at("r", &["s"]), at("r", &["d", "t"]), at("r", &["d", "j"]));
+    let solved_t = value(ToyKind::Solve, Out::Solution(vec![Part::Int(2)]));
+    for first in [&s, &t] {
+        let mut reference = Reference::new(independent_r());
+        reference.answer(first).expect("the design is valid");
+        assert_eq!(
+            reference.answer(&s),
+            value(ToyKind::Solve, Out::Solution(vec![Part::Int(3)])),
+            "{first:?} first"
+        );
+        assert_eq!(reference.answer(&t), solved_t, "{first:?} first");
+        assert_eq!(
+            reference.trials(&t).len(),
+            2,
+            "{first:?} first: t's trials are the snapshot's, j = 1 failing"
+        );
+        let outer = reference.trials(&s);
+        assert_eq!(outer.len(), 3, "{first:?} first");
+        for trial in outer {
+            assert_eq!(
+                in_trial(trial, &t),
+                solved_t.clone().ok(),
+                "{first:?} first"
+            );
+            assert_eq!(in_trial(trial, &j), int_of(SOLVED_INT, 2).ok());
+            assert!(
+                trial.reference().trials(&t).is_empty(),
+                "{first:?} first: t ran no trial under s's"
+            );
+        }
+    }
+    let case = evaluating(&independent_r(), [s, t, j]);
+    assert_eq!(first_invalid(&case), None);
+}
+
+/// Root scope `r` holding the solves a and b, of the int unknowns au and
+/// bu, the constraint of each reading the other's unknown.
+fn mutual_r() -> Inputs {
+    let pair = |own: &str, other: &str| {
+        let (unknown, constraint) = (format!("{own}u"), format!("k{own}"));
+        [
+            (
+                step(own),
+                solve_over(&[unknown.as_str()], &[constraint.as_str()]),
+            ),
+            (step(&unknown), solved_int(declarer([step(own)]), 0)),
+            (
+                step(&constraint),
+                cell([declarer([step(&format!("{other}u"))]), input("minus")]),
+            ),
+        ]
+    };
+    let held = members(pair("a", "b").into_iter().chain(pair("b", "a")));
+    let candidates = [1, 2].map(|n| vec![Part::Int(n)]);
+    solve_r(held, problem(candidates, 1), &[("minus", -1)])
+}
+
+#[test]
+fn two_solves_each_reading_the_other_s_unknown_answer_cycle_whichever_is_asked_first() {
+    let paths = ["a", "b", "au", "bu"].map(|name| at("r", &[name]));
+    for first in &paths {
+        let mut reference = Reference::new(mutual_r());
+        reference.answer(first).expect("the design is valid");
+        for solve in ["a", "b"] {
+            assert_eq!(
+                reference.answer(&at("r", &[solve])),
+                cycle(Some(ToyKind::Solve)),
+                "{solve}, {first:?} first"
+            );
+            let unknown = format!("{solve}u");
+            assert_eq!(
+                reference.answer(&at("r", &[unknown.as_str()])),
+                Ok(Expected {
+                    node: Some(SOLVED_INT),
+                    outcome: Expect::Failure(Failure::BlockedBy {
+                        at: Ref::binding("solve"),
+                    }),
+                }),
+                "{unknown}, {first:?} first"
+            );
+        }
+    }
+    assert_eq!(first_invalid(&evaluating(&mutual_r(), paths)), None);
+}
+
+#[test]
+fn an_inner_following_solve_s_constraint_reading_the_outer_solve_makes_it_a_cycle() {
+    let reads_outer = (step("z"), cell([passed("outer", [])]));
+    let design = solve_in_elements_r([reads_outer]);
+    let (s, n) = (at("r", &["s"]), at("r", &["n"]));
+    for first in [&s, &n] {
+        let mut reference = Reference::new(design.clone());
+        reference.answer(first).expect("the design is valid");
+        assert_eq!(
+            reference.answer(&s),
+            cycle(Some(ToyKind::Solve)),
+            "{first:?} first"
+        );
+        assert_eq!(
+            reference.answer(&n),
+            Ok(Expected {
+                node: Some(SOLVED_INT),
+                outcome: Expect::Failure(Failure::BlockedBy {
+                    at: Ref::binding("solve"),
+                }),
+            }),
+            "{first:?} first"
+        );
+    }
+    assert_eq!(
+        first_invalid(&evaluating(&design, solve_in_elements_paths())),
+        None
+    );
 }
 
 #[test]
