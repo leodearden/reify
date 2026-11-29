@@ -269,3 +269,70 @@ fn with_no_cell_row_a_cell_is_not_supplied() {
     );
     assert_eq!(answered, [no_kind_supplied(MemberKind::Cell, false)]);
 }
+
+const PLATE_ASM: &str = "structure def Plate { param t : Length = 3mm }\n\
+                         structure def Pair { param a : Length = 1mm  param b : Length = 3mm }\n\
+                         structure def Asm { param t : Length = 10mm  \
+                         sub p = Plate(t: t / 2)  sub q : Plate  \
+                         sub r : Plate { t = self.t / 4 }  sub s : Pair { a = b * 2 } }\n";
+
+/// A call-form argument is the caller's expression, read at the caller;
+/// a parameter given no argument takes its default in its own instance.
+#[test]
+fn a_call_form_argument_is_read_at_its_caller() {
+    let answered = answers(PLATE_ASM, "Asm", &MemberKinds::built(), &["Asm.p.t", "Asm.q.t"]);
+    assert_value("Asm.p.t", &answered[0], "5 mm");
+    assert_value("Asm.q.t", &answered[1], "3 mm");
+}
+
+/// In braces, `self` is the writer and a bare name the instance's own
+/// member.
+#[test]
+fn in_braces_self_is_the_writer_and_a_bare_name_the_instances_own() {
+    let answered = answers(PLATE_ASM, "Asm", &MemberKinds::built(), &["Asm.r.t", "Asm.s.a"]);
+    assert_value("Asm.r.t", &answered[0], "2.5 mm");
+    assert_value("Asm.s.a", &answered[1], "6 mm");
+}
+
+/// An argument read at a sub of a sub is read at its own writer.
+#[test]
+fn an_argument_below_a_sub_is_read_at_its_writer() {
+    let answered = answers(
+        "structure def Kid { param w : Length = 1mm }\n\
+         structure def Mid { param x : Length = 7mm  sub k = Kid(w: x) }\n\
+         structure def Parent { sub m = Mid() }\n",
+        "Parent",
+        &MemberKinds::built(),
+        &["Parent.m.k.w"],
+    );
+    assert_value("Parent.m.k.w", &answered[0], "7 mm");
+}
+
+/// A guarded braces assignment is under a guard no kind reads yet.
+#[test]
+fn a_guarded_argument_is_not_supplied() {
+    let answered = answers(
+        "structure def Plate { param t : Length = 3mm }\n\
+         structure def G { param big : Bool = true  sub r : Plate { t = 6mm where big } }\n",
+        "G",
+        &MemberKinds::built(),
+        &["G.r.t", "G.r"],
+    );
+    assert_eq!(answered[0], no_kind_supplied(MemberKind::Cell, true));
+    assert_eq!(answered[1], HostAnswer::Present);
+}
+
+/// An argument reading a ring of `let`s is blocked; the sub it is written
+/// on is present all the same.
+#[test]
+fn an_argument_reading_a_ring_is_blocked_and_its_sub_present() {
+    let answered = answers(
+        "structure def Kid { param w : Real = 1.0 }\n\
+         structure def Mid { let a = b * 2.0  let b = a * 2.0  sub k = Kid(w: a) }\n",
+        "Mid",
+        &MemberKinds::built(),
+        &["Mid.k.w", "Mid.k"],
+    );
+    assert_eq!(answered[0], failed(AnswerFailure::Blocked));
+    assert_eq!(answered[1], HostAnswer::Present);
+}
