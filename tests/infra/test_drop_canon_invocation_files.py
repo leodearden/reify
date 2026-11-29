@@ -209,6 +209,7 @@ class RefreshStep(unittest.TestCase):
         refresh_harness.git(self.lane, "add", "--", "tracked.txt")
         self.head = refresh_harness.commit(self.lane, "-m", "fixture: one tracked file")
         self.advancing = self.lane / "target"
+        refresh_harness.stamp_built_tree(self.lane, self.advancing)
         self.planted = [
             plant_journal(self.advancing),
             plant_journal(self.advancing / "nested-build"),

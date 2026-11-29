@@ -31,6 +31,10 @@
 #       failure -> ONE escalation token; a background (async) build failure
 #       also escalates, observed via run_helper's stdout-capture blocking on
 #       the backgrounded mock's fd)
+#   E — Rung 2 through the REAL refresh-warm-base.sh on a rebased landing: the
+#       gen is stamped with the commit dark-factory pinned as built-at (refresh
+#       resolves it from disk; rung 2 passes HEAD), and a warm source with no
+#       build-provenance sidecar escalates
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -385,5 +389,109 @@ assert "D4: async background failure — exactly ONE escalation token on stdout"
     bash -c '[ "$(printf "%s\n" "$1" | grep -c "REIFY_WARM_BASE_HEALTH_ESCALATION")" -eq 1 ]' _ "$OUT"
 assert "D4: async background failure — seed-cmd was invoked" \
     bash -c 'grep -q "^seed " "$1"' _ "$CALLS_FILE"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block E — Rung 2 through the real refresh (rebased landing, built-at pin)
+# REIFY_WARM_BASE_HEALTH_REFRESH_CMD is left unset, so rung 2 runs the real
+# scripts/refresh-warm-base.sh (and its real siblings) under a cp stub that drops
+# --reflink=always.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block E: Rung 2 through the real refresh (rebased landing) ---"
+
+# dark_factory 6696's contract: the commit _merge-verify's target was built and verified at.
+BUILT_AT_PIN_REF="refs/dark-factory/warm-base/merge-verify-built-at"
+
+# _commit_units <lane> <text>: commit units.md holding <text>; prints the new HEAD.
+_commit_units() {
+    printf '%s\n' "$2" > "$1/units.md"
+    git -C "$1" add -- units.md
+    git -C "$1" \
+        -c user.email="warm-lane-test@localhost" \
+        -c user.name="Warm Lane Test" \
+        -c commit.gpgsign=false \
+        commit -q --no-verify -m "fixture: units $2"
+    git -C "$1" rev-parse HEAD
+}
+
+# mk_rebased_merge_verify <parent_dir>
+# A _merge-verify worktree after a rebased landing: main holds A then L, and X,
+# a candidate commit off A that main does not contain, has a tree other than L's.
+# The worktree is clean at L; target/ holds an artifact and a sidecar naming X's
+# tree (body shape: sidecar_body() in tests/infra/refresh_warm_base_harness.py);
+# BUILT_AT_PIN_REF names X. Prints the lane dir.
+mk_rebased_merge_verify() {
+    local lane="$1/lane" a x
+    mkdir -p "$lane"
+    git -C "$lane" init -q -b main
+    a="$(_commit_units "$lane" v1)"
+    x="$(_commit_units "$lane" v2-candidate)"
+    git -C "$lane" reset -q --hard "$a"
+    _commit_units "$lane" v2-landed >/dev/null
+    git -C "$lane" update-ref "$BUILT_AT_PIN_REF" "$x"
+    mkdir -p "$lane/target"
+    printf 'warm artifact\n' > "$lane/target/rustc"
+    printf '{"tree_oid":"%s","profiles":"debug release","timestamp":"2026-11-01T06:20:01Z"}\n' \
+        "$(git -C "$lane" rev-parse "$x^{tree}")" > "$lane/target/reify-verify-attempt.json"
+    echo "$lane"
+}
+
+E_TMP="$(mktemp -d /tmp/test-ensure-warm-base-e-XXXXXX)"
+_TMPDIRS+=("$E_TMP")
+E_STUB_DIR="$E_TMP/stub-bin"
+mkdir -p "$E_STUB_DIR"
+_E_REAL_CP="$(command -v cp)"
+cat > "$E_STUB_DIR/cp" << STUB_EOF
+#!/usr/bin/env bash
+args=()
+for a in "\$@"; do
+    [ "\$a" = "--reflink=always" ] && continue
+    args+=("\$a")
+done
+exec "${_E_REAL_CP}" "\${args[@]}"
+STUB_EOF
+chmod +x "$E_STUB_DIR/cp"
+
+# run_real_refresh_helper: run_helper with the REAL refresh hook (the seed hook
+# stays the mock, which rung 2 never reaches).
+run_real_refresh_helper() {
+    local rc=0
+    > "$ERR_FILE"
+    OUT="$(
+        REIFY_TEST_CALLS_FILE="$CALLS_FILE" \
+        REIFY_WARM_BASE_HEALTH_SEED_CMD="$MOCK_SEED" \
+        PATH="$E_STUB_DIR:$PATH" \
+            env -u REIFY_WARM_BASE_HEALTH_REFRESH_CMD bash "$SCRIPT" "$@" 2>"$ERR_FILE"
+    )" || rc=$?
+    ERR_OUT="$(cat "$ERR_FILE")"
+    RC=$rc
+}
+
+E_MV="$(mk_rebased_merge_verify "$E_TMP")"
+E_X="$(git -C "$E_MV" rev-parse "$BUILT_AT_PIN_REF")"
+assert "E1: premise: the pinned commit is not on main" \
+    bash -c '! git -C "$1" merge-base --is-ancestor "$2" refs/heads/main' _ "$E_MV" "$E_X"
+
+# E1: base absent -> rung 2 promotes the warm source; the gen is stamped with X.
+E1_BASE="$E_TMP/base-absent"
+reset_calls
+run_real_refresh_helper --mount "$E_TMP/mount" --base-dir "$E1_BASE" --merge-verify "$E_MV"
+assert "E1: rung 2 through the real refresh exits 0" test "$RC" -eq 0
+assert "E1: zero escalation tokens on stdout (stdout empty)" test -z "$OUT"
+assert "E1: the base is a symlink to a <base>.gen.N dir" \
+    bash -c '[ -L "$1" ] && readlink "$1" | grep -qE "[.]gen[.][0-9]+$"' _ "$E1_BASE"
+assert "E1: the live gen's .basecommit is the pinned built-at commit" \
+    bash -c '[ "$(cat "$(readlink "$1").basecommit")" = "$2" ]' _ "$E1_BASE" "$E_X"
+assert "E1: seed-cmd NOT invoked" bash -c '! grep -q "^seed " "$1"' _ "$CALLS_FILE"
+
+# E2: the same warm source with no sidecar -> the real refresh refuses, rung 2 escalates.
+rm -f "$E_MV/target/reify-verify-attempt.json"
+E2_BASE="$E_TMP/base-unstamped"
+reset_calls
+run_real_refresh_helper --mount "$E_TMP/mount" --base-dir "$E2_BASE" --merge-verify "$E_MV"
+assert "E2: an unstamped warm source exits non-zero" test "$RC" -ne 0
+assert "E2: exactly ONE escalation token on stdout" \
+    bash -c '[ "$(printf "%s\n" "$1" | grep -c "^REIFY_WARM_BASE_HEALTH_ESCALATION ")" -eq 1 ]' _ "$OUT"
+assert "E2: no base created" bash -c '[ ! -e "$1" ] && [ ! -L "$1" ]' _ "$E2_BASE"
 
 test_summary

@@ -453,6 +453,7 @@ class RefreshStep(unittest.TestCase):
         refresh_harness.git(self.lane, "add", "--", ".")
         self.head = refresh_harness.commit(self.lane, "-m", "fixture: hermetic advancing workspace")
         self.advancing = self.lane / "target"
+        refresh_harness.stamp_built_tree(self.lane, self.advancing)
         self.stale = write_run_record(self.advancing, "release", "alpha", "1010101010101010",
                                       ["build.rs"])
         self.fresh = write_run_record(self.advancing, "release", "alpha", "2020202020202020",

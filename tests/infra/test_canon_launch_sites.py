@@ -32,6 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import canon_run_fixture as fx  # noqa: E402  (imported after sys.path manipulation)
+import refresh_warm_base_harness as refresh_harness  # noqa: E402
 import seed_warm_lane_harness as harness  # noqa: E402
 
 REPO_ROOT = fx.REPO_ROOT
@@ -211,6 +212,10 @@ class SeedWarmBaseInitialRouting(LaunchSiteFixture):
 
     def test_a_merge_verify_target_stamped_for_another_root_refuses_the_build(self):
         self.stamp_target(FOREIGN_ROOT)
+        # A prior merge verify's build carries its build-provenance sidecar too;
+        # without one the seed refuses the build itself, before canon_run is reached.
+        (self.tree / "target" / refresh_harness.SIDECAR).write_text(
+            refresh_harness.sidecar_body(self.git("rev-parse", "HEAD^{tree}")))
         completed = self.run_seed()
         self.assertNotEqual(completed.returncode, 0, _diag(completed))
         self.assertFalse(self.built.exists(), "the build ran despite the refusal" + _diag(completed))
