@@ -6,10 +6,12 @@
 //!
 //! Seven slots: `ModalOptions.reference_direction`, the `direction` of the
 //! four forcing structures, and the `direction` of both `displacement_at`
-//! overloads.
+//! overloads. The declared `displacement_at` signature is pinned with its
+//! other params in `modal_analysis_stdlib_compile.rs`; this file pins what a
+//! call does with each overload.
 
-use reify_compiler::{CompiledModule, stdlib_loader};
-use reify_core::{Diagnostic, DiagnosticCode, Type};
+use reify_compiler::CompiledModule;
+use reify_core::{Diagnostic, DiagnosticCode};
 use reify_test_support::{compile_source_with_stdlib, errors_only};
 
 /// The user-visible fix hint, hard-coded on purpose: this file is a DRIFT
@@ -96,38 +98,13 @@ fn direction_typed_modal_direction_slots_check_clean() {
     }
 }
 
-/// Both `displacement_at` overloads (String and FaceSelector `location`)
-/// declare their third parameter `direction : Direction`.
-#[test]
-fn both_displacement_at_overloads_take_a_direction() {
-    let overloads: Vec<_> = stdlib_loader::load_stdlib()
-        .iter()
-        .find(|m| m.path.to_string() == "std/modal/analysis")
-        .expect("stdlib should contain std/modal/analysis")
-        .functions
-        .iter()
-        .filter(|f| f.name == "displacement_at")
-        .collect();
-    assert_eq!(
-        overloads.len(),
-        2,
-        "expected the String and FaceSelector overloads, got {:?}",
-        overloads.iter().map(|f| &f.params).collect::<Vec<_>>()
-    );
-    for func in overloads {
-        let (name, ty) = &func.params[2];
-        assert_eq!(
-            (name.as_str(), ty),
-            ("direction", &Type::Direction),
-            "displacement_at (location: {:?})",
-            func.params[1].1
-        );
-    }
-}
+/// The `location` argument selecting each `displacement_at` overload: the
+/// String one and the FaceSelector one.
+const DISPLACEMENT_AT_LOCATIONS: [&str; 2] = ["\"tip\"", "face_sel"];
 
 /// The `DisplacementTimeHistory` and `StepForce` a `displacement_at` call
-/// reads, then `let tip = displacement_at(response, "tip", {direction})`.
-fn compile_displacement_at(direction: &str) -> CompiledModule {
+/// reads, then `let tip = displacement_at(response, {location}, {direction})`.
+fn compile_displacement_at(location: &str, direction: &str) -> CompiledModule {
     compile_source_with_stdlib(&format!(
         r#"
 structure DisplacementAtDirectionProbe {{
@@ -148,28 +125,31 @@ structure DisplacementAtDirectionProbe {{
         t_samples: [0s, 0.01s],
         mode_coords: [[0.0, 0.0]]
     )
-    let tip = displacement_at(response, "tip", {direction})
+    let tip = displacement_at(response, {location}, {direction})
 }}
 "#
     ))
 }
 
-/// `displacement_at` is a user fn, so a vector `direction` matches neither
-/// overload; a `Direction`, a literal or a forcing source's own, matches.
+/// `displacement_at` is a user fn, so at either `location` a vector
+/// `direction` matches no overload; a `Direction`, a literal or a forcing
+/// source's own, matches.
 #[test]
 fn displacement_at_resolves_only_on_a_direction() {
-    let errors = owned_errors(&compile_displacement_at("vec3(0.0, 0.0, 1.0)"));
-    assert!(
-        errors
-            .iter()
-            .any(|d| d.code == Some(DiagnosticCode::NoMatchingOverload)),
-        "a Vector3 direction must match no displacement_at overload, got {errors:?}"
-    );
-    for direction in ["dir(0.0, 0.0, 1.0)", "tip_push.direction"] {
-        let errors = owned_errors(&compile_displacement_at(direction));
+    for location in DISPLACEMENT_AT_LOCATIONS {
+        let errors = owned_errors(&compile_displacement_at(location, "vec3(0.0, 0.0, 1.0)"));
         assert!(
-            errors.is_empty(),
-            "displacement_at(.., {direction}) must check clean, got {errors:?}"
+            errors
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::NoMatchingOverload)),
+            "displacement_at(.., {location}, vec3(..)) must match no overload, got {errors:?}"
         );
+        for direction in ["dir(0.0, 0.0, 1.0)", "tip_push.direction"] {
+            let errors = owned_errors(&compile_displacement_at(location, direction));
+            assert!(
+                errors.is_empty(),
+                "displacement_at(.., {location}, {direction}) must check clean, got {errors:?}"
+            );
+        }
     }
 }

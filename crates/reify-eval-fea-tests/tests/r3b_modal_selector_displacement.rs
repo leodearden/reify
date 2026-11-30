@@ -257,7 +257,7 @@ fn run_displacement_at(history: &Value, location: Value, direction: Value) -> Ve
 ///   - RUNTIME — `displacement_at_series_entries_are_length_dimensioned`
 ///     (in-module in `reify-eval/src/modal_ops.rs`) drives the trampoline and
 ///     asserts every entry is a `Value::Scalar` of `DimensionVector::LENGTH`;
-///   - DECLARED — `displacement_at_overloads_return_list_of_length`
+///   - DECLARED — `displacement_at_overloads_take_a_direction_and_return_list_of_length`
 ///     (`reify-compiler/tests/harness_mechanics/modal_analysis_stdlib_compile.rs`)
 ///     asserts both stdlib overloads declare `-> List<Length>`.
 ///
