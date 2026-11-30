@@ -174,7 +174,7 @@ impl NestedDraws {
     /// offset, so that it holds from some m on that a larger count lowers.
     fn following(&mut self, needed: &mut Vec<(Key, Val)>) -> String {
         let count = vec![passed("count", [])];
-        let held = self.inner(("m", "q"), -5, count, needed);
+        let held = self.inner(("m", "q"), -4, count, needed);
         let mut element = scope(&held);
         element
             .bindings
@@ -244,19 +244,20 @@ impl NestedDraws {
         name
     }
 
-    /// A problem of one constraint: for a count, two to four candidates
+    /// A problem of one constraint: for a count, two or three candidates
     /// mostly rising from one or two, at times falling; for an inner
-    /// unknown, zero up to two to five, so some problems hold none.
+    /// unknown, zero up to one to three, so some problems hold none. Few
+    /// candidates, so the trials nested in the outer ones stay few.
     fn problem_value(&mut self, candidates: Candidates) -> Val {
         let ints: Vec<i64> = match candidates {
             Candidates::Count => {
                 let falling = self.rng.chance(1, 4);
                 let start = 1 + self.rng.below(2) as i64;
-                let count = 2 + self.rng.below(3) as i64;
+                let count = 2 + self.rng.below(2) as i64;
                 let step = if falling { -1 } else { 1 };
                 (0..count).map(|at| start + at * step).collect()
             }
-            Candidates::Inner => (0..=2 + self.rng.below(4) as i64).collect(),
+            Candidates::Inner => (0..=1 + self.rng.below(3) as i64).collect(),
         };
         problem(ints.into_iter().map(|int| vec![Part::Int(int)]), 1)
     }
