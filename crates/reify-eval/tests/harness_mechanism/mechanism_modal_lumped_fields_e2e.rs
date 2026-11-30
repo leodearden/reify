@@ -39,7 +39,7 @@ structure def MechanismLumpedFieldsProbe {
     let base = FixedSupport(target: face(ground, "base"))
     let opts = ModalOptions(n_modes: 1, boundary_conditions: [base], damping: NoDamping(),
         shift_frequency: 0Hz, tol: 0.000000001, max_iters: 200,
-        reference_direction: vec3(1.0, 0.0, 0.0), element_order: ElementOrder.P1)
+        reference_direction: dir(1.0, 0.0, 0.0), element_order: ElementOrder.P1)
     let z_modal = mechanism_modal_analysis(carriage, opts)
     let z_first_mode_hz = first_frequency(z_modal)
     let pm = z_modal.modes[0].participation_mass

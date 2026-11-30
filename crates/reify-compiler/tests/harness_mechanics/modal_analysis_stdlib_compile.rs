@@ -146,7 +146,7 @@ structure DisplacementAtLengthConsumerProbe {
         mode_coords: [[0.0, 0.0]]
     )
 
-    let tip : List<Length> = displacement_at(response, "tip", vec3(0.0, 0.0, 1.0))
+    let tip : List<Length> = displacement_at(response, "tip", dir(0.0, 0.0, 1.0))
 }
 "#;
 

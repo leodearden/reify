@@ -223,7 +223,7 @@ fn plus_z_selector(carried: &CarriedTopology) -> Value {
 
 /// The query direction +X — the displacement axis along which Φ is projected.
 fn direction_x() -> Value {
-    Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)])
+    reify_test_support::values::direction_val(1.0, 0.0, 0.0)
 }
 
 /// Drive `displacement_at_trampoline([history, location, direction])` and read the
@@ -530,7 +530,7 @@ structure R3bSelectorOverloadProbe {{
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P1
     )
     let result = modal_analysis(mi.material, length, width, height, opts)
@@ -541,7 +541,7 @@ structure R3bSelectorOverloadProbe {{
     let tip_face = faces_by_normal(beam, tip_dir, tip_tol)
     let tip_push = StepForce(
         at: tip_face,
-        direction: vec3(0.0, 0.0, 1.0),
+        direction: dir(0.0, 0.0, 1.0),
         magnitude: 10N,
         start_time: 0s
     )

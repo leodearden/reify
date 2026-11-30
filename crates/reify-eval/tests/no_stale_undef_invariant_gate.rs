@@ -1159,7 +1159,7 @@ const TRAJECTORY_SIMULATE_PROBE_SRC: &str = r#"structure TrajectorySimulateProbe
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P1
     )
     let modal = modal_analysis(mi.material, length, width, height, modal_opts)

@@ -10009,7 +10009,10 @@ mod tests {
             "StepForce",
             vec![
                 ("at".to_string(), Value::String(at.to_string())),
-                ("direction".to_string(), vec3_value(dir)),
+                (
+                    "direction".to_string(),
+                    reify_test_support::values::direction_val(dir[0], dir[1], dir[2]),
+                ),
                 (
                     "magnitude".to_string(),
                     Value::Scalar {
@@ -10499,6 +10502,12 @@ mod tests {
         n_times: usize,
     }
 
+    /// [`TwoModeTipFixture::DIR`] as the `Direction` `displacement_at` reads.
+    fn tip_direction() -> Value {
+        let [x, y, z] = TwoModeTipFixture::DIR;
+        reify_test_support::values::direction_val(x, y, z)
+    }
+
     impl TwoModeTipFixture {
         /// Full-DOF mode shapes: flat xyz per node, 3 nodes each.
         const MODE0_SHAPE: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0];
@@ -10605,7 +10614,7 @@ mod tests {
             let value_inputs = vec![
                 fx.history.clone(),
                 Value::String(location.to_string()),
-                vec3_value(TwoModeTipFixture::DIR),
+                tip_direction(),
             ];
             let outcome = displacement_at_trampoline(
                 &value_inputs,
@@ -10703,7 +10712,7 @@ mod tests {
         let value_inputs = vec![
             fx.history.clone(),
             Value::String("tip".to_string()),
-            vec3_value(TwoModeTipFixture::DIR),
+            tip_direction(),
         ];
         let outcome = displacement_at_trampoline(
             &value_inputs,
@@ -10956,23 +10965,32 @@ mod tests {
         );
     }
 
-    /// `displacement_at` reads its direction as a dimensionless Vector3 (an
-    /// absent one is malformed, not the zero vector) and each stored modal
-    /// coordinate as a dimensionless number.
+    /// `displacement_at` reads its direction as a `Direction` (a raw vector is
+    /// refused, an absent one is malformed and an unresolved one quiet) and
+    /// each stored modal coordinate as a dimensionless number.
     #[test]
-    fn displacement_at_reads_its_direction_and_coordinates_as_dimensionless() {
-        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+    fn displacement_at_reads_a_direction_and_dimensionless_coordinates() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, assert_quiet_failure,
+        };
         use reify_core::DiagnosticCode::{ComputeInputMalformed, DimensionedArgRejected};
         let fx = TwoModeTipFixture::new();
         let tip = Value::String("tip".to_string());
 
-        let length_direction =
-            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), length_value(1.0)]);
-        assert_one_coded_error(
-            &run_displacement_at(&[fx.history.clone(), tip.clone(), length_direction]),
-            DimensionedArgRejected,
-            "displacement_at: direction argument expects Real",
+        let vector_direction = vec3_value(TwoModeTipFixture::DIR);
+        let refused = run_displacement_at(&[fx.history.clone(), tip.clone(), vector_direction]);
+        let diagnostic = assert_one_coded_error(&refused, ComputeInputMalformed, "direction");
+        assert!(
+            diagnostic.message.ends_with("write dir(x, y, z)"),
+            "a Vector3 direction must carry the dir(...) fix hint: {:?}",
+            diagnostic.message
         );
+
+        assert_quiet_failure(&run_displacement_at(&[
+            fx.history.clone(),
+            tip.clone(),
+            Value::Undef,
+        ]));
 
         assert_one_coded_error(
             &run_displacement_at(&[fx.history.clone(), tip.clone()]),
@@ -10986,7 +11004,7 @@ mod tests {
         ]);
         let history = with_field(fx.history.clone(), "mode_coords", Some(length_coords));
         assert_one_coded_error(
-            &run_displacement_at(&[history, tip, vec3_value(TwoModeTipFixture::DIR)]),
+            &run_displacement_at(&[history, tip, tip_direction()]),
             DimensionedArgRejected,
             "displacement_at: DisplacementTimeHistory.mode_coords argument expects Real",
         );
@@ -11005,7 +11023,10 @@ mod tests {
     fn tip_source(type_name: &str, fields: Vec<(&str, Value)>) -> Value {
         let mut all = vec![
             ("at".to_string(), Value::String("tip".to_string())),
-            ("direction".to_string(), vec3_value([0.0, 0.0, 1.0])),
+            (
+                "direction".to_string(),
+                reify_test_support::values::direction_val(0.0, 0.0, 1.0),
+            ),
         ];
         all.extend(fields.into_iter().map(|(key, v)| (key.to_string(), v)));
         struct_instance(type_name, all)
@@ -11107,12 +11128,6 @@ mod tests {
                 ]),
                 "SampledForce.force_samples argument expects Force",
             ),
-            (
-                0,
-                "direction",
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), length.clone()]),
-                "StepForce.direction argument expects Real",
-            ),
         ];
         for (index, key, refused, path) in refusals {
             assert_one_coded_error(
@@ -11130,9 +11145,12 @@ mod tests {
     }
 
     /// One refusal rule: a value its spec refuses is coded alike whether it
-    /// sits in a scalar field, a list entry or a vector component.
+    /// sits in a scalar field or a list entry. A forcing source's one vector,
+    /// its `direction`, is a `Direction`, read by no spec; the vector-component
+    /// leg of this rule is `Mode.shape`'s, in
+    /// `transient_response_reads_each_mode_through_its_declared_types`.
     #[test]
-    fn transient_response_codes_one_refusal_alike_at_a_field_an_entry_and_a_component() {
+    fn transient_response_codes_one_refusal_alike_at_a_field_and_an_entry() {
         use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
         let force = |n| dimensioned(n, DimensionVector::FORCE);
         let refusals = [
@@ -11148,16 +11166,6 @@ mod tests {
                 Value::List(vec![force(0.0), Value::Real(3.0), force(0.0)]),
                 "SampledForce.force_samples argument expects Force",
             ),
-            (
-                0,
-                "direction",
-                Value::Vector(vec![
-                    Value::Real(0.0),
-                    Value::String("up".to_string()),
-                    Value::Real(1.0),
-                ]),
-                "StepForce.direction argument expects Real",
-            ),
         ];
         for (index, key, refused, path) in refusals {
             assert_one_coded_error(
@@ -11166,6 +11174,27 @@ mod tests {
                 &format!("transient_response: {path}"),
             );
         }
+    }
+
+    /// C3: a forcing source's `direction` is a `Direction`, so a raw vector
+    /// there fails the solve naming the field, with the `dir(...)` fix hint.
+    /// The direction is read once for every kind, so one kind discriminates.
+    #[test]
+    fn transient_response_refuses_a_forcing_direction_that_is_not_a_direction() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        let refused = run_with_edited_source(0, |source| {
+            with_field(source, "direction", Some(vec3_value([0.0, 0.0, 1.0])))
+        });
+        let diagnostic = assert_one_coded_error(
+            &refused,
+            reify_core::DiagnosticCode::ComputeInputMalformed,
+            "StepForce.direction",
+        );
+        assert!(
+            diagnostic.message.ends_with("write dir(x, y, z)"),
+            "a Vector3 direction must carry the dir(...) fix hint: {:?}",
+            diagnostic.message
+        );
     }
 
     /// A conformer the trampoline has no sampler for fails the solve naming
@@ -11319,19 +11348,21 @@ mod tests {
     /// and no diagnostic, exactly as if the source were absent.
     #[test]
     fn an_unresolved_forcing_field_contributes_no_force_quietly() {
-        let mut with_undef = every_forcing_kind();
-        with_undef[0] = with_field(with_undef[0].clone(), "magnitude", Some(Value::Undef));
-        let quiet = run_transient_with_sources(with_undef);
-        let ComputeOutcome::Completed { diagnostics, .. } = &quiet else {
-            panic!("an Undef StepForce.magnitude must Complete, got {quiet:?}");
-        };
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-
         let without = run_transient_with_sources(every_forcing_kind().split_off(1));
-        assert_eq!(
-            mode_coords_from_outcome(&quiet),
-            mode_coords_from_outcome(&without)
-        );
+        for key in ["magnitude", "direction"] {
+            let mut with_undef = every_forcing_kind();
+            with_undef[0] = with_field(with_undef[0].clone(), key, Some(Value::Undef));
+            let quiet = run_transient_with_sources(with_undef);
+            let ComputeOutcome::Completed { diagnostics, .. } = &quiet else {
+                panic!("an Undef StepForce.{key} must Complete, got {quiet:?}");
+            };
+            assert!(diagnostics.is_empty(), "StepForce.{key}: {diagnostics:?}");
+            assert_eq!(
+                mode_coords_from_outcome(&quiet),
+                mode_coords_from_outcome(&without),
+                "StepForce.{key}"
+            );
+        }
     }
 
     /// step-5λ (RED → GREEN in step-6): cache-hit test for `run_transient_response`.
