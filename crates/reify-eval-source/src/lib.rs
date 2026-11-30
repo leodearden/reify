@@ -7,6 +7,7 @@
 //! resolver; its diagnostics are not forwarded, since the two lowerings
 //! disagree by design on what compiles.
 
+mod default_roots;
 mod definition_list;
 mod definition_scope;
 mod definition_units;
@@ -27,6 +28,7 @@ use std::path::Path;
 
 use reify_core::Diagnostic;
 
+pub use default_roots::default_roots;
 pub use definition_list::{Definition, DefinitionList};
 pub use member_kind::MemberKind;
 pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable, Visibility};
