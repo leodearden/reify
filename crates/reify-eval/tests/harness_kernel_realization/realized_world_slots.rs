@@ -356,14 +356,17 @@ fn a_datum_of_a_failed_realization_carries_the_failure() {
     );
     let a = ValueCellId::new("P", "a");
     assert_eq!(result.values.get(&a), Some(&Value::Undef));
-    match engine.undef_causes().get(&a) {
-        None
-        | Some(UndefCause::OpContractFailed {
-            code: DiagnosticCode::ReceiverRealizationFailed,
-            ..
-        }) => {}
-        other => panic!("P.a must carry its receiver's failure, got {other:?}"),
-    }
+    let cause = engine.undef_causes().get(&a);
+    assert!(
+        matches!(
+            cause,
+            Some(UndefCause::OpContractFailed {
+                code: DiagnosticCode::ReceiverRealizationFailed,
+                ..
+            })
+        ),
+        "P.a must carry its receiver's failure, got {cause:?}"
+    );
 }
 
 /// B20, param: a `Param` whose default reads a datum keeps the value an
@@ -489,10 +492,10 @@ structure P {{
         "premise: a compute node owns P.m, got {compute_targets:?}"
     );
     let m = ValueCellId::new("P", "m");
-    assert_ne!(
+    assert_eq!(
         result.values.get(&m),
-        Some(&Value::Real(1.0)),
-        "the compute node owns P.m; its fn body must not run"
+        Some(&Value::Real(7.0)),
+        "the compute node owns P.m, so it holds the trampoline's 7, not the fn body's 1"
     );
 }
 
