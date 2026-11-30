@@ -5,8 +5,8 @@ use std::path::Path;
 
 use reify_core::{DefinitionName, InstancePath, PathName};
 use reify_eval_instances::{
-    AnswerFailure, Class, Host, HostAnswer, InstanceFailure, MemberKinds, Settings, Unbuilt,
-    VerdictAnswer,
+    AnswerFailure, Class, Host, HostAnswer, InstanceFailure, Loaded, MemberKinds, Settings,
+    Unbuilt, VerdictAnswer,
 };
 use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
 
@@ -48,6 +48,53 @@ fn scenario_h2() {
     assert_eq!(host.answer(&loaded, &path("B")), Ok(HostAnswer::Absent));
     assert_eq!(host.answer(&loaded, &path("B.u")), Ok(HostAnswer::Absent));
     assert_eq!(host.answer(&loaded, &path("A")), Ok(HostAnswer::Present));
+}
+
+/// Scenario H3: naming a root is an edit. A definition another uses is not
+/// a default root; naming it a root anyway makes a new snapshot of the same
+/// definitions, and the old one is unchanged.
+#[test]
+fn scenario_h3() {
+    let definitions = compiled(
+        "structure def Bolt { param d : Length = 6mm }\n\
+         structure def Bracket { sub b : Bolt { d = 8mm } }\n",
+    );
+    let defaults = reify_eval_source::default_roots(&definitions);
+    assert_eq!(defaults, [in_entry("Bracket")]);
+
+    let mut host = Host::new();
+    let by_default = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &defaults,
+        &Settings::default(),
+    );
+    assert_eq!(ask(&mut host, &by_default, "Bolt"), HostAnswer::Absent);
+    assert_eq!(ask(&mut host, &by_default, "Bolt.d"), HostAnswer::Absent);
+    let bracket_bolt = ask(&mut host, &by_default, "Bracket.b.d");
+    assert_value("Bracket.b.d", &bracket_bolt, "8 mm");
+
+    let named = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("Bracket"), in_entry("Bolt")],
+        &Settings::default(),
+    );
+    assert_eq!(ask(&mut host, &named, "Bolt"), HostAnswer::Present);
+    assert_value("Bolt.d", &ask(&mut host, &named, "Bolt.d"), "6 mm");
+    let bracket_bolt = ask(&mut host, &named, "Bracket.b.d");
+    assert_value("Bracket.b.d", &bracket_bolt, "8 mm");
+    assert_eq!(
+        ask(&mut host, &by_default, "Bolt.d"),
+        HostAnswer::Absent,
+        "the first snapshot is unchanged"
+    );
+}
+
+/// The answer at `at` in `loaded`.
+fn ask(host: &mut Host, loaded: &Loaded, at: &str) -> HostAnswer {
+    host.answer(loaded, &path(at))
+        .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
 }
 
 const PLATE: &str = "structure def C { param x : Length = 1mm }\n\
