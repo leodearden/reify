@@ -11,7 +11,7 @@ use reify_core::{DefinitionName, InstancePath};
 use reify_eval_core::Snapshot;
 use reify_eval_source::DefinitionList;
 
-pub use answer::{AnswerFailure, GroupCounts, HostAnswer, SummaryAnswer, VerdictAnswer};
+pub use answer::{AnswerFailure, GroupCounts, HostAnswer, SummaryAnswer, Totals, VerdictAnswer};
 pub use body_runs::BodyRuns;
 pub use demand::DemandError;
 

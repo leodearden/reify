@@ -31,6 +31,6 @@ pub use cause::Class;
 pub use failure::{InstanceFailure, Unbuilt};
 pub use host::{
     AnswerFailure, BodyRuns, DemandError, GroupCounts, Host, HostAnswer, Loaded, Settings,
-    SummaryAnswer, VerdictAnswer,
+    SummaryAnswer, Totals, VerdictAnswer,
 };
 pub use member_kinds::MemberKinds;

@@ -9,7 +9,9 @@
 //! #10647, and a mismatch until then); a summary row by a summary whose
 //! three counts, summed over its groups, are the row's.
 
-use reify_eval_instances::{AnswerFailure, Class, HostAnswer, InstanceFailure, VerdictAnswer};
+use reify_eval_instances::{
+    AnswerFailure, Class, HostAnswer, InstanceFailure, Totals, VerdictAnswer,
+};
 
 use crate::expectation::{FailureCode, Form, Presence, UndeterminedClass, Verdict};
 use crate::value_match::value_mismatch;
@@ -35,7 +37,12 @@ pub fn mismatch(form: &Form, answer: &HostAnswer) -> Option<String> {
         }
         Form::Summary(expected) => match answer {
             HostAnswer::Summary(answered) => {
-                answered.totals() == (expected.violated, expected.undetermined, expected.failed)
+                answered.totals()
+                    == Totals {
+                        violated: expected.violated,
+                        undetermined: expected.undetermined,
+                        failed: expected.failed,
+                    }
             }
             _ => false,
         },

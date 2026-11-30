@@ -62,11 +62,19 @@ pub struct GroupCounts {
     pub failed: u32,
 }
 
+/// A summary's counts summed over its groups, the undetermined of both
+/// classes together: what a summary expectation states (PRD 5.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub violated: u32,
+    pub undetermined: u32,
+    pub failed: u32,
+}
+
 impl SummaryAnswer {
-    /// The violated, the undetermined and the failed, summed over the
-    /// groups.
+    /// The summary's counts, summed over the groups.
     // G-allow: an expectation's three counts (PRD 5.4); the corpus runner reads it, and the session layer's `check` (#10551) will
-    pub fn totals(&self) -> (u32, u32, u32) {
+    pub fn totals(&self) -> Totals {
         [
             self.constraints,
             self.purposes,
@@ -74,12 +82,12 @@ impl SummaryAnswer {
             self.members,
         ]
         .iter()
-        .fold((0, 0, 0), |(violated, undetermined, failed), group| {
-            (
-                violated + group.violated,
-                undetermined + group.undetermined_partial + group.undetermined_other,
-                failed + group.failed,
-            )
+        .fold(Totals::default(), |totals, group| Totals {
+            violated: totals.violated + group.violated,
+            undetermined: totals.undetermined
+                + group.undetermined_partial
+                + group.undetermined_other,
+            failed: totals.failed + group.failed,
         })
     }
 }
