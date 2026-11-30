@@ -571,7 +571,6 @@ pub(crate) fn index_selected_element(
 ///   retains `Value::Undef` (the existing fall-through-is-preservation
 ///   contract invariant).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // used in #[cfg(test)] and by downstream dispatcher tasks (KGQ-ο/π/ρ)
 pub(crate) enum CapabilityRoute {
     /// Route to the OCCT BRep kernel.
     Occt,
@@ -630,7 +629,6 @@ pub(crate) enum CapabilityRoute {
 /// and the region-selector path ([`resolve_selector_value_to_list`]).  Pushes exactly one
 /// `Diagnostic::error(...).with_code(QueryNotSupportedOnRepr)` on
 /// `Unsupported`; the caller maps `Unsupported` → `Value::Undef`.
-#[allow(dead_code)] // used by gate_query_capability + region path; KGQ-ο/π/ρ will use directly
 pub(crate) fn route_capability(
     capability: reify_ir::QueryCapability,
     produced_repr: reify_ir::ReprKind,
