@@ -235,7 +235,6 @@ mod tests {
     use reify_test_support::values::direction_val;
 
     use super::*;
-    use crate::ComputeOutcome;
     use crate::arg_acceptance::FieldRejection;
     use crate::compute_targets::stdlib_inputs::test_support::{
         assert_one_coded_error, down, gravity_load, named_target, point_load, pressure_load,
@@ -432,28 +431,14 @@ mod tests {
     }
 
     /// C3: a raw vector is not a direction. The −Z fallback and the quietly
-    /// omitted Undef component are both gone: any defined direction that is
-    /// not a `Direction` fails the whole decode, naming its field.
+    /// omitted Undef component are both gone: a raw vector, even one holding
+    /// an Undef component, fails the whole decode, naming its field. Which
+    /// values the reader refuses is `read_direction`'s own test.
     #[test]
     fn a_direction_that_is_not_a_direction_is_refused_naming_its_field() {
-        let reals = |c: &[f64]| c.iter().copied().map(Value::Real).collect::<Vec<_>>();
         let not_directions = [
-            Value::Vector(reals(&[0.0, 0.0, -1.0])),
-            Value::List(reals(&[0.0, 0.0, -1.0])),
-            Value::Vector(vec![
-                Value::Real(0.0),
-                Value::Real(0.0),
-                scalar(-1.0, DimensionVector::LENGTH),
-            ]),
-            Value::Vector(vec![
-                Value::Real(0.0),
-                Value::String("down".into()),
-                Value::Real(0.0),
-            ]),
-            Value::Vector(reals(&[0.0, -1.0])),
+            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
             Value::Vector(vec![Value::Real(1.0), Value::Undef, Value::Real(0.0)]),
-            Value::Real(-1.0),
-            Value::String("neg_z".into()),
         ];
         type LoadWithDirection = fn(Value) -> Value;
         let loads: [(&str, LoadWithDirection); 2] = [
@@ -479,14 +464,12 @@ mod tests {
             }
             let path = format!("{input}.direction");
             let outcome = decode_err(load(not_directions[0].clone())).into_failed(TARGET);
-            assert_one_coded_error(&outcome, DiagnosticCode::ComputeInputMalformed, &path);
-            let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
-                unreachable!("assert_one_coded_error checked Failed");
-            };
+            let diagnostic =
+                assert_one_coded_error(&outcome, DiagnosticCode::ComputeInputMalformed, &path);
             assert!(
-                diagnostics[0].message.ends_with(DIRECTION_MIGRATION_HINT),
+                diagnostic.message.ends_with(DIRECTION_MIGRATION_HINT),
                 "{path}: the message ends in the fix hint: {:?}",
-                diagnostics[0].message
+                diagnostic.message
             );
         }
     }

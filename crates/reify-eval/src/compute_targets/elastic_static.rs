@@ -12093,16 +12093,14 @@ mod tests {
                 None,
                 &CancellationHandle::new(),
             );
-            assert_one_coded_error(&outcome, DiagnosticCode::ComputeInputMalformed, path);
-            let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
-                unreachable!("assert_one_coded_error checked Failed");
-            };
+            let diagnostic =
+                assert_one_coded_error(&outcome, DiagnosticCode::ComputeInputMalformed, path);
             assert!(
-                diagnostics[0]
+                diagnostic
                     .message
                     .ends_with(reify_core::direction::DIRECTION_MIGRATION_HINT),
                 "{path}: the message ends in the fix hint: {:?}",
-                diagnostics[0].message
+                diagnostic.message
             );
         }
     }
