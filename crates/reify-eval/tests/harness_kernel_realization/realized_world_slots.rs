@@ -652,9 +652,9 @@ const SHARED_SELECTOR: &str = "structure P {
     let u = union(e, e2)
 }";
 
-/// `P.e` and `P.u` hold their selector descriptors, and `P.r` was realized.
+/// `P.e` and `P.u` hold their selector descriptors.
 #[track_caller]
-fn assert_shared_selector_outcome(values: &reify_ir::ValueMap, what: &str) {
+fn assert_selector_descriptors_kept(values: &reify_ir::ValueMap, what: &str) {
     for member in ["e", "u"] {
         let value = values.get(&ValueCellId::new("P", member));
         assert!(
@@ -662,17 +662,25 @@ fn assert_shared_selector_outcome(values: &reify_ir::ValueMap, what: &str) {
             "{what}: P.{member} must hold its selector descriptor, got {value:?}"
         );
     }
-    let r = values.get(&ValueCellId::new("P", "r"));
+}
+
+/// A render shipped a mesh for the fillet `P.r`, realization 1.
+#[track_caller]
+fn assert_fillet_rendered(result: &reify_eval::TessellateResult, what: &str) {
+    assert_no_errors(&result.diagnostics, what);
     assert!(
-        matches!(
-            r,
-            Some(Value::GeometryHandle {
-                kernel_handle: Some(_),
-                ..
-            })
-        ),
-        "{what}: P.r must hold the realized fillet, got {r:?}"
+        result
+            .meshes
+            .iter()
+            .any(|m| m.entity_path == "P#realization[1]"),
+        "{what}: the fillet must be rendered, got meshes for {:?}",
+        result
+            .meshes
+            .iter()
+            .map(|m| &m.entity_path)
+            .collect::<Vec<_>>()
     );
+    assert_selector_descriptors_kept(&result.values, what);
 }
 
 #[track_caller]
@@ -693,8 +701,8 @@ fn a_shared_selector_keeps_its_descriptor_through_build() {
         return;
     };
 
-    assert_no_errors(&result.diagnostics, "build");
-    assert_shared_selector_outcome(&result.values, "build");
+    assert_r_built(&result);
+    assert_selector_descriptors_kept(&result.values, "build");
 }
 
 #[test]
@@ -705,8 +713,7 @@ fn a_shared_selector_keeps_its_descriptor_through_a_cold_tessellate() {
 
     let result = engine.tessellate_realizations(&compiled);
 
-    assert_no_errors(&result.diagnostics, "cold tessellate");
-    assert_shared_selector_outcome(&result.values, "cold tessellate");
+    assert_fillet_rendered(&result, "cold tessellate");
 }
 
 #[test]
@@ -718,13 +725,16 @@ fn a_shared_selector_keeps_its_descriptor_through_selective_warm_renders() {
     engine.eval(&compiled);
     engine.set_demand_selective([fillet]);
 
-    for render in ["first render", "second render"] {
-        let result = engine
-            .tessellate_snapshot(&compiled)
-            .expect("tessellate_snapshot answers after eval()");
-        assert_no_errors(&result.diagnostics, render);
-        assert_shared_selector_outcome(&result.values, render);
-    }
+    let first = engine
+        .tessellate_snapshot(&compiled)
+        .expect("tessellate_snapshot answers after eval()");
+    assert_fillet_rendered(&first, "first render");
+    // Nothing changed, so nothing is re-rendered.
+    let second = engine
+        .tessellate_snapshot(&compiled)
+        .expect("tessellate_snapshot answers again");
+    assert_no_errors(&second.diagnostics, "second render");
+    assert_selector_descriptors_kept(&second.values, "second render");
 
     engine
         .edit_param(ValueCellId::new("P", "radius"), Value::length(0.002))
@@ -732,6 +742,5 @@ fn a_shared_selector_keeps_its_descriptor_through_selective_warm_renders() {
     let result = engine
         .tessellate_snapshot(&compiled)
         .expect("tessellate_snapshot answers after the edit");
-    assert_no_errors(&result.diagnostics, "render after the radius edit");
-    assert_shared_selector_outcome(&result.values, "render after the radius edit");
+    assert_fillet_rendered(&result, "render after the radius edit");
 }

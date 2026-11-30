@@ -419,18 +419,15 @@ struct RealizationOpsInput<'a> {
     // `values_contain_selector(values)` probe. Hoisting it here also removes
     // the per-realization recompute of what is a module-global answer.
     module_binds_selector: bool,
-    // Task 5208: per-realization repr snapshot read by the realized world each
-    // op compile builds, and by the inline curated-selector pre-hydration
-    // (`prehydrate_inline_curated_selector_args`), for the fail-closed
-    // region-capability gate (task #4812, P0β) inside
-    // `resolve_selector_to_list`. `None` (the default) means "no snapshot" and
-    // is fail-OPEN — an absent repr skips the gate and falls through to the
-    // generic-error path, exactly as the tessellate-path hydration call site
-    // already does (`tessellate_from_values`' `realized_reprs_tess`). The two
-    // build surfaces (`build_with_geometry_output`, `build_snapshot`) override
-    // it with the same `realized_reprs_snapshot` they thread into
-    // `hydrate_value_cell_in_loop`, so a cell-hydrated selector and an
-    // inline-argument selector are gated identically there.
+    // The per-realization repr snapshot that each op compile's realized world
+    // reads for the fail-closed region-capability gate (task #4812, P0β) a
+    // curated selection resolves through. `None` (the default) means
+    // "no snapshot" and is fail-OPEN: an absent repr skips the gate, exactly as
+    // the tessellate path's `realized_reprs_tess` does. The two build surfaces
+    // (`build_with_geometry_output`, `build_snapshot`) override it with the same
+    // `realized_reprs_snapshot` they thread into `hydrate_value_cell_in_loop`,
+    // so a selector resolved at a cell's slot and one resolved at an op's slot
+    // are gated identically.
     realized_reprs: Option<&'a HashMap<RealizationNodeId, ReprKind>>,
     // Realized-world α (task 10154): the driver's walk, whose memo and
     // realization outcomes every op compile's realized world reads. `None`
@@ -767,7 +764,6 @@ struct CellHydrationInputs<'a> {
     functions: &'a [CompiledFunction],
     meta_map: &'a HashMap<String, HashMap<String, String>>,
     table: &'a TopologyAttributeTable,
-    realization_read_cells: &'a HashSet<reify_core::ValueCellId>,
     /// The cells evaluated with the walk's realized world before any other
     /// rung: see [`crate::deps::derived_member_cells`].
     derived_member_cells: &'a HashSet<reify_core::ValueCellId>,
@@ -3849,10 +3845,6 @@ impl Engine {
             Some(pass) => (Some(pass.schedule), pass.diagnostics),
             None => (None, Vec::new()),
         };
-        let realization_read_cells = match unified_schedule {
-            Some(_) => self.realization_read_cells(),
-            None => HashSet::new(),
-        };
         let derived_member_cells = match unified_schedule {
             Some(_) => self.derived_member_cells(module),
             None => HashSet::new(),
@@ -4043,7 +4035,6 @@ impl Engine {
                                     functions: &self.functions,
                                     meta_map: &self.meta_map,
                                     table: &self.topology_attribute_table,
-                                    realization_read_cells: &realization_read_cells,
                                     derived_member_cells: &derived_member_cells,
                                     swept_kinds: &self.swept_kind_table,
                                     realized_reprs: &realized_reprs_for_hydration,
@@ -4744,23 +4735,6 @@ impl Engine {
         #[cfg(debug_assertions)]
         let exec_order = realization_exec_order(&module.templates, &template_steps);
 
-        // Task 4358 ε: the value cells read by ANY realization (the union of every
-        // realization trace's `reads`). A selector cell in this set is consumed as
-        // a curated fillet/chamfer/draft edge/face list, so
-        // `hydrate_value_cell_in_loop` resolves it one step past its
-        // `Value::Selector` descriptor to a concrete `List<Geometry>`; selector
-        // cells consumed only by selector-composition value cells are absent here
-        // and keep their descriptor form (so `reconstruct_selector_value` still
-        // sees a `Value::Selector` child). Empty under LegacyMultiPass — the whole
-        // schedule-driven hydration is gated on `unified_pass.is_some()`.
-        // Empty under LegacyMultiPass (unified_pass is None → loop below never
-        // uses the cells).  Delegate to the shared helper to avoid duplicating
-        // the trace_map iteration.
-        let realization_read_cells: HashSet<reify_core::ValueCellId> = if unified_pass.is_some() {
-            self.realization_read_cells()
-        } else {
-            HashSet::new()
-        };
         let derived_member_cells: HashSet<reify_core::ValueCellId> = if unified_pass.is_some() {
             self.derived_member_cells(module)
         } else {
@@ -4931,7 +4905,6 @@ impl Engine {
                                     functions: &self.functions,
                                     meta_map: &self.meta_map,
                                     table: &self.topology_attribute_table,
-                                    realization_read_cells: &realization_read_cells,
                                     derived_member_cells: &derived_member_cells,
                                     swept_kinds: &self.swept_kind_table,
                                     realized_reprs: &realized_reprs_for_hydration,
@@ -6424,29 +6397,6 @@ impl Engine {
         }
     }
 
-    /// Returns the union of all realization traces' read [`reify_core::ValueCellId`]s.
-    ///
-    /// Used by [`hydrate_value_cell_in_loop`] for eager selector resolution at
-    /// scheduled `HydrateCell` steps.  **Not** restricted to the demand cone:
-    /// cells shared between demanded and hidden realizations must still be
-    /// available for hydration.
-    ///
-    /// Returns an empty set when `eval_state` is absent (pre-eval or
-    /// `LegacyMultiPass` with no eval state).  Callers gate on having a
-    /// UnifiedDag schedule before calling to preserve the "empty under
-    /// LegacyMultiPass" invariant while sharing the iteration.
-    fn realization_read_cells(&self) -> HashSet<reify_core::ValueCellId> {
-        let Some(state) = self.eval_state.as_ref() else {
-            return HashSet::new();
-        };
-        state
-            .trace_map
-            .iter()
-            .filter(|(node, _)| matches!(node, NodeId::Realization(_)))
-            .flat_map(|(_, tr)| tr.reads.iter().cloned())
-            .collect()
-    }
-
     /// When undef causes are captured, revise `template`'s
     /// `AwaitingRealization` causes against the walk that just ran it (see
     /// [`crate::engine_eval::revise_awaiting_realization_causes`]).
@@ -6594,16 +6544,6 @@ impl Engine {
         // demand_seed_tess = None → byte-identical to pre-β.
         let (unified_pass_tess, demand_seed_tess) =
             self.demand_scoped_unified_pass(&HashSet::new());
-        // realization_read_cells: union of all realization traces' reads (used by
-        // hydrate_value_cell_in_loop to decide eager vs. descriptor resolution).
-        // Empty under LegacyMultiPass (unified_pass_tess is None).  Delegated
-        // to the shared helper to avoid duplicating the trace_map iteration.
-        let realization_read_cells_tess: HashSet<reify_core::ValueCellId> =
-            if unified_pass_tess.is_some() {
-                self.realization_read_cells()
-            } else {
-                HashSet::new()
-            };
         let derived_member_cells_tess: HashSet<reify_core::ValueCellId> =
             if unified_pass_tess.is_some() {
                 self.derived_member_cells(module)
@@ -6632,7 +6572,6 @@ impl Engine {
             self.capture_repr_tol,
             &mut self.achieved_repr_tol,
             unified_pass_tess.as_ref(),
-            &realization_read_cells_tess,
             &derived_member_cells_tess,
             demand_seed_tess.as_ref(),
             // Task #5105 δ (INV-GEO-1): forward the Engine's posture so the
@@ -7002,11 +6941,6 @@ impl Engine {
         // the existing declaration-order loop (LegacyMultiPass — byte-identical
         // to the pre-θ behaviour).
         unified_pass: Option<&crate::engine_fixpoint::UnifiedPassResult>,
-        // θ (task 4361) step-6: value cells read by ANY realization (the union
-        // of every trace's `reads`). Used by `hydrate_value_cell_in_loop` to
-        // decide whether a selector cell is resolved eagerly (realization-read)
-        // or kept as a descriptor (composition-only). Empty under LegacyMultiPass.
-        realization_read_cells: &HashSet<reify_core::ValueCellId>,
         // Realized-world α (task 10154): the cells `hydrate_value_cell_in_loop`
         // evaluates with the walk's realized world (`Engine::derived_member_cells`).
         // Empty under LegacyMultiPass.
@@ -7148,7 +7082,6 @@ impl Engine {
                                 functions,
                                 meta_map,
                                 table: topology_attribute_table,
-                                realization_read_cells,
                                 derived_member_cells,
                                 swept_kinds: swept_kind_table,
                                 realized_reprs: &realized_reprs_tess,
@@ -8009,14 +7942,6 @@ impl Engine {
         // `realized_reprs_tess: HashMap<_,_> = HashMap::new()` comment).
         let empty_realized_reprs: HashMap<RealizationNodeId, ReprKind> = HashMap::new();
         let realized_reprs_for_ops = realized_reprs.unwrap_or(&empty_realized_reprs);
-        // Task 5208: memo for the inline-curated-selector pre-hydration below,
-        // scoped to exactly this realization walk (see `InlineSelectorMemo`'s
-        // key-sufficiency argument — it holds only while `named_steps` /
-        // `values` / `topology_attribute_table` / `realized_reprs_for_ops` stay
-        // fixed, which is precisely this function body). The same authored op
-        // re-dispatches once per parent realization; without this each repeat
-        // pays another out-of-process kernel topology query.
-        let mut inline_selector_memo = crate::geometry_ops::InlineSelectorMemo::new();
         let own_walk;
         let walk = match realized_walk {
             Some(walk) => walk,
@@ -8026,41 +7951,10 @@ impl Engine {
             }
         };
         for (op_idx, op) in operations.iter().enumerate() {
-            // Task 5208: an INLINE curated edge/face selector argument (e.g.
-            // `fillet(b, edges_parallel_to(b, up, 1deg), 3mm)`) is not a value
-            // cell, so no `HydrateCell` step resolves it and the pure eval arm
-            // sees `Undef`. Resolve it HERE — at the realization slot where this
-            // op's parent solid is already realized — via the SAME
-            // `resolve_selector_to_list` policy `hydrate_value_cell_in_loop`
-            // applies to a named-let selector cell, and run the op with the
-            // resolved list substituted. Returns `None` (→ `op` unchanged, and
-            // no kernel work at all) for every op without an unresolved inline
-            // curated selector, so every pre-5208 path stays byte-identical.
-            //
-            // The `&mut` borrow of `kernels` is scoped to this statement: the
-            // dispatch block below re-borrows the map by name.
-            let prehydrated = kernels.get_mut(default_kernel_name).and_then(|k| {
-                crate::geometry_ops::prehydrate_inline_curated_selector_args(
-                    op,
-                    named_steps,
-                    &OpEnv {
-                        values,
-                        functions,
-                        meta_map,
-                        realized: None,
-                        undef_causes: None,
-                    },
-                    k.as_mut(),
-                    topology_attribute_table,
-                    realized_reprs_for_ops,
-                    &mut inline_selector_memo,
-                    diagnostics,
-                )
-            });
-            let op = prehydrated.as_ref().unwrap_or(op);
             // The Realize slot (realized-world PRD §5.5): the op's arguments are
             // evaluated with a realized world over this walk, so a member they
-            // read (a feature datum) resolves at the slot. The world borrows the
+            // read (a feature datum, the geometry a curated selection selects)
+            // resolves at the slot. The world borrows the
             // default kernel for this statement only; the dispatch below
             // re-borrows the map by name.
             let geom_op = {
@@ -11488,34 +11382,20 @@ impl Engine {
     /// datum failure no later rung handles, reported once per walk through the
     /// walk's memo.
     ///
-    /// # Selector cells consumed by a realization resolve to a `List`, not a `Selector`
+    /// # A selector cell keeps its descriptor
     ///
-    /// A curated edge/face selector (`edges_at_height`, `faces_by_normal`, …) is a
-    /// `Value::Selector`-typed cell whose `try_eval_topology_selector` result is a
-    /// kernel-FREE `Value::Selector` DESCRIPTOR (task 4118 γ). A consuming curated
-    /// `fillet(solid, edges, radius)` realization, however, reads its `edges` arg
-    /// as a `Value::List<Geometry>` — the legacy `compile_geometry_op` Fillet arm
-    /// errors ("the edge selector did not resolve to a concrete edge list …") on
-    /// a bare descriptor — the P2-before-P4 gap tasks 4360/4358 opened and task
-    /// 5208 closed for the production `.ri` pipeline (that `Err` now fires only
-    /// for a selector that genuinely cannot resolve). So
-    /// when this selector cell is read by ANY realization (`realization_read_cells`
-    /// = the union of every realization trace's `reads`), the descriptor is
-    /// resolved one step further to its concrete sub-handle `List` via
-    /// `resolve_selector_to_list` (the kernel-bearing query runs HERE, at the
-    /// scheduled slot where the parent solid is already realized). Selector cells
-    /// consumed ONLY by selector-composition value cells
-    /// (`union`/`intersect`/`difference`, whose `reconstruct_selector_value`
-    /// REQUIRES a `Value::Selector` child) are NOT in `realization_read_cells`, so
-    /// they keep their descriptor form and composition stays correct. The negative
-    /// side of this gate (composition-only child selectors keep their descriptors so
-    /// a curated fillet over `union(e1, e2)` still resolves non-empty edges in-loop)
-    /// is pinned by `tests/unified_dag_geometry_executors.rs::
-    /// unified_dag_curated_fillet_over_selector_composition_resolves_edges`.
+    /// A curated edge/face selector cell (`edges_at_height`, `faces_by_normal`,
+    /// …) holds the kernel-free `Value::Selector` descriptor its
+    /// `try_eval_topology_selector` result is (task 4118 γ), whoever reads it. A
+    /// curated op that consumes it reads the geometry it selects through the
+    /// compiler's `ResolveSelector` around the op's curated slot, which the op's
+    /// Realize slot answers from the walk's realized world; a selector
+    /// composition (`union`/`intersect`/`difference`) reads the descriptor
+    /// itself, as `reconstruct_selector_value` requires.
     ///
     /// Resolution order otherwise matches `run_post_processes` (geometry query →
-    /// selector→list → topology selector → resolve-selector coercion → feature
-    /// accessor); the first helper that returns `Some` wins. A cell whose
+    /// topology selector → resolve-selector coercion → feature accessor); the
+    /// first helper that returns `Some` wins. A cell whose
     /// `default_expr` is not a recognised query/selector is left untouched. Only
     /// the *timing* (before vs.
     /// after the consuming realization) differs from the whole-template
@@ -11551,7 +11431,6 @@ impl Engine {
             functions,
             meta_map,
             table,
-            realization_read_cells,
             derived_member_cells,
             swept_kinds,
             realized_reprs,
@@ -11604,27 +11483,6 @@ impl Engine {
             &*kernel,
             diagnostics,
         ) {
-            values.insert(cell.id.clone(), value);
-            return;
-        }
-        // (b) selector cell consumed by a realization → resolve the descriptor to
-        //     its concrete `List<Geometry>` sub-handles so the consuming curated
-        //     fillet/chamfer/draft realization reads a List (see the doc comment).
-        //     Gated on `realization_read_cells` so composition-only selector cells
-        //     keep their `Value::Selector` descriptor. `resolve_selector_to_list`
-        //     returns `None` for a non-selector expr, so a non-selector
-        //     realization-read cell (e.g. a scalar param) falls through to (c)/(d).
-        if realization_read_cells.contains(&cell.id)
-            && let Some(value) = crate::geometry_ops::resolve_selector_to_list(
-                default_expr,
-                named_steps,
-                values,
-                kernel,
-                table,
-                realized_reprs,
-                diagnostics,
-            )
-        {
             values.insert(cell.id.clone(), value);
             return;
         }
@@ -11798,18 +11656,16 @@ impl Engine {
     /// The UnifiedDag schedule-driven build loop hydrates a SINGLE value cell at
     /// its scheduled slot via [`Engine::hydrate_value_cell_in_loop`], which mirrors
     /// the per-cell resolution ladder this whole-template pass applies (geometry
-    /// query → selector→list → topology selector → resolve-selector coercion →
-    /// feature accessor). The two sites MUST stay in sync: if the ORDER or the SET
+    /// query → topology selector → resolve-selector coercion → feature
+    /// accessor). The two sites MUST stay in sync: if the ORDER or the SET
     /// of helpers below changes, the in-loop single-cell ladder in
     /// `hydrate_value_cell_in_loop` must change identically, or a cell's
     /// resolution would diverge (which helper "wins") only under UnifiedDag, only
     /// when that cell is hydrated in-loop ahead of a consuming realization. See
     /// that function's doc comment for the matching ladder and the rationale for
-    /// its two deliberate divergences: a realization-consumed selector is
-    /// resolved one step further, to a `List`; and a derived member is first
-    /// evaluated with the walk's realized world, a rung this pass has no twin
-    /// of, since its datum and derived-let passes resolve the same cells after
-    /// the walk.
+    /// its one deliberate divergence: a derived member is first evaluated with
+    /// the walk's realized world, a rung this pass has no twin of, since its
+    /// datum and derived-let passes resolve the same cells after the walk.
     //
     // `functions` + `meta_map` (added by GHR-ζ for the geometry-query EvalContext)
     // push this consolidator to 8 args; matches the sibling post-process helpers'
@@ -12890,18 +12746,6 @@ impl Engine {
         // `state`'s last use (line ~8298), which NLL confirms.
         let (unified_pass_snap, demand_seed_snap) =
             self.demand_scoped_unified_pass(&hash_exempt);
-        // realization_read_cells: union of all realization traces' reads. Used by
-        // hydrate_value_cell_in_loop for eager selector resolution at scheduled
-        // HydrateCell steps. Not restricted to the demand cone: cells shared
-        // between demanded and hidden realizations must still be available.
-        // Empty under LegacyMultiPass (unified_pass_snap is None).  Delegated
-        // to the shared helper to avoid duplicating the trace_map iteration.
-        let realization_read_cells_snap: HashSet<reify_core::ValueCellId> =
-            if unified_pass_snap.is_some() {
-                self.realization_read_cells()
-            } else {
-                HashSet::new()
-            };
         let derived_member_cells_snap: HashSet<reify_core::ValueCellId> =
             if unified_pass_snap.is_some() {
                 self.derived_member_cells(module)
@@ -12990,7 +12834,6 @@ impl Engine {
             self.capture_repr_tol,
             &mut self.achieved_repr_tol,
             unified_pass_snap.as_ref(),
-            &realization_read_cells_snap,
             &derived_member_cells_snap,
             demand_seed_snap.as_ref(),
             // Task #5105 δ (INV-GEO-1): mirror of the `tessellate_realizations`

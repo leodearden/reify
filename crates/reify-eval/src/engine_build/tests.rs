@@ -8433,7 +8433,6 @@ structure Assembly {
             false,
             &mut achieved_repr_tol,
             None,              // unified_pass: LegacyMultiPass (no schedule)
-            &std::collections::HashSet::new(), // realization_read_cells: empty
             &std::collections::HashSet::new(), // derived_member_cells: empty
             None,              // demand_seed: full scope (not testing selective demand)
             reify_ir::geometry::MeshContractMode::Enforce, // mesh_contract_mode: production default
@@ -8500,7 +8499,6 @@ structure Assembly {
             false,
             &mut achieved_repr_tol,
             None,          // unified_pass: LegacyMultiPass (no schedule)
-            &std::collections::HashSet::new(), // realization_read_cells: empty
             &std::collections::HashSet::new(), // derived_member_cells: empty
             None,          // demand_seed: full scope (not testing selective demand)
             reify_ir::geometry::MeshContractMode::Enforce, // mesh_contract_mode: production default
@@ -10526,11 +10524,7 @@ structure Assembly {
     /// A bare, UNCONSUMED `let fs = faces(u)` is expected to hold a
     /// `Value::Selector` (minted via `build_leaf_selector`; precedent:
     /// `crates/reify-eval/tests/no_stale_undef_edit_path_gate.rs`), so the
-    /// selector is deliberately left unconsumed here. A selector cell that IS
-    /// consumed by a realization resolves one step further to
-    /// `Value::List<Geometry>` rather than staying a `Selector`
-    /// (`hydrate_value_cell_in_loop` branch (b)) — which is itself further
-    /// evidence that the runtime `ValueMap` probe cannot carry the gate alone.
+    /// selector is deliberately left unconsumed here.
     #[test]
     fn values_contain_selector_true_for_evaluated_unconsumed_selector_let() {
         use reify_test_support::{
