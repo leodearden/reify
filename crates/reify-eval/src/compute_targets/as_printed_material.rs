@@ -448,6 +448,7 @@ mod tests {
     //    through `into_failed` on both rungs
 
     use reify_core::DiagnosticCode;
+    use reify_core::direction::DIRECTION_MIGRATION_HINT;
 
     use super::super::as_printed_material_r0::as_printed_material_r0_trampoline;
     use super::super::stdlib_inputs::test_support::{
@@ -552,15 +553,27 @@ G1 X40 Y0 E2.0
         }
     }
 
+    /// A vector build direction, the old `vec3(0, 0, 1)` +Z spelling
+    /// included, is the Direction decoder's refusal on both rungs, never +Z.
     #[test]
-    fn a_zero_build_direction_fails_naming_its_path() {
-        let zero = reify_test_support::vec3_dimensionless(0.0, 0.0, 0.0);
-        for (_, trampoline) in RUNGS {
-            assert_one_coded_error(
-                &run(trampoline, process_with("build_direction", zero.clone())),
-                DiagnosticCode::ComputeInputMalformed,
-                "FDMProcess.build_direction",
-            );
+    fn a_vector_build_direction_fails_naming_its_path_on_both_rungs() {
+        for (rung, trampoline) in RUNGS {
+            for vector in [
+                reify_test_support::vec3_dimensionless(0.0, 0.0, 1.0),
+                reify_test_support::vec3_dimensionless(0.0, 0.0, 0.0),
+            ] {
+                let outcome = run(trampoline, process_with("build_direction", vector));
+                let diagnostic = assert_one_coded_error(
+                    &outcome,
+                    DiagnosticCode::ComputeInputMalformed,
+                    "FDMProcess.build_direction",
+                );
+                assert!(
+                    diagnostic.message.ends_with(DIRECTION_MIGRATION_HINT),
+                    "{rung}: {:?}",
+                    diagnostic.message
+                );
+            }
         }
     }
 
@@ -588,6 +601,7 @@ G1 X40 Y0 E2.0
             for process in [
                 process_with_material(undef_modulus.clone()),
                 process_with_material(Value::Undef),
+                process_with("build_direction", Value::Undef),
                 Value::Undef,
             ] {
                 assert_quiet_failure(&run(trampoline, process));

@@ -1443,10 +1443,10 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_build_direction_fails_naming_it() {
-        let zero = reify_test_support::vec3_dimensionless(0.0, 0.0, 0.0);
+    fn a_vector_build_direction_fails_naming_it() {
+        let plus_z = reify_test_support::vec3_dimensionless(0.0, 0.0, 1.0);
         assert_one_coded_error(
-            &dispatch_without_a_slicer(with_field(fdm_process(), "build_direction", zero)),
+            &dispatch_without_a_slicer(with_field(fdm_process(), "build_direction", plus_z)),
             DiagnosticCode::ComputeInputMalformed,
             "FDMProcess.build_direction",
         );
