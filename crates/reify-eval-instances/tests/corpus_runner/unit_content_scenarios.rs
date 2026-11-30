@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use reify_ast::{Expr, FnDef, MemberDecl};
 use reify_core::{DefinitionName, PathName, Severity, SourceSpan};
 use reify_eval_source::{
-    Argument, ArgumentScope, Definition, Member, MemberOrigin, SourceOutput, UnitId, compile_entry,
+    Argument, ArgumentScope, Definition, Marks, Member, MemberOrigin, SourceOutput, UnitId,
+    compile_entry,
 };
 
 use crate::compile_step::entry_file;
@@ -305,12 +306,21 @@ fn definition_differences(before: &Definition, after: &Definition) -> Vec<&'stat
         members,
         units,
         uses,
+        marks: Marks {
+            test,
+            needs_type_arguments,
+        },
     } = before;
     [
         ("name", *name == after.name),
         ("member table", *members == after.members),
         ("units", *units == after.units),
         ("uses", *uses == after.uses),
+        ("test", *test == after.marks.test),
+        (
+            "needs type arguments",
+            *needs_type_arguments == after.marks.needs_type_arguments,
+        ),
     ]
     .into_iter()
     .filter(|(_, equal)| !equal)
@@ -399,8 +409,9 @@ fn with_copy(text: &str, written: &WrittenDefinition, copy: &str) -> Option<Stri
 
 /// Scenario C1: a definition copied under another name, its body as
 /// written, has the same member table, the same units, unit by unit, and the
-/// same uses. The oracle checks the units of the source's own definitions in
-/// the first compile with a copy.
+/// same uses. The copy starts at its header, so it carries no annotation and
+/// is never a test. The oracle checks the units of the source's own
+/// definitions in the first compile with a copy.
 #[test]
 fn scenario_c1() {
     let (sources, mut problems) = scenario_sources();
@@ -439,7 +450,7 @@ fn scenario_c1() {
                     compared += 1;
                     let differing: Vec<&str> = definition_differences(original, copied)
                         .into_iter()
-                        .filter(|part| *part != "name")
+                        .filter(|part| !matches!(*part, "name" | "test"))
                         .collect();
                     if !differing.is_empty() {
                         source_problems.push(Problem::new(

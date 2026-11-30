@@ -739,13 +739,24 @@ Each of these is a property over every expression or every file. Each of the thr
 - *How a solve tells them apart.* The core says, for each read a solve makes through its view, whether that answer depended on the trial's values. A constraint's answer as a whole usually does, so that alone does not separate the cases. The undetermined verdict names its undefined inputs by ref (Part 2); the solve reads each of those through its view and gets that answer's flag, following a chain ref by ref. The core-PRD session confirmed this needs no change to the core.
 - *Open:* what a solve concludes when an input is absent at every trial because of the unknown's bounds is the solve design's. None of this has been built.
 
-**D. The default roots, exactly.**
+**D. The default roots, exactly.** **Built 2026-11-30** by leaf ξ (#10658), as the PRD's sections 5.2 and 5.8 record.
 
-- Group the entry file's definitions that use one another. A group is used if a definition outside it, other than a test, names one of its members as a sub's type, an element's type, in a constructor call, as the type of a member (written or inferred), or as a type argument.
-- A use in a function body does not count, so a definition constructed only inside functions stays a root.
-- A `@test` definition is not a default root.
-- If that leaves no root in a file that has definitions other than tests, every one of those is a root.
-- *Open:* each round found a file the then-current rule got wrong.
+- The candidates are the entry file's definitions. An imported definition is never a root.
+- A definition uses another when its member table names the other as a sub's type, a collection element's type, or the type of a member, written or inferred, or a type inside one (a type argument); or when a unit of its members constructs the other, a constructor in a lambda written in a member's expression included.
+- A function's or a purpose's body is not walked, so a definition constructed only inside one stays a root. A constructor call counts where the second output builds the member's unit.
+- A group is the definitions that reach one another through uses. A group is used when a definition outside it, other than a test, uses one of its members; a use within the group, a definition's use of itself included, does not.
+- A `@test` definition is not a default root, and its uses do not count.
+- A generic definition with a type parameter that has no default is never a default root, the fallback included.
+- If no root is left in a file that has a definition other than a test, every such definition is a root, except a generic one of that kind. The groups form a DAG, so the fallback is reached only when every unused group is made of such generics.
+
+The entries that decide it:
+
+- Thirteen pass at ξ (#10658). Nine are the roots-only ones: `roots/collection-element-type-counts-as-use`, `roots/constructor-call-counts-as-use`, `roots/function-body-construction-does-not-count-as-use`, `roots/file-of-only-tests-has-no-root`, `roots/mutually-typed-pair-are-both-roots`, `roots/imported-definitions-are-never-roots`, `roots/test-use-through-function-does-not-count`, `roots/member-type-and-type-argument-count-as-uses` and `roots/constructor-in-member-lambda-counts-as-use`. Four more run at ξ because η (#10646) landed first: `roots/a-sub-type-use-removes-default-root`, `roots/root-parameter-without-default-is-undefined`, `roots/test-definitions-and-test-uses-ignored` and `roots/unrelated-definitions-are-each-a-root`.
+- The rest run as their sibling lands: `roots/recursive-groups-judged-as-one` with θ₁ (#10647); `roots/inferred-member-type-from-function-counts-as-use` with κ₂ (#10651) and κ₃ (#10652); `roots/construction-in-purpose-body-does-not-count` with ν (#10657); `roots/generic-without-type-default-is-not-root` and `roots/generic-only-file-has-no-root` with π (#10660).
+
+`paths/constraint-identity-is-its-position` also first runs at ξ, since it needs `roots`, but it tests a constraint's identity and decides no clause of this rule.
+
+*Open:* the fallback's one entry, `roots/generic-only-file-has-no-root`, waits on π (#10660).
 
 **E. One name declared under several guards.**
 

@@ -5,6 +5,7 @@ built = [
     "grammar-purpose",
     "instance",
     "paths",
+    "roots",
     "summary",
     "two-files",
 ]

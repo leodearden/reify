@@ -30,7 +30,7 @@ pub(crate) fn finish<'p, 'm>(
     let mut tables = Vec::with_capacity(lowered.len());
     let mut pending = Vec::with_capacity(lowered.len());
     let mut used = Vec::with_capacity(lowered.len());
-    for LoweredDefinition { name, table } in lowered {
+    for LoweredDefinition { name, table, marks } in lowered {
         let LoweredTable {
             members,
             pending: units,
@@ -43,13 +43,13 @@ pub(crate) fn finish<'p, 'm>(
             &units,
             modules,
         ));
-        tables.push((name, members));
+        tables.push((name, marks, members));
         pending.push(units);
     }
     let index = Index::new(
         tables
             .iter()
-            .map(|(name, members)| (name, members))
+            .map(|(name, _, members)| (name, members))
             .chain(stdlib.iter().map(|d| (&d.name, &d.members))),
         modules,
     );
@@ -69,11 +69,12 @@ pub(crate) fn finish<'p, 'm>(
         .into_iter()
         .zip(units)
         .zip(used)
-        .map(|(((name, members), units), uses)| Definition {
+        .map(|(((name, marks, members), units), uses)| Definition {
             name,
             members,
             units,
             uses,
+            marks,
         })
         .collect()
 }

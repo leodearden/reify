@@ -5,13 +5,20 @@
 //! reads give equal contents (contract 5.3), so each counted path answers
 //! there as at its root, with no body run of any kind.
 //!
-//! An entry is eligible when it has path rows, no compile-error row and no
-//! `[settings]`, and each root is a definition of the entry module whose
-//! unguarded cells all have a unit: a cell with none reads the root
-//! marker, which a sub has not. A path is counted unless it is the root
-//! itself, whose node is asked once beforehand with the holder's machinery,
-//! or its root answer is `cycle`, `limit` or `blocked`. An excluded path's
-//! answers are compared alone.
+//! The roots are those evaluate_step declares, found on the file as written
+//! before any holder is appended, since a holder uses its root. Only the
+//! paths under a declared root are compared: a path under another answers
+//! absent at its root, which the holder would declare. Each root those
+//! paths name is held; a declared root they do not name is loaded and not
+//! held.
+//!
+//! An entry is eligible when it has a path under a declared root, no
+//! compile-error row and no `[settings]`, and each held root is a
+//! definition of the entry module whose unguarded cells all have a unit: a
+//! cell with none reads the root marker, which a sub has not. A path is
+//! counted unless it is the root itself, whose node is asked once
+//! beforehand with the holder's machinery, or its root answer is `cycle`,
+//! `limit` or `blocked`. An excluded path's answers are compared alone.
 //!
 //! A ring's nodes are answered `cycle` by no body, so they have no stored
 //! result to reuse, and each cell of a ring runs its body once at every new
@@ -31,7 +38,8 @@ use reify_eval_source::{DeclaredType, DefinitionList, MemberKind, compile_entry}
 
 use crate::compile_step::entry_file;
 use crate::corpus_tree::{LoadedEntry, Problem};
-use crate::evaluate_step::{demanded, path_rows, roots};
+use crate::declared_roots::{declared_roots, named_roots};
+use crate::evaluate_step::{demanded, path_rows};
 use crate::expectation::Form;
 use crate::ready::ready_entries;
 
@@ -86,13 +94,18 @@ fn two_places(entry: &LoadedEntry) -> Option<(Checked, Vec<Problem>)> {
     let file = entry_file(entry)?;
     let path_of_file = entry.sources.import_root.join(&file.name);
     let written = compile_entry(&path_of_file, &file.text).ok()?.definitions;
-    let paths = demanded(&rows);
-    let roots = roots(&paths);
-    if !roots.iter().all(|root| rooted_here(&written, root)) {
+    let rows_paths = demanded(&rows);
+    let declared = declared_roots(entry, &written, &rows_paths);
+    let paths: Vec<&InstancePath> = rows_paths
+        .into_iter()
+        .filter(|path| declared.contains(path.root()))
+        .collect();
+    let named = named_roots(&paths);
+    if paths.is_empty() || !named.iter().all(|root| rooted_here(&written, root)) {
         return None;
     }
 
-    let held = holders(&written, &roots);
+    let held = holders(&written, &named);
     let mut text = file.text.clone();
     for Held { root, holder } in &held {
         text.push_str(&format!(
@@ -114,9 +127,9 @@ fn two_places(entry: &LoadedEntry) -> Option<(Checked, Vec<Problem>)> {
     };
 
     let mut host = Host::new();
-    let loaded_roots: Vec<DefinitionName> = held
-        .iter()
-        .flat_map(|held| [held.root.clone(), held.holder.clone()])
+    let loaded_roots: Vec<DefinitionName> = declared
+        .into_iter()
+        .chain(held.iter().map(|held| held.holder.clone()))
         .collect();
     let loaded = host.load(
         &definitions,
