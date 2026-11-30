@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use crate::common::as_printed::{
     BOX_MAX, BOX_MIN, as_printed_options, assert_coded_failure, box_mesh, coupon_default,
-    fdm_process, length, scalar, vec3_dimensionless, with_field,
+    fdm_process, length, packed_build_axis_bits, scalar, vec3_dimensionless, with_field,
+    zone_params,
 };
 use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId, Type};
 use reify_eval::compute_targets::as_printed_material::as_printed_material_r_fast_trampoline;
@@ -209,19 +210,10 @@ fn infill_e_in_plane(outcome: ComputeOutcome) -> f64 {
 /// direction stay dimensionless `Value::Real`.
 #[test]
 fn as_printed_trampoline_types_the_zone_param_lengths() {
-    let ComputeOutcome::Completed {
-        result: Value::Field { lambda, .. },
-        ..
-    } = run_r_fast(as_printed_options())
-    else {
+    let ComputeOutcome::Completed { result, .. } = run_r_fast(as_printed_options()) else {
         panic!("expected Completed with a Field");
     };
-    let Value::List(items) = lambda.as_ref() else {
-        panic!("expected the 7-element zone payload, got {lambda:?}");
-    };
-    let Value::List(p) = &items[2] else {
-        panic!("expected the params list at items[2], got {:?}", items[2]);
-    };
+    let p = zone_params(&result);
     assert_eq!(p.len(), 7, "params must be a 7-element list");
     assert_eq!(
         p[2],
@@ -258,36 +250,19 @@ fn as_printed_trampoline_fails_on_a_non_finite_layer_height() {
 }
 
 /// direction-typing ζ-d: `build_direction` is a `Direction`, so a vector is
-/// a coded `Failed` whatever it holds, the old +Z spelling included; no
-/// vector is classified against +Z.
+/// a coded `Failed`, the old +Z spelling `vec3(0, 0, 1)` included: it is
+/// never read as +Z.
 #[test]
 fn as_printed_trampoline_fails_on_a_vector_build_direction() {
-    for vector in [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [0.0, f64::NAN, 1.0]] {
-        let process = with_field(fdm_process(), "build_direction", vec3_dimensionless(vector));
-        assert_malformed(
-            run_r_fast_with(process, as_printed_options()),
-            "FDMProcess.build_direction",
-        );
-    }
-}
-
-/// The params slot (lambda items[2]) of a `Completed` run's field:
-/// `[walls, top_bottom_layers, layer_height, line_width, bx, by, bz]`.
-fn zone_params(outcome: &ComputeOutcome) -> Vec<Value> {
-    let ComputeOutcome::Completed {
-        result: Value::Field { lambda, .. },
-        ..
-    } = outcome
-    else {
-        panic!("expected Completed with a Field, got {outcome:?}");
-    };
-    let Value::List(items) = lambda.as_ref() else {
-        panic!("expected the 7-element zone payload, got {lambda:?}");
-    };
-    let Value::List(params) = &items[2] else {
-        panic!("expected the params list at items[2], got {:?}", items[2]);
-    };
-    params.clone()
+    let process = with_field(
+        fdm_process(),
+        "build_direction",
+        vec3_dimensionless([0.0, 0.0, 1.0]),
+    );
+    assert_malformed(
+        run_r_fast_with(process, as_printed_options()),
+        "FDMProcess.build_direction",
+    );
 }
 
 /// direction-typing ζ-d: the stdlib `FDMProcess()` default is the Direction
@@ -325,15 +300,10 @@ fn an_explicit_dir_build_direction_packs_the_default_zones_bit_for_bit() {
         panic!("both runs must complete: {from_default:?} / {from_explicit:?}");
     };
     assert_eq!(default_field, explicit_field);
-
-    let axis: Vec<u64> = zone_params(&from_default)[4..7]
-        .iter()
-        .map(|component| match component {
-            Value::Real(x) => x.to_bits(),
-            other => panic!("a build-axis component must be a Value::Real, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(axis, [0.0f64, 0.0, 1.0].map(f64::to_bits));
+    assert_eq!(
+        packed_build_axis_bits(default_field),
+        [0.0f64, 0.0, 1.0].map(f64::to_bits)
+    );
 }
 
 fn coupon_with_ex(ex: Value) -> Value {

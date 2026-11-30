@@ -245,18 +245,12 @@ mod tests {
     }
 
     /// A vector is never read as a build axis, the old `vec3(0, 0, 1)`
-    /// default spelling included: never +Z.
+    /// default spelling included: never +Z. Which values the reader refuses
+    /// is `read_direction`'s own test.
     #[test]
     fn a_build_direction_that_is_not_a_direction_is_the_decoders_refusal() {
-        let millimetres = Value::Vector(vec![
-            scalar(0.0, DimensionVector::LENGTH),
-            scalar(0.0, DimensionVector::LENGTH),
-            scalar(1.0e-3, DimensionVector::LENGTH),
-        ]);
         for refused in [
             reify_test_support::vec3_dimensionless(0.0, 0.0, 1.0),
-            reify_test_support::vec3_dimensionless(0.0, 0.0, 0.0),
-            millimetres,
             Value::Real(1.0),
         ] {
             let refusal = reify_ir::decode_direction(&refused)

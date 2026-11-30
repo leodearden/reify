@@ -46,6 +46,31 @@ pub fn vec3_dimensionless(v: [f64; 3]) -> Value {
     Value::Vector(vec![Value::Real(v[0]), Value::Real(v[1]), Value::Real(v[2])])
 }
 
+/// The zone-params slot (lambda items[2]) of an `AsPrintedZones` field:
+/// `[walls, top_bottom_layers, layer_height, line_width, bx, by, bz]`.
+pub fn zone_params(field: &Value) -> &[Value] {
+    let Value::Field { lambda, .. } = field else {
+        panic!("expected an AsPrintedZones Value::Field, got {field:?}");
+    };
+    let Value::List(items) = lambda.as_ref() else {
+        panic!("expected the 7-element zone payload, got {lambda:?}");
+    };
+    let Value::List(params) = &items[2] else {
+        panic!("expected the params list at items[2], got {:?}", items[2]);
+    };
+    params
+}
+
+/// The build axis packed into an `AsPrintedZones` field's zone params
+/// (`[bx, by, bz]`), as the bits of each component.
+pub fn packed_build_axis_bits(field: &Value) -> [u64; 3] {
+    let params = zone_params(field);
+    std::array::from_fn(|k| match &params[4 + k] {
+        Value::Real(x) => x.to_bits(),
+        other => panic!("a build-axis component must be a Value::Real, got {other:?}"),
+    })
+}
+
 /// `outcome` is `Failed` with exactly one diagnostic: an Error carrying
 /// `code` whose message names `path`.
 pub fn assert_coded_failure(outcome: &ComputeOutcome, code: DiagnosticCode, path: &str) {
