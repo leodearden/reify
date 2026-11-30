@@ -3,9 +3,11 @@
 //! substitution, found again where that record still holds, and run again
 //! where it does not.
 
+use std::ops::RangeInclusive;
+
 use reify_eval_core::{
     Answer, Binding, Budget, Builder, Core, Cx, Declaration, Erased, Failure, Hash128, Input,
-    InputKey, Kind, KindId, Outcome, Path, Produced, Ref, Snapshot, Substitution,
+    InputKey, Kind, KindId, Outcome, Path, Produced, Ref, Snapshot, Step, Substitution,
 };
 
 use crate::toy::{self, Contented, Measure, Part, Shape, Solution, Solve, Watch};
@@ -864,6 +866,124 @@ fn stored_solve_is_not_found_when_a_rested_on_member_comes_to_depend_on_a_substi
         core.counters().body_runs(Solve::ID) - runs,
         1,
         "c now depends on n under the trial, so the stored failure does not apply"
+    );
+}
+
+/// As `with_rested_on_kinds`, with the toy call.
+fn with_calls() -> Builder {
+    with_rested_on_kinds()
+        .kind::<toy::Call>()
+        .expect("distinct kinds")
+}
+
+/// The input "calls": one site at [1], not looping, declaring a toy cell
+/// given the call's sum plus `offset`.
+fn calls(offset: i64) -> (InputKey, Input) {
+    let site = toy::site(&[1], false, offset, Declaration::new(toy::Cell::ID));
+    toy::named("calls", toy::Calls(vec![site]))
+}
+
+/// A toy solve over k, tried at each of `candidates` in order, whose one
+/// constraint c0 reads the child of a call over k, never the call itself:
+/// the child is k + offset, so c0 = k + offset - 3. Offset 0 solves k = 3,
+/// offset 5 solves k = 1, and offset -5 holds at no candidate in 1..=4.
+/// The call answers k plus its child, 6 at k = 3 and offset 0.
+fn solve_over_a_call_s_child(
+    offset: i64,
+    candidates: RangeInclusive<i64>,
+) -> Vec<(InputKey, Input)> {
+    let child = Binding::Declarer(vec![Step::named("call"), toy::call_step(&[1], None)]);
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("problem", &["k"], &[&["c0"]])),
+            ("k", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            (
+                "call",
+                toy::call([toy::sibling(&["k"])], toy::input("calls")),
+            ),
+            ("c0", toy::cell_over([toy::constant(-3), child])),
+        ]),
+    );
+    vec![
+        members,
+        root,
+        toy::named("problem", ints(candidates, 1)),
+        calls(offset),
+    ]
+}
+
+#[test]
+fn a_stored_solve_is_not_found_after_an_edit_to_what_a_dropped_call_read_under_its_trials() {
+    let solve = toy::member("solve");
+    let inputs = solve_over_a_call_s_child(0, 1..=4);
+    for offset in [5, -5] {
+        let mut core = with_calls().build();
+        let snapshot = core.snapshot(inputs.clone());
+        assert_eq!(solved(toy::answer_alone(&mut core, &snapshot, &solve)), 3);
+        assert_eq!(core.counters().body_runs(Solve::ID), 1);
+
+        let changed = edited(&inputs, [calls(offset)]);
+        let snapshot = core.snapshot(changed.iter().cloned());
+        let answer = rendered(vec![toy::answer_alone(&mut core, &snapshot, &solve)]);
+        assert_eq!(
+            answer,
+            fresh(with_calls, &changed, &[&solve]),
+            "offset {offset}"
+        );
+        assert_eq!(
+            core.counters().body_runs(Solve::ID),
+            2,
+            "offset {offset}: the call's sites, which a dropped call read under the trials, changed"
+        );
+    }
+}
+
+#[test]
+fn a_stored_solve_is_not_found_after_an_edit_to_what_a_dropped_lookup_read_under_its_trials() {
+    let (solve, call) = (toy::member("solve"), toy::member("call"));
+    let mut core = with_calls().build();
+    let snapshot = core.snapshot(solve_over_a_call_s_child(0, 1..=4));
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &call)),
+        6
+    );
+    let call_runs = core.counters().body_runs(toy::Call::ID);
+
+    let snapshot = core.snapshot(solve_over_a_call_s_child(0, 3..=4));
+    assert_eq!(solved(toy::answer_alone(&mut core, &snapshot, &solve)), 3);
+    assert_eq!(
+        core.counters().body_runs(toy::Call::ID),
+        call_runs,
+        "under the trial k = 3 the call is a lookup that follows the run filed at k = 3"
+    );
+    let solve_runs = core.counters().body_runs(Solve::ID);
+
+    let inputs = solve_over_a_call_s_child(-5, 3..=4);
+    let snapshot = core.snapshot(inputs.clone());
+    let answer = rendered(vec![toy::answer_alone(&mut core, &snapshot, &solve)]);
+    assert_eq!(answer, fresh(with_calls, &inputs, &[&solve]));
+    assert_eq!(
+        core.counters().body_runs(Solve::ID),
+        solve_runs + 1,
+        "the call's sites, which a dropped lookup read under the trials, changed"
+    );
+}
+
+#[test]
+fn a_solve_over_a_call_s_child_is_found_in_the_store_after_an_unrelated_edit() {
+    let solve = toy::member("solve");
+    let mut core = with_calls().build();
+    let inputs = solve_over_a_call_s_child(0, 1..=4);
+    let snapshot = core.snapshot(inputs.clone());
+    assert_eq!(solved(toy::answer_alone(&mut core, &snapshot, &solve)), 3);
+
+    let snapshot = core.snapshot(edited(&inputs, [toy::named("unrelated", 1_i64)]));
+    assert_eq!(solved(toy::answer_alone(&mut core, &snapshot, &solve)), 3);
+    assert_eq!(
+        core.counters().body_runs(Solve::ID),
+        1,
+        "nothing the trials rested on changed, so the solve is found in the store"
     );
 }
 
