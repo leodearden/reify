@@ -4,6 +4,12 @@
 //! undefined one leaves its presence undetermined of the guard's class, and
 //! a failed one blocks it (D13 item 17). Reading one guard per request
 //! keeps an inner guard unread under a false outer one.
+//!
+//! A guard cell is declared wherever it is read: a member's guards under
+//! exactly the enclosing guards already read true, and a braces guard for
+//! each argument written under one. So a guard cell that answers absent,
+//! or is no cell, means the numbering is broken, and the reader panics
+//! rather than read a guard as holding or not.
 
 use reify_eval_core::{Cx, KindId, Produced, Ref, Value};
 
@@ -13,37 +19,67 @@ use crate::declarations::{DECLARER, GUARDS};
 use crate::presence::PresenceUndetermined;
 use crate::step_map;
 
+/// What one guard cell's answer says of what it guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardReading {
+    Holds,
+    DoesNotHold,
+    /// The guard is undefined, of this class.
+    Undetermined(Class),
+    Failed,
+}
+
+/// What the guard cell at `at`, the guard `k`, answering `answered` says.
+///
+/// # Panics
+///
+/// If the cell is absent or no cell, which a declared guard never is, or if
+/// it is a defined value other than a `Bool`: the second output types a
+/// guard's unit `Bool`. Each is an earlier stage's fault.
+pub(crate) fn reading(at: &Ref, k: u64, answered: Answered) -> GuardReading {
+    match answered {
+        Answered::Value(reify_ir::Value::Bool(true)) => GuardReading::Holds,
+        Answered::Value(reify_ir::Value::Bool(false)) => GuardReading::DoesNotHold,
+        Answered::Failed => GuardReading::Failed,
+        Answered::Undefined(undefined) => GuardReading::Undetermined(undefined.class()),
+        Answered::PresenceUndetermined(class) => GuardReading::Undetermined(class),
+        Answered::Value(reify_ir::Value::Undef) => GuardReading::Undetermined(Class::Other),
+        Answered::Value(other) => {
+            panic!("the guard {k} at {at:?} is typed Bool, but it evaluated to {other:?}")
+        }
+        Answered::Absent => {
+            panic!("the guard {k} at {at:?} is declared wherever it is read, but it is absent")
+        }
+        Answered::NotACell => panic!("the guard {k} at {at:?} is declared a cell, but it is none"),
+    }
+}
+
+/// The answer of the guard cell at `at`, read alone.
+pub(crate) async fn read(cx: &Cx, at: &Ref) -> Answered {
+    core_seam::read_cells(cx, std::slice::from_ref(at))
+        .await
+        .pop()
+        .expect("one read gives one answer")
+}
+
 /// Whether the member whose kind is `kind` is present under the guards its
 /// declaration binds; none bound, it is. `Err` is what the body answers
 /// instead.
 ///
 /// # Panics
 ///
-/// If a guard is a defined value other than a `Bool`: the second output
-/// types a guard's unit `Bool`, so that is an earlier stage's fault.
+/// As [`reading`] says.
 pub(crate) async fn hold<T: Value>(cx: &Cx, kind: KindId) -> Result<(), Produced<T>> {
     let Some(guards) = core_seam::optional::<Vec<u64>, T>(cx, &Ref::binding(GUARDS)).await? else {
         return Ok(());
     };
-    for k in guards.iter() {
-        let at = Ref::binding(DECLARER).step(step_map::guard(*k));
-        let answered = core_seam::read_cells(cx, std::slice::from_ref(&at))
-            .await
-            .pop()
-            .expect("one read gives one answer");
-        let class = match answered {
-            Answered::Value(reify_ir::Value::Bool(true)) => continue,
-            Answered::Value(reify_ir::Value::Bool(false)) | Answered::Absent => {
-                return Err(core_seam::absent());
-            }
-            Answered::Failed => return Err(core_seam::blocked_by(at)),
-            Answered::Undefined(undefined) => undefined.class(),
-            Answered::PresenceUndetermined(class) => class,
-            Answered::Value(reify_ir::Value::Undef) => Class::Other,
-            Answered::Value(other) => {
-                panic!("a guard's unit is typed Bool, but it evaluated to {other:?}")
-            }
-            Answered::NotACell => panic!("a guard is declared a cell, but {at:?} is no cell"),
+    for &k in guards.iter() {
+        let at = Ref::binding(DECLARER).step(step_map::guard(k));
+        let class = match reading(&at, k, read(cx, &at).await) {
+            GuardReading::Holds => continue,
+            GuardReading::DoesNotHold => return Err(core_seam::absent()),
+            GuardReading::Failed => return Err(core_seam::blocked_by(at)),
+            GuardReading::Undetermined(class) => class,
         };
         let undetermined = PresenceUndetermined { guard: at, class };
         return Err(core_seam::presence_undetermined(kind, &undetermined));

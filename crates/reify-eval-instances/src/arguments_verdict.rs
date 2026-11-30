@@ -14,6 +14,11 @@
 //! answers this crate's failure naming an instance read as a value, as a
 //! cell's read of one does.
 //!
+//! An argument whose own guard is undefined is given or not, undetermined,
+//! so with its parameter absent the verdict is not violated by it: it is
+//! undetermined, of the guard's class, read at the guard (D10(a) and D13
+//! item 3 together; neither names that case alone).
+//!
 //! An argument naming a parameter the table does not declare, which the
 //! second output accepts and no ruling covers, is counted as a read of
 //! nothing there, undefined of class other; that is no rule.
@@ -25,6 +30,7 @@ use crate::cause::{Cause, Class, Undefined};
 use crate::core_seam::{self, Answered};
 use crate::declarations::{GIVEN, Given, INSTANCE};
 use crate::failure::{InstanceFailure, Unbuilt};
+use crate::guards::{self, GuardReading};
 use crate::kind_ids;
 use crate::step_map;
 use crate::verdict::{Verdict, VerdictState};
@@ -34,7 +40,7 @@ pub(crate) struct ArgumentsVerdictKind;
 impl Kind for ArgumentsVerdictKind {
     type Out = Verdict;
     const ID: KindId = kind_ids::ARGUMENTS_VERDICT;
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     async fn run(cx: &Cx) -> Produced<Verdict> {
         let given = match core_seam::need::<Vec<Given>, _>(cx, &Ref::binding(GIVEN)).await {
@@ -46,29 +52,36 @@ impl Kind for ArgumentsVerdictKind {
             .iter()
             .map(|given| of_instance(step_map::member(&given.parameter)))
             .collect();
-        let guards: Vec<Ref> = given
+        let guards: Vec<(u64, Ref)> = given
             .iter()
             .filter_map(|given| given.argument_guard)
-            .map(|k| of_instance(step_map::braces_guard(k)))
+            .map(|k| (k, of_instance(step_map::braces_guard(k))))
             .collect();
-        let mut answers = core_seam::read_cells(cx, &[cells.clone(), guards.clone()].concat())
-            .await
-            .into_iter();
+        let wanted: Vec<Ref> = cells
+            .iter()
+            .cloned()
+            .chain(guards.iter().map(|(_, at)| at.clone()))
+            .collect();
+        let mut answers = core_seam::read_cells(cx, &wanted).await.into_iter();
         let cell_answers: Vec<Answered> = answers.by_ref().take(cells.len()).collect();
         let mut guard_answers = guards.into_iter().zip(answers);
         let mut judged = Judged::default();
         for ((given, at), answered) in given.iter().zip(&cells).zip(cell_answers) {
+            let mut undetermined_guard = None;
             if given.argument_guard.is_some() {
-                let (guard_at, guard) = guard_answers
+                let ((k, guard_at), guard) = guard_answers
                     .next()
                     .expect("one guard is read per guarded argument");
-                match guard {
-                    Answered::Value(Value::Bool(false)) => continue,
-                    Answered::Failed => return core_seam::blocked_by(guard_at),
-                    _ => {}
+                match guards::reading(&guard_at, k, guard) {
+                    GuardReading::Holds => {}
+                    GuardReading::DoesNotHold => continue,
+                    GuardReading::Failed => return core_seam::blocked_by(guard_at),
+                    GuardReading::Undetermined(class) => {
+                        undetermined_guard = Some((guard_at, class));
+                    }
                 }
             }
-            if let Err(answered) = judged.add(given, at, answered) {
+            if let Err(answered) = judged.add(given, at, answered, undetermined_guard) {
                 return answered;
             }
         }
@@ -91,13 +104,16 @@ struct Judged {
 }
 
 impl Judged {
-    /// Judges the parameter `given`, read at `at` as `answered`; `Err` is
-    /// what the body answers instead.
+    /// Judges the parameter `given`, read at `at` as `answered`, whose
+    /// argument's guard is `undetermined_guard` where that guard is
+    /// undefined, at its ref and of its class; `Err` is what the body
+    /// answers instead.
     fn add(
         &mut self,
         given: &Given,
         at: &Ref,
         answered: Answered,
+        undetermined_guard: Option<(Ref, Class)>,
     ) -> Result<(), Produced<Verdict>> {
         match answered {
             Answered::Failed => return Err(core_seam::blocked_by(at.clone())),
@@ -107,7 +123,10 @@ impl Judged {
                     &InstanceFailure::NotBuilt(Unbuilt::InstanceAsValue),
                 ));
             }
-            Answered::Absent if given.declared => self.absent.push(at.clone()),
+            Answered::Absent if given.declared => match undetermined_guard {
+                Some(guard) => self.undetermined.push(guard),
+                None => self.absent.push(at.clone()),
+            },
             Answered::Undefined(undefined) if *undefined.cause() == Cause::LiteralUndef => {}
             Answered::Undefined(undefined) => {
                 self.undetermined.push((at.clone(), undefined.class()))

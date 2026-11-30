@@ -7,8 +7,10 @@
 //! also holds the arguments its declarer wrote, and binds that declarer as
 //! its writer. A cell binds its unit and the instance its unit's names are
 //! read through, or, with no unit, the root marker passed from its
-//! instance. A constraint binds its unit and its own instance, as a cell
-//! of its own unit does. The verdict on an instance's arguments binds that
+//! instance. A cell given a braces argument under a guard binds that
+//! guard's `k` and the units on either side of it in place of a unit. A
+//! constraint binds its unit and its own instance, as a cell of its own
+//! unit does. The verdict on an instance's arguments binds that
 //! instance and the parameters given an argument; the summary binds it and
 //! the steps it reads, which the instance hands it, so neither reads the
 //! instance's own result. Every member an instance declares, a guard cell
@@ -44,10 +46,14 @@ pub(crate) const INSTANCE: &str = "instance";
 pub(crate) const WRITER: &str = "writer";
 /// The unit of source a cell or a constraint evaluates.
 pub(crate) const UNIT: &str = "unit";
+/// The unit of a braces argument written under a guard, which the cell it
+/// is given evaluates where that guard holds.
+pub(crate) const GUARDED_ARGUMENT: &str = "guarded_argument";
 /// A cell's own default unit, which a parameter given a guarded braces
 /// argument evaluates where the argument's guard is false.
 pub(crate) const DEFAULT: &str = "default";
-/// The braces guard cell of the argument a cell is given.
+/// The `k` of the braces guard of the argument a cell is given, a cell of
+/// the cell's own instance; bound only on a cell given such an argument.
 pub(crate) const ARGUMENT_GUARD: &str = "argument_guard";
 /// The definition an instance is of.
 pub(crate) const DEFINITION: &str = "definition";
@@ -113,7 +119,8 @@ pub(crate) enum CellSource {
     Braces { unit: InputKey },
     /// A braces assignment under the braces guard `guard`, of the cell's
     /// instance: as `Braces` is where the guard holds, else from the
-    /// parameter's own `default`, or with no value given.
+    /// parameter's own `default`, or with no value given. It binds no
+    /// `unit`, since the guard decides which unit it evaluates.
     GuardedBraces {
         unit: InputKey,
         guard: u64,
@@ -143,12 +150,12 @@ pub(crate) fn cell(source: &CellSource) -> Declaration {
             default,
         } => {
             let guarded = declaration
-                .bind(UNIT, Binding::Input(unit.clone()))
+                .bind(GUARDED_ARGUMENT, Binding::Input(unit.clone()))
                 .bind(INSTANCE, own_instance)
                 .bind(WRITER, writer)
                 .bind(
                     ARGUMENT_GUARD,
-                    Binding::Declarer(vec![step_map::braces_guard(*guard)]),
+                    Binding::Constant(Input::of(*guard, content_of(guard))),
                 )
                 .bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT)));
             match default {

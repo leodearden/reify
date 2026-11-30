@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use reify_core::{DefinitionName, InstancePath, PathName};
+use reify_core::{DefinitionName, Diagnostic, DiagnosticCode, InstancePath, PathName, Severity};
 use reify_eval_instances::{
     AnswerFailure, Class, Host, HostAnswer, InstanceFailure, Loaded, MemberKinds, Settings,
     Unbuilt, VerdictAnswer,
@@ -13,11 +13,39 @@ use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
 use crate::expected_value;
 use crate::value_match::value_mismatch;
 
-/// The definition list of `source`, compiled as an entry file.
+/// The definition list of `source`, compiled as an entry file with no
+/// error, so a scenario never runs over a source that stopped lowering
+/// cleanly.
 fn compiled(source: &str) -> DefinitionList {
-    compile_entry(Path::new("/nonexistent/host-scenario.ri"), source)
-        .unwrap_or_else(|refusal| panic!("the second output lowers {source:?}: {refusal:?}"))
-        .definitions
+    let (definitions, errors) = compiled_with_errors(source);
+    assert!(
+        errors.is_empty(),
+        "{source:?} compiles with no error, but gives {errors:?}"
+    );
+    definitions
+}
+
+/// The definition list of `source`, a source a scenario compiles broken
+/// on purpose, which gives exactly the errors of `codes`.
+fn compiled_with(source: &str, codes: &[DiagnosticCode]) -> DefinitionList {
+    let (definitions, errors) = compiled_with_errors(source);
+    let given: Vec<Option<DiagnosticCode>> = errors.iter().map(|error| error.code).collect();
+    let expected: Vec<Option<DiagnosticCode>> = codes.iter().copied().map(Some).collect();
+    assert_eq!(given, expected, "the errors {source:?} gives: {errors:?}");
+    definitions
+}
+
+/// The definition list of `source`, compiled as an entry file, and its
+/// errors.
+fn compiled_with_errors(source: &str) -> (DefinitionList, Vec<Diagnostic>) {
+    let output = compile_entry(Path::new("/nonexistent/host-scenario.ri"), source)
+        .unwrap_or_else(|refusal| panic!("the second output lowers {source:?}: {refusal:?}"));
+    let errors = output
+        .diagnostics
+        .into_iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .collect();
+    (output.definitions, errors)
 }
 
 /// The definition `name` of the entry module.
@@ -170,7 +198,10 @@ fn scenario_c6_no_kind_supplied() {
 /// no-kind-supplied: it is not dropped as absent (C6).
 #[test]
 fn a_sub_of_no_definition_answers_no_kind_supplied() {
-    let definitions = compiled("structure def Block { sub p : Nope }\n");
+    let definitions = compiled_with(
+        "structure def Block { sub p : Nope }\n",
+        &[DiagnosticCode::UnknownSubStructure],
+    );
     let mut host = Host::new();
     let loaded = host.load(
         &definitions,
@@ -468,6 +499,46 @@ fn a_guarded_argument_is_read_under_its_guard() {
             verdict(VerdictAnswer::Satisfied),
             verdict(VerdictAnswer::Satisfied),
             verdict(VerdictAnswer::Undetermined(Class::Partial)),
+        ]
+    );
+}
+
+/// The verdict on arguments for a parameter that is absent, its guard in
+/// the child false: an argument under a false guard of its own is not
+/// given, so it is satisfied (`fan_rpm = 1200 where big` where there is no
+/// fan); one under an undefined guard may or may not be given, so it is
+/// undetermined of the guard's class; and one under no guard is violated
+/// (D10(a)).
+#[test]
+fn an_argument_for_an_absent_parameter_is_judged_by_its_own_guard() {
+    let answered = answers(
+        "structure def Fan { param on : Bool = false  param rpm : Real = 900.0 where on }\n\
+         structure def Case { param big : Bool = false  param u : Bool\n\
+             sub skipped : Fan { rpm = 1200.0 where big }\n\
+             sub unsure : Fan { rpm = 1200.0 where u }\n\
+             sub given : Fan { rpm = 1200.0 } }\n",
+        "Case",
+        &MemberKinds::built(),
+        &[
+            "Case.skipped.rpm",
+            "Case.unsure.rpm",
+            "Case.given.rpm",
+            "Case.skipped/arguments",
+            "Case.unsure/arguments",
+            "Case.given/arguments",
+        ],
+    );
+    assert_eq!(
+        answered[..3],
+        [HostAnswer::Absent, HostAnswer::Absent, HostAnswer::Absent]
+    );
+    let verdict = |answer| HostAnswer::Verdict(answer);
+    assert_eq!(
+        answered[3..],
+        [
+            verdict(VerdictAnswer::Satisfied),
+            verdict(VerdictAnswer::Undetermined(Class::Partial)),
+            verdict(VerdictAnswer::Violated),
         ]
     );
 }
