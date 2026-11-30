@@ -96,9 +96,10 @@ pub(crate) enum DecodeFailure {
     /// Rust-minted payload.
     WrongShape { expected: &'static str, got: String },
     /// A value the shared datum decoder (`reify_ir::decode_direction` /
-    /// `frame_basis`) refused, rendered in that decoder's own message, which
-    /// for a direction ends in its fix hint.
-    NotADatum(reify_ir::DecodeDirectionError),
+    /// `frame_basis`) refused, whether the wrong kind of value or a malformed
+    /// datum (a Frame whose basis is not a rotation), rendered in that
+    /// decoder's own message, which for a direction ends in its fix hint.
+    DatumRefused(reify_ir::DecodeDirectionError),
     /// Any present value the position's `ArgSpec` refuses, a wrong dimension
     /// or not a number at all; the rejection names its own path.
     Rejected(FieldRejection),
@@ -178,7 +179,7 @@ impl InputDecodeError {
             DecodeFailure::NotAStructure { .. }
             | DecodeFailure::Missing
             | DecodeFailure::WrongShape { .. }
-            | DecodeFailure::NotADatum(_)
+            | DecodeFailure::DatumRefused(_)
             | DecodeFailure::UnknownVariant { .. } => Some(
                 Diagnostic::error(format!("{target}: {self}"))
                     .with_code(DiagnosticCode::ComputeInputMalformed),
@@ -209,7 +210,7 @@ impl std::fmt::Display for InputDecodeError {
             DecodeFailure::WrongShape { expected, got } => {
                 write!(f, ": expected {expected}, got {got}")
             }
-            DecodeFailure::NotADatum(error) => write!(f, ": {error}"),
+            DecodeFailure::DatumRefused(error) => write!(f, ": {error}"),
             DecodeFailure::UnsupportedKind { kind } => write!(f, ": unsupported kind '{kind}'"),
             DecodeFailure::UnknownVariant { got, supported } => write!(
                 f,
@@ -575,8 +576,8 @@ pub(crate) fn read_vec3(
 
 /// The one `Direction` reader for trampoline inputs: the unit vector a
 /// `Value::Direction` at `input[.field]` holds. `Undef` is `Unresolved`, and
-/// any other value is the `NotADatum` refusal of `reify_ir::decode_direction`
-/// (a raw vector is not a direction).
+/// any other value is `DatumRefused`, carrying `reify_ir::decode_direction`'s
+/// refusal (a raw vector is not a direction).
 pub(crate) fn read_direction(
     value: &Value,
     input: &'static str,
@@ -588,8 +589,9 @@ pub(crate) fn read_direction(
             field,
             DecodeFailure::Unresolved,
         )),
-        defined => reify_ir::decode_direction(defined)
-            .map_err(|error| InputDecodeError::new(input, field, DecodeFailure::NotADatum(error))),
+        defined => reify_ir::decode_direction(defined).map_err(|error| {
+            InputDecodeError::new(input, field, DecodeFailure::DatumRefused(error))
+        }),
     }
 }
 
@@ -1206,7 +1208,7 @@ mod tests {
                 Err(InputDecodeError::new(
                     "PointLoad",
                     Some("direction"),
-                    DecodeFailure::NotADatum(reify_ir::decode_direction(&value).unwrap_err()),
+                    DecodeFailure::DatumRefused(reify_ir::decode_direction(&value).unwrap_err()),
                 )),
                 "{value:?}"
             );

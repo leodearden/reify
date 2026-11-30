@@ -4586,8 +4586,8 @@ fn extract_zone_process_params(val: &Value) -> Result<ZoneProcessParams, InputDe
 /// Convert an `AnisotropicMaterial { law: ConstitutiveLaw, frame: Frame }`
 /// Value to a Rust `AnisotropicMaterial`, honouring the frame's x/y/z axes as
 /// the local → global rotation (columns = local basis in global). A `frame`
-/// that is not the Frame datum is a `NotADatum` carrying
-/// `reify_ir::frame_basis`'s own error.
+/// that `reify_ir::frame_basis` refuses is a `DatumRefused` carrying that
+/// decoder's own error.
 ///
 /// PRD compute-fea-hardening D5: Result-ified leaf extractor. Returns
 /// `Err(InputDecodeError)` instead of panicking on a malformed `Value`:
@@ -4639,7 +4639,11 @@ fn anisotropic_material_from_value(val: &Value) -> Result<AnisotropicMaterial, I
     // local→global matrix whose COLUMNS are those axes, i.e. the transpose:
     // frame[row][col] = global-row component of local-col axis.
     let rows = reify_ir::frame_basis(frame_val).map_err(|error| {
-        InputDecodeError::new(ANISOTROPIC_MATERIAL, Some("frame"), DecodeFailure::NotADatum(error))
+        InputDecodeError::new(
+            ANISOTROPIC_MATERIAL,
+            Some("frame"),
+            DecodeFailure::DatumRefused(error),
+        )
     })?;
     let frame: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| rows[c][r]));
 
@@ -11053,7 +11057,7 @@ mod tests {
 
     /// `anisotropic_material_from_value` must reject a `frame` field that is
     /// not the Frame datum — a legacy `MaterialFrame` StructureInstance
-    /// included — with a `NotADatum` at `AnisotropicMaterial.frame` carrying
+    /// included — with a `DatumRefused` at `AnisotropicMaterial.frame` carrying
     /// `frame_basis`'s own `NotAFrame` error naming the kind received, and
     /// rendered in that decoder's own wording after the path.
     #[test]
@@ -11088,7 +11092,7 @@ mod tests {
                 InputDecodeError::new(
                     "AnisotropicMaterial",
                     Some("frame"),
-                    DecodeFailure::NotADatum(reify_ir::DecodeDirectionError::NotAFrame { got }),
+                    DecodeFailure::DatumRefused(reify_ir::DecodeDirectionError::NotAFrame { got }),
                 )
             );
             assert_eq!(

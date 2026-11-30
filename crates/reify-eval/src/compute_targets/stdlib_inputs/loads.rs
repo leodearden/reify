@@ -470,7 +470,7 @@ mod tests {
                     Err(InputDecodeError::new(
                         input,
                         Some("direction"),
-                        DecodeFailure::NotADatum(
+                        DecodeFailure::DatumRefused(
                             reify_ir::decode_direction(direction).unwrap_err()
                         ),
                     )),
