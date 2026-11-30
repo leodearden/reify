@@ -53,7 +53,7 @@ impl From<Unrealized> for RealizedAnswer {
 
 /// Each realization's outcome in this walk, keyed by the identity a symbolic
 /// handle carries: its realization and upstream-values hash.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct RealizationOutcomes {
     by_identity: HashMap<(RealizationNodeId, [u8; 32]), RealizationOutcome>,
 }
@@ -189,6 +189,16 @@ pub(crate) struct RealizedWalk {
 impl RealizedWalk {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// A walk that knows this walk's realization outcomes and has an empty
+    /// memo. A world over it answers as one over this walk does, but what it
+    /// reports or remembers never reaches this walk.
+    pub(crate) fn scratch(&self) -> Self {
+        Self {
+            memo: RefCell::default(),
+            outcomes: RefCell::new(self.outcomes.borrow().clone()),
+        }
     }
 
     pub(crate) fn record_success(

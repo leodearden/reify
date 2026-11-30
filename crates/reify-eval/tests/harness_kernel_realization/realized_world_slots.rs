@@ -273,6 +273,39 @@ fn an_ambiguous_datum_read_by_a_let_and_an_op_reports_once() {
     );
 }
 
+/// Revising `P.o`'s undef cause asks for the box's ambiguous axis before
+/// `Q`'s pattern does. The revision reports nothing, so it must leave the
+/// walk's one report of that ambiguity to the pattern.
+#[test]
+fn revising_an_undef_cause_leaves_the_datum_report_to_a_later_op() {
+    let source = "structure P {
+    let body = box(2mm, 2mm, 2mm)
+    param o : Point3<Length> = body.axis.origin
+}
+
+structure Q {
+    sub a = P()
+    let r = circular_pattern(self.a.body, self.a.body.axis, 4, 90deg)
+}";
+    let Some((compiled, mut engine)) = occt_engine(source, "revised cause, later op") else {
+        return;
+    };
+    engine.set_capture_undef_causes(true);
+    let result = engine.build(&compiled, ExportFormat::Step);
+
+    let ambiguous: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(DiagnosticCode::FeatureDatumAmbiguous))
+        .collect();
+    assert_eq!(
+        ambiguous.len(),
+        1,
+        "the pattern reports the ambiguous axis once, got {:#?}",
+        result.diagnostics
+    );
+}
+
 /// A real-OCCT engine over `source`, which must compile cleanly, or `None`
 /// (after the standard skip line) when OCCT is absent.
 fn occt_engine(source: &str, what: &str) -> Option<(CompiledModule, Engine)> {

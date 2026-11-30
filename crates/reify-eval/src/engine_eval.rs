@@ -4951,8 +4951,8 @@ fn first_eval_time_cause(
 /// realization walk has run (realized-world PRD D10). A cell the build
 /// resolved has no cause. One still Undef takes the cause its expression gives
 /// with the walk's realized `world` attached, such as its receiver's failed
-/// realization, or none when it gives none. The world reports nothing new
-/// here: any datum failure it meets was reported in the walk.
+/// realization, or none when it gives none. What the world reports is not
+/// read here; the caller gives it a walk whose memo no slot reads.
 pub(crate) fn revise_awaiting_realization_causes(
     causes: &mut HashMap<ValueCellId, reify_ir::UndefCause>,
     template: &TopologyTemplate,

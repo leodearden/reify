@@ -304,6 +304,38 @@ fn an_ambiguous_datum_fails_and_reports_once_per_walk() {
 }
 
 #[test]
+fn a_scratch_walk_answers_from_the_outcomes_and_leaves_the_report_open() {
+    let feature = GeometryHandleId(3);
+    let args = [handle("Plate", None)];
+    let mut fixture = Fixture::box_like(feature);
+    let walk = RealizedWalk::new();
+    walk.record_success(
+        &RealizationNodeId::new("Plate", 0),
+        HASH,
+        KernelHandle {
+            kernel: KernelId::Occt,
+            id: feature,
+        },
+    );
+
+    let scratch = walk.scratch();
+    let answer = resolve_realized(&AXIS, &args, &fixture.world(&scratch));
+    assert!(
+        is_datum_failure(&answer),
+        "the scratch knows the walk's recorded realization; got {answer:?}"
+    );
+
+    let world = fixture.world(&walk);
+    let answer = resolve_realized(&AXIS, &args, &world);
+    assert!(is_datum_failure(&answer), "{answer:?}");
+    assert_eq!(
+        ambiguous_count(&world.take_diagnostics()),
+        1,
+        "a question asked over the scratch must leave the walk's report open"
+    );
+}
+
+#[test]
 fn a_success_is_answered_again_from_the_walk_memo() {
     let feature = GeometryHandleId(1);
     let args = [handle("Cyl", Some(feature))];

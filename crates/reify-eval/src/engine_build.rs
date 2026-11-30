@@ -6374,8 +6374,11 @@ impl Engine {
     }
 
     /// When undef causes are captured, revise `template`'s
-    /// `AwaitingRealization` causes against the walk that just ran it (see
-    /// [`crate::engine_eval::revise_awaiting_realization_causes`]).
+    /// `AwaitingRealization` causes against the realization outcomes of the
+    /// walk that just ran it (see
+    /// [`crate::engine_eval::revise_awaiting_realization_causes`]). The
+    /// revision reports nothing, so it asks over a scratch of the walk: a
+    /// failure it meets first stays reportable by a later template's slot.
     fn revise_awaiting_realization_causes(
         &mut self,
         template: &reify_compiler::TopologyTemplate,
@@ -6390,12 +6393,13 @@ impl Engine {
         let Some(kernel) = self.geometry_kernels.get_mut(kernel_name) else {
             return;
         };
+        let scratch = walk.scratch();
         let world = RealizedWorld::new(
             kernel.as_mut(),
             &self.swept_kind_table,
             &self.topology_attribute_table,
             realized_reprs,
-            walk,
+            &scratch,
         );
         crate::engine_eval::revise_awaiting_realization_causes(
             &mut self.last_undef_causes,
