@@ -44,6 +44,11 @@ pub(crate) const INSTANCE: &str = "instance";
 pub(crate) const WRITER: &str = "writer";
 /// The unit of source a cell or a constraint evaluates.
 pub(crate) const UNIT: &str = "unit";
+/// A cell's own default unit, which a parameter given a guarded braces
+/// argument evaluates where the argument's guard is false.
+pub(crate) const DEFAULT: &str = "default";
+/// The braces guard cell of the argument a cell is given.
+pub(crate) const ARGUMENT_GUARD: &str = "argument_guard";
 /// The definition an instance is of.
 pub(crate) const DEFINITION: &str = "definition";
 /// The arguments a sub's declarer wrote.
@@ -106,6 +111,14 @@ pub(crate) enum CellSource {
     /// A braces assignment: the writer's unit at `unit`, a bare name read at
     /// the cell's own instance and `self` at the writer.
     Braces { unit: InputKey },
+    /// A braces assignment under the braces guard `guard`, of the cell's
+    /// instance: as `Braces` is where the guard holds, else from the
+    /// parameter's own `default`, or with no value given.
+    GuardedBraces {
+        unit: InputKey,
+        guard: u64,
+        default: Option<InputKey>,
+    },
     /// No unit: no value is given.
     Nothing,
 }
@@ -124,6 +137,25 @@ pub(crate) fn cell(source: &CellSource) -> Declaration {
             .bind(UNIT, Binding::Input(unit.clone()))
             .bind(INSTANCE, own_instance)
             .bind(WRITER, writer),
+        CellSource::GuardedBraces {
+            unit,
+            guard,
+            default,
+        } => {
+            let guarded = declaration
+                .bind(UNIT, Binding::Input(unit.clone()))
+                .bind(INSTANCE, own_instance)
+                .bind(WRITER, writer)
+                .bind(
+                    ARGUMENT_GUARD,
+                    Binding::Declarer(vec![step_map::braces_guard(*guard)]),
+                )
+                .bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT)));
+            match default {
+                Some(default) => guarded.bind(DEFAULT, Binding::Input(default.clone())),
+                None => guarded,
+            }
+        }
         CellSource::Nothing => declaration.bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT))),
     }
 }
@@ -140,9 +172,19 @@ fn own_unit(declaration: Declaration, unit: &InputKey) -> Declaration {
         .bind(INSTANCE, Binding::Declarer(Vec::new()))
 }
 
+/// A parameter its instance's declarer wrote an argument for: the `k` of
+/// the braces guard that argument is written under, if any, and whether the
+/// instance's table declares that name anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Given {
+    pub(crate) parameter: PathName,
+    pub(crate) argument_guard: Option<u64>,
+    pub(crate) declared: bool,
+}
+
 /// The built-in verdict on its declarer's arguments, `given` the
 /// parameters written an argument for, none at a root.
-pub(crate) fn arguments_verdict(given: &[PathName]) -> Declaration {
+pub(crate) fn arguments_verdict(given: &[Given]) -> Declaration {
     let given = given.to_vec();
     let content = content_of(&given);
     Declaration::new(kind_ids::ARGUMENTS_VERDICT)

@@ -5,7 +5,11 @@
 //! children by their word in space `fixed`; a definition's member table
 //! below `defs` in space `definition`, keyed by the definition's path text;
 //! an instance's constraint by its position `k` in space `constraint`; an
-//! instance's guard cell by its `k` in space `guard`.
+//! instance's guard cell by its `k` in space `guard`; and the guard cell of
+//! an argument written in a sub's braces, by its `k` among the braces'
+//! guards, in space `braces-guard`. There is no `/braces` node: a typed
+//! `/braces/guard[k]` is the one core step `braces-guard:k`, so the typed
+//! steps are mapped as a list.
 //! So a typed `/defs[Name]` is two core steps, `fixed:defs` then
 //! `definition:Name`. A kind reads a core step back to a typed name here,
 //! never by matching its text.
@@ -24,6 +28,7 @@ const FIXED: Space = Space::Named("fixed");
 const DEFINITION: Space = Space::Named("definition");
 const CONSTRAINT: Space = Space::Named("constraint");
 const GUARD: Space = Space::Named("guard");
+const BRACES_GUARD: Space = Space::Named("braces-guard");
 
 /// The fixed child holding the definition table, by the word a typed path
 /// prints for it.
@@ -114,14 +119,51 @@ pub(crate) fn guard_index(step: &Step) -> Option<u64> {
     }
 }
 
+/// The guard cell `k` of the arguments written in a sub's braces.
+pub(crate) fn braces_guard(k: u64) -> Step {
+    Step::new(BRACES_GUARD, StepKey::Index(k))
+}
+
+/// The `k` of the braces guard cell `step` is the step of; none for a step
+/// of another space.
+pub(crate) fn braces_guard_index(step: &Step) -> Option<u64> {
+    match (step.space(), step.key()) {
+        (BRACES_GUARD, StepKey::Index(k)) => Some(*k),
+        _ => None,
+    }
+}
+
 /// The core root of the instance of `definition`.
 pub(crate) fn root(definition: &DefinitionName) -> Root {
     Root::named(definition_text(definition))
 }
 
-/// The core steps of a typed step; none where no kind of this crate
-/// declares a child at such a step.
-pub(crate) fn core_steps(step: &PathStep) -> Option<Vec<Step>> {
+/// The core steps of a typed path's `steps`, in order; or the first typed
+/// step at which no kind of this crate declares a child. `/braces` is read
+/// with the step after it: `/braces/guard[k]` is one core step; `/braces`
+/// followed by anything else, or alone, names no node yet (λ, #10653, adds
+/// `/braces.name` and `/braces/constraint[k]`).
+pub(crate) fn core_steps(steps: &[PathStep]) -> Result<Vec<Step>, &PathStep> {
+    let mut core = Vec::new();
+    let mut rest = steps;
+    while let Some((step, after)) = rest.split_first() {
+        rest = after;
+        if *step == PathStep::Braces {
+            let Some((PathStep::Guard(k), after)) = after.split_first() else {
+                return Err(step);
+            };
+            core.push(braces_guard(*k));
+            rest = after;
+            continue;
+        }
+        core.extend(step_steps(step).ok_or(step)?);
+    }
+    Ok(core)
+}
+
+/// The core steps of one typed step read alone; none where no kind of this
+/// crate declares a child at such a step.
+fn step_steps(step: &PathStep) -> Option<Vec<Step>> {
     match step {
         PathStep::Member(name) => Some(vec![member(name)]),
         PathStep::Defs(d) => Some(vec![defs(), definition(d)]),
@@ -149,8 +191,8 @@ mod tests {
     use reify_core::{DefinitionName, InstancePath, ModuleName, PathName, PathStep};
 
     use super::{
-        arguments, constraint, constraint_index, core_steps, definition, definition_name, defs,
-        guard, guard_index, member, member_name, root, summary,
+        arguments, braces_guard, braces_guard_index, constraint, constraint_index, core_steps,
+        definition, definition_name, defs, guard, guard_index, member, member_name, root, summary,
     };
 
     fn name(text: &str) -> PathName {
@@ -214,6 +256,9 @@ mod tests {
     fn a_guard_step_reads_back_as_its_k() {
         for k in POSITIONS {
             assert_eq!(guard_index(&guard(k)), Some(k));
+            assert_eq!(braces_guard_index(&braces_guard(k)), Some(k));
+            assert_eq!(guard_index(&braces_guard(k)), None);
+            assert_eq!(braces_guard_index(&guard(k)), None);
         }
     }
 
@@ -249,25 +294,49 @@ mod tests {
     fn a_typed_step_maps_to_the_core_steps_its_kinds_declare() {
         for n in member_names() {
             assert_eq!(
-                core_steps(&PathStep::Member(n.clone())),
-                Some(vec![member(&n)])
+                core_steps(&[PathStep::Member(n.clone())]),
+                Ok(vec![member(&n)])
             );
         }
         for d in definitions() {
             assert_eq!(
-                core_steps(&PathStep::Defs(d.clone())),
-                Some(vec![defs(), definition(&d)])
+                core_steps(&[PathStep::Defs(d.clone())]),
+                Ok(vec![defs(), definition(&d)])
             );
         }
         for k in POSITIONS {
             assert_eq!(
-                core_steps(&PathStep::Constraint(k)),
-                Some(vec![constraint(k)])
+                core_steps(&[PathStep::Constraint(k)]),
+                Ok(vec![constraint(k)])
             );
-            assert_eq!(core_steps(&PathStep::Guard(k)), Some(vec![guard(k)]));
+            assert_eq!(core_steps(&[PathStep::Guard(k)]), Ok(vec![guard(k)]));
         }
-        assert_eq!(core_steps(&PathStep::Summary), Some(vec![summary()]));
-        assert_eq!(core_steps(&PathStep::Arguments), Some(vec![arguments()]));
+        assert_eq!(core_steps(&[PathStep::Summary]), Ok(vec![summary()]));
+        assert_eq!(core_steps(&[PathStep::Arguments]), Ok(vec![arguments()]));
+    }
+
+    #[test]
+    fn braces_then_a_guard_is_one_core_step_and_braces_otherwise_no_node() {
+        let t = name("t");
+        for k in POSITIONS {
+            assert_eq!(
+                core_steps(&[
+                    PathStep::Member(t.clone()),
+                    PathStep::Braces,
+                    PathStep::Guard(k)
+                ]),
+                Ok(vec![member(&t), braces_guard(k)])
+            );
+        }
+        assert_eq!(core_steps(&[PathStep::Braces]), Err(&PathStep::Braces));
+        assert_eq!(
+            core_steps(&[PathStep::Braces, PathStep::Member(t.clone())]),
+            Err(&PathStep::Braces)
+        );
+        assert_eq!(
+            core_steps(&[PathStep::Problem, PathStep::Member(t)]),
+            Err(&PathStep::Problem)
+        );
     }
 
     #[test]

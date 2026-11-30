@@ -15,7 +15,9 @@
 //! is declared with the unit of the argument its declarer wrote for it,
 //! where one was written, keyed by the writer's definition; else with its
 //! own unit, keyed by the instance's definition; else with none. A guarded
-//! argument answers no-kind-supplied under a guard, and one with no unit
+//! braces argument is read under its guard, with the parameter's own unit
+//! as its default; several arguments for one parameter, any guarded,
+//! answer no-kind-supplied under a guard (θ₂, #10648); and one with no unit
 //! the failure naming it. A member with no name gets no child here: its
 //! steps belong to the kind that evaluates it. A root also declares `defs`,
 //! the definition table.
@@ -32,11 +34,16 @@
 //! An instance declares `/guard[k]` for each guard its table numbers (PRD
 //! 5.4): a cell of the guard's unit, read at the instance, declared under
 //! the guards enclosing it. A guard at or below an alternative has no unit
-//! and answers no-kind-supplied under a guard.
+//! and answers no-kind-supplied under a guard. A sub's instance also
+//! declares `/braces/guard[k]` for the guard of each argument its declarer
+//! wrote under one: a cell of the guard's unit, read by the braces' rule,
+//! keyed by the writer's definition; one with no unit answers the failure
+//! naming an argument with no unit (#10653).
 //!
 //! Every instance declares `summary` and `arguments`, the built-in verdict
 //! on its arguments, which is given the parameters its declarer wrote an
-//! argument for. The summary is handed what it reads: each constraint, each
+//! argument for, each with its argument's braces guard and whether the
+//! instance's table declares it. The summary is handed what it reads: each constraint, each
 //! member that is an instance, every other named member and each guard
 //! cell; it reads the verdict on arguments, a fixed child, untold.
 
@@ -47,7 +54,7 @@ use reify_eval_source::{ArgumentScope, DeclaredType, Guard, Member, MemberKind, 
 use crate::content::content_of;
 use crate::core_seam;
 use crate::declarations::{
-    self, ARGUMENTS, AT_ROOT, AtRoot, CellSource, DEFINITION, Instantiation, MEMBER_KINDS,
+    self, ARGUMENTS, AT_ROOT, AtRoot, CellSource, DEFINITION, Given, Instantiation, MEMBER_KINDS,
     SummaryReads, TABLE,
 };
 use crate::failure::{InstanceFailure, Unbuilt};
@@ -61,15 +68,17 @@ use crate::written_arguments::{WrittenArgument, WrittenArguments};
 pub(crate) struct InstanceKind;
 
 /// An instance: whether it is a root, the members it declares, its
-/// constraints, the `k`th at position `k`, its guard cells, and the
-/// parameters its declarer gave an argument.
+/// constraints, the `k`th at position `k`, its guard cells, the guard
+/// cells of its arguments, and the parameters its declarer gave an
+/// argument.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PresentInstance {
     at_root: bool,
     members: Vec<DeclaredMember>,
     constraints: Vec<DeclaredConstraint>,
     guards: Vec<DeclaredGuard>,
-    given: Vec<PathName>,
+    braces_guards: Vec<DeclaredBracesGuard>,
+    given: Vec<Given>,
 }
 
 /// A named member, how it is evaluated, and the guards it is declared
@@ -86,6 +95,14 @@ struct DeclaredMember {
 struct DeclaredConstraint {
     evaluated_by: ConstraintEvaluation,
     guards: Vec<u64>,
+}
+
+/// The guard cell `k` of an argument written in the sub's braces, and how
+/// it is evaluated.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DeclaredBracesGuard {
+    k: u64,
+    evaluated_by: Evaluation,
 }
 
 /// The guard cell `k`, and the guards enclosing it, which it is declared
@@ -123,7 +140,7 @@ enum ConstraintEvaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -156,6 +173,10 @@ impl Kind for InstanceKind {
             let declaration = guard.evaluated_by.declaration(out.at_root);
             return Some(declarations::under_guards(declaration, &guard.guards));
         }
+        if let Some(k) = step_map::braces_guard_index(step) {
+            let guard = out.braces_guards.iter().find(|guard| guard.k == k)?;
+            return Some(guard.evaluated_by.declaration(out.at_root));
+        }
         let name = step_map::member_name(step)?;
         let member = out.members.iter().find(|member| member.name == name)?;
         let declaration = member.evaluated_by.declaration(out.at_root);
@@ -169,12 +190,11 @@ impl Kind for InstanceKind {
             .iter()
             .map(|member| step_map::member(&member.name));
         let constraints = (0..out.constraints.len() as u64).map(step_map::constraint);
-        let guards = out.guards.iter().map(|guard| step_map::guard(guard.k));
         let fixed = [step_map::summary(), step_map::arguments()];
         defs.into_iter()
             .chain(members)
             .chain(constraints)
-            .chain(guards)
+            .chain(out.guard_steps())
             .chain(fixed)
     }
 }
@@ -199,12 +219,18 @@ impl PresentInstance {
             constraints,
             instances: steps(instances),
             others: steps(others),
-            guards: self
-                .guards
-                .iter()
-                .map(|guard| step_map::guard(guard.k))
-                .collect(),
+            guards: self.guard_steps().collect(),
         }
+    }
+
+    /// The steps of the instance's guard cells, then of its arguments'.
+    fn guard_steps(&self) -> impl Iterator<Item = Step> + '_ {
+        let own = self.guards.iter().map(|guard| step_map::guard(guard.k));
+        let braces = self
+            .braces_guards
+            .iter()
+            .map(|guard| step_map::braces_guard(guard.k));
+        own.chain(braces)
     }
 }
 
@@ -253,16 +279,53 @@ async fn instance(cx: &Cx) -> Result<PresentInstance, Produced<PresentInstance>>
         definition: &definition,
         arguments: arguments.as_deref(),
     };
+    let members = declared_members(&table, &member_kinds, &scope);
+    let arguments = arguments.as_deref();
     Ok(PresentInstance {
         at_root,
-        members: declared_members(&table, &member_kinds, &scope),
         constraints: declared_constraints(&table, &member_kinds, &definition),
         guards: declared_guards(&table, &definition),
+        braces_guards: arguments.map(declared_braces_guards).unwrap_or_default(),
         given: arguments
-            .as_deref()
-            .map(WrittenArguments::parameters)
+            .map(|arguments| given(arguments, &members))
             .unwrap_or_default(),
+        members,
     })
+}
+
+/// The guard cell of each argument `arguments` writes under a guard: a
+/// cell of its unit, read by the braces' rule, keyed by the writer's
+/// definition.
+fn declared_braces_guards(arguments: &WrittenArguments) -> Vec<DeclaredBracesGuard> {
+    arguments
+        .guards()
+        .map(|guard| DeclaredBracesGuard {
+            k: guard.index,
+            evaluated_by: match guard.unit {
+                Some(unit) => Evaluation::Cell(CellSource::Braces {
+                    unit: unit_key::of(arguments.writer(), unit),
+                }),
+                None => Evaluation::Failure(InstanceFailure::NotBuilt(Unbuilt::ArgumentWithNoUnit)),
+            },
+        })
+        .collect()
+}
+
+/// Each parameter `arguments` gives an argument, with that argument's
+/// braces guard and whether `members`, the instance's, declare it.
+fn given(arguments: &WrittenArguments, members: &[DeclaredMember]) -> Vec<Given> {
+    arguments
+        .parameters()
+        .into_iter()
+        .map(|parameter| Given {
+            argument_guard: match arguments.for_parameter(&parameter) {
+                Some(WrittenArgument::Guarded { guard, .. }) => Some(guard.index),
+                _ => None,
+            },
+            declared: members.iter().any(|member| member.name == parameter),
+            parameter,
+        })
+        .collect()
 }
 
 /// What an instance's members are evaluated in: its definition, and the
@@ -525,7 +588,16 @@ fn cell_evaluation(name: &PathName, member: &Member, scope: &Scope<'_>) -> Evalu
     };
     match arguments.for_parameter(name) {
         None => Evaluation::Cell(own_source(member, scope.definition)),
-        Some(WrittenArgument::Guarded) => Evaluation::Failure(no_kind_supplied(member, true)),
+        Some(WrittenArgument::Guarded { guard, unit }) => {
+            Evaluation::Cell(CellSource::GuardedBraces {
+                unit: unit_key::of(arguments.writer(), unit),
+                guard: guard.index,
+                default: member.unit.map(|unit| unit_key::of(scope.definition, unit)),
+            })
+        }
+        Some(WrittenArgument::SeveralGuarded) => {
+            Evaluation::Failure(no_kind_supplied(member, true))
+        }
         Some(WrittenArgument::NoUnit) => {
             Evaluation::Failure(InstanceFailure::NotBuilt(Unbuilt::ArgumentWithNoUnit))
         }
@@ -591,6 +663,7 @@ mod tests {
             ),
             constraints: declared_constraints(&a.members, &MemberKinds::built(), &in_entry("A")),
             guards: declared_guards(&a.members, &in_entry("A")),
+            braces_guards: Vec::new(),
             given: Vec::new(),
         }
     }
