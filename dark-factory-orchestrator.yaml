@@ -1012,14 +1012,15 @@ starvation_watchdog:
 
 # Dispatch-admission gate (PsiAdmissionConfig; DF tasks 2327/2328). Green-tier
 # hot-reloadable via mcp__escalation__reload_config. The parsed mapping equals the
-# block in that dark-factory PRD's §6.2. dark-factory's own yaml is to carry the same
+# block in that dark-factory PRD's §6.2 (amended by dark_factory #11899 to the same
+# values: io_full_avg10 in place of io_some_avg10). dark-factory's own yaml is to carry the same
 # block (the PRD's task γ), and the PRD's task-δ calibration script will drift-check
 # the two as parsed mappings, so comments may differ. Rationale lives in the PRD
 # pointed to inline, not here.
 psi_admission:            # PRD dark_factory plans/load-throttle-harmonisation-prd.md 6.2 (2026-09-08)
   mem_some_avg10: 15.0
   mem_full_avg10: 3.0
-  io_some_avg10: 40.0
+  io_full_avg10: 8.0      # Leo 2026-11-26: judge I/O by PSI io "full" at 8%, not "some" at 40% (dark_factory #11899)
   runqueue_ratio: 6.0     # calibrated: dark_factory plans/load-threshold-calibration-2026-11-03.md (esc-5219-1)
   min_inflight_floor: 3
   # cpu_some_avg10 and own_cpu_some_avg10 deliberately absent: off (D1, D2)
