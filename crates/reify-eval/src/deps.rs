@@ -469,17 +469,18 @@ pub(crate) fn geometry_cell_realization_reads(
     reads
 }
 
-/// The cells of `template` whose value depends on realized geometry: the `Let`
-/// cells whose dependency cone, following value reads transitively, reaches a
-/// geometry cell. A build evaluates each at its `HydrateCell` slot with the
-/// walk's realized world (realized-world PRD §2, §5.5).
+/// The cells of `templates` whose value depends on realized geometry: the
+/// `Let` cells whose dependency cone, following value reads transitively,
+/// reaches a geometry cell. A build evaluates each at its `HydrateCell` slot
+/// with the walk's realized world (realized-world PRD §2, §5.5). The graph is
+/// read once for all the templates a walk runs.
 ///
 /// Excluded, though their cones may reach geometry: the geometry cells
 /// themselves, cells a compute node produces, and every `Param`. Members of a
 /// guarded group are excluded too, being no template value cell.
-pub(crate) fn derived_member_cells(
+pub(crate) fn derived_member_cells<'t>(
     graph: &crate::graph::EvaluationGraph,
-    template: &reify_compiler::TopologyTemplate,
+    templates: impl IntoIterator<Item = &'t reify_compiler::TopologyTemplate>,
 ) -> HashSet<ValueCellId> {
     let geometry_cells = geometry_cell_realization_reads(graph);
     let compute_owned: HashSet<&ValueCellId> = graph
@@ -492,9 +493,9 @@ pub(crate) fn derived_member_cells(
         geometry_cells: &geometry_cells,
         reaches: HashMap::new(),
     };
-    template
-        .value_cells
-        .iter()
+    templates
+        .into_iter()
+        .flat_map(|template| &template.value_cells)
         .filter(|cell| cell.kind == reify_compiler::ValueCellKind::Let)
         .filter(|cell| !geometry_cells.contains_key(&cell.id) && !compute_owned.contains(&cell.id))
         .filter(|cell| cones.reaches_geometry(&cell.id))
@@ -3619,7 +3620,7 @@ mod derived_member_cells_tests {
             "premise: P.guarded is a guarded-group member"
         );
 
-        let derived = derived_member_cells(&graph, template);
+        let derived = derived_member_cells(&graph, [template]);
 
         assert_eq!(derived, HashSet::from([cell("v"), cell("twice")]));
     }

@@ -6396,18 +6396,16 @@ impl Engine {
         );
     }
 
-    /// Every template's [`crate::deps::derived_member_cells`], over the last
+    /// [`crate::deps::derived_member_cells`] of every template, over the last
     /// evaluation's graph: the cells a walk's `HydrateCell` steps evaluate with
     /// its realized world. Empty when `eval_state` is absent.
     fn derived_member_cells(&self, module: &CompiledModule) -> HashSet<reify_core::ValueCellId> {
-        let Some(state) = self.eval_state.as_ref() else {
-            return HashSet::new();
-        };
-        module
-            .templates
-            .iter()
-            .flat_map(|template| crate::deps::derived_member_cells(&state.snapshot.graph, template))
-            .collect()
+        match self.eval_state.as_ref() {
+            Some(state) => {
+                crate::deps::derived_member_cells(&state.snapshot.graph, &module.templates)
+            }
+            None => HashSet::new(),
+        }
     }
 
     /// Tessellate all realizations in the module for GUI mesh rendering.
