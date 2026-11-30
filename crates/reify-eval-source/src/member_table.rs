@@ -17,6 +17,7 @@ use reify_core::{
 };
 
 use crate::definition_scope::DefinitionNames;
+use crate::group::{self, held_branches};
 use crate::guard::{self, Guard};
 use crate::inherited_members::inherited_members;
 use crate::local_scope::LocalScope;
@@ -47,11 +48,21 @@ pub struct Member {
     pub arguments: Vec<Argument>,
     /// The members a guarded group holds (its then-members, then its
     /// else-members) or a match group holds (one branch per arm); empty for
-    /// every other kind.
+    /// every other kind. Which are alternatives,
+    /// [`Member::branch_is_alternative`] says.
     pub branches: Vec<MemberTable>,
 }
 
 impl Member {
+    /// Whether the members of this group's branch `branch` are written in
+    /// an alternative: a `where` block's else branch, or any arm of a
+    /// match, which θ₂ (#10648) builds. Such members, and their guards,
+    /// have no units. A `where` block's then-branch is written under the
+    /// block's guard alone.
+    pub fn branch_is_alternative(&self, branch: usize) -> bool {
+        group::is_alternative(self.kind, branch)
+    }
+
     /// The module whose bindings the names written in this member's form
     /// resolve in, for a member of a definition declared in `declaring`: the
     /// declaring trait's module for an inherited member, else `declaring`.
@@ -186,7 +197,7 @@ pub(crate) fn lower_definition<'p, 'm>(
         scope: &scope,
         modules,
         units: UnitSink::default(),
-        guards: 0,
+        next_guard: 0,
         type_arguments: Vec::new(),
         sub_edges: Vec::new(),
         diagnostics,
@@ -293,7 +304,7 @@ struct Lowering<'l> {
     modules: &'l ModuleSet<'l, 'l>,
     units: UnitSink,
     /// The `k` the next guard lowered takes.
-    guards: u64,
+    next_guard: u64,
     type_arguments: Vec<DefinitionName>,
     sub_edges: Vec<SubEdge>,
     diagnostics: &'l mut Vec<Diagnostic>,
@@ -370,8 +381,8 @@ impl Lowering<'_> {
     /// it guards is reported.
     fn guard(&mut self, decl: &MemberDecl, own: Option<&UnitScope<'_, '_>>) -> Option<Guard> {
         let condition = guard::condition(decl)?;
-        let index = self.guards;
-        self.guards += 1;
+        let index = self.next_guard;
+        self.next_guard += 1;
         let Some(own) = own else {
             return Some(Guard { index, unit: None });
         };
@@ -500,6 +511,25 @@ impl Lowering<'_> {
         }
     }
 
+    /// The group `decl`, of kind `kind`, written here: each branch it holds
+    /// lowered where it is written, in an alternative or not.
+    fn group(
+        &mut self,
+        decl: &MemberDecl,
+        kind: MemberKind,
+        written: &WrittenIn<'_, '_>,
+    ) -> WrittenMember {
+        let branches = held_branches(decl)
+            .into_iter()
+            .enumerate()
+            .map(|(at, members)| {
+                let inside = written.in_branch(group::is_alternative(kind, at));
+                self.table(members, &inside)
+            })
+            .collect();
+        WrittenMember::group(branches)
+    }
+
     /// What the form `decl` writes, lowered.
     fn written_member(&mut self, decl: &MemberDecl, written: &WrittenIn<'_, '_>) -> WrittenMember {
         match decl {
@@ -520,20 +550,8 @@ impl Lowering<'_> {
                 }
                 WrittenMember::new(self.sub_definition(sub, written.names))
             }
-            MemberDecl::GuardedGroup(group) => WrittenMember::group(vec![
-                self.table(&group.members, &written.in_branch(false)),
-                self.table(&group.else_members, &written.in_branch(true)),
-            ]),
-            MemberDecl::MatchArmDeclGroup(group) => {
-                let inside = written.in_branch(true);
-                WrittenMember::group(
-                    group
-                        .arms
-                        .iter()
-                        .map(|arm| self.table(std::slice::from_ref(arm.member.as_ref()), &inside))
-                        .collect(),
-                )
-            }
+            MemberDecl::GuardedGroup(_) => self.group(decl, MemberKind::GuardedGroup, written),
+            MemberDecl::MatchArmDeclGroup(_) => self.group(decl, MemberKind::MatchGroup, written),
             MemberDecl::Port(port) => {
                 WrittenMember::new(DeclaredType::Written(identifier(&port.type_name)))
             }
@@ -662,18 +680,8 @@ fn guarded_names(decl: &MemberDecl) -> Vec<&str> {
 /// its branches hold.
 fn declared_names<'d>(decl: &'d MemberDecl, into: &mut Vec<&'d str>) {
     into.extend(member_name(decl));
-    match decl {
-        MemberDecl::GuardedGroup(group) => {
-            for member in group.members.iter().chain(&group.else_members) {
-                declared_names(member, into);
-            }
-        }
-        MemberDecl::MatchArmDeclGroup(group) => {
-            for arm in &group.arms {
-                declared_names(&arm.member, into);
-            }
-        }
-        _ => {}
+    for member in held_branches(decl).into_iter().flatten() {
+        declared_names(member, into);
     }
 }
 

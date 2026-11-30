@@ -356,26 +356,26 @@ impl Placement {
             .collect()
     }
 
-    /// Where the members of a branch of the group `member`, written here,
-    /// are written: a `where` block's then-branch under the block's guard;
-    /// its else-branch, and a match's arms, in an alternative.
+    /// Where the members of the branch `branch` of the group `member`,
+    /// written here, are written: in an alternative where the member table
+    /// says the branch is one, else under the group's guard.
     fn inside(&self, member: &Member, branch: usize) -> Placement {
-        if member.kind == MemberKind::GuardedGroup && branch == 0 {
-            Placement {
-                guards: self.under(member.guard),
-                in_alternative: self.in_alternative,
-            }
-        } else {
+        if member.branch_is_alternative(branch) {
             Placement {
                 guards: self.guards.clone(),
                 in_alternative: true,
+            }
+        } else {
+            Placement {
+                guards: self.under(member.guard),
+                in_alternative: self.in_alternative,
             }
         }
     }
 
     /// Whether `member`, written here, is under any guard or in an
     /// alternative.
-    fn guards(&self, member: &Member) -> bool {
+    fn is_guarded(&self, member: &Member) -> bool {
         self.in_alternative || member.guard.is_some() || !self.guards.is_empty()
     }
 }
@@ -538,7 +538,7 @@ fn evaluation(
     }
     if let Some((guarded, _)) = declarations
         .iter()
-        .find(|(member, placement)| placement.guards(member))
+        .find(|(member, placement)| placement.is_guarded(member))
     {
         return (
             Evaluation::Failure(no_kind_supplied(guarded, true)),

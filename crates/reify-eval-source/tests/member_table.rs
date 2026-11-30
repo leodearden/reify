@@ -175,6 +175,14 @@ fn every_member_form_is_in_the_table_with_its_kind() {
         ],
         "a guarded group holds its then- and else-members as two branches"
     );
+    assert_eq!(
+        [
+            group.branch_is_alternative(0),
+            group.branch_is_alternative(1)
+        ],
+        [false, true],
+        "a guarded group's else branch is an alternative, and its then-branch is not"
+    );
 
     let matched = forms
         .iter()
@@ -188,6 +196,10 @@ fn every_member_form_is_in_the_table_with_its_kind() {
             vec![(MemberKind::Sub, Some("q"))],
         ],
         "a match group holds one branch per arm"
+    );
+    assert!(
+        (0..arms.len()).all(|arm| matched.branch_is_alternative(arm)),
+        "every arm of a match is an alternative"
     );
 
     for leaf in ["inlet", "profile", "p", "ks"] {

@@ -11,6 +11,7 @@ mod default_roots;
 mod definition_list;
 mod definition_scope;
 mod definition_units;
+mod group;
 mod guard;
 mod inherited_members;
 mod local_scope;

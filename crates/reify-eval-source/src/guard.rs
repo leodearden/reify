@@ -12,6 +12,7 @@
 use reify_ast::{Expr, MemberDecl, SubDecl};
 use reify_compiler::{CompiledSourceUnit, ReferenceRoot, SourceStep};
 
+use crate::group::held_branches;
 use crate::unit_id::UnitId;
 
 /// One guard of a member or of a braces assignment.
@@ -109,16 +110,7 @@ impl BracesGuards {
 /// the members it holds.
 fn written_conditions(decl: &MemberDecl, into: &mut Vec<u32>) {
     into.extend(condition(decl).map(|condition| condition.span.start));
-    let held: Vec<&MemberDecl> = match decl {
-        MemberDecl::GuardedGroup(group) => {
-            group.members.iter().chain(&group.else_members).collect()
-        }
-        MemberDecl::MatchArmDeclGroup(group) => {
-            group.arms.iter().map(|arm| arm.member.as_ref()).collect()
-        }
-        _ => Vec::new(),
-    };
-    for member in held {
+    for member in held_branches(decl).into_iter().flatten() {
         written_conditions(member, into);
     }
 }
