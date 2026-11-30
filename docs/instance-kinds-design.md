@@ -751,8 +751,10 @@ Each of these is a property over every expression or every file. Each of the thr
 
 The entries that decide it:
 
-- Fourteen pass at ξ (#10658). Nine are the roots-only ones: `roots/collection-element-type-counts-as-use`, `roots/constructor-call-counts-as-use`, `roots/function-body-construction-does-not-count-as-use`, `roots/file-of-only-tests-has-no-root`, `roots/mutually-typed-pair-are-both-roots`, `roots/imported-definitions-are-never-roots`, `roots/test-use-through-function-does-not-count`, `roots/member-type-and-type-argument-count-as-uses` and `roots/constructor-in-member-lambda-counts-as-use`. Five more run at ξ because η (#10646) landed first: `paths/constraint-identity-is-its-position`, `roots/a-sub-type-use-removes-default-root`, `roots/root-parameter-without-default-is-undefined`, `roots/test-definitions-and-test-uses-ignored` and `roots/unrelated-definitions-are-each-a-root`.
+- Thirteen pass at ξ (#10658). Nine are the roots-only ones: `roots/collection-element-type-counts-as-use`, `roots/constructor-call-counts-as-use`, `roots/function-body-construction-does-not-count-as-use`, `roots/file-of-only-tests-has-no-root`, `roots/mutually-typed-pair-are-both-roots`, `roots/imported-definitions-are-never-roots`, `roots/test-use-through-function-does-not-count`, `roots/member-type-and-type-argument-count-as-uses` and `roots/constructor-in-member-lambda-counts-as-use`. Four more run at ξ because η (#10646) landed first: `roots/a-sub-type-use-removes-default-root`, `roots/root-parameter-without-default-is-undefined`, `roots/test-definitions-and-test-uses-ignored` and `roots/unrelated-definitions-are-each-a-root`.
 - The rest run as their sibling lands: `roots/recursive-groups-judged-as-one` with θ₁ (#10647); `roots/inferred-member-type-from-function-counts-as-use` with κ₂ (#10651) and κ₃ (#10652); `roots/construction-in-purpose-body-does-not-count` with ν (#10657); `roots/generic-without-type-default-is-not-root` and `roots/generic-only-file-has-no-root` with π (#10660).
+
+`paths/constraint-identity-is-its-position` also first runs at ξ, since it needs `roots`, but it tests a constraint's identity and decides no clause of this rule.
 
 *Open:* the fallback's one entry, `roots/generic-only-file-has-no-root`, waits on π (#10660).
 
