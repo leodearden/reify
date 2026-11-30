@@ -393,19 +393,17 @@ fn classify_descriptor(val: &Value) -> Result<DampingKind, InputDecodeError> {
 #[cfg(test)]
 mod tests {
     use reify_core::DimensionVector;
-    use reify_ir::{StructureInstanceData, StructureTypeId, Value};
+    use reify_ir::{StructureInstanceData, StructureTypeId, UnitVec3, Value};
     use reify_solver_elastic::{ElementOrder, SupportKind};
     use reify_stdlib::modal::free_vibration::frequency_hz_to_eigenvalue;
     use reify_test_support::stdlib_defaults::{
         stdlib_default_instance, with_fields, without_field,
     };
+    use reify_test_support::values::direction_val;
 
     use super::super::test_support::{fixed_support, named_target};
     use super::super::{DecodeFailure, DecodeStdlibInput, InputDecodeError, Target};
-    use super::{
-        BucklingMode, BucklingOptions, DampingKind, MechanismModalOptions, ModalOptions,
-        SLENDER_BEAM_BENDING_AXIS,
-    };
+    use super::{BucklingMode, BucklingOptions, DampingKind, MechanismModalOptions, ModalOptions};
     use crate::arg_acceptance::FieldRejection;
     use crate::compute_targets::scalar;
 
@@ -440,10 +438,6 @@ mod tests {
         )
     }
 
-    fn vector(x: f64, y: f64, z: f64) -> Value {
-        Value::Vector(vec![Value::Real(x), Value::Real(y), Value::Real(z)])
-    }
-
     fn hz(f: f64) -> Value {
         scalar(f, DimensionVector::FREQUENCY)
     }
@@ -459,7 +453,7 @@ mod tests {
             stdlib_default_instance(MODAL),
             &[
                 ("damping", no_damping()),
-                ("reference_direction", vector(0.0, 0.0, 1.0)),
+                ("reference_direction", direction_val(0.0, 0.0, 1.0)),
                 ("boundary_conditions", supports()),
             ],
         )
@@ -928,45 +922,53 @@ mod tests {
     }
 
     #[test]
-    fn reference_direction_normalizes_and_an_unusable_one_is_the_bending_axis() {
-        let direction = |value: Value| {
-            modal_decoded(&modal_with("reference_direction", value)).reference_direction
-        };
-        let got = direction(vector(3.0, 0.0, 0.0));
-        assert!((got[0] - 1.0).abs() < 1e-12 && got[1] == 0.0 && got[2] == 0.0);
-        let got = direction(vector(0.0, 0.0, 2.0));
-        assert!(got[0] == 0.0 && got[1] == 0.0 && (got[2] - 1.0).abs() < 1e-12);
-
-        for (label, unusable) in [
-            ("zero norm", vector(0.0, 0.0, 0.0)),
-            ("Undef", Value::Undef),
-            (
-                "a List, not a Vector",
-                Value::List(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]),
-            ),
-            (
-                "two components",
-                Value::Vector(vec![Value::Real(1.0), Value::Real(0.0)]),
-            ),
-        ] {
-            assert_eq!(direction(unusable), SLENDER_BEAM_BENDING_AXIS, "{label}");
-        }
+    fn reference_direction_reads_as_its_unit_direction() {
         assert_eq!(
-            modal_decoded(&without_field(modal(), "reference_direction")).reference_direction,
-            SLENDER_BEAM_BENDING_AXIS
+            modal_decoded(&modal())
+                .reference_direction
+                .components()
+                .map(f64::to_bits),
+            [0.0, 0.0, 1.0].map(f64::to_bits)
+        );
+        assert_eq!(
+            modal_decoded(&modal_with(
+                "reference_direction",
+                direction_val(3.0, 0.0, 0.0)
+            ))
+            .reference_direction,
+            UnitVec3::from_vector([3.0, 0.0, 0.0]).expect("a unit direction")
         );
     }
 
     #[test]
-    fn a_reference_direction_with_a_dimensioned_component_is_rejected() {
-        let dimensioned = Value::Vector(vec![
-            scalar(1.0, DimensionVector::PRESSURE),
-            Value::Real(0.0),
-            Value::Real(0.0),
-        ]);
-        assert_rejected_at(
-            ModalOptions::decode(&modal_with("reference_direction", dimensioned)),
-            "ModalOptions.reference_direction",
+    fn a_reference_direction_that_is_not_a_direction_is_the_decoders_refusal() {
+        for refused in [
+            reify_test_support::vec3_dimensionless(0.0, 0.0, 1.0),
+            Value::Real(1.0),
+        ] {
+            let refusal = reify_ir::decode_direction(&refused)
+                .expect_err("the decoder refuses a non-Direction");
+            assert_eq!(
+                ModalOptions::decode(&modal_with("reference_direction", refused)),
+                Err(at(
+                    MODAL,
+                    "reference_direction",
+                    DecodeFailure::DatumRefused(refusal)
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn an_undef_reference_direction_is_unresolved_and_an_absent_one_missing() {
+        assert!(
+            ModalOptions::decode(&modal_with("reference_direction", Value::Undef))
+                .expect_err("an Undef reference_direction does not decode")
+                .is_unresolved()
+        );
+        assert_eq!(
+            ModalOptions::decode(&without_field(modal(), "reference_direction")),
+            Err(InputDecodeError::missing(MODAL, "reference_direction"))
         );
     }
 

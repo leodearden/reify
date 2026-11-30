@@ -4667,7 +4667,7 @@ mod tests {
             ),
             (
                 "reference_direction".to_string(),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                reify_test_support::values::direction_val(0.0, 0.0, 1.0),
             ),
         ];
         if let Some(eo) = element_order {
@@ -4858,7 +4858,7 @@ mod tests {
                 ("damping", struct_instance("NoDamping", vec![])),
                 (
                     "reference_direction",
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
                 (
                     "boundary_conditions",
@@ -8487,7 +8487,7 @@ mod tests {
                 ),
                 (
                     "reference_direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
             ];
             if let Some(d) = damping {
@@ -8664,7 +8664,7 @@ mod tests {
                 ),
                 (
                     "reference_direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
             ];
             if let Some(d) = damping {
@@ -8846,7 +8846,7 @@ mod tests {
                 ),
                 (
                     "reference_direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
             ];
             if let Some(d) = damping {
@@ -9032,7 +9032,7 @@ mod tests {
                 ("damping".to_string(), damping),
                 (
                     "reference_direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
             ]),
         ];
@@ -9286,7 +9286,7 @@ mod tests {
                 ),
                 (
                     "reference_direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
             ]),
         ];
@@ -9468,7 +9468,7 @@ mod tests {
                 ("damping".to_string(), rayleigh_damping(alpha, beta)),
                 (
                     "reference_direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
             ]),
         ];
@@ -9590,7 +9590,7 @@ mod tests {
                 ),
                 (
                     "reference_direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
             ]),
         ];
@@ -9742,7 +9742,7 @@ mod tests {
                 ),
                 (
                     "reference_direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
             ]),
         ];
@@ -9829,7 +9829,7 @@ mod tests {
                 ),
                 (
                     "reference_direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                    reify_test_support::values::direction_val(0.0, 0.0, 1.0),
                 ),
             ];
             if let Some(order) = order_field {
@@ -11313,28 +11313,41 @@ mod tests {
         );
     }
 
-    /// `ModalOptions.reference_direction` components are dimensionless.
+    /// `ModalOptions.reference_direction` is a `Direction`: a raw vector is
+    /// refused with the `dir(...)` fix hint, and an absent one is malformed,
+    /// never the +Z bending axis.
     #[test]
-    fn free_vibration_refuses_a_dimensioned_reference_direction() {
+    fn free_vibration_refuses_a_reference_direction_that_is_not_a_direction() {
         use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
-        let mut inputs = modal_inputs(0.5, 0.05, 0.05, STEEL_DENSITY, 2, None);
-        let length_direction =
-            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), length_value(1.0)]);
-        inputs[4] = with_field(
-            inputs[4].clone(),
-            "reference_direction",
-            Some(length_direction),
-        );
-        assert_one_coded_error(
-            &solve_modal_analysis_trampoline(
+        use reify_core::DiagnosticCode::ComputeInputMalformed;
+        let run_with_reference_direction = |direction: Option<Value>| {
+            let mut inputs = modal_inputs(0.5, 0.05, 0.05, STEEL_DENSITY, 2, None);
+            inputs[4] = with_field(inputs[4].clone(), "reference_direction", direction);
+            solve_modal_analysis_trampoline(
                 &inputs,
                 &[],
                 &Value::Undef,
                 None,
                 &CancellationHandle::new(),
-            ),
-            reify_core::DiagnosticCode::DimensionedArgRejected,
-            "modal_analysis: ModalOptions.reference_direction argument expects Real",
+            )
+        };
+
+        let refused = run_with_reference_direction(Some(vec3_value([0.0, 0.0, 1.0])));
+        let diagnostic = assert_one_coded_error(
+            &refused,
+            ComputeInputMalformed,
+            "modal_analysis: ModalOptions.reference_direction",
+        );
+        assert!(
+            diagnostic.message.ends_with("write dir(x, y, z)"),
+            "a Vector3 reference_direction must carry the dir(...) fix hint: {:?}",
+            diagnostic.message
+        );
+
+        assert_one_coded_error(
+            &run_with_reference_direction(None),
+            ComputeInputMalformed,
+            "ModalOptions.reference_direction: missing",
         );
     }
 
@@ -12763,7 +12776,7 @@ mod tests {
             ),
             (
                 "reference_direction".to_string(),
-                Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]),
+                reify_test_support::values::direction_val(1.0, 0.0, 0.0),
             ),
         ]);
         let data = solved_mechanism_modal_result(mech, options);
