@@ -13,12 +13,11 @@
 use crate::common;
 use std::process::ExitStatus;
 
-/// `reify eval` over the PRD baseline `name`, which must exist so that an
-/// absence assertion over its output cannot pass vacuously.
-fn eval_baseline(name: &str) -> (ExitStatus, String, String) {
-    let path = common::workspace_root()
-        .join("tests/prd-gate/fixtures")
-        .join(name);
+/// `reify eval` over the PRD baseline at the workspace-relative `fixture`,
+/// which must exist so that an absence assertion over its output cannot pass
+/// vacuously.
+fn eval_baseline(fixture: &str) -> (ExitStatus, String, String) {
+    let path = common::workspace_root().join(fixture);
     assert!(
         path.exists(),
         "{} is missing; if it was renamed or relocated, update this call site",
@@ -47,7 +46,8 @@ fn op_compile_errors<'s>(stderr: &'s str, op: &str) -> Vec<&'s str> {
 /// B1: `circular_pattern(g, cyl.axis, ..)` builds.
 #[test]
 fn eval_of_an_inline_axis_datum_builds_the_pattern() {
-    let (status, stdout, stderr) = eval_baseline("realized_world_datum_axis_inline.ri");
+    let (status, stdout, stderr) =
+        eval_baseline("tests/prd-gate/fixtures/realized_world_datum_axis_inline.ri");
 
     assert!(
         status.success() && error_lines(&stderr).is_empty(),
@@ -60,7 +60,7 @@ fn eval_of_an_inline_axis_datum_builds_the_pattern() {
 /// projected inside a user fn's body, builds.
 #[test]
 fn eval_of_a_datum_projected_in_a_user_fn_argument_builds_the_pattern() {
-    let (_, _, stderr) = eval_baseline("realized_world_datum_user_fn.ri");
+    let (_, _, stderr) = eval_baseline("tests/prd-gate/fixtures/realized_world_datum_user_fn.ri");
 
     assert!(
         op_compile_errors(&stderr, "circular_pattern").is_empty(),
@@ -73,7 +73,8 @@ fn eval_of_a_datum_projected_in_a_user_fn_argument_builds_the_pattern() {
 /// no diagnostic.
 #[test]
 fn eval_of_an_unselected_datum_branch_raises_no_diagnostic() {
-    let (status, stdout, stderr) = eval_baseline("realized_world_guarded_branch.ri");
+    let (status, stdout, stderr) =
+        eval_baseline("tests/prd-gate/fixtures/realized_world_guarded_branch.ri");
 
     let raised: Vec<&str> = stderr
         .lines()
@@ -91,7 +92,8 @@ fn eval_of_an_unselected_datum_branch_raises_no_diagnostic() {
 /// stays a loud per-instance error.
 #[test]
 fn eval_of_an_overridden_instance_datum_builds_the_default_and_fails_the_override() {
-    let (status, _, stderr) = eval_baseline("realized_world_override_instance_datum.ri");
+    let (status, _, stderr) =
+        eval_baseline("tests/prd-gate/fixtures/realized_world_override_instance_datum.ri");
 
     assert!(
         op_compile_errors(&stderr, "circular_pattern").is_empty(),
@@ -114,14 +116,14 @@ fn displayed<'s>(stdout: &'s str, cell: &str) -> Option<&'s str> {
     stdout.lines().find(|line| line.starts_with(&prefix))
 }
 
-/// `reify eval` over the PRD baseline `name` exits 0 with no error; its
-/// stdout.
+/// `reify eval` over the PRD baseline at the workspace-relative `fixture`
+/// exits 0 with no error; its stdout.
 #[track_caller]
-fn eval_builds(name: &str) -> String {
-    let (status, stdout, stderr) = eval_baseline(name);
+fn eval_builds(fixture: &str) -> String {
+    let (status, stdout, stderr) = eval_baseline(fixture);
     assert!(
         status.success() && error_lines(&stderr).is_empty(),
-        "{name} must build cleanly\nstdout: {stdout}\nstderr: {stderr}"
+        "{fixture} must build cleanly\nstdout: {stdout}\nstderr: {stderr}"
     );
     stdout
 }
@@ -130,7 +132,7 @@ fn eval_builds(name: &str) -> String {
 /// did before the slot resolved it.
 #[test]
 fn eval_of_a_let_bound_axis_datum_builds_the_pattern() {
-    let stdout = eval_builds("realized_world_datum_axis_let.ri");
+    let stdout = eval_builds("tests/prd-gate/fixtures/realized_world_datum_axis_let.ri");
 
     assert_eq!(
         displayed(&stdout, "P.a"),
@@ -141,7 +143,7 @@ fn eval_of_a_let_bound_axis_datum_builds_the_pattern() {
 /// B5, let form: `let p : Plane = top.plane` feeds the mirror.
 #[test]
 fn eval_of_a_let_bound_plane_datum_builds_the_mirror() {
-    let stdout = eval_builds("realized_world_datum_plane_let.ri");
+    let stdout = eval_builds("tests/prd-gate/fixtures/realized_world_datum_plane_let.ri");
 
     assert_eq!(
         displayed(&stdout, "P.p"),
@@ -153,14 +155,14 @@ fn eval_of_a_let_bound_plane_datum_builds_the_mirror() {
 /// `mirror(b, single(faces_by_normal(..)).plane)` both build.
 #[test]
 fn eval_of_inline_plane_datums_builds_both_mirrors() {
-    eval_builds("realized_world_datum_plane_inline.ri");
+    eval_builds("tests/prd-gate/fixtures/realized_world_datum_plane_inline.ri");
 }
 
 /// B4, let form: `let a = ax_of(cyl)`, whose datum is projected inside a
 /// user fn's body, displays an axis.
 #[test]
 fn eval_of_a_datum_projected_in_a_user_fn_let_displays_an_axis() {
-    let stdout = eval_builds("realized_world_datum_user_fn.ri");
+    let stdout = eval_builds("tests/prd-gate/fixtures/realized_world_datum_user_fn.ri");
 
     let a = displayed(&stdout, "P.a");
     assert!(
@@ -173,7 +175,7 @@ fn eval_of_a_datum_projected_in_a_user_fn_let_displays_an_axis() {
 /// `v = volume(g)` reaches the extrude, and `h` displays as before.
 #[test]
 fn eval_of_a_let_derived_from_a_geometry_query_builds_the_extrude() {
-    let stdout = eval_builds("realized_world_derived_let.ri");
+    let stdout = eval_builds("tests/prd-gate/fixtures/realized_world_derived_let.ri");
 
     assert_eq!(displayed(&stdout, "P.h"), Some("P.h = 0.005 m"));
 }
@@ -182,7 +184,7 @@ fn eval_of_a_let_derived_from_a_geometry_query_builds_the_extrude() {
 /// `fillet(b, [e], 1mm)` still builds.
 #[test]
 fn eval_of_a_single_relational_edge_fillet_still_builds() {
-    eval_builds("realized_world_single_relational_edge.ri");
+    eval_builds("tests/prd-gate/fixtures/realized_world_single_relational_edge.ri");
 }
 
 /// `reify eval`'s value lines for examples/geometric_relations/bolt_plate.ri

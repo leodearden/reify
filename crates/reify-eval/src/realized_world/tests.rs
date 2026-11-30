@@ -7,10 +7,11 @@ use reify_expr::{RealizedAnswer, RealizedQueries};
 use reify_ir::realized_query::{DatumMember, RealizedQueryKind, SelectorCoercion};
 use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
 use reify_ir::{
-    GeometryHandleId, KernelHandle, KernelId, PersistentMap, QueryCapability, ReprKind,
-    StructureInstanceData, StructureTypeId, TopologyAttributeTable, UndefCause, UnitVec3, Value,
+    GeometryHandleId, KernelHandle, KernelId, QueryCapability, ReprKind, TopologyAttributeTable,
+    UndefCause, UnitVec3, Value,
 };
 use reify_test_support::mocks::MockGeometryKernel;
+use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
 
 use super::*;
 use crate::sweep_classifier::{SweptKind, SweptKindTable};
@@ -636,14 +637,10 @@ fn realized_determined_values() {
 
 #[test]
 fn values_holding_undef_or_an_unrealized_handle_are_not_realized_determined() {
-    let mut fields = PersistentMap::new();
-    fields.insert("gap".to_string(), Value::Undef);
-    let instance = Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(0),
-        type_name: "Widget".to_string(),
-        version: 1,
-        fields,
-    }));
+    let instance = with_fields(
+        stdlib_default_instance("ElasticOptions"),
+        &[("max_iter", Value::Undef)],
+    );
     let undetermined = [
         Value::Undef,
         Value::List(vec![Value::length(1.0), Value::Undef]),

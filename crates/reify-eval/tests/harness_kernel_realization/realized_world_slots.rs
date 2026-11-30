@@ -35,10 +35,9 @@ use crate::fixture_scaffolding::{
 const CYLINDER: &str = "revolve(rectangle(20mm, 10mm), point3(-10mm, 0mm, 0mm), \
                         dir(0.0, 1.0, 0.0), 6.283185307179586rad)";
 
-fn baseline_path(name: &str) -> PathBuf {
-    reify_test_support::workspace_root::workspace_root()
-        .join("tests/prd-gate/fixtures")
-        .join(name)
+/// The PRD baseline at the workspace-relative `fixture`.
+fn baseline_path(fixture: &str) -> PathBuf {
+    reify_test_support::workspace_root::workspace_root().join(fixture)
 }
 
 /// A structure `P` that patterns a box about `axis`, an expression over the
@@ -161,7 +160,7 @@ fn an_inline_plane_datum_of_a_single_face_selection_feeds_mirror() {
 /// realization and its per-instance compile error carries that code.
 #[test]
 fn an_overridden_instance_inline_datum_is_a_coded_error() {
-    let name = "realized_world_override_instance_datum.ri";
+    let name = "tests/prd-gate/fixtures/realized_world_override_instance_datum.ri";
     let Some(result) = compile_and_build_with_occt(&baseline_path(name), name) else {
         return;
     };
@@ -192,7 +191,7 @@ fn an_overridden_instance_inline_datum_is_a_coded_error() {
 /// runs no realization walk, is Undef awaiting realization.
 #[test]
 fn a_datum_evaluated_without_a_realization_walk_awaits_realization() {
-    let name = "realized_world_datum_axis_let.ri";
+    let name = "tests/prd-gate/fixtures/realized_world_datum_axis_let.ri";
     let module = read_and_compile_fixture(&baseline_path(name), name);
     let mut engine = make_simple_engine();
     engine.set_capture_undef_causes(true);
@@ -646,7 +645,7 @@ fn a_list_of_one_relational_edge_fillets_that_edge() {
 #[test]
 fn the_single_relational_edge_baseline_builds() {
     let Some(result) = compile_and_build_with_occt(
-        &baseline_path("realized_world_single_relational_edge.ri"),
+        &baseline_path("tests/prd-gate/fixtures/realized_world_single_relational_edge.ri"),
         "realized_world_single_relational_edge.ri",
     ) else {
         return;
