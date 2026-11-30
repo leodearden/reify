@@ -2,9 +2,16 @@
 //! cell of each parameter its declarer gave an argument, in one batch. It
 //! is blocked by the first such cell that failed (decision B5); it is
 //! undetermined by every argument whose value is undefined and is not the
-//! literal `undef` (D13 item 3), a parameter not there included, which is
-//! other; else satisfied, as it is at a root, which is given none. It never
-//! takes part in a solve (D13 item 4).
+//! literal `undef` (D13 item 3); else satisfied, as it is at a root, which
+//! is given none. It never takes part in a solve (D13 item 4). An argument
+//! to a member that is an instance answers this crate's failure naming an
+//! instance read as a value, as a cell's read of one does.
+//!
+//! An argument given to a parameter that is absent is θ₁'s (#10647):
+//! decision D10(a) makes the verdict violated. The one argument that finds
+//! no parameter today names one its definition does not declare, which the
+//! second output accepts and no ruling covers; it is counted here as a read
+//! of nothing there, undefined of class other, and that is no rule.
 
 use reify_core::PathName;
 use reify_eval_core::{Cx, Hash128, Kind, KindId, Produced, Ref};
@@ -12,6 +19,7 @@ use reify_eval_core::{Cx, Hash128, Kind, KindId, Produced, Ref};
 use crate::cause::{Cause, Class, Undefined};
 use crate::core_seam::{self, Answered};
 use crate::declarations::{GIVEN, INSTANCE};
+use crate::failure::{InstanceFailure, Unbuilt};
 use crate::kind_ids;
 use crate::step_map;
 use crate::verdict::{Verdict, VerdictState};
@@ -36,7 +44,13 @@ impl Kind for ArgumentsVerdictKind {
         let mut undetermined = Vec::new();
         for (at, answered) in cells.iter().zip(answers) {
             match answered {
-                Answered::Failed | Answered::NotACell => return core_seam::blocked_by(at.clone()),
+                Answered::Failed => return core_seam::blocked_by(at.clone()),
+                Answered::NotACell => {
+                    return core_seam::failed(
+                        kind_ids::ARGUMENTS_VERDICT,
+                        &InstanceFailure::NotBuilt(Unbuilt::InstanceAsValue),
+                    );
+                }
                 Answered::Undefined(undefined) if *undefined.cause() == Cause::LiteralUndef => {}
                 Answered::Undefined(undefined) => {
                     undetermined.push((at.clone(), undefined.class()))
