@@ -375,7 +375,7 @@ const HOLDING: &str = "structure def C { param u : Length = 2mm }\n\
                        structure def H { sub b : B }\n";
 
 /// The problems `entry` gives, as text.
-fn listed(entry: &LoadedEntry) -> Vec<String> {
+pub fn listed(entry: &LoadedEntry) -> Vec<String> {
     evaluate_problems(entry)
         .iter()
         .map(ToString::to_string)
@@ -383,7 +383,7 @@ fn listed(entry: &LoadedEntry) -> Vec<String> {
 }
 
 /// The one problem `entry` gives, as text.
-fn sole_problem(entry: &LoadedEntry) -> String {
+pub fn sole_problem(entry: &LoadedEntry) -> String {
     let listed = listed(entry);
     assert_eq!(
         listed.len(),
