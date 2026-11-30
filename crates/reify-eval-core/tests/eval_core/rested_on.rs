@@ -1367,6 +1367,38 @@ fn a_solve_reading_a_root_binding_is_found_under_another_root_only_where_its_dec
     );
 }
 
+/// Root r and root q's member x, both declared as one scope over
+/// `reading_k` that binds k to j passed along. On the root r that binding
+/// names nothing, so k reads absent, c is absent and holds, and r/u is 0;
+/// at x it walks on to q, which binds j to the input "j" = 4, so q/x/u is
+/// 6.
+fn passed_on_a_root_and_below_one() -> Vec<(InputKey, Input)> {
+    let passing_j = || instance("shared", [("k", Binding::Passed(Ref::binding("j")))]);
+    probed(vec![
+        toy::root("r", passing_j()),
+        toy::root("q", instance("q", [("j", toy::input("j"))])),
+        toy::named("q.members", toy::members([("x", passing_j())])),
+        toy::named("j", 4_i64),
+        toy::named("shared.members", reading_k()),
+    ])
+}
+
+#[test]
+fn a_stored_solve_resting_on_a_root_declaration_is_not_found_where_that_node_is_no_root() {
+    let inputs = passed_on_a_root_and_below_one();
+    let (r, x) = (toy::below("r", &["u"]), toy::below("q", &["x", "u"]));
+    let expected = |path: &Path| String::from(if *path == r { "0" } else { "6" });
+    for (order_name, order) in [("r then q/x", [&r, &x]), ("q/x then r", [&x, &r])] {
+        let demanded = one_after_the_other(&inputs, order, None);
+        assert_eq!(demanded.answers, demanded.fresh, "{order_name}");
+        assert_eq!(demanded.answers, order.map(expected), "{order_name}");
+        assert_eq!(
+            demanded.solve_runs, 2,
+            "{order_name}: r is a root and x is not, so neither's solve is found at the other"
+        );
+    }
+}
+
 /// E: the solve's constraint is a sub argument: root/slot binds limit to
 /// root/c = slot/u - 6, and slot's solve binds its constraint to limit
 /// passed along. Refused: the opener's own view read goes through a passed
