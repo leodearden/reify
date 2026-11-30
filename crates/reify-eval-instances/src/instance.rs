@@ -270,7 +270,7 @@ fn each_member<'t>(
     visit: &mut impl FnMut(&'t Member, bool),
 ) {
     for member in table {
-        visit(member, in_branch || member.guarded);
+        visit(member, in_branch || member.guard.is_some());
         for branch in &member.branches {
             each_member(branch, true, visit);
         }

@@ -215,7 +215,7 @@ fn rooted_here(definitions: &DefinitionList, root: &DefinitionName) -> bool {
             definition
                 .members
                 .iter()
-                .filter(|member| member.kind == MemberKind::Cell && !member.guarded)
+                .filter(|member| member.kind == MemberKind::Cell && member.guard.is_none())
                 .all(|member| member.unit.is_some())
         })
 }
@@ -233,7 +233,11 @@ fn cells_below(
         let Some(written) = definitions.get(&definition) else {
             continue;
         };
-        for member in written.members.iter().filter(|member| !member.guarded) {
+        for member in written
+            .members
+            .iter()
+            .filter(|member| member.guard.is_none())
+        {
             let Some(name) = &member.name else {
                 continue;
             };

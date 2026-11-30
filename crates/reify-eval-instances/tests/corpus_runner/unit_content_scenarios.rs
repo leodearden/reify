@@ -122,9 +122,9 @@ struct ExpectedArgument<'d> {
 
 /// The arguments the written member `decl` must list, in source order: an
 /// unguarded single sub's call-form arguments, then its braces assignments,
-/// and an unguarded applied constraint definition's arguments. A braces
-/// assignment with a guard has no unit, and nor does any assignment of
-/// braces that also declare a `let`. `None` for every other member.
+/// and an unguarded applied constraint definition's arguments. An assignment
+/// of braces that also declare a `let` has no unit; every other has one,
+/// guarded or not. `None` for every other member.
 fn expected_arguments(decl: &MemberDecl) -> Option<Vec<ExpectedArgument<'_>>> {
     match decl {
         MemberDecl::Sub(sub)
@@ -140,7 +140,7 @@ fn expected_arguments(decl: &MemberDecl) -> Option<Vec<ExpectedArgument<'_>>> {
                     parameter,
                     written: ArgumentScope::Braces,
                     guarded: guard.is_some(),
-                    has_unit: guard.is_none() && !braces_let,
+                    has_unit: !braces_let,
                 });
             Some(sub.args.iter().map(call_argument).chain(braces).collect())
         }
@@ -181,7 +181,7 @@ fn argument_problems(
         let listed_shape = (
             argument.parameter.as_str(),
             argument.written,
-            argument.guarded,
+            argument.guard.is_some(),
         );
         if shape != listed_shape {
             problems.push(format!(

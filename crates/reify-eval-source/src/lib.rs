@@ -11,6 +11,7 @@ mod default_roots;
 mod definition_list;
 mod definition_scope;
 mod definition_units;
+mod guard;
 mod inherited_members;
 mod local_scope;
 mod member_kind;
@@ -30,6 +31,7 @@ use reify_core::Diagnostic;
 
 pub use default_roots::default_roots;
 pub use definition_list::{Definition, DefinitionList, Marks};
+pub use guard::Guard;
 pub use member_kind::MemberKind;
 pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable, Visibility};
 pub use reference_table::{InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable};

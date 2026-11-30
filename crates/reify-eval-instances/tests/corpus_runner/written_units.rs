@@ -130,16 +130,71 @@ impl WrittenModule {
 }
 
 /// The units the written member `decl` stands for, as its lowering `member`
-/// names them: its own expression, then its arguments.
+/// names them: its guard's condition, its own expression, its arguments and
+/// their guards' conditions, then the units of the members its branches hold.
 fn member_units<'w>(decl: &'w MemberDecl, member: &Member) -> Vec<(UnitId, &'w Expr)> {
-    let own = own_expression(decl)
-        .zip(member.unit)
-        .map(|(expr, id)| (id, expr));
+    let guard = guard_condition(decl).zip(member.guard.and_then(|guard| guard.unit));
+    let own = own_expression(decl).zip(member.unit);
     let arguments = argument_expressions(decl)
         .into_iter()
         .zip(&member.arguments)
-        .filter_map(|(expr, argument)| Some((argument.unit?, expr)));
-    own.into_iter().chain(arguments).collect()
+        .flat_map(|((value, guard), argument)| {
+            let value = argument.unit.map(|id| (value, id));
+            let guard = guard.zip(argument.guard.and_then(|guard| guard.unit));
+            value.into_iter().chain(guard)
+        });
+    let branches = branch_members(decl)
+        .into_iter()
+        .zip(&member.branches)
+        .flat_map(|(decls, table)| {
+            decls
+                .into_iter()
+                .zip(table)
+                .flat_map(|(decl, member)| member_units(decl, member))
+        });
+    guard
+        .into_iter()
+        .chain(own)
+        .chain(arguments)
+        .map(|(expr, id)| (id, expr))
+        .chain(branches)
+        .collect()
+}
+
+/// The condition of the guard the member `decl` writes: its trailing
+/// `where`'s, or its `where` block's.
+fn guard_condition(decl: &MemberDecl) -> Option<&Expr> {
+    let trailing = match decl {
+        MemberDecl::Param(param) => param.where_clause.as_ref(),
+        MemberDecl::Let(binding) => binding.where_clause.as_ref(),
+        MemberDecl::Constraint(constraint) => constraint.where_clause.as_ref(),
+        MemberDecl::ConstraintInst(applied) => applied.where_clause.as_ref(),
+        MemberDecl::PurposeApplication(applied) => applied.where_clause.as_ref(),
+        MemberDecl::Sub(sub) => sub.where_clause.as_ref(),
+        MemberDecl::Minimize(objective) => objective.where_clause.as_ref(),
+        MemberDecl::Maximize(objective) => objective.where_clause.as_ref(),
+        MemberDecl::Port(port) => port.where_clause.as_ref(),
+        MemberDecl::GuardedGroup(group) => return Some(&group.condition),
+        _ => None,
+    };
+    trailing.map(|clause| &clause.condition)
+}
+
+/// The members each branch of the group `decl` holds: a `where` block's
+/// then- and else-members, or a match's arms, one member each.
+fn branch_members(decl: &MemberDecl) -> Vec<Vec<&MemberDecl>> {
+    match decl {
+        MemberDecl::GuardedGroup(group) => vec![
+            group.members.iter().collect(),
+            group.else_members.iter().collect(),
+        ],
+        MemberDecl::MatchArmDeclGroup(group) => group
+            .arms
+            .iter()
+            .map(|arm| vec![arm.member.as_ref()])
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The expression of the member `decl`'s own: a param's default, a let's
@@ -153,23 +208,25 @@ pub fn own_expression(decl: &MemberDecl) -> Option<&Expr> {
     }
 }
 
-/// The arguments the member `decl` writes, in source order: a sub's
-/// call-form arguments then its braces assignments, or an applied constraint
-/// definition's arguments.
-fn argument_expressions(decl: &MemberDecl) -> Vec<&Expr> {
+/// The arguments the member `decl` writes, in source order, each its value
+/// and its guard's condition: a sub's call-form arguments then its braces
+/// assignments, or an applied constraint definition's arguments.
+fn argument_expressions(decl: &MemberDecl) -> Vec<(&Expr, Option<&Expr>)> {
     match decl {
         MemberDecl::Sub(sub) => sub
             .args
             .iter()
-            .map(|(_, value)| value)
+            .map(|(_, value)| (value, None))
             .chain(
                 sub.guarded_spec_param_overrides()
-                    .map(|(_, value, _)| value),
+                    .map(|(_, value, guard)| (value, guard.map(|clause| &clause.condition))),
             )
             .collect(),
-        MemberDecl::ConstraintInst(applied) => {
-            applied.args.iter().map(|(_, value)| value).collect()
-        }
+        MemberDecl::ConstraintInst(applied) => applied
+            .args
+            .iter()
+            .map(|(_, value)| (value, None))
+            .collect(),
         _ => Vec::new(),
     }
 }

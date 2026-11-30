@@ -50,7 +50,7 @@ impl WrittenArguments {
         written.peek()?;
         let mut last = None;
         for argument in written {
-            if argument.guarded {
+            if argument.guard.is_some() {
                 return Some(WrittenArgument::Guarded);
             }
             last = Some(argument);

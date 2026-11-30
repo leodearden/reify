@@ -8,6 +8,7 @@ use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, SourceSpan, T
 use reify_ir::CompiledExpr;
 
 use crate::definition_scope::DefinitionNames;
+use crate::guard::{BracesGuards, Guard};
 use crate::local_scope::LocalScope;
 use crate::module_context::identifier;
 use crate::reference_table::ReferenceTable;
@@ -87,8 +88,8 @@ impl Units {
 pub struct Argument {
     pub parameter: PathName,
     pub written: ArgumentScope,
-    /// Written with a guard.
-    pub guarded: bool,
+    /// The guard it is written with, numbered among its braces' guards.
+    pub guard: Option<Guard>,
     /// The argument's expression; `None` where this output builds no unit
     /// for it.
     pub unit: Option<UnitId>,
@@ -127,6 +128,9 @@ pub(crate) enum Reader {
     Argument { parameter: String, of: String },
     /// A constraint's verdict, which names nothing.
     Constraint,
+    /// The condition of a guard: of the member or argument this reader names,
+    /// or of a form that names nothing, a `where` block say, when `None`.
+    Guard(Option<Box<Reader>>),
 }
 
 impl Reader {
@@ -136,6 +140,8 @@ impl Reader {
             Reader::Member(name) => format!("`{name}`"),
             Reader::Argument { parameter, of } => format!("the argument `{parameter}` of `{of}`"),
             Reader::Constraint => format!("a constraint of `{}`", instance.name().as_str()),
+            Reader::Guard(Some(guarded)) => format!("the guard of {}", guarded.words(instance)),
+            Reader::Guard(None) => format!("a guard of `{}`", instance.name().as_str()),
         }
     }
 }
@@ -183,7 +189,7 @@ pub(crate) struct UnitScope<'l, 'm> {
 
 impl UnitScope<'_, '_> {
     /// The unit of `expr`, expected to be of `expected_type` when given.
-    fn unit(
+    pub(crate) fn unit(
         &self,
         expr: &Expr,
         expected_type: Option<&Type>,
@@ -273,8 +279,9 @@ pub(crate) fn own_unit(
 /// The arguments of the single sub `sub`: its call-form arguments, whose
 /// units compile in `call`, then its braces assignments, whose units compile
 /// in `braces`, each expected to be of the type `parameter_type` gives its
-/// parameter. With no scope, the arguments are listed with no unit, and so
-/// is an assignment with a guard.
+/// parameter. An assignment's guard is numbered among the braces' guards, and
+/// its condition, a `Bool`, compiles in `braces` too. With no scope, the
+/// arguments and guards are listed with no unit.
 pub(crate) fn sub_arguments<'t>(
     sub: &SubDecl,
     call: Option<&UnitScope<'_, '_>>,
@@ -291,21 +298,34 @@ pub(crate) fn sub_arguments<'t>(
         diagnostics,
         sink,
     );
+    let braces_guards = BracesGuards::of(sub);
     for (parameter, value, guard) in sub.guarded_spec_param_overrides() {
-        let unit = match (braces, guard) {
-            (Some(scope), None) => Some(scope.unit(
+        let reader = argument_reader(parameter, &sub.name);
+        let unit = braces.map(|scope| {
+            scope.unit(
                 value,
                 parameter_type(parameter),
-                argument_reader(parameter, &sub.name),
+                reader.clone(),
                 diagnostics,
                 sink,
-            )),
-            _ => None,
-        };
+            )
+        });
+        let guard = guard.map(|clause| Guard {
+            index: braces_guards.index(&clause.condition),
+            unit: braces.map(|scope| {
+                scope.unit(
+                    &clause.condition,
+                    Some(&Type::Bool),
+                    Reader::Guard(Some(Box::new(reader))),
+                    diagnostics,
+                    sink,
+                )
+            }),
+        });
         arguments.push(Argument {
             parameter: identifier(parameter),
             written: ArgumentScope::Braces,
-            guarded: guard.is_some(),
+            guard,
             unit,
         });
     }
@@ -337,7 +357,7 @@ pub(crate) fn call_arguments<'t>(
         arguments.push(Argument {
             parameter: identifier(parameter),
             written: ArgumentScope::Call,
-            guarded: false,
+            guard: None,
             unit,
         });
     }
