@@ -148,7 +148,7 @@ pub(crate) fn fdm_process() -> Value {
         vec![
             (
                 "build_direction",
-                reify_test_support::vec3_dimensionless(0.0, 0.0, 1.0),
+                reify_test_support::values::direction_val(0.0, 0.0, 1.0),
             ),
             ("layer_height", scalar(2.0e-4, DimensionVector::LENGTH)),
             ("walls", Value::Int(3)),

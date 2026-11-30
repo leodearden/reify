@@ -26,6 +26,7 @@ use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId
 use reify_eval::compute_targets::as_printed_material::as_printed_material_r_fast_trampoline;
 use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle, RealizedContent};
 use reify_ir::{FieldSourceKind, Value};
+use reify_test_support::stdlib_defaults::stdlib_instance;
 
 fn body_handle() -> RealizationReadHandle {
     RealizationReadHandle::new(
@@ -256,35 +257,83 @@ fn as_printed_trampoline_fails_on_a_non_finite_layer_height() {
     );
 }
 
-/// task 6940 → υ #9293: a non-finite `build_direction` component names no
-/// build axis, so it is a coded `Failed` rather than a classification
-/// against +Z.
+/// direction-typing ζ-d: `build_direction` is a `Direction`, so a vector is
+/// a coded `Failed` whatever it holds, the old +Z spelling included; no
+/// vector is classified against +Z.
 #[test]
-fn as_printed_trampoline_fails_on_a_non_finite_build_direction() {
-    let process = with_field(
-        fdm_process(),
-        "build_direction",
-        vec3_dimensionless([0.0, f64::NAN, 1.0]),
-    );
-    assert_malformed(
-        run_r_fast_with(process, as_printed_options()),
-        "FDMProcess.build_direction",
-    );
+fn as_printed_trampoline_fails_on_a_vector_build_direction() {
+    for vector in [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [0.0, f64::NAN, 1.0]] {
+        let process = with_field(fdm_process(), "build_direction", vec3_dimensionless(vector));
+        assert_malformed(
+            run_r_fast_with(process, as_printed_options()),
+            "FDMProcess.build_direction",
+        );
+    }
 }
 
-/// υ #9293: a zero-length `build_direction` names no build axis either; it
-/// no longer falls back to +Z.
+/// The params slot (lambda items[2]) of a `Completed` run's field:
+/// `[walls, top_bottom_layers, layer_height, line_width, bx, by, bz]`.
+fn zone_params(outcome: &ComputeOutcome) -> Vec<Value> {
+    let ComputeOutcome::Completed {
+        result: Value::Field { lambda, .. },
+        ..
+    } = outcome
+    else {
+        panic!("expected Completed with a Field, got {outcome:?}");
+    };
+    let Value::List(items) = lambda.as_ref() else {
+        panic!("expected the 7-element zone payload, got {lambda:?}");
+    };
+    let Value::List(params) = &items[2] else {
+        panic!("expected the params list at items[2], got {:?}", items[2]);
+    };
+    params.clone()
+}
+
+/// direction-typing ζ-d: the stdlib `FDMProcess()` default is the Direction
+/// `dir(0, 0, 1)`, exactly +Z, and an explicit `dir(0, 0, 1)` packs the same
+/// zones, its build axis bit for bit [0, 0, 1].
 #[test]
-fn as_printed_trampoline_fails_on_a_zero_build_direction() {
-    let process = with_field(
-        fdm_process(),
-        "build_direction",
-        vec3_dimensionless([0.0, 0.0, 0.0]),
-    );
-    assert_malformed(
-        run_r_fast_with(process, as_printed_options()),
-        "FDMProcess.build_direction",
-    );
+fn an_explicit_dir_build_direction_packs_the_default_zones_bit_for_bit() {
+    let default = stdlib_instance("FDMProcess()");
+    let explicit = stdlib_instance("FDMProcess(build_direction: dir(0, 0, 1))");
+    let Value::StructureInstance(data) = &default else {
+        panic!("FDMProcess() must evaluate to a StructureInstance, got {default:?}");
+    };
+    match data.fields.get("build_direction") {
+        Some(Value::Direction(unit)) => assert_eq!(
+            unit.components().map(f64::to_bits),
+            [0.0f64, 0.0, 1.0].map(f64::to_bits),
+            "the default build direction must be exactly +Z"
+        ),
+        other => panic!("the default build_direction must be a Direction, got {other:?}"),
+    }
+
+    let from_default = run_r_fast_with(default, as_printed_options());
+    let from_explicit = run_r_fast_with(explicit, as_printed_options());
+    let (
+        ComputeOutcome::Completed {
+            result: default_field,
+            ..
+        },
+        ComputeOutcome::Completed {
+            result: explicit_field,
+            ..
+        },
+    ) = (&from_default, &from_explicit)
+    else {
+        panic!("both runs must complete: {from_default:?} / {from_explicit:?}");
+    };
+    assert_eq!(default_field, explicit_field);
+
+    let axis: Vec<u64> = zone_params(&from_default)[4..7]
+        .iter()
+        .map(|component| match component {
+            Value::Real(x) => x.to_bits(),
+            other => panic!("a build-axis component must be a Value::Real, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(axis, [0.0f64, 0.0, 1.0].map(f64::to_bits));
 }
 
 fn coupon_with_ex(ex: Value) -> Value {

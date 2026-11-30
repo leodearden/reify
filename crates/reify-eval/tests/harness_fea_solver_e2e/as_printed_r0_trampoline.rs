@@ -34,6 +34,7 @@ use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle, Real
 use reify_fdm::parse_prusaslicer_gcode;
 use reify_ir::{FieldSourceKind, Value};
 use reify_test_support::make_simple_engine;
+use reify_test_support::stdlib_defaults::stdlib_instance;
 
 /// mm → SI metres (mirrors the trampoline's own conversion).
 const MM_TO_M: f64 = 1.0e-3;
@@ -410,19 +411,59 @@ fn r0_trampoline_fails_on_a_non_finite_layer_height() {
     );
 }
 
-/// task 6940 → υ #9293: a non-finite `build_direction` component names no
-/// build axis: a coded `Failed` naming the field.
+/// direction-typing ζ-d: `build_direction` is a `Direction`, so a vector is
+/// a coded `Failed` naming the field whatever it holds, the old +Z spelling
+/// included.
 #[test]
-fn r0_trampoline_fails_on_a_non_finite_build_direction() {
-    assert_coded_failure(
-        &run_r0_process(with_field(
-            fdm_process(),
-            "build_direction",
-            vec3_dimensionless([0.0, 0.0, f64::INFINITY]),
-        )),
-        DiagnosticCode::ComputeInputMalformed,
-        "FDMProcess.build_direction",
-    );
+fn r0_trampoline_fails_on_a_vector_build_direction() {
+    for vector in [[0.0, 0.0, 1.0], [0.0, 0.0, f64::INFINITY]] {
+        assert_coded_failure(
+            &run_r0_process(with_field(
+                fdm_process(),
+                "build_direction",
+                vec3_dimensionless(vector),
+            )),
+            DiagnosticCode::ComputeInputMalformed,
+            "FDMProcess.build_direction",
+        );
+    }
+}
+
+/// direction-typing ζ-d: on R0 too, the stdlib `FDMProcess()` default and an
+/// explicit `dir(0, 0, 1)` pack the same zones, the params slot's build axis
+/// (lambda items[2][4..7]) bit for bit [0, 0, 1].
+#[test]
+fn r0_an_explicit_dir_build_direction_packs_the_default_zones_bit_for_bit() {
+    let from_default = run_r0_process(stdlib_instance("FDMProcess()"));
+    let from_explicit =
+        run_r0_process(stdlib_instance("FDMProcess(build_direction: dir(0, 0, 1))"));
+    let (
+        ComputeOutcome::Completed {
+            result: default_field,
+            ..
+        },
+        ComputeOutcome::Completed {
+            result: explicit_field,
+            ..
+        },
+    ) = (&from_default, &from_explicit)
+    else {
+        panic!("both runs must complete: {from_default:?} / {from_explicit:?}");
+    };
+    assert_eq!(default_field, explicit_field);
+
+    let (_, _, items) = field_parts(default_field);
+    let Value::List(params) = &items[2] else {
+        panic!("expected the params list at items[2], got {:?}", items[2]);
+    };
+    let axis: Vec<u64> = params[4..7]
+        .iter()
+        .map(|component| match component {
+            Value::Real(x) => x.to_bits(),
+            other => panic!("a build-axis component must be a Value::Real, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(axis, [0.0f64, 0.0, 1.0].map(f64::to_bits));
 }
 
 /// υ #9293: `infill_density` is a volume fraction in (0, 1]. A value outside
