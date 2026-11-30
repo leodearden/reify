@@ -13,17 +13,7 @@ use crate::local_scope::LocalScope;
 use crate::module_context::identifier;
 use crate::reference_table::ReferenceTable;
 use crate::unit_content::UnitContent;
-
-/// A unit's position in its definition's [`Units`]. Only the lowering that
-/// fills the units mints one, so a definition's table and its units agree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct UnitId(u32);
-
-impl UnitId {
-    pub fn index(self) -> usize {
-        self.0 as usize
-    }
-}
+use crate::unit_id::UnitId;
 
 /// One unit of source: its compiled tree, what the tree reads, and what it
 /// means. Two units are equal when they mean the same.
@@ -70,7 +60,7 @@ impl Units {
         self.units
             .iter()
             .enumerate()
-            .map(|(index, unit)| (unit_id(index), unit))
+            .map(|(index, unit)| (UnitId::at(index), unit))
     }
 
     pub fn len(&self) -> usize {
@@ -168,9 +158,14 @@ pub(crate) struct UnitSink {
 
 impl UnitSink {
     pub(crate) fn push(&mut self, unit: PendingUnit) -> UnitId {
-        let id = unit_id(self.pending.len());
+        let id = UnitId::at(self.pending.len());
         self.pending.push(unit);
         id
+    }
+
+    /// The compile of the unit `id`, which this sink minted.
+    pub(crate) fn compiled(&self, id: UnitId) -> &CompiledSourceUnit {
+        &self.pending[id.index()].compiled
     }
 
     pub(crate) fn into_pending(self) -> Vec<PendingUnit> {
@@ -369,11 +364,4 @@ fn argument_reader(parameter: &str, of: &str) -> Reader {
         parameter: parameter.to_string(),
         of: of.to_string(),
     }
-}
-
-fn unit_id(index: usize) -> UnitId {
-    UnitId(
-        u32::try_from(index)
-            .unwrap_or_else(|_| panic!("a definition has fewer than 2^32 units: {index}")),
-    )
 }

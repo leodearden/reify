@@ -5570,6 +5570,20 @@ pub enum DiagnosticCode {
     /// Severity: Error.
     GuardReadsGuardedMember,
     /// Origin: the second output, `reify-eval-source`
+    /// (docs/prds/instances-on-the-core.md, decision D13 item 13).
+    ///
+    /// Emitted for a single sub that has no guard of its own and none
+    /// enclosing it, and whose definition reaches its declarer through sub
+    /// edges: recursion with no guard never ends. It is the one code of the
+    /// guards leaf (θ₁, #10647) that the codes leaf (β, #10635) did not
+    /// declare.
+    ///
+    /// Canonical message: ``"recursive sub `<sub>` has no termination
+    /// condition: add a where clause (e.g., `where n > 0`)"``.
+    ///
+    /// Severity: Error.
+    RecursiveSubWithoutGuard,
+    /// Origin: the second output, `reify-eval-source`
     /// (docs/prds/instances-on-the-core.md, section 5.7; rule E; decision D13
     /// item 6).
     ///

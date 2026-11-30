@@ -18,11 +18,13 @@ mod member_kind;
 mod member_table;
 mod module_context;
 mod program_modules;
+mod recursion;
 mod reference_table;
 mod refusal;
 mod stdlib_modules;
 mod unit;
 mod unit_content;
+mod unit_id;
 mod uses;
 
 use std::path::Path;
@@ -36,8 +38,9 @@ pub use member_kind::MemberKind;
 pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable, Visibility};
 pub use reference_table::{InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable};
 pub use refusal::SourceRefusal;
-pub use unit::{Argument, ArgumentScope, Unit, UnitId, Units};
+pub use unit::{Argument, ArgumentScope, Unit, Units};
 pub use unit_content::UnitContent;
+pub use unit_id::UnitId;
 
 /// What the second output makes of a program.
 #[derive(Debug, Clone)]

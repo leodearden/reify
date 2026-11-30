@@ -22,7 +22,9 @@ use crate::inherited_members::inherited_members;
 use crate::local_scope::LocalScope;
 use crate::member_kind::{self, MemberKind};
 use crate::module_context::{ModuleContext, ModuleSet, identifier};
-use crate::unit::{self, Argument, PendingUnit, Reader, UnitFrame, UnitId, UnitScope, UnitSink};
+use crate::recursion::SubEdge;
+use crate::unit::{self, Argument, PendingUnit, Reader, UnitFrame, UnitScope, UnitSink};
+use crate::unit_id::UnitId;
 
 /// One member of a definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +154,8 @@ pub(crate) struct LoweredTable {
     /// The definitions its subs' type arguments name, in the order written,
     /// each resolved where its sub is written.
     pub(crate) type_arguments: Vec<DefinitionName>,
+    /// Its single subs whose definition resolves, in table order.
+    pub(crate) sub_edges: Vec<SubEdge>,
 }
 
 /// The table of `definition`, declared in `module`, whose existing-compile
@@ -184,6 +188,7 @@ pub(crate) fn lower_definition<'p, 'm>(
         units: UnitSink::default(),
         guards: 0,
         type_arguments: Vec::new(),
+        sub_edges: Vec::new(),
         diagnostics,
     };
     let own_names: Vec<&str> = definition.members.iter().filter_map(member_name).collect();
@@ -195,6 +200,7 @@ pub(crate) fn lower_definition<'p, 'm>(
                 origin: MemberOrigin::Inherited(member.from.clone()),
                 names: member.declared_in,
                 trait_declaration: Some(member.declared_by),
+                under_guard: false,
                 in_alternative: false,
             };
             lowering.member(member.decl, &written)
@@ -204,6 +210,7 @@ pub(crate) fn lower_definition<'p, 'm>(
         origin: MemberOrigin::Own,
         names: module,
         trait_declaration: None,
+        under_guard: false,
         in_alternative: false,
     };
     members.extend(lowering.table(definition.members, &own).members);
@@ -211,6 +218,7 @@ pub(crate) fn lower_definition<'p, 'm>(
         members: MemberTable { members },
         pending: lowering.units.into_pending(),
         type_arguments: lowering.type_arguments,
+        sub_edges: lowering.sub_edges,
     }
 }
 
@@ -222,6 +230,9 @@ struct WrittenIn<'l, 'm> {
     /// The trait whose body declares the members; `None` for the
     /// definition's own.
     trait_declaration: Option<&'m CompiledTrait>,
+    /// Whether the members are written in a group's branch, which a guard or
+    /// a match holds.
+    under_guard: bool,
     /// Whether the members are at or below an else branch or a match arm,
     /// which θ₂ (#10648) builds: such a member has no units, nor has its
     /// guard.
@@ -236,6 +247,7 @@ impl<'l, 'm> WrittenIn<'l, 'm> {
             origin: self.origin.clone(),
             names: self.names,
             trait_declaration: self.trait_declaration,
+            under_guard: true,
             in_alternative: self.in_alternative || alternative,
         }
     }
@@ -283,6 +295,7 @@ struct Lowering<'l> {
     /// The `k` the next guard lowered takes.
     guards: u64,
     type_arguments: Vec<DefinitionName>,
+    sub_edges: Vec<SubEdge>,
     diagnostics: &'l mut Vec<Diagnostic>,
 }
 
@@ -326,6 +339,19 @@ impl Lowering<'_> {
             )
         });
         let arguments = self.arguments(decl, written, own);
+        if let MemberDecl::Sub(sub) = decl
+            && !sub.is_collection
+            && sub.keyed_members.is_empty()
+            && let DeclaredType::Definition(target) = &form.declared_type
+        {
+            self.sub_edges.push(SubEdge {
+                declarer: self.definition.clone(),
+                target: target.clone(),
+                guarded: guard.is_some() || written.under_guard,
+                name: sub.name.clone(),
+                span: sub.span,
+            });
+        }
         Member {
             name: name.map(identifier),
             kind,
@@ -340,21 +366,34 @@ impl Lowering<'_> {
     }
 
     /// The guard `decl` writes, numbered next. Its condition, a `Bool`,
-    /// compiles in `own` when the member's units do.
+    /// compiles in `own` when the member's units do; one that reads a member
+    /// it guards is reported.
     fn guard(&mut self, decl: &MemberDecl, own: Option<&UnitScope<'_, '_>>) -> Option<Guard> {
         let condition = guard::condition(decl)?;
         let index = self.guards;
         self.guards += 1;
-        let unit = own.map(|own| {
-            own.unit(
-                condition,
-                Some(&Type::Bool),
-                guard_reader(decl),
-                self.diagnostics,
-                &mut self.units,
-            )
-        });
-        Some(Guard { index, unit })
+        let Some(own) = own else {
+            return Some(Guard { index, unit: None });
+        };
+        let unit = own.unit(
+            condition,
+            Some(&Type::Bool),
+            guard_reader(decl),
+            self.diagnostics,
+            &mut self.units,
+        );
+        let guarded = guarded_names(decl);
+        if let Some(read) = guard::guarded_read(self.units.compiled(unit), &guarded) {
+            self.diagnostics.push(
+                Diagnostic::error(format!("the guard of `{read}` reads `{read}`"))
+                    .with_code(DiagnosticCode::GuardReadsGuardedMember)
+                    .with_label(DiagnosticLabel::new(condition.span, "this guard")),
+            );
+        }
+        Some(Guard {
+            index,
+            unit: Some(unit),
+        })
     }
 
     /// The arguments `decl` writes: a single sub's, or an applied constraint
@@ -608,6 +647,34 @@ fn guard_reader(decl: &MemberDecl) -> Reader {
         _ => member_name(decl).map(|name| Reader::Member(name.to_string())),
     };
     Reader::Guard(guarded.map(Box::new))
+}
+
+/// The names the guard `decl` writes guards, which are those it declares:
+/// its member's own, or for a `where` block every name declared in either
+/// branch, nested ones included.
+fn guarded_names(decl: &MemberDecl) -> Vec<&str> {
+    let mut names = Vec::new();
+    declared_names(decl, &mut names);
+    names
+}
+
+/// The names the form `decl` declares: its own, then those of the members
+/// its branches hold.
+fn declared_names<'d>(decl: &'d MemberDecl, into: &mut Vec<&'d str>) {
+    into.extend(member_name(decl));
+    match decl {
+        MemberDecl::GuardedGroup(group) => {
+            for member in group.members.iter().chain(&group.else_members) {
+                declared_names(member, into);
+            }
+        }
+        MemberDecl::MatchArmDeclGroup(group) => {
+            for arm in &group.arms {
+                declared_names(&arm.member, into);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The visibility the form `decl` gives its member ([`Visibility`]).

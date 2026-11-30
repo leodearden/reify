@@ -487,36 +487,6 @@ fn an_argument_reading_a_ring_is_blocked_and_its_sub_present() {
     assert_eq!(answered[1], HostAnswer::Present);
 }
 
-/// A path deeper than the snapshot's path depth fails `limit`, and the
-/// paths above it are answered (a signal PRD 12.2 defers to θ₁, built here
-/// at the host).
-#[test]
-fn a_path_deeper_than_the_path_depth_is_limit() {
-    let definitions = compiled(
-        "structure def Tree { param depth : Int = 10  \
-         sub left : Tree { depth = self.depth - 1 } }\n",
-    );
-    let mut host = Host::new();
-    let loaded = host.load(
-        &definitions,
-        &MemberKinds::built(),
-        &[in_entry("Tree")],
-        &Settings {
-            path_depth: Some(3),
-        },
-    );
-    let mut answer = |at: &str| {
-        host.answer(&loaded, &path(at))
-            .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
-    };
-    assert_value("Tree.left.left.depth", &answer("Tree.left.left.depth"), "8");
-    assert_eq!(answer("Tree.left.left.left"), HostAnswer::Present);
-    assert_eq!(
-        answer("Tree.left.left.left.left"),
-        failed(AnswerFailure::Limit)
-    );
-}
-
 /// Scenario H4: why a verdict is undetermined. Each case is the class of
 /// the one root cause behind the constraint's undefined read. These are
 /// η's three cases and θ₁'s two (#10647): a read of an absent member, and

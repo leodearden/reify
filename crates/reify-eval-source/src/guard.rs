@@ -10,8 +10,9 @@
 //! nested ones included.
 
 use reify_ast::{Expr, MemberDecl, SubDecl};
+use reify_compiler::{CompiledSourceUnit, ReferenceRoot, SourceStep};
 
-use crate::unit::UnitId;
+use crate::unit_id::UnitId;
 
 /// One guard of a member or of a braces assignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +50,24 @@ pub(crate) fn condition(decl: &MemberDecl) -> Option<&Expr> {
         | MemberDecl::Relate(_) => None,
     };
     trailing.map(|clause| &clause.condition)
+}
+
+/// The first of `guarded` that the guard `condition` reads directly: a
+/// reference of its unit rooted at its own instance whose first step names
+/// it. A structural query reads no member by name; reading through one is a
+/// cycle the core reports.
+pub(crate) fn guarded_read<'g>(
+    condition: &CompiledSourceUnit,
+    guarded: &[&'g str],
+) -> Option<&'g str> {
+    condition.references.iter().find_map(|reference| {
+        let (ReferenceRoot::Own, Some(SourceStep::Member(first))) =
+            (&reference.root, reference.steps.first())
+        else {
+            return None;
+        };
+        guarded.iter().copied().find(|name| *name == first)
+    })
 }
 
 /// The `k` of each guard `sub`'s braces write, by where its condition starts.
