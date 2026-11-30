@@ -46,11 +46,9 @@ impl Kind for CellKind {
 
 async fn evaluated(cx: &Cx, unit: &Unit) -> Produced<CellResult> {
     match drive::run(cx, unit).await {
-        Ended::Finished(evaluation) => core_seam::value(CellResult::new(
-            evaluation.value,
-            evaluation.undefined,
-            &evaluation.diagnostics,
-        )),
+        Ended::Finished(end) => {
+            core_seam::value(CellResult::new(end.value, end.undefined, &end.diagnostics))
+        }
         Ended::Blocked(at) => core_seam::blocked_by(at),
         Ended::Unsupplied(unbuilt) => {
             core_seam::failed(kind_ids::CELL, &InstanceFailure::NotBuilt(unbuilt))

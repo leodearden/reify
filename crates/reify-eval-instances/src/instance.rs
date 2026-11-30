@@ -57,7 +57,7 @@ pub(crate) struct InstanceKind;
 pub(crate) struct PresentInstance {
     at_root: bool,
     members: Vec<DeclaredMember>,
-    constraints: Vec<Evaluation>,
+    constraints: Vec<ConstraintEvaluation>,
     given: Vec<PathName>,
 }
 
@@ -78,9 +78,16 @@ enum Evaluation {
     },
     /// By the cell kind, from `source`.
     Cell(CellSource),
+    /// By no kind: the member answers this failure.
+    Failure(InstanceFailure),
+}
+
+/// How a constraint is evaluated.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ConstraintEvaluation {
     /// By the constraint kind, from the unit at the key.
     Constraint(InputKey),
-    /// By no kind: the member answers this failure.
+    /// By no kind: the constraint answers this failure.
     Failure(InstanceFailure),
 }
 
@@ -112,7 +119,7 @@ impl Kind for InstanceKind {
         }
         if let Some(k) = step_map::constraint_index(step) {
             let constraint = out.constraints.get(usize::try_from(k).ok()?)?;
-            return Some(constraint.declaration(out.at_root));
+            return Some(constraint.declaration());
         }
         let name = step_map::member_name(step)?;
         let member = out.members.iter().find(|member| member.name == name)?;
@@ -172,8 +179,17 @@ impl Evaluation {
         match self {
             Evaluation::Kind { kind, sub } => declarations::member(*kind, sub.as_ref(), at_root),
             Evaluation::Cell(source) => declarations::cell(source),
-            Evaluation::Constraint(unit) => declarations::constraint(unit),
             Evaluation::Failure(failure) => declarations::unsupplied(failure),
+        }
+    }
+}
+
+impl ConstraintEvaluation {
+    /// The constraint evaluated so.
+    fn declaration(&self) -> Declaration {
+        match self {
+            ConstraintEvaluation::Constraint(unit) => declarations::constraint(unit),
+            ConstraintEvaluation::Failure(failure) => declarations::unsupplied(failure),
         }
     }
 }
@@ -281,7 +297,7 @@ fn declared_constraints(
     table: &MemberTable,
     member_kinds: &MemberKinds,
     definition: &DefinitionName,
-) -> Vec<Evaluation> {
+) -> Vec<ConstraintEvaluation> {
     let mut constraints = Vec::new();
     each_member(table, false, &mut |member, under_guard| {
         if gives_verdict(member.kind) {
@@ -303,15 +319,15 @@ fn constraint_evaluation(
     under_guard: bool,
     member_kinds: &MemberKinds,
     definition: &DefinitionName,
-) -> Evaluation {
+) -> ConstraintEvaluation {
     if under_guard {
-        return no_kind_supplied(member, true);
+        return ConstraintEvaluation::Failure(no_kind_supplied(member, true));
     }
     match (member_kinds.recipe(member.kind), member.unit) {
         (Some(kind), Some(unit)) if kind == kind_ids::CONSTRAINT => {
-            Evaluation::Constraint(unit_key::of(definition, unit))
+            ConstraintEvaluation::Constraint(unit_key::of(definition, unit))
         }
-        _ => no_kind_supplied(member, false),
+        _ => ConstraintEvaluation::Failure(no_kind_supplied(member, false)),
     }
 }
 
@@ -325,13 +341,13 @@ fn evaluation(
     scope: &Scope<'_>,
 ) -> Evaluation {
     if let Some((guarded, _)) = declarations.iter().find(|(_, under_guard)| *under_guard) {
-        return no_kind_supplied(guarded, true);
+        return Evaluation::Failure(no_kind_supplied(guarded, true));
     }
     let (deciding, _) = declarations
         .last()
         .expect("a written name has a declaration");
     let Some(kind) = member_kinds.recipe(deciding.kind) else {
-        return no_kind_supplied(deciding, false);
+        return Evaluation::Failure(no_kind_supplied(deciding, false));
     };
     if kind == kind_ids::CELL {
         return cell_evaluation(name, deciding, scope);
@@ -344,7 +360,7 @@ fn evaluation(
         DeclaredType::None | DeclaredType::Value(_) | DeclaredType::Written(_) => None,
     };
     if kind == kind_ids::INSTANCE && sub.is_none() {
-        return no_kind_supplied(deciding, false);
+        return Evaluation::Failure(no_kind_supplied(deciding, false));
     }
     Evaluation::Kind { kind, sub }
 }
@@ -357,7 +373,7 @@ fn cell_evaluation(name: &PathName, member: &Member, scope: &Scope<'_>) -> Evalu
     };
     match arguments.for_parameter(name) {
         None => Evaluation::Cell(own_source(member, scope.definition)),
-        Some(WrittenArgument::Guarded) => no_kind_supplied(member, true),
+        Some(WrittenArgument::Guarded) => Evaluation::Failure(no_kind_supplied(member, true)),
         Some(WrittenArgument::NoUnit) => {
             Evaluation::Failure(InstanceFailure::NotBuilt(Unbuilt::ArgumentWithNoUnit))
         }
@@ -381,11 +397,11 @@ fn own_source(member: &Member, definition: &DefinitionName) -> CellSource {
     }
 }
 
-fn no_kind_supplied(member: &Member, under_guard: bool) -> Evaluation {
-    Evaluation::Failure(InstanceFailure::NoKindSupplied {
+fn no_kind_supplied(member: &Member, under_guard: bool) -> InstanceFailure {
+    InstanceFailure::NoKindSupplied {
         member: member.kind,
         under_guard,
-    })
+    }
 }
 
 #[cfg(test)]

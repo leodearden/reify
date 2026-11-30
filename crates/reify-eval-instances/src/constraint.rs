@@ -26,11 +26,9 @@ impl Kind for ConstraintKind {
             Err(answered) => return answered,
         };
         match drive::run(cx, &unit).await {
-            Ended::Finished(evaluation) => core_seam::value(Verdict::of(
-                &evaluation.value,
-                evaluation.undefined,
-                evaluation.read,
-            )),
+            Ended::Finished(end) => {
+                core_seam::value(Verdict::of(&end.value, end.undefined, end.read))
+            }
             Ended::Blocked(at) => core_seam::blocked_by(at),
             Ended::Unsupplied(unbuilt) => {
                 core_seam::failed(kind_ids::CONSTRAINT, &InstanceFailure::NotBuilt(unbuilt))

@@ -12,7 +12,7 @@
 //! evaluation: no functions, no determinacy map, no selector hook and no
 //! compute dispatch.
 //!
-//! The rounds end in an `Evaluation`: the value, its diagnostics, the refs
+//! The rounds end in a `UnitEnd`: the value, its diagnostics, the refs
 //! read, in need order and each once, and, where the value is undefined,
 //! why. The first match of this order decides why: the whole unit is the
 //! literal `undef`; the last round's undef-cause sink holds an operation
@@ -60,15 +60,16 @@ struct Needed {
 pub(crate) enum Next {
     /// The reads still missing, in first-asked order, each once.
     Need(Vec<Ref>),
-    Finished(Evaluation),
+    Finished(UnitEnd),
     Blocked(Ref),
     /// The unit asks something no kind evaluates yet.
     Unsupplied(Unbuilt),
 }
 
-/// What a unit evaluated to; each kind decides what its result is.
+/// What a unit's rounds finished with; each kind decides what its result
+/// is.
 #[derive(Debug, Clone)]
-pub(crate) struct Evaluation {
+pub(crate) struct UnitEnd {
     pub(crate) value: Value,
     /// The last round's runtime diagnostics.
     pub(crate) diagnostics: Vec<Diagnostic>,
@@ -118,7 +119,7 @@ impl<'u> Rounds<'u> {
                 let undefined = value
                     .is_undef()
                     .then(|| self.undefined(!causes.into_inner().is_empty()));
-                Next::Finished(Evaluation {
+                Next::Finished(UnitEnd {
                     value,
                     diagnostics: sink.into_inner(),
                     undefined,

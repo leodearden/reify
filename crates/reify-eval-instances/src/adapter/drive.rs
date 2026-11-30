@@ -5,13 +5,13 @@
 use reify_eval_core::{Cx, Ref};
 use reify_eval_source::Unit;
 
-use super::rounds::{Evaluation, Next, Rounds};
+use super::rounds::{Next, Rounds, UnitEnd};
 use crate::core_seam;
 use crate::failure::Unbuilt;
 
 /// How a unit's rounds ended.
 pub(crate) enum Ended {
-    Finished(Evaluation),
+    Finished(UnitEnd),
     /// Blocked by what it read at the ref, which failed.
     Blocked(Ref),
     /// The unit asks something no kind evaluates yet.
@@ -23,7 +23,7 @@ pub(crate) async fn run(cx: &Cx, unit: &Unit) -> Ended {
     loop {
         match rounds.next() {
             Next::Need(need) => rounds.answer(core_seam::read_cells(cx, &need).await),
-            Next::Finished(evaluation) => return Ended::Finished(evaluation),
+            Next::Finished(end) => return Ended::Finished(end),
             Next::Blocked(at) => return Ended::Blocked(at),
             Next::Unsupplied(unbuilt) => return Ended::Unsupplied(unbuilt),
         }
