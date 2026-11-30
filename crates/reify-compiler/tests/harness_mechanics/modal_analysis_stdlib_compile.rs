@@ -5,8 +5,13 @@
 //! Why the reconstruction Φ·ξ is plain metres is derived at the declaration:
 //! `crates/reify-compiler/stdlib/modal_analysis.ri` :: `displacement_at`.
 //!
+//! Both also take `direction : Direction` (direction-typing ζ-c). The
+//! behavioural half, a vector `direction` matching neither overload, is pinned
+//! in `modal_direction_conformance.rs`.
+//!
 //! Two independent signals:
-//!   (a) both `displacement_at` overloads declare `List<Length>`;
+//!   (a) both `displacement_at` overloads declare `direction : Direction` and
+//!       `-> List<Length>`;
 //!   (b) at a call site the bound cell types as `List<Length>`, with zero Error
 //!       diagnostics.
 
@@ -59,10 +64,10 @@ fn list_of_length() -> Type {
 
 // ─── (a) declared return type of both overloads ───────────────────────────────
 
-/// Both `displacement_at` overloads must declare `-> List<Length>`: one Length
-/// per timestep.
+/// Both `displacement_at` overloads must declare `direction : Direction` as
+/// their third param and `-> List<Length>`: one Length per timestep.
 #[test]
-fn displacement_at_overloads_return_list_of_length() {
+fn displacement_at_overloads_take_a_direction_and_return_list_of_length() {
     let overloads = find_overloads("displacement_at");
 
     // Non-vacuity guard 1: exactly the two known declarations were found.
@@ -111,6 +116,13 @@ fn displacement_at_overloads_return_list_of_length() {
             func.is_pub,
             "`displacement_at` (location: {location_ty:?}) should be pub"
         );
+        let (direction_name, direction_ty) = &func.params[2];
+        assert_eq!(
+            (direction_name.as_str(), direction_ty),
+            ("direction", &Type::Direction),
+            "`displacement_at` (location: {location_ty:?}) should take \
+             `direction : Direction` as its third param"
+        );
         assert_eq!(
             func.return_type,
             list_of_length(),
@@ -146,7 +158,7 @@ structure DisplacementAtLengthConsumerProbe {
         mode_coords: [[0.0, 0.0]]
     )
 
-    let tip : List<Length> = displacement_at(response, "tip", vec3(0.0, 0.0, 1.0))
+    let tip : List<Length> = displacement_at(response, "tip", dir(0.0, 0.0, 1.0))
 }
 "#;
 

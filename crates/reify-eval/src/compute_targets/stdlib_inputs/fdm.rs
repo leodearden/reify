@@ -10,9 +10,9 @@ use reify_ir::{StructureInstanceData, UnitVec3};
 use reify_solver_elastic::IsotropicElastic;
 
 use super::{
-    DecodeStdlibInput, InputDecodeError, optional_field, read_direction, required_bool,
-    required_count, required_enum, required_field, required_finite_field, required_structure,
-    required_value, spellings_of,
+    DecodeStdlibInput, InputDecodeError, optional_field, required_bool, required_count,
+    required_direction, required_enum, required_field, required_finite_field, required_structure,
+    spellings_of,
 };
 use crate::arg_acceptance::{density_spec, dimensionless_spec, length_spec, pressure_spec};
 
@@ -33,7 +33,7 @@ impl DecodeStdlibInput for FdmProcess {
 
     fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
         Ok(FdmProcess {
-            build_direction: build_direction(data)?,
+            build_direction: required_direction(data, Self::STRUCTURE, "build_direction")?,
             layer_height: required_finite_field(
                 data,
                 Self::STRUCTURE,
@@ -47,15 +47,6 @@ impl DecodeStdlibInput for FdmProcess {
             material: base_material(required_structure(data, Self::STRUCTURE, "material")?)?,
         })
     }
-}
-
-/// `FDMProcess.build_direction`: a `Direction`, unit by construction; `Undef`
-/// is `Unresolved`, any other value the decoder's refusal (`DatumRefused`),
-/// never a default.
-fn build_direction(process: &StructureInstanceData) -> Result<UnitVec3, InputDecodeError> {
-    const KEY: &str = "build_direction";
-    let input = FdmProcess::STRUCTURE;
-    read_direction(required_value(process, input, KEY)?, input, Some(KEY))
 }
 
 /// `FDMProcess.infill_density`, a volume fraction in (0, 1]: any other value,
