@@ -503,9 +503,9 @@ fn a_path_deeper_than_the_path_depth_is_limit() {
 
 /// Scenario H4: why a verdict is undetermined. Each case is the class of
 /// the one root cause behind the constraint's undefined read. These are
-/// the first three cases; θ₁ (#10647) adds the absent member and the member
-/// whose guard is undefined, and κ₂ (#10651) the case through a made
-/// instance, to this same test.
+/// η's three cases and θ₁'s two (#10647): a read of an absent member, and
+/// a member whose guard is undefined. κ₂ (#10651) adds the case through a
+/// made instance to this same test.
 #[test]
 fn scenario_h4() {
     let undetermined = |class| HostAnswer::Verdict(VerdictAnswer::Undetermined(class));
@@ -548,5 +548,34 @@ fn scenario_h4() {
         division_by_zero,
         [undetermined(Class::Other)],
         "a division by zero"
+    );
+
+    let absent_member = answers(
+        "structure def Fan { param d : Length = 40mm }
+         structure def Case { param needs_fan : Bool = false  sub fan : Fan where needs_fan  \
+         constraint self.fan.d > 30mm }
+",
+        "Case",
+        &MemberKinds::built(),
+        &["Case/constraint[0]", "Case.fan"],
+    );
+    assert_eq!(
+        absent_member,
+        [undetermined(Class::Other), HostAnswer::Absent],
+        "a read of an absent member"
+    );
+
+    let undefined_guard = answers(
+        "structure def Fan { param d : Length = 40mm }
+         structure def Case { param cooled : Bool  sub fan : Fan where cooled }
+",
+        "Case",
+        &MemberKinds::built(),
+        &["Case.fan"],
+    );
+    assert_eq!(
+        undefined_guard,
+        [failed(AnswerFailure::PresenceUndetermined(Class::Partial))],
+        "a member whose guard is a root's parameter with no value"
     );
 }
