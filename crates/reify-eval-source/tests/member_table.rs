@@ -983,3 +983,36 @@ fn every_guard_is_numbered_in_table_order_with_its_unit() {
         "the braces' `where thin` block is braces guard 0: one sequence in source order"
     );
 }
+
+/// Recursion with no guard (decision D13 item 13). Each sub on a cycle of
+/// sub edges that no guard holds is reported, an indirect cycle's included;
+/// the guard of a `where` block holds every sub written in it; and a sub
+/// whose definition never reaches back is no recursion.
+#[test]
+fn a_sub_recursing_with_no_guard_is_reported() {
+    let output = accepted(
+        "structure def A { sub b : B }\n\
+         structure def B { sub a : A }\n\
+         structure def T { param n : Int = 2  where n > 0 { sub t : T { n = self.n - 1 } } }\n\
+         structure def Leaf { param w : Length = 1mm }\n\
+         structure def Mid { sub l : Leaf }\n\
+         structure def Top { sub m : Mid  sub again : Mid }\n",
+    );
+    assert_eq!(
+        error_codes(&output),
+        vec![Some(DiagnosticCode::RecursiveSubWithoutGuard); 2],
+        "{:#?}",
+        output.diagnostics
+    );
+    let reported: Vec<&str> = output
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    for sub in ["`b`", "`a`"] {
+        assert!(
+            reported.iter().any(|message| message.contains(sub)),
+            "the sub {sub} of the cycle A, B is reported: {reported:?}"
+        );
+    }
+}

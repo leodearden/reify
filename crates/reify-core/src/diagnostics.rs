@@ -5574,9 +5574,7 @@ pub enum DiagnosticCode {
     ///
     /// Emitted for a single sub that has no guard of its own and none
     /// enclosing it, and whose definition reaches its declarer through sub
-    /// edges: recursion with no guard never ends. It is the one code of the
-    /// guards leaf (θ₁, #10647) that the codes leaf (β, #10635) did not
-    /// declare.
+    /// edges: recursion with no guard never ends.
     ///
     /// Canonical message: ``"recursive sub `<sub>` has no termination
     /// condition: add a where clause (e.g., `where n > 0`)"``.
