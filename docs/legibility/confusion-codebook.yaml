@@ -1728,6 +1728,13 @@ entries:
     manifested_phase: unknown
     note: Agent chained sleep 60 with cat/tail to poll a background task's output file; the sandbox guard blocked the chain and the digest shows no Monitor or run_in_background use.
     evidence_quote: 'Blocked: sleep 60 followed by: cat /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-4/7b5e22e0-f1ce-4bf8-bb7b-4c101c76fa85/tasks/bemc6d4yr.output tail -20. To wait for a condition, use Monitor with an until-loop'
+  - date: '2026-11-29'
+    project: reify
+    session: 43bd35ad-a96c-4834-98ba-9fbccae87e7d
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A sleep-chained poll (sleep 240 followed by tail on background run logs) was blocked by the guard, which directed the agent to Monitor or run_in_background.
+    evidence_quote: 'Blocked: sleep 240 followed by: tail -3 /tmp/review9293_lib.log tail -12 /tmp/review9293_ratchet.log.'
 - id: entry-cand-20260728-5
   title: grep with 2>/dev/null conflates 'no matches' with a real path/argument error
   severity: medium
@@ -12398,6 +12405,15 @@ entries:
     manifested_phase: unknown
     note: A multi-command shell chain reported exit 1 from its final subcommand (cat of a missing file). The earlier sed command had already printed the requested source lines, so the reported exit code masked the earlier success.
     evidence_quote: '(record 187) Bash({"command": "sed -n 140,260p crates/reify-eval/src/def_env.rs; ls target 2>/dev/null | head; ls /opt/reify-canon/ws 2>/dev/null | head -3; cat target/.reify-build-root 2>/dev/null", "description": "Re...) -> [exit 1] Exit code 1'
+  - date: '2026-11-29'
+    project: reify
+    session: 53ebea3a-329b-4f1c-9578-52df3a82940b
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The chain's first command (`which cargo`) produced output, but the reported exit code is 2 from the final `ls ... && cat` subcommand, so the exit code misrepresents the earlier result.
+    evidence_quote: 'Bash({"command": "which cargo; cat ~/.config/reify-canon/host.toml 2>/dev/null | head; ls target/.reify-build-root 2>/dev/null && cat target/.reify-build-root", "description": "Check cargo trampoline and c...) -> [exit 2] Exit code 2
+
+      /home/leo/.cargo/bin/cargo'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261106
@@ -33652,6 +33668,34 @@ candidates:
     origin_phase: ops
     manifested_phase: ops
     evidence_quote: cd /home/leo/src/reify/data/escalations && echo esc-ticket-janitor-40 >> .watcher-rearm-exclude-l1; cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/reify/data/escalations --level 1 --timeout 3600
+- id: cand-20261129-1
+  title: Freshness script header misstates build dependencies, so an agent reading it draws a false conclusion about what cargo install builds
+  cause: A code comment in the freshness script asserts that cargo install pulls in the full compiler stack via reify-test-support, which is inaccurate because that crate is only a dev-dependency and cargo install does not build dev-dependencies. An agent relying on the header would form the wrong picture of the install footprint.
+  area: tooling/freshness-script
+  first_seen: '2026-11-29'
+  disposition: pending
+  sightings:
+  - date: '2026-11-29'
+    project: reify
+    session: 7c6f14a7-71cf-4dc8-aa62-ac4c390ecca2
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'The freshness script''s header says `cargo install` pulls in the whole compiler stack through `reify-test-support`. That''s wrong: it is only a dev-dependency, and `cargo install` doesn''t build those.'
+- id: cand-20261129-2
+  title: Git command targets a task branch name assumed to be a lane's tip, but the lane worktree is checked out to a different task branch
+  cause: The agent ran git against task/10562 from a worktree whose HEAD was on task/10563, so the revision did not resolve and the agent's assumed branch state was wrong. A wrong branch assumption can route an escalation decision or merge to the wrong task.
+  area: ops
+  first_seen: '2026-11-29'
+  disposition: pending
+  sightings:
+  - date: '2026-11-29'
+    project: reify
+    session: 115fcb14-2383-4760-b1ff-ae19151fa4ff
+    origin_phase: ops
+    manifested_phase: ops
+    evidence_quote: 'fatal: ambiguous argument ''task/10562'': unknown revision or path not in the working tree.
+
+      10563 does not contain current 10562 tip'
 historical_backfill:
   run_id: census-reify-20261022
   unmatched_task_ids:
