@@ -421,18 +421,55 @@ fn an_argument_below_a_sub_is_read_at_its_writer() {
     assert_value("Parent.m.k.w", &answered[0], "7 mm");
 }
 
-/// A guarded braces assignment is under a guard no kind reads yet.
+/// A guarded braces assignment is read under its guard, a cell of the sub's
+/// instance at `/braces/guard[k]` read by the braces' rule: `big` is no
+/// member of `Plate`, so it is the writer's. A true guard gives the
+/// argument, a false one the parameter's default, and an undefined one an
+/// undefined parameter, which leaves the verdict on arguments undetermined
+/// of the guard's class (D13 item 3; `u` is a root's parameter with no
+/// value). No corpus entry that runs at θ₁ pins this: the braces entries
+/// need `braces` (#10653).
 #[test]
-fn a_guarded_argument_is_not_supplied() {
+fn a_guarded_argument_is_read_under_its_guard() {
     let answered = answers(
         "structure def Plate { param t : Length = 3mm }\n\
-         structure def G { param big : Bool = true  sub r : Plate { t = 6mm where big } }\n",
+         structure def G { param big : Bool = true  param small : Bool = false  param u : Bool\n\
+             sub r : Plate { t = 6mm where big }\n\
+             sub s : Plate { t = 6mm where small }\n\
+             sub v : Plate { t = 6mm where u } }\n",
         "G",
         &MemberKinds::built(),
-        &["G.r.t", "G.r"],
+        &[
+            "G.r/braces/guard[0]",
+            "G.r.t",
+            "G.s.t",
+            "G.v.t",
+            "G.r/arguments",
+            "G.s/arguments",
+            "G.v/arguments",
+        ],
     );
-    assert_eq!(answered[0], no_kind_supplied(MemberKind::Cell, true));
-    assert_eq!(answered[1], HostAnswer::Present);
+    assert_eq!(
+        answered[0],
+        HostAnswer::Value(reify_ir::Value::Bool(true)),
+        "the guard cell"
+    );
+    assert_value("G.r.t", &answered[1], "6 mm");
+    assert_value("G.s.t", &answered[2], "3 mm");
+    assert_eq!(
+        answered[3],
+        HostAnswer::Value(reify_ir::Value::Undef),
+        "`G.v.t`"
+    );
+    let verdict = |answer| HostAnswer::Verdict(answer);
+    assert_eq!(
+        answered[4..],
+        [
+            verdict(VerdictAnswer::Satisfied),
+            verdict(VerdictAnswer::Satisfied),
+            verdict(VerdictAnswer::Undetermined(Class::Partial)),
+        ]
+    );
 }
 
 /// An argument reading a ring of `let`s is blocked; the sub it is written
