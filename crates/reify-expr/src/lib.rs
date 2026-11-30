@@ -135,7 +135,7 @@ pub struct EvalContext<'a> {
     /// for every call site that does not attach the sink (A1/G3 transparency:
     /// main-eval values are byte-identical with and without a sink attached).
     ///
-    /// The engine's `record_op_contract_failures` helper attaches this sink during
+    /// The engine's `record_eval_time_undef_causes` helper attaches this sink during
     /// the post-eval re-evaluation pass; callers that want to test the sink
     /// directly can use `with_undef_cause_sink`.
     pub undef_causes: Option<&'a RefCell<Vec<UndefCause>>>,
@@ -261,7 +261,7 @@ impl<'a> EvalContext<'a> {
     /// into the sink at each op/builtin site that returns `Value::Undef` with
     /// ALL inputs determined (genuine domain/contract failure, not propagated undef).
     ///
-    /// The cell-level drain boundary in `record_op_contract_failures` (reify-eval)
+    /// The cell-level drain boundary in `record_eval_time_undef_causes` (reify-eval)
     /// re-stamps the span with the owning cell's `decl.span`; the push site itself
     /// uses an empty placeholder span because `CompiledExpr` carries no span
     /// (spans are lost at compile).
@@ -2349,7 +2349,7 @@ fn interp_render(value: &Value) -> String {
 #[inline(never)]
 fn emit_undef_builtin_diagnostics(name: &str, args: &[Value], result: &Value, ctx: &EvalContext) {
     // The classifiers run when EITHER sink is attached: the undef-cause capture
-    // pass (`record_op_contract_failures`) re-evaluates with a cause sink and no
+    // pass (`record_eval_time_undef_causes`) re-evaluates with a cause sink and no
     // diagnostics sink, and it is the pass that records the I5 cause below. With
     // capture on, an Undef builtin cell is therefore classified once per pass.
     if !matches!(result, Value::Undef) || (ctx.diagnostics.is_none() && ctx.undef_causes.is_none())
@@ -3332,7 +3332,7 @@ fn push_eval_error(ctx: &EvalContext, msg: &str, code: DiagnosticCode) {
 ///
 /// Uses an **empty placeholder span** (`SourceSpan::default()`) because
 /// `CompiledExpr` carries no span (spans are lost at compile). The engine's
-/// drain boundary (`record_op_contract_failures`) re-stamps the span with the
+/// drain boundary (`record_eval_time_undef_causes`) re-stamps the span with the
 /// owning cell's `decl.span` before writing to the side-map.
 ///
 /// When `ctx.undef_causes` is `None`, this function is a complete no-op —
@@ -3343,7 +3343,7 @@ fn push_op_contract_failure(ctx: &EvalContext, code: DiagnosticCode) {
         sink.borrow_mut().push(UndefCause::OpContractFailed {
             code,
             // Placeholder span: CompiledExpr carries no span (spans are lost at
-            // compile).  The engine's drain boundary (record_op_contract_failures)
+            // compile).  The engine's drain boundary (record_eval_time_undef_causes)
             // re-stamps this with the owning cell's decl.span before writing to
             // the side-map.
             span: SourceSpan::empty(0),

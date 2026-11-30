@@ -4854,8 +4854,11 @@ fn record_failed_autos(
     }
 }
 
-/// γ (task 4323): post-eval pass — record `OpContractFailed` causes for undef cells
-/// whose `default_expr` returned `Value::Undef` with ALL inputs determined.
+/// γ (task 4323): post-eval pass — record the eval-time cause of each undef cell
+/// whose `default_expr` returned `Value::Undef` with ALL inputs determined: an
+/// `OpContractFailed`, or `AwaitingRealization` when the cell reads a
+/// realization-dependent member that no realized world answered (realized-world
+/// α, task 10154, row B18).
 ///
 /// Called immediately after [`classify_undef_origins`] inside the
 /// `if self.capture_undef_causes` block.  For each cell that:
@@ -4867,10 +4870,10 @@ fn record_failed_autos(
 ///
 /// it re-evaluates `default_expr` via `reify_expr::eval_expr` with a fresh
 /// undef-cause sink attached (no diagnostics sink — existing diagnostics must
-/// not double-emit).  If the sink receives any `OpContractFailed` push (from
-/// `push_op_contract_failure` in reify-expr), we insert
-/// `UndefCause::OpContractFailed { code, span: decl.span }` into `causes` —
-/// re-stamping the span with the cell's declaration span because
+/// not double-emit).  The first `OpContractFailed` push (from
+/// `push_op_contract_failure` in reify-expr) or `AwaitingRealization` push (from
+/// a realized-world probe with no world) is inserted into `causes`; an
+/// `OpContractFailed` is re-stamped with the cell's declaration span because
 /// `CompiledExpr` carries no span (spans are lost at compile).
 ///
 /// **Re-eval faithfulness**: value cells are already evaluated via
@@ -4882,7 +4885,7 @@ fn record_failed_autos(
 /// **A1/G3 structural transparency**: `snap_values` and `decls` are read-only;
 /// this function only modifies `causes`.  The hot eval loop remains completely
 /// untouched; all pushes are no-ops when no sink is attached (the normal path).
-fn record_op_contract_failures(
+fn record_eval_time_undef_causes(
     causes: &mut HashMap<ValueCellId, reify_ir::UndefCause>,
     snap_values: &PersistentMap<ValueCellId, (Value, DeterminacyState)>,
     decls: &HashMap<&ValueCellId, &reify_compiler::ValueCellDecl>,
@@ -4920,20 +4923,18 @@ fn record_op_contract_failures(
             .with_undef_cause_sink(&sink);
         let _ = reify_expr::eval_expr(default_expr, &ctx);
 
-        // If the sink has any OpContractFailed, record the first one for this
-        // cell — re-stamping the span with decl.span (CompiledExpr has no span).
-        let sink_borrow = sink.borrow();
-        for cause in sink_borrow.iter() {
-            if let UndefCause::OpContractFailed { code, .. } = cause {
-                causes.insert(
-                    id.clone(),
-                    UndefCause::OpContractFailed {
-                        code: *code,
-                        span: decl.span,
-                    },
-                );
-                break;
-            }
+        // Record the first eval-time cause for this cell, re-stamping an
+        // OpContractFailed's span with decl.span (CompiledExpr has no span).
+        let recorded = sink.borrow().iter().find_map(|cause| match cause {
+            UndefCause::OpContractFailed { code, .. } => Some(UndefCause::OpContractFailed {
+                code: *code,
+                span: decl.span,
+            }),
+            UndefCause::AwaitingRealization => Some(UndefCause::AwaitingRealization),
+            _ => None,
+        });
+        if let Some(cause) = recorded {
+            causes.insert(id.clone(), cause);
         }
     }
 }
@@ -6799,11 +6800,12 @@ impl Engine {
                 .collect();
             self.last_undef_causes =
                 classify_undef_origins(&snapshot.values, &decls, &solve_failed_autos);
-            // γ (task 4323): fill in OpContractFailed for cells α left unclassified
+            // γ (task 4323): fill in the eval-time cause for cells α left unclassified
             // (the `_ => continue` arm in classify_undef_origins: non-undef default_expr
             // with all determined inputs). Re-evaluates each such cell's default_expr with
-            // a fresh undef-cause sink; the first OpContractFailed found is recorded.
-            record_op_contract_failures(
+            // a fresh undef-cause sink; the first OpContractFailed or
+            // AwaitingRealization found is recorded.
+            record_eval_time_undef_causes(
                 &mut self.last_undef_causes,
                 &snapshot.values,
                 &decls,

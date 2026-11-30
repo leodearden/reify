@@ -6,9 +6,10 @@
 //! value, and `OpEnv::eval` is the single place that turns them into an
 //! evaluation context.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
-use reify_ir::{CompiledExpr, CompiledFunction, Value, ValueMap};
+use reify_ir::{CompiledExpr, CompiledFunction, UndefCause, Value, ValueMap};
 
 /// Entity name to (meta key to string value), as declared in `meta {}` blocks.
 pub(crate) type MetaMap = HashMap<String, HashMap<String, String>>;
@@ -19,16 +20,23 @@ pub(crate) struct OpEnv<'a> {
     pub functions: &'a [CompiledFunction],
     pub meta_map: &'a MetaMap,
     pub realized: Option<&'a dyn reify_expr::RealizedQueries>,
+    /// Where the evaluation records why a value is Undef, for a caller that
+    /// reports it.
+    pub undef_causes: Option<&'a RefCell<Vec<UndefCause>>>,
 }
 
 impl OpEnv<'_> {
     /// Evaluate `expr` with the engine's standard context, so meta access and
     /// the kernel-free symbolic selector ctors resolve at any depth, plus the
-    /// realized world when one is attached.
+    /// realized world and the undef-cause sink when attached.
     pub(crate) fn eval(&self, expr: &CompiledExpr) -> Value {
         let ctx = crate::eval_ctx_with_meta(self.values, self.functions, self.meta_map);
         let ctx = match self.realized {
             Some(world) => ctx.with_realized_queries(world),
+            None => ctx,
+        };
+        let ctx = match self.undef_causes {
+            Some(sink) => ctx.with_undef_cause_sink(sink),
             None => ctx,
         };
         reify_expr::eval_expr(expr, &ctx)
@@ -51,6 +59,7 @@ mod tests {
             functions,
             meta_map,
             realized: None,
+            undef_causes: None,
         };
         let reference = reify_expr::eval_expr(
             expr,
@@ -183,9 +192,41 @@ structure W {
             functions: &module.functions,
             meta_map: &meta_map,
             realized,
+            undef_causes: None,
         };
 
         assert_eq!(env(Some(&world)).eval(&expr), Value::Bool(true));
         assert!(env(None).eval(&expr).is_undef());
+    }
+
+    #[test]
+    fn op_env_eval_records_why_a_datum_without_a_world_is_undef() {
+        let module = reify_test_support::compile_source(
+            r#"structure W {
+    let body = cylinder(2mm, 5mm)
+    let a = body.axis
+}"#,
+        );
+        let mut values = ValueMap::new();
+        values.insert(
+            ValueCellId::new("W", "body"),
+            Value::GeometryHandle {
+                realization_ref: RealizationNodeId::new("W", 0),
+                upstream_values_hash: [7u8; 32],
+                kernel_handle: None,
+            },
+        );
+        let expr = cell_default(&module, "W", "a");
+        let causes = RefCell::new(Vec::new());
+        let env = OpEnv {
+            values: &values,
+            functions: &module.functions,
+            meta_map: &HashMap::new(),
+            realized: None,
+            undef_causes: Some(&causes),
+        };
+
+        assert!(env.eval(&expr).is_undef());
+        assert_eq!(*causes.borrow(), [UndefCause::AwaitingRealization]);
     }
 }

@@ -62,7 +62,7 @@ fn assert_realized(result: &BuildResult, entity: &str, member: &str) {
 
 /// The build reported no error and realized `P.r`.
 #[track_caller]
-fn assert_pattern_built(result: &BuildResult) {
+fn assert_r_built(result: &BuildResult) {
     let errors: Vec<_> = result
         .diagnostics
         .iter()
@@ -84,7 +84,7 @@ fn a_pattern_about_a_literal_axis_builds() {
         return;
     };
 
-    assert_pattern_built(&result);
+    assert_r_built(&result);
 }
 
 /// B3, inline: a datum of a datum, `cyl.axis.origin`, nested in an op argument.
@@ -95,7 +95,7 @@ fn an_inline_nested_datum_feeds_an_op() {
         return;
     };
 
-    assert_pattern_built(&result);
+    assert_r_built(&result);
 }
 
 /// B4, lambda: the datum is projected inside a lambda's body.
@@ -106,7 +106,22 @@ fn a_datum_projected_in_a_lambda_body_feeds_an_op() {
         return;
     };
 
-    assert_pattern_built(&result);
+    assert_r_built(&result);
+}
+
+/// B1, plane: the datum of a let-bound face, `top.plane`, as an op argument.
+#[test]
+fn an_inline_plane_datum_of_a_face_feeds_mirror() {
+    let source = "structure P {
+    let b = box(10mm, 20mm, 30mm)
+    let top = single(faces_by_normal(b, dir(0, 0, 1), 1deg))
+    let r = mirror(b, top.plane)
+}";
+    let Some(result) = build_source_with_occt(source, "inline plane datum (B1)") else {
+        return;
+    };
+
+    assert_r_built(&result);
 }
 
 /// B17: the default `Inner` instance builds; the param-overridden `Outer.a`

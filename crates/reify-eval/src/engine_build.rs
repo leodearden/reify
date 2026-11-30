@@ -1,5 +1,6 @@
 // Split from lib.rs (task 2032) — build methods.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,8 @@ use reify_ir::{
     CompiledFunction, ElementOrderTag, ErrorRef, ExportFormat, FeatureId, Freshness,
     GeometryError, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, KernelHandle,
     KernelId, LocalFeatureOpHistoryRecords, LoftOpHistoryRecords, Operation, ReprKind, Role,
-    SweepOpHistoryRecords, TopologyAttribute, TopologyAttributeTable, ValueMap, VolumeMesh,
+    SweepOpHistoryRecords, TopologyAttribute, TopologyAttributeTable, UndefCause, ValueMap,
+    VolumeMesh,
 };
 use reify_ir::geometry::{ParentRole, descriptor_for};
 use reify_shell_extract::{MidSurfaceMesh, ShellTetInterface};
@@ -35,6 +37,7 @@ use crate::primitive_attribute_seed::{
 use crate::realization_cache::{
     ConversionSlot, NO_OPTIONS, RealizationCache, RealizationCacheEntry,
 };
+use crate::realized_world::{RealizedWalk, RealizedWorld};
 use crate::sub_instance_scope::{direct_sub_instances, instance_value_overlay};
 use crate::sweep_classifier::{
     SweptKind, SweptKindTable, classify_swept_body, swept_kind_to_sweep_params,
@@ -416,9 +419,10 @@ struct RealizationOpsInput<'a> {
     // `values_contain_selector(values)` probe. Hoisting it here also removes
     // the per-realization recompute of what is a module-global answer.
     module_binds_selector: bool,
-    // Task 5208: per-realization repr snapshot consulted by the inline
-    // curated-selector pre-hydration (`prehydrate_inline_curated_selector_args`)
-    // for the fail-closed region-capability gate (task #4812, P0β) inside
+    // Task 5208: per-realization repr snapshot read by the realized world each
+    // op compile builds, and by the inline curated-selector pre-hydration
+    // (`prehydrate_inline_curated_selector_args`), for the fail-closed
+    // region-capability gate (task #4812, P0β) inside
     // `resolve_selector_to_list`. `None` (the default) means "no snapshot" and
     // is fail-OPEN — an absent repr skips the gate and falls through to the
     // generic-error path, exactly as the tessellate-path hydration call site
@@ -428,6 +432,10 @@ struct RealizationOpsInput<'a> {
     // `hydrate_value_cell_in_loop`, so a cell-hydrated selector and an
     // inline-argument selector are gated identically there.
     realized_reprs: Option<&'a HashMap<RealizationNodeId, ReprKind>>,
+    // Realized-world α (task 10154): the driver's walk, whose memo and
+    // realization outcomes every op compile's realized world reads. `None`
+    // (the default) gives this call a walk of its own.
+    realized_walk: Option<&'a RealizedWalk>,
 }
 
 impl<'a> RealizationOpsInput<'a> {
@@ -506,6 +514,7 @@ impl<'a> RealizationOpsInput<'a> {
             // Fail-open default (no snapshot → region-capability gate skipped
             // for inline curated selectors); see this field's doc above.
             realized_reprs: None,
+            realized_walk: None,
         }
     }
 
@@ -590,6 +599,12 @@ impl<'a> RealizationOpsInput<'a> {
     /// fail-open posture; see this field's doc on the struct).
     fn with_realized_reprs(mut self, v: Option<&'a HashMap<RealizationNodeId, ReprKind>>) -> Self {
         self.realized_reprs = v;
+        self
+    }
+
+    /// Share the driver's realization walk (default: a walk of this call's own).
+    fn with_realized_walk(mut self, v: &'a RealizedWalk) -> Self {
+        self.realized_walk = Some(v);
         self
     }
 }
@@ -907,6 +922,55 @@ fn seed_cross_sub_named_steps(
     }
 }
 
+/// `error`, coded [`reify_core::DiagnosticCode::AwaitingRealization`] when an
+/// argument of the op that failed to compile awaited a realized world, which
+/// the override paths never have (realized-world PRD D10).
+fn coded_if_awaiting_realization(
+    error: Diagnostic,
+    undef_causes: &RefCell<Vec<UndefCause>>,
+) -> Diagnostic {
+    if undef_causes
+        .borrow()
+        .contains(&UndefCause::AwaitingRealization)
+    {
+        error.with_code(reify_core::DiagnosticCode::AwaitingRealization)
+    } else {
+        error
+    }
+}
+
+/// Record in `walk` how `realization` ended, under the identity its symbolic
+/// handle carries: the terminal handle it `produced`, or, when it produced
+/// none, the cause a member whose receiver it is carries (realized-world PRD
+/// §5.3).
+fn record_realization_outcome(
+    walk: &RealizedWalk,
+    realization: &reify_compiler::RealizationDecl,
+    produced: &[KernelHandle],
+    values: &ValueMap,
+    functions: &[CompiledFunction],
+    meta_map: &HashMap<String, HashMap<String, String>>,
+) {
+    if realization.operations.is_empty() {
+        return;
+    }
+    let upstream_values_hash = compute_realization_upstream_values_hash(
+        realization,
+        &crate::eval_ctx_with_meta(values, functions, meta_map),
+    );
+    match produced.last() {
+        Some(&handle) => walk.record_success(&realization.id, upstream_values_hash, handle),
+        None => walk.record_failure(
+            &realization.id,
+            upstream_values_hash,
+            UndefCause::OpContractFailed {
+                code: reify_core::DiagnosticCode::ReceiverRealizationFailed,
+                span: realization.span,
+            },
+        ),
+    }
+}
+
 /// Shared per-realization re-execution loop used by both
 /// [`seed_cross_sub_named_steps`] and [`seed_cross_let_named_steps`] on their
 /// override paths.
@@ -967,6 +1031,7 @@ fn realize_overridden_instance_into(
         let child_named_steps: HashMap<String, KernelHandle> = HashMap::new();
 
         for op in &realization.operations {
+            let undef_causes = RefCell::new(Vec::new());
             let geom_op = match compile_geometry_op_in(
                 op,
                 &OpEnv {
@@ -974,6 +1039,7 @@ fn realize_overridden_instance_into(
                     functions,
                     meta_map,
                     realized: None,
+                    undef_causes: Some(&undef_causes),
                 },
                 &per_instance_step_handles,
                 &child_named_steps,
@@ -981,13 +1047,14 @@ fn realize_overridden_instance_into(
             ) {
                 Ok(g) => g,
                 Err(msg) => {
-                    diagnostics.push(
+                    diagnostics.push(coded_if_awaiting_realization(
                         Diagnostic::error(format!(
                             "per-instance re-realization compile error for {}.{}.{}: {}",
                             parent_name, binding_prefix, realization_name, msg
                         ))
                         .with_label(DiagnosticLabel::new(span, label_msg)),
-                    );
+                        &undef_causes,
+                    ));
                     realization_ok = false;
                     break;
                 }
@@ -1256,6 +1323,7 @@ pub(crate) fn realize_sub_override_handles(
         let mut realization_ok = true;
 
         for op in &realization.operations {
+            let undef_causes = RefCell::new(Vec::new());
             let geom_op = match compile_geometry_op_in(
                 op,
                 &OpEnv {
@@ -1263,6 +1331,7 @@ pub(crate) fn realize_sub_override_handles(
                     functions,
                     meta_map,
                     realized: None,
+                    undef_causes: Some(&undef_causes),
                 },
                 &per_instance_step_handles,
                 &child_named_steps,
@@ -1270,7 +1339,7 @@ pub(crate) fn realize_sub_override_handles(
             ) {
                 Ok(g) => g,
                 Err(msg) => {
-                    diagnostics.push(
+                    diagnostics.push(coded_if_awaiting_realization(
                         Diagnostic::error(format!(
                             "per-instance re-realization compile error for {}.{}: {}",
                             parent_name, sub.name, msg
@@ -1279,7 +1348,8 @@ pub(crate) fn realize_sub_override_handles(
                             sub.span,
                             "sub-component override declared here",
                         )),
-                    );
+                        &undef_causes,
+                    ));
                     realization_ok = false;
                     break;
                 }
@@ -3918,6 +3988,10 @@ impl Engine {
             let mut redispatch_pass_state = RedispatchPassState::default();
             let env_scope = self.env_of(module);
             let env = env_scope.env();
+            // Realized-world α (task 10154): one walk per invocation, read by
+            // every Realize slot in it; never an `Engine` field, so a nested
+            // build keeps its own (PRD D8).
+            let realized_walk = RealizedWalk::new();
             for (t_idx, template) in module.templates.iter().enumerate() {
                 // `named_steps` is scoped per-template so that two structures
                 // that each declare `let body = …` cannot clobber each other's
@@ -4062,7 +4136,8 @@ impl Engine {
                         // keep the fail-open `true` default.
                         .with_module_binds_selector(module_binds_selector_flag)
                         // Same repr snapshot as the HydrateCell arm above, as in build().
-                        .with_realized_reprs(Some(&realized_reprs_for_hydration)),
+                        .with_realized_reprs(Some(&realized_reprs_for_hydration))
+                        .with_realized_walk(&realized_walk),
                         RealizationOutputs::new(
                             &mut step_handles,
                             &mut named_steps,
@@ -4071,6 +4146,14 @@ impl Engine {
                             &mut self.swept_kind_table,
                             &mut produced_repr_out,
                         ),
+                    );
+                    record_realization_outcome(
+                        &realized_walk,
+                        realization,
+                        &step_handles[handle_start_snap..],
+                        &values,
+                        &self.functions,
+                        &self.meta_map,
                     );
                     // θ (task 4361): record this realization's terminal handle
                     // by (t_idx, r_idx) for the Phase-B export walk.
@@ -4739,6 +4822,10 @@ impl Engine {
             let mut redispatch_pass_state = RedispatchPassState::default();
             let env_scope = self.env_of(module);
             let env = env_scope.env();
+            // Realized-world α (task 10154): one walk per invocation, read by
+            // every Realize slot in it; never an `Engine` field, so a nested
+            // build keeps its own (PRD D8).
+            let realized_walk = RealizedWalk::new();
             for (t_idx, template) in module.templates.iter().enumerate() {
                 // `named_steps` is scoped per-template so that two structures
                 // that each declare `let body = …` cannot clobber each other's
@@ -4916,7 +5003,8 @@ impl Engine {
                         // `hydrate_value_cell_in_loop` above, so an inline
                         // curated selector argument is region-capability-gated
                         // identically to a named-let selector cell.
-                        .with_realized_reprs(Some(&realized_reprs_for_hydration)),
+                        .with_realized_reprs(Some(&realized_reprs_for_hydration))
+                        .with_realized_walk(&realized_walk),
                         RealizationOutputs::new(
                             &mut step_handles,
                             &mut named_steps,
@@ -4925,6 +5013,14 @@ impl Engine {
                             &mut self.swept_kind_table,
                             &mut produced_repr_out,
                         ),
+                    );
+                    record_realization_outcome(
+                        &realized_walk,
+                        realization,
+                        &step_handles[handle_start..],
+                        &values,
+                        &self.functions,
+                        &self.meta_map,
                     );
                     // T7 (task 3905): record this realization's terminal handle
                     // by (t_idx, r_idx) for the Phase-B export walk.
@@ -5904,6 +6000,10 @@ impl Engine {
         let env_scope = self.env_of(module);
 
         let env = env_scope.env();
+        // Realized-world α (task 10154): one walk per invocation, read by
+        // every Realize slot in it; never an `Engine` field, so a nested
+        // build keeps its own (PRD D8).
+        let realized_walk = RealizedWalk::new();
         for (t_idx, template) in module.templates.iter().enumerate() {
             let mut named_steps: HashMap<String, KernelHandle> = HashMap::new();
             // Task 5033 Gap #2 Gap A: by-name repr sibling of `named_steps`.
@@ -5975,7 +6075,8 @@ impl Engine {
                     .with_long_chain_threshold(long_chain_threshold)
                     // Task #5105 δ (INV-GEO-1): mesh-contract posture for the
                     // tessellate→ingest handoff, resolved once at entry (see above).
-                    .with_mesh_contract_mode(mesh_contract_mode),
+                    .with_mesh_contract_mode(mesh_contract_mode)
+                    .with_realized_walk(&realized_walk),
                     RealizationOutputs::new(
                         &mut step_handles,
                         &mut named_steps,
@@ -5984,6 +6085,14 @@ impl Engine {
                         &mut scratch_swept_kinds,
                         &mut produced_repr_out,
                     ),
+                );
+                record_realization_outcome(
+                    &realized_walk,
+                    realization,
+                    &step_handles[handle_start..],
+                    &values,
+                    &self.functions,
+                    &self.meta_map,
                 );
                 if let Some(terminal) = self.volume_mesh_sources.record_and_resolve_terminal(
                     &step_handles[handle_start..],
@@ -6128,6 +6237,7 @@ impl Engine {
                     functions,
                     meta_map,
                     realized: None,
+                    undef_causes: None,
                 },
                 &skip,
                 pre_filter,
@@ -6158,6 +6268,7 @@ impl Engine {
                     functions,
                     meta_map,
                     realized: None,
+                    undef_causes: None,
                 },
                 &skip,
                 pre_filter,
@@ -6883,6 +6994,10 @@ impl Engine {
         // GR-034: resolve once per eval-loop entry; threaded per-iteration.
         let long_chain_threshold = crate::dispatcher::long_chain_threshold_from_env();
 
+        // Realized-world α (task 10154): one walk per invocation, read by
+        // every Realize slot in it; never an `Engine` field, so a nested
+        // build keeps its own (PRD D8).
+        let realized_walk = RealizedWalk::new();
         for (t_idx, template) in module.templates.iter().enumerate() {
             // Task 5033 Gap D: the isosurface-pipeline exception to this
             // function's hardcoded-BRep dispatch demand — see
@@ -7040,7 +7155,8 @@ impl Engine {
                     .with_long_chain_threshold(long_chain_threshold)
                     // Task #5105 δ (INV-GEO-1): mesh-contract posture for the
                     // tessellate→ingest handoff, resolved once at entry (see above).
-                    .with_mesh_contract_mode(mesh_contract_mode),
+                    .with_mesh_contract_mode(mesh_contract_mode)
+                    .with_realized_walk(&realized_walk),
                     RealizationOutputs::new(
                         &mut step_handles,
                         &mut named_steps,
@@ -7049,6 +7165,14 @@ impl Engine {
                         &mut *swept_kind_table,
                         &mut produced_repr_out,
                     ),
+                );
+                record_realization_outcome(
+                    &realized_walk,
+                    realization,
+                    &step_handles[handle_start..],
+                    values,
+                    functions,
+                    meta_map,
                 );
 
                 // T5 step-4 (Phase A): record this realization's terminal
@@ -7165,6 +7289,7 @@ impl Engine {
                     functions,
                     meta_map,
                     realized: None,
+                    undef_causes: None,
                 },
                 &mut meshes,
                 diagnostics,
@@ -7205,6 +7330,7 @@ impl Engine {
                     functions,
                     meta_map,
                     realized: None,
+                    undef_causes: None,
                 },
                 &mut meshes,
                 diagnostics,
@@ -7590,6 +7716,7 @@ impl Engine {
             mesh_contract_mode,
             module_binds_selector: module_binds_selector_flag,
             realized_reprs,
+            realized_walk,
         } = input;
         if Self::probe_realization_cache(
             realization_cache,
@@ -7791,6 +7918,14 @@ impl Engine {
         // re-dispatches once per parent realization; without this each repeat
         // pays another out-of-process kernel topology query.
         let mut inline_selector_memo = crate::geometry_ops::InlineSelectorMemo::new();
+        let own_walk;
+        let walk = match realized_walk {
+            Some(walk) => walk,
+            None => {
+                own_walk = RealizedWalk::new();
+                &own_walk
+            }
+        };
         for (op_idx, op) in operations.iter().enumerate() {
             // Task 5208: an INLINE curated edge/face selector argument (e.g.
             // `fillet(b, edges_parallel_to(b, up, 1deg), 3mm)`) is not a value
@@ -7814,6 +7949,7 @@ impl Engine {
                         functions,
                         meta_map,
                         realized: None,
+                        undef_causes: None,
                     },
                     k.as_mut(),
                     topology_attribute_table,
@@ -7823,18 +7959,41 @@ impl Engine {
                 )
             });
             let op = prehydrated.as_ref().unwrap_or(op);
-            let geom_op = compile_geometry_op_in(
-                op,
-                &OpEnv {
-                    values,
-                    functions,
-                    meta_map,
-                    realized: None,
-                },
-                &realization_step_ids,
-                named_steps,
-                diagnostics,
-            );
+            // The Realize slot (realized-world PRD §5.5): the op's arguments are
+            // evaluated with a realized world over this walk, so a member they
+            // read (a feature datum) resolves at the slot. The world borrows the
+            // default kernel for this statement only; the dispatch below
+            // re-borrows the map by name.
+            let geom_op = {
+                let world = kernels.get_mut(default_kernel_name).map(|kernel| {
+                    RealizedWorld::new(
+                        kernel.as_mut(),
+                        swept_kind_table,
+                        topology_attribute_table,
+                        realized_reprs_for_ops,
+                        walk,
+                    )
+                });
+                let compiled = compile_geometry_op_in(
+                    op,
+                    &OpEnv {
+                        values,
+                        functions,
+                        meta_map,
+                        realized: world
+                            .as_ref()
+                            .map(|world| world as &dyn reify_expr::RealizedQueries),
+                        undef_causes: None,
+                    },
+                    &realization_step_ids,
+                    named_steps,
+                    diagnostics,
+                );
+                if let Some(world) = &world {
+                    diagnostics.extend(world.take_diagnostics());
+                }
+                compiled
+            };
             match geom_op {
                 Ok(mut geom_op) => {
                     // Step-8 (task ε / 3436): per-op dispatch routing.
@@ -11307,6 +11466,7 @@ impl Engine {
                 functions,
                 meta_map,
                 realized: None,
+                undef_causes: None,
             },
             &*kernel,
             diagnostics,
@@ -11434,6 +11594,7 @@ impl Engine {
                     functions,
                     meta_map,
                     realized: None,
+                    undef_causes: None,
                 },
                 kernel,
                 diagnostics,
@@ -11898,6 +12059,7 @@ impl Engine {
                     functions,
                     meta_map,
                     realized: None,
+                    undef_causes: None,
                 },
                 kernel,
                 diagnostics,

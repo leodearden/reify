@@ -12,11 +12,6 @@
 //! This module names no `Engine` and imports only modules below the engine's
 //! module cycle, so `geometry_ops` and the engine call down into it.
 
-// The walk drivers construct the world, and the selector-coercion kind reads
-// its attribute and repr tables; at this commit only this module's tests and
-// geometry_ops' adapters reach it.
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -223,8 +218,11 @@ impl RealizedWalk {
 pub(crate) struct RealizedWorld<'w> {
     kernel: RefCell<&'w mut dyn GeometryKernel>,
     swept_kinds: &'w SweptKindTable,
+    // The selector-coercion kind's tables; no datum question reads them.
+    #[allow(dead_code)]
     topology_attributes: &'w TopologyAttributeTable,
     /// The realized representations as of the template's start.
+    #[allow(dead_code)]
     realized_reprs: &'w HashMap<RealizationNodeId, ReprKind>,
     walk: &'w RealizedWalk,
     diagnostics: RefCell<Vec<Diagnostic>>,
@@ -372,6 +370,7 @@ pub(crate) fn resolve_feature_datum(
 /// `true` iff `value` holds no `Undef` at any depth and every handle or
 /// selector target it holds has a kernel handle (D7): the only values the
 /// generic hydration rung writes.
+#[allow(dead_code)]
 pub(crate) fn is_realized_determined(value: &Value) -> bool {
     match value {
         Value::Undef => false,

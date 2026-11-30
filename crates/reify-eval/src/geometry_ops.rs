@@ -2008,6 +2008,7 @@ pub(crate) fn compile_geometry_op(
         functions,
         meta_map,
         realized: None,
+        undef_causes: None,
     };
     compile_geometry_op_in(op, &env, step_handles, named_steps, diagnostics)
 }

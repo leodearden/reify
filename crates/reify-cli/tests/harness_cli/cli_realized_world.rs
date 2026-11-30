@@ -5,7 +5,8 @@
 //! Each test runs `reify eval` over one of the PRD's committed baselines under
 //! `tests/prd-gate/fixtures/`. The engine-level halves (the diagnostic code a
 //! world-less override path carries, the cause a kernel-less evaluation
-//! records) are pinned by reify-eval's `harness_engine/realized_world_slots.rs`,
+//! records) are pinned by reify-eval's
+//! `harness_kernel_realization/realized_world_slots.rs`,
 //! because the CLI prints neither.
 
 use crate::common;
@@ -51,23 +52,6 @@ fn eval_of_an_inline_axis_datum_builds_the_pattern() {
         status.success() && error_lines(&stderr).is_empty(),
         "an inline `cyl.axis` must reach circular_pattern as an Axis\n\
          stdout: {stdout}\nstderr: {stderr}"
-    );
-}
-
-/// B1 and B5: `mirror(b, top.plane)` over a let-bound face selector, and
-/// `mirror(b, single(faces_by_normal(..)).plane)` whose receiver is itself a
-/// member, both build.
-#[test]
-fn eval_of_inline_plane_datums_builds_both_mirrors() {
-    let (status, stdout, stderr) = eval_baseline("realized_world_datum_plane_inline.ri");
-
-    assert!(
-        op_compile_errors(&stderr, "mirror").is_empty(),
-        "both inline `.plane` datums must reach mirror as a Plane\nstderr: {stderr}"
-    );
-    assert!(
-        status.success() && error_lines(&stderr).is_empty(),
-        "the file must build cleanly\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 
