@@ -1,5 +1,6 @@
 // realized-world-evaluation PRD (docs/prds/v0_6/realized-world-evaluation.md) baseline, main dd2a97059a 2026-11-17.
 // Row B7. Works today through ladder rung (d); it must keep working when rung (b) and #5208's pre-resolve go.
+// After #10154, with rung (b) and the pre-resolve deleted: unchanged, it builds.
 module realized_world_single_relational_edge
 
 structure P {
