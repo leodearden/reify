@@ -2,6 +2,7 @@
 //! are built under: docs/prds/instances-on-the-core.md section 5.1.
 
 mod adapter;
+mod arguments_verdict;
 mod cause;
 mod cell;
 mod cell_result;
@@ -17,6 +18,8 @@ mod kind_ids;
 mod member_kinds;
 mod member_table;
 mod step_map;
+mod summary;
+mod summary_result;
 #[cfg(test)]
 mod test_support;
 mod unit_key;
@@ -27,6 +30,7 @@ mod written_arguments;
 pub use cause::Class;
 pub use failure::{InstanceFailure, Unbuilt};
 pub use host::{
-    AnswerFailure, BodyRuns, DemandError, Host, HostAnswer, Loaded, Settings, VerdictAnswer,
+    AnswerFailure, BodyRuns, DemandError, GroupCounts, Host, HostAnswer, Loaded, Settings,
+    SummaryAnswer, VerdictAnswer,
 };
 pub use member_kinds::MemberKinds;

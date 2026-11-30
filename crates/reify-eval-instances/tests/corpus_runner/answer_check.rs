@@ -6,7 +6,8 @@
 //! verdict's state, `undetermined` by either class; an
 //! `undetermined_because` row by an undetermined verdict of that class (a
 //! member whose presence is undetermined, its other subject, is θ₁'s,
-//! #10647, and a mismatch until then).
+//! #10647, and a mismatch until then); a summary row by a summary whose
+//! three counts, summed over its groups, are the row's.
 
 use reify_eval_instances::{AnswerFailure, Class, HostAnswer, InstanceFailure, VerdictAnswer};
 
@@ -32,7 +33,13 @@ pub fn mismatch(form: &Form, answer: &HostAnswer) -> Option<String> {
         Form::UndeterminedBecause(class) => {
             *answer == HostAnswer::Verdict(VerdictAnswer::Undetermined(host_class(*class)))
         }
-        Form::Summary(_) | Form::Presence(Presence::Undetermined) => false,
+        Form::Summary(expected) => match answer {
+            HostAnswer::Summary(answered) => {
+                answered.totals() == (expected.violated, expected.undetermined, expected.failed)
+            }
+            _ => false,
+        },
+        Form::Presence(Presence::Undetermined) => false,
         Form::SameAs(_) | Form::Roots(_) | Form::Compile | Form::CompileError { .. } => {
             return Some(format!(
                 "a {form:?} row is not one answer's to meet: the runner compares it elsewhere"

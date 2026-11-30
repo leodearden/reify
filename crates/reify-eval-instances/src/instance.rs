@@ -24,6 +24,12 @@
 //! does; one whose row is empty, or that has no unit, answers
 //! no-kind-supplied, and keeps its `k`, so a later kind numbers nothing
 //! anew.
+//!
+//! Every instance declares `summary` and `arguments`, the built-in verdict
+//! on its arguments, which is given the parameters its declarer wrote an
+//! argument for. The summary is handed what it reads: each constraint and
+//! the verdict on arguments, each member that is an instance, and every
+//! other named member.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, InputKey, Kind, KindId, Produced, Ref, Step};
@@ -32,7 +38,8 @@ use reify_eval_source::{ArgumentScope, DeclaredType, Member, MemberKind, MemberT
 use crate::content::content_of;
 use crate::core_seam;
 use crate::declarations::{
-    self, ARGUMENTS, AT_ROOT, AtRoot, CellSource, DEFINITION, Instantiation, MEMBER_KINDS, TABLE,
+    self, ARGUMENTS, AT_ROOT, AtRoot, CellSource, DEFINITION, Instantiation, MEMBER_KINDS,
+    SummaryReads, TABLE,
 };
 use crate::failure::{InstanceFailure, Unbuilt};
 use crate::kind_ids;
@@ -43,13 +50,15 @@ use crate::written_arguments::{WrittenArgument, WrittenArguments};
 
 pub(crate) struct InstanceKind;
 
-/// An instance: whether it is a root, the members it declares, and its
-/// constraints, the `k`th at position `k`.
+/// An instance: whether it is a root, the members it declares, its
+/// constraints, the `k`th at position `k`, and the parameters its declarer
+/// gave an argument.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PresentInstance {
     at_root: bool,
     members: Vec<DeclaredMember>,
     constraints: Vec<Evaluation>,
+    given: Vec<PathName>,
 }
 
 /// A named member, and how it is evaluated.
@@ -95,6 +104,12 @@ impl Kind for InstanceKind {
         if out.at_root && *step == step_map::defs() {
             return Some(declarations::definition_table());
         }
+        if *step == step_map::summary() {
+            return Some(declarations::summary(&out.summary_reads()));
+        }
+        if *step == step_map::arguments() {
+            return Some(declarations::arguments_verdict(&out.given));
+        }
         if let Some(k) = step_map::constraint_index(step) {
             let constraint = out.constraints.get(usize::try_from(k).ok()?)?;
             return Some(constraint.declaration(out.at_root));
@@ -111,11 +126,46 @@ impl Kind for InstanceKind {
             .iter()
             .map(|member| step_map::member(&member.name));
         let constraints = (0..out.constraints.len() as u64).map(step_map::constraint);
-        defs.into_iter().chain(members).chain(constraints)
+        let fixed = [step_map::summary(), step_map::arguments()];
+        defs.into_iter()
+            .chain(members)
+            .chain(constraints)
+            .chain(fixed)
+    }
+}
+
+impl PresentInstance {
+    /// What the instance's summary reads.
+    fn summary_reads(&self) -> SummaryReads {
+        let verdicts = (0..self.constraints.len() as u64)
+            .map(step_map::constraint)
+            .chain([step_map::arguments()])
+            .collect();
+        let (instances, others): (Vec<&DeclaredMember>, Vec<&DeclaredMember>) = self
+            .members
+            .iter()
+            .partition(|member| member.evaluated_by.makes_an_instance());
+        let steps = |members: Vec<&DeclaredMember>| {
+            members
+                .into_iter()
+                .map(|member| step_map::member(&member.name))
+                .collect()
+        };
+        SummaryReads {
+            verdicts,
+            instances: steps(instances),
+            others: steps(others),
+        }
     }
 }
 
 impl Evaluation {
+    /// Whether a member evaluated so is an instance, made by the instance
+    /// kind of a definition.
+    fn makes_an_instance(&self) -> bool {
+        matches!(self, Evaluation::Kind { kind, sub: Some(_) } if *kind == kind_ids::INSTANCE)
+    }
+
     /// The child evaluated so, declared by an instance that is a root or
     /// not.
     fn declaration(&self, at_root: bool) -> Declaration {
@@ -147,6 +197,10 @@ async fn instance(cx: &Cx) -> Result<PresentInstance, Produced<PresentInstance>>
         at_root,
         members: declared_members(&table, &member_kinds, &scope),
         constraints: declared_constraints(&table, &member_kinds, &definition),
+        given: arguments
+            .as_deref()
+            .map(WrittenArguments::parameters)
+            .unwrap_or_default(),
     })
 }
 
@@ -364,6 +418,7 @@ mod tests {
                 },
             ),
             constraints: declared_constraints(&a.members, &MemberKinds::built(), &in_entry("A")),
+            given: Vec::new(),
         }
     }
 
@@ -372,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn a_root_steps_through_defs_then_each_named_member_once() {
+    fn a_root_steps_through_defs_each_named_member_once_its_constraints_and_fixed_children() {
         let root = instance_of_a(true);
         assert_eq!(
             declared_steps::<InstanceKind>(&root),
@@ -382,7 +437,9 @@ mod tests {
                 member("p"),
                 member("g"),
                 member("body"),
-                step_map::constraint(0)
+                step_map::constraint(0),
+                step_map::summary(),
+                step_map::arguments()
             ]
         );
         assert!(InstanceKind::declares(&root, &member("nothing")).is_none());
@@ -390,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn an_instance_below_a_root_steps_through_its_named_members_alone() {
+    fn an_instance_below_a_root_steps_through_the_same_but_defs() {
         let below = instance_of_a(false);
         assert_eq!(
             declared_steps::<InstanceKind>(&below),
@@ -399,7 +456,9 @@ mod tests {
                 member("p"),
                 member("g"),
                 member("body"),
-                step_map::constraint(0)
+                step_map::constraint(0),
+                step_map::summary(),
+                step_map::arguments()
             ]
         );
         assert!(InstanceKind::declares(&below, &step_map::defs()).is_none());

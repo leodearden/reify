@@ -8,10 +8,13 @@
 //! its writer. A cell binds its unit and the instance its unit's names are
 //! read through, or, with no unit, the root marker passed from its
 //! instance. A constraint binds its unit and its own instance, as a cell
-//! of its own unit does.
+//! of its own unit does. The verdict on an instance's arguments binds that
+//! instance and the parameters given an argument; the summary binds it and
+//! the steps it reads, which the instance hands it, so neither reads the
+//! instance's own result.
 
-use reify_core::DefinitionName;
-use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref};
+use reify_core::{DefinitionName, PathName};
+use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref, Step};
 
 use crate::content::content_of;
 use crate::failure::InstanceFailure;
@@ -42,6 +45,10 @@ pub(crate) const UNIT: &str = "unit";
 pub(crate) const DEFINITION: &str = "definition";
 /// The arguments a sub's declarer wrote.
 pub(crate) const ARGUMENTS: &str = "arguments";
+/// The parameters an instance's declarer wrote an argument for.
+pub(crate) const GIVEN: &str = "given";
+/// What a summary reads.
+pub(crate) const READS: &str = "reads";
 
 pub(crate) fn member_kinds_key() -> InputKey {
     InputKey::named("instances.member-kinds")
@@ -124,6 +131,36 @@ fn own_unit(declaration: Declaration, unit: &InputKey) -> Declaration {
     declaration
         .bind(UNIT, Binding::Input(unit.clone()))
         .bind(INSTANCE, Binding::Declarer(Vec::new()))
+}
+
+/// The built-in verdict on its declarer's arguments, `given` the
+/// parameters written an argument for, none at a root.
+pub(crate) fn arguments_verdict(given: &[PathName]) -> Declaration {
+    let given = given.to_vec();
+    let content = content_of(&given);
+    Declaration::new(kind_ids::ARGUMENTS_VERDICT)
+        .bind(INSTANCE, Binding::Declarer(Vec::new()))
+        .bind(GIVEN, Binding::Constant(Input::of(given, content)))
+}
+
+/// What a summary reads, each a step of its declarer: each verdict, those
+/// of its constraints then its verdict on arguments; each member that is
+/// an instance, whose summary it reads; and every other member.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SummaryReads {
+    pub(crate) verdicts: Vec<Step>,
+    pub(crate) instances: Vec<Step>,
+    pub(crate) others: Vec<Step>,
+}
+
+/// The summary of its declarer, reading what `reads` says.
+pub(crate) fn summary(reads: &SummaryReads) -> Declaration {
+    Declaration::new(kind_ids::SUMMARY)
+        .bind(INSTANCE, Binding::Declarer(Vec::new()))
+        .bind(
+            READS,
+            Binding::Constant(Input::of(reads.clone(), content_of(reads))),
+        )
 }
 
 /// What a sub instantiates: its definition, and the arguments its declarer

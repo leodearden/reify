@@ -26,6 +26,10 @@ const CONSTRAINT: Space = Space::Named("constraint");
 /// The fixed child holding the definition table, by the word a typed path
 /// prints for it.
 const DEFS_WORD: &str = "defs";
+/// The fixed child holding an instance's summary.
+const SUMMARY_WORD: &str = "summary";
+/// The fixed child holding the built-in verdict on an instance's arguments.
+const ARGUMENTS_WORD: &str = "arguments";
 
 /// The member called `name`.
 pub(crate) fn member(name: &PathName) -> Step {
@@ -43,6 +47,16 @@ pub(crate) fn member_name(step: &Step) -> Option<PathName> {
 /// The fixed child holding the definition table.
 pub(crate) fn defs() -> Step {
     Step::new(FIXED, StepKey::Name(DEFS_WORD.into()))
+}
+
+/// The fixed child holding an instance's summary.
+pub(crate) fn summary() -> Step {
+    Step::new(FIXED, StepKey::Name(SUMMARY_WORD.into()))
+}
+
+/// The fixed child holding the built-in verdict on an instance's arguments.
+pub(crate) fn arguments() -> Step {
+    Step::new(FIXED, StepKey::Name(ARGUMENTS_WORD.into()))
 }
 
 /// The member table of `definition`, below `defs`.
@@ -96,12 +110,12 @@ pub(crate) fn core_steps(step: &PathStep) -> Option<Vec<Step>> {
         PathStep::Member(name) => Some(vec![member(name)]),
         PathStep::Defs(d) => Some(vec![defs(), definition(d)]),
         PathStep::Constraint(k) => Some(vec![constraint(*k)]),
+        PathStep::Summary => Some(vec![summary()]),
+        PathStep::Arguments => Some(vec![arguments()]),
         PathStep::Element(_)
-        | PathStep::Summary
         | PathStep::AsValue
         | PathStep::Braces
         | PathStep::Purpose(_)
-        | PathStep::Arguments
         | PathStep::Guard(_)
         | PathStep::Count(_)
         | PathStep::At(_)
@@ -119,8 +133,8 @@ mod tests {
     use reify_core::{DefinitionName, InstancePath, ModuleName, PathName, PathStep};
 
     use super::{
-        constraint, constraint_index, core_steps, definition, definition_name, defs, member,
-        member_name, root,
+        arguments, constraint, constraint_index, core_steps, definition, definition_name, defs,
+        member, member_name, root, summary,
     };
 
     fn name(text: &str) -> PathName {
@@ -139,10 +153,18 @@ mod tests {
 
     /// Member names, including those that read like a fixed child's word.
     fn member_names() -> Vec<PathName> {
-        ["t", "body", "summary", "defs", "as_value", "_x9"]
-            .into_iter()
-            .map(name)
-            .collect()
+        [
+            "t",
+            "body",
+            "summary",
+            "arguments",
+            "defs",
+            "as_value",
+            "_x9",
+        ]
+        .into_iter()
+        .map(name)
+        .collect()
     }
 
     fn definitions() -> Vec<DefinitionName> {
@@ -186,9 +208,15 @@ mod tests {
             assert_eq!(member_name(&constraint(k)), None, "{k}");
             assert_eq!(definition_name(&constraint(k)), None, "{k}");
         }
-        assert_eq!(member_name(&defs()), None);
-        assert_eq!(definition_name(&defs()), None);
-        assert_eq!(constraint_index(&defs()), None);
+        for fixed in [defs(), summary(), arguments()] {
+            assert_eq!(member_name(&fixed), None, "{fixed:?}");
+            assert_eq!(definition_name(&fixed), None, "{fixed:?}");
+            assert_eq!(constraint_index(&fixed), None, "{fixed:?}");
+            for n in member_names() {
+                assert_ne!(member(&n), fixed, "{n:?}");
+            }
+        }
+        assert_ne!(summary(), arguments());
     }
 
     #[test]
@@ -211,6 +239,8 @@ mod tests {
                 Some(vec![constraint(k)])
             );
         }
+        assert_eq!(core_steps(&PathStep::Summary), Some(vec![summary()]));
+        assert_eq!(core_steps(&PathStep::Arguments), Some(vec![arguments()]));
     }
 
     #[test]

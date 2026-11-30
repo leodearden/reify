@@ -18,6 +18,11 @@
 //! - `read_cells`: what each of a batch of refs gave, read as cells in one
 //!   request: a cell's defined value, its undefined value's cause, absent,
 //!   a node that is no cell, or failed;
+//! - `read_each`: what each of a batch of refs gave, read as `T` in one
+//!   request: a value, absent, or failed, a value of another type
+//!   included;
+//! - `failures_at`: whether each of a batch of refs, read in one request,
+//!   answered a failure, whatever the type of a value there;
 //! - `blocked_by`: the body answers that what it read at a ref failed;
 //! - `failed`: the body answers this crate's own failure, described.
 //!
@@ -32,6 +37,13 @@ use reify_eval_core::{Cx, Description, Failure, KindId, Outcome, Produced, Ref, 
 use crate::cause::Undefined;
 use crate::cell_result::CellResult;
 use crate::failure::InstanceFailure;
+
+/// What one read of a `T` gave.
+pub(crate) enum Read<T> {
+    Value(Arc<T>),
+    Absent,
+    Failed,
+}
 
 /// What one read of a cell gave.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,8 +74,7 @@ pub(crate) async fn optional<T: Value, Out: Value>(
 }
 
 pub(crate) async fn read_cells(cx: &Cx, at: &[Ref]) -> Vec<Answered> {
-    let wanted: Vec<Wanted> = at.iter().cloned().map(Wanted::Ref).collect();
-    cx.read_all::<CellResult>(&wanted)
+    cx.read_all::<CellResult>(&wanted(at))
         .await
         .into_iter()
         .map(|outcome| match outcome {
@@ -76,6 +87,38 @@ pub(crate) async fn read_cells(cx: &Cx, at: &[Ref]) -> Vec<Answered> {
             Outcome::Failure(_) => Answered::Failed,
         })
         .collect()
+}
+
+pub(crate) async fn read_each<T: Value>(cx: &Cx, at: &[Ref]) -> Vec<Read<T>> {
+    cx.read_all::<T>(&wanted(at))
+        .await
+        .into_iter()
+        .map(|outcome| match outcome {
+            Outcome::Value(value) => Read::Value(value),
+            Outcome::Absent => Read::Absent,
+            Outcome::Failure(_) => Read::Failed,
+        })
+        .collect()
+}
+
+/// Read as cells: a value of another type, which the typed read answers
+/// as a wrong type, is a value, as `read_cells` treats a node that is no
+/// cell.
+pub(crate) async fn failures_at(cx: &Cx, at: &[Ref]) -> Vec<bool> {
+    cx.read_all::<CellResult>(&wanted(at))
+        .await
+        .into_iter()
+        .map(|outcome| match outcome {
+            Outcome::Failure(Failure::WrongType { .. }) | Outcome::Value(_) | Outcome::Absent => {
+                false
+            }
+            Outcome::Failure(_) => true,
+        })
+        .collect()
+}
+
+fn wanted(at: &[Ref]) -> Vec<Wanted> {
+    at.iter().cloned().map(Wanted::Ref).collect()
 }
 
 pub(crate) fn blocked_by<T: Value>(at: Ref) -> Produced<T> {

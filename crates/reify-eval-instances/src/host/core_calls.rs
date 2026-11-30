@@ -21,6 +21,7 @@ use reify_eval_core::{
     Kind, KindId, Outcome, Path, Snapshot,
 };
 
+use crate::arguments_verdict::ArgumentsVerdictKind;
 use crate::cell::CellKind;
 use crate::constraint::ConstraintKind;
 use crate::definition_table::DefinitionTableKind;
@@ -29,6 +30,7 @@ use crate::host::answer::{self, AnswerFailure, HostAnswer};
 use crate::host::body_runs::BodyRuns;
 use crate::instance::InstanceKind;
 use crate::member_table::MemberTableKind;
+use crate::summary::SummaryKind;
 use crate::unsupplied::UnsuppliedKind;
 
 pub(crate) struct OnCore {
@@ -59,11 +61,13 @@ impl Registered {
 impl OnCore {
     pub(crate) fn new() -> Self {
         let registered = Registered::default()
-            .kind::<CellKind>()
+            .kind::<ArgumentsVerdictKind>()
+            .and_then(Registered::kind::<CellKind>)
             .and_then(Registered::kind::<ConstraintKind>)
             .and_then(Registered::kind::<DefinitionTableKind>)
             .and_then(Registered::kind::<InstanceKind>)
             .and_then(Registered::kind::<MemberTableKind>)
+            .and_then(Registered::kind::<SummaryKind>)
             .and_then(Registered::kind::<UnsuppliedKind>)
             .expect("this crate's kind ids are distinct");
         Self {

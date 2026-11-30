@@ -82,6 +82,10 @@ impl Undefined {
         })
     }
 
+    pub(crate) fn cause(&self) -> &Cause {
+        &self.cause
+    }
+
     pub(crate) fn class(&self) -> Class {
         self.class
     }
@@ -104,7 +108,7 @@ mod tests {
         let mixed = Undefined::read(vec![partial, other]).expect("two reads were undefined");
         assert_eq!(mixed.class(), Class::Other);
         assert_eq!(
-            mixed.cause,
+            *mixed.cause(),
             Cause::Read(vec![Ref::binding("a"), Ref::binding("b")])
         );
         assert_eq!(Undefined::read(Vec::new()), None);

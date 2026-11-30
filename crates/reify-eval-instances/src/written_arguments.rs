@@ -65,6 +65,17 @@ impl WrittenArguments {
         })
     }
 
+    /// Each parameter an argument is written for, once, in written order.
+    pub(crate) fn parameters(&self) -> Vec<PathName> {
+        let mut parameters: Vec<PathName> = Vec::new();
+        for argument in &self.arguments {
+            if !parameters.contains(&argument.parameter) {
+                parameters.push(argument.parameter.clone());
+            }
+        }
+        parameters
+    }
+
     pub(crate) fn content(&self) -> Hash128 {
         content_of(self)
     }
