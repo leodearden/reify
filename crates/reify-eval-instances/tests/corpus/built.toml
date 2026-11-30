@@ -1,8 +1,10 @@
 built = [
     "compile-error",
+    "constraint",
     "eval-reads",
     "grammar-purpose",
     "instance",
     "paths",
+    "summary",
     "two-files",
 ]
