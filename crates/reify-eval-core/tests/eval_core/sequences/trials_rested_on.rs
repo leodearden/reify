@@ -13,7 +13,11 @@
 //! depended, or of a declarer such a path read through; or an input such a
 //! path read: each with what it answered. A set is not filed where a path
 //! which depended answered "cycle" or a limit failure, facts about paths
-//! no later check re-derives.
+//! no later check re-derives. A call a trial dropped, its run stopped once
+//! it declared a child the trial read with no read of the call itself
+//! (contract 10), counts as a path of the trial as though it had answered:
+//! it depended by the same rule, and where it did, the inputs it read are
+//! members.
 //!
 //! The census also compares a solve with the same member of a sibling
 //! instance answered earlier: alike before their views, but declared
@@ -42,6 +46,9 @@ pub struct RestedOn {
     members: BTreeMap<Member, Expect>,
     /// Every path that depended on the substitution in some trial.
     depended: BTreeSet<ModelPath>,
+    /// The input members a call that depended read in a trial that
+    /// dropped it.
+    read_by_dropped_calls: BTreeSet<Member>,
     /// Whether no path that depended answered a fact about paths.
     filed: bool,
 }
@@ -52,6 +59,7 @@ impl RestedOn {
         let mut rested_on = RestedOn {
             members: BTreeMap::new(),
             depended: BTreeSet::new(),
+            read_by_dropped_calls: BTreeSet::new(),
             filed: true,
         };
         for trial in reference.trials(solve) {
@@ -63,7 +71,9 @@ impl RestedOn {
     /// Adds what `trial`, of the solve at `solve`, rested on.
     fn add(&mut self, trial: &Trial, solve: &ModelPath) {
         let answers: BTreeMap<&ModelPath, &Expected> = trial.answers().collect();
-        let depended = depended(trial, solve, &answers);
+        let dropped = dropped_calls(trial, &answers);
+        let paths: BTreeSet<&ModelPath> = answers.keys().copied().chain(dropped.clone()).collect();
+        let depended = depended(trial, solve, &paths);
         let reference = trial.reference();
         let mut nodes: Vec<&ModelPath> = trial.demand().iter().collect();
         let mut parents = Vec::new();
@@ -85,6 +95,9 @@ impl RestedOn {
             parents.extend(through.filter_map(|declarer| Some(declarer.parent()?.0)));
             for key in reference.inputs_read_by(path) {
                 let member = Member::Input(key.clone());
+                if dropped.contains(path) {
+                    self.read_by_dropped_calls.insert(member.clone());
+                }
                 self.members
                     .entry(member)
                     .or_insert_with(|| reference.input(key));
@@ -105,13 +118,24 @@ impl RestedOn {
     }
 }
 
-/// The paths of `trial`, of the solve at `solve`, that depended on its
-/// substitution, `answers` holding each path it answered.
-fn depended(
-    trial: &Trial,
-    solve: &ModelPath,
+/// The calls of `trial` whose run declared a child but that it did not
+/// answer, `answers` holding each path it answered: each stopped once it
+/// declared a child the trial read, and nothing read the call itself.
+fn dropped_calls<'a>(
+    trial: &'a Trial,
     answers: &BTreeMap<&ModelPath, &Expected>,
-) -> BTreeSet<ModelPath> {
+) -> BTreeSet<&'a ModelPath> {
+    trial
+        .reference()
+        .calls_that_declared()
+        .filter(|call| !answers.contains_key(call))
+        .collect()
+}
+
+/// The paths of `trial`, of the solve at `solve`, that depended on its
+/// substitution, among `paths`: each path it answered and each call it
+/// dropped.
+fn depended(trial: &Trial, solve: &ModelPath, paths: &BTreeSet<&ModelPath>) -> BTreeSet<ModelPath> {
     let reference = trial.reference();
     let mut depended: BTreeSet<ModelPath> = trial.supposed().cloned().collect();
     loop {
@@ -127,8 +151,8 @@ fn depended(
                 .any(|declarer| declarer.parent().is_some_and(|(parent, _)| on(&parent)));
             parent_depended || reached || through
         };
-        let more: Vec<ModelPath> = answers
-            .keys()
+        let more: Vec<ModelPath> = paths
+            .iter()
             .copied()
             .filter(|path| !depended.contains(*path) && depends(path))
             .cloned()
@@ -175,6 +199,14 @@ pub fn edit_shapes(
     });
     if changed {
         shapes.push(Shape::RestedOnMemberChanged);
+    }
+    let dropped_call_changed = earlier.members.iter().any(|(member, was)| {
+        earlier.read_by_dropped_calls.contains(member)
+            && !came_to_depend(member)
+            && now(member).is_some_and(|answer| answer != *was)
+    });
+    if dropped_call_changed {
+        shapes.push(Shape::RestedOnDroppedCallChanged);
     }
     shapes
 }
