@@ -1261,6 +1261,7 @@ fn a_solve_reading_instance_arguments_is_found_in_the_store_after_an_unrelated_e
         argument_passed_on_two_levels(),
         binding_of_the_root(),
         binding_of_the_root_passed_on(),
+        constraint_as_argument(),
     ] {
         assert_eq!(
             solve_runs_before_and_after_an_unrelated_edit(&probe),
@@ -1399,10 +1400,29 @@ fn a_stored_solve_resting_on_a_root_declaration_is_not_found_where_that_node_is_
     }
 }
 
+/// The members of slot in E: a toy solve over u whose one constraint is
+/// slot's argument limit, read through a passed-along binding, and u.
+fn slot_with_constraint_argument() -> (InputKey, Input) {
+    toy::named(
+        "slot.members",
+        toy::members([
+            (
+                "solve",
+                toy::solve(
+                    toy::input("problem"),
+                    [toy::sibling(&["u"])],
+                    [Binding::Passed(Ref::binding("limit"))],
+                ),
+            ),
+            ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+        ]),
+    )
+}
+
 /// E: the solve's constraint is a sub argument: root/slot binds limit to
 /// root/c = slot/u - 6, and slot's solve binds its constraint to limit
-/// passed along. Refused: the opener's own view read goes through a passed
-/// binding (src/task.rs `answer_read`).
+/// passed along. Stored: the solve's own read through its view walks
+/// through slot, whose declaration is a member.
 fn constraint_as_argument() -> Probe {
     let [members, root] = toy::root_scope(
         "root",
@@ -1414,22 +1434,65 @@ fn constraint_as_argument() -> Probe {
             ),
         ]),
     );
-    let slot = toy::members([
-        (
-            "solve",
-            toy::solve(
-                toy::input("problem"),
-                [toy::sibling(&["u"])],
-                [Binding::Passed(Ref::binding("limit"))],
-            ),
-        ),
-        ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
-    ]);
     Probe {
         model: "E",
-        inputs: probed(vec![members, root, toy::named("slot.members", slot)]),
+        inputs: probed(vec![members, root, slot_with_constraint_argument()]),
         solved: toy::below("root", &["slot", "u"]),
         answer: 6,
+    }
+}
+
+/// E at two sibling slots of root: slot1 binds limit to c1 = slot1/u - 6,
+/// slot2 to c2 = slot2/u - 3.
+fn sibling_slots_binding_constraints() -> Vec<(InputKey, Input)> {
+    let slot = |constraint: &str| instance("slot", [("limit", toy::sibling(&[constraint]))]);
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("slot1", slot("c1")),
+            ("slot2", slot("c2")),
+            (
+                "c1",
+                toy::cell_over([toy::sibling(&["slot1", "u"]), toy::constant(-6)]),
+            ),
+            (
+                "c2",
+                toy::cell_over([toy::sibling(&["slot2", "u"]), toy::constant(-3)]),
+            ),
+        ]),
+    );
+    probed(vec![members, root, slot_with_constraint_argument()])
+}
+
+#[test]
+fn a_stored_solve_whose_constraint_is_an_argument_is_not_found_at_a_sibling_binding_another() {
+    let inputs = sibling_slots_binding_constraints();
+    let (slot1, slot2) = (
+        toy::below("root", &["slot1", "u"]),
+        toy::below("root", &["slot2", "u"]),
+    );
+    let expected = |path: &Path| String::from(if *path == slot1 { "6" } else { "3" });
+    for (order_name, order) in [
+        ("slot1 then slot2", [&slot1, &slot2]),
+        ("slot2 then slot1", [&slot2, &slot1]),
+    ] {
+        for (case, edit) in [
+            ("on one snapshot", None),
+            (
+                "across an unrelated edit",
+                Some(toy::named("unrelated", 1_i64)),
+            ),
+        ] {
+            let case = format!("{order_name}, {case}");
+            let demanded = one_after_the_other(&inputs, order, edit);
+            assert_eq!(demanded.answers, demanded.fresh, "{case}");
+            assert_eq!(demanded.answers, order.map(expected), "{case}");
+            assert_eq!(
+                demanded.solve_runs, 2,
+                "{case}: the slots bind their constraints otherwise, so the second slot's own \
+                 solve ran"
+            );
+        }
     }
 }
 
@@ -1470,7 +1533,7 @@ fn unknown_as_argument() -> Probe {
 
 #[test]
 fn a_solve_resting_on_a_binding_no_member_pins_runs_again() {
-    for probe in [constraint_as_argument(), unknown_as_argument()] {
+    for probe in [unknown_as_argument()] {
         assert_eq!(
             solve_runs_before_and_after_an_unrelated_edit(&probe),
             [1, 2],
