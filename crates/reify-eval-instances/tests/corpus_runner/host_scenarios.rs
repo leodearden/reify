@@ -5,7 +5,8 @@ use std::path::Path;
 
 use reify_core::{DefinitionName, InstancePath, PathName};
 use reify_eval_instances::{
-    AnswerFailure, Host, HostAnswer, InstanceFailure, MemberKinds, Settings, Unbuilt,
+    AnswerFailure, Class, Host, HostAnswer, InstanceFailure, MemberKinds, Settings, Unbuilt,
+    VerdictAnswer,
 };
 use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
 
@@ -450,5 +451,52 @@ fn a_path_deeper_than_the_path_depth_is_limit() {
     assert_eq!(
         answer("Tree.left.left.left.left"),
         failed(AnswerFailure::Limit)
+    );
+}
+
+/// Scenario H4: why a verdict is undetermined. Each case is the class of
+/// the one root cause behind the constraint's undefined read. These are
+/// the first three cases; θ₁ (#10647) adds the absent member and the member
+/// whose guard is undefined, and κ₂ (#10651) the case through a made
+/// instance, to this same test.
+#[test]
+fn scenario_h4() {
+    let undetermined = |class| HostAnswer::Verdict(VerdictAnswer::Undetermined(class));
+
+    let no_value_given = answers(
+        "structure def Bolt { param d : Length  constraint d >= 3mm }\n",
+        "Bolt",
+        &MemberKinds::built(),
+        &["Bolt/constraint[0]"],
+    );
+    assert_eq!(
+        no_value_given,
+        [undetermined(Class::Partial)],
+        "a root's parameter with no value"
+    );
+
+    let literal_undef = answers(
+        "structure def Plate { param t : Length = 1mm  constraint t > 0mm }\n\
+         structure def Asm { sub p : Plate { t = undef } }\n",
+        "Asm",
+        &MemberKinds::built(),
+        &["Asm.p/constraint[0]"],
+    );
+    assert_eq!(
+        literal_undef,
+        [undetermined(Class::Partial)],
+        "an argument that is the literal `undef`"
+    );
+
+    let division_by_zero = answers(
+        "structure def Q { param z : Real = 0.0  let r = 1mm / z  constraint r > 0mm }\n",
+        "Q",
+        &MemberKinds::built(),
+        &["Q/constraint[0]"],
+    );
+    assert_eq!(
+        division_by_zero,
+        [undetermined(Class::Other)],
+        "a division by zero"
     );
 }
