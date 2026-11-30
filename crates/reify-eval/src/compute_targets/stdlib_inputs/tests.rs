@@ -552,7 +552,10 @@ fn a_required_direction_reads_a_present_field_and_an_absent_or_none_one_is_missi
         required_direction(&force(vec![("direction", up)]), "StepForce", "direction"),
         Ok(reify_ir::UnitVec3::from_vector([0.0, 0.0, 1.0]).unwrap())
     );
-    for absent in [force(vec![]), force(vec![("direction", Value::Option(None))])] {
+    for absent in [
+        force(vec![]),
+        force(vec![("direction", Value::Option(None))]),
+    ] {
         assert_eq!(
             required_direction(&absent, "StepForce", "direction"),
             Err(InputDecodeError::missing("StepForce", "direction"))

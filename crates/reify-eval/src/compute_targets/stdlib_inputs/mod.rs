@@ -595,6 +595,16 @@ pub(crate) fn read_direction(
     }
 }
 
+/// The `Direction`-typed required field `key` of `data`, part of `input`:
+/// absent or `none` is `Missing`; anything else is read by [`read_direction`].
+pub(crate) fn required_direction(
+    data: &StructureInstanceData,
+    input: &'static str,
+    key: &'static str,
+) -> Result<UnitVec3, InputDecodeError> {
+    read_direction(required_value(data, input, key)?, input, Some(key))
+}
+
 /// A `List` at `input[.field]`, each entry read through `spec`. `Undef`, for
 /// the list or an entry, is `Unresolved`, and a refused entry is `Rejected`;
 /// only a non-list is a `WrongShape`.

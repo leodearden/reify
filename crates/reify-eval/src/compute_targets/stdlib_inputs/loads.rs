@@ -16,7 +16,7 @@
 use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use super::{
-    DecodeFailure, InputDecodeError, Target, decode_optional_target, read_direction,
+    DecodeFailure, InputDecodeError, Target, decode_optional_target, required_direction,
     required_field_or_bare, required_value,
 };
 use crate::arg_acceptance::{acceleration_spec, force_spec, pressure_spec};
@@ -124,7 +124,7 @@ fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
     let load = match data.type_name.as_str() {
         POINT_LOAD => LoadSpec::Point(PointLoadSpec {
             force: required_field_or_bare(data, POINT_LOAD, "force", &force_spec())?,
-            direction: direction(data, POINT_LOAD)?,
+            direction: required_direction(data, POINT_LOAD, "direction")?,
             target: point_load_target(data)?,
         }),
         PRESSURE_LOAD => LoadSpec::Pressure(PressureLoadSpec {
@@ -138,7 +138,7 @@ fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
         }),
         GRAVITY => LoadSpec::Gravity(GravitySpec {
             magnitude: required_field_or_bare(data, GRAVITY, "magnitude", &acceleration_spec())?,
-            direction: direction(data, GRAVITY)?,
+            direction: required_direction(data, GRAVITY, "direction")?,
         }),
         kind @ ("TractionLoad" | "BodyForce") => {
             return Err(InputDecodeError::new(
@@ -152,18 +152,6 @@ fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
         _ => return Ok(None),
     };
     Ok(Some(load))
-}
-
-/// The unit `direction` of the load structure `input`.
-fn direction(
-    data: &StructureInstanceData,
-    input: &'static str,
-) -> Result<UnitVec3, InputDecodeError> {
-    read_direction(
-        required_value(data, input, "direction")?,
-        input,
-        Some("direction"),
-    )
 }
 
 /// A `PointLoad`'s undeclared `target`, read only as the resolved handle
