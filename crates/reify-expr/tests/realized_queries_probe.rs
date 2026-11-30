@@ -15,7 +15,7 @@ use reify_expr::{
     CellRead, EvalContext, Evaluated, PendingReader, RealizedAnswer, RealizedQueries, eval_expr,
     eval_expr_or_pending,
 };
-use reify_ir::realized_query::{DatumMember, RealizedQueryKind};
+use reify_ir::realized_query::{DatumMember, RealizedQueryKind, SelectorCoercion};
 use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
 use reify_ir::{
     CompiledExpr, CompiledExprKind, CtorGeometryLet, DeterminacyState, PersistentMap,
@@ -55,6 +55,10 @@ impl RealizedQueries for StubWorld {
 
 fn feature_datum(member: DatumMember) -> RealizedQueryKind {
     RealizedQueryKind::FeatureDatum(member)
+}
+
+fn selector_geometry(coercion: SelectorCoercion) -> RealizedQueryKind {
+    RealizedQueryKind::SelectorGeometry(coercion)
 }
 
 // ── Values ──────────────────────────────────────────────────────────────────
@@ -545,4 +549,180 @@ fn a_ctor_field_member_reading_a_datum_asks_the_world() {
         world.calls(),
         vec![(feature_datum(DatumMember::Axis), vec![handle()])]
     );
+}
+
+// ── A selector coerced to geometry asks the world ───────────────────────────
+
+fn sel_ref() -> CompiledExpr {
+    read(cell("sel"), Type::Selector(ManifoldKind::Face))
+}
+
+fn handle_list() -> Value {
+    Value::List(vec![handle()])
+}
+
+fn resolve(selector: CompiledExpr) -> CompiledExpr {
+    CompiledExpr::resolve_selector(selector)
+}
+
+/// Evaluate `expr` over a store holding `sel`, with `world` attached when
+/// given, returning the value and the undef causes recorded.
+fn eval_over_sel(
+    expr: &CompiledExpr,
+    sel: Value,
+    world: Option<&StubWorld>,
+) -> (Value, Vec<UndefCause>) {
+    let values = store(&[("sel", sel)]);
+    let causes = RefCell::new(Vec::new());
+    let ctx = EvalContext::new(&values, &[]).with_undef_cause_sink(&causes);
+    let ctx = match world {
+        Some(world) => ctx.with_realized_queries(world),
+        None => ctx,
+    };
+    let got = eval_expr(expr, &ctx);
+    (got, causes.into_inner())
+}
+
+#[test]
+fn a_resolved_selector_is_the_worlds_list() {
+    let world = StubWorld::answering(RealizedAnswer::Value(handle_list()));
+
+    let (got, causes) = eval_over_sel(&resolve(sel_ref()), face_selector(), Some(&world));
+
+    assert_eq!(got, handle_list());
+    assert_eq!(
+        world.calls(),
+        vec![(
+            selector_geometry(SelectorCoercion::List),
+            vec![face_selector()]
+        )]
+    );
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+#[test]
+fn with_no_world_a_resolved_selector_passes_the_selector_through() {
+    let (got, causes) = eval_over_sel(&resolve(sel_ref()), face_selector(), None);
+
+    assert_eq!(got, face_selector());
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+#[test]
+fn a_world_awaiting_realization_passes_the_selector_through() {
+    let world = StubWorld::answering(RealizedAnswer::AwaitingRealization);
+
+    let (got, causes) = eval_over_sel(&resolve(sel_ref()), face_selector(), Some(&world));
+
+    assert_eq!(got, face_selector());
+    assert_eq!(world.calls().len(), 1, "{:?}", world.calls());
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+#[test]
+fn a_failed_answer_leaves_the_resolved_selector_undef_with_the_worlds_cause() {
+    let cause = UndefCause::OpContractFailed {
+        code: DiagnosticCode::OpContractViolation,
+        span: SourceSpan::empty(0),
+    };
+    let world = StubWorld::answering(RealizedAnswer::Failed(cause.clone()));
+
+    let (got, causes) = eval_over_sel(&resolve(sel_ref()), face_selector(), Some(&world));
+
+    assert!(got.is_undef(), "{got:?}");
+    assert_eq!(causes, vec![cause]);
+}
+
+/// The coercion is value-driven: an operand that already evaluated to a list
+/// is the list, and the world is not asked.
+#[test]
+fn a_resolved_list_passes_through_without_asking_the_world() {
+    let world = StubWorld::answering(RealizedAnswer::Value(Value::List(vec![])));
+
+    let (got, causes) = eval_over_sel(
+        &resolve(read(cell("sel"), Type::List(Box::new(Type::Geometry)))),
+        handle_list(),
+        Some(&world),
+    );
+
+    assert_eq!(got, handle_list());
+    assert_eq!(world.calls(), vec![]);
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+#[test]
+fn an_index_into_a_selector_is_the_worlds_element() {
+    let world = StubWorld::answering(RealizedAnswer::Value(handle()));
+    let expr =
+        CompiledExpr::index_access(sel_ref(), literal(Value::Int(2), Type::Int), Type::Geometry);
+
+    let (got, _) = eval_over_sel(&expr, face_selector(), Some(&world));
+
+    assert_eq!(got, handle());
+    assert_eq!(
+        world.calls(),
+        vec![(
+            selector_geometry(SelectorCoercion::Index(2)),
+            vec![face_selector()]
+        )]
+    );
+}
+
+#[test]
+fn single_of_a_selector_is_the_worlds_element() {
+    let world = StubWorld::answering(RealizedAnswer::Value(handle()));
+    let expr = std_call("single", vec![sel_ref()], Type::Geometry);
+
+    let (got, _) = eval_over_sel(&expr, face_selector(), Some(&world));
+
+    assert_eq!(got, handle());
+    assert_eq!(
+        world.calls(),
+        vec![(
+            selector_geometry(SelectorCoercion::Single),
+            vec![face_selector()]
+        )]
+    );
+}
+
+/// `[sel, late][0]`: a selector read beside an operand not here yet.
+fn sel_beside_a_pending_operand() -> CompiledExpr {
+    CompiledExpr::index_access(
+        list_expr(vec![
+            sel_ref(),
+            read(cell("late"), Type::Selector(ManifoldKind::Face)),
+        ]),
+        literal(Value::Int(0), Type::Int),
+        Type::Selector(ManifoldKind::Face),
+    )
+}
+
+#[test]
+fn a_selector_read_beside_a_pending_operand_never_asks_the_world() {
+    let empty = ValueMap::new();
+    let round = RoundStore {
+        here: vec![(cell("sel"), face_selector())],
+    };
+    let coercions = [
+        resolve(sel_beside_a_pending_operand()),
+        CompiledExpr::index_access(
+            sel_beside_a_pending_operand(),
+            literal(Value::Int(0), Type::Int),
+            Type::Geometry,
+        ),
+        std_call(
+            "single",
+            vec![sel_beside_a_pending_operand()],
+            Type::Geometry,
+        ),
+    ];
+    for expr in &coercions {
+        let world = StubWorld::answering(RealizedAnswer::Value(handle_list()));
+        let ctx = EvalContext::new(&empty, &[]).with_realized_queries(&world);
+
+        let got = eval_expr_or_pending(expr, &ctx, &round);
+
+        assert_eq!(got, Evaluated::Pending, "{expr:?}");
+        assert_eq!(world.calls(), vec![], "{expr:?}");
+    }
 }
