@@ -159,19 +159,10 @@ impl Task {
     /// declared; its answer depends on a substitution from then on if any
     /// answer did. A read through a view it opened is replied to with what
     /// depended on that view's substitution, which its own answer does not
-    /// depend on: its run is in the state that opened the view. Each item
-    /// of such a read that did not depend is what the trials rested on,
-    /// and one read through a passed binding cannot be recorded.
+    /// depend on: its run is in the state that opened the view. What such
+    /// a read rested on the executor has already noted in its recording.
     pub fn answer_read(&mut self, mut answers: Answers) {
         if let Some(substitution) = answers.through_view() {
-            for item in answers.items() {
-                if !item.through.is_empty() {
-                    self.recording.refuse();
-                }
-                if let (Some(read), false) = (item.read, item.depended) {
-                    self.recording.rested_on(read.clone(), item.content);
-                }
-            }
             let (wanted, contents) = (answers.wanted(), answers.contents());
             self.chain.read_through_view(substitution, wanted, contents);
             self.mailbox.reply(Reply::Viewed(answers.into_viewed()));

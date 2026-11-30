@@ -75,6 +75,52 @@ pub(crate) fn reads(
     }
 }
 
+/// Notes, in the record of the body at `opener`, what it read through a
+/// view it opened, if `answers` are of such a read: the declaration of
+/// each declarer a passed binding of its own was read through, as its own
+/// state holds it, then each item that did not depend.
+pub(crate) fn read_through_view(
+    opener: NodeKey,
+    answers: &Answers,
+    indexes: &Indexes,
+    tasks: &mut BTreeMap<NodeKey, Task>,
+) {
+    if answers.through_view().is_none() {
+        return;
+    }
+    let recording = tasks
+        .get_mut(&opener)
+        .expect("a body that read through its view is held")
+        .recording();
+    let index = indexes.of(opener.state);
+    for item in answers.items() {
+        walked(recording, item.through, index);
+        if let (Some(read), false) = (item.read, item.depended) {
+            recording.rested_on(read.clone(), item.content);
+        }
+    }
+}
+
+/// Notes, as what an opener's trials rested on, the declaration `index`
+/// holds for each declarer in `through`, which a passed binding of the
+/// opener's own walked through. Each is above the opener, so no member's
+/// answer says which declaration was read.
+fn walked(recording: &mut Recording<NodeKey>, through: &[PathId], index: &Index) {
+    for declarer in through {
+        let content = declaration_content(*declarer, index);
+        recording.rested_on(Read::Declaration(*declarer), content);
+    }
+}
+
+/// The content of the declaration `index` holds for the declarer at
+/// `declarer`, which a passed binding was read through.
+fn declaration_content(declarer: PathId, index: &Index) -> Content {
+    let declaration = index
+        .declaration(declarer)
+        .expect("a declarer a passed binding was read through has its declaration filed");
+    Content::of_declaration(declaration)
+}
+
 /// Notes that the reader at `reader` read the answer at `path`, if it is
 /// there and did not depend on the substitution.
 fn note_answer(
@@ -103,10 +149,7 @@ fn note_declaration(
     declarer: PathId,
     index: &Index,
 ) {
-    let declaration = index
-        .declaration(declarer)
-        .expect("a declarer a passed binding was read through has its declaration filed");
-    let content = Content::of_declaration(declaration);
+    let content = declaration_content(declarer, index);
     recording.note(reader, Read::Declaration(declarer), content);
 }
 
