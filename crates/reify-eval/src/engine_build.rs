@@ -940,25 +940,35 @@ fn coded_if_awaiting_realization(
     }
 }
 
-/// Record in `walk` how `realization` ended, under the identity its symbolic
-/// handle carries: the terminal handle it `produced`, or, when it produced
-/// none, the cause a member whose receiver it is carries (realized-world PRD
-/// §5.3).
+/// The identity a handle of `realization` carries over `values`: its
+/// upstream-values fold. A Realize step computes it once, and keys by it the
+/// walk's outcome, the realization node's input-cone hash and the handle it
+/// stamps, so a symbolic receiver finds the outcome of its realization.
+fn realization_identity(
+    realization: &reify_compiler::RealizationDecl,
+    values: &ValueMap,
+    functions: &[CompiledFunction],
+    meta_map: &HashMap<String, HashMap<String, String>>,
+) -> [u8; 32] {
+    compute_realization_upstream_values_hash(
+        realization,
+        &crate::eval_ctx_with_meta(values, functions, meta_map),
+    )
+}
+
+/// Record in `walk` how `realization` ended, under `upstream_values_hash`,
+/// the identity its symbolic handle carries ([`realization_identity`]): the
+/// terminal handle it `produced`, or, when it produced none, the cause a
+/// member whose receiver it is carries (realized-world PRD §5.3).
 fn record_realization_outcome(
     walk: &RealizedWalk,
     realization: &reify_compiler::RealizationDecl,
     produced: &[KernelHandle],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    upstream_values_hash: [u8; 32],
 ) {
     if realization.operations.is_empty() {
         return;
     }
-    let upstream_values_hash = compute_realization_upstream_values_hash(
-        realization,
-        &crate::eval_ctx_with_meta(values, functions, meta_map),
-    );
     match produced.last() {
         Some(&handle) => walk.record_success(&realization.id, upstream_values_hash, handle),
         None => walk.record_failure(
@@ -4138,13 +4148,13 @@ impl Engine {
                             &mut produced_repr_out,
                         ),
                     );
+                    let identity =
+                        realization_identity(realization, &values, &self.functions, &self.meta_map);
                     record_realization_outcome(
                         &realized_walk,
                         realization,
                         &step_handles[handle_start_snap..],
-                        &values,
-                        &self.functions,
-                        &self.meta_map,
+                        identity,
                     );
                     // θ (task 4361): record this realization's terminal handle
                     // by (t_idx, r_idx) for the Phase-B export walk.
@@ -4177,25 +4187,12 @@ impl Engine {
                         if step_handles.len() > handle_start_snap {
                             node.produced_kernel = step_handles.last().map(|h| h.kernel);
                         }
-                        // Task 4728 α: compute inside the guard so the work is
-                        // skipped when the node is absent (eval_state None or
-                        // realization not yet in the graph). `self.functions` and
-                        // `self.meta_map` are disjoint fields from `eval_state`
-                        // so the NLL borrow checker allows the immutable borrows
-                        // here alongside the existing `&mut state` / `&mut node`.
-                        // The [u8;32] result is Copy — no lifetime escapes the block.
-                        // Unconditional on cache-hit vs cache-miss: the INPUT hash
-                        // is well-defined regardless of whether ops ran.
+                        // Task 4728 α: the input-cone hash is the identity the
+                        // walk recorded the outcome under. Unconditional on
+                        // cache-hit vs cache-miss: the INPUT hash is
+                        // well-defined regardless of whether ops ran.
                         // Consumer: task β recompute-then-compare seeding.
-                        let input_cone_hash_snap = {
-                            let ctx = crate::eval_ctx_with_meta(
-                                &values,
-                                &self.functions,
-                                &self.meta_map,
-                            );
-                            compute_realization_upstream_values_hash(realization, &ctx)
-                        };
-                        node.input_cone_hash = Some(input_cone_hash_snap);
+                        node.input_cone_hash = Some(identity);
                     }
                     // Arch §9.1 lines 868–877: kernel error on a realization →
                     // mark realization NodeId as Failed { error } and emit one
@@ -5003,13 +5000,13 @@ impl Engine {
                             &mut produced_repr_out,
                         ),
                     );
+                    let identity =
+                        realization_identity(realization, &values, &self.functions, &self.meta_map);
                     record_realization_outcome(
                         &realized_walk,
                         realization,
                         &step_handles[handle_start..],
-                        &values,
-                        &self.functions,
-                        &self.meta_map,
+                        identity,
                     );
                     // T7 (task 3905): record this realization's terminal handle
                     // by (t_idx, r_idx) for the Phase-B export walk.
@@ -5041,20 +5038,10 @@ impl Engine {
                         if step_handles.len() > handle_start {
                             node.produced_kernel = step_handles.last().map(|h| h.kernel);
                         }
-                        // Task 4728 α: mirrors build_snapshot above. Compute
-                        // inside the guard to skip when the node is absent.
-                        // `self.functions`/`self.meta_map` are disjoint fields
-                        // (NLL allows the borrows alongside `&mut state`/`node`).
+                        // Task 4728 α: mirrors build_snapshot above; the
+                        // identity the walk recorded the outcome under.
                         // Unconditional on cache-hit vs cache-miss (INPUT hash).
-                        let input_cone_hash_out = {
-                            let ctx = crate::eval_ctx_with_meta(
-                                &values,
-                                &self.functions,
-                                &self.meta_map,
-                            );
-                            compute_realization_upstream_values_hash(realization, &ctx)
-                        };
-                        node.input_cone_hash = Some(input_cone_hash_out);
+                        node.input_cone_hash = Some(identity);
                     }
                     // Arch §9.1 lines 868–877: kernel error on a realization →
                     // mark realization NodeId as Failed { error } and emit one
@@ -6087,9 +6074,7 @@ impl Engine {
                     &realized_walk,
                     realization,
                     &step_handles[handle_start..],
-                    &values,
-                    &self.functions,
-                    &self.meta_map,
+                    realization_identity(realization, &values, &self.functions, &self.meta_map),
                 );
                 if let Some(terminal) = self.volume_mesh_sources.record_and_resolve_terminal(
                     &step_handles[handle_start..],
@@ -7047,6 +7032,7 @@ impl Engine {
             // skipped for an unknown repr, preserving today's tessellation
             // behaviour).
             let realized_reprs_tess: HashMap<RealizationNodeId, ReprKind> = HashMap::new();
+            let mut recorded_identities: HashMap<RealizationNodeId, [u8; 32]> = HashMap::new();
             for build_step in build_steps {
                 let (r_idx, realization) = match build_step {
                     BuildStep::Realize(r_idx) => (*r_idx, &template.realizations[*r_idx]),
@@ -7177,22 +7163,21 @@ impl Engine {
                         &mut produced_repr_out,
                     ),
                 );
+                let identity = realization_identity(realization, values, functions, meta_map);
                 record_realization_outcome(
                     &realized_walk,
                     realization,
                     &step_handles[handle_start..],
-                    values,
-                    functions,
-                    meta_map,
+                    identity,
                 );
+                recorded_identities.insert(realization.id.clone(), identity);
                 if unified_pass.is_some() {
                     Engine::stamp_after_realize(
                         template,
                         realization,
                         &named_steps,
                         values,
-                        functions,
-                        meta_map,
+                        &recorded_identities,
                     );
                 }
 
@@ -10889,20 +10874,17 @@ impl Engine {
         functions: &[CompiledFunction],
         meta_map: &HashMap<String, HashMap<String, String>>,
     ) {
-        Engine::stamp_realized_handles(
-            &template.realizations,
-            named_steps,
-            values,
-            functions,
-            meta_map,
-        );
+        Engine::stamp_realized_handles(&template.realizations, named_steps, values, |r, values| {
+            Some(realization_identity(r, values, functions, meta_map))
+        });
     }
 
     /// Realized-world D11 (task 10154): right after a `Realize` step of a
     /// UnifiedDag tessellate walk, publish `realization`'s handle into
     /// `values`, so a cell scheduled next reads the realized body, as it does
     /// on the build entries (`hydrate_after_realize`). A list element
-    /// publishes its list once every element has realized.
+    /// publishes its list once every element has realized. Each handle carries
+    /// the identity its Realize step recorded in `recorded_identities`.
     ///
     /// Values only: no oracle entry, no cache node and no compute dispatch.
     fn stamp_after_realize(
@@ -10910,8 +10892,7 @@ impl Engine {
         realization: &reify_compiler::RealizationDecl,
         named_steps: &HashMap<String, KernelHandle>,
         values: &mut ValueMap,
-        functions: &[CompiledFunction],
-        meta_map: &HashMap<String, HashMap<String, String>>,
+        recorded_identities: &HashMap<RealizationNodeId, [u8; 32]>,
     ) {
         let list = realization.list_binding.as_ref().map(|b| &b.list_name);
         let same_cell = |other: &&reify_compiler::RealizationDecl| match list {
@@ -10925,48 +10906,44 @@ impl Engine {
             template.realizations.iter().filter(same_cell),
             named_steps,
             values,
-            functions,
-            meta_map,
+            |r, _| recorded_identities.get(&r.id).copied(),
         );
     }
 
     /// Writes into `values` the handle of each of `realizations` that has one
-    /// in `named_steps`: a `Value::GeometryHandle` over the realization's
-    /// upstream-values fold, under its named cell or regrouped into its
-    /// geometry-list cell (task #5385, the same regrouping as
-    /// `post_process_geometry_handle_cells`).
+    /// in `named_steps` and an `identity` (its upstream-values fold, see
+    /// [`realization_identity`]): a `Value::GeometryHandle` under its named
+    /// cell or regrouped into its geometry-list cell (task #5385, the same
+    /// regrouping as `post_process_geometry_handle_cells`).
     fn stamp_realized_handles<'r>(
         realizations: impl IntoIterator<Item = &'r reify_compiler::RealizationDecl> + Clone,
         named_steps: &HashMap<String, KernelHandle>,
         values: &mut ValueMap,
-        functions: &[CompiledFunction],
-        meta_map: &HashMap<String, HashMap<String, String>>,
+        identity: impl Fn(&reify_compiler::RealizationDecl, &ValueMap) -> Option<[u8; 32]>,
     ) {
         use reify_core::identity::ValueCellId;
         use reify_ir::Value;
 
         let mut entries: Vec<(ValueCellId, Value)> = Vec::new();
         let mut geometry_lists = GeometryListCellAccumulator::declaring(realizations.clone());
-        {
-            let ctx = crate::eval_ctx_with_meta(values, functions, meta_map);
-            for realization in realizations {
-                let name = match &realization.name {
-                    Some(n) => n.as_str(),
-                    None => continue,
-                };
-                let kernel_handle = match named_steps.get(name) {
-                    Some(kh) => kh.id,
-                    None => continue,
-                };
-                let upstream_values_hash =
-                    compute_realization_upstream_values_hash(realization, &ctx);
-                let value = Value::GeometryHandle {
-                    realization_ref: realization.id.clone(),
-                    upstream_values_hash,
-                    kernel_handle: Some(kernel_handle),
-                };
-                geometry_lists.route(realization, name, value, &mut entries);
-            }
+        for realization in realizations {
+            let name = match &realization.name {
+                Some(n) => n.as_str(),
+                None => continue,
+            };
+            let kernel_handle = match named_steps.get(name) {
+                Some(kh) => kh.id,
+                None => continue,
+            };
+            let Some(upstream_values_hash) = identity(realization, values) else {
+                continue;
+            };
+            let value = Value::GeometryHandle {
+                realization_ref: realization.id.clone(),
+                upstream_values_hash,
+                kernel_handle: Some(kernel_handle),
+            };
+            geometry_lists.route(realization, name, value, &mut entries);
         }
         entries.extend(geometry_lists.into_entries());
         for (cell_id, value) in entries {
