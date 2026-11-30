@@ -862,9 +862,12 @@ impl Executor {
 
     /// Serves the read of `wanted` that the body at `key` made through its
     /// run's view `ordinal`, which supposes `substitution`, opening the view
-    /// on its first read. A substitution that names no place of its own is
-    /// the body's answer, and a view opened by a body under a view fails
-    /// outside the inputs until views nest (leaf λ, #10563).
+    /// on its first read. Opening it notes in the body's record what the
+    /// view supposes and the declaration of each declarer its refs walked
+    /// through, before anything is read through it, so those members come
+    /// first. A substitution that names no place of its own is the body's
+    /// answer, and a view opened by a body under a view fails outside the
+    /// inputs until views nest (leaf λ, #10563).
     fn read_through_view(
         &mut self,
         key: NodeKey,
@@ -890,9 +893,8 @@ impl Executor {
                         let view = self.indexes.open_view(snapshot, key.path, opened.supposed);
                         task.opened(ordinal, view);
                         task.recording().supposes(substitution);
-                        if opened.through_passed {
-                            task.recording().refuse();
-                        }
+                        let index = self.indexes.of(key.state);
+                        recorder::walked(task.recording(), &opened.through, index);
                         view
                     }
                     Err(failure) => {
@@ -1117,7 +1119,11 @@ impl Executor {
 
     /// Opens the view in which the lookup at `key` checks `record`, if the
     /// record frames its node: at the node's path, supposing what the
-    /// record's trials supposed. Whether it opened.
+    /// record's trials supposed at the places its refs name from there, as
+    /// the lookup's own snapshot resolves them. The record's first members
+    /// are the declarations those refs walked through, so a substitution
+    /// resolved to other places misses before anything is evaluated in the
+    /// view. Whether it opened.
     fn open_check(&mut self, key: NodeKey, record: &RestedOn) -> bool {
         let lookup = &self.lookups[&key];
         let index = self.indexes.of(key.state);
@@ -1132,7 +1138,7 @@ impl Executor {
             index,
         };
         let opened = serve::view_read::open(&opener, record.substitution(), &mut self.paths);
-        let Some(opened) = opened.ok().filter(|opened| !opened.through_passed) else {
+        let Ok(opened) = opened else {
             return false;
         };
         let view = self

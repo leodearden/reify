@@ -103,9 +103,10 @@ pub(crate) fn read_through_view(
 
 /// Notes, as what an opener's trials rested on, the declaration `index`
 /// holds for each declarer in `through`, which a passed binding of the
-/// opener's own walked through. Each is above the opener, so no member's
+/// opener's own walked through: in a read through its view, or in a ref of
+/// its view's substitution. Each is above the opener, so no member's
 /// answer says which declaration was read.
-fn walked(recording: &mut Recording<NodeKey>, through: &[PathId], index: &Index) {
+pub(crate) fn walked(recording: &mut Recording<NodeKey>, through: &[PathId], index: &Index) {
     for declarer in through {
         let content = declaration_content(*declarer, index);
         recording.rested_on(Read::Declaration(*declarer), content);

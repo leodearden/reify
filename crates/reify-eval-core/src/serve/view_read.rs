@@ -36,30 +36,32 @@ impl Opener<'_> {
     }
 }
 
-/// What a view supposes: the outcome at each place, and whether a ref of
-/// its substitution named its place through a passed binding.
+/// What a view supposes: the outcome at each place, and each declarer a
+/// passed binding was read through as its substitution's refs named their
+/// places, in item order.
 pub(crate) struct Opened {
     pub supposed: BTreeMap<PathId, Supposed>,
-    pub through_passed: bool,
+    pub through: Vec<PathId>,
 }
 
 /// The outcome supposed at each place `substitution` names, read by
-/// `opener`. An item whose ref names no node's place, or a place an earlier
-/// item names, is the opener's failure (contract 6: what a view
-/// substitutes has exactly one path).
+/// `opener` in its own state, with the declarers its refs walked through.
+/// An item whose ref names no node's place, or a place an earlier item
+/// names, is the opener's failure (contract 6: what a view substitutes has
+/// exactly one path).
 pub(crate) fn open(
     opener: &Opener<'_>,
     substitution: &Substitution,
     paths: &mut PathTable,
 ) -> Result<Opened, Failure> {
     let mut supposed = BTreeMap::new();
-    let mut through_passed = false;
+    let mut walked = Vec::new();
     for (r, outcome) in substitution.items() {
         let not_supposable = || Failure::NotSupposable { at: r.clone() };
         let (Target::Node(place), through) = opener.target(r, paths) else {
             return Err(not_supposable());
         };
-        through_passed |= !through.is_empty();
+        walked.extend(through);
         if supposed.contains_key(&place) {
             return Err(not_supposable());
         }
@@ -79,7 +81,7 @@ pub(crate) fn open(
     }
     Ok(Opened {
         supposed,
-        through_passed,
+        through: walked,
     })
 }
 
