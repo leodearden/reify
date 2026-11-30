@@ -38,6 +38,7 @@ pub(crate) async fn hold<T: Value>(cx: &Cx, kind: KindId) -> Result<(), Produced
             }
             Answered::Failed => return Err(core_seam::blocked_by(at)),
             Answered::Undefined(undefined) => undefined.class(),
+            Answered::PresenceUndetermined(class) => class,
             Answered::Value(reify_ir::Value::Undef) => Class::Other,
             Answered::Value(other) => {
                 panic!("a guard's unit is typed Bool, but it evaluated to {other:?}")

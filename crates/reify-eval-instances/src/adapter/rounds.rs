@@ -19,18 +19,26 @@
 //! that had no value with every input defined; some read was undefined,
 //! each of its class (a read of nothing there, or of a bare undefined
 //! value, is other); otherwise an operation had no value.
+//!
+//! Each reference of a need reads its own value of the one answer at its
+//! core ref, by what it reads there. A value read of a node whose presence
+//! is undetermined is undefined of the guard's class (D13 item 11: the one
+//! failure a reader turns into a value), its cause the ref read, whose
+//! failure names the guard; only a value read of a node that is no cell
+//! ends the rounds. A `present` read is answered by
+//! [`presence`](super::state_tests::presence).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use reify_core::{Diagnostic, ValueCellId};
 use reify_eval_core::Ref;
-use reify_eval_source::Unit;
+use reify_eval_source::{ReferenceRead, Unit};
 use reify_expr::{EvalContext, Evaluated, eval_expr_or_pending};
 use reify_ir::{CompiledExpr, CompiledExprKind, Value, ValueMap};
 
 use super::reader::Reader;
-use super::state_tests::{DeterminedReads, rewritten};
+use super::state_tests::{DeterminedReads, presence, rewritten};
 use super::unbuilt::census;
 use crate::cause::{Class, Undefined};
 use crate::core_seam::Answered;
@@ -163,30 +171,57 @@ impl<'u> Rounds<'u> {
             if !self.read.contains(&needed.at) {
                 self.read.push(needed.at.clone());
             }
-            let (value, undefined) = match answered {
-                Answered::Value(Value::Undef) => (Value::Undef, Some(Class::Other)),
-                Answered::Value(value) => (value, None),
-                Answered::Undefined(undefined) => (Value::Undef, Some(undefined.class())),
-                Answered::Absent => (Value::Undef, Some(Class::Other)),
-                Answered::Failed => {
-                    self.ended.get_or_insert(Next::Blocked(needed.at));
-                    continue;
-                }
-                Answered::NotACell => {
-                    self.ended
-                        .get_or_insert(Next::Unsupplied(Unbuilt::InstanceAsValue));
-                    continue;
-                }
-            };
-            if let Some(class) = undefined
-                && !self.undefined_reads.iter().any(|(at, _)| *at == needed.at)
-            {
-                self.undefined_reads.push((needed.at.clone(), class));
-            }
             for reference in needed.references {
-                self.answers.insert(reference, value.clone());
+                let presence_read = self
+                    .unit
+                    .references
+                    .get(&reference)
+                    .is_some_and(|read| read.read == ReferenceRead::Presence);
+                let reading = if presence_read {
+                    presence(&answered).ok_or(NoValue::Blocked)
+                } else {
+                    value_read(&answered)
+                };
+                let (value, undefined) = match reading {
+                    Ok(reading) => reading,
+                    Err(NoValue::Blocked) => {
+                        self.ended.get_or_insert(Next::Blocked(needed.at.clone()));
+                        continue;
+                    }
+                    Err(NoValue::Unsupplied(unbuilt)) => {
+                        self.ended.get_or_insert(Next::Unsupplied(unbuilt));
+                        continue;
+                    }
+                };
+                if let Some(class) = undefined
+                    && !self.undefined_reads.iter().any(|(at, _)| *at == needed.at)
+                {
+                    self.undefined_reads.push((needed.at.clone(), class));
+                }
+                self.answers.insert(reference, value);
             }
         }
+    }
+}
+
+/// Why a read gives the rounds no value, which ends them.
+enum NoValue {
+    /// What it read failed.
+    Blocked,
+    /// It asks what no kind builds yet.
+    Unsupplied(Unbuilt),
+}
+
+/// What a value read reads of `answered`: the value, with the class of why
+/// it is undefined where it is.
+fn value_read(answered: &Answered) -> Result<(Value, Option<Class>), NoValue> {
+    match answered {
+        Answered::Value(Value::Undef) | Answered::Absent => Ok((Value::Undef, Some(Class::Other))),
+        Answered::Value(value) => Ok((value.clone(), None)),
+        Answered::Undefined(undefined) => Ok((Value::Undef, Some(undefined.class()))),
+        Answered::PresenceUndetermined(class) => Ok((Value::Undef, Some(*class))),
+        Answered::Failed => Err(NoValue::Blocked),
+        Answered::NotACell => Err(NoValue::Unsupplied(Unbuilt::InstanceAsValue)),
     }
 }
 
@@ -423,8 +458,11 @@ mod tests {
     }
 
     #[test]
-    fn presence_is_not_built() {
-        assert_eq!(unsupplied(read_end("p")), Unbuilt::Presence);
+    fn presence_of_an_instance_is_read_as_its_own_value() {
+        let definitions = compiled(READS);
+        let (end, needs) = driven(member_unit(&definitions, "R", "p"), |_| Answered::NotACell);
+        assert_eq!(needs, [vec![own(&["s"])]]);
+        assert_eq!(finished(end), Value::Bool(true));
     }
 
     #[test]

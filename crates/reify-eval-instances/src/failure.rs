@@ -59,8 +59,6 @@ pub enum Unbuilt {
     /// A meta access, which the evaluator cannot answer without the meta
     /// blocks no cell is given (#10865).
     MetaAccess,
-    /// `present(..)` (#10647).
-    Presence,
     /// `children`, `members` or `descendants` (#10650).
     StructuralQuery,
     /// An instance read as a value (#10650).

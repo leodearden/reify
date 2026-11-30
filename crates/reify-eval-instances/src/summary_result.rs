@@ -2,7 +2,8 @@
 //! what is undetermined with its class, and what failed. The groups are
 //! the instance's constraints; everything at or below a purpose instance
 //! (empty until purposes are declared, #10657); the built-in verdicts on
-//! arguments; and the members that failed.
+//! arguments; and the members that failed, or whose presence is
+//! undetermined, each counted once with its class.
 //!
 //! Each entry is the core steps from the summary's own instance down to
 //! what it counts: no path and no binding name, so a summary is equal at

@@ -1,13 +1,37 @@
-//! `determined(x)` in a cell's unit (PRD 5.5). The evaluator answers a
-//! state test from a map of determinacy states, never through its reader,
-//! so each `determined` is rewritten into a read of a stand-in id, which the
-//! adapter's reader answers whether `x` is defined once `x` is answered. The
-//! walk reaches the stand-in exactly where it would reach the predicate, so
-//! a predicate in an untaken arm is never read (rule A). The other state
-//! tests are left in the tree, for the census of what is not built.
+//! The tests of state a cell's unit asks of what it reads (PRD 5.5).
+//!
+//! `determined(x)`: the evaluator answers a state test from a map of
+//! determinacy states, never through its reader, so each `determined` is
+//! rewritten into a read of a stand-in id, which the adapter's reader
+//! answers whether `x` is defined once `x` is answered. The walk reaches the
+//! stand-in exactly where it would reach the predicate, so a predicate in an
+//! untaken arm is never read (rule A). The other state tests are left in the
+//! tree, for the census of what is not built.
+//!
+//! `present(x)`: compiled as a read of its own, which [`presence`] answers
+//! from what the read of `x` gave (D13 item 18).
 
 use reify_core::{Type, ValueCellId};
-use reify_ir::{CompiledExpr, CompiledExprKind, DeterminacyPredicateKind};
+use reify_ir::{CompiledExpr, CompiledExprKind, DeterminacyPredicateKind, Value};
+
+use crate::cause::Class;
+use crate::core_seam::Answered;
+
+/// What `present(x)` reads, from what the read of `x` gave: true for any
+/// value, an undefined one included, or a node that is no cell; false where
+/// nothing is there; undefined of the guard's class where its presence is
+/// undetermined. `None` where the read failed, which blocks the reader as any
+/// failed read does.
+pub(crate) fn presence(answered: &Answered) -> Option<(Value, Option<Class>)> {
+    match answered {
+        Answered::Value(_) | Answered::Undefined(_) | Answered::NotACell => {
+            Some((Value::Bool(true), None))
+        }
+        Answered::Absent => Some((Value::Bool(false), None)),
+        Answered::PresenceUndetermined(class) => Some((Value::Undef, Some(*class))),
+        Answered::Failed => None,
+    }
+}
 
 /// Each stand-in of a rewritten tree, with the cell it stands in for.
 #[derive(Debug, Default)]
@@ -66,8 +90,37 @@ mod tests {
     use reify_core::ValueCellId;
     use reify_ir::{CompiledExpr, CompiledExprKind, DeterminacyPredicateKind};
 
-    use super::rewritten;
+    use reify_ir::Value;
+
+    use super::{presence, rewritten};
+    use crate::cause::{Class, Undefined};
+    use crate::core_seam::Answered;
     use crate::test_support::{compiled, member_unit};
+
+    #[test]
+    fn presence_tells_a_value_from_nothing_there_from_undetermined() {
+        let present = Some((Value::Bool(true), None));
+        assert_eq!(presence(&Answered::Value(Value::Int(1))), present);
+        assert_eq!(
+            presence(&Answered::Undefined(Undefined::literal())),
+            present,
+            "a cell holding undefined is there"
+        );
+        assert_eq!(
+            presence(&Answered::NotACell),
+            present,
+            "an instance is there"
+        );
+        assert_eq!(
+            presence(&Answered::Absent),
+            Some((Value::Bool(false), None))
+        );
+        assert_eq!(
+            presence(&Answered::PresenceUndetermined(Class::Partial)),
+            Some((Value::Undef, Some(Class::Partial)))
+        );
+        assert_eq!(presence(&Answered::Failed), None);
+    }
 
     const SOURCE: &str = "structure def Node { param inp : Bool = false  pub let out : Bool = inp }\n\
                           structure def S { param t : Length = 1mm  sub a : Node  \

@@ -55,6 +55,7 @@ impl Kind for ArgumentsVerdictKind {
                 Answered::Undefined(undefined) => {
                     undetermined.push((at.clone(), undefined.class()))
                 }
+                Answered::PresenceUndetermined(class) => undetermined.push((at.clone(), class)),
                 Answered::Absent | Answered::Value(reify_ir::Value::Undef) => {
                     undetermined.push((at.clone(), Class::Other));
                 }

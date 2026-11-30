@@ -3,11 +3,12 @@
 //! answer no kind gives yet is a mismatch, never a skip. A value row is
 //! compared in SI by the value matcher; `no-kind-supplied` is met by either
 //! of this crate's failures under that code. A verdict row is met by the
-//! verdict's state, `undetermined` by either class; an
-//! `undetermined_because` row by an undetermined verdict of that class (a
-//! member whose presence is undetermined, its other subject, is θ₁'s,
-//! #10647, and a mismatch until then); a summary row by a summary whose
-//! three counts, summed over its groups, are the row's.
+//! verdict's state, `undetermined` by either class; a `presence =
+//! "undetermined"` row by a member whose presence is undetermined, of
+//! either class; an `undetermined_because` row by an undetermined verdict
+//! of that class, or by a member whose presence is undetermined of that
+//! class; a summary row by a summary whose three counts, summed over its
+//! groups, are the row's.
 
 use reify_eval_instances::{
     AnswerFailure, Class, HostAnswer, InstanceFailure, Totals, VerdictAnswer,
@@ -33,7 +34,9 @@ pub fn mismatch(form: &Form, answer: &HostAnswer) -> Option<String> {
             _ => false,
         },
         Form::UndeterminedBecause(class) => {
-            *answer == HostAnswer::Verdict(VerdictAnswer::Undetermined(host_class(*class)))
+            let class = host_class(*class);
+            *answer == HostAnswer::Verdict(VerdictAnswer::Undetermined(class))
+                || *answer == HostAnswer::Failed(AnswerFailure::PresenceUndetermined(class))
         }
         Form::Summary(expected) => match answer {
             HostAnswer::Summary(answered) => {
@@ -46,7 +49,10 @@ pub fn mismatch(form: &Form, answer: &HostAnswer) -> Option<String> {
             }
             _ => false,
         },
-        Form::Presence(Presence::Undetermined) => false,
+        Form::Presence(Presence::Undetermined) => matches!(
+            answer,
+            HostAnswer::Failed(AnswerFailure::PresenceUndetermined(_))
+        ),
         Form::SameAs(_) | Form::Roots(_) | Form::Compile | Form::CompileError { .. } => {
             return Some(format!(
                 "a {form:?} row is not one answer's to meet: the runner compares it elsewhere"

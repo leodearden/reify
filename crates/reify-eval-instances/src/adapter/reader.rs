@@ -90,14 +90,14 @@ impl PendingReader for Reader<'_> {
 }
 
 /// The core ref `reference` reads: its root's binding, then one member step
-/// per path step; or the part of it no kind builds yet.
+/// per path step; or the part of it no kind builds yet. A `present` read
+/// reads the same ref as a value read of its path.
 ///
 /// A unit's reference holds only member, element, open and braces steps
 /// (reify-eval-source's reference walk); any other step is a broken table.
 fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
     match &reference.read {
-        ReferenceRead::Value => {}
-        ReferenceRead::Presence => return Err(Unbuilt::Presence),
+        ReferenceRead::Value | ReferenceRead::Presence => {}
         ReferenceRead::Query(_) => return Err(Unbuilt::StructuralQuery),
         ReferenceRead::ArgumentUnknown { .. } => return Err(Unbuilt::ArgumentUnknown),
     }

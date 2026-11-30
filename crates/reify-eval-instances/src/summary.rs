@@ -1,16 +1,23 @@
 //! The summary kind (PRD 5.4): what its instance's verdicts, members and
-//! child instances come to, in four groups. It reads, in three batches:
+//! child instances come to, in four groups. It reads, in four batches:
 //! the verdict of each constraint its declaration names, into the
 //! constraints group, with the verdict on arguments, a fixed child of
 //! every instance, into the arguments group; the summary of each member
 //! that is an instance, merged below that member's step, or that member
-//! failed; and every other member, counted failed where it failed, whether
-//! or not a verdict reads it (D13 item 1). It never reads `defs`,
-//! `as-value`, `problem` or `solves`.
+//! failed; every other member, counted failed where it failed, whether
+//! or not a verdict reads it (D13 item 1); and each guard cell, counted
+//! only where it failed. It never reads `defs`, `as-value`, `problem` or
+//! `solves`.
+//!
+//! A node whose presence is undetermined is counted once, as undetermined
+//! of its class, in the group its failure would be counted in, and nothing
+//! inside it is (PRD 5.4, appendix B item 4); it is never counted failed. A
+//! guard cell of undetermined presence is not counted: the member it guards
+//! is.
 
 use reify_eval_core::{Cx, Hash128, Kind, KindId, Produced, Ref, Step};
 
-use crate::core_seam::{self, Read};
+use crate::core_seam::{self, Fate, Read};
 use crate::declarations::{INSTANCE, READS, SummaryReads};
 use crate::kind_ids;
 use crate::step_map;
@@ -22,7 +29,7 @@ pub(crate) struct SummaryKind;
 impl Kind for SummaryKind {
     type Out = SummaryResult;
     const ID: KindId = kind_ids::SUMMARY;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     async fn run(cx: &Cx) -> Produced<SummaryResult> {
         let reads = match core_seam::need::<SummaryReads, _>(cx, &Ref::binding(READS)).await {
@@ -33,6 +40,7 @@ impl Kind for SummaryKind {
         count_verdicts(cx, &reads.constraints, &mut summary).await;
         count_instances(cx, &reads.instances, &mut summary).await;
         count_others(cx, &reads.others, &mut summary.members).await;
+        count_guards(cx, &reads.guards, &mut summary.members).await;
         core_seam::value(summary)
     }
 
@@ -78,6 +86,7 @@ fn count_verdict(step: Step, read: Read<Verdict>, group: &mut Group) {
                 group.undetermined.push((below, undefined.class()));
             }
         },
+        Read::PresenceUndetermined(class) => group.undetermined.push((below, class)),
         Read::Failed => group.failed.push(below),
         Read::Absent => {}
     }
@@ -89,6 +98,10 @@ async fn count_instances(cx: &Cx, instances: &[Step], summary: &mut SummaryResul
     for (step, read) in instances.iter().zip(read) {
         match read {
             Read::Value(child) => summary.with_child(step, &child),
+            Read::PresenceUndetermined(class) => summary
+                .members
+                .undetermined
+                .push((Below::at(step.clone()), class)),
             Read::Failed => summary.members.failed.push(Below::at(step.clone())),
             Read::Absent => {}
         }
@@ -96,9 +109,23 @@ async fn count_instances(cx: &Cx, instances: &[Step], summary: &mut SummaryResul
 }
 
 async fn count_others(cx: &Cx, others: &[Step], members: &mut Group) {
-    let failed = core_seam::failures_at(cx, &of_instance(others, &[])).await;
-    for (step, failed) in others.iter().zip(failed) {
-        if failed {
+    let fates = core_seam::failures_at(cx, &of_instance(others, &[])).await;
+    for (step, fate) in others.iter().zip(fates) {
+        let below = Below::at(step.clone());
+        match fate {
+            Fate::Failed => members.failed.push(below),
+            Fate::PresenceUndetermined(class) => members.undetermined.push((below, class)),
+            Fate::Answered => {}
+        }
+    }
+}
+
+/// Counts each of `guards` that failed; one of undetermined presence is
+/// not counted, since the member it guards is.
+async fn count_guards(cx: &Cx, guards: &[Step], members: &mut Group) {
+    let fates = core_seam::failures_at(cx, &of_instance(guards, &[])).await;
+    for (step, fate) in guards.iter().zip(fates) {
+        if fate == Fate::Failed {
             members.failed.push(Below::at(step.clone()));
         }
     }
