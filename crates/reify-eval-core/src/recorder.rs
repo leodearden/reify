@@ -36,7 +36,8 @@ fn of<'a>(
 /// each item that did not depend, and the declaration of each declarer a
 /// passed binding was read through, which its parent's answer holds; a
 /// declarer that is the opener or above it has its declaration noted too,
-/// since its step from its parent is the opener's own path step.
+/// since its step from its parent is the opener's own path step, and so
+/// does a root declarer, whose declaration is its snapshot input.
 pub(crate) fn reads(
     reader: NodeKey,
     answers: &Answers,
@@ -59,10 +60,12 @@ pub(crate) fn reads(
                 Some(_) if recording.is_declared_by_independent_run(key) => {
                     recording.note_unpinned(reader);
                 }
-                None => recording.note_unpinned(reader),
+                None => note_declaration(recording, reader, *declarer, index),
                 Some(parent) => {
                     note_answer(recording, reader, parent, index.entry(parent));
-                    note_declaration_on_path(recording, reader, *declarer, index, paths);
+                    if is_on_openers_path(*declarer, index, paths) {
+                        note_declaration(recording, reader, *declarer, index);
+                    }
                 }
             }
         }
@@ -85,21 +88,21 @@ fn note_answer(
     }
 }
 
-/// Notes that the reader at `reader` read the declaration of the declarer
-/// at `declarer`, where it is the opener of `index`'s view or above it.
-fn note_declaration_on_path(
+/// Whether `node` is the opener of `index`'s view or above it.
+fn is_on_openers_path(node: PathId, index: &Index, paths: &PathTable) -> bool {
+    index
+        .opener()
+        .is_some_and(|opener| paths.steps_up(opener, node).is_some())
+}
+
+/// Notes that the reader at `reader` read the declaration `index` holds
+/// for the declarer at `declarer`.
+fn note_declaration(
     recording: &mut Recording<NodeKey>,
     reader: NodeKey,
     declarer: PathId,
     index: &Index,
-    paths: &PathTable,
 ) {
-    let Some(opener) = index.opener() else {
-        return;
-    };
-    if paths.steps_up(opener, declarer).is_none() {
-        return;
-    }
     let declaration = index
         .declaration(declarer)
         .expect("a declarer a passed binding was read through has its declaration filed");

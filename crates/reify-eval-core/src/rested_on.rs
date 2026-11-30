@@ -7,7 +7,8 @@
 //! binding reads the declaration of each declarer it walks through, which
 //! that declarer's parent's answer holds. Where the declarer is the opener
 //! or above it, the step from its parent to it is the opener's own path
-//! step, which no member pins, so its declaration is itself a member.
+//! step, which no member pins, so its declaration is itself a member; so
+//! is a root declarer's, which no parent's answer holds.
 //!
 //! A node member is named from the opener: steps up to the nearest place
 //! above both, then steps down, so a record applies at another place. A
