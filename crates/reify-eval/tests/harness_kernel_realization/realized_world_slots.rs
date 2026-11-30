@@ -20,7 +20,8 @@
 use std::path::PathBuf;
 
 use reify_compiler::CompiledModule;
-use reify_core::{DiagnosticCode, Severity, ValueCellId};
+use reify_core::{DiagnosticCode, RealizationNodeId, Severity, ValueCellId};
+use reify_eval::cache::NodeId;
 use reify_eval::{
     BuildResult, CancellationHandle, ComputeFn, ComputeOutcome, Engine, RealizationReadHandle,
 };
@@ -475,4 +476,262 @@ structure Plate {
         ),
         "H2.g must hold f0's realized handle, got {g:?}"
     );
+}
+
+// ── B7: a curated selection resolves at its op's Realize slot ───────────────
+
+/// A 50 × 30 × 10 mm box `b`, the members `lets`, the fillet `r` written as
+/// `fillet`, and `v`, the fillet's volume.
+fn filleted_box(lets: &str, fillet: &str) -> String {
+    format!(
+        "structure P {{
+    let b = box(50mm, 30mm, 10mm)
+    {lets}
+    let r = {fillet}
+    let v = volume(r)
+}}"
+    )
+}
+
+/// The volume, in m³, of the fillet `filleted_box(lets, fillet)` builds,
+/// from a build that reported no error and realized `P.r`.
+#[track_caller]
+fn fillet_volume(lets: &str, fillet: &str) -> Option<f64> {
+    let source = filleted_box(lets, fillet);
+    let result = build_source_with_occt(&source, fillet)?;
+    assert_r_built(&result);
+    match result.values.get(&ValueCellId::new("P", "v")) {
+        Some(Value::Scalar { si_value, .. }) => Some(*si_value),
+        other => panic!("`{fillet}`: P.v must be the fillet's volume, got {other:?}"),
+    }
+}
+
+/// The box's volume, 15000 mm³, in m³.
+const BOX_VOLUME: f64 = 1.5e-5;
+
+/// What a 1 mm fillet removes along a straight edge `length_m` long, in m³.
+fn fillet_removal(length_m: f64) -> f64 {
+    (1.0 - std::f64::consts::FRAC_PI_4) * 1e-6 * length_m
+}
+
+#[track_caller]
+fn assert_volume(got: f64, expected: f64, what: &str) {
+    assert!(
+        (got - expected).abs() <= 1e-6 * expected,
+        "{what}: volume {got:e} m³, expected {expected:e} m³"
+    );
+}
+
+/// B7: the inline and let-bound all-edges selections fillet exactly what the
+/// 2-arg all-edges form does.
+#[test]
+fn an_inline_or_let_bound_edge_selector_fillets_the_edges_it_selects() {
+    let Some(all_edges) = fillet_volume("", "fillet(b, 1mm)") else {
+        return;
+    };
+    assert!(
+        all_edges < BOX_VOLUME,
+        "the all-edges fillet removes material"
+    );
+
+    let inline = fillet_volume("", "fillet(b, edges(b), 1mm)").expect("OCCT is available");
+    let let_bound =
+        fillet_volume("let e = edges(b)", "fillet(b, e, 1mm)").expect("OCCT is available");
+
+    assert_volume(inline, all_edges, "inline `fillet(b, edges(b), 1mm)`");
+    assert_volume(let_bound, all_edges, "let-bound `fillet(b, e, 1mm)`");
+}
+
+/// B7: a composed selection, inline or let-bound, fillets both operands'
+/// edges: more than either operand alone.
+#[test]
+fn a_composed_edge_selector_fillets_both_operands_edges() {
+    let lets = "let e1 = edges_parallel_to(b, dir(0, 0, 1), 1deg)
+    let e2 = edges_parallel_to(b, dir(1, 0, 0), 1deg)";
+    let Some(vertical) = fillet_volume(lets, "fillet(b, e1, 1mm)") else {
+        return;
+    };
+    assert_volume(
+        vertical,
+        BOX_VOLUME - 4.0 * fillet_removal(0.01),
+        "the four vertical edges",
+    );
+
+    let inline = fillet_volume(lets, "fillet(b, union(e1, e2), 1mm)").expect("OCCT is available");
+    let let_bound = fillet_volume(
+        &format!("{lets}\n    let u = union(e1, e2)"),
+        "fillet(b, u, 1mm)",
+    )
+    .expect("OCCT is available");
+
+    assert!(
+        inline < vertical,
+        "`fillet(b, union(e1, e2), 1mm)` must fillet more than e1's edges: \
+         {inline:e} m³ vs {vertical:e} m³"
+    );
+    assert_volume(let_bound, inline, "let-bound `fillet(b, u, 1mm)`");
+}
+
+/// B7: an argument that is already a list (`[e]`) fillets its one edge.
+#[test]
+fn a_list_of_one_relational_edge_fillets_that_edge() {
+    let lets = "let top = single(faces_by_normal(b, dir(0, 0, 1), 1deg))
+    let side = single(faces_by_normal(b, dir(1, 0, 0), 1deg))
+    let e = single(shared_edges(top, side))";
+    let Some(one_edge) = fillet_volume(lets, "fillet(b, [e], 1mm)") else {
+        return;
+    };
+
+    assert_volume(
+        one_edge,
+        BOX_VOLUME - fillet_removal(0.03),
+        "the 30 mm edge shared by the top and +X faces",
+    );
+}
+
+/// B7: the committed baseline builds.
+#[test]
+fn the_single_relational_edge_baseline_builds() {
+    let Some(result) = compile_and_build_with_occt(
+        &baseline_path("realized_world_single_relational_edge.ri"),
+        "realized_world_single_relational_edge.ri",
+    ) else {
+        return;
+    };
+
+    assert_r_built(&result);
+}
+
+/// D16: a curated selection that does not resolve is reported once, by the
+/// op: the resolver's own report of why it did not resolve is dropped.
+#[test]
+fn a_curated_selection_that_does_not_resolve_is_reported_once_by_its_op() {
+    let source = "structure P {
+    let b = box(50mm, 30mm, 10mm)
+    let r = shell_open(b, 1mm, mid_surface(b))
+}";
+    let Some(result) = build_source_with_occt(source, "unresolved curated faces (D16)") else {
+        return;
+    };
+
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(
+        errors.len() == 1
+            && errors[0]
+                .message
+                .contains("the face selector did not resolve to a concrete face list"),
+        "the shell_open op is the one reporter, got {errors:#?}"
+    );
+    let resolver_reports: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.message
+                .contains("topology-attribute selector matched no entities")
+        })
+        .collect();
+    assert!(
+        resolver_reports.is_empty(),
+        "the resolver must not report beside the op, got {resolver_reports:#?}"
+    );
+}
+
+// ── B8: a selector read by an op and a composition ──────────────────────────
+
+/// `e` feeds both the fillet `r` and the composition `u`.
+const SHARED_SELECTOR: &str = "structure P {
+    param radius : Length = 1mm
+    let b = box(50mm, 30mm, 10mm)
+    let e = edges_parallel_to(b, dir(0, 0, 1), 1deg)
+    let e2 = edges_parallel_to(b, dir(1, 0, 0), 1deg)
+    let r = fillet(b, e, radius)
+    let u = union(e, e2)
+}";
+
+/// `P.e` and `P.u` hold their selector descriptors, and `P.r` was realized.
+#[track_caller]
+fn assert_shared_selector_outcome(values: &reify_ir::ValueMap, what: &str) {
+    for member in ["e", "u"] {
+        let value = values.get(&ValueCellId::new("P", member));
+        assert!(
+            matches!(value, Some(Value::Selector(_))),
+            "{what}: P.{member} must hold its selector descriptor, got {value:?}"
+        );
+    }
+    let r = values.get(&ValueCellId::new("P", "r"));
+    assert!(
+        matches!(
+            r,
+            Some(Value::GeometryHandle {
+                kernel_handle: Some(_),
+                ..
+            })
+        ),
+        "{what}: P.r must hold the realized fillet, got {r:?}"
+    );
+}
+
+#[track_caller]
+fn assert_no_errors(diagnostics: &[reify_core::Diagnostic], what: &str) {
+    let errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{what}: no error expected, got {errors:#?}"
+    );
+}
+
+#[test]
+fn a_shared_selector_keeps_its_descriptor_through_build() {
+    let Some(result) = build_source_with_occt(SHARED_SELECTOR, "shared selector (B8)") else {
+        return;
+    };
+
+    assert_no_errors(&result.diagnostics, "build");
+    assert_shared_selector_outcome(&result.values, "build");
+}
+
+#[test]
+fn a_shared_selector_keeps_its_descriptor_through_a_cold_tessellate() {
+    let Some((compiled, mut engine)) = occt_engine(SHARED_SELECTOR, "shared selector (B8)") else {
+        return;
+    };
+
+    let result = engine.tessellate_realizations(&compiled);
+
+    assert_no_errors(&result.diagnostics, "cold tessellate");
+    assert_shared_selector_outcome(&result.values, "cold tessellate");
+}
+
+#[test]
+fn a_shared_selector_keeps_its_descriptor_through_selective_warm_renders() {
+    let Some((compiled, mut engine)) = occt_engine(SHARED_SELECTOR, "shared selector (B8)") else {
+        return;
+    };
+    let fillet = NodeId::Realization(RealizationNodeId::new("P", 1));
+    engine.eval(&compiled);
+    engine.set_demand_selective([fillet]);
+
+    for render in ["first render", "second render"] {
+        let result = engine
+            .tessellate_snapshot(&compiled)
+            .expect("tessellate_snapshot answers after eval()");
+        assert_no_errors(&result.diagnostics, render);
+        assert_shared_selector_outcome(&result.values, render);
+    }
+
+    engine
+        .edit_param(ValueCellId::new("P", "radius"), Value::length(0.002))
+        .expect("editing the fillet radius succeeds");
+    let result = engine
+        .tessellate_snapshot(&compiled)
+        .expect("tessellate_snapshot answers after the edit");
+    assert_no_errors(&result.diagnostics, "render after the radius edit");
+    assert_shared_selector_outcome(&result.values, "render after the radius edit");
 }
