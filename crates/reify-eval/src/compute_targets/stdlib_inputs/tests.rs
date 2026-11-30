@@ -542,6 +542,24 @@ fn any_defined_value_that_is_not_a_direction_is_the_decoders_refusal() {
     );
 }
 
+/// What a required `Direction` field adds to [`read_direction`]: a present
+/// one is read, and an absent or `none` one is `Missing`.
+#[test]
+fn a_required_direction_reads_a_present_field_and_an_absent_or_none_one_is_missing() {
+    let force = |fields| data("StepForce", fields);
+    let up = reify_test_support::values::direction_val(0.0, 0.0, 1.0);
+    assert_eq!(
+        required_direction(&force(vec![("direction", up)]), "StepForce", "direction"),
+        Ok(reify_ir::UnitVec3::from_vector([0.0, 0.0, 1.0]).unwrap())
+    );
+    for absent in [force(vec![]), force(vec![("direction", Value::Option(None))])] {
+        assert_eq!(
+            required_direction(&absent, "StepForce", "direction"),
+            Err(InputDecodeError::missing("StepForce", "direction"))
+        );
+    }
+}
+
 // ── the generic field readers ────────────────────────────────────────────
 
 const OWNER: &str = "Owner";
