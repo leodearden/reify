@@ -266,6 +266,44 @@ path = "A/constraint[0]"
 verdict = "satisfied"
 "#;
 
+const SUMMARISED: &str = "structure def P { param t : Length = 1mm  constraint t > 2mm }\n\
+                          structure def S { let x = y * 2.0  let y = x * 2.0  \
+                          sub p : P { t = 1mm }  constraint 1mm > 2mm }\n";
+
+/// `SUMMARISED` as it is answered: a root has no arguments and `p`'s one
+/// argument is defined, so both verdicts on arguments are satisfied; S's
+/// constraint and p's are violated, and the ring `x`, `y` failed, which
+/// counts though no verdict reads it (D13 item 1).
+const EXPECTS_SUMMARY_AS_ANSWERED: &str = r#"tests = "seeded"
+rule = "seeded"
+provenance = "PRD 12.1 rule 10"
+needs = ["instance", "constraint", "summary"]
+answer_basis = "seeded"
+
+[[expect]]
+path = "S/arguments"
+verdict = "satisfied"
+
+[[expect]]
+path = "S.p/arguments"
+verdict = "satisfied"
+
+[[expect]]
+path = "S/summary"
+summary = { violated = 2, undetermined = 0, failed = 2 }
+"#;
+
+const EXPECTS_SUMMARY_OF_NOTHING: &str = r#"tests = "seeded"
+rule = "seeded"
+provenance = "PRD 12.1 rule 10"
+needs = ["instance", "constraint", "summary"]
+answer_basis = "seeded"
+
+[[expect]]
+path = "S/summary"
+summary = { violated = 0, undetermined = 0, failed = 0 }
+"#;
+
 const EXPECTS_UNDECLARED_PRESENT: &str = r#"tests = "seeded"
 rule = "seeded"
 provenance = "PRD 12.1 rule 10"
@@ -421,5 +459,34 @@ fn a_verdict_answered_otherwise_is_a_problem_naming_the_path_and_both_sides() {
             && lowered.contains("satisfied")
             && lowered.contains("violated"),
         "the problem names the entry, the path, the expectation and the answer: {problem}"
+    );
+}
+
+#[test]
+fn an_entry_whose_summary_and_arguments_are_answered_as_expected_gives_no_problem() {
+    let entry = seeded(
+        "seeded-summary-answered-as-expected",
+        EXPECTS_SUMMARY_AS_ANSWERED,
+        SUMMARISED,
+    );
+    let problems = listed(&entry);
+    assert!(
+        problems.is_empty(),
+        "a summary and verdicts on arguments answered as expected are no problem: \
+         {problems:#?}"
+    );
+}
+
+#[test]
+fn a_summary_answered_otherwise_is_a_problem_naming_the_path() {
+    let entry = seeded(
+        "seeded-empty-summary-expected-counts-answered",
+        EXPECTS_SUMMARY_OF_NOTHING,
+        SUMMARISED,
+    );
+    let problem = sole_problem(&entry);
+    assert!(
+        problem.contains(&entry.id.to_string()) && problem.contains("`S/summary`"),
+        "the problem names the entry and the path: {problem}"
     );
 }
