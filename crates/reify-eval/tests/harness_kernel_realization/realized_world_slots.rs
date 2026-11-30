@@ -139,6 +139,23 @@ fn an_inline_plane_datum_of_a_face_feeds_mirror() {
     assert_r_built(&result);
 }
 
+/// B5, inline: the compiler's `single(ResolveSelector(..))` resolves through
+/// the world's selector coercion at the mirror's Realize slot, then the
+/// selected face's feature datum, `.plane`, feeds the mirror.
+#[test]
+fn an_inline_plane_datum_of_a_single_face_selection_feeds_mirror() {
+    let source = "structure P {
+    let b = box(10mm, 20mm, 30mm)
+    let r = mirror(b, single(faces_by_normal(b, dir(0, 0, 1), 1deg)).plane)
+}";
+    let Some(result) = build_source_with_occt(source, "inline plane datum of a single face (B5)")
+    else {
+        return;
+    };
+
+    assert_r_built(&result);
+}
+
 /// B17: the default `Inner` instance builds; the param-overridden `Outer.a`
 /// re-realizes with no realized world, so its inline datum awaits
 /// realization and its per-instance compile error carries that code.

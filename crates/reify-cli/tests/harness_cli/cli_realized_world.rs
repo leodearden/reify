@@ -149,6 +149,13 @@ fn eval_of_a_let_bound_plane_datum_builds_the_mirror() {
     );
 }
 
+/// B1 and B5, inline forms: `mirror(b, top.plane)` and
+/// `mirror(b, single(faces_by_normal(..)).plane)` both build.
+#[test]
+fn eval_of_inline_plane_datums_builds_both_mirrors() {
+    eval_builds("realized_world_datum_plane_inline.ri");
+}
+
 /// B4, let form: `let a = ax_of(cyl)`, whose datum is projected inside a
 /// user fn's body, displays an axis.
 #[test]
