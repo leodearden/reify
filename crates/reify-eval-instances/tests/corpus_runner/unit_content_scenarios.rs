@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use reify_ast::{Expr, FnDef, MemberDecl};
 use reify_core::{DefinitionName, PathName, Severity, SourceSpan};
 use reify_eval_source::{
-    Argument, ArgumentScope, Definition, Member, MemberOrigin, SourceOutput, UnitId, compile_entry,
+    Argument, ArgumentScope, Definition, Marks, Member, MemberOrigin, SourceOutput, UnitId,
+    compile_entry,
 };
 
 use crate::compile_step::entry_file;
@@ -305,18 +306,20 @@ fn definition_differences(before: &Definition, after: &Definition) -> Vec<&'stat
         members,
         units,
         uses,
-        test,
-        needs_type_arguments,
+        marks: Marks {
+            test,
+            needs_type_arguments,
+        },
     } = before;
     [
         ("name", *name == after.name),
         ("member table", *members == after.members),
         ("units", *units == after.units),
         ("uses", *uses == after.uses),
-        ("test", *test == after.test),
+        ("test", *test == after.marks.test),
         (
             "needs type arguments",
-            *needs_type_arguments == after.needs_type_arguments,
+            *needs_type_arguments == after.marks.needs_type_arguments,
         ),
     ]
     .into_iter()

@@ -29,7 +29,7 @@ use std::path::Path;
 use reify_core::Diagnostic;
 
 pub use default_roots::default_roots;
-pub use definition_list::{Definition, DefinitionList};
+pub use definition_list::{Definition, DefinitionList, Marks};
 pub use member_kind::MemberKind;
 pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable, Visibility};
 pub use reference_table::{InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable};

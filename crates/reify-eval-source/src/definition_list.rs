@@ -2,7 +2,7 @@
 //! program, each with its member table, its units of source and the
 //! definitions it uses, keyed by its qualified name.
 
-use reify_ast::{Declaration, MemberDecl, TraitBoundRef, TypeParamDecl};
+use reify_ast::{Annotation, Declaration, MemberDecl, TraitBoundRef, TypeParamDecl};
 use reify_core::{DefinitionName, Diagnostic};
 
 use crate::member_table::{self, DefinitionBody, LoweredTable, MemberTable};
@@ -21,11 +21,26 @@ pub struct Definition {
     /// constructor call counts only where it is written in a unit, so one in
     /// a member or an argument that has none is absent.
     pub uses: Vec<DefinitionName>,
+    pub marks: Marks,
+}
+
+/// What a definition's declaration says of it beside its members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marks {
     /// Whether it is marked `@test`.
     pub test: bool,
     /// Whether some type parameter has no default, so it has no instance
     /// without type arguments.
     pub needs_type_arguments: bool,
+}
+
+impl Marks {
+    fn of(annotations: &[Annotation], type_params: &[TypeParamDecl]) -> Self {
+        Self {
+            test: reify_ast::has_test_annotation(annotations),
+            needs_type_arguments: type_params.iter().any(|param| param.default.is_none()),
+        }
+    }
 }
 
 /// The program's definitions: the entry module's, then the user modules',
@@ -72,8 +87,7 @@ struct DefinitionSource<'a> {
     name: &'a str,
     bounds: &'a [TraitBoundRef],
     members: &'a [MemberDecl],
-    test: bool,
-    needs_type_arguments: bool,
+    marks: Marks,
 }
 
 impl<'a> DefinitionSource<'a> {
@@ -83,24 +97,17 @@ impl<'a> DefinitionSource<'a> {
                 name: &def.name,
                 bounds: &def.trait_bounds,
                 members: &def.members,
-                test: reify_ast::has_test_annotation(&def.annotations),
-                needs_type_arguments: needs_type_arguments(&def.type_params),
+                marks: Marks::of(&def.annotations, &def.type_params),
             }),
             Declaration::Occurrence(def) => Some(Self {
                 name: &def.name,
                 bounds: &def.trait_bounds,
                 members: &def.members,
-                test: reify_ast::has_test_annotation(&def.annotations),
-                needs_type_arguments: needs_type_arguments(&def.type_params),
+                marks: Marks::of(&def.annotations, &def.type_params),
             }),
             _ => None,
         }
     }
-}
-
-/// Whether some parameter of `type_params` has no default.
-fn needs_type_arguments(type_params: &[TypeParamDecl]) -> bool {
-    type_params.iter().any(|param| param.default.is_none())
 }
 
 /// A definition as its module's lowering leaves it: its table, with units
@@ -108,8 +115,7 @@ fn needs_type_arguments(type_params: &[TypeParamDecl]) -> bool {
 pub(crate) struct LoweredDefinition {
     pub(crate) name: DefinitionName,
     pub(crate) table: LoweredTable,
-    pub(crate) test: bool,
-    pub(crate) needs_type_arguments: bool,
+    pub(crate) marks: Marks,
 }
 
 /// The definitions `module` declares, in source order; the traits they
@@ -139,8 +145,7 @@ pub(crate) fn lower_module<'p, 'm>(
             Ok(LoweredDefinition {
                 name,
                 table,
-                test: source.test,
-                needs_type_arguments: source.needs_type_arguments,
+                marks: source.marks,
             })
         })
         .collect()

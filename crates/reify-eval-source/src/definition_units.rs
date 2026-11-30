@@ -30,14 +30,7 @@ pub(crate) fn finish<'p, 'm>(
     let mut tables = Vec::with_capacity(lowered.len());
     let mut pending = Vec::with_capacity(lowered.len());
     let mut used = Vec::with_capacity(lowered.len());
-    let mut marks = Vec::with_capacity(lowered.len());
-    for LoweredDefinition {
-        name,
-        table,
-        test,
-        needs_type_arguments,
-    } in lowered
-    {
+    for LoweredDefinition { name, table, marks } in lowered {
         let LoweredTable {
             members,
             pending: units,
@@ -50,17 +43,13 @@ pub(crate) fn finish<'p, 'm>(
             &units,
             modules,
         ));
-        tables.push((name, members));
+        tables.push((name, marks, members));
         pending.push(units);
-        marks.push(Marks {
-            test,
-            needs_type_arguments,
-        });
     }
     let index = Index::new(
         tables
             .iter()
-            .map(|(name, members)| (name, members))
+            .map(|(name, _, members)| (name, members))
             .chain(stdlib.iter().map(|d| (&d.name, &d.members))),
         modules,
     );
@@ -80,28 +69,14 @@ pub(crate) fn finish<'p, 'm>(
         .into_iter()
         .zip(units)
         .zip(used)
-        .zip(marks)
-        .map(|((((name, members), units), uses), marks)| {
-            let Marks {
-                test,
-                needs_type_arguments,
-            } = marks;
-            Definition {
-                name,
-                members,
-                units,
-                uses,
-                test,
-                needs_type_arguments,
-            }
+        .map(|(((name, marks, members), units), uses)| Definition {
+            name,
+            members,
+            units,
+            uses,
+            marks,
         })
         .collect()
-}
-
-/// What a definition's declaration says of it beside its members.
-struct Marks {
-    test: bool,
-    needs_type_arguments: bool,
 }
 
 fn finished<'m>(

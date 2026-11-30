@@ -16,11 +16,11 @@ use crate::definition_list::{Definition, DefinitionList};
 pub fn default_roots(definitions: &DefinitionList) -> Vec<DefinitionName> {
     let nodes: Vec<&Definition> = definitions
         .iter()
-        .filter(|definition| definition.name.module().is_none() && !definition.test)
+        .filter(|definition| definition.name.module().is_none() && !definition.marks.test)
         .collect();
     let edges = edges(&nodes);
     let reach: Vec<Vec<bool>> = (0..nodes.len()).map(|node| reached(node, &edges)).collect();
-    let rootable = |node: &usize| !nodes[*node].needs_type_arguments;
+    let rootable = |node: &usize| !nodes[*node].marks.needs_type_arguments;
     let mut roots: Vec<usize> = (0..nodes.len())
         .filter(rootable)
         .filter(|node| !group_used(*node, &edges, &reach))
