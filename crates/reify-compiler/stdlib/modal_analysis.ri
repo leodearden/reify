@@ -984,8 +984,11 @@ structure def DisplacementTimeHistory {
 //   `options : ModalOptions = ModalOptions()`:
 //     `ModalOptions` is declared in this module; the same-module ctor default
 //     resolves against its authoritative template (PRD stdlib-namespace D-8).
-//     Callers may omit `options` to use the all-defaults instance, or pass a
-//     custom `ModalOptions(...)` to override specific fields.
+//     That default compiles, but the FEA solve cannot run on it:
+//     `ModalOptions()` drops the defaultless `reference_direction`, and the
+//     solve fails on an absent one ("ModalOptions.reference_direction:
+//     missing"). Until #7874 declares its default, callers must pass
+//     `options`, a `ModalOptions(reference_direction: dir(..), ...)`.
 @optimized("modal::free_vibration")
 pub fn modal_analysis(
     material : ElasticMaterial,
