@@ -368,7 +368,7 @@ const HOLDING: &str = "structure def C { param u : Length = 2mm }\n\
                        structure def H { sub b : B }\n";
 
 /// The problems `entry` gives, as text.
-pub fn listed(entry: &LoadedEntry) -> Vec<String> {
+fn listed(entry: &LoadedEntry) -> Vec<String> {
     evaluate_problems(entry)
         .iter()
         .map(ToString::to_string)
@@ -376,7 +376,7 @@ pub fn listed(entry: &LoadedEntry) -> Vec<String> {
 }
 
 /// The one problem `entry` gives, as text.
-pub fn sole_problem(entry: &LoadedEntry) -> String {
+fn sole_problem(entry: &LoadedEntry) -> String {
     let listed = listed(entry);
     assert_eq!(
         listed.len(),
@@ -503,5 +503,70 @@ fn a_summary_answered_otherwise_is_a_problem_naming_the_path() {
     assert!(
         problem.contains(&entry.id.to_string()) && problem.contains("`S/summary`"),
         "the problem names the entry and the path: {problem}"
+    );
+}
+
+const BRACKET: &str = "structure def Bolt { param d : Length = 6mm }\n\
+                       structure def Bracket { sub b : Bolt { d = 8mm } }\n\
+                       structure def Nut { param m : Length = 5mm }\n";
+
+/// `BRACKET`'s default roots, out of source order since the row is a set,
+/// and two paths that hold only under them: a path under Bolt, which
+/// Bracket uses, is absent.
+const EXPECTS_DEFAULT_ROOTS: &str = r#"tests = "seeded"
+rule = "seeded"
+provenance = "PRD 12.1 rule 10"
+needs = ["roots", "instance"]
+answer_basis = "seeded"
+
+[[expect]]
+roots = ["Nut", "Bracket"]
+
+[[expect]]
+path = "Bolt.d"
+presence = "absent"
+
+[[expect]]
+path = "Bracket.b.d"
+value = "8 mm"
+"#;
+
+const EXPECTS_BOLT_A_ROOT: &str = r#"tests = "seeded"
+rule = "seeded"
+provenance = "PRD 12.1 rule 10"
+needs = ["roots"]
+answer_basis = "seeded"
+
+[[expect]]
+roots = ["Bolt"]
+"#;
+
+#[test]
+fn an_entry_needing_roots_declares_the_default_roots() {
+    let entry = seeded(
+        "seeded-default-roots-declared",
+        EXPECTS_DEFAULT_ROOTS,
+        BRACKET,
+    );
+    let problems = listed(&entry);
+    assert!(
+        problems.is_empty(),
+        "an entry needing `roots` is loaded with the file's default roots: {problems:#?}"
+    );
+}
+
+#[test]
+fn a_roots_row_naming_other_roots_is_a_problem() {
+    let entry = seeded(
+        "seeded-roots-row-names-a-used-definition",
+        EXPECTS_BOLT_A_ROOT,
+        BRACKET,
+    );
+    let problem = sole_problem(&entry);
+    assert!(
+        problem.contains(&entry.id.to_string())
+            && problem.contains("Bolt")
+            && problem.contains("Bracket"),
+        "the problem names the entry, the row's roots and the default roots: {problem}"
     );
 }
