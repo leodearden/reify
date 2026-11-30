@@ -226,6 +226,46 @@ path = "A.nothing"
 same_as = "A.other"
 "#;
 
+const VERDICTS: &str = "structure def A { param t : Length = 1mm  constraint t > 2mm  \
+                        constraint t > 0mm }\n\
+                        structure def B { param d : Length  constraint d >= 3mm }\n";
+
+/// Each verdict of `VERDICTS` as it is answered: violated, satisfied, and
+/// undetermined because a root's parameter has no value, which is partial.
+const EXPECTS_VERDICTS_AS_ANSWERED: &str = r#"tests = "seeded"
+rule = "seeded"
+provenance = "PRD 12.1 rule 10"
+needs = ["instance", "constraint"]
+answer_basis = "seeded"
+
+[[expect]]
+path = "A/constraint[0]"
+verdict = "violated"
+
+[[expect]]
+path = "A/constraint[1]"
+verdict = "satisfied"
+
+[[expect]]
+path = "B/constraint[0]"
+verdict = "undetermined"
+
+[[expect]]
+path = "B/constraint[0]"
+undetermined_because = "partial"
+"#;
+
+const EXPECTS_VIOLATED_SATISFIED: &str = r#"tests = "seeded"
+rule = "seeded"
+provenance = "PRD 12.1 rule 10"
+needs = ["instance", "constraint"]
+answer_basis = "seeded"
+
+[[expect]]
+path = "A/constraint[0]"
+verdict = "satisfied"
+"#;
+
 const EXPECTS_UNDECLARED_PRESENT: &str = r#"tests = "seeded"
 rule = "seeded"
 provenance = "PRD 12.1 rule 10"
@@ -349,5 +389,37 @@ fn an_entrys_path_depth_setting_reaches_the_snapshot() {
     assert!(
         problems.is_empty(),
         "a path below the entry's path depth answers `limit`: {problems:#?}"
+    );
+}
+
+#[test]
+fn an_entry_whose_verdicts_are_answered_as_expected_gives_no_problem() {
+    let entry = seeded(
+        "seeded-verdicts-answered-as-expected",
+        EXPECTS_VERDICTS_AS_ANSWERED,
+        VERDICTS,
+    );
+    let problems = listed(&entry);
+    assert!(
+        problems.is_empty(),
+        "every verdict answered as expected is no problem: {problems:#?}"
+    );
+}
+
+#[test]
+fn a_verdict_answered_otherwise_is_a_problem_naming_the_path_and_both_sides() {
+    let entry = seeded(
+        "seeded-satisfied-expected-violated-answered",
+        EXPECTS_VIOLATED_SATISFIED,
+        VERDICTS,
+    );
+    let problem = sole_problem(&entry);
+    let lowered = problem.to_lowercase();
+    assert!(
+        problem.contains(&entry.id.to_string())
+            && problem.contains("`A/constraint[0]`")
+            && lowered.contains("satisfied")
+            && lowered.contains("violated"),
+        "the problem names the entry, the path, the expectation and the answer: {problem}"
     );
 }
