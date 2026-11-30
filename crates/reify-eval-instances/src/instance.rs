@@ -15,10 +15,19 @@
 //! the failure naming it. A member with no name gets no child here: its
 //! steps belong to the kind that evaluates it. A root also declares `defs`,
 //! the definition table.
+//!
+//! An instance also declares `/constraint[k]` for each member that gives a
+//! verdict (PRD 5.3), numbered by its position among them in table order,
+//! the members inside branches included, so the members inherited from
+//! traits come first, as the member table lists them. A constraint under a
+//! guard answers no-kind-supplied under a guard, as every guarded member
+//! does; one whose row is empty, or that has no unit, answers
+//! no-kind-supplied, and keeps its `k`, so a later kind numbers nothing
+//! anew.
 
 use reify_core::{DefinitionName, PathName};
-use reify_eval_core::{Cx, Declaration, Hash128, Kind, KindId, Produced, Ref, Step};
-use reify_eval_source::{ArgumentScope, DeclaredType, Member, MemberTable};
+use reify_eval_core::{Cx, Declaration, Hash128, InputKey, Kind, KindId, Produced, Ref, Step};
+use reify_eval_source::{ArgumentScope, DeclaredType, Member, MemberKind, MemberTable};
 
 use crate::content::content_of;
 use crate::core_seam;
@@ -34,11 +43,13 @@ use crate::written_arguments::{WrittenArgument, WrittenArguments};
 
 pub(crate) struct InstanceKind;
 
-/// An instance: whether it is a root, and the members it declares.
+/// An instance: whether it is a root, the members it declares, and its
+/// constraints, the `k`th at position `k`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PresentInstance {
     at_root: bool,
     members: Vec<DeclaredMember>,
+    constraints: Vec<Evaluation>,
 }
 
 /// A named member, and how it is evaluated.
@@ -58,6 +69,8 @@ enum Evaluation {
     },
     /// By the cell kind, from `source`.
     Cell(CellSource),
+    /// By the constraint kind, from the unit at the key.
+    Constraint(InputKey),
     /// By no kind: the member answers this failure.
     Failure(InstanceFailure),
 }
@@ -65,7 +78,7 @@ enum Evaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -82,9 +95,13 @@ impl Kind for InstanceKind {
         if out.at_root && *step == step_map::defs() {
             return Some(declarations::definition_table());
         }
+        if let Some(k) = step_map::constraint_index(step) {
+            let constraint = out.constraints.get(usize::try_from(k).ok()?)?;
+            return Some(constraint.declaration(out.at_root));
+        }
         let name = step_map::member_name(step)?;
         let member = out.members.iter().find(|member| member.name == name)?;
-        Some(member.declaration(out.at_root))
+        Some(member.evaluated_by.declaration(out.at_root))
     }
 
     fn steps(out: &PresentInstance) -> impl Iterator<Item = Step> {
@@ -93,16 +110,19 @@ impl Kind for InstanceKind {
             .members
             .iter()
             .map(|member| step_map::member(&member.name));
-        defs.into_iter().chain(members)
+        let constraints = (0..out.constraints.len() as u64).map(step_map::constraint);
+        defs.into_iter().chain(members).chain(constraints)
     }
 }
 
-impl DeclaredMember {
-    /// The member's child, declared by an instance that is a root or not.
+impl Evaluation {
+    /// The child evaluated so, declared by an instance that is a root or
+    /// not.
     fn declaration(&self, at_root: bool) -> Declaration {
-        match &self.evaluated_by {
+        match self {
             Evaluation::Kind { kind, sub } => declarations::member(*kind, sub.as_ref(), at_root),
             Evaluation::Cell(source) => declarations::cell(source),
+            Evaluation::Constraint(unit) => declarations::constraint(unit),
             Evaluation::Failure(failure) => declarations::unsupplied(failure),
         }
     }
@@ -126,6 +146,7 @@ async fn instance(cx: &Cx) -> Result<PresentInstance, Produced<PresentInstance>>
     Ok(PresentInstance {
         at_root,
         members: declared_members(&table, &member_kinds, &scope),
+        constraints: declared_constraints(&table, &member_kinds, &definition),
     })
 }
 
@@ -150,8 +171,19 @@ fn declared_members(
     member_kinds: &MemberKinds,
     scope: &Scope<'_>,
 ) -> Vec<DeclaredMember> {
-    let mut written = Vec::new();
-    collect_written(table, false, &mut written);
+    let mut written: Vec<Written<'_>> = Vec::new();
+    each_member(table, false, &mut |member, under_guard| {
+        let Some(name) = &member.name else {
+            return;
+        };
+        match written.iter_mut().find(|written| written.name == *name) {
+            Some(written) => written.declarations.push((member, under_guard)),
+            None => written.push(Written {
+                name: name.clone(),
+                declarations: vec![(member, under_guard)],
+            }),
+        }
+    });
     written
         .into_iter()
         .map(|written| DeclaredMember {
@@ -161,23 +193,71 @@ fn declared_members(
         .collect()
 }
 
-/// Adds each named member of `table` to its name's declarations, walking
-/// into branches, whose members are under a guard.
-fn collect_written<'t>(table: &'t MemberTable, in_branch: bool, written: &mut Vec<Written<'t>>) {
+/// Visits each member of `table` in table order, with whether it is under
+/// a guard, walking into branches, whose members are.
+fn each_member<'t>(
+    table: &'t MemberTable,
+    in_branch: bool,
+    visit: &mut impl FnMut(&'t Member, bool),
+) {
     for member in table {
-        let under_guard = in_branch || member.guarded;
-        if let Some(name) = &member.name {
-            match written.iter_mut().find(|written| written.name == *name) {
-                Some(written) => written.declarations.push((member, under_guard)),
-                None => written.push(Written {
-                    name: name.clone(),
-                    declarations: vec![(member, under_guard)],
-                }),
-            }
-        }
+        visit(member, in_branch || member.guarded);
         for branch in &member.branches {
-            collect_written(branch, true, written);
+            each_member(branch, true, visit);
         }
+    }
+}
+
+/// Whether a member of kind `kind` gives a verdict, and so is numbered
+/// among an instance's constraints. A count constraint is not told apart
+/// from a constraint in the member table yet; the leaf that builds counts
+/// (#10649) excludes it here.
+fn gives_verdict(kind: MemberKind) -> bool {
+    matches!(
+        kind,
+        MemberKind::Constraint
+            | MemberKind::AppliedConstraintDefinition
+            | MemberKind::ForallConstraint
+    )
+}
+
+/// How each member of `table`, the member table of `definition`, that
+/// gives a verdict is evaluated, in table order.
+fn declared_constraints(
+    table: &MemberTable,
+    member_kinds: &MemberKinds,
+    definition: &DefinitionName,
+) -> Vec<Evaluation> {
+    let mut constraints = Vec::new();
+    each_member(table, false, &mut |member, under_guard| {
+        if gives_verdict(member.kind) {
+            constraints.push(constraint_evaluation(
+                member,
+                under_guard,
+                member_kinds,
+                definition,
+            ));
+        }
+    });
+    constraints
+}
+
+/// How the constraint `member` of `definition` is evaluated: by the
+/// constraint kind where its row gives that kind and it has a unit.
+fn constraint_evaluation(
+    member: &Member,
+    under_guard: bool,
+    member_kinds: &MemberKinds,
+    definition: &DefinitionName,
+) -> Evaluation {
+    if under_guard {
+        return no_kind_supplied(member, true);
+    }
+    match (member_kinds.recipe(member.kind), member.unit) {
+        (Some(kind), Some(unit)) if kind == kind_ids::CONSTRAINT => {
+            Evaluation::Constraint(unit_key::of(definition, unit))
+        }
+        _ => no_kind_supplied(member, false),
     }
 }
 
@@ -259,7 +339,7 @@ mod tests {
     use reify_core::PathName;
     use reify_eval_core::{Kind, Step};
 
-    use super::{InstanceKind, PresentInstance, Scope, declared_members};
+    use super::{InstanceKind, PresentInstance, Scope, declared_constraints, declared_members};
     use crate::member_kinds::MemberKinds;
     use crate::step_map;
     use crate::test_support::{compiled, declared_steps, in_entry};
@@ -283,6 +363,7 @@ mod tests {
                     arguments: None,
                 },
             ),
+            constraints: declared_constraints(&a.members, &MemberKinds::built(), &in_entry("A")),
         }
     }
 
@@ -300,10 +381,12 @@ mod tests {
                 member("w"),
                 member("p"),
                 member("g"),
-                member("body")
+                member("body"),
+                step_map::constraint(0)
             ]
         );
         assert!(InstanceKind::declares(&root, &member("nothing")).is_none());
+        assert!(InstanceKind::declares(&root, &step_map::constraint(1)).is_none());
     }
 
     #[test]
@@ -311,7 +394,13 @@ mod tests {
         let below = instance_of_a(false);
         assert_eq!(
             declared_steps::<InstanceKind>(&below),
-            [member("w"), member("p"), member("g"), member("body")]
+            [
+                member("w"),
+                member("p"),
+                member("g"),
+                member("body"),
+                step_map::constraint(0)
+            ]
         );
         assert!(InstanceKind::declares(&below, &step_map::defs()).is_none());
     }

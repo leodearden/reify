@@ -22,6 +22,7 @@ use reify_eval_core::{
 };
 
 use crate::cell::CellKind;
+use crate::constraint::ConstraintKind;
 use crate::definition_table::DefinitionTableKind;
 use crate::failure::InstanceFailure;
 use crate::host::answer::{self, AnswerFailure, HostAnswer};
@@ -59,6 +60,7 @@ impl OnCore {
     pub(crate) fn new() -> Self {
         let registered = Registered::default()
             .kind::<CellKind>()
+            .and_then(Registered::kind::<ConstraintKind>)
             .and_then(Registered::kind::<DefinitionTableKind>)
             .and_then(Registered::kind::<InstanceKind>)
             .and_then(Registered::kind::<MemberTableKind>)

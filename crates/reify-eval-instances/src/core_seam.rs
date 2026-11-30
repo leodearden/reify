@@ -16,18 +16,20 @@
 //! - `value` and `passed_on`: the body answers a value it made, or one it
 //!   read, unchanged;
 //! - `read_cells`: what each of a batch of refs gave, read as cells in one
-//!   request: a cell's value, absent, a node that is no cell, or failed;
+//!   request: a cell's defined value, its undefined value's cause, absent,
+//!   a node that is no cell, or failed;
 //! - `blocked_by`: the body answers that what it read at a ref failed;
 //! - `failed`: the body answers this crate's own failure, described.
 //!
 //! `Answered` is what one read of a cell gave, in the adapter's terms: a
-//! value, nothing there, a failure the reader is blocked by, or a node that
-//! is no cell.
+//! defined value, an undefined one with its cause, nothing there, a failure
+//! the reader is blocked by, or a node that is no cell.
 
 use std::sync::Arc;
 
 use reify_eval_core::{Cx, Description, Failure, KindId, Outcome, Produced, Ref, Value, Wanted};
 
+use crate::cause::Undefined;
 use crate::cell_result::CellResult;
 use crate::failure::InstanceFailure;
 
@@ -35,6 +37,7 @@ use crate::failure::InstanceFailure;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Answered {
     Value(reify_ir::Value),
+    Undefined(Undefined),
     Absent,
     Failed,
     NotACell,
@@ -64,7 +67,10 @@ pub(crate) async fn read_cells(cx: &Cx, at: &[Ref]) -> Vec<Answered> {
         .await
         .into_iter()
         .map(|outcome| match outcome {
-            Outcome::Value(cell) => Answered::Value(cell.value.clone()),
+            Outcome::Value(cell) => match &cell.undefined {
+                Some(undefined) => Answered::Undefined(undefined.clone()),
+                None => Answered::Value(cell.value.clone()),
+            },
             Outcome::Absent => Answered::Absent,
             Outcome::Failure(Failure::WrongType { .. }) => Answered::NotACell,
             Outcome::Failure(_) => Answered::Failed,

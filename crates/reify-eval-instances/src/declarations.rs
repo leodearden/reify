@@ -7,7 +7,8 @@
 //! also holds the arguments its declarer wrote, and binds that declarer as
 //! its writer. A cell binds its unit and the instance its unit's names are
 //! read through, or, with no unit, the root marker passed from its
-//! instance.
+//! instance. A constraint binds its unit and its own instance, as a cell
+//! of its own unit does.
 
 use reify_core::DefinitionName;
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref};
@@ -35,7 +36,7 @@ pub(crate) const INSTANCE: &str = "instance";
 /// The instance that wrote a sub's arguments, which a unit's `self` names
 /// in braces.
 pub(crate) const WRITER: &str = "writer";
-/// The unit of source a cell evaluates.
+/// The unit of source a cell or a constraint evaluates.
 pub(crate) const UNIT: &str = "unit";
 /// The definition an instance is of.
 pub(crate) const DEFINITION: &str = "definition";
@@ -101,9 +102,7 @@ pub(crate) fn cell(source: &CellSource) -> Declaration {
     let own_instance = Binding::Declarer(Vec::new());
     let writer = Binding::Passed(Ref::binding(WRITER));
     match source {
-        CellSource::Own { unit } => declaration
-            .bind(UNIT, Binding::Input(unit.clone()))
-            .bind(INSTANCE, own_instance),
+        CellSource::Own { unit } => own_unit(declaration, unit),
         CellSource::Call { unit } => declaration
             .bind(UNIT, Binding::Input(unit.clone()))
             .bind(INSTANCE, writer),
@@ -113,6 +112,18 @@ pub(crate) fn cell(source: &CellSource) -> Declaration {
             .bind(WRITER, writer),
         CellSource::Nothing => declaration.bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT))),
     }
+}
+
+/// A constraint of the instance that declares it, evaluating `unit`.
+pub(crate) fn constraint(unit: &InputKey) -> Declaration {
+    own_unit(Declaration::new(kind_ids::CONSTRAINT), unit)
+}
+
+/// `declaration` evaluating `unit`, its names read at its declarer.
+fn own_unit(declaration: Declaration, unit: &InputKey) -> Declaration {
+    declaration
+        .bind(UNIT, Binding::Input(unit.clone()))
+        .bind(INSTANCE, Binding::Declarer(Vec::new()))
 }
 
 /// What a sub instantiates: its definition, and the arguments its declarer

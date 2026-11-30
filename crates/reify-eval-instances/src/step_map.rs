@@ -3,7 +3,8 @@
 //!
 //! The spaces: a member by its name in space `member`; an instance's fixed
 //! children by their word in space `fixed`; a definition's member table
-//! below `defs` in space `definition`, keyed by the definition's path text.
+//! below `defs` in space `definition`, keyed by the definition's path text;
+//! an instance's constraint by its position `k` in space `constraint`.
 //! So a typed `/defs[Name]` is two core steps, `fixed:defs` then
 //! `definition:Name`. A kind reads a core step back to a typed name here,
 //! never by matching its text.
@@ -20,6 +21,7 @@ use reify_eval_core::{Root, Space, Step, StepKey};
 const MEMBER: Space = Space::Named("member");
 const FIXED: Space = Space::Named("fixed");
 const DEFINITION: Space = Space::Named("definition");
+const CONSTRAINT: Space = Space::Named("constraint");
 
 /// The fixed child holding the definition table, by the word a typed path
 /// prints for it.
@@ -68,6 +70,20 @@ pub(crate) fn definition_text(definition: &DefinitionName) -> String {
     InstancePath::new(definition.clone()).to_string()
 }
 
+/// The constraint at position `k` among an instance's constraints.
+pub(crate) fn constraint(k: u64) -> Step {
+    Step::new(CONSTRAINT, StepKey::Index(k))
+}
+
+/// The position of the constraint `step` is the step of; none for a step
+/// of another space.
+pub(crate) fn constraint_index(step: &Step) -> Option<u64> {
+    match (step.space(), step.key()) {
+        (CONSTRAINT, StepKey::Index(k)) => Some(*k),
+        _ => None,
+    }
+}
+
 /// The core root of the instance of `definition`.
 pub(crate) fn root(definition: &DefinitionName) -> Root {
     Root::named(definition_text(definition))
@@ -79,10 +95,10 @@ pub(crate) fn core_steps(step: &PathStep) -> Option<Vec<Step>> {
     match step {
         PathStep::Member(name) => Some(vec![member(name)]),
         PathStep::Defs(d) => Some(vec![defs(), definition(d)]),
+        PathStep::Constraint(k) => Some(vec![constraint(*k)]),
         PathStep::Element(_)
         | PathStep::Summary
         | PathStep::AsValue
-        | PathStep::Constraint(_)
         | PathStep::Braces
         | PathStep::Purpose(_)
         | PathStep::Arguments
@@ -102,7 +118,10 @@ pub(crate) fn core_steps(step: &PathStep) -> Option<Vec<Step>> {
 mod tests {
     use reify_core::{DefinitionName, InstancePath, ModuleName, PathName, PathStep};
 
-    use super::{core_steps, definition, definition_name, defs, member, member_name, root};
+    use super::{
+        constraint, constraint_index, core_steps, definition, definition_name, defs, member,
+        member_name, root,
+    };
 
     fn name(text: &str) -> PathName {
         PathName::new(text).expect("a test name is an identifier")
@@ -130,6 +149,8 @@ mod tests {
         vec![in_entry("Plate"), qualified()]
     }
 
+    const POSITIONS: [u64; 3] = [0, 1, 7];
+
     #[test]
     fn a_member_step_reads_back_as_its_name() {
         for n in member_names() {
@@ -145,15 +166,29 @@ mod tests {
     }
 
     #[test]
+    fn a_constraint_step_reads_back_as_its_position() {
+        for k in POSITIONS {
+            assert_eq!(constraint_index(&constraint(k)), Some(k));
+        }
+    }
+
+    #[test]
     fn the_spaces_are_disjoint() {
         for n in member_names() {
             assert_eq!(definition_name(&member(&n)), None, "{n:?}");
+            assert_eq!(constraint_index(&member(&n)), None, "{n:?}");
         }
         for d in definitions() {
             assert_eq!(member_name(&definition(&d)), None, "{d:?}");
+            assert_eq!(constraint_index(&definition(&d)), None, "{d:?}");
+        }
+        for k in POSITIONS {
+            assert_eq!(member_name(&constraint(k)), None, "{k}");
+            assert_eq!(definition_name(&constraint(k)), None, "{k}");
         }
         assert_eq!(member_name(&defs()), None);
         assert_eq!(definition_name(&defs()), None);
+        assert_eq!(constraint_index(&defs()), None);
     }
 
     #[test]
@@ -168,6 +203,12 @@ mod tests {
             assert_eq!(
                 core_steps(&PathStep::Defs(d.clone())),
                 Some(vec![defs(), definition(&d)])
+            );
+        }
+        for k in POSITIONS {
+            assert_eq!(
+                core_steps(&PathStep::Constraint(k)),
+                Some(vec![constraint(k)])
             );
         }
     }

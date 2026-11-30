@@ -2,8 +2,10 @@
 //! are built under: docs/prds/instances-on-the-core.md section 5.1.
 
 mod adapter;
+mod cause;
 mod cell;
 mod cell_result;
+mod constraint;
 mod content;
 mod core_seam;
 mod declarations;
@@ -19,8 +21,12 @@ mod step_map;
 mod test_support;
 mod unit_key;
 mod unsupplied;
+mod verdict;
 mod written_arguments;
 
+pub use cause::Class;
 pub use failure::{InstanceFailure, Unbuilt};
-pub use host::{AnswerFailure, BodyRuns, DemandError, Host, HostAnswer, Loaded, Settings};
+pub use host::{
+    AnswerFailure, BodyRuns, DemandError, Host, HostAnswer, Loaded, Settings, VerdictAnswer,
+};
 pub use member_kinds::MemberKinds;

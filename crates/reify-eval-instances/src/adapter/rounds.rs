@@ -1,29 +1,38 @@
-//! A cell's unit evaluated in rounds (PRD 5.5), as a pure state machine:
-//! `next` runs a round over the answers so far and gives the reads still
-//! missing as one need, or the end; `answer` takes the need's answers in
-//! need order. The cell kind answers each need with one batched read.
+//! A unit evaluated in rounds (PRD 5.5), as a pure state machine: `next`
+//! runs a round over the answers so far and gives the reads still missing
+//! as one need, or the end; `answer` takes the need's answers in need
+//! order. `drive` answers each need with one batched read.
 //!
 //! A round asks for every cell its walk reaches, every operand and every
 //! element of a quantifier included, but no arm of an `if` or a `match`
-//! its condition does not take (rule A). A failed answer blocks the cell at
+//! its condition does not take (rule A). A failed answer blocks the unit at
 //! the first failed read in need order. Each round has a fresh sink of
-//! runtime diagnostics, and only the last round's are kept. Nothing else is
-//! attached to the evaluation: no functions, no determinacy map, no
-//! undef-cause sink, no selector hook and no compute dispatch.
+//! runtime diagnostics and a fresh sink of the evaluator's undef causes,
+//! and only the last round's are kept. Nothing else is attached to the
+//! evaluation: no functions, no determinacy map, no selector hook and no
+//! compute dispatch.
+//!
+//! The rounds end in an `Evaluation`: the value, its diagnostics, the refs
+//! read, in need order and each once, and, where the value is undefined,
+//! why. The first match of this order decides why: the whole unit is the
+//! literal `undef`; the last round's undef-cause sink holds an operation
+//! that had no value with every input defined; some read was undefined,
+//! each of its class (a read of nothing there, or of a bare undefined
+//! value, is other); otherwise an operation had no value.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use reify_core::ValueCellId;
+use reify_core::{Diagnostic, ValueCellId};
 use reify_eval_core::Ref;
 use reify_eval_source::Unit;
 use reify_expr::{EvalContext, Evaluated, eval_expr_or_pending};
-use reify_ir::{CompiledExpr, Value, ValueMap};
+use reify_ir::{CompiledExpr, CompiledExprKind, Value, ValueMap};
 
 use super::reader::Reader;
 use super::state_tests::{DeterminedReads, rewritten};
 use super::unbuilt::census;
-use crate::cell_result::CellResult;
+use crate::cause::{Class, Undefined};
 use crate::core_seam::Answered;
 use crate::failure::Unbuilt;
 
@@ -32,6 +41,10 @@ pub(crate) struct Rounds<'u> {
     tree: CompiledExpr,
     determined: DeterminedReads,
     answers: HashMap<ValueCellId, Value>,
+    /// Each ref answered, in need order, once.
+    read: Vec<Ref>,
+    /// Each ref answered undefined, with its class.
+    undefined_reads: Vec<(Ref, Class)>,
     need: Vec<Needed>,
     ended: Option<Next>,
 }
@@ -42,15 +55,27 @@ struct Needed {
     references: Vec<ValueCellId>,
 }
 
-/// What a cell's rounds ask next, or how they end.
+/// What a unit's rounds ask next, or how they end.
 #[derive(Debug, Clone)]
 pub(crate) enum Next {
     /// The reads still missing, in first-asked order, each once.
     Need(Vec<Ref>),
-    Finished(CellResult),
+    Finished(Evaluation),
     Blocked(Ref),
     /// The unit asks something no kind evaluates yet.
     Unsupplied(Unbuilt),
+}
+
+/// What a unit evaluated to; each kind decides what its result is.
+#[derive(Debug, Clone)]
+pub(crate) struct Evaluation {
+    pub(crate) value: Value,
+    /// The last round's runtime diagnostics.
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    /// Why the value is undefined; present exactly when it is.
+    pub(crate) undefined: Option<Undefined>,
+    /// Each ref the unit read, in need order, once.
+    pub(crate) read: Vec<Ref>,
 }
 
 impl<'u> Rounds<'u> {
@@ -61,6 +86,8 @@ impl<'u> Rounds<'u> {
             tree,
             determined,
             answers: HashMap::new(),
+            read: Vec::new(),
+            undefined_reads: Vec::new(),
             need: Vec::new(),
             ended: census(&unit.tree).map(Next::Unsupplied),
         }
@@ -75,8 +102,11 @@ impl<'u> Rounds<'u> {
             return ended.clone();
         }
         let sink = RefCell::new(Vec::new());
+        let causes = RefCell::new(Vec::new());
         let values = ValueMap::new();
-        let context = EvalContext::new(&values, &[]).with_runtime_diagnostics(&sink);
+        let context = EvalContext::new(&values, &[])
+            .with_runtime_diagnostics(&sink)
+            .with_undef_cause_sink(&causes);
         let reader = Reader::new(&self.unit.references, &self.determined, &self.answers);
         let evaluated = eval_expr_or_pending(&self.tree, &context, &reader);
         let asked = reader.asked();
@@ -84,7 +114,17 @@ impl<'u> Rounds<'u> {
             return Next::Unsupplied(unbuilt);
         }
         match evaluated {
-            Evaluated::Value(value) => Next::Finished(CellResult::new(value, &sink.into_inner())),
+            Evaluated::Value(value) => {
+                let undefined = value
+                    .is_undef()
+                    .then(|| self.undefined(!causes.into_inner().is_empty()));
+                Next::Finished(Evaluation {
+                    value,
+                    diagnostics: sink.into_inner(),
+                    undefined,
+                    read: self.read.clone(),
+                })
+            }
             Evaluated::Pending => {
                 assert!(
                     !asked.missing.is_empty(),
@@ -97,6 +137,19 @@ impl<'u> Rounds<'u> {
         }
     }
 
+    /// Why the finished value is undefined, by the module's order;
+    /// `operation_failed` where the last round's undef-cause sink holds an
+    /// operation that had no value.
+    fn undefined(&self, operation_failed: bool) -> Undefined {
+        if matches!(self.unit.tree.kind, CompiledExprKind::Literal(Value::Undef)) {
+            return Undefined::literal();
+        }
+        if operation_failed {
+            return Undefined::operation();
+        }
+        Undefined::read(self.undefined_reads.clone()).unwrap_or_else(Undefined::operation)
+    }
+
     /// Takes the answers to the last need, in need order. The first answer
     /// that is no value ends the rounds.
     pub(crate) fn answer(&mut self, answers: Vec<Answered>) {
@@ -106,9 +159,14 @@ impl<'u> Rounds<'u> {
             "a need is answered read for read"
         );
         for (needed, answered) in std::mem::take(&mut self.need).into_iter().zip(answers) {
-            let value = match answered {
-                Answered::Value(value) => value,
-                Answered::Absent => Value::Undef,
+            if !self.read.contains(&needed.at) {
+                self.read.push(needed.at.clone());
+            }
+            let (value, undefined) = match answered {
+                Answered::Value(Value::Undef) => (Value::Undef, Some(Class::Other)),
+                Answered::Value(value) => (value, None),
+                Answered::Undefined(undefined) => (Value::Undef, Some(undefined.class())),
+                Answered::Absent => (Value::Undef, Some(Class::Other)),
                 Answered::Failed => {
                     self.ended.get_or_insert(Next::Blocked(needed.at));
                     continue;
@@ -119,6 +177,11 @@ impl<'u> Rounds<'u> {
                     continue;
                 }
             };
+            if let Some(class) = undefined
+                && !self.undefined_reads.iter().any(|(at, _)| *at == needed.at)
+            {
+                self.undefined_reads.push((needed.at.clone(), class));
+            }
             for reference in needed.references {
                 self.answers.insert(reference, value.clone());
             }
