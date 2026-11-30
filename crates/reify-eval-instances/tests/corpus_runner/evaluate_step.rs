@@ -282,12 +282,16 @@ verdict = "satisfied"
 
 const SUMMARISED: &str = "structure def P { param t : Length = 1mm  constraint t > 2mm }\n\
                           structure def S { let x = y * 2.0  let y = x * 2.0  \
-                          sub p : P { t = 1mm }  constraint 1mm > 2mm }\n";
+                          sub p : P { t = 1mm }  let z = 0.0  sub q = P(t: 1mm / z)  \
+                          constraint 1mm > 2mm }\n";
 
 /// `SUMMARISED` as it is answered: a root has no arguments and `p`'s one
-/// argument is defined, so both verdicts on arguments are satisfied; S's
-/// constraint and p's are violated, and the ring `x`, `y` failed, which
-/// counts though no verdict reads it (D13 item 1).
+/// argument is defined, so those verdicts on arguments are satisfied; `q`'s
+/// argument divides by zero, an undefined value that is not the literal
+/// `undef`, so its verdict on arguments is undetermined of class other (D13
+/// item 3), as is its constraint, which reads it. S's constraint and p's
+/// are violated, and the ring `x`, `y` failed, which counts though no
+/// verdict reads it (D13 item 1).
 const EXPECTS_SUMMARY_AS_ANSWERED: &str = r#"tests = "seeded"
 rule = "seeded"
 provenance = "PRD 12.1 rule 10"
@@ -303,8 +307,12 @@ path = "S.p/arguments"
 verdict = "satisfied"
 
 [[expect]]
+path = "S.q/arguments"
+undetermined_because = "other"
+
+[[expect]]
 path = "S/summary"
-summary = { violated = 2, undetermined = 0, failed = 2 }
+summary = { violated = 2, undetermined = 2, failed = 2 }
 "#;
 
 const EXPECTS_SUMMARY_OF_NOTHING: &str = r#"tests = "seeded"

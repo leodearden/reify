@@ -480,12 +480,15 @@ fn scenario_h4() {
          structure def Asm { sub p : Plate { t = undef } }\n",
         "Asm",
         &MemberKinds::built(),
-        &["Asm.p/constraint[0]"],
+        &["Asm.p/constraint[0]", "Asm.p/arguments"],
     );
     assert_eq!(
         literal_undef,
-        [undetermined(Class::Partial)],
-        "an argument that is the literal `undef`"
+        [
+            undetermined(Class::Partial),
+            HostAnswer::Verdict(VerdictAnswer::Satisfied)
+        ],
+        "an argument that is the literal `undef`, which the verdict on arguments does not count"
     );
 
     let division_by_zero = answers(
