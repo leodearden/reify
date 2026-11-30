@@ -1120,13 +1120,7 @@
             name,
             "rotate",
             args,
-            &OpEnv {
-                values: &values,
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
         (result, diagnostics)
@@ -1172,13 +1166,7 @@
             "angle",
             "rotate",
             &args,
-            &OpEnv {
-                values: &values,
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert_eq!(
@@ -3254,13 +3242,7 @@
             &TransformKind::AffineApply,
             target_id,
             &args,
-            &OpEnv {
-                values: &values,
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -3292,13 +3274,7 @@
             &TransformKind::AffineApply,
             GeometryHandleId(7),
             &args,
-            &OpEnv {
-                values: &values,
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -3326,13 +3302,7 @@
             &TransformKind::AffineApply,
             GeometryHandleId(7),
             &args,
-            &OpEnv {
-                values: &values,
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -3361,13 +3331,7 @@
             &TransformKind::AffineApply,
             GeometryHandleId(7),
             &args,
-            &OpEnv {
-                values: &values,
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -12192,13 +12156,7 @@
             "width",
             reify_compiler::PrimitiveKind::Box,
             &args,
-            &OpEnv {
-                values: &values,
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -12227,13 +12185,7 @@
             "width",
             reify_compiler::PrimitiveKind::Box,
             &args,
-            &OpEnv {
-                values: &values,
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -12262,13 +12214,7 @@
             "width",
             reify_compiler::PrimitiveKind::Box,
             &args,
-            &OpEnv {
-                values: &values,
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -23418,13 +23364,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             None,
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -23503,13 +23443,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -23551,13 +23485,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -23616,13 +23544,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -23685,13 +23607,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23732,13 +23648,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23783,13 +23693,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23833,13 +23737,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23876,13 +23774,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23926,13 +23818,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &OpEnv {
-                values: &ValueMap::new(),
-                functions: &[],
-                meta_map: &HashMap::new(),
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -26817,13 +26703,7 @@
         let result = super::try_eval_geometry_query(
             &expr,
             &named_steps,
-            &OpEnv {
-                values: &values,
-                functions: &functions,
-                meta_map: &meta_map,
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &functions, &meta_map),
             &kernel,
             &mut diagnostics,
         );
@@ -26874,13 +26754,7 @@
         let result = super::try_eval_geometry_query(
             &expr,
             &named_steps,
-            &OpEnv {
-                values: &values,
-                functions: &functions,
-                meta_map: &meta_map,
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(&values, &functions, &meta_map),
             &kernel,
             &mut diagnostics,
         );

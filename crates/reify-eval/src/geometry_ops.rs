@@ -1813,13 +1813,7 @@ pub(crate) fn compile_geometry_op(
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
-    let env = OpEnv {
-        values,
-        functions,
-        meta_map,
-        realized: None,
-        undef_causes: None,
-    };
+    let env = OpEnv::new(values, functions, meta_map);
     compile_geometry_op_in(op, &env, step_handles, named_steps, diagnostics)
 }
 

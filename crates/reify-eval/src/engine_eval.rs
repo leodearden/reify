@@ -4973,14 +4973,10 @@ pub(crate) fn revise_awaiting_realization_causes(
             continue;
         };
         let sink = RefCell::new(Vec::new());
-        let _ = crate::op_env::OpEnv {
-            values,
-            functions,
-            meta_map,
-            realized: Some(world),
-            undef_causes: Some(&sink),
-        }
-        .eval(expr);
+        let _ = crate::op_env::OpEnv::new(values, functions, meta_map)
+            .with_realized(world)
+            .with_undef_causes(&sink)
+            .eval(expr);
         match first_eval_time_cause(&sink.borrow(), decl.span) {
             Some(cause) => causes.insert(decl.id.clone(), cause),
             None => causes.remove(&decl.id),

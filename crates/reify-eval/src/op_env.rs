@@ -19,13 +19,44 @@ pub(crate) struct OpEnv<'a> {
     pub values: &'a ValueMap,
     pub functions: &'a [CompiledFunction],
     pub meta_map: &'a MetaMap,
-    pub realized: Option<&'a dyn reify_expr::RealizedQueries>,
+    realized: Option<&'a dyn reify_expr::RealizedQueries>,
     /// Where the evaluation records why a value is Undef, for a caller that
     /// reports it.
-    pub undef_causes: Option<&'a RefCell<Vec<UndefCause>>>,
+    undef_causes: Option<&'a RefCell<Vec<UndefCause>>>,
 }
 
-impl OpEnv<'_> {
+impl<'a> OpEnv<'a> {
+    /// An environment with no realized world and no undef-cause sink.
+    pub(crate) fn new(
+        values: &'a ValueMap,
+        functions: &'a [CompiledFunction],
+        meta_map: &'a MetaMap,
+    ) -> Self {
+        Self {
+            values,
+            functions,
+            meta_map,
+            realized: None,
+            undef_causes: None,
+        }
+    }
+
+    /// This environment with `world` answering realized-world questions.
+    pub(crate) fn with_realized(self, world: &'a dyn reify_expr::RealizedQueries) -> Self {
+        Self {
+            realized: Some(world),
+            ..self
+        }
+    }
+
+    /// This environment recording why a value is Undef into `sink`.
+    pub(crate) fn with_undef_causes(self, sink: &'a RefCell<Vec<UndefCause>>) -> Self {
+        Self {
+            undef_causes: Some(sink),
+            ..self
+        }
+    }
+
     /// Evaluate `expr` with the engine's standard context, so meta access and
     /// the kernel-free symbolic selector ctors resolve at any depth, plus the
     /// realized world and the undef-cause sink when attached.
@@ -54,13 +85,7 @@ mod tests {
         functions: &[CompiledFunction],
         meta_map: &MetaMap,
     ) -> (Value, Value) {
-        let env = OpEnv {
-            values,
-            functions,
-            meta_map,
-            realized: None,
-            undef_causes: None,
-        };
+        let env = OpEnv::new(values, functions, meta_map);
         let reference = reify_expr::eval_expr(
             expr,
             &crate::eval_ctx_with_meta(values, functions, meta_map),
@@ -187,16 +212,10 @@ structure W {
             answer: Value::Bool(true),
         };
         let meta_map = HashMap::new();
-        let env = |realized| OpEnv {
-            values: &values,
-            functions: &module.functions,
-            meta_map: &meta_map,
-            realized,
-            undef_causes: None,
-        };
+        let env = OpEnv::new(&values, &module.functions, &meta_map);
 
-        assert_eq!(env(Some(&world)).eval(&expr), Value::Bool(true));
-        assert!(env(None).eval(&expr).is_undef());
+        assert_eq!(env.with_realized(&world).eval(&expr), Value::Bool(true));
+        assert!(env.eval(&expr).is_undef());
     }
 
     #[test]
@@ -218,13 +237,8 @@ structure W {
         );
         let expr = cell_default(&module, "W", "a");
         let causes = RefCell::new(Vec::new());
-        let env = OpEnv {
-            values: &values,
-            functions: &module.functions,
-            meta_map: &HashMap::new(),
-            realized: None,
-            undef_causes: Some(&causes),
-        };
+        let meta_map = HashMap::new();
+        let env = OpEnv::new(&values, &module.functions, &meta_map).with_undef_causes(&causes);
 
         assert!(env.eval(&expr).is_undef());
         assert_eq!(*causes.borrow(), [UndefCause::AwaitingRealization]);

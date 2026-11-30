@@ -1035,13 +1035,7 @@ fn realize_overridden_instance_into(
             let undef_causes = RefCell::new(Vec::new());
             let geom_op = match compile_geometry_op_in(
                 op,
-                &OpEnv {
-                    values: values_override,
-                    functions,
-                    meta_map,
-                    realized: None,
-                    undef_causes: Some(&undef_causes),
-                },
+                &OpEnv::new(values_override, functions, meta_map).with_undef_causes(&undef_causes),
                 &per_instance_step_handles,
                 &child_named_steps,
                 diagnostics,
@@ -1327,13 +1321,7 @@ pub(crate) fn realize_sub_override_handles(
             let undef_causes = RefCell::new(Vec::new());
             let geom_op = match compile_geometry_op_in(
                 op,
-                &OpEnv {
-                    values: &values_override,
-                    functions,
-                    meta_map,
-                    realized: None,
-                    undef_causes: Some(&undef_causes),
-                },
+                &OpEnv::new(&values_override, functions, meta_map).with_undef_causes(&undef_causes),
                 &per_instance_step_handles,
                 &child_named_steps,
                 diagnostics,
@@ -6241,13 +6229,7 @@ impl Engine {
                 terminal_handles,
                 geometry_kernels,
                 name,
-                &OpEnv {
-                    values,
-                    functions,
-                    meta_map,
-                    realized: None,
-                    undef_causes: None,
-                },
+                &OpEnv::new(values, functions, meta_map),
                 &skip,
                 pre_filter,
                 &mut export_bodies,
@@ -6272,13 +6254,7 @@ impl Engine {
                 terminal_handles,
                 geometry_kernels,
                 name,
-                &OpEnv {
-                    values,
-                    functions,
-                    meta_map,
-                    realized: None,
-                    undef_causes: None,
-                },
+                &OpEnv::new(values, functions, meta_map),
                 &skip,
                 pre_filter,
                 &mut export_bodies,
@@ -7326,13 +7302,7 @@ impl Engine {
                 geometry_kernels,
                 default_kernel_name,
                 tessellation_budgets,
-                &OpEnv {
-                    values,
-                    functions,
-                    meta_map,
-                    realized: None,
-                    undef_causes: None,
-                },
+                &OpEnv::new(values, functions, meta_map),
                 &mut meshes,
                 diagnostics,
                 capture_repr_tol,
@@ -7367,13 +7337,7 @@ impl Engine {
                 geometry_kernels,
                 default_kernel_name,
                 tessellation_budgets,
-                &OpEnv {
-                    values,
-                    functions,
-                    meta_map,
-                    realized: None,
-                    undef_causes: None,
-                },
+                &OpEnv::new(values, functions, meta_map),
                 &mut meshes,
                 diagnostics,
                 capture_repr_tol,
@@ -7977,16 +7941,12 @@ impl Engine {
                         walk,
                     )
                 });
+                let env = OpEnv::new(values, functions, meta_map);
                 let compiled = compile_geometry_op_in(
                     op,
-                    &OpEnv {
-                        values,
-                        functions,
-                        meta_map,
-                        realized: world
-                            .as_ref()
-                            .map(|world| world as &dyn reify_expr::RealizedQueries),
-                        undef_causes: None,
+                    &match &world {
+                        Some(world) => env.with_realized(world),
+                        None => env,
                     },
                     &realization_step_ids,
                     named_steps,
@@ -11514,14 +11474,9 @@ impl Engine {
             && !default_expr.contains_cross_sub_geometry_ref()
         {
             let world = RealizedWorld::new(&mut *kernel, swept_kinds, table, realized_reprs, walk);
-            let value = OpEnv {
-                values,
-                functions,
-                meta_map,
-                realized: Some(&world),
-                undef_causes: None,
-            }
-            .eval(default_expr);
+            let value = OpEnv::new(values, functions, meta_map)
+                .with_realized(&world)
+                .eval(default_expr);
             diagnostics.extend(world.take_diagnostics());
             if crate::realized_world::is_realized_determined(&value) {
                 values.insert(cell.id.clone(), value);
@@ -11533,13 +11488,7 @@ impl Engine {
         if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
             default_expr,
             named_steps,
-            &OpEnv {
-                values,
-                functions,
-                meta_map,
-                realized: None,
-                undef_causes: None,
-            },
+            &OpEnv::new(values, functions, meta_map),
             &*kernel,
             diagnostics,
         ) {
@@ -11640,13 +11589,7 @@ impl Engine {
             if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
                 default_expr,
                 named_steps,
-                &OpEnv {
-                    values,
-                    functions,
-                    meta_map,
-                    realized: None,
-                    undef_causes: None,
-                },
+                &OpEnv::new(values, functions, meta_map),
                 kernel,
                 diagnostics,
             ) {
@@ -12107,13 +12050,7 @@ impl Engine {
             if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
                 &rescoped_expr,
                 named_steps,
-                &OpEnv {
-                    values,
-                    functions,
-                    meta_map,
-                    realized: None,
-                    undef_causes: None,
-                },
+                &OpEnv::new(values, functions, meta_map),
                 kernel,
                 diagnostics,
             ) {
