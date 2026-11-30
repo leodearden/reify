@@ -1378,8 +1378,12 @@ pub(crate) fn prehydrate_inline_curated_selector_args(
         // the eval arm's own "did not resolve to a concrete edge list" Err is
         // the single designer-facing report for that case.
         let mut scratch: Vec<Diagnostic> = Vec::new();
+        let selector_expr = match &expr.kind {
+            reify_ir::CompiledExprKind::ResolveSelector { selector } => selector.as_ref(),
+            _ => expr,
+        };
         if let Some(value @ reify_ir::Value::List(_)) = resolve_selector_to_list(
-            expr,
+            selector_expr,
             named_steps,
             env.values,
             kernel,

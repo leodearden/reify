@@ -4,7 +4,7 @@ use reify_core::identity::RealizationNodeId;
 use reify_core::ty::SelectorKind;
 use reify_core::{Diagnostic, DiagnosticCode, Severity};
 use reify_expr::{RealizedAnswer, RealizedQueries};
-use reify_ir::realized_query::{DatumMember, RealizedQueryKind};
+use reify_ir::realized_query::{DatumMember, RealizedQueryKind, SelectorCoercion};
 use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
 use reify_ir::{
     GeometryHandleId, KernelHandle, KernelId, PersistentMap, QueryCapability, ReprKind,
@@ -414,6 +414,128 @@ fn a_realized_selector_receiver_answers_its_datum() {
         panic!("a realized selector's .axis must resolve; got {answer:?}");
     };
     assert_axis_on_world_z(&axis);
+}
+
+// ── (b) a selector coerced to geometry ──────────────────────────────────────
+
+fn selector_geometry(coercion: SelectorCoercion) -> RealizedQueryKind {
+    RealizedQueryKind::SelectorGeometry(coercion)
+}
+
+/// The kernel handles of a resolved `List<Geometry>`.
+fn kernel_handles(value: &Value) -> Vec<Option<GeometryHandleId>> {
+    let Value::List(elems) = value else {
+        panic!("expected a List, got {value:?}");
+    };
+    elems
+        .iter()
+        .map(|e| match e {
+            Value::GeometryHandle { kernel_handle, .. } => *kernel_handle,
+            other => panic!("expected a sub-handle, got {other:?}"),
+        })
+        .collect()
+}
+
+fn is_selector_failure(answer: &RealizedAnswer) -> bool {
+    matches!(
+        answer,
+        RealizedAnswer::Failed(UndefCause::OpContractFailed {
+            code: DiagnosticCode::EvalUnresolved,
+            ..
+        })
+    )
+}
+
+#[test]
+fn a_realized_selector_resolves_to_its_sub_handles() {
+    let body = GeometryHandleId(1);
+    let mut fixture = Fixture::revolved_cylinder(body);
+    let walk = RealizedWalk::new();
+    let world = fixture.world(&walk);
+
+    let answer = resolve_realized(
+        &selector_geometry(SelectorCoercion::List),
+        &[all_faces_of("Body", Some(body))],
+        &world,
+    );
+
+    let RealizedAnswer::Value(list) = answer else {
+        panic!("a realized selector must resolve; got {answer:?}");
+    };
+    assert_eq!(
+        kernel_handles(&list),
+        vec![
+            Some(GeometryHandleId(10)),
+            Some(GeometryHandleId(11)),
+            Some(GeometryHandleId(12))
+        ]
+    );
+}
+
+#[test]
+fn single_and_index_pick_one_selected_sub_handle() {
+    let body = GeometryHandleId(1);
+    let mut fixture = Fixture::single_cylindrical_face(body, GeometryHandleId(10));
+    let walk = RealizedWalk::new();
+    let world = fixture.world(&walk);
+    let args = [all_faces_of("Body", Some(body))];
+
+    for coercion in [SelectorCoercion::Single, SelectorCoercion::Index(0)] {
+        let answer = resolve_realized(&selector_geometry(coercion), &args, &world);
+        let RealizedAnswer::Value(Value::GeometryHandle { kernel_handle, .. }) = answer else {
+            panic!("{coercion:?} must pick the one face; got {answer:?}");
+        };
+        assert_eq!(kernel_handle, Some(GeometryHandleId(10)), "{coercion:?}");
+    }
+}
+
+/// A selection the coercion cannot take (three faces for `single`, a position
+/// past the end) fails, and the world reports nothing: the value's reader is
+/// the one reporter (D16).
+#[test]
+fn a_coercion_that_does_not_resolve_fails_without_a_report() {
+    let body = GeometryHandleId(1);
+    let mut fixture = Fixture::revolved_cylinder(body);
+    let walk = RealizedWalk::new();
+    let world = fixture.world(&walk);
+    let args = [all_faces_of("Body", Some(body))];
+
+    for coercion in [SelectorCoercion::Single, SelectorCoercion::Index(3)] {
+        let answer = resolve_realized(&selector_geometry(coercion), &args, &world);
+        assert!(is_selector_failure(&answer), "{coercion:?}: {answer:?}");
+    }
+    let reported = world.take_diagnostics();
+    assert!(reported.is_empty(), "{reported:?}");
+}
+
+#[test]
+fn a_selector_over_an_unrealized_target_awaits_realization() {
+    let mut fixture = Fixture::revolved_cylinder(GeometryHandleId(1));
+    let walk = RealizedWalk::new();
+    let world = fixture.world(&walk);
+
+    let answer = resolve_realized(
+        &selector_geometry(SelectorCoercion::List),
+        &[all_faces_of("Body", None)],
+        &world,
+    );
+
+    assert_eq!(answer, RealizedAnswer::AwaitingRealization);
+}
+
+#[test]
+fn a_non_selector_operand_fails() {
+    let mut fixture = Fixture::revolved_cylinder(GeometryHandleId(1));
+    let walk = RealizedWalk::new();
+    let world = fixture.world(&walk);
+
+    let answer = resolve_realized(
+        &selector_geometry(SelectorCoercion::List),
+        &[Value::Int(4)],
+        &world,
+    );
+
+    assert!(is_selector_failure(&answer), "{answer:?}");
 }
 
 // ── (d) is_realized_determined (D7) ─────────────────────────────────────────

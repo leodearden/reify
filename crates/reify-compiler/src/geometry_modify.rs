@@ -31,6 +31,18 @@ pub(crate) fn compile_modify_2arg(
     Some(sub_ops)
 }
 
+/// A curated edge or face selection, as the op reads it: wrapped in
+/// `ResolveSelector` unless its static type is already `List<Geometry>`. The
+/// wrap is value-driven when evaluated, so a value that is not a selector
+/// passes through it unchanged.
+fn curated_selection(arg: CompiledExpr) -> CompiledExpr {
+    if crate::coerce::is_list_geometry(&arg.result_type) {
+        arg
+    } else {
+        CompiledExpr::resolve_selector(arg)
+    }
+}
+
 /// Compile a modify operation into CompiledGeometryOps.
 ///
 /// Takes pre-resolved target GeomRef, expr_span for diagnostics, and pre-accumulated sub_ops.
@@ -183,7 +195,7 @@ pub(crate) fn compile_modify_op(
                     target,
                     args: vec![
                         ("target".to_string(), it.next().unwrap()),
-                        ("faces".to_string(), it.next().unwrap()),
+                        ("faces".to_string(), curated_selection(it.next().unwrap())),
                         ("angle".to_string(), it.next().unwrap()),
                         ("plane".to_string(), it.next().unwrap()),
                     ],
@@ -220,7 +232,10 @@ pub(crate) fn compile_modify_op(
                 args: vec![
                     ("target".to_string(), it.next().unwrap()),
                     ("thickness".to_string(), it.next().unwrap()),
-                    ("open_faces".to_string(), it.next().unwrap()),
+                    (
+                        "open_faces".to_string(),
+                        curated_selection(it.next().unwrap()),
+                    ),
                 ],
             };
             sub_ops.push(op);
@@ -246,7 +261,7 @@ pub(crate) fn compile_modify_op(
                     target,
                     args: vec![
                         ("target".to_string(), it.next().unwrap()),
-                        ("edges".to_string(), it.next().unwrap()),
+                        ("edges".to_string(), curated_selection(it.next().unwrap())),
                         ("distance".to_string(), it.next().unwrap()),
                     ],
                 };
@@ -284,7 +299,7 @@ pub(crate) fn compile_modify_op(
                 target,
                 args: vec![
                     ("target".to_string(), it.next().unwrap()),
-                    ("edges".to_string(), it.next().unwrap()),
+                    ("edges".to_string(), curated_selection(it.next().unwrap())),
                     ("d1".to_string(), it.next().unwrap()),
                     ("d2".to_string(), it.next().unwrap()),
                 ],
@@ -312,7 +327,7 @@ pub(crate) fn compile_modify_op(
                     target,
                     args: vec![
                         ("target".to_string(), it.next().unwrap()),
-                        ("edges".to_string(), it.next().unwrap()),
+                        ("edges".to_string(), curated_selection(it.next().unwrap())),
                         ("radius".to_string(), it.next().unwrap()),
                     ],
                 };

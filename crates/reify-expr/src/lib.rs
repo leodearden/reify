@@ -56,7 +56,7 @@ use reify_ast::QuantifierKind;
 use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, FIELD_ENTITY_PREFIX, Rational, SourceSpan, Type, ValueCellId};
 use reify_core::overload::{slot_matches_head_tier, slot_matches_wildcard_tier};
 use reify_core::scalar_tolerance::scalars_equal;
-use reify_ir::realized_query::{DatumMember, RealizedQueryKind};
+use reify_ir::realized_query::{DatumMember, RealizedQueryKind, SelectorCoercion};
 use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, CompiledPattern, CtorGeometryLet, DeterminacyPredicateKind, DeterminacyState, FieldSourceKind, InterpolationKind, PersistentMap, SampledField, SampledGridKind, SelectorKind, StructureInstanceData, StructureTypeId, UnOp, UndefCause, Value, ValueMap, quaternion_is_finite};
 
 use ctor_member_order::{CtorMember, ctor_member_order};
@@ -477,6 +477,9 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             // Strict Undef propagation: if any arg is Undef, short-circuit
             if evaluated_args.iter().any(|v| v.is_undef()) {
                 return Value::Undef;
+            }
+            if let Some(element) = probe_single_of_selector(&function.name, &evaluated_args, ctx) {
+                return element;
             }
             // Field operations: sample, gradient, divergence, curl
             // These need access to the eval context for lambda application,
@@ -1255,13 +1258,7 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             payload,
         } => eval_variant_ctor(type_name, variant, payload, ctx),
 
-        // task 4118 (γ): Selector→List<Geometry> coercion node. In the
-        // registry-free evaluator this is a PASSTHROUGH — evaluate the inner
-        // selector (yielding a `Value::Selector`) and return it unchanged.
-        // Resolving the selector into a concrete `Value::List` of geometry
-        // handles requires a `GeometryKernel`, so the real coercion happens in
-        // the kernel-bearing post-process (reify-eval), not here.
-        CompiledExprKind::ResolveSelector { selector } => eval_expr(selector, ctx),
+        CompiledExprKind::ResolveSelector { selector } => eval_resolve_selector(selector, ctx),
     }
 }
 
@@ -1560,6 +1557,62 @@ fn ask_realized_world(kind: &RealizedQueryKind, args: &[Value], ctx: &EvalContex
     Value::Undef
 }
 
+/// `ResolveSelector`: the geometry the inner selector selects, as the attached
+/// realized world answers it. The node is value-driven: any value other than a
+/// `Value::Selector` (a list already, say) passes through unchanged, as does
+/// the selector itself when there is no world, the world awaits realization,
+/// or a read made while evaluating it was pending.
+///
+/// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
+#[inline(never)]
+fn eval_resolve_selector(selector: &CompiledExpr, ctx: &EvalContext) -> Value {
+    let mark = ctx.pending_mark();
+    let value = eval_expr(selector, ctx);
+    if !matches!(value, Value::Selector(_)) || ctx.pending_since(mark) {
+        return value;
+    }
+    coerce_selector_in_world(SelectorCoercion::List, &value, ctx).unwrap_or(value)
+}
+
+/// `single(selector)`: the selector's one element, as the attached realized
+/// world answers it. `None` leaves the call to the builtin: for any other call
+/// or argument, with no world, and while the world awaits realization. The
+/// caller has already declined every call with a pending argument.
+///
+/// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
+#[inline(never)]
+fn probe_single_of_selector(name: &str, args: &[Value], ctx: &EvalContext) -> Option<Value> {
+    match args {
+        [selector @ Value::Selector(_)] if name == "single" => {
+            coerce_selector_in_world(SelectorCoercion::Single, selector, ctx)
+        }
+        _ => None,
+    }
+}
+
+/// The attached realized world's answer to coercing `selector`. `None` keeps
+/// the value the evaluator has without a world: when none is attached, and
+/// while the world awaits realization. A failed answer is `Undef`, its cause
+/// pushed into the undef-cause sink.
+fn coerce_selector_in_world(
+    coercion: SelectorCoercion,
+    selector: &Value,
+    ctx: &EvalContext,
+) -> Option<Value> {
+    let world = ctx.realized?;
+    let kind = RealizedQueryKind::SelectorGeometry(coercion);
+    match world.resolve(&kind, std::slice::from_ref(selector)) {
+        RealizedAnswer::Value(value) => Some(value),
+        RealizedAnswer::AwaitingRealization => None,
+        RealizedAnswer::Failed(cause) => {
+            if let Some(sink) = ctx.undef_causes {
+                sink.borrow_mut().push(cause);
+            }
+            Some(Value::Undef)
+        }
+    }
+}
+
 /// Evaluate `CompiledExprKind::IndexAccess`. Extracted from `eval_expr`'s
 /// match arm and marked `#[inline(never)]` for the same reason
 /// `eval_structure_instance_ctor` is hoisted out: the local `Value` slots
@@ -1572,12 +1625,22 @@ fn ask_realized_world(kind: &RealizedQueryKind, args: &[Value], ctx: &EvalContex
 /// frame the guard relies on. The `Value::StructureInstance` arm here is the
 /// SIR-α (task 3540) field-projection path; lowering site is
 /// `CompiledExpr::index_access` in `reify-compiler/src/expr.rs`.
+///
+/// An index into a `Value::Selector` asks the realized world for that element.
 #[inline(never)]
 fn eval_index_access(object: &CompiledExpr, index: &CompiledExpr, ctx: &EvalContext) -> Value {
+    let mark = ctx.pending_mark();
     let obj = eval_expr(object, ctx);
     let idx = eval_expr(index, ctx);
     if obj.is_undef() || idx.is_undef() {
         return Value::Undef;
+    }
+    if let (Value::Selector(_), Value::Int(i)) = (&obj, &idx)
+        && let Ok(i) = usize::try_from(*i)
+        && !ctx.pending_since(mark)
+        && let Some(element) = coerce_selector_in_world(SelectorCoercion::Index(i), &obj, ctx)
+    {
+        return element;
     }
     match (&obj, &idx) {
         (Value::List(items), Value::Int(i)) => {

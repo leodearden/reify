@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use reify_core::identity::RealizationNodeId;
 use reify_core::{ContentHash, Diagnostic, DiagnosticCode, SourceSpan};
 use reify_expr::{RealizedAnswer, RealizedQueries};
-use reify_ir::realized_query::{DatumMember, RealizedQueryKind};
+use reify_ir::realized_query::{DatumMember, RealizedQueryKind, SelectorCoercion};
 use reify_ir::value::{GeometryHandleRef, SelectorNode};
 use reify_ir::{
     GeometryHandleId, GeometryKernel, KernelHandle, ReprKind, TopologyAttributeTable, UndefCause,
@@ -218,11 +218,8 @@ impl RealizedWalk {
 pub(crate) struct RealizedWorld<'w> {
     kernel: RefCell<&'w mut dyn GeometryKernel>,
     swept_kinds: &'w SweptKindTable,
-    // The selector-coercion kind's tables; no datum question reads them.
-    #[allow(dead_code)]
     topology_attributes: &'w TopologyAttributeTable,
     /// The realized representations as of the template's start.
-    #[allow(dead_code)]
     realized_reprs: &'w HashMap<RealizationNodeId, ReprKind>,
     walk: &'w RealizedWalk,
     diagnostics: RefCell<Vec<Diagnostic>>,
@@ -306,6 +303,9 @@ pub(crate) fn resolve_realized(
         RealizedQueryKind::FeatureDatum(member) => {
             resolve_datum_member(*member, &args, world, &mut diagnostics)
         }
+        RealizedQueryKind::SelectorGeometry(coercion) => {
+            resolve_selector_geometry(*coercion, &args, world)
+        }
     };
     world.remember(key, &answer, diagnostics);
     answer
@@ -336,6 +336,57 @@ fn resolve_datum_member(
         RealizedAnswer::Failed(datum_failure())
     } else {
         RealizedAnswer::Value(value)
+    }
+}
+
+/// The geometry a selector selects on its realized target, coerced as asked.
+///
+/// What resolving it reports is dropped, never reported by the world: the
+/// value's reader is the one reporter of a selector that does not resolve
+/// (D16), the curated op arm or a later hydration rung. There is no fallback
+/// to all edges.
+fn resolve_selector_geometry(
+    coercion: SelectorCoercion,
+    args: &[Value],
+    world: &RealizedWorld<'_>,
+) -> RealizedAnswer {
+    let [Value::Selector(sv)] = args else {
+        return RealizedAnswer::Failed(selector_failure());
+    };
+    let mut dropped = Vec::new();
+    let list = {
+        let mut kernel = world.kernel.borrow_mut();
+        resolve_selector_value_to_list(
+            sv,
+            &mut **kernel,
+            world.topology_attributes,
+            world.realized_reprs,
+            &mut dropped,
+        )
+    };
+    let value = match (list, coercion) {
+        (Some(Value::List(elems)), SelectorCoercion::List) => Value::List(elems),
+        (Some(Value::List(elems)), SelectorCoercion::Single) => {
+            unwrap_single_list(elems, &mut dropped)
+        }
+        (Some(Value::List(elems)), SelectorCoercion::Index(i)) => {
+            index_selected_element(elems, i, &mut dropped)
+        }
+        _ => Value::Undef,
+    };
+    if value.is_undef() {
+        RealizedAnswer::Failed(selector_failure())
+    } else {
+        RealizedAnswer::Value(value)
+    }
+}
+
+/// The cause a selector whose geometry did not resolve carries. The span is a
+/// placeholder, as for [`datum_failure`].
+fn selector_failure() -> UndefCause {
+    UndefCause::OpContractFailed {
+        code: DiagnosticCode::EvalUnresolved,
+        span: SourceSpan::empty(0),
     }
 }
 

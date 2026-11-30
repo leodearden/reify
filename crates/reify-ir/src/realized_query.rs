@@ -39,11 +39,24 @@ impl DatumMember {
     }
 }
 
+/// What a selector is coerced to when its geometry is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SelectorCoercion {
+    /// Every sub-handle the selector selects, as a `List<Geometry>`.
+    List,
+    /// The selector's one sub-handle (`single(selector)`).
+    Single,
+    /// The selector's sub-handle at this position (`selector[i]`).
+    Index(usize),
+}
+
 /// What an evaluator asks the realized world to compute.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RealizedQueryKind {
     /// The named datum of the realized feature the receiver denotes.
     FeatureDatum(DatumMember),
+    /// The geometry the selector selects on its realized target.
+    SelectorGeometry(SelectorCoercion),
 }
 
 #[cfg(test)]

@@ -11,7 +11,8 @@ use reify_ir::{UndefCause, Value};
 /// Answers the questions an evaluation asks about realized geometry.
 ///
 /// `args` are the already-evaluated operands of the question, in order: for
-/// [`RealizedQueryKind::FeatureDatum`], the one receiver value.
+/// [`RealizedQueryKind::FeatureDatum`], the one receiver value; for
+/// [`RealizedQueryKind::SelectorGeometry`], the one selector value.
 pub trait RealizedQueries {
     fn resolve(&self, kind: &RealizedQueryKind, args: &[Value]) -> RealizedAnswer;
 }
