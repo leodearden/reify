@@ -1259,6 +1259,8 @@ fn a_solve_reading_instance_arguments_is_found_in_the_store_after_an_unrelated_e
         argument_in_slot_one_level_deeper(),
         outer_solve_through_argument(),
         argument_passed_on_two_levels(),
+        binding_of_the_root(),
+        binding_of_the_root_passed_on(),
     ] {
         assert_eq!(
             solve_runs_before_and_after_an_unrelated_edit(&probe),
@@ -1296,11 +1298,10 @@ fn binding_k(members: toy::Members) -> Vec<(InputKey, Input)> {
 }
 
 /// D: the root's own declaration binds k, read through a passed-along
-/// binding by the solve's constraint. Refused: the passed hop ends at a
-/// root's declaration, which no member's answer holds (src/recorder.rs
-/// `reads`, its `None` arm). The shape of reify-eval-instances'
-/// declarations.rs `member`, whose MEMBER_KINDS binding is passed down from
-/// the root's Input binding.
+/// binding by the solve's constraint. Stored: the passed hop ends at a
+/// root, whose declaration is a member that pins the binding. The shape of
+/// reify-eval-instances' declarations.rs `member`, whose MEMBER_KINDS
+/// binding is passed down from the root's Input binding.
 fn binding_of_the_root() -> Probe {
     Probe {
         model: "D",
@@ -1311,8 +1312,8 @@ fn binding_of_the_root() -> Probe {
 }
 
 /// D2: D's k passed on through root/slot, which binds its own k to the
-/// root's passed along; the solve and its constraint are slot's. Refused
-/// as D: the second hop ends at the root's declaration.
+/// root's passed along; the solve and its constraint are slot's. Stored
+/// as D: the second hop ends at the root, whose declaration is a member.
 fn binding_of_the_root_passed_on() -> Probe {
     let root = toy::members([(
         "slot",
@@ -1326,6 +1327,44 @@ fn binding_of_the_root_passed_on() -> Probe {
         solved: toy::below("root", &["slot", "u"]),
         answer: 6,
     }
+}
+
+/// Roots r1, r2 and r3 of one source of members, `reading_k`, each binding
+/// k to an input: r1 and r3 to "k1" = 4, r2 to "k2" = 7.
+fn roots_binding_k() -> Vec<(InputKey, Input)> {
+    let root =
+        |name: &str, key: &str| toy::root(name, instance("shared", [("k", toy::input(key))]));
+    probed(vec![
+        root("r1", "k1"),
+        root("r2", "k2"),
+        root("r3", "k1"),
+        toy::named("k1", 4_i64),
+        toy::named("k2", 7_i64),
+        toy::named("shared.members", reading_k()),
+    ])
+}
+
+#[test]
+fn a_solve_reading_a_root_binding_is_found_under_another_root_only_where_its_declaration_agrees() {
+    let inputs = roots_binding_k();
+    let [r1, r2, r3] = ["r1", "r2", "r3"].map(|root| toy::below(root, &["u"]));
+    let expected = |path: &Path| String::from(if *path == r2 { "3" } else { "6" });
+    for (order_name, order) in [("r1 then r2", [&r1, &r2]), ("r2 then r1", [&r2, &r1])] {
+        let demanded = one_after_the_other(&inputs, order, None);
+        assert_eq!(demanded.answers, demanded.fresh, "{order_name}");
+        assert_eq!(demanded.answers, order.map(expected), "{order_name}");
+        assert_eq!(
+            demanded.solve_runs, 2,
+            "{order_name}: the roots' declarations differ, so the second root's own solve ran"
+        );
+    }
+    let demanded = one_after_the_other(&inputs, [&r1, &r3], None);
+    assert_eq!(demanded.answers, demanded.fresh);
+    assert_eq!(demanded.answers, ["6", "6"]);
+    assert_eq!(
+        demanded.solve_runs, 1,
+        "r3's declaration is r1's, so r1's solve is found under r3"
+    );
 }
 
 /// E: the solve's constraint is a sub argument: root/slot binds limit to
@@ -1399,12 +1438,7 @@ fn unknown_as_argument() -> Probe {
 
 #[test]
 fn a_solve_resting_on_a_binding_no_member_pins_runs_again() {
-    for probe in [
-        binding_of_the_root(),
-        binding_of_the_root_passed_on(),
-        constraint_as_argument(),
-        unknown_as_argument(),
-    ] {
+    for probe in [constraint_as_argument(), unknown_as_argument()] {
         assert_eq!(
             solve_runs_before_and_after_an_unrelated_edit(&probe),
             [1, 2],
