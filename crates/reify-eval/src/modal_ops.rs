@@ -4367,6 +4367,7 @@ fn mode_shape_value(phi_full: &[f64]) -> Value {
 #[cfg(test)]
 mod tests {
     use faer::sparse::SparseRowMat;
+    use reify_core::direction::DIRECTION_MIGRATION_HINT;
     use reify_core::{Diagnostic, DimensionVector, Severity};
     use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId, Value};
     use reify_solver_elastic::assembly::test_support::promote_tets_to_p2;
@@ -10978,9 +10979,13 @@ mod tests {
 
         let vector_direction = vec3_value(TwoModeTipFixture::DIR);
         let refused = run_displacement_at(&[fx.history.clone(), tip.clone(), vector_direction]);
-        let diagnostic = assert_one_coded_error(&refused, ComputeInputMalformed, "direction");
+        let diagnostic = assert_one_coded_error(
+            &refused,
+            ComputeInputMalformed,
+            "displacement_at: direction",
+        );
         assert!(
-            diagnostic.message.ends_with("write dir(x, y, z)"),
+            diagnostic.message.ends_with(DIRECTION_MIGRATION_HINT),
             "a Vector3 direction must carry the dir(...) fix hint: {:?}",
             diagnostic.message
         );
@@ -10994,7 +10999,7 @@ mod tests {
         assert_one_coded_error(
             &run_displacement_at(&[fx.history.clone(), tip.clone()]),
             ComputeInputMalformed,
-            "direction",
+            "displacement_at: direction",
         );
 
         let length_coords = Value::List(vec![
@@ -11190,7 +11195,7 @@ mod tests {
             "StepForce.direction",
         );
         assert!(
-            diagnostic.message.ends_with("write dir(x, y, z)"),
+            diagnostic.message.ends_with(DIRECTION_MIGRATION_HINT),
             "a Vector3 direction must carry the dir(...) fix hint: {:?}",
             diagnostic.message
         );
@@ -11344,7 +11349,7 @@ mod tests {
             "modal_analysis: ModalOptions.reference_direction",
         );
         assert!(
-            diagnostic.message.ends_with("write dir(x, y, z)"),
+            diagnostic.message.ends_with(DIRECTION_MIGRATION_HINT),
             "a Vector3 reference_direction must carry the dir(...) fix hint: {:?}",
             diagnostic.message
         );
