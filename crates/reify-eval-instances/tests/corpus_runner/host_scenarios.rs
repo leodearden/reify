@@ -551,10 +551,9 @@ fn scenario_h4() {
     );
 
     let absent_member = answers(
-        "structure def Fan { param d : Length = 40mm }
+        "structure def Fan { param d : Length = 40mm }\n\
          structure def Case { param needs_fan : Bool = false  sub fan : Fan where needs_fan  \
-         constraint self.fan.d > 30mm }
-",
+         constraint self.fan.d > 30mm }\n",
         "Case",
         &MemberKinds::built(),
         &["Case/constraint[0]", "Case.fan"],
@@ -566,9 +565,8 @@ fn scenario_h4() {
     );
 
     let undefined_guard = answers(
-        "structure def Fan { param d : Length = 40mm }
-         structure def Case { param cooled : Bool  sub fan : Fan where cooled }
-",
+        "structure def Fan { param d : Length = 40mm }\n\
+         structure def Case { param cooled : Bool  sub fan : Fan where cooled }\n",
         "Case",
         &MemberKinds::built(),
         &["Case.fan"],
