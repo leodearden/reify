@@ -8,7 +8,10 @@
 //! that declarer's parent's answer holds. Where the declarer is the opener
 //! or above it, the step from its parent to it is the opener's own path
 //! step, which no member pins, so its declaration is itself a member; so
-//! is a root declarer's, which no parent's answer holds.
+//! is a root declarer's, which no parent's answer holds. The opener's own
+//! reads through its views, and the refs of their substitutions, walk
+//! only through declarers above it, whose declarations are members too,
+//! read in the opener's own state.
 //!
 //! A node member is named from the opener: steps up to the nearest place
 //! above both, then steps down, so a record applies at another place. A
@@ -249,8 +252,9 @@ impl<N: Ord + Copy> Recording<N> {
         self.pending.entry(reader).or_default().unpinned = true;
     }
 
-    /// Notes that the opener itself read `read` through a view as
-    /// `content`, which did not depend on the substitution.
+    /// Notes that the opener itself read `read` as `content`, which did not
+    /// depend on the substitution: through a view, or as the declaration of
+    /// a declarer its own passed binding walked through.
     pub fn rested_on(&mut self, read: Read, content: Content) {
         let order = self.next();
         self.members.entry(read).or_insert((order, content));
