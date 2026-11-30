@@ -14,16 +14,20 @@
 //! answers are compared alone.
 //!
 //! A ring's nodes are answered `cycle` by no body, so they have no stored
-//! result to reuse, and a ring runs its bodies at every new place, whoever
-//! reads it first. So each path whose root answer is `cycle` is asked at
-//! the second place before any counted path: a counted path that reads the
-//! ring, a summary say, then finds it answered, and its zero-run check is
-//! about reuse alone. Nothing else is asked early, since an early ask of
-//! what a counted path reads would hide a reuse miss of it.
+//! result to reuse, and each cell of a ring runs its body once at every new
+//! place, whoever reads it first. So every unguarded cell that answers
+//! `cycle` at its root, looked for through the root's subs down to the
+//! depth of its deepest row, is asked at the second place before any
+//! counted path, and those asks together must cost one body run per ring
+//! cell and nothing more. A node outside the rings that a ring cell reads
+//! is first asked at the second place in that window; reused, it costs no
+//! run, and a reuse miss of it is the extra run the count shows. A counted
+//! path that reads a ring, a summary say, then finds it answered, and its
+//! zero-run check is about reuse alone.
 
 use reify_core::{DefinitionName, InstancePath, PathName, PathStep};
 use reify_eval_instances::{AnswerFailure, DemandError, Host, HostAnswer, MemberKinds, Settings};
-use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
+use reify_eval_source::{DeclaredType, DefinitionList, MemberKind, compile_entry};
 
 use crate::compile_step::entry_file;
 use crate::corpus_tree::{LoadedEntry, Problem};
@@ -57,9 +61,11 @@ fn second_place_name() -> PathName {
     PathName::new(SECOND_PLACE).expect("an identifier")
 }
 
-/// The paths of one entry asked at their second places.
+/// The paths of one entry asked at their second places, and the ring cells
+/// asked there first.
 #[derive(Default)]
 struct Checked {
+    ring: Vec<String>,
     counted: Vec<String>,
     excluded: Vec<String>,
 }
@@ -136,16 +142,32 @@ fn two_places(entry: &LoadedEntry) -> Option<(Checked, Vec<Problem>)> {
             .find(|held| held.root == *path.root())
             .expect("every path's root is held")
     };
-    let (cycles, rest): (Vec<_>, Vec<_>) = at_root
+    let ring: Vec<InstancePath> = held
         .iter()
-        .partition(|(_, answer)| matches!(answer, Ok(HostAnswer::Failed(AnswerFailure::Cycle))));
-    let (counted, excluded): (Vec<_>, Vec<_>) = rest
-        .into_iter()
+        .flat_map(|held| cells_below(&definitions, &held.root, deepest(&paths, &held.root)))
+        .filter(|cell| is_cycle(&host.answer(&loaded, cell)))
+        .collect();
+    let before = host.body_runs();
+    for cell in &ring {
+        let _ = host.answer(&loaded, &held_of(cell).second_place(cell));
+    }
+    let ring_runs = host.body_runs().since(&before).total();
+    if ring_runs != ring.len() as u64 {
+        problems.push(problem(format!(
+            "the {} ring cells cost {ring_runs} body runs at the second place, where each \
+             runs once and nothing else runs: a node a ring cell reads was not reused, or \
+             a ring cell lies deeper than the cells looked for",
+            ring.len()
+        )));
+    }
+    checked.ring = ring.iter().map(ToString::to_string).collect();
+
+    let (counted, excluded): (Vec<_>, Vec<_>) = at_root
+        .iter()
         .partition(|(path, answer)| is_counted(path, answer));
-    let in_order = cycles
+    let in_order = counted
         .into_iter()
-        .map(|row| (row, false))
-        .chain(counted.into_iter().map(|row| (row, true)))
+        .map(|row| (row, true))
         .chain(excluded.into_iter().map(|row| (row, false)));
     for ((path, answer), counts_runs) in in_order {
         let second = held_of(path).second_place(path);
@@ -183,6 +205,57 @@ fn rooted_here(definitions: &DefinitionList, root: &DefinitionName) -> bool {
                 .filter(|member| member.kind == MemberKind::Cell && !member.guarded)
                 .all(|member| member.unit.is_some())
         })
+}
+
+/// Each unguarded cell below `root`, through its subs, at most `depth`
+/// member steps down, each once: what a ring can be made of.
+fn cells_below(
+    definitions: &DefinitionList,
+    root: &DefinitionName,
+    depth: usize,
+) -> Vec<InstancePath> {
+    let mut cells: Vec<InstancePath> = Vec::new();
+    let mut open = vec![(root.clone(), Vec::new())];
+    while let Some((definition, steps)) = open.pop() {
+        let Some(written) = definitions.get(&definition) else {
+            continue;
+        };
+        for member in written.members.iter().filter(|member| !member.guarded) {
+            let Some(name) = &member.name else {
+                continue;
+            };
+            let mut below: Vec<PathStep> = steps.clone();
+            below.push(PathStep::Member(name.clone()));
+            match (member.kind, &member.declared_type) {
+                (MemberKind::Cell, _) => {
+                    let cell = InstancePath::from_steps(root.clone(), below)
+                        .unwrap_or_else(|error| panic!("a cell below a root is a path: {error}"));
+                    if !cells.contains(&cell) {
+                        cells.push(cell);
+                    }
+                }
+                (MemberKind::Sub, DeclaredType::Definition(sub)) if below.len() < depth => {
+                    open.push((sub.clone(), below));
+                }
+                _ => {}
+            }
+        }
+    }
+    cells
+}
+
+/// The most steps any of `paths` under `root` takes.
+fn deepest(paths: &[&InstancePath], root: &DefinitionName) -> usize {
+    paths
+        .iter()
+        .filter(|path| path.root() == root)
+        .map(|path| path.steps().len())
+        .max()
+        .unwrap_or(0)
+}
+
+fn is_cycle(answer: &Asked) -> bool {
+    matches!(answer, Ok(HostAnswer::Failed(AnswerFailure::Cycle)))
 }
 
 /// A holder for each of `roots`, each named as no definition of
@@ -230,8 +303,8 @@ fn scenario_h6() {
         };
         checked_entries += 1;
         println!(
-            "{}: counted {:?}; excluded {:?}",
-            entry.id, checked.counted, checked.excluded
+            "{}: ring {:?}; counted {:?}; excluded {:?}",
+            entry.id, checked.ring, checked.counted, checked.excluded
         );
         problems.extend(found);
     }
