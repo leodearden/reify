@@ -39,7 +39,7 @@ structure FeaMultiCaseSmoke {
         name: "combined",
         loads: [
             PointLoad(point: vertex(body, "load_point"), force: 5000.0N, direction: dir(0.0, -1.0, 0.0)),
-            Gravity(direction: dir(0.0, 0.0, -1.0), magnitude: STANDARD_GRAVITY()),
+            Gravity(magnitude: STANDARD_GRAVITY(), direction: dir(0.0, 0.0, -1.0)),
         ],
         supports: [FixedSupport(target: face(body, "root"))],
     )
