@@ -8,13 +8,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use reify_core::Diagnostic;
 use reify_ir::realized_query::DatumMember;
 use reify_ir::{
-    CompiledFunction, GeometryHandleId, GeometryKernel, KernelHandle, KernelId, UnitVec3,
-    ValueMap, decode_direction,
+    GeometryHandleId, GeometryKernel, KernelHandle, KernelId, UnitVec3, ValueMap, decode_direction,
 };
 use reify_solver_elastic::DEGENERATE_RING_AREA_TOLERANCE;
 
 use crate::kernel_owner::resolve_owning_kernel_name;
-use crate::op_env::{MetaMap, OpEnv};
+use crate::op_env::OpEnv;
 use crate::realized_world::{CapabilityRoute, first_leaf_target, route_capability};
 
 pub(crate) mod symbolic_cell_mint;
@@ -1998,8 +1997,8 @@ pub(crate) fn compile_geometry_op(
     op: &reify_compiler::CompiledGeometryOp,
     values: &ValueMap,
     step_handles: &[GeometryHandleId],
-    functions: &[CompiledFunction],
-    meta_map: &MetaMap,
+    functions: &[reify_ir::CompiledFunction],
+    meta_map: &crate::op_env::MetaMap,
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
@@ -2043,7 +2042,7 @@ pub(crate) fn compile_geometry_op(
 ///
 /// # Ordering invariant for `env.functions`
 ///
-/// `env.functions` is the slice of [`CompiledFunction`]s from the module.  The
+/// `env.functions` is the slice of [`reify_ir::CompiledFunction`]s from the module.  The
 /// evaluator passes the *full* module-level slice so that any expression
 /// inside an op's args can reference user-defined functions by index.
 /// Forward references within the same structure are resolved during
