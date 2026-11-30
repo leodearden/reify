@@ -23,13 +23,17 @@ pub(crate) enum VerdictState {
 
 impl Verdict {
     /// The verdict of a Bool unit that evaluated to `value`, undefined as
-    /// `undefined` says, having read `about`. A value that is no Bool had
-    /// no value as a verdict: an operation.
+    /// `undefined` says, having read `about`. The second output types a
+    /// constraint's unit Bool, so any other defined value is an earlier
+    /// stage's fault: it panics, which the core answers as a fault.
     pub(crate) fn of(value: &Value, undefined: Option<Undefined>, about: Vec<Ref>) -> Self {
         let state = match value {
             Value::Bool(true) => VerdictState::Satisfied,
             Value::Bool(false) => VerdictState::Violated,
-            _ => VerdictState::Undetermined(undefined.unwrap_or_else(Undefined::operation)),
+            Value::Undef => VerdictState::Undetermined(
+                undefined.expect("the rounds give why a value is undefined"),
+            ),
+            other => panic!("a constraint's unit is typed Bool, but it evaluated to {other:?}"),
         };
         Self { state, about }
     }
