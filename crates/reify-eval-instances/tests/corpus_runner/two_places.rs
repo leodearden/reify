@@ -14,15 +14,18 @@
 //!
 //! An entry is eligible when it has a path under a declared root, no
 //! compile-error row and no `[settings]`, and each held root is a
-//! definition of the entry module whose unguarded cells all have a unit: a
-//! cell with none reads the root marker, which a sub has not. A path is
-//! counted unless it is the root itself, whose node is asked once
-//! beforehand with the holder's machinery, or its root answer is `cycle`,
-//! `limit` or `blocked`. An excluded path's answers are compared alone.
+//! definition of the entry module whose evaluated cells all have a unit: a
+//! cell with none reads the root marker, which a sub has not. A cell is
+//! evaluated wherever it is written, under a guard or in a then-branch,
+//! except at or below an else branch or a match arm, which answers
+//! no-kind-supplied (θ₂, #10648). A path is counted unless it is the root
+//! itself, whose node is asked once beforehand with the holder's
+//! machinery, or its root answer is `cycle`, `limit` or `blocked`. An
+//! excluded path's answers are compared alone.
 //!
 //! A ring's nodes are answered `cycle` by no body, so they have no stored
 //! result to reuse, and each cell of a ring runs its body once at every new
-//! place, whoever reads it first. So every unguarded cell that answers
+//! place, whoever reads it first. So every evaluated cell that answers
 //! `cycle` at its root, looked for through the root's subs down to the
 //! depth of its deepest row, is asked at the second place before any
 //! counted path, and those asks together must cost one body run per ring
@@ -34,7 +37,9 @@
 
 use reify_core::{DefinitionName, InstancePath, PathName, PathStep};
 use reify_eval_instances::{AnswerFailure, DemandError, Host, HostAnswer, MemberKinds, Settings};
-use reify_eval_source::{DeclaredType, DefinitionList, MemberKind, compile_entry};
+use reify_eval_source::{
+    DeclaredType, DefinitionList, Member, MemberKind, MemberTable, compile_entry,
+};
 
 use crate::compile_step::entry_file;
 use crate::corpus_tree::{LoadedEntry, Problem};
@@ -207,21 +212,35 @@ fn two_places(entry: &LoadedEntry) -> Option<(Checked, Vec<Problem>)> {
     Some((checked, problems))
 }
 
-/// Whether `root` is a definition of the entry module whose unguarded
+/// Whether `root` is a definition of the entry module whose evaluated
 /// cells all have a unit.
 fn rooted_here(definitions: &DefinitionList, root: &DefinitionName) -> bool {
     root.module().is_none()
         && definitions.get(root).is_some_and(|definition| {
-            definition
-                .members
-                .iter()
-                .filter(|member| member.kind == MemberKind::Cell && member.guard.is_none())
+            evaluated_members(&definition.members)
+                .into_iter()
+                .filter(|member| member.kind == MemberKind::Cell)
                 .all(|member| member.unit.is_some())
         })
 }
 
-/// Each unguarded cell below `root`, through its subs, at most `depth`
-/// member steps down, each once: what a ring can be made of.
+/// Each member of `table` an instance evaluates, in table order: its own,
+/// and those of each group branch that is no alternative, at any depth.
+fn evaluated_members(table: &MemberTable) -> Vec<&Member> {
+    let mut members = Vec::new();
+    for member in table {
+        members.push(member);
+        for (at, branch) in member.branches.iter().enumerate() {
+            if !member.branch_is_alternative(at) {
+                members.extend(evaluated_members(branch));
+            }
+        }
+    }
+    members
+}
+
+/// Each evaluated cell below `root`, through its evaluated subs, at most
+/// `depth` member steps down, each once: what a ring can be made of.
 fn cells_below(
     definitions: &DefinitionList,
     root: &DefinitionName,
@@ -233,11 +252,7 @@ fn cells_below(
         let Some(written) = definitions.get(&definition) else {
             continue;
         };
-        for member in written
-            .members
-            .iter()
-            .filter(|member| member.guard.is_none())
-        {
+        for member in evaluated_members(&written.members) {
             let Some(name) = &member.name else {
                 continue;
             };
@@ -307,6 +322,30 @@ fn is_counted(path: &InstancePath, answer: &Asked) -> bool {
                 AnswerFailure::Cycle | AnswerFailure::Limit | AnswerFailure::Blocked
             ))
         )
+}
+
+/// A root is held only when every cell it evaluates has a unit: a guarded
+/// cell or one in a then-branch with none reads the root marker, and one
+/// in an else branch is not evaluated.
+#[test]
+fn a_root_with_an_evaluated_cell_of_no_unit_is_not_held() {
+    let written = compile_entry(
+        std::path::Path::new("/nonexistent/two-places.ri"),
+        "structure def Guarded { param on : Bool = true  param d : Length where on }\n\
+         structure def Then { param on : Bool = true  where on { param d : Length } }\n\
+         structure def Else { param on : Bool = true  \
+         where on { param d : Length = 1mm } else { param e : Length } }\n",
+    )
+    .expect("the second output lowers the source")
+    .definitions;
+    let held = |name: &str| {
+        let root = DefinitionName::new(None, PathName::new(name).expect("an identifier"));
+        rooted_here(&written, &root)
+    };
+    assert_eq!(
+        [held("Guarded"), held("Then"), held("Else")],
+        [false, false, true]
+    );
 }
 
 /// Scenario H6.
