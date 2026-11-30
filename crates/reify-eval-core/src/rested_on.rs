@@ -13,7 +13,9 @@
 //! A node member is named from the opener: steps up to the nearest place
 //! above both, then steps down, so a record applies at another place. A
 //! declaration member is named by the steps up from the opener to its
-//! node. An input is named by its key, which the member its reader's
+//! node, and whether that node is a root: on a root a passed-along or
+//! declarer binding names nothing, where below one it walks on to the
+//! declarer. An input is named by its key, which the member its reader's
 //! declaration came from pins, or that declaration where it is itself a
 //! member. The record's frame pins what members do not: the opener's own
 //! declaration, the limit settings, and how far from the opener the nodes
@@ -49,9 +51,11 @@ pub(crate) enum Member {
         up: usize,
         down: Vec<Step>,
     },
-    /// The declaration of the node `up` steps above the opener.
+    /// The declaration of the node `up` steps above the opener, which is
+    /// a root exactly where `root` holds.
     Declaration {
         up: usize,
+        root: bool,
     },
     Input(InputKey),
 }
@@ -59,14 +63,17 @@ pub(crate) enum Member {
 impl Member {
     /// The place this member names from the opener at `opener`, the
     /// inverse of `named`; none where there are fewer than `up` steps
-    /// above it.
+    /// above it, or where a declaration member's node is a root and it was
+    /// not, or the other way round.
     pub fn read_from(&self, opener: PathId, paths: &mut PathTable) -> Option<Read> {
         let above = |up: usize, paths: &PathTable| {
             (0..up).try_fold(opener, |at, _| Some(paths.parent(at)?.0))
         };
         match self {
             Member::Input(key) => Some(Read::Input(key.clone())),
-            Member::Declaration { up } => above(*up, paths).map(Read::Declaration),
+            Member::Declaration { up, root } => above(*up, paths)
+                .filter(|at| paths.parent(*at).is_none() == *root)
+                .map(Read::Declaration),
             Member::Node { up, down } => {
                 let at = above(*up, paths)?;
                 let node = down.iter().fold(at, |at, step| paths.child(at, step));
@@ -83,8 +90,11 @@ impl Member {
                     .number(*up as u64)
                     .sequence(down.iter(), |encoder, step| step.encode(encoder));
             }
-            Member::Declaration { up } => {
-                encoder.tag("member.declaration").number(*up as u64);
+            Member::Declaration { up, root } => {
+                encoder
+                    .tag("member.declaration")
+                    .number(*up as u64)
+                    .tag(if *root { "root" } else { "below" });
             }
             Member::Input(key) => {
                 encoder.tag("member.input");
@@ -346,7 +356,8 @@ fn named(read: Read, opener: PathId, paths: &PathTable) -> Option<Member> {
         Read::Input(key) => return Some(Member::Input(key)),
         Read::Declaration(node) => {
             let up = paths.steps_up(opener, node)?;
-            return Some(Member::Declaration { up });
+            let root = paths.parent(node).is_none();
+            return Some(Member::Declaration { up, root });
         }
         Read::Node(node) => node,
     };
