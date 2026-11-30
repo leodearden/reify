@@ -186,7 +186,9 @@ fn eval_of_a_single_relational_edge_fillet_still_builds() {
 }
 
 /// `reify eval`'s value lines for examples/geometric_relations/bolt_plate.ri
-/// at the branch base, before any realized-world slot existed.
+/// at the branch base, before any realized-world slot existed. They are
+/// compared by [`same_display`], so the kernel's floating-point residue in a
+/// datum's coordinates may drift.
 const BOLT_PLATE_BASELINE: &[&str] = &[
     "Bolt.seat = <Geometry: Bolt#realization[1]>",
     "Bolt.seat_plane = plane(point(-0.0000000000000000002823443157514335 m, 0.0000000000000000002823443157514335 m, 0 m), dir(0, 0, 1))",
@@ -213,8 +215,61 @@ const BOLT_PLATE_BASELINE: &[&str] = &[
     "Plate.top_plane = plane(point(0.0000000000000000006776263578034403 m, -0.0000000000000000006776263578034403 m, 0 m), dir(0, 0, 1))",
 ];
 
+/// A display line with each number in it replaced by `#`, and those numbers
+/// in order. A digit run that continues a word is text.
+fn text_and_numbers(line: &str) -> (String, Vec<f64>) {
+    let mut text = String::new();
+    let mut numbers = Vec::new();
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        let continues_word = text.ends_with(|p: char| p.is_alphanumeric() || p == '_');
+        let len = if continues_word { 0 } else { number_len(rest) };
+        if len > 0 {
+            numbers.push(rest[..len].parse().expect("a number token parses as f64"));
+            text.push('#');
+            rest = &rest[len..];
+        } else {
+            text.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    (text, numbers)
+}
+
+/// The length of the decimal number `s` starts with: `-?digits(.digits)?`,
+/// or 0 when it starts with none.
+fn number_len(s: &str) -> usize {
+    let digits_from =
+        |from: usize| from + s[from..].bytes().take_while(|b| b.is_ascii_digit()).count();
+    let start = usize::from(s.starts_with('-'));
+    let int_end = digits_from(start);
+    if int_end == start {
+        return 0;
+    }
+    match s[int_end..].strip_prefix('.') {
+        Some(after) if after.starts_with(|c: char| c.is_ascii_digit()) => digits_from(int_end + 1),
+        _ => int_end,
+    }
+}
+
+/// Whether two `reify eval` value lines display the same value: the same
+/// text, with every number agreeing to within 1e-9 (1 nm for a length in
+/// metres).
+fn same_display(got: &str, expected: &str) -> bool {
+    let (got_text, got_numbers) = text_and_numbers(got);
+    let (expected_text, expected_numbers) = text_and_numbers(expected);
+    got_text == expected_text
+        && got_numbers.len() == expected_numbers.len()
+        && got_numbers
+            .iter()
+            .zip(&expected_numbers)
+            .all(|(g, e)| (g - e).abs() <= 1e-9)
+}
+
 /// B16: the relate-solved bolt plate, whose relate reads datum cells, builds
-/// and displays exactly as it did before the realized-world slots.
+/// and displays as it did before the realized-world slots: every cell
+/// defined or undef as before, and every value equal up to the kernel's
+/// floating-point residue.
 #[test]
 fn eval_of_the_bolt_plate_relate_is_unchanged() {
     let path = common::example_path("geometric_relations/bolt_plate.ri");
@@ -232,5 +287,13 @@ fn eval_of_the_bolt_plate_relate_is_unchanged() {
                 .any(|entity| line.starts_with(entity))
         })
         .collect();
-    assert_eq!(values, BOLT_PLATE_BASELINE);
+    assert!(
+        values.len() == BOLT_PLATE_BASELINE.len()
+            && values
+                .iter()
+                .zip(BOLT_PLATE_BASELINE)
+                .all(|(got, expected)| same_display(got, expected)),
+        "bolt_plate.ri's values must match the baseline\n\
+         got: {values:#?}\nexpected: {BOLT_PLATE_BASELINE:#?}"
+    );
 }
