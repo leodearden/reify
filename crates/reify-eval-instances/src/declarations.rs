@@ -143,12 +143,13 @@ pub(crate) fn arguments_verdict(given: &[PathName]) -> Declaration {
         .bind(GIVEN, Binding::Constant(Input::of(given, content)))
 }
 
-/// What a summary reads, each a step of its declarer: each verdict, those
-/// of its constraints then its verdict on arguments; each member that is
-/// an instance, whose summary it reads; and every other member.
+/// What a summary is told to read, each a step of its declarer: each
+/// constraint, whose verdict it reads; each member that is an instance,
+/// whose summary it reads; and every other member. The verdict on
+/// arguments is a fixed child of every instance, which it reads untold.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SummaryReads {
-    pub(crate) verdicts: Vec<Step>,
+    pub(crate) constraints: Vec<Step>,
     pub(crate) instances: Vec<Step>,
     pub(crate) others: Vec<Step>,
 }

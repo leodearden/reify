@@ -27,9 +27,9 @@
 //!
 //! Every instance declares `summary` and `arguments`, the built-in verdict
 //! on its arguments, which is given the parameters its declarer wrote an
-//! argument for. The summary is handed what it reads: each constraint and
-//! the verdict on arguments, each member that is an instance, and every
-//! other named member.
+//! argument for. The summary is handed what it reads: each constraint, each
+//! member that is an instance, and every other named member; it reads the
+//! verdict on arguments, a fixed child, untold.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, InputKey, Kind, KindId, Produced, Ref, Step};
@@ -144,9 +144,8 @@ impl Kind for InstanceKind {
 impl PresentInstance {
     /// What the instance's summary reads.
     fn summary_reads(&self) -> SummaryReads {
-        let verdicts = (0..self.constraints.len() as u64)
+        let constraints = (0..self.constraints.len() as u64)
             .map(step_map::constraint)
-            .chain([step_map::arguments()])
             .collect();
         let (instances, others): (Vec<&DeclaredMember>, Vec<&DeclaredMember>) = self
             .members
@@ -159,7 +158,7 @@ impl PresentInstance {
                 .collect()
         };
         SummaryReads {
-            verdicts,
+            constraints,
             instances: steps(instances),
             others: steps(others),
         }
