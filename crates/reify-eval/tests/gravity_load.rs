@@ -165,12 +165,6 @@ structure def GravityMagOverride {
 /// correctly — `direction` must be the `Direction` `dir(1.0, 0.0, 0.0)`
 /// (direction-typing ζ-b, #9641: the param is `Direction`).
 ///
-/// Both params are supplied in declaration order (`magnitude` first, `direction`
-/// second) because structure-def constructors use positional binding — the same
-/// pattern as `PointLoad(point: vertex(body, "tip"), force: 0N, direction: dir(…))` in
-/// `point_load_direction_field_default_and_override`
-/// (`structure_instance_e2e.rs`).
-///
 /// RED: same unknown-ctor path as above.
 #[test]
 fn gravity_direction_override_round_trips() {

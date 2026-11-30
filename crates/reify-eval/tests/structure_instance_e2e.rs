@@ -624,8 +624,6 @@ fn point_load_direction_field_default_and_override() {
 structure def DirectionFixture {
     let body = box(1m, 0.1m, 0.1m)
     let a = PointLoad(point: vertex(body, "tip"))
-    // `direction` is the LAST param (ctors bind positionally), so an explicit
-    // override must also supply point/force in declaration order.
     let b = PointLoad(point: vertex(body, "tip"), force: 0.0N, direction: dir(0.0, -1.0, 0.0))
 }
 "#;
