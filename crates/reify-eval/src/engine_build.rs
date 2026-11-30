@@ -7941,6 +7941,9 @@ impl Engine {
                 );
                 if let Some(world) = &world {
                     diagnostics.extend(world.take_diagnostics());
+                    if compiled.is_err() {
+                        diagnostics.extend(world.take_selection_failures());
+                    }
                 }
                 compiled
             };

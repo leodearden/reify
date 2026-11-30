@@ -538,6 +538,49 @@ fn a_coercion_that_does_not_resolve_fails_without_a_report() {
     }
     let reported = world.take_diagnostics();
     assert!(reported.is_empty(), "{reported:?}");
+    let reasons = world.take_selection_failures();
+    assert!(reasons.is_empty(), "no repr gate refused: {reasons:?}");
+}
+
+/// A BRep-only selection of a body realized as Mesh fails at the repr gate.
+/// The world reports nothing, and keeps the gate's error as the reason, once
+/// per failed coercion.
+#[test]
+fn a_coercion_the_repr_gate_refuses_keeps_the_gate_error_as_its_reason() {
+    let body = GeometryHandleId(1);
+    let mut fixture = Fixture::revolved_cylinder(body);
+    fixture
+        .reprs
+        .insert(RealizationNodeId::new("Body", 0), ReprKind::Mesh);
+    let walk = RealizedWalk::new();
+    let world = fixture.world(&walk);
+    let mid_surface = Value::Selector(
+        SelectorValue::leaf(
+            SelectorKind::Face,
+            target("Body", Some(body)),
+            LeafQuery::ByRole(reify_ir::Role::MidSurfaceFace),
+        )
+        .expect("Face/ByRole leaf"),
+    );
+
+    let answer = resolve_realized(
+        &selector_geometry(SelectorCoercion::List),
+        &[mid_surface],
+        &world,
+    );
+
+    assert!(is_selector_failure(&answer), "{answer:?}");
+    let reported = world.take_diagnostics();
+    assert!(reported.is_empty(), "{reported:?}");
+    let reasons = world.take_selection_failures();
+    assert!(
+        matches!(
+            reasons.as_slice(),
+            [reason] if reason.severity == Severity::Error
+                && reason.code == Some(DiagnosticCode::QueryNotSupportedOnRepr)
+        ),
+        "one repr-gate error must be kept as the reason, got {reasons:?}"
+    );
 }
 
 #[test]

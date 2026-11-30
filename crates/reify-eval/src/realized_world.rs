@@ -233,6 +233,7 @@ pub(crate) struct RealizedWorld<'w> {
     realized_reprs: &'w HashMap<RealizationNodeId, ReprKind>,
     walk: &'w RealizedWalk,
     diagnostics: RefCell<Vec<Diagnostic>>,
+    selection_failures: RefCell<Vec<Diagnostic>>,
 }
 
 impl<'w> RealizedWorld<'w> {
@@ -250,12 +251,21 @@ impl<'w> RealizedWorld<'w> {
             realized_reprs,
             walk,
             diagnostics: RefCell::new(Vec::new()),
+            selection_failures: RefCell::new(Vec::new()),
         }
     }
 
     /// The diagnostics the world reported while answering, drained.
     pub(crate) fn take_diagnostics(&self) -> Vec<Diagnostic> {
         self.diagnostics.take()
+    }
+
+    /// Why selector coercions this world answered failed, where the repr gate
+    /// gave the reason (`QueryNotSupportedOnRepr`), drained. The world reports
+    /// no selector failure itself (D16): an op whose compile fails forwards
+    /// these beside its own error.
+    pub(crate) fn take_selection_failures(&self) -> Vec<Diagnostic> {
+        self.selection_failures.take()
     }
 
     /// Remember `answer` in the walk's memo and report `diagnostics`, unless
@@ -351,10 +361,11 @@ fn resolve_datum_member(
 
 /// The geometry a selector selects on its realized target, coerced as asked.
 ///
-/// What resolving it reports is dropped, never reported by the world: the
-/// value's reader is the one reporter of a selector that does not resolve
-/// (D16), the curated op arm or a later hydration rung. There is no fallback
-/// to all edges.
+/// What resolving it reports is never reported by the world: the value's
+/// reader is the one reporter of a selector that does not resolve (D16), the
+/// curated op arm or a later hydration rung. When it fails, the repr gate's
+/// error is kept as the reason ([`RealizedWorld::take_selection_failures`]);
+/// everything else is dropped. There is no fallback to all edges.
 fn resolve_selector_geometry(
     coercion: SelectorCoercion,
     args: &[Value],
@@ -385,6 +396,11 @@ fn resolve_selector_geometry(
         _ => Value::Undef,
     };
     if value.is_undef() {
+        world.selection_failures.borrow_mut().extend(
+            dropped
+                .into_iter()
+                .filter(|d| d.code == Some(DiagnosticCode::QueryNotSupportedOnRepr)),
+        );
         RealizedAnswer::Failed(selector_failure())
     } else {
         RealizedAnswer::Value(value)
