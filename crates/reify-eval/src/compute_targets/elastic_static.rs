@@ -4586,8 +4586,8 @@ fn extract_zone_process_params(val: &Value) -> Result<ZoneProcessParams, InputDe
 /// Convert an `AnisotropicMaterial { law: ConstitutiveLaw, frame: Frame }`
 /// Value to a Rust `AnisotropicMaterial`, honouring the frame's x/y/z axes as
 /// the local → global rotation (columns = local basis in global). A `frame`
-/// that is not the Frame datum is a `WrongShape` carrying
-/// `reify_ir::frame_basis`'s own reason.
+/// that `reify_ir::frame_basis` refuses is a `DatumRefused` carrying that
+/// decoder's own error.
 ///
 /// PRD compute-fea-hardening D5: Result-ified leaf extractor. Returns
 /// `Err(InputDecodeError)` instead of panicking on a malformed `Value`:
@@ -4639,7 +4639,11 @@ fn anisotropic_material_from_value(val: &Value) -> Result<AnisotropicMaterial, I
     // local→global matrix whose COLUMNS are those axes, i.e. the transpose:
     // frame[row][col] = global-row component of local-col axis.
     let rows = reify_ir::frame_basis(frame_val).map_err(|error| {
-        InputDecodeError::wrong_shape(ANISOTROPIC_MATERIAL, Some("frame"), "Frame", error.to_string())
+        InputDecodeError::new(
+            ANISOTROPIC_MATERIAL,
+            Some("frame"),
+            DecodeFailure::DatumRefused(error),
+        )
     })?;
     let frame: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| rows[c][r]));
 
@@ -4797,7 +4801,7 @@ fn annotate_law_type(err: InputDecodeError, type_name: &str) -> InputDecodeError
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractedLoads {
     /// `Σ force · direction` over the point loads (N), spread over the tip
-    /// face. A direction's length scales its force.
+    /// face.
     pub(crate) tip_force: [f64; 3],
     /// One per pressure load on a box face.
     pub(crate) pressures: Vec<PressureSpec>,
@@ -4837,8 +4841,8 @@ fn collect_loads(loads: &[LoadSpec], density: f64) -> ExtractedLoads {
 }
 
 /// `sum += scale · direction`, per axis.
-fn add_along(sum: &mut [f64; 3], scale: f64, direction: &[f64; 3]) {
-    for (total, component) in sum.iter_mut().zip(direction) {
+fn add_along(sum: &mut [f64; 3], scale: f64, direction: &reify_ir::UnitVec3) {
+    for (total, component) in sum.iter_mut().zip(direction.components()) {
         *total += scale * component;
     }
 }
@@ -6679,7 +6683,7 @@ mod tests {
                 ("force".to_string(), Value::Real(1000.0)),
                 (
                     "direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
                 ),
                 ("target".to_string(), Value::List(vec![geom_handle(face)])),
             ]
@@ -7054,7 +7058,7 @@ mod tests {
                 ("force".to_string(), Value::Real(1000.0)),
                 (
                     "direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
                 ),
                 ("target".to_string(), Value::List(handles)),
             ]
@@ -7144,7 +7148,7 @@ mod tests {
             ("force".to_string(), Value::Real(500.0)),
             (
                 "direction".to_string(),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ]
         .into_iter()
@@ -7258,7 +7262,7 @@ mod tests {
     /// material has no scalar density, so the Gravity alone loads nothing.)
     #[test]
     fn as_printed_zones_gravity_advisory_fires_off_the_decoded_gravity() {
-        use crate::compute_targets::stdlib_inputs::test_support::{gravity_load, point_load};
+        use crate::compute_targets::stdlib_inputs::test_support::{down, gravity_load, point_load};
         let (l, w, h) = (0.8, 0.1, 0.1);
         let material = het_as_printed_field(
             [0.0, 0.0, 0.0],
@@ -7271,7 +7275,6 @@ mod tests {
             200e9,
             40e9,
         );
-        let down = || Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
         let warnings = |loads: Vec<Value>| {
             let value_inputs = [
                 material.clone(),
@@ -7331,7 +7334,7 @@ mod tests {
         value_inputs[4] = Value::List(vec![
             point_load(
                 crate::compute_targets::scalar(1000.0, DimensionVector::FORCE),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
             crate::compute_targets::structure(
                 "TractionLoad",
@@ -8345,7 +8348,7 @@ mod tests {
         Value::List(vec![
             crate::compute_targets::stdlib_inputs::test_support::point_load(
                 Value::Real(force_n),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ])
     }
@@ -8785,11 +8788,7 @@ mod tests {
                 ("force".to_string(), Value::Real(force)),
                 (
                     "direction".to_string(),
-                    Value::List(vec![
-                        Value::Real(dir[0]),
-                        Value::Real(dir[1]),
-                        Value::Real(dir[2]),
-                    ]),
+                    reify_test_support::values::direction_val(dir[0], dir[1], dir[2]),
                 ),
             ]
             .into_iter()
@@ -8802,36 +8801,29 @@ mod tests {
             }))
         }
 
+        // PRD direction-typing B9 row 1: a basis Direction normalises by
+        // exactly 1.0, so the summed force is bit-exact.
+        let bits = |v: [f64; 3]| v.map(f64::to_bits);
+
         // (a) explicit direction [0,-1,0] with force 1000 → [0,-1000,0]
         let loads_a = Value::List(vec![make_point_load_with_dir(1000.0, [0.0, -1.0, 0.0])]);
-        let ExtractedLoads {
-            tip_force: [fx, fy, fz],
-            ..
-        } = decode_and_collect_loads(&loads_a, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(a) expected fx≈0, got {fx}");
-        assert!(
-            (fy - (-1000.0)).abs() < 1e-9,
-            "(a) expected fy=-1000, got {fy}"
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_a, 0.0).unwrap();
+        assert_eq!(
+            bits(tip_force),
+            bits([0.0, -1000.0, 0.0]),
+            "(a) {tip_force:?}"
         );
-        assert!((fz).abs() < 1e-9, "(a) expected fz≈0, got {fz}");
 
         // (c) two orthogonal loads: [0,0,-1]*1000 + [0,-1,0]*500 → [0,-500,-1000]
         let loads_c = Value::List(vec![
             make_point_load_with_dir(1000.0, [0.0, 0.0, -1.0]),
             make_point_load_with_dir(500.0, [0.0, -1.0, 0.0]),
         ]);
-        let ExtractedLoads {
-            tip_force: [fx, fy, fz],
-            ..
-        } = decode_and_collect_loads(&loads_c, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(c) expected fx≈0, got {fx}");
-        assert!(
-            (fy - (-500.0)).abs() < 1e-9,
-            "(c) expected fy=-500, got {fy}"
-        );
-        assert!(
-            (fz - (-1000.0)).abs() < 1e-9,
-            "(c) expected fz=-1000, got {fz}"
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_c, 0.0).unwrap();
+        assert_eq!(
+            bits(tip_force),
+            bits([0.0, -500.0, -1000.0]),
+            "(c) {tip_force:?}"
         );
     }
 
@@ -8862,11 +8854,11 @@ mod tests {
                 ),
                 (
                     "direction".to_string(),
-                    Value::List(vec![
-                        Value::Real(direction[0]),
-                        Value::Real(direction[1]),
-                        Value::Real(direction[2]),
-                    ]),
+                    reify_test_support::values::direction_val(
+                        direction[0],
+                        direction[1],
+                        direction[2],
+                    ),
                 ),
             ]
             .into_iter()
@@ -8884,7 +8876,7 @@ mod tests {
                 ("force".to_string(), Value::Real(force)),
                 (
                     "direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
                 ),
             ]
             .into_iter()
@@ -9009,7 +9001,7 @@ mod tests {
             ),
             (
                 "direction".to_string(),
-                Value::List(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ]
         .into_iter()
@@ -11065,8 +11057,9 @@ mod tests {
 
     /// `anisotropic_material_from_value` must reject a `frame` field that is
     /// not the Frame datum — a legacy `MaterialFrame` StructureInstance
-    /// included — with a `WrongShape` at `AnisotropicMaterial.frame` carrying
-    /// `frame_basis`'s own `NotAFrame` reason naming the kind received.
+    /// included — with a `DatumRefused` at `AnisotropicMaterial.frame` carrying
+    /// `frame_basis`'s own `NotAFrame` error naming the kind received, and
+    /// rendered in that decoder's own wording after the path.
     #[test]
     fn anisotropic_material_from_value_rejects_a_frame_that_is_not_the_frame_datum() {
         let axis = |v: [f64; 3]| Value::Vector(v.map(Value::Real).to_vec());
@@ -11092,14 +11085,24 @@ mod tests {
             ]
             .into_iter()
             .collect();
+            let err = anisotropic_material_from_value(&anisotropic_material(fields))
+                .expect_err("a frame that is not the Frame datum must be refused");
             assert_eq!(
-                anisotropic_material_from_value(&anisotropic_material(fields)),
-                Err(InputDecodeError::wrong_shape(
+                err,
+                InputDecodeError::new(
                     "AnisotropicMaterial",
                     Some("frame"),
-                    "Frame",
-                    reify_ir::DecodeDirectionError::NotAFrame { got }.to_string(),
-                ))
+                    DecodeFailure::DatumRefused(reify_ir::DecodeDirectionError::NotAFrame { got }),
+                )
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("AnisotropicMaterial.frame: expected a Frame, got {got}")
+            );
+            crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error(
+                &err.into_failed("solve_elastic_static_trampoline"),
+                DiagnosticCode::ComputeInputMalformed,
+                "AnisotropicMaterial.frame",
             );
         }
     }
@@ -12061,6 +12064,45 @@ mod tests {
             DiagnosticCode::ComputeInputMalformed,
             "FixedSupport.target",
         );
+    }
+
+    /// Direction-typing ζ-b (#9641), the solve-level form of the retired −Z
+    /// default: a load whose `direction` is a raw vector, not a `Direction`,
+    /// fails the solve as one coded Error naming that field and ending in the
+    /// fix hint.
+    #[test]
+    fn elastic_fails_a_load_whose_direction_is_not_a_direction_naming_the_field() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, gravity_load, point_load,
+        };
+        let vector = || Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
+        let gravity = crate::compute_targets::scalar(9.80665, DimensionVector::ACCELERATION);
+        for (load, path) in [
+            (
+                point_load(Value::Real(1000.0), vector()),
+                "PointLoad.direction",
+            ),
+            (gravity_load(gravity, vector()), "Gravity.direction"),
+        ] {
+            let mut value_inputs = shell9_valid_inputs();
+            value_inputs[4] = Value::List(vec![load]);
+            let outcome = solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            let diagnostic =
+                assert_one_coded_error(&outcome, DiagnosticCode::ComputeInputMalformed, path);
+            assert!(
+                diagnostic
+                    .message
+                    .ends_with(reify_core::direction::DIRECTION_MIGRATION_HINT),
+                "{path}: the message ends in the fix hint: {:?}",
+                diagnostic.message
+            );
+        }
     }
 
     /// S15 γ T8 (task 8683): a support kind the solver does not know is

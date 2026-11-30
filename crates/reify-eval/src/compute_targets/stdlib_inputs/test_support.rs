@@ -2,7 +2,7 @@
 //! and the one assertion those tests make about a decode failure.
 
 use reify_core::ty::SelectorKind;
-use reify_core::{DiagnosticCode, DimensionVector, Severity};
+use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, Severity};
 use reify_ir::Value;
 use reify_test_support::selector_fixtures::named_leaf_selector;
 
@@ -54,6 +54,11 @@ pub(crate) fn fixed_support(target: Value) -> Value {
 /// A `PinnedSupport` carrying every field the support decoder reads.
 pub(crate) fn pinned_support(target: Value) -> Value {
     structure("PinnedSupport", vec![("target", target)])
+}
+
+/// The unit −Z `Direction`, every load fixture's default.
+pub(crate) fn down() -> Value {
+    reify_test_support::values::direction_val(0.0, 0.0, -1.0)
 }
 
 /// A `PointLoad` carrying every field the load decoder reads.
@@ -179,8 +184,13 @@ pub(crate) fn assert_quiet_failure(outcome: &ComputeOutcome) {
 }
 
 /// `outcome` is `Failed` with exactly one diagnostic: an Error carrying
-/// `code` whose message names `path`.
-pub(crate) fn assert_one_coded_error(outcome: &ComputeOutcome, code: DiagnosticCode, path: &str) {
+/// `code` whose message names `path`. Returns that diagnostic, for a caller
+/// that asserts more of its message.
+pub(crate) fn assert_one_coded_error<'a>(
+    outcome: &'a ComputeOutcome,
+    code: DiagnosticCode,
+    path: &str,
+) -> &'a Diagnostic {
     let ComputeOutcome::Failed { diagnostics, .. } = outcome else {
         panic!("expected Failed with one {code:?} naming {path}, got {outcome:?}");
     };
@@ -194,4 +204,5 @@ pub(crate) fn assert_one_coded_error(outcome: &ComputeOutcome, code: DiagnosticC
         "the message must name {path}: {:?}",
         diagnostic.message
     );
+    diagnostic
 }

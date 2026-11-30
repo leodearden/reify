@@ -360,11 +360,8 @@ mod tests {
     ///
     /// The trampoline sums all point loads as a tip force applied at x=length.
     fn make_point_loads(force_n: f64) -> Value {
-        use crate::compute_targets::stdlib_inputs::test_support::point_load;
-        Value::List(vec![point_load(
-            Value::Real(force_n),
-            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
-        )])
+        use crate::compute_targets::stdlib_inputs::test_support::{down, point_load};
+        Value::List(vec![point_load(Value::Real(force_n), down())])
     }
 
     /// `Value::List` containing one `FixedSupport(target: face(body, "root"))`,

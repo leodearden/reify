@@ -1310,15 +1310,11 @@ mod tests {
 
     use crate::arg_acceptance::FieldRejection;
     use crate::compute_targets::stdlib_inputs::test_support::{
-        gravity_load, named_target, pressure_load,
+        down, gravity_load, named_target, pressure_load,
     };
     use crate::compute_targets::stdlib_inputs::{DecodeFailure, InputDecodeError};
     use crate::compute_targets::{scalar, structure};
     use crate::{CancellationHandle, ComputeOutcome};
-
-    fn down() -> Value {
-        Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)])
-    }
 
     /// A `PointLoad` of `force` along −Z.
     fn point_load(force: Value) -> Value {
