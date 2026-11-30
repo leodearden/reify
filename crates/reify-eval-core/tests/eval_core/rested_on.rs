@@ -1262,6 +1262,7 @@ fn a_solve_reading_instance_arguments_is_found_in_the_store_after_an_unrelated_e
         binding_of_the_root(),
         binding_of_the_root_passed_on(),
         constraint_as_argument(),
+        unknown_as_argument(),
     ] {
         assert_eq!(
             solve_runs_before_and_after_an_unrelated_edit(&probe),
@@ -1498,9 +1499,8 @@ fn a_stored_solve_whose_constraint_is_an_argument_is_not_found_at_a_sibling_bind
 
 /// F: the solve's unknown is a sub argument: root/slot binds x to root/x,
 /// solved by slot's solve, which binds its unknown to x passed along; its
-/// constraint slot/c = x - 6 reads x so too. Refused: the substitution
-/// names its place through a passed binding (`through_passed` of
-/// serve::view_read::open, refused in executor.rs `read_through_view`).
+/// constraint slot/c = x - 6 reads x so too. Stored: the substitution's
+/// ref walks through slot, whose declaration is a member, compared first.
 fn unknown_as_argument() -> Probe {
     let [members, root] = toy::root_scope(
         "root",
@@ -1531,14 +1531,61 @@ fn unknown_as_argument() -> Probe {
     }
 }
 
+/// Sibling slots of root over one source of members: a toy solve whose
+/// unknown is slot's argument x passed along and whose constraint is c =
+/// z - 6, with cells z and w of 0. slot1 binds x to its own z, so its view
+/// supposes z and it solves at 6; slot2 binds x to its own w, so its c
+/// reads its z, 0, on every trial and no candidate holds.
+fn sibling_slots_supposing_other_places() -> Vec<(InputKey, Input)> {
+    let slot = toy::members([
+        (
+            "solve",
+            toy::solve(
+                toy::input("problem"),
+                [Binding::Passed(Ref::binding("x"))],
+                [toy::sibling(&["c"])],
+            ),
+        ),
+        ("z", toy::cell_over([toy::constant(0)])),
+        ("w", toy::cell_over([toy::constant(0)])),
+        (
+            "c",
+            toy::cell_over([toy::sibling(&["z"]), toy::constant(-6)]),
+        ),
+    ]);
+    let supposing =
+        |slot: &str, unknown: &str| instance("slot", [("x", toy::sibling(&[slot, unknown]))]);
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("slot1", supposing("slot1", "z")),
+            ("slot2", supposing("slot2", "w")),
+        ]),
+    );
+    probed(vec![members, root, toy::named("slot.members", slot)])
+}
+
 #[test]
-fn a_solve_resting_on_a_binding_no_member_pins_runs_again() {
-    for probe in [unknown_as_argument()] {
+fn a_stored_solve_whose_unknown_is_an_argument_is_not_found_at_a_sibling_supposing_another_place() {
+    let inputs = sibling_slots_supposing_other_places();
+    let (slot1, slot2) = (
+        toy::below("root", &["slot1", "solve"]),
+        toy::below("root", &["slot2", "solve"]),
+    );
+    for (order_name, order) in [
+        ("slot1 then slot2", [&slot1, &slot2]),
+        ("slot2 then slot1", [&slot2, &slot1]),
+    ] {
+        let demanded = one_after_the_other(&inputs, order, None);
+        assert_eq!(demanded.answers, demanded.fresh, "{order_name}");
+        assert_ne!(
+            demanded.answers[0], demanded.answers[1],
+            "{order_name}: the slots' views suppose different places"
+        );
         assert_eq!(
-            solve_runs_before_and_after_an_unrelated_edit(&probe),
-            [1, 2],
-            "{}: the record is refused, so the solve runs again (rule 1)",
-            probe.model
+            demanded.solve_runs, 2,
+            "{order_name}: the slots bind their unknowns otherwise, so the second slot's own \
+             solve ran"
         );
     }
 }
