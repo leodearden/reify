@@ -7205,6 +7205,16 @@ impl Engine {
                     functions,
                     meta_map,
                 );
+                if unified_pass.is_some() {
+                    Engine::stamp_after_realize(
+                        template,
+                        realization,
+                        &named_steps,
+                        values,
+                        functions,
+                        meta_map,
+                    );
+                }
 
                 // T5 step-4 (Phase A): record this realization's terminal
                 // handle positionally instead of tessellating here. The mesh
@@ -10915,17 +10925,67 @@ impl Engine {
         functions: &[CompiledFunction],
         meta_map: &HashMap<String, HashMap<String, String>>,
     ) {
+        Engine::stamp_realized_handles(
+            &template.realizations,
+            named_steps,
+            values,
+            functions,
+            meta_map,
+        );
+    }
+
+    /// Realized-world D11 (task 10154): right after a `Realize` step of a
+    /// UnifiedDag tessellate walk, publish `realization`'s handle into
+    /// `values`, so a cell scheduled next reads the realized body, as it does
+    /// on the build entries (`hydrate_after_realize`). A list element
+    /// publishes its list once every element has realized.
+    ///
+    /// Values only: no oracle entry, no cache node and no compute dispatch.
+    fn stamp_after_realize(
+        template: &reify_compiler::TopologyTemplate,
+        realization: &reify_compiler::RealizationDecl,
+        named_steps: &HashMap<String, KernelHandle>,
+        values: &mut ValueMap,
+        functions: &[CompiledFunction],
+        meta_map: &HashMap<String, HashMap<String, String>>,
+    ) {
+        let list = realization.list_binding.as_ref().map(|b| &b.list_name);
+        let same_cell = |other: &&reify_compiler::RealizationDecl| match list {
+            None => other.id == realization.id,
+            Some(name) => other
+                .list_binding
+                .as_ref()
+                .is_some_and(|b| &b.list_name == name),
+        };
+        Engine::stamp_realized_handles(
+            template.realizations.iter().filter(same_cell),
+            named_steps,
+            values,
+            functions,
+            meta_map,
+        );
+    }
+
+    /// Writes into `values` the handle of each of `realizations` that has one
+    /// in `named_steps`: a `Value::GeometryHandle` over the realization's
+    /// upstream-values fold, under its named cell or regrouped into its
+    /// geometry-list cell (task #5385, the same regrouping as
+    /// `post_process_geometry_handle_cells`).
+    fn stamp_realized_handles<'r>(
+        realizations: impl IntoIterator<Item = &'r reify_compiler::RealizationDecl> + Clone,
+        named_steps: &HashMap<String, KernelHandle>,
+        values: &mut ValueMap,
+        functions: &[CompiledFunction],
+        meta_map: &HashMap<String, HashMap<String, String>>,
+    ) {
         use reify_core::identity::ValueCellId;
         use reify_ir::Value;
 
         let mut entries: Vec<(ValueCellId, Value)> = Vec::new();
-        // Same geometry-list regrouping as `post_process_geometry_handle_cells`
-        // (task #5385), so the tessellate surface exposes the same
-        // `List<Geometry>` cell the build surface does.
-        let mut geometry_lists = GeometryListCellAccumulator::declaring(&template.realizations);
+        let mut geometry_lists = GeometryListCellAccumulator::declaring(realizations.clone());
         {
             let ctx = crate::eval_ctx_with_meta(values, functions, meta_map);
-            for realization in &template.realizations {
+            for realization in realizations {
                 let name = match &realization.name {
                     Some(n) => n.as_str(),
                     None => continue,
