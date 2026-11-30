@@ -633,6 +633,57 @@ mod tests {
         assert!(verdict.unstamp.is_empty(), "{:?}", verdict.unstamp);
     }
 
+    /// Two patterns of `g` about the axis of the cylinder `cyl`: `inline`
+    /// projects the datum in its argument, `let_bound` reads it through the let
+    /// `a`. `c` is independent.
+    const DATUM_PATTERNS: &str = "structure P {
+    param n : Int = 4
+    let cyl = revolve(rectangle(20mm, 10mm), point3(-10mm, 0mm, 0mm), dir(0.0, 1.0, 0.0), 6.283185307179586rad)
+    let g = box(2mm, 2mm, 2mm)
+    let c = box(5mm, 5mm, 5mm)
+    let a : Axis = cyl.axis
+    let inline = circular_pattern(g, cyl.axis, n, 90deg)
+    let let_bound = circular_pattern(g, a, n, 90deg)
+}";
+
+    /// The realization producing `P.<member>`.
+    fn producer_of(graph: &EvaluationGraph, member: &str) -> RealizationNodeId {
+        let cell = ValueCellId::new("P", member);
+        graph
+            .realizations
+            .iter()
+            .find(|(_, node)| node.geometry_cell.as_ref() == Some(&cell))
+            .map(|(rid, _)| rid.clone())
+            .unwrap_or_else(|| panic!("no realization produces P.{member}"))
+    }
+
+    /// D12: a stale consumer resolves `cyl.axis` only from this pass's steps,
+    /// so the unchanged `cyl` it reads through a value runs with it, as does
+    /// the `GeomRef::Sub` producer `g`.
+    #[test]
+    fn an_unchanged_producer_a_stale_consumer_reads_through_a_datum_is_not_exempt() {
+        use crate::DefEnv;
+
+        let module = reify_test_support::parse_and_compile_with_stdlib(DATUM_PATTERNS);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
+        let [cyl, g, c, inline, let_bound] =
+            ["cyl", "g", "c", "inline", "let_bound"].map(|member| producer_of(&graph, member));
+        let demanded: HashSet<RealizationNodeId> = [&cyl, &g, &c, &inline, &let_bound]
+            .into_iter()
+            .cloned()
+            .collect();
+
+        for (consumer, idle) in [(&inline, &let_bound), (&let_bound, &inline)] {
+            let verdict = verdict_over(&graph, &demanded, &HashSet::from([consumer.clone()]));
+
+            assert_eq!(
+                verdict.exempt,
+                HashSet::from([c.clone(), idle.clone()]),
+                "a stale {consumer} runs with cyl and g"
+            );
+        }
+    }
+
     /// `A` and `B` both export `body`, so the index drops `C`'s `a.body` edge.
     fn a_dropped_operand_consumer_graph() -> EvaluationGraph {
         graph_of(&[
