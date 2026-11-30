@@ -12,27 +12,29 @@
 //! Every field declared with a default is read as declared, and none falls
 //! back to a value restated from the `.ri`: an absent one is `Missing`.
 //!
-//! The three `ModalOptions` params declared WITHOUT a default keep their
-//! absent semantics, because a ctor that omits one drops the field (#7874)
-//! and the stdlib's own `ModalOptions()` reaches the solvers that way:
+//! Two `ModalOptions` params declared WITHOUT a default keep their absent
+//! semantics, because a ctor that omits one drops the field (#7874) and the
+//! stdlib's own `ModalOptions()` reaches the solvers that way:
 //! - `damping` absent, `Undef` or not a structure is [`DampingKind::Absent`];
-//! - `boundary_conditions` absent is no supports;
-//! - `reference_direction` absent, `Undef`, not a `Vector3` or of zero norm is
-//!   [`SLENDER_BEAM_BENDING_AXIS`].
+//! - `boundary_conditions` absent is no supports.
 //!
 //! #7874 declares their defaults, after which each absence is `Missing`.
+//!
+//! `reference_direction`, also declared without a default, is a `Direction`
+//! read through [`required_direction`]: absent is `Missing`, and a value that
+//! is not a `Direction` is the decoder's refusal. No axis is assumed.
 //!
 //! Undef policy (ruling R5 B1; PRD `dimension-checked-readers.md` decision 2
 //! / row B6): every other position, the options value included, is
 //! `Unresolved` on `Undef`, so a trampoline fails quietly through `into_failed`.
 
-use reify_ir::{StructureInstanceData, Value};
+use reify_ir::{StructureInstanceData, UnitVec3, Value};
 use reify_solver_elastic::ElementOrder;
 use reify_stdlib::modal::free_vibration::frequency_hz_to_eigenvalue;
 
 use super::{
     DecodeStdlibInput, InputDecodeError, SupportSpec, closed_set_member, decode_supports,
-    read_vec3, required_bool, required_enum, required_field, required_field_or_bare,
+    required_bool, required_direction, required_enum, required_field, required_field_or_bare,
     required_finite_field, required_positive_count, required_string, spellings_of,
 };
 use crate::arg_acceptance::{dimensionless_spec, frequency_spec, time_spec};
@@ -46,11 +48,6 @@ const ELEMENT_ORDERS: [(&str, ElementOrder); 2] =
 
 const ELEMENT_ORDER_NAMES: [&str; ELEMENT_ORDERS.len()] = spellings_of(&ELEMENT_ORDERS);
 
-/// The transverse direction a slender beam bends in: the participation
-/// direction when the author gives no usable `reference_direction`. It is not
-/// a declared default, since `reference_direction` declares none (#7874).
-const SLENDER_BEAM_BENDING_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
-
 /// The `ModalOptions` params the FEA free-vibration solve reads, in SI.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ModalOptions {
@@ -62,8 +59,7 @@ pub(crate) struct ModalOptions {
     /// the one Hz → λ crossing (INV-AD-4).
     pub(crate) sigma: f64,
     pub(crate) element_order: ElementOrder,
-    /// A unit vector.
-    pub(crate) reference_direction: [f64; 3],
+    pub(crate) reference_direction: UnitVec3,
     pub(crate) damping: DampingKind,
     /// The `damping` field as given, which `ModalResult.damping` echoes.
     pub(crate) damping_echo: Value,
@@ -87,7 +83,7 @@ impl DecodeStdlibInput for ModalOptions {
             shift_frequency_hz: hz,
             sigma,
             element_order: element_order(data, MODAL)?,
-            reference_direction: reference_direction(data)?,
+            reference_direction: required_direction(data, MODAL, "reference_direction")?,
             damping: kind,
             damping_echo: echo,
             boundary_conditions,
@@ -270,29 +266,6 @@ fn boundary_conditions(
         None => Ok((Vec::new(), Value::List(Vec::new()))),
         Some(supports) => Ok((decode_supports(supports)?, supports.clone())),
     }
-}
-
-/// `ModalOptions.reference_direction`, normalized. A component of the wrong
-/// dimension is refused; a direction that is not a three-component vector, or
-/// has zero norm, is [`SLENDER_BEAM_BENDING_AXIS`].
-fn reference_direction(data: &StructureInstanceData) -> Result<[f64; 3], InputDecodeError> {
-    const KEY: &str = "reference_direction";
-    let raw = match data.fields.get(KEY) {
-        Some(direction @ Value::Vector(components)) if components.len() == 3 => {
-            read_vec3(direction, MODAL, Some(KEY), &dimensionless_spec())?
-        }
-        _ => return Ok(SLENDER_BEAM_BENDING_AXIS),
-    };
-    let norm = raw
-        .iter()
-        .map(|component| component * component)
-        .sum::<f64>()
-        .sqrt();
-    Ok(if norm > 0.0 {
-        raw.map(|component| component / norm)
-    } else {
-        SLENDER_BEAM_BENDING_AXIS
-    })
 }
 
 /// How a `DampingDescriptor` value classifies against the refinements this

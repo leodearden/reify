@@ -1641,7 +1641,12 @@ pub(crate) fn run_modal_analysis(
     }
 
     // Free-DOF eigensolve over the reused-or-fresh assembly (the cheap half).
-    let core = eigensolve_modal(&assembly, options.reference_direction, &bcs, &eigen_opts);
+    let core = eigensolve_modal(
+        &assembly,
+        options.reference_direction.components(),
+        &bcs,
+        &eigen_opts,
+    );
 
     // ── (6) modes list: one Mode StructureInstance per returned mode ─────────
     // phi_full and frequencies are pushed in lockstep by solve_modal_core; assert
