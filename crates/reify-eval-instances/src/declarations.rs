@@ -11,7 +11,10 @@
 //! of its own unit does. The verdict on an instance's arguments binds that
 //! instance and the parameters given an argument; the summary binds it and
 //! the steps it reads, which the instance hands it, so neither reads the
-//! instance's own result.
+//! instance's own result. Every member an instance declares, a guard cell
+//! included, is declared under the guards it is written under
+//! ([`under_guards`]): it binds its declarer and their `k`, outermost
+//! first, and reads them before anything else.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref, Step};
@@ -49,6 +52,10 @@ pub(crate) const ARGUMENTS: &str = "arguments";
 pub(crate) const GIVEN: &str = "given";
 /// What a summary reads.
 pub(crate) const READS: &str = "reads";
+/// The instance that declares a guarded member, whose guard cells it reads.
+pub(crate) const DECLARER: &str = "declarer";
+/// The `k` of each guard a member is under, outermost first.
+pub(crate) const GUARDS: &str = "guards";
 
 pub(crate) fn member_kinds_key() -> InputKey {
     InputKey::named("instances.member-kinds")
@@ -145,13 +152,15 @@ pub(crate) fn arguments_verdict(given: &[PathName]) -> Declaration {
 
 /// What a summary is told to read, each a step of its declarer: each
 /// constraint, whose verdict it reads; each member that is an instance,
-/// whose summary it reads; and every other member. The verdict on
-/// arguments is a fixed child of every instance, which it reads untold.
+/// whose summary it reads; every other member; and each guard cell, whose
+/// failure only it counts. The verdict on arguments is a fixed child of
+/// every instance, which it reads untold.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SummaryReads {
     pub(crate) constraints: Vec<Step>,
     pub(crate) instances: Vec<Step>,
     pub(crate) others: Vec<Step>,
+    pub(crate) guards: Vec<Step>,
 }
 
 /// The summary of its declarer, reading what `reads` says.
@@ -170,6 +179,20 @@ pub(crate) fn summary(reads: &SummaryReads) -> Declaration {
 pub(crate) struct Instantiation {
     pub(crate) definition: DefinitionName,
     pub(crate) arguments: WrittenArguments,
+}
+
+/// `declaration` under the guards `guards`, outermost first, which its
+/// node reads before anything else ([`crate::guards::hold`]); unchanged
+/// under none. Every member an instance declares goes through here.
+pub(crate) fn under_guards(declaration: Declaration, guards: &[u64]) -> Declaration {
+    if guards.is_empty() {
+        return declaration;
+    }
+    let guards = guards.to_vec();
+    let content = content_of(&guards);
+    declaration
+        .bind(DECLARER, Binding::Declarer(Vec::new()))
+        .bind(GUARDS, Binding::Constant(Input::of(guards, content)))
 }
 
 /// The definition table a root declares at `defs`.

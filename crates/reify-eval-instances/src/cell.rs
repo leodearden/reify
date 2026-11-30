@@ -10,6 +10,9 @@
 //! instance is a root (PRD 5.4): no value given is partial at a root and
 //! other below one. A sub's instance binds no marker, which is why the
 //! two-places run leaves such a root out.
+//!
+//! A guarded cell, a guard cell under an enclosing guard included, reads
+//! its guards before anything else ([`guards::hold`]).
 
 use reify_eval_core::{Cx, Hash128, Kind, KindId, Produced, Ref};
 use reify_eval_source::Unit;
@@ -19,6 +22,7 @@ use crate::cell_result::CellResult;
 use crate::core_seam;
 use crate::declarations::{AT_ROOT, AtRoot, UNIT};
 use crate::failure::InstanceFailure;
+use crate::guards;
 use crate::kind_ids;
 
 pub(crate) struct CellKind;
@@ -26,9 +30,12 @@ pub(crate) struct CellKind;
 impl Kind for CellKind {
     type Out = CellResult;
     const ID: KindId = kind_ids::CELL;
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     async fn run(cx: &Cx) -> Produced<CellResult> {
+        if let Err(answered) = guards::hold(cx, Self::ID).await {
+            return answered;
+        }
         match core_seam::optional::<Unit, _>(cx, &Ref::binding(UNIT)).await {
             Ok(Some(unit)) => evaluated(cx, &unit).await,
             Ok(None) => match core_seam::optional::<AtRoot, _>(cx, &Ref::binding(AT_ROOT)).await {

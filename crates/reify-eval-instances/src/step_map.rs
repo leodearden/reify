@@ -4,7 +4,8 @@
 //! The spaces: a member by its name in space `member`; an instance's fixed
 //! children by their word in space `fixed`; a definition's member table
 //! below `defs` in space `definition`, keyed by the definition's path text;
-//! an instance's constraint by its position `k` in space `constraint`.
+//! an instance's constraint by its position `k` in space `constraint`; an
+//! instance's guard cell by its `k` in space `guard`.
 //! So a typed `/defs[Name]` is two core steps, `fixed:defs` then
 //! `definition:Name`. A kind reads a core step back to a typed name here,
 //! never by matching its text.
@@ -22,6 +23,7 @@ const MEMBER: Space = Space::Named("member");
 const FIXED: Space = Space::Named("fixed");
 const DEFINITION: Space = Space::Named("definition");
 const CONSTRAINT: Space = Space::Named("constraint");
+const GUARD: Space = Space::Named("guard");
 
 /// The fixed child holding the definition table, by the word a typed path
 /// prints for it.
@@ -98,6 +100,20 @@ pub(crate) fn constraint_index(step: &Step) -> Option<u64> {
     }
 }
 
+/// The guard cell `k` of an instance.
+pub(crate) fn guard(k: u64) -> Step {
+    Step::new(GUARD, StepKey::Index(k))
+}
+
+/// The `k` of the guard cell `step` is the step of; none for a step of
+/// another space.
+pub(crate) fn guard_index(step: &Step) -> Option<u64> {
+    match (step.space(), step.key()) {
+        (GUARD, StepKey::Index(k)) => Some(*k),
+        _ => None,
+    }
+}
+
 /// The core root of the instance of `definition`.
 pub(crate) fn root(definition: &DefinitionName) -> Root {
     Root::named(definition_text(definition))
@@ -112,11 +128,11 @@ pub(crate) fn core_steps(step: &PathStep) -> Option<Vec<Step>> {
         PathStep::Constraint(k) => Some(vec![constraint(*k)]),
         PathStep::Summary => Some(vec![summary()]),
         PathStep::Arguments => Some(vec![arguments()]),
+        PathStep::Guard(k) => Some(vec![guard(*k)]),
         PathStep::Element(_)
         | PathStep::AsValue
         | PathStep::Braces
         | PathStep::Purpose(_)
-        | PathStep::Guard(_)
         | PathStep::Count(_)
         | PathStep::At(_)
         | PathStep::Auto(_)
@@ -134,7 +150,7 @@ mod tests {
 
     use super::{
         arguments, constraint, constraint_index, core_steps, definition, definition_name, defs,
-        member, member_name, root, summary,
+        guard, guard_index, member, member_name, root, summary,
     };
 
     fn name(text: &str) -> PathName {
@@ -195,6 +211,13 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_step_reads_back_as_its_k() {
+        for k in POSITIONS {
+            assert_eq!(guard_index(&guard(k)), Some(k));
+        }
+    }
+
+    #[test]
     fn the_spaces_are_disjoint() {
         for n in member_names() {
             assert_eq!(definition_name(&member(&n)), None, "{n:?}");
@@ -207,6 +230,9 @@ mod tests {
         for k in POSITIONS {
             assert_eq!(member_name(&constraint(k)), None, "{k}");
             assert_eq!(definition_name(&constraint(k)), None, "{k}");
+            assert_eq!(guard_index(&constraint(k)), None, "{k}");
+            assert_eq!(constraint_index(&guard(k)), None, "{k}");
+            assert_eq!(member_name(&guard(k)), None, "{k}");
         }
         for fixed in [defs(), summary(), arguments()] {
             assert_eq!(member_name(&fixed), None, "{fixed:?}");
@@ -238,6 +264,7 @@ mod tests {
                 core_steps(&PathStep::Constraint(k)),
                 Some(vec![constraint(k)])
             );
+            assert_eq!(core_steps(&PathStep::Guard(k)), Some(vec![guard(k)]));
         }
         assert_eq!(core_steps(&PathStep::Summary), Some(vec![summary()]));
         assert_eq!(core_steps(&PathStep::Arguments), Some(vec![arguments()]));

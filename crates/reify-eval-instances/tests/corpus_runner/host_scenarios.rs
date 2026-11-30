@@ -165,27 +165,6 @@ fn scenario_c6_no_kind_supplied() {
     );
 }
 
-/// A member declared under a guard answers no-kind-supplied, since no kind
-/// reads a guard yet (PRD 5.2).
-#[test]
-fn guarded_member_answers_no_kind_supplied() {
-    let definitions = compiled(&format!(
-        "{PLATE}structure def Block {{ param w : Length = 10mm  sub q : Plate where w > 5mm }}\n"
-    ));
-    let mut host = Host::new();
-    let loaded = host.load(
-        &definitions,
-        &MemberKinds::built(),
-        &[in_entry("Block")],
-        &Settings::default(),
-    );
-
-    assert_eq!(
-        host.answer(&loaded, &path("Block.q")),
-        Ok(no_kind_supplied(MemberKind::Sub, true))
-    );
-}
-
 /// A sub whose definition did not resolve is in the table with no
 /// definition, and no instance can be made of it, so it answers
 /// no-kind-supplied: it is not dropped as absent (C6).

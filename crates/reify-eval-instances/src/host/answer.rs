@@ -101,6 +101,9 @@ pub enum AnswerFailure {
     Blocked,
     /// This crate's own failure.
     Instance(InstanceFailure),
+    /// Whether the node is there is undetermined: a guard it is under is
+    /// undefined, of this class.
+    PresenceUndetermined(Class),
     /// Any other failure of the core's, as text: a fault, not an outcome a
     /// corpus row expects.
     Fault(String),

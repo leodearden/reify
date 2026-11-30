@@ -24,7 +24,11 @@
 //! - `failures_at`: whether each of a batch of refs, read in one request,
 //!   answered a failure, whatever the type of a value there;
 //! - `blocked_by`: the body answers that what it read at a ref failed;
-//! - `failed`: the body answers this crate's own failure, described.
+//! - `failed`: the body answers this crate's own failure, described;
+//! - `absent`: the body answers that its node is not there, a member whose
+//!   guard is false (first used by θ₁, #10647);
+//! - `presence_undetermined`: the body answers that whether its node is
+//!   there is undetermined, described (first used by θ₁, #10647).
 //!
 //! `Answered` is what one read of a cell gave, in the adapter's terms: a
 //! defined value, an undefined one with its cause, nothing there, a failure
@@ -37,6 +41,7 @@ use reify_eval_core::{Cx, Description, Failure, KindId, Outcome, Produced, Ref, 
 use crate::cause::Undefined;
 use crate::cell_result::CellResult;
 use crate::failure::InstanceFailure;
+use crate::presence::PresenceUndetermined;
 
 /// What one read of a `T` gave.
 pub(crate) enum Read<T> {
@@ -131,6 +136,21 @@ pub(crate) fn value<T: Value>(value: T) -> Produced<T> {
 
 pub(crate) fn passed_on<T: Value>(value: Arc<T>) -> Produced<T> {
     Produced::Outcome(Outcome::Value(value))
+}
+
+pub(crate) fn absent<T: Value>() -> Produced<T> {
+    Produced::Outcome(Outcome::Absent)
+}
+
+pub(crate) fn presence_undetermined<T: Value>(
+    kind: KindId,
+    undetermined: &PresenceUndetermined,
+) -> Produced<T> {
+    Produced::Outcome(Outcome::Failure(Failure::Described {
+        kind,
+        code: PresenceUndetermined::CODE,
+        description: Description::of(undetermined.clone(), undetermined.content()),
+    }))
 }
 
 pub(crate) fn failed<T: Value>(kind: KindId, failure: &InstanceFailure) -> Produced<T> {

@@ -3,8 +3,12 @@
 //!
 //! An instance declares one child per named member, the names inside a
 //! group's branches included, at the place of the name's first declaration.
-//! A name declared under any guard answers no-kind-supplied, since no kind
-//! of this crate reads a guard (PRD 5.2). Otherwise the name's last
+//! Every member is declared under the guards it is written under, outermost
+//! first and its own last, and reads them before anything else
+//! ([`crate::guards`]); a sub's instance reads its guards before its table.
+//! A name declared at or below an else branch or a match arm, or declared
+//! more than once where any declaration is guarded, answers no-kind-supplied
+//! under a guard: those are θ₂'s (#10648). Otherwise the name's last
 //! declaration decides, which is the definition's own where it re-declares
 //! an inherited member, and its row of the table of member kinds gives the
 //! kind that evaluates it; an empty row answers no-kind-supplied. A cell
@@ -19,21 +23,26 @@
 //! An instance also declares `/constraint[k]` for each member that gives a
 //! verdict (PRD 5.3), numbered by its position among them in table order,
 //! the members inside branches included, so the members inherited from
-//! traits come first, as the member table lists them. A constraint under a
-//! guard answers no-kind-supplied under a guard, as every guarded member
-//! does; one whose row is empty, or that has no unit, answers
-//! no-kind-supplied, and keeps its `k`, so a later kind numbers nothing
-//! anew.
+//! traits come first, as the member table lists them. A constraint is
+//! evaluated under its guards; one at or below an alternative answers
+//! no-kind-supplied under a guard, and one whose row is empty, or that has
+//! no unit, no-kind-supplied; each keeps its `k`, so a later kind numbers
+//! nothing anew.
+//!
+//! An instance declares `/guard[k]` for each guard its table numbers (PRD
+//! 5.4): a cell of the guard's unit, read at the instance, declared under
+//! the guards enclosing it. A guard at or below an alternative has no unit
+//! and answers no-kind-supplied under a guard.
 //!
 //! Every instance declares `summary` and `arguments`, the built-in verdict
 //! on its arguments, which is given the parameters its declarer wrote an
 //! argument for. The summary is handed what it reads: each constraint, each
-//! member that is an instance, and every other named member; it reads the
-//! verdict on arguments, a fixed child, untold.
+//! member that is an instance, every other named member and each guard
+//! cell; it reads the verdict on arguments, a fixed child, untold.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, InputKey, Kind, KindId, Produced, Ref, Step};
-use reify_eval_source::{ArgumentScope, DeclaredType, Member, MemberKind, MemberTable};
+use reify_eval_source::{ArgumentScope, DeclaredType, Guard, Member, MemberKind, MemberTable};
 
 use crate::content::content_of;
 use crate::core_seam;
@@ -42,6 +51,7 @@ use crate::declarations::{
     SummaryReads, TABLE,
 };
 use crate::failure::{InstanceFailure, Unbuilt};
+use crate::guards;
 use crate::kind_ids;
 use crate::member_kinds::MemberKinds;
 use crate::step_map;
@@ -51,21 +61,40 @@ use crate::written_arguments::{WrittenArgument, WrittenArguments};
 pub(crate) struct InstanceKind;
 
 /// An instance: whether it is a root, the members it declares, its
-/// constraints, the `k`th at position `k`, and the parameters its declarer
-/// gave an argument.
+/// constraints, the `k`th at position `k`, its guard cells, and the
+/// parameters its declarer gave an argument.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PresentInstance {
     at_root: bool,
     members: Vec<DeclaredMember>,
-    constraints: Vec<ConstraintEvaluation>,
+    constraints: Vec<DeclaredConstraint>,
+    guards: Vec<DeclaredGuard>,
     given: Vec<PathName>,
 }
 
-/// A named member, and how it is evaluated.
+/// A named member, how it is evaluated, and the guards it is declared
+/// under, outermost first.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeclaredMember {
     name: PathName,
     evaluated_by: Evaluation,
+    guards: Vec<u64>,
+}
+
+/// A constraint, and the guards it is declared under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DeclaredConstraint {
+    evaluated_by: ConstraintEvaluation,
+    guards: Vec<u64>,
+}
+
+/// The guard cell `k`, and the guards enclosing it, which it is declared
+/// under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DeclaredGuard {
+    k: u64,
+    evaluated_by: Evaluation,
+    guards: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -94,7 +123,7 @@ enum ConstraintEvaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -119,11 +148,18 @@ impl Kind for InstanceKind {
         }
         if let Some(k) = step_map::constraint_index(step) {
             let constraint = out.constraints.get(usize::try_from(k).ok()?)?;
-            return Some(constraint.declaration());
+            let declaration = constraint.evaluated_by.declaration();
+            return Some(declarations::under_guards(declaration, &constraint.guards));
+        }
+        if let Some(k) = step_map::guard_index(step) {
+            let guard = out.guards.iter().find(|guard| guard.k == k)?;
+            let declaration = guard.evaluated_by.declaration(out.at_root);
+            return Some(declarations::under_guards(declaration, &guard.guards));
         }
         let name = step_map::member_name(step)?;
         let member = out.members.iter().find(|member| member.name == name)?;
-        Some(member.evaluated_by.declaration(out.at_root))
+        let declaration = member.evaluated_by.declaration(out.at_root);
+        Some(declarations::under_guards(declaration, &member.guards))
     }
 
     fn steps(out: &PresentInstance) -> impl Iterator<Item = Step> {
@@ -133,10 +169,12 @@ impl Kind for InstanceKind {
             .iter()
             .map(|member| step_map::member(&member.name));
         let constraints = (0..out.constraints.len() as u64).map(step_map::constraint);
+        let guards = out.guards.iter().map(|guard| step_map::guard(guard.k));
         let fixed = [step_map::summary(), step_map::arguments()];
         defs.into_iter()
             .chain(members)
             .chain(constraints)
+            .chain(guards)
             .chain(fixed)
     }
 }
@@ -161,6 +199,11 @@ impl PresentInstance {
             constraints,
             instances: steps(instances),
             others: steps(others),
+            guards: self
+                .guards
+                .iter()
+                .map(|guard| step_map::guard(guard.k))
+                .collect(),
         }
     }
 }
@@ -193,9 +236,11 @@ impl ConstraintEvaluation {
     }
 }
 
-/// The instance the body reads, or what it answers instead. It is a root
-/// where its declaration binds the root marker, which only a root's does.
+/// The instance the body reads, or what it answers instead: a sub under a
+/// guard that does not hold is not there. It is a root where its
+/// declaration binds the root marker, which only a root's does.
 async fn instance(cx: &Cx) -> Result<PresentInstance, Produced<PresentInstance>> {
+    guards::hold(cx, InstanceKind::ID).await?;
     let at_root = core_seam::optional::<AtRoot, _>(cx, &Ref::binding(AT_ROOT))
         .await?
         .is_some();
@@ -212,6 +257,7 @@ async fn instance(cx: &Cx) -> Result<PresentInstance, Produced<PresentInstance>>
         at_root,
         members: declared_members(&table, &member_kinds, &scope),
         constraints: declared_constraints(&table, &member_kinds, &definition),
+        guards: declared_guards(&table, &definition),
         given: arguments
             .as_deref()
             .map(WrittenArguments::parameters)
@@ -226,11 +272,56 @@ struct Scope<'s> {
     arguments: Option<&'s WrittenArguments>,
 }
 
-/// Every declaration of one name, in table order, each with whether it is
-/// under a guard.
+/// Where a member is written: the guards enclosing it, outermost first,
+/// and whether that is at or below an else branch or a match arm, which
+/// θ₂ (#10648) evaluates; no guard of an alternative is among them.
+#[derive(Debug, Clone, Default)]
+struct Placement {
+    guards: Vec<u64>,
+    in_alternative: bool,
+}
+
+impl Placement {
+    /// The guards a member written here with `guard` is under: these, then
+    /// its own, which an alternative's member does not add.
+    fn under(&self, guard: Option<Guard>) -> Vec<u64> {
+        let own = guard.filter(|_| !self.in_alternative);
+        self.guards
+            .iter()
+            .copied()
+            .chain(own.map(|guard| guard.index))
+            .collect()
+    }
+
+    /// Where the members of a branch of the group `member`, written here,
+    /// are written: a `where` block's then-branch under the block's guard;
+    /// its else-branch, and a match's arms, in an alternative.
+    fn inside(&self, member: &Member, branch: usize) -> Placement {
+        if member.kind == MemberKind::GuardedGroup && branch == 0 {
+            Placement {
+                guards: self.under(member.guard),
+                in_alternative: self.in_alternative,
+            }
+        } else {
+            Placement {
+                guards: self.guards.clone(),
+                in_alternative: true,
+            }
+        }
+    }
+
+    /// Whether `member`, written here, is under any guard or in an
+    /// alternative.
+    fn guards(&self, member: &Member) -> bool {
+        self.in_alternative || member.guard.is_some() || !self.guards.is_empty()
+    }
+}
+
+/// Every declaration of one name, in table order, each with where it is
+/// written.
 struct Written<'t> {
     name: PathName,
-    declarations: Vec<(&'t Member, bool)>,
+    declarations: Vec<(&'t Member, Placement)>,
 }
 
 /// One member per name `table`, the member table of the instance `scope`
@@ -241,38 +332,44 @@ fn declared_members(
     scope: &Scope<'_>,
 ) -> Vec<DeclaredMember> {
     let mut written: Vec<Written<'_>> = Vec::new();
-    each_member(table, false, &mut |member, under_guard| {
+    each_member(table, &Placement::default(), &mut |member, placement| {
         let Some(name) = &member.name else {
             return;
         };
+        let declaration = (member, placement.clone());
         match written.iter_mut().find(|written| written.name == *name) {
-            Some(written) => written.declarations.push((member, under_guard)),
+            Some(written) => written.declarations.push(declaration),
             None => written.push(Written {
                 name: name.clone(),
-                declarations: vec![(member, under_guard)],
+                declarations: vec![declaration],
             }),
         }
     });
     written
         .into_iter()
-        .map(|written| DeclaredMember {
-            evaluated_by: evaluation(&written.name, &written.declarations, member_kinds, scope),
-            name: written.name,
+        .map(|written| {
+            let (evaluated_by, guards) =
+                evaluation(&written.name, &written.declarations, member_kinds, scope);
+            DeclaredMember {
+                name: written.name,
+                evaluated_by,
+                guards,
+            }
         })
         .collect()
 }
 
-/// Visits each member of `table` in table order, with whether it is under
-/// a guard, walking into branches, whose members are.
+/// Visits each member of `table` in table order, with where it is
+/// written, walking into branches.
 fn each_member<'t>(
     table: &'t MemberTable,
-    in_branch: bool,
-    visit: &mut impl FnMut(&'t Member, bool),
+    placement: &Placement,
+    visit: &mut impl FnMut(&'t Member, &Placement),
 ) {
     for member in table {
-        visit(member, in_branch || member.guard.is_some());
-        for branch in &member.branches {
-            each_member(branch, true, visit);
+        visit(member, placement);
+        for (at, branch) in member.branches.iter().enumerate() {
+            each_member(branch, &placement.inside(member, at), visit);
         }
     }
 }
@@ -296,30 +393,29 @@ fn declared_constraints(
     table: &MemberTable,
     member_kinds: &MemberKinds,
     definition: &DefinitionName,
-) -> Vec<ConstraintEvaluation> {
+) -> Vec<DeclaredConstraint> {
     let mut constraints = Vec::new();
-    each_member(table, false, &mut |member, under_guard| {
+    each_member(table, &Placement::default(), &mut |member, placement| {
         if gives_verdict(member.kind) {
-            constraints.push(constraint_evaluation(
-                member,
-                under_guard,
-                member_kinds,
-                definition,
-            ));
+            constraints.push(DeclaredConstraint {
+                evaluated_by: constraint_evaluation(member, placement, member_kinds, definition),
+                guards: placement.under(member.guard),
+            });
         }
     });
     constraints
 }
 
-/// How the constraint `member` of `definition` is evaluated: by the
-/// constraint kind where its row gives that kind and it has a unit.
+/// How the constraint `member` of `definition`, written at `placement`, is
+/// evaluated: by the constraint kind where its row gives that kind and it
+/// has a unit.
 fn constraint_evaluation(
     member: &Member,
-    under_guard: bool,
+    placement: &Placement,
     member_kinds: &MemberKinds,
     definition: &DefinitionName,
 ) -> ConstraintEvaluation {
-    if under_guard {
+    if placement.in_alternative {
         return ConstraintEvaluation::Failure(no_kind_supplied(member, true));
     }
     match (member_kinds.recipe(member.kind), member.unit) {
@@ -330,21 +426,78 @@ fn constraint_evaluation(
     }
 }
 
-/// How `name`, with `declarations`, is evaluated in `scope`. A sub whose
-/// definition did not resolve has no table to make an instance of, so no
-/// kind evaluates it.
+/// The guard cell of each guard `table`, the member table of `definition`,
+/// numbers: a cell of its unit, read at the instance, or, at or below an
+/// alternative, a guard of θ₂'s with no unit.
+fn declared_guards(table: &MemberTable, definition: &DefinitionName) -> Vec<DeclaredGuard> {
+    let mut guards = Vec::new();
+    each_member(table, &Placement::default(), &mut |member, placement| {
+        let Some(guard) = member.guard else {
+            return;
+        };
+        let evaluated_by = match guard.unit {
+            Some(unit) if !placement.in_alternative => Evaluation::Cell(CellSource::Own {
+                unit: unit_key::of(definition, unit),
+            }),
+            _ => Evaluation::Failure(InstanceFailure::NoKindSupplied {
+                member: MemberKind::Cell,
+                under_guard: true,
+            }),
+        };
+        guards.push(DeclaredGuard {
+            k: guard.index,
+            evaluated_by,
+            guards: placement.guards.clone(),
+        });
+    });
+    guards
+}
+
+/// How `name`, with `declarations`, is evaluated in `scope`, and the
+/// guards it is declared under. One declaration outside an alternative is
+/// evaluated by its row under its guards. A name of θ₂'s answers
+/// no-kind-supplied under a guard: one declared in an alternative, under
+/// the guards enclosing it, or one declared more than once where any
+/// declaration is guarded, under none (rule E).
 fn evaluation(
     name: &PathName,
-    declarations: &[(&Member, bool)],
+    declarations: &[(&Member, Placement)],
     member_kinds: &MemberKinds,
     scope: &Scope<'_>,
-) -> Evaluation {
-    if let Some((guarded, _)) = declarations.iter().find(|(_, under_guard)| *under_guard) {
-        return Evaluation::Failure(no_kind_supplied(guarded, true));
+) -> (Evaluation, Vec<u64>) {
+    if let [(member, placement)] = declarations {
+        if placement.in_alternative {
+            let failure = Evaluation::Failure(no_kind_supplied(member, true));
+            return (failure, placement.guards.clone());
+        }
+        let guards = placement.under(member.guard);
+        return (by_row(name, member, member_kinds, scope), guards);
+    }
+    if let Some((guarded, _)) = declarations
+        .iter()
+        .find(|(member, placement)| placement.guards(member))
+    {
+        return (
+            Evaluation::Failure(no_kind_supplied(guarded, true)),
+            Vec::new(),
+        );
     }
     let (deciding, _) = declarations
         .last()
         .expect("a written name has a declaration");
+    (by_row(name, deciding, member_kinds, scope), Vec::new())
+}
+
+/// How `name`, decided by its declaration `deciding`, is evaluated in
+/// `scope` by its row of the table of member kinds. A sub whose definition
+/// did not resolve has no table to make an instance of, so no kind
+/// evaluates it.
+fn by_row(
+    name: &PathName,
+    deciding: &Member,
+    member_kinds: &MemberKinds,
+    scope: &Scope<'_>,
+) -> Evaluation {
     let Some(kind) = member_kinds.recipe(deciding.kind) else {
         return Evaluation::Failure(no_kind_supplied(deciding, false));
     };
@@ -408,13 +561,17 @@ mod tests {
     use reify_core::PathName;
     use reify_eval_core::{Kind, Step};
 
-    use super::{InstanceKind, PresentInstance, Scope, declared_constraints, declared_members};
+    use super::{
+        InstanceKind, PresentInstance, Scope, declared_constraints, declared_guards,
+        declared_members,
+    };
     use crate::member_kinds::MemberKinds;
     use crate::step_map;
     use crate::test_support::{compiled, declared_steps, in_entry};
 
-    /// A cell, a sub, a name declared in both branches of a group, a member
-    /// with no name, and a geometry member.
+    /// A cell, a sub, a name declared in both branches of a `where` block,
+    /// whose guard is the instance's one guard, a member with no name, and a
+    /// geometry member.
     const SOURCE: &str = "structure def P {}\nstructure def A { param w : Length = 1mm  sub p : P  \
                           constraint w > 0mm  where w > 1mm { param g : Length = 1mm } else \
                           { param g : Length = 2mm }  let body = box(w, w, w) }\n";
@@ -433,6 +590,7 @@ mod tests {
                 },
             ),
             constraints: declared_constraints(&a.members, &MemberKinds::built(), &in_entry("A")),
+            guards: declared_guards(&a.members, &in_entry("A")),
             given: Vec::new(),
         }
     }
@@ -453,6 +611,7 @@ mod tests {
                 member("g"),
                 member("body"),
                 step_map::constraint(0),
+                step_map::guard(0),
                 step_map::summary(),
                 step_map::arguments()
             ]
@@ -472,6 +631,7 @@ mod tests {
                 member("g"),
                 member("body"),
                 step_map::constraint(0),
+                step_map::guard(0),
                 step_map::summary(),
                 step_map::arguments()
             ]

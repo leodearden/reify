@@ -3,9 +3,11 @@
 //!
 //! The first code is `no-kind-supplied` (PRD 5.4): a member that no kind
 //! evaluates, because its row of the table of member kinds is empty, or
-//! because it is declared under a guard, which no kind of this crate reads
-//! yet (PRD 5.2); or a cell whose unit asks something no kind of this crate
-//! evaluates yet, which names it (PRD 5.5).
+//! because it is under a guard θ₂ (#10648) owns: at or below an else branch
+//! or a match arm, or one of several declarations of a name; or a cell
+//! whose unit asks something no kind of this crate evaluates yet, which
+//! names it (PRD 5.5). A member whose presence is undetermined answers the
+//! code of [`crate::presence`], a description of its own.
 
 use reify_eval_core::Hash128;
 use reify_eval_source::MemberKind;
@@ -16,6 +18,8 @@ use crate::content::content_of;
 pub enum InstanceFailure {
     NoKindSupplied {
         member: MemberKind,
+        /// Under a guard θ₂ (#10648) owns: in an alternative, or one of
+        /// several declarations of a name where any is guarded.
         under_guard: bool,
     },
     NotBuilt(Unbuilt),
