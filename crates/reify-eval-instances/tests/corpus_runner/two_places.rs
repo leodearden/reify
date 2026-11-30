@@ -12,6 +12,14 @@
 //! itself, whose node is asked once beforehand with the holder's machinery,
 //! or its root answer is `cycle`, `limit` or `blocked`. An excluded path's
 //! answers are compared alone.
+//!
+//! A ring's nodes are answered `cycle` by no body, so they have no stored
+//! result to reuse, and a ring runs its bodies at every new place, whoever
+//! reads it first. So each path whose root answer is `cycle` is asked at
+//! the second place before any counted path: a counted path that reads the
+//! ring, a summary say, then finds it answered, and its zero-run check is
+//! about reuse alone. Nothing else is asked early, since an early ask of
+//! what a counted path reads would hide a reuse miss of it.
 
 use reify_core::{DefinitionName, InstancePath, PathName, PathStep};
 use reify_eval_instances::{AnswerFailure, DemandError, Host, HostAnswer, MemberKinds, Settings};
@@ -128,10 +136,18 @@ fn two_places(entry: &LoadedEntry) -> Option<(Checked, Vec<Problem>)> {
             .find(|held| held.root == *path.root())
             .expect("every path's root is held")
     };
-    let (counted, excluded): (Vec<_>, Vec<_>) = at_root
+    let (cycles, rest): (Vec<_>, Vec<_>) = at_root
         .iter()
+        .partition(|(_, answer)| matches!(answer, Ok(HostAnswer::Failed(AnswerFailure::Cycle))));
+    let (counted, excluded): (Vec<_>, Vec<_>) = rest
+        .into_iter()
         .partition(|(path, answer)| is_counted(path, answer));
-    for (path, answer) in &counted {
+    let in_order = cycles
+        .into_iter()
+        .map(|row| (row, false))
+        .chain(counted.into_iter().map(|row| (row, true)))
+        .chain(excluded.into_iter().map(|row| (row, false)));
+    for ((path, answer), counts_runs) in in_order {
         let second = held_of(path).second_place(path);
         let before = host.body_runs();
         let again = host.answer(&loaded, &second);
@@ -141,22 +157,17 @@ fn two_places(entry: &LoadedEntry) -> Option<(Checked, Vec<Problem>)> {
                 "`{path}` is answered {answer:?}, but `{second}` {again:?}"
             )));
         }
-        if runs.total() != 0 {
+        if counts_runs && runs.total() != 0 {
             problems.push(problem(format!(
                 "`{second}` cost body runs {runs:?}, where `{path}` was answered before"
             )));
         }
-        checked.counted.push(path.to_string());
-    }
-    for (path, answer) in &excluded {
-        let second = held_of(path).second_place(path);
-        let again = host.answer(&loaded, &second);
-        if again != *answer {
-            problems.push(problem(format!(
-                "`{path}` is answered {answer:?}, but `{second}` {again:?}"
-            )));
-        }
-        checked.excluded.push(path.to_string());
+        let list = if counts_runs {
+            &mut checked.counted
+        } else {
+            &mut checked.excluded
+        };
+        list.push(path.to_string());
     }
     Some((checked, problems))
 }

@@ -8,11 +8,13 @@
 //! Each path is a request of its own, so the order of asking is real. A
 //! row after an edit and a `roots` row are problems until the leaves that
 //! build edits and default roots extend this step; an `open` row is asked
-//! and not compared.
+//! and not compared. Each root's summary is asked too, after the rows'
+//! paths, where no row names it: it is compared between the two orders
+//! alone (step 3).
 
 use std::collections::HashMap;
 
-use reify_core::{DefinitionName, InstancePath};
+use reify_core::{DefinitionName, InstancePath, PathStep};
 use reify_eval_instances::{DemandError, Host, HostAnswer, MemberKinds, Settings};
 use reify_eval_source::{DefinitionList, compile_entry};
 
@@ -48,8 +50,14 @@ pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
             return problems;
         }
     };
-    let paths = demanded(&rows);
-    let roots = roots(&paths);
+    let rows_paths = demanded(&rows);
+    let roots = roots(&rows_paths);
+    let summaries: Vec<InstancePath> = roots
+        .iter()
+        .map(summary_of)
+        .filter(|summary| !rows_paths.contains(&summary))
+        .collect();
+    let paths: Vec<&InstancePath> = rows_paths.into_iter().chain(&summaries).collect();
     let settings = settings(entry);
     let forward = asked(&definitions, &roots, &settings, paths.iter().copied());
     let reverse = asked(&definitions, &roots, &settings, paths.iter().rev().copied());
@@ -125,6 +133,12 @@ pub fn roots(paths: &[&InstancePath]) -> Vec<DefinitionName> {
         }
     }
     roots
+}
+
+/// The summary of the instance at `root`.
+fn summary_of(root: &DefinitionName) -> InstancePath {
+    InstancePath::from_steps(root.clone(), vec![PathStep::Summary])
+        .unwrap_or_else(|error| panic!("a root's summary is a path: {error}"))
 }
 
 /// The limits `entry`'s `[settings]` set, none where it has none.
