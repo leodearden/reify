@@ -8,7 +8,8 @@ use reify_core::{
     DefinitionName, DiagnosticCode, DimensionVector, ModuleName, PathName, Severity, Type,
 };
 use reify_eval_source::{
-    DeclaredType, Member, MemberKind, MemberOrigin, MemberTable, SourceOutput, compile_entry,
+    ArgumentScope, DeclaredType, Guard, Member, MemberKind, MemberOrigin, MemberTable,
+    SourceOutput, compile_entry,
 };
 
 fn name(text: &str) -> PathName {
@@ -145,7 +146,7 @@ fn every_member_form_is_in_the_table_with_its_kind() {
 
     let guarded: Vec<&str> = forms
         .iter()
-        .filter(|m| m.guarded)
+        .filter(|m| m.guard.is_some())
         .filter_map(|m| m.name.as_ref().map(PathName::as_str))
         .collect();
     assert_eq!(
@@ -251,7 +252,7 @@ fn an_applied_purpose_is_in_the_table_with_its_kind() {
         .iter()
         .filter(|m| m.kind == MemberKind::AppliedPurpose)
         .collect();
-    let guarded: Vec<bool> = applied.iter().map(|m| m.guarded).collect();
+    let guarded: Vec<bool> = applied.iter().map(|m| m.guard.is_some()).collect();
     assert_eq!(
         guarded,
         [false, true],
@@ -872,5 +873,101 @@ fn no_standard_library_table_lists_a_name_twice() {
         tolerance_value,
         vec![&MemberOrigin::Own],
         "Flatness meets GeometricTolerance's `tolerance_value` with its own: {flatness:#?}"
+    );
+}
+
+const GUARDS: &str = r#"
+structure def Fan { param d : Length = 40mm }
+structure def Plate { param t : Length = 3mm  param thin : Bool = false }
+structure def Case {
+    param on : Bool = true
+    param n : Int = 2
+    sub fan : Fan where on
+    where n > 1 {
+        let a = n * 2
+        sub g : Fan where on
+        where on { constraint a > 1 }
+    } else {
+        let b = 1
+        where on { let c = 2 }
+    }
+    let k = 5mm where on
+    sub p : Plate { where thin { constraint t > 1mm }  t = 6mm where on }
+}
+"#;
+
+/// The one guarded group among `table`'s members.
+fn group(table: &MemberTable) -> &Member {
+    let mut groups = table.iter().filter(|m| m.kind == MemberKind::GuardedGroup);
+    let group = groups.next().expect("a guarded group is listed");
+    assert!(groups.next().is_none(), "one guarded group: {table:#?}");
+    group
+}
+
+/// The guard's number, and whether its condition has a unit.
+fn numbered(guard: Option<Guard>) -> Option<(u64, bool)> {
+    guard.map(|guard| (guard.index, guard.unit.is_some()))
+}
+
+#[test]
+fn every_guard_is_numbered_in_table_order_with_its_unit() {
+    let output = accepted(GUARDS);
+    assert_eq!(
+        error_codes(&output),
+        Vec::new(),
+        "guards and the members under them lower with no error: {:#?}",
+        output.diagnostics
+    );
+    let case = table(&output, "Case");
+
+    assert_eq!(numbered(member(case, "fan").guard), Some((0, true)));
+
+    let block = group(case);
+    assert_eq!(
+        numbered(block.guard),
+        Some((1, true)),
+        "a block's guard comes before the guards inside it"
+    );
+    let [then, otherwise] = block.branches.as_slice() else {
+        panic!("a guarded group has a then- and an else-branch: {block:#?}");
+    };
+
+    let a = member(then, "a");
+    assert_eq!(a.guard, None, "`a` has no guard of its own");
+    assert!(a.unit.is_some(), "a then-branch member has its units");
+    assert_eq!(numbered(member(then, "g").guard), Some((2, true)));
+    let inner = group(then);
+    assert_eq!(numbered(inner.guard), Some((3, true)));
+    let constraint = inner.branches[0]
+        .iter()
+        .find(|m| m.kind == MemberKind::Constraint)
+        .expect("the inner block holds its constraint");
+    assert!(constraint.unit.is_some(), "{constraint:#?}");
+
+    assert_eq!(
+        member(otherwise, "b").unit,
+        None,
+        "an else-branch member is θ₂'s and has no unit"
+    );
+    let inner_else = group(otherwise);
+    assert_eq!(
+        numbered(inner_else.guard),
+        Some((4, false)),
+        "a guard in an else branch is numbered and has no unit"
+    );
+    assert_eq!(member(&inner_else.branches[0], "c").unit, None);
+
+    assert_eq!(numbered(member(case, "k").guard), Some((5, true)));
+
+    let p = member(case, "p");
+    let [t] = p.arguments.as_slice() else {
+        panic!("`p` writes one argument: {p:#?}");
+    };
+    assert_eq!(t.written, ArgumentScope::Braces);
+    assert!(t.unit.is_some(), "a guarded braces assignment has its unit");
+    assert_eq!(
+        numbered(t.guard),
+        Some((1, true)),
+        "the braces' `where thin` block is braces guard 0: one sequence in source order"
     );
 }
