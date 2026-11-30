@@ -5,12 +5,19 @@
 //! every instance, into the arguments group; the summary of each member
 //! that is an instance, merged below that member's step, or that member
 //! failed; and every other member, counted failed where it failed, whether
-//! or not a verdict reads it (D13 item 1). It never reads `defs`,
-//! `as-value`, `problem` or `solves`.
+//! or not a verdict reads it (D13 item 1), with each guard cell, counted
+//! only where it failed. It never reads `defs`, `as-value`, `problem` or
+//! `solves`.
+//!
+//! A node whose presence is undetermined is counted once, as undetermined
+//! of its class, in the group its failure would be counted in, and nothing
+//! inside it is (PRD 5.4, appendix B item 4); it is never counted failed. A
+//! guard cell of undetermined presence is not counted: the member it guards
+//! is.
 
 use reify_eval_core::{Cx, Hash128, Kind, KindId, Produced, Ref, Step};
 
-use crate::core_seam::{self, Read};
+use crate::core_seam::{self, Fate, Read};
 use crate::declarations::{INSTANCE, READS, SummaryReads};
 use crate::kind_ids;
 use crate::step_map;
@@ -22,7 +29,7 @@ pub(crate) struct SummaryKind;
 impl Kind for SummaryKind {
     type Out = SummaryResult;
     const ID: KindId = kind_ids::SUMMARY;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 3;
 
     async fn run(cx: &Cx) -> Produced<SummaryResult> {
         let reads = match core_seam::need::<SummaryReads, _>(cx, &Ref::binding(READS)).await {
@@ -32,7 +39,7 @@ impl Kind for SummaryKind {
         let mut summary = SummaryResult::default();
         count_verdicts(cx, &reads.constraints, &mut summary).await;
         count_instances(cx, &reads.instances, &mut summary).await;
-        count_others(cx, &reads.others, &mut summary.members).await;
+        count_others(cx, &reads.others, &reads.guards, &mut summary.members).await;
         core_seam::value(summary)
     }
 
@@ -78,6 +85,7 @@ fn count_verdict(step: Step, read: Read<Verdict>, group: &mut Group) {
                 group.undetermined.push((below, undefined.class()));
             }
         },
+        Read::PresenceUndetermined(class) => group.undetermined.push((below, class)),
         Read::Failed => group.failed.push(below),
         Read::Absent => {}
     }
@@ -89,17 +97,31 @@ async fn count_instances(cx: &Cx, instances: &[Step], summary: &mut SummaryResul
     for (step, read) in instances.iter().zip(read) {
         match read {
             Read::Value(child) => summary.with_child(step, &child),
+            Read::PresenceUndetermined(class) => summary
+                .members
+                .undetermined
+                .push((Below::at(step.clone()), class)),
             Read::Failed => summary.members.failed.push(Below::at(step.clone())),
             Read::Absent => {}
         }
     }
 }
 
-async fn count_others(cx: &Cx, others: &[Step], members: &mut Group) {
-    let failed = core_seam::failures_at(cx, &of_instance(others, &[])).await;
-    for (step, failed) in others.iter().zip(failed) {
-        if failed {
-            members.failed.push(Below::at(step.clone()));
+/// Reads `others` and `guards` in one batch. Counts each of `others` that
+/// failed or whose presence is undetermined, and each of `guards` that
+/// failed; a guard of undetermined presence is not counted, since the
+/// member it guards is.
+async fn count_others(cx: &Cx, others: &[Step], guards: &[Step], members: &mut Group) {
+    let steps: Vec<Step> = others.iter().chain(guards).cloned().collect();
+    let fates = core_seam::failures_at(cx, &of_instance(&steps, &[])).await;
+    for (at, (step, fate)) in steps.into_iter().zip(fates).enumerate() {
+        let is_guard = at >= others.len();
+        match fate {
+            Fate::Failed => members.failed.push(Below::at(step)),
+            Fate::PresenceUndetermined(class) if !is_guard => {
+                members.undetermined.push((Below::at(step), class));
+            }
+            Fate::PresenceUndetermined(_) | Fate::Answered => {}
         }
     }
 }

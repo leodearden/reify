@@ -32,11 +32,9 @@ impl std::error::Error for DemandError {}
 
 pub(crate) fn core_path(path: &InstancePath) -> Result<Path, DemandError> {
     let root = Path::root(step_map::root(path.root()));
-    path.steps().iter().try_fold(root, |at, step| {
-        let steps = step_map::core_steps(step).ok_or_else(|| DemandError::NoNodeAt {
-            path: Box::new(path.clone()),
-            step: Box::new(step.clone()),
-        })?;
-        Ok(steps.into_iter().fold(at, |at, step| at.child(step)))
-    })
+    let steps = step_map::core_steps(path.steps()).map_err(|step| DemandError::NoNodeAt {
+        path: Box::new(path.clone()),
+        step: Box::new(step.clone()),
+    })?;
+    Ok(steps.into_iter().fold(root, |at, step| at.child(step)))
 }

@@ -7,11 +7,16 @@
 //! also holds the arguments its declarer wrote, and binds that declarer as
 //! its writer. A cell binds its unit and the instance its unit's names are
 //! read through, or, with no unit, the root marker passed from its
-//! instance. A constraint binds its unit and its own instance, as a cell
-//! of its own unit does. The verdict on an instance's arguments binds that
+//! instance. A cell given a braces argument under a guard binds that
+//! guard's `k` and the units on either side of it in place of a unit. A
+//! constraint binds its unit and its own instance, as a cell of its own
+//! unit does. The verdict on an instance's arguments binds that
 //! instance and the parameters given an argument; the summary binds it and
 //! the steps it reads, which the instance hands it, so neither reads the
-//! instance's own result.
+//! instance's own result. Every member an instance declares, a guard cell
+//! included, is declared under the guards it is written under
+//! ([`under_guards`]): it binds its declarer and their `k`, outermost
+//! first, and reads them before anything else.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref, Step};
@@ -41,6 +46,15 @@ pub(crate) const INSTANCE: &str = "instance";
 pub(crate) const WRITER: &str = "writer";
 /// The unit of source a cell or a constraint evaluates.
 pub(crate) const UNIT: &str = "unit";
+/// The unit of a braces argument written under a guard, which the cell it
+/// is given evaluates where that guard holds.
+pub(crate) const GUARDED_ARGUMENT: &str = "guarded_argument";
+/// A cell's own default unit, which a parameter given a guarded braces
+/// argument evaluates where the argument's guard is false.
+pub(crate) const DEFAULT: &str = "default";
+/// The `k` of the braces guard of the argument a cell is given, a cell of
+/// the cell's own instance; bound only on a cell given such an argument.
+pub(crate) const ARGUMENT_GUARD: &str = "argument_guard";
 /// The definition an instance is of.
 pub(crate) const DEFINITION: &str = "definition";
 /// The arguments a sub's declarer wrote.
@@ -49,6 +63,10 @@ pub(crate) const ARGUMENTS: &str = "arguments";
 pub(crate) const GIVEN: &str = "given";
 /// What a summary reads.
 pub(crate) const READS: &str = "reads";
+/// The instance that declares a guarded member, whose guard cells it reads.
+pub(crate) const DECLARER: &str = "declarer";
+/// The `k` of each guard a member is under, outermost first.
+pub(crate) const GUARDS: &str = "guards";
 
 pub(crate) fn member_kinds_key() -> InputKey {
     InputKey::named("instances.member-kinds")
@@ -99,6 +117,15 @@ pub(crate) enum CellSource {
     /// A braces assignment: the writer's unit at `unit`, a bare name read at
     /// the cell's own instance and `self` at the writer.
     Braces { unit: InputKey },
+    /// A braces assignment under the braces guard `guard`, of the cell's
+    /// instance: as `Braces` is where the guard holds, else from the
+    /// parameter's own `default`, or with no value given. It binds no
+    /// `unit`, since the guard decides which unit it evaluates.
+    GuardedBraces {
+        unit: InputKey,
+        guard: u64,
+        default: Option<InputKey>,
+    },
     /// No unit: no value is given.
     Nothing,
 }
@@ -117,6 +144,25 @@ pub(crate) fn cell(source: &CellSource) -> Declaration {
             .bind(UNIT, Binding::Input(unit.clone()))
             .bind(INSTANCE, own_instance)
             .bind(WRITER, writer),
+        CellSource::GuardedBraces {
+            unit,
+            guard,
+            default,
+        } => {
+            let guarded = declaration
+                .bind(GUARDED_ARGUMENT, Binding::Input(unit.clone()))
+                .bind(INSTANCE, own_instance)
+                .bind(WRITER, writer)
+                .bind(
+                    ARGUMENT_GUARD,
+                    Binding::Constant(Input::of(*guard, content_of(guard))),
+                )
+                .bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT)));
+            match default {
+                Some(default) => guarded.bind(DEFAULT, Binding::Input(default.clone())),
+                None => guarded,
+            }
+        }
         CellSource::Nothing => declaration.bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT))),
     }
 }
@@ -133,9 +179,19 @@ fn own_unit(declaration: Declaration, unit: &InputKey) -> Declaration {
         .bind(INSTANCE, Binding::Declarer(Vec::new()))
 }
 
+/// A parameter its instance's declarer wrote an argument for: the `k` of
+/// the braces guard that argument is written under, if any, and whether the
+/// instance's table declares that name anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Given {
+    pub(crate) parameter: PathName,
+    pub(crate) argument_guard: Option<u64>,
+    pub(crate) declared: bool,
+}
+
 /// The built-in verdict on its declarer's arguments, `given` the
 /// parameters written an argument for, none at a root.
-pub(crate) fn arguments_verdict(given: &[PathName]) -> Declaration {
+pub(crate) fn arguments_verdict(given: &[Given]) -> Declaration {
     let given = given.to_vec();
     let content = content_of(&given);
     Declaration::new(kind_ids::ARGUMENTS_VERDICT)
@@ -145,13 +201,15 @@ pub(crate) fn arguments_verdict(given: &[PathName]) -> Declaration {
 
 /// What a summary is told to read, each a step of its declarer: each
 /// constraint, whose verdict it reads; each member that is an instance,
-/// whose summary it reads; and every other member. The verdict on
-/// arguments is a fixed child of every instance, which it reads untold.
+/// whose summary it reads; every other member; and each guard cell, whose
+/// failure only it counts. The verdict on arguments is a fixed child of
+/// every instance, which it reads untold.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SummaryReads {
     pub(crate) constraints: Vec<Step>,
     pub(crate) instances: Vec<Step>,
     pub(crate) others: Vec<Step>,
+    pub(crate) guards: Vec<Step>,
 }
 
 /// The summary of its declarer, reading what `reads` says.
@@ -170,6 +228,20 @@ pub(crate) fn summary(reads: &SummaryReads) -> Declaration {
 pub(crate) struct Instantiation {
     pub(crate) definition: DefinitionName,
     pub(crate) arguments: WrittenArguments,
+}
+
+/// `declaration` under the guards `guards`, outermost first, which its
+/// node reads before anything else ([`crate::guards::hold`]); unchanged
+/// under none. Every member an instance declares goes through here.
+pub(crate) fn under_guards(declaration: Declaration, guards: &[u64]) -> Declaration {
+    if guards.is_empty() {
+        return declaration;
+    }
+    let guards = guards.to_vec();
+    let content = content_of(&guards);
+    declaration
+        .bind(DECLARER, Binding::Declarer(Vec::new()))
+        .bind(GUARDS, Binding::Constant(Input::of(guards, content)))
 }
 
 /// The definition table a root declares at `defs`.

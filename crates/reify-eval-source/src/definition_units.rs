@@ -35,6 +35,7 @@ pub(crate) fn finish<'p, 'm>(
             members,
             pending: units,
             type_arguments,
+            sub_edges: _,
         } = table;
         used.push(uses::uses(
             &name,

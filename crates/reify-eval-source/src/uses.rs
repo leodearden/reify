@@ -5,10 +5,12 @@
 //! walked, so a use written only there does not count.
 //!
 //! A constructor call counts only from a unit. One written where this output
-//! builds no unit is therefore no use: in a guarded member, a member of a
-//! guarded or match group, a collection's or keyed sub's arguments, or the
+//! builds no unit is therefore no use: in a member at or below an else branch
+//! or a match arm, a collection's or keyed sub's arguments, or the
 //! assignments of braces that declare a `let` or that no one scope can bind.
-//! A definition constructed only there reads as unused.
+//! A definition constructed only there reads as unused. A guarded member, a
+//! member of a `where` block's then-branch and a guard's condition have
+//! units, so a call written there counts.
 
 use reify_core::{DefinitionName, Type};
 

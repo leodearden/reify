@@ -17,31 +17,41 @@
 //!   read, unchanged;
 //! - `read_cells`: what each of a batch of refs gave, read as cells in one
 //!   request: a cell's defined value, its undefined value's cause, absent,
-//!   a node that is no cell, or failed;
+//!   a node that is no cell, a node whose presence is undetermined with its
+//!   class, or failed;
 //! - `read_each`: what each of a batch of refs gave, read as `T` in one
-//!   request: a value, absent, or failed, a value of another type
-//!   included;
-//! - `failures_at`: whether each of a batch of refs, read in one request,
-//!   answered a failure, whatever the type of a value there;
+//!   request: a value, absent, presence undetermined with its class, or
+//!   failed, a value of another type included;
+//! - `failures_at`: what each of a batch of refs, read in one request,
+//!   answered: a failure, presence undetermined with its class, or an
+//!   answer, whatever the type of a value there;
 //! - `blocked_by`: the body answers that what it read at a ref failed;
-//! - `failed`: the body answers this crate's own failure, described.
+//! - `failed`: the body answers this crate's own failure, described;
+//! - `absent`: the body answers that its node is not there, a member whose
+//!   guard is false (first used by θ₁, #10647);
+//! - `presence_undetermined`: the body answers that whether its node is
+//!   there is undetermined, described (first used by θ₁, #10647).
 //!
 //! `Answered` is what one read of a cell gave, in the adapter's terms: a
-//! defined value, an undefined one with its cause, nothing there, a failure
-//! the reader is blocked by, or a node that is no cell.
+//! defined value, an undefined one with its cause, nothing there, a node
+//! whose presence is undetermined, a failure the reader is blocked by, or a
+//! node that is no cell. Presence undetermined is decoded here, once, for
+//! every batched read.
 
 use std::sync::Arc;
 
 use reify_eval_core::{Cx, Description, Failure, KindId, Outcome, Produced, Ref, Value, Wanted};
 
-use crate::cause::Undefined;
+use crate::cause::{Class, Undefined};
 use crate::cell_result::CellResult;
 use crate::failure::InstanceFailure;
+use crate::presence::PresenceUndetermined;
 
 /// What one read of a `T` gave.
 pub(crate) enum Read<T> {
     Value(Arc<T>),
     Absent,
+    PresenceUndetermined(Class),
     Failed,
 }
 
@@ -51,8 +61,17 @@ pub(crate) enum Answered {
     Value(reify_ir::Value),
     Undefined(Undefined),
     Absent,
+    PresenceUndetermined(Class),
     Failed,
     NotACell,
+}
+
+/// What one read gave, whatever the type of a value there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fate {
+    Answered,
+    PresenceUndetermined(Class),
+    Failed,
 }
 
 pub(crate) async fn need<T: Value, Out: Value>(cx: &Cx, at: &Ref) -> Result<Arc<T>, Produced<Out>> {
@@ -84,7 +103,10 @@ pub(crate) async fn read_cells(cx: &Cx, at: &[Ref]) -> Vec<Answered> {
             },
             Outcome::Absent => Answered::Absent,
             Outcome::Failure(Failure::WrongType { .. }) => Answered::NotACell,
-            Outcome::Failure(_) => Answered::Failed,
+            Outcome::Failure(failure) => match presence_undetermined_class(&failure) {
+                Some(class) => Answered::PresenceUndetermined(class),
+                None => Answered::Failed,
+            },
         })
         .collect()
 }
@@ -96,25 +118,41 @@ pub(crate) async fn read_each<T: Value>(cx: &Cx, at: &[Ref]) -> Vec<Read<T>> {
         .map(|outcome| match outcome {
             Outcome::Value(value) => Read::Value(value),
             Outcome::Absent => Read::Absent,
-            Outcome::Failure(_) => Read::Failed,
+            Outcome::Failure(failure) => match presence_undetermined_class(&failure) {
+                Some(class) => Read::PresenceUndetermined(class),
+                None => Read::Failed,
+            },
         })
         .collect()
 }
 
 /// Read as cells: a value of another type, which the typed read answers
-/// as a wrong type, is a value, as `read_cells` treats a node that is no
+/// as a wrong type, is an answer, as `read_cells` treats a node that is no
 /// cell.
-pub(crate) async fn failures_at(cx: &Cx, at: &[Ref]) -> Vec<bool> {
+pub(crate) async fn failures_at(cx: &Cx, at: &[Ref]) -> Vec<Fate> {
     cx.read_all::<CellResult>(&wanted(at))
         .await
         .into_iter()
         .map(|outcome| match outcome {
             Outcome::Failure(Failure::WrongType { .. }) | Outcome::Value(_) | Outcome::Absent => {
-                false
+                Fate::Answered
             }
-            Outcome::Failure(_) => true,
+            Outcome::Failure(failure) => match presence_undetermined_class(&failure) {
+                Some(class) => Fate::PresenceUndetermined(class),
+                None => Fate::Failed,
+            },
         })
         .collect()
+}
+
+/// The class of `failure` where it says a node's presence is undetermined.
+fn presence_undetermined_class(failure: &Failure) -> Option<Class> {
+    match failure {
+        Failure::Described { description, .. } => description
+            .read::<PresenceUndetermined>()
+            .map(|undetermined| undetermined.class),
+        _ => None,
+    }
 }
 
 fn wanted(at: &[Ref]) -> Vec<Wanted> {
@@ -131,6 +169,21 @@ pub(crate) fn value<T: Value>(value: T) -> Produced<T> {
 
 pub(crate) fn passed_on<T: Value>(value: Arc<T>) -> Produced<T> {
     Produced::Outcome(Outcome::Value(value))
+}
+
+pub(crate) fn absent<T: Value>() -> Produced<T> {
+    Produced::Outcome(Outcome::Absent)
+}
+
+pub(crate) fn presence_undetermined<T: Value>(
+    kind: KindId,
+    undetermined: &PresenceUndetermined,
+) -> Produced<T> {
+    Produced::Outcome(Outcome::Failure(Failure::Described {
+        kind,
+        code: PresenceUndetermined::CODE,
+        description: Description::of(undetermined.clone(), undetermined.content()),
+    }))
 }
 
 pub(crate) fn failed<T: Value>(kind: KindId, failure: &InstanceFailure) -> Produced<T> {

@@ -3,6 +3,7 @@ built = [
     "constraint",
     "eval-reads",
     "grammar-purpose",
+    "guard",
     "instance",
     "paths",
     "roots",

@@ -30,6 +30,7 @@ use crate::host::answer::{self, AnswerFailure, HostAnswer};
 use crate::host::body_runs::BodyRuns;
 use crate::instance::InstanceKind;
 use crate::member_table::MemberTableKind;
+use crate::presence::PresenceUndetermined;
 use crate::summary::SummaryKind;
 use crate::unsupplied::UnsuppliedKind;
 
@@ -131,10 +132,15 @@ fn answer_failure(failure: Failure) -> AnswerFailure {
         Failure::Cycle => AnswerFailure::Cycle,
         Failure::TooDeep { .. } | Failure::TooManyChildren { .. } => AnswerFailure::Limit,
         Failure::BlockedBy { .. } => AnswerFailure::Blocked,
-        Failure::Described { description, .. } => match description.read::<InstanceFailure>() {
-            Some(instance) => AnswerFailure::Instance(instance.clone()),
-            None => AnswerFailure::Fault(format!("{failure:?}")),
-        },
+        Failure::Described { description, .. } => {
+            if let Some(instance) = description.read::<InstanceFailure>() {
+                AnswerFailure::Instance(instance.clone())
+            } else if let Some(undetermined) = description.read::<PresenceUndetermined>() {
+                AnswerFailure::PresenceUndetermined(undetermined.class)
+            } else {
+                AnswerFailure::Fault(format!("{failure:?}"))
+            }
+        }
         Failure::WrongType { .. }
         | Failure::TwoRequestsAtOnce
         | Failure::OfKind { .. }

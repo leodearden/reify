@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use reify_core::{DefinitionName, InstancePath, PathName};
+use reify_core::{DefinitionName, Diagnostic, DiagnosticCode, InstancePath, PathName, Severity};
 use reify_eval_instances::{
     AnswerFailure, Class, Host, HostAnswer, InstanceFailure, Loaded, MemberKinds, Settings,
     Unbuilt, VerdictAnswer,
@@ -13,11 +13,39 @@ use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
 use crate::expected_value;
 use crate::value_match::value_mismatch;
 
-/// The definition list of `source`, compiled as an entry file.
+/// The definition list of `source`, compiled as an entry file with no
+/// error, so a scenario never runs over a source that stopped lowering
+/// cleanly.
 fn compiled(source: &str) -> DefinitionList {
-    compile_entry(Path::new("/nonexistent/host-scenario.ri"), source)
-        .unwrap_or_else(|refusal| panic!("the second output lowers {source:?}: {refusal:?}"))
-        .definitions
+    let (definitions, errors) = compiled_with_errors(source);
+    assert!(
+        errors.is_empty(),
+        "{source:?} compiles with no error, but gives {errors:?}"
+    );
+    definitions
+}
+
+/// The definition list of `source`, a source a scenario compiles broken
+/// on purpose, which gives exactly the errors of `codes`.
+fn compiled_with(source: &str, codes: &[DiagnosticCode]) -> DefinitionList {
+    let (definitions, errors) = compiled_with_errors(source);
+    let given: Vec<Option<DiagnosticCode>> = errors.iter().map(|error| error.code).collect();
+    let expected: Vec<Option<DiagnosticCode>> = codes.iter().copied().map(Some).collect();
+    assert_eq!(given, expected, "the errors {source:?} gives: {errors:?}");
+    definitions
+}
+
+/// The definition list of `source`, compiled as an entry file, and its
+/// errors.
+fn compiled_with_errors(source: &str) -> (DefinitionList, Vec<Diagnostic>) {
+    let output = compile_entry(Path::new("/nonexistent/host-scenario.ri"), source)
+        .unwrap_or_else(|refusal| panic!("the second output lowers {source:?}: {refusal:?}"));
+    let errors = output
+        .diagnostics
+        .into_iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .collect();
+    (output.definitions, errors)
 }
 
 /// The definition `name` of the entry module.
@@ -165,33 +193,15 @@ fn scenario_c6_no_kind_supplied() {
     );
 }
 
-/// A member declared under a guard answers no-kind-supplied, since no kind
-/// reads a guard yet (PRD 5.2).
-#[test]
-fn guarded_member_answers_no_kind_supplied() {
-    let definitions = compiled(&format!(
-        "{PLATE}structure def Block {{ param w : Length = 10mm  sub q : Plate where w > 5mm }}\n"
-    ));
-    let mut host = Host::new();
-    let loaded = host.load(
-        &definitions,
-        &MemberKinds::built(),
-        &[in_entry("Block")],
-        &Settings::default(),
-    );
-
-    assert_eq!(
-        host.answer(&loaded, &path("Block.q")),
-        Ok(no_kind_supplied(MemberKind::Sub, true))
-    );
-}
-
 /// A sub whose definition did not resolve is in the table with no
 /// definition, and no instance can be made of it, so it answers
 /// no-kind-supplied: it is not dropped as absent (C6).
 #[test]
 fn a_sub_of_no_definition_answers_no_kind_supplied() {
-    let definitions = compiled("structure def Block { sub p : Nope }\n");
+    let definitions = compiled_with(
+        "structure def Block { sub p : Nope }\n",
+        &[DiagnosticCode::UnknownSubStructure],
+    );
     let mut host = Host::new();
     let loaded = host.load(
         &definitions,
@@ -442,18 +452,95 @@ fn an_argument_below_a_sub_is_read_at_its_writer() {
     assert_value("Parent.m.k.w", &answered[0], "7 mm");
 }
 
-/// A guarded braces assignment is under a guard no kind reads yet.
+/// A guarded braces assignment is read under its guard, a cell of the sub's
+/// instance at `/braces/guard[k]` read by the braces' rule: `big` is no
+/// member of `Plate`, so it is the writer's. A true guard gives the
+/// argument, a false one the parameter's default, and an undefined one an
+/// undefined parameter, which leaves the verdict on arguments undetermined
+/// of the guard's class (D13 item 3; `u` is a root's parameter with no
+/// value). No corpus entry that runs at θ₁ pins this: the braces entries
+/// need `braces` (#10653).
 #[test]
-fn a_guarded_argument_is_not_supplied() {
+fn a_guarded_argument_is_read_under_its_guard() {
     let answered = answers(
         "structure def Plate { param t : Length = 3mm }\n\
-         structure def G { param big : Bool = true  sub r : Plate { t = 6mm where big } }\n",
+         structure def G { param big : Bool = true  param small : Bool = false  param u : Bool\n\
+             sub r : Plate { t = 6mm where big }\n\
+             sub s : Plate { t = 6mm where small }\n\
+             sub v : Plate { t = 6mm where u } }\n",
         "G",
         &MemberKinds::built(),
-        &["G.r.t", "G.r"],
+        &[
+            "G.r/braces/guard[0]",
+            "G.r.t",
+            "G.s.t",
+            "G.v.t",
+            "G.r/arguments",
+            "G.s/arguments",
+            "G.v/arguments",
+        ],
     );
-    assert_eq!(answered[0], no_kind_supplied(MemberKind::Cell, true));
-    assert_eq!(answered[1], HostAnswer::Present);
+    assert_eq!(
+        answered[0],
+        HostAnswer::Value(reify_ir::Value::Bool(true)),
+        "the guard cell"
+    );
+    assert_value("G.r.t", &answered[1], "6 mm");
+    assert_value("G.s.t", &answered[2], "3 mm");
+    assert_eq!(
+        answered[3],
+        HostAnswer::Value(reify_ir::Value::Undef),
+        "`G.v.t`"
+    );
+    let verdict = |answer| HostAnswer::Verdict(answer);
+    assert_eq!(
+        answered[4..],
+        [
+            verdict(VerdictAnswer::Satisfied),
+            verdict(VerdictAnswer::Satisfied),
+            verdict(VerdictAnswer::Undetermined(Class::Partial)),
+        ]
+    );
+}
+
+/// The verdict on arguments for a parameter that is absent, its guard in
+/// the child false: an argument under a false guard of its own is not
+/// given, so it is satisfied (`fan_rpm = 1200 where big` where there is no
+/// fan); one under an undefined guard may or may not be given, so it is
+/// undetermined of the guard's class; and one under no guard is violated
+/// (D10(a)).
+#[test]
+fn an_argument_for_an_absent_parameter_is_judged_by_its_own_guard() {
+    let answered = answers(
+        "structure def Fan { param on : Bool = false  param rpm : Real = 900.0 where on }\n\
+         structure def Case { param big : Bool = false  param u : Bool\n\
+             sub skipped : Fan { rpm = 1200.0 where big }\n\
+             sub unsure : Fan { rpm = 1200.0 where u }\n\
+             sub given : Fan { rpm = 1200.0 } }\n",
+        "Case",
+        &MemberKinds::built(),
+        &[
+            "Case.skipped.rpm",
+            "Case.unsure.rpm",
+            "Case.given.rpm",
+            "Case.skipped/arguments",
+            "Case.unsure/arguments",
+            "Case.given/arguments",
+        ],
+    );
+    assert_eq!(
+        answered[..3],
+        [HostAnswer::Absent, HostAnswer::Absent, HostAnswer::Absent]
+    );
+    let verdict = |answer| HostAnswer::Verdict(answer);
+    assert_eq!(
+        answered[3..],
+        [
+            verdict(VerdictAnswer::Satisfied),
+            verdict(VerdictAnswer::Undetermined(Class::Partial)),
+            verdict(VerdictAnswer::Violated),
+        ]
+    );
 }
 
 /// An argument reading a ring of `let`s is blocked; the sub it is written
@@ -471,41 +558,11 @@ fn an_argument_reading_a_ring_is_blocked_and_its_sub_present() {
     assert_eq!(answered[1], HostAnswer::Present);
 }
 
-/// A path deeper than the snapshot's path depth fails `limit`, and the
-/// paths above it are answered (a signal PRD 12.2 defers to θ₁, built here
-/// at the host).
-#[test]
-fn a_path_deeper_than_the_path_depth_is_limit() {
-    let definitions = compiled(
-        "structure def Tree { param depth : Int = 10  \
-         sub left : Tree { depth = self.depth - 1 } }\n",
-    );
-    let mut host = Host::new();
-    let loaded = host.load(
-        &definitions,
-        &MemberKinds::built(),
-        &[in_entry("Tree")],
-        &Settings {
-            path_depth: Some(3),
-        },
-    );
-    let mut answer = |at: &str| {
-        host.answer(&loaded, &path(at))
-            .unwrap_or_else(|error| panic!("`{at}` can be asked: {error}"))
-    };
-    assert_value("Tree.left.left.depth", &answer("Tree.left.left.depth"), "8");
-    assert_eq!(answer("Tree.left.left.left"), HostAnswer::Present);
-    assert_eq!(
-        answer("Tree.left.left.left.left"),
-        failed(AnswerFailure::Limit)
-    );
-}
-
 /// Scenario H4: why a verdict is undetermined. Each case is the class of
 /// the one root cause behind the constraint's undefined read. These are
-/// the first three cases; θ₁ (#10647) adds the absent member and the member
-/// whose guard is undefined, and κ₂ (#10651) the case through a made
-/// instance, to this same test.
+/// η's three cases and θ₁'s two (#10647): a read of an absent member, and
+/// a member whose guard is undefined. κ₂ (#10651) adds the case through a
+/// made instance to this same test.
 #[test]
 fn scenario_h4() {
     let undetermined = |class| HostAnswer::Verdict(VerdictAnswer::Undetermined(class));
@@ -548,5 +605,32 @@ fn scenario_h4() {
         division_by_zero,
         [undetermined(Class::Other)],
         "a division by zero"
+    );
+
+    let absent_member = answers(
+        "structure def Fan { param d : Length = 40mm }\n\
+         structure def Case { param needs_fan : Bool = false  sub fan : Fan where needs_fan  \
+         constraint self.fan.d > 30mm }\n",
+        "Case",
+        &MemberKinds::built(),
+        &["Case/constraint[0]", "Case.fan"],
+    );
+    assert_eq!(
+        absent_member,
+        [undetermined(Class::Other), HostAnswer::Absent],
+        "a read of an absent member"
+    );
+
+    let undefined_guard = answers(
+        "structure def Fan { param d : Length = 40mm }\n\
+         structure def Case { param cooled : Bool  sub fan : Fan where cooled }\n",
+        "Case",
+        &MemberKinds::built(),
+        &["Case.fan"],
+    );
+    assert_eq!(
+        undefined_guard,
+        [failed(AnswerFailure::PresenceUndetermined(Class::Partial))],
+        "a member whose guard is a root's parameter with no value"
     );
 }

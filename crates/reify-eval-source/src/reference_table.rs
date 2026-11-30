@@ -10,9 +10,11 @@
 //!
 //! The rule sees only what the walk types. A match arm's binder has no type
 //! here, so a read through it stands at nothing and is taken as written; and
-//! a member with no unit, a guarded one say, is not walked at all. A read of a
-//! private `let` along either path is therefore not reported yet: it is once
-//! the binder is typed, or the member has a unit, since both reach [`typed`].
+//! a member with no unit, one in an else branch or a match arm say, is not
+//! walked at all. A read of a private `let` along either path is therefore not
+//! reported yet: it is once the binder is typed, or the member has a unit,
+//! since both reach [`typed`]. A guarded member has its units, so its reads
+//! are walked.
 
 use reify_compiler::{
     LocalReference, ReferenceRead as WrittenRead, ReferenceRoot as WrittenRoot, SourceStep,

@@ -3,7 +3,7 @@
 //! value (O7). Every content is std `Hash` fed to one xxh3 hasher.
 //!
 //! A member table's content is hashed field by field: `Member`, `Argument`,
-//! `DeclaredType`, `MemberOrigin`, `Visibility` and `ArgumentScope` are
+//! `Guard`, `DeclaredType`, `MemberOrigin`, `Visibility` and `ArgumentScope` are
 //! destructured with no `..` and matched with no `_`, so a field or variant
 //! the second output adds is a compile error here rather than a content that
 //! silently stops covering it. A unit is hashed as its id: its tree and its
@@ -14,7 +14,8 @@ use std::hash::{Hash, Hasher};
 
 use reify_eval_core::Hash128;
 use reify_eval_source::{
-    Argument, ArgumentScope, DeclaredType, Member, MemberOrigin, MemberTable, UnitId, Visibility,
+    Argument, ArgumentScope, DeclaredType, Guard, Member, MemberOrigin, MemberTable, UnitId,
+    Visibility,
 };
 use xxhash_rust::xxh3::Xxh3;
 
@@ -48,7 +49,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
         kind,
         declared_type,
         origin,
-        guarded,
+        guard,
         visibility,
         unit,
         arguments,
@@ -58,7 +59,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
     kind.hash(state);
     hash_declared_type(declared_type, state);
     hash_origin(origin, state);
-    guarded.hash(state);
+    hash_guard(*guard, state);
     hash_visibility(*visibility, state);
     hash_unit(*unit, state);
     hash_arguments(arguments, state);
@@ -80,7 +81,7 @@ fn hash_argument<H: Hasher>(argument: &Argument, state: &mut H) {
     let Argument {
         parameter,
         written,
-        guarded,
+        guard,
         unit,
     } = argument;
     parameter.hash(state);
@@ -88,7 +89,7 @@ fn hash_argument<H: Hasher>(argument: &Argument, state: &mut H) {
         ArgumentScope::Call => state.write_u8(0),
         ArgumentScope::Braces => state.write_u8(1),
     }
-    guarded.hash(state);
+    hash_guard(*guard, state);
     hash_unit(*unit, state);
 }
 
@@ -96,6 +97,17 @@ fn hash_visibility<H: Hasher>(visibility: Visibility, state: &mut H) {
     match visibility {
         Visibility::Public => state.write_u8(0),
         Visibility::Private => state.write_u8(1),
+    }
+}
+
+fn hash_guard<H: Hasher>(guard: Option<Guard>, state: &mut H) {
+    match guard {
+        None => state.write_u8(0),
+        Some(Guard { index, unit }) => {
+            state.write_u8(1);
+            state.write_u64(index);
+            hash_unit(unit, state);
+        }
     }
 }
 

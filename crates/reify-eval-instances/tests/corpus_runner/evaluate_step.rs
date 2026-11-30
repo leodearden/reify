@@ -570,3 +570,78 @@ fn a_roots_row_naming_other_roots_is_a_problem() {
         "the problem names the entry, the row's roots and the default roots: {problem}"
     );
 }
+
+const PRESENCE: &str = "structure def Fan { param d : Length = 40mm  constraint d > 1mm }\n\
+                        structure def Case { param cooled : Bool = false  \
+                        sub fan : Fan where cooled }\n\
+                        structure def Top {\n\
+                            param x : Bool\n\
+                            sub c : Case { cooled = x }\n\
+                            sub off : Case\n\
+                            sub on : Case { cooled = true }\n\
+                            let p = present(self.c.fan)\n\
+                            let q = present(self.off.fan)\n\
+                            let r = present(self.on.fan)\n\
+                            let fl = self.c.fan.d\n\
+                        }\n";
+
+/// `PRESENCE` as it is answered: `x` is a root's parameter with no value,
+/// so `c.fan`'s guard is undefined of class partial and its presence is
+/// undetermined, as is every path below it. `present` of it is undefined,
+/// of `off.fan`, whose guard is false, false, and of `on.fan` true; a read
+/// below it is undefined. The summary counts `c.fan` once as undetermined,
+/// and nothing inside it, and `c`'s verdict on arguments, whose one argument
+/// reads `x`; `off.fan` is absent and not counted.
+const EXPECTS_PRESENCE_AS_ANSWERED: &str = r#"tests = "seeded"
+rule = "seeded"
+provenance = "PRD 12.1 rule 10"
+needs = ["instance", "guard", "constraint", "summary"]
+answer_basis = "seeded"
+
+[[expect]]
+path = "Top.c.fan"
+presence = "undetermined"
+
+[[expect]]
+path = "Top.c.fan"
+undetermined_because = "partial"
+
+[[expect]]
+path = "Top.c.fan.d"
+presence = "undetermined"
+
+[[expect]]
+path = "Top.p"
+value = "undefined"
+
+[[expect]]
+path = "Top.q"
+value = "false"
+
+[[expect]]
+path = "Top.r"
+value = "true"
+
+[[expect]]
+path = "Top.fl"
+value = "undefined"
+
+[[expect]]
+path = "Top/summary"
+summary = { violated = 0, undetermined = 2, failed = 0 }
+"#;
+
+#[test]
+fn an_entry_of_presence_rows_answered_as_expected_gives_no_problem() {
+    let entry = seeded(
+        "seeded-presence-answered-as-expected",
+        EXPECTS_PRESENCE_AS_ANSWERED,
+        PRESENCE,
+    );
+    let problems = listed(&entry);
+    assert!(
+        problems.is_empty(),
+        "presence undetermined, `present` and a read below such a member answered as \
+         expected are no problem: {problems:#?}"
+    );
+}

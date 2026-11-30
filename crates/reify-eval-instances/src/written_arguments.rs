@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::Hash128;
-use reify_eval_source::{Argument, ArgumentScope, UnitId};
+use reify_eval_source::{Argument, ArgumentScope, Guard, UnitId};
 
 use crate::content::{content_of, hash_arguments};
 
@@ -19,14 +19,18 @@ pub(crate) struct WrittenArguments {
 /// What was written for one parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WrittenArgument {
-    /// Under a guard, which no kind reads yet.
-    Guarded,
     /// The unit `unit`, written in `written_in`.
     Unit {
         written_in: ArgumentScope,
         unit: UnitId,
     },
-    /// An argument the second output built no unit for.
+    /// A braces assignment of the unit `unit`, under the braces guard
+    /// `guard`, which has a unit.
+    Guarded { guard: Guard, unit: UnitId },
+    /// Several arguments, any of them guarded: θ₂'s (#10648).
+    SeveralGuarded,
+    /// An argument the second output built no unit for, or whose guard it
+    /// built none for.
     NoUnit,
 }
 
@@ -39,30 +43,34 @@ impl WrittenArguments {
         &self.writer
     }
 
-    /// What was written for `parameter`: guarded where any of its
-    /// arguments is, else its last; none where no argument names it.
+    /// What was written for `parameter`: its last argument, unless there
+    /// are several and any is guarded; none where no argument names it.
     pub(crate) fn for_parameter(&self, parameter: &PathName) -> Option<WrittenArgument> {
-        let mut written = self
+        let written: Vec<&Argument> = self
             .arguments
             .iter()
             .filter(|argument| argument.parameter == *parameter)
-            .peekable();
-        written.peek()?;
-        let mut last = None;
-        for argument in written {
-            if argument.guarded {
-                return Some(WrittenArgument::Guarded);
-            }
-            last = Some(argument);
+            .collect();
+        let last = written.last()?;
+        if written.len() > 1 && written.iter().any(|argument| argument.guard.is_some()) {
+            return Some(WrittenArgument::SeveralGuarded);
         }
-        let argument = last.expect("an argument names the parameter");
-        Some(match argument.unit {
-            Some(unit) => WrittenArgument::Unit {
-                written_in: argument.written,
+        Some(match (last.unit, last.guard) {
+            (Some(unit), None) => WrittenArgument::Unit {
+                written_in: last.written,
                 unit,
             },
-            None => WrittenArgument::NoUnit,
+            (Some(unit), Some(guard)) if guard.unit.is_some() => {
+                WrittenArgument::Guarded { guard, unit }
+            }
+            _ => WrittenArgument::NoUnit,
         })
+    }
+
+    /// The guard of each argument written under one, in written order: each
+    /// a cell of the sub's instance at `/braces/guard[k]`.
+    pub(crate) fn guards(&self) -> impl Iterator<Item = Guard> + '_ {
+        self.arguments.iter().filter_map(|argument| argument.guard)
     }
 
     /// Each parameter an argument is written for, once, in written order.
