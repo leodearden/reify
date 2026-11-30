@@ -370,7 +370,6 @@ pub(crate) fn resolve_feature_datum(
 /// `true` iff `value` holds no `Undef` at any depth and every handle or
 /// selector target it holds has a kernel handle (D7): the only values the
 /// generic hydration rung writes.
-#[allow(dead_code)]
 pub(crate) fn is_realized_determined(value: &Value) -> bool {
     match value {
         Value::Undef => false,

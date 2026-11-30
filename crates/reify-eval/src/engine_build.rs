@@ -768,7 +768,12 @@ struct CellHydrationInputs<'a> {
     meta_map: &'a HashMap<String, HashMap<String, String>>,
     table: &'a TopologyAttributeTable,
     realization_read_cells: &'a HashSet<reify_core::ValueCellId>,
+    /// The cells evaluated with the walk's realized world before any other
+    /// rung: see [`crate::deps::derived_member_cells`].
+    derived_member_cells: &'a HashSet<reify_core::ValueCellId>,
+    swept_kinds: &'a SweptKindTable,
     realized_reprs: &'a HashMap<RealizationNodeId, ReprKind>,
+    walk: &'a RealizedWalk,
 }
 
 /// Task 3441 / 3814: seed compound-key entries `<sub>.<member> → handle` from
@@ -3848,6 +3853,10 @@ impl Engine {
             Some(_) => self.realization_read_cells(),
             None => HashSet::new(),
         };
+        let derived_member_cells = match unified_schedule {
+            Some(_) => self.derived_member_cells(module),
+            None => HashSet::new(),
+        };
 
         // Build ValueMap from snapshot values
         let mut values = ValueMap::new();
@@ -4035,7 +4044,10 @@ impl Engine {
                                     meta_map: &self.meta_map,
                                     table: &self.topology_attribute_table,
                                     realization_read_cells: &realization_read_cells,
+                                    derived_member_cells: &derived_member_cells,
+                                    swept_kinds: &self.swept_kind_table,
                                     realized_reprs: &realized_reprs_for_hydration,
+                                    walk: &realized_walk,
                                 },
                                 &mut values,
                                 &mut self.geometry_kernels,
@@ -4312,6 +4324,7 @@ impl Engine {
                     &self.topology_attribute_table,
                     &self.swept_kind_table,
                     &realized_reprs,
+                    &realized_walk,
                     &mut diagnostics,
                     env,
                 );
@@ -4320,6 +4333,13 @@ impl Engine {
                 // rationale (post_process_derived_lets updates `restricted` but
                 // evaluates v_in without containment → Undef; this pass fixes it).
                 self.post_process_containment_samples(template, &mut values);
+                self.revise_awaiting_realization_causes(
+                    template,
+                    &values,
+                    name,
+                    &realized_reprs,
+                    &realized_walk,
+                );
                 // Task 3441: snapshot this template's `named_steps` so a
                 // later template that subs from it can seed compound-key
                 // entries.  Placed AFTER the post-process queries so the
@@ -4741,6 +4761,11 @@ impl Engine {
         } else {
             HashSet::new()
         };
+        let derived_member_cells: HashSet<reify_core::ValueCellId> = if unified_pass.is_some() {
+            self.derived_member_cells(module)
+        } else {
+            HashSet::new()
+        };
 
         // Task 4358 ε (step-8): hoisted out of the `geometry_output` block so the
         // realization-produced per-template handle maps survive to the
@@ -4907,7 +4932,10 @@ impl Engine {
                                     meta_map: &self.meta_map,
                                     table: &self.topology_attribute_table,
                                     realization_read_cells: &realization_read_cells,
+                                    derived_member_cells: &derived_member_cells,
+                                    swept_kinds: &self.swept_kind_table,
                                     realized_reprs: &realized_reprs_for_hydration,
+                                    walk: &realized_walk,
                                 },
                                 &mut values,
                                 &mut self.geometry_kernels,
@@ -5180,6 +5208,7 @@ impl Engine {
                     &self.topology_attribute_table,
                     &self.swept_kind_table,
                     &realized_reprs,
+                    &realized_walk,
                     &mut diagnostics,
                     env,
                 );
@@ -5192,6 +5221,13 @@ impl Engine {
                 // sample(restricted,...) without containment → Undef. This pass
                 // re-evaluates remaining Undef Let cells with `.with_containment(self)`.
                 self.post_process_containment_samples(template, &mut values);
+                self.revise_awaiting_realization_causes(
+                    template,
+                    &values,
+                    name,
+                    &realized_reprs,
+                    &realized_walk,
+                );
                 // Task 3441: snapshot this template's `named_steps` so a
                 // later template that subs from it can seed compound-key
                 // entries.  Placed AFTER the post-process queries so the
@@ -6411,6 +6447,54 @@ impl Engine {
             .collect()
     }
 
+    /// When undef causes are captured, revise `template`'s
+    /// `AwaitingRealization` causes against the walk that just ran it (see
+    /// [`crate::engine_eval::revise_awaiting_realization_causes`]).
+    fn revise_awaiting_realization_causes(
+        &mut self,
+        template: &reify_compiler::TopologyTemplate,
+        values: &ValueMap,
+        kernel_name: &str,
+        realized_reprs: &HashMap<RealizationNodeId, ReprKind>,
+        walk: &RealizedWalk,
+    ) {
+        if !self.capture_undef_causes {
+            return;
+        }
+        let Some(kernel) = self.geometry_kernels.get_mut(kernel_name) else {
+            return;
+        };
+        let world = RealizedWorld::new(
+            kernel.as_mut(),
+            &self.swept_kind_table,
+            &self.topology_attribute_table,
+            realized_reprs,
+            walk,
+        );
+        crate::engine_eval::revise_awaiting_realization_causes(
+            &mut self.last_undef_causes,
+            template,
+            values,
+            &self.functions,
+            &self.meta_map,
+            &world,
+        );
+    }
+
+    /// Every template's [`crate::deps::derived_member_cells`], over the last
+    /// evaluation's graph: the cells a walk's `HydrateCell` steps evaluate with
+    /// its realized world. Empty when `eval_state` is absent.
+    fn derived_member_cells(&self, module: &CompiledModule) -> HashSet<reify_core::ValueCellId> {
+        let Some(state) = self.eval_state.as_ref() else {
+            return HashSet::new();
+        };
+        module
+            .templates
+            .iter()
+            .flat_map(|template| crate::deps::derived_member_cells(&state.snapshot.graph, template))
+            .collect()
+    }
+
     /// Tessellate all realizations in the module for GUI mesh rendering.
     ///
     /// Evaluates the module via [`check()`], then executes geometry operations
@@ -6520,6 +6604,12 @@ impl Engine {
             } else {
                 HashSet::new()
             };
+        let derived_member_cells_tess: HashSet<reify_core::ValueCellId> =
+            if unified_pass_tess.is_some() {
+                self.derived_member_cells(module)
+            } else {
+                HashSet::new()
+            };
         let env_scope = self.env_of(module);
         let env = env_scope.env();
         let meshes = Self::tessellate_from_values(
@@ -6543,6 +6633,7 @@ impl Engine {
             &mut self.achieved_repr_tol,
             unified_pass_tess.as_ref(),
             &realization_read_cells_tess,
+            &derived_member_cells_tess,
             demand_seed_tess.as_ref(),
             // Task #5105 δ (INV-GEO-1): forward the Engine's posture so the
             // `set_mesh_contract_mode` seam governs the tessellate path too.
@@ -6916,6 +7007,10 @@ impl Engine {
         // decide whether a selector cell is resolved eagerly (realization-read)
         // or kept as a descriptor (composition-only). Empty under LegacyMultiPass.
         realization_read_cells: &HashSet<reify_core::ValueCellId>,
+        // Realized-world α (task 10154): the cells `hydrate_value_cell_in_loop`
+        // evaluates with the walk's realized world (`Engine::derived_member_cells`).
+        // Empty under LegacyMultiPass.
+        derived_member_cells: &HashSet<reify_core::ValueCellId>,
         // β (task 4738) step-2: demand seed threaded from
         // `demand_scoped_unified_pass`. `Some(seed)` on the selective-warm
         // branch → the build_steps fallback is demand-gated (hidden
@@ -7054,7 +7149,10 @@ impl Engine {
                                 meta_map,
                                 table: topology_attribute_table,
                                 realization_read_cells,
+                                derived_member_cells,
+                                swept_kinds: swept_kind_table,
                                 realized_reprs: &realized_reprs_tess,
+                                walk: &realized_walk,
                             },
                             values,
                             geometry_kernels,
@@ -7246,6 +7344,7 @@ impl Engine {
                 topology_attribute_table,
                 &*swept_kind_table,
                 &realized_reprs_tess,
+                &realized_walk,
                 diagnostics,
                 env,
             );
@@ -11376,6 +11475,19 @@ impl Engine {
     /// `fillet(solid, edges, radius)` reads the resolved edge `List` rather than
     /// `Undef`).
     ///
+    /// # A derived member evaluates with the realized world first
+    ///
+    /// A cell in `inputs.derived_member_cells` (a let whose cone reaches
+    /// geometry) is first evaluated with a [`RealizedWorld`] over the walk, so a
+    /// feature datum anywhere in its expression resolves (realized-world PRD
+    /// §5.5). Its value is written only when it is realized and determined
+    /// ([`crate::realized_world::is_realized_determined`], D7); otherwise the
+    /// rungs below run as before. The evaluation attaches no diagnostics or
+    /// undef-cause sink, as `post_process_derived_lets` does, so the pure pass's
+    /// warnings are not repeated. What the world reports is kept either way: a
+    /// datum failure no later rung handles, reported once per walk through the
+    /// walk's memo.
+    ///
     /// # Selector cells consumed by a realization resolve to a `List`, not a `Selector`
     ///
     /// A curated edge/face selector (`edges_at_height`, `faces_by_normal`, …) is a
@@ -11440,7 +11552,10 @@ impl Engine {
             meta_map,
             table,
             realization_read_cells,
+            derived_member_cells,
+            swept_kinds,
             realized_reprs,
+            walk,
         } = *inputs;
         let Some(kernel) = geometry_kernels.get_mut(kernel_name) else {
             debug_assert!(
@@ -11456,6 +11571,24 @@ impl Engine {
         let Some(default_expr) = cell.default_expr.as_ref() else {
             return;
         };
+        if derived_member_cells.contains(&cell.id)
+            && !default_expr.contains_cross_sub_geometry_ref()
+        {
+            let world = RealizedWorld::new(&mut *kernel, swept_kinds, table, realized_reprs, walk);
+            let value = OpEnv {
+                values,
+                functions,
+                meta_map,
+                realized: Some(&world),
+                undef_causes: None,
+            }
+            .eval(default_expr);
+            diagnostics.extend(world.take_diagnostics());
+            if crate::realized_world::is_realized_determined(&value) {
+                values.insert(cell.id.clone(), value);
+                return;
+            }
+        }
         // (a) whole-handle geometry query (volume/area/centroid/bounding_box,
         //     incl. the nested operand-cell case). Read-only kernel access.
         if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
@@ -11672,8 +11805,11 @@ impl Engine {
     /// resolution would diverge (which helper "wins") only under UnifiedDag, only
     /// when that cell is hydrated in-loop ahead of a consuming realization. See
     /// that function's doc comment for the matching ladder and the rationale for
-    /// the one deliberate divergence (a realization-consumed selector is resolved
-    /// one step further, to a `List`).
+    /// its two deliberate divergences: a realization-consumed selector is
+    /// resolved one step further, to a `List`; and a derived member is first
+    /// evaluated with the walk's realized world, a rung this pass has no twin
+    /// of, since its datum and derived-let passes resolve the same cells after
+    /// the walk.
     //
     // `functions` + `meta_map` (added by GHR-ζ for the geometry-query EvalContext)
     // push this consolidator to 8 args; matches the sibling post-process helpers'
@@ -11689,6 +11825,7 @@ impl Engine {
         table: &TopologyAttributeTable,
         swept_kinds: &SweptKindTable,
         realized_reprs: &HashMap<RealizationNodeId, ReprKind>,
+        walk: &RealizedWalk,
         diagnostics: &mut Vec<Diagnostic>,
         env: DefEnv<'_>,
     ) {
@@ -11724,11 +11861,12 @@ impl Engine {
         // so the receiver body handles (`let cyl = revolve(...)`) are populated as
         // `Value::GeometryHandle` cells, and BEFORE post_process_derived_lets so a
         // pure let depending on a projected datum sees the patched value.
+        // It asks the walk's world, so a datum the in-loop slots already
+        // reported is not reported again (PRD L4).
         Engine::post_process_feature_datum_projections(
             template,
             values,
-            kernel,
-            swept_kinds,
+            &RealizedWorld::new(kernel, swept_kinds, table, realized_reprs, walk),
             diagnostics,
         );
         // task 4725: fold scoped scalar cross-sub value cells
@@ -11922,10 +12060,11 @@ impl Engine {
     /// reach the kernel, the construction history, or the dedup primitive, so it
     /// leaves the cell at `Value::Undef`. This pass resolves each still-`Undef`
     /// cell via [`crate::geometry_ops::try_eval_feature_datum_projection`], which
-    /// builds the feature's deduplicated datum bundle (analytic ∪ the
-    /// `swept_kinds` construction history) and refines it to the requested
-    /// projection — a unique datum ⇒ its `Value`, a zero/many group ⇒ a
-    /// select-a-subfeature `FeatureDatumAmbiguous` error + `Value::Undef`.
+    /// asks `world` — the walk's one resolver, so a datum the walk's slots have
+    /// already resolved or reported is answered from its memo — for the
+    /// feature's datum: a unique datum ⇒ its `Value`, a zero/many group ⇒ a
+    /// select-a-subfeature `FeatureDatumAmbiguous` error, once per walk, and
+    /// `Value::Undef`.
     ///
     /// Cells whose dispatch returns `None` (non-projection initializer, or a
     /// receiver that is not a realized geometry handle — e.g. a β datum receiver
@@ -11938,8 +12077,7 @@ impl Engine {
     fn post_process_feature_datum_projections(
         template: &reify_compiler::TopologyTemplate,
         values: &mut ValueMap,
-        kernel: &mut dyn GeometryKernel,
-        swept_kinds: &SweptKindTable,
+        world: &RealizedWorld<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         // Collect (cell id, expr) for still-`Undef` cells first, to avoid holding
@@ -11961,8 +12099,7 @@ impl Engine {
             if let Some(value) = crate::geometry_ops::try_eval_feature_datum_projection(
                 &expr,
                 values,
-                kernel,
-                swept_kinds,
+                world,
                 diagnostics,
             ) {
                 values.insert(cell_id, value);
@@ -12765,6 +12902,12 @@ impl Engine {
             } else {
                 HashSet::new()
             };
+        let derived_member_cells_snap: HashSet<reify_core::ValueCellId> =
+            if unified_pass_snap.is_some() {
+                self.derived_member_cells(module)
+            } else {
+                HashSet::new()
+            };
 
         // Build ValueMap from snapshot values
         let mut values = ValueMap::new();
@@ -12848,6 +12991,7 @@ impl Engine {
             &mut self.achieved_repr_tol,
             unified_pass_snap.as_ref(),
             &realization_read_cells_snap,
+            &derived_member_cells_snap,
             demand_seed_snap.as_ref(),
             // Task #5105 δ (INV-GEO-1): mirror of the `tessellate_realizations`
             // forward above.

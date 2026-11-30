@@ -469,6 +469,98 @@ pub(crate) fn geometry_cell_realization_reads(
     reads
 }
 
+/// The cells of `template` whose value depends on realized geometry: the `Let`
+/// cells whose dependency cone, following value reads transitively, reaches a
+/// geometry cell. A build evaluates each at its `HydrateCell` slot with the
+/// walk's realized world (realized-world PRD §2, §5.5).
+///
+/// Excluded, though their cones may reach geometry: the geometry cells
+/// themselves, cells a compute node produces, and every `Param`. Members of a
+/// guarded group are excluded too, being no template value cell.
+pub(crate) fn derived_member_cells(
+    graph: &crate::graph::EvaluationGraph,
+    template: &reify_compiler::TopologyTemplate,
+) -> HashSet<ValueCellId> {
+    let geometry_cells = geometry_cell_realization_reads(graph);
+    let compute_owned: HashSet<&ValueCellId> = graph
+        .compute_nodes
+        .iter()
+        .flat_map(|(_, node)| &node.output_value_cells)
+        .collect();
+    let mut cones = GeometryCones {
+        graph,
+        geometry_cells: &geometry_cells,
+        reaches: HashMap::new(),
+    };
+    template
+        .value_cells
+        .iter()
+        .filter(|cell| cell.kind == reify_compiler::ValueCellKind::Let)
+        .filter(|cell| !geometry_cells.contains_key(&cell.id) && !compute_owned.contains(&cell.id))
+        .filter(|cell| cones.reaches_geometry(&cell.id))
+        .map(|cell| cell.id.clone())
+        .collect()
+}
+
+/// Which cells' dependency cones reach a geometry cell, decided once per cell.
+struct GeometryCones<'g> {
+    graph: &'g crate::graph::EvaluationGraph,
+    geometry_cells: &'g HashMap<ValueCellId, Vec<RealizationNodeId>>,
+    reaches: HashMap<ValueCellId, bool>,
+}
+
+impl GeometryCones<'_> {
+    fn reads_of(&self, cell: &ValueCellId) -> Vec<ValueCellId> {
+        self.graph
+            .value_cells
+            .get(cell)
+            .and_then(|node| node.default_expr.as_ref())
+            .map(|expr| expr.collect_value_refs())
+            .unwrap_or_default()
+    }
+
+    /// Whether `start` reads a geometry cell, directly or through other cells.
+    /// Depth-first with an explicit stack, since a chain of lets can be deep.
+    /// A read already on the walk's path (a cycle) counts as not reaching.
+    fn reaches_geometry(&mut self, start: &ValueCellId) -> bool {
+        enum Visit {
+            Enter(ValueCellId),
+            Decide(ValueCellId, Vec<ValueCellId>),
+        }
+        let mut on_path: HashSet<ValueCellId> = HashSet::new();
+        let mut stack = vec![Visit::Enter(start.clone())];
+        while let Some(visit) = stack.pop() {
+            match visit {
+                Visit::Enter(cell) => {
+                    if self.reaches.contains_key(&cell) {
+                        continue;
+                    }
+                    let reads = self.reads_of(&cell);
+                    let undecided: Vec<ValueCellId> = reads
+                        .iter()
+                        .filter(|read| {
+                            !self.reaches.contains_key(*read) && !on_path.contains(*read)
+                        })
+                        .cloned()
+                        .collect();
+                    on_path.insert(cell.clone());
+                    stack.push(Visit::Decide(cell, reads));
+                    stack.extend(undecided.into_iter().map(Visit::Enter));
+                }
+                Visit::Decide(cell, reads) => {
+                    let reaches = reads.iter().any(|read| {
+                        self.geometry_cells.contains_key(read)
+                            || self.reaches.get(read).copied().unwrap_or(false)
+                    });
+                    on_path.remove(&cell);
+                    self.reaches.insert(cell, reaches);
+                }
+            }
+        }
+        self.reaches[start]
+    }
+}
+
 /// Build a forward dependency trace map for all nodes in the graph.
 ///
 /// Thin wrapper over [`build_trace_map_and_fields`] with an empty fields slice.
@@ -3451,5 +3543,84 @@ mod dependency_map_tests {
             "diamond must yield 5 distinct cells: {:?}",
             result
         );
+    }
+}
+
+#[cfg(test)]
+mod derived_member_cells_tests {
+    use super::*;
+    use crate::graph::{ComputeNodeData, EvaluationGraph};
+    use reify_core::{ComputeNodeId, ContentHash};
+
+    /// Two lets whose cones reach `body`, one that reads no geometry, and one
+    /// cell of each class excluded although it reads `body`.
+    const SOURCE: &str = r#"structure def P {
+    let body = box(10mm, 20mm, 30mm)
+    let moved = translate(body, 1mm, 0mm, 0mm)
+    let v = volume(body)
+    let twice = v * 2
+    let plain = 3mm
+    let owned = volume(body)
+    param bound : Volume = volume(body)
+    param on : Bool = true
+    where on {
+        let guarded = volume(body)
+    }
+}"#;
+
+    fn compute_node_producing(cell: ValueCellId) -> ComputeNodeData {
+        ComputeNodeData {
+            computation_id: ComputeNodeId::new("P", 0),
+            target: "test::owner".to_string(),
+            value_inputs: vec![],
+            realization_inputs: vec![],
+            options_hash: ContentHash(0),
+            cache_key: ContentHash(0),
+            cached_result: None,
+            result_content_hash: None,
+            opaque_state: None,
+            running: None,
+            output_value_cells: vec![cell],
+        }
+    }
+
+    #[test]
+    fn the_derived_cells_are_the_lets_reading_geometry_less_the_excluded_classes() {
+        let module = reify_test_support::parse_and_compile(SOURCE);
+        let template = module
+            .templates
+            .iter()
+            .find(|t| t.name == "P")
+            .expect("P compiles to a template");
+        let cell = |member: &str| ValueCellId::new("P", member);
+        let mut graph = EvaluationGraph::from_env(crate::DefEnv::of_module(&module, &[]));
+        graph.insert_compute_node(compute_node_producing(cell("owned")));
+        let geometry_cells = geometry_cell_realization_reads(&graph);
+        assert!(
+            geometry_cells.contains_key(&cell("body"))
+                && geometry_cells.contains_key(&cell("moved")),
+            "premise: P.body and P.moved are geometry cells"
+        );
+        let moved_reads = graph
+            .value_cells
+            .get(&cell("moved"))
+            .and_then(|node| node.default_expr.as_ref())
+            .map(|expr| expr.collect_value_refs());
+        assert!(
+            moved_reads.is_some_and(|reads| reads.contains(&cell("body"))),
+            "premise: P.moved's expression reads P.body"
+        );
+        assert!(
+            template
+                .guarded_groups
+                .iter()
+                .flat_map(|group| group.member_decls())
+                .any(|decl| decl.id == cell("guarded")),
+            "premise: P.guarded is a guarded-group member"
+        );
+
+        let derived = derived_member_cells(&graph, template);
+
+        assert_eq!(derived, HashSet::from([cell("v"), cell("twice")]));
     }
 }

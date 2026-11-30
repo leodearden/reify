@@ -22702,6 +22702,28 @@
     // an honest diagnostic instead of a silent `Value::Undef`, and that the β
     // datum→datum path is NOT captured by the new branch.
 
+    /// [`super::try_eval_feature_datum_projection`] asking a world over a walk
+    /// of its own on `kernel`.
+    fn feature_datum_projection_in_a_fresh_walk(
+        expr: &reify_ir::CompiledExpr,
+        values: &reify_ir::ValueMap,
+        kernel: &mut dyn reify_ir::GeometryKernel,
+        swept_kinds: &crate::sweep_classifier::SweptKindTable,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<reify_ir::Value> {
+        let topology_attributes = reify_ir::TopologyAttributeTable::default();
+        let realized_reprs = HashMap::new();
+        let walk = crate::realized_world::RealizedWalk::new();
+        let world = RealizedWorld::new(
+            kernel,
+            swept_kinds,
+            &topology_attributes,
+            &realized_reprs,
+            &walk,
+        );
+        super::try_eval_feature_datum_projection(expr, values, &world, diagnostics)
+    }
+
     /// A feature→datum projection whose receiver STATICALLY types as a topology
     /// selector (`Type::Selector(_)`) but does not resolve to a realized
     /// `Value::GeometryHandle` must emit exactly one select-a-subfeature
@@ -22730,7 +22752,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -22779,7 +22801,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -22900,7 +22922,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -22982,7 +23004,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -23071,7 +23093,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -23147,7 +23169,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,

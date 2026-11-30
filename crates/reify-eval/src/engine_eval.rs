@@ -4923,19 +4923,68 @@ fn record_eval_time_undef_causes(
             .with_undef_cause_sink(&sink);
         let _ = reify_expr::eval_expr(default_expr, &ctx);
 
-        // Record the first eval-time cause for this cell, re-stamping an
-        // OpContractFailed's span with decl.span (CompiledExpr has no span).
-        let recorded = sink.borrow().iter().find_map(|cause| match cause {
-            UndefCause::OpContractFailed { code, .. } => Some(UndefCause::OpContractFailed {
-                code: *code,
-                span: decl.span,
-            }),
-            UndefCause::AwaitingRealization => Some(UndefCause::AwaitingRealization),
-            _ => None,
-        });
-        if let Some(cause) = recorded {
+        if let Some(cause) = first_eval_time_cause(&sink.borrow(), decl.span) {
             causes.insert(id.clone(), cause);
         }
+    }
+}
+
+/// The first cause an evaluation's undef-cause sink holds that this
+/// evaluation originated, with an `OpContractFailed` re-stamped with the
+/// cell's declaration span (`span`), since a `CompiledExpr` carries none.
+fn first_eval_time_cause(
+    sink: &[reify_ir::UndefCause],
+    span: reify_core::SourceSpan,
+) -> Option<reify_ir::UndefCause> {
+    use reify_ir::UndefCause;
+
+    sink.iter().find_map(|cause| match cause {
+        UndefCause::OpContractFailed { code, .. } => {
+            Some(UndefCause::OpContractFailed { code: *code, span })
+        }
+        UndefCause::AwaitingRealization => Some(UndefCause::AwaitingRealization),
+        _ => None,
+    })
+}
+
+/// Revise the `AwaitingRealization` causes of `template`'s cells once a
+/// realization walk has run (realized-world PRD D10). A cell the build
+/// resolved has no cause. One still Undef takes the cause its expression gives
+/// with the walk's realized `world` attached, such as its receiver's failed
+/// realization, or none when it gives none. The world reports nothing new
+/// here: any datum failure it meets was reported in the walk.
+pub(crate) fn revise_awaiting_realization_causes(
+    causes: &mut HashMap<ValueCellId, reify_ir::UndefCause>,
+    template: &TopologyTemplate,
+    values: &ValueMap,
+    functions: &[CompiledFunction],
+    meta_map: &HashMap<String, HashMap<String, String>>,
+    world: &crate::realized_world::RealizedWorld<'_>,
+) {
+    for decl in &template.value_cells {
+        if causes.get(&decl.id) != Some(&reify_ir::UndefCause::AwaitingRealization) {
+            continue;
+        }
+        if values.get(&decl.id).is_some_and(|value| !value.is_undef()) {
+            causes.remove(&decl.id);
+            continue;
+        }
+        let Some(expr) = decl.default_expr.as_ref() else {
+            continue;
+        };
+        let sink = RefCell::new(Vec::new());
+        let _ = crate::op_env::OpEnv {
+            values,
+            functions,
+            meta_map,
+            realized: Some(world),
+            undef_causes: Some(&sink),
+        }
+        .eval(expr);
+        match first_eval_time_cause(&sink.borrow(), decl.span) {
+            Some(cause) => causes.insert(decl.id.clone(), cause),
+            None => causes.remove(&decl.id),
+        };
     }
 }
 

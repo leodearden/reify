@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use reify_core::Diagnostic;
-use reify_ir::realized_query::DatumMember;
+use reify_expr::RealizedAnswer;
+use reify_ir::realized_query::{DatumMember, RealizedQueryKind};
 use reify_ir::{
     GeometryHandleId, GeometryKernel, KernelHandle, KernelId, UnitVec3, ValueMap, decode_direction,
 };
@@ -14,7 +15,7 @@ use reify_solver_elastic::DEGENERATE_RING_AREA_TOLERANCE;
 
 use crate::kernel_owner::resolve_owning_kernel_name;
 use crate::op_env::OpEnv;
-use crate::realized_world::{CapabilityRoute, first_leaf_target, route_capability};
+use crate::realized_world::{CapabilityRoute, RealizedWorld, first_leaf_target, route_capability};
 
 pub(crate) mod symbolic_cell_mint;
 
@@ -7542,15 +7543,13 @@ pub(crate) fn is_feature_datum_projection_call(expr: &reify_ir::CompiledExpr) ->
 /// HERE, mirroring the `ResolveSelector` coercion in
 /// [`try_eval_resolve_selector`].
 ///
-/// Resolves the receiver to its feature handle, builds the deduplicated
-/// [`feature_datum_bundle`](crate::feature_datum::feature_datum_bundle) from the
-/// analytic ∪ construction-history union (the recovered [`SweptKind`] history is
-/// looked up in `swept_kinds` by the feature handle), and refines it to the
-/// requested projection via
-/// [`feature_datum_projection`](crate::feature_datum::feature_datum_projection):
-/// a unique datum is returned as its `Value`, a zero/many group emits a
-/// select-a-subfeature [`DiagnosticCode::FeatureDatumAmbiguous`] error and yields
-/// `Value::Undef`.
+/// Resolves the receiver to its realized feature handle (or its hydrated
+/// selector) and asks `world` for the datum through
+/// [`resolve_realized`](crate::realized_world::resolve_realized), the walk's one
+/// resolver: a unique datum is returned as its `Value`, a zero/many group yields
+/// `Value::Undef` with a select-a-subfeature
+/// [`DiagnosticCode::FeatureDatumAmbiguous`] error, reported once per walk.
+/// What the world reported is moved into `diagnostics`.
 ///
 /// Returns `None` (skip — leave the cell for the pure eval path) when the expr is
 /// not a feature→datum projection `MethodCall`, or when its receiver is a β
@@ -7566,8 +7565,7 @@ pub(crate) fn is_feature_datum_projection_call(expr: &reify_ir::CompiledExpr) ->
 pub(crate) fn try_eval_feature_datum_projection(
     expr: &reify_ir::CompiledExpr,
     values: &reify_ir::ValueMap,
-    kernel: &mut dyn reify_ir::GeometryKernel,
-    swept_kinds: &crate::sweep_classifier::SweptKindTable,
+    world: &RealizedWorld<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<reify_ir::Value> {
     let (object, member) = match &expr.kind {
@@ -7583,8 +7581,12 @@ pub(crate) fn try_eval_feature_datum_projection(
     // backed by a realized `Value::GeometryHandle` cell is wired end-to-end; a β
     // datum receiver (`Axis`/…) does not resolve here, so we return None and the
     // pure `eval_datum_projection` path handles it.
-    let handle = match resolve_selector_target(object, values) {
-        Some(target) => target.kernel_handle,
+    let receiver = match resolve_selector_target(object, values) {
+        Some(target) => reify_ir::Value::GeometryHandle {
+            realization_ref: target.realization_ref,
+            upstream_values_hash: target.upstream_values_hash,
+            kernel_handle: target.kernel_handle,
+        },
         None => {
             // The receiver did not resolve to a realized geometry handle. Check
             // whether the receiver cell holds a hydrated `Value::Selector` (the
@@ -7603,11 +7605,10 @@ pub(crate) fn try_eval_feature_datum_projection(
                     _ => None,
                 };
                 if let Some(sv) = maybe_sv {
-                    return Some(crate::realized_world::eval_selector_feature_datum(
-                        &sv,
+                    return Some(ask_feature_datum(
                         member,
-                        kernel,
-                        swept_kinds,
+                        reify_ir::Value::Selector(sv),
+                        world,
                         diagnostics,
                     ));
                 }
@@ -7632,16 +7633,27 @@ pub(crate) fn try_eval_feature_datum_projection(
         }
     };
 
-    let Some(handle_id) = handle else {
-        return Some(reify_ir::Value::Undef);
-    };
-    Some(crate::realized_world::resolve_feature_datum(
-        handle_id,
-        member,
-        kernel,
-        swept_kinds,
-        diagnostics,
-    ))
+    Some(ask_feature_datum(member, receiver, world, diagnostics))
+}
+
+/// `world`'s answer to the datum `member` of `receiver`, `Undef` when it has
+/// none, with what the world reported moved into `diagnostics`.
+fn ask_feature_datum(
+    member: DatumMember,
+    receiver: reify_ir::Value,
+    world: &RealizedWorld<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> reify_ir::Value {
+    let answer = crate::realized_world::resolve_realized(
+        &RealizedQueryKind::FeatureDatum(member),
+        &[receiver],
+        world,
+    );
+    diagnostics.extend(world.take_diagnostics());
+    match answer {
+        RealizedAnswer::Value(value) => value,
+        RealizedAnswer::AwaitingRealization | RealizedAnswer::Failed(_) => reify_ir::Value::Undef,
+    }
 }
 
 /// Reconstruct a `SelectorValue` from a single compiled arg expression.
