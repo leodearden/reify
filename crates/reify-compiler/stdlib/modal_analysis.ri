@@ -69,13 +69,11 @@
 //      `Dimensionless` is kept as the more explicit spelling.) Tightening
 //      to a future `Scalar<InvRootMass>` (or equivalent) is left to the
 //      kinematic-completion sweep.
-//   5. `ModalOptions.reference_direction : Vector3<Dimensionless>` is the
-//      correct semantics (unit vector — dimensionless). The constraint
-//      `reference_direction.norm() > 0` is NOT expressible in Reify's
-//      `constraint` grammar (method-call on Vector3, not a scalar predicate)
-//      and is deferred to the runtime trampoline (future task ζ), mirroring
-//      `BucklingOptions.mode` allowlist-deferral precedent
-//      (solver_buckling.ri).
+//   5. `ModalOptions.reference_direction : Direction`, like the `direction`
+//      of every forcing source below and of `displacement_at`, is a
+//      `Direction` datum (direction-typing ζ-c): unit by construction
+//      (`dir(x, y, z)`), so it needs no `norm() > 0` constraint, and a raw
+//      `vec3(..)` there is a static type mismatch.
 
 module std.modal.analysis
 
@@ -472,27 +470,10 @@ structure def ModalResult {
 //                          fails loudly rather than running forever.
 //   reference_direction — unit excitation direction along which modal
 //                          participation mass is projected (PRD §4.3).
-//                          Encoded as `Vector3<Dimensionless>` — a unit
-//                          vector is genuinely dimensionless, so this is
-//                          mathematically accurate (unlike `Mode.shape`,
-//                          whose 1/√mass components are merely encoded as
-//                          Dimensionless pending an SI-root grammar
-//                          extension). `Vector3<Real>` is in fact valid
-//                          .ri syntax as of γ/4375 — `Real` and
-//                          `Dimensionless` resolve to the same
-//                          dimensionless scalar quantity slot in dimension
-//                          position, so either spelling could be written
-//                          here; `Dimensionless` is kept as the more
-//                          explicit one. Required at construction
-//                          (no default — there is no canonical excitation
-//                          direction). The `reference_direction.norm() > 0`
-//                          invariant is NOT expressible in Reify's
-//                          `constraint` grammar (method-call on Vector3, not
-//                          a scalar predicate) and is deferred to the runtime
-//                          trampoline (future task ζ), mirroring
-//                          `BucklingOptions.mode` allowlist-deferral
-//                          (solver_buckling.ri). See plan
-//                          design-decision-4.
+//                          A `Direction` (`dir(x, y, z)`), unit by
+//                          construction, so no `norm() > 0` constraint is
+//                          needed. Required at construction (no default —
+//                          there is no canonical excitation direction).
 //
 // Defaults (PRD §4.3) — literal-valued only, per plan design-decision-5:
 //   (a) `tol = 0.000000001` is the decimal spelling of 1e-9. Reify's
@@ -518,8 +499,7 @@ structure def ModalResult {
 //       pin, and no task has yet carried a signal for that change. Callers in
 //       PRD §1 already pass `damping:` explicitly, so nothing regresses by
 //       leaving it defaultless. A `reference_direction` default is separately
-//       deferred: no Vector3-literal default is exercised anywhere in the
-//       stdlib, so that half IS still uncharted.
+//       deferred: there is no canonical excitation direction.
 //
 // NOTE: the three positivity constraints land in step-18 — declared
 // constraintless here so the step-17 RED test fails before that impl.
@@ -532,7 +512,7 @@ structure def ModalOptions {
     param shift_frequency : Frequency = 0Hz
     param tol : Real = 0.000000001            // = 1e-9 (no scientific notation in Reify grammar)
     param max_iters : Int = 200               // PRD §4.3 — NOT 1000 (modal converges faster than buckling)
-    param reference_direction : Vector3<Dimensionless>
+    param reference_direction : Direction
     // Finite-element order for the (K, M) assembly. `ElementOrder.P1` (default,
     // first-order constant-strain tets) preserves back-compat for every existing
     // caller bit-for-bit; `ElementOrder.P2` (second-order, 10-node quadratic
@@ -564,14 +544,8 @@ structure def ModalOptions {
     //                          it, so f and −f select the same λ; a `>= 0Hz`
     //                          constraint would add a failure mode with no
     //                          physical content.
-    //   reference_direction : Vector3<Dimensionless> — the `norm() > 0`
-    //                          invariant is a method-call on Vector3, NOT a
-    //                          scalar predicate, so it is NOT expressible in
-    //                          Reify's `constraint` grammar. Deferred to the
-    //                          runtime trampoline (future task ζ) per plan
-    //                          design-decision-4, mirroring the
-    //                          `BucklingOptions.mode` allowlist-deferral
-    //                          precedent (solver_buckling.ri).
+    //   reference_direction : Direction             — unit by construction;
+    //                          nothing to constrain.
     //   damping             : DampingDescriptor     — trait-typed; not
     //                          scalar-predicable.
     //   boundary_conditions : List<Support>         — collection of trait
@@ -619,16 +593,9 @@ trait ForcingFunction { }
 //                behavior (task 3823). Topology absent → honest antinode
 //                fallback, so consumer tasks θ/ι (which read
 //                `.magnitude`/`.direction`, not `.at` directly) are unaffected.
-//   direction  — unit excitation vector (no dimension — a unit vector is
-//                genuinely dimensionless). Encoded as
-//                `Vector3<Dimensionless>` per the
-//                `ModalOptions.reference_direction : Vector3<Dimensionless>`
-//                precedent (declared above in this file). The
-//                `direction.norm() > 0`
-//                invariant is NOT expressible in Reify's constraint grammar
-//                (method-call on Vector3, not a scalar predicate; same limit
-//                as `reference_direction.norm() > 0` deferred in
-//                `ModalOptions`' "NOT constrained" note above).
+//   direction  — unit excitation direction. A `Direction` (`dir(x, y, z)`),
+//                like `ModalOptions.reference_direction` above: unit by
+//                construction, so no `norm() > 0` constraint is needed.
 //   magnitude  — positive scalar force size. By convention, `direction`
 //                carries the sign (via the unit vector) and `magnitude`
 //                carries the positive size. The `constraint magnitude > 0N`
@@ -643,14 +610,14 @@ trait ForcingFunction { }
 // PRD reference: docs/prds/v0_3/modal-analysis.md §5.1.
 structure def StepForce : ForcingFunction {
     param at : Selector
-    param direction : Vector3<Dimensionless>
+    param direction : Direction
     param magnitude : Force
     param start_time : Time
 
-    // By convention, `direction : Vector3<Dimensionless>` is the unit vector
-    // that carries the sign of the force; `magnitude : Force` carries the
+    // By convention, `direction : Direction` is the unit direction that
+    // carries the sign of the force; `magnitude : Force` carries the
     // positive scalar size. A negative magnitude is meaningless when direction
-    // is the sign-carrying unit vector. Declaring the lower bound at the
+    // is the sign-carrying unit direction. Declaring the lower bound at the
     // structure-def level makes the contract explicit in production code
     // rather than relying solely on test coverage (task-2544 convention,
     // mirroring `ModalOptions.n_modes > 0` above and
@@ -670,11 +637,7 @@ structure def StepForce : ForcingFunction {
     // NOTE — explicitly NOT constrained:
     //   at         : Selector — no scalar invariant expressible on a topology
     //                         selector (a Face/Edge/Body reference)
-    //   direction  : Vector3<Dimensionless> — `direction.norm() > 0` is a
-    //                method-call on Vector3, not a scalar predicate; NOT
-    //                expressible in Reify's constraint grammar (same limit as
-    //                `reference_direction.norm() > 0` deferred in
-    //                `ModalOptions`' "NOT constrained" note above).
+    //   direction  : Direction — unit by construction; nothing to constrain
     //   start_time : Time — any real time is valid; negative values support
     //                pre-loaded-history simulations where the force has been
     //                applied before t=0.
@@ -694,10 +657,9 @@ structure def StepForce : ForcingFunction {
 //              (kernel-free — eval/modal_ops.rs + topology_selectors.rs); a
 //              String `at` keeps the numeric-index / fundamental-antinode
 //              behavior (task 3823).
-//   direction — unit excitation vector. `Vector3<Dimensionless>` per the
-//              `ModalOptions.reference_direction` precedent. The `direction`
-//              unit-vector carries the sign; `impulse` carries the positive
-//              scalar magnitude.
+//   direction — unit excitation direction. A `Direction`, like
+//              `ModalOptions.reference_direction`. The `direction` carries
+//              the sign; `impulse` carries the positive scalar magnitude.
 //   impulse  — the positive scalar impulse (momentum transfer). Typed as
 //              `Impulse` = N·s = momentum = kg·m·s⁻¹, registered in
 //              NAMED_DIMENSIONS (crates/reify-core/src/dimension.rs, task 4548).
@@ -710,7 +672,7 @@ structure def StepForce : ForcingFunction {
 // PRD reference: docs/prds/v0_3/modal-analysis.md §5.1.
 structure def ImpulseForce : ForcingFunction {
     param at : Selector
-    param direction : Vector3<Dimensionless>
+    param direction : Direction
     param impulse : Impulse
     param time : Time
 
@@ -726,7 +688,7 @@ structure def ImpulseForce : ForcingFunction {
 
     // NOTE — explicitly NOT constrained:
     //   at        : Selector — no scalar invariant expressible on a topology selector
-    //   direction : Vector3<Dimensionless> — norm() is not scalar-predicable
+    //   direction : Direction — unit by construction; nothing to constrain
     //   time      : Time — any real time is valid; negative values support
     //                pre-loaded-history simulations (force applied before t=0)
 }
@@ -746,9 +708,9 @@ structure def ImpulseForce : ForcingFunction {
 //               result topology (kernel-free — eval/modal_ops.rs +
 //               topology_selectors.rs); a String `at` keeps the numeric-index /
 //               fundamental-antinode behavior (task 3823).
-//   direction — unit excitation vector. `Vector3<Dimensionless>` per the
-//               `ModalOptions.reference_direction` precedent. Direction carries
-//               the sign; amplitude carries the positive peak size.
+//   direction — unit excitation direction. A `Direction`, like
+//               `ModalOptions.reference_direction`. Direction carries the
+//               sign; amplitude carries the positive peak size.
 //   amplitude — peak force magnitude (must be strictly positive). Encoded as
 //               `Force` (bare dimension name per the `Buy.unit_cost : Money`
 //               precedent in `io.ri`). The PRD §5.1 user-observable signal
@@ -774,7 +736,7 @@ structure def ImpulseForce : ForcingFunction {
 // PRD reference: docs/prds/v0_3/modal-analysis.md §5.1.
 structure def HarmonicForce : ForcingFunction {
     param at : Selector
-    param direction : Vector3<Dimensionless>
+    param direction : Direction
     param amplitude : Force
     param frequency : Frequency
     param phase : Angle = 0deg
@@ -796,7 +758,7 @@ structure def HarmonicForce : ForcingFunction {
 
     // NOTE — explicitly NOT constrained:
     //   at        : Selector — no scalar invariant expressible on a topology selector
-    //   direction : Vector3<Dimensionless> — norm() not scalar-predicable
+    //   direction : Direction — unit by construction; nothing to constrain
     //   phase     : Angle  — physically modular 2π; any real value is valid
     //                (a negative phase offset is meaningful in the context of
     //                two overlapping HarmonicForce sources)
@@ -817,10 +779,9 @@ structure def HarmonicForce : ForcingFunction {
 //                  — eval/modal_ops.rs + topology_selectors.rs); a String `at`
 //                  keeps the numeric-index / fundamental-antinode behavior
 //                  (task 3823).
-//   direction    — unit excitation vector. `Vector3<Dimensionless>` per the
-//                  `ModalOptions.reference_direction` precedent. Direction
-//                  carries the sign; force_samples carry the positive scalar
-//                  magnitudes.
+//   direction    — unit excitation direction. A `Direction`, like
+//                  `ModalOptions.reference_direction`. Direction carries the
+//                  sign; force_samples carry the positive scalar magnitudes.
 //   time_samples — non-uniform time stamps at which force is specified.
 //                  `List<Time>` (bare dimension name `Time` per the
 //                  `Buy.lead_time : Time` precedent in `io.ri`).
@@ -844,7 +805,7 @@ structure def HarmonicForce : ForcingFunction {
 // PRD reference: docs/prds/v0_3/modal-analysis.md §5.1, §5.3.
 structure def SampledForce : ForcingFunction {
     param at : Selector
-    param direction : Vector3<Dimensionless>
+    param direction : Direction
     param time_samples : List<Time>
     param force_samples : List<Force>
 
@@ -863,7 +824,7 @@ structure def SampledForce : ForcingFunction {
 
     // NOTE — explicitly NOT constrained:
     //   at          : Selector — no scalar invariant expressible on a topology selector
-    //   direction   : Vector3<Dimensionless> — norm() not scalar-predicable
+    //   direction   : Direction — unit by construction; nothing to constrain
     //   Cross-list invariant time_samples.count == force_samples.count — NOT
     //   expressible in Reify constraint grammar (single-cell scalar predicates
     //   only; "two same-structure cells equal" requires eval-time machinery).
@@ -1139,7 +1100,7 @@ pub fn transient_response(
 pub fn displacement_at(
     history   : DisplacementTimeHistory,
     location  : String,
-    direction : Vector3<Dimensionless>
+    direction : Direction
 ) -> List<Length> {
     []
 }
@@ -1180,7 +1141,7 @@ pub fn displacement_at(
 pub fn displacement_at(
     history   : DisplacementTimeHistory,
     location  : FaceSelector,
-    direction : Vector3<Dimensionless>
+    direction : Direction
 ) -> List<Length> {
     []
 }

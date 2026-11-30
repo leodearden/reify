@@ -22,7 +22,9 @@ use std::f64::consts::PI;
 use faer::sparse::{SparseRowMat, Triplet};
 
 use reify_core::{Diagnostic, DiagnosticCode, DimensionVector};
-use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use reify_ir::{
+    OpaqueState, PersistentMap, StructureInstanceData, StructureTypeId, UnitVec3, Value,
+};
 use reify_solver_elastic::{
     AssemblyElement, AssemblyMode, DirichletBc, EigenSolverOptions, EigenSolverResult,
     ElementOrder, ElementStiffness, IsotropicElastic, JointStiffness, add_joint_stiffness,
@@ -53,8 +55,9 @@ use crate::arg_acceptance::{
 use crate::compute_targets::result_topology::carried_topology_from_result;
 use crate::compute_targets::stdlib_inputs::{
     DampingKind, DecodeFailure, DecodeStdlibInput, InputDecodeError, MechanismModalOptions,
-    ModalOptions, SupportSpec, Target, positional, read_list, read_positional, read_vec3,
-    required_field, required_value, structure_fields, support_structure_name,
+    ModalOptions, SupportSpec, Target, positional, read_direction, read_list, read_positional,
+    read_vec3, required_direction, required_field, required_value, structure_fields,
+    support_structure_name,
 };
 use crate::topology_selectors::{nodes_for_faces, resolve_against_carried_topology};
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
@@ -2768,8 +2771,8 @@ const FORCING_FUNCTION: &str = "ForcingFunction";
 /// the per-timestep sampler, so [`ForcingSampler::sample`] does only
 /// arithmetic.
 struct ResolvedForcing {
-    /// The `direction : Vector3<Dimensionless>` the source pushes along.
-    direction: [f64; 3],
+    /// The unit `direction : Direction` the source pushes along.
+    direction: UnitVec3,
     sampler: ForcingSampler,
 }
 
@@ -2842,12 +2845,7 @@ impl ResolvedForcing {
             }
         };
         let kind = sampler.structure();
-        let direction = read_vec3(
-            required_value(data, kind, "direction")?,
-            kind,
-            Some("direction"),
-            &dimensionless_spec(),
-        )?;
+        let direction = required_direction(data, kind, "direction")?;
         Ok(Self { direction, sampler })
     }
 }
@@ -3151,7 +3149,7 @@ pub(crate) fn run_transient_response(
             .collect();
         projections.push(SourceProjection {
             node,
-            dir: resolved.direction,
+            dir: resolved.direction.components(),
             samples,
         });
     }
@@ -3317,12 +3315,8 @@ fn reconstruct_displacement_at(
     value_inputs: &[Value],
 ) -> Result<Vec<f64>, InputDecodeError> {
     let location = value_inputs.get(1);
-    let direction = read_vec3(
-        positional(value_inputs, 2, "direction")?,
-        "direction",
-        None,
-        &dimensionless_spec(),
-    )?;
+    let direction =
+        read_direction(positional(value_inputs, 2, "direction")?, "direction", None)?.components();
 
     // The echoed ModalResult carries both the per-mode node shapes Φᵢ (Φᵢ[node]
     // supplies each projection coefficient) and — task 4122 R3b — the `topology`

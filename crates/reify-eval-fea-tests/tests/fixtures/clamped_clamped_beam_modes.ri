@@ -102,7 +102,7 @@ structure ClampedClampedBeamModes {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let opts_pinned = ModalOptions(
@@ -112,7 +112,7 @@ structure ClampedClampedBeamModes {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     // The MIXED pair: clamp x_min, prop x_max. Reuses the ALREADY-DECLARED
@@ -125,7 +125,7 @@ structure ClampedClampedBeamModes {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
 

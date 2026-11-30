@@ -82,7 +82,7 @@ structure SimplySupportedBeamModes {
     // Modal options: extract the first 3 modes, undamped, bending in z, at
     // element_order = ElementOrder.P2 — the P2-tet path that resolves bending
     // curvature and removes the P1 bending lock (task 4066). reference_direction
-    // = vec3(0,0,1) is the dimensionless unit excitation direction (the slender
+    // = dir(0,0,1) is the unit excitation direction, a `Direction` (the slender
     // bending direction).
     //
     // Ctor args bind BY NAME (task 4522), so a MISSPELLED label is the hazard
@@ -109,7 +109,7 @@ structure SimplySupportedBeamModes {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
 
