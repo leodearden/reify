@@ -1,16 +1,16 @@
 //! Steps 2-4 of how an entry is checked (docs/prds/instances-on-the-core.md
-//! section 5.8): the source as written is compiled and loaded, with a root
-//! at each root its rows' paths name; every path the rows name is asked;
+//! section 5.8): the source as written is compiled and loaded with its
+//! declared roots (declared_roots.rs); every path the rows name is asked;
 //! each answer is compared with its row; and the paths asked again in
 //! reverse order on a fresh host must answer alike. An entry's
 //! `[settings]` bound the snapshot it is loaded into.
 //!
 //! Each path is a request of its own, so the order of asking is real. A
-//! row after an edit and a `roots` row are problems until the leaves that
-//! build edits and default roots extend this step; an `open` row is asked
-//! and not compared. Each root's summary is asked too, after the rows'
-//! paths, where no row names it: it is compared between the two orders
-//! alone (step 3).
+//! row after an edit is a problem until the leaf that builds edits extends
+//! this step; a `roots` row is compared with the file's default roots; an
+//! `open` row is asked and not compared. Each declared root's summary is
+//! asked too, after the rows' paths, where no row names it: it is compared
+//! between the two orders alone (step 3).
 
 use std::collections::HashMap;
 
@@ -21,6 +21,7 @@ use reify_eval_source::{DefinitionList, compile_entry};
 use crate::answer_check;
 use crate::compile_step::entry_file;
 use crate::corpus_tree::{LoadedEntry, Problem};
+use crate::declared_roots::{declared_roots, has_roots_row, roots_row_problems};
 use crate::expectation::Form;
 use crate::ready::ready_entries;
 use crate::seeded::seeded;
@@ -33,7 +34,7 @@ type Asked = Result<HostAnswer, DemandError>;
 pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
     let problem = |what: String| Problem::new(&entry.id, what);
     let (rows, mut problems) = path_rows(entry);
-    if rows.is_empty() {
+    if rows.is_empty() && !has_roots_row(entry) {
         return problems;
     }
     let Some(file) = entry_file(entry) else {
@@ -50,8 +51,12 @@ pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
             return problems;
         }
     };
+    problems.extend(roots_row_problems(entry, &definitions));
+    if rows.is_empty() {
+        return problems;
+    }
     let rows_paths = demanded(&rows);
-    let roots = roots(&rows_paths);
+    let roots = declared_roots(entry, &definitions, &rows_paths);
     let summaries: Vec<InstancePath> = roots
         .iter()
         .map(summary_of)
@@ -83,7 +88,8 @@ pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
 }
 
 /// The rows about a path of the source as written, and a problem for each
-/// row this step cannot check. Compile rows are the compile step's.
+/// row this step cannot check. Compile rows are the compile step's, and
+/// roots rows are checked apart (declared_roots.rs).
 pub fn path_rows(entry: &LoadedEntry) -> (Vec<(&InstancePath, &Form)>, Vec<Problem>) {
     let problem = |what: String| Problem::new(&entry.id, what);
     let mut rows = Vec::new();
@@ -93,11 +99,7 @@ pub fn path_rows(entry: &LoadedEntry) -> (Vec<(&InstancePath, &Form)>, Vec<Probl
             (_, _, Some(edit)) => problems.push(problem(format!(
                 "a row after edit {edit} is not checked: this step evaluates the source as written"
             ))),
-            (Form::Roots(roots), _, None) => problems.push(problem(format!(
-                "a roots row {roots:?} is not checked: this step declares the roots its rows' \
-                 paths name"
-            ))),
-            (Form::Compile | Form::CompileError { .. }, _, None) => {}
+            (Form::Roots(_) | Form::Compile | Form::CompileError { .. }, _, None) => {}
             (form, Some(path), None) => rows.push((path, form)),
             (form, None, None) => {
                 problems.push(problem(format!("a {form:?} row names no path")));
@@ -122,17 +124,6 @@ pub fn demanded<'e>(rows: &[(&'e InstancePath, &'e Form)]) -> Vec<&'e InstancePa
         }
     }
     paths
-}
-
-/// The roots `paths` name, each once.
-pub fn roots(paths: &[&InstancePath]) -> Vec<DefinitionName> {
-    let mut roots = Vec::new();
-    for path in paths {
-        if !roots.contains(path.root()) {
-            roots.push(path.root().clone());
-        }
-    }
-    roots
 }
 
 /// The summary of the instance at `root`.
@@ -196,16 +187,18 @@ fn row_mismatch(
 #[test]
 fn every_ready_entry_answers_as_it_expects() {
     let (ready, mut problems) = ready_entries();
-    let with_paths: Vec<&LoadedEntry> = ready
+    let evaluated: Vec<&LoadedEntry> = ready
         .iter()
-        .filter(|entry| entry.record.expect.iter().any(|row| row.path.is_some()))
+        .filter(|entry| {
+            entry.record.expect.iter().any(|row| row.path.is_some()) || has_roots_row(entry)
+        })
         .collect();
-    for entry in &with_paths {
+    for entry in &evaluated {
         problems.extend(evaluate_problems(entry));
     }
     println!(
-        "evaluated {} ready entries with path rows",
-        with_paths.len()
+        "evaluated {} ready entries with a path row or a roots row",
+        evaluated.len()
     );
 
     let listed: Vec<String> = problems.iter().map(ToString::to_string).collect();
