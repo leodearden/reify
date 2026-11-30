@@ -263,8 +263,9 @@ pub fn declared_otherwise(earlier: &SolveAt, later: &SolveAt) -> bool {
 
 mod tests {
     use super::super::design::*;
+    use super::super::reach::Shape;
     use super::super::reference::Reference;
-    use super::{SolveAt, at_sibling_instances, declared_otherwise};
+    use super::{Member, RestedOn, SolveAt, at_sibling_instances, declared_otherwise, edit_shapes};
 
     #[test]
     fn at_sibling_instances_holds_for_one_member_of_two_children_of_one_parent() {
@@ -426,5 +427,79 @@ mod tests {
             ],
         );
         assert!(!declared_otherwise, "n = 5 at a1, n = 8 at a2");
+    }
+
+    /// The root r over "r.m": the solve s over n, n its int, a call over n
+    /// whose sites are the input "sites", and the constraint k, which reads
+    /// the call's child at the site [1] but never the call, so the core
+    /// drops the call as it declares the child under each trial. The child
+    /// is n + offset, so k = n + offset - 3, tried at n = 1 to 4.
+    fn solve_over_a_call_s_child(offset: i64) -> Inputs {
+        let read = |name: &str| declarer([step(name)]);
+        let child = declarer([step("call"), call_step(&[1], None)]);
+        inputs([
+            (root("r"), declaration(scope("r.m"))),
+            (
+                named("r.m"),
+                members([
+                    (step("s"), solve(input("problem"), [read("n")], [read("k")])),
+                    (step("n"), solved_int(read("s"), 0)),
+                    (step("call"), call([read("n")], input("sites"))),
+                    (step("k"), cell([constant(int(-3)), child])),
+                ]),
+            ),
+            (
+                named("problem"),
+                problem((1..=4).map(|n| vec![Part::Int(n)]), 1),
+            ),
+            (
+                named("sites"),
+                calls_value([site(&[1], false, offset, cell([]))]),
+            ),
+        ])
+    }
+
+    /// The shapes the edit from `earlier` to `later` reached for the solve
+    /// at r/s.
+    fn edit_shapes_of_the_solve(earlier: Inputs, later: Inputs) -> Vec<Shape> {
+        let solve = path("r", [step("s")]);
+        let answered = |inputs: Inputs| {
+            let mut reference = Reference::new(inputs);
+            reference.answer(&solve).expect("the design is valid");
+            reference
+        };
+        let (from, mut to) = (answered(earlier), answered(later));
+        let earlier = RestedOn::of(&from, &solve);
+        let later = RestedOn::of(&to, &solve);
+        edit_shapes(&earlier, &later, |member| match member {
+            Member::Node(path) => to.answer(path).ok().map(|answer| answer.outcome),
+            Member::Input(key) => Some(to.input(key)),
+        })
+    }
+
+    #[test]
+    fn an_edit_to_the_sites_of_a_call_dropped_under_the_trials_reaches_its_shape() {
+        let shapes =
+            edit_shapes_of_the_solve(solve_over_a_call_s_child(0), solve_over_a_call_s_child(5));
+        assert!(
+            shapes.contains(&Shape::RestedOnDroppedCallChanged),
+            "n = 3 before the edit and n = 1 after: {shapes:?}"
+        );
+    }
+
+    #[test]
+    fn an_edit_to_an_input_nothing_reads_does_not_reach_the_dropped_call_shape() {
+        let earlier = solve_over_a_call_s_child(0);
+        let mut later = earlier.clone();
+        later.insert(named("unrelated"), int(1));
+        let shapes = edit_shapes_of_the_solve(earlier, later);
+        assert!(
+            shapes.contains(&Shape::RestedOnUnchanged),
+            "the set is filed and compared: {shapes:?}"
+        );
+        assert!(
+            !shapes.contains(&Shape::RestedOnDroppedCallChanged),
+            "{shapes:?}"
+        );
     }
 }
