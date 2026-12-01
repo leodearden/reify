@@ -24,7 +24,11 @@ pub struct Host {
 
 /// A loaded program. It belongs to the host that loaded it, and is answered
 /// on that host only.
-pub struct Loaded(Snapshot);
+pub struct Loaded {
+    snapshot: Snapshot,
+    /// What `snapshot` was made of, which an edit of it is compared with.
+    inputs: load::Inputs,
+}
 
 /// The limits a program is loaded under. By default nothing is bounded.
 // G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
@@ -54,10 +58,11 @@ impl Host {
         roots: &[DefinitionName],
         settings: &Settings,
     ) -> Loaded {
-        Loaded(
-            self.on_core
-                .snapshot(load::inputs(definitions, member_kinds, roots, settings)),
-        )
+        let inputs = load::inputs(definitions, member_kinds, roots, settings);
+        Loaded {
+            snapshot: self.on_core.snapshot(inputs.clone().into_iter().collect()),
+            inputs,
+        }
     }
 
     /// How many bodies each kind has run on this host so far.
@@ -74,7 +79,27 @@ impl Host {
         path: &InstancePath,
     ) -> Result<HostAnswer, DemandError> {
         let at = demand::core_path(path)?;
-        Ok(self.on_core.answer(&loaded.0, at))
+        Ok(self.on_core.answer(&loaded.snapshot, at))
+    }
+}
+
+impl Loaded {
+    /// The program of `definitions`, loaded as a new snapshot made from
+    /// this one, changing only the inputs that differ. It belongs to the
+    /// host this one belongs to, and this one is unchanged.
+    // G-allow: the host's interface; its production caller is the session layer (#10551), and the corpus runner exercises it until then
+    pub fn edit(
+        &self,
+        definitions: &DefinitionList,
+        member_kinds: &MemberKinds,
+        roots: &[DefinitionName],
+        settings: &Settings,
+    ) -> Loaded {
+        let inputs = load::inputs(definitions, member_kinds, roots, settings);
+        Loaded {
+            snapshot: core_calls::edit(&self.snapshot, load::changes(&self.inputs, &inputs)),
+            inputs,
+        }
     }
 }
 

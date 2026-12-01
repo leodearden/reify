@@ -6,6 +6,9 @@
 //! What each helper promises:
 //! - `new`: a core built with every kind of this crate;
 //! - `snapshot`: the snapshot of the inputs given;
+//! - `edit`: the snapshot made from `previous` by `changes` (contract 2.4),
+//!   each `Some` set and each `None` removed; it is of `previous`'s core,
+//!   and `previous` is unchanged and still answers;
 //! - `answer`: the answer at one path, in a request of its own, run to idle
 //!   and ended;
 //! - `body_runs`: the core's count of body runs so far of each kind `new`
@@ -116,6 +119,10 @@ impl OnCore {
         let answer = answer.unwrap_or_else(|| panic!("the idle core gave no answer at {path:?}"));
         host_answer(answer)
     }
+}
+
+pub(crate) fn edit(previous: &Snapshot, changes: Vec<(InputKey, Option<Input>)>) -> Snapshot {
+    previous.edit(changes)
 }
 
 fn host_answer(answer: Answer<Erased>) -> HostAnswer {

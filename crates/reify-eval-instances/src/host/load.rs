@@ -1,6 +1,8 @@
 //! The second output's definition list, as the snapshot inputs the kinds
 //! read.
 
+use std::collections::BTreeMap;
+
 use reify_core::DefinitionName;
 use reify_eval_core::{Input, InputKey, Limit};
 use reify_eval_source::DefinitionList;
@@ -12,6 +14,9 @@ use crate::definition_table::DefinitionNames;
 use crate::member_kinds::MemberKinds;
 use crate::{step_map, unit_key};
 
+/// A program's snapshot inputs, by key.
+pub(crate) type Inputs = BTreeMap<InputKey, Input>;
+
 /// The table of member kinds, the root marker, the definition names, one
 /// member table and one input per unit of source for each definition, one
 /// root declaration for each of `roots` in the list, and the core's depth
@@ -22,7 +27,7 @@ pub(crate) fn inputs(
     member_kinds: &MemberKinds,
     roots: &[DefinitionName],
     settings: &Settings,
-) -> Vec<(InputKey, Input)> {
+) -> Inputs {
     let mut inputs = vec![
         (
             declarations::member_kinds_key(),
@@ -73,7 +78,24 @@ pub(crate) fn inputs(
             Input::of(depth, content_of(&depth)),
         )
     }));
-    inputs
+    inputs.into_iter().collect()
+}
+
+/// The changes that make `previous` into `next`: each input of `next` that
+/// `previous` lacks, or holds unequal, is set, and each key of `previous`
+/// that `next` lacks is removed. They come in the keys' order.
+pub(crate) fn changes(previous: &Inputs, next: &Inputs) -> Vec<(InputKey, Option<Input>)> {
+    let set = next
+        .iter()
+        .filter(|(key, input)| previous.get(*key) != Some(*input))
+        .map(|(key, input)| (key.clone(), Some(input.clone())));
+    let removed = previous
+        .keys()
+        .filter(|key| !next.contains_key(*key))
+        .map(|key| (key.clone(), None));
+    let mut changes: Vec<_> = set.chain(removed).collect();
+    changes.sort_by(|(a, _), (b, _)| a.cmp(b));
+    changes
 }
 
 #[cfg(test)]
@@ -199,11 +221,8 @@ mod tests {
             BTreeMap::from([(w.clone(), Some(default_edited[&w].clone()))])
         );
 
-        let (argued_definitions, argued) = program(&PEG_PAIR.replacen(
-            "sub b : Peg",
-            "sub b : Peg { w = 22mm }",
-            1,
-        ));
+        let (argued_definitions, argued) =
+            program(&PEG_PAIR.replacen("sub b : Peg", "sub b : Peg { w = 22mm }", 1));
         let argument = member_of(&argued_definitions, "Pair", "b").arguments[0]
             .unit
             .expect("the argument has a unit");
