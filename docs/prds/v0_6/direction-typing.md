@@ -1,8 +1,14 @@
 # PRD — Direction typing: one direction type, explicit conversion, enforced unit invariant
 
-**Milestone:** v0_6 · **Status:** active · **Approach:** B + H (contract + two-way boundary tests) · **Authored:** 2026-10-30 (team study 2026-10-29; rulings Leo 2026-10-29/30; fable critic pass folded 2026-10-30; decompose-time corrections folded 2026-10-31, listed under §8 "Decompose amendments")
+**Milestone:** v0_6 · **Status:** **SHIPPED (v0.6)** — all decomposition leaves (α #9633, β #9634, γ #9635, σ #9636, δ #9637, ε #9638, η #9639, ζ-a #9640, ζ-b #9641, ζ-c #9642, ζ-d #9643, θ-a #9644, θ-b #9645, ι-a #9646, ι-b #9647, ι-c #9648, κ #9649, λ #9650, μ #9651, ν #9652, plus ε′ #10154 and κ₀ #7456) **landed** · **Approach:** B + H (contract + two-way boundary tests) · **Authored:** 2026-10-30 (team study 2026-10-29; rulings Leo 2026-10-29/30; fable critic pass folded 2026-10-30; decompose-time corrections folded 2026-10-31, listed under §8 "Decompose amendments")
 
 **Code anchors** verified against main `f2c2220302` (2026-10-30). Main moves fast — cite-by-symbol; re-locate lines at implementation time.
+
+**The body below is the AS-AUTHORED design record.** The §1 worked examples, §2 study measurements, §4 pre-conditions, the §8 decomposition plan (leaf rows, signals and prereqs) and the code anchors above are dated pre-implementation statements, retained as provenance for why the decomposition was shaped as it was — they are not current statements of fact about the language or the code.
+
+**LIVE vs AS-AUTHORED section map.**
+- **LIVE (still normative; code and tests cite these):** §5 (contract C1–C11); §6 (boundary rows B1–B25, cited by the matrix tests and the ctor-conformance disposition rows); §7 (cross-PRD relationship table); the §3 rulings D1, D2, D6, D8, D9/D9′ (cited from production code and stdlib comments); the §8 "Decompose amendments" paragraph recording the accepted build-only Point-slot narrowing (cited from `builtin_signatures.rs`).
+- **AS-AUTHORED (history):** §1, §2, §3 (the remaining rulings as decision history), §4, §8 (everything else), §9 and §10 (the tactical open questions, decided at the named leaves).
 
 **Supersedes** the dual-spelling ruling recorded in task #6090 (Leo, 2026-08-07: "keep BOTH spellings … Direction widens IMPLICITLY to Vector3<Dimensionless>") and the field-typing half of task #5848 (steward, 2026-08-01: "a direction/axis field is typed `Vec3<Dimensionless>` … NOT a new `Direction` type"). Both reversals are Leo's rulings of 2026-10-29, with the reasons in §3. The `Direction` type itself is **not** new: it was designed and landed by the geometric-relations PRD (`docs/prds/v0_6/geometric-relations.md` β, task #4382; design of record `docs/design/geometric-relations.md` §2: "a new first-class type (dimensionless, unit-normalized)"). This PRD widens its role from "projection codomain" to "the direction type" and gives it the invariant, constructors, conversion and acceptance rules that design never specified. Design §2's "no Point→Direction projection" stays: `dir(v)` converts a *vector*, never a point.
 
