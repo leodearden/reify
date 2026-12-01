@@ -1,0 +1,6 @@
+trait Base { param x : Real = 1.0 }
+trait Child : Base { param x : Real = 2.0 }
+structure def S : Child {}
+trait Mid : Base {}
+trait Leaf : Mid { param x : Real = 3.0 }
+structure def L : Leaf {}

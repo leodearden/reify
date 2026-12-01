@@ -804,6 +804,58 @@ structure def R : P + Q {}
 }
 
 #[test]
+fn a_refining_traits_value_overrides_the_refined_traits_in_the_member_table() {
+    let output = accepted(
+        "
+trait Base { param x : Real = 1.0   let y : Real = 1.0 }
+trait Child : Base { param x : Real = 2.0   let y : Real = 2.0 }
+structure def S : Child {}
+trait Mid : Base {}
+trait Leaf : Mid { param x : Real = 3.0 }
+structure def L : Leaf {}
+trait Req : Base { param x : Real }
+structure def R : Req {}
+",
+    );
+    let from = |name: &str| inherited_from(entry_definition(name));
+    assert_eq!(
+        provenance(table(&output, "S")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Child")),
+            (Some("y"), MemberKind::Cell, from("Child")),
+        ],
+        "a refining trait's default and let override its parent's, at the parent's place"
+    );
+    assert_eq!(
+        provenance(table(&output, "L")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Leaf")),
+            (Some("y"), MemberKind::Cell, from("Base")),
+        ],
+        "a refinement through another trait overrides too"
+    );
+    let r = table(&output, "R");
+    assert_eq!(
+        provenance(r),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Base")),
+            (Some("y"), MemberKind::Cell, from("Base")),
+        ],
+        "a refinement that only requires the cell keeps its parent's default"
+    );
+    assert!(
+        member(r, "x").unit.is_some(),
+        "R's `x` has Base's default: {r:#?}"
+    );
+    assert_eq!(
+        error_codes(&output),
+        Vec::new(),
+        "a refinement overriding its parent's default is not an error: {:#?}",
+        output.diagnostics
+    );
+}
+
+#[test]
 fn trait_cells_of_one_name_that_differ_in_type_form_or_guard_are_each_listed() {
     let output = accepted(
         "
