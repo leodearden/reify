@@ -288,7 +288,8 @@ guarantee in §3.3.3. Two limits:
 
 - A datum with several candidates is an error: a box's `.plane` could be any of its six faces, so
   select the face first.
-- A datum read inside a `constraint` is still INDETERMINATE, so let-bind it and constrain the let.
+- A datum read inside a `constraint` is still INDETERMINATE (spec §3.3.3, tracker #10160), so
+  let-bind it and constrain the let.
 
 Worked example, with constraints that tell the hole's axis and the face's plane apart from the
 world's: `examples/best_practices/feature_datum_as_op_arg.ri`.

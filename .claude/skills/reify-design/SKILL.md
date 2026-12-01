@@ -80,7 +80,7 @@ One line per idiom. Worked, compile-gated exemplars live in `examples/best_pract
 - **Pattern around a hole's axis / mirror about a face**: pass the feature's datum straight to
   the op — `circular_pattern(peg, hole.axis, n, 360deg)`, `mirror(g, side.plane)` — never a
   hand-rebuilt `axis_z(point3(…))` copy of its placement. Inside a `constraint`, let-bind the
-  datum first. → `feature_datum_as_op_arg.ri`
+  datum first (spec §3.3.3, tracker #10160). → `feature_datum_as_op_arg.ri`
 - **Imports** resolve under `reify check` + GUI; `eval`/`build` are still single-file — keep
   eval/build entry files self-contained.
 - **Interference/clearance oracle exists — run it before shipping an assembly**:
