@@ -4,7 +4,7 @@
 //! definition's table writes, which the lowering recognises those against.
 
 use reify_ast::{MemberDecl, SubDecl, TypeExprKind};
-use reify_core::{DefinitionName, PathKey, PathName, PathStep};
+use reify_core::{DefinitionName, PathKey, PathName, PathStep, SourceSpan};
 
 use crate::group::held_branches;
 use crate::module_context::ModuleContext;
@@ -44,6 +44,7 @@ pub(crate) struct WrittenCollection {
     /// The definition of its elements; `None` when the name it is written
     /// with resolves to none.
     pub(crate) element: Option<DefinitionName>,
+    pub(crate) span: SourceSpan,
 }
 
 /// The collections a definition's table writes, its own and the ones it
@@ -72,6 +73,7 @@ impl TableCollections {
                     name: sub.name.clone(),
                     list,
                     element: names.sub_target(element).map(|target| target.name),
+                    span: sub.span,
                 });
             }
             self.gather(held_branches(decl).into_iter().flatten(), names);
@@ -92,6 +94,14 @@ impl TableCollections {
         self.collections
             .iter()
             .find(|collection| collection.name == name)
+    }
+
+    /// Where the collection `name`, one the table writes, is written.
+    pub(crate) fn span_of(&self, name: &str) -> SourceSpan {
+        self.named(name).map_or_else(
+            || panic!("`{name}` is a collection the table writes"),
+            |collection| collection.span,
+        )
     }
 }
 

@@ -7,6 +7,7 @@
 //! resolver; its diagnostics are not forwarded, since the two lowerings
 //! disagree by design on what compiles.
 
+mod collection_counts;
 mod collection_member;
 mod count_constraint;
 mod default_roots;

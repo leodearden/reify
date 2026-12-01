@@ -18,6 +18,7 @@ use reify_core::{
 };
 use reify_ir::CompiledExprKind;
 
+use crate::collection_counts;
 use crate::collection_member::{
     CollectionMember, KeyedEntry, TableCollections, element_written, list_or_keyed,
 };
@@ -242,8 +243,15 @@ pub(crate) fn lower_definition<'p, 'm>(
         in_alternative: false,
     };
     members.extend(lowering.table(definition.members, &own).members);
+    let members = MemberTable { members };
+    collection_counts::check(
+        &members,
+        &lowering.collections,
+        &lowering.units,
+        lowering.diagnostics,
+    );
     LoweredTable {
-        members: MemberTable { members },
+        members,
         pending: lowering.units.into_pending(),
         type_arguments: lowering.type_arguments,
         sub_edges: lowering.sub_edges,

@@ -174,6 +174,11 @@ impl UnitSink {
         &self.pending[id.index()].compiled
     }
 
+    /// The expression of the unit `id`, which this sink minted.
+    pub(crate) fn span(&self, id: UnitId) -> SourceSpan {
+        self.pending[id.index()].span
+    }
+
     pub(crate) fn into_pending(self) -> Vec<PendingUnit> {
         self.pending
     }
