@@ -276,6 +276,23 @@ compile-layer half of that split is pinned by
 units_chunk_smoke.rs::documented_eval_only_rejections_are_invisible_to_the_compile_layer.
 
 
+## Feature datums as op arguments
+
+To pattern around a hole's axis or mirror about a face, pass the feature's datum straight to the
+op: `circular_pattern(peg, hole.axis, 6, 360deg)`, `mirror(block, side.plane)`. The datum's
+receiver is a let-bound geometry, or a selected face of one such as
+`single(faces_by_normal(block, dir(1, 0, 0), 1deg))`, and its datums are `.axis`, `.plane`,
+`.point` and `.dir`. Written inline, the datum builds the same solid it builds let-bound
+(`let a : Axis = hole.axis`), inside a user `fn` body too. The language spec states this
+guarantee in §3.3.3. Two limits:
+
+- A datum with several candidates is an error: a box's `.plane` could be any of its six faces, so
+  select the face first.
+- A datum read inside a `constraint` is still INDETERMINATE, so let-bind it and constrain the let.
+
+Worked example, with constraints that tell the hole's axis and the face's plane apart from the
+world's: `examples/best_practices/feature_datum_as_op_arg.ri`.
+
 ## Fillet & chamfer
 
 `fillet` and `chamfer` need one solid, also after a transform: a disjoint `union`, a pattern whose copies do not touch, or a swept wire is rejected.
