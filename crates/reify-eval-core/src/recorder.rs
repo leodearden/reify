@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use crate::content::Content;
+use crate::dependence::Dependence;
 use crate::failure::Failure;
 use crate::index::{Entry, Index, Indexes, NodeKey, StateId};
 use crate::input::InputKey;
@@ -15,7 +16,8 @@ use crate::rested_on::{Read, Recording};
 use crate::task::Task;
 
 /// The record of the running body that opened the view `state`, if
-/// `state` is an open view a body opened.
+/// `state` is an open view a body opened. The body runs in the state the
+/// view was opened in.
 fn of<'a>(
     state: StateId,
     indexes: &Indexes,
@@ -25,18 +27,45 @@ fn of<'a>(
     if !indexes.is_open(state) {
         return None;
     }
+    let index = indexes.of(state);
     let opener = NodeKey {
-        state: StateId::of(state.snapshot),
-        path: indexes.of(state).opener()?,
+        state: index.parent()?,
+        path: index.opener()?,
     };
     tasks.get_mut(&opener).map(Task::recording)
 }
 
-/// Notes what the lookup or body at `reader` read, as `answers` give it:
-/// each item that did not depend, and the declaration of each declarer a
-/// passed binding was read through, which its parent's answer holds; a
-/// declarer that is the opener or above it has its declaration noted too,
-/// since its step from its parent is the opener's own path step.
+/// Refuses the record of each running body whose trials hold `state`,
+/// where a body has just opened a view: the opener of `state`'s view and
+/// of each view that view was opened inside. What a view opened inside
+/// their trials reads, no record of theirs sees (contract 6), so their
+/// runs are filed nowhere; the new view's opener's own record is filed as
+/// any record.
+pub(crate) fn opened_inside(
+    state: StateId,
+    indexes: &Indexes,
+    tasks: &mut BTreeMap<NodeKey, Task>,
+) {
+    let mut index = indexes.of(state);
+    while let (Some(parent), Some(opener)) = (index.parent(), index.opener()) {
+        let opener = NodeKey {
+            state: parent,
+            path: opener,
+        };
+        if let Some(task) = tasks.get_mut(&opener) {
+            task.recording().refuse();
+        }
+        index = indexes.of(parent);
+    }
+}
+
+/// Notes what the lookup or body at `reader` read in its own state, as
+/// `answers` give it: each item that did not depend, and the declaration
+/// of each declarer a passed binding was read through, which its parent's
+/// answer holds; a declarer that is the opener or above it has its
+/// declaration noted too, since its step from its parent is the opener's
+/// own path step. What a reader read through a view of its own is not of
+/// its state, and is its own record's.
 pub(crate) fn reads(
     reader: NodeKey,
     answers: &Answers,
@@ -44,6 +73,9 @@ pub(crate) fn reads(
     paths: &PathTable,
     tasks: &mut BTreeMap<NodeKey, Task>,
 ) {
+    if answers.through_view().is_some() {
+        return;
+    }
     let Some(recording) = of(reader.state, indexes, tasks) else {
         return;
     };
@@ -61,7 +93,7 @@ pub(crate) fn reads(
                 }
                 None => recording.note_unpinned(reader),
                 Some(parent) => {
-                    note_answer(recording, reader, parent, index.entry(parent));
+                    note_answer(recording, reader, parent, index);
                     note_declaration_on_path(recording, reader, *declarer, index, paths);
                 }
             }
@@ -73,14 +105,11 @@ pub(crate) fn reads(
 }
 
 /// Notes that the reader at `reader` read the answer at `path`, if it is
-/// there and did not depend on the substitution.
-fn note_answer(
-    recording: &mut Recording<NodeKey>,
-    reader: NodeKey,
-    path: PathId,
-    entry: Option<&Entry>,
-) {
-    if let Some(entry) = entry.filter(|entry| !entry.depended) {
+/// there in `index`, the view's, and did not depend on the view's own
+/// substitution.
+fn note_answer(recording: &mut Recording<NodeKey>, reader: NodeKey, path: PathId, index: &Index) {
+    let depended = |entry: &&Entry| entry.dependence.is_own(index.level());
+    if let Some(entry) = index.entry(path).filter(|entry| !depended(entry)) {
         recording.note(reader, Read::Node(path), entry.content);
     }
 }
@@ -120,7 +149,7 @@ pub(crate) fn resolved(
     };
     let index = indexes.of(key.state);
     match paths.parent(key.path) {
-        Some((parent, _)) => note_answer(recording, key, parent, index.entry(parent)),
+        Some((parent, _)) => note_answer(recording, key, parent, index),
         None => {
             let root = paths
                 .as_root(key.path)
@@ -161,20 +190,23 @@ pub(crate) fn answered(
         )
     );
     if let Some(recording) = of(key.state, indexes, tasks) {
-        recording.answered(key, entry.depended, paths.depth(key.path), about_paths);
+        let depended = entry.dependence.is_own(indexes.of(key.state).level());
+        recording.answered(key, depended, paths.depth(key.path), about_paths);
     }
 }
 
 /// Notes that the node at `key` left the nodes in progress without
-/// answering, having `depended` by what it read so far.
+/// answering, with the `dependence` of what it read so far: it depended
+/// where that is on its view's own substitution.
 pub(crate) fn dropped(
     key: NodeKey,
-    depended: bool,
+    dependence: Dependence,
     indexes: &Indexes,
     paths: &PathTable,
     tasks: &mut BTreeMap<NodeKey, Task>,
 ) {
     if let Some(recording) = of(key.state, indexes, tasks) {
+        let depended = dependence.is_own(indexes.of(key.state).level());
         recording.dropped(key, depended, paths.depth(key.path));
     }
 }

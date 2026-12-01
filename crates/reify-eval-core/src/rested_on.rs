@@ -17,6 +17,11 @@
 //! member. The record's frame pins what members do not: the opener's own
 //! declaration, the limit settings, and how far from the opener the nodes
 //! that depended lie.
+//!
+//! A record holds only what the opener's own views read. So a run in whose
+//! trials a view-opener opened a view of its own, which reads what no
+//! record of the outer run sees, is filed nowhere; the inner opener's own
+//! record is filed as any record (contract 6, "When nothing is filed").
 
 use std::collections::{BTreeMap, BTreeSet};
 

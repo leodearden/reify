@@ -13,8 +13,10 @@
 //! depended, or of a declarer such a path read through; or an input such a
 //! path read: each with what it answered. A set is not filed where a path
 //! which depended answered "cycle" or a limit failure, facts about paths
-//! no later check re-derives. A call a trial dropped, its run stopped once
-//! it declared a child the trial read with no read of the call itself
+//! no later check re-derives, nor where a solve ran trials inside a trial,
+//! whose reads the outer trial's set does not see (contract 6, a view
+//! inside a view). A call a trial dropped, its run stopped once it
+//! declared a child the trial read with no read of the call itself
 //! (contract 10), counts as a path of the trial as though it had answered:
 //! it depended by the same rule, and where it did, the inputs it read are
 //! members.
@@ -88,6 +90,9 @@ impl RestedOn {
         let paths: BTreeSet<&ModelPath> = answers.keys().copied().chain(dropped.clone()).collect();
         let depended = depended(trial, solve, &paths);
         let reference = trial.reference();
+        if reference.solves_tried().next().is_some() {
+            self.filed = false;
+        }
         let mut nodes: Vec<&ModelPath> = trial.demand().iter().collect();
         let mut parents = Vec::new();
         for path in &depended {

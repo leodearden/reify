@@ -1,8 +1,9 @@
 //! What a body or a lookup read: the one read request it has outstanding,
 //! each item settled at once or awaiting a node, assembled in order into
-//! its answers, each outcome with its content and whether it depended on a
-//! substitution; the state whose index answers it; the children the
-//! request declares, and those of them that are still to be worked out.
+//! its answers, each outcome with its content and the level of the
+//! deepest substitution it depended on; the state whose index answers it;
+//! the children the request declares, and those of them that are still to
+//! be worked out.
 
 use std::collections::BTreeSet;
 use std::mem;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use crate::content::Content;
 use crate::declaration::Declaration;
 use crate::declared_children::{Conflict, DeclaredChildren};
+use crate::dependence::Dependence;
 use crate::index::{Index, StateId};
 use crate::mailbox::Viewed;
 use crate::outcome::{Erased, Outcome};
@@ -21,7 +23,7 @@ use crate::substitution::Substitution;
 use crate::wanted::Wanted;
 
 enum Answer {
-    Settled(Outcome<Erased>, Content, bool),
+    Settled(Outcome<Erased>, Content, Dependence),
     /// The answer at a node of the reading's state.
     Awaits(PathId),
 }
@@ -35,8 +37,8 @@ struct Slot {
 }
 
 /// What one item of a read request read: the place, if it has a name, its
-/// content, whether it depended on a substitution, and the declarers its
-/// ref walked through.
+/// content, whether it depended on the substitution of the state that
+/// answered it, and the declarers its ref walked through.
 pub(crate) struct ItemRead<'a> {
     pub read: Option<&'a Read>,
     pub content: Content,
@@ -65,7 +67,9 @@ pub(crate) struct Answers {
     wanted: Arc<[Wanted]>,
     outcomes: Vec<Outcome<Erased>>,
     contents: Vec<Content>,
-    depended: Vec<bool>,
+    dependence: Vec<Dependence>,
+    /// The level of the state whose index answered them.
+    level: Dependence,
     reads: Vec<(Option<Read>, Vec<PathId>)>,
     declared: DeclaredChildren,
     through_view: Option<Substitution>,
@@ -77,11 +81,11 @@ impl Answers {
         self.reads
             .iter()
             .zip(&self.contents)
-            .zip(&self.depended)
-            .map(|(((read, through), content), depended)| ItemRead {
+            .zip(&self.dependence)
+            .map(|(((read, through), content), dependence)| ItemRead {
                 read: read.as_ref(),
                 content: *content,
-                depended: *depended,
+                depended: dependence.is_own(self.level),
                 through,
             })
     }
@@ -100,9 +104,13 @@ impl Answers {
         &self.contents
     }
 
-    /// Whether any answer depended on a substitution.
-    pub fn depended(&self) -> bool {
-        self.depended.contains(&true)
+    /// The level of the deepest substitution any answer depended on.
+    pub fn dependence(&self) -> Dependence {
+        self.dependence
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(Dependence::NONE)
     }
 
     /// The substitution of the view the reader opened, if these answer a
@@ -115,12 +123,17 @@ impl Answers {
         self.outcomes
     }
 
-    /// What each item read gave, as a read through a view reports it.
+    /// What each item read gave, as a read through a view reports it:
+    /// whether it depended on that view's own substitution.
     pub fn into_viewed(self) -> Vec<Viewed<Erased>> {
-        let viewed = |(outcome, depended)| Viewed { outcome, depended };
+        let level = self.level;
+        let viewed = |(outcome, dependence): (_, Dependence)| Viewed {
+            outcome,
+            depended: dependence.is_own(level),
+        };
         self.outcomes
             .into_iter()
-            .zip(self.depended)
+            .zip(self.dependence)
             .map(viewed)
             .collect()
     }
@@ -159,18 +172,18 @@ impl Reading {
     }
 
     /// Settles the next item: it read `read`, reached through the declarers
-    /// `through`, as `outcome` of `content`, which `depended` on a
-    /// substitution or not.
+    /// `through`, as `outcome` of `content`, which depended on
+    /// substitutions as deep as `dependence`.
     pub fn settled(
         &mut self,
         outcome: Outcome<Erased>,
         content: Content,
-        depended: bool,
+        dependence: Dependence,
         read: Option<Read>,
         through: Vec<PathId>,
     ) {
         self.slots.push(Slot {
-            answer: Answer::Settled(outcome, content, depended),
+            answer: Answer::Settled(outcome, content, dependence),
             read,
             through,
         });
@@ -217,28 +230,29 @@ impl Reading {
     /// The answers, one per item in order, once every node the reading
     /// awaits is answered in `index`, its state's.
     pub fn reply(self, index: &Index) -> Answers {
-        let (mut outcomes, mut contents, mut depended) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut outcomes, mut contents, mut dependence) = (Vec::new(), Vec::new(), Vec::new());
         let mut reads = Vec::new();
         for slot in self.slots {
             reads.push((slot.read, slot.through));
-            let (outcome, content, dependent) = match slot.answer {
-                Answer::Settled(outcome, content, dependent) => (outcome, content, dependent),
+            let (outcome, content, level) = match slot.answer {
+                Answer::Settled(outcome, content, level) => (outcome, content, level),
                 Answer::Awaits(node) => {
                     let entry = index
                         .entry(node)
                         .expect("a reading is answered once every node it awaits is");
-                    (entry.outcome.clone(), entry.content, entry.depended)
+                    (entry.outcome.clone(), entry.content, entry.dependence)
                 }
             };
             outcomes.push(outcome);
             contents.push(content);
-            depended.push(dependent);
+            dependence.push(level);
         }
         Answers {
             wanted: self.wanted,
             outcomes,
             contents,
-            depended,
+            dependence,
+            level: index.level(),
             reads,
             declared: self.declared,
             through_view: self.through_view,

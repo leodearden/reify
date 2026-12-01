@@ -137,6 +137,19 @@ shapes! {
     /// solve's path were not a member of what its trials rested on
     /// (contract 6).
     SolveAtSiblingDeclaredOtherwise,
+    /// A solve answered inside a trial of another solve, whose answer
+    /// depended on that trial's own supposition, and which ran trials of
+    /// its own there: its view opened inside the trial's (contract 6, a
+    /// view inside a view).
+    InnerSolveFollowedOuterTrial,
+    /// Two solves of one snapshot answering "cycle", a trial of each
+    /// having deferred to the other: each waits on the other's running
+    /// body (contract 7.7).
+    MutuallyDependentSolves,
+    /// A trial deferred a solve to the state its own solve runs in, which
+    /// took in nothing that depended on the trial's supposition, and was
+    /// given an answer that is not a failure.
+    InnerSolveDeferred,
 }
 
 /// What a run reached.

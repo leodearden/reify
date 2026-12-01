@@ -151,9 +151,6 @@ pub enum OutsideFailure {
     OutOfMemory {
         resource: &'static str,
     },
-    /// A body evaluated under a view opened a view of its own, which the
-    /// core does not evaluate until views nest (leaf λ, #10563).
-    ViewInsideView,
 }
 
 /// What killed a resource: the work on its thread that panicked, with the

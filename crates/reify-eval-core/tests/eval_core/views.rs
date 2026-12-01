@@ -8,8 +8,8 @@ use std::fmt::Debug;
 
 use reify_eval_core::{
     Answer, Binding, Budget, Builder, Core, Cx, Declaration, Description, Erased, Failure, Hash128,
-    Input, InputKey, Kind, KindId, Outcome, OutsideFailure, Produced, Ref, Snapshot, Step,
-    Substitution, Turn, Value, View,
+    Input, InputKey, Kind, KindId, Outcome, Produced, Ref, Snapshot, Step, Substitution, Turn,
+    Value, View,
 };
 
 use crate::toy::{self, Cell, Contented, Members, Pair, Part, Shape, Solution, Solve, Watch};
@@ -395,54 +395,6 @@ fn a_substitution_naming_no_place_of_its_own_fails_the_run() {
             }
         );
     }
-}
-
-struct Inner;
-
-impl Plan for Inner {
-    const ID: KindId = KindId("views.probe.inner");
-
-    fn trials() -> Vec<Trial> {
-        vec![Trial {
-            substitution: Substitution::of([(Ref::binding("x"), toy::supposed(1))]),
-            reads: vec![int("y")],
-        }]
-    }
-}
-
-struct Outer;
-
-impl Plan for Outer {
-    const ID: KindId = KindId("views.probe.outer");
-
-    fn trials() -> Vec<Trial> {
-        vec![Trial {
-            substitution: Substitution::of([(Ref::binding("x"), toy::supposed(3))]),
-            reads: vec![int("inner")],
-        }]
-    }
-}
-
-#[test]
-fn a_view_opened_under_a_view_ends_outside_the_inputs() {
-    let builder = with_probe::<Inner>(toy::with_scope());
-    let mut core = with_probe::<Outer>(builder).build();
-    let [members, root] = toy::root_scope(
-        "root",
-        toy::members([
-            ("x", toy::cell(&["x0"])),
-            (
-                "y",
-                toy::cell_over([toy::sibling(&["x"]), toy::constant(1)]),
-            ),
-            ("inner", probe::<Inner>(&["x", "y"])),
-            ("probe", probe::<Outer>(&["x", "inner"])),
-        ]),
-    );
-    let snapshot = core.snapshot([members, root, toy::named("x0", 10_i64)]);
-
-    let answer = toy::answer_alone(&mut core, &snapshot, &toy::below("root", &["probe"]));
-    assert_eq!(toy::pending(answer), OutsideFailure::ViewInsideView);
 }
 
 /// Scenario K8: a solve over an int unknown n, the count of the collection
