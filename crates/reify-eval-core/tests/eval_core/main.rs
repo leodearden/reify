@@ -12,6 +12,7 @@ mod building;
 mod children;
 mod contents;
 mod cycles;
+mod debug_mode;
 mod ending;
 mod failures;
 mod growth;
