@@ -97,6 +97,7 @@ fn finished<'m>(
         instance: &frame.instance,
         writer: frame.writer.as_ref(),
         text: frame.text.as_ref(),
+        braces_lets: &frame.braces_lets,
     };
     let mut reports = ForbiddenReads {
         reader: reader.words(&frame.instance),

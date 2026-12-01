@@ -2,6 +2,8 @@
 //! compiles on its own, kept beside the member table, which names each unit
 //! by its id; and how the table lowering compiles a member's units.
 
+use std::collections::BTreeMap;
+
 use reify_ast::{Expr, MemberDecl, SubDecl};
 use reify_compiler::CompiledSourceUnit;
 use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, SourceSpan, Type};
@@ -166,6 +168,9 @@ pub(crate) struct UnitFrame {
     pub(crate) writer: Option<DefinitionName>,
     /// The module whose text the unit is.
     pub(crate) text: Option<ModuleName>,
+    /// The type of each `let` of the braces the unit is written in; empty
+    /// for a unit written outside braces.
+    pub(crate) braces_lets: BTreeMap<String, Type>,
 }
 
 /// The units one definition's table lowering compiles, each given the id of

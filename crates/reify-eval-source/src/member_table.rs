@@ -2,7 +2,7 @@
 //! order, each with its kind, declared type, visibility and the ids of its
 //! units of source.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use reify_ast::{
     ConstraintInstDecl, LetDecl, MemberDecl, PurposeApplicationDecl, SubDecl, TraitBoundRef,
@@ -564,6 +564,7 @@ impl Lowering<'_> {
                         instance: target.name.clone(),
                         writer: Some(self.definition.clone()),
                         text: written.names.name().cloned(),
+                        braces_lets: lets.types().clone(),
                     },
                 });
         let units = own.and(braces_scope.as_ref());
@@ -627,6 +628,7 @@ impl Lowering<'_> {
             instance: self.definition.clone(),
             writer: None,
             text: written.names.name().cloned(),
+            braces_lets: BTreeMap::new(),
         }
     }
 

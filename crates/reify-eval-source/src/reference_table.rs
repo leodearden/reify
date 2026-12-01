@@ -19,6 +19,8 @@
 //! since both reach [`typed`]. A guarded member has its units, so its reads
 //! are walked.
 
+use std::collections::BTreeMap;
+
 use reify_compiler::{
     LocalReference, MissingMember, ReferenceRead as WrittenRead, ReferenceRoot as WrittenRoot,
     SourceStep, StructuralQuery,
@@ -156,6 +158,8 @@ pub(crate) struct Roots<'r> {
     /// The module whose text the unit is, where its binders' types are
     /// written.
     pub(crate) text: Option<&'r ModuleName>,
+    /// The type of each `let` of the braces the unit is written in.
+    pub(crate) braces_lets: &'r BTreeMap<String, Type>,
 }
 
 /// Where a unit's reads that it may not make are reported: the unit, in
@@ -266,6 +270,7 @@ fn walked<'w, 'd, T: Tables>(
         tables,
         reports,
     };
+    let mut steps = steps;
     let root = match root {
         WrittenRoot::Own => {
             walk.standing = Standing::Instance(roots.instance.clone());
@@ -285,7 +290,18 @@ fn walked<'w, 'd, T: Tables>(
             ReferenceRoot::Writer
         }
         WrittenRoot::BracesLet => {
+            let instance = roots.instance.name().as_str();
+            let [SourceStep::Member(name), after @ ..] = steps else {
+                panic!("a read of a braces `let` of `{instance}` steps first to the `let`")
+            };
+            let ty = roots.braces_lets.get(name).unwrap_or_else(|| {
+                panic!("`{name}` is a `let` of the braces a unit of `{instance}` is written in")
+            });
             walk.steps.push(PathStep::Braces);
+            walk.steps.push(PathStep::Member(identifier(name)));
+            walk.standing = tables.value(roots.text, ty);
+            walk.outside = true;
+            steps = after;
             ReferenceRoot::Instance
         }
         WrittenRoot::Binder { id } => {
