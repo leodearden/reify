@@ -3,8 +3,9 @@
 //! value (O7). Every content is std `Hash` fed to one xxh3 hasher.
 //!
 //! A member table's content is hashed field by field: `Member`, `Argument`,
-//! `Guard`, `DeclaredType`, `MemberOrigin`, `Visibility` and `ArgumentScope` are
-//! destructured with no `..` and matched with no `_`, so a field or variant
+//! `Guard`, `DeclaredType`, `MemberOrigin`, `Visibility`, `ArgumentScope`,
+//! `CollectionMember` and `KeyedEntry` are destructured with no `..` and
+//! matched with no `_`, so a field or variant
 //! the second output adds is a compile error here rather than a content that
 //! silently stops covering it. A unit is hashed as its id: its tree and its
 //! content are not the table's. The arguments a sub's declarer wrote are
@@ -14,8 +15,8 @@ use std::hash::{Hash, Hasher};
 
 use reify_eval_core::Hash128;
 use reify_eval_source::{
-    Argument, ArgumentScope, DeclaredType, Guard, Member, MemberOrigin, MemberTable, UnitId,
-    Visibility,
+    Argument, ArgumentScope, CollectionMember, DeclaredType, Guard, KeyedEntry, Member,
+    MemberOrigin, MemberTable, UnitId, Visibility,
 };
 use xxhash_rust::xxh3::Xxh3;
 
@@ -53,6 +54,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
         visibility,
         unit,
         arguments,
+        collection,
         branches,
     } = member;
     name.hash(state);
@@ -63,6 +65,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
     hash_visibility(*visibility, state);
     hash_unit(*unit, state);
     hash_arguments(arguments, state);
+    hash_collection(collection.as_ref(), state);
     state.write_usize(branches.len());
     for branch in branches {
         Table(branch).hash(state);
@@ -91,6 +94,29 @@ fn hash_argument<H: Hasher>(argument: &Argument, state: &mut H) {
     }
     hash_guard(*guard, state);
     hash_unit(*unit, state);
+}
+
+fn hash_collection<H: Hasher>(collection: Option<&CollectionMember>, state: &mut H) {
+    match collection {
+        None => state.write_u8(0),
+        Some(CollectionMember::List) => state.write_u8(1),
+        Some(CollectionMember::Keyed(entries)) => {
+            state.write_u8(2);
+            state.write_usize(entries.len());
+            for KeyedEntry { key, arguments } in entries {
+                key.hash(state);
+                hash_arguments(arguments, state);
+            }
+        }
+        Some(CollectionMember::Count { collection }) => {
+            state.write_u8(3);
+            collection.hash(state);
+        }
+        Some(CollectionMember::Forall { over }) => {
+            state.write_u8(4);
+            over.hash(state);
+        }
+    }
 }
 
 fn hash_visibility<H: Hasher>(visibility: Visibility, state: &mut H) {

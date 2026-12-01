@@ -97,6 +97,7 @@ fn finished<'m>(
         instance: &frame.instance,
         writer: frame.writer.as_ref(),
         text: frame.text.as_ref(),
+        element: frame.element.as_ref(),
     };
     let mut private = PrivateReads {
         reader: reader.words(&frame.instance),

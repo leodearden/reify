@@ -2,7 +2,7 @@
 //! compiles on its own, kept beside the member table, which names each unit
 //! by its id; and how the table lowering compiles a member's units.
 
-use reify_ast::{Expr, MemberDecl, SubDecl};
+use reify_ast::{Expr, KeyedSubMemberEntry, MemberDecl, SubDecl, WhereClause};
 use reify_compiler::CompiledSourceUnit;
 use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, SourceSpan, Type};
 use reify_ir::CompiledExpr;
@@ -118,6 +118,8 @@ pub(crate) enum Reader {
     Argument { parameter: String, of: String },
     /// A constraint's verdict, which names nothing.
     Constraint,
+    /// The count a count constraint gives the list collection of this name.
+    Count(String),
     /// The condition of a guard: of the member or argument this reader names,
     /// or of a form that names nothing, a `where` block say, when `None`.
     Guard(Option<Box<Reader>>),
@@ -130,6 +132,7 @@ impl Reader {
             Reader::Member(name) => format!("`{name}`"),
             Reader::Argument { parameter, of } => format!("the argument `{parameter}` of `{of}`"),
             Reader::Constraint => format!("a constraint of `{}`", instance.name().as_str()),
+            Reader::Count(collection) => format!("the count of `{collection}`"),
             Reader::Guard(Some(guarded)) => format!("the guard of {}", guarded.words(instance)),
             Reader::Guard(None) => format!("a guard of `{}`", instance.name().as_str()),
         }
@@ -147,6 +150,9 @@ pub(crate) struct UnitFrame {
     pub(crate) writer: Option<DefinitionName>,
     /// The module whose text the unit is.
     pub(crate) text: Option<ModuleName>,
+    /// The definition of the element a forall block ranges over, when the
+    /// unit is the block's and its variable names that element.
+    pub(crate) element: Option<DefinitionName>,
 }
 
 /// The units one definition's table lowering compiles, each given the id of
@@ -271,31 +277,59 @@ pub(crate) fn own_unit(
     })
 }
 
-/// The arguments of the single sub `sub`: its call-form arguments, whose
-/// units compile in `call`, then its braces assignments, whose units compile
-/// in `braces`, each expected to be of the type `parameter_type` gives its
+/// What a sub's braces, or a keyed entry's, write: their assignments, each
+/// `(parameter, value, guard)` in source order, and their other members.
+pub(crate) struct WrittenBraces<'d> {
+    pub(crate) assignments: Vec<(&'d str, &'d Expr, Option<&'d WhereClause>)>,
+    pub(crate) members: &'d [MemberDecl],
+}
+
+impl<'d> WrittenBraces<'d> {
+    pub(crate) fn of_sub(sub: &'d SubDecl) -> Self {
+        Self {
+            assignments: sub.guarded_spec_param_overrides().collect(),
+            members: sub.body.as_deref().unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn of_entry(entry: &'d KeyedSubMemberEntry) -> Self {
+        Self {
+            assignments: entry.guarded_param_overrides().collect(),
+            members: &entry.overrides,
+        }
+    }
+
+    /// Whether the braces declare a `let`.
+    pub(crate) fn declare_a_let(&self) -> bool {
+        self.members
+            .iter()
+            .any(|member| matches!(member, MemberDecl::Let(_)))
+    }
+}
+
+/// The arguments `written`, braces that `of` writes, whose units compile in
+/// `braces`, each expected to be of the type `parameter_type` gives its
 /// parameter. An assignment's guard is numbered among the braces' guards, and
 /// its condition, a `Bool`, compiles in `braces` too. With no scope, the
 /// arguments and guards are listed with no unit.
-pub(crate) fn sub_arguments<'t>(
-    sub: &SubDecl,
-    call: Option<&UnitScope<'_, '_>>,
+pub(crate) fn braces_arguments<'t>(
+    written: &WrittenBraces<'_>,
+    of: &str,
     braces: Option<&UnitScope<'_, '_>>,
     parameter_type: impl Fn(&str) -> Option<&'t Type>,
     diagnostics: &mut Vec<Diagnostic>,
     sink: &mut UnitSink,
 ) -> Vec<Argument> {
-    let mut arguments = call_arguments(
-        &sub.args,
-        &sub.name,
-        call,
-        &parameter_type,
-        diagnostics,
-        sink,
+    let mut arguments = Vec::with_capacity(written.assignments.len());
+    let braces_guards = BracesGuards::of(
+        written
+            .assignments
+            .iter()
+            .filter_map(|(_, _, guard)| *guard),
+        written.members,
     );
-    let braces_guards = BracesGuards::of(sub);
-    for (parameter, value, guard) in sub.guarded_spec_param_overrides() {
-        let reader = argument_reader(parameter, &sub.name);
+    for &(parameter, value, guard) in &written.assignments {
+        let reader = argument_reader(parameter, of);
         let unit = braces.map(|scope| {
             scope.unit(
                 value,
@@ -328,8 +362,8 @@ pub(crate) fn sub_arguments<'t>(
 }
 
 /// The arguments written in the parentheses of a call `of` writes, each
-/// `(parameter, value)`, with units compiled in `scope` as [`sub_arguments`]
-/// does.
+/// `(parameter, value)`, with units compiled in `scope` as
+/// [`braces_arguments`] does.
 pub(crate) fn call_arguments<'t>(
     written: &[(String, Expr)],
     of: &str,

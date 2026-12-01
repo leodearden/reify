@@ -9,7 +9,7 @@
 //! each assignment's guard, and each guard written among the braces' members,
 //! nested ones included.
 
-use reify_ast::{Expr, MemberDecl, SubDecl};
+use reify_ast::{Expr, MemberDecl, WhereClause};
 use reify_compiler::{CompiledSourceUnit, ReferenceRoot, SourceStep};
 
 use crate::group::held_branches;
@@ -71,20 +71,24 @@ pub(crate) fn guarded_read<'g>(
     })
 }
 
-/// The `k` of each guard `sub`'s braces write, by where its condition starts.
+/// The `k` of each guard one sub's braces, or one keyed entry's, write, by
+/// where its condition starts.
 pub(crate) struct BracesGuards {
     starts: Vec<u32>,
 }
 
 impl BracesGuards {
-    pub(crate) fn of(sub: &SubDecl) -> Self {
-        let mut starts: Vec<u32> = sub
-            .spec_param_override_guards
-            .iter()
-            .flatten()
+    /// The guards of braces whose assignments are guarded by
+    /// `assignment_guards` and which hold `members`.
+    pub(crate) fn of<'w>(
+        assignment_guards: impl IntoIterator<Item = &'w WhereClause>,
+        members: &[MemberDecl],
+    ) -> Self {
+        let mut starts: Vec<u32> = assignment_guards
+            .into_iter()
             .map(|clause| clause.condition.span.start)
             .collect();
-        for member in sub.body.iter().flatten() {
+        for member in members {
             written_conditions(member, &mut starts);
         }
         starts.sort_unstable();

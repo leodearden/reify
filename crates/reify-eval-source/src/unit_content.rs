@@ -293,6 +293,7 @@ impl<'m> InstanceReads<'m> {
                 let definition = match &reference.root {
                     ReferenceRoot::Instance => roots.instance,
                     ReferenceRoot::Writer => roots.writer?,
+                    ReferenceRoot::Element => roots.element?,
                     ReferenceRoot::Binder(_) => return None,
                 };
                 Some((reference.id.clone(), template_of(definition, modules)))
@@ -445,6 +446,7 @@ fn root_content(root: &ReferenceRoot) -> ContentHash {
         ReferenceRoot::Instance => ContentHash::of_u64(0),
         ReferenceRoot::Writer => ContentHash::of_u64(1),
         ReferenceRoot::Binder(id) => ContentHash::of_u64(2).combine(id_content(id)),
+        ReferenceRoot::Element => ContentHash::of_u64(3),
     }
 }
 

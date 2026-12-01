@@ -5,17 +5,23 @@
 use std::collections::BTreeMap;
 
 use reify_ast::{
-    ConstraintInstDecl, LetDecl, MemberDecl, PurposeApplicationDecl, SubDecl, TraitBoundRef,
-    TypeExpr, TypeExprKind,
+    ConstraintInstDecl, Expr, ForallConstraintBody, ForallConstraintDecl, LetDecl, MemberDecl,
+    PurposeApplicationDecl, SubDecl, TraitBoundRef, TypeExpr, TypeExprKind,
 };
 use reify_compiler::{
-    CompilationScope, CompiledSourceUnit, CompiledTrait, DefaultKind, RequirementKind,
-    SourceUnitNames, TopologyTemplate,
+    CompilationScope, CompiledSourceUnit, CompiledTrait, DefaultKind, ElementBinder, ReferenceRead,
+    ReferenceRoot, RequirementKind, SourceStep, SourceUnitNames, TopologyTemplate,
 };
 use reify_core::{
-    DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathName, SourceSpan, Type,
+    DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathKey, PathName, PathStep,
+    SourceSpan, Type,
 };
+use reify_ir::CompiledExprKind;
 
+use crate::collection_member::{
+    CollectionMember, KeyedEntry, TableCollections, element_written, list_or_keyed,
+};
+use crate::count_constraint;
 use crate::definition_scope::DefinitionNames;
 use crate::group::{self, held_branches};
 use crate::guard::{self, Guard};
@@ -24,7 +30,9 @@ use crate::local_scope::LocalScope;
 use crate::member_kind::{self, MemberKind};
 use crate::module_context::{ModuleContext, ModuleSet, identifier};
 use crate::recursion::SubEdge;
-use crate::unit::{self, Argument, PendingUnit, Reader, UnitFrame, UnitScope, UnitSink};
+use crate::unit::{
+    self, Argument, PendingUnit, Reader, UnitFrame, UnitScope, UnitSink, WrittenBraces,
+};
 use crate::unit_id::UnitId;
 
 /// One member of a definition.
@@ -46,6 +54,9 @@ pub struct Member {
     pub unit: Option<UnitId>,
     /// The arguments a sub or an applied constraint definition writes.
     pub arguments: Vec<Argument>,
+    /// What a collection, a count constraint or a forall block says of
+    /// collections; `None` for every other kind.
+    pub collection: Option<CollectionMember>,
     /// The members a guarded group holds (its then-members, then its
     /// else-members) or a match group holds (one branch per arm); empty for
     /// every other kind. Which are alternatives,
@@ -190,12 +201,18 @@ pub(crate) fn lower_definition<'p, 'm>(
     );
     let names = DefinitionNames::own(template, module);
     let scope = names.scope();
+    let mut collections = TableCollections::default();
+    collections.gather(definition.members, module);
+    for member in &inherited {
+        collections.gather([member.decl], member.declared_in);
+    }
     let mut lowering = Lowering {
         definition: definition.name,
         template,
         names: &names,
         scope: &scope,
         modules,
+        collections,
         units: UnitSink::default(),
         next_guard: 0,
         type_arguments: Vec::new(),
@@ -302,6 +319,8 @@ struct Lowering<'l> {
     scope: &'l CompilationScope<'l>,
     /// Where the definitions a sub's braces are about are declared.
     modules: &'l ModuleSet<'l, 'l>,
+    /// What a count constraint and a forall block are recognised against.
+    collections: TableCollections,
     units: UnitSink,
     /// The `k` the next guard lowered takes.
     next_guard: u64,
@@ -337,18 +356,29 @@ impl Lowering<'_> {
             _ => None,
         };
         let existing_type = name.and_then(|name| template_cell_type(self.template, name));
-        let kind = member_kind::kind(decl, table_type.into_iter().chain(existing_type));
+        let counted = self.counted(decl);
+        let kind = match counted {
+            Some(_) => MemberKind::CountConstraint,
+            None => member_kind::kind(decl, table_type.into_iter().chain(existing_type)),
+        };
         let expected_type = table_type.filter(|ty| **ty != Type::Error).cloned();
-        let unit = own.and_then(|own| {
-            unit::own_unit(
-                decl,
-                expected_type.as_ref(),
-                form.compiled,
-                own,
-                self.diagnostics,
-                &mut self.units,
-            )
-        });
+        let (collection, unit) = match (decl, counted) {
+            (_, Some((collection, count))) => self.count(collection, count, own),
+            (MemberDecl::ForallConstraint(block), None) => self.forall(block, written, own),
+            _ => {
+                let unit = own.and_then(|own| {
+                    unit::own_unit(
+                        decl,
+                        expected_type.as_ref(),
+                        form.compiled,
+                        own,
+                        self.diagnostics,
+                        &mut self.units,
+                    )
+                });
+                (self.collection(decl, written, own), unit)
+            }
+        };
         let arguments = self.arguments(decl, written, own);
         if let MemberDecl::Sub(sub) = decl
             && !sub.is_collection
@@ -372,8 +402,150 @@ impl Lowering<'_> {
             visibility: visibility(decl),
             unit,
             arguments,
+            collection,
             branches: form.branches,
         }
+    }
+
+    /// The collection `decl` gives the count of, and its count, when it is a
+    /// count constraint.
+    fn counted<'d>(&self, decl: &'d MemberDecl) -> Option<(&'d str, &'d Expr)> {
+        let MemberDecl::Constraint(constraint) = decl else {
+            return None;
+        };
+        count_constraint::counted(&constraint.expr, &self.collections.lists())
+    }
+
+    /// A count constraint of `collection`, whose unit is `count`, an `Int`.
+    fn count(
+        &mut self,
+        collection: &str,
+        count: &Expr,
+        own: Option<&UnitScope<'_, '_>>,
+    ) -> (Option<CollectionMember>, Option<UnitId>) {
+        let unit = own.map(|own| {
+            own.unit(
+                count,
+                Some(&Type::Int),
+                Reader::Count(collection.to_string()),
+                self.diagnostics,
+                &mut self.units,
+            )
+        });
+        let counts = CollectionMember::Count {
+            collection: identifier(collection),
+        };
+        (Some(counts), unit)
+    }
+
+    /// What a list or keyed sub `decl` says of its collection: a keyed one
+    /// its entries, each with the arguments its braces write.
+    fn collection(
+        &mut self,
+        decl: &MemberDecl,
+        written: &WrittenIn<'_, '_>,
+        own: Option<&UnitScope<'_, '_>>,
+    ) -> Option<CollectionMember> {
+        let MemberDecl::Sub(sub) = decl else {
+            return None;
+        };
+        if list_or_keyed(sub)? {
+            return Some(CollectionMember::List);
+        }
+        let entries = sub
+            .keyed_members
+            .iter()
+            .map(|entry| KeyedEntry {
+                key: PathKey::new(entry.key.as_str()),
+                arguments: self.written_arguments(
+                    element_written(sub),
+                    &sub.name,
+                    &[],
+                    &WrittenBraces::of_entry(entry),
+                    written,
+                    own,
+                ),
+            })
+            .collect();
+        Some(CollectionMember::Keyed(entries))
+    }
+
+    /// The forall block `block`: what it ranges over, and the unit of its
+    /// constraint, a `Bool` about one element, which the block's variable
+    /// names. It ranges over a collection when what it is written over is a
+    /// collection of the table, named alone; only then, and for a constraint
+    /// written with no guard of its own, is the unit built.
+    fn forall(
+        &mut self,
+        block: &ForallConstraintDecl,
+        written: &WrittenIn<'_, '_>,
+        own: Option<&UnitScope<'_, '_>>,
+    ) -> (Option<CollectionMember>, Option<UnitId>) {
+        let over = own.and_then(|own| self.ranged_over(&block.collection, own));
+        let unit = match (&over, &block.body) {
+            (Some(over), ForallConstraintBody::Constraint(constraint))
+                if constraint.where_clause.is_none() =>
+            {
+                let binder = ElementBinder {
+                    name: &block.variable,
+                    definition: &over.written,
+                };
+                let local = LocalScope {
+                    element: Some(binder),
+                    ..own_scope(self.scope, written)
+                };
+                let frame = UnitFrame {
+                    element: Some(over.element.clone()),
+                    ..self.own_frame(written)
+                };
+                let scope = UnitScope {
+                    local,
+                    definitions: self.names,
+                    frame,
+                };
+                Some(scope.unit(
+                    &constraint.expr,
+                    Some(&Type::Bool),
+                    Reader::Constraint,
+                    self.diagnostics,
+                    &mut self.units,
+                ))
+            }
+            _ => None,
+        };
+        let over = over.map(|over| vec![PathStep::Member(identifier(&over.collection))]);
+        (Some(CollectionMember::Forall { over }), unit)
+    }
+
+    /// The collection of the table that `collection`, compiled in `own`,
+    /// names alone.
+    fn ranged_over(&mut self, collection: &Expr, own: &UnitScope<'_, '_>) -> Option<RangedOver> {
+        let compiled = own.local.compile(collection, None, self.diagnostics);
+        let [reference] = compiled.references.as_slice() else {
+            return None;
+        };
+        let read_alone =
+            matches!(&compiled.expr.kind, CompiledExprKind::ValueRef(id) if *id == reference.id);
+        let (true, ReferenceRoot::Own, ReferenceRead::Value, [SourceStep::Member(name)]) = (
+            read_alone,
+            &reference.root,
+            &reference.read,
+            reference.steps.as_slice(),
+        ) else {
+            return None;
+        };
+        let element = self.collections.named(name)?.element.clone()?;
+        let (Type::List(written) | Type::Keyed(written)) = &compiled.expr.result_type else {
+            return None;
+        };
+        let Type::StructureRef(written) = &**written else {
+            return None;
+        };
+        Some(RangedOver {
+            collection: name.clone(),
+            element,
+            written: written.clone(),
+        })
     }
 
     /// The guard `decl` writes, numbered next. Its condition, a `Bool`,
@@ -433,33 +605,50 @@ impl Lowering<'_> {
         }
     }
 
-    /// The arguments of the single sub `sub`. A call-form argument is the
-    /// caller's expression (D10(g)), on the definition's own names. A braces
-    /// assignment follows the braces' rule (PRD 5.4): its names are the sub
-    /// target's members, then the writer's, and `self` is the writer; the
-    /// definitions it names bind as [`DefinitionNames::braces`] binds them.
-    /// The assignments of braces that also declare a `let` get no unit: what
-    /// they read of the let is typed only once braces lets are lowered. Nor
-    /// do those of braces whose names no one scope can bind.
+    /// The arguments of the single sub `sub`.
     fn sub_arguments(
         &mut self,
         sub: &SubDecl,
         written: &WrittenIn<'_, '_>,
         own: Option<&UnitScope<'_, '_>>,
     ) -> Vec<Argument> {
-        let target = written.names.sub_target(&sub.structure_name);
+        self.written_arguments(
+            &sub.structure_name,
+            &sub.name,
+            &sub.args,
+            &WrittenBraces::of_sub(sub),
+            written,
+            own,
+        )
+    }
+
+    /// The arguments `of`, a sub or a keyed entry, writes for an instance of
+    /// the definition `target` names: `call`, in parentheses, then `braces`.
+    /// A call-form argument is the caller's expression (D10(g)), on the
+    /// definition's own names. A braces assignment follows the braces' rule
+    /// (PRD 5.4): its names are the target's members, then the writer's, and
+    /// `self` is the writer; the definitions it names bind as
+    /// [`DefinitionNames::braces`] binds them. The assignments of braces that
+    /// also declare a `let` get no unit: what they read of the let is typed
+    /// only once braces lets are lowered. Nor do those of braces whose names
+    /// no one scope can bind.
+    fn written_arguments(
+        &mut self,
+        target: &str,
+        of: &str,
+        call: &[(String, Expr)],
+        braces: &WrittenBraces<'_>,
+        written: &WrittenIn<'_, '_>,
+        own: Option<&UnitScope<'_, '_>>,
+    ) -> Vec<Argument> {
+        let target = written.names.sub_target(target);
         let parameters = target.as_ref().map(|target| target.template);
         let parameter_type = |parameter: &str| {
             parameters
                 .and_then(|template| template_cell_type(template, parameter))
                 .filter(|ty| **ty != Type::Error)
         };
-        let braces_let = sub
-            .body
-            .iter()
-            .flatten()
-            .any(|member| matches!(member, MemberDecl::Let(_)));
-        let braces_units_built = own.is_some() && !braces_let;
+        let braces_units_built = own.is_some() && !braces.declare_a_let();
         let braces_names = target
             .as_ref()
             .filter(|_| braces_units_built)
@@ -473,7 +662,7 @@ impl Lowering<'_> {
             .as_ref()
             .map(|(target, names)| (*target, names, names.scope()));
         let lets = BTreeMap::new();
-        let braces = braces_scope
+        let braces_scope = braces_scope
             .as_ref()
             .map(|(target, names, scope)| UnitScope {
                 local: LocalScope {
@@ -482,6 +671,7 @@ impl Lowering<'_> {
                         lets: &lets,
                         writer: self.scope,
                     },
+                    element: None,
                     text: written.names,
                 },
                 definitions: names,
@@ -489,16 +679,26 @@ impl Lowering<'_> {
                     instance: target.name.clone(),
                     writer: Some(self.definition.clone()),
                     text: written.names.name().cloned(),
+                    element: None,
                 },
             });
-        unit::sub_arguments(
-            sub,
+        let mut arguments = unit::call_arguments(
+            call,
+            of,
             own,
-            braces.as_ref(),
+            &parameter_type,
+            self.diagnostics,
+            &mut self.units,
+        );
+        arguments.extend(unit::braces_arguments(
+            braces,
+            of,
+            braces_scope.as_ref(),
             parameter_type,
             self.diagnostics,
             &mut self.units,
-        )
+        ));
+        arguments
     }
 
     /// The frame of a unit written `written` about the definition's own
@@ -508,6 +708,7 @@ impl Lowering<'_> {
             instance: self.definition.clone(),
             writer: None,
             text: written.names.name().cloned(),
+            element: None,
         }
     }
 
@@ -614,11 +815,7 @@ impl Lowering<'_> {
     /// The definition `sub`, written in a body of the module `names`,
     /// instantiates: a keyed sub's element, else its written target.
     fn sub_definition(&mut self, sub: &SubDecl, names: &ModuleContext<'_>) -> DeclaredType {
-        let element = if sub.keyed_members.is_empty() {
-            sub.structure_name.as_str()
-        } else {
-            keyed_element(sub).unwrap_or(sub.structure_name.as_str())
-        };
+        let element = element_written(sub);
         match names.sub_target(element) {
             Some(target) => DeclaredType::Definition(target.name),
             None => {
@@ -654,6 +851,7 @@ fn own_scope<'s, 'm>(
     LocalScope {
         scope,
         names: SourceUnitNames::Own,
+        element: None,
         text: written.names,
     }
 }
@@ -819,10 +1017,11 @@ fn definitions_named(
     }
 }
 
-/// The element a keyed sub `name : Keyed<Element>` holds.
-fn keyed_element(sub: &SubDecl) -> Option<&str> {
-    match &sub.type_args.first()?.kind {
-        TypeExprKind::Named { name, .. } => Some(name),
-        _ => None,
-    }
+/// The collection a forall block ranges over, named alone.
+struct RangedOver {
+    collection: String,
+    /// The definition of its elements.
+    element: DefinitionName,
+    /// The name its elements' definition has in the compile scope.
+    written: String,
 }

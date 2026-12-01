@@ -81,6 +81,9 @@ pub enum ReferenceRoot {
     Writer,
     /// A binder of the unit's own expression.
     Binder(ValueCellId),
+    /// The element a forall block ranges over, which the block's variable
+    /// names in its constraint's unit.
+    Element,
 }
 
 /// What a reference reads at the end of its steps.
@@ -150,6 +153,9 @@ pub(crate) struct Roots<'r> {
     /// The module whose text the unit is, where its binders' types are
     /// written.
     pub(crate) text: Option<&'r ModuleName>,
+    /// The definition of the element a forall block's variable names, in
+    /// the unit of the block's constraint.
+    pub(crate) element: Option<&'r DefinitionName>,
 }
 
 /// Where a unit's reads of a private `let` are reported: the unit, in
@@ -235,10 +241,17 @@ fn typed_reference(
             walk.outside = true;
             ReferenceRoot::Binder(id.clone())
         }
-        WrittenRoot::Element => panic!(
-            "a unit of `{}` binds no forall block's element",
-            roots.instance.name().as_str()
-        ),
+        WrittenRoot::Element => {
+            let element = roots.element.unwrap_or_else(|| {
+                panic!(
+                    "a unit of `{}` reads a forall block's element only when it binds one",
+                    roots.instance.name().as_str()
+                )
+            });
+            walk.standing = Standing::Instance(element.clone());
+            walk.outside = true;
+            ReferenceRoot::Element
+        }
     };
     for step in &reference.steps {
         walk.step(step);
@@ -263,6 +276,8 @@ struct Walk<'w, 'd, T> {
 }
 
 impl<T: Tables> Walk<'_, '_, T> {
+    /// Take `step`. A count step is the step to its collection's count
+    /// cell, which stands in for the step to the collection before it.
     fn step(&mut self, step: &SourceStep) {
         let standing = std::mem::replace(&mut self.standing, Standing::Opaque);
         self.standing = match (standing, step) {

@@ -49,7 +49,7 @@ fn allowed_kinds(decl: &MemberDecl) -> &'static [MemberKind] {
         }
         MemberDecl::Sub(_) => &[MemberKind::Sub, MemberKind::Collection],
         MemberDecl::Minimize(_) | MemberDecl::Maximize(_) => &[MemberKind::Objective],
-        MemberDecl::Constraint(_) => &[MemberKind::Constraint],
+        MemberDecl::Constraint(_) => &[MemberKind::Constraint, MemberKind::CountConstraint],
         MemberDecl::ConstraintInst(_) => &[MemberKind::AppliedConstraintDefinition],
         MemberDecl::PurposeApplication(_) => &[MemberKind::AppliedPurpose],
         MemberDecl::GuardedGroup(_) => &[MemberKind::GuardedGroup],

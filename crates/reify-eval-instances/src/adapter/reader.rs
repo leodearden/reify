@@ -17,7 +17,7 @@ use reify_expr::{CellRead, PendingReader};
 use reify_ir::Value;
 
 use super::state_tests::DeterminedReads;
-use crate::declarations::{INSTANCE, WRITER};
+use crate::declarations::{ELEMENT, INSTANCE, WRITER};
 use crate::failure::Unbuilt;
 use crate::step_map;
 
@@ -104,6 +104,7 @@ fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
     let binding = match reference.root {
         ReferenceRoot::Instance => INSTANCE,
         ReferenceRoot::Writer => WRITER,
+        ReferenceRoot::Element => ELEMENT,
         ReferenceRoot::Binder(_) => return Err(Unbuilt::ReadThroughBinder),
     };
     reference

@@ -44,6 +44,9 @@ pub(crate) const INSTANCE: &str = "instance";
 /// The instance that wrote a sub's arguments, which a unit's `self` names
 /// in braces.
 pub(crate) const WRITER: &str = "writer";
+/// The element a forall block's constraint is about, which its unit's
+/// variable names.
+pub(crate) const ELEMENT: &str = "element";
 /// The unit of source a cell or a constraint evaluates.
 pub(crate) const UNIT: &str = "unit";
 /// The unit of a braces argument written under a guard, which the cell it

@@ -7,6 +7,8 @@
 //! resolver; its diagnostics are not forwarded, since the two lowerings
 //! disagree by design on what compiles.
 
+mod collection_member;
+mod count_constraint;
 mod default_roots;
 mod definition_list;
 mod definition_scope;
@@ -32,6 +34,7 @@ use std::path::Path;
 
 use reify_core::Diagnostic;
 
+pub use collection_member::{CollectionMember, KeyedEntry};
 pub use default_roots::default_roots;
 pub use definition_list::{Definition, DefinitionList, Marks};
 pub use guard::Guard;
