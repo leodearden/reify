@@ -16,10 +16,10 @@ use std::collections::HashMap;
 
 use reify_core::{DefinitionName, InstancePath, PathStep};
 use reify_eval_instances::{DemandError, Host, HostAnswer, Loaded, MemberKinds, Settings};
-use reify_eval_source::{DefinitionList, compile_entry};
+use reify_eval_source::DefinitionList;
 
 use crate::answer_check;
-use crate::compile_step::entry_file;
+use crate::compile_step::{compiled, entry_file, no_entry_file};
 use crate::corpus_tree::{LoadedEntry, Problem};
 use crate::declared_roots::{declared_roots, has_roots_row, roots_row_problems};
 use crate::expectation::Form;
@@ -41,16 +41,13 @@ pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
         return problems;
     }
     let Some(file) = entry_file(entry) else {
-        problems.push(problem("has no one entry file to compile".to_string()));
+        problems.push(no_entry_file(entry));
         return problems;
     };
-    let definitions = match compile_entry(&entry.sources.import_root.join(&file.name), &file.text) {
+    let definitions = match compiled(entry, file, &file.text) {
         Ok(output) => output.definitions,
-        Err(refusal) => {
-            problems.push(problem(format!(
-                "the second output refused {}: {refusal:?}",
-                file.name
-            )));
+        Err(refused) => {
+            problems.push(refused);
             return problems;
         }
     };

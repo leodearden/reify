@@ -16,11 +16,11 @@
 use std::fmt;
 use std::iter;
 
-use reify_core::{DefinitionName, InstancePath};
+use reify_core::{DefinitionName, Diagnostic, InstancePath};
 use reify_eval_instances::{Host, MemberKinds, Settings};
-use reify_eval_source::{DefinitionList, compile_entry};
+use reify_eval_source::DefinitionList;
 
-use crate::compile_step::{compile_problems_at, entry_file};
+use crate::compile_step::{compile_problems_at, compiled, entry_file, no_entry_file};
 use crate::corpus_tree::{LoadedEntry, Problem, SourceFile};
 use crate::declared_roots::{declared_roots, roots_row_problems};
 use crate::entry::Edit;
@@ -50,11 +50,11 @@ struct EditedStep {
     fresh: [Answers; 2],
 }
 
-/// The entry file at one step: its text, what it compiles to, and the roots
-/// it is loaded with.
+/// The entry file at one step: what it compiles to, what compiling it
+/// reported, and the roots it is loaded with.
 struct Program {
-    text: String,
     written: DefinitionList,
+    diagnostics: Vec<Diagnostic>,
     roots: Vec<DefinitionName>,
 }
 
@@ -90,15 +90,14 @@ impl fmt::Display for Order {
 /// the problem that stops it: an edit that does not apply, or a text the
 /// second output refuses.
 pub fn edit_sequence(entry: &LoadedEntry) -> Result<EditSequence, Problem> {
-    let file = entry_file(entry)
-        .ok_or_else(|| Problem::new(&entry.id, "has no one entry file to compile"))?;
+    let file = entry_file(entry).ok_or_else(|| no_entry_file(entry))?;
     let texts = edited_texts(entry, &file.text)?;
     let rows: Vec<_> = steps(entry)
         .flat_map(|after_edit| rows_at(entry, after_edit).0)
         .collect();
     let row_paths = demanded(&rows);
-    let programs = iter::once(file.text.clone())
-        .chain(texts)
+    let programs = iter::once(&file.text)
+        .chain(&texts)
         .zip(steps(entry))
         .map(|(text, after_edit)| program(entry, file, text, &row_paths, after_edit))
         .collect::<Result<Vec<_>, _>>()?;
@@ -189,27 +188,18 @@ fn occurrences(text: &str, old: &str) -> usize {
 fn program(
     entry: &LoadedEntry,
     file: &SourceFile,
-    text: String,
+    text: &str,
     row_paths: &[&InstancePath],
     after_edit: Option<u32>,
 ) -> Result<Program, Problem> {
-    let written = match compile_entry(&entry.sources.import_root.join(&file.name), &text) {
-        Ok(output) => output.definitions,
-        Err(refusal) => {
-            let problem = Problem::new(
-                &entry.id,
-                format!("the second output refused {}: {refusal:?}", file.name),
-            );
-            return Err(match after_edit {
-                None => problem,
-                Some(edit) => problem.after_edit(edit),
-            });
-        }
-    };
-    let roots = declared_roots(entry, &written, row_paths);
+    let output = compiled(entry, file, text).map_err(|refused| match after_edit {
+        None => refused,
+        Some(edit) => refused.after_edit(edit),
+    })?;
+    let roots = declared_roots(entry, &output.definitions, row_paths);
     Ok(Program {
-        text,
-        written,
+        written: output.definitions,
+        diagnostics: output.diagnostics,
         roots,
     })
 }
@@ -283,7 +273,11 @@ pub fn row_problems(entry: &LoadedEntry, sequence: &EditSequence) -> Vec<Problem
 fn step_problems(entry: &LoadedEntry, paths: &[&InstancePath], step: &EditedStep) -> Vec<Problem> {
     let after_edit = Some(step.edit);
     let (rows, mut problems) = rows_at(entry, after_edit);
-    problems.extend(compile_problems_at(entry, &step.program.text, after_edit));
+    problems.extend(compile_problems_at(
+        entry,
+        &step.program.diagnostics,
+        after_edit,
+    ));
     problems.extend(roots_row_problems(entry, &step.program.written, after_edit));
     let [rows_order, reverse] = &step.session;
     problems.extend(
