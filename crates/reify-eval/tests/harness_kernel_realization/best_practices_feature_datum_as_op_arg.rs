@@ -12,9 +12,9 @@ const ENTITY: &str = "FeatureDatumAsOpArg";
 
 /// The exemplar's constraints: the inline and let-bound patterns have equal
 /// volumes, so do the inline and let-bound mirrors, the ring clears the
-/// keep-out (`not ring_fouls`), the twin meets the block (`seam_gap <
-/// 0.001mm`), and `n_pegs > 2`.
-const EXPECTED_CONSTRAINT_COUNT: usize = 5;
+/// keep-out (`not ring_fouls`), each inline twin meets the block (`seam_gap`
+/// and `seam_gap_inline` under 0.001mm), and `n_pegs > 2`.
+const EXPECTED_CONSTRAINT_COUNT: usize = 6;
 
 #[test]
 fn feature_datum_as_op_arg_builds_every_form_and_satisfies_its_constraints() {
@@ -33,7 +33,7 @@ fn feature_datum_as_op_arg_builds_every_form_and_satisfies_its_constraints() {
         errors.is_empty(),
         "{what} must build with no error; got {errors:#?}"
     );
-    for member in ["ring", "ring_let", "twin", "twin_let"] {
+    for member in ["ring", "ring_let", "twin", "twin_inline", "twin_let"] {
         assert_realized(&result, ENTITY, member);
     }
     assert_eq!(

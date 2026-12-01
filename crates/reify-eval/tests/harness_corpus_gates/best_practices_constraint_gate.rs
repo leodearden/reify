@@ -12,7 +12,7 @@
 //! entry that is now Satisfied ALSO fails, as stale (the exemption must be
 //! deleted rather than linger and mask recovered coverage). This is
 //! deliberately NOT "every constraint is Satisfied" — the corpus is not
-//! uniformly green today, and both documented exceptions are intentional
+//! uniformly green today, and the documented exceptions are intentional
 //! (see `EXPECTED_INDETERMINATE`'s doc comment).
 //!
 //! # Why the seeded fire tests exist
@@ -450,8 +450,8 @@ fn corpus_discovery_finds_the_flat_best_practices_drawer() {
 /// `GateFailure::StaleExpectedIndeterminate`), so a resolved exemption can
 /// never linger as dead weight that masks recovered coverage.
 ///
-/// Seeded with exactly the three entries measured on this branch. They were
-/// originally verified two independent ways — `./target/release/reify check`
+/// Each entry is measured when it is added. The original entries were
+/// verified two independent ways — `./target/release/reify check`
 /// per file, and an in-process `check_source_with_stdlib` probe, which agreed
 /// at the time. They no longer do, and the CLI is NOT a valid cross-check for
 /// this const any more: since task 5748 (2026-08-28) `reify check` realizes
@@ -486,6 +486,42 @@ const EXPECTED_INDETERMINATE: &[(&str, u32, &str)] = &[
          not -1.0), and `==` on Real operands is toleranced, which is why `reify eval` \
          (solver-wired) resolves this constraint cleanly even though this check surface \
          cannot.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        0,
+        "`constraint volume(ring) == volume(ring_let)` — `volume` reads realized geometry, \
+         and this gate's engine has no kernel. Documented by the header of \
+         feature_datum_as_op_arg.ri: its geometry-reading constraints need a realized \
+         kernel, \"so a kernel-less engine reports them INDETERMINATE\". \
+         best_practices_feature_datum_as_op_arg.rs pins every one Satisfied on an OCCT \
+         build.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        1,
+        "`constraint volume(twin) == volume(twin_let)` — same class and same \
+         documentation as feature_datum_as_op_arg.ri constraint[0] above.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        2,
+        "`constraint not ring_fouls` — `ring_fouls` is the geometry-consumer builtin \
+         `intersects`, which needs a realized kernel. Same documentation as \
+         feature_datum_as_op_arg.ri constraint[0] above.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        3,
+        "`constraint seam_gap < 0.001mm` — `seam_gap` is the geometry-consumer builtin \
+         `distance`, which needs a realized kernel. Same documentation as \
+         feature_datum_as_op_arg.ri constraint[0] above.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        4,
+        "`constraint seam_gap_inline < 0.001mm` — same class as constraint[3] above, with \
+         the same documentation as feature_datum_as_op_arg.ri constraint[0].",
     ),
 ];
 
