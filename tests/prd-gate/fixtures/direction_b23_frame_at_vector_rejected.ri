@@ -1,0 +1,8 @@
+// direction-typing §6 B23 (task 9651): Vector3 axes at `frame_at` are check
+// errors at both Direction slots.
+module direction_b23_frame_at_vector_rejected
+
+structure def B23 {
+    let o = point3(0mm, 0mm, 0mm)
+    let f = frame_at(o, vec3(1, 0, 0), vec3(0, 0, 1))
+}

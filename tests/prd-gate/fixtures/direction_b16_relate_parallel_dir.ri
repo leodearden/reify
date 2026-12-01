@@ -1,0 +1,8 @@
+// direction-typing §6 B16 (task 9651): `parallel` relates an axis's
+// Direction to a written one.
+module direction_b16_relate_parallel_dir
+
+structure def B16 {
+    param a : Axis = axis_z(point3(0mm, 0mm, 0mm))
+    relate { parallel(a.dir, dir(0, 0, 1)) }
+}

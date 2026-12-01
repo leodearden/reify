@@ -1,0 +1,12 @@
+// direction-typing §6 B21 (task 9651): a PressureLoad's direction is a
+// PressureDirection, whose Fixed payload takes a runtime Direction.
+module direction_b21_pressure_direction_enum
+
+import std.fea.multi_case
+import std.si_units
+
+structure def B21 {
+    let frame = frame_at(point3(0mm, 0mm, 0mm), dir(1, 0, 0), dir(0, 0, 1))
+    let normal_load = PressureLoad(magnitude: 1000000Pa, direction: PressureDirection.Normal)
+    let fixed_load = PressureLoad(magnitude: 1000000Pa, direction: Fixed { dir: frame.z })
+}
