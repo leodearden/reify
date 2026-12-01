@@ -709,6 +709,73 @@ fn a_world_awaiting_realization_passes_the_selector_through() {
     assert!(causes.is_empty(), "{causes:?}");
 }
 
+/// `single`'s own contract failure is the one cause recorded; its span is a
+/// placeholder, so only the code is matched.
+fn is_one_op_contract_failure(causes: &[UndefCause]) -> bool {
+    matches!(
+        causes,
+        [UndefCause::OpContractFailed {
+            code: DiagnosticCode::OpContractViolation,
+            ..
+        }]
+    )
+}
+
+#[test]
+fn with_no_world_single_of_a_selector_is_undef_with_an_op_contract_failure() {
+    let expr = std_call("single", vec![sel_ref()], Type::Geometry);
+
+    let (got, causes) = eval_over_sel(&expr, face_selector(), None);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert!(is_one_op_contract_failure(&causes), "{causes:?}");
+}
+
+#[test]
+fn a_world_awaiting_realization_leaves_single_of_a_selector_undef_with_an_op_contract_failure() {
+    let world = StubWorld::answering(RealizedAnswer::AwaitingRealization);
+    let expr = std_call("single", vec![sel_ref()], Type::Geometry);
+
+    let (got, causes) = eval_over_sel(&expr, face_selector(), Some(&world));
+
+    assert!(got.is_undef(), "{got:?}");
+    assert!(is_one_op_contract_failure(&causes), "{causes:?}");
+    assert_eq!(
+        world.calls(),
+        vec![(
+            selector_geometry(SelectorCoercion::Single),
+            vec![face_selector()]
+        )]
+    );
+}
+
+#[test]
+fn with_no_world_an_index_into_a_selector_is_undef_and_records_no_cause() {
+    let expr =
+        CompiledExpr::index_access(sel_ref(), literal(Value::Int(0), Type::Int), Type::Geometry);
+
+    let (got, causes) = eval_over_sel(&expr, face_selector(), None);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+/// The datum's receiver is already undef, so the datum probe is never reached
+/// and no `AwaitingRealization` is recorded.
+#[test]
+fn with_no_world_a_datum_read_through_single_carries_singles_cause() {
+    let expr = project(
+        std_call("single", vec![sel_ref()], Type::Geometry),
+        "plane",
+        Type::Plane,
+    );
+
+    let (got, causes) = eval_over_sel(&expr, face_selector(), None);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert!(is_one_op_contract_failure(&causes), "{causes:?}");
+}
+
 #[test]
 fn a_failed_answer_leaves_the_resolved_selector_undef_with_the_worlds_cause() {
     let cause = UndefCause::OpContractFailed {
