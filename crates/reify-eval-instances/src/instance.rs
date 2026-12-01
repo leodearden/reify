@@ -631,15 +631,19 @@ fn no_kind_supplied(member: &Member, under_guard: bool) -> InstanceFailure {
 #[cfg(test)]
 mod tests {
     use reify_core::PathName;
-    use reify_eval_core::{Kind, Step};
+    use reify_eval_core::{Kind, KindId, Step};
+    use reify_eval_source::{DefinitionList, MemberKind};
 
     use super::{
         InstanceKind, PresentInstance, Scope, declared_constraints, declared_guards,
         declared_members,
     };
+    use crate::declarations::{self, CellSource};
+    use crate::kind_ids;
     use crate::member_kinds::MemberKinds;
     use crate::step_map;
     use crate::test_support::{compiled, declared_steps, in_entry};
+    use crate::unit_key;
 
     /// A cell, a sub, a name declared in both branches of a `where` block,
     /// whose guard is the instance's one guard, a member with no name, and a
@@ -648,21 +652,38 @@ mod tests {
                           constraint w > 0mm  where w > 1mm { param g : Length = 1mm } else \
                           { param g : Length = 2mm }  let body = box(w, w, w) }\n";
 
+    /// A list collection with its count constraint, a forall block over it,
+    /// a constraint, and a keyed collection.
+    const COLLECTIONS: &str = "structure def Vent { param w : Length = 2mm }\nstructure def Asm { \
+                               param n : Int = 2  sub vents : List<Vent>  \
+                               constraint vents.count == n * 2  \
+                               forall v in vents : constraint v.w > 5mm  constraint n > 0  \
+                               sub ducts : Keyed<Vent> { \"a\" => { w = 1mm } } }\n";
+
     fn instance_of_a(at_root: bool) -> PresentInstance {
-        let definitions = compiled(SOURCE);
-        let a = definitions.get(&in_entry("A")).expect("SOURCE defines A");
+        instance_of(&compiled(SOURCE), "A", at_root)
+    }
+
+    /// The instance of the entry definition `definition` of `definitions`,
+    /// with no arguments written.
+    fn instance_of(definitions: &DefinitionList, definition: &str, at_root: bool) -> PresentInstance {
+        let name = in_entry(definition);
+        let table = &definitions
+            .get(&name)
+            .unwrap_or_else(|| panic!("the source defines {definition}"))
+            .members;
         PresentInstance {
             at_root,
             members: declared_members(
-                &a.members,
+                table,
                 &MemberKinds::built(),
                 &Scope {
-                    definition: &in_entry("A"),
+                    definition: &name,
                     arguments: None,
                 },
             ),
-            constraints: declared_constraints(&a.members, &MemberKinds::built(), &in_entry("A")),
-            guards: declared_guards(&a.members, &in_entry("A")),
+            constraints: declared_constraints(table, &MemberKinds::built(), &name),
+            guards: declared_guards(table, &name),
             braces_guards: Vec::new(),
             given: Vec::new(),
         }
@@ -710,5 +731,53 @@ mod tests {
             ]
         );
         assert!(InstanceKind::declares(&below, &step_map::defs()).is_none());
+    }
+
+    fn kind_at(instance: &PresentInstance, step: &Step) -> KindId {
+        InstanceKind::declares(instance, step)
+            .unwrap_or_else(|| panic!("{step:?} is declared"))
+            .kind()
+    }
+
+    #[test]
+    fn a_count_constraint_declares_the_count_cell_and_takes_no_k() {
+        let definitions = compiled(COLLECTIONS);
+        let root = instance_of(&definitions, "Asm", true);
+        let vents = PathName::new("vents").expect("an identifier");
+        assert_eq!(
+            declared_steps::<InstanceKind>(&root),
+            [
+                step_map::defs(),
+                member("n"),
+                member("vents"),
+                member("ducts"),
+                step_map::constraint(0),
+                step_map::constraint(1),
+                step_map::count(&vents),
+                step_map::summary(),
+                step_map::arguments()
+            ]
+        );
+        let count_unit = definitions
+            .get(&in_entry("Asm"))
+            .expect("COLLECTIONS defines Asm")
+            .members
+            .iter()
+            .find(|member| member.kind == MemberKind::CountConstraint)
+            .and_then(|count| count.unit)
+            .expect("the count constraint has a unit");
+        assert_eq!(
+            InstanceKind::declares(&root, &step_map::count(&vents)),
+            Some(declarations::cell(&CellSource::Own {
+                unit: unit_key::of(&in_entry("Asm"), count_unit),
+            }))
+        );
+        assert_eq!(kind_at(&root, &member("vents")), kind_ids::COLLECTION);
+        assert_eq!(kind_at(&root, &member("ducts")), kind_ids::COLLECTION);
+        assert_eq!(
+            kind_at(&root, &step_map::constraint(0)),
+            kind_ids::FORALL_BLOCK
+        );
+        assert_eq!(kind_at(&root, &step_map::constraint(1)), kind_ids::CONSTRAINT);
     }
 }
