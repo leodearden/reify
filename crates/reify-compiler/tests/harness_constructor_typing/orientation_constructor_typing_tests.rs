@@ -326,14 +326,11 @@ fn printer_shaped_source_emits_zero_infer_warnings() {
 // (alongside `midplane`/`plane_through`/`axis_through`/`frame_at`) rather than
 // by `ORIENTATION_TYPED_FN_NAMES` — the two families stay cleanly disjoint.
 //
-// These six take exactly ONE argument, not zero: `reify_stdlib::geometry`'s
-// `make_plane` (:1112) and `make_axis` (:1152) both hard-check `args.len() != 1`.
+// These six take exactly ONE argument, not zero: reify-stdlib
+// `geometry.rs::make_plane` and `::make_axis` both hard-check `args.len() != 1`.
 // So unlike the three zero-arg orientation constructors they mistype SILENTLY —
 // they never trip the "cannot infer return type" warning, which is precisely why
-// the defect went unnoticed here. The evaluator is the source of truth. The LSP
-// completion table (`crates/reify-lsp/src/completion.rs`) once declared
-// `plane_xy() -> Frame` and `axis_x() -> Vector`; it now advertises these
-// one-argument forms and the Plane / Axis codomains.
+// the defect went unnoticed here. The evaluator is the source of truth.
 //
 // These use `compile_source_with_stdlib` so dimensioned literals (`10mm`)
 // resolve — the wrong types the fallback adopted (`Scalar<Length>` /

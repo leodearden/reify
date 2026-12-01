@@ -4562,9 +4562,7 @@ mod tests {
     // unclaimed and adopts `0mm`'s type first.)
     //
     // The evaluator's `make_plane`/`make_axis` is the source of truth for this
-    // audit. The LSP completion table (`crates/reify-lsp/src/completion.rs`)
-    // once declared `plane_xy() -> Frame` and `axis_x() -> Vector`; it now
-    // advertises these one-argument forms and the Plane / Axis codomains.
+    // audit.
 
     /// Build a typed placeholder argument for the arg-aware datum resolver.
     /// Only `result_type` is read, so a `Value::Undef` literal suffices —

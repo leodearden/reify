@@ -528,7 +528,8 @@ pub enum Type {
     Axis,
     /// Dimensionless 3D unit vector; distinct from `Vector3<Length>` and `Orientation`.
     ///
-    /// A pure direction (assumed unit-normalized) carrying no length dimension and
+    /// A pure direction (unit length enforced at construction; see the module
+    /// doc's Direction section) carrying no length dimension and
     /// no chirality/handedness — unlike `Orientation(3)` (a full rotation) or a
     /// `Vector3<Length>` (a dimensioned displacement). Produced by datum
     /// projections such as `axis.dir`, `plane.normal`, and `frame.x/.y/.z`
