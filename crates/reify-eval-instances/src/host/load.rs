@@ -78,12 +78,12 @@ pub(crate) fn inputs(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use reify_eval_core::{Input, InputKey};
     use reify_eval_source::DefinitionList;
 
-    use super::inputs;
+    use super::{Inputs, changes, inputs};
     use crate::Settings;
     use crate::content::content_of;
     use crate::member_kinds::MemberKinds;
@@ -161,6 +161,71 @@ mod tests {
         assert_eq!(
             before[&declarations::member_table_key(&a)],
             after[&declarations::member_table_key(&a)]
+        );
+    }
+
+    const PEG_PAIR: &str = "structure def Peg { param w : Length = 10mm   let area = w * w }\n\
+                            structure def Pair { sub a : Peg { w = 10mm }  sub b : Peg }\n";
+
+    fn program(source: &str) -> (DefinitionList, Inputs) {
+        let definitions = compiled(source);
+        let inputs = inputs(
+            &definitions,
+            &MemberKinds::built(),
+            &[],
+            &Settings::default(),
+        );
+        (definitions, inputs)
+    }
+
+    fn changed(before: &Inputs, after: &Inputs) -> BTreeMap<InputKey, Option<Input>> {
+        changes(before, after).into_iter().collect()
+    }
+
+    #[test]
+    fn an_edit_changes_only_the_inputs_that_differ() {
+        let (before_definitions, before) = program(PEG_PAIR);
+        let (peg, pair) = (in_entry("Peg"), in_entry("Pair"));
+        let unit_of = |definition: &str, member: &str| {
+            member_of(&before_definitions, definition, member)
+                .unit
+                .expect("the member has a unit")
+        };
+
+        let (_, default_edited) = program(&PEG_PAIR.replacen("= 10mm", "= 12mm", 1));
+        let w = unit_key::of(&peg, unit_of("Peg", "w"));
+        assert_eq!(
+            changed(&before, &default_edited),
+            BTreeMap::from([(w.clone(), Some(default_edited[&w].clone()))])
+        );
+
+        let (argued_definitions, argued) = program(&PEG_PAIR.replacen(
+            "sub b : Peg",
+            "sub b : Peg { w = 22mm }",
+            1,
+        ));
+        let argument = member_of(&argued_definitions, "Pair", "b").arguments[0]
+            .unit
+            .expect("the argument has a unit");
+        let added = unit_key::of(&pair, argument);
+        assert!(!before.contains_key(&added));
+        let pair_table = declarations::member_table_key(&pair);
+        assert_eq!(
+            changed(&before, &argued),
+            BTreeMap::from([
+                (pair_table.clone(), Some(argued[&pair_table].clone())),
+                (added.clone(), Some(argued[&added].clone())),
+            ])
+        );
+
+        let (_, let_removed) = program(&PEG_PAIR.replacen("   let area = w * w", "", 1));
+        let peg_table = declarations::member_table_key(&peg);
+        assert_eq!(
+            changed(&before, &let_removed),
+            BTreeMap::from([
+                (peg_table.clone(), Some(let_removed[&peg_table].clone())),
+                (unit_key::of(&peg, unit_of("Peg", "area")), None),
+            ])
         );
     }
 }
