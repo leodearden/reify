@@ -380,7 +380,9 @@ fn a_pressure_face_the_box_lacks_warns_once_and_the_solve_completes() {
 
 /// The beam of `INLINE_PRESSURE_SOURCE`, 1 MPa on x_max along `DIRECTION`.
 /// `inward_x` makes `dir(inward_x, 0, 0)` a runtime payload that normalises to
-/// exactly the inward normal.
+/// exactly the inward normal. `deterministic: true` makes the bit-identity
+/// comparisons below a property of the solver, not of this mesh staying below
+/// the parallel-path size.
 const BOX_PRESSURE_SOURCE: &str = r#"
 structure def BoxPressure {
     param length : Length = 1000mm
@@ -392,7 +394,8 @@ structure def BoxPressure {
     let body = box(length, width, height)
     let pressure = PressureLoad(magnitude: 1.0e6Pa, face: face(body, "x_max"), direction: DIRECTION)
     let result = solve_elastic_static(
-        material, length, width, height, [pressure], [mount], ElasticOptions()
+        material, length, width, height, [pressure], [mount],
+        ElasticOptions(deterministic: true)
     )
 }
 "#;
@@ -426,7 +429,7 @@ fn max_von_mises_bits(result: &Value) -> u64 {
 /// D9′: `Fixed { dir }` is traction `magnitude * dir` in global coordinates.
 /// The inward normal is Normal bit for bit; the outward normal pulls
 /// (K u = f is linear, so its displacement opposes Normal's); a dir in the
-/// face plane shears, a different load.
+/// face plane shears the free end along `dir`.
 #[test]
 fn fixed_pressure_directions_against_normal_on_a_box() {
     let normal = solve_box_pressure("PressureDirection.Normal");
@@ -449,9 +452,12 @@ fn fixed_pressure_directions_against_normal_on_a_box() {
         "an outward dir must pull against Normal: dot = {dot}"
     );
 
-    assert_ne!(
-        bits(&extract_sampled_field_data(&shear, "displacement")),
-        bits(&normal_u),
-        "a -z traction on x_max is a different load"
+    let shear_uz: f64 = extract_sampled_field_data(&shear, "displacement")
+        .chunks_exact(3)
+        .map(|u| u[2])
+        .sum();
+    assert!(
+        shear_uz < 0.0,
+        "a -z traction on x_max must deflect the beam along -z, not vanish: Σuz = {shear_uz}"
     );
 }
