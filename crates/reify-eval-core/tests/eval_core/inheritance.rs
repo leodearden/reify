@@ -4,12 +4,15 @@
 //! inheritance must keep; each growth test asserts on the counters alone
 //! (contract 11, G1).
 
+use std::collections::BTreeMap;
+
 use reify_eval_core::{
-    Answer, Binding, Budget, Builder, Core, Cx, Declaration, Hash128, Input, InputKey, Kind,
-    KindId, Outcome, Path, Produced, Ref, Request, Snapshot, Step, Substitution, Turn,
+    Answer, Binding, Budget, Builder, Core, Cx, Declaration, Erased, Event, Hash128, Input,
+    InputKey, Kind, KindId, Limit, Outcome, Path, Produced, Ref, Request, Snapshot, Step,
+    Substitution, Turn,
 };
 
-use crate::toy::{self, Contented, Members};
+use crate::toy::{self, Cell, Contented, Members, Scope};
 
 /// `snapshot` with each input of `changed` set.
 fn edited(snapshot: &Snapshot, changed: impl IntoIterator<Item = (InputKey, Input)>) -> Snapshot {
@@ -342,4 +345,567 @@ fn a_fresh_evaluation_touches_one_index_entry_per_path_answered() {
         let (touched, answered) = fresh_touches(parts);
         assert_eq!(touched, answered, "R and its {parts} parts");
     }
+}
+
+/// The counters G1 asserts on (contract 11), at one moment or between
+/// two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Work {
+    cell_runs: u64,
+    scope_runs: u64,
+    lookups: u64,
+    touched: u64,
+    resolved: u64,
+}
+
+impl Work {
+    fn of(core: &Core) -> Self {
+        let counters = core.counters();
+        Self {
+            cell_runs: counters.body_runs(Cell::ID),
+            scope_runs: counters.body_runs(Scope::ID),
+            lookups: counters.store_lookups(),
+            touched: counters.index_entries_touched(),
+            resolved: counters.paths_resolved(),
+        }
+    }
+
+    /// The work done since `before`.
+    fn since(self, before: Work) -> Work {
+        Work {
+            cell_runs: self.cell_runs - before.cell_runs,
+            scope_runs: self.scope_runs - before.scope_runs,
+            lookups: self.lookups - before.lookups,
+            touched: self.touched - before.touched,
+            resolved: self.resolved - before.resolved,
+        }
+    }
+}
+
+/// The sizes of model G1 is asserted at.
+const SIZES: [usize; 3] = [100, 1000, 10_000];
+
+/// The paths of R's members `names`.
+fn members_of_r(names: &[String]) -> Vec<Path> {
+    names.iter().map(|name| toy::below("R", &[name])).collect()
+}
+
+/// `paths`, borrowed.
+fn refs(paths: &[Path]) -> Vec<&Path> {
+    paths.iter().collect()
+}
+
+/// R's members: each of `named` at its own step.
+fn r_members(named: &[(String, Declaration)]) -> Members {
+    toy::members(named.iter().map(|(name, at)| (name.as_str(), at.clone())))
+}
+
+/// The i64 told to `request` at each of `paths`, in order, each told
+/// once. Found through one map of what was told, so that reading N answers
+/// costs no more than N lookups.
+fn told_i64(events: &[Event], request: &Request, paths: &[Path]) -> Vec<i64> {
+    let mut told: BTreeMap<Path, Vec<Answer<Erased>>> = BTreeMap::new();
+    for (path, answer) in toy::answers(events, request.id()) {
+        told.entry(path).or_default().push(answer);
+    }
+    paths
+        .iter()
+        .map(|path| match told.remove(path).as_deref() {
+            Some([answer]) => toy::value_of::<i64>(answer.clone()),
+            other => panic!("one answer at {path:?}, not {other:?}"),
+        })
+        .collect()
+}
+
+/// A model edited once with a live request on it: S1 is the snapshot of
+/// `inputs` with `first` demanded and left live; S2 is S1 with `changed`,
+/// on which `second` is demanded while S1's request is live. Gives the work
+/// done for S2, the i64 told at each path of `second` in order, and S2.
+fn edit_once(
+    core: &mut Core,
+    inputs: Vec<(InputKey, Input)>,
+    first: &[Path],
+    changed: Vec<(InputKey, Input)>,
+    second: &[Path],
+) -> (Work, Vec<i64>, Snapshot) {
+    let s1 = core.snapshot(inputs);
+    let (kept, _) = toy::evaluate_to_idle(core, &s1, &refs(first));
+    let before = Work::of(core);
+    let s2 = edited(&s1, changed);
+    let (request, events) = toy::evaluate_to_idle(core, &s2, &refs(second));
+    let work = Work::of(core).since(before);
+    let told = told_i64(&events, &request, second);
+    core.end(kept);
+    core.end(request);
+    (work, told, s2)
+}
+
+/// Each of `works` but the first, compared with the first by `part`: the
+/// part must not grow with N.
+fn assert_same_at_every_size(works: &[Work], part: fn(&Work) -> u64, what: &str) {
+    let at_each: Vec<_> = works.iter().map(part).collect();
+    assert!(
+        at_each.iter().all(|at| *at == at_each[0]),
+        "{what} grows with N: {at_each:?} at N = {SIZES:?}"
+    );
+}
+
+/// Input g = 30; h = g / 100; R's members h and `parts` cells p_i =
+/// h + a_i, each a_i an input of its own, and `more` beside them. Every
+/// p_i is kept, then g goes to 31: h is 0 before and after.
+fn h_and_its_readers(parts: usize, more: Members) -> (Vec<(InputKey, Input)>, Vec<Path>) {
+    let names: Vec<String> = (0..parts).map(|i| format!("p{i}")).collect();
+    let mut members = vec![(
+        String::from("h"),
+        toy::divided(toy::cell(&["g"]), toy::input("hundred")),
+    )];
+    members.extend(names.iter().enumerate().map(|(i, name)| {
+        let own = toy::input(&format!("a{i}"));
+        (name.clone(), toy::cell_over([toy::sibling(&["h"]), own]))
+    }));
+    let mut members = r_members(&members);
+    members.0.extend(more.0);
+    let mut inputs = vec![toy::named("g", 30_i64), toy::named("hundred", 100_i64)];
+    inputs.extend((0..parts).map(|i| toy::named(&format!("a{i}"), i64_of(i))));
+    inputs.extend(toy::root_scope("R", members));
+    (inputs, members_of_r(&names))
+}
+
+fn i64_of(i: usize) -> i64 {
+    i64::try_from(i).expect("sizes are small")
+}
+
+/// R's members c_i, each a cell over its own argument input a_i = i.
+fn own_arguments(parts: usize) -> (Vec<(InputKey, Input)>, Vec<String>) {
+    let names: Vec<String> = (0..parts).map(|i| format!("c{i}")).collect();
+    let members: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.clone(), toy::cell(&[&format!("a{i}")])))
+        .collect();
+    let mut inputs: Vec<_> = (0..parts)
+        .map(|i| toy::named(&format!("a{i}"), i64_of(i)))
+        .collect();
+    inputs.extend(toy::root_scope("R", r_members(&members)));
+    (inputs, names)
+}
+
+/// The work for S2 when one part's own argument, a_0, is edited with
+/// every part kept.
+fn one_argument_edited(parts: usize) -> Work {
+    let mut core = toy::with_scope().build();
+    let (inputs, names) = own_arguments(parts);
+    let paths = members_of_r(&names);
+    let changed = vec![toy::named("a0", 1000_i64)];
+    let (work, told, _) = edit_once(&mut core, inputs, &paths, changed, &paths);
+    assert_eq!(told[0], 1000);
+    assert_eq!(told[parts - 1], i64_of(parts - 1));
+    work
+}
+
+/// The catalogue entry, with toy kinds: the catalogue's h = min(g, 10)
+/// cannot be written with the toy cell, so h = g / 100, whose edit
+/// 30 -> 31 leaves h = 0 just as min(g, 10) leaves 10. G1's second case
+/// (S2), then its first (S3).
+#[test]
+fn work_after_an_edit_stops_where_content_is_unchanged() {
+    let works: Vec<Work> = SIZES
+        .iter()
+        .map(|parts| {
+            let mut core = toy::with_scope().build();
+            let (inputs, paths) = h_and_its_readers(*parts, Members::default());
+            let changed = vec![toy::named("g", 31_i64)];
+            let (work, told, _) = edit_once(&mut core, inputs, &paths, changed, &paths);
+            let expected: Vec<_> = (0..*parts).map(i64_of).collect();
+            assert_eq!(told, expected, "h is still 0");
+            work
+        })
+        .collect();
+    for work in &works {
+        assert_eq!(work.cell_runs, 1, "h alone runs: {works:?}");
+    }
+    assert_same_at_every_size(&works, |work| work.lookups, "store lookups after g");
+    assert_same_at_every_size(&works, |work| work.touched, "entries touched after g");
+
+    let works: Vec<Work> = SIZES.map(one_argument_edited).into();
+    for work in &works {
+        assert_eq!(work.scope_runs, 0, "the root scope does not run: {works:?}");
+    }
+    assert_same_at_every_size(&works, |work| work.cell_runs, "cell runs after a_0");
+    assert_same_at_every_size(&works, |work| work.lookups, "store lookups after a_0");
+    assert_same_at_every_size(&works, |work| work.touched, "entries touched after a_0");
+}
+
+/// The work for S2 when R, with `parts` cells over their own arguments,
+/// all kept, gains a member over an input of its own, and every member is
+/// demanded.
+fn gaining_a_member(parts: usize) -> Work {
+    let mut core = toy::with_scope().build();
+    let (inputs, mut names) = own_arguments(parts);
+    let first = members_of_r(&names);
+    let mut members: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.clone(), toy::cell(&[&format!("a{i}")])))
+        .collect();
+    members.push((String::from("added"), toy::cell(&["extra"])));
+    names.push(String::from("added"));
+    let [r_members_input, _] = toy::root_scope("R", r_members(&members));
+    let changed = vec![toy::named("extra", -1_i64), r_members_input];
+    let second = members_of_r(&names);
+    let (work, told, _) = edit_once(&mut core, inputs, &first, changed, &second);
+    assert_eq!(told[parts], -1, "the member gained");
+    work
+}
+
+/// The work for S2 when a collection of `count` elements, each kept, gains
+/// one: its count is the cell n over the input "count", and each element is
+/// a cell over the input "one".
+fn collection_growing(count: usize) -> Work {
+    let mut core = toy::with_structure().build();
+    let items = toy::collection(toy::sibling(&["n"]), toy::input("element"));
+    let mut inputs = vec![
+        toy::named("count", i64_of(count)),
+        toy::named("one", 1_i64),
+        toy::named("element", toy::cell(&["one"])),
+    ];
+    inputs.extend(toy::root_scope(
+        "R",
+        toy::members([("n", toy::cell(&["count"])), ("items", items)]),
+    ));
+    let element = |i: usize| toy::below("R", &["items"]).child(Step::index(i as u64));
+    let first: Vec<_> = (0..count).map(element).collect();
+    let second: Vec<_> = (0..=count).map(element).collect();
+    let changed = vec![toy::named("count", i64_of(count + 1))];
+    let (work, told, _) = edit_once(&mut core, inputs, &first, changed, &second);
+    assert_eq!(told, vec![1; count + 1]);
+    work
+}
+
+/// The catalogue entry: a scope gaining a member, and a collection going
+/// from N to N + 1, compare one declaration per child, so index entries
+/// touched are N plus a constant, the same at every N; no body runs under
+/// an unchanged child, and store lookups do not grow with N (G1). One
+/// part's argument edited touches nothing that grows with N.
+#[test]
+fn scope_gaining_a_member_compares_one_declaration_per_child_and_touches_nothing_below() {
+    for (model, of_size) in [
+        (
+            "a scope gaining a member",
+            gaining_a_member as fn(usize) -> Work,
+        ),
+        ("a collection going from N to N + 1", collection_growing),
+    ] {
+        let works: Vec<Work> = SIZES.map(of_size).into();
+        for work in &works {
+            assert!(
+                work.cell_runs <= 1,
+                "{model}: no cell runs but one: {works:?}"
+            );
+        }
+        let beyond_one_per_child: Vec<_> = works
+            .iter()
+            .zip(SIZES)
+            .map(|(work, parts)| work.touched.checked_sub(parts as u64))
+            .collect();
+        assert!(
+            beyond_one_per_child
+                .iter()
+                .all(|beyond| beyond.is_some() && *beyond == beyond_one_per_child[0]),
+            "{model}: entries touched beyond one per child, {beyond_one_per_child:?}, is the \
+             same constant at N = {SIZES:?}: {works:?}"
+        );
+        assert_same_at_every_size(&works, |work| work.lookups, model);
+    }
+    let works: Vec<Work> = SIZES.map(one_argument_edited).into();
+    assert!(
+        works.iter().all(|work| *work == works[0]),
+        "one part's argument: {works:?}"
+    );
+}
+
+/// The i64 answers a fresh core built by `builder` gives at `paths` on a
+/// snapshot with `snapshot`'s inputs, `inputs` being those inputs.
+fn fresh_i64(builder: Builder, inputs: Vec<(InputKey, Input)>, paths: &[Path]) -> Vec<i64> {
+    let mut fresh = builder.build();
+    let snapshot = fresh.snapshot(inputs);
+    let (request, events) = toy::evaluate_to_idle(&mut fresh, &snapshot, &refs(paths));
+    told_i64(&events, &request, paths)
+}
+
+/// `inputs` with each of `changed` set, as an edit sets it.
+fn with_changed(
+    inputs: &[(InputKey, Input)],
+    changed: &[(InputKey, Input)],
+) -> Vec<(InputKey, Input)> {
+    let mut merged: Vec<_> = inputs
+        .iter()
+        .filter(|(key, _)| changed.iter().all(|(set, _)| set != key))
+        .cloned()
+        .collect();
+    merged.extend(changed.iter().cloned());
+    merged
+}
+
+/// PRD 13.1 point 2: G1's second case and point 1's model in one design,
+/// under one edit that changes g, d and bigsrc. The work does not grow
+/// with N, big's body does not run, and every answer is a fresh core's.
+#[test]
+fn inheritance_meets_g1_and_the_reader_first_rule_together() {
+    let works: Vec<Work> = SIZES
+        .iter()
+        .map(|parts| {
+            let mut core = with_big().build();
+            let (mut inputs, mut paths) = h_and_its_readers(*parts, detailed_big_estimate());
+            inputs.extend(arms_inputs(0, 2));
+            paths.push(toy::below("R", &["r"]));
+            let changed = vec![
+                toy::named("g", 31_i64),
+                toy::named("d", 1_i64),
+                toy::named("bigsrc", 9_i64),
+            ];
+            let s1_inputs = inputs.clone();
+            let s1 = core.snapshot(inputs);
+            let (kept, events) = toy::evaluate_to_idle(&mut core, &s1, &refs(&paths));
+            assert_eq!(told_i64(&events, &kept, &paths)[*parts], 2000, "r is big");
+            let (before, big_before) = (Work::of(&core), core.counters().body_runs(Big::ID));
+            let s2 = edited(&s1, changed.clone());
+            let (request, events) = toy::evaluate_to_idle(&mut core, &s2, &refs(&paths));
+            let work = Work::of(&core).since(before);
+            assert_eq!(
+                core.counters().body_runs(Big::ID),
+                big_before,
+                "big's body does not run for S2"
+            );
+            let told = told_i64(&events, &request, &paths);
+            let fresh = fresh_i64(with_big(), with_changed(&s1_inputs, &changed), &paths);
+            assert_eq!(told, fresh, "every answer is a fresh core's");
+            core.end(kept);
+            core.end(request);
+            work
+        })
+        .collect();
+    assert_same_at_every_size(&works, |work| work.cell_runs, "cell runs");
+    assert_same_at_every_size(&works, |work| work.lookups, "store lookups");
+    assert_same_at_every_size(&works, |work| work.touched, "entries touched");
+}
+
+/// With every part kept, an edit to an input no kept answer read costs no
+/// work at all, and every demanded answer is told.
+#[test]
+fn an_edit_to_an_input_no_kept_answer_read_costs_no_work() {
+    for parts in SIZES {
+        let mut core = toy::with_scope().build();
+        let (mut inputs, names) = own_arguments(parts);
+        inputs.push(toy::named("unrelated", 1_i64));
+        let paths = members_of_r(&names);
+        let changed = vec![toy::named("unrelated", 2_i64)];
+        let (work, told, _) = edit_once(&mut core, inputs, &paths, changed, &paths);
+        assert_eq!(told.len(), parts, "every demanded answer is told");
+        assert_eq!(
+            (
+                work.cell_runs + work.scope_runs,
+                work.lookups,
+                work.resolved
+            ),
+            (0, 0, 0),
+            "body runs, store lookups and paths resolved at N = {parts}: {work:?}"
+        );
+    }
+}
+
+/// How many paths a fresh core built by `builder` resolves answering
+/// `paths` on a snapshot of `inputs`.
+fn fresh_resolved(builder: Builder, inputs: Vec<(InputKey, Input)>, paths: &[Path]) -> u64 {
+    let mut fresh = builder.build();
+    let snapshot = fresh.snapshot(inputs);
+    toy::answers_to(&mut fresh, &snapshot, &refs(paths));
+    fresh.counters().paths_resolved()
+}
+
+/// R's members: box, a shape of side "side"; c, a cell over the input a;
+/// and e, a cell over the input b.
+fn box_and_cells() -> Vec<(InputKey, Input)> {
+    let mut inputs = vec![
+        toy::named("side", 2_i64),
+        toy::named("a", 1_i64),
+        toy::named("b", 1_i64),
+    ];
+    inputs.extend(toy::root_scope(
+        "R",
+        toy::members([
+            ("box", toy::shape("side")),
+            ("c", toy::cell(&["a"])),
+            ("e", toy::cell(&["b"])),
+        ]),
+    ));
+    inputs
+}
+
+fn with_box() -> Builder {
+    toy::with_toys().kind::<Scope>().expect("distinct kinds")
+}
+
+/// PRD 12.2, μ₁: while a request on the snapshot an edit was made from
+/// still wants a node, the new snapshot inherits nothing (leaf ξ₁ builds
+/// that case): S2 resolves every path a fresh evaluation does.
+#[test]
+fn nothing_is_inherited_while_a_request_on_the_source_is_unfinished() {
+    let watch = toy::Watch::default();
+    let (mut core, keeper) = toy::gated(with_box(), &watch);
+    let paths = [
+        toy::below("R", &["box"]),
+        toy::below("R", &["c"]),
+        toy::below("R", &["e"]),
+    ];
+    let s1 = core.snapshot(box_and_cells());
+    let first = core.evaluate(&s1, toy::demand(&paths), Budget::unlimited());
+    assert_eq!(core.turn(), Turn::SectionsRunning(1));
+    keeper.entered();
+
+    let before = core.counters().paths_resolved();
+    let changed = vec![toy::named("a", 2_i64)];
+    let s2 = edited(&s1, changed.clone());
+    let cells = [paths[1].clone(), paths[2].clone()];
+    let second = core.evaluate(&s2, toy::demand(&cells), Budget::unlimited());
+    assert_eq!(core.turn(), Turn::SectionsRunning(1), "S1's box is held");
+    let told = told_i64(&core.take_events(), &second, &cells);
+    let resolved = core.counters().paths_resolved() - before;
+    core.end(first);
+    core.end(second);
+    keeper.open();
+    core.drain();
+
+    let s2_inputs = with_changed(&box_and_cells(), &changed);
+    assert_eq!(told, fresh_i64(with_box(), s2_inputs.clone(), &cells));
+    assert_eq!(resolved, fresh_resolved(with_box(), s2_inputs, &cells));
+}
+
+/// PRD 12.2, μ₁: a snapshot whose limit settings differ from those of the
+/// snapshot it was edited from inherits nothing (leaf ξ₃ builds that
+/// case).
+#[test]
+fn nothing_is_inherited_across_a_limit_setting_change() {
+    let mut core = toy::with_scope().build();
+    let (mut inputs, names) = own_arguments(3);
+    inputs.push(toy::limit(Limit::Depth, 10));
+    let paths = members_of_r(&names);
+    let changed = vec![toy::limit(Limit::Depth, 20), toy::named("a0", 7_i64)];
+    let s2_inputs = with_changed(&inputs, &changed);
+    let (work, told, _) = edit_once(&mut core, inputs, &paths, changed, &paths);
+
+    assert_eq!(
+        told,
+        fresh_i64(toy::with_scope(), s2_inputs.clone(), &paths)
+    );
+    assert_eq!(
+        work.resolved,
+        fresh_resolved(toy::with_scope(), s2_inputs, &paths)
+    );
+}
+
+/// R's members: call, whose run declares a cell child; maker, whose run
+/// declares a scope child with a member leaf; a solve over u whose
+/// constraint is k = u + shift; and the ring ringa, ringb with a reader
+/// of it. Gives the inputs and the paths demanded.
+fn not_inherited_here() -> (Vec<(InputKey, Input)>, Vec<Path>) {
+    let child = toy::call_step(&[1], None);
+    let made = toy::call_step(&[2], None);
+    let calls = toy::Calls(vec![toy::site(&[1], false, 0, Declaration::new(Cell::ID))]);
+    let makes = toy::Calls(vec![toy::site(&[2], false, 0, toy::scope("sub.members"))]);
+    let over_ring = |other: &str| toy::cell_over([toy::sibling(&[other]), toy::input("one")]);
+    let problem = toy::problem((1..=5).map(|value| vec![toy::Part::Int(value)]), 1);
+    let mut inputs = vec![
+        toy::named("a", 1_i64),
+        toy::named("u0", 0_i64),
+        toy::named("shift", -3_i64),
+        toy::named("one", 1_i64),
+        toy::named("calls", calls),
+        toy::named("makes", makes),
+        toy::named("problem", problem),
+        toy::named("sub.members", toy::members([("leaf", toy::cell(&["a"]))])),
+    ];
+    inputs.extend(toy::root_scope(
+        "R",
+        toy::members([
+            ("call", toy::call([toy::input("a")], toy::input("calls"))),
+            ("maker", toy::call([toy::input("a")], toy::input("makes"))),
+            (
+                "solve",
+                toy::solve(
+                    toy::input("problem"),
+                    [toy::sibling(&["u"])],
+                    [toy::sibling(&["k"])],
+                ),
+            ),
+            ("u", toy::cell(&["u0"])),
+            (
+                "k",
+                toy::cell_over([toy::sibling(&["u"]), toy::input("shift")]),
+            ),
+            ("ringa", over_ring("ringb")),
+            ("ringb", over_ring("ringa")),
+            ("reader", toy::cell_over([toy::sibling(&["ringa"])])),
+        ]),
+    ));
+    let r = |name: &str| toy::below("R", &[name]);
+    let paths = vec![
+        r("call"),
+        r("call").child(child),
+        r("maker").child(made).child(Step::named("leaf")),
+        r("solve"),
+        r("ringa"),
+        r("reader"),
+    ];
+    (inputs, paths)
+}
+
+/// The answers told to `request` at `paths`, typed: the solve's as a
+/// solution, every other as an i64.
+fn told_typed(
+    events: &[Event],
+    request: &Request,
+    paths: &[Path],
+) -> Vec<(Answer<i64>, Answer<toy::Solution>)> {
+    paths
+        .iter()
+        .map(|path| {
+            let answer = toy::answer_at(events, request, path);
+            (answer.clone().downcast(), answer.downcast())
+        })
+        .collect()
+}
+
+/// PRD 12.2, μ₁: a node whose run declared children, everything under
+/// such a child, a node that opened a view and a node on a ring are not
+/// inherited, and whatever read one is re-checked by answering it afresh:
+/// with every one of them kept, an edit to what each read gives a fresh
+/// core's answers.
+#[test]
+fn nodes_this_leaf_does_not_inherit_are_answered_afresh() {
+    let mut core = toy::with_every_kind().build();
+    let (inputs, paths) = not_inherited_here();
+    let changed = vec![
+        toy::named("a", 5_i64),
+        toy::named("shift", -2_i64),
+        toy::named("one", 2_i64),
+    ];
+    let s2_inputs = with_changed(&inputs, &changed);
+    let s1 = core.snapshot(inputs);
+    let (kept, _) = toy::evaluate_to_idle(&mut core, &s1, &refs(&paths));
+    let s2 = edited(&s1, changed);
+    let (request, events) = toy::evaluate_to_idle(&mut core, &s2, &refs(&paths));
+    let told = told_typed(&events, &request, &paths);
+    core.end(kept);
+    core.end(request);
+
+    let mut fresh = toy::with_every_kind().build();
+    let snapshot = fresh.snapshot(s2_inputs);
+    let (fresh_request, fresh_events) = toy::evaluate_to_idle(&mut fresh, &snapshot, &refs(&paths));
+    assert_eq!(told, told_typed(&fresh_events, &fresh_request, &paths));
+    assert_eq!(
+        told[0].0,
+        Answer::Final(Outcome::of(10)),
+        "call is a + its child a"
+    );
 }
