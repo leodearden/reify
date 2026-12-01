@@ -522,6 +522,31 @@ fn untyped_braces_lets_reading_each_other_are_a_compile_error() {
     compiled(&in_braces("let a : Length = b  let b = a * 1"));
 }
 
+/// A read through a braces `let` holding a structure value opens that value,
+/// as a read through a definition's `let` does: neither is built.
+#[test]
+fn a_read_through_a_braces_let_opens_its_value_as_a_definitions_let_does() {
+    let through_definition_let = answers(
+        "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { param v : Plate  let c = v  constraint c.t > 1mm }\n",
+        "Asm",
+        &MemberKinds::built(),
+        &["Asm/constraint[0]"],
+    );
+    let through_braces_let = answers(
+        "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { param v : Plate  sub p : Plate { let c = v  constraint c.t > 1mm } }\n",
+        "Asm",
+        &MemberKinds::built(),
+        &["Asm.p/braces/constraint[0]"],
+    );
+    assert_eq!(through_definition_let, [not_built(Unbuilt::OpeningAValue)]);
+    assert_eq!(through_braces_let, through_definition_let);
+    if let HostAnswer::Failed(AnswerFailure::Instance(failure)) = &through_braces_let[0] {
+        assert_eq!(failure.code(), "no-kind-supplied");
+    }
+}
+
 /// An argument read at a sub of a sub is read at its own writer.
 #[test]
 fn an_argument_below_a_sub_is_read_at_its_writer() {
