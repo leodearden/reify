@@ -1057,7 +1057,7 @@ impl Executor {
         self.lookups
             .get_mut(&key)
             .expect("a lookup advanced is held")
-            .advance(answers);
+            .advance(answers, self.indexes.of(key.state));
     }
 
     /// Follows the store for the lookup at `key` from where it stands.
@@ -1315,7 +1315,7 @@ impl Executor {
     fn reply_to_body(&mut self, key: NodeKey, answers: Answers) {
         recorder::reads(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
         let task = self.tasks.get_mut(&key).expect("a body replied to is held");
-        task.answer_read(answers);
+        task.answer_read(answers, self.indexes.of(key.state));
         self.queue(key);
     }
 

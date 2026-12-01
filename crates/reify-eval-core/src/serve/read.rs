@@ -55,16 +55,10 @@ fn serve_ref(
     settle(place, through, reading, index);
 }
 
-/// Settles what `place`, reached through the declarers `through`, each
-/// with the content of its declaration, holds in `index` where it is
-/// known: an input, a constant and nothing never depend on a substitution.
-/// A node not yet answered there is awaited.
-pub(crate) fn settle(
-    place: Target,
-    through: Vec<(PathId, Content)>,
-    reading: &mut Reading,
-    index: &Index,
-) {
+/// Settles what `place`, reached through the declarers `through`, holds in
+/// `index` where it is known: an input, a constant and nothing never
+/// depend on a substitution. A node not yet answered there is awaited.
+pub(crate) fn settle(place: Target, through: Vec<PathId>, reading: &mut Reading, index: &Index) {
     match place {
         Target::Absent => {
             let content = Content::absent();

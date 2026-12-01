@@ -28,16 +28,15 @@ pub(crate) enum Target {
 /// snapshot input or a constant declares no children, so steps below one
 /// name nothing; a binding relative to the declarer names nothing on a
 /// root, which has no declarer. With the place comes each declarer whose
-/// declaration a passed binding was read through, in order, with the
-/// content of that declaration: a read recorded in the reader's index
-/// entry, not in its key (PRD 13.2 point 30).
+/// declaration a passed binding was read through, in order: a read the
+/// reader's index entry records, not its key (PRD 13.2 point 30).
 pub(crate) fn target<'a>(
     reader: PathId,
     declaration: &'a Declaration,
     r: &'a Ref,
     paths: &mut PathTable,
     index: &'a Index,
-) -> (Target, Vec<(PathId, Content)>) {
+) -> (Target, Vec<PathId>) {
     let (mut node, mut declaration, mut name) = (reader, declaration, r.binding_name());
     let mut steps = r.steps().to_vec();
     let mut through = Vec::new();
@@ -55,10 +54,10 @@ pub(crate) fn target<'a>(
                 Target::Node(below.fold(declarer, |at, step| paths.child(at, step)))
             }
             (Some(Binding::Passed(passed)), Some(declarer)) => {
+                through.push(declarer);
                 declaration = index
                     .declaration(declarer)
                     .expect("a declarer's answer or its run's first child filed its declaration");
-                through.push((declarer, Content::of_declaration(declaration)));
                 steps = passed.steps().iter().chain(&steps).cloned().collect();
                 name = passed.binding_name();
                 node = declarer;

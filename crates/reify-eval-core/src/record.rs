@@ -29,23 +29,21 @@ enum Answer {
 }
 
 /// One item's answer, with the place it read, if that has a name, and the
-/// declarer of each passed-along binding its ref walked through, with the
-/// content of its declaration.
+/// declarer of each passed-along binding its ref walked through.
 struct Slot {
     answer: Answer,
     read: Option<Read>,
-    through: Vec<(PathId, Content)>,
+    through: Vec<PathId>,
 }
 
 /// What one item of a read request read: the place, if it has a name, its
 /// content, whether it depended on the substitution of the state that
-/// answered it, and the declarers its ref walked through, each with the
-/// content of its declaration.
+/// answered it, and the declarers its ref walked through.
 pub(crate) struct ItemRead<'a> {
     pub read: Option<&'a Read>,
     pub content: Content,
     pub depended: bool,
-    pub through: &'a [(PathId, Content)],
+    pub through: &'a [PathId],
 }
 
 pub(crate) struct Reading {
@@ -72,7 +70,7 @@ pub(crate) struct Answers {
     dependence: Vec<Dependence>,
     /// The level of the state whose index answered them.
     level: Dependence,
-    reads: Vec<(Option<Read>, Vec<(PathId, Content)>)>,
+    reads: Vec<(Option<Read>, Vec<PathId>)>,
     declared: DeclaredChildren,
     through_view: Option<Substitution>,
 }
@@ -94,13 +92,21 @@ impl Answers {
 
     /// The places the items read, in order, each with the content read
     /// there: for each item, the declaration of each declarer its ref
-    /// walked through, then the place it named, if that has a name.
-    pub fn places(&self) -> impl Iterator<Item = (Place, Content)> + '_ {
-        self.items().flat_map(|item| {
+    /// walked through, then the place it named, if that has a name. `own`
+    /// is the index of the reader's own state, which these answer and
+    /// which holds each declarer's declaration.
+    pub fn places<'a>(&'a self, own: &'a Index) -> impl Iterator<Item = (Place, Content)> + 'a {
+        let declaration = |declarer: PathId| {
+            let declaration = own
+                .declaration(declarer)
+                .expect("a declarer read through has its declaration filed");
+            Content::of_declaration(declaration)
+        };
+        self.items().flat_map(move |item| {
             let through = item
                 .through
                 .iter()
-                .map(|(declarer, content)| (Place::Read(Read::Declaration(*declarer)), *content));
+                .map(move |declarer| (Place::Read(Read::Declaration(*declarer)), declaration(*declarer)));
             let named = item
                 .read
                 .map(|read| (Place::Read(read.clone()), item.content));
@@ -198,7 +204,7 @@ impl Reading {
         content: Content,
         dependence: Dependence,
         read: Option<Read>,
-        through: Vec<(PathId, Content)>,
+        through: Vec<PathId>,
     ) {
         self.slots.push(Slot {
             answer: Answer::Settled(outcome, content, dependence),
@@ -209,7 +215,7 @@ impl Reading {
 
     /// The next item awaits the node at `node`, reached through the
     /// declarers `through`.
-    pub fn awaits(&mut self, node: PathId, through: Vec<(PathId, Content)>) {
+    pub fn awaits(&mut self, node: PathId, through: Vec<PathId>) {
         self.slots.push(Slot {
             answer: Answer::Awaits(node),
             read: Some(Read::Node(node)),

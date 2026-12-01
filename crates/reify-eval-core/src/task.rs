@@ -13,7 +13,7 @@ use crate::declaration::Declaration;
 use crate::declared_children::{ChildSteps, DeclaredChildren};
 use crate::dependence::Dependence;
 use crate::erased_kind::{Body, ErasedKind};
-use crate::index::{Declared, NodeKey, Place, StateId};
+use crate::index::{Declared, Index, NodeKey, Place, StateId};
 use crate::job::Product;
 use crate::key::Chain;
 use crate::mailbox::{Mailbox, Posted, Reply};
@@ -176,8 +176,9 @@ impl Task {
     /// depended on that view's substitution, which its own answer does not
     /// depend on: its run is in the state that opened the view. Each item
     /// of such a read that did not depend on it is what the trials rested
-    /// on, and one read through a passed binding cannot be recorded.
-    pub fn answer_read(&mut self, mut answers: Answers) {
+    /// on, and one read through a passed binding cannot be recorded. `own`
+    /// is the index of its own state.
+    pub fn answer_read(&mut self, mut answers: Answers, own: &Index) {
         if let Some(substitution) = answers.through_view() {
             for item in answers.items() {
                 if !item.through.is_empty() {
@@ -194,7 +195,7 @@ impl Task {
         }
         self.dependence = self.dependence.max(answers.dependence());
         answers.record_children(&mut self.children);
-        self.reads.extend(answers.places());
+        self.reads.extend(answers.places(own));
         self.chain
             .read(Arc::clone(answers.wanted()), answers.contents());
         self.mailbox.reply(Reply::Outcomes(answers.into_outcomes()));

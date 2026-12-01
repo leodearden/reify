@@ -39,9 +39,8 @@ pub(crate) struct Opener<'a> {
 
 impl Opener<'_> {
     /// The place `r` names when the opener reads it, and the declarers a
-    /// passed binding was read through on the way, each with the content of
-    /// its declaration.
-    fn target(&self, r: &Ref, paths: &mut PathTable) -> (Target, Vec<(PathId, Content)>) {
+    /// passed binding was read through on the way.
+    fn target(&self, r: &Ref, paths: &mut PathTable) -> (Target, Vec<PathId>) {
         target(self.path, self.declaration, r, paths, self.index)
     }
 }

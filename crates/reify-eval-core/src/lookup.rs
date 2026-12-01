@@ -14,7 +14,7 @@ use crate::content::Content;
 use crate::declaration::Declaration;
 use crate::declared_children::DeclaredChildren;
 use crate::dependence::Dependence;
-use crate::index::{Declared, Entry, Place, StateId};
+use crate::index::{Declared, Entry, Index, Place, StateId};
 use crate::key::Key;
 use crate::outcome::{Erased, Outcome};
 use crate::record::Answers;
@@ -121,11 +121,12 @@ impl Lookup {
         self.key
     }
 
-    /// Moves on past the request stored at its key, given what it read.
-    pub fn advance(&mut self, mut answers: Answers) {
+    /// Moves on past the request stored at its key, given what it read in
+    /// its own state, whose index is `own`.
+    pub fn advance(&mut self, mut answers: Answers, own: &Index) {
         self.dependence = self.dependence.max(answers.dependence());
         answers.record_children(&mut self.children);
-        self.reads.extend(answers.places());
+        self.reads.extend(answers.places(own));
         self.key = self.key.then(answers.wanted(), answers.contents());
     }
 
