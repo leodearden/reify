@@ -1,4 +1,5 @@
 built = [
+    "collection",
     "compile-error",
     "constraint",
     "edits",
