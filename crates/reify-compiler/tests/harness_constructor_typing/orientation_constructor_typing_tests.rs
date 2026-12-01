@@ -330,10 +330,10 @@ fn printer_shaped_source_emits_zero_infer_warnings() {
 // `make_plane` (:1112) and `make_axis` (:1152) both hard-check `args.len() != 1`.
 // So unlike the three zero-arg orientation constructors they mistype SILENTLY —
 // they never trip the "cannot infer return type" warning, which is precisely why
-// the defect went unnoticed here. Do NOT take the LSP completion table
-// (`crates/reify-lsp/src/completion.rs`) as the source of truth: it declares
-// `plane_xy() -> Frame` and `axis_x() -> Vector`, wrong in BOTH arity and return
-// type. The evaluator is the source of truth.
+// the defect went unnoticed here. The evaluator is the source of truth. The LSP
+// completion table (`crates/reify-lsp/src/completion.rs`) once declared
+// `plane_xy() -> Frame` and `axis_x() -> Vector`; it now advertises these
+// one-argument forms and the Plane / Axis codomains.
 //
 // These use `compile_source_with_stdlib` so dimensioned literals (`10mm`)
 // resolve — the wrong types the fallback adopted (`Scalar<Length>` /
