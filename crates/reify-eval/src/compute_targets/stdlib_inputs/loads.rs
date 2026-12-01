@@ -62,10 +62,14 @@ pub(crate) struct GravitySpec {
 }
 
 /// The direction a `PressureLoad` pushes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum PressureDirection {
     /// Along the face's inward normal.
     Normal,
+    /// Along `dir`, in the solve's global coordinates: not face-relative and
+    /// not projected onto the face (PRD `docs/prds/v0_6/direction-typing.md`
+    /// D9′).
+    Fixed { dir: UnitVec3 },
 }
 
 /// The `.ri` spelling of each [`PressureDirection`]: the one statement of

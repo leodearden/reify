@@ -4957,7 +4957,8 @@ fn collect_box_face_triangles(
 /// 3. For each triangle, call `apply_traction_load(f, FaceOrder::P1Tri, …)`.
 ///
 /// The traction vector is `magnitude` along the spec's [`PressureDirection`]
-/// (`Normal`: the face's inward normal). Accumulates additively into `f` —
+/// (`Normal`: the face's inward normal; `Fixed { dir }`: `dir` in global
+/// coordinates). Accumulates additively into `f` —
 /// composable with the tip load.
 ///
 /// **Performance note:** the full tet mesh is scanned once per `PressureSpec`
@@ -4982,6 +4983,7 @@ fn assemble_box_face_pressures(
         };
         let traction_direction = match spec.direction {
             PressureDirection::Normal => inward_normal,
+            PressureDirection::Fixed { dir } => dir.components(),
         };
         let traction = traction_direction.map(|component| spec.magnitude * component);
         let tris = collect_box_face_triangles(coords, tets, axis, at_max, extent, 1e-9);
