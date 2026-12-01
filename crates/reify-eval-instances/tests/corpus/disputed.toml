@@ -1,1 +1,9 @@
 # One [[disputed]] row per disputed entry: entry ("<theme>/<name>"), path, catalogue_answer, believed_answer, rests_on, escalation (docs/prds/instances-on-the-core.md section 6).
+
+[[disputed]]
+entry = "collections/forall-block-gives-one-verdict-per-element"
+path = "Asm/constraint[1]"
+catalogue_answer = "violated"
+believed_answer = "violated once the collection reads as a list of values; the entry also needs \"value\""
+rests_on = "design Part 5 \"A bare collection is a list of its elements as values\"; PRD 12.2 κ₁"
+escalation = "esc-10649-2"
