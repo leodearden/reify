@@ -15,14 +15,14 @@ use crate::expectation::Form;
 use crate::needs::Need;
 
 /// The roots the host declares for `entry`, whose file at one step compiles
-/// to `written` and whose rows name `paths`.
+/// to `definitions` and whose rows name `paths`.
 pub fn declared_roots(
     entry: &LoadedEntry,
-    written: &DefinitionList,
+    definitions: &DefinitionList,
     paths: &[&InstancePath],
 ) -> Vec<DefinitionName> {
     if entry.record.needs.contains(&Need::Roots) {
-        default_roots(written)
+        default_roots(definitions)
     } else {
         named_roots(paths)
     }
@@ -50,13 +50,13 @@ pub fn has_roots_row(entry: &LoadedEntry) -> bool {
 
 /// A problem for each `roots` row after `after_edit` (of the source as
 /// written, where it is none) that names other roots than the default roots
-/// of `written`, the file at that step.
+/// of `definitions`, which the file at that step compiles to.
 pub fn roots_row_problems(
     entry: &LoadedEntry,
-    written: &DefinitionList,
+    definitions: &DefinitionList,
     after_edit: Option<u32>,
 ) -> Vec<Problem> {
-    let roots = default_roots(written);
+    let roots = default_roots(definitions);
     let defaults: BTreeSet<&str> = roots.iter().map(|root| root.name().as_str()).collect();
     entry
         .record

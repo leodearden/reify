@@ -53,7 +53,7 @@ struct EditedStep {
 /// The entry file at one step: what it compiles to, what compiling it
 /// reported, and the roots it is loaded with.
 struct Program {
-    written: DefinitionList,
+    definitions: DefinitionList,
     diagnostics: Vec<Diagnostic>,
     roots: Vec<DefinitionName>,
 }
@@ -198,7 +198,7 @@ fn program(
     })?;
     let roots = declared_roots(entry, &output.definitions, row_paths);
     Ok(Program {
-        written: output.definitions,
+        definitions: output.definitions,
         diagnostics: output.diagnostics,
         roots,
     })
@@ -226,17 +226,17 @@ fn session(
     settings: &Settings,
     order: Order,
 ) -> Vec<Answers> {
-    let (written, edited) = programs
+    let (first, edited) = programs
         .split_first()
         .expect("a sequence starts from the source as written");
     let kinds = MemberKinds::built();
     let mut host = Host::new();
-    let mut loaded = host.load(&written.written, &kinds, &written.roots, settings);
+    let mut loaded = host.load(&first.definitions, &kinds, &first.roots, settings);
     ask(&mut host, &loaded, order.arranged(paths).into_iter());
     edited
         .iter()
         .map(|program| {
-            loaded = loaded.edit(&program.written, &kinds, &program.roots, settings);
+            loaded = loaded.edit(&program.definitions, &kinds, &program.roots, settings);
             ask(&mut host, &loaded, order.arranged(paths).into_iter())
         })
         .collect()
@@ -245,7 +245,7 @@ fn session(
 /// What a fresh evaluation of `program` asked in `order` answers.
 fn fresh(program: &Program, paths: &[InstancePath], settings: &Settings, order: Order) -> Answers {
     asked(
-        &program.written,
+        &program.definitions,
         &program.roots,
         settings,
         order.arranged(paths).into_iter(),
@@ -278,7 +278,11 @@ fn step_problems(entry: &LoadedEntry, paths: &[&InstancePath], step: &EditedStep
         &step.program.diagnostics,
         after_edit,
     ));
-    problems.extend(roots_row_problems(entry, &step.program.written, after_edit));
+    problems.extend(roots_row_problems(
+        entry,
+        &step.program.definitions,
+        after_edit,
+    ));
     let [rows_order, reverse] = &step.session;
     problems.extend(
         answer_problems(paths, &rows, [rows_order, reverse])
