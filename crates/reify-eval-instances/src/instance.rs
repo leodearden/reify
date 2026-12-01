@@ -12,10 +12,12 @@
 //! declaration decides, and its row of the table of member kinds gives the
 //! kind that evaluates it; an empty row answers no-kind-supplied. The member
 //! table lists a name once where the definition re-declares an inherited
-//! member (PRD 5.2) or several traits declare a cell alike (spec 8.8), so a
-//! name declared more than once with no guard reaches here only where one
-//! body declares it twice, or where traits declare it with a different form
-//! or type; its last declaration decides it until rule E (θ₂, #10648). A cell
+//! member, and where several traits' declarations of a cell fold into one
+//! (PRD 5.2, spec 8.8). Any other name declared more than once with no guard
+//! reaches here once per declaration: one body's repeated name, or traits'
+//! declarations the table does not fold, such as two `sub`s or `fn`s of one
+//! name, a `let` with no written type, or cells of different forms or types.
+//! Its last declaration decides it until rule E (θ₂, #10648). A cell
 //! is declared with the unit of the argument its declarer wrote for it,
 //! where one was written, keyed by the writer's definition; else with its
 //! own unit, keyed by the instance's definition; else with none. A guarded
