@@ -28,7 +28,9 @@ structure def PressureMultiCaseFixture {
     let b = box(1000mm, 100mm, 100mm)
     let lc1 = LoadCase(
         name:     "pressure_case",
-        loads:    [PressureLoad(magnitude: 1.0e6Pa, face: face(b, "x_max"), direction: "normal")],
+        loads:    [PressureLoad(
+            magnitude: 1.0e6Pa, face: face(b, "x_max"), direction: PressureDirection.Normal
+        )],
         supports: [FixedSupport(target: face(b, "root"))],
     )
     let result = solve_load_cases(Steel_AISI_1045(), 1000mm, 100mm, 100mm, [lc1], ElasticOptions())
@@ -252,7 +254,9 @@ structure def InlinePressureBeam {
     let body = box(length, width, height)
     let result = solve_elastic_static(
         material, length, width, height,
-        [PressureLoad(magnitude: 1.0e6Pa, face: face(body, "x_max"), direction: "normal")],
+        [PressureLoad(
+            magnitude: 1.0e6Pa, face: face(body, "x_max"), direction: PressureDirection.Normal
+        )],
         [mount], ElasticOptions()
     )
 }
@@ -266,7 +270,9 @@ structure def LetBoundPressureBeam {
     let material = Steel_AISI_1045()
     let mount = FixedSupport(target: face(body, "root"))
     let body = box(length, width, height)
-    let pressure = PressureLoad(magnitude: 1.0e6Pa, face: face(body, "x_max"), direction: "normal")
+    let pressure = PressureLoad(
+        magnitude: 1.0e6Pa, face: face(body, "x_max"), direction: PressureDirection.Normal
+    )
     let result = solve_elastic_static(
         material, length, width, height, [pressure], [mount], ElasticOptions()
     )
@@ -319,12 +325,11 @@ fn e2e_inline_pressure_load_in_solve_call_is_applied() {
     );
 }
 
-// ── S15 γ #8683: the pressure-load decode's coded signals (T6, T7) ────────────
-
-/// T6: a `PressureLoad` direction outside the supported set.
-fn pressure_direction_unknown_source() -> &'static str {
-    include_str!("../../../tests/prd-gate/fixtures/s15_pressure_direction_unknown.ri")
-}
+// ── S15 γ #8683: the pressure-load decode's coded signal (T7) ─────────────────
+//
+// T6, a String direction outside the supported set, is a check-time
+// ArgTypeMismatch since κ #9649: `cli_eval_pressure_load_decode.rs` and
+// reify-eval's `pressure_load.rs` pin it.
 
 /// T7: a `PressureLoad` on a face the synthetic box does not have.
 fn pressure_face_unresolved_source() -> &'static str {
@@ -342,29 +347,6 @@ fn eval_diagnostics_and_result(source: &str, entity: &str) -> (Vec<Diagnostic>, 
         .get(&ValueCellId::new(entity, "result"))
         .cloned();
     (std::mem::take(&mut eval_result.diagnostics), result)
-}
-
-#[test]
-fn an_unknown_pressure_direction_fails_as_one_malformed_input_naming_the_supported_set() {
-    let (diagnostics, _) = eval_diagnostics_and_result(
-        pressure_direction_unknown_source(),
-        "S15PressureDirectionUnknown",
-    );
-    let errors: Vec<&Diagnostic> = diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect();
-    let [error] = errors.as_slice() else {
-        panic!("expected exactly one Error, got {diagnostics:?}");
-    };
-    assert_eq!(error.code, Some(DiagnosticCode::ComputeInputMalformed), "{error:?}");
-    for named in ["PressureLoad.direction", "tangential", "normal"] {
-        assert!(
-            error.message.contains(named),
-            "the Error must name {named}: {:?}",
-            error.message
-        );
-    }
 }
 
 #[test]
@@ -392,4 +374,84 @@ fn a_pressure_face_the_box_lacks_warns_once_and_the_solve_completes() {
     );
     let result = result.expect("the solve still produces a result");
     assert_eq!(extract_field(&result, "converged"), Some(Value::Bool(true)));
+}
+
+// ── κ #9649: Fixed pressure directions against Normal on the box (D9′) ────────
+
+/// The beam of `INLINE_PRESSURE_SOURCE`, 1 MPa on x_max along `DIRECTION`.
+/// `inward_x` makes `dir(inward_x, 0, 0)` a runtime payload that normalises to
+/// exactly the inward normal.
+const BOX_PRESSURE_SOURCE: &str = r#"
+structure def BoxPressure {
+    param length : Length = 1000mm
+    param width  : Length = 100mm
+    param height : Length = 100mm
+    param inward_x : Real = -1.0
+    let material = Steel_AISI_1045()
+    let mount = FixedSupport(target: face(body, "root"))
+    let body = box(length, width, height)
+    let pressure = PressureLoad(magnitude: 1.0e6Pa, face: face(body, "x_max"), direction: DIRECTION)
+    let result = solve_elastic_static(
+        material, length, width, height, [pressure], [mount], ElasticOptions()
+    )
+}
+"#;
+
+/// The solve of `BOX_PRESSURE_SOURCE` with `direction`, after checking it
+/// raised no Error.
+fn solve_box_pressure(direction: &str) -> Value {
+    let (diagnostics, result) = eval_solve_result(
+        &BOX_PRESSURE_SOURCE.replace("DIRECTION", direction),
+        "BoxPressure",
+    );
+    let errors: Vec<&Diagnostic> = diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{direction}: {errors:?}");
+    result
+}
+
+fn bits(data: &[f64]) -> Vec<u64> {
+    data.iter().map(|x| x.to_bits()).collect()
+}
+
+fn max_von_mises_bits(result: &Value) -> u64 {
+    match extract_field(result, "max_von_mises") {
+        Some(Value::Scalar { si_value, .. }) => si_value.to_bits(),
+        other => panic!("max_von_mises must be a Scalar, got {other:?}"),
+    }
+}
+
+/// D9′: `Fixed { dir }` is traction `magnitude * dir` in global coordinates.
+/// The inward normal is Normal bit for bit; the outward normal pulls
+/// (K u = f is linear, so its displacement opposes Normal's); a dir in the
+/// face plane shears, a different load.
+#[test]
+fn fixed_pressure_directions_against_normal_on_a_box() {
+    let normal = solve_box_pressure("PressureDirection.Normal");
+    let inward = solve_box_pressure("Fixed { dir: dir(inward_x, 0, 0) }");
+    let outward = solve_box_pressure("Fixed { dir: dir(1, 0, 0) }");
+    let shear = solve_box_pressure("Fixed { dir: dir(0, 0, -1) }");
+
+    let normal_u = extract_sampled_field_data(&normal, "displacement");
+    assert_eq!(
+        bits(&extract_sampled_field_data(&inward, "displacement")),
+        bits(&normal_u),
+        "Fixed along the inward normal must be Normal, bit for bit"
+    );
+    assert_eq!(max_von_mises_bits(&inward), max_von_mises_bits(&normal));
+
+    let outward_u = extract_sampled_field_data(&outward, "displacement");
+    let dot: f64 = outward_u.iter().zip(&normal_u).map(|(a, b)| a * b).sum();
+    assert!(
+        dot < 0.0,
+        "an outward dir must pull against Normal: dot = {dot}"
+    );
+
+    assert_ne!(
+        bits(&extract_sampled_field_data(&shear, "displacement")),
+        bits(&normal_u),
+        "a -z traction on x_max is a different load"
+    );
 }

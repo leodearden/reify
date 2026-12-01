@@ -107,13 +107,13 @@ fn an_unknown_variant_fails_as_one_malformed_input_error_naming_the_supported_se
         input: "PressureLoad",
         field: Some("direction"),
         failure: DecodeFailure::UnknownVariant {
-            got: "tangential".into(),
-            supported: &["normal"],
+            got: "Tangential".into(),
+            supported: &["Normal", "Fixed"],
         },
     };
     let message = only_diagnostic(err.clone().into_failed(TARGET)).message;
     assert_malformed(err, "PressureLoad.direction");
-    for named in ["tangential", "normal"] {
+    for named in ["Tangential", "Normal", "Fixed"] {
         assert!(message.contains(named), "names {named}: {message:?}");
     }
 }

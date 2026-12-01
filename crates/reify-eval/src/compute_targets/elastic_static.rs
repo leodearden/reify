@@ -7134,7 +7134,10 @@ mod tests {
         let pressure_fields: PersistentMap<String, Value> = [
             ("magnitude".to_string(), Value::Real(1.0e6)),
             ("face".to_string(), named_face("x_max")),
-            ("direction".to_string(), Value::String("normal".to_string())),
+            (
+                "direction".to_string(),
+                crate::compute_targets::stdlib_inputs::test_support::normal_pressure_direction(),
+            ),
         ]
         .into_iter()
         .collect();
@@ -7190,14 +7193,16 @@ mod tests {
         crate::compute_targets::scalar(p, DimensionVector::PRESSURE)
     }
 
-    fn normal_direction() -> Value {
-        Value::String("normal".to_string())
-    }
-
     /// One PressureLoad of 1 MPa on `face`, inward normal.
     fn one_pressure_on(face: Value) -> Value {
-        use crate::compute_targets::stdlib_inputs::test_support::pressure_load;
-        Value::List(vec![pressure_load(pascals(1.0e6), face, normal_direction())])
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            normal_pressure_direction, pressure_load,
+        };
+        Value::List(vec![pressure_load(
+            pascals(1.0e6),
+            face,
+            normal_pressure_direction(),
+        )])
     }
 
     /// T7: a pressure face that is not one of the synthetic box's six faces
@@ -7253,6 +7258,37 @@ mod tests {
                 magnitude: 1.0e6,
                 face: "x_max".to_string(),
                 direction: PressureDirection::Normal,
+            }]
+        );
+    }
+
+    /// D9′: a `Fixed` pressure reaches the box assembler with its global
+    /// direction, not the face's normal.
+    #[test]
+    fn collect_loads_carries_a_fixed_direction_to_the_pressure_spec() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            fixed_pressure_direction, pressure_load,
+        };
+        let loads = Value::List(vec![pressure_load(
+            pascals(1.0e6),
+            named_face("x_max"),
+            fixed_pressure_direction(reify_test_support::values::direction_val(0.0, 0.0, -1.0)),
+        )]);
+        let extracted = decode_and_collect_loads(&loads, 0.0).expect("a Fixed pressure reads");
+        assert!(
+            extracted.diagnostics.is_empty(),
+            "{:?}",
+            extracted.diagnostics
+        );
+        assert_eq!(
+            extracted.pressures,
+            vec![PressureSpec {
+                magnitude: 1.0e6,
+                face: "x_max".to_string(),
+                direction: PressureDirection::Fixed {
+                    dir: reify_ir::UnitVec3::from_vector([0.0, 0.0, -1.0])
+                        .expect("a unit fixture direction"),
+                },
             }]
         );
     }

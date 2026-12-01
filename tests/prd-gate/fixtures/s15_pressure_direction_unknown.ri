@@ -1,16 +1,16 @@
-// Fixture: S15 T6, a PressureLoad direction outside the supported set.
+// Fixture: S15 T6, a String PressureLoad direction, refused at check time.
 //
-// PRD: docs/prds/v0_6/trampoline-decode-and-result-build.md (S15 γ, task
-// #8683). The load's `direction` is "tangential"; the only direction the
-// elastic solve supports is "normal".
+// PRD: docs/prds/v0_6/direction-typing.md (κ #9649). Since κ the field is a
+// PressureDirection enum (Normal, Fixed { dir: Direction }), so the String
+// "tangential" is a check-time ArgTypeMismatch naming Enum(PressureDirection).
 //
-// Signal: `reify eval` exits 1 with one ComputeInputMalformed Error naming
-// PressureLoad.direction, the value "tangential" and the supported set
-// ("normal"). The solve does not run.
+// Signal: `reify check` and `reify eval` both exit 1 with that Error. No
+// solve runs.
 //
-// Before-image (main 7095cf067a): `reify eval` exits 0 with no diagnostic
-// about the direction. The direction string is never read, so the 1 MPa
-// pressure is applied as an inward normal on x_max.
+// Pre-κ signal (S15 γ #8683, docs/prds/v0_6/trampoline-decode-and-result-build.md):
+// `reify eval` exited 1 with one eval-time ComputeInputMalformed Error, an
+// UnknownVariant naming PressureLoad.direction, the value "tangential" and
+// the supported set ("normal").
 
 module s15_pressure_direction_unknown
 

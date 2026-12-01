@@ -207,7 +207,9 @@ structure FEAPressureTest {
     let body = box(1000mm, 100mm, 100mm)
     let result = solve_elastic_static(
         Steel_AISI_1045(), 1000mm, 100mm, 100mm,
-        [PressureLoad(magnitude: 1000000.0Pa, face: face(body, "x_max"), direction: "normal")],
+        [PressureLoad(
+            magnitude: 1000000.0Pa, face: face(body, "x_max"), direction: PressureDirection.Normal
+        )],
         [FixedSupport(target: face(body, "root"))],
         ElasticOptions()
     )
