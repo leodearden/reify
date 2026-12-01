@@ -235,6 +235,10 @@ fn typed_reference(
             walk.outside = true;
             ReferenceRoot::Binder(id.clone())
         }
+        WrittenRoot::Element => panic!(
+            "a unit of `{}` binds no forall block's element",
+            roots.instance.name().as_str()
+        ),
     };
     for step in &reference.steps {
         walk.step(step);
@@ -262,6 +266,16 @@ impl<T: Tables> Walk<'_, '_, T> {
     fn step(&mut self, step: &SourceStep) {
         let standing = std::mem::replace(&mut self.standing, Standing::Opaque);
         self.standing = match (standing, step) {
+            (_, SourceStep::Count) => {
+                let collection = match self.steps.pop() {
+                    Some(PathStep::Member(name)) => name,
+                    other => {
+                        panic!("a count step follows the step to its collection, not {other:?}")
+                    }
+                };
+                self.steps.push(PathStep::Count(collection));
+                Standing::Opaque
+            }
             (Standing::Instance(definition), SourceStep::Member(name)) => {
                 self.member(&definition, name)
             }
@@ -307,6 +321,7 @@ fn as_written(step: &SourceStep) -> PathStep {
                 .unwrap_or_else(|_| panic!("a path's written index is a literal >= 0: {index}")),
         )),
         SourceStep::Key(key) => PathStep::Element(PathElement::Key(PathKey::new(key.as_str()))),
+        SourceStep::Count => unreachable!("a count step is typed with the step before it"),
     }
 }
 

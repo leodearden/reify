@@ -25,6 +25,8 @@ pub enum ReferenceRoot {
     BracesLet,
     /// A binder of the unit's own expression.
     Binder { id: ValueCellId },
+    /// The variable of a forall block: the element the block ranges over.
+    Element,
 }
 
 /// One step of a reference, as written in the source.
@@ -34,6 +36,8 @@ pub enum SourceStep {
     Member(String),
     Index(i64),
     Key(String),
+    /// The count of the list collection the steps before it reach.
+    Count,
 }
 
 /// The structural queries an instance answers about its own members.

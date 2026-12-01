@@ -31,6 +31,7 @@ impl LocalScope<'_, '_> {
         let spec = SourceUnitSpec {
             names: self.names,
             expected_type,
+            element: None,
         };
         compile_source_unit(
             expr,

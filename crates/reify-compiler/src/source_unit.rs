@@ -50,25 +50,41 @@ pub enum SourceUnitNames<'s> {
 pub struct SourceUnitSpec<'s> {
     pub names: SourceUnitNames<'s>,
     pub expected_type: Option<&'s Type>,
+    pub element: Option<ElementBinder<'s>>,
+}
+
+/// A forall block's variable, which names the element the block ranges over:
+/// an instance of `definition`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct ElementBinder<'s> {
+    pub name: &'s str,
+    pub definition: &'s str,
 }
 
 /// The unit being compiled: how its names resolve, and the table of the
 /// references it reads.
 pub(crate) struct SourceUnitRecorder<'u> {
     names: SourceUnitNames<'u>,
+    element: Option<ElementBinder<'u>>,
     references: RefCell<Vec<LocalReference>>,
 }
 
 impl<'u> SourceUnitRecorder<'u> {
-    fn new(names: SourceUnitNames<'u>) -> Self {
+    fn new(names: SourceUnitNames<'u>, element: Option<ElementBinder<'u>>) -> Self {
         SourceUnitRecorder {
             names,
+            element,
             references: RefCell::default(),
         }
     }
 
     pub(crate) fn names(&self) -> SourceUnitNames<'u> {
         self.names
+    }
+
+    pub(crate) fn element(&self) -> Option<ElementBinder<'u>> {
+        self.element
     }
 
     /// A read of the reference `(root, steps, read)`, typed `ty`. A reference
@@ -131,7 +147,7 @@ pub fn compile_source_unit(
     functions: &[CompiledFunction],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> CompiledSourceUnit {
-    let recorder = SourceUnitRecorder::new(spec.names);
+    let recorder = SourceUnitRecorder::new(spec.names, spec.element);
     let mut unit_scope = scope.clone();
     unit_scope.expr_mode = ExprMode::SourceUnit(&recorder);
     let tree = compile_expr_guarded_with_expected(

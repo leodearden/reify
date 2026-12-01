@@ -16,9 +16,8 @@ use std::collections::HashMap;
 
 use reify_compiler::{
     CompilationScope, CompiledModule, CompiledSourceUnit, ElementBinder, InstanceRequest,
-    LOCAL_REFERENCE_ENTITY,
-    LocalReference, ReferenceRead, ReferenceRoot, RequestArgument, SourceStep, SourceUnitNames,
-    SourceUnitSpec, StructuralQuery, TopologyTemplate,
+    LOCAL_REFERENCE_ENTITY, LocalReference, ReferenceRead, ReferenceRoot, RequestArgument,
+    SourceStep, SourceUnitNames, SourceUnitSpec, StructuralQuery, TopologyTemplate,
 };
 use reify_core::{Diagnostic, DiagnosticCode, Severity, Type, ValueCellId};
 use reify_ir::CompiledExprKind;
@@ -694,7 +693,11 @@ fn a_list_collections_count_is_a_count_step() {
         let (reference, ty) = sole_reference(&unit);
         assert_eq!(shape(reference), count, "{text}");
         assert_eq!(ty, &Type::Int, "{text}");
-        assert!(method_calls(&unit.expr).is_empty(), "{text}: {:?}", unit.expr);
+        assert!(
+            method_calls(&unit.expr).is_empty(),
+            "{text}: {:?}",
+            unit.expr
+        );
     }
 
     let (unit, diagnostics) = compile_unit("7 < vents.count", &scope, &module);
@@ -734,7 +737,11 @@ fn a_forall_blocks_variable_roots_paths_at_the_element() {
     assert_eq!(
         table,
         vec![
-            (ReferenceRoot::Element, members(&["w"]), ReferenceRead::Value),
+            (
+                ReferenceRoot::Element,
+                members(&["w"]),
+                ReferenceRead::Value
+            ),
             own_value(members(&["n"])),
         ]
     );
