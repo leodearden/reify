@@ -671,11 +671,9 @@ fn run_corpus_gate() -> Vec<GateFailure> {
 /// `audit_file` against `EXPECTED_INDETERMINATE`. Asserts ZERO
 /// `GateFailure`s on the live corpus.
 ///
-/// This is expected GREEN on the measured baseline (8 files, 39 constraints:
-/// 36 Satisfied / 3 Indeterminate / 0 Violated, with all 3 Indeterminate
-/// listed in `EXPECTED_INDETERMINATE` above). Re-measured 2026-09-07 when
-/// `dimensioned_arguments.ri` (+8 constraints, all Satisfied) joined the
-/// corpus for task 5760.
+/// This is expected GREEN: no constraint is Violated, and every Indeterminate
+/// is listed in `EXPECTED_INDETERMINATE` above. The run prints the live
+/// counts (`constraints_checked` and the expected-Indeterminate entries).
 #[test]
 fn best_practices_corpus_satisfies_every_constraint() {
     let failures = run_corpus_gate();

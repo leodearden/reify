@@ -140,8 +140,10 @@ fn an_inline_plane_datum_of_a_single_face_selection_feeds_mirror() {
 }
 
 /// A selector bound to a `List<Geometry>` fn parameter resolves inside the
-/// callee: `count_of` counts the box's six faces, and the face `first_of`
-/// returns carries the `.plane` the mirror reads.
+/// callee. `P.n == 6` is the assertion that decides it: unresolved, `fs.count`
+/// on the selector is undef. The mirror half shows only that a face returned
+/// from a callee can feed an op; it would build without the parameter
+/// resolving, since `fs[0]` on a selector resolves through the index coercion.
 #[test]
 fn a_selector_bound_to_a_list_of_geometry_fn_param_resolves_inside_the_callee() {
     let source = "fn count_of(fs : List<Geometry>) -> Int { fs.count }
