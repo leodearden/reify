@@ -193,9 +193,8 @@ pub(crate) fn eval_loads(name: &str, args: &[Value]) -> Option<Value> {
 // it validated the `direction` argument to the `"pressure_load"` builtin arm
 // (the `"normal"` sentinel OR a dimensionless Vector3). After step-4 retired
 // the `"pressure_load"` arm from `eval_loads`, this function became dead code.
-// The direction validation remains relevant for PressureLoad but now belongs to
-// any future wave-2 solver that reads the `direction` field from the
-// `Value::StructureInstance` produced by the stdlib structure def.
+// `PressureLoad.direction` is now the typed `PressureDirection` enum (κ #9649),
+// decoded in reify-eval's `compute_targets::stdlib_inputs::loads`.
 
 #[cfg(test)]
 mod tests {

@@ -4586,8 +4586,8 @@ fn extract_zone_process_params(val: &Value) -> Result<ZoneProcessParams, InputDe
 /// Convert an `AnisotropicMaterial { law: ConstitutiveLaw, frame: Frame }`
 /// Value to a Rust `AnisotropicMaterial`, honouring the frame's x/y/z axes as
 /// the local → global rotation (columns = local basis in global). A `frame`
-/// that is not the Frame datum is a `WrongShape` carrying
-/// `reify_ir::frame_basis`'s own reason.
+/// that `reify_ir::frame_basis` refuses is a `DatumRefused` carrying that
+/// decoder's own error.
 ///
 /// PRD compute-fea-hardening D5: Result-ified leaf extractor. Returns
 /// `Err(InputDecodeError)` instead of panicking on a malformed `Value`:
@@ -4639,7 +4639,11 @@ fn anisotropic_material_from_value(val: &Value) -> Result<AnisotropicMaterial, I
     // local→global matrix whose COLUMNS are those axes, i.e. the transpose:
     // frame[row][col] = global-row component of local-col axis.
     let rows = reify_ir::frame_basis(frame_val).map_err(|error| {
-        InputDecodeError::wrong_shape(ANISOTROPIC_MATERIAL, Some("frame"), "Frame", error.to_string())
+        InputDecodeError::new(
+            ANISOTROPIC_MATERIAL,
+            Some("frame"),
+            DecodeFailure::DatumRefused(error),
+        )
     })?;
     let frame: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| rows[c][r]));
 
@@ -4797,7 +4801,7 @@ fn annotate_law_type(err: InputDecodeError, type_name: &str) -> InputDecodeError
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractedLoads {
     /// `Σ force · direction` over the point loads (N), spread over the tip
-    /// face. A direction's length scales its force.
+    /// face.
     pub(crate) tip_force: [f64; 3],
     /// One per pressure load on a box face.
     pub(crate) pressures: Vec<PressureSpec>,
@@ -4837,8 +4841,8 @@ fn collect_loads(loads: &[LoadSpec], density: f64) -> ExtractedLoads {
 }
 
 /// `sum += scale · direction`, per axis.
-fn add_along(sum: &mut [f64; 3], scale: f64, direction: &[f64; 3]) {
-    for (total, component) in sum.iter_mut().zip(direction) {
+fn add_along(sum: &mut [f64; 3], scale: f64, direction: &reify_ir::UnitVec3) {
+    for (total, component) in sum.iter_mut().zip(direction.components()) {
         *total += scale * component;
     }
 }
@@ -4953,7 +4957,8 @@ fn collect_box_face_triangles(
 /// 3. For each triangle, call `apply_traction_load(f, FaceOrder::P1Tri, …)`.
 ///
 /// The traction vector is `magnitude` along the spec's [`PressureDirection`]
-/// (`Normal`: the face's inward normal). Accumulates additively into `f` —
+/// (`Normal`: the face's inward normal; `Fixed { dir }`: `dir` in global
+/// coordinates). Accumulates additively into `f` —
 /// composable with the tip load.
 ///
 /// **Performance note:** the full tet mesh is scanned once per `PressureSpec`
@@ -4978,6 +4983,7 @@ fn assemble_box_face_pressures(
         };
         let traction_direction = match spec.direction {
             PressureDirection::Normal => inward_normal,
+            PressureDirection::Fixed { dir } => dir.components(),
         };
         let traction = traction_direction.map(|component| spec.magnitude * component);
         let tris = collect_box_face_triangles(coords, tets, axis, at_max, extent, 1e-9);
@@ -6679,7 +6685,7 @@ mod tests {
                 ("force".to_string(), Value::Real(1000.0)),
                 (
                     "direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
                 ),
                 ("target".to_string(), Value::List(vec![geom_handle(face)])),
             ]
@@ -7054,7 +7060,7 @@ mod tests {
                 ("force".to_string(), Value::Real(1000.0)),
                 (
                     "direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
                 ),
                 ("target".to_string(), Value::List(handles)),
             ]
@@ -7128,7 +7134,10 @@ mod tests {
         let pressure_fields: PersistentMap<String, Value> = [
             ("magnitude".to_string(), Value::Real(1.0e6)),
             ("face".to_string(), named_face("x_max")),
-            ("direction".to_string(), Value::String("normal".to_string())),
+            (
+                "direction".to_string(),
+                crate::compute_targets::stdlib_inputs::test_support::normal_pressure_direction(),
+            ),
         ]
         .into_iter()
         .collect();
@@ -7144,7 +7153,7 @@ mod tests {
             ("force".to_string(), Value::Real(500.0)),
             (
                 "direction".to_string(),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ]
         .into_iter()
@@ -7184,14 +7193,16 @@ mod tests {
         crate::compute_targets::scalar(p, DimensionVector::PRESSURE)
     }
 
-    fn normal_direction() -> Value {
-        Value::String("normal".to_string())
-    }
-
     /// One PressureLoad of 1 MPa on `face`, inward normal.
     fn one_pressure_on(face: Value) -> Value {
-        use crate::compute_targets::stdlib_inputs::test_support::pressure_load;
-        Value::List(vec![pressure_load(pascals(1.0e6), face, normal_direction())])
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            normal_pressure_direction, pressure_load,
+        };
+        Value::List(vec![pressure_load(
+            pascals(1.0e6),
+            face,
+            normal_pressure_direction(),
+        )])
     }
 
     /// T7: a pressure face that is not one of the synthetic box's six faces
@@ -7251,6 +7262,37 @@ mod tests {
         );
     }
 
+    /// D9′: a `Fixed` pressure reaches the box assembler with its global
+    /// direction, not the face's normal.
+    #[test]
+    fn collect_loads_carries_a_fixed_direction_to_the_pressure_spec() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            fixed_pressure_direction, pressure_load,
+        };
+        let loads = Value::List(vec![pressure_load(
+            pascals(1.0e6),
+            named_face("x_max"),
+            fixed_pressure_direction(reify_test_support::values::direction_val(0.0, 0.0, -1.0)),
+        )]);
+        let extracted = decode_and_collect_loads(&loads, 0.0).expect("a Fixed pressure reads");
+        assert!(
+            extracted.diagnostics.is_empty(),
+            "{:?}",
+            extracted.diagnostics
+        );
+        assert_eq!(
+            extracted.pressures,
+            vec![PressureSpec {
+                magnitude: 1.0e6,
+                face: "x_max".to_string(),
+                direction: PressureDirection::Fixed {
+                    dir: reify_ir::UnitVec3::from_vector([0.0, 0.0, -1.0])
+                        .expect("a unit fixture direction"),
+                },
+            }]
+        );
+    }
+
     /// The heterogeneous-material Gravity advisory keys on a decoded Gravity
     /// load: with an AsPrintedZones material, a Gravity beside a PointLoad
     /// adds exactly one Warning the PointLoad alone does not carry. (The
@@ -7258,7 +7300,7 @@ mod tests {
     /// material has no scalar density, so the Gravity alone loads nothing.)
     #[test]
     fn as_printed_zones_gravity_advisory_fires_off_the_decoded_gravity() {
-        use crate::compute_targets::stdlib_inputs::test_support::{gravity_load, point_load};
+        use crate::compute_targets::stdlib_inputs::test_support::{down, gravity_load, point_load};
         let (l, w, h) = (0.8, 0.1, 0.1);
         let material = het_as_printed_field(
             [0.0, 0.0, 0.0],
@@ -7271,7 +7313,6 @@ mod tests {
             200e9,
             40e9,
         );
-        let down = || Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
         let warnings = |loads: Vec<Value>| {
             let value_inputs = [
                 material.clone(),
@@ -7331,7 +7372,7 @@ mod tests {
         value_inputs[4] = Value::List(vec![
             point_load(
                 crate::compute_targets::scalar(1000.0, DimensionVector::FORCE),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
             crate::compute_targets::structure(
                 "TractionLoad",
@@ -7553,27 +7594,11 @@ mod tests {
         );
     }
 
-    /// step-3 RED (task 4264): box_face_pressure_conserves_resultant.
-    ///
-    /// Build a unit-cube [0,1]^3 mesh with 8 corner nodes and the standard
-    /// 6-tet Freudenthal connectivity (same hex split as solve_cantilever_fea).
-    /// Verify:
-    ///   (a) collect_box_face_triangles for x_max returns triangles whose
-    ///       total area equals 1.0 (±1e-9).
-    ///   (b) assemble_box_face_pressures with magnitude=1.0 on x_max yields
-    ///       global resultant Σf = (-1, 0, 0) within abs 1e-9 (pressure is
-    ///       inward on x_max → -x; Σf = -p·A·x̂).
-    ///
-    /// Achievability basis: kernel apply_traction_load already proves
-    /// Σf = face_area·traction (neumann.rs conservation tests + Lamé test 4113);
-    /// a tiling of the face sums to total area exactly.
-    ///
-    /// RED: collect_box_face_triangles / assemble_box_face_pressures / box_face_plane
-    ///      do not exist yet.
-    #[test]
-    fn box_face_pressure_conserves_resultant() {
-        // Unit-cube mesh: 8 corner nodes of [0,1]^3.
-        let coords: Vec<[f64; 3]> = vec![
+    /// The unit cube [0,1]^3: its 8 corner nodes and the standard 6-tet
+    /// Freudenthal split (the single-hex case of solve_cantilever_fea,
+    /// c[0..7] = nodes 0..7 for hx=hy=hz=0).
+    fn unit_cube_mesh() -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
+        let coords = vec![
             [0.0, 0.0, 0.0], // 0
             [1.0, 0.0, 0.0], // 1
             [1.0, 1.0, 0.0], // 2
@@ -7583,9 +7608,7 @@ mod tests {
             [1.0, 1.0, 1.0], // 6
             [0.0, 1.0, 1.0], // 7
         ];
-        // Freudenthal 6-tet split — identical to the single-hex case in
-        // solve_cantilever_fea (c[0..7] = nodes 0..7 for hx=hy=hz=0).
-        let tets: Vec<[usize; 4]> = vec![
+        let tets = vec![
             [0, 1, 2, 6], // T0
             [0, 2, 3, 6], // T1
             [0, 5, 1, 6], // T2
@@ -7593,6 +7616,42 @@ mod tests {
             [0, 4, 5, 6], // T4
             [0, 7, 4, 6], // T5
         ];
+        (coords, tets)
+    }
+
+    /// The force vector one pressure of `magnitude` 1 on the unit cube's
+    /// x_max face assembles to, pushing along `direction`.
+    fn unit_cube_x_max_pressure(direction: PressureDirection) -> Vec<f64> {
+        let (coords, tets) = unit_cube_mesh();
+        let mut f = vec![0.0_f64; 3 * coords.len()];
+        let specs = [PressureSpec {
+            magnitude: 1.0,
+            face: "x_max".to_string(),
+            direction,
+        }];
+        assemble_box_face_pressures(&mut f, &coords, &tets, &specs, 1.0, 1.0, 1.0);
+        f
+    }
+
+    fn resultant(f: &[f64]) -> [f64; 3] {
+        f.chunks_exact(3).fold([0.0; 3], |sum, dof| {
+            [sum[0] + dof[0], sum[1] + dof[1], sum[2] + dof[2]]
+        })
+    }
+
+    /// On the unit cube's x_max face (task 4264):
+    ///   (a) collect_box_face_triangles returns triangles whose total area
+    ///       equals 1.0 (±1e-9).
+    ///   (b) assemble_box_face_pressures with magnitude=1.0 yields global
+    ///       resultant Σf = (-1, 0, 0) within abs 1e-9 (pressure is inward on
+    ///       x_max → -x; Σf = -p·A·x̂).
+    ///
+    /// Achievability basis: kernel apply_traction_load already proves
+    /// Σf = face_area·traction (neumann.rs conservation tests + Lamé test 4113);
+    /// a tiling of the face sums to total area exactly.
+    #[test]
+    fn box_face_pressure_conserves_resultant() {
+        let (coords, tets) = unit_cube_mesh();
 
         // (a) Collect triangles on the x_max face (axis=0, at_max=true, extent=1.0).
         let tris = collect_box_face_triangles(&coords, &tets, 0, true, 1.0, 1e-9);
@@ -7621,19 +7680,7 @@ mod tests {
         );
 
         // (b) Assemble pressure loads; check global resultant Σf = (-1, 0, 0).
-        let mut f = vec![0.0_f64; 3 * coords.len()];
-        let specs = [PressureSpec {
-            magnitude: 1.0,
-            face: "x_max".to_string(),
-            direction: PressureDirection::Normal,
-        }];
-        assemble_box_face_pressures(&mut f, &coords, &tets, &specs, 1.0, 1.0, 1.0);
-
-        let (sum_x, sum_y, sum_z) = f
-            .chunks_exact(3)
-            .fold((0.0_f64, 0.0_f64, 0.0_f64), |(sx, sy, sz), dof| {
-                (sx + dof[0], sy + dof[1], sz + dof[2])
-            });
+        let [sum_x, sum_y, sum_z] = resultant(&unit_cube_x_max_pressure(PressureDirection::Normal));
         assert!(
             (sum_x - (-1.0)).abs() < 1e-9,
             "Σfx should be -1.0 (inward on x_max), got {sum_x}"
@@ -7642,11 +7689,39 @@ mod tests {
         assert!(sum_z.abs() < 1e-9, "Σfz should be 0.0, got {sum_z}");
     }
 
+    /// D9′: `Fixed { dir }` applies traction `magnitude * dir` in global
+    /// coordinates, neither face-relative nor projected onto the face.
+    #[test]
+    fn box_face_fixed_pressure_applies_magnitude_along_dir() {
+        let fixed = |dir: [f64; 3]| PressureDirection::Fixed {
+            dir: reify_ir::UnitVec3::from_vector(dir).expect("a unit fixture direction"),
+        };
+        let bits = |f: &[f64]| f.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+
+        // (a) The inward normal is Normal, bit for bit.
+        assert_eq!(
+            bits(&unit_cube_x_max_pressure(fixed([-1.0, 0.0, 0.0]))),
+            bits(&unit_cube_x_max_pressure(PressureDirection::Normal)),
+        );
+
+        // (b) A dir orthogonal to the face shears it; (c) an outward dir pulls.
+        for (dir, expected) in [
+            ([0.0, 0.0, -1.0], [0.0, 0.0, -1.0]),
+            ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ] {
+            let sum = resultant(&unit_cube_x_max_pressure(fixed(dir)));
+            assert!(
+                (0..3).all(|i| (sum[i] - expected[i]).abs() < 1e-9),
+                "dir {dir:?}: Σf should be {expected:?}, got {sum:?}"
+            );
+        }
+    }
+
     /// step-5 RED (task 4264): solve_cantilever_fea_with_x_max_pressure_compresses_inward.
     ///
     /// Geometry: length=1.0 m, width=0.1 m, height=0.1 m, isotropic steel
     /// (E=200 GPa, ν=0.3). tip_force=0.0, pressures=[PressureSpec{magnitude:1e6,
-    /// face:"x_max", direction:"normal"}] — root face x=0 is auto-clamped.
+    /// face:"x_max", direction:Normal}] — root face x=0 is auto-clamped.
     ///
     /// Expected (sign-only, no tight magnitude band):
     /// - result.converged == true
@@ -8345,7 +8420,7 @@ mod tests {
         Value::List(vec![
             crate::compute_targets::stdlib_inputs::test_support::point_load(
                 Value::Real(force_n),
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ])
     }
@@ -8785,11 +8860,7 @@ mod tests {
                 ("force".to_string(), Value::Real(force)),
                 (
                     "direction".to_string(),
-                    Value::List(vec![
-                        Value::Real(dir[0]),
-                        Value::Real(dir[1]),
-                        Value::Real(dir[2]),
-                    ]),
+                    reify_test_support::values::direction_val(dir[0], dir[1], dir[2]),
                 ),
             ]
             .into_iter()
@@ -8802,36 +8873,29 @@ mod tests {
             }))
         }
 
+        // PRD direction-typing B9 row 1: a basis Direction normalises by
+        // exactly 1.0, so the summed force is bit-exact.
+        let bits = |v: [f64; 3]| v.map(f64::to_bits);
+
         // (a) explicit direction [0,-1,0] with force 1000 → [0,-1000,0]
         let loads_a = Value::List(vec![make_point_load_with_dir(1000.0, [0.0, -1.0, 0.0])]);
-        let ExtractedLoads {
-            tip_force: [fx, fy, fz],
-            ..
-        } = decode_and_collect_loads(&loads_a, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(a) expected fx≈0, got {fx}");
-        assert!(
-            (fy - (-1000.0)).abs() < 1e-9,
-            "(a) expected fy=-1000, got {fy}"
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_a, 0.0).unwrap();
+        assert_eq!(
+            bits(tip_force),
+            bits([0.0, -1000.0, 0.0]),
+            "(a) {tip_force:?}"
         );
-        assert!((fz).abs() < 1e-9, "(a) expected fz≈0, got {fz}");
 
         // (c) two orthogonal loads: [0,0,-1]*1000 + [0,-1,0]*500 → [0,-500,-1000]
         let loads_c = Value::List(vec![
             make_point_load_with_dir(1000.0, [0.0, 0.0, -1.0]),
             make_point_load_with_dir(500.0, [0.0, -1.0, 0.0]),
         ]);
-        let ExtractedLoads {
-            tip_force: [fx, fy, fz],
-            ..
-        } = decode_and_collect_loads(&loads_c, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(c) expected fx≈0, got {fx}");
-        assert!(
-            (fy - (-500.0)).abs() < 1e-9,
-            "(c) expected fy=-500, got {fy}"
-        );
-        assert!(
-            (fz - (-1000.0)).abs() < 1e-9,
-            "(c) expected fz=-1000, got {fz}"
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_c, 0.0).unwrap();
+        assert_eq!(
+            bits(tip_force),
+            bits([0.0, -500.0, -1000.0]),
+            "(c) {tip_force:?}"
         );
     }
 
@@ -8862,11 +8926,11 @@ mod tests {
                 ),
                 (
                     "direction".to_string(),
-                    Value::List(vec![
-                        Value::Real(direction[0]),
-                        Value::Real(direction[1]),
-                        Value::Real(direction[2]),
-                    ]),
+                    reify_test_support::values::direction_val(
+                        direction[0],
+                        direction[1],
+                        direction[2],
+                    ),
                 ),
             ]
             .into_iter()
@@ -8884,7 +8948,7 @@ mod tests {
                 ("force".to_string(), Value::Real(force)),
                 (
                     "direction".to_string(),
-                    Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
                 ),
             ]
             .into_iter()
@@ -9009,7 +9073,7 @@ mod tests {
             ),
             (
                 "direction".to_string(),
-                Value::List(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ]
         .into_iter()
@@ -11065,8 +11129,9 @@ mod tests {
 
     /// `anisotropic_material_from_value` must reject a `frame` field that is
     /// not the Frame datum — a legacy `MaterialFrame` StructureInstance
-    /// included — with a `WrongShape` at `AnisotropicMaterial.frame` carrying
-    /// `frame_basis`'s own `NotAFrame` reason naming the kind received.
+    /// included — with a `DatumRefused` at `AnisotropicMaterial.frame` carrying
+    /// `frame_basis`'s own `NotAFrame` error naming the kind received, and
+    /// rendered in that decoder's own wording after the path.
     #[test]
     fn anisotropic_material_from_value_rejects_a_frame_that_is_not_the_frame_datum() {
         let axis = |v: [f64; 3]| Value::Vector(v.map(Value::Real).to_vec());
@@ -11092,14 +11157,24 @@ mod tests {
             ]
             .into_iter()
             .collect();
+            let err = anisotropic_material_from_value(&anisotropic_material(fields))
+                .expect_err("a frame that is not the Frame datum must be refused");
             assert_eq!(
-                anisotropic_material_from_value(&anisotropic_material(fields)),
-                Err(InputDecodeError::wrong_shape(
+                err,
+                InputDecodeError::new(
                     "AnisotropicMaterial",
                     Some("frame"),
-                    "Frame",
-                    reify_ir::DecodeDirectionError::NotAFrame { got }.to_string(),
-                ))
+                    DecodeFailure::DatumRefused(reify_ir::DecodeDirectionError::NotAFrame { got }),
+                )
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("AnisotropicMaterial.frame: expected a Frame, got {got}")
+            );
+            crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error(
+                &err.into_failed("solve_elastic_static_trampoline"),
+                DiagnosticCode::ComputeInputMalformed,
+                "AnisotropicMaterial.frame",
             );
         }
     }
@@ -12061,6 +12136,45 @@ mod tests {
             DiagnosticCode::ComputeInputMalformed,
             "FixedSupport.target",
         );
+    }
+
+    /// Direction-typing ζ-b (#9641), the solve-level form of the retired −Z
+    /// default: a load whose `direction` is a raw vector, not a `Direction`,
+    /// fails the solve as one coded Error naming that field and ending in the
+    /// fix hint.
+    #[test]
+    fn elastic_fails_a_load_whose_direction_is_not_a_direction_naming_the_field() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, gravity_load, point_load,
+        };
+        let vector = || Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
+        let gravity = crate::compute_targets::scalar(9.80665, DimensionVector::ACCELERATION);
+        for (load, path) in [
+            (
+                point_load(Value::Real(1000.0), vector()),
+                "PointLoad.direction",
+            ),
+            (gravity_load(gravity, vector()), "Gravity.direction"),
+        ] {
+            let mut value_inputs = shell9_valid_inputs();
+            value_inputs[4] = Value::List(vec![load]);
+            let outcome = solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            let diagnostic =
+                assert_one_coded_error(&outcome, DiagnosticCode::ComputeInputMalformed, path);
+            assert!(
+                diagnostic
+                    .message
+                    .ends_with(reify_core::direction::DIRECTION_MIGRATION_HINT),
+                "{path}: the message ends in the fix hint: {:?}",
+                diagnostic.message
+            );
+        }
     }
 
     /// S15 γ T8 (task 8683): a support kind the solver does not know is

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use reify_core::{DiagnosticCode, Severity, ValueCellId};
 use reify_eval::{CancellationHandle, ComputeFn, ComputeOutcome, RealizationReadHandle};
 use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use reify_test_support::values::direction_val;
 use reify_test_support::{
     collect_errors, compile_source_with_stdlib, make_simple_engine, parse_and_compile_with_stdlib,
 };
@@ -610,110 +611,56 @@ structure def NonPsdFixture {
 
 // ── task 4245 — PointLoad.direction field ────────────────────────────────────
 
-/// task 4245 step-1 RED — `PointLoad.direction` field default and round-trip.
+/// task 4245 — `PointLoad.direction` field default and round-trip, typed
+/// `Direction` since direction-typing ζ-b (#9641).
 ///
 /// Compiles two `PointLoad` instances:
-///   (a) `direction` omitted — it must carry the default `vec3(0.0, 0.0, -1.0)`.
-///   (b) explicit override  — `direction: vec3(0.0, -1.0, 0.0)` must round-trip.
-///
-/// task 5905 retyped the param from `List<Real>` to `Vector3<Dimensionless>`
-/// (trajectory.ri's direction-field rule), so both values materialise as
-/// `Value::Vector`, not `Value::List` — the two are disjoint variants, and the
-/// disjointness is exactly what this test pins.
-///
-/// RED: the `direction` field does not exist yet in `fea_multi_case.ri`, so
-/// `field(..., "direction")` is `None` and the assertions fail.
+///   (a) `direction` omitted — it carries the default `dir(0.0, 0.0, -1.0)`,
+///       whose components are exactly `[0.0, 0.0, -1.0]`.
+///   (b) explicit override  — `direction: dir(0.0, -1.0, 0.0)` round-trips.
 #[test]
 fn point_load_direction_field_default_and_override() {
     const SOURCE: &str = r#"
 structure def DirectionFixture {
     let body = box(1m, 0.1m, 0.1m)
     let a = PointLoad(point: vertex(body, "tip"))
-    // `direction` is the LAST param (ctors bind positionally), so an explicit
-    // override must also supply point/force in declaration order.
-    let b = PointLoad(point: vertex(body, "tip"), force: 0.0N, direction: vec3(0.0, -1.0, 0.0))
+    let b = PointLoad(point: vertex(body, "tip"), force: 0.0N, direction: dir(0.0, -1.0, 0.0))
 }
 "#;
 
     let compiled = parse_and_compile_with_stdlib(SOURCE);
     let mut engine = make_simple_engine();
     let result = engine.eval(&compiled);
-
-    // ── (a) default: direction = vec3(0.0, 0.0, -1.0) ────────────────────────
-    let a = result
+    let direction_of = |cell: &str| match result
         .values
-        .get(&ValueCellId::new("DirectionFixture", "a"))
-        .unwrap_or_else(|| panic!("DirectionFixture.a cell missing from eval result"));
-    match a {
-        Value::StructureInstance(data) => match field(&data.fields, "direction") {
-            Some(Value::Vector(items)) => {
-                assert_eq!(
-                    items.len(),
-                    3,
-                    "defaulted PointLoad.direction must have 3 elements; got {:?}",
-                    items
-                );
-                assert_eq!(
-                    items[0],
-                    Value::Real(0.0),
-                    "defaulted PointLoad.direction[0] must be 0.0 (default -Z)"
-                );
-                assert_eq!(
-                    items[1],
-                    Value::Real(0.0),
-                    "defaulted PointLoad.direction[1] must be 0.0 (default -Z)"
-                );
-                assert_eq!(
-                    items[2],
-                    Value::Real(-1.0),
-                    "defaulted PointLoad.direction[2] must be -1.0 (default -Z)"
-                );
-            }
-            other => panic!(
-                "expected Value::Vector for the defaulted PointLoad.direction, got {:?}",
-                other
-            ),
-        },
-        other => panic!("expected Value::StructureInstance for DirectionFixture.a, got {other:?}"),
-    }
+        .get(&ValueCellId::new("DirectionFixture", cell))
+    {
+        Some(Value::StructureInstance(data)) => field(&data.fields, "direction").cloned(),
+        other => panic!("expected a StructureInstance for DirectionFixture.{cell}, got {other:?}"),
+    };
 
-    // ── (b) override: direction = vec3(0.0, -1.0, 0.0) ───────────────────────
-    let b = result
-        .values
-        .get(&ValueCellId::new("DirectionFixture", "b"))
-        .unwrap_or_else(|| panic!("DirectionFixture.b cell missing from eval result"));
-    match b {
-        Value::StructureInstance(data) => match field(&data.fields, "direction") {
-            Some(Value::Vector(items)) => {
-                assert_eq!(
-                    items.len(),
-                    3,
-                    "PointLoad(direction:vec3(0,-1,0)).direction must have 3 elements; got {:?}",
-                    items
-                );
-                assert_eq!(
-                    items[0],
-                    Value::Real(0.0),
-                    "PointLoad(direction:vec3(0,-1,0)).direction[0] must be 0.0"
-                );
-                assert_eq!(
-                    items[1],
-                    Value::Real(-1.0),
-                    "PointLoad(direction:vec3(0,-1,0)).direction[1] must be -1.0"
-                );
-                assert_eq!(
-                    items[2],
-                    Value::Real(0.0),
-                    "PointLoad(direction:vec3(0,-1,0)).direction[2] must be 0.0"
-                );
-            }
-            other => panic!(
-                "expected Value::Vector for PointLoad(direction:vec3(0,-1,0)).direction, got {:?}",
-                other
-            ),
-        },
-        other => panic!("expected Value::StructureInstance for DirectionFixture.b, got {other:?}"),
-    }
+    // ── (a) default: direction = dir(0.0, 0.0, -1.0) ─────────────────────────
+    let a = direction_of("a");
+    assert_eq!(
+        a,
+        Some(direction_val(0.0, 0.0, -1.0)),
+        "the defaulted PointLoad.direction must be dir(0, 0, -1)"
+    );
+    let Some(Value::Direction(unit)) = a else {
+        unreachable!("checked equal to a Direction above");
+    };
+    assert_eq!(
+        unit.components().map(f64::to_bits),
+        [0.0, 0.0, -1.0].map(f64::to_bits),
+        "the default −Z is exact: {unit:?}"
+    );
+
+    // ── (b) override: direction = dir(0.0, -1.0, 0.0) ────────────────────────
+    assert_eq!(
+        direction_of("b"),
+        Some(direction_val(0.0, -1.0, 0.0)),
+        "PointLoad(direction: dir(0, -1, 0)).direction must round-trip"
+    );
 }
 
 /// Scenario: PSD inertia tensor → `Value::StructureInstance` + no PSD diagnostic.

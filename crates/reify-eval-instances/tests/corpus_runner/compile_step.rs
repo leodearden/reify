@@ -1,30 +1,60 @@
 //! Step 1 of how an entry is checked (docs/prds/instances-on-the-core.md
 //! section 5.8): its entry file is compiled by the second output, and the
-//! outcome is compared with the entry's compile rows.
+//! outcome is compared with the entry's compile rows. Each text an edit
+//! leaves is compiled and compared with the rows after that edit alike.
 
 use reify_core::{Diagnostic, DiagnosticCode, Severity};
-use reify_eval_source::compile_entry;
+use reify_eval_source::{SourceOutput, compile_entry};
 
 use crate::corpus_tree::{self, LoadedEntry, Problem, SourceFile};
 use crate::expectation::Form;
 use crate::ready::ready_entries;
 use crate::seeded::seeded;
 
-/// Every way `entry`'s compile outcome differs from what its compile rows
-/// expect, each naming the entry. The rows that decide are those about the
-/// source as written (no `after_edit`): each `compile_error` row needs an
-/// error of its code (any error, for a row with no code), and an entry with
-/// no `compile_error` row needs no error at all.
+/// Every way the compile outcome of `entry`'s source as written differs
+/// from what its compile rows expect, each naming the entry.
 pub fn compile_problems(entry: &LoadedEntry) -> Vec<Problem> {
-    let problem = |what: String| Problem::new(&entry.id, what);
     let Some(file) = entry_file(entry) else {
-        return vec![problem("has no one entry file to compile".to_string())];
+        return vec![no_entry_file(entry)];
     };
+    match compiled(entry, file, &file.text) {
+        Ok(output) => compile_problems_at(entry, &output.diagnostics, None),
+        Err(refused) => vec![refused],
+    }
+}
+
+/// `text`, `entry`'s entry `file` at one step, compiled by the second
+/// output; or the problem naming its refusal.
+pub fn compiled(
+    entry: &LoadedEntry,
+    file: &SourceFile,
+    text: &str,
+) -> Result<SourceOutput, Problem> {
+    compile_entry(&entry.sources.import_root.join(&file.name), text).map_err(|refusal| {
+        Problem::new(
+            &entry.id,
+            format!("the second output refused {}: {refusal:?}", file.name),
+        )
+    })
+}
+
+/// Every way `diagnostics`, which `entry`'s entry file reported after
+/// `after_edit` (as written, where it is none), differ from what the
+/// compile rows of that step expect, each naming the entry: each
+/// `compile_error` row needs an error of its code (any error, for a row
+/// with no code), and a step with no `compile_error` row needs no error at
+/// all.
+pub fn compile_problems_at(
+    entry: &LoadedEntry,
+    diagnostics: &[Diagnostic],
+    after_edit: Option<u32>,
+) -> Vec<Problem> {
+    let problem = |what: String| Problem::new(&entry.id, what);
     let rows: Vec<&Form> = entry
         .record
         .expect
         .iter()
-        .filter(|row| row.after_edit.is_none())
+        .filter(|row| row.after_edit == after_edit)
         .map(|row| &row.form)
         .collect();
     let expected_codes: Vec<Option<DiagnosticCode>> = rows
@@ -36,21 +66,11 @@ pub fn compile_problems(entry: &LoadedEntry) -> Vec<Problem> {
         .collect();
     if !expected_codes.is_empty() && rows.iter().any(|form| matches!(form, Form::Compile)) {
         return vec![problem(
-            "expects both acceptance and a compile error of the source as written".to_string(),
+            "expects both acceptance and a compile error of one source".to_string(),
         )];
     }
 
-    let output = match compile_entry(&entry.sources.import_root.join(&file.name), &file.text) {
-        Ok(output) => output,
-        Err(refusal) => {
-            return vec![problem(format!(
-                "the second output refused {}: {refusal:?}",
-                file.name
-            ))];
-        }
-    };
-    let errors: Vec<&Diagnostic> = output
-        .diagnostics
+    let errors: Vec<&Diagnostic> = diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.severity == Severity::Error)
         .collect();
@@ -83,6 +103,11 @@ pub fn compile_problems(entry: &LoadedEntry) -> Vec<Problem> {
             ))
         })
         .collect()
+}
+
+/// The problem of an entry with no one file to compile.
+pub fn no_entry_file(entry: &LoadedEntry) -> Problem {
+    Problem::new(&entry.id, "has no one entry file to compile")
 }
 
 /// The file an entry is compiled from: its `entry_file`, or its one file.

@@ -20,7 +20,7 @@ structure SupportPolicyModalUnknownFace {
         n_modes: 3,
         boundary_conditions: [typo_mount],
         damping: NoDamping(),
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P1
     )
     let modes = modal_analysis(mi.material, 20mm, 10mm, 10mm, opts)

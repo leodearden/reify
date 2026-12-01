@@ -208,23 +208,27 @@ of `docs/prds/v0_6/check-diagnostic-truthfulness.md`.
     crates/reify-compiler/tests/harness_type_checking/builtin_arg_signature_tests.rs::mirror_vector_normal_is_rejected_with_the_dir_hint
     rotate_around's axis is the same Direction slot kind, not separately pinned
   and at check for linear_pattern's direction (direction-typing ι-c) — PINNED by
-    crates/reify-compiler/tests/harness_type_checking/builtin_arg_signature_tests.rs::linear_pattern_vector_direction_is_rejected_with_the_dir_hint -->
+    crates/reify-compiler/tests/harness_type_checking/builtin_arg_signature_tests.rs::linear_pattern_vector_direction_is_rejected_with_the_dir_hint
+  a dimensioned dir() component, dir(1mm, 0, 0), is rejected at eval — PINNED by
+    crates/reify-cli/tests/harness_cli/cli_eval_dir_builtin.rs::eval_dimensioned_dir_exits_nonzero_with_a_dimension_error -->
 
-**What legitimately stays bare.** Not every geometry argument is a length. Unit-vector and
-axis-direction components, repeat counts, NURBS weights, knot values, polynomial degrees, `scale`
-factors and indices are dimensionless by construction, and putting a unit on one of them says
-something the author does not mean.
+**What legitimately stays bare.** Not every geometry argument is a length. Repeat counts, NURBS
+weights, knot values, polynomial degrees, `scale` factors and indices are dimensionless by
+construction, and putting a unit on one of them says something the author does not mean.
 
 That half is an **authoring rule you uphold, not one the compiler enforces** — the gate runs in one
 direction only. Measured 2026-08-30: `scale(g, 2mm)` is accepted. So a unit in a dimensionless
 slot will not be reported; write these bare because it is what you mean, not because you will be
 told.
-A `Direction`-typed argument is the exception: the four directional selectors, `angle`'s operands,
-`rotate`'s and `rotate_around`'s axis, `mirror`'s, `half_space`'s and `arc`'s normal,
-`offset_curve`'s and `linear_pattern`'s direction, `linear_pattern_2d`'s two directions and the
-direction of `revolve`, `revolve_full`,
+
+A direction is not in that half. It is a typed `Direction`, written `dir(x, y, z)` with bare
+components, and both directions of the rule are enforced for it. The four directional selectors,
+`angle`'s operands, `rotate`'s and `rotate_around`'s axis, `mirror`'s, `half_space`'s and `arc`'s
+normal, `offset_curve`'s and `linear_pattern`'s direction, `linear_pattern_2d`'s two directions and
+the direction of `revolve`, `revolve_full`,
 `extrude_infinite` and `extrude_infinite_symmetric` take a typed operand, so a `vec3(…)` there, dimensioned or not, is rejected (at check for all but
-`offset_curve`, at eval for `offset_curve`); write `dir(x, y, z)`.
+`offset_curve`, at eval for `offset_curve`); write `dir(x, y, z)`. And a dimensioned component,
+`dir(1mm, 0, 0)`, is rejected at eval as `DimensionedArgRejected`.
 
 <!-- LENGTH-ARGS-XREF -->
 **Which argument of which constructor is length-semantic** is catalogued per position in the

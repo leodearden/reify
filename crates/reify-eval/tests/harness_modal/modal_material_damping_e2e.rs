@@ -112,7 +112,7 @@ structure def MaterialDampingProbe {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r_none = modal_analysis(mi.material, length, width, height, o_none)
@@ -129,7 +129,7 @@ structure def MaterialDampingProbe {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r_rayl = modal_analysis(mi.material, length, width, height, o_rayl)
@@ -146,7 +146,7 @@ structure def MaterialDampingProbe {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r_mat = modal_analysis(mi.material, length, width, height, o_mat)
@@ -163,7 +163,7 @@ structure def MaterialDampingProbe {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r_both = modal_analysis(mi.material, length, width, height, o_both)
@@ -545,7 +545,7 @@ structure def NotDampedProbe {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r = modal_analysis(mi.material, length, width, height, opts)
@@ -574,7 +574,7 @@ structure def DampedProbe {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r = modal_analysis(mi.material, length, width, height, opts)

@@ -58,6 +58,8 @@ mod kinematic_stdlib_compile;
 mod mechanism_nondriving_joint_compile;
 #[path = "harness_mechanics/modal_analysis_stdlib_compile.rs"]
 mod modal_analysis_stdlib_compile;
+#[path = "harness_mechanics/modal_direction_conformance.rs"]
+mod modal_direction_conformance;
 #[path = "harness_mechanics/modal_mechanism_compile.rs"]
 mod modal_mechanism_compile;
 #[path = "harness_mechanics/modal_options_validation_tests.rs"]

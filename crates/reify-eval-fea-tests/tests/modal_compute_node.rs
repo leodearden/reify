@@ -114,7 +114,7 @@ fn modal_value_inputs(n_modes: i64) -> Vec<Value> {
             ),
             (
                 "reference_direction",
-                Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]),
+                reify_test_support::values::direction_val(0.0, 0.0, 1.0),
             ),
         ],
     );

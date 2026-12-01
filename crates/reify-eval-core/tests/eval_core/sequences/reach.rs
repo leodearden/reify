@@ -117,6 +117,15 @@ shapes! {
     /// the snapshot edited from depends on a substituted place in the
     /// later trials.
     RestedOnMemberCameToDepend,
+    /// An edit after which a solve with the same reads before its view
+    /// answers otherwise, though the only members of what its trials
+    /// rested on in the snapshot edited from whose contents changed are
+    /// inputs read by no path that answered, only by calls a trial dropped:
+    /// calls whose child a trial read with no read of the call itself, so
+    /// the core drops each as it declares the child (contract 10). No
+    /// member came to depend. A stored solve whose record held no dropped
+    /// call's reads would be found after the edit, answering wrongly.
+    RestedOnDroppedCallChangedAnswer,
     /// A solve answered with no Solve body started since a request was
     /// first opened on its snapshot: found in the store.
     SolveFoundInStore,

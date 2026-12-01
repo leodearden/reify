@@ -1772,8 +1772,15 @@ fn op_args(op: &reify_compiler::CompiledGeometryOp) -> &[(String, reify_ir::Comp
 }
 
 /// Whether `value` survived into one of the op's top-level literal arguments.
+/// A curated edge or face selection slot holds its argument inside the
+/// compiler's `ResolveSelector` coercion node, which evaluates a non-selector
+/// to itself, so the literal there counts as top-level too.
 fn op_carries_literal(op: &reify_compiler::CompiledGeometryOp, value: f64) -> bool {
     op_args(op).iter().any(|(_, expr)| {
+        let expr = match &expr.kind {
+            reify_ir::CompiledExprKind::ResolveSelector { selector } => selector.as_ref(),
+            _ => expr,
+        };
         matches!(&expr.kind, reify_ir::CompiledExprKind::Literal(v)
             if v.as_f64().is_some_and(|f| (f - value).abs() < 1e-9))
     })

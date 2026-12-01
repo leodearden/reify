@@ -1,0 +1,9 @@
+tests = "an `auto` written as a constructor's argument in a `let` in a sub's braces is a compile error that says to write it in the parent and pass it."
+rule = "PRD section 5.7, table \"What a sub's braces may hold\" (row \"an `auto` as a constructor argument inside any of these\"); decision D13 item 21."
+provenance = "PRD section 12.5: a rejection with no catalogue entry, added by λ (#10653)."
+needs = ["compile-error", "braces"]
+answer_basis = "stated: PRD section 5.7 and D13 item 21. The `auto` is in `Asm`'s text and the `let` would be `Asm.p`'s, so it has no single owner, as in `braces-typed-let-auto-rejected`."
+
+[[expect]]
+compile_error = "`auto` in a `let` in the braces of `p`; write it in `Asm` and pass it"
+code = "AutoInSubBraces"

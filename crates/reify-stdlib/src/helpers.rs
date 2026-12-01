@@ -212,9 +212,8 @@ pub(crate) fn vec3_cells(v: &Value) -> Option<&[Value]> {
 ///   migration lands.
 /// - `Value::Map` — the canonical opaque-selector shape used by the existing
 ///   stub fixtures (e.g. a Map with `kind: "face_stub"`).
-/// - `Value::String` — the pre-migration named-selector sentinel form, analogous
-///   to `PressureLoad`'s `"normal"` direction sentinel. Kept for transition
-///   safety.
+/// - `Value::String` — the pre-migration named-selector sentinel form. Kept
+///   for transition safety.
 ///
 /// Every other variant is rejected, including numeric primitives
 /// (`Real`/`Int`/`Bool`/`Undef`) and dimensioned containers

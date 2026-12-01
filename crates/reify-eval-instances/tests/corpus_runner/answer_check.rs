@@ -2,11 +2,19 @@
 //! (docs/prds/instances-on-the-core.md section 5.8, step 3). A form whose
 //! answer no kind gives yet is a mismatch, never a skip. A value row is
 //! compared in SI by the value matcher; `no-kind-supplied` is met by either
-//! of this crate's failures under that code.
+//! of this crate's failures under that code. A verdict row is met by the
+//! verdict's state, `undetermined` by either class; a `presence =
+//! "undetermined"` row by a member whose presence is undetermined, of
+//! either class; an `undetermined_because` row by an undetermined verdict
+//! of that class, or by a member whose presence is undetermined of that
+//! class; a summary row by a summary whose three counts, summed over its
+//! groups, are the row's.
 
-use reify_eval_instances::{AnswerFailure, HostAnswer, InstanceFailure};
+use reify_eval_instances::{
+    AnswerFailure, Class, HostAnswer, InstanceFailure, Totals, VerdictAnswer,
+};
 
-use crate::expectation::{FailureCode, Form, Presence};
+use crate::expectation::{FailureCode, Form, Presence, UndeterminedClass, Verdict};
 use crate::value_match::value_mismatch;
 
 /// How `answer` misses `form`, as text; none where it meets it. An `open`
@@ -21,10 +29,30 @@ pub fn mismatch(form: &Form, answer: &HostAnswer) -> Option<String> {
             HostAnswer::Value(answered) => return value_mismatch(expected, answered),
             _ => false,
         },
-        Form::Verdict(_)
-        | Form::Summary(_)
-        | Form::UndeterminedBecause(_)
-        | Form::Presence(Presence::Undetermined) => false,
+        Form::Verdict(expected) => match answer {
+            HostAnswer::Verdict(answered) => verdict_met(*expected, *answered),
+            _ => false,
+        },
+        Form::UndeterminedBecause(class) => {
+            let class = host_class(*class);
+            *answer == HostAnswer::Verdict(VerdictAnswer::Undetermined(class))
+                || *answer == HostAnswer::Failed(AnswerFailure::PresenceUndetermined(class))
+        }
+        Form::Summary(expected) => match answer {
+            HostAnswer::Summary(answered) => {
+                answered.totals()
+                    == Totals {
+                        violated: expected.violated,
+                        undetermined: expected.undetermined,
+                        failed: expected.failed,
+                    }
+            }
+            _ => false,
+        },
+        Form::Presence(Presence::Undetermined) => matches!(
+            answer,
+            HostAnswer::Failed(AnswerFailure::PresenceUndetermined(_))
+        ),
         Form::SameAs(_) | Form::Roots(_) | Form::Compile | Form::CompileError { .. } => {
             return Some(format!(
                 "a {form:?} row is not one answer's to meet: the runner compares it elsewhere"
@@ -49,5 +77,20 @@ fn failure_met(code: FailureCode, answer: &HostAnswer) -> bool {
         FailureCode::Blocked => matches!(failure, AnswerFailure::Blocked),
         FailureCode::Limit => matches!(failure, AnswerFailure::Limit),
         FailureCode::AmbiguousDeclaration | FailureCode::TypeArgumentUnresolved => false,
+    }
+}
+
+fn verdict_met(expected: Verdict, answered: VerdictAnswer) -> bool {
+    match expected {
+        Verdict::Satisfied => answered == VerdictAnswer::Satisfied,
+        Verdict::Violated => answered == VerdictAnswer::Violated,
+        Verdict::Undetermined => matches!(answered, VerdictAnswer::Undetermined(_)),
+    }
+}
+
+fn host_class(class: UndeterminedClass) -> Class {
+    match class {
+        UndeterminedClass::Partial => Class::Partial,
+        UndeterminedClass::Other => Class::Other,
     }
 }

@@ -120,7 +120,7 @@ fn make_point_load_list(force_n: f64) -> Value {
         ("force".to_string(), Value::Real(force_n)),
         (
             "direction".to_string(),
-            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+            reify_test_support::values::direction_val(0.0, 0.0, -1.0),
         ),
     ]
     .into_iter()

@@ -3,12 +3,13 @@
 //! the existing name binding (`reify_compiler::name_env`).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use reify_ast::{Declaration, ParsedModule, TraitDecl};
 use reify_compiler::name_env::{self, Origin, Tier};
 use reify_compiler::{
     CompiledModule, CompiledTrait, EntityKind, PreludeContext, TopologyTemplate, TraitContracts,
-    UnitEntry, UnitRegistry, module_trait_contracts, seed_prelude_units,
+    UnitEntry, UnitRegistry, WrittenTypes, module_trait_contracts, seed_prelude_units,
 };
 use reify_core::{DefinitionName, ModuleName, ModulePath, PathName};
 use reify_ir::{CompiledFunction, EnumDef};
@@ -40,6 +41,10 @@ pub(crate) struct ModuleContext<'m> {
     /// What the trait contracts in the module's scope give its expressions,
     /// as the existing compile gives them to its entities.
     trait_contracts: TraitContracts,
+    /// The prelude the existing compile compiled the module against.
+    compiled_against: Vec<&'m CompiledModule>,
+    /// How a type written in the module resolves, built when first asked.
+    written_types: OnceLock<WrittenTypes>,
 }
 
 impl<'m> ModuleContext<'m> {
@@ -127,6 +132,8 @@ impl<'m> ModuleContext<'m> {
             functions,
             units,
             trait_contracts,
+            compiled_against: compiled_against.to_vec(),
+            written_types: OnceLock::new(),
         }
     }
 
@@ -158,6 +165,14 @@ impl<'m> ModuleContext<'m> {
     /// The trait contracts in the module's scope.
     pub(crate) fn trait_contracts(&self) -> &TraitContracts {
         &self.trait_contracts
+    }
+
+    /// How a type written in the module resolves, as the existing compile
+    /// resolves a `let`'s annotation there.
+    pub(crate) fn written_types(&self) -> &WrittenTypes {
+        self.written_types.get_or_init(|| {
+            WrittenTypes::of_module(self.parsed, &PreludeContext::new(&self.compiled_against))
+        })
     }
 
     /// The module's name; `None` for the entry file.

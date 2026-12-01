@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use crate::content::Content;
+use crate::dependence::Dependence;
 use crate::failure::Failure;
 use crate::index::{Entry, Index, Indexes, NodeKey, StateId};
 use crate::input::InputKey;
@@ -191,5 +192,21 @@ pub(crate) fn answered(
     if let Some(recording) = of(key.state, indexes, tasks) {
         let depended = entry.dependence.is_own(indexes.of(key.state).level());
         recording.answered(key, depended, paths.depth(key.path), about_paths);
+    }
+}
+
+/// Notes that the node at `key` left the nodes in progress without
+/// answering, with the `dependence` of what it read so far: it depended
+/// where that is on its view's own substitution.
+pub(crate) fn dropped(
+    key: NodeKey,
+    dependence: Dependence,
+    indexes: &Indexes,
+    paths: &PathTable,
+    tasks: &mut BTreeMap<NodeKey, Task>,
+) {
+    if let Some(recording) = of(key.state, indexes, tasks) {
+        let depended = dependence.is_own(indexes.of(key.state).level());
+        recording.dropped(key, depended, paths.depth(key.path));
     }
 }

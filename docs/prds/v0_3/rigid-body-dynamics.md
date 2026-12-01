@@ -138,6 +138,8 @@ structure def MassProperties {
 }
 ```
 
+> **Companion note (2026-12).** The block above is kept as authored. `origin : Frame3` was deleted by direction-typing D6 (`docs/prds/v0_6/direction-typing.md`), and the stdlib `Frame3` struct no longer exists. `com` and `inertia` are expressed in the body's own frame by convention, which is documented on the `MassProperties` struct in `crates/reify-compiler/stdlib/dynamics.ri`.
+
 `Tensor3x3` is the standard symmetric 3×3 inertia tensor; six independent
 components stored as a `[[Real;3];3]` Matrix at value level.
 

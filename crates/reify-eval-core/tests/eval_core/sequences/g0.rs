@@ -3,7 +3,8 @@
 //! collections, shapes and measures on the toy kernel, and calls whose
 //! runs declare children, on a branch and in a loop, and solves whose
 //! trials read through a view, with the solved parts reading them, found
-//! again in the store after an edit by what their trials rested on, and
+//! again in the store after an edit by what their trials rested on, what a
+//! call dropped as it declared a child a trial read had read included, and
 //! the solves of two sibling instances over one members source, declared
 //! otherwise, demanded one after the other in requests of their own, and
 //! solves met inside another solve's trials, which follow them or are

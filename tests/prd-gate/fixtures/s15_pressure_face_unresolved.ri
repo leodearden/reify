@@ -25,7 +25,7 @@ structure S15PressureFaceUnresolved {
     param width  : Length = 100mm
     param height : Length = 100mm
     let material = Steel_AISI_1045()
-    let pressure = PressureLoad(magnitude: 1.0e6Pa, face: face(body, "nonexistent"), direction: "normal")
+    let pressure = PressureLoad(magnitude: 1.0e6Pa, face: face(body, "nonexistent"), direction: PressureDirection.Normal)
     let mount = FixedSupport(target: face(body, "root"))
     let result = solve_elastic_static(
         material, length, width, height, [pressure], [mount], ElasticOptions()

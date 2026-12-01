@@ -314,11 +314,8 @@ mod tests {
     }
 
     fn point_load_list(force: Value) -> Value {
-        use crate::compute_targets::stdlib_inputs::test_support::point_load;
-        Value::List(vec![point_load(
-            force,
-            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
-        )])
+        use crate::compute_targets::stdlib_inputs::test_support::{down, point_load};
+        Value::List(vec![point_load(force, down())])
     }
 
     /// A one-`FixedSupport(target: face(body, "root"))` supports list.

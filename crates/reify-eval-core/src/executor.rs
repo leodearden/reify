@@ -644,9 +644,13 @@ impl Executor {
 
     /// Takes the node at `key` out of the nodes in progress: the lookup or
     /// body there with the read it waits on, the path waiting on its
-    /// parent, or the node deferring; and ends every wait of its own.
-    /// Returns the body, for the caller to discard or abandon.
+    /// parent, or the node deferring; and ends every wait of its own. What
+    /// it read under a view is noted in its opener's record as a drop
+    /// (contract 6). Returns the body, for the caller to discard or
+    /// abandon.
     fn withdraw(&mut self, key: NodeKey) -> Option<Task> {
+        let dependence = self.dependence_so_far(key);
+        recorder::dropped(key, dependence, &self.indexes, &self.paths, &mut self.tasks);
         self.resolving.remove(&key);
         self.deferring.remove(&key);
         self.waits.forget(key);

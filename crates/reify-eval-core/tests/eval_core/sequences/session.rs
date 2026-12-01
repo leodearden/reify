@@ -685,9 +685,13 @@ impl Session {
         if earlier != later || self.reference(from).trials(solve).is_empty() {
             return;
         }
-        let earlier = RestedOn::of(self.reference(from), solve);
+        let Some(earlier) = RestedOn::of(self.reference(from), solve) else {
+            return;
+        };
         let reference = self.reference(snapshot);
-        let later = RestedOn::of(reference, solve);
+        let Some(later) = RestedOn::of(reference, solve) else {
+            return;
+        };
         let shapes = edit_shapes(&earlier, &later, |member| match member {
             Member::Node(path) => reference.answer(path).ok().map(|answer| answer.outcome),
             Member::Input(key) => Some(reference.input(key)),

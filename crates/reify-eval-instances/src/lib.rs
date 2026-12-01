@@ -2,25 +2,39 @@
 //! are built under: docs/prds/instances-on-the-core.md section 5.1.
 
 mod adapter;
+mod arguments_verdict;
+mod cause;
 mod cell;
 mod cell_result;
+mod constraint;
 mod content;
 mod core_seam;
 mod declarations;
 mod definition_table;
 mod failure;
+mod guards;
 mod host;
 mod instance;
 mod kind_ids;
 mod member_kinds;
 mod member_table;
+mod presence;
 mod step_map;
+mod summary;
+mod summary_result;
+mod table_site;
 #[cfg(test)]
 mod test_support;
 mod unit_key;
 mod unsupplied;
+mod verdict;
 mod written_arguments;
+mod written_braces;
 
+pub use cause::Class;
 pub use failure::{InstanceFailure, Unbuilt};
-pub use host::{AnswerFailure, BodyRuns, DemandError, Host, HostAnswer, Loaded, Settings};
+pub use host::{
+    AnswerFailure, BodyRuns, DemandError, GroupCounts, Host, HostAnswer, Loaded, Settings,
+    SummaryAnswer, Totals, VerdictAnswer,
+};
 pub use member_kinds::MemberKinds;

@@ -3,9 +3,10 @@
 //! so it is part of what every result below a root is stored under.
 //!
 //! `built()` holds the rows this crate builds: `sub`, to the instance kind,
-//! so one kind makes every instance, a root or a sub; and `cell`, to the
-//! cell kind. Every other row is empty, the geometry and `solves` rows
-//! included, and a member whose row is empty answers `no-kind-supplied`.
+//! so one kind makes every instance, a root or a sub; `cell`, to the cell
+//! kind; and `constraint`, to the constraint kind. Every other row is
+//! empty, the geometry and `solves` rows included, and a member whose row
+//! is empty answers `no-kind-supplied`.
 
 use reify_eval_core::{Hash128, KindId};
 use reify_eval_source::MemberKind;
@@ -26,6 +27,7 @@ impl MemberKinds {
             rows: vec![
                 (MemberKind::Sub, kind_ids::INSTANCE),
                 (MemberKind::Cell, kind_ids::CELL),
+                (MemberKind::Constraint, kind_ids::CONSTRAINT),
             ],
         }
     }

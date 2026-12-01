@@ -1,0 +1,11 @@
+enum Kind { A, B }
+structure def Plate { param t : Length = 3mm }
+structure def Asm {
+    param kind : Kind = Kind.A
+    sub p : Plate {
+        match kind {
+            A => sub x : Plate,
+            B => sub y : Plate
+        }
+    }
+}
