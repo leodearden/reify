@@ -275,11 +275,11 @@ fn point3<Q: Dimension>(x: Scalar<Q>, y: Scalar<Q>, z: Scalar<Q>) -> Point3<Q>
 fn vec2<Q: Dimension>(x: Scalar<Q>, y: Scalar<Q>) -> Vector2<Q>
 fn vec3<Q: Dimension>(x: Scalar<Q>, y: Scalar<Q>, z: Scalar<Q>) -> Vector3<Q>
 
-fn orient_axis_angle(axis: Vector3<Dimensionless>, angle: Angle) -> Orientation<3>
+fn orient_axis_angle(axis: Direction, angle: Angle) -> Orientation<3>
 fn orient_quaternion(w: Real, x: Real, y: Real, z: Real) -> Orientation<3>
 fn orient_euler(convention: EulerConvention, a: Angle, b: Angle, c: Angle) -> Orientation<3>
-fn orient_basis(x_axis: Vector3<Dimensionless>, y_axis: Vector3<Dimensionless>, z_axis: Vector3<Dimensionless>) -> Orientation<3>
-fn orient_look_at(forward: Vector3<Dimensionless>, up: Vector3<Dimensionless>) -> Orientation<3>
+fn orient_basis(x_axis: Direction, y_axis: Direction, z_axis: Direction) -> Orientation<3>
+fn orient_look_at(forward: Direction, up: Direction) -> Orientation<3>
 let orient_identity : Orientation<3>
 
 fn frame3(origin: Point3<Length>, basis: Orientation<3>) -> Frame<3>
@@ -322,7 +322,7 @@ fn orient_inverse(q: Orientation<3>) -> Orientation<3>
 fn orient_log(q: Orientation<3>) -> Vector3<Angle>                   // axis * angle (rotation vector)
 fn orient_exp(rot_vec: Vector3<Angle>) -> Orientation<3>             // inverse of orient_log
 fn orient_slerp(a: Orientation<3>, b: Orientation<3>, t: Real) -> Orientation<3>
-fn orient_to_axis_angle(q: Orientation<3>) -> Map { axis: Vector3<Dimensionless>, angle: Angle }
+fn orient_to_axis_angle(q: Orientation<3>) -> Map { axis: Direction, angle: Angle }
 fn orient_to_euler(q: Orientation<3>, convention: EulerConvention) -> List<Angle>  // 3 elements
 
 // SE(3) — rigid-body transforms on Transform<3>
@@ -494,8 +494,8 @@ joint's local frame. Giving those columns their own structure, and correcting
 
 **Note on the signatures below:** these describe the target `std.geometry` stdlib
 API — the structured/typed argument forms designers should expect. The
-compiler's current lowering for a few of these constructors (`half_space`,
-`extrude_infinite`, `polygon`, `line_segment`, `arc`, `interp`, `bezier`, `nurbs`) accepts only flat
+compiler's current lowering for a few of these constructors (`polygon`, `line_segment`,
+`interp`, `bezier`, `nurbs`) accepts only flat
 positional coordinate arguments rather than the structured types shown; each is annotated
 below with a `// current compiler form:` comment giving the form that compiles
 today.
@@ -504,7 +504,8 @@ The flat form is only a SHAPE divergence, not a units one: every argument the
 structured signature types as a `Length` must still be written dimensioned in
 the flat form (`0mm`, not `0`), and a bare number is rejected rather than read
 as SI metres. Arguments the structured signature types as `Real` or `Int` —
-weights, knots, degrees, counts, and direction components — stay dimensionless.
+weights, knots, degrees and counts — stay dimensionless. A direction is never a
+group of flat components: it is one `Direction` argument, written `dir(x, y, z)`.
 
 **3D solids:**
 
@@ -519,22 +520,20 @@ fn torus(major_radius: Length, minor_radius: Length) -> Solid
 fn wedge(width: Length, depth: Length, height: Length, top_width: Length) -> Solid
 fn rounded_box(width: Length, depth: Length, height: Length, corner_r: Length) -> Solid
 
-fn half_space(plane: Plane) -> Solid     // Unbounded — Bounded = false
-// current compiler form: half_space(px, py, pz, nx, ny, nz) — a point ON the
-// boundary plane (px, py, pz: Length, so `mm` literals) and the OUTWARD normal
-// toward the retained material (nx, ny, nz: a dimensionless direction). Being
-// unbounded, it must be intersected with a finite solid before export or a
-// mass-property query, e.g.
-// intersection(half_space(0mm, 0mm, 0mm, 0, 0, 1), box(40mm, 40mm, 40mm))
+fn half_space(origin: Point3<Length>, normal: Direction) -> Solid     // Unbounded — Bounded = false
+// `origin` is a point ON the boundary plane and `normal` the OUTWARD normal
+// toward the retained material. Being unbounded, it must be intersected with a
+// finite solid before export or a mass-property query, e.g.
+// intersection(half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)), box(40mm, 40mm, 40mm))
 // Worked example: examples/half_space.ri.
 
-fn extrude_infinite(profile: Surface, axis: Vector3<Dimensionless>, direction: String) -> Solid     // Unbounded — Bounded = false
-// current compiler form: extrude_infinite(profile, dx, dy, dz, direction) — the
-// sweep axis (dx, dy, dz: a dimensionless direction, so bare literals) and a
-// trailing `direction` STRING choosing which way the profile is swept to
-// infinity: "positive", "negative" or "both". Being unbounded, it must be
-// intersected with a finite solid before export or a mass-property query, e.g.
-// intersection(extrude_infinite(circle(5mm), 0, 0, 1, "positive"), box(20mm, 20mm, 10mm))
+fn extrude_infinite(profile: Surface, direction: Direction) -> Solid             // Unbounded — Bounded = false
+fn extrude_infinite_symmetric(profile: Surface, direction: Direction) -> Solid   // Unbounded — Bounded = false
+// `extrude_infinite` sweeps the profile to infinity along `direction` only;
+// `extrude_infinite_symmetric` sweeps it both ways. Being unbounded, either
+// must be intersected with a finite solid before export or a mass-property
+// query, e.g.
+// intersection(extrude_infinite(circle(5mm), dir(0, 0, 1)), box(20mm, 20mm, 10mm))
 // Worked example: examples/extrude_infinite.ri.
 ```
 
@@ -598,9 +597,7 @@ the caller's explicit vertex coordinates, not auto-centred.
 fn line_segment<N: Nat>(start: Point<N,Length>, end: Point<N,Length>) -> Curve
 // current compiler form: line_segment(x1, y1, z1, x2, y2, z2) — 6 flat
 // scalars; see geometry_curve.rs:22
-fn arc(center: Point3<Length>, radius: Length, start_angle: Angle, end_angle: Angle) -> Curve
-// current compiler form: arc(cx, cy, cz, radius, start_angle, end_angle, ax,
-// ay, az) — 9 flat args (adds an explicit axis ax/ay/az); see geometry_curve.rs:47
+fn arc(center: Point3<Length>, radius: Length, start_angle: Angle, end_angle: Angle, normal: Direction) -> Curve
 fn helix(radius: Length, pitch: Length, height: Length) -> Curve
 fn interp<N: Nat>(points: List<Point<N,Length>>) -> Curve
 // current compiler form: same list -> flat-args divergence as `polygon` /
@@ -696,7 +693,7 @@ fn offset_solid(solid: Solid, distance: Length) -> Solid
 fn offset_surface(surface: Surface, distance: Length) -> Surface
 fn offset_curve(curve: Curve, distance: Length) -> Curve             // 2D unambiguous
 fn offset_curve(curve: Curve, distance: Length, reference: Surface) -> Curve  // 3D with reference
-fn offset_curve(curve: Curve, distance: Length, direction: Vector3<Dimensionless>) -> Curve  // 3D with direction
+fn offset_curve(curve: Curve, distance: Length, direction: Direction) -> Curve  // 3D with direction
 fn draft(solid: Solid, faces: List<Surface>, angle: Angle, neutral_plane: Plane) -> Solid
 fn split(solid: Solid, tool: Plane) -> List<Solid>                   // + multiple overloads
 fn thicken(surface: Surface, thickness: Length) -> Solid
@@ -710,7 +707,8 @@ fn extrude(profile: Surface, distance: Length) -> Solid
 fn extrude_to(profile: Surface, target: Surface) -> Solid
 fn extrude_symmetric(profile: Surface, distance: Length) -> Solid
 fn revolve(profile: Surface, axis: Axis, angle: Angle) -> Solid
-fn revolve_full(profile: Surface, axis: Axis) -> Solid
+fn revolve(profile: Surface, origin: Point3<Length>, direction: Direction, angle: Angle) -> Solid
+fn revolve_full(profile: Surface, origin: Point3<Length>, direction: Direction) -> Solid   // a full 360deg turn
 fn sweep(profile: Surface, path: Curve) -> Solid
 fn sweep_guided(profile: Surface, path: Curve, guide: Curve) -> Solid
 fn loft(profiles: List<Surface>) -> Solid
@@ -733,16 +731,16 @@ tangent, and the rotation that aligns the profile with it follows from that
 tangent; for a **+Y** one it is:
 
 ```
-sweep(rotate(circle(3mm), 1.0, 0.0, 0.0, -90deg), path)
+sweep(rotate(circle(3mm), dir(1, 0, 0), -90deg), path)
 ```
 
 ### 3.7 `std.geometry.transform`
 
 ```
 fn translate<G: Transformable>(geometry: G, displacement: Vector3<Length>) -> G  // not implemented — see note below
-fn rotate<G: Transformable>(geometry: G, axis: Vector3<Dimensionless>, angle: Angle) -> G  // not implemented — see note below
+fn rotate<G: Transformable>(geometry: G, axis: Direction, angle: Angle) -> G
 fn rotate<G: Transformable>(geometry: G, orientation: Orientation<3>) -> G
-fn rotate_around<G: Transformable>(geometry: G, point: Point3<Length>, axis: Vector3<Dimensionless>, angle: Angle) -> G  // not implemented — see note below
+fn rotate_around<G: Transformable>(geometry: G, pivot: Point3<Length>, axis: Direction, angle: Angle) -> G
 fn scale<G: Transformable>(geometry: G, factor: Real) -> G              // Uniform
 fn scale<G: Transformable>(geometry: G, factors: Vector3<Real>) -> G    // Per-axis (non-rigid)
 fn apply_transform<G: Transformable>(geometry: G, transform: Transform<3>) -> G
@@ -752,7 +750,7 @@ Note: `scale` is non-rigid -- does not compose with `Transform<3>`.
 
 **Implementation status (2026-07, `docs/prds/geometry-transforms-frames-projection.md`):** `apply_transform`, `rotate(geometry, orientation: Orientation<3>)`, and `scale(geometry, factors: Vector3<Real>)` are implemented by this PRD.
 
-**Not implemented — vector-argument forms (2026-10):** three signatures above take their displacement, axis and point as `Vector3`/`Point3` values — `translate(geometry, displacement)`, `rotate(geometry, axis, angle)` and `rotate_around(geometry, point, axis, angle)` — and a call written in those forms is rejected by the compiler's arity check. The shipped forms take scalar components: `translate(geometry, dx, dy, dz)`, `rotate(geometry, ax, ay, az, angle)` (alongside the orientation form) and `rotate_around(geometry, px, py, pz, ax, ay, az, angle)`. The accepted arities are owned by `compile_transform_op` in `crates/reify-compiler/src/geometry_transform.rs`; the agent-facing `stdlib` language-reference chunk (`crates/reify-mcp/src/tools/chunks/stdlib.md`) documents the shipped forms.
+**Not implemented — the vector-argument `translate` (2026-12):** `translate(geometry, displacement)` takes its displacement as one `Vector3<Length>` value, and a call written in that form is rejected by the compiler's arity check. The shipped form takes scalar components: `translate(geometry, dx, dy, dz)`. `rotate` and `rotate_around` ship as listed: the axis is a `Direction`, written `dir(x, y, z)`, and `rotate_around`'s pivot a `Point3<Length>`. The accepted arities are owned by `compile_transform_op` in `crates/reify-compiler/src/geometry_transform.rs`; the agent-facing `stdlib` language-reference chunk (`crates/reify-mcp/src/tools/chunks/stdlib.md`) documents the shipped forms.
 
 **LSP completion scope:** `apply_transform` is exposed as a named completion in the editor's completion catalog (`crates/reify-lsp/src/completion.rs`); `rotate` and `scale` are not. This mirrors the catalog's pre-existing convention of listing geometry constructors and generic single-purpose helpers by name while omitting multi-argument geometry-operation verbs (`translate`, `union`, `extrude`, etc.) — a completion-catalog scoping choice, not an implementation gap.
 
@@ -760,9 +758,10 @@ Note: `scale` is non-rigid -- does not compose with `Transform<3>`.
 
 ```
 fn mirror<G: Transformable>(geometry: G, plane: Plane) -> G
-fn linear_pattern<G: Transformable>(geometry: G, direction: Vector3<Dimensionless>, count: Int, spacing: Length) -> List<G>
+fn mirror<G: Transformable>(geometry: G, origin: Point3<Length>, normal: Direction) -> G
+fn linear_pattern<G: Transformable>(geometry: G, direction: Direction, count: Int, spacing: Length) -> List<G>
 fn circular_pattern<G: Transformable>(geometry: G, axis: Axis, count: Int, angle: Angle) -> List<G>
-fn linear_pattern_2d<G: Transformable>(geometry: G, dir1: Vector3<Dimensionless>, count1: Int, spacing1: Length, dir2: Vector3<Dimensionless>, count2: Int, spacing2: Length) -> List<G>
+fn linear_pattern_2d<G: Transformable>(geometry: G, direction1: Direction, count1: Int, spacing1: Length, direction2: Direction, count2: Int, spacing2: Length) -> List<G>
 fn arbitrary_pattern<G: Transformable>(geometry: G, transforms: List<Transform<3>>) -> List<G>
 ```
 
@@ -790,7 +789,7 @@ fn geo_equiv(a: Geometry, b: Geometry, tolerance: Length) -> Bool
 **Angular:**
 
 ```
-fn angle(a: Vector3<Dimensionless>, b: Vector3<Dimensionless>) -> Angle
+fn angle(a: Direction, b: Direction) -> Angle
 fn angle_between_surfaces(a: Surface, b: Surface) -> Angle
 ```
 
@@ -816,7 +815,7 @@ fn bounding_box<G: Geometry>(geometry: G) -> BoundingBox
 **Surface/curve analysis:**
 
 ```
-fn normal(surface: Surface, at: Point3<Length>) -> Vector3<Dimensionless>
+fn normal(surface: Surface, at: Point3<Length>) -> Direction
 fn curvature(curve: Curve, at: Point3<Length>) -> Scalar<Length^(-1)>
 fn curvature(surface: Surface, at: Point3<Length>) -> Matrix<2, 2, Length^(-1)>
 ```
@@ -830,8 +829,10 @@ fn adjacent_faces(solid: Solid, face: Surface) -> List<Surface>
 fn shared_edges(face1: Surface, face2: Surface) -> List<Curve>
 fn edges_by_length(solid: Solid, range: Range<Length>) -> List<Curve>
 fn faces_by_area(solid: Solid, range: Range<Area>) -> List<Surface>
-fn faces_by_normal(solid: Solid, direction: Vector3<Dimensionless>, tolerance: Angle) -> List<Surface>
-fn edges_parallel_to(solid: Solid, direction: Vector3<Dimensionless>, tolerance: Angle) -> List<Curve>
+fn faces_by_normal(solid: Solid, dir: Direction, tolerance: Angle) -> List<Surface>
+fn edges_parallel_to(solid: Solid, axis: Direction, tolerance: Angle) -> List<Curve>
+fn faces_perpendicular_to(solid: Solid, axis: Direction, tolerance: Angle) -> List<Surface>
+fn edges_perpendicular_to(solid: Solid, axis: Direction, tolerance: Angle) -> List<Curve>
 fn edges_at_height(solid: Solid, height: Length, tolerance: Length) -> List<Curve>
 ```
 
@@ -920,12 +921,12 @@ trait Watertight : Closed + Manifold              // Printable/meshable
 
 structure def Plane {
     param origin : Point3<Length>
-    param normal : Vector3<Dimensionless>
+    param normal : Direction
 }
 
 structure def Axis {
     param origin : Point3<Length>
-    param direction : Vector3<Dimensionless>
+    param dir : Direction
 }
 
 structure def BoundingBox {
@@ -1100,13 +1101,13 @@ trait MotivePort : MechanicalPort
 trait RotaryPort : MotivePort {
     param max_speed : AngularVelocity
     param max_torque : Torque
-    param axis : Vector3<Dimensionless>
+    param axis : Direction
 }
 trait LinearPort : MotivePort {
     param max_speed : Velocity
     param max_force : Force
     param stroke : Length
-    param axis : Vector3<Dimensionless>
+    param axis : Direction
 }
 trait GuidePort : MechanicalPort {
     param degrees_of_freedom : Int
@@ -2102,19 +2103,19 @@ This hierarchy is enforced via nominal conformance, not merely declared: `bind`/
 
 The parametric spelling `Coupling<P>` and the projected associated type `P::MotionValue` above are the stdlib's own internal nominal-generic declarations, which the compiler resolves and enforces today. Writing a *user*-authored generic function or structure parameterized over an arbitrary joint kind (`fn foo<J: DrivingJoint>(j: J) -> ...` in user code) requires general user-defined generics, a separate, broader language feature that has not shipped — tracked by the generics PRD (tasks 4232/4235); `Coupling<P>` should be read as a forward-reference to that surface, not as evidence it already exists for user code. At runtime every joint kind, `Coupling<P>` included, is still represented as an untyped `Value::Map` — the nominal types above are compile-time-only tags.
 
-`Axis` (the `revolute()` parameter type and the `joint_axis(Revolute)` return type below) is a placeholder name owned by the geometry-transforms cluster, not by `std.mechanism`: at runtime it is a plain `Vector3<Dimensionless>`-shaped value today (a unit direction — the joint constructors reject a dimensioned axis), and its promotion to a distinct nominal type is tracked there.
+A joint axis is a `Direction` (§3.1), written `dir(x, y, z)`, for every joint kind: `prismatic`, `revolute` and `cylindrical` take it as their first argument, `planar` takes two, the joint structures declare `axis : Direction`, and `joint_axis` returns it as stored. A `vec3(..)` there is a check error hinting `write dir(x, y, z)`. It is a direction only, not the `Axis` datum of §3.10: where the joint sits is the optional pivot argument.
 
 **Joint compliance — free vs constrained DOFs.** Each joint structure splits its six relative DOFs into *free* DOFs, which are its motion, and *constrained* DOFs. A free DOF may carry a spring (`spring_rate`; `none` means genuinely free, not rigid). Each symmetry group of constrained DOFs has one optional, isotropic compliance field, such as `radial_stiffness` or `tilt_stiffness`. Its default, `none`, is an ideal-rigid constraint. A free DOF has no compliance field, so `Prismatic(…, axial_stiffness: …)` is rejected with `E_CTOR_UNKNOWN_FIELD`. Only assembly modal analysis reads these fields, and kinematics ignores them. Joints built by the lowercase constructors below carry none and are ideal-rigid. A kind's groups are its declared `*_stiffness` params in `crates/reify-compiler/stdlib/kinematic.ri`, and the "Constrained-DOF compliance" block there gives each group's DOF directions.
 
 ```
-let bearing = Prismatic(axis: vec3(1.0, 0.0, 0.0), radial_stiffness: some(200N/um), tilt_stiffness: some(5000N*m/rad^2))
+let bearing = Prismatic(axis: dir(1, 0, 0), radial_stiffness: some(200N/um), tilt_stiffness: some(5000N*m/rad^2))
 ```
 
 **Constructors:**
 
 ```
-fn prismatic(axis: Vector3<Dimensionless>, range: Range<Length>) -> Prismatic
-fn revolute(axis: Axis, range: Range<Angle>) -> Revolute
+fn prismatic(axis: Direction, range: Range<Length>) -> Prismatic
+fn revolute(axis: Direction, range: Range<Angle>) -> Revolute
 fn couple<P: DrivingJoint + HasMotion>(other: P, ratio: Real, offset: P::MotionValue = zero) -> Coupling<P>
 fn fixed() -> Fixed
 ```
@@ -2124,9 +2125,9 @@ fn fixed() -> Fixed
 **`joint_axis`, `joint_range`, `joint_ratio`, and `joint_offset` accessors:**
 
 ```
-fn joint_axis(j: Prismatic) -> Vector3<Dimensionless>
+fn joint_axis(j: Prismatic) -> Direction
 fn joint_range(j: Prismatic) -> Range<Length>
-fn joint_axis(j: Revolute) -> Axis
+fn joint_axis(j: Revolute) -> Direction
 fn joint_range(j: Revolute) -> Range<Angle>
 fn joint_ratio(j: Coupling<P>) -> Real
 fn joint_offset(j: Coupling<P>) -> P::MotionValue
