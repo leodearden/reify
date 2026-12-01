@@ -721,9 +721,15 @@ fn is_one_op_contract_failure(causes: &[UndefCause]) -> bool {
     )
 }
 
+/// `single(selector)` as the compiler emits it: `coerce_list_helper_args`
+/// wraps the selector argument in `ResolveSelector`.
+fn single_of_sel() -> CompiledExpr {
+    std_call("single", vec![resolve(sel_ref())], Type::Geometry)
+}
+
 #[test]
 fn with_no_world_single_of_a_selector_is_undef_with_an_op_contract_failure() {
-    let expr = std_call("single", vec![sel_ref()], Type::Geometry);
+    let expr = single_of_sel();
 
     let (got, causes) = eval_over_sel(&expr, face_selector(), None);
 
@@ -734,7 +740,7 @@ fn with_no_world_single_of_a_selector_is_undef_with_an_op_contract_failure() {
 #[test]
 fn a_world_awaiting_realization_leaves_single_of_a_selector_undef_with_an_op_contract_failure() {
     let world = StubWorld::answering(RealizedAnswer::AwaitingRealization);
-    let expr = std_call("single", vec![sel_ref()], Type::Geometry);
+    let expr = single_of_sel();
 
     let (got, causes) = eval_over_sel(&expr, face_selector(), Some(&world));
 
@@ -742,10 +748,16 @@ fn a_world_awaiting_realization_leaves_single_of_a_selector_undef_with_an_op_con
     assert!(is_one_op_contract_failure(&causes), "{causes:?}");
     assert_eq!(
         world.calls(),
-        vec![(
-            selector_geometry(SelectorCoercion::Single),
-            vec![face_selector()]
-        )]
+        vec![
+            (
+                selector_geometry(SelectorCoercion::List),
+                vec![face_selector()]
+            ),
+            (
+                selector_geometry(SelectorCoercion::Single),
+                vec![face_selector()]
+            ),
+        ]
     );
 }
 
@@ -764,11 +776,7 @@ fn with_no_world_an_index_into_a_selector_is_undef_and_records_no_cause() {
 /// and no `AwaitingRealization` is recorded.
 #[test]
 fn with_no_world_a_datum_read_through_single_carries_singles_cause() {
-    let expr = project(
-        std_call("single", vec![sel_ref()], Type::Geometry),
-        "plane",
-        Type::Plane,
-    );
+    let expr = project(single_of_sel(), "plane", Type::Plane);
 
     let (got, causes) = eval_over_sel(&expr, face_selector(), None);
 
