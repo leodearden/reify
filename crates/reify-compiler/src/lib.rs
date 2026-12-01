@@ -41,6 +41,7 @@ mod geometry_boolean;
 mod geometry_curve;
 mod geometry_list;
 mod geometry_modify;
+mod geometry_query_hoist;
 pub mod geometry_traits;
 pub mod geometry_traits_inference;
 mod geometry_transform;

@@ -1439,8 +1439,9 @@ pub struct RealizationDecl {
     /// (task 5345).
     ///
     /// Set exclusively for the synthetic `__geoq_<N>` lets that
-    /// `desugar_inline_geometry_query_args` (entity.rs) mints when hoisting an
-    /// inline geometry call out of a whole-handle query argument — e.g.
+    /// `desugar_inline_geometry_query_args` (geometry_query_hoist.rs) mints
+    /// when hoisting an inline geometry call out of a whole-handle query
+    /// argument — e.g.
     /// `let v = volume(torus(20mm, 5mm))` desugars to
     /// `let __geoq_0 = torus(20mm, 5mm); let v = volume(__geoq_0)`. Every
     /// user-authored `let`/`param` constructs with `false`.
