@@ -15,7 +15,8 @@
 use std::collections::HashMap;
 
 use reify_compiler::{
-    CompilationScope, CompiledModule, CompiledSourceUnit, InstanceRequest, LOCAL_REFERENCE_ENTITY,
+    CompilationScope, CompiledModule, CompiledSourceUnit, ElementBinder, InstanceRequest,
+    LOCAL_REFERENCE_ENTITY,
     LocalReference, ReferenceRead, ReferenceRoot, RequestArgument, SourceStep, SourceUnitNames,
     SourceUnitSpec, StructuralQuery, TopologyTemplate,
 };
@@ -231,6 +232,7 @@ fn compile_unit_named(
     let spec = SourceUnitSpec {
         names,
         expected_type: None,
+        element: None,
     };
     let unit = reify_compiler::compile_source_unit(
         expr,
@@ -557,12 +559,13 @@ fn member_reads_through_subs_and_cells_are_references() {
     expect_reference("d.t", members(&["d", "t"]), &real);
     expect_reference("p.(Rated::rating)", members(&["p", "rating"]), &real);
 
-    let (unit, diagnostics) = compile_unit("vents.count", &scope, &module);
-    assert!(errors_of(&diagnostics).is_empty(), "{diagnostics:?}");
-    assert_eq!(unit.expr.result_type, Type::Int);
-    assert!(!matches!(unit.expr.kind, CompiledExprKind::ValueRef(_)));
-    assert_eq!(unit.references.len(), 1, "{:?}", unit.references);
-    assert_eq!(shape(&unit.references[0]), own_value(members(&["vents"])));
+    // A list collection's count is the read of its count cell (see
+    // `a_list_collections_count_is_a_count_step`).
+    expect_reference(
+        "vents.count",
+        steps(&[member("vents"), SourceStep::Count]),
+        &Type::Int,
+    );
 
     for text in ["self.p.nosuch", "d.nosuch"] {
         let (_, diagnostics) = compile_unit(text, &scope, &module);
@@ -621,6 +624,137 @@ fn member_reads_through_subs_and_cells_are_references() {
             .iter()
             .all(|id| id.entity != LOCAL_REFERENCE_ENTITY),
         "{tree:?}"
+    );
+}
+
+const COLLECTIONS_SOURCE: &str = r#"
+structure def Vent {
+    param w : Length = 2mm
+}
+structure def Asm {
+    param n : Int = 2
+    sub vents : List<Vent>
+    constraint vents.count == n
+    sub ducts : Keyed<Vent> { "a" => { w = 1mm } }
+}
+"#;
+
+/// Every method-call node of the tree, by method name.
+fn method_calls(tree: &reify_ir::CompiledExpr) -> Vec<String> {
+    let mut methods = Vec::new();
+    tree.walk(&mut |node| {
+        if let CompiledExprKind::MethodCall { method, .. } = &node.kind {
+            methods.push(method.clone());
+        }
+    });
+    methods
+}
+
+/// Compile `text` in the source-unit mode, written in the definition `scope`
+/// describes, with `element` binding a forall block's variable.
+fn compile_unit_with_element(
+    text: &str,
+    element: Option<ElementBinder>,
+    scope: &CompilationScope,
+    module: &CompiledModule,
+) -> (CompiledSourceUnit, Vec<Diagnostic>) {
+    let mut diagnostics = Vec::new();
+    let spec = SourceUnitSpec {
+        names: SourceUnitNames::Own,
+        expected_type: None,
+        element,
+    };
+    let unit = reify_compiler::compile_source_unit(
+        &parse_expr(text),
+        scope,
+        &spec,
+        &module.enum_defs,
+        &module.functions,
+        &mut diagnostics,
+    );
+    (unit, diagnostics)
+}
+
+/// A list collection's `.count` is one structural hop to its count cell, typed
+/// `Int`, never a method call on the collection's value; a keyed collection's
+/// `.count` stays a read of the keyed value.
+#[test]
+fn a_list_collections_count_is_a_count_step() {
+    let module = compile_clean(COLLECTIONS_SOURCE);
+    let registry = template_registry(&module);
+    let scope = definition_scope(&module, &registry, "Asm");
+    let count = own_value(steps(&[member("vents"), SourceStep::Count]));
+
+    for text in ["vents.count", "self.vents.count"] {
+        let (unit, diagnostics) = compile_unit(text, &scope, &module);
+        assert!(
+            errors_of(&diagnostics).is_empty(),
+            "{text}: {diagnostics:?}"
+        );
+        let (reference, ty) = sole_reference(&unit);
+        assert_eq!(shape(reference), count, "{text}");
+        assert_eq!(ty, &Type::Int, "{text}");
+        assert!(method_calls(&unit.expr).is_empty(), "{text}: {:?}", unit.expr);
+    }
+
+    let (unit, diagnostics) = compile_unit("7 < vents.count", &scope, &module);
+    assert!(errors_of(&diagnostics).is_empty(), "{diagnostics:?}");
+    let table: Vec<_> = unit.references.iter().map(shape).collect();
+    assert_eq!(table, vec![count]);
+    assert!(method_calls(&unit.expr).is_empty(), "{:?}", unit.expr);
+
+    let (unit, diagnostics) = compile_unit("ducts.count", &scope, &module);
+    assert!(errors_of(&diagnostics).is_empty(), "{diagnostics:?}");
+    assert!(
+        unit.references
+            .iter()
+            .all(|r| !r.steps.contains(&SourceStep::Count)),
+        "{:?}",
+        unit.references
+    );
+}
+
+/// A forall block's variable, bound as the unit's element, roots a path at
+/// the element the block ranges over; other names resolve as before, and
+/// without the binder the variable is not an element.
+#[test]
+fn a_forall_blocks_variable_roots_paths_at_the_element() {
+    let module = compile_clean(COLLECTIONS_SOURCE);
+    let registry = template_registry(&module);
+    let scope = definition_scope(&module, &registry, "Asm");
+    let binder = ElementBinder {
+        name: "v",
+        definition: "Vent",
+    };
+
+    let (unit, diagnostics) =
+        compile_unit_with_element("v.w > 5mm and self.n > 0", Some(binder), &scope, &module);
+    assert!(errors_of(&diagnostics).is_empty(), "{diagnostics:?}");
+    let table: Vec<_> = unit.references.iter().map(shape).collect();
+    assert_eq!(
+        table,
+        vec![
+            (ReferenceRoot::Element, members(&["w"]), ReferenceRead::Value),
+            own_value(members(&["n"])),
+        ]
+    );
+
+    let (unit, diagnostics) = compile_unit_with_element("v", Some(binder), &scope, &module);
+    assert!(errors_of(&diagnostics).is_empty(), "{diagnostics:?}");
+    let (reference, ty) = sole_reference(&unit);
+    assert_eq!(
+        shape(reference),
+        (ReferenceRoot::Element, Vec::new(), ReferenceRead::Value)
+    );
+    assert_eq!(ty, &Type::StructureRef("Vent".into()));
+
+    let (unit, _) = compile_unit_with_element("v.w > 5mm", None, &scope, &module);
+    assert!(
+        unit.references
+            .iter()
+            .all(|r| r.root != ReferenceRoot::Element),
+        "{:?}",
+        unit.references
     );
 }
 
