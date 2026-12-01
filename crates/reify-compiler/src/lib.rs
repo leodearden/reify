@@ -88,6 +88,7 @@ mod types;
 mod units;
 mod unresolved_function;
 mod variant_construct;
+mod written_types;
 
 pub use annotations::materialize::{
     MaterializationAnnotationArg, MaterializationArgType, compile_materialization_annotation_args,
@@ -112,6 +113,9 @@ pub use source_unit_tables::{
 pub use trait_contracts::{TraitContracts, assoc_fn_keys, assoc_fn_symbol};
 pub use type_compat::{implicitly_converts_to, type_compatible};
 pub use types::*;
+#[doc(hidden)]
+// G-allow: reify-eval-source's ModuleContext types the lets of a sub's braces with this, reached in production from the session layer (#10551); the corpus runner exercises it until then
+pub use written_types::WrittenTypes;
 
 // Re-export submodule items for internal cross-module access via `use super::*;`
 pub(crate) use annotations::*;
@@ -896,17 +900,7 @@ pub fn module_trait_contracts(
         parsed,
         prelude,
     );
-    let structure_names: HashSet<String> = resolution
-        .ctx
-        .local_entity_names()
-        .into_iter()
-        .chain(
-            resolution
-                .prelude_refs
-                .iter()
-                .flat_map(|m| m.templates.iter().map(|t| t.name.clone())),
-        )
-        .collect();
+    let structure_names = written_types::structure_names(&resolution);
     let trait_registry = compile_builder::traits_phase::build_trait_registry(
         &compiled.trait_defs,
         resolution.prelude_refs,

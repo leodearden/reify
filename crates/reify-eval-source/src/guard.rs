@@ -54,15 +54,15 @@ pub(crate) fn condition(decl: &MemberDecl) -> Option<&Expr> {
 }
 
 /// The first of `guarded` that the guard `condition` reads directly: a
-/// reference of its unit rooted at its own instance whose first step names
-/// it. A structural query reads no member by name; reading through one is a
-/// cycle the core reports.
+/// reference of its unit rooted at its own instance, or at a `let` of the
+/// braces it is written in, whose first step names it. A structural query
+/// reads no member by name; reading through one is a cycle the core reports.
 pub(crate) fn guarded_read<'g>(
     condition: &CompiledSourceUnit,
     guarded: &[&'g str],
 ) -> Option<&'g str> {
     condition.references.iter().find_map(|reference| {
-        let (ReferenceRoot::Own, Some(SourceStep::Member(first))) =
+        let (ReferenceRoot::Own | ReferenceRoot::BracesLet, Some(SourceStep::Member(first))) =
             (&reference.root, reference.steps.first())
         else {
             return None;

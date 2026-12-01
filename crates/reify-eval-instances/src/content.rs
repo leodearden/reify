@@ -54,6 +54,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
         unit,
         arguments,
         branches,
+        braces,
     } = member;
     name.hash(state);
     kind.hash(state);
@@ -66,6 +67,13 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
     state.write_usize(branches.len());
     for branch in branches {
         Table(branch).hash(state);
+    }
+    match braces {
+        None => state.write_u8(0),
+        Some(braces) => {
+            state.write_u8(1);
+            Table(braces).hash(state);
+        }
     }
 }
 

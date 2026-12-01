@@ -121,6 +121,8 @@ pub(crate) enum Reader {
     /// The condition of a guard: of the member or argument this reader names,
     /// or of a form that names nothing, a `where` block say, when `None`.
     Guard(Option<Box<Reader>>),
+    /// What `reader` names, written in the braces of the sub `sub`.
+    InBraces { sub: String, reader: Box<Reader> },
 }
 
 impl Reader {
@@ -132,6 +134,23 @@ impl Reader {
             Reader::Constraint => format!("a constraint of `{}`", instance.name().as_str()),
             Reader::Guard(Some(guarded)) => format!("the guard of {}", guarded.words(instance)),
             Reader::Guard(None) => format!("a guard of `{}`", instance.name().as_str()),
+            Reader::InBraces { sub, reader } => match &**reader {
+                Reader::Constraint => format!("the constraint in the braces of `{sub}`"),
+                Reader::Guard(None) => format!("a guard in the braces of `{sub}`"),
+                reader => format!("{} in the braces of `{sub}`", reader.words(instance)),
+            },
+        }
+    }
+
+    /// This reader, of a unit written in the braces of the sub `braces_of`
+    /// when given.
+    pub(crate) fn written_in(self, braces_of: Option<&str>) -> Reader {
+        match braces_of {
+            None => self,
+            Some(sub) => Reader::InBraces {
+                sub: sub.to_string(),
+                reader: Box::new(self),
+            },
         }
     }
 }
@@ -239,13 +258,15 @@ impl UnitScope<'_, '_> {
 /// param's default, expected to be of the param's `declared_type`; a let's
 /// value, expected to be of its type when one is written; a constraint's
 /// verdict, a `Bool`. `compiled` is a let's value already compiled for its
-/// type, which is not compiled again. `None` for a form with no expression of
+/// type, which is not compiled again. A member written in the braces of the
+/// sub `braces_of` is read as one. `None` for a form with no expression of
 /// its own.
 pub(crate) fn own_unit(
     decl: &MemberDecl,
     declared_type: Option<&Type>,
     compiled: Option<CompiledSourceUnit>,
     scope: &UnitScope<'_, '_>,
+    braces_of: Option<&str>,
     diagnostics: &mut Vec<Diagnostic>,
     sink: &mut UnitSink,
 ) -> Option<UnitId> {
@@ -265,6 +286,7 @@ pub(crate) fn own_unit(
         }
         _ => return None,
     };
+    let reader = reader.written_in(braces_of);
     Some(match compiled {
         Some(compiled) => scope.push(compiled, reader, expr.span, sink),
         None => scope.unit(expr, expected_type, reader, diagnostics, sink),

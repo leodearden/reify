@@ -273,7 +273,10 @@ fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String>
             );
         }
         for place in braces_members(decl) {
-            let listed = member.braces.as_ref().and_then(|table| table.iter().nth(place));
+            let listed = member
+                .braces
+                .as_ref()
+                .and_then(|table| table.iter().nth(place));
             match listed.and_then(|braces_member| braces_member.unit) {
                 None => problems.push(format!(
                     "member {at} ({name:?}): braces member {place} has no unit"
