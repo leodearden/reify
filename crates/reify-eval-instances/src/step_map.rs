@@ -188,11 +188,12 @@ fn step_steps(step: &PathStep) -> Option<Vec<Step>> {
 
 #[cfg(test)]
 mod tests {
-    use reify_core::{DefinitionName, InstancePath, ModuleName, PathName, PathStep};
+    use reify_core::{DefinitionName, InstancePath, ModuleName, PathElement, PathName, PathStep};
 
     use super::{
-        arguments, braces_guard, braces_guard_index, constraint, constraint_index, core_steps,
-        definition, definition_name, defs, guard, guard_index, member, member_name, root, summary,
+        arguments, braces_constraint, braces_constraint_index, braces_guard, braces_guard_index,
+        braces_member, braces_member_name, constraint, constraint_index, core_steps, definition,
+        definition_name, defs, guard, guard_index, member, member_name, root, summary,
     };
 
     fn name(text: &str) -> PathName {
@@ -246,9 +247,21 @@ mod tests {
     }
 
     #[test]
+    fn a_braces_member_step_reads_back_as_its_name() {
+        for n in member_names() {
+            assert_eq!(
+                braces_member_name(&braces_member(&n)),
+                Some(n.clone()),
+                "{n:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_constraint_step_reads_back_as_its_position() {
         for k in POSITIONS {
             assert_eq!(constraint_index(&constraint(k)), Some(k));
+            assert_eq!(braces_constraint_index(&braces_constraint(k)), Some(k));
         }
     }
 
@@ -278,6 +291,28 @@ mod tests {
             assert_eq!(guard_index(&constraint(k)), None, "{k}");
             assert_eq!(constraint_index(&guard(k)), None, "{k}");
             assert_eq!(member_name(&guard(k)), None, "{k}");
+        }
+        for n in member_names() {
+            let step = braces_member(&n);
+            assert_eq!(member_name(&step), None, "{n:?}");
+            assert_eq!(constraint_index(&step), None, "{n:?}");
+            assert_eq!(guard_index(&step), None, "{n:?}");
+            assert_eq!(braces_guard_index(&step), None, "{n:?}");
+            assert_eq!(braces_constraint_index(&step), None, "{n:?}");
+            assert_eq!(braces_member_name(&member(&n)), None, "{n:?}");
+            assert_ne!(step, member(&n), "{n:?}");
+        }
+        for k in POSITIONS {
+            let step = braces_constraint(k);
+            assert_eq!(member_name(&step), None, "{k}");
+            assert_eq!(constraint_index(&step), None, "{k}");
+            assert_eq!(guard_index(&step), None, "{k}");
+            assert_eq!(braces_guard_index(&step), None, "{k}");
+            assert_eq!(braces_member_name(&step), None, "{k}");
+            for other in [constraint(k), guard(k), braces_guard(k)] {
+                assert_eq!(braces_constraint_index(&other), None, "{other:?}");
+                assert_eq!(braces_member_name(&other), None, "{other:?}");
+            }
         }
         for fixed in [defs(), summary(), arguments()] {
             assert_eq!(member_name(&fixed), None, "{fixed:?}");
@@ -316,23 +351,42 @@ mod tests {
     }
 
     #[test]
-    fn braces_then_a_guard_is_one_core_step_and_braces_otherwise_no_node() {
+    fn braces_and_the_step_after_are_one_core_step_and_braces_otherwise_no_node() {
         let t = name("t");
-        for k in POSITIONS {
+        for n in member_names() {
             assert_eq!(
                 core_steps(&[
                     PathStep::Member(t.clone()),
                     PathStep::Braces,
-                    PathStep::Guard(k)
+                    PathStep::Member(n.clone())
                 ]),
-                Ok(vec![member(&t), braces_guard(k)])
+                Ok(vec![member(&t), braces_member(&n)]),
+                "{n:?}"
+            );
+        }
+        for k in POSITIONS {
+            assert_eq!(
+                core_steps(&[PathStep::Braces, PathStep::Constraint(k)]),
+                Ok(vec![braces_constraint(k)])
+            );
+            assert_eq!(
+                core_steps(&[PathStep::Braces, PathStep::Guard(k)]),
+                Ok(vec![braces_guard(k)])
             );
         }
         assert_eq!(core_steps(&[PathStep::Braces]), Err(&PathStep::Braces));
-        assert_eq!(
-            core_steps(&[PathStep::Braces, PathStep::Member(t.clone())]),
-            Err(&PathStep::Braces)
-        );
+        for after in [
+            PathStep::Summary,
+            PathStep::Arguments,
+            PathStep::Braces,
+            PathStep::Element(PathElement::Index(0)),
+        ] {
+            assert_eq!(
+                core_steps(&[PathStep::Braces, after.clone()]),
+                Err(&PathStep::Braces),
+                "{after:?}"
+            );
+        }
         assert_eq!(
             core_steps(&[PathStep::Problem, PathStep::Member(t)]),
             Err(&PathStep::Problem)
