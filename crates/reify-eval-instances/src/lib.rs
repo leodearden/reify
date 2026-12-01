@@ -6,6 +6,7 @@ mod arguments_verdict;
 mod cause;
 mod cell;
 mod cell_result;
+mod collection;
 mod constraint;
 mod content;
 mod core_seam;
