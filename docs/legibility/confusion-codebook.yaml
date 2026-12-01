@@ -7361,6 +7361,13 @@ entries:
     origin_phase: ops
     manifested_phase: ops
     note: 'sed line-range built from an empty grep result: `sed -n "$(grep -n ''reify_is_inert_path()'' scripts/verify.sh | head -1 | cut -d: -f1),+45p"` failed with ''unknown command: `,'''' (exit 1).'
+  - date: '2026-11-30'
+    project: reify
+    session: cadf5dba-fe65-498c-bb9b-78336ac54d1c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The sed line-range is built by piping a grep result through cut into a sed address. grep matches two lines (7002 and 7673), so the substitution yields a multi-line value and sed fails to parse the address.
+    evidence_quote: 'sed: -e expression #1, char 5: unknown command: `'
   last_seen_runs:
   - census-reify-20261022
 - id: entry-cand-20260703-4
@@ -9469,6 +9476,13 @@ entries:
     manifested_phase: unknown
     note: The agent chained sleep 30 with a tail poll of a log file, and the anti-chaining guard blocked it. The digest shows the same sleep+poll chain tripping the guard that the entry names.
     evidence_quote: 'Blocked: sleep 30 followed by: tail -3 /tmp/10639-step6-full.log cut -c1-200. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.'
+  - date: '2026-11-30'
+    project: reify
+    session: 203220b3-c92c-4ecd-b63a-ef0f7e1cdf35
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Background-task wait was written as a chained sleep followed by tail on the task output file, and the anti-chaining guard blocked it. The guard message points to Monitor or run_in_background instead.
+    evidence_quote: 'Blocked: sleep 240 followed by: tail -5 /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-2/203220b3-c92c-4ecd-b63a-ef0f7e1cdf35/tasks/b8ubz07qp.output. To wait for a condition, use Monitor with an until-loop'
   last_seen_runs:
   - census-reify-20261022
 - id: entry-cand-20260719-7
@@ -10532,6 +10546,13 @@ entries:
     manifested_phase: unknown
     note: The agent called a nonexistent tool name, 'what_ToolSearch', instead of the harness's ToolSearch tool. This is the hallucinated-tool-name mechanism the entry names. The digest gives no PRD phase evidence, so both phases are unknown.
     evidence_quote: 'Error: No such tool available: what_ToolSearch'
+  - date: '2026-11-30'
+    project: reify
+    session: cb0ed3b7-66a6-4c74-a4a3-ddaaaaf88c83/subagents/agent-ab3014c6c2fda9410
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent called a tool name that is not in its toolset (mcp__surge_Read_placeholder), and the harness rejected it with 'No such tool available'. This is the hallucinated-tool-name mechanism the entry describes. The digest does not show which phase the session was in.
+    evidence_quote: 'mcp__surge_Read_placeholder({}) -> <tool_use_error>Error: No such tool available: mcp__surge_Read_placeholder</tool_use_error>'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261030
