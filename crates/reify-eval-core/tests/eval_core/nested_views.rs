@@ -1058,6 +1058,9 @@ fn k_at_least(bound: &str) -> Members {
     ])
 }
 
+// Records the limit of contract 6, "A view inside a view": under n := 5
+// the state gives k = 5. #10893 will change this test to give the state
+// under the trial or a named failure.
 #[test]
 fn a_view_opener_that_took_in_nothing_of_the_outer_trial_answers_as_in_the_surrounding_state() {
     let inputs = logged_over_n(
