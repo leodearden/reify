@@ -18,7 +18,7 @@ use reify_core::{
 };
 use reify_ir::CompiledExprKind;
 
-use crate::collection_counts;
+use crate::collection_counts::{self, CountRules, CountSource, ListCollection};
 use crate::collection_member::{
     CollectionMember, KeyedEntry, TableCollections, element_written, list_or_keyed,
 };
@@ -150,6 +150,39 @@ impl MemberTable {
     pub fn is_empty(&self) -> bool {
         self.members.is_empty()
     }
+
+    /// What the count rules read of this table, its branches included.
+    fn count_rules(&self) -> CountRules<'_> {
+        let mut rules = CountRules::default();
+        self.gather_counts(&mut rules);
+        rules
+    }
+
+    fn gather_counts<'t>(&'t self, rules: &mut CountRules<'t>) {
+        for member in self {
+            match (&member.collection, &member.name) {
+                (Some(CollectionMember::List), Some(name)) => {
+                    rules.lists.push(ListCollection {
+                        name,
+                        element: match &member.declared_type {
+                            DeclaredType::Definition(definition) => Some(definition),
+                            _ => None,
+                        },
+                    });
+                }
+                (Some(CollectionMember::Count { collection }), _) => {
+                    rules.counts.push(CountSource {
+                        collection,
+                        unit: member.unit,
+                    });
+                }
+                _ => {}
+            }
+            for branch in &member.branches {
+                branch.gather_counts(rules);
+            }
+        }
+    }
 }
 
 impl<'t> IntoIterator for &'t MemberTable {
@@ -245,7 +278,7 @@ pub(crate) fn lower_definition<'p, 'm>(
     members.extend(lowering.table(definition.members, &own).members);
     let members = MemberTable { members };
     collection_counts::check(
-        &members,
+        &members.count_rules(),
         &lowering.collections,
         &lowering.units,
         lowering.diagnostics,
@@ -694,7 +727,7 @@ impl Lowering<'_> {
             call,
             of,
             own,
-            &parameter_type,
+            parameter_type,
             self.diagnostics,
             &mut self.units,
         );

@@ -10,34 +10,51 @@
 //! at run time.
 
 use reify_compiler::{ReferenceRoot, SourceStep};
-use reify_core::{Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan};
+use reify_core::{
+    DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathName, SourceSpan,
+};
 
-use crate::collection_member::{CollectionMember, TableCollections};
-use crate::member_table::{DeclaredType, Member, MemberTable};
+use crate::collection_member::TableCollections;
 use crate::unit::UnitSink;
+use crate::unit_id::UnitId;
 
-/// Report each list collection of `table` that breaks a count rule. The
+/// What the count rules read of one table, in table order, its branches'
+/// members included: each named list collection, and each count
+/// constraint.
+#[derive(Default)]
+pub(crate) struct CountRules<'t> {
+    pub(crate) lists: Vec<ListCollection<'t>>,
+    pub(crate) counts: Vec<CountSource<'t>>,
+}
+
+/// A list collection, and its elements' definition where it resolved.
+pub(crate) struct ListCollection<'t> {
+    pub(crate) name: &'t PathName,
+    pub(crate) element: Option<&'t DefinitionName>,
+}
+
+/// A count constraint: the collection it gives the count of, and its unit.
+pub(crate) struct CountSource<'t> {
+    pub(crate) collection: &'t PathName,
+    pub(crate) unit: Option<UnitId>,
+}
+
+/// Report each list collection of `rules` that breaks a count rule. The
 /// count units are those of `units`; `collections` gives where each
 /// collection is written.
 pub(crate) fn check(
-    table: &MemberTable,
+    rules: &CountRules<'_>,
     collections: &TableCollections,
     units: &UnitSink,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut lists = Vec::new();
-    let mut counts = Vec::new();
-    gather(table, &mut lists, &mut counts);
-    for list in lists {
-        let Some(name) = &list.name else {
-            continue;
-        };
-        let name = name.as_str();
+    for list in &rules.lists {
+        let name = list.name.as_str();
         let span = collections.span_of(name);
-        let sources: Vec<&Member> = counts
+        let sources: Vec<&CountSource<'_>> = rules
+            .counts
             .iter()
-            .copied()
-            .filter(|count| counts_collection(count, name))
+            .filter(|count| count.collection.as_str() == name)
             .collect();
         match sources.as_slice() {
             [] => diagnostics.push(error(
@@ -73,34 +90,12 @@ pub(crate) fn check(
     }
 }
 
-/// The list collections and the count constraints of `table`, its branches'
-/// included.
-fn gather<'t>(table: &'t MemberTable, lists: &mut Vec<&'t Member>, counts: &mut Vec<&'t Member>) {
-    for member in table {
-        match &member.collection {
-            Some(CollectionMember::List) => lists.push(member),
-            Some(CollectionMember::Count { .. }) => counts.push(member),
-            _ => {}
-        }
-        for branch in &member.branches {
-            gather(branch, lists, counts);
-        }
-    }
-}
-
-fn counts_collection(count: &Member, name: &str) -> bool {
-    matches!(
-        &count.collection,
-        Some(CollectionMember::Count { collection }) if collection.as_str() == name
-    )
-}
-
 /// A read of `collection`'s own elements, or of the collection itself, by
 /// the count constraint `source`'s unit: a reference rooted at its own
 /// instance whose first step is the collection and whose next is not its
 /// count. Gives the member the read steps to after the element, if any.
 fn own_element_read<'u>(
-    source: &Member,
+    source: &CountSource<'_>,
     collection: &str,
     units: &'u UnitSink,
 ) -> Option<Option<&'u str>> {
@@ -128,11 +123,10 @@ fn own_element_read<'u>(
 
 /// The message for a count of `collection`, the list collection `list`,
 /// that reads its own elements; `read` is the member it reads of one.
-fn reads_own_elements(collection: &str, list: &Member, read: Option<&str>) -> String {
-    let structure = match &list.declared_type {
-        DeclaredType::Definition(definition) => definition.name().as_str(),
-        _ => "<Structure>",
-    };
+fn reads_own_elements(collection: &str, list: &ListCollection<'_>, read: Option<&str>) -> String {
+    let structure = list
+        .element
+        .map_or("<Structure>", |definition| definition.name().as_str());
     let fix = format!("write `let proto = {structure}()`");
     match read {
         Some(member) => format!(
