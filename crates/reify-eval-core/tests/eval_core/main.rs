@@ -29,6 +29,7 @@ mod seeding;
 mod sequences;
 mod snapshots;
 mod store;
+mod store_validity;
 mod structure;
 mod t_model;
 mod toy;

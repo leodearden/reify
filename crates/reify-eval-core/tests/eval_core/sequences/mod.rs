@@ -18,7 +18,7 @@ mod reach;
 mod reduce;
 mod reference;
 mod rng;
-mod seen;
+pub mod seen;
 mod session;
 mod shrink;
 mod solve_draws;
