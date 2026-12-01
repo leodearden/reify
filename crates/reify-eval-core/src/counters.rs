@@ -10,6 +10,7 @@ pub struct Counters {
     sections: u64,
     paths_resolved: u64,
     store_lookups: u64,
+    index_entries_touched: u64,
 }
 
 impl Counters {
@@ -36,6 +37,19 @@ impl Counters {
         self.store_lookups
     }
 
+    /// How many times the core has touched an entry of an index (contract
+    /// 2.4, 11 G1): each answer filed in an index, fresh or answered again
+    /// after an edit; each inherited entry a confirmation reads, once
+    /// however that reading ends, among them each child whose declaration
+    /// is compared and each reader looked at to decide whether an entry is
+    /// re-checked; and each inherited entry passed over and removed.
+    /// Confirming an inherited entry files no new answer, so it counts
+    /// only as the read. Telling a request an answer, and keeping count of
+    /// what is kept and of who read what, touch no entry.
+    pub fn index_entries_touched(&self) -> u64 {
+        self.index_entries_touched
+    }
+
     pub(crate) fn count_body_run(&mut self, kind: KindId) {
         *self.body_runs.entry(kind).or_default() += 1;
     }
@@ -50,5 +64,9 @@ impl Counters {
 
     pub(crate) fn count_store_lookup(&mut self) {
         self.store_lookups += 1;
+    }
+
+    pub(crate) fn count_index_entry_touched(&mut self) {
+        self.index_entries_touched += 1;
     }
 }

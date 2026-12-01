@@ -346,6 +346,7 @@ impl Executor {
                     let entry = limit_check::children(entry, limits, &self.kinds);
                     recorder::answered(key, &entry, &self.indexes, &self.paths, &mut self.tasks);
                     let answer = Answer::Final(entry.outcome.clone());
+                    self.counters.count_index_entry_touched();
                     let waiting = finish::Waiting {
                         resolving: &mut self.resolving,
                         deferring: &mut self.deferring,
