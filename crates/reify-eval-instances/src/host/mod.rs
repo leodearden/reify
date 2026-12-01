@@ -37,6 +37,9 @@ pub struct Settings {
     /// How many steps below its root a path may reach; a deeper one fails
     /// `limit`.
     pub path_depth: Option<u32>,
+    /// How many children a node's value may declare; a node whose value
+    /// declares more fails `limit`, and so does every path below it.
+    pub children_per_node: Option<u32>,
 }
 
 impl Host {
