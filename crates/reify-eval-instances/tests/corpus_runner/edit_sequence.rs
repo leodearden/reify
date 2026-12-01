@@ -27,6 +27,7 @@ use crate::entry::Edit;
 use crate::evaluate_step::{
     Answers, answer_problems, ask, asked, demanded, rows_at, settings, summary_of,
 };
+use crate::ready::ready_entries;
 use crate::seeded::seeded;
 use crate::written_units::WrittenModule;
 
@@ -327,6 +328,51 @@ fn fresh_after_edits(entry: &LoadedEntry) -> Vec<Problem> {
         |problem| vec![problem],
         |sequence| fresh_problems(entry, &sequence),
     )
+}
+
+/// The problems `problems_of` finds in each ready entry with edits, and
+/// those `ready_entries` finds, as text; fails unless at least one entry
+/// with edits is checked.
+fn every_entry_with_edits(problems_of: fn(&LoadedEntry) -> Vec<Problem>) -> Vec<String> {
+    let (ready, mut problems) = ready_entries();
+    let edited: Vec<&LoadedEntry> = ready
+        .iter()
+        .filter(|entry| !entry.record.edits.is_empty())
+        .collect();
+    for entry in &edited {
+        problems.extend(problems_of(entry));
+    }
+    println!("checked {} ready entries with edits", edited.len());
+    assert!(
+        !edited.is_empty(),
+        "at least one entry with edits is checked"
+    );
+    problems.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn every_entry_with_edits_answers_its_rows_after_each_edit() {
+    let problems = every_entry_with_edits(rows_after_edits);
+    assert!(
+        problems.is_empty(),
+        "{} problems after edits in the corpus:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
+/// Scenario H5 (PRD section 10): an edited session equals a fresh one.
+/// After each edit of each entry with edits, every answer equals a fresh
+/// evaluation's of the same text, in both orders of request.
+#[test]
+fn scenario_h5() {
+    let problems = every_entry_with_edits(fresh_after_edits);
+    assert!(
+        problems.is_empty(),
+        "{} edited answers differ from a fresh evaluation's in the corpus:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
 }
 
 /// Two definitions that write the same default, so an old text can occur
