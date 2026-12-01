@@ -374,7 +374,7 @@ fn expr_has_hoistable_query(expr: &reify_ast::Expr, functions: &[CompiledFunctio
 /// descended nor rewritten, because arg[0] is lifted verbatim to the STRUCTURE
 /// member list where a lambda param / quantifier variable / match-pattern binder
 /// would be unbound. [`expr_has_hoistable_query`] carries the same guard — keep
-/// the two in lockstep. Note this is scoped at BOTH levels: only top-level
+/// the two in lockstep. Note this is scoped at BOTH levels: only member-level
 /// `Let` values, `Param` defaults and `Constraint` predicates are descended (see
 /// [`desugar_inline_geometry_query_args`]), and within those, only binder-free
 /// sub-expressions.
@@ -463,12 +463,52 @@ fn hoist_scan_expr_mut(member: &mut reify_ast::MemberDecl) -> Option<&mut reify_
     }
 }
 
+/// Read-only: does `member` carry hoistable work? A guarded group carries it
+/// when any member of either arm does, recursively; any other member when its
+/// [`hoist_scan_expr`] has a hoistable query. [`hoist_member`] is the rewrite
+/// over the same members — keep the two in lockstep.
+fn member_has_hoistable_query(
+    member: &reify_ast::MemberDecl,
+    functions: &[CompiledFunction],
+) -> bool {
+    match member {
+        reify_ast::MemberDecl::GuardedGroup(group) => group
+            .members
+            .iter()
+            .chain(&group.else_members)
+            .any(|m| member_has_hoistable_query(m, functions)),
+        _ => hoist_scan_expr(member).is_some_and(|e| expr_has_hoistable_query(e, functions)),
+    }
+}
+
+/// Rewrite `member` in place, appending each `__geoq_<N>` let it mints to `out`.
+/// A guarded group is descended through both arms, nested groups included, so
+/// its lets land in `out` before the group itself is pushed. Visits exactly the
+/// members [`member_has_hoistable_query`] scans.
+fn hoist_member(
+    member: &mut reify_ast::MemberDecl,
+    counter: &mut usize,
+    functions: &[CompiledFunction],
+    out: &mut Vec<reify_ast::MemberDecl>,
+    minted: &mut HashSet<String>,
+) {
+    if let reify_ast::MemberDecl::GuardedGroup(group) = member {
+        for arm_member in group.members.iter_mut().chain(&mut group.else_members) {
+            hoist_member(arm_member, counter, functions, out, minted);
+        }
+    } else if let Some(expr) = hoist_scan_expr_mut(member)
+        && expr_has_hoistable_query(expr, functions)
+    {
+        hoist_queries_in_expr(expr, counter, functions, out, minted);
+    }
+}
+
 /// Desugar inline geometry-query arguments into synthetic geometry lets
-/// (task 5345). For each top-level member whose [`hoist_scan_expr`] (`Let`
-/// value / `Param` default / `Constraint` predicate) contains a hoistable
-/// whole-handle query, mint the `__geoq_<N>` geometry let(s) immediately BEFORE
-/// the consuming member and rewrite the query arg[0] to reference them. Synthetic names are minted from
-/// a single structure-scoped counter in source+post-order.
+/// (task 5345). For each member whose [`hoist_scan_expr`] (`Let` value /
+/// `Param` default / `Constraint` predicate) contains a hoistable whole-handle
+/// query, mint the `__geoq_<N>` geometry let(s) immediately BEFORE the
+/// consuming member and rewrite the query arg[0] to reference them. Synthetic
+/// names are minted from a single structure-scoped counter in source+post-order.
 ///
 /// Returns `None` — and allocates nothing — when no member carries an inline
 /// geometry-query arg (the common path). Otherwise returns
@@ -478,14 +518,26 @@ fn hoist_scan_expr_mut(member: &mut reify_ast::MemberDecl) -> Option<&mut reify_
 /// `__geoq_` name-prefix test, so a user-authored `let __geoq_0 = box(...)`
 /// keeps ordinary product-geometry semantics.
 ///
-/// The rewritten member list becomes the single source consumed by all downstream
-/// `structure.members` walks in `compile_entity` (entity.rs). Only top-level `Let`/`Param`/
-/// `Constraint` members are descended (guarded-group / match-cluster members are
-/// out of scope, consistent with the whole-handle-query acceptance surface). A
-/// `where` guard is not consulted, for a `Constraint` as for a `Let`.
-/// The synthetic realization is therefore unguarded: a known gap, not a
-/// contract, pinned by
-/// `known_gap_constraint_where_guard_does_not_gate_its_hoisted_realization`
+/// The rewritten member list becomes the single source consumed by all
+/// downstream `structure.members` walks in `compile_entity` (entity.rs).
+/// Member-level reach:
+/// - top-level `Let`/`Param`/`Constraint` members;
+/// - the same members inside a guarded group (`where <guard> { … } else { … }`),
+///   through both arms and nested groups (task 10037). Their lets are minted at
+///   the TOP LEVEL, immediately before the outermost group: a geometry let
+///   inside a guarded arm emits no realization, and every group-declared name
+///   is registered in the flat entity scope, so the top-level let resolves the
+///   predicate's free names.
+///
+/// Not descended: a `ConstraintInst` inside a guarded group (the guarded
+/// member compiler drops it, so a let minted for it would realize for
+/// nothing) and match-cluster members.
+///
+/// No guard is consulted, neither a member's `where` clause nor a group's
+/// guard. The synthetic realization is therefore unguarded: a known gap, not a
+/// contract, owned by #8450 and pinned by
+/// `known_gap_constraint_where_guard_does_not_gate_its_hoisted_realization` and
+/// `known_gap_guarded_group_does_not_gate_its_hoisted_realization`
 /// (`tests/harness_geometry_solver/geometry_query_inline_arg_tests.rs`).
 ///
 /// The scope is bounded at TWO levels, both because a hoisted arg[0] is lifted
@@ -499,7 +551,7 @@ pub(crate) fn desugar_inline_geometry_query_args(
 ) -> Option<(Vec<reify_ast::MemberDecl>, HashSet<String>)> {
     let has_any = members
         .iter()
-        .any(|m| hoist_scan_expr(m).is_some_and(|e| expr_has_hoistable_query(e, functions)));
+        .any(|m| member_has_hoistable_query(m, functions));
     if !has_any {
         return None;
     }
@@ -509,11 +561,7 @@ pub(crate) fn desugar_inline_geometry_query_args(
     let mut counter: usize = 0;
     for member in members {
         let mut member = member.clone();
-        if let Some(expr) = hoist_scan_expr_mut(&mut member)
-            && expr_has_hoistable_query(expr, functions)
-        {
-            hoist_queries_in_expr(expr, &mut counter, functions, &mut out, &mut minted);
-        }
+        hoist_member(&mut member, &mut counter, functions, &mut out, &mut minted);
         out.push(member);
     }
     Some((out, minted))
