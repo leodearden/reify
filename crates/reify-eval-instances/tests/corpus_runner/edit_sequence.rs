@@ -301,15 +301,14 @@ pub fn fresh_problems(entry: &LoadedEntry, sequence: &EditSequence) -> Vec<Probl
             for path in &sequence.paths {
                 let (edited, evaluated) = (&session[path], &fresh[path]);
                 if edited != evaluated {
-                    problems.push(Problem::new(
+                    let problem = Problem::new(
                         &entry.id,
                         format!(
-                            "after edit {}, `{path}` is answered {edited:?} by the edited session \
-                             asked in {order}, but {evaluated:?} by a fresh evaluation asked in \
-                             {order}",
-                            step.edit
+                            "`{path}` is answered {edited:?} by the edited session asked in \
+                             {order}, but {evaluated:?} by a fresh evaluation asked in {order}"
                         ),
-                    ));
+                    );
+                    problems.push(problem.after_edit(step.edit));
                 }
             }
         }
