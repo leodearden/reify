@@ -1,0 +1,3 @@
+structure def Plate {
+    param modulus: Pressure = 200GPa
+}

@@ -1,0 +1,5 @@
+import std.prelude
+
+structure def Plate {
+    param thickness: Length = 3mm
+}
