@@ -7594,23 +7594,6 @@ mod tests {
         );
     }
 
-    /// step-3 RED (task 4264): box_face_pressure_conserves_resultant.
-    ///
-    /// Build a unit-cube [0,1]^3 mesh with 8 corner nodes and the standard
-    /// 6-tet Freudenthal connectivity (same hex split as solve_cantilever_fea).
-    /// Verify:
-    ///   (a) collect_box_face_triangles for x_max returns triangles whose
-    ///       total area equals 1.0 (±1e-9).
-    ///   (b) assemble_box_face_pressures with magnitude=1.0 on x_max yields
-    ///       global resultant Σf = (-1, 0, 0) within abs 1e-9 (pressure is
-    ///       inward on x_max → -x; Σf = -p·A·x̂).
-    ///
-    /// Achievability basis: kernel apply_traction_load already proves
-    /// Σf = face_area·traction (neumann.rs conservation tests + Lamé test 4113);
-    /// a tiling of the face sums to total area exactly.
-    ///
-    /// RED: collect_box_face_triangles / assemble_box_face_pressures / box_face_plane
-    ///      do not exist yet.
     /// The unit cube [0,1]^3: its 8 corner nodes and the standard 6-tet
     /// Freudenthal split (the single-hex case of solve_cantilever_fea,
     /// c[0..7] = nodes 0..7 for hx=hy=hz=0).
@@ -7656,6 +7639,16 @@ mod tests {
         })
     }
 
+    /// On the unit cube's x_max face (task 4264):
+    ///   (a) collect_box_face_triangles returns triangles whose total area
+    ///       equals 1.0 (±1e-9).
+    ///   (b) assemble_box_face_pressures with magnitude=1.0 yields global
+    ///       resultant Σf = (-1, 0, 0) within abs 1e-9 (pressure is inward on
+    ///       x_max → -x; Σf = -p·A·x̂).
+    ///
+    /// Achievability basis: kernel apply_traction_load already proves
+    /// Σf = face_area·traction (neumann.rs conservation tests + Lamé test 4113);
+    /// a tiling of the face sums to total area exactly.
     #[test]
     fn box_face_pressure_conserves_resultant() {
         let (coords, tets) = unit_cube_mesh();

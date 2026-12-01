@@ -16,9 +16,9 @@
 use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use super::{
-    DecodeFailure, InputDecodeError, Target, closed_set_member, decode_optional_target,
-    read_direction, required_direction, required_field_or_bare, required_variant_and_payload,
-    spellings_of,
+    DecodeFailure, InputDecodeError, Target, VariantPayload, closed_set_member,
+    decode_optional_target, read_direction, required_direction, required_field_or_bare,
+    required_variant_and_payload, spellings_of,
 };
 use crate::arg_acceptance::{acceleration_spec, force_spec, pressure_spec};
 
@@ -74,8 +74,7 @@ pub(crate) enum PressureDirection {
 }
 
 /// The decoder of one [`PressureDirection`] variant's named-field payload.
-type PressureDirectionDecoder =
-    fn(&[(String, Value)]) -> Result<PressureDirection, InputDecodeError>;
+type PressureDirectionDecoder = fn(&VariantPayload) -> Result<PressureDirection, InputDecodeError>;
 
 /// The `.ri` name of each [`PressureDirection`] variant and its payload
 /// decoder: the one statement of that set.
@@ -201,13 +200,13 @@ fn pressure_direction(data: &StructureInstanceData) -> Result<PressureDirection,
     )?(payload)
 }
 
-fn normal_direction(_payload: &[(String, Value)]) -> Result<PressureDirection, InputDecodeError> {
+fn normal_direction(_payload: &VariantPayload) -> Result<PressureDirection, InputDecodeError> {
     Ok(PressureDirection::Normal)
 }
 
 /// `Fixed { dir }`: an unresolved `dir` is `Unresolved`, and a value that is
 /// not a `Direction` is `DatumRefused`, each at `PressureLoad.direction`.
-fn fixed_direction(payload: &[(String, Value)]) -> Result<PressureDirection, InputDecodeError> {
+fn fixed_direction(payload: &VariantPayload) -> Result<PressureDirection, InputDecodeError> {
     match payload.iter().find(|(name, _)| name == "dir") {
         Some((_, dir)) => Ok(PressureDirection::Fixed {
             dir: read_direction(dir, PRESSURE_LOAD, Some("direction"))?,
