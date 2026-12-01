@@ -247,27 +247,29 @@ impl<'i, 'p, 'm> Index<'i, 'p, 'm> {
     }
 }
 
-/// The names of the `let`s the braces of `member`, a sub, declare, those in
-/// their `where` blocks included: the cells of its braces' table, where a
-/// `param` is rejected.
+/// The names of the `let`s the braces of `member`, a sub, declare and hold,
+/// those in their `where` blocks included: the cells of its braces' table
+/// the braces do not reject, as they reject every `param`.
 fn braces_lets(member: &Member) -> Vec<String> {
     let mut lets = Vec::new();
     if let Some(table) = &member.braces {
-        cell_names(table, &mut lets);
+        held_cell_names(table, &mut lets);
     }
     lets
 }
 
-/// The name of each cell of `table`, those its branches hold included.
-fn cell_names(table: &MemberTable, into: &mut Vec<String>) {
+/// The name of each cell of `table` the braces it is written in do not
+/// reject, those its branches hold included.
+fn held_cell_names(table: &MemberTable, into: &mut Vec<String>) {
     for member in table {
         if matches!(member.kind, MemberKind::Cell | MemberKind::GeometryMember)
+            && !member.rejected
             && let Some(name) = &member.name
         {
             into.push(name.as_str().to_string());
         }
         for branch in &member.branches {
-            cell_names(branch, into);
+            held_cell_names(branch, into);
         }
     }
 }

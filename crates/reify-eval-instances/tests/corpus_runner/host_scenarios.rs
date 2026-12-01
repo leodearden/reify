@@ -10,7 +10,9 @@ use reify_eval_instances::{
     AnswerFailure, Class, Host, HostAnswer, InstanceFailure, Loaded, MemberKinds, Settings,
     Unbuilt, VerdictAnswer,
 };
-use reify_eval_source::{DeclaredType, DefinitionList, Member, MemberKind, compile_entry};
+use reify_eval_source::{
+    DeclaredType, DefinitionList, Member, MemberKind, MemberTable, compile_entry,
+};
 
 use crate::expected_value;
 use crate::value_match::value_mismatch;
@@ -440,6 +442,50 @@ fn in_braces_self_is_the_writer_and_a_bare_name_the_instances_own() {
     assert_value("Asm.s.a", &answered[1], "6 mm");
 }
 
+/// The braces' table of the sub `sub` of the definition `definition`.
+fn braces_table<'d>(
+    definitions: &'d DefinitionList,
+    definition: &str,
+    sub: &str,
+) -> &'d MemberTable {
+    definitions
+        .get(&in_entry(definition))
+        .unwrap_or_else(|| panic!("the source defines `{definition}`"))
+        .members
+        .iter()
+        .find(|member| member.name.as_ref().map(PathName::as_str) == Some(sub))
+        .and_then(|member| member.braces.as_ref())
+        .unwrap_or_else(|| panic!("`{definition}` writes braces on `{sub}`"))
+}
+
+/// Each member of `table`, those its branches hold included, in table order,
+/// each before those it holds.
+fn every_member(table: &MemberTable) -> Vec<&Member> {
+    table
+        .iter()
+        .flat_map(|member| {
+            std::iter::once(member).chain(member.branches.iter().flat_map(every_member))
+        })
+        .collect()
+}
+
+/// Each member named `name` written in the braces of the sub `sub` of the
+/// definition `definition`, those in their `where` blocks included, in
+/// source order.
+fn braces_members_named<'d>(
+    definitions: &'d DefinitionList,
+    definition: &str,
+    sub: &str,
+    name: &str,
+) -> Vec<&'d Member> {
+    let named: Vec<&Member> = every_member(braces_table(definitions, definition, sub))
+        .into_iter()
+        .filter(|member| member.name.as_ref().map(PathName::as_str) == Some(name))
+        .collect();
+    assert!(!named.is_empty(), "the braces of `{sub}` write `{name}`");
+    named
+}
+
 /// The type the second output declares for the `let` `name` written in the
 /// braces of the sub `sub` of the definition `definition`.
 fn braces_let_type(
@@ -448,22 +494,122 @@ fn braces_let_type(
     sub: &str,
     name: &str,
 ) -> DeclaredType {
-    let named =
-        |member: &&Member, wanted: &str| member.name.as_ref().map(PathName::as_str) == Some(wanted);
-    let declarer = definitions
-        .get(&in_entry(definition))
-        .unwrap_or_else(|| panic!("the source defines `{definition}`"));
-    let braces = declarer
-        .members
-        .iter()
-        .find(|member| named(member, sub))
-        .and_then(|member| member.braces.as_ref())
-        .unwrap_or_else(|| panic!("`{definition}` writes braces on `{sub}`"));
-    braces
-        .iter()
-        .find(|member| named(member, name))
-        .map(|member| member.declared_type.clone())
-        .unwrap_or_else(|| panic!("the braces of `{sub}` write `{name}`"))
+    braces_members_named(definitions, definition, sub, name)[0]
+        .declared_type
+        .clone()
+}
+
+/// The source of `Asm`, whose sub `p : Plate` is written with the braces
+/// `braces`, after the members `before`.
+fn braces_source(before: &str, braces: &str) -> String {
+    format!(
+        "enum Kind {{ A, B }}\n\
+         structure def Plate {{ param t : Length = 3mm }}\n\
+         structure def Asm {{ {before} sub p : Plate {{ {braces} }} }}\n"
+    )
+}
+
+/// Each braces `let` is declared with its own type, as each compiles: of
+/// two `let`s of one name, the earlier is not given the later's type.
+#[test]
+fn each_braces_let_is_declared_with_its_own_type() {
+    let declared = |definitions: &DefinitionList, name: &str| -> Vec<DeclaredType> {
+        braces_members_named(definitions, "Asm", "p", name)
+            .into_iter()
+            .map(|member| member.declared_type.clone())
+            .collect()
+    };
+    let twice = compiled(&braces_source(
+        "",
+        "let a : Length = 1mm  let a : Bool = true  constraint a",
+    ));
+    assert_eq!(
+        declared(&twice, "a"),
+        [
+            DeclaredType::Value(Type::length()),
+            DeclaredType::Value(Type::Bool)
+        ]
+    );
+    let in_branches = compiled(&braces_source(
+        "",
+        "where t > 1mm { let x = 1mm } else { let x = true }",
+    ));
+    assert_eq!(
+        declared(&in_branches, "x"),
+        [
+            DeclaredType::Value(Type::length()),
+            DeclaredType::Value(Type::Bool)
+        ]
+    );
+}
+
+/// What a member the braces reject holds is rejected with it: reported
+/// once, by the member, and given no unit.
+#[test]
+fn what_a_rejected_braces_member_holds_is_rejected_with_it() {
+    compiled_with(
+        &braces_source(
+            "param kind : Kind = Kind.A",
+            "match kind { A => sub x : Plate, B => sub y : Plate }",
+        ),
+        &[DiagnosticCode::MemberFormForbiddenInBraces],
+    );
+    let definitions = compiled_with(
+        &braces_source(
+            "",
+            "where Plate(t: auto).t > 1mm { let x = 2mm  constraint x > 1mm }",
+        ),
+        &[DiagnosticCode::AutoInSubBraces],
+    );
+    let held: Vec<&Member> = every_member(braces_table(&definitions, "Asm", "p"))
+        .into_iter()
+        .skip(1)
+        .collect();
+    assert_eq!(
+        held.len(),
+        2,
+        "the `where` block holds `x` and a constraint"
+    );
+    for member in held {
+        assert_eq!(member.unit, None, "{member:?} has no unit");
+    }
+}
+
+/// A `param` written in braces is rejected, and is no `let` of the braces:
+/// a read of it from outside them is of a member the sub does not have.
+#[test]
+fn a_param_rejected_in_braces_is_no_braces_let() {
+    compiled_with(
+        "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { sub p : Plate { param w : Length = 1mm }  constraint p.w > 0mm }\n",
+        &[
+            DiagnosticCode::SpecializationForbiddenDecl,
+            DiagnosticCode::StructureMemberNotFound,
+        ],
+    );
+}
+
+/// An `auto` in a `forall` written in braces has no single owner, as in any
+/// other member the braces hold.
+#[test]
+fn an_auto_in_a_forall_in_braces_is_rejected() {
+    compiled_with(
+        &braces_source(
+            "param xs : List<Length> = [1mm, 2mm]",
+            "forall v in xs: constraint Plate(t: auto).t > v",
+        ),
+        &[DiagnosticCode::AutoInSubBraces],
+    );
+}
+
+/// A braces `where` block whose guard reads a `let` it guards is a compile
+/// error, as one written in a definition is.
+#[test]
+fn a_braces_guard_reading_a_let_it_guards_is_rejected() {
+    compiled_with(
+        &braces_source("", "where b > 1mm { let b = 2mm }"),
+        &[DiagnosticCode::GuardReadsGuardedMember],
+    );
 }
 
 /// An untyped braces `let` reading a later one is typed by what it reads:
@@ -508,17 +654,24 @@ fn untyped_braces_lets_reading_each_other_are_a_compile_error() {
              structure def Asm {{ sub p : Plate {{ {braces} }} }}\n"
         )
     };
-    compiled_with(
+    let has_no_unit = |definitions: &DefinitionList, name: &str| {
+        let member = braces_members_named(definitions, "Asm", "p", name)[0];
+        assert_eq!(member.unit, None, "`{name}`, on a ring, has no unit");
+    };
+    let ring = compiled_with(
         &in_braces("let a = b  let b = a * 1"),
         &[
             DiagnosticCode::UnresolvedType,
             DiagnosticCode::UnresolvedType,
         ],
     );
-    compiled_with(
+    has_no_unit(&ring, "a");
+    has_no_unit(&ring, "b");
+    let reading_itself = compiled_with(
         &in_braces("let a = a * 2"),
         &[DiagnosticCode::UnresolvedType],
     );
+    has_no_unit(&reading_itself, "a");
     compiled(&in_braces("let a : Length = b  let b = a * 1"));
 }
 

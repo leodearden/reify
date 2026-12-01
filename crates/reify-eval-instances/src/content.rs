@@ -60,6 +60,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
         arguments,
         branches,
         braces,
+        rejected,
     } = member;
     name.hash(state);
     kind.hash(state);
@@ -80,6 +81,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
             hash_table(braces, state);
         }
     }
+    rejected.hash(state);
 }
 
 /// A list of arguments, hashed as its count, then each argument in order.

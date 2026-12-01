@@ -5,17 +5,19 @@
 //! each name it reads resolves as it does against every `let` of the braces;
 //! ties go in source order. Untyped `let`s reading each other in a ring have
 //! no type to give: each on the ring is an `UnresolvedType` error, and is
-//! typed `Error`. A `let` the braces reject, or one a rejected member holds,
-//! is not compiled here: its rejection is its diagnostic.
+//! typed `Error` with no unit. A `let` the braces reject, or one a rejected
+//! member holds, is not compiled here: its rejection is its diagnostic.
+//!
+//! Each `let` has its own type. A bare name reads the `let`s by name, and of
+//! two `let`s of one name it reads the later in source order.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use reify_ast::{Expr, ExprKind, LetDecl, MatchPattern, MemberDecl};
+use reify_ast::{Expr, ExprKind, LetDecl, MatchPattern};
 use reify_compiler::{CompilationScope, CompiledSourceUnit, SourceUnitNames};
 use reify_core::{Diagnostic, DiagnosticCode, DiagnosticLabel, Type};
 
-use crate::braces;
-use crate::group::held_branches;
+use crate::braces::{self, WrittenLet};
 use crate::local_scope::LocalScope;
 use crate::module_context::ModuleContext;
 
@@ -23,8 +25,6 @@ use crate::module_context::ModuleContext;
 pub(crate) struct WrittenBraces<'a, 'm> {
     /// The sub whose braces they are.
     pub(crate) sub: &'a str,
-    /// The definition that wrote the braces.
-    pub(crate) writer: &'a str,
     /// The module whose text the braces are, which resolves a written type.
     pub(crate) text: &'a ModuleContext<'m>,
     /// The writer's type parameters.
@@ -35,69 +35,93 @@ pub(crate) struct WrittenBraces<'a, 'm> {
     pub(crate) scopes: Option<(&'a CompilationScope<'a>, &'a CompilationScope<'a>)>,
 }
 
-/// The type of each `let` of a sub's braces, and the compile that typed
-/// each untyped one.
+/// How the braces type one `let` they write.
+pub(crate) enum LetTyping {
+    /// By its written type, resolved; [`Type::Error`] when it does not
+    /// resolve.
+    Written(Type),
+    /// By the compile of its value, which is its unit.
+    Compiled(Box<CompiledSourceUnit>),
+    /// Not at all: it is on a ring of untyped `let`s, or rejected. It is
+    /// typed [`Type::Error`] and has no unit.
+    Unresolved,
+}
+
+impl LetTyping {
+    fn ty(&self) -> Type {
+        match self {
+            Self::Written(ty) => ty.clone(),
+            Self::Compiled(compiled) => compiled.expr.result_type.clone(),
+            Self::Unresolved => Type::Error,
+        }
+    }
+}
+
+/// How each `let` of a sub's braces is typed, and the type a bare name of
+/// each reads.
 pub(crate) struct BracesLetTypes<'d> {
-    types: BTreeMap<String, Type>,
-    compiles: Vec<(&'d LetDecl, CompiledSourceUnit)>,
+    /// Each `let`, in source order, and how it is typed; `None` for an
+    /// untyped one where no scope binds the braces' names.
+    lets: Vec<(&'d LetDecl, Option<LetTyping>)>,
+    by_name: BTreeMap<String, Type>,
 }
 
 impl BracesLetTypes<'_> {
-    /// The type of each `let` the braces write, by name.
-    pub(crate) fn types(&self) -> &BTreeMap<String, Type> {
-        &self.types
+    /// The type a bare name of each `let` reads, by name: of two `let`s of
+    /// one name, the later's.
+    pub(crate) fn by_name(&self) -> &BTreeMap<String, Type> {
+        &self.by_name
     }
 
-    /// The compile that typed the untyped `let` `binding`, which is its
-    /// unit; `None` for a `let` not typed by a compile.
-    pub(crate) fn compiled(&self, binding: &LetDecl) -> Option<&CompiledSourceUnit> {
-        self.compiles
+    /// How the braces type their `let` `binding`; `None` for an untyped one
+    /// where no scope binds the braces' names.
+    pub(crate) fn typing(&self, binding: &LetDecl) -> Option<&LetTyping> {
+        self.lets
             .iter()
-            .find(|(typed, _)| std::ptr::eq(*typed, binding))
-            .map(|(_, compiled)| compiled)
+            .find(|(written, _)| std::ptr::eq(*written, binding))
+            .unwrap_or_else(|| panic!("`{}` is a `let` the braces write", binding.name))
+            .1
+            .as_ref()
     }
 }
 
-/// The types of the `let`s `members`, the members of the braces `braces`,
-/// write. Each compile's diagnostics, and each ring's, go to `diagnostics`.
+/// How each of `lets`, the `let`s the braces `braces` write, is typed. Each
+/// compile's diagnostics, and each ring's, go to `diagnostics`.
 pub(crate) fn of<'d>(
-    members: &'d [MemberDecl],
+    lets: &[WrittenLet<'d>],
     braces: &WrittenBraces<'_, '_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> BracesLetTypes<'d> {
-    let mut lets = Vec::new();
-    judged_lets(members, false, braces, &mut lets);
-    let mut types: Vec<Option<Type>> = lets
+    let mut typings: Vec<Option<LetTyping>> = lets
         .iter()
         .map(|written| {
             let type_expr = written.binding.type_expr.as_ref()?;
-            Some(
+            Some(LetTyping::Written(
                 braces
                     .text
                     .written_types()
                     .resolve(type_expr, braces.type_params)
                     .unwrap_or(Type::Error),
-            )
+            ))
         })
         .collect();
-    let mut compiles = Vec::new();
     if let Some((target, writer)) = braces.scopes {
-        for (at, written) in lets.iter().enumerate() {
-            if written.rejected && types[at].is_none() {
-                types[at] = Some(Type::Error);
+        for (typing, written) in typings.iter_mut().zip(lets) {
+            if written.rejected && typing.is_none() {
+                *typing = Some(LetTyping::Unresolved);
             }
         }
-        let reads = untyped_reads(&lets, &types);
+        let reads = untyped_reads(lets, &typings);
         for ring in rings(&reads) {
             for &at in &ring {
-                diagnostics.push(ring_error(&lets, &ring, at, braces.sub));
-                types[at] = Some(Type::Error);
+                diagnostics.push(ring_error(lets, &ring, at, braces.sub));
+                typings[at] = Some(LetTyping::Unresolved);
             }
         }
-        while let Some(at) = (0..lets.len())
-            .find(|&at| types[at].is_none() && reads[at].iter().all(|&read| types[read].is_some()))
-        {
-            let typed_so_far = by_name(&lets, &types);
+        while let Some(at) = (0..lets.len()).find(|&at| {
+            typings[at].is_none() && reads[at].iter().all(|&read| typings[read].is_some())
+        }) {
+            let typed_so_far = by_name(lets, &typings);
             let scope = LocalScope {
                 scope: target,
                 names: SourceUnitNames::Braces {
@@ -106,60 +130,35 @@ pub(crate) fn of<'d>(
                 },
                 text: braces.text,
             };
-            let binding = lets[at].binding;
-            let compiled = scope.compile(&binding.value, None, diagnostics);
-            types[at] = Some(compiled.expr.result_type.clone());
-            compiles.push((binding, compiled));
+            let compiled = scope.compile(&lets[at].binding.value, None, diagnostics);
+            typings[at] = Some(LetTyping::Compiled(Box::new(compiled)));
         }
     }
     BracesLetTypes {
-        types: by_name(&lets, &types),
-        compiles,
-    }
-}
-
-/// A `let` the braces write, and whether they reject it or a member that
-/// holds it.
-struct JudgedLet<'d> {
-    binding: &'d LetDecl,
-    rejected: bool,
-}
-
-/// Each `let` of `members`, those its groups' branches hold included, in
-/// source order; one is rejected when the braces reject it, a member holding
-/// it, or `held_by_rejected` says one enclosing `members` is.
-fn judged_lets<'d>(
-    members: &'d [MemberDecl],
-    held_by_rejected: bool,
-    braces: &WrittenBraces<'_, '_>,
-    into: &mut Vec<JudgedLet<'d>>,
-) {
-    for member in members {
-        let rejected =
-            held_by_rejected || braces::rejection(member, braces.sub, braces.writer).is_some();
-        if let MemberDecl::Let(binding) = member {
-            into.push(JudgedLet { binding, rejected });
-        }
-        for branch in held_branches(member) {
-            judged_lets(branch, rejected, braces, into);
-        }
+        by_name: by_name(lets, &typings),
+        lets: lets
+            .iter()
+            .map(|written| written.binding)
+            .zip(typings)
+            .collect(),
     }
 }
 
 /// For each `let` of `lets`, the untyped `let`s its value names by a bare
-/// name, those `types` already types aside; empty for a `let` `types` types.
-fn untyped_reads(lets: &[JudgedLet<'_>], types: &[Option<Type>]) -> Vec<BTreeSet<usize>> {
+/// name, those `typings` already types aside; empty for a `let` `typings`
+/// types.
+fn untyped_reads(lets: &[WrittenLet<'_>], typings: &[Option<LetTyping>]) -> Vec<BTreeSet<usize>> {
     lets.iter()
-        .zip(types)
-        .map(|(written, ty)| {
-            if ty.is_some() {
+        .zip(typings)
+        .map(|(written, typing)| {
+            if typing.is_some() {
                 return BTreeSet::new();
             }
             let mut names = BTreeSet::new();
             bare_names(&written.binding.value, &mut Vec::new(), &mut names);
             (0..lets.len())
                 .filter(|&read| {
-                    types[read].is_none() && names.contains(lets[read].binding.name.as_str())
+                    typings[read].is_none() && names.contains(lets[read].binding.name.as_str())
                 })
                 .collect()
         })
@@ -253,7 +252,7 @@ fn reachable(reads: &[BTreeSet<usize>], from: usize) -> BTreeSet<usize> {
 }
 
 /// The error of the `let` `at`, on `ring`, in the braces of `sub`.
-fn ring_error(lets: &[JudgedLet<'_>], ring: &[usize], at: usize, sub: &str) -> Diagnostic {
+fn ring_error(lets: &[WrittenLet<'_>], ring: &[usize], at: usize, sub: &str) -> Diagnostic {
     let binding = lets[at].binding;
     let named = |at: &usize| format!("`{}`", lets[*at].binding.name);
     let why = match ring {
@@ -277,11 +276,11 @@ fn ring_error(lets: &[JudgedLet<'_>], ring: &[usize], at: usize, sub: &str) -> D
     .with_label(DiagnosticLabel::new(binding.span, "this `let`"))
 }
 
-/// The type of each `let` of `lets` that `types` types, by name; of two
-/// `let`s of one name, the later in source order.
-fn by_name(lets: &[JudgedLet<'_>], types: &[Option<Type>]) -> BTreeMap<String, Type> {
+/// The type of each `let` of `lets` that `typings` types, by name; of two
+/// `let`s of one name, the later's in source order.
+fn by_name(lets: &[WrittenLet<'_>], typings: &[Option<LetTyping>]) -> BTreeMap<String, Type> {
     lets.iter()
-        .zip(types)
-        .filter_map(|(written, ty)| Some((written.binding.name.clone(), ty.clone()?)))
+        .zip(typings)
+        .filter_map(|(written, typing)| Some((written.binding.name.clone(), typing.as_ref()?.ty())))
         .collect()
 }
