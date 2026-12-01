@@ -2,27 +2,20 @@
 //! compiles on its own, kept beside the member table, which names each unit
 //! by its id; and how the table lowering compiles a member's units.
 
+use std::collections::BTreeMap;
+
 use reify_ast::{Expr, MemberDecl, SubDecl};
 use reify_compiler::CompiledSourceUnit;
 use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, SourceSpan, Type};
 use reify_ir::CompiledExpr;
 
 use crate::definition_scope::DefinitionNames;
+use crate::guard::{BracesGuards, Guard};
 use crate::local_scope::LocalScope;
 use crate::module_context::identifier;
 use crate::reference_table::ReferenceTable;
 use crate::unit_content::UnitContent;
-
-/// A unit's position in its definition's [`Units`]. Only the lowering that
-/// fills the units mints one, so a definition's table and its units agree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct UnitId(u32);
-
-impl UnitId {
-    pub fn index(self) -> usize {
-        self.0 as usize
-    }
-}
+use crate::unit_id::UnitId;
 
 /// One unit of source: its compiled tree, what the tree reads, and what it
 /// means. Two units are equal when they mean the same.
@@ -69,7 +62,7 @@ impl Units {
         self.units
             .iter()
             .enumerate()
-            .map(|(index, unit)| (unit_id(index), unit))
+            .map(|(index, unit)| (UnitId::at(index), unit))
     }
 
     pub fn len(&self) -> usize {
@@ -87,8 +80,8 @@ impl Units {
 pub struct Argument {
     pub parameter: PathName,
     pub written: ArgumentScope,
-    /// Written with a guard.
-    pub guarded: bool,
+    /// The guard it is written with, numbered among its braces' guards.
+    pub guard: Option<Guard>,
     /// The argument's expression; `None` where this output builds no unit
     /// for it.
     pub unit: Option<UnitId>,
@@ -127,6 +120,11 @@ pub(crate) enum Reader {
     Argument { parameter: String, of: String },
     /// A constraint's verdict, which names nothing.
     Constraint,
+    /// The condition of a guard: of the member or argument this reader names,
+    /// or of a form that names nothing, a `where` block say, when `None`.
+    Guard(Option<Box<Reader>>),
+    /// What `reader` names, written in the braces of the sub `sub`.
+    InBraces { sub: String, reader: Box<Reader> },
 }
 
 impl Reader {
@@ -136,6 +134,25 @@ impl Reader {
             Reader::Member(name) => format!("`{name}`"),
             Reader::Argument { parameter, of } => format!("the argument `{parameter}` of `{of}`"),
             Reader::Constraint => format!("a constraint of `{}`", instance.name().as_str()),
+            Reader::Guard(Some(guarded)) => format!("the guard of {}", guarded.words(instance)),
+            Reader::Guard(None) => format!("a guard of `{}`", instance.name().as_str()),
+            Reader::InBraces { sub, reader } => match &**reader {
+                Reader::Constraint => format!("the constraint in the braces of `{sub}`"),
+                Reader::Guard(None) => format!("a guard in the braces of `{sub}`"),
+                reader => format!("{} in the braces of `{sub}`", reader.words(instance)),
+            },
+        }
+    }
+
+    /// This reader, of a unit written in the braces of the sub `braces_of`
+    /// when given.
+    pub(crate) fn written_in(self, braces_of: Option<&str>) -> Reader {
+        match braces_of {
+            None => self,
+            Some(sub) => Reader::InBraces {
+                sub: sub.to_string(),
+                reader: Box::new(self),
+            },
         }
     }
 }
@@ -151,6 +168,9 @@ pub(crate) struct UnitFrame {
     pub(crate) writer: Option<DefinitionName>,
     /// The module whose text the unit is.
     pub(crate) text: Option<ModuleName>,
+    /// The type of each `let` of the braces the unit is written in; empty
+    /// for a unit written outside braces.
+    pub(crate) braces_lets: BTreeMap<String, Type>,
 }
 
 /// The units one definition's table lowering compiles, each given the id of
@@ -162,9 +182,14 @@ pub(crate) struct UnitSink {
 
 impl UnitSink {
     pub(crate) fn push(&mut self, unit: PendingUnit) -> UnitId {
-        let id = unit_id(self.pending.len());
+        let id = UnitId::at(self.pending.len());
         self.pending.push(unit);
         id
+    }
+
+    /// The compile of the unit `id`, which this sink minted.
+    pub(crate) fn compiled(&self, id: UnitId) -> &CompiledSourceUnit {
+        &self.pending[id.index()].compiled
     }
 
     pub(crate) fn into_pending(self) -> Vec<PendingUnit> {
@@ -183,7 +208,7 @@ pub(crate) struct UnitScope<'l, 'm> {
 
 impl UnitScope<'_, '_> {
     /// The unit of `expr`, expected to be of `expected_type` when given.
-    fn unit(
+    pub(crate) fn unit(
         &self,
         expr: &Expr,
         expected_type: Option<&Type>,
@@ -238,13 +263,15 @@ impl UnitScope<'_, '_> {
 /// param's default, expected to be of the param's `declared_type`; a let's
 /// value, expected to be of its type when one is written; a constraint's
 /// verdict, a `Bool`. `compiled` is a let's value already compiled for its
-/// type, which is not compiled again. `None` for a form with no expression of
+/// type, which is not compiled again. A member written in the braces of the
+/// sub `braces_of` is read as one. `None` for a form with no expression of
 /// its own.
 pub(crate) fn own_unit(
     decl: &MemberDecl,
     declared_type: Option<&Type>,
     compiled: Option<CompiledSourceUnit>,
     scope: &UnitScope<'_, '_>,
+    braces_of: Option<&str>,
     diagnostics: &mut Vec<Diagnostic>,
     sink: &mut UnitSink,
 ) -> Option<UnitId> {
@@ -264,6 +291,7 @@ pub(crate) fn own_unit(
         }
         _ => return None,
     };
+    let reader = reader.written_in(braces_of);
     Some(match compiled {
         Some(compiled) => scope.push(compiled, reader, expr.span, sink),
         None => scope.unit(expr, expected_type, reader, diagnostics, sink),
@@ -273,8 +301,9 @@ pub(crate) fn own_unit(
 /// The arguments of the single sub `sub`: its call-form arguments, whose
 /// units compile in `call`, then its braces assignments, whose units compile
 /// in `braces`, each expected to be of the type `parameter_type` gives its
-/// parameter. With no scope, the arguments are listed with no unit, and so
-/// is an assignment with a guard.
+/// parameter. An assignment's guard is numbered among the braces' guards, and
+/// its condition, a `Bool`, compiles in `braces` too. With no scope, the
+/// arguments and guards are listed with no unit.
 pub(crate) fn sub_arguments<'t>(
     sub: &SubDecl,
     call: Option<&UnitScope<'_, '_>>,
@@ -291,21 +320,34 @@ pub(crate) fn sub_arguments<'t>(
         diagnostics,
         sink,
     );
+    let braces_guards = BracesGuards::of(sub);
     for (parameter, value, guard) in sub.guarded_spec_param_overrides() {
-        let unit = match (braces, guard) {
-            (Some(scope), None) => Some(scope.unit(
+        let reader = argument_reader(parameter, &sub.name);
+        let unit = braces.map(|scope| {
+            scope.unit(
                 value,
                 parameter_type(parameter),
-                argument_reader(parameter, &sub.name),
+                reader.clone(),
                 diagnostics,
                 sink,
-            )),
-            _ => None,
-        };
+            )
+        });
+        let guard = guard.map(|clause| Guard {
+            index: braces_guards.index(&clause.condition),
+            unit: braces.map(|scope| {
+                scope.unit(
+                    &clause.condition,
+                    Some(&Type::Bool),
+                    Reader::Guard(Some(Box::new(reader))),
+                    diagnostics,
+                    sink,
+                )
+            }),
+        });
         arguments.push(Argument {
             parameter: identifier(parameter),
             written: ArgumentScope::Braces,
-            guarded: guard.is_some(),
+            guard,
             unit,
         });
     }
@@ -337,7 +379,7 @@ pub(crate) fn call_arguments<'t>(
         arguments.push(Argument {
             parameter: identifier(parameter),
             written: ArgumentScope::Call,
-            guarded: false,
+            guard: None,
             unit,
         });
     }
@@ -349,11 +391,4 @@ fn argument_reader(parameter: &str, of: &str) -> Reader {
         parameter: parameter.to_string(),
         of: of.to_string(),
     }
-}
-
-fn unit_id(index: usize) -> UnitId {
-    UnitId(
-        u32::try_from(index)
-            .unwrap_or_else(|_| panic!("a definition has fewer than 2^32 units: {index}")),
-    )
 }

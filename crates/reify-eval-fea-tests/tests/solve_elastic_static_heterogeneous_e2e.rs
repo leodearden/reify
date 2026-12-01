@@ -55,7 +55,7 @@ fn make_point_load_list(force_n: f64) -> Value {
         ("force".to_string(), Value::Real(force_n)),
         (
             "direction".to_string(),
-            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+            reify_test_support::values::direction_val(0.0, 0.0, -1.0),
         ),
     ]
     .into_iter()
@@ -323,11 +323,11 @@ fn heterogeneous_field_with_gravity_load_emits_warning_absent_for_point_load() {
             version: 1,
             fields: [
                 ("magnitude".to_string(), Value::Real(9.80665)),
-                // Value::Vector mirrors the declared
-                // `Gravity.direction : Vector3<Dimensionless>` (task 5905).
-                ("direction".to_string(), Value::Vector(vec![
-                    Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0),
-                ])),
+                // A Direction, as the declared `Gravity.direction : Direction`.
+                (
+                    "direction".to_string(),
+                    reify_test_support::values::direction_val(0.0, 0.0, -1.0),
+                ),
             ].into_iter().collect(),
         },
     ))]);

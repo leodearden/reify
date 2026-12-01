@@ -1,0 +1,14 @@
+// direction-typing §6 B12′ (task 9651): the Direction and Axis forms of the
+// revolve and infinite-extrude sweeps evaluate.
+module direction_b12p_sweeps
+
+structure def B12P {
+    let prof = translate(rectangle(2mm, 2mm), 5mm, 0mm, 0mm)
+    let p = point3(0mm, 0mm, 0mm)
+    let revolved = revolve(prof, p, dir(0, 0, 1), 90deg)
+    let revolved_about_axis = revolve(prof, axis_z(p), 90deg)
+    let revolved_full = revolve_full(prof, p, dir(0, 0, 1))
+    let disc = circle(3mm)
+    let extruded = extrude_infinite(disc, dir(0, 0, -1))
+    let extruded_symmetric = extrude_infinite_symmetric(disc, dir(0, 0, 1))
+}

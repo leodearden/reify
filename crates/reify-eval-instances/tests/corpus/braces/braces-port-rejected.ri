@@ -1,0 +1,7 @@
+trait T { param d : Length }
+structure def Plate { param t : Length = 3mm }
+structure def Asm {
+    sub p : Plate {
+        port q : in T { param d : Length = 1mm }
+    }
+}

@@ -1,0 +1,7 @@
+// direction-typing §6 B14 (task 9651): `orient_axis_angle` takes a Direction
+// axis.
+module direction_b14_orient_axis_angle_dir
+
+structure def B14 {
+    let q = orient_axis_angle(dir(1, 0, 0), 90deg)
+}

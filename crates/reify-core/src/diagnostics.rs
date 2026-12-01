@@ -3899,6 +3899,36 @@ pub enum DiagnosticCode {
     /// `docs/prds/v0_6/geometric-relations.md` §9 ε).
     FeatureDatumAmbiguous,
 
+    /// Origin: `crates/reify-eval/src/engine_build.rs`, the per-instance
+    /// override paths (`realize_overridden_instance_into`,
+    /// `realize_sub_override_handles`); realized-world α (task 10154, PRD
+    /// `docs/prds/v0_6/realized-world-evaluation.md` D10, row B17).
+    ///
+    /// Carried by `Severity::Error` on an existing "per-instance re-realization
+    /// compile error for …" diagnostic when an argument of the op that failed to
+    /// compile read a realization-dependent member (a feature datum such as
+    /// `ref_cyl.axis`) where no realized world exists: the member evaluated to
+    /// `Value::Undef` with `UndefCause::AwaitingRealization`, so the op had no
+    /// value to compile. The override paths realize an instance without a
+    /// realized world, so such a member is loud there rather than silently
+    /// taking the default instance's value.
+    ///
+    /// The code adds no diagnostic of its own; the message is the per-instance
+    /// compile error's.
+    AwaitingRealization,
+
+    /// Origin: `crates/reify-eval/src/engine_build.rs`, the realization walk
+    /// drivers (realized-world α, task 10154, PRD
+    /// `docs/prds/v0_6/realized-world-evaluation.md` §5.3, row B19).
+    ///
+    /// Not carried by any diagnostic. It is the `code` of the
+    /// `UndefCause::OpContractFailed` a realization-dependent member carries when
+    /// the realization of its receiver failed in this walk: the member is
+    /// `Value::Undef` because its receiver has no geometry, not because it awaits
+    /// a realization that has not run (`UndefCause::AwaitingRealization`). The
+    /// receiver's own failure is reported once, by the realization.
+    ReceiverRealizationFailed,
+
     // ── Geometric-joints diagnostics (task 4396 β) ───────────────────────
 
     /// Origin: `crates/reify-compiler/src/joint_self_check.rs` (the
@@ -5158,9 +5188,12 @@ pub enum DiagnosticCode {
     /// toolpath that does not parse or lays no bead) or a scalar positional
     /// input that is not a number, or holds a value outside a string- or
     /// kind-typed position's closed set (`UnknownVariant`: an unknown
-    /// `Support` type name, an unknown `PressureLoad.direction` spelling, an
-    /// unknown `FDMProcess.infill_pattern` variant), naming the value and
-    /// every supported spelling.
+    /// `Support` type name, an unknown `PressureDirection` variant on a
+    /// hand-built `PressureLoad`, an unknown `FDMProcess.infill_pattern`
+    /// variant), naming the value and every supported spelling, or holds a
+    /// value the shared datum decoder refuses at a `Direction`- or
+    /// `Frame`-typed position (`DatumRefused`: e.g. a `Fixed` pressure
+    /// direction whose `dir` is a raw vector).
     ///
     /// Ctor lowering fills every declared param, so a ctor-built value of the
     /// decoded structure never reaches the `Missing` arm. It is still
@@ -5569,6 +5602,18 @@ pub enum DiagnosticCode {
     ///
     /// Severity: Error.
     GuardReadsGuardedMember,
+    /// Origin: the second output, `reify-eval-source`
+    /// (docs/prds/instances-on-the-core.md, decision D13 item 13).
+    ///
+    /// Emitted for a single sub that has no guard of its own and none
+    /// enclosing it, and whose definition reaches its declarer through sub
+    /// edges: recursion with no guard never ends.
+    ///
+    /// Canonical message: ``"recursive sub `<sub>` has no termination
+    /// condition: add a where clause (e.g., `where n > 0`)"``.
+    ///
+    /// Severity: Error.
+    RecursiveSubWithoutGuard,
     /// Origin: the second output, `reify-eval-source`
     /// (docs/prds/instances-on-the-core.md, section 5.7; rule E; decision D13
     /// item 6).
@@ -8048,7 +8093,7 @@ mod tests {
     // --- OpContractViolation tests (task 4323 — E_OP_CONTRACT) ---
     // Pairs with the undef-cause sink in `crates/reify-expr/src/lib.rs` (γ push
     // sites: FunctionCall arm after `eval_builtin`, `eval_binop` after the strict
-    // undef-propagation check) and the `record_op_contract_failures` post-eval
+    // undef-propagation check) and the `record_eval_time_undef_causes` post-eval
     // helper in `crates/reify-eval/src/engine_eval.rs`.
     // Variant-agnostic Copy/Clone/PartialEq/Eq/Hash/Debug derives are already
     // covered by `diagnostic_code_derives` above; only the variant-specific

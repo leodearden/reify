@@ -1,0 +1,12 @@
+// direction-typing §6 B12″ (task 9651): the Direction forms of the linear
+// patterns, half_space and arc evaluate.
+module direction_b12pp_patterns_primitives
+
+structure def B12PP {
+    let g = box(2mm, 2mm, 2mm)
+    let p = point3(0mm, 0mm, 0mm)
+    let row = linear_pattern(g, dir(1, 0, 0), 3, 5mm)
+    let grid = linear_pattern_2d(g, dir(1, 0, 0), 2, 5mm, dir(0, 1, 0), 2, 5mm)
+    let upper = half_space(p, dir(0, 0, 1))
+    let quarter = arc(p, 5mm, 0deg, 90deg, dir(0, 0, 1))
+}

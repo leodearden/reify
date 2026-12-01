@@ -6,6 +6,9 @@
 //! What each helper promises:
 //! - `new`: a core built with every kind of this crate;
 //! - `snapshot`: the snapshot of the inputs given;
+//! - `edit`: the snapshot made from `previous` by `changes` (contract 2.4),
+//!   each `Some` set and each `None` removed; it is of `previous`'s core,
+//!   and `previous` is unchanged and still answers;
 //! - `answer`: the answer at one path, in a request of its own, run to idle
 //!   and ended;
 //! - `body_runs`: the core's count of body runs so far of each kind `new`
@@ -21,13 +24,17 @@ use reify_eval_core::{
     Kind, KindId, Outcome, Path, Snapshot,
 };
 
+use crate::arguments_verdict::ArgumentsVerdictKind;
 use crate::cell::CellKind;
+use crate::constraint::ConstraintKind;
 use crate::definition_table::DefinitionTableKind;
 use crate::failure::InstanceFailure;
 use crate::host::answer::{self, AnswerFailure, HostAnswer};
 use crate::host::body_runs::BodyRuns;
 use crate::instance::InstanceKind;
 use crate::member_table::MemberTableKind;
+use crate::presence::PresenceUndetermined;
+use crate::summary::SummaryKind;
 use crate::unsupplied::UnsuppliedKind;
 
 pub(crate) struct OnCore {
@@ -58,10 +65,13 @@ impl Registered {
 impl OnCore {
     pub(crate) fn new() -> Self {
         let registered = Registered::default()
-            .kind::<CellKind>()
+            .kind::<ArgumentsVerdictKind>()
+            .and_then(Registered::kind::<CellKind>)
+            .and_then(Registered::kind::<ConstraintKind>)
             .and_then(Registered::kind::<DefinitionTableKind>)
             .and_then(Registered::kind::<InstanceKind>)
             .and_then(Registered::kind::<MemberTableKind>)
+            .and_then(Registered::kind::<SummaryKind>)
             .and_then(Registered::kind::<UnsuppliedKind>)
             .expect("this crate's kind ids are distinct");
         Self {
@@ -111,6 +121,10 @@ impl OnCore {
     }
 }
 
+pub(crate) fn edit(previous: &Snapshot, changes: Vec<(InputKey, Option<Input>)>) -> Snapshot {
+    previous.edit(changes)
+}
+
 fn host_answer(answer: Answer<Erased>) -> HostAnswer {
     match answer {
         Answer::Final(Outcome::Value(value)) => answer::of_value(&*value),
@@ -125,10 +139,15 @@ fn answer_failure(failure: Failure) -> AnswerFailure {
         Failure::Cycle => AnswerFailure::Cycle,
         Failure::TooDeep { .. } | Failure::TooManyChildren { .. } => AnswerFailure::Limit,
         Failure::BlockedBy { .. } => AnswerFailure::Blocked,
-        Failure::Described { description, .. } => match description.read::<InstanceFailure>() {
-            Some(instance) => AnswerFailure::Instance(instance.clone()),
-            None => AnswerFailure::Fault(format!("{failure:?}")),
-        },
+        Failure::Described { description, .. } => {
+            if let Some(instance) = description.read::<InstanceFailure>() {
+                AnswerFailure::Instance(instance.clone())
+            } else if let Some(undetermined) = description.read::<PresenceUndetermined>() {
+                AnswerFailure::PresenceUndetermined(undetermined.class)
+            } else {
+                AnswerFailure::Fault(format!("{failure:?}"))
+            }
+        }
         Failure::WrongType { .. }
         | Failure::TwoRequestsAtOnce
         | Failure::OfKind { .. }

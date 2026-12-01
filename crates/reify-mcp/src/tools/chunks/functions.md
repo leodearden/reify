@@ -34,7 +34,7 @@ Function overloading by parameter types IS permitted:
 fn footprint(surface: Surface) -> Scalar<Area> { ... }
 fn footprint(solid: Solid) -> Scalar<Area> { ... }
 
-fn align<G: Transformable>(geometry: G, axis: Vector3<Dimensionless>, angle: Angle) -> G { ... }
+fn align<G: Transformable>(geometry: G, axis: Direction, angle: Angle) -> G { ... }
 fn align<G: Transformable>(geometry: G, orientation: Orientation<3>) -> G { ... }
 ```
 

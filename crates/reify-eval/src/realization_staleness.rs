@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use reify_core::RealizationNodeId;
+use reify_core::{RealizationNodeId, ValueCellId};
 use reify_ir::PersistentMap;
 
 use crate::cache::NodeId;
@@ -161,10 +161,10 @@ pub(crate) struct HashGateVerdict {
 /// realizations and those whose own input-cone fold `moved`.
 ///
 /// Staleness is the edit seam's: `moved` seeds the realization dirty cone. A
-/// stale demanded realization must run along with every realization each of
-/// its `GeomRef::Sub` operands may name, transitively, since it can only
-/// resolve an operand from this pass's steps; every other demanded realization
-/// is exempt.
+/// stale demanded realization must run along with its
+/// [producers](with_producers), transitively, since it can only resolve a
+/// `GeomRef::Sub` operand, or a datum or selection of a body its arguments
+/// read, from this pass's steps; every other demanded realization is exempt.
 pub(crate) fn hash_gate_verdict(
     demanded: &HashSet<RealizationNodeId>,
     moved: &HashSet<RealizationNodeId>,
@@ -176,7 +176,7 @@ pub(crate) fn hash_gate_verdict(
         crate::dirty::compute_dirty_cone_with_realizations(&HashSet::new(), &seeds, index, graph);
     let stale: HashSet<RealizationNodeId> = stale_realizations(&seeds, &cone).cloned().collect();
     let reruns: HashSet<RealizationNodeId> = stale.intersection(demanded).cloned().collect();
-    let must_run = with_sub_producers(&reruns, graph);
+    let must_run = with_producers(&reruns, graph);
     HashGateVerdict {
         exempt: demanded.difference(&must_run).cloned().collect(),
         evict_entities: stale_realization_entities(&seeds, [], &cone),
@@ -184,9 +184,13 @@ pub(crate) fn hash_gate_verdict(
     }
 }
 
-/// `roots` together with every realization each of their `GeomRef::Sub`
-/// operands may name, transitively.
-fn with_sub_producers(
+/// `roots` together with their producers, transitively (realized-world PRD
+/// §5.6, D12). A realization's producers are the realizations each of its
+/// `GeomRef::Sub` operands may name, and those producing a geometry cell in
+/// its value-read cone: the cells its op arguments read, followed through
+/// each read cell's `default_expr`. A datum such as `cyl.axis` makes `cyl` a
+/// producer of the op that reads it.
+fn with_producers(
     roots: &HashSet<RealizationNodeId>,
     graph: &EvaluationGraph,
 ) -> HashSet<RealizationNodeId> {
@@ -194,21 +198,56 @@ fn with_sub_producers(
         return HashSet::new();
     }
     let candidates = SubOperandCandidates::of(graph);
+    let geometry_cells = crate::deps::geometry_cell_realization_reads(graph);
     let mut visited = roots.clone();
     let mut worklist: Vec<RealizationNodeId> = roots.iter().cloned().collect();
     while let Some(rid) = worklist.pop() {
         let Some(node) = graph.realizations.get(&rid) else {
             continue;
         };
-        for operand in sub_operands(node) {
-            for producer in candidates.named_by(operand, &rid.entity) {
-                if visited.insert(producer.clone()) {
-                    worklist.push(producer.clone());
-                }
+        let sub_producers =
+            sub_operands(node).flat_map(|operand| candidates.named_by(operand, &rid.entity));
+        let read_producers = geometry_cells_read_by(node, graph, &geometry_cells)
+            .into_iter()
+            .flat_map(|cell| &geometry_cells[&cell]);
+        for producer in sub_producers.chain(read_producers) {
+            if visited.insert(producer.clone()) {
+                worklist.push(producer.clone());
             }
         }
     }
     visited
+}
+
+/// The geometry cells in `node`'s value-read cone: those its op arguments
+/// read, directly or through the `default_expr` of the value cells they read.
+/// The walk stops at a geometry cell, whose producer's own reads are its
+/// producer's business.
+fn geometry_cells_read_by(
+    node: &RealizationNodeData,
+    graph: &EvaluationGraph,
+    geometry_cells: &HashMap<ValueCellId, Vec<RealizationNodeId>>,
+) -> Vec<ValueCellId> {
+    let mut seen: HashSet<ValueCellId> = HashSet::new();
+    let mut pending = crate::deps::extract_realization_dependencies(&node.operations).reads;
+    let mut found = Vec::new();
+    while let Some(cell) = pending.pop() {
+        if !seen.insert(cell.clone()) {
+            continue;
+        }
+        if geometry_cells.contains_key(&cell) {
+            found.push(cell);
+            continue;
+        }
+        if let Some(expr) = graph
+            .value_cells
+            .get(&cell)
+            .and_then(|cell_node| cell_node.default_expr.as_ref())
+        {
+            pending.extend(expr.collect_value_refs());
+        }
+    }
+    found
 }
 
 /// The realizations an edit made stale, per id: the cone's seeds, then its
@@ -631,6 +670,57 @@ mod tests {
             verdict.evict_entities
         );
         assert!(verdict.unstamp.is_empty(), "{:?}", verdict.unstamp);
+    }
+
+    /// Two patterns of `g` about the axis of the cylinder `cyl`: `inline`
+    /// projects the datum in its argument, `let_bound` reads it through the let
+    /// `a`. `c` is independent.
+    const DATUM_PATTERNS: &str = "structure P {
+    param n : Int = 4
+    let cyl = revolve(rectangle(20mm, 10mm), point3(-10mm, 0mm, 0mm), dir(0.0, 1.0, 0.0), 6.283185307179586rad)
+    let g = box(2mm, 2mm, 2mm)
+    let c = box(5mm, 5mm, 5mm)
+    let a : Axis = cyl.axis
+    let inline = circular_pattern(g, cyl.axis, n, 90deg)
+    let let_bound = circular_pattern(g, a, n, 90deg)
+}";
+
+    /// The realization producing `P.<member>`.
+    fn producer_of(graph: &EvaluationGraph, member: &str) -> RealizationNodeId {
+        let cell = ValueCellId::new("P", member);
+        graph
+            .realizations
+            .iter()
+            .find(|(_, node)| node.geometry_cell.as_ref() == Some(&cell))
+            .map(|(rid, _)| rid.clone())
+            .unwrap_or_else(|| panic!("no realization produces P.{member}"))
+    }
+
+    /// D12: a stale consumer resolves `cyl.axis` only from this pass's steps,
+    /// so the unchanged `cyl` it reads through a value runs with it, as does
+    /// the `GeomRef::Sub` producer `g`.
+    #[test]
+    fn an_unchanged_producer_a_stale_consumer_reads_through_a_datum_is_not_exempt() {
+        use crate::DefEnv;
+
+        let module = reify_test_support::parse_and_compile_with_stdlib(DATUM_PATTERNS);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
+        let [cyl, g, c, inline, let_bound] =
+            ["cyl", "g", "c", "inline", "let_bound"].map(|member| producer_of(&graph, member));
+        let demanded: HashSet<RealizationNodeId> = [&cyl, &g, &c, &inline, &let_bound]
+            .into_iter()
+            .cloned()
+            .collect();
+
+        for (consumer, idle) in [(&inline, &let_bound), (&let_bound, &inline)] {
+            let verdict = verdict_over(&graph, &demanded, &HashSet::from([consumer.clone()]));
+
+            assert_eq!(
+                verdict.exempt,
+                HashSet::from([c.clone(), idle.clone()]),
+                "a stale {consumer} runs with cyl and g"
+            );
+        }
     }
 
     /// `A` and `B` both export `body`, so the index drops `C`'s `a.body` edge.

@@ -21,6 +21,7 @@ use super::design::{Inputs, Key, ModelPath, ModelRef, ToyKind, Val, to_core};
 use super::expected::{Expect, Expected, Out};
 use super::fresh::{Answered, FreshMismatch, Order, fresh_check};
 use super::mismatch::Mismatch;
+use super::nested_shapes;
 use super::reach::{Reach, Shape};
 use super::reference::{Reference, Trial};
 use super::seen::Seen;
@@ -498,8 +499,9 @@ impl Session {
     /// reference resolves answering it, give or take its trials: a solve
     /// found in the store resolves only the view that checks what its
     /// trials rested on, and one whose check misses resolves that view and
-    /// then its trials, so the trials' resolutions are not surely charged
-    /// and may be charged once more. A call dropped once nothing waits on
+    /// then its trials, so the trials' resolutions, and those of the solves
+    /// they deferred to the snapshot, are not surely charged and may be
+    /// charged once more. A call dropped once nothing waits on
     /// it and needed again in the same request is resolved again, and
     /// whether that need comes after the drop depends on the order of the
     /// core's work: so the demand needs at most that and one more for each
@@ -519,7 +521,7 @@ impl Session {
             })?;
         }
         let count = |count: usize| u64::try_from(count).expect("a count fits u64");
-        let in_trials: usize = fresh.every_trial().map(Trial::paths_resolved).sum();
+        let in_trials = fresh.resolved_for_trials();
         let demanded: Vec<ModelPath> = opened.demanded.values().cloned().collect();
         let charged = charged(&fresh, &demanded);
         let needed = count(charged.most + in_trials);
@@ -683,9 +685,13 @@ impl Session {
         if earlier != later || self.reference(from).trials(solve).is_empty() {
             return;
         }
-        let earlier = RestedOn::of(self.reference(from), solve);
+        let Some(earlier) = RestedOn::of(self.reference(from), solve) else {
+            return;
+        };
         let reference = self.reference(snapshot);
-        let later = RestedOn::of(reference, solve);
+        let Some(later) = RestedOn::of(reference, solve) else {
+            return;
+        };
         let shapes = edit_shapes(&earlier, &later, |member| match member {
             Member::Node(path) => reference.answer(path).ok().map(|answer| answer.outcome),
             Member::Input(key) => Some(reference.input(key)),
@@ -778,6 +784,7 @@ impl Session {
         }
         if expected.node == Some(ToyKind::Solve) {
             reached.extend(trial_shapes(reference, path));
+            reached.extend(nested_shapes::shapes(reference, path));
         }
         for shape in reached {
             self.reach.reached(shape);

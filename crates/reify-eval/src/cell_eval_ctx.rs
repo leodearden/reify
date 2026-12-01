@@ -29,7 +29,7 @@ use reify_ir::{CompiledFunction, DeterminacyState, PersistentMap, Value, ValueMa
 ///
 /// Lifts `functions` / `meta_map` / `containment` out of `&self` into
 /// explicit params. `undef_causes` stays unset — it is wired separately by
-/// `record_op_contract_failures`, not a cell-eval-ctx capability.
+/// `record_eval_time_undef_causes`, not a cell-eval-ctx capability.
 pub(crate) fn cell_eval_ctx<'a>(
     values: &'a ValueMap,
     functions: &'a [CompiledFunction],
@@ -154,7 +154,7 @@ mod tests {
         assert!(ctx.meta.is_some_and(|m| std::ptr::eq(m, &meta_map)));
         // Locks the doc-commented "intentionally unset" contract: undef_causes
         // is not a cell-eval-ctx capability (it's wired separately by
-        // `record_op_contract_failures`), so a future edit that accidentally
+        // `record_eval_time_undef_causes`), so a future edit that accidentally
         // threads an undef-cause sink through this constructor should fail
         // this assertion rather than pass unnoticed.
         assert!(ctx.undef_causes.is_none());

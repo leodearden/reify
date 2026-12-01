@@ -93,6 +93,220 @@
           "exit_code": 1
         }
       }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B6, task 9651. PRE (every commit before δ #9637 made a Direction slot exact-identity: the ctor accepted any value at Revolute's axis and the joint reader decoded it). POST: Revolute(axis: vec3(0, 1, 0)) is a ctor ArgTypeMismatch naming Direction, with the dir(x, y, z) hint; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b06_revolute_axis_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'axis' has type 'Vector3<Int>' but param 'axis' requires type 'Direction'; write dir(x, y, z)"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B6, task 9651. PRE (every commit before δ #9637 made a Direction slot exact-identity: the ctor accepted any value at Revolute's axis and the joint reader decoded it). POST: Revolute(axis: \"up\") is a ctor ArgTypeMismatch naming Direction; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b06_revolute_axis_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'axis' has type 'String' but param 'axis' requires type 'Direction'"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B6, task 9651. PRE (every commit before δ #9637 made a Direction slot exact-identity: the ctor accepted any value at Revolute's axis and the joint reader decoded it). POST: Revolute(axis: 5) is a ctor ArgTypeMismatch naming Direction; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b06_revolute_axis_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'axis' has type 'Int' but param 'axis' requires type 'Direction'"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B6 (zero axis), task 9651. PRE (every commit before δ #9637 made a Direction slot exact-identity: the ctor accepted any value at Revolute's axis and the joint reader decoded it). POST: Revolute(axis: vec3(0, 0, 0)) is the same ctor ArgTypeMismatch with the dir(x, y, z) hint, so a zero axis never reaches eval; kept in its own file because its message is identical to the vec3(0, 1, 0) case and one substring probe could not show both fired",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b06_revolute_zero_axis_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'axis' has type 'Vector3<Int>' but param 'axis' requires type 'Direction'; write dir(x, y, z)"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B8, task 9651. PRE (every commit before δ #9637: a Vector3 default at a `param d : Direction` checked clean). POST: the default-site ArgTypeMismatch names Direction with the dir(x, y, z) hint; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b08_direction_default_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'd' has type 'Vector3<Int>' but param 'd' requires type 'Direction'; write dir(x, y, z)"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B9 (vector case), task 9651. PRE (every commit before ζ-b: PointLoad(direction: vec3(0, 0, -2)) checked clean and the non-unit vector silently scaled the tip force ×2). POST: the Vector3 is a ctor ArgTypeMismatch naming Direction with the dir(x, y, z) hint; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b09_point_load_vector_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'direction' has type 'Vector3<Int>' but param 'direction' requires type 'Direction'; write dir(x, y, z)"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B10 (origin case), task 9651. PRE (every commit before η deleted MassProperties.origin: the field was accepted). POST: an `origin:` argument is E_CTOR_UNKNOWN_FIELD; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b10_mass_properties_origin_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "E_CTOR_UNKNOWN_FIELD: unknown named argument 'origin' in call to 'MassProperties'"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B21 (String case), task 9651. PRE (every commit before #7456 and κ typed PressureLoad.direction as a PressureDirection enum: the String \"normal\" was its accepted spelling). POST: a String direction is a ctor ArgTypeMismatch naming the PressureDirection enum; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b21_pressure_direction_string_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'direction' has type 'String' but param 'direction' requires type 'Enum(PressureDirection)'"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B22, task 9651. PRE (every commit before δ #9637 promoted datum slots: a String at a `param f : Frame` checked clean). POST: the ctor ArgTypeMismatch names the Frame type; reify check exits 1. The needle stops at `'Frame` on purpose: Type::Frame(3) displays as 'Frame3', which the author cannot write since η deleted the stdlib Frame3 struct, so the gate does not pin that spelling",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b22_datum_slots_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'f' has type 'String' but param 'f' requires type 'Frame"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B22, task 9651. PRE (every commit before δ #9637 promoted datum slots: an Int at a `param a : Axis` checked clean). POST: the ctor ArgTypeMismatch names Axis; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b22_datum_slots_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'a' has type 'Int' but param 'a' requires type 'Axis'"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B22, task 9651. PRE (every commit before δ #9637 promoted datum slots: a Vector3 at a `param p : Plane` checked clean). POST: the ctor ArgTypeMismatch names Plane; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_b22_datum_slots_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'p' has type 'Vector3<Int>' but param 'p' requires type 'Plane'"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §4 grammar-gate study probe, promoted to a rejection fixture by task 9651. PRE (every commit before δ #9637 promoted datum slots: an Int `S(f: 5)` at a `param f : Frame` slot checked clean). POST: the ctor ArgTypeMismatch names the Frame type; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_typing_p1_bad_int.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "param 'f' requires type 'Frame"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD §4 study probe direction_typing_p1_bad_int.ri, task 9651: its exit 1 comes from the Frame slot alone. PRE (the file declared `module p1_bad_int`, so reify check also printed E_MODULE_PATH_MISMATCH and the exit code was not attributable to the slot). POST: the module line matches the basename and no E_MODULE_PATH_MISMATCH is printed",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_typing_p1_bad_int.ri",
+      "expected": {
+        "observation": "absent",
+        "match": {
+          "stderr_contains": "E_MODULE_PATH_MISMATCH"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §4 grammar-gate study probe, promoted to a rejection fixture by task 9651. PRE (every commit before δ #9637 promoted datum slots: a String `S(f: \"hello\")` at a `param f : Frame` slot checked clean). POST: the ctor ArgTypeMismatch names the Frame type; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_typing_p1_bad_str.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "param 'f' requires type 'Frame"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD §4 study probe direction_typing_p1_bad_str.ri, task 9651: its exit 1 comes from the Frame slot alone. PRE (the file declared `module p1_bad_str`, so reify check also printed E_MODULE_PATH_MISMATCH and the exit code was not attributable to the slot). POST: the module line matches the basename and no E_MODULE_PATH_MISMATCH is printed",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_typing_p1_bad_str.ri",
+      "expected": {
+        "observation": "absent",
+        "match": {
+          "stderr_contains": "E_MODULE_PATH_MISMATCH"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) ζ-a #9640 CLI check fixture, declared in CTOR_CONFORMANCE_REJECTION_FIXTURES by task 9651. PRE (ζ-a #9640 committed this fixture's CLI acceptance test RED, ahead of retyping the joint axis to Direction). POST: the ctor ArgTypeMismatch names Direction with the dir(x, y, z) hint; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "crates/reify-cli/tests/fixtures/joint_direction_axis_rejections.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'axis' has type 'Vector3<Int>' but param 'axis' requires type 'Direction'; write dir(x, y, z)"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) ζ-a #9640 CLI check fixture, declared in CTOR_CONFORMANCE_REJECTION_FIXTURES by task 9651. PRE (ζ-a #9640 committed this fixture's CLI acceptance test RED, ahead of retyping the joint axis to Direction). POST: the ctor ArgTypeMismatch names Direction; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "crates/reify-cli/tests/fixtures/joint_direction_axis_rejections.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'axis' has type 'String' but param 'axis' requires type 'Direction'"
+        }
+      }
+    },
+    {
+      "capability": "S15 T6 pressure-load fixture, retyped by direction-typing κ #9649 (docs/prds/v0_6/direction-typing.md) and declared in CTOR_CONFORMANCE_REJECTION_FIXTURES by task 9651. PRE (S15 γ #8683 up to κ, per the fixture header: reify eval exited 1 with one eval-time ComputeInputMalformed UnknownVariant naming the String \"tangential\"). POST: the String at PressureLoad's `direction : PressureDirection` is a check-time ctor ArgTypeMismatch; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/s15_pressure_direction_unknown.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'direction' has type 'String' but param 'direction' requires type 'Enum(PressureDirection)'"
+        }
+      }
     }
   ]
 }

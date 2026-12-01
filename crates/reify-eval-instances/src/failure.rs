@@ -3,9 +3,12 @@
 //!
 //! The first code is `no-kind-supplied` (PRD 5.4): a member that no kind
 //! evaluates, because its row of the table of member kinds is empty, or
-//! because it is declared under a guard, which no kind of this crate reads
-//! yet (PRD 5.2); or a cell whose unit asks something no kind of this crate
-//! evaluates yet, which names it (PRD 5.5).
+//! because it is under a guard θ₂ (#10648) owns: at or below an else branch
+//! or a match arm, or one of several declarations of a name; or a cell
+//! whose unit asks something no kind of this crate evaluates yet, which
+//! names it (PRD 5.5); or something a sub's declarer wrote for it with no
+//! unit. A member whose presence is undetermined answers the code of
+//! [`crate::presence`], a description of its own.
 
 use reify_eval_core::Hash128;
 use reify_eval_source::MemberKind;
@@ -16,6 +19,8 @@ use crate::content::content_of;
 pub enum InstanceFailure {
     NoKindSupplied {
         member: MemberKind,
+        /// Under a guard θ₂ (#10648) owns: in an alternative, or one of
+        /// several declarations of a name where any is guarded.
         under_guard: bool,
     },
     NotBuilt(Unbuilt),
@@ -36,7 +41,8 @@ impl InstanceFailure {
 }
 
 /// What a cell's unit may ask that no kind of this crate evaluates yet,
-/// each with the leaf that builds it.
+/// each with the leaf that builds it; and what a sub's declarer wrote that
+/// the second output built no unit for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unbuilt {
     /// A constructor call, which makes an instance (#10651).
@@ -55,8 +61,6 @@ pub enum Unbuilt {
     /// A meta access, which the evaluator cannot answer without the meta
     /// blocks no cell is given (#10865).
     MetaAccess,
-    /// `present(..)` (#10647).
-    Presence,
     /// `children`, `members` or `descendants` (#10650).
     StructuralQuery,
     /// An instance read as a value (#10650).
@@ -67,12 +71,11 @@ pub enum Unbuilt {
     OpeningAValue,
     /// A step to an element of a collection (#10649).
     ElementStep,
-    /// A step to what is written in a sub's braces, such as a `let`
-    /// declared there (#10653).
-    BracesStep,
     /// The unknown an `auto` argument stands for (#10655, #10656).
     ArgumentUnknown,
-    /// An argument the second output built no unit for: one in braces that
-    /// also declare a `let`, or whose names no one scope binds (#10653).
-    ArgumentWithNoUnit,
+    /// Something a sub's declarer wrote for it that the second output built
+    /// no unit for: an argument, or a member or guard written in its
+    /// braces, where no one scope binds the names written there, a bare name
+    /// of the braces binding two definitions.
+    WrittenWithNoUnit,
 }

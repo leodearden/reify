@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::declaration::Declaration;
 use crate::declared_children::{ChildSteps, DeclaredChildren};
+use crate::dependence::Dependence;
 use crate::index::{Declared, StateId};
 use crate::key::Key;
 use crate::record::Answers;
@@ -19,9 +20,10 @@ use crate::rested_on::RestedOn;
 
 pub(crate) struct Lookup {
     declared: Declared,
-    /// Whether the answer it finds depends on a substitution so far: its
-    /// declaration did, or a request it moved past read an answer that did.
-    depended: bool,
+    /// The level of the deepest substitution the answer it finds depends
+    /// on so far: its declaration's, or that of an answer a request it
+    /// moved past read.
+    dependence: Dependence,
     key: Key,
     /// The children the requests it moved past declared.
     children: DeclaredChildren,
@@ -59,7 +61,7 @@ impl Lookup {
     /// A lookup for a node `declared` so, starting at `key`.
     pub fn new(declared: Declared, key: Key) -> Self {
         Self {
-            depended: declared.depended,
+            dependence: declared.dependence,
             declared,
             key,
             children: DeclaredChildren::default(),
@@ -77,9 +79,10 @@ impl Lookup {
         &self.children
     }
 
-    /// Whether the answer it finds depends on a substitution so far.
-    pub fn depended(&self) -> bool {
-        self.depended
+    /// The level of the deepest substitution the answer it finds depends
+    /// on so far.
+    pub fn dependence(&self) -> Dependence {
+        self.dependence
     }
 
     /// Gives up the lookup, which found nothing to apply, leaving what the
@@ -89,11 +92,11 @@ impl Lookup {
     }
 
     /// Gives up the lookup, which found a result: the node's declaration,
-    /// the steps of the children it declared and whether the result
-    /// depended on a substitution.
-    pub fn found(self) -> (Arc<Declaration>, ChildSteps, bool) {
+    /// the steps of the children it declared and the level of the deepest
+    /// substitution the result depended on.
+    pub fn found(self) -> (Arc<Declaration>, ChildSteps, Dependence) {
         let declaration = self.declared.declaration;
-        (declaration, self.children.into_steps(), self.depended)
+        (declaration, self.children.into_steps(), self.dependence)
     }
 
     pub fn key(&self) -> Key {
@@ -102,7 +105,7 @@ impl Lookup {
 
     /// Moves on past the request stored at its key, given what it read.
     pub fn advance(&mut self, mut answers: Answers) {
-        self.depended |= answers.depended();
+        self.dependence = self.dependence.max(answers.dependence());
         answers.record_children(&mut self.children);
         self.key = self.key.then(answers.wanted(), answers.contents());
     }

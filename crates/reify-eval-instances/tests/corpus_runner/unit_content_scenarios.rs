@@ -5,10 +5,11 @@
 
 use std::collections::HashSet;
 
-use reify_ast::{Expr, FnDef, MemberDecl};
+use reify_ast::{Expr, ExprKind, FnDef, MemberDecl};
 use reify_core::{DefinitionName, PathName, Severity, SourceSpan};
 use reify_eval_source::{
-    Argument, ArgumentScope, Definition, Member, MemberOrigin, SourceOutput, UnitId, compile_entry,
+    Argument, ArgumentScope, Definition, Marks, Member, MemberOrigin, SourceOutput, UnitId,
+    compile_entry,
 };
 
 use crate::compile_step::entry_file;
@@ -119,27 +120,53 @@ struct ExpectedArgument<'d> {
     has_unit: bool,
 }
 
+/// The places, in its braces, of the members written in the braces of
+/// `decl`, an unguarded single sub, that must have a unit of their own: each
+/// `let` and constraint written with no guard and no `auto`. Empty for every
+/// other member.
+fn braces_members_owning_a_unit(decl: &MemberDecl) -> Vec<usize> {
+    let MemberDecl::Sub(sub) = decl else {
+        return Vec::new();
+    };
+    if sub.where_clause.is_some() || sub.is_collection || !sub.keyed_members.is_empty() {
+        return Vec::new();
+    }
+    sub.body
+        .iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, member)| {
+            matches!(member, MemberDecl::Let(_) | MemberDecl::Constraint(_))
+                && has_own_unit(member)
+                && own_expression(member).is_none_or(|expr| !writes_auto(expr))
+        })
+        .map(|(place, _)| place)
+        .collect()
+}
+
+/// Whether `auto` is written anywhere in `expr`.
+fn writes_auto(expr: &Expr) -> bool {
+    subexpressions(expr)
+        .into_iter()
+        .any(|inner| matches!(inner.kind, ExprKind::Auto { .. }))
+}
+
 /// The arguments the written member `decl` must list, in source order: an
 /// unguarded single sub's call-form arguments, then its braces assignments,
-/// and an unguarded applied constraint definition's arguments. A braces
-/// assignment with a guard has no unit, and nor does any assignment of
-/// braces that also declare a `let`. `None` for every other member.
+/// and an unguarded applied constraint definition's arguments. Each has a
+/// unit, guarded or not. `None` for every other member.
 fn expected_arguments(decl: &MemberDecl) -> Option<Vec<ExpectedArgument<'_>>> {
     match decl {
         MemberDecl::Sub(sub)
             if sub.where_clause.is_none() && !sub.is_collection && sub.keyed_members.is_empty() =>
         {
-            let braces_let = sub
-                .body
-                .as_ref()
-                .is_some_and(|body| body.iter().any(|m| matches!(m, MemberDecl::Let(_))));
             let braces = sub
                 .guarded_spec_param_overrides()
                 .map(|(parameter, _, guard)| ExpectedArgument {
                     parameter,
                     written: ArgumentScope::Braces,
                     guarded: guard.is_some(),
-                    has_unit: guard.is_none() && !braces_let,
+                    has_unit: true,
                 });
             Some(sub.args.iter().map(call_argument).chain(braces).collect())
         }
@@ -180,7 +207,7 @@ fn argument_problems(
         let listed_shape = (
             argument.parameter.as_str(),
             argument.written,
-            argument.guarded,
+            argument.guard.is_some(),
         );
         if shape != listed_shape {
             problems.push(format!(
@@ -245,6 +272,23 @@ fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String>
                     .map(|what| format!("member {at} ({name:?}): {what}")),
             );
         }
+        for place in braces_members_owning_a_unit(decl) {
+            let listed = member
+                .braces
+                .as_ref()
+                .and_then(|table| table.iter().nth(place));
+            match listed.and_then(|braces_member| braces_member.unit) {
+                None => problems.push(format!(
+                    "member {at} ({name:?}): braces member {place} has no unit"
+                )),
+                Some(id) if id.index() >= definition.units.len() => problems.push(format!(
+                    "member {at} ({name:?}): braces member {place} names unit {}, of {} units",
+                    id.index(),
+                    definition.units.len()
+                )),
+                Some(_) => {}
+            }
+        }
     }
     problems
 }
@@ -305,12 +349,21 @@ fn definition_differences(before: &Definition, after: &Definition) -> Vec<&'stat
         members,
         units,
         uses,
+        marks: Marks {
+            test,
+            needs_type_arguments,
+        },
     } = before;
     [
         ("name", *name == after.name),
         ("member table", *members == after.members),
         ("units", *units == after.units),
         ("uses", *uses == after.uses),
+        ("test", *test == after.marks.test),
+        (
+            "needs type arguments",
+            *needs_type_arguments == after.marks.needs_type_arguments,
+        ),
     ]
     .into_iter()
     .filter(|(_, equal)| !equal)
@@ -399,8 +452,9 @@ fn with_copy(text: &str, written: &WrittenDefinition, copy: &str) -> Option<Stri
 
 /// Scenario C1: a definition copied under another name, its body as
 /// written, has the same member table, the same units, unit by unit, and the
-/// same uses. The oracle checks the units of the source's own definitions in
-/// the first compile with a copy.
+/// same uses. The copy starts at its header, so it carries no annotation and
+/// is never a test. The oracle checks the units of the source's own
+/// definitions in the first compile with a copy.
 #[test]
 fn scenario_c1() {
     let (sources, mut problems) = scenario_sources();
@@ -439,7 +493,7 @@ fn scenario_c1() {
                     compared += 1;
                     let differing: Vec<&str> = definition_differences(original, copied)
                         .into_iter()
-                        .filter(|part| *part != "name")
+                        .filter(|part| !matches!(*part, "name" | "test"))
                         .collect();
                     if !differing.is_empty() {
                         source_problems.push(Problem::new(

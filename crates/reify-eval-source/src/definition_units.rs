@@ -11,7 +11,7 @@ use crate::definition_list::{Definition, LoweredDefinition};
 use crate::member_kind::MemberKind;
 use crate::member_table::{DeclaredType, LoweredTable, Member, MemberTable, Visibility};
 use crate::module_context::{ModuleContext, ModuleSet};
-use crate::reference_table::{self, MemberView, PrivateReads, Roots, Standing, Tables};
+use crate::reference_table::{self, ForbiddenReads, MemberView, Roots, Standing, Tables};
 use crate::unit::{PendingUnit, Unit, Units};
 use crate::unit_content::{self, FunctionContents};
 use crate::uses;
@@ -30,11 +30,12 @@ pub(crate) fn finish<'p, 'm>(
     let mut tables = Vec::with_capacity(lowered.len());
     let mut pending = Vec::with_capacity(lowered.len());
     let mut used = Vec::with_capacity(lowered.len());
-    for LoweredDefinition { name, table } in lowered {
+    for LoweredDefinition { name, table, marks } in lowered {
         let LoweredTable {
             members,
             pending: units,
             type_arguments,
+            sub_edges: _,
         } = table;
         used.push(uses::uses(
             &name,
@@ -43,13 +44,13 @@ pub(crate) fn finish<'p, 'm>(
             &units,
             modules,
         ));
-        tables.push((name, members));
+        tables.push((name, marks, members));
         pending.push(units);
     }
     let index = Index::new(
         tables
             .iter()
-            .map(|(name, members)| (name, members))
+            .map(|(name, _, members)| (name, members))
             .chain(stdlib.iter().map(|d| (&d.name, &d.members))),
         modules,
     );
@@ -69,11 +70,12 @@ pub(crate) fn finish<'p, 'm>(
         .into_iter()
         .zip(units)
         .zip(used)
-        .map(|(((name, members), units), uses)| Definition {
+        .map(|(((name, marks, members), units), uses)| Definition {
             name,
             members,
             units,
             uses,
+            marks,
         })
         .collect()
 }
@@ -95,8 +97,9 @@ fn finished<'m>(
         instance: &frame.instance,
         writer: frame.writer.as_ref(),
         text: frame.text.as_ref(),
+        braces_lets: &frame.braces_lets,
     };
-    let mut private = PrivateReads {
+    let mut reports = ForbiddenReads {
         reader: reader.words(&frame.instance),
         span,
         diagnostics,
@@ -106,7 +109,14 @@ fn finished<'m>(
         &compiled.expr,
         &roots,
         index,
-        &mut private,
+        &mut reports,
+    );
+    reference_table::missing_reads(
+        &compiled.missing_members,
+        &compiled.expr,
+        &roots,
+        index,
+        &mut reports,
     );
     let text = index
         .modules
@@ -212,6 +222,7 @@ impl<'i, 'p, 'm> Index<'i, 'p, 'm> {
             return Some(MemberView {
                 standing: self.standing(member, module),
                 private_let: is_private_let(member),
+                braces_lets: braces_lets(member),
             });
         }
         table.iter().find_map(|member| {
@@ -230,8 +241,36 @@ impl<'i, 'p, 'm> Index<'i, 'p, 'm> {
             Some(MemberView {
                 standing,
                 private_let,
+                braces_lets: first.braces_lets,
             })
         })
+    }
+}
+
+/// The names of the `let`s the braces of `member`, a sub, declare and hold,
+/// those in their `where` blocks included: the cells of its braces' table
+/// the braces do not reject, as they reject every `param`.
+fn braces_lets(member: &Member) -> Vec<String> {
+    let mut lets = Vec::new();
+    if let Some(table) = &member.braces {
+        held_cell_names(table, &mut lets);
+    }
+    lets
+}
+
+/// The name of each cell of `table` the braces it is written in do not
+/// reject, those its branches hold included.
+fn held_cell_names(table: &MemberTable, into: &mut Vec<String>) {
+    for member in table {
+        if matches!(member.kind, MemberKind::Cell | MemberKind::GeometryMember)
+            && !member.rejected
+            && let Some(name) = &member.name
+        {
+            into.push(name.as_str().to_string());
+        }
+        for branch in &member.branches {
+            held_cell_names(branch, into);
+        }
     }
 }
 

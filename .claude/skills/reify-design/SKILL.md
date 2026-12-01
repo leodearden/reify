@@ -68,9 +68,10 @@ One line per idiom. Worked, compile-gated exemplars live in `examples/best_pract
   difference two cylinders. (`tube` is base-at-z=0 and needs `inner_r < outer_r`;
   `box_centered` is an op-identical alias for `box`.) → `hollow_primitives.ri`
 - **Symmetric parts**: `mirror` returns a reflected copy — `let twin = union(g, mirror(g, plane_yz(0mm)))`.
-  Plane ctors take exactly one offset arg; the 7-arg scalar form needs a *dimensioned*
-  origin (`0mm`, never bare `0`) — `reify check` rejects that one outright. What stays
-  quiet is a wrong-arity datum ctor: it yields `undef`, and only the consuming op complains.
+  Plane ctors take exactly one offset arg; the 3-arg form
+  `mirror(g, point3(0mm, 0mm, 0mm), dir(1, 0, 0))` needs a *dimensioned* origin (`0mm`, never
+  bare `0`) — a bare one is rejected at build. What stays quiet is a wrong-arity datum ctor:
+  it yields `undef`, and only the consuming op complains.
   → `symmetry_mirror.ri`
 - **Bolt circles**: `circular_pattern(hole, axis_z(point3(…)), n, 360deg)` — angle is the TOTAL
   sweep (step = total/count). Never construct geometry inside `generate` lambdas: silent `undef`
@@ -101,8 +102,14 @@ One line per idiom. Worked, compile-gated exemplars live in `examples/best_pract
   separate class (2π rad/cycle; no `cycle` unit). → `angle_crossings.ri`
 - **Why a part came out 1000x too big — what units geometry arguments take**: every
   length-semantic argument carries one (`box(20mm, 20mm, 10mm)`, never `box(20, 20, 10)`;
-  bare `0` is not exempt), while axis components, `scale` factors and counts stay bare.
+  bare `0` is not exempt), while `scale` factors and counts stay bare. A direction is a
+  `dir(x, y, z)`: its components are bare, and a dimensioned one is rejected.
   → `dimensioned_arguments.ri`
+- **Directions — a joint axis, a face normal, which way to point a load**: write a
+  `Direction` as `dir(x, y, z)` (unit, dimensionless, signed), or project one (`axis.dir`,
+  `plane.normal`); `-d`, `5mm * d`, `dot`, `cross` need no conversion, and `vector(d)` is the
+  one explicit way back to `Vector3<Dimensionless>`. A `vec3(…)` at a direction slot is a
+  check error. → `directions.ri`
 
 A green `reify check` is weaker than it looks, and the failure mode is the EXIT CODE
 rather than silence: for several classes of geometry error `check` prints `error:` lines on

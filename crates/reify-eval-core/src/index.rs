@@ -1,10 +1,11 @@
 //! The index of each live state (contract 4.4, 5.5, 6): the final answer at
 //! every path answered in it, with the inputs it was made of. A state is a
-//! snapshot, or a view a body of a snapshot opened, which has the
-//! snapshot's inputs and its own answers. Within a state a path is answered
-//! once; a snapshot's index is kept while the host holds its snapshot or a
-//! live request is on it, and a view's while the run that opened it runs
-//! and holds the view's handle.
+//! snapshot, or a view a body of a state opened, which has its snapshot's
+//! inputs and its own answers, and supposes what the state it was opened
+//! in supposes as well as its own substitution. Within a state a path is
+//! answered once; a snapshot's index is kept while the host holds its
+//! snapshot or a live request is on it, and a view's while the run that
+//! opened it runs and holds the view's handle.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use imbl::OrdMap;
 use crate::content::Content;
 use crate::declaration::Declaration;
 use crate::declared_children::ChildSteps;
+use crate::dependence::Dependence;
 use crate::input::{Input, InputKey};
 use crate::limits::Limits;
 use crate::outcome::{Erased, Outcome};
@@ -24,7 +26,8 @@ use crate::snapshot::{Snapshot, SnapshotId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ViewId(u64);
 
-/// Which state a node is of: a snapshot, or a view opened on it.
+/// Which state a node is of: a snapshot, or a view opened in one of its
+/// states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct StateId {
     pub snapshot: SnapshotId,
@@ -50,71 +53,79 @@ pub(crate) struct NodeKey {
 
 /// A path's final answer: its outcome, its content and, when a body
 /// produced it, the declaration of the node that body ran for and the
-/// steps of the children that run declared (contract 7.1); and whether it
-/// depended on the substitution of its state's view, which in a snapshot
-/// it never does.
+/// steps of the children that run declared (contract 7.1); and the level
+/// of the deepest substitution it depended on, which is never above its
+/// state's own.
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub outcome: Outcome<Erased>,
     pub declaration: Option<Arc<Declaration>>,
     pub content: Content,
     pub children_declared: ChildSteps,
-    pub depended: bool,
+    pub dependence: Dependence,
 }
 
 impl Entry {
     /// An answer no body produced: it has no declaration and declared no
     /// children.
-    pub fn settled(outcome: Outcome<Erased>, content: Content, depended: bool) -> Self {
+    pub fn settled(outcome: Outcome<Erased>, content: Content, dependence: Dependence) -> Self {
         Self {
             outcome,
             declaration: None,
             content,
             children_declared: ChildSteps::none(),
-            depended,
+            dependence,
         }
     }
 
     /// The answer of the node declared `declaration` at a path its view
-    /// supposes: the supposed outcome, which depended on the substitution.
-    pub fn supposed(supposed: &Supposed, declaration: Arc<Declaration>) -> Self {
+    /// supposes: the supposed outcome, which depended on the substitution
+    /// that supposes it, at that substitution's level.
+    pub fn supposed(supposed: &Supposed, level: Dependence, declaration: Arc<Declaration>) -> Self {
         Self {
             outcome: supposed.outcome.clone(),
             declaration: Some(declaration),
             content: supposed.content,
             children_declared: ChildSteps::none(),
-            depended: true,
+            dependence: level,
         }
     }
 }
 
 /// What a node was declared as in its state, `D` being an outcome that may
-/// be no declaration or a node's own declaration; and whether that
-/// depended on the substitution of the state's view: it did where it was
-/// read from a parent's answer, or declared by a run, that did. In a
-/// snapshot it never does.
+/// be no declaration or a node's own declaration; and the level of the
+/// deepest substitution that depended on: that of the parent's answer it
+/// was read from, or of what the run that declared it had read. In a
+/// snapshot it is none.
 #[derive(Clone)]
 pub(crate) struct Declared<D = Arc<Declaration>> {
     pub declaration: D,
-    pub depended: bool,
+    pub dependence: Dependence,
 }
 
 /// An outcome a view supposes at a path, with its content.
+#[derive(Clone)]
 pub(crate) struct Supposed {
     pub outcome: Outcome<Erased>,
     pub content: Content,
 }
 
 /// What a view's index holds beyond a snapshot's: the path of the node
-/// whose run opened it, and the outcome it supposes at each path.
+/// whose run opened it, the state that run is in, and the outcome it
+/// supposes at each path, with the level of the substitution that
+/// supposes it.
 struct Opened {
     opener: PathId,
-    supposed: BTreeMap<PathId, Supposed>,
+    parent: StateId,
+    supposed: BTreeMap<PathId, (Supposed, Dependence)>,
 }
 
 pub(crate) struct Index {
     inputs: OrdMap<InputKey, Input>,
     limits: Limits,
+    /// The state's own level: none for a snapshot, one past the level of
+    /// the state a view was opened in.
+    level: Dependence,
     entries: OrdMap<PathId, Entry>,
     /// The declaration of each node whose run has declared a child, filed
     /// when it first declares one: a child's passed binding is read
@@ -138,15 +149,28 @@ impl Index {
         self.entries.get(&path)
     }
 
-    /// The outcome the index's view supposes at `path`, if any.
-    pub fn supposed(&self, path: PathId) -> Option<&Supposed> {
-        self.opened.as_ref()?.supposed.get(&path)
+    /// The state's own level.
+    pub fn level(&self) -> Dependence {
+        self.level
+    }
+
+    /// The outcome the index's view supposes at `path`, if any, with the
+    /// level of the substitution that supposes it.
+    pub fn supposed(&self, path: PathId) -> Option<(&Supposed, Dependence)> {
+        let (supposed, level) = self.opened.as_ref()?.supposed.get(&path)?;
+        Some((supposed, *level))
     }
 
     /// The path of the node whose run opened the index's view; none for a
     /// snapshot.
     pub fn opener(&self) -> Option<PathId> {
         self.opened.as_ref().map(|opened| opened.opener)
+    }
+
+    /// The state the index's view was opened in, where its opener runs;
+    /// none for a snapshot.
+    pub fn parent(&self) -> Option<StateId> {
+        self.opened.as_ref().map(|opened| opened.parent)
     }
 
     /// The declaration of the node at `path`, known where its run declared
@@ -179,40 +203,75 @@ impl Indexes {
             .or_insert_with(|| Index {
                 inputs: snapshot.inputs().clone(),
                 limits: Limits::of(snapshot.inputs()),
+                level: Dependence::NONE,
                 entries: OrdMap::new(),
                 declarers: OrdMap::new(),
                 opened: None,
             });
     }
 
-    /// Opens an empty index for a new view on `snapshot`, which the run of
-    /// the node at `opener` opened, supposing `supposed`: it has the
-    /// snapshot's inputs and limit settings.
+    /// Opens an empty index for a new view in `parent`, which the run of
+    /// the node at `opener` in that state opened, supposing `own`: it has
+    /// the parent's inputs and limit settings, its level is one past the
+    /// parent's, and it supposes what the parent supposes, each place at
+    /// the level it was supposed at, and `own` at its own level, which
+    /// wins at a place both name.
     ///
     /// # Panics
     ///
-    /// If the index of `snapshot` was never opened or has been dropped.
+    /// If the index of `parent` was never opened or has been dropped.
     pub fn open_view(
         &mut self,
-        snapshot: SnapshotId,
+        parent: StateId,
         opener: PathId,
-        supposed: BTreeMap<PathId, Supposed>,
+        own: BTreeMap<PathId, Supposed>,
     ) -> StateId {
-        let inputs = self.of(StateId::of(snapshot)).inputs.clone();
+        let enclosing = self.of(parent);
+        let (inputs, level) = (enclosing.inputs.clone(), enclosing.level.inside());
+        let mut supposed = enclosing
+            .opened
+            .as_ref()
+            .map(|opened| opened.supposed.clone())
+            .unwrap_or_default();
+        supposed.extend(own.into_iter().map(|(path, own)| (path, (own, level))));
         let index = Index {
             limits: Limits::of(&inputs),
             inputs,
+            level,
             entries: OrdMap::new(),
             declarers: OrdMap::new(),
-            opened: Some(Opened { opener, supposed }),
+            opened: Some(Opened {
+                opener,
+                parent,
+                supposed,
+            }),
         };
         self.views += 1;
         let state = StateId {
-            snapshot,
+            snapshot: parent.snapshot,
             view: Some(ViewId(self.views)),
         };
         self.by_state.insert(state, index);
         state
+    }
+
+    /// The state the run of the node at `path` is in, where `path` is the
+    /// opener of `state`'s view or of a view `state`'s view was opened
+    /// inside (contract 7.7); none where it is the opener of none.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `state`, or of a state it was opened inside, was
+    /// never opened or has been dropped.
+    pub fn opener_runs_in(&self, state: StateId, path: PathId) -> Option<StateId> {
+        let mut at = self.of(state);
+        while let Some(opened) = &at.opened {
+            if opened.opener == path {
+                return Some(opened.parent);
+            }
+            at = self.of(opened.parent);
+        }
+        None
     }
 
     /// Drops the index of `state`, a view whose opener's run has ended.
@@ -237,16 +296,19 @@ impl Indexes {
     /// # Panics
     ///
     /// If the index of `state` was never opened or has been dropped, or if
-    /// `entry` depended on a substitution and `state` is a snapshot, which
-    /// supposes nothing.
+    /// `entry` depended on a substitution deeper than `state`'s own: a state
+    /// sees no substitution of a view opened inside it.
     pub fn file(&mut self, state: StateId, path: PathId, entry: Entry) {
-        assert!(
-            state.view.is_some() || !entry.depended,
-            "an answer in snapshot {state:?} depends on no substitution, but the one at {path:?} did"
-        );
         let Some(index) = self.by_state.get_mut(&state) else {
             lost(state)
         };
+        assert!(
+            entry.dependence <= index.level,
+            "an answer in {state:?} depends on no substitution deeper than its own level {:?}, \
+             but the one at {path:?} depended at {:?}",
+            index.level,
+            entry.dependence,
+        );
         index.entries.insert(path, entry);
     }
 

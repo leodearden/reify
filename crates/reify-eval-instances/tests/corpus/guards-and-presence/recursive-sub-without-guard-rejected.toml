@@ -1,0 +1,10 @@
+tests = "A sub of its own definition's type with no guard is rejected by the compiler: recursion needs a guard to end."
+rule = "decision D13 item 13 (the static error for recursion with no guard, termination.rs, stays)"
+provenance = "PRD 12.5 (the rejection entry this leaf adds); crates/reify-compiler/src/termination.rs"
+needs = ["compile-error", "guard"]
+answer_basis = "stated: PRD decision D13 item 13."
+today = "the existing compile reports \"recursive sub has no termination condition: add a where clause (e.g., `where n > 0`)\" with no code."
+
+[[expect]]
+compile_error = "recursive sub `next` has no termination condition: add a where clause (e.g., `where n > 0`)"
+code = "RecursiveSubWithoutGuard"

@@ -2,9 +2,12 @@
 //! order, each with its kind, declared type, visibility and the ids of its
 //! units of source.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use reify_ast::{LetDecl, MemberDecl, SubDecl, TraitBoundRef, TypeExpr, TypeExprKind};
+use reify_ast::{
+    ConstraintInstDecl, LetDecl, MemberDecl, PurposeApplicationDecl, SubDecl, TraitBoundRef,
+    TypeExpr, TypeExprKind,
+};
 use reify_compiler::{
     CompilationScope, CompiledSourceUnit, CompiledTrait, DefaultKind, RequirementKind,
     SourceUnitNames, TopologyTemplate,
@@ -13,12 +16,18 @@ use reify_core::{
     DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathName, SourceSpan, Type,
 };
 
+use crate::braces::{self, WrittenLet};
+use crate::braces_let_types::{self, BracesLetTypes, LetTyping};
 use crate::definition_scope::DefinitionNames;
+use crate::group::{self, held_branches};
+use crate::guard::{self, BracesGuards, Guard};
 use crate::inherited_members::inherited_members;
 use crate::local_scope::LocalScope;
 use crate::member_kind::{self, MemberKind};
 use crate::module_context::{ModuleContext, ModuleSet, identifier};
-use crate::unit::{self, Argument, PendingUnit, UnitFrame, UnitId, UnitScope, UnitSink};
+use crate::recursion::SubEdge;
+use crate::unit::{self, Argument, PendingUnit, Reader, UnitFrame, UnitScope, UnitSink};
+use crate::unit_id::UnitId;
 
 /// One member of a definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,8 +37,10 @@ pub struct Member {
     pub kind: MemberKind,
     pub declared_type: DeclaredType,
     pub origin: MemberOrigin,
-    /// Written with a trailing `where <guard>`.
-    pub guarded: bool,
+    /// The guard the member is written with: its trailing `where`, or for a
+    /// guarded group its block's condition. The guards enclosing it are
+    /// those of the groups it is written in.
+    pub guard: Option<Guard>,
     pub visibility: Visibility,
     /// The member's own expression: a param's default, a let's value or a
     /// constraint's verdict; `None` for a form with none, or one this output
@@ -39,11 +50,30 @@ pub struct Member {
     pub arguments: Vec<Argument>,
     /// The members a guarded group holds (its then-members, then its
     /// else-members) or a match group holds (one branch per arm); empty for
-    /// every other kind.
+    /// every other kind. Which are alternatives,
+    /// [`Member::branch_is_alternative`] says.
     pub branches: Vec<MemberTable>,
+    /// The members a single sub's braces write besides its assignments,
+    /// which are its arguments, lowered as a definition's members are; `None`
+    /// for a sub with no braces and for every other form.
+    pub braces: Option<MemberTable>,
+    /// Whether the sub's braces the member is written in cannot hold it, or
+    /// a member that holds it (PRD 5.7): it is listed with its branches
+    /// alone, with no units, arguments or braces. Always `false` for a
+    /// definition's own or inherited member.
+    pub rejected: bool,
 }
 
 impl Member {
+    /// Whether the members of this group's branch `branch` are written in
+    /// an alternative: a `where` block's else branch, or any arm of a
+    /// match, which θ₂ (#10648) builds. Such members, and their guards,
+    /// have no units. A `where` block's then-branch is written under the
+    /// block's guard alone.
+    pub fn branch_is_alternative(&self, branch: usize) -> bool {
+        group::is_alternative(self.kind, branch)
+    }
+
     /// The module whose bindings the names written in this member's form
     /// resolve in, for a member of a definition declared in `declaring`: the
     /// declaring trait's module for an inherited member, else `declaring`.
@@ -146,6 +176,8 @@ pub(crate) struct LoweredTable {
     /// The definitions its subs' type arguments name, in the order written,
     /// each resolved where its sub is written.
     pub(crate) type_arguments: Vec<DefinitionName>,
+    /// Its single subs whose definition resolves, in table order.
+    pub(crate) sub_edges: Vec<SubEdge>,
 }
 
 /// The table of `definition`, declared in `module`, whose existing-compile
@@ -176,7 +208,9 @@ pub(crate) fn lower_definition<'p, 'm>(
         scope: &scope,
         modules,
         units: UnitSink::default(),
+        next_guard: 0,
         type_arguments: Vec::new(),
+        sub_edges: Vec::new(),
         diagnostics,
     };
     let own_names: Vec<&str> = definition.members.iter().filter_map(member_name).collect();
@@ -188,7 +222,10 @@ pub(crate) fn lower_definition<'p, 'm>(
                 origin: MemberOrigin::Inherited(member.from.clone()),
                 names: member.declared_in,
                 trait_declaration: Some(member.declared_by),
-                top_level: true,
+                under_guard: false,
+                in_alternative: false,
+                braces: None,
+                held_by_rejected: false,
             };
             lowering.member(member.decl, &written)
         })
@@ -197,13 +234,17 @@ pub(crate) fn lower_definition<'p, 'm>(
         origin: MemberOrigin::Own,
         names: module,
         trait_declaration: None,
-        top_level: true,
+        under_guard: false,
+        in_alternative: false,
+        braces: None,
+        held_by_rejected: false,
     };
     members.extend(lowering.table(definition.members, &own).members);
     LoweredTable {
         members: MemberTable { members },
         pending: lowering.units.into_pending(),
         type_arguments: lowering.type_arguments,
+        sub_edges: lowering.sub_edges,
     }
 }
 
@@ -215,51 +256,123 @@ struct WrittenIn<'l, 'm> {
     /// The trait whose body declares the members; `None` for the
     /// definition's own.
     trait_declaration: Option<&'m CompiledTrait>,
-    /// Whether the members are the definition's top-level ones, not a
-    /// group's; only a top-level member has units.
-    top_level: bool,
+    /// Whether the members are written in a group's branch, which a guard or
+    /// a match holds.
+    under_guard: bool,
+    /// Whether the members are at or below an else branch or a match arm,
+    /// which θ₂ (#10648) builds: such a member has no units, nor has its
+    /// guard.
+    in_alternative: bool,
+    /// The sub's braces the members are written in; `None` for a
+    /// definition's own members.
+    braces: Option<&'l BracesIn<'l, 'm>>,
+    /// Whether the braces reject a member that holds the members: they are
+    /// rejected with it, and judged no further.
+    held_by_rejected: bool,
 }
 
 impl<'l, 'm> WrittenIn<'l, 'm> {
-    /// Where the members of a group written here are written.
-    fn in_group(&self) -> Self {
+    /// Where the members of a group's branch written here are written: an
+    /// `alternative` is an else branch or a match arm.
+    fn in_branch(&self, alternative: bool) -> Self {
         Self {
             origin: self.origin.clone(),
             names: self.names,
             trait_declaration: self.trait_declaration,
-            top_level: false,
+            under_guard: true,
+            in_alternative: self.in_alternative || alternative,
+            braces: self.braces,
+            held_by_rejected: self.held_by_rejected,
+        }
+    }
+
+    /// Where the members held by a member the braces reject, written here,
+    /// are written.
+    fn in_rejected_member(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            names: self.names,
+            trait_declaration: self.trait_declaration,
+            under_guard: self.under_guard,
+            in_alternative: self.in_alternative,
+            braces: self.braces,
+            held_by_rejected: true,
+        }
+    }
+
+    /// Where the members of the braces `braces`, of a sub written here, are
+    /// written.
+    fn in_braces<'b>(&self, braces: &'b BracesIn<'b, 'm>) -> WrittenIn<'b, 'm>
+    where
+        'l: 'b,
+    {
+        WrittenIn {
+            origin: self.origin.clone(),
+            names: self.names,
+            trait_declaration: self.trait_declaration,
+            under_guard: self.under_guard,
+            in_alternative: self.in_alternative,
+            braces: Some(braces),
+            held_by_rejected: false,
         }
     }
 }
 
+/// A single sub's braces, as the members written in them are lowered. Their
+/// names follow the braces' rule (PRD 5.4): a `let` of the same braces, then
+/// a member of the sub's definition, then the writer's; `self` is the writer.
+struct BracesIn<'b, 'm> {
+    /// The sub whose braces they are.
+    sub: &'b str,
+    /// The scope their units compile in; `None` where this output builds no
+    /// unit for them.
+    scope: Option<&'b UnitScope<'b, 'm>>,
+    /// The `k` of each guard the braces write.
+    guards: &'b BracesGuards,
+    /// The type of each `let` the braces write, and the compile that typed
+    /// each untyped one, which is its unit.
+    lets: &'b BracesLetTypes<'b>,
+}
+
 /// What one member's form writes: everything of its table entry but its
-/// name, kind, origin and visibility.
+/// name, kind, origin, guard and visibility.
 struct WrittenMember {
-    guarded: bool,
     declared_type: DeclaredType,
-    /// A let's value, compiled to find its type, which is its unit.
-    compiled: Option<CompiledSourceUnit>,
+    unit: OwnUnit,
     branches: Vec<MemberTable>,
 }
 
+/// What a member's own unit is, where its units compile.
+enum OwnUnit {
+    /// Its form's own expression, compiled.
+    OfItsForm,
+    /// A let's value, compiled to find its type.
+    Compiled(Box<CompiledSourceUnit>),
+    /// None: a `let` on a ring of untyped braces `let`s has no type to
+    /// compile its value to.
+    Withheld,
+}
+
 impl WrittenMember {
-    fn new(guarded: bool, declared_type: DeclaredType) -> Self {
+    fn new(declared_type: DeclaredType) -> Self {
         Self {
-            guarded,
             declared_type,
-            compiled: None,
+            unit: OwnUnit::OfItsForm,
             branches: Vec::new(),
         }
     }
 
     /// A guarded or match group, which holds its members in `branches`.
     fn group(branches: Vec<MemberTable>) -> Self {
-        Self {
-            guarded: false,
-            declared_type: DeclaredType::None,
-            compiled: None,
-            branches,
-        }
+        Self::new(DeclaredType::None).with_branches(branches)
+    }
+
+    fn with_branches(self, branches: Vec<MemberTable>) -> Self {
+        Self { branches, ..self }
+    }
+
+    fn with_unit(self, unit: OwnUnit) -> Self {
+        Self { unit, ..self }
     }
 }
 
@@ -274,7 +387,10 @@ struct Lowering<'l> {
     /// Where the definitions a sub's braces are about are declared.
     modules: &'l ModuleSet<'l, 'l>,
     units: UnitSink,
+    /// The `k` the next guard lowered takes.
+    next_guard: u64,
     type_arguments: Vec<DefinitionName>,
+    sub_edges: Vec<SubEdge>,
     diagnostics: &'l mut Vec<Diagnostic>,
 }
 
@@ -288,60 +404,149 @@ impl Lowering<'_> {
         }
     }
 
+    /// The member `decl` lowers to. Its guard takes its `k` before the
+    /// members a block holds are lowered, so guards are numbered pre-order.
+    /// A member written in a sub's braces reads the braces' scope, guards and
+    /// `let` types, never the definition's; one the braces cannot hold is
+    /// reported and listed with its branches alone, with no units, arguments
+    /// or braces, and what it holds is rejected with it, unreported.
     fn member(&mut self, decl: &MemberDecl, written: &WrittenIn<'_, '_>) -> Member {
         let name = member_name(decl);
-        let form = self.written_member(decl, written);
-        let table_type = match &form.declared_type {
-            DeclaredType::Value(ty) => Some(ty),
-            _ => None,
-        };
-        let existing_type = name.and_then(|name| template_cell_type(self.template, name));
-        let kind = member_kind::kind(decl, table_type.into_iter().chain(existing_type));
-        let expected_type = table_type.filter(|ty| **ty != Type::Error).cloned();
-        let own = UnitScope {
+        let rejected = written.held_by_rejected
+            || written.braces.is_some_and(|braces| {
+                let rejection =
+                    braces::rejection(decl, braces.sub, self.definition.name().as_str());
+                let rejected = rejection.is_some();
+                self.diagnostics.extend(rejection);
+                rejected
+            });
+        let definition_scope = UnitScope {
             local: own_scope(self.scope, written),
             definitions: self.names,
             frame: self.own_frame(written),
         };
-        let own = (written.top_level && !form.guarded).then_some(&own);
+        let own = match written.braces {
+            Some(braces) => braces.scope,
+            None => Some(&definition_scope),
+        }
+        .filter(|_| !written.in_alternative && !rejected);
+        let guard = self.guard(decl, own, written.braces);
+        let form = if rejected {
+            self.rejected_member(decl, written)
+        } else {
+            self.written_member(decl, written)
+        };
+        let table_type = match &form.declared_type {
+            DeclaredType::Value(ty) => Some(ty),
+            _ => None,
+        };
+        let existing_type = name
+            .filter(|_| written.braces.is_none())
+            .and_then(|name| template_cell_type(self.template, name));
+        let kind = member_kind::kind(decl, table_type.into_iter().chain(existing_type));
+        let expected_type = match decl {
+            MemberDecl::Let(binding) if binding.type_expr.is_none() => None,
+            _ => table_type.filter(|ty| **ty != Type::Error).cloned(),
+        };
         let unit = own.and_then(|own| {
+            let compiled = match form.unit {
+                OwnUnit::OfItsForm => None,
+                OwnUnit::Compiled(compiled) => Some(*compiled),
+                OwnUnit::Withheld => return None,
+            };
             unit::own_unit(
                 decl,
                 expected_type.as_ref(),
-                form.compiled,
+                compiled,
                 own,
+                written.braces.map(|braces| braces.sub),
                 self.diagnostics,
                 &mut self.units,
             )
         });
-        let arguments = self.arguments(decl, written, own);
+        let (arguments, braces) = match decl {
+            _ if rejected => (Vec::new(), None),
+            MemberDecl::Sub(sub) if !sub.is_collection && sub.keyed_members.is_empty() => {
+                self.single_sub(sub, written, own)
+            }
+            _ => (self.arguments(decl, own), None),
+        };
+        if let MemberDecl::Sub(sub) = decl
+            && written.braces.is_none()
+            && !sub.is_collection
+            && sub.keyed_members.is_empty()
+            && let DeclaredType::Definition(target) = &form.declared_type
+        {
+            self.sub_edges.push(SubEdge {
+                declarer: self.definition.clone(),
+                target: target.clone(),
+                guarded: guard.is_some() || written.under_guard,
+                name: sub.name.clone(),
+                span: sub.span,
+            });
+        }
         Member {
             name: name.map(identifier),
             kind,
             declared_type: form.declared_type,
             origin: written.origin.clone(),
-            guarded: form.guarded,
+            guard,
             visibility: visibility(decl),
             unit,
             arguments,
             branches: form.branches,
+            braces,
+            rejected,
         }
     }
 
-    /// The arguments `decl` writes: a single sub's, or an applied constraint
-    /// definition's. Their units compile only when the member's do, which
-    /// `own` gives the scope of.
-    fn arguments(
+    /// The guard `decl` writes: numbered next among the definition's guards,
+    /// or for a member written in `braces`, numbered among theirs. Its
+    /// condition, a `Bool`, compiles in `own` when the member's units do; one
+    /// that reads a member it guards is reported.
+    fn guard(
         &mut self,
         decl: &MemberDecl,
-        written: &WrittenIn<'_, '_>,
         own: Option<&UnitScope<'_, '_>>,
-    ) -> Vec<Argument> {
-        match decl {
-            MemberDecl::Sub(sub) if sub.is_collection || !sub.keyed_members.is_empty() => {
-                Vec::new()
+        braces: Option<&BracesIn<'_, '_>>,
+    ) -> Option<Guard> {
+        let condition = guard::condition(decl)?;
+        let index = match braces {
+            Some(braces) => braces.guards.index(condition),
+            None => {
+                self.next_guard += 1;
+                self.next_guard - 1
             }
-            MemberDecl::Sub(sub) => self.sub_arguments(sub, written, own),
+        };
+        let Some(own) = own else {
+            return Some(Guard { index, unit: None });
+        };
+        let unit = own.unit(
+            condition,
+            Some(&Type::Bool),
+            guard_reader(decl, braces.map(|braces| braces.sub)),
+            self.diagnostics,
+            &mut self.units,
+        );
+        let guarded = guarded_names(decl);
+        if let Some(read) = guard::guarded_read(self.units.compiled(unit), &guarded) {
+            self.diagnostics.push(
+                Diagnostic::error(format!("the guard of `{read}` reads `{read}`"))
+                    .with_code(DiagnosticCode::GuardReadsGuardedMember)
+                    .with_label(DiagnosticLabel::new(condition.span, "this guard")),
+            );
+        }
+        Some(Guard {
+            index,
+            unit: Some(unit),
+        })
+    }
+
+    /// The arguments `decl`, any form but a single sub, writes: an applied
+    /// constraint definition's. Their units compile only when the member's
+    /// do, which `own` gives the scope of.
+    fn arguments(&mut self, decl: &MemberDecl, own: Option<&UnitScope<'_, '_>>) -> Vec<Argument> {
+        match decl {
             MemberDecl::ConstraintInst(applied) => unit::call_arguments(
                 &applied.args,
                 &applied.name,
@@ -354,20 +559,22 @@ impl Lowering<'_> {
         }
     }
 
-    /// The arguments of the single sub `sub`. A call-form argument is the
-    /// caller's expression (D10(g)), on the definition's own names. A braces
-    /// assignment follows the braces' rule (PRD 5.4): its names are the sub
-    /// target's members, then the writer's, and `self` is the writer; the
-    /// definitions it names bind as [`DefinitionNames::braces`] binds them.
-    /// The assignments of braces that also declare a `let` get no unit: what
-    /// they read of the let is typed only once braces lets are lowered. Nor
-    /// do those of braces whose names no one scope can bind.
-    fn sub_arguments(
+    /// The arguments of the single sub `sub`, then the members its braces
+    /// hold besides its assignments. A call-form argument is the caller's
+    /// expression (D10(g)), on the definition's own names. Everything written
+    /// in the braces follows the braces' rule (PRD 5.4): a name is a `let` of
+    /// the braces, then a member of the sub's target, then the writer's, and
+    /// `self` is the writer; the definitions it names bind as
+    /// [`DefinitionNames::braces`] binds them. Their units compile only when
+    /// the sub's do, which `own` gives the scope of; none do for braces whose
+    /// names no one scope can bind (follow-up ticket
+    /// tkt_0RXKX0G9N84TZGTR6B82TDJZJS).
+    fn single_sub(
         &mut self,
         sub: &SubDecl,
         written: &WrittenIn<'_, '_>,
         own: Option<&UnitScope<'_, '_>>,
-    ) -> Vec<Argument> {
+    ) -> (Vec<Argument>, Option<MemberTable>) {
         let target = written.names.sub_target(&sub.structure_name);
         let parameters = target.as_ref().map(|target| target.template);
         let parameter_type = |parameter: &str| {
@@ -375,51 +582,88 @@ impl Lowering<'_> {
                 .and_then(|template| template_cell_type(template, parameter))
                 .filter(|ty| **ty != Type::Error)
         };
-        let braces_let = sub
-            .body
-            .iter()
-            .flatten()
-            .any(|member| matches!(member, MemberDecl::Let(_)));
-        let braces_units_built = own.is_some() && !braces_let;
-        let braces_names = target
-            .as_ref()
-            .filter(|_| braces_units_built)
-            .and_then(|target| {
-                let declaring = self.modules.module(target.name.module())?;
-                let names =
-                    DefinitionNames::braces(target, declaring, self.template, written.names)?;
-                Some((target, names))
-            });
-        let braces_scope = braces_names
-            .as_ref()
-            .map(|(target, names)| (*target, names, names.scope()));
-        let lets = BTreeMap::new();
-        let braces = braces_scope
-            .as_ref()
-            .map(|(target, names, scope)| UnitScope {
-                local: LocalScope {
-                    scope,
-                    names: SourceUnitNames::Braces {
-                        lets: &lets,
-                        writer: self.scope,
+        let braces_names = target.as_ref().and_then(|target| {
+            let declaring = self.modules.module(target.name.module())?;
+            let names = DefinitionNames::braces(target, declaring, self.template, written.names)?;
+            Some((target, names))
+        });
+        let written_lets = braces::written_lets(sub.body.as_deref().unwrap_or_default());
+        if let Some(target) = &target {
+            self.diagnostics
+                .extend(braces::repeated_lets(&written_lets, &sub.name, target));
+        }
+        let target_scope = braces_names.as_ref().map(|(_, names)| names.scope());
+        let lets = self.braces_lets(sub, &written_lets, written, target_scope.as_ref());
+        let lets = &lets;
+        let braces_scope =
+            braces_names
+                .as_ref()
+                .zip(target_scope.as_ref())
+                .map(|((target, names), scope)| UnitScope {
+                    local: LocalScope {
+                        scope,
+                        names: SourceUnitNames::Braces {
+                            lets: lets.by_name(),
+                            writer: self.scope,
+                        },
+                        text: written.names,
                     },
-                    text: written.names,
-                },
-                definitions: names,
-                frame: UnitFrame {
-                    instance: target.name.clone(),
-                    writer: Some(self.definition.clone()),
-                    text: written.names.name().cloned(),
-                },
-            });
-        unit::sub_arguments(
+                    definitions: names,
+                    frame: UnitFrame {
+                        instance: target.name.clone(),
+                        writer: Some(self.definition.clone()),
+                        text: written.names.name().cloned(),
+                        braces_lets: lets.by_name().clone(),
+                    },
+                });
+        let units = own.and(braces_scope.as_ref());
+        let arguments = unit::sub_arguments(
             sub,
             own,
-            braces.as_ref(),
+            units,
             parameter_type,
             self.diagnostics,
             &mut self.units,
-        )
+        );
+        let braces = sub.body.as_deref().map(|members| {
+            let guards = BracesGuards::of(sub);
+            let braces = BracesIn {
+                sub: &sub.name,
+                scope: units,
+                guards: &guards,
+                lets,
+            };
+            self.table(members, &written.in_braces(&braces))
+        });
+        (arguments, braces)
+    }
+
+    /// How each of `lets`, the `let`s the braces of `sub`, written here,
+    /// write, is typed. A typed `let`'s is its written type, resolved in the
+    /// writer's text with the writer's type parameters; an untyped one's is
+    /// its value's, compiled once in `target_scope`, in dependency order over
+    /// the untyped `let`s its value names, and it has none when no scope
+    /// binds the braces' names.
+    fn braces_lets<'d>(
+        &mut self,
+        sub: &SubDecl,
+        lets: &[WrittenLet<'d>],
+        written: &WrittenIn<'_, '_>,
+        target_scope: Option<&CompilationScope<'_>>,
+    ) -> BracesLetTypes<'d> {
+        let type_params: HashSet<String> = self
+            .template
+            .type_params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect();
+        let braces = braces_let_types::WrittenBraces {
+            sub: &sub.name,
+            text: written.names,
+            type_params: &type_params,
+            scopes: target_scope.map(|target| (target, self.scope)),
+        };
+        braces_let_types::of(lets, &braces, self.diagnostics)
     }
 
     /// The frame of a unit written `written` about the definition's own
@@ -429,79 +673,81 @@ impl Lowering<'_> {
             instance: self.definition.clone(),
             writer: None,
             text: written.names.name().cloned(),
+            braces_lets: BTreeMap::new(),
         }
     }
 
-    /// What the form `decl` writes, lowered.
+    /// The group `decl`, of kind `kind`, written here: each branch it holds
+    /// lowered where it is written, in an alternative or not.
+    fn group(
+        &mut self,
+        decl: &MemberDecl,
+        kind: MemberKind,
+        written: &WrittenIn<'_, '_>,
+    ) -> WrittenMember {
+        let branches = held_branches(decl)
+            .into_iter()
+            .enumerate()
+            .map(|(at, members)| {
+                let inside = written.in_branch(group::is_alternative(kind, at));
+                self.table(members, &inside)
+            })
+            .collect();
+        WrittenMember::group(branches)
+    }
+
+    /// What a member the braces reject writes: the branches it holds, each
+    /// member of them rejected with it, and no declared type.
+    fn rejected_member(&mut self, decl: &MemberDecl, written: &WrittenIn<'_, '_>) -> WrittenMember {
+        let held = written.in_rejected_member();
+        match decl {
+            MemberDecl::GuardedGroup(_) => self.group(decl, MemberKind::GuardedGroup, &held),
+            MemberDecl::MatchArmDeclGroup(_) => self.group(decl, MemberKind::MatchGroup, &held),
+            _ => WrittenMember::new(DeclaredType::None),
+        }
+    }
+
+    /// What the form `decl` writes, lowered. A `let` written in a sub's
+    /// braces is typed as the braces type it.
     fn written_member(&mut self, decl: &MemberDecl, written: &WrittenIn<'_, '_>) -> WrittenMember {
         match decl {
-            MemberDecl::Param(param) => WrittenMember::new(
-                param.where_clause.is_some(),
-                self.cell_type(&param.name, param.span, written),
-            ),
-            MemberDecl::Let(binding) => match binding.type_expr {
-                Some(_) => WrittenMember::new(
-                    binding.where_clause.is_some(),
-                    self.cell_type(&binding.name, binding.span, written),
-                ),
-                None => self.untyped_let(binding, written),
-            },
-            MemberDecl::Constraint(constraint) => {
-                WrittenMember::new(constraint.where_clause.is_some(), DeclaredType::None)
+            MemberDecl::Param(param) => {
+                WrittenMember::new(self.cell_type(&param.name, param.span, written))
             }
-            MemberDecl::ConstraintInst(applied) => WrittenMember::new(
-                applied.where_clause.is_some(),
-                DeclaredType::Written(identifier(&applied.name)),
-            ),
-            MemberDecl::PurposeApplication(applied) => WrittenMember::new(
-                applied.where_clause.is_some(),
-                DeclaredType::Written(identifier(&applied.name)),
-            ),
+            MemberDecl::Let(binding) => match (written.braces, &binding.type_expr) {
+                (Some(braces), _) => self.braces_let(binding, braces),
+                (None, Some(_)) => {
+                    WrittenMember::new(self.cell_type(&binding.name, binding.span, written))
+                }
+                (None, None) => self.untyped_let(binding, written),
+            },
+            MemberDecl::ConstraintInst(ConstraintInstDecl { name, .. })
+            | MemberDecl::PurposeApplication(PurposeApplicationDecl { name, .. }) => {
+                WrittenMember::new(DeclaredType::Written(identifier(name)))
+            }
             MemberDecl::Sub(sub) => {
                 for argument in &sub.type_args {
                     definitions_named(argument, written.names, &mut self.type_arguments);
                 }
-                WrittenMember::new(
-                    sub.where_clause.is_some(),
-                    self.sub_definition(sub, written.names),
-                )
+                WrittenMember::new(self.sub_definition(sub, written.names))
             }
-            MemberDecl::Minimize(objective) => {
-                WrittenMember::new(objective.where_clause.is_some(), DeclaredType::None)
+            MemberDecl::GuardedGroup(_) => self.group(decl, MemberKind::GuardedGroup, written),
+            MemberDecl::MatchArmDeclGroup(_) => self.group(decl, MemberKind::MatchGroup, written),
+            MemberDecl::Port(port) => {
+                WrittenMember::new(DeclaredType::Written(identifier(&port.type_name)))
             }
-            MemberDecl::Maximize(objective) => {
-                WrittenMember::new(objective.where_clause.is_some(), DeclaredType::None)
-            }
-            MemberDecl::GuardedGroup(group) => {
-                let inside = written.in_group();
-                WrittenMember::group(vec![
-                    self.table(&group.members, &inside),
-                    self.table(&group.else_members, &inside),
-                ])
-            }
-            MemberDecl::MatchArmDeclGroup(group) => {
-                let inside = written.in_group();
-                WrittenMember::group(
-                    group
-                        .arms
-                        .iter()
-                        .map(|arm| self.table(std::slice::from_ref(arm.member.as_ref()), &inside))
-                        .collect(),
-                )
-            }
-            MemberDecl::AssociatedType(_) | MemberDecl::Fn(_) | MemberDecl::Sketch(_) => {
-                WrittenMember::new(false, DeclaredType::None)
-            }
-            MemberDecl::Port(port) => WrittenMember::new(
-                port.where_clause.is_some(),
-                DeclaredType::Written(identifier(&port.type_name)),
-            ),
-            MemberDecl::Connect(_)
+            MemberDecl::Constraint(_)
+            | MemberDecl::Minimize(_)
+            | MemberDecl::Maximize(_)
+            | MemberDecl::AssociatedType(_)
+            | MemberDecl::Fn(_)
+            | MemberDecl::Sketch(_)
+            | MemberDecl::Connect(_)
             | MemberDecl::Chain(_)
             | MemberDecl::MetaBlock(_)
             | MemberDecl::ForallConnect(_)
             | MemberDecl::ForallConstraint(_)
-            | MemberDecl::Relate(_) => WrittenMember::new(false, DeclaredType::None),
+            | MemberDecl::Relate(_) => WrittenMember::new(DeclaredType::None),
         }
     }
 
@@ -534,6 +780,31 @@ impl Lowering<'_> {
         }
     }
 
+    /// What the `let` `binding`, written in `braces`, writes: the type they
+    /// give it, and the compile that typed it, which is its unit. A written
+    /// type that does not resolve is reported and kept as [`Type::Error`].
+    fn braces_let(&mut self, binding: &LetDecl, braces: &BracesIn<'_, '_>) -> WrittenMember {
+        match braces.lets.typing(binding) {
+            None => WrittenMember::new(DeclaredType::None),
+            Some(LetTyping::Written(Type::Error)) => {
+                self.report(
+                    DiagnosticCode::UnresolvedType,
+                    format!("the type of `{}` does not resolve", binding.name),
+                    binding.span,
+                );
+                WrittenMember::new(DeclaredType::Value(Type::Error))
+            }
+            Some(LetTyping::Written(ty)) => WrittenMember::new(DeclaredType::Value(ty.clone())),
+            Some(LetTyping::Compiled(compiled)) => {
+                WrittenMember::new(DeclaredType::Value(compiled.expr.result_type.clone()))
+                    .with_unit(OwnUnit::Compiled(compiled.clone()))
+            }
+            Some(LetTyping::Unresolved) => {
+                WrittenMember::new(DeclaredType::Value(Type::Error)).with_unit(OwnUnit::Withheld)
+            }
+        }
+    }
+
     /// A `let` written with no type: its value compiled once, with the
     /// result type as the let's declared type. The compile is the let's
     /// unit, if it has one.
@@ -541,9 +812,7 @@ impl Lowering<'_> {
         let compiled =
             own_scope(self.scope, written).compile(&binding.value, None, self.diagnostics);
         let declared_type = DeclaredType::Value(compiled.expr.result_type.clone());
-        let mut form = WrittenMember::new(binding.where_clause.is_some(), declared_type);
-        form.compiled = Some(compiled);
-        form
+        WrittenMember::new(declared_type).with_unit(OwnUnit::Compiled(Box::new(compiled)))
     }
 
     /// The definition `sub`, written in a body of the module `names`,
@@ -590,6 +859,37 @@ fn own_scope<'s, 'm>(
         scope,
         names: SourceUnitNames::Own,
         text: written.names,
+    }
+}
+
+/// What the guard `decl` writes is the condition of, as a message names it,
+/// for a member written in the braces of the sub `braces_of` when given.
+fn guard_reader(decl: &MemberDecl, braces_of: Option<&str>) -> Reader {
+    let guarded = match decl {
+        MemberDecl::Constraint(_) => Some(Reader::Constraint),
+        _ => member_name(decl).map(|name| Reader::Member(name.to_string())),
+    };
+    match guarded {
+        Some(guarded) => Reader::Guard(Some(Box::new(guarded.written_in(braces_of)))),
+        None => Reader::Guard(None).written_in(braces_of),
+    }
+}
+
+/// The names the guard `decl` writes guards, which are those it declares:
+/// its member's own, or for a `where` block every name declared in either
+/// branch, nested ones included.
+fn guarded_names(decl: &MemberDecl) -> Vec<&str> {
+    let mut names = Vec::new();
+    declared_names(decl, &mut names);
+    names
+}
+
+/// The names the form `decl` declares: its own, then those of the members
+/// its branches hold.
+fn declared_names<'d>(decl: &'d MemberDecl, into: &mut Vec<&'d str>) {
+    into.extend(member_name(decl));
+    for member in held_branches(decl).into_iter().flatten() {
+        declared_names(member, into);
     }
 }
 

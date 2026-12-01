@@ -74,6 +74,8 @@ mod cli_determinacy_intrinsics;
 mod cli_dfm_overhang;
 #[path = "harness_cli/cli_dfm_thickness.rs"]
 mod cli_dfm_thickness;
+#[path = "harness_cli/cli_direction_typing_matrix.rs"]
+mod cli_direction_typing_matrix;
 #[path = "harness_cli/cli_doc.rs"]
 mod cli_doc;
 #[path = "harness_cli/cli_eval_annotation_after_valued_member.rs"]
@@ -162,6 +164,8 @@ mod cli_strict_visibility;
 mod cli_purpose;
 #[path = "harness_cli/cli_purpose_stdlib.rs"]
 mod cli_purpose_stdlib;
+#[path = "harness_cli/cli_realized_world.rs"]
+mod cli_realized_world;
 #[path = "harness_cli/cli_report.rs"]
 mod cli_report;
 #[path = "harness_cli/cli_representation_within.rs"]

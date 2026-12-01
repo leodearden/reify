@@ -19,6 +19,7 @@ mod hash;
 mod last_waiter;
 mod limits;
 mod must_not_compile;
+mod nested_views;
 mod outside;
 mod outside_kinds;
 mod reading;

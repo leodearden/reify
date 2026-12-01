@@ -1,0 +1,10 @@
+// direction-typing §6 B21 (task 9651): a String at PressureLoad's
+// `direction : PressureDirection` is a check error.
+module direction_b21_pressure_direction_string_rejected
+
+import std.fea.multi_case
+import std.si_units
+
+structure def B21R {
+    let load = PressureLoad(magnitude: 1000000Pa, direction: "normal")
+}

@@ -19,6 +19,7 @@ use reify_ir::{
 use crate::definition_list::{self, Definition};
 use crate::definition_units;
 use crate::module_context::{ModuleContext, ModuleSet, has_no_prelude, module_name};
+use crate::recursion;
 use crate::refusal::SourceRefusal;
 
 /// The user modules of one program: the entry first, then every module it
@@ -141,7 +142,8 @@ impl ProgramModules {
     /// resolving against `stdlib` and then its own imports; the traits they
     /// conform to may be declared in any user module or in `stdlib_contexts`,
     /// and what their units read in any user module or in
-    /// `stdlib_definitions`.
+    /// `stdlib_definitions`. A recursion through their subs with no guard is
+    /// reported.
     pub(crate) fn lower(
         &self,
         stdlib: &[CompiledModule],
@@ -174,6 +176,12 @@ impl ProgramModules {
                 diagnostics,
             )?);
         }
+        recursion::report_unguarded(
+            lowered
+                .iter()
+                .flat_map(|definition| &definition.table.sub_edges),
+            diagnostics,
+        );
         Ok(definition_units::finish(
             lowered,
             stdlib_definitions,

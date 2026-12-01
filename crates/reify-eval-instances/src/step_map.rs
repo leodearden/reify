@@ -3,7 +3,15 @@
 //!
 //! The spaces: a member by its name in space `member`; an instance's fixed
 //! children by their word in space `fixed`; a definition's member table
-//! below `defs` in space `definition`, keyed by the definition's path text.
+//! below `defs` in space `definition`, keyed by the definition's path text;
+//! an instance's constraint by its position `k` in space `constraint`; an
+//! instance's guard cell by its `k` in space `guard`; and what a sub's
+//! declarer wrote in its braces: a member by its name in space
+//! `braces-member`, a constraint by its position `k` among the braces'
+//! constraints in space `braces-constraint`, and a guard cell by its `k`
+//! among the braces' guards in space `braces-guard`. There is no `/braces`
+//! node: a typed `/braces` and the step after it are one core step, so the
+//! typed steps are mapped as a list.
 //! So a typed `/defs[Name]` is two core steps, `fixed:defs` then
 //! `definition:Name`. A kind reads a core step back to a typed name here,
 //! never by matching its text.
@@ -20,10 +28,19 @@ use reify_eval_core::{Root, Space, Step, StepKey};
 const MEMBER: Space = Space::Named("member");
 const FIXED: Space = Space::Named("fixed");
 const DEFINITION: Space = Space::Named("definition");
+const CONSTRAINT: Space = Space::Named("constraint");
+const GUARD: Space = Space::Named("guard");
+const BRACES_MEMBER: Space = Space::Named("braces-member");
+const BRACES_CONSTRAINT: Space = Space::Named("braces-constraint");
+const BRACES_GUARD: Space = Space::Named("braces-guard");
 
 /// The fixed child holding the definition table, by the word a typed path
 /// prints for it.
 const DEFS_WORD: &str = "defs";
+/// The fixed child holding an instance's summary.
+const SUMMARY_WORD: &str = "summary";
+/// The fixed child holding the built-in verdict on an instance's arguments.
+const ARGUMENTS_WORD: &str = "arguments";
 
 /// The member called `name`.
 pub(crate) fn member(name: &PathName) -> Step {
@@ -41,6 +58,16 @@ pub(crate) fn member_name(step: &Step) -> Option<PathName> {
 /// The fixed child holding the definition table.
 pub(crate) fn defs() -> Step {
     Step::new(FIXED, StepKey::Name(DEFS_WORD.into()))
+}
+
+/// The fixed child holding an instance's summary.
+pub(crate) fn summary() -> Step {
+    Step::new(FIXED, StepKey::Name(SUMMARY_WORD.into()))
+}
+
+/// The fixed child holding the built-in verdict on an instance's arguments.
+pub(crate) fn arguments() -> Step {
+    Step::new(FIXED, StepKey::Name(ARGUMENTS_WORD.into()))
 }
 
 /// The member table of `definition`, below `defs`.
@@ -68,25 +95,144 @@ pub(crate) fn definition_text(definition: &DefinitionName) -> String {
     InstancePath::new(definition.clone()).to_string()
 }
 
+/// The constraint at position `k` among an instance's constraints.
+pub(crate) fn constraint(k: u64) -> Step {
+    Step::new(CONSTRAINT, StepKey::Index(k))
+}
+
+/// The position of the constraint `step` is the step of; none for a step
+/// of another space.
+pub(crate) fn constraint_index(step: &Step) -> Option<u64> {
+    match (step.space(), step.key()) {
+        (CONSTRAINT, StepKey::Index(k)) => Some(*k),
+        _ => None,
+    }
+}
+
+/// The guard cell `k` of an instance.
+pub(crate) fn guard(k: u64) -> Step {
+    Step::new(GUARD, StepKey::Index(k))
+}
+
+/// The `k` of the guard cell `step` is the step of; none for a step of
+/// another space.
+pub(crate) fn guard_index(step: &Step) -> Option<u64> {
+    match (step.space(), step.key()) {
+        (GUARD, StepKey::Index(k)) => Some(*k),
+        _ => None,
+    }
+}
+
+/// The member called `name` written in a sub's braces.
+pub(crate) fn braces_member(name: &PathName) -> Step {
+    Step::new(BRACES_MEMBER, StepKey::Name(name.as_str().into()))
+}
+
+/// The braces member name `step` is the step of; none for a step of
+/// another space.
+pub(crate) fn braces_member_name(step: &Step) -> Option<PathName> {
+    match (step.space(), step.key()) {
+        (BRACES_MEMBER, StepKey::Name(text)) => PathName::new(&**text).ok(),
+        _ => None,
+    }
+}
+
+/// The constraint at position `k` among those written in a sub's braces.
+pub(crate) fn braces_constraint(k: u64) -> Step {
+    Step::new(BRACES_CONSTRAINT, StepKey::Index(k))
+}
+
+/// The position of the braces constraint `step` is the step of; none for a
+/// step of another space.
+pub(crate) fn braces_constraint_index(step: &Step) -> Option<u64> {
+    match (step.space(), step.key()) {
+        (BRACES_CONSTRAINT, StepKey::Index(k)) => Some(*k),
+        _ => None,
+    }
+}
+
+/// The guard cell `k` among the guards written in a sub's braces, an
+/// argument's or a member's.
+pub(crate) fn braces_guard(k: u64) -> Step {
+    Step::new(BRACES_GUARD, StepKey::Index(k))
+}
+
+/// The `k` of the braces guard cell `step` is the step of; none for a step
+/// of another space.
+pub(crate) fn braces_guard_index(step: &Step) -> Option<u64> {
+    match (step.space(), step.key()) {
+        (BRACES_GUARD, StepKey::Index(k)) => Some(*k),
+        _ => None,
+    }
+}
+
 /// The core root of the instance of `definition`.
 pub(crate) fn root(definition: &DefinitionName) -> Root {
     Root::named(definition_text(definition))
 }
 
-/// The core steps of a typed step; none where no kind of this crate
-/// declares a child at such a step.
-pub(crate) fn core_steps(step: &PathStep) -> Option<Vec<Step>> {
+/// The core steps of a typed path's `steps`, in order; or the first typed
+/// step at which no kind of this crate declares a child. `/braces` is read
+/// with the step after it, as one core step ([`braces_child`]); `/braces`
+/// alone names no node.
+pub(crate) fn core_steps(steps: &[PathStep]) -> Result<Vec<Step>, &PathStep> {
+    let mut core = Vec::new();
+    let mut rest = steps;
+    while let Some((step, after)) = rest.split_first() {
+        rest = after;
+        if *step == PathStep::Braces {
+            let Some((child, after)) = after.split_first() else {
+                return Err(step);
+            };
+            core.push(braces_child(child).ok_or(step)?);
+            rest = after;
+            continue;
+        }
+        core.extend(step_steps(step).ok_or(step)?);
+    }
+    Ok(core)
+}
+
+/// The core step of `/braces` followed by `after`: `.name`, a braces
+/// member; `/constraint[k]`, a braces constraint; `/guard[k]`, a braces
+/// guard cell; none after any other step.
+pub(crate) fn braces_child(after: &PathStep) -> Option<Step> {
+    match after {
+        PathStep::Member(name) => Some(braces_member(name)),
+        PathStep::Constraint(k) => Some(braces_constraint(*k)),
+        PathStep::Guard(k) => Some(braces_guard(*k)),
+        PathStep::Element(_)
+        | PathStep::AsValue
+        | PathStep::Defs(_)
+        | PathStep::Summary
+        | PathStep::Arguments
+        | PathStep::Braces
+        | PathStep::Purpose(_)
+        | PathStep::Count(_)
+        | PathStep::At(_)
+        | PathStep::Auto(_)
+        | PathStep::MadeList
+        | PathStep::Made(_)
+        | PathStep::Open(_)
+        | PathStep::Problem
+        | PathStep::Solves => None,
+    }
+}
+
+/// The core steps of one typed step read alone; none where no kind of this
+/// crate declares a child at such a step.
+fn step_steps(step: &PathStep) -> Option<Vec<Step>> {
     match step {
         PathStep::Member(name) => Some(vec![member(name)]),
         PathStep::Defs(d) => Some(vec![defs(), definition(d)]),
+        PathStep::Constraint(k) => Some(vec![constraint(*k)]),
+        PathStep::Summary => Some(vec![summary()]),
+        PathStep::Arguments => Some(vec![arguments()]),
+        PathStep::Guard(k) => Some(vec![guard(*k)]),
         PathStep::Element(_)
-        | PathStep::Summary
         | PathStep::AsValue
-        | PathStep::Constraint(_)
         | PathStep::Braces
         | PathStep::Purpose(_)
-        | PathStep::Arguments
-        | PathStep::Guard(_)
         | PathStep::Count(_)
         | PathStep::At(_)
         | PathStep::Auto(_)
@@ -100,9 +246,13 @@ pub(crate) fn core_steps(step: &PathStep) -> Option<Vec<Step>> {
 
 #[cfg(test)]
 mod tests {
-    use reify_core::{DefinitionName, InstancePath, ModuleName, PathName, PathStep};
+    use reify_core::{DefinitionName, InstancePath, ModuleName, PathElement, PathName, PathStep};
 
-    use super::{core_steps, definition, definition_name, defs, member, member_name, root};
+    use super::{
+        arguments, braces_constraint, braces_constraint_index, braces_guard, braces_guard_index,
+        braces_member, braces_member_name, constraint, constraint_index, core_steps, definition,
+        definition_name, defs, guard, guard_index, member, member_name, root, summary,
+    };
 
     fn name(text: &str) -> PathName {
         PathName::new(text).expect("a test name is an identifier")
@@ -120,15 +270,25 @@ mod tests {
 
     /// Member names, including those that read like a fixed child's word.
     fn member_names() -> Vec<PathName> {
-        ["t", "body", "summary", "defs", "as_value", "_x9"]
-            .into_iter()
-            .map(name)
-            .collect()
+        [
+            "t",
+            "body",
+            "summary",
+            "arguments",
+            "defs",
+            "as_value",
+            "_x9",
+        ]
+        .into_iter()
+        .map(name)
+        .collect()
     }
 
     fn definitions() -> Vec<DefinitionName> {
         vec![in_entry("Plate"), qualified()]
     }
+
+    const POSITIONS: [u64; 3] = [0, 1, 7];
 
     #[test]
     fn a_member_step_reads_back_as_its_name() {
@@ -145,31 +305,150 @@ mod tests {
     }
 
     #[test]
+    fn a_braces_member_step_reads_back_as_its_name() {
+        for n in member_names() {
+            assert_eq!(
+                braces_member_name(&braces_member(&n)),
+                Some(n.clone()),
+                "{n:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_constraint_step_reads_back_as_its_position() {
+        for k in POSITIONS {
+            assert_eq!(constraint_index(&constraint(k)), Some(k));
+            assert_eq!(braces_constraint_index(&braces_constraint(k)), Some(k));
+        }
+    }
+
+    #[test]
+    fn a_guard_step_reads_back_as_its_k() {
+        for k in POSITIONS {
+            assert_eq!(guard_index(&guard(k)), Some(k));
+            assert_eq!(braces_guard_index(&braces_guard(k)), Some(k));
+            assert_eq!(guard_index(&braces_guard(k)), None);
+            assert_eq!(braces_guard_index(&guard(k)), None);
+        }
+    }
+
+    #[test]
     fn the_spaces_are_disjoint() {
         for n in member_names() {
             assert_eq!(definition_name(&member(&n)), None, "{n:?}");
+            assert_eq!(constraint_index(&member(&n)), None, "{n:?}");
         }
         for d in definitions() {
             assert_eq!(member_name(&definition(&d)), None, "{d:?}");
+            assert_eq!(constraint_index(&definition(&d)), None, "{d:?}");
         }
-        assert_eq!(member_name(&defs()), None);
-        assert_eq!(definition_name(&defs()), None);
+        for k in POSITIONS {
+            assert_eq!(member_name(&constraint(k)), None, "{k}");
+            assert_eq!(definition_name(&constraint(k)), None, "{k}");
+            assert_eq!(guard_index(&constraint(k)), None, "{k}");
+            assert_eq!(constraint_index(&guard(k)), None, "{k}");
+            assert_eq!(member_name(&guard(k)), None, "{k}");
+        }
+        for n in member_names() {
+            let step = braces_member(&n);
+            assert_eq!(member_name(&step), None, "{n:?}");
+            assert_eq!(constraint_index(&step), None, "{n:?}");
+            assert_eq!(guard_index(&step), None, "{n:?}");
+            assert_eq!(braces_guard_index(&step), None, "{n:?}");
+            assert_eq!(braces_constraint_index(&step), None, "{n:?}");
+            assert_eq!(braces_member_name(&member(&n)), None, "{n:?}");
+            assert_ne!(step, member(&n), "{n:?}");
+        }
+        for k in POSITIONS {
+            let step = braces_constraint(k);
+            assert_eq!(member_name(&step), None, "{k}");
+            assert_eq!(constraint_index(&step), None, "{k}");
+            assert_eq!(guard_index(&step), None, "{k}");
+            assert_eq!(braces_guard_index(&step), None, "{k}");
+            assert_eq!(braces_member_name(&step), None, "{k}");
+            for other in [constraint(k), guard(k), braces_guard(k)] {
+                assert_eq!(braces_constraint_index(&other), None, "{other:?}");
+                assert_eq!(braces_member_name(&other), None, "{other:?}");
+            }
+        }
+        for fixed in [defs(), summary(), arguments()] {
+            assert_eq!(member_name(&fixed), None, "{fixed:?}");
+            assert_eq!(definition_name(&fixed), None, "{fixed:?}");
+            assert_eq!(constraint_index(&fixed), None, "{fixed:?}");
+            for n in member_names() {
+                assert_ne!(member(&n), fixed, "{n:?}");
+            }
+        }
+        assert_ne!(summary(), arguments());
     }
 
     #[test]
     fn a_typed_step_maps_to_the_core_steps_its_kinds_declare() {
         for n in member_names() {
             assert_eq!(
-                core_steps(&PathStep::Member(n.clone())),
-                Some(vec![member(&n)])
+                core_steps(&[PathStep::Member(n.clone())]),
+                Ok(vec![member(&n)])
             );
         }
         for d in definitions() {
             assert_eq!(
-                core_steps(&PathStep::Defs(d.clone())),
-                Some(vec![defs(), definition(&d)])
+                core_steps(&[PathStep::Defs(d.clone())]),
+                Ok(vec![defs(), definition(&d)])
             );
         }
+        for k in POSITIONS {
+            assert_eq!(
+                core_steps(&[PathStep::Constraint(k)]),
+                Ok(vec![constraint(k)])
+            );
+            assert_eq!(core_steps(&[PathStep::Guard(k)]), Ok(vec![guard(k)]));
+        }
+        assert_eq!(core_steps(&[PathStep::Summary]), Ok(vec![summary()]));
+        assert_eq!(core_steps(&[PathStep::Arguments]), Ok(vec![arguments()]));
+    }
+
+    #[test]
+    fn braces_and_the_step_after_are_one_core_step_and_braces_otherwise_no_node() {
+        let t = name("t");
+        for n in member_names() {
+            assert_eq!(
+                core_steps(&[
+                    PathStep::Member(t.clone()),
+                    PathStep::Braces,
+                    PathStep::Member(n.clone())
+                ]),
+                Ok(vec![member(&t), braces_member(&n)]),
+                "{n:?}"
+            );
+        }
+        for k in POSITIONS {
+            assert_eq!(
+                core_steps(&[PathStep::Braces, PathStep::Constraint(k)]),
+                Ok(vec![braces_constraint(k)])
+            );
+            assert_eq!(
+                core_steps(&[PathStep::Braces, PathStep::Guard(k)]),
+                Ok(vec![braces_guard(k)])
+            );
+        }
+        assert_eq!(core_steps(&[PathStep::Braces]), Err(&PathStep::Braces));
+        for after in [
+            PathStep::Summary,
+            PathStep::Arguments,
+            PathStep::Braces,
+            PathStep::Element(PathElement::Index(0)),
+        ] {
+            assert_eq!(
+                core_steps(&[PathStep::Braces, after.clone()]),
+                Err(&PathStep::Braces),
+                "{after:?}"
+            );
+        }
+        assert_eq!(
+            core_steps(&[PathStep::Problem, PathStep::Member(t)]),
+            Err(&PathStep::Problem)
+        );
     }
 
     #[test]

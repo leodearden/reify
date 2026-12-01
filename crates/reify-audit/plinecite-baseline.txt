@@ -374,7 +374,6 @@ crates/reify-eval/src/freshness_walk.rs :: freshness_walk.rs:171
 crates/reify-eval/src/geometry_ops.rs :: engine_build.rs:1802
 crates/reify-eval/src/geometry_ops.rs :: engine_build.rs:3165
 crates/reify-eval/src/geometry_ops.rs :: engine_build.rs:3693
-crates/reify-eval/src/geometry_ops.rs :: geometry_ops.rs:118
 crates/reify-eval/src/geometry_ops.rs :: geometry_ops.rs:5314
 crates/reify-eval/src/geometry_ops.rs :: orientation.rs:440
 crates/reify-eval/src/geometry_ops.rs :: reify-kernel-occt/src/lib.rs:2519

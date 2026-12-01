@@ -1,4 +1,4 @@
-module p1_bad_str
+module direction_typing_p1_bad_str
 structure def S {
     param f : Frame
 }

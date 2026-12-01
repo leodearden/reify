@@ -7,33 +7,43 @@
 //! resolver; its diagnostics are not forwarded, since the two lowerings
 //! disagree by design on what compiles.
 
+mod braces;
+mod braces_let_types;
+mod default_roots;
 mod definition_list;
 mod definition_scope;
 mod definition_units;
+mod group;
+mod guard;
 mod inherited_members;
 mod local_scope;
 mod member_kind;
 mod member_table;
 mod module_context;
 mod program_modules;
+mod recursion;
 mod reference_table;
 mod refusal;
 mod stdlib_modules;
 mod unit;
 mod unit_content;
+mod unit_id;
 mod uses;
 
 use std::path::Path;
 
 use reify_core::Diagnostic;
 
-pub use definition_list::{Definition, DefinitionList};
+pub use default_roots::default_roots;
+pub use definition_list::{Definition, DefinitionList, Marks};
+pub use guard::Guard;
 pub use member_kind::MemberKind;
 pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable, Visibility};
 pub use reference_table::{InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable};
 pub use refusal::SourceRefusal;
-pub use unit::{Argument, ArgumentScope, Unit, UnitId, Units};
+pub use unit::{Argument, ArgumentScope, Unit, Units};
 pub use unit_content::UnitContent;
+pub use unit_id::UnitId;
 
 /// What the second output makes of a program.
 #[derive(Debug, Clone)]

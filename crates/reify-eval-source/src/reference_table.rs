@@ -7,16 +7,23 @@
 //! steps as written; [`typed`] walks them against the member tables. That walk
 //! is where a name is resolved against another definition's members, so it is
 //! where a read of a `let` that is not `pub` is reported (PRD D13 item 14).
+//! [`missing_reads`] walks a path the expression compiler found no member at
+//! the same way, so that a read of a `let` a sub's braces declare, from
+//! outside them, is reported as that (PRD D10(f)).
 //!
 //! The rule sees only what the walk types. A match arm's binder has no type
 //! here, so a read through it stands at nothing and is taken as written; and
-//! a member with no unit, a guarded one say, is not walked at all. A read of a
-//! private `let` along either path is therefore not reported yet: it is once
-//! the binder is typed, or the member has a unit, since both reach [`typed`].
+//! a member with no unit, one in an else branch or a match arm say, is not
+//! walked at all. A read of a private `let` along either path is therefore not
+//! reported yet: it is once the binder is typed, or the member has a unit,
+//! since both reach [`typed`]. A guarded member has its units, so its reads
+//! are walked.
+
+use std::collections::BTreeMap;
 
 use reify_compiler::{
-    LocalReference, ReferenceRead as WrittenRead, ReferenceRoot as WrittenRoot, SourceStep,
-    StructuralQuery,
+    LocalReference, MissingMember, ReferenceRead as WrittenRead, ReferenceRoot as WrittenRoot,
+    SourceStep, StructuralQuery,
 };
 use reify_core::{
     DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, ModuleName, PathElement, PathKey,
@@ -127,6 +134,9 @@ pub(crate) struct MemberView {
     /// Whether it is a `let` that is not `pub`, which only its own
     /// definition's text may read. Of a name several branches declare, any.
     pub(crate) private_let: bool,
+    /// The names of the `let`s its braces declare, when it is a sub written
+    /// with braces; only the members of the same braces may read them.
+    pub(crate) braces_lets: Vec<String>,
 }
 
 /// The program's member tables, as the walk reads them.
@@ -148,18 +158,34 @@ pub(crate) struct Roots<'r> {
     /// The module whose text the unit is, where its binders' types are
     /// written.
     pub(crate) text: Option<&'r ModuleName>,
+    /// The type of each `let` of the braces the unit is written in.
+    pub(crate) braces_lets: &'r BTreeMap<String, Type>,
 }
 
-/// Where a unit's reads of a private `let` are reported: the unit, in
+/// Where a unit's reads that it may not make are reported: the unit, in
 /// words, and its expression.
-pub(crate) struct PrivateReads<'d> {
+pub(crate) struct ForbiddenReads<'d> {
     pub(crate) reader: String,
     pub(crate) span: SourceSpan,
     pub(crate) diagnostics: &'d mut Vec<Diagnostic>,
 }
 
-impl PrivateReads<'_> {
-    fn report(&mut self, name: &str, definition: &DefinitionName) {
+impl ForbiddenReads<'_> {
+    /// A read of `writer`'s `let` `name`, written in the braces of its sub
+    /// `sub`, from outside those braces, at `span`.
+    fn braces_let(&mut self, name: &str, sub: &str, writer: &DefinitionName, span: SourceSpan) {
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "`{name}` is a `let` written in the braces of `{sub}` and can be read only \
+                 there; write the `let` in `{}`",
+                writer.name().as_str()
+            ))
+            .with_code(DiagnosticCode::BracesLetReadFromOutside)
+            .with_label(DiagnosticLabel::new(span, "read from outside the braces")),
+        );
+    }
+
+    fn private_let(&mut self, name: &str, definition: &DefinitionName) {
         self.diagnostics.push(
             Diagnostic::error(format!(
                 "{} reads `{name}`, a `let` of `{}` that is not `pub`",
@@ -181,31 +207,71 @@ pub(crate) fn typed(
     tree: &CompiledExpr,
     roots: &Roots<'_>,
     tables: &impl Tables,
-    private: &mut PrivateReads<'_>,
+    reports: &mut ForbiddenReads<'_>,
 ) -> ReferenceTable {
     ReferenceTable {
         references: references
             .iter()
-            .map(|reference| typed_reference(reference, tree, roots, tables, private))
+            .map(|reference| {
+                let (root, walk) = walked(
+                    &reference.root,
+                    &reference.steps,
+                    tree,
+                    roots,
+                    tables,
+                    reports,
+                );
+                Reference {
+                    id: reference.id.clone(),
+                    root,
+                    steps: walk.steps,
+                    read: read(&reference.read),
+                }
+            })
             .collect(),
     }
 }
 
-fn typed_reference(
-    reference: &LocalReference,
+/// Report each of `missing`, the members the paths of the unit `tree` found
+/// missing, that is a `let` written in the braces of the sub its path's
+/// steps reach: only the members of those braces may read it. The steps are
+/// walked as [`typed`] walks a reference's.
+pub(crate) fn missing_reads(
+    missing: &[MissingMember],
     tree: &CompiledExpr,
     roots: &Roots<'_>,
     tables: &impl Tables,
-    private: &mut PrivateReads<'_>,
-) -> Reference {
+    reports: &mut ForbiddenReads<'_>,
+) {
+    for path in missing {
+        let (_, walk) = walked(&path.root, &path.steps, tree, roots, tables, reports);
+        if let Some(braces) = walk.braces_at
+            && braces.lets.contains(&path.member)
+        {
+            reports.braces_let(&path.member, &braces.sub, &braces.writer, path.span);
+        }
+    }
+}
+
+/// The walk of the steps `steps` from `root`, written in the unit `tree`.
+fn walked<'w, 'd, T: Tables>(
+    root: &WrittenRoot,
+    steps: &[SourceStep],
+    tree: &CompiledExpr,
+    roots: &Roots<'_>,
+    tables: &'w T,
+    reports: &'w mut ForbiddenReads<'d>,
+) -> (ReferenceRoot, Walk<'w, 'd, T>) {
     let mut walk = Walk {
         steps: Vec::new(),
         standing: Standing::Opaque,
         outside: false,
+        braces_at: None,
         tables,
-        private,
+        reports,
     };
-    let root = match &reference.root {
+    let mut steps = steps;
+    let root = match root {
         WrittenRoot::Own => {
             walk.standing = Standing::Instance(roots.instance.clone());
             // A unit written in a sub's braces is its writer's text about
@@ -224,7 +290,18 @@ fn typed_reference(
             ReferenceRoot::Writer
         }
         WrittenRoot::BracesLet => {
+            let instance = roots.instance.name().as_str();
+            let [SourceStep::Member(name), after @ ..] = steps else {
+                panic!("a read of a braces `let` of `{instance}` steps first to the `let`")
+            };
+            let ty = roots.braces_lets.get(name).unwrap_or_else(|| {
+                panic!("`{name}` is a `let` of the braces a unit of `{instance}` is written in")
+            });
             walk.steps.push(PathStep::Braces);
+            walk.steps.push(PathStep::Member(identifier(name)));
+            walk.standing = tables.value(roots.text, ty);
+            walk.outside = true;
+            steps = after;
             ReferenceRoot::Instance
         }
         WrittenRoot::Binder { id } => {
@@ -234,15 +311,19 @@ fn typed_reference(
             ReferenceRoot::Binder(id.clone())
         }
     };
-    for step in &reference.steps {
+    for step in steps {
         walk.step(step);
     }
-    Reference {
-        id: reference.id.clone(),
-        root,
-        steps: walk.steps,
-        read: read(&reference.read),
-    }
+    (root, walk)
+}
+
+/// A sub written with braces that declare `let`s, as the last step of a walk
+/// reached it.
+struct BracesAt {
+    sub: String,
+    /// The definition whose text wrote the braces.
+    writer: DefinitionName,
+    lets: Vec<String>,
 }
 
 struct Walk<'w, 'd, T> {
@@ -252,12 +333,15 @@ struct Walk<'w, 'd, T> {
     /// after any step (into a sub, a collection's element or an opened
     /// value), at a binder, or at the instance root of braces.
     outside: bool,
+    /// The sub the last step reached, when its braces declare `let`s.
+    braces_at: Option<BracesAt>,
     tables: &'w T,
-    private: &'w mut PrivateReads<'d>,
+    reports: &'w mut ForbiddenReads<'d>,
 }
 
 impl<T: Tables> Walk<'_, '_, T> {
     fn step(&mut self, step: &SourceStep) {
+        self.braces_at = None;
         let standing = std::mem::replace(&mut self.standing, Standing::Opaque);
         self.standing = match (standing, step) {
             (Standing::Instance(definition), SourceStep::Member(name)) => {
@@ -290,7 +374,14 @@ impl<T: Tables> Walk<'_, '_, T> {
             return Standing::Opaque;
         };
         if self.outside && member.private_let {
-            self.private.report(name, definition);
+            self.reports.private_let(name, definition);
+        }
+        if !member.braces_lets.is_empty() {
+            self.braces_at = Some(BracesAt {
+                sub: name.to_string(),
+                writer: definition.clone(),
+                lets: member.braces_lets,
+            });
         }
         member.standing
     }

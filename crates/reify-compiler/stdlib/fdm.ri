@@ -24,13 +24,10 @@
 //   See Plan §"Design Decisions" §"Reuse MaterialPropertyProvenance" for
 //   rationale.
 //
-// Dimensioned-literal form notes:
+// Literal form notes:
 //   - `0.2mm` is a single-token quantity literal (number + unit identifier).
-//   - `vec3(0mm, 0mm, 1mm)` is the compositional form for the build-direction
-//     default (a unit-Z print axis); this is a function call to the built-in
-//     `vec3` constructor, not a quantity literal.
-//   - These conventions are established by `materials_fea.ri` (density uses
-//     the compound-unit literal `<n>kg/m^3`) and `printer.ri` (vec3 axis vectors).
+//   - `dir(0, 0, 1)` is the build-direction default: a Direction, built by the
+//     `dir` builtin, not a quantity literal.
 //
 // Cross-module dependencies, imported below:
 //   - `MaterialPropertyProvenance` — from std.materials.fea
@@ -40,7 +37,6 @@
 module std.fdm
 
 import std.materials.fea
-import std.trajectory
 
 // ── InfillPattern ─────────────────────────────────────────────────────────────
 
@@ -81,7 +77,7 @@ enum InfillPattern { Gyroid, Cubic, Grid, Triangular, Honeycomb }
 // The downstream β/γ/δ tasks consume FDMProcess by name, not via a trait.
 //
 // Field semantic summary (see individual param doc-comments for details):
-//   build_direction     — unit print-axis vector; Z-up = vec3(0, 0, 1)
+//   build_direction     — print-axis Direction; Z-up = dir(0, 0, 1)
 //   layer_height        — slicer layer thickness; typical FDM: 0.2mm
 //   walls               — perimeter shell count; typical FDM: 3
 //   top_bottom_layers   — solid top/bottom layer count; typical FDM: 4
@@ -94,20 +90,16 @@ enum InfillPattern { Gyroid, Cubic, Grid, Triangular, Honeycomb }
 structure def FDMProcess {
     // ── Logical process parameters ─────────────────────────────────────────
 
-    // build_direction is the unit vector aligned with the print axis —
-    // the direction in which layers are stacked. The canonical default
-    // vec3(0, 0, 1) places Z as the build axis (the print bed is
-    // in the XY plane), matching the PRD §"Motivating end-to-end" example
-    // and the standard FDM coordinate convention. The β-phase knockdown
-    // model uses this to compute the build-Z direction cosines for
-    // inter-layer shear stiffness reduction.
+    // build_direction is the print axis — the direction in which layers are
+    // stacked. The canonical default dir(0, 0, 1) places Z as the build axis
+    // (the print bed is in the XY plane), matching the PRD §"Motivating
+    // end-to-end" example and the standard FDM coordinate convention. The
+    // β-phase knockdown model uses this to compute the build-Z direction
+    // cosines for inter-layer shear stiffness reduction.
     //
-    // Type: a DIRECTION, so the quantity slot is dimensionless (task 5848).
-    // The ruling lives on the `Vec3<Q>` alias in trajectory.ri.
-    //
-    // The FDM decoder normalises the direction, and a zero or non-finite one
-    // is a coded error.
-    param build_direction : Vec3<Dimensionless> = vec3(0, 0, 1)
+    // The value is a Direction, unit by construction, so the FDM decoder has
+    // no zero or degenerate case.
+    param build_direction : Direction = dir(0, 0, 1)
 
     // layer_height is the slicer-equivalent layer thickness — the
     // perpendicular distance between adjacent layer centrelines. This
@@ -167,8 +159,8 @@ structure def FDMProcess {
     param build_direction_provenance : MaterialPropertyProvenance =
         MaterialPropertyProvenance(
             source: "Reify FDM defaults v1",
-            reference: "PRD docs/prds/v0_5/fdm-as-printed-fea.md §Motivating end-to-end — unit-Z print axis default",
-            notes: "Build direction default vec3(0,0,1) aligns with the standard FDM Z-up convention (print bed in XY plane). PMC9828590 provides empirical evidence for build-Z knockdown magnitude."
+            reference: "PRD docs/prds/v0_5/fdm-as-printed-fea.md §Motivating end-to-end — +Z print axis default",
+            notes: "Build direction default dir(0, 0, 1) aligns with the standard FDM Z-up convention (print bed in XY plane). PMC9828590 provides empirical evidence for build-Z knockdown magnitude."
         )
 
     param layer_height_provenance : MaterialPropertyProvenance =

@@ -47,7 +47,7 @@ structure def MechanismShiftProbe {{
         shift_frequency: {shift},
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
 

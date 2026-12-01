@@ -7,6 +7,8 @@ mod answer_check;
 mod bookkeeping;
 mod compile_step;
 mod corpus_tree;
+mod declared_roots;
+mod edit_sequence;
 mod entry;
 mod evaluate_step;
 mod expectation;

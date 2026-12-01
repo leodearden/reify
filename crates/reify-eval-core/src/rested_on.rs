@@ -23,6 +23,11 @@
 //! member. The record's frame pins what members do not: the opener's own
 //! declaration, the limit settings, and how far from the opener the nodes
 //! that depended lie.
+//!
+//! A record holds only what the opener's own views read. So a run in whose
+//! trials a view-opener opened a view of its own, which reads what no
+//! record of the outer run sees, is filed nowhere; the inner opener's own
+//! record is filed as any record (contract 6, "When nothing is filed").
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -289,6 +294,15 @@ impl<N: Ord + Copy> Recording<N> {
             Some((least, most)) => (least.min(depth), most.max(depth)),
             None => (depth, depth),
         });
+    }
+
+    /// Notes that `node`, `depth` steps below its root, was dropped before
+    /// it answered (contract 10): where it had `depended`, what it read
+    /// becomes members, and the checks for a read no member can pin or a
+    /// node declared by an independent run apply, as for an answer;
+    /// otherwise what it read is forgotten.
+    pub fn dropped(&mut self, node: N, depended: bool, depth: usize) {
+        self.answered(node, depended, depth, false);
     }
 
     /// Notes that a view of the run supposes `substitution`.

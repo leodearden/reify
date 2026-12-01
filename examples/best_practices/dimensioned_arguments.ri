@@ -17,11 +17,13 @@ module dimensioned_arguments
 // meant `20mm` would build a 20-METRE plate. `scale_error` below makes that
 // factor executable rather than rhetorical: it is `20m / 20mm`, pinned at 1000.
 //
-// WHAT LEGITIMATELY STAYS BARE, in one line: axis-direction components,
-// `scale` factors, repeat counts, NURBS weights and indices are dimensionless
-// by construction, and the gate runs in ONE direction only — `scale(g, 2mm)`
-// is accepted — so writing them bare is an authoring rule you uphold rather
-// than one you are told about. `twice` below is it written the way you mean it.
+// WHAT LEGITIMATELY STAYS BARE, in one line: `scale` factors, repeat counts,
+// NURBS weights and indices are dimensionless by construction, and the gate
+// runs in ONE direction only — `scale(g, 2mm)` is accepted — so writing them
+// bare is an authoring rule you uphold rather than one you are told about.
+// `twice` below is it written the way you mean it. A direction is not one of
+// them: it is a `dir(x, y, z)`, whose components are bare and checked, so
+// `dir(1mm, 0, 0)` is rejected (see `directions.ri`).
 //
 // EVERYTHING ELSE ABOUT THE RULE HAS ONE OWNER, and is deliberately NOT
 // restated here: `crates/reify-mcp/src/tools/chunks/units.md`, section

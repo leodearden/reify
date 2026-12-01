@@ -3803,6 +3803,50 @@ mod http_loader {
         );
     }
 
+    /// The parameters the live fused-memory server's `get_tasks` declares:
+    /// dark-factory `fused-memory/src/fused_memory/server/tools.py::get_tasks`,
+    /// whose arguments `server/unknown_argument_guard.py` checks on every call.
+    const FUSED_MEMORY_GET_TASKS_DECLARED: &[&str] = &[
+        "project_root",
+        "tag",
+        "page_size",
+        "offset",
+        "statuses",
+        "fields",
+    ];
+
+    /// A `spawn_mock_mcp` responder that answers like the live fused-memory
+    /// server's `get_tasks`: a call naming an argument the tool does not
+    /// declare is refused with the server's `unknown_argument` reply rather
+    /// than ignored, and any other call gets `tasks`.
+    fn live_get_tasks_responder(
+        tasks: serde_json::Value,
+    ) -> impl Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static {
+        move |args| {
+            let provided: Vec<&str> = args
+                .as_object()
+                .map(|arguments| arguments.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let unknown: Vec<&str> = provided
+                .iter()
+                .copied()
+                .filter(|name| !FUSED_MEMORY_GET_TASKS_DECLARED.contains(name))
+                .collect();
+            if unknown.is_empty() {
+                return Some(serde_json::json!({"tasks": tasks}));
+            }
+            Some(serde_json::json!({
+                "error": format!(
+                    "get_tasks was called with argument(s) it does not declare: {}",
+                    unknown.join(", ")
+                ),
+                "code": "unknown_argument",
+                "declared": FUSED_MEMORY_GET_TASKS_DECLARED,
+                "provided": provided,
+            }))
+        }
+    }
+
     /// Sweep path via HTTP loader: a sweep (no `--pre-done`) routes
     /// through `get_tasks` + `collect_tasks_recursive` and must flatten
     /// subtasks before handing them to the detectors. This guards the
@@ -3818,44 +3862,36 @@ mod http_loader {
         // Corroborate the parent so only the subtask should fire P5.
         insert_completed_event(&runs_db, "5000");
 
-        let mock = spawn_mock_mcp(|args| {
-            // Sweep path sends `get_tasks` with `with_subtasks: true`. The
-            // pre-done hot path sends `get_task` with `id`. Distinguish
-            // here so the mock can return the expected shape.
-            if args.get("id").is_some() {
-                return Some(serde_json::Value::Null);
-            }
-            Some(serde_json::json!({
-                "tasks": [
+        // The mock answers like the live server, which refuses a `get_tasks`
+        // argument it does not declare instead of ignoring it.
+        let mock = spawn_mock_mcp(live_get_tasks_responder(serde_json::json!([
+            {
+                "id": 5000,
+                "title": "Parent task",
+                "status": "done",
+                "updatedAt": "2026-05-16T07:39:04Z",
+                "metadata": {
+                    "files": [],
+                    "done_provenance": {"kind": "merged", "commit": "cafe", "note": null}
+                },
+                "subtasks": [
                     {
-                        "id": 5000,
-                        "title": "Parent task",
+                        "id": "5000.1",
+                        "title": "Phantom subtask",
                         "status": "done",
                         "updatedAt": "2026-05-16T07:39:04Z",
                         "metadata": {
-                            "files": [],
-                            "done_provenance": {"kind": "merged", "commit": "cafe", "note": null}
-                        },
-                        "subtasks": [
-                            {
-                                "id": "5000.1",
-                                "title": "Phantom subtask",
-                                "status": "done",
-                                "updatedAt": "2026-05-16T07:39:04Z",
-                                "metadata": {
-                                    "files": ["crates/reify-audit/src/lib.rs"],
-                                    "done_provenance": {
-                                        "kind": "merged",
-                                        "commit": "deadbeef",
-                                        "note": null
-                                    }
-                                }
+                            "files": ["crates/reify-audit/src/lib.rs"],
+                            "done_provenance": {
+                                "kind": "merged",
+                                "commit": "deadbeef",
+                                "note": null
                             }
-                        ]
+                        }
                     }
                 ]
-            }))
-        });
+            }
+        ])));
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -4019,24 +4055,14 @@ mod http_loader {
         // serialized.
         let oversized_title = "x".repeat(11 * 1024 * 1024);
 
-        let mock = spawn_mock_mcp(move |args| {
-            // Sweep path sends `get_tasks` (no `id`). Pre-done path sends
-            // `get_task` with `id`. Return Null for any `get_task` calls
-            // (there should be none in a sweep, but guard anyway).
-            if args.get("id").is_some() {
-                return Some(serde_json::Value::Null);
+        let mock = spawn_mock_mcp(live_get_tasks_responder(serde_json::json!([
+            {
+                "id": 1,
+                "status": "pending",
+                "title": oversized_title,
+                "metadata": {}
             }
-            Some(serde_json::json!({
-                "tasks": [
-                    {
-                        "id": 1,
-                        "status": "pending",
-                        "title": oversized_title,
-                        "metadata": {}
-                    }
-                ]
-            }))
-        });
+        ])));
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -4056,7 +4082,8 @@ mod http_loader {
         assert_ne!(
             out.status.code(),
             Some(125),
-            "oversized corpus must NOT overflow (exit 125 = ureq cap hit); stderr:\n{stderr}"
+            "oversized corpus must NOT overflow (exit 125 = the loader refused the corpus: \
+             the ureq cap, or a get_tasks refusal); see stderr:\n{stderr}"
         );
         assert_eq!(
             out.status.code(),

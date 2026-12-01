@@ -1,0 +1,1 @@
+structure def Chain { param n : Int = 3   sub next : Chain { n = self.n - 1 } }

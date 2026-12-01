@@ -10,6 +10,7 @@ use crate::cancel::Cancel;
 use crate::cx::Cx;
 use crate::declaration::Declaration;
 use crate::declared_children::{ChildSteps, DeclaredChildren};
+use crate::dependence::Dependence;
 use crate::erased_kind::{Body, ErasedKind};
 use crate::index::{Declared, NodeKey, StateId};
 use crate::job::Product;
@@ -27,8 +28,8 @@ pub(crate) struct Finished {
     pub chain: Chain,
     /// The steps of the children its run declared.
     pub children: ChildSteps,
-    /// Whether its answer depended on a substitution.
-    pub depended: bool,
+    /// The level of the deepest substitution its answer depended on.
+    pub dependence: Dependence,
     /// Whether its run opened a view.
     pub opened_view: bool,
     /// What the trials of its views rested on.
@@ -37,9 +38,9 @@ pub(crate) struct Finished {
 
 pub(crate) struct Task {
     declaration: Arc<Declaration>,
-    /// Whether its answer depends on a substitution so far: its declaration
-    /// did, or a read of its own returned an answer that did.
-    depended: bool,
+    /// The level of the deepest substitution its answer depends on so far:
+    /// its declaration's, or that of an answer a read of its own returned.
+    dependence: Dependence,
     /// The state of each view its run opened, by ordinal, once its first
     /// read opened it.
     views: BTreeMap<u32, StateId>,
@@ -65,14 +66,14 @@ impl Task {
     pub fn start(kind: &dyn ErasedKind, declared: Declared) -> Self {
         let Declared {
             declaration,
-            depended,
+            dependence,
         } = declared;
         let mailbox = Arc::new(Mailbox::new());
         let cancel = Cancel::default();
         let body = kind.start(Cx::new(Arc::clone(&mailbox), cancel.clone()));
         Self {
             declaration,
-            depended,
+            dependence,
             views: BTreeMap::new(),
             chain: Chain::new(kind.recipe()),
             children: DeclaredChildren::default(),
@@ -94,9 +95,9 @@ impl Task {
         &self.children
     }
 
-    /// Whether its answer depends on a substitution so far.
-    pub fn depended(&self) -> bool {
-        self.depended
+    /// The level of the deepest substitution its answer depends on so far.
+    pub fn dependence(&self) -> Dependence {
+        self.dependence
     }
 
     /// The state of the view its run opened as `ordinal`, if a read has
@@ -156,7 +157,7 @@ impl Task {
     }
 
     /// Replies to its read, which its chain records, with the children it
-    /// declared; its answer depends on a substitution from then on if any
+    /// declared; its answer depends from then on on each substitution any
     /// answer did. A read through a view it opened is replied to with what
     /// depended on that view's substitution, which its own answer does not
     /// depend on: its run is in the state that opened the view. What such
@@ -168,7 +169,7 @@ impl Task {
             self.mailbox.reply(Reply::Viewed(answers.into_viewed()));
             return;
         }
-        self.depended |= answers.depended();
+        self.dependence = self.dependence.max(answers.dependence());
         answers.record_children(&mut self.children);
         self.chain
             .read(Arc::clone(answers.wanted()), answers.contents());
@@ -208,12 +209,12 @@ impl Task {
 
     /// Discards the finished body, keeping what it was started with, the
     /// chain its reads took it through, the steps of the children they
-    /// declared, whether its answer depended on a substitution and whether
-    /// its run opened a view.
+    /// declared, the level of the deepest substitution its answer depended
+    /// on and whether its run opened a view.
     pub fn finish(self) -> Finished {
         let Self {
             declaration,
-            depended,
+            dependence,
             chain,
             children,
             recording,
@@ -227,7 +228,7 @@ impl Task {
             declaration,
             chain,
             children: children.into_steps(),
-            depended,
+            dependence,
             opened_view,
             recording,
         }

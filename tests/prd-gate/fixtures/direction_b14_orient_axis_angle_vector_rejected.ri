@@ -1,0 +1,7 @@
+// direction-typing §6 B14 (task 9651): a Vector3 axis at `orient_axis_angle`
+// is a check error.
+module direction_b14_orient_axis_angle_vector_rejected
+
+structure def B14R {
+    let q = orient_axis_angle(vec3(1m, 0mm, 0mm), 90deg)
+}

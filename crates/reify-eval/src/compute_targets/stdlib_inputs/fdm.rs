@@ -10,8 +10,8 @@ use reify_ir::{StructureInstanceData, UnitVec3};
 use reify_solver_elastic::IsotropicElastic;
 
 use super::{
-    DecodeStdlibInput, InputDecodeError, optional_field, read_vec3, required_bool, required_count,
-    required_enum, required_field, required_finite_field, required_structure, required_value,
+    DecodeStdlibInput, InputDecodeError, optional_field, required_bool, required_count,
+    required_direction, required_enum, required_field, required_finite_field, required_structure,
     spellings_of,
 };
 use crate::arg_acceptance::{density_spec, dimensionless_spec, length_spec, pressure_spec};
@@ -33,7 +33,7 @@ impl DecodeStdlibInput for FdmProcess {
 
     fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
         Ok(FdmProcess {
-            build_direction: build_direction(data)?,
+            build_direction: required_direction(data, Self::STRUCTURE, "build_direction")?,
             layer_height: required_finite_field(
                 data,
                 Self::STRUCTURE,
@@ -47,27 +47,6 @@ impl DecodeStdlibInput for FdmProcess {
             material: base_material(required_structure(data, Self::STRUCTURE, "material")?)?,
         })
     }
-}
-
-/// `FDMProcess.build_direction`, normalised: a zero or non-finite direction
-/// is a `WrongShape`.
-fn build_direction(process: &StructureInstanceData) -> Result<UnitVec3, InputDecodeError> {
-    const KEY: &str = "build_direction";
-    let input = FdmProcess::STRUCTURE;
-    let vector = read_vec3(
-        required_value(process, input, KEY)?,
-        input,
-        Some(KEY),
-        &dimensionless_spec(),
-    )?;
-    UnitVec3::from_vector(vector).map_err(|fault| {
-        InputDecodeError::wrong_shape(
-            input,
-            Some(KEY),
-            "a non-zero, finite direction",
-            format!("{vector:?} ({fault})"),
-        )
-    })
 }
 
 /// `FDMProcess.infill_density`, a volume fraction in (0, 1]: any other value,
@@ -196,10 +175,6 @@ mod tests {
         with_field(fdm_process(), key, field)
     }
 
-    fn vec3(x: f64, y: f64, z: f64) -> Value {
-        reify_test_support::vec3_dimensionless(x, y, z)
-    }
-
     fn assert_wrong_shape_at<T: std::fmt::Debug>(
         decoded: Result<T, InputDecodeError>,
         input: &str,
@@ -248,10 +223,54 @@ mod tests {
     }
 
     #[test]
-    fn the_build_direction_decodes_as_a_unit_vector() {
-        let decoded = FdmProcess::decode(&process_with("build_direction", vec3(0.0, 0.0, 2.0)))
-            .expect("a non-zero build direction decodes");
-        assert_eq!(decoded.build_direction.components(), [0.0, 0.0, 1.0]);
+    fn a_direction_build_direction_decodes_to_the_unit_vector_it_holds() {
+        let decoded = FdmProcess::decode(&process_with(
+            "build_direction",
+            reify_test_support::values::direction_val(1.0, 2.0, 3.0),
+        ))
+        .expect("a Direction build direction decodes");
+        assert_eq!(
+            decoded.build_direction,
+            UnitVec3::from_vector([1.0, 2.0, 3.0]).expect("a non-zero direction")
+        );
+    }
+
+    /// A vector is never read as a build axis, the old `vec3(0, 0, 1)`
+    /// default spelling included: never +Z. Which values the reader refuses
+    /// is `read_direction`'s own test.
+    #[test]
+    fn a_build_direction_that_is_not_a_direction_is_the_decoders_refusal() {
+        for refused in [
+            reify_test_support::vec3_dimensionless(0.0, 0.0, 1.0),
+            Value::Real(1.0),
+        ] {
+            let refusal = reify_ir::decode_direction(&refused)
+                .expect_err("the decoder refuses a non-Direction");
+            assert_eq!(
+                FdmProcess::decode(&process_with("build_direction", refused)),
+                Err(at(
+                    "FDMProcess",
+                    "build_direction",
+                    DecodeFailure::DatumRefused(refusal)
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn an_undef_build_direction_is_unresolved_and_an_absent_one_missing() {
+        assert_eq!(
+            FdmProcess::decode(&process_with("build_direction", Value::Undef)),
+            Err(at(
+                "FDMProcess",
+                "build_direction",
+                DecodeFailure::Unresolved
+            ))
+        );
+        assert_eq!(
+            FdmProcess::decode(&without_field(fdm_process(), "build_direction")),
+            Err(at("FDMProcess", "build_direction", DecodeFailure::Missing))
+        );
     }
 
     #[test]
@@ -275,30 +294,6 @@ mod tests {
                 None,
                 DecodeFailure::Unresolved
             ))
-        );
-    }
-
-    #[test]
-    fn a_zero_or_non_finite_build_direction_is_a_wrong_shape() {
-        for degenerate in [vec3(0.0, 0.0, 0.0), vec3(0.0, f64::NAN, 1.0)] {
-            assert_wrong_shape_at(
-                FdmProcess::decode(&process_with("build_direction", degenerate)),
-                "FDMProcess",
-                "build_direction",
-            );
-        }
-    }
-
-    #[test]
-    fn a_length_build_direction_is_rejected() {
-        let millimetres = Value::Vector(vec![
-            scalar(0.0, DimensionVector::LENGTH),
-            scalar(0.0, DimensionVector::LENGTH),
-            scalar(1.0e-3, DimensionVector::LENGTH),
-        ]);
-        assert_rejected_at(
-            FdmProcess::decode(&process_with("build_direction", millimetres)),
-            "FDMProcess.build_direction",
         );
     }
 
