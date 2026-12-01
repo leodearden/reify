@@ -2,6 +2,10 @@
 
 **PRD:** `docs/prds/v0_6/direction-typing.md` · **Decomposed:** 2026-10-31 · **As-of:** main `78b762a7ce` (2026-10-31; anchors by symbol).
 
+**Status:** **SHIPPED (v0.6)** — all decomposition leaves (α #9633, β #9634, γ #9635, σ #9636, δ #9637, ε #9638, η #9639, ζ-a #9640, ζ-b #9641, ζ-c #9642, ζ-d #9643, θ-a #9644, θ-b #9645, ι-a #9646, ι-b #9647, ι-c #9648, κ #9649, λ #9650, μ #9651, ν #9652, plus ε′ #10154 and κ₀ #7456) **landed**.
+
+**The body below is the AS-AUTHORED design record.** The decompose-time verdicts, evidence and delivered-check descriptors per leaf are dated measurements taken against main `78b762a7ce`, retained as provenance — they are not current statements of fact about the code. The PRD's LIVE sections (§5, §6, the cited §3 rulings and the §8 "Decompose amendments" paragraph, plus §7 as the seam-ownership record whose Status column is as of the decompose) are mapped in `direction-typing.md`'s header.
+
 Machine-readable twin: `direction-typing.capability-manifest.yaml`, stamped with real task ids by `commit_planning`. The sidecar is normative for `delivered_check` descriptors; this file is generated from it.
 
 Every grep check was executed against main at decompose: each `present` pattern matches nothing today and each `absent` pattern matches today, and `shared.delivered_check_polarity` was dry-run clean over the batch. A check on code that an upstream S-stream task may relocate is bound to the construct over a widened path, or is `manual` with its behavioural cover named.
@@ -13,7 +17,7 @@ Every grep check was executed against main at decompose: each `present` pattern 
 **D3 verification.** `scripts/prd-decompose-verify.mjs` from a scratch copy (Adversary sonnet/high, `REIFY_BIN` = debug binary of 2026-10-30), run `wf_7c88c89d-010`, over the 17 leaves `reify check`/`eval` can observe: `disposition: BLOCKS`, 17 of 17 probed, 0 malformed, 0 fixture-absent, 14 blocking records. λ, μ and ν are out of the harness's reach (docs, gate, close) and were not submitted. Disposition of the 14, read item by item:
 - 7 are the leaves' own future deliverables probed on today's binary (σ's `frame_at` rejection; δ's six slot rejections). These confirm the silent accept the leaves remove. Not findings.
 - 6 are real and folded into the PRD and task rulings: `.ri` can reach `NonFinite` by computing `inf - inf` (C2, B2, β); `Type::Frame(3)` displays as `Frame3` in `ArgTypeMismatch` (δ signal); a user `enum Direction` default is pinned check-clean and must be retargeted (δ); pre-normalised non-basis axes move CoreXY by ulps, so ζ-a compares within 1e-12; `prj/printer_v01/printer.ri` segfaults under `reify check` on main, owned by #7383 and independent of this PRD, so θ-a and ι-a assert it through a kernel-free compile; `ElasticResult` has no reaction member, so κ pins the displacement field.
-- 1 traced to an independent kernel defect: a -Z semi-infinite prism intersected with a box returns 0 volume on both scalar spellings while its intersection with a sphere is correct. B12′'s same-IR criterion is unaffected; ι-b's fixture uses a sphere, and the defect is filed separately.
+- 1 traced to an independent kernel defect: a -Z semi-infinite prism intersected with a box returns 0 volume on both scalar spellings while its intersection with a sphere is correct (D3-time measurement, superseded at PRD close, 2026-12-01: the later measurement of the OCCT defect, filed separately as #9654, makes a sphere unsafe too, so a sphere is not a safe fixture). B12′'s same-IR criterion is unaffected; ι-b's task text was corrected to compare IR or use a long finite prism.
 
 **Critic.** One fable/high adversarial pass over the assembled draft: 1 blocker (δ's hint check would have wedged Phase 2, now anchored on `DIRECTION_MIGRATION_HINT`) and 3 majors, all folded. No separate fold-verifier ran: the fold after the critic was small, and the checks were re-executed and re-linted after it.
 
