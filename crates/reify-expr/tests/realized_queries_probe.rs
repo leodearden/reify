@@ -18,8 +18,8 @@ use reify_expr::{
 use reify_ir::realized_query::{DatumMember, RealizedQueryKind, SelectorCoercion};
 use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
 use reify_ir::{
-    CompiledExpr, CompiledExprKind, CtorGeometryLet, DeterminacyState, PersistentMap,
-    ResolvedFunction, UndefCause, UnitVec3, Value, ValueMap,
+    CompiledExpr, CompiledExprKind, CompiledMatchArm, CompiledPattern, CtorGeometryLet,
+    DeterminacyState, PersistentMap, ResolvedFunction, UndefCause, UnitVec3, Value, ValueMap,
 };
 use reify_test_support::builders::{
     compiled_function, conditional_expr, lambda_expr, list_expr, std_call, user_fn_call,
@@ -312,32 +312,122 @@ fn a_failed_answer_leaves_the_datum_undef_with_the_worlds_cause() {
 
 // ── Where the world is not asked ────────────────────────────────────────────
 
-#[test]
-fn the_unselected_branch_of_an_if_never_asks_the_world() {
-    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
-    let values = store(&[("cyl", handle())]);
-    let diagnostics: RefCell<Vec<Diagnostic>> = RefCell::new(Vec::new());
+fn bore_ref() -> CompiledExpr {
+    read(cell("bore"), Type::Geometry)
+}
+
+/// Evaluate `expr` over a store holding the handles `cyl` and `bore`, with
+/// `world`, a diagnostics sink and an undef-cause sink attached, returning
+/// the value and what each sink recorded.
+fn eval_watched(
+    expr: &CompiledExpr,
+    world: &StubWorld,
+) -> (Value, Vec<Diagnostic>, Vec<UndefCause>) {
+    let values = store(&[("cyl", handle()), ("bore", handle())]);
+    let diagnostics = RefCell::new(Vec::new());
     let causes = RefCell::new(Vec::new());
     let ctx = EvalContext::new(&values, &[])
         .with_runtime_diagnostics(&diagnostics)
         .with_undef_cause_sink(&causes)
-        .with_realized_queries(&world);
+        .with_realized_queries(world);
+    let got = eval_expr(expr, &ctx);
+    (got, diagnostics.into_inner(), causes.into_inner())
+}
+
+const SIDE: &str = "Side";
+
+fn side(variant: &str) -> CompiledExpr {
+    literal(
+        Value::enum_unit(SIDE, variant),
+        Type::Enum(SIDE.to_string()),
+    )
+}
+
+/// `match discriminant { [variant] => body, … }` over `Side`.
+fn match_on(discriminant: CompiledExpr, arms: Vec<(&str, CompiledExpr)>) -> CompiledExpr {
+    let result_type = arms[0].1.result_type.clone();
+    let arms = arms
+        .into_iter()
+        .map(|(variant, body)| CompiledMatchArm {
+            patterns: vec![CompiledPattern::variant(variant)],
+            body,
+        })
+        .collect();
+    CompiledExpr::match_expr(discriminant, arms, result_type)
+}
+
+#[test]
+fn the_unselected_branch_of_an_if_never_asks_the_world() {
+    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
     let expr = conditional_expr(
         literal(Value::Bool(false), Type::Bool),
         project(cyl_ref(), "axis", Type::Axis),
         literal(axis_value(), Type::Axis),
     );
 
-    let got = eval_expr(&expr, &ctx);
+    let (got, diagnostics, causes) = eval_watched(&expr, &world);
 
     assert_eq!(got, axis_value());
     assert_eq!(world.calls(), vec![]);
-    assert!(
-        diagnostics.borrow().is_empty(),
-        "{:?}",
-        diagnostics.borrow()
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+#[test]
+fn an_undef_condition_asks_the_world_for_neither_branch() {
+    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
+    let expr = conditional_expr(
+        literal(Value::Undef, Type::Bool),
+        project(cyl_ref(), "axis", Type::Axis),
+        project(bore_ref(), "axis", Type::Axis),
     );
-    assert!(causes.borrow().is_empty(), "{:?}", causes.borrow());
+
+    let (got, diagnostics, causes) = eval_watched(&expr, &world);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert_eq!(world.calls(), vec![]);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+/// The arm that asks the world comes first, so an evaluator that ran each
+/// arm's body before testing its pattern would ask it.
+#[test]
+fn the_unselected_arm_of_a_match_never_asks_the_world() {
+    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
+    let expr = match_on(
+        side("Rim"),
+        vec![
+            ("Hub", project(cyl_ref(), "axis", Type::Axis)),
+            ("Rim", literal(axis_value(), Type::Axis)),
+        ],
+    );
+
+    let (got, diagnostics, causes) = eval_watched(&expr, &world);
+
+    assert_eq!(got, axis_value());
+    assert_eq!(world.calls(), vec![]);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+#[test]
+fn an_undef_discriminant_asks_the_world_for_no_arm() {
+    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
+    let expr = match_on(
+        literal(Value::Undef, Type::Enum(SIDE.to_string())),
+        vec![
+            ("Hub", project(cyl_ref(), "axis", Type::Axis)),
+            ("Rim", project(bore_ref(), "axis", Type::Axis)),
+        ],
+    );
+
+    let (got, diagnostics, causes) = eval_watched(&expr, &world);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert_eq!(world.calls(), vec![]);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(causes.is_empty(), "{causes:?}");
 }
 
 #[test]
