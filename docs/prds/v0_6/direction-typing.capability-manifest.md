@@ -4,7 +4,7 @@
 
 **Status:** **SHIPPED (v0.6)** — all decomposition leaves (α #9633, β #9634, γ #9635, σ #9636, δ #9637, ε #9638, η #9639, ζ-a #9640, ζ-b #9641, ζ-c #9642, ζ-d #9643, θ-a #9644, θ-b #9645, ι-a #9646, ι-b #9647, ι-c #9648, κ #9649, λ #9650, μ #9651, ν #9652, plus ε′ #10154 and κ₀ #7456) **landed**.
 
-**The body below is the AS-AUTHORED design record.** The decompose-time verdicts, evidence and delivered-check descriptors per leaf are dated measurements taken against main `78b762a7ce`, retained as provenance — they are not current statements of fact about the code. The PRD's LIVE sections (§5, §6, §7, the cited §3 rulings) are mapped in `direction-typing.md`'s header.
+**The body below is the AS-AUTHORED design record.** The decompose-time verdicts, evidence and delivered-check descriptors per leaf are dated measurements taken against main `78b762a7ce`, retained as provenance — they are not current statements of fact about the code. The PRD's LIVE sections (§5, §6, the cited §3 rulings and the §8 "Decompose amendments" paragraph, plus §7 as the seam-ownership record whose Status column is as of the decompose) are mapped in `direction-typing.md`'s header.
 
 Machine-readable twin: `direction-typing.capability-manifest.yaml`, stamped with real task ids by `commit_planning`. The sidecar is normative for `delivered_check` descriptors; this file is generated from it.
 
