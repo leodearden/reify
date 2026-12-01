@@ -69,6 +69,17 @@ structure def GeometryQueryForms {
     let feat   = feature(plate)
 }
 
+structure def DirectionForms {
+    let up     = dir(0, 0, 1)
+    let across = dir(1, 0, 0)
+    let diag   = dir(vec3(1, 1, 0))
+    let raw    = vector(up)
+    let along  = dot(up, across)
+    let perp   = cross(across, up)
+    let same   = normalize(up)
+    let len    = magnitude(raw)
+}
+
 structure def MechanismForms {
     let part_a = cylinder_centered(10mm, 40mm)
     let part_b = translate(box(20mm, 20mm, 20mm), 30mm, 0mm, 0mm)
