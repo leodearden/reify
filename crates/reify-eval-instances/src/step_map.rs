@@ -188,11 +188,14 @@ fn step_steps(step: &PathStep) -> Option<Vec<Step>> {
 
 #[cfg(test)]
 mod tests {
-    use reify_core::{DefinitionName, InstancePath, ModuleName, PathName, PathStep};
+    use reify_core::{
+        DefinitionName, InstancePath, ModuleName, PathElement, PathKey, PathName, PathStep,
+    };
 
     use super::{
         arguments, braces_guard, braces_guard_index, constraint, constraint_index, core_steps,
-        definition, definition_name, defs, guard, guard_index, member, member_name, root, summary,
+        count, count_name, definition, definition_name, defs, element, element_of, guard,
+        guard_index, member, member_name, root, summary,
     };
 
     fn name(text: &str) -> PathName {
@@ -230,6 +233,37 @@ mod tests {
     }
 
     const POSITIONS: [u64; 3] = [0, 1, 7];
+
+    /// Elements by position and by key, keys that read like path text and
+    /// the empty key included.
+    fn elements() -> Vec<PathElement> {
+        let keys = ["intake", "a.b/c]", "", "0"]
+            .into_iter()
+            .map(|key| PathElement::Key(PathKey::new(key)));
+        POSITIONS
+            .into_iter()
+            .map(PathElement::Index)
+            .chain(keys)
+            .collect()
+    }
+
+    #[test]
+    fn an_element_step_reads_back_as_its_element() {
+        for e in elements() {
+            assert_eq!(element_of(&element(&e)), Some(e.clone()), "{e:?}");
+        }
+        assert_ne!(
+            element(&PathElement::Index(0)),
+            element(&PathElement::Key(PathKey::new("0")))
+        );
+    }
+
+    #[test]
+    fn a_count_step_reads_back_as_its_collection() {
+        for n in member_names() {
+            assert_eq!(count_name(&count(&n)), Some(n.clone()), "{n:?}");
+        }
+    }
 
     #[test]
     fn a_member_step_reads_back_as_its_name() {
@@ -288,6 +322,27 @@ mod tests {
             }
         }
         assert_ne!(summary(), arguments());
+        let mut others = vec![defs(), summary(), arguments()];
+        others.extend(member_names().iter().map(member));
+        others.extend(definitions().iter().map(definition));
+        for k in POSITIONS {
+            others.extend([constraint(k), guard(k), braces_guard(k)]);
+        }
+        for other in &others {
+            assert_eq!(element_of(other), None, "{other:?}");
+            assert_eq!(count_name(other), None, "{other:?}");
+        }
+        for e in elements() {
+            assert_eq!(member_name(&element(&e)), None, "{e:?}");
+            assert_eq!(count_name(&element(&e)), None, "{e:?}");
+            assert_eq!(constraint_index(&element(&e)), None, "{e:?}");
+            assert_eq!(guard_index(&element(&e)), None, "{e:?}");
+        }
+        for n in member_names() {
+            assert_ne!(count(&n), member(&n), "{n:?}");
+            assert_eq!(member_name(&count(&n)), None, "{n:?}");
+            assert_eq!(element_of(&count(&n)), None, "{n:?}");
+        }
     }
 
     #[test]
@@ -313,6 +368,25 @@ mod tests {
         }
         assert_eq!(core_steps(&[PathStep::Summary]), Ok(vec![summary()]));
         assert_eq!(core_steps(&[PathStep::Arguments]), Ok(vec![arguments()]));
+
+        let vents = name("vents");
+        assert_eq!(
+            core_steps(&[PathStep::Count(vents.clone())]),
+            Ok(vec![count(&vents)])
+        );
+        let second = PathElement::Index(2);
+        assert_eq!(
+            core_steps(&[
+                PathStep::Member(vents.clone()),
+                PathStep::Element(second.clone())
+            ]),
+            Ok(vec![member(&vents), element(&second)])
+        );
+        let intake = PathElement::Key(PathKey::new("intake"));
+        assert_eq!(
+            core_steps(&[PathStep::Constraint(0), PathStep::Element(intake.clone())]),
+            Ok(vec![constraint(0), element(&intake)])
+        );
     }
 
     #[test]

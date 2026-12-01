@@ -242,16 +242,17 @@ fn needed(missing: Vec<(ValueCellId, Ref)>) -> Vec<Needed> {
 
 #[cfg(test)]
 mod tests {
-    use reify_core::DimensionVector;
+    use reify_core::{DimensionVector, PathElement, PathName};
     use reify_eval_core::Ref;
     use reify_eval_source::Unit;
     use reify_ir::Value;
 
     use super::{Next, Rounds};
     use crate::core_seam::Answered;
-    use crate::declarations::{INSTANCE, WRITER};
+    use crate::declarations::{ELEMENT, INSTANCE, WRITER};
     use crate::failure::Unbuilt;
-    use crate::test_support::{argument_unit, compiled, member_step, member_unit};
+    use crate::step_map;
+    use crate::test_support::{argument_unit, compiled, forall_unit, member_step, member_unit};
 
     /// The core ref of a read rooted at `binding`, through members `steps`.
     fn through(binding: &str, steps: &[&str]) -> Ref {
@@ -470,9 +471,38 @@ mod tests {
         assert_eq!(unsupplied(read_end("n")), Unbuilt::StructuralQuery);
     }
 
+    const ELEMENTS: &str = "structure def Vent { param w : Length = 2mm }\n\
+                            structure def E { sub vents : List<Vent>  \
+                            constraint vents.count == 3  \
+                            let a2 = vents[2].w  \
+                            let c = vents.count  \
+                            forall v in vents : constraint v.w > 5mm }\n";
+
+    /// The refs the first round of `unit` needs.
+    fn first_needs(unit: &Unit) -> Vec<Ref> {
+        let (_, needs) = driven(unit, |_| Answered::Absent);
+        needs.into_iter().next().unwrap_or_default()
+    }
+
     #[test]
-    fn an_element_step_is_not_built() {
-        assert_eq!(unsupplied(read_end("a0")), Unbuilt::ElementStep);
+    fn an_element_a_count_and_a_forall_blocks_element_are_refs() {
+        let definitions = compiled(ELEMENTS);
+        let vents = PathName::new("vents").expect("an identifier");
+        assert_eq!(
+            first_needs(member_unit(&definitions, "E", "a2")),
+            [Ref::binding(INSTANCE)
+                .step(member_step("vents"))
+                .step(step_map::element(&PathElement::Index(2)))
+                .step(member_step("w"))]
+        );
+        assert_eq!(
+            first_needs(member_unit(&definitions, "E", "c")),
+            [Ref::binding(INSTANCE).step(step_map::count(&vents))]
+        );
+        assert_eq!(
+            first_needs(forall_unit(&definitions, "E")),
+            [Ref::binding(ELEMENT).step(member_step("w"))]
+        );
     }
 
     #[test]
