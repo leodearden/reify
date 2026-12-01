@@ -449,6 +449,82 @@ const CTOR_CONFORMANCE_REJECTION_FIXTURES: &[(&str, Option<&str>, &str)] = &[
          probe for this file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
     ),
     (
+        "tests/prd-gate/fixtures/direction_b06_revolute_axis_rejected.ri",
+        Some("axis"),
+        "direction-typing §6 B6 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a Vector3, a String and an Int at Revolute's `axis : Direction`, each a \
+         ctor ArgTypeMismatch naming Direction since δ #9637; asserted to exit 1 by the \
+         `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b06_revolute_zero_axis_rejected.ri",
+        Some("axis"),
+        "direction-typing §6 B6 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a zero Vector3 at Revolute's `axis : Direction`, the same ctor \
+         ArgTypeMismatch, so a zero axis never reaches eval; asserted to exit 1 by the \
+         `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b08_direction_default_rejected.ri",
+        Some("d"),
+        "direction-typing §6 B8 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a Vector3 default at a `param d : Direction`, a default-site \
+         ArgTypeMismatch with the dir(x, y, z) hint since δ #9637; asserted to exit 1 \
+         by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b09_point_load_vector_rejected.ri",
+        Some("direction"),
+        "direction-typing §6 B9 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a non-unit Vector3 at PointLoad's `direction : Direction`, rejected at \
+         the ctor so the old silent ×2 force is unreachable; asserted to exit 1 by the \
+         `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b10_mass_properties_origin_rejected.ri",
+        Some("origin"),
+        "direction-typing §6 B10 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): an `origin:` argument to MassProperties, E_CTOR_UNKNOWN_FIELD since η \
+         deleted the field; asserted to exit 1 by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b21_pressure_direction_string_rejected.ri",
+        Some("direction"),
+        "direction-typing §6 B21 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): the String \"normal\" at PressureLoad's `direction : PressureDirection`, \
+         a ctor ArgTypeMismatch naming the enum; asserted to exit 1 by the `check` \
+         probe for this file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b22_datum_slots_rejected.ri",
+        Some("a"),
+        "direction-typing §6 B22 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): an Int at a `param a : Axis`, a ctor ArgTypeMismatch naming Axis since \
+         δ #9637; asserted to exit 1 by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b22_datum_slots_rejected.ri",
+        Some("f"),
+        "direction-typing §6 B22 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a String at a `param f : Frame`, a ctor ArgTypeMismatch naming the \
+         Frame type since δ #9637; asserted to exit 1 by the `check` probe for this \
+         file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b22_datum_slots_rejected.ri",
+        Some("p"),
+        "direction-typing §6 B22 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a Vector3 at a `param p : Plane`, a ctor ArgTypeMismatch naming Plane \
+         since δ #9637; asserted to exit 1 by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
         "tests/prd-gate/fixtures/migration_v0_2_ctor_field_type_before.ri",
         Some("thickness"),
         "the v0.2-alpha migration note's before-image for \"A constructor argument must match \
