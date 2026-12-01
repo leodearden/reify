@@ -11,7 +11,7 @@ use crate::definition_list::{Definition, LoweredDefinition};
 use crate::member_kind::MemberKind;
 use crate::member_table::{DeclaredType, LoweredTable, Member, MemberTable, Visibility};
 use crate::module_context::{ModuleContext, ModuleSet};
-use crate::reference_table::{self, MemberView, PrivateReads, Roots, Standing, Tables};
+use crate::reference_table::{self, ForbiddenReads, MemberView, Roots, Standing, Tables};
 use crate::unit::{PendingUnit, Unit, Units};
 use crate::unit_content::{self, FunctionContents};
 use crate::uses;
@@ -98,7 +98,7 @@ fn finished<'m>(
         writer: frame.writer.as_ref(),
         text: frame.text.as_ref(),
     };
-    let mut private = PrivateReads {
+    let mut reports = ForbiddenReads {
         reader: reader.words(&frame.instance),
         span,
         diagnostics,
@@ -108,7 +108,14 @@ fn finished<'m>(
         &compiled.expr,
         &roots,
         index,
-        &mut private,
+        &mut reports,
+    );
+    reference_table::missing_reads(
+        &compiled.missing_members,
+        &compiled.expr,
+        &roots,
+        index,
+        &mut reports,
     );
     let text = index
         .modules
@@ -214,6 +221,7 @@ impl<'i, 'p, 'm> Index<'i, 'p, 'm> {
             return Some(MemberView {
                 standing: self.standing(member, module),
                 private_let: is_private_let(member),
+                braces_lets: braces_lets(member),
             });
         }
         table.iter().find_map(|member| {
@@ -232,8 +240,34 @@ impl<'i, 'p, 'm> Index<'i, 'p, 'm> {
             Some(MemberView {
                 standing,
                 private_let,
+                braces_lets: first.braces_lets,
             })
         })
+    }
+}
+
+/// The names of the `let`s the braces of `member`, a sub, declare, those in
+/// their `where` blocks included: the cells of its braces' table, where a
+/// `param` is rejected.
+fn braces_lets(member: &Member) -> Vec<String> {
+    let mut lets = Vec::new();
+    if let Some(table) = &member.braces {
+        cell_names(table, &mut lets);
+    }
+    lets
+}
+
+/// The name of each cell of `table`, those its branches hold included.
+fn cell_names(table: &MemberTable, into: &mut Vec<String>) {
+    for member in table {
+        if matches!(member.kind, MemberKind::Cell | MemberKind::GeometryMember)
+            && let Some(name) = &member.name
+        {
+            into.push(name.as_str().to_string());
+        }
+        for branch in &member.branches {
+            cell_names(branch, into);
+        }
     }
 }
 

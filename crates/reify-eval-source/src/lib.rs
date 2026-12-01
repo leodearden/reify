@@ -7,6 +7,7 @@
 //! resolver; its diagnostics are not forwarded, since the two lowerings
 //! disagree by design on what compiles.
 
+mod braces;
 mod default_roots;
 mod definition_list;
 mod definition_scope;

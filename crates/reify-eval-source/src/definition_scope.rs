@@ -179,6 +179,31 @@ fn type_param_bounds(own: &TopologyTemplate) -> impl Iterator<Item = (String, Ve
     })
 }
 
+/// Whether `own` declares a member `name` that a bare name compiled in its
+/// scope binds to, present or not: exactly the names [`scope_over`]
+/// registers, so a check against it agrees with how such a name resolves.
+pub(crate) fn declares(own: &TopologyTemplate, name: &str) -> bool {
+    let cells = own
+        .value_cells
+        .iter()
+        .filter(|cell| !cell.id.member.starts_with("__"))
+        .chain(
+            own.guarded_groups
+                .iter()
+                .flat_map(|group| group.member_decls()),
+        );
+    cells
+        .map(|cell| cell.id.member.as_str())
+        .any(|member| member == name)
+        || own.sub_components.iter().any(|sub| sub.name == name)
+        || own
+            .realizations
+            .iter()
+            .any(|realization| realization.name.as_deref() == Some(name))
+        || own.ports.iter().any(|port| port.name == name)
+        || own.match_arm_groups.iter().any(|group| group.name == name)
+}
+
 /// The scope the expressions of `own` compile in, over `registry` and
 /// `units`, before its trait contracts are applied.
 fn scope_over<'u>(

@@ -106,8 +106,8 @@ pub use scope::{ArmMemberMap, AssocFnDispatchCandidate, CompilationScope, SubClu
 pub use source_unit::{SourceUnitNames, SourceUnitSpec, compile_source_unit};
 #[doc(hidden)]
 pub use source_unit_tables::{
-    CompiledSourceUnit, InstanceRequest, LOCAL_REFERENCE_ENTITY, LocalReference, ReferenceRead,
-    ReferenceRoot, RequestArgument, SourceStep, StructuralQuery,
+    CompiledSourceUnit, InstanceRequest, LOCAL_REFERENCE_ENTITY, LocalReference, MissingMember,
+    ReferenceRead, ReferenceRoot, RequestArgument, SourceStep, StructuralQuery,
 };
 #[doc(hidden)]
 pub use trait_contracts::{TraitContracts, assoc_fn_keys, assoc_fn_symbol};

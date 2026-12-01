@@ -16,6 +16,7 @@ use reify_core::{
     DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathName, SourceSpan, Type,
 };
 
+use crate::braces;
 use crate::definition_scope::DefinitionNames;
 use crate::group::{self, held_branches};
 use crate::guard::{self, BracesGuards, Guard};
@@ -364,9 +365,16 @@ impl Lowering<'_> {
     /// The member `decl` lowers to. Its guard takes its `k` before the
     /// members a block holds are lowered, so guards are numbered pre-order.
     /// A member written in a sub's braces reads the braces' scope, guards and
-    /// `let` types, never the definition's.
+    /// `let` types, never the definition's; one the braces cannot hold is
+    /// reported and listed with its branches alone, with no units.
     fn member(&mut self, decl: &MemberDecl, written: &WrittenIn<'_, '_>) -> Member {
         let name = member_name(decl);
+        let rejected = written.braces.is_some_and(|braces| {
+            let rejection = braces::rejection(decl, braces.sub, self.definition.name().as_str());
+            let rejected = rejection.is_some();
+            self.diagnostics.extend(rejection);
+            rejected
+        });
         let definition_scope = UnitScope {
             local: own_scope(self.scope, written),
             definitions: self.names,
@@ -376,9 +384,13 @@ impl Lowering<'_> {
             Some(braces) => braces.scope,
             None => Some(&definition_scope),
         }
-        .filter(|_| !written.in_alternative);
+        .filter(|_| !written.in_alternative && !rejected);
         let guard = self.guard(decl, own, written.braces);
-        let form = self.written_member(decl, written);
+        let form = if rejected {
+            self.rejected_member(decl, written)
+        } else {
+            self.written_member(decl, written)
+        };
         let table_type = match &form.declared_type {
             DeclaredType::Value(ty) => Some(ty),
             _ => None,
@@ -523,6 +535,12 @@ impl Lowering<'_> {
             let names = DefinitionNames::braces(target, declaring, self.template, written.names)?;
             Some((target, names))
         });
+        if let Some(target) = &target {
+            let mut lets = Vec::new();
+            braces::written_lets(sub.body.iter().flatten(), &mut lets);
+            self.diagnostics
+                .extend(braces::repeated_lets(&lets, &sub.name, target));
+        }
         let target_scope = braces_names.as_ref().map(|(_, names)| names.scope());
         let lets = self.braces_lets(sub, written, target_scope.as_ref());
         let braces_scope =
@@ -580,7 +598,7 @@ impl Lowering<'_> {
         target_scope: Option<&CompilationScope<'_>>,
     ) -> BTreeMap<String, Type> {
         let mut bindings = Vec::new();
-        written_lets(sub.body.iter().flatten(), &mut bindings);
+        braces::written_lets(sub.body.iter().flatten(), &mut bindings);
         let type_params: HashSet<String> = self
             .template
             .type_params
@@ -643,6 +661,16 @@ impl Lowering<'_> {
             })
             .collect();
         WrittenMember::group(branches)
+    }
+
+    /// What a member the braces reject writes: the branches it holds, lowered
+    /// where it is written, and no declared type.
+    fn rejected_member(&mut self, decl: &MemberDecl, written: &WrittenIn<'_, '_>) -> WrittenMember {
+        match decl {
+            MemberDecl::GuardedGroup(_) => self.group(decl, MemberKind::GuardedGroup, written),
+            MemberDecl::MatchArmDeclGroup(_) => self.group(decl, MemberKind::MatchGroup, written),
+            _ => WrittenMember::new(DeclaredType::None),
+        }
     }
 
     /// What the form `decl` writes, lowered. A `let` written in a sub's
@@ -808,22 +836,6 @@ fn guard_reader(decl: &MemberDecl, braces_of: Option<&str>) -> Reader {
     match guarded {
         Some(guarded) => Reader::Guard(Some(Box::new(guarded.written_in(braces_of)))),
         None => Reader::Guard(None).written_in(braces_of),
-    }
-}
-
-/// Each `let` of `members`, those its groups' branches hold included, in
-/// source order.
-fn written_lets<'d>(
-    members: impl IntoIterator<Item = &'d MemberDecl>,
-    into: &mut Vec<&'d LetDecl>,
-) {
-    for member in members {
-        if let MemberDecl::Let(binding) = member {
-            into.push(binding);
-        }
-        for branch in held_branches(member) {
-            written_lets(branch, into);
-        }
     }
 }
 
