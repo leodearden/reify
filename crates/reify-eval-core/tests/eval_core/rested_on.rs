@@ -915,13 +915,24 @@ fn solve_over_a_call_s_child(
 
 #[test]
 fn a_stored_solve_is_not_found_after_an_edit_to_what_a_dropped_call_read_under_its_trials() {
-    let solve = toy::member("solve");
+    let (solve, call) = (toy::member("solve"), toy::member("call"));
     let inputs = solve_over_a_call_s_child(0, 1..=4);
     for offset in [5, -5] {
         let mut core = with_calls().build();
         let snapshot = core.snapshot(inputs.clone());
         assert_eq!(solved(toy::answer_alone(&mut core, &snapshot, &solve)), 3);
         assert_eq!(core.counters().body_runs(Solve::ID), 1);
+        let call_runs = core.counters().body_runs(toy::Call::ID);
+        assert_eq!(
+            toy::value_of::<i64>(toy::answer_alone(&mut core, &snapshot, &call)),
+            6
+        );
+        assert_eq!(
+            core.counters().body_runs(toy::Call::ID),
+            call_runs + 1,
+            "the trial k = 3 dropped the call as it declared the child c0 read, so no run \
+             of it there was filed: the precondition of this case"
+        );
 
         let changed = edited(&inputs, [calls(offset)]);
         let snapshot = core.snapshot(changed.iter().cloned());
