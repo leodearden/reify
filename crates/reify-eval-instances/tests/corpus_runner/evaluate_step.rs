@@ -64,8 +64,8 @@ pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
         .collect();
     let paths: Vec<&InstancePath> = rows_paths.into_iter().chain(&summaries).collect();
     let settings = settings(entry);
-    let forward = asked(&definitions, &roots, &settings, paths.iter().copied());
-    let reverse = asked(&definitions, &roots, &settings, paths.iter().rev().copied());
+    let forward = asked_fresh(&definitions, &roots, &settings, paths.iter().copied());
+    let reverse = asked_fresh(&definitions, &roots, &settings, paths.iter().rev().copied());
     problems.extend(
         answer_problems(&paths, &rows, [&forward, &reverse])
             .into_iter()
@@ -176,7 +176,7 @@ pub fn settings(entry: &LoadedEntry) -> Settings {
 
 /// Each of `paths` asked in the order given, on a fresh host loaded under
 /// `settings`.
-pub fn asked<'p>(
+pub fn asked_fresh<'p>(
     definitions: &DefinitionList,
     roots: &[DefinitionName],
     settings: &Settings,

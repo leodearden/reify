@@ -25,7 +25,7 @@ use crate::corpus_tree::{LoadedEntry, Problem, SourceFile};
 use crate::declared_roots::{declared_roots, roots_row_problems};
 use crate::entry::Edit;
 use crate::evaluate_step::{
-    Answers, answer_problems, ask, asked, demanded, rows_at, settings, summary_of,
+    Answers, answer_problems, ask, asked_fresh, demanded, rows_at, settings, summary_of,
 };
 use crate::ready::ready_entries;
 use crate::seeded::seeded;
@@ -244,7 +244,7 @@ fn session(
 
 /// What a fresh evaluation of `program` asked in `order` answers.
 fn fresh(program: &Program, paths: &[InstancePath], settings: &Settings, order: Order) -> Answers {
-    asked(
+    asked_fresh(
         &program.definitions,
         &program.roots,
         settings,
