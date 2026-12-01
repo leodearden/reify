@@ -1684,13 +1684,8 @@ is_occt_crate() {
 #     struct_ctor_conformance_*.ri boundary-row fixtures, plus
 #     coordinate_target_fea_pose_rejected.ri, the
 #     migration_v0_2_ctor_*_before.ri migration-note before-images, the
-#     v0.3-alpha migration-note before-images whose quoted errors carry a
-#     ctor site (migration_v0_3_direction_default_before.ri,
-#     migration_v0_3_frames_before.ri, migration_v0_3_joint_axis_before.ri,
-#     migration_v0_3_load_directions_before.ri,
-#     migration_v0_3_load_magnitudes_before.ri,
-#     migration_v0_3_mass_properties_origin_before.ri,
-#     migration_v0_3_pressure_direction_before.ri) and the
+#     migration_v0_3_*_before.ri migration-note before-images whose quoted
+#     errors carry a ctor site (the ones the rejection table claims) and the
 #     direction-typing §6 ctor/default rejection fixtures
 #     (direction_b06_revolute_axis_rejected.ri,
 #     direction_b06_revolute_zero_axis_rejected.ri,
