@@ -13,7 +13,7 @@ use crate::content::Content;
 use crate::declaration::Declaration;
 use crate::declared_children::{Conflict, DeclaredChildren};
 use crate::dependence::Dependence;
-use crate::index::{Index, StateId};
+use crate::index::{Index, Place, StateId};
 use crate::mailbox::Viewed;
 use crate::outcome::{Erased, Outcome};
 use crate::path_table::PathId;
@@ -29,21 +29,23 @@ enum Answer {
 }
 
 /// One item's answer, with the place it read, if that has a name, and the
-/// declarer of each passed-along binding its ref walked through.
+/// declarer of each passed-along binding its ref walked through, with the
+/// content of its declaration.
 struct Slot {
     answer: Answer,
     read: Option<Read>,
-    through: Vec<PathId>,
+    through: Vec<(PathId, Content)>,
 }
 
 /// What one item of a read request read: the place, if it has a name, its
 /// content, whether it depended on the substitution of the state that
-/// answered it, and the declarers its ref walked through.
+/// answered it, and the declarers its ref walked through, each with the
+/// content of its declaration.
 pub(crate) struct ItemRead<'a> {
     pub read: Option<&'a Read>,
     pub content: Content,
     pub depended: bool,
-    pub through: &'a [PathId],
+    pub through: &'a [(PathId, Content)],
 }
 
 pub(crate) struct Reading {
@@ -70,7 +72,7 @@ pub(crate) struct Answers {
     dependence: Vec<Dependence>,
     /// The level of the state whose index answered them.
     level: Dependence,
-    reads: Vec<(Option<Read>, Vec<PathId>)>,
+    reads: Vec<(Option<Read>, Vec<(PathId, Content)>)>,
     declared: DeclaredChildren,
     through_view: Option<Substitution>,
 }
@@ -88,6 +90,22 @@ impl Answers {
                 depended: dependence.is_own(self.level),
                 through,
             })
+    }
+
+    /// The places the items read, in order, each with the content read
+    /// there: for each item, the declaration of each declarer its ref
+    /// walked through, then the place it named, if that has a name.
+    pub fn places(&self) -> impl Iterator<Item = (Place, Content)> + '_ {
+        self.items().flat_map(|item| {
+            let through = item
+                .through
+                .iter()
+                .map(|(declarer, content)| (Place::Read(Read::Declaration(*declarer)), *content));
+            let named = item
+                .read
+                .map(|read| (Place::Read(read.clone()), item.content));
+            through.chain(named)
+        })
     }
 
     pub fn wanted(&self) -> &Arc<[Wanted]> {
@@ -180,7 +198,7 @@ impl Reading {
         content: Content,
         dependence: Dependence,
         read: Option<Read>,
-        through: Vec<PathId>,
+        through: Vec<(PathId, Content)>,
     ) {
         self.slots.push(Slot {
             answer: Answer::Settled(outcome, content, dependence),
@@ -191,7 +209,7 @@ impl Reading {
 
     /// The next item awaits the node at `node`, reached through the
     /// declarers `through`.
-    pub fn awaits(&mut self, node: PathId, through: Vec<PathId>) {
+    pub fn awaits(&mut self, node: PathId, through: Vec<(PathId, Content)>) {
         self.slots.push(Slot {
             answer: Answer::Awaits(node),
             read: Some(Read::Node(node)),

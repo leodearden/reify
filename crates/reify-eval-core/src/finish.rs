@@ -30,8 +30,8 @@ pub(crate) struct Place<'a> {
 /// Files `outcome`, which the body `finished` left produced at `place`, in
 /// `store` at the end of the chain its reads took it through, and returns
 /// the node's final answer with its content, the steps of the children
-/// its run declared and the level of the deepest substitution it depended
-/// on. The content of a value not hashed by value is that of the chain's
+/// its run declared, the level of the deepest substitution it depended
+/// on and what it read. The content of a value not hashed by value is that of the chain's
 /// key, which covers what the run read through its views. A run that read
 /// through a view is filed after the record of what its trials rested on,
 /// at the key of its first such read, and not at all where that cannot be
@@ -54,6 +54,8 @@ pub(crate) fn filed(
         dependence,
         opened_view,
         recording,
+        reads,
+        under_declared_child,
     } = finished;
     let kind = kinds
         .get(declaration.kind())
@@ -79,6 +81,10 @@ pub(crate) fn filed(
         content,
         children_declared: children,
         dependence,
+        reads: reads.into(),
+        seq: 0,
+        opened_view,
+        under_declared_child,
     }
 }
 

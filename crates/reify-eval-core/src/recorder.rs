@@ -81,7 +81,7 @@ pub(crate) fn reads(
     };
     let index = indexes.of(reader.state);
     for item in answers.items() {
-        for declarer in item.through {
+        for (declarer, _) in item.through {
             let key = NodeKey {
                 state: reader.state,
                 path: *declarer,

@@ -20,6 +20,7 @@ use crate::input::{Input, InputKey};
 use crate::limits::Limits;
 use crate::outcome::{Erased, Outcome};
 use crate::path_table::PathId;
+use crate::rested_on::Read;
 use crate::snapshot::{Snapshot, SnapshotId};
 
 /// A view, numbered in the order the core opened it.
@@ -51,11 +52,33 @@ pub(crate) struct NodeKey {
     pub path: PathId,
 }
 
+/// A place an answer read (contract 4.4), as its index entry records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Its own declaration: read from its parent's answer at its step, or,
+    /// for a root, from its snapshot input.
+    OwnDeclaration,
+    /// A node, the declaration of a declarer a passed binding was read
+    /// through (PRD 13.2 point 30), or a snapshot input.
+    Read(Read),
+}
+
+/// What an answer read, in the order it read it, each place with the
+/// content it read there.
+pub(crate) type Reads = Arc<[(Place, Content)]>;
+
+/// What an answer that read only its own declaration read: that
+/// declaration, of `content`.
+pub(crate) fn own_declaration(content: Content) -> Reads {
+    Arc::new([(Place::OwnDeclaration, content)])
+}
+
 /// A path's final answer: its outcome, its content and, when a body
 /// produced it, the declaration of the node that body ran for and the
-/// steps of the children that run declared (contract 7.1); and the level
-/// of the deepest substitution it depended on, which is never above its
-/// state's own.
+/// steps of the children that run declared (contract 7.1); the level of
+/// the deepest substitution it depended on, which is never above its
+/// state's own; what it read; when it was filed; and what keeps a new
+/// snapshot from inheriting it.
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub outcome: Outcome<Erased>,
@@ -63,11 +86,20 @@ pub(crate) struct Entry {
     pub content: Content,
     pub children_declared: ChildSteps,
     pub dependence: Dependence,
+    pub reads: Reads,
+    /// Its place in the order answers are filed in the core's indexes,
+    /// given when it is filed.
+    pub seq: u64,
+    /// Whether the run that produced it opened a view, or the lookup that
+    /// found it checked what a view-opener's trials rested on.
+    pub opened_view: bool,
+    /// Whether its path is a child a running body declared, or under one.
+    pub under_declared_child: bool,
 }
 
 impl Entry {
-    /// An answer no body produced: it has no declaration and declared no
-    /// children.
+    /// An answer no body produced: it has no declaration, declared no
+    /// children and read nothing.
     pub fn settled(outcome: Outcome<Erased>, content: Content, dependence: Dependence) -> Self {
         Self {
             outcome,
@@ -75,6 +107,10 @@ impl Entry {
             content,
             children_declared: ChildSteps::none(),
             dependence,
+            reads: Arc::new([]),
+            seq: 0,
+            opened_view: false,
+            under_declared_child: false,
         }
     }
 
@@ -83,24 +119,24 @@ impl Entry {
     /// that supposes it, at that substitution's level.
     pub fn supposed(supposed: &Supposed, level: Dependence, declaration: Arc<Declaration>) -> Self {
         Self {
-            outcome: supposed.outcome.clone(),
             declaration: Some(declaration),
-            content: supposed.content,
-            children_declared: ChildSteps::none(),
-            dependence: level,
+            ..Self::settled(supposed.outcome.clone(), supposed.content, level)
         }
     }
 }
 
 /// What a node was declared as in its state, `D` being an outcome that may
-/// be no declaration or a node's own declaration; and the level of the
+/// be no declaration or a node's own declaration; the level of the
 /// deepest substitution that depended on: that of the parent's answer it
-/// was read from, or of what the run that declared it had read. In a
-/// snapshot it is none.
+/// was read from, or of what the run that declared it had read, in a
+/// snapshot none; the content of that declaration as its own read; and
+/// whether its path is a child a running body declared, or under one.
 #[derive(Clone)]
 pub(crate) struct Declared<D = Arc<Declaration>> {
     pub declaration: D,
     pub dependence: Dependence,
+    pub read: Content,
+    pub under_declared_child: bool,
 }
 
 /// An outcome a view supposes at a path, with its content.
@@ -189,6 +225,8 @@ pub(crate) struct Indexes {
     by_state: BTreeMap<StateId, Index>,
     /// How many views have been opened.
     views: u64,
+    /// How many answers have been filed.
+    filed: u64,
 }
 
 impl Indexes {
@@ -291,14 +329,15 @@ impl Indexes {
         self.by_state.get(&state).unwrap_or_else(|| lost(state))
     }
 
-    /// Files the final answer at `path` in the index of `state`.
+    /// Files the final answer at `path` in the index of `state`, next in
+    /// the order answers are filed.
     ///
     /// # Panics
     ///
     /// If the index of `state` was never opened or has been dropped, or if
     /// `entry` depended on a substitution deeper than `state`'s own: a state
     /// sees no substitution of a view opened inside it.
-    pub fn file(&mut self, state: StateId, path: PathId, entry: Entry) {
+    pub fn file(&mut self, state: StateId, path: PathId, mut entry: Entry) {
         let Some(index) = self.by_state.get_mut(&state) else {
             lost(state)
         };
@@ -309,6 +348,8 @@ impl Indexes {
             index.level,
             entry.dependence,
         );
+        self.filed += 1;
+        entry.seq = self.filed;
         index.entries.insert(path, entry);
     }
 

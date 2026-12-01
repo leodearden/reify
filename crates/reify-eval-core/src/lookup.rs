@@ -10,11 +10,13 @@
 use std::mem;
 use std::sync::Arc;
 
+use crate::content::Content;
 use crate::declaration::Declaration;
-use crate::declared_children::{ChildSteps, DeclaredChildren};
+use crate::declared_children::DeclaredChildren;
 use crate::dependence::Dependence;
-use crate::index::{Declared, StateId};
+use crate::index::{Declared, Entry, Place, StateId};
 use crate::key::Key;
+use crate::outcome::{Erased, Outcome};
 use crate::record::Answers;
 use crate::rested_on::RestedOn;
 
@@ -27,6 +29,9 @@ pub(crate) struct Lookup {
     key: Key,
     /// The children the requests it moved past declared.
     children: DeclaredChildren,
+    /// What the answer it finds read so far, in order: its own
+    /// declaration, then what the requests it moved past read.
+    reads: Vec<(Place, Content)>,
     /// Whether it is queued to be stepped; as a task's `owed_poll`.
     queued: bool,
     /// The check of the records filed where it stands, once it reaches
@@ -62,6 +67,7 @@ impl Lookup {
     pub fn new(declared: Declared, key: Key) -> Self {
         Self {
             dependence: declared.dependence,
+            reads: vec![(Place::OwnDeclaration, declared.read)],
             declared,
             key,
             children: DeclaredChildren::default(),
@@ -91,12 +97,24 @@ impl Lookup {
         self.declared
     }
 
-    /// Gives up the lookup, which found a result: the node's declaration,
-    /// the steps of the children it declared and the level of the deepest
-    /// substitution the result depended on.
-    pub fn found(self) -> (Arc<Declaration>, ChildSteps, Dependence) {
-        let declaration = self.declared.declaration;
-        (declaration, self.children.into_steps(), self.dependence)
+    /// Gives up the lookup, which found the result `outcome` of `content`:
+    /// the node's final answer, with the node's declaration, the steps of
+    /// the children it declared, the level of the deepest substitution the
+    /// result depended on and what it read. Found after checking what a
+    /// view-opener's trials rested on, it is a view-opener's answer.
+    pub fn found(self, outcome: Outcome<Erased>, content: Content) -> Entry {
+        let opened_view = self.is_checking();
+        Entry {
+            outcome,
+            declaration: Some(self.declared.declaration),
+            content,
+            children_declared: self.children.into_steps(),
+            dependence: self.dependence,
+            reads: self.reads.into(),
+            seq: 0,
+            opened_view,
+            under_declared_child: self.declared.under_declared_child,
+        }
     }
 
     pub fn key(&self) -> Key {
@@ -107,6 +125,7 @@ impl Lookup {
     pub fn advance(&mut self, mut answers: Answers) {
         self.dependence = self.dependence.max(answers.dependence());
         answers.record_children(&mut self.children);
+        self.reads.extend(answers.places());
         self.key = self.key.then(answers.wanted(), answers.contents());
     }
 
