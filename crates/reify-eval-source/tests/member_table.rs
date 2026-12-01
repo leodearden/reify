@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use reify_core::{
-    DefinitionName, DiagnosticCode, DimensionVector, ModuleName, PathName, Severity, Type,
+    DefinitionName, DiagnosticCode, DimensionVector, ModuleName, PathKey, PathName, PathStep,
+    Severity, Type,
 };
 use reify_eval_source::{
-    ArgumentScope, DeclaredType, Guard, Member, MemberKind, MemberOrigin, MemberTable,
-    SourceOutput, compile_entry,
+    ArgumentScope, CollectionMember, DeclaredType, Guard, Member, MemberKind, MemberOrigin,
+    MemberTable, ReferenceRoot, SourceOutput, Visibility, compile_entry,
 };
 
 fn name(text: &str) -> PathName {
@@ -1015,4 +1016,203 @@ fn a_sub_recursing_with_no_guard_is_reported() {
             "the sub {sub} of the cycle A, B is reported: {reported:?}"
         );
     }
+}
+
+const COLLECTIONS: &str = r#"
+structure def Vent { param w : Length = 2mm }
+structure def Asm {
+    param n : Int = 2
+    sub vents : List<Vent>
+    constraint vents.count == n * 2
+    constraint 7 < vents.count
+    sub ducts : Keyed<Vent> { "a.b/c]" => { w = 3mm }  "a" => { w = 4mm } }
+    forall v in vents : constraint v.w > 5mm
+    forall i in 0..3 : constraint i < n
+}
+structure def Right {
+    param n : Int = 2
+    sub vents : List<Vent>
+    constraint n * 2 == vents.count
+}
+structure def Own {
+    param n : Int = 2
+    sub vents : List<Vent>
+    constraint self.vents.count == n
+}
+structure def Guarded {
+    param use_list : Bool = true
+    sub xs : List<Vent>
+    constraint xs.count == 2 where use_list
+}
+"#;
+
+fn definition<'o>(output: &'o SourceOutput, name: &str) -> &'o reify_eval_source::Definition {
+    output
+        .definitions
+        .get(&entry_definition(name))
+        .unwrap_or_else(|| panic!("`{name}` is not in the list"))
+}
+
+/// The members of `definition`'s table of kind `kind`, in order.
+fn of_kind(table: &MemberTable, kind: MemberKind) -> Vec<&Member> {
+    table.iter().filter(|m| m.kind == kind).collect()
+}
+
+/// The `(root, steps)` of each reference the unit of `member` reads.
+fn reads(
+    definition: &reify_eval_source::Definition,
+    member: &Member,
+) -> Vec<(ReferenceRoot, Vec<PathStep>)> {
+    let unit = member
+        .unit
+        .unwrap_or_else(|| panic!("the member has a unit: {member:#?}"));
+    definition
+        .units
+        .get(unit)
+        .references
+        .iter()
+        .map(|reference| (reference.root.clone(), reference.steps.clone()))
+        .collect()
+}
+
+fn count_of(collection: &str) -> Option<CollectionMember> {
+    Some(CollectionMember::Count {
+        collection: name(collection),
+    })
+}
+
+/// A count constraint (`xs.count == n`, decision D13 item 2) is the source of
+/// a list collection's count cell, not a constraint giving a verdict: its unit
+/// is the count side, an `Int`. A read of the count anywhere else is a step
+/// to the count cell.
+#[test]
+fn a_count_constraint_is_the_source_of_its_collections_count() {
+    let output = accepted(COLLECTIONS);
+    let asm = definition(&output, "Asm");
+
+    let [count] = of_kind(&asm.members, MemberKind::CountConstraint)[..] else {
+        panic!("`Asm` writes one count constraint: {:#?}", asm.members);
+    };
+    assert_eq!(count.name, None);
+    assert_eq!(count.collection, count_of("vents"));
+    assert_eq!(count.visibility, Visibility::Private);
+    assert_eq!(
+        reads(asm, count),
+        vec![(ReferenceRoot::Instance, vec![PathStep::Member(name("n"))])],
+        "the unit is the count side, `n * 2`"
+    );
+    let unit = asm.units.get(count.unit.expect("the count has a unit"));
+    assert_eq!(unit.tree.result_type, Type::Int);
+
+    let [read] = of_kind(&asm.members, MemberKind::Constraint)[..] else {
+        panic!("`Asm` writes one other constraint: {:#?}", asm.members);
+    };
+    assert_eq!(read.collection, None);
+    assert_eq!(
+        reads(asm, read),
+        vec![(
+            ReferenceRoot::Instance,
+            vec![PathStep::Count(name("vents"))]
+        )]
+    );
+
+    for (written, count_side) in [("Right", "n"), ("Own", "n")] {
+        let definition = definition(&output, written);
+        let [count] = of_kind(&definition.members, MemberKind::CountConstraint)[..] else {
+            panic!("`{written}` writes one count constraint: {definition:#?}");
+        };
+        assert_eq!(count.collection, count_of("vents"), "{written}");
+        assert_eq!(
+            reads(definition, count),
+            vec![(
+                ReferenceRoot::Instance,
+                vec![PathStep::Member(name(count_side))]
+            )],
+            "{written}"
+        );
+        assert!(
+            of_kind(&definition.members, MemberKind::Constraint).is_empty(),
+            "{written}"
+        );
+    }
+}
+
+/// A collection member says whether it is a list, or keyed with its entries:
+/// each entry's key, in source order, and the arguments its braces write.
+#[test]
+fn a_collection_member_says_list_or_keyed_with_its_entries() {
+    let output = accepted(COLLECTIONS);
+    let asm = &definition(&output, "Asm").members;
+    assert_eq!(
+        member(asm, "vents").collection,
+        Some(CollectionMember::List)
+    );
+
+    let Some(CollectionMember::Keyed(entries)) = &member(asm, "ducts").collection else {
+        panic!("`ducts` is keyed: {:#?}", member(asm, "ducts"));
+    };
+    let keys: Vec<&PathKey> = entries.iter().map(|entry| &entry.key).collect();
+    assert_eq!(keys, [&PathKey::new("a.b/c]"), &PathKey::new("a")]);
+    for entry in entries {
+        let [w] = entry.arguments.as_slice() else {
+            panic!("each entry writes one argument: {entry:#?}");
+        };
+        assert_eq!(w.parameter, name("w"));
+        assert_eq!(w.written, ArgumentScope::Braces);
+        assert_eq!(w.guard, None);
+        assert!(w.unit.is_some(), "{entry:#?}");
+    }
+
+    for member in asm.iter() {
+        let says = member.collection.is_some();
+        let should = matches!(
+            member.kind,
+            MemberKind::Collection | MemberKind::CountConstraint | MemberKind::ForallConstraint
+        );
+        assert_eq!(says, should, "{member:#?}");
+    }
+}
+
+/// A forall block over a collection path has a `Bool` unit whose variable
+/// reads the element the block ranges over; one over values has no unit
+/// (the range forall is not built).
+#[test]
+fn a_forall_block_over_a_collection_has_a_unit_about_its_element() {
+    let output = accepted(COLLECTIONS);
+    let asm = definition(&output, "Asm");
+    let [over_vents, over_range] = of_kind(&asm.members, MemberKind::ForallConstraint)[..] else {
+        panic!("`Asm` writes two forall blocks: {:#?}", asm.members);
+    };
+
+    assert_eq!(
+        over_vents.collection,
+        Some(CollectionMember::Forall {
+            over: Some(vec![PathStep::Member(name("vents"))])
+        })
+    );
+    assert_eq!(
+        reads(asm, over_vents),
+        vec![(ReferenceRoot::Element, vec![PathStep::Member(name("w"))])]
+    );
+    let unit = asm
+        .units
+        .get(over_vents.unit.expect("the block has a unit"));
+    assert_eq!(unit.tree.result_type, Type::Bool);
+
+    assert_eq!(
+        over_range.collection,
+        Some(CollectionMember::Forall { over: None })
+    );
+    assert_eq!(over_range.unit, None);
+}
+
+#[test]
+fn a_guarded_count_constraint_keeps_its_guard() {
+    let output = accepted(COLLECTIONS);
+    let guarded = definition(&output, "Guarded");
+    let [count] = of_kind(&guarded.members, MemberKind::CountConstraint)[..] else {
+        panic!("`Guarded` writes one count constraint: {guarded:#?}");
+    };
+    assert_eq!(count.collection, count_of("xs"));
+    assert_eq!(numbered(count.guard), Some((0, true)));
 }
