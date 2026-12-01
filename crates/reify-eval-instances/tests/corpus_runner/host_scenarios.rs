@@ -448,9 +448,8 @@ fn braces_let_type(
     sub: &str,
     name: &str,
 ) -> DeclaredType {
-    let named = |member: &&Member, wanted: &str| {
-        member.name.as_ref().map(PathName::as_str) == Some(wanted)
-    };
+    let named =
+        |member: &&Member, wanted: &str| member.name.as_ref().map(PathName::as_str) == Some(wanted);
     let declarer = definitions
         .get(&in_entry(definition))
         .unwrap_or_else(|| panic!("the source defines `{definition}`"));
@@ -511,7 +510,10 @@ fn untyped_braces_lets_reading_each_other_are_a_compile_error() {
     };
     compiled_with(
         &in_braces("let a = b  let b = a * 1"),
-        &[DiagnosticCode::UnresolvedType, DiagnosticCode::UnresolvedType],
+        &[
+            DiagnosticCode::UnresolvedType,
+            DiagnosticCode::UnresolvedType,
+        ],
     );
     compiled_with(
         &in_braces("let a = a * 2"),

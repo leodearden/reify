@@ -8,6 +8,7 @@
 //! disagree by design on what compiles.
 
 mod braces;
+mod braces_let_types;
 mod default_roots;
 mod definition_list;
 mod definition_scope;

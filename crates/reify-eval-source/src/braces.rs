@@ -202,7 +202,7 @@ fn subexpressions(expr: &Expr) -> Vec<&Expr> {
 }
 
 /// The expressions directly inside `expr`, in source order.
-fn children(expr: &Expr) -> Vec<&Expr> {
+pub(crate) fn children(expr: &Expr) -> Vec<&Expr> {
     match &expr.kind {
         ExprKind::NumberLiteral { .. }
         | ExprKind::QuantityLiteral { .. }

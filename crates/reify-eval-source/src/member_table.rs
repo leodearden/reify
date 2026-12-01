@@ -2,7 +2,7 @@
 //! order, each with its kind, declared type, visibility and the ids of its
 //! units of source.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use reify_ast::{
     ConstraintInstDecl, LetDecl, MemberDecl, PurposeApplicationDecl, SubDecl, TraitBoundRef,
@@ -17,6 +17,7 @@ use reify_core::{
 };
 
 use crate::braces;
+use crate::braces_let_types::{self, BracesLetTypes};
 use crate::definition_scope::DefinitionNames;
 use crate::group::{self, held_branches};
 use crate::guard::{self, BracesGuards, Guard};
@@ -302,8 +303,9 @@ struct BracesIn<'b, 'm> {
     scope: Option<&'b UnitScope<'b, 'm>>,
     /// The `k` of each guard the braces write.
     guards: &'b BracesGuards,
-    /// The type of each `let` the braces write.
-    lets: &'b BTreeMap<String, Type>,
+    /// The type of each `let` the braces write, and the compile that typed
+    /// each untyped one, which is its unit.
+    lets: &'b BracesLetTypes<'b>,
 }
 
 /// What one member's form writes: everything of its table entry but its
@@ -543,6 +545,7 @@ impl Lowering<'_> {
         }
         let target_scope = braces_names.as_ref().map(|(_, names)| names.scope());
         let lets = self.braces_lets(sub, written, target_scope.as_ref());
+        let lets = &lets;
         let braces_scope =
             braces_names
                 .as_ref()
@@ -551,7 +554,7 @@ impl Lowering<'_> {
                     local: LocalScope {
                         scope,
                         names: SourceUnitNames::Braces {
-                            lets: &lets,
+                            lets: lets.types(),
                             writer: self.scope,
                         },
                         text: written.names,
@@ -578,7 +581,7 @@ impl Lowering<'_> {
                 sub: &sub.name,
                 scope: units,
                 guards: &guards,
-                lets: &lets,
+                lets,
             };
             self.table(members, &written.in_braces(&braces))
         });
@@ -586,52 +589,35 @@ impl Lowering<'_> {
     }
 
     /// The type of each `let` the braces of `sub`, written here, write, those
-    /// in their `where` blocks included, in source order. A typed `let`'s is
-    /// its written type, resolved in the writer's text with the writer's type
-    /// parameters; an untyped one's is its value's, compiled in `target_scope`
-    /// against the `let`s typed before it, and it has none when no scope binds
-    /// the braces' names.
-    fn braces_lets(
-        &self,
-        sub: &SubDecl,
+    /// in their `where` blocks included. A typed `let`'s is its written type,
+    /// resolved in the writer's text with the writer's type parameters; an
+    /// untyped one's is its value's, compiled once in `target_scope`, in
+    /// dependency order over the untyped `let`s its value names, and it has
+    /// none when no scope binds the braces' names.
+    fn braces_lets<'d>(
+        &mut self,
+        sub: &'d SubDecl,
         written: &WrittenIn<'_, '_>,
         target_scope: Option<&CompilationScope<'_>>,
-    ) -> BTreeMap<String, Type> {
-        let mut bindings = Vec::new();
-        braces::written_lets(sub.body.iter().flatten(), &mut bindings);
+    ) -> BracesLetTypes<'d> {
         let type_params: HashSet<String> = self
             .template
             .type_params
             .iter()
             .map(|param| param.name.clone())
             .collect();
-        let mut lets = BTreeMap::new();
-        for binding in bindings {
-            let ty = match (&binding.type_expr, target_scope) {
-                (Some(type_expr), _) => written
-                    .names
-                    .written_types()
-                    .resolve(type_expr, &type_params)
-                    .unwrap_or(Type::Error),
-                (None, Some(scope)) => {
-                    let typed_before = LocalScope {
-                        scope,
-                        names: SourceUnitNames::Braces {
-                            lets: &lets,
-                            writer: self.scope,
-                        },
-                        text: written.names,
-                    };
-                    typed_before
-                        .compile(&binding.value, None, &mut Vec::new())
-                        .expr
-                        .result_type
-                }
-                (None, None) => continue,
-            };
-            lets.insert(binding.name.clone(), ty);
-        }
-        lets
+        let braces = braces_let_types::WrittenBraces {
+            sub: &sub.name,
+            writer: self.definition.name().as_str(),
+            text: written.names,
+            type_params: &type_params,
+            scopes: target_scope.map(|target| (target, self.scope)),
+        };
+        braces_let_types::of(
+            sub.body.as_deref().unwrap_or_default(),
+            &braces,
+            self.diagnostics,
+        )
     }
 
     /// The frame of a unit written `written` about the definition's own
@@ -685,7 +671,11 @@ impl Lowering<'_> {
                 WrittenMember::new(self.cell_type(&param.name, param.span, written))
             }
             MemberDecl::Let(binding) => match (written.braces, &binding.type_expr) {
-                (Some(braces), _) => WrittenMember::new(self.braces_let_type(binding, braces)),
+                (Some(braces), _) => {
+                    let mut form = WrittenMember::new(self.braces_let_type(binding, braces));
+                    form.compiled = braces.lets.compiled(binding).cloned();
+                    form
+                }
                 (None, Some(_)) => {
                     WrittenMember::new(self.cell_type(&binding.name, binding.span, written))
                 }
@@ -753,7 +743,7 @@ impl Lowering<'_> {
     /// The type the braces `braces` give their `let` `binding`; a written type
     /// that does not resolve is reported and kept as [`Type::Error`].
     fn braces_let_type(&mut self, binding: &LetDecl, braces: &BracesIn<'_, '_>) -> DeclaredType {
-        match braces.lets.get(&binding.name) {
+        match braces.lets.types().get(&binding.name) {
             None => DeclaredType::None,
             Some(Type::Error) if binding.type_expr.is_some() => {
                 self.report(
