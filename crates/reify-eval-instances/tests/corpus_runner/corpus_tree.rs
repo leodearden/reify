@@ -111,6 +111,14 @@ impl Problem {
             what: what.into(),
         }
     }
+
+    /// This problem, found after edit `edit` of its entry.
+    pub fn after_edit(self, edit: u32) -> Problem {
+        Problem {
+            subject: self.subject,
+            what: format!("after edit {edit}: {}", self.what),
+        }
+    }
 }
 
 impl fmt::Display for Problem {

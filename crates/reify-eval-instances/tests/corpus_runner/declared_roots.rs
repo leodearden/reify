@@ -1,8 +1,9 @@
 //! Step 2 of how an entry is checked (docs/prds/instances-on-the-core.md
 //! section 5.8): which roots the host declares, and how a `roots` row is
 //! checked. An entry that needs `roots` is loaded with the default roots of
-//! its file as written; any other with the roots its rows' paths name. A
-//! `roots` row is a set of names, compared with the file's default roots.
+//! its file, as written or as an edit left it; any other with the roots its
+//! rows' paths name. A `roots` row is a set of names, compared with the
+//! default roots of the file at the row's step.
 
 use std::collections::BTreeSet;
 
@@ -13,7 +14,7 @@ use crate::corpus_tree::{LoadedEntry, Problem};
 use crate::expectation::Form;
 use crate::needs::Need;
 
-/// The roots the host declares for `entry`, whose file as written compiles
+/// The roots the host declares for `entry`, whose file at one step compiles
 /// to `written` and whose rows name `paths`.
 pub fn declared_roots(
     entry: &LoadedEntry,
@@ -47,17 +48,23 @@ pub fn has_roots_row(entry: &LoadedEntry) -> bool {
         .any(|row| matches!(row.form, Form::Roots(_)))
 }
 
-/// A problem for each `roots` row of the source as written that names other
-/// roots than the default roots of `written`, its file as written.
-pub fn roots_row_problems(entry: &LoadedEntry, written: &DefinitionList) -> Vec<Problem> {
+/// A problem for each `roots` row after `after_edit` (of the source as
+/// written, where it is none) that names other roots than the default roots
+/// of `written`, the file at that step.
+pub fn roots_row_problems(
+    entry: &LoadedEntry,
+    written: &DefinitionList,
+    after_edit: Option<u32>,
+) -> Vec<Problem> {
     let roots = default_roots(written);
     let defaults: BTreeSet<&str> = roots.iter().map(|root| root.name().as_str()).collect();
     entry
         .record
         .expect
         .iter()
-        .filter_map(|row| match (&row.form, row.after_edit) {
-            (Form::Roots(names), None) => Some(names.iter().map(String::as_str).collect()),
+        .filter(|row| row.after_edit == after_edit)
+        .filter_map(|row| match &row.form {
+            Form::Roots(names) => Some(names.iter().map(String::as_str).collect()),
             _ => None,
         })
         .filter(|row: &BTreeSet<&str>| *row != defaults)

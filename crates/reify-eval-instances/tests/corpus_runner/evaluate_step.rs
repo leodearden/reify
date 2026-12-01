@@ -6,16 +6,16 @@
 //! `[settings]` bound the snapshot it is loaded into.
 //!
 //! Each path is a request of its own, so the order of asking is real. A
-//! row after an edit is a problem until the leaf that builds edits extends
-//! this step; a `roots` row is compared with the file's default roots; an
-//! `open` row is asked and not compared. Each declared root's summary is
+//! row after an edit is checked by edit_sequence.rs; a `roots` row is
+//! compared with the file's default roots; an `open` row is asked and not
+//! compared. Each declared root's summary is
 //! asked too, after the rows' paths, where no row names it: it is compared
 //! between the two orders alone (step 3).
 
 use std::collections::HashMap;
 
 use reify_core::{DefinitionName, InstancePath, PathStep};
-use reify_eval_instances::{DemandError, Host, HostAnswer, MemberKinds, Settings};
+use reify_eval_instances::{DemandError, Host, HostAnswer, Loaded, MemberKinds, Settings};
 use reify_eval_source::{DefinitionList, compile_entry};
 
 use crate::answer_check;
@@ -27,7 +27,10 @@ use crate::ready::ready_entries;
 use crate::seeded::seeded;
 
 /// What asking one path gave.
-type Asked = Result<HostAnswer, DemandError>;
+pub type Asked = Result<HostAnswer, DemandError>;
+
+/// What asking each of some paths gave, by path.
+pub type Answers = HashMap<InstancePath, Asked>;
 
 /// Every way `entry`'s answers differ from what its path rows expect, or
 /// differ between two orders of asking, each naming the entry.
@@ -51,7 +54,7 @@ pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
             return problems;
         }
     };
-    problems.extend(roots_row_problems(entry, &definitions));
+    problems.extend(roots_row_problems(entry, &definitions, None));
     if rows.is_empty() {
         return problems;
     }
@@ -66,43 +69,74 @@ pub fn evaluate_problems(entry: &LoadedEntry) -> Vec<Problem> {
     let settings = settings(entry);
     let forward = asked(&definitions, &roots, &settings, paths.iter().copied());
     let reverse = asked(&definitions, &roots, &settings, paths.iter().rev().copied());
+    problems.extend(
+        answer_problems(&paths, &rows, [&forward, &reverse])
+            .into_iter()
+            .map(problem),
+    );
+    problems
+}
 
-    for path in &paths {
-        if let Err(error) = &forward[path] {
-            problems.push(problem(format!("`{path}` cannot be asked: {error}")));
+/// Each way the answers to `paths`, asked in row order and in reverse,
+/// miss `rows` or differ between the two orders: a path that cannot be
+/// asked, a row the row-order answers miss, and a path the two orders
+/// answer differently.
+pub fn answer_problems(
+    paths: &[&InstancePath],
+    rows: &[(&InstancePath, &Form)],
+    [forward, reverse]: [&Answers; 2],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for path in paths {
+        if let Err(error) = &forward[*path] {
+            problems.push(format!("`{path}` cannot be asked: {error}"));
         }
     }
-    for (path, form) in &rows {
-        problems.extend(row_mismatch(path, form, &forward).map(&problem));
+    for (path, form) in rows {
+        problems.extend(row_mismatch(path, form, forward));
     }
-    for path in &paths {
-        let (first, again) = (&forward[path], &reverse[path]);
+    for path in paths {
+        let (first, again) = (&forward[*path], &reverse[*path]);
         if first != again {
-            problems.push(problem(format!(
+            problems.push(format!(
                 "`{path}` is answered {first:?} asked in row order, but {again:?} asked in \
                  reverse order"
-            )));
+            ));
         }
     }
     problems
 }
 
 /// The rows about a path of the source as written, and a problem for each
-/// row this step cannot check. Compile rows are the compile step's, and
-/// roots rows are checked apart (declared_roots.rs).
+/// row this step cannot check.
 pub fn path_rows(entry: &LoadedEntry) -> (Vec<(&InstancePath, &Form)>, Vec<Problem>) {
-    let problem = |what: String| Problem::new(&entry.id, what);
+    rows_at(entry, None)
+}
+
+/// The rows about a path after `after_edit` (of the source as written,
+/// where it is none), and a problem for each of them that names no path.
+/// Compile rows are the compile step's, and roots rows are checked apart
+/// (declared_roots.rs).
+pub fn rows_at(
+    entry: &LoadedEntry,
+    after_edit: Option<u32>,
+) -> (Vec<(&InstancePath, &Form)>, Vec<Problem>) {
     let mut rows = Vec::new();
     let mut problems = Vec::new();
-    for row in &entry.record.expect {
-        match (&row.form, &row.path, row.after_edit) {
-            (_, _, Some(edit)) => problems.push(problem(format!(
-                "a row after edit {edit} is not checked: this step evaluates the source as written"
-            ))),
-            (Form::Roots(_) | Form::Compile | Form::CompileError { .. }, _, None) => {}
-            (form, Some(path), None) => rows.push((path, form)),
-            (form, None, None) => {
-                problems.push(problem(format!("a {form:?} row names no path")));
+    let at_step = entry
+        .record
+        .expect
+        .iter()
+        .filter(|row| row.after_edit == after_edit);
+    for row in at_step {
+        match (&row.form, &row.path) {
+            (Form::Roots(_) | Form::Compile | Form::CompileError { .. }, _) => {}
+            (form, Some(path)) => rows.push((path, form)),
+            (form, None) => {
+                problems.push(Problem::new(
+                    &entry.id,
+                    format!("a {form:?} row names no path"),
+                ));
             }
         }
     }
@@ -127,13 +161,13 @@ pub fn demanded<'e>(rows: &[(&'e InstancePath, &'e Form)]) -> Vec<&'e InstancePa
 }
 
 /// The summary of the instance at `root`.
-fn summary_of(root: &DefinitionName) -> InstancePath {
+pub fn summary_of(root: &DefinitionName) -> InstancePath {
     InstancePath::from_steps(root.clone(), vec![PathStep::Summary])
         .unwrap_or_else(|error| panic!("a root's summary is a path: {error}"))
 }
 
 /// The limits `entry`'s `[settings]` set, none where it has none.
-fn settings(entry: &LoadedEntry) -> Settings {
+pub fn settings(entry: &LoadedEntry) -> Settings {
     Settings {
         path_depth: entry
             .record
@@ -145,26 +179,31 @@ fn settings(entry: &LoadedEntry) -> Settings {
 
 /// Each of `paths` asked in the order given, on a fresh host loaded under
 /// `settings`.
-fn asked<'p>(
+pub fn asked<'p>(
     definitions: &DefinitionList,
     roots: &[DefinitionName],
     settings: &Settings,
     paths: impl Iterator<Item = &'p InstancePath>,
-) -> HashMap<&'p InstancePath, Asked> {
+) -> Answers {
     let mut host = Host::new();
     let loaded = host.load(definitions, &MemberKinds::built(), roots, settings);
+    ask(&mut host, &loaded, paths)
+}
+
+/// Each of `paths` asked in the order given, of `loaded` on `host`.
+pub fn ask<'p>(
+    host: &mut Host,
+    loaded: &Loaded,
+    paths: impl Iterator<Item = &'p InstancePath>,
+) -> Answers {
     paths
-        .map(|path| (path, host.answer(&loaded, path)))
+        .map(|path| (path.clone(), host.answer(loaded, path)))
         .collect()
 }
 
 /// How the answers miss the row at `path`; none where they meet it, or
 /// where a path could not be asked, which is its own problem.
-fn row_mismatch(
-    path: &InstancePath,
-    form: &Form,
-    answers: &HashMap<&InstancePath, Asked>,
-) -> Option<String> {
+fn row_mismatch(path: &InstancePath, form: &Form, answers: &Answers) -> Option<String> {
     let Ok(answer) = &answers[path] else {
         return None;
     };
