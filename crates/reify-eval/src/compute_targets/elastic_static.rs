@@ -7728,7 +7728,7 @@ mod tests {
     ///
     /// Geometry: length=1.0 m, width=0.1 m, height=0.1 m, isotropic steel
     /// (E=200 GPa, ν=0.3). tip_force=0.0, pressures=[PressureSpec{magnitude:1e6,
-    /// face:"x_max", direction:"normal"}] — root face x=0 is auto-clamped.
+    /// face:"x_max", direction:Normal}] — root face x=0 is auto-clamped.
     ///
     /// Expected (sign-only, no tight magnitude band):
     /// - result.converged == true

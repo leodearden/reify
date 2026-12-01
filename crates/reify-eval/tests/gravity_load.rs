@@ -252,8 +252,8 @@ structure def GravityMagAccess {
 /// Covers the member-access evaluator path for the `Direction`-valued
 /// `direction` field (direction-typing ζ-b, #9641), which is materially
 /// distinct from the scalar `magnitude` member-access shape tested above.
-/// `PressureLoad.direction` is a `String`, so this exercises a distinct
-/// read-through path.
+/// `PressureLoad.direction` is a `PressureDirection` enum, so this exercises a
+/// distinct read-through path.
 #[test]
 fn gravity_member_access_direction() {
     const SOURCE: &str = r#"
