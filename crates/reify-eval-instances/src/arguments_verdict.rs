@@ -52,12 +52,16 @@ impl Kind for ArgumentsVerdictKind {
             .iter()
             .map(|given| of_instance(step_map::member(&given.parameter)))
             .collect();
-        let guards: Vec<Ref> = given
+        let guards: Vec<(u64, Ref)> = given
             .iter()
             .filter_map(|given| given.argument_guard)
-            .map(|k| of_instance(step_map::braces_guard(k)))
+            .map(|k| (k, of_instance(step_map::braces_guard(k))))
             .collect();
-        let wanted: Vec<Ref> = cells.iter().chain(&guards).cloned().collect();
+        let wanted: Vec<Ref> = cells
+            .iter()
+            .cloned()
+            .chain(guards.iter().map(|(_, at)| at.clone()))
+            .collect();
         let mut answers = core_seam::read_cells(cx, &wanted).await.into_iter();
         let cell_answers: Vec<Answered> = answers.by_ref().take(cells.len()).collect();
         let mut guard_answers = guards.into_iter().zip(answers);
@@ -65,10 +69,10 @@ impl Kind for ArgumentsVerdictKind {
         for ((given, at), answered) in given.iter().zip(&cells).zip(cell_answers) {
             let mut undetermined_guard = None;
             if given.argument_guard.is_some() {
-                let (guard_at, guard) = guard_answers
+                let ((k, guard_at), guard) = guard_answers
                     .next()
                     .expect("one guard is read per guarded argument");
-                match guards::reading(&guard_at, guard) {
+                match guards::reading(&guard_at, k, guard) {
                     GuardReading::Holds => {}
                     GuardReading::DoesNotHold => continue,
                     GuardReading::Failed => return core_seam::blocked_by(guard_at),

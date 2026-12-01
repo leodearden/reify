@@ -22,6 +22,7 @@ use crate::cause::Class;
 use crate::core_seam::{self, Answered};
 use crate::declarations::{DECLARER, GUARDS};
 use crate::presence::PresenceUndetermined;
+use crate::step_map;
 
 /// What one guard cell's answer says of what it guards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,14 +34,14 @@ pub(crate) enum GuardReading {
     Failed,
 }
 
-/// What the guard cell at `at`, answering `answered`, says.
+/// What the guard cell at `at`, the guard `k`, answering `answered` says.
 ///
 /// # Panics
 ///
 /// If the cell is absent or no cell, which a declared guard never is, or if
 /// it is a defined value other than a `Bool`: the second output types a
 /// guard's unit `Bool`. Each is an earlier stage's fault.
-pub(crate) fn reading(at: &Ref, answered: Answered) -> GuardReading {
+pub(crate) fn reading(at: &Ref, k: u64, answered: Answered) -> GuardReading {
     match answered {
         Answered::Value(reify_ir::Value::Bool(true)) => GuardReading::Holds,
         Answered::Value(reify_ir::Value::Bool(false)) => GuardReading::DoesNotHold,
@@ -49,12 +50,12 @@ pub(crate) fn reading(at: &Ref, answered: Answered) -> GuardReading {
         Answered::PresenceUndetermined(class) => GuardReading::Undetermined(class),
         Answered::Value(reify_ir::Value::Undef) => GuardReading::Undetermined(Class::Other),
         Answered::Value(other) => {
-            panic!("the guard at {at:?} is typed Bool, but it evaluated to {other:?}")
+            panic!("the guard {k} at {at:?} is typed Bool, but it evaluated to {other:?}")
         }
         Answered::Absent => {
-            panic!("the guard at {at:?} is declared wherever it is read, but it is absent")
+            panic!("the guard {k} at {at:?} is declared wherever it is read, but it is absent")
         }
-        Answered::NotACell => panic!("the guard at {at:?} is declared a cell, but it is none"),
+        Answered::NotACell => panic!("the guard {k} at {at:?} is declared a cell, but it is none"),
     }
 }
 
@@ -78,8 +79,11 @@ pub(crate) async fn hold<T: Value>(cx: &Cx, kind: KindId) -> Result<(), Produced
         return Ok(());
     };
     for guard in guards.iter() {
+        let k = step_map::guard_index(guard)
+            .or_else(|| step_map::braces_guard_index(guard))
+            .expect("a member's guards are bound as guard steps");
         let at = Ref::binding(DECLARER).step(guard.clone());
-        let class = match reading(&at, read(cx, &at).await) {
+        let class = match reading(&at, k, read(cx, &at).await) {
             GuardReading::Holds => continue,
             GuardReading::DoesNotHold => return Err(core_seam::absent()),
             GuardReading::Failed => return Err(core_seam::blocked_by(at)),

@@ -73,7 +73,7 @@ impl Kind for CellKind {
 /// As [`guards::reading`] says.
 async fn under_argument_guard(cx: &Cx, k: u64) -> Produced<CellResult> {
     let at = Ref::binding(INSTANCE).step(step_map::braces_guard(k));
-    match guards::reading(&at, guards::read(cx, &at).await) {
+    match guards::reading(&at, k, guards::read(cx, &at).await) {
         GuardReading::Holds => from_unit(cx, GUARDED_ARGUMENT).await,
         GuardReading::DoesNotHold => from_unit(cx, DEFAULT).await,
         GuardReading::Failed => core_seam::blocked_by(at),
