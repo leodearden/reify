@@ -754,6 +754,49 @@ fn a_required_variant_reads_an_enum_variant_name_whatever_its_type() {
 }
 
 #[test]
+fn a_required_variant_and_payload_reads_both_whatever_its_type() {
+    let payload = vec![(
+        "dir".to_string(),
+        reify_test_support::values::direction_val(0.0, 0.0, 1.0),
+    )];
+    for type_name in ["PressureDirection", "SomethingElse"] {
+        let fixed = owner(
+            "direction",
+            Value::Enum {
+                type_name: type_name.to_string(),
+                variant: "Fixed".to_string(),
+                payload: payload.clone(),
+            },
+        );
+        assert_eq!(
+            required_variant_and_payload(&fixed, OWNER, "direction"),
+            Ok(("Fixed", payload.as_slice()))
+        );
+        let normal = owner("direction", Value::enum_unit(type_name, "Normal"));
+        assert_eq!(
+            required_variant_and_payload(&normal, OWNER, "direction"),
+            Ok(("Normal", [].as_slice()))
+        );
+    }
+    assert_wrong_shape(
+        required_variant_and_payload(
+            &owner("direction", Value::String("normal".to_string())),
+            OWNER,
+            "direction",
+        ),
+        "direction",
+    );
+    assert_eq!(
+        required_variant_and_payload(&owner("direction", Value::Undef), OWNER, "direction"),
+        Err(at("direction", DecodeFailure::Unresolved))
+    );
+    assert_eq!(
+        required_variant_and_payload(&data("HandBuilt", vec![]), OWNER, "direction"),
+        Err(at("direction", DecodeFailure::Missing))
+    );
+}
+
+#[test]
 fn a_required_positive_count_refuses_zero_as_a_wrong_shape() {
     assert_eq!(
         required_positive_count::<usize>(&owner("n_modes", Value::Int(3)), OWNER, "n_modes"),
