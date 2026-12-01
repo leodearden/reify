@@ -2,8 +2,10 @@
 //!
 //! `constraint volume(box(w, w, w)) > 1mm^3` must report OK, as its let-bound
 //! twin does, instead of `INDETERMINATE … operator undefined for these operand
-//! kinds: Scalar<m>` with exit 0. Drives the binary directly: this harness's seam
-//! rule forbids `tests/common` helpers.
+//! kinds: Scalar<m>` with exit 0. Task 10037 extends this to guarded groups and
+//! constraint-def instantiations, and refuses at compile time every position
+//! the hoist cannot reach. Drives the binary directly: this harness's seam rule
+//! forbids `tests/common` helpers.
 
 use std::process::{Command, Output};
 
@@ -143,4 +145,40 @@ fn check_decides_a_constraint_def_instantiation_over_an_inline_geometry_query() 
         "expected `VIOLATED MinVol#0[0]`;\nstdout:\n{big_stdout}\nstderr:\n{big_stderr}"
     );
     assert!(!big.status.success(), "a violated check must exit non-zero");
+}
+
+/// Task 10037: an inline geometry query the hoist cannot reach is refused at
+/// compile time instead of evaluating Indeterminate. Not OCCT-gated: nothing
+/// is realized.
+#[test]
+fn check_refuses_an_inline_geometry_query_the_hoist_cannot_reach() {
+    for (stem, body) in [
+        (
+            "geou1",
+            "structure def ForallQ {\n    param w : Length = 10mm\n    \
+             forall s in [1mm, 2mm]: constraint volume(box(w, w, w)) > s * s * s\n}",
+        ),
+        (
+            "geou2",
+            "structure def P {\n    param w : Length = 10mm\n}\n\n\
+             purpose review(subject : P) {\n    \
+             constraint volume(box(subject.w, subject.w, subject.w)) > 1mm^3\n}",
+        ),
+    ] {
+        let out = check_module(stem, body);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{stem}: a refused query must exit non-zero;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains("INDETERMINATE"),
+            "{stem}: refused at compile time, never evaluated;\nstdout:\n{stdout}"
+        );
+        assert!(
+            format!("{stdout}{stderr}").contains("is never realized in this position"),
+            "{stem}: expected the refusal;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 }

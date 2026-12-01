@@ -23,7 +23,7 @@ use reify_compiler::{
     CompiledGeometryOp, GEOMETRY_QUERY_NAMES, PrimitiveKind, WHOLE_HANDLE_GEOMETRY_QUERY_NAMES,
     compile,
 };
-use reify_core::{ConstraintNodeId, Severity, ValueCellId};
+use reify_core::{ConstraintNodeId, Diagnostic, DiagnosticCode, Severity, ValueCellId};
 use reify_ir::CompiledExprKind;
 
 /// `let v = volume(torus(20mm,5mm))` — the inline whole-handle-query form. The
@@ -276,9 +276,30 @@ fn whole_handle_geometry_query_oracle_parity() {
 // otherwise avoid exponent/compound unit literals where practical.
 // ---------------------------------------------------------------------------
 
-/// Parse + compile `source`, returning (every Error-severity diagnostic message,
-/// the names of all `__geoq_`-prefixed realizations across all templates).
-fn compile_probe(source: &str) -> (Vec<String>, Vec<String>) {
+/// The Error diagnostics carrying `InlineGeometryQueryNotHoisted`: an inline
+/// geometry query in a position the hoist cannot reach (task 10037).
+fn not_hoisted_errors(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
+    diagnostics
+        .iter()
+        .filter(|d| {
+            d.severity == Severity::Error
+                && d.code == Some(DiagnosticCode::InlineGeometryQueryNotHoisted)
+        })
+        .collect()
+}
+
+/// What compiling one hoist-scope fixture produced.
+struct HoistProbe {
+    /// Every Error-severity diagnostic message.
+    errors: Vec<String>,
+    /// How many Errors carry `InlineGeometryQueryNotHoisted`.
+    not_hoisted: usize,
+    /// The names of all `__geoq_`-prefixed realizations across all templates.
+    hoisted: Vec<String>,
+}
+
+/// Parse + compile `source` into a [`HoistProbe`].
+fn compile_probe(source: &str) -> HoistProbe {
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_geoq_binder"));
     assert!(
         parsed.errors.is_empty(),
@@ -299,13 +320,28 @@ fn compile_probe(source: &str) -> (Vec<String>, Vec<String>) {
         .filter_map(|r| r.name.clone())
         .filter(|n| n.starts_with("__geoq_"))
         .collect();
-    (errors, hoisted)
+    HoistProbe {
+        errors,
+        not_hoisted: not_hoisted_errors(&compiled.diagnostics).len(),
+        hoisted,
+    }
 }
 
-/// Assert the two hoist-specific invariants: exactly `expected_hoists`
-/// `__geoq_` realizations, and zero `unresolved name` Error diagnostics.
-fn assert_hoist_scope(what: &str, source: &str, expected_hoists: usize) {
-    let (errors, hoisted) = compile_probe(source);
+/// Assert the hoist-specific invariants: exactly `expected_hoists` `__geoq_`
+/// realizations, zero `unresolved name` Error diagnostics, and exactly
+/// `expected_not_hoisted` `InlineGeometryQueryNotHoisted` Errors — one per
+/// inline query left in a position the hoist cannot reach.
+fn assert_hoist_scope(
+    what: &str,
+    source: &str,
+    expected_hoists: usize,
+    expected_not_hoisted: usize,
+) {
+    let HoistProbe {
+        errors,
+        not_hoisted,
+        hoisted,
+    } = compile_probe(source);
     let unresolved: Vec<&String> = errors
         .iter()
         .filter(|m| m.contains("unresolved name"))
@@ -323,12 +359,17 @@ fn assert_hoist_scope(what: &str, source: &str, expected_hoists: usize) {
          got {}: {hoisted:?}",
         hoisted.len()
     );
+    assert_eq!(
+        not_hoisted, expected_not_hoisted,
+        "{what}: expected exactly {expected_not_hoisted} InlineGeometryQueryNotHoisted \
+         Error(s) (all errors: {errors:?})"
+    );
 }
 
 /// `ExprKind::Quantifier` binder: `forall s in sizes: volume(box(s, s, s))`. The
 /// quantifier variable `s` is bound only inside the predicate, so hoisting
 /// `box(s, s, s)` to the member list makes `s` unbound there. The query under the
-/// binder must simply retain the pre-existing base behaviour (`Value::Undef`).
+/// binder is the coded compile Error instead (task 10037).
 #[test]
 fn quantifier_bound_var_is_not_hoisted() {
     let source = r#"structure def G {
@@ -337,7 +378,7 @@ fn quantifier_bound_var_is_not_hoisted() {
     let vmax = volume(gref)
     let ok = forall s in sizes: volume(box(s, s, s)) < vmax
 }"#;
-    assert_hoist_scope("quantifier-bound `s`", source, 0);
+    assert_hoist_scope("quantifier-bound `s`", source, 0, 1);
 }
 
 /// `ExprKind::Lambda` binder: `flat_map(sizes, |s| [volume(box(s, s, s))])`. The
@@ -350,7 +391,7 @@ fn lambda_param_is_not_hoisted() {
     param sizes: List<Length> = [1mm, 2mm]
     let vs = flat_map(sizes, |s| [volume(box(s, s, s))])
 }"#;
-    assert_hoist_scope("lambda-param `s`", source, 0);
+    assert_hoist_scope("lambda-param `s`", source, 0, 1);
 }
 
 /// `MatchPattern::VariantBind` binder: a match arm's destructured field binding
@@ -366,12 +407,13 @@ structure def M {
         Flat => 0mm^3
     }
 }"#;
-    assert_hoist_scope("match-pattern binder `r`", source, 0);
+    assert_hoist_scope("match-pattern binder `r`", source, 0, 1);
 }
 
 /// Over-scoping guard: binder opacity must suppress ONLY the binder-scoped
 /// hoist. A member-level inline query in the SAME structure as a binder-scoped
-/// one still hoists, so exactly one `__geoq_` realization survives here.
+/// one still hoists, so exactly one `__geoq_` realization survives here, and
+/// only the binder-scoped query is the coded Error.
 #[test]
 fn binder_opacity_does_not_suppress_top_level_hoist() {
     let source = r#"structure def J {
@@ -379,7 +421,7 @@ fn binder_opacity_does_not_suppress_top_level_hoist() {
     let outer = volume(box(1mm, 1mm, 1mm))
     let vs = flat_map(sizes, |s| [volume(box(s, s, s))])
 }"#;
-    assert_hoist_scope("mixed member-level + lambda-scoped", source, 1);
+    assert_hoist_scope("mixed member-level + lambda-scoped", source, 1, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -533,7 +575,7 @@ fn known_gap_constraint_where_guard_does_not_gate_its_hoisted_realization() {
 
 /// Binder opacity holds inside a constraint: the quantifier-scoped `box(s, s, s)`
 /// stays put (hoisting it would leak an unbound `s`), while the binder-free
-/// conjunct beside it hoists.
+/// conjunct beside it hoists. Only the binder-scoped query is the coded Error.
 #[test]
 fn constraint_binder_scoped_query_is_not_hoisted_but_its_sibling_is() {
     let source = r#"structure def CQ {
@@ -541,7 +583,7 @@ fn constraint_binder_scoped_query_is_not_hoisted_but_its_sibling_is() {
     param sizes: List<Length> = [1mm, 2mm]
     constraint volume(box(w, w, w)) > w * w * w * 0.5 and (forall s in sizes: volume(box(s, s, s)) > s * s * s * 0.5)
 }"#;
-    assert_hoist_scope("constraint with a quantifier-scoped conjunct", source, 1);
+    assert_hoist_scope("constraint with a quantifier-scoped conjunct", source, 1, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -806,7 +848,7 @@ structure def GuardedInst {
 
 /// Binder opacity holds inside a def body: a quantifier-scoped query in the
 /// instantiated predicate is not hoisted (its `s` would be unbound at member
-/// scope).
+/// scope), so it is the coded Error.
 #[test]
 fn constraint_def_binder_scoped_query_is_not_hoisted() {
     let source = r#"constraint def AllVol {
@@ -817,5 +859,95 @@ fn constraint_def_binder_scoped_query_is_not_hoisted() {
 structure def DefQ {
     constraint AllVol(sizes: [1mm, 2mm])
 }"#;
-    assert_hoist_scope("def-body quantifier-scoped query", source, 0);
+    assert_hoist_scope("def-body quantifier-scoped query", source, 0, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Unreachable positions are compile errors (task 10037)
+//
+// An inline geometry-CONSTRUCTING whole-handle query the hoist cannot reach is
+// never realized, so it could only ever evaluate Indeterminate. It is a coded
+// compile Error instead (INV-SF-4). Assertions key on the code, never on the
+// message text.
+// ---------------------------------------------------------------------------
+
+/// A `forall` body is binder-scoped, so even a binder-FREE inline query there
+/// is not hoisted. The sink dedups the per-element diagnostics to one Error.
+#[test]
+fn forall_body_binder_free_inline_query_is_a_compile_error() {
+    let source = r#"structure def FB {
+    param w : Length = 10mm
+    forall s in [1mm, 2mm]: constraint volume(box(w, w, w)) > s * s * s
+}"#;
+    assert_hoist_scope("forall body, binder-free arg", source, 0, 1);
+}
+
+#[test]
+fn forall_body_binder_dependent_inline_query_is_a_compile_error() {
+    let source = r#"structure def FD {
+    forall s in [1mm, 2mm]: constraint volume(box(s, s, s)) > s * s * s * 0.5
+}"#;
+    assert_hoist_scope("forall body, binder-dependent arg", source, 0, 1);
+}
+
+#[test]
+fn forall_constraint_def_instantiation_inline_query_is_a_compile_error() {
+    let source = r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def FI {
+    forall s in [1mm, 2mm]: constraint MinVol(w: s)
+}"#;
+    assert_hoist_scope("forall constraint-def instantiation", source, 0, 1);
+}
+
+/// The structure the purpose fixtures review.
+const PURPOSE_SUBJECT: &str = r#"structure def P {
+    param w : Length = 10mm
+    let b = box(w, w, w)
+}"#;
+
+/// A purpose body has no realization surface to hoist into, in a constraint,
+/// inside a purpose `where` block, or in a purpose `let`.
+#[test]
+fn purpose_inline_query_is_a_compile_error() {
+    for (what, body) in [
+        (
+            "purpose constraint",
+            "constraint volume(box(subject.w, subject.w, subject.w)) > \
+             subject.w * subject.w * subject.w * 0.5",
+        ),
+        (
+            "purpose where block",
+            "where subject.w > 0mm {\n        \
+             constraint volume(box(subject.w, subject.w, subject.w)) > \
+             subject.w * subject.w * subject.w * 0.5\n    }",
+        ),
+        (
+            "purpose let",
+            "let v = volume(box(subject.w, subject.w, subject.w))",
+        ),
+    ] {
+        let source =
+            format!("{PURPOSE_SUBJECT}\n\npurpose review(subject : P) {{\n    {body}\n}}");
+        assert_hoist_scope(what, &source, 0, 1);
+    }
+}
+
+/// Negative control (task amendment from #10368): a purpose query over a
+/// subject geometry path or over an alias let constructs no geometry, so it
+/// is never refused.
+#[test]
+fn purpose_query_over_subject_geometry_or_alias_let_compiles_clean() {
+    compile_clean(&format!(
+        "{PURPOSE_SUBJECT}
+
+purpose review(subject : P) {{
+    constraint volume(subject.b) > 1mm * 1mm * 1mm * 0.5
+    let g = subject.b
+    constraint volume(g) > 1mm * 1mm * 1mm * 0.5
+}}"
+    ));
 }
