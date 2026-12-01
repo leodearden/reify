@@ -89,12 +89,13 @@ impl PendingReader for Reader<'_> {
     }
 }
 
-/// The core ref `reference` reads: its root's binding, then one member step
+/// The core ref `reference` reads: its root's binding, then one core step
 /// per path step; or the part of it no kind builds yet. A `present` read
 /// reads the same ref as a value read of its path.
 ///
-/// A unit's reference holds only member, element, open and braces steps
-/// (reify-eval-source's reference walk); any other step is a broken table.
+/// A unit's reference holds only member, element, count, open and braces
+/// steps (reify-eval-source's reference walk); any other step is a broken
+/// table.
 fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
     match &reference.read {
         ReferenceRead::Value | ReferenceRead::Presence => {}
@@ -112,7 +113,8 @@ fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
         .iter()
         .try_fold(Ref::binding(binding), |at, step| match step {
             PathStep::Member(name) => Ok(at.step(step_map::member(name))),
-            PathStep::Element(_) => Err(Unbuilt::ElementStep),
+            PathStep::Element(element) => Ok(at.step(step_map::element(element))),
+            PathStep::Count(collection) => Ok(at.step(step_map::count(collection))),
             PathStep::Open(_) => Err(Unbuilt::OpeningAValue),
             PathStep::Braces => Err(Unbuilt::BracesStep),
             PathStep::Summary
@@ -122,15 +124,14 @@ fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
             | PathStep::Purpose(_)
             | PathStep::Arguments
             | PathStep::Guard(_)
-            | PathStep::Count(_)
             | PathStep::At(_)
             | PathStep::Auto(_)
             | PathStep::MadeList
             | PathStep::Made(_)
             | PathStep::Problem
             | PathStep::Solves => panic!(
-                "a unit's reference holds only member, element, open and braces steps, \
-                 not {step:?}"
+                "a unit's reference holds only member, element, count, open and braces \
+                 steps, not {step:?}"
             ),
         })
 }

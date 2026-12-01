@@ -67,8 +67,6 @@ pub enum Unbuilt {
     ReadThroughBinder,
     /// A step that opens a cell's value as an instance (#10652).
     OpeningAValue,
-    /// A step to an element of a collection (#10649).
-    ElementStep,
     /// A step to what is written in a sub's braces, such as a `let`
     /// declared there (#10653).
     BracesStep,

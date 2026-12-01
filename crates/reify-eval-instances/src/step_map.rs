@@ -5,9 +5,14 @@
 //! children by their word in space `fixed`; a definition's member table
 //! below `defs` in space `definition`, keyed by the definition's path text;
 //! an instance's constraint by its position `k` in space `constraint`; an
-//! instance's guard cell by its `k` in space `guard`; and the guard cell of
-//! an argument written in a sub's braces, by its `k` among the braces'
-//! guards, in space `braces-guard`. There is no `/braces` node: a typed
+//! instance's guard cell by its `k` in space `guard`; the guard cell of an
+//! argument written in a sub's braces, by its `k` among the braces' guards,
+//! in space `braces-guard`; an element of a collection, or of a forall
+//! block's constraint, in space `element`, a position as an index and a key
+//! as a name (a collection is a list or keyed, never both); and a list
+//! collection's count cell, by the collection's name, in space `count`,
+//! apart from the members, so a member and a count of one name never
+//! collide. There is no `/braces` node: a typed
 //! `/braces/guard[k]` is the one core step `braces-guard:k`, so the typed
 //! steps are mapped as a list.
 //! So a typed `/defs[Name]` is two core steps, `fixed:defs` then
@@ -20,7 +25,7 @@
 
 use std::str::FromStr;
 
-use reify_core::{DefinitionName, InstancePath, PathName, PathStep};
+use reify_core::{DefinitionName, InstancePath, PathElement, PathKey, PathName, PathStep};
 use reify_eval_core::{Root, Space, Step, StepKey};
 
 const MEMBER: Space = Space::Named("member");
@@ -29,6 +34,8 @@ const DEFINITION: Space = Space::Named("definition");
 const CONSTRAINT: Space = Space::Named("constraint");
 const GUARD: Space = Space::Named("guard");
 const BRACES_GUARD: Space = Space::Named("braces-guard");
+const ELEMENT: Space = Space::Named("element");
+const COUNT: Space = Space::Named("count");
 
 /// The fixed child holding the definition table, by the word a typed path
 /// prints for it.
@@ -133,6 +140,39 @@ pub(crate) fn braces_guard_index(step: &Step) -> Option<u64> {
     }
 }
 
+/// The element `element` of a collection, or of a forall block's
+/// constraint.
+pub(crate) fn element(element: &PathElement) -> Step {
+    let key = match element {
+        PathElement::Index(position) => StepKey::Index(*position),
+        PathElement::Key(key) => StepKey::Name(key.as_str().into()),
+    };
+    Step::new(ELEMENT, key)
+}
+
+/// The element `step` is the step of; none for a step of another space.
+pub(crate) fn element_of(step: &Step) -> Option<PathElement> {
+    match (step.space(), step.key()) {
+        (ELEMENT, StepKey::Index(position)) => Some(PathElement::Index(*position)),
+        (ELEMENT, StepKey::Name(key)) => Some(PathElement::Key(PathKey::new(&**key))),
+        _ => None,
+    }
+}
+
+/// The count cell of the list collection `collection`.
+pub(crate) fn count(collection: &PathName) -> Step {
+    Step::new(COUNT, StepKey::Name(collection.as_str().into()))
+}
+
+/// The collection the count cell `step` is the step of; none for a step of
+/// another space.
+pub(crate) fn count_name(step: &Step) -> Option<PathName> {
+    match (step.space(), step.key()) {
+        (COUNT, StepKey::Name(text)) => PathName::new(&**text).ok(),
+        _ => None,
+    }
+}
+
 /// The core root of the instance of `definition`.
 pub(crate) fn root(definition: &DefinitionName) -> Root {
     Root::named(definition_text(definition))
@@ -171,11 +211,11 @@ fn step_steps(step: &PathStep) -> Option<Vec<Step>> {
         PathStep::Summary => Some(vec![summary()]),
         PathStep::Arguments => Some(vec![arguments()]),
         PathStep::Guard(k) => Some(vec![guard(*k)]),
-        PathStep::Element(_)
-        | PathStep::AsValue
+        PathStep::Element(e) => Some(vec![element(e)]),
+        PathStep::Count(collection) => Some(vec![count(collection)]),
+        PathStep::AsValue
         | PathStep::Braces
         | PathStep::Purpose(_)
-        | PathStep::Count(_)
         | PathStep::At(_)
         | PathStep::Auto(_)
         | PathStep::MadeList
