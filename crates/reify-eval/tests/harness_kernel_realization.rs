@@ -34,6 +34,8 @@
 //! whose `input_cone_hash` write it reads.
 #[path = "harness_kernel_realization/best_practices_clearance_oracle.rs"]
 mod best_practices_clearance_oracle;
+#[path = "harness_kernel_realization/best_practices_feature_datum_as_op_arg.rs"]
+mod best_practices_feature_datum_as_op_arg;
 #[path = "harness_kernel_realization/fixture_scaffolding.rs"]
 mod fixture_scaffolding;
 #[path = "harness_kernel_realization/kernel_attribute_hook_wiring.rs"]
