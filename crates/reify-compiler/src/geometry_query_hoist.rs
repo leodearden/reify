@@ -13,10 +13,18 @@
 //! let-bound path (the workaround users are told to write by hand). Eval is
 //! untouched. Mirrors the nested-target hoist precedents (task 5009
 //! `linear_pattern_2d(box(..))`, task 4168 `arbitrary_pattern`).
+//!
+//! The desugar reaches a structure's own body: its plain members, the members
+//! of its guarded groups, and its constraint-def instantiations (task 10037).
+//! Every other position — under a lambda, quantifier or match arm, in a
+//! `forall` body, in a purpose body, in a fn body — is never reached, so an
+//! inline query there could only ever evaluate Indeterminate. In the existing
+//! compile mode, `compile_expr` refuses such a query with the coded Error
+//! [`unhoisted_query_error`] builds (`InlineGeometryQueryNotHoisted`).
 
 use std::collections::HashSet;
 
-use reify_core::{ContentHash, SourceSpan};
+use reify_core::{ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan};
 use reify_ir::CompiledFunction;
 
 use crate::geometry::is_geometry_let;
@@ -48,6 +56,39 @@ fn is_hoistable_query_call(
         && args.len() == 1
         && matches!(args[0].kind, reify_ast::ExprKind::FunctionCall { .. })
         && is_geometry_let(&args[0], functions, &HashSet::new(), &HashSet::new())
+}
+
+/// The coded Error for a call `name(args…)` that reached compilation with an
+/// inline argument [`is_hoistable_query_call`] would have hoisted, or `None`
+/// for any other call (task 10037).
+///
+/// Only the existing compile mode may ask: there, the entity's desugar has
+/// already lifted every such call it can reach, so one still in place sits
+/// where no hoist reaches and is never realized. The message names no
+/// position-specific remedy: in a purpose body, a `let` of the purpose would
+/// not realize either, so it points at a `let` of the structure.
+pub(crate) fn unhoisted_query_error(
+    name: &str,
+    args: &[reify_ast::Expr],
+    functions: &[CompiledFunction],
+) -> Option<Diagnostic> {
+    if !is_hoistable_query_call(name, args, functions) {
+        return None;
+    }
+    Some(
+        Diagnostic::error(format!(
+            "the inline geometry argument of `{name}` is never realized in this position, so \
+             `{name}` can never be evaluated here. Inline geometry arguments are lifted only in \
+             a structure's own body (its plain members, guarded groups and constraint-def \
+             instantiations), outside lambdas, quantifiers, match arms and `forall` bodies; \
+             declare the geometry as a `let` of the structure and query that name"
+        ))
+        .with_code(DiagnosticCode::InlineGeometryQueryNotHoisted)
+        .with_label(DiagnosticLabel::new(
+            args[0].span,
+            "this geometry is never realized here",
+        )),
+    )
 }
 
 /// Apply `f` to each DIRECT child expression of `expr` (read-only). Structural
@@ -296,10 +337,10 @@ fn for_each_child_mut(expr: &mut reify_ast::Expr, f: &mut dyn FnMut(&mut reify_a
 /// analysis: binder-FREE sub-positions of these nodes (a `Quantifier`'s
 /// `collection`, a `Match` discriminant, a binder-less arm body) are left
 /// un-hoisted too, even though they would be safe. That is conservative and
-/// correct — a query under a binder simply retains the pre-existing base
-/// behaviour (`Value::Undef`), so no regression is possible and the only thing
-/// forgone is a hoist that never worked. A free-identifier check would add a
-/// whole scope-tracking surface for an exotic payoff.
+/// loud — in the existing compile mode such a query is the coded compile Error
+/// [`unhoisted_query_error`] builds (task 10037), whose remedy is a `let` of
+/// the structure, so nothing is forgone silently. A free-identifier check would
+/// add a whole scope-tracking surface for an exotic payoff.
 ///
 /// The `false` arm is written out EXHAUSTIVELY with no `_ =>` catch-all (the
 /// style [`for_each_child`] already uses): a future binder-introducing
@@ -368,7 +409,8 @@ fn expr_has_hoistable_query(expr: &reify_ast::Expr, functions: &[CompiledFunctio
 /// `Ident` to it. Children are visited first so both leaves of e.g.
 /// `volume(a) + area(b)` are hoisted. In-place mutation: an `ExprKind` not
 /// enumerated by [`for_each_child_mut`] is left untouched — a missed nested
-/// query would remain `Undef`, never silent corruption.
+/// query reaches compilation un-hoisted and is refused there
+/// ([`unhoisted_query_error`]), never silent corruption.
 ///
 /// A binder-introducing node ([`expr_introduces_binder`]) is OPAQUE: neither
 /// descended nor rewritten, because arg[0] is lifted verbatim to the STRUCTURE

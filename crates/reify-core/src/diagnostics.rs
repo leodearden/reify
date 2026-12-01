@@ -5749,6 +5749,26 @@ pub enum DiagnosticCode {
     ///
     /// Severity: Error.
     UntypedAutoLet,
+    /// Origin: `crates/reify-compiler/src/expr.rs`, `compile_expr`'s
+    /// geometry-query arm, through
+    /// `crates/reify-compiler/src/geometry_query_hoist.rs::unhoisted_query_error`.
+    ///
+    /// Emitted, in the existing compile mode only, for a whole-handle geometry
+    /// query (`volume`/`area`/`centroid`/`bounding_box`) whose argument is an
+    /// inline geometry-constructing call the entity's hoist could not lift
+    /// into a realized `let`: a binder-scoped position, a `forall` body, a
+    /// purpose body, and every other position outside a structure's own
+    /// members, guarded groups and constraint-def instantiations. Such a
+    /// query could only ever evaluate Indeterminate. A query over a named
+    /// geometry (a `let`, a subject path) is never refused.
+    ///
+    /// Canonical message: ``"the inline geometry argument of `<query>` is
+    /// never realized in this position, so `<query>` can never be evaluated
+    /// here …; declare the geometry as a `let` of the structure and query
+    /// that name"``.
+    ///
+    /// Severity: Error.
+    InlineGeometryQueryNotHoisted,
 }
 
 /// A diagnostic message with location and optional labels.
