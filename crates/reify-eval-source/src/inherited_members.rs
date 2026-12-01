@@ -63,23 +63,26 @@ fn merged<'p, 'm>(
     members: Vec<InheritedMember<'p, 'm>>,
     refinements: &Refinements,
 ) -> Vec<InheritedMember<'p, 'm>> {
-    let mut listed: Vec<InheritedMember<'p, 'm>> = Vec::with_capacity(members.len());
+    let mut listed: Vec<(InheritedMember<'p, 'm>, Option<CellSignature<'m>>)> =
+        Vec::with_capacity(members.len());
     for member in members {
-        let alike = member.cell_signature().and_then(|signature| {
-            listed.iter().position(|other| {
-                other.from != member.from && other.cell_signature() == Some(signature)
+        let signature = member.cell_signature();
+        let alike = signature.and_then(|signature| {
+            listed.iter().position(|(other, other_signature)| {
+                other.from != member.from && *other_signature == Some(signature)
             })
         });
         match alike {
             Some(place) => {
-                if member.stands_for(&listed[place], refinements) {
-                    listed[place] = member;
+                let (alike_member, _) = &mut listed[place];
+                if member.stands_for(alike_member, refinements) {
+                    *alike_member = member;
                 }
             }
-            None => listed.push(member),
+            None => listed.push((member, signature)),
         }
     }
-    listed
+    listed.into_iter().map(|(member, _)| member).collect()
 }
 
 /// What two traits' declarations must share to be one member: their form,
