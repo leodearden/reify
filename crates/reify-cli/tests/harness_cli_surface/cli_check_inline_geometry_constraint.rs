@@ -100,3 +100,47 @@ fn check_decides_a_guarded_group_constraint_over_an_inline_geometry_query() {
     );
     assert!(!big.status.success(), "a violated check must exit non-zero");
 }
+
+/// Task 10037: a constraint-def instantiation whose def predicate queries an
+/// inline geometry ctor is decided like a top-level constraint.
+#[test]
+fn check_decides_a_constraint_def_instantiation_over_an_inline_geometry_query() {
+    if !reify_kernel_occt::OCCT_AVAILABLE {
+        eprintln!("skipping: OCCT unavailable, so no volume() can be realized");
+        return;
+    }
+
+    let ok = check_module(
+        "geoc1",
+        "constraint def MinVol {\n    param w : Length\n    \
+         volume(box(w, w, w)) > 1mm^3\n}\n\n\
+         structure def DefOk {\n    param w : Length = 10mm\n    \
+         constraint MinVol(w: w)\n}",
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok.stdout);
+    let ok_stderr = String::from_utf8_lossy(&ok.stderr);
+    assert!(
+        ok_stdout.contains("OK MinVol#0[0]") && !ok_stdout.contains("INDETERMINATE"),
+        "expected `OK MinVol#0[0]`;\nstdout:\n{ok_stdout}\nstderr:\n{ok_stderr}"
+    );
+    assert!(
+        ok.status.success(),
+        "a satisfied check must exit 0: {:?}",
+        ok.status
+    );
+
+    let big = check_module(
+        "geoc2",
+        "constraint def MinVol {\n    param w : Length\n    \
+         volume(box(w, w, w)) > 1m^3\n}\n\n\
+         structure def DefBig {\n    param w : Length = 10mm\n    \
+         constraint MinVol(w: w)\n}",
+    );
+    let big_stdout = String::from_utf8_lossy(&big.stdout);
+    let big_stderr = String::from_utf8_lossy(&big.stderr);
+    assert!(
+        big_stdout.contains("VIOLATED MinVol#0[0]"),
+        "expected `VIOLATED MinVol#0[0]`;\nstdout:\n{big_stdout}\nstderr:\n{big_stderr}"
+    );
+    assert!(!big.status.success(), "a violated check must exit non-zero");
+}

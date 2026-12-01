@@ -659,3 +659,163 @@ fn known_gap_guarded_group_does_not_gate_its_hoisted_realization() {
         "the guarded group holds the constraint, reading the hoisted let"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Constraint-def instantiations (task 10037)
+//
+// The inline ctor lives in the def body, so it hoists per instantiation: each
+// `constraint MinVol(w: <arg>)` mints its own `__geoq_<N>` from the predicate
+// instantiated with its own arguments.
+// ---------------------------------------------------------------------------
+
+/// The `ValueCellId` a `<query>(<ValueRef>) <op> ..` predicate reads, if any.
+fn query_value_ref(expr: &reify_ir::CompiledExpr) -> Option<&ValueCellId> {
+    let CompiledExprKind::BinOp { left, .. } = &expr.kind else {
+        return None;
+    };
+    let CompiledExprKind::FunctionCall { args, .. } = &left.kind else {
+        return None;
+    };
+    match args.as_slice() {
+        [arg] => match &arg.kind {
+            CompiledExprKind::ValueRef(id) => Some(id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Two instantiations of one def each hoist their own box into their own
+/// query-only realization; labels and `arg_bindings` are unchanged.
+#[test]
+fn constraint_def_instantiation_inline_query_arg_hoists_per_instantiation() {
+    let compiled = compile_clean(
+        r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def Two {
+    param a : Length = 10mm
+    param b : Length = 20mm
+    constraint MinVol(w: a)
+    constraint MinVol(w: b)
+}"#,
+    );
+    let template = compiled
+        .templates
+        .iter()
+        .find(|t| t.name == "Two")
+        .expect("template Two");
+    assert_eq!(
+        realization_names(template),
+        [(Some("__geoq_0"), true), (Some("__geoq_1"), true)],
+        "expected one query-only realization per instantiation"
+    );
+    for realization in &template.realizations {
+        assert!(
+            realization.operations.iter().any(|op| matches!(
+                op,
+                CompiledGeometryOp::Primitive {
+                    kind: PrimitiveKind::Box,
+                    ..
+                }
+            )),
+            "expected a Primitive(Box) op, got {:?}",
+            realization.operations
+        );
+    }
+
+    let labels: Vec<Option<&str>> = template
+        .constraints
+        .iter()
+        .map(|c| c.label.as_deref())
+        .collect();
+    assert_eq!(labels, [Some("MinVol#0[0]"), Some("MinVol#1[0]")]);
+    let reads: Vec<Option<&ValueCellId>> = template
+        .constraints
+        .iter()
+        .map(|c| query_value_ref(&c.expr).filter(|_| is_volume_of_value_ref(&c.expr)))
+        .collect();
+    assert!(
+        reads.iter().all(Option::is_some),
+        "each instantiated predicate reads `volume(<ValueRef>)`: {:?}",
+        template.constraints
+    );
+    assert_ne!(
+        reads[0], reads[1],
+        "each instantiation reads its own synthetic cell"
+    );
+    for constraint in &template.constraints {
+        let bound: Vec<&str> = constraint
+            .arg_bindings
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(bound, ["w"], "arg_bindings still record `w`");
+    }
+}
+
+/// KNOWN-GAP characterization pin, sibling to the guarded-group pin: a
+/// where-guarded instantiation lands in a guarded group, while the
+/// `__geoq_0` its instantiated predicate hoists is a top-level, unguarded
+/// realization.
+///
+/// Known gap until #8450 lands guard-gated realization and carries the
+/// instantiation's guard onto `__geoq_0`, inverting this pin.
+#[test]
+fn known_gap_where_guarded_constraint_def_instantiation_does_not_gate_its_hoisted_realization() {
+    let compiled = compile_clean(
+        r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def GuardedInst {
+    param a : Length = 10mm
+    constraint MinVol(w: a) where a > 0mm
+}"#,
+    );
+    let template = compiled
+        .templates
+        .iter()
+        .find(|t| t.name == "GuardedInst")
+        .expect("template GuardedInst");
+    assert_eq!(
+        realization_names(template),
+        [(Some("__geoq_0"), true)],
+        "known gap: the hoisted realization is currently top-level, unguarded"
+    );
+    assert!(
+        template.constraints.is_empty(),
+        "the guarded instantiation must not be unconditional: {:?}",
+        template.constraints
+    );
+    let guarded: Vec<bool> = template
+        .guarded_groups
+        .iter()
+        .flat_map(|g| &g.constraints)
+        .map(|c| is_volume_of_value_ref(&c.expr))
+        .collect();
+    assert_eq!(
+        guarded,
+        [true],
+        "the guarded group holds the instantiation, reading the hoisted let"
+    );
+}
+
+/// Binder opacity holds inside a def body: a quantifier-scoped query in the
+/// instantiated predicate is not hoisted (its `s` would be unbound at member
+/// scope).
+#[test]
+fn constraint_def_binder_scoped_query_is_not_hoisted() {
+    let source = r#"constraint def AllVol {
+    param sizes : List<Length>
+    forall s in sizes: volume(box(s, s, s)) > s * s * s * 0.5
+}
+
+structure def DefQ {
+    constraint AllVol(sizes: [1mm, 2mm])
+}"#;
+    assert_hoist_scope("def-body quantifier-scoped query", source, 0);
+}
