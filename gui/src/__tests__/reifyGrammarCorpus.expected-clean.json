@@ -17,6 +17,7 @@
   "examples/best_practices/bolt_circle.ri",
   "examples/best_practices/clearance_oracle.ri",
   "examples/best_practices/dimensioned_arguments.ri",
+  "examples/best_practices/directions.ri",
   "examples/best_practices/discrete_choice.ri",
   "examples/best_practices/hollow_primitives.ri",
   "examples/best_practices/negation.ri",

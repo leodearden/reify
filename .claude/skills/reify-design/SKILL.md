@@ -103,6 +103,11 @@ One line per idiom. Worked, compile-gated exemplars live in `examples/best_pract
   length-semantic argument carries one (`box(20mm, 20mm, 10mm)`, never `box(20, 20, 10)`;
   bare `0` is not exempt), while axis components, `scale` factors and counts stay bare.
   → `dimensioned_arguments.ri`
+- **Directions — a joint axis, a face normal, which way to point a load**: write a
+  `Direction` as `dir(x, y, z)` (unit, dimensionless, signed), or project one (`axis.dir`,
+  `plane.normal`); `-d`, `5mm * d`, `dot`, `cross` need no conversion, and `vector(d)` is the
+  one explicit way back to `Vector3<Dimensionless>`. A `vec3(…)` at a direction slot is a
+  check error. → `directions.ri`
 
 A green `reify check` is weaker than it looks, and the failure mode is the EXIT CODE
 rather than silence: for several classes of geometry error `check` prints `error:` lines on
