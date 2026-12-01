@@ -110,9 +110,8 @@ pub(crate) struct Waiting<'a> {
     pub paths: &'a PathTable,
 }
 
-/// Files `entry` as the final answer at `key`, which no request wants and
-/// nothing awaits from then on; each node of `waiting` that waited on it
-/// stops waiting.
+/// Files `entry` as the final answer at `key`, and releases what waited on
+/// it, as `released` does.
 pub(crate) fn answered(
     key: NodeKey,
     entry: Entry,
@@ -122,6 +121,18 @@ pub(crate) fn answered(
     waiting: Waiting<'_>,
 ) -> Answered {
     indexes.file(key.state, key.path, entry, waiting.paths);
+    released(key, waits, requests, waiting)
+}
+
+/// Who the final answer now counting as answered at `key` concerns: no
+/// request wants it and nothing awaits it from then on; each node of
+/// `waiting` that waited on it stops waiting.
+pub(crate) fn released(
+    key: NodeKey,
+    waits: &mut Waits,
+    requests: &mut Requests,
+    waiting: Waiting<'_>,
+) -> Answered {
     let (mut resolve, mut follow, mut resume) = (Vec::new(), Vec::new(), Vec::new());
     for waiter in waits.release(key) {
         if waiting.resolving.remove(&waiter) {

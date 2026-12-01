@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use imbl::OrdMap;
+use imbl::{OrdMap, OrdSet};
 
 use crate::content::Content;
 use crate::declaration::Declaration;
@@ -114,6 +114,18 @@ impl Entry {
         }
     }
 
+    /// Whether a new snapshot may inherit it (contract 4.4, PRD 12.2):
+    /// not if its run declared children, if its path is at or under a
+    /// child a running body declared, or if it opened a view; nor if it
+    /// read nothing, being a fact about paths found on the waits, a ring's
+    /// "cycle", which nothing confirms.
+    pub fn is_inheritable(&self) -> bool {
+        !self.reads.is_empty()
+            && !self.opened_view
+            && !self.under_declared_child
+            && self.children_declared.len() == 0
+    }
+
     /// The answer of the node declared `declaration` at a path its view
     /// supposes: the supposed outcome, which depended on the substitution
     /// that supposes it, at that substitution's level.
@@ -159,22 +171,24 @@ struct Opened {
 /// What a snapshot's live requests keep (contract 4.4): the entries they
 /// demand and everything those entries read. It is kept count by count, as
 /// answers are filed and demands come and go, and never worked out by
-/// walking from the demand.
-#[derive(Default)]
+/// walking from the demand. A new snapshot shares all of it in structure.
+#[derive(Default, Clone)]
 struct Kept {
     /// How many keep each path: the live demands on it, and the kept
     /// entries whose reads name it, or its declaration.
-    keepers: BTreeMap<PathId, usize>,
-    /// The kept entries, which a new snapshot shares in structure.
+    keepers: OrdMap<PathId, usize>,
+    /// The kept entries.
     entries: OrdMap<PathId, Entry>,
     /// Which kept entries read each place.
-    readers: BTreeMap<Read, BTreeSet<PathId>>,
+    readers: OrdMap<Read, OrdSet<PathId>>,
+    /// The kept entries a new snapshot does not inherit.
+    left_out: OrdSet<PathId>,
 }
 
 /// The place each read of `entry`, the answer at `path`, names: its own
 /// declaration is a read of its parent's answer, or of a root's snapshot
 /// input.
-fn read_keys<'a>(
+pub(crate) fn read_keys<'a>(
     path: PathId,
     entry: &'a Entry,
     paths: &'a PathTable,
@@ -217,6 +231,12 @@ pub(crate) struct Index {
     opened: Option<Opened>,
     /// What a snapshot's live requests keep; nothing in a view's.
     kept: Kept,
+    /// While a new snapshot's inherited entries are being confirmed
+    /// (contract 4.4), or after that was abandoned: the paths whose entries
+    /// count as answered, each confirmed, answered again or answered
+    /// afresh. Until then a read of an inherited entry waits. None once
+    /// every entry counts.
+    settled: Option<BTreeSet<PathId>>,
 }
 
 impl Index {
@@ -229,8 +249,27 @@ impl Index {
         &self.limits
     }
 
+    /// The answer filed at `path`, unless it is an inherited entry not yet
+    /// confirmed.
     pub fn entry(&self, path: PathId) -> Option<&Entry> {
-        self.entries.get(&path)
+        self.entries.get(&path).filter(|_| self.is_settled(path))
+    }
+
+    /// The entry inherited at `path` that is not confirmed yet, if any.
+    pub fn unconfirmed(&self, path: PathId) -> Option<&Entry> {
+        self.entries.get(&path).filter(|_| !self.is_settled(path))
+    }
+
+    fn is_settled(&self, path: PathId) -> bool {
+        self.settled
+            .as_ref()
+            .is_none_or(|settled| settled.contains(&path))
+    }
+
+    /// Whether some of its entries are inherited and not yet confirmed, or
+    /// were when their confirmation was abandoned.
+    pub fn is_confirming(&self) -> bool {
+        self.settled.is_some()
     }
 
     /// The state's own level.
@@ -260,7 +299,7 @@ impl Index {
     /// The declaration of the node at `path`, known where its run declared
     /// a child or its answer is filed with one.
     pub fn declaration(&self, path: PathId) -> Option<&Declaration> {
-        let filed = || self.entries.get(&path)?.declaration.as_ref();
+        let filed = || self.entry(path)?.declaration.as_ref();
         self.declarers
             .get(&path)
             .or_else(filed)
@@ -272,9 +311,9 @@ impl Index {
         self.kept.readers.get(read).into_iter().flatten().copied()
     }
 
-    /// Whether the entry at `path` is kept.
-    pub fn is_kept(&self, path: PathId) -> bool {
-        self.kept.entries.contains_key(&path)
+    /// The kept entries a new snapshot does not inherit, by path.
+    pub fn left_out(&self) -> Vec<PathId> {
+        self.kept.left_out.iter().copied().collect()
     }
 
     /// Adds a keeper to `path`, keeping its entry, and what that read, if it
@@ -311,13 +350,38 @@ impl Index {
                 continue;
             }
             self.kept.keepers.remove(&path);
-            if let Some(entry) = self.kept.entries.remove(&path) {
-                for read in read_keys(path, &entry, paths).collect::<Vec<_>>() {
-                    self.forget_reader(&read, path);
-                    released.extend(kept_path(&read));
-                }
-            }
+            released.extend(self.unkeep(path, paths));
         }
+    }
+
+    /// Lets the entry at `path` go from the kept entries, forgetting it as
+    /// a reader, and gives the paths its reads kept, each to lose a keeper.
+    /// An inherited entry not yet confirmed leaves the index with it, since
+    /// it was never given as an answer.
+    fn unkeep(&mut self, path: PathId, paths: &PathTable) -> Vec<PathId> {
+        if !self.is_settled(path) {
+            self.entries.remove(&path);
+        }
+        let Some(entry) = self.kept.entries.remove(&path) else {
+            return Vec::new();
+        };
+        self.kept.left_out.remove(&path);
+        let mut released = Vec::new();
+        for read in read_keys(path, &entry, paths).collect::<Vec<_>>() {
+            self.forget_reader(&read, path);
+            released.extend(kept_path(&read));
+        }
+        released
+    }
+
+    /// Removes the inherited entry at `path`, not yet confirmed and never
+    /// to be: left out of what a new snapshot inherits, or passed over. The
+    /// paths its reads kept lose a keeper each.
+    fn remove_unconfirmed(&mut self, path: PathId, paths: &PathTable) {
+        for released in self.unkeep(path, paths) {
+            self.remove_keeper(released, paths);
+        }
+        self.entries.remove(&path);
     }
 
     /// Keeps the entry filed at `path`, if any, and links it as a reader of
@@ -327,6 +391,9 @@ impl Index {
             return;
         };
         self.kept.entries.insert(path, entry.clone());
+        if !entry.is_inheritable() {
+            self.kept.left_out.insert(path);
+        }
         for read in read_keys(path, entry, paths) {
             newly.extend(kept_path(&read));
             self.kept.readers.entry(read).or_default().insert(path);
@@ -343,11 +410,14 @@ impl Index {
     }
 
     /// Files `entry` at `path`, in place of what was filed there, if
-    /// anything. A path that is kept keeps the new entry: what it reads is
-    /// kept before what the old one read is let go, so that what both read
-    /// stays kept throughout.
+    /// anything; it counts as answered from then on. A path that is kept
+    /// keeps the new entry: what it reads is kept before what the kept one
+    /// read is let go, so that what both read stays kept throughout.
     fn file(&mut self, path: PathId, entry: Entry, paths: &PathTable) {
-        let old = self.entries.insert(path, entry);
+        if let Some(settled) = &mut self.settled {
+            settled.insert(path);
+        }
+        self.entries.insert(path, entry);
         if self.opened.is_some() || !self.kept.keepers.contains_key(&path) {
             return;
         }
@@ -356,7 +426,12 @@ impl Index {
             .get(&path)
             .expect("an entry just filed is there");
         let new_reads: Vec<_> = read_keys(path, entry, paths).collect();
-        self.kept.entries.insert(path, entry.clone());
+        let old = self.kept.entries.insert(path, entry.clone());
+        if entry.is_inheritable() {
+            self.kept.left_out.remove(&path);
+        } else {
+            self.kept.left_out.insert(path);
+        }
         for read in &new_reads {
             self.kept
                 .readers
@@ -407,7 +482,32 @@ impl Indexes {
                 declarers: OrdMap::new(),
                 opened: None,
                 kept: Kept::default(),
+                settled: None,
             });
+    }
+
+    /// Opens the index of `snapshot`, edited from the snapshot `from`, with
+    /// what is kept in the index of `from` (contract 4.4): its kept entries,
+    /// shared in structure, each to count as answered only once it is
+    /// confirmed, and what keeps them.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `from` was never opened or has been dropped, or if a
+    /// limit setting of `snapshot` is not a u64.
+    pub fn inherit(&mut self, snapshot: &Snapshot, from: SnapshotId) {
+        let source = self.of(StateId::of(from));
+        let index = Index {
+            inputs: snapshot.inputs().clone(),
+            limits: Limits::of(snapshot.inputs()),
+            level: Dependence::NONE,
+            entries: source.kept.entries.clone(),
+            declarers: OrdMap::new(),
+            opened: None,
+            kept: source.kept.clone(),
+            settled: Some(BTreeSet::new()),
+        };
+        self.by_state.insert(StateId::of(snapshot.id()), index);
     }
 
     /// Opens an empty index for a new view in `parent`, which the run of
@@ -446,6 +546,7 @@ impl Indexes {
                 supposed,
             }),
             kept: Kept::default(),
+            settled: None,
         };
         self.views += 1;
         let state = StateId {
@@ -534,6 +635,54 @@ impl Indexes {
     /// If the index of `key`'s state was never opened or has been dropped.
     pub fn release_demand(&mut self, key: NodeKey, paths: &PathTable) {
         self.of_mut(key.state).remove_keeper(key.path, paths);
+    }
+
+    /// Takes a keeper from the path at `key`; with what only it kept, an
+    /// inherited entry not yet confirmed leaves the index.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `key`'s state was never opened or has been dropped.
+    pub fn release(&mut self, key: NodeKey, paths: &PathTable) {
+        self.of_mut(key.state).remove_keeper(key.path, paths);
+    }
+
+    /// Makes the inherited entry at `key`, whose reads were all found as
+    /// they were, count as answered: `entry`, as it was inherited. One that
+    /// left the index meanwhile is filed again.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `key`'s state was never opened or has been dropped.
+    pub fn confirm(&mut self, key: NodeKey, entry: Entry, paths: &PathTable) {
+        let index = self.of_mut(key.state);
+        match &mut index.settled {
+            Some(settled) if index.entries.contains_key(&key.path) => {
+                settled.insert(key.path);
+            }
+            _ => self.file(key.state, key.path, entry, paths),
+        }
+    }
+
+    /// Removes the inherited entry at `key`, never confirmed: one left out
+    /// of what a new snapshot inherits, or passed over.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `key`'s state was never opened or has been dropped.
+    pub fn remove_unconfirmed(&mut self, key: NodeKey, paths: &PathTable) {
+        self.of_mut(key.state).remove_unconfirmed(key.path, paths);
+    }
+
+    /// Makes every entry of the index of `state` count as answered: each
+    /// inherited entry not removed is confirmed, its reads being as they
+    /// were.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `state` was never opened or has been dropped.
+    pub fn end_confirming(&mut self, state: StateId) {
+        self.of_mut(state).settled = None;
     }
 
     fn of_mut(&mut self, state: StateId) -> &mut Index {

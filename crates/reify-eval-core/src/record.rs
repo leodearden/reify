@@ -103,10 +103,12 @@ impl Answers {
             Content::of_declaration(declaration)
         };
         self.items().flat_map(move |item| {
-            let through = item
-                .through
-                .iter()
-                .map(move |declarer| (Place::Read(Read::Declaration(*declarer)), declaration(*declarer)));
+            let through = item.through.iter().map(move |declarer| {
+                (
+                    Place::Read(Read::Declaration(*declarer)),
+                    declaration(*declarer),
+                )
+            });
             let named = item
                 .read
                 .map(|read| (Place::Read(read.clone()), item.content));

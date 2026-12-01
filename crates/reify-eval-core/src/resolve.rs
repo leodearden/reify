@@ -7,6 +7,7 @@ use crate::index::{Entry, Index};
 use crate::input::{Input, InputKey};
 use crate::kinds::Kinds;
 use crate::outcome::Outcome;
+use crate::path::Root;
 use crate::path_table::{PathId, PathTable};
 use crate::reference::Ref;
 use crate::step::Step;
@@ -94,6 +95,15 @@ pub(crate) fn declaration_of(step: &Step, entry: &Entry, kinds: &Kinds) -> Outco
         }
         (Outcome::Absent, _) => Outcome::Absent,
     }
+}
+
+/// What the root `root` is declared as: its snapshot input in `index`,
+/// read with the typed read a body uses (decision D11), absent if there is
+/// none.
+pub(crate) fn root_declaration(root: &Root, index: &Index) -> Outcome<Declaration> {
+    let input = index.input(&InputKey::Root(root.clone()));
+    let declared = input.map_or(Outcome::Absent, Input::outcome);
+    declared.downcast::<Declaration>()
 }
 
 /// The content of what a node was declared as, read as its own

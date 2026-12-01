@@ -491,14 +491,15 @@ fn own_arguments(parts: usize) -> (Vec<(InputKey, Input)>, Vec<String>) {
 }
 
 /// The work for S2 when one part's own argument, a_0, is edited with
-/// every part kept.
+/// every part kept. Its new value is one no part's argument has, so that
+/// no other part's result is found in the store for it at any N.
 fn one_argument_edited(parts: usize) -> Work {
     let mut core = toy::with_scope().build();
     let (inputs, names) = own_arguments(parts);
     let paths = members_of_r(&names);
-    let changed = vec![toy::named("a0", 1000_i64)];
+    let changed = vec![toy::named("a0", -1000_i64)];
     let (work, told, _) = edit_once(&mut core, inputs, &paths, changed, &paths);
-    assert_eq!(told[0], 1000);
+    assert_eq!(told[0], -1000);
     assert_eq!(told[parts - 1], i64_of(parts - 1));
     work
 }
