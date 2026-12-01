@@ -446,31 +446,28 @@ mod tests {
         }
     }
 
-    /// The gate's seeds of `shard`, one of four of like cost: the seeds
-    /// congruent to it modulo four. Each shard is checked by a test of its
-    /// own, so the four run side by side.
-    fn gate_seeds_of_shard(shard: u64) -> impl Iterator<Item = u64> {
-        GATE_SEEDS.filter(move |seed| seed % 4 == shard)
+    /// One test per listed shard of the gate's seeds, so the shards run
+    /// side by side: shard i holds the seeds congruent to i modulo the
+    /// number of shards listed.
+    macro_rules! gate_shards {
+        ($($shard:literal => $test:ident),+ $(,)?) => {
+            const SHARDS: u64 = [$($shard),+].len() as u64;
+            $(
+                #[test]
+                fn $test() {
+                    every_candidate_is_smaller_and_well_formed(
+                        GATE_SEEDS.filter(|seed| seed % SHARDS == $shard),
+                    );
+                }
+            )+
+        };
     }
 
-    #[test]
-    fn every_candidate_of_gate_shard_0_is_smaller_and_well_formed() {
-        every_candidate_is_smaller_and_well_formed(gate_seeds_of_shard(0));
-    }
-
-    #[test]
-    fn every_candidate_of_gate_shard_1_is_smaller_and_well_formed() {
-        every_candidate_is_smaller_and_well_formed(gate_seeds_of_shard(1));
-    }
-
-    #[test]
-    fn every_candidate_of_gate_shard_2_is_smaller_and_well_formed() {
-        every_candidate_is_smaller_and_well_formed(gate_seeds_of_shard(2));
-    }
-
-    #[test]
-    fn every_candidate_of_gate_shard_3_is_smaller_and_well_formed() {
-        every_candidate_is_smaller_and_well_formed(gate_seeds_of_shard(3));
+    gate_shards! {
+        0 => every_candidate_of_gate_shard_0_is_smaller_and_well_formed,
+        1 => every_candidate_of_gate_shard_1_is_smaller_and_well_formed,
+        2 => every_candidate_of_gate_shard_2_is_smaller_and_well_formed,
+        3 => every_candidate_of_gate_shard_3_is_smaller_and_well_formed,
     }
 
     /// Every candidate the gate case of each of `seeds` shrinks to is
