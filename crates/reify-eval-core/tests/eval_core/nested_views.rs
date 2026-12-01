@@ -554,9 +554,12 @@ fn mutual(reads: Reads, b_other: Binding) -> Vec<(InputKey, Input)> {
 fn mutually_dependent_solves_fail_as_one_cycle_whatever_the_demand_order() {
     let (a_u, b_u) = (named(&["a", "u"]), named(&["b", "u"]));
     let (a_s, b_s) = (named(&["a", "s"]), named(&["b", "s"]));
-    for (reads, kind) in [
-        (Reads::First, GivenFirst::ID),
-        (Reads::ThroughView, Solve::ID),
+    let blocked_by_its_solve = Got::Failed(Failure::BlockedBy {
+        at: Ref::binding("solve"),
+    });
+    for (reads, kind, unknown) in [
+        (Reads::First, GivenFirst::ID, cycle()),
+        (Reads::ThroughView, Solve::ID, blocked_by_its_solve),
     ] {
         let inputs = mutual(reads, sib(&["a", "u"]));
         let all = [&a_u, &b_u, &a_s, &b_s];
@@ -581,12 +584,11 @@ fn mutually_dependent_solves_fail_as_one_cycle_whatever_the_demand_order() {
         assert_eq!(a_then_b, b_then_a, "{reads:?}: the same whatever the order");
         assert_eq!(a_then_b, together, "{reads:?}: the same asked together");
         assert_eq!(&a_then_b[2..], [cycle(), cycle()], "{reads:?}: both solves");
-        for unknown in &a_then_b[..2] {
-            assert!(
-                matches!(unknown, Got::Failed(_)),
-                "{reads:?}: an unknown answers a failure, never a value: {unknown:?}"
-            );
-        }
+        assert_eq!(
+            &a_then_b[..2],
+            [unknown.clone(), unknown],
+            "{reads:?}: an unknown on the ring answers cycle, one off it is blocked by its solve"
+        );
         for core in [&first, &second, &third] {
             assert_eq!(
                 stored(core, kind),
