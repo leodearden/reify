@@ -131,7 +131,8 @@ impl WrittenModule {
 
 /// The units the written member `decl` stands for, as its lowering `member`
 /// names them: its guard's condition, its own expression, its arguments and
-/// their guards' conditions, then the units of the members its branches hold.
+/// their guards' conditions, then the units of the members its branches hold,
+/// then those of the members a sub's braces hold.
 fn member_units<'w>(decl: &'w MemberDecl, member: &Member) -> Vec<(UnitId, &'w Expr)> {
     let guard = guard_condition(decl).zip(member.guard.and_then(|guard| guard.unit));
     let own = own_expression(decl).zip(member.unit);
@@ -152,13 +153,32 @@ fn member_units<'w>(decl: &'w MemberDecl, member: &Member) -> Vec<(UnitId, &'w E
                 .zip(table)
                 .flat_map(|(decl, member)| member_units(decl, member))
         });
+    let braces = braces_members(decl)
+        .into_iter()
+        .zip(&member.braces)
+        .flat_map(|(decls, table)| {
+            decls
+                .iter()
+                .zip(table)
+                .flat_map(|(decl, member)| member_units(decl, member))
+        });
     guard
         .into_iter()
         .chain(own)
         .chain(arguments)
         .map(|(expr, id)| (id, expr))
         .chain(branches)
+        .chain(braces)
         .collect()
+}
+
+/// The members a sub's braces hold besides its assignments; `None` for a
+/// sub with no braces and every other form.
+pub fn braces_members(decl: &MemberDecl) -> Option<&[MemberDecl]> {
+    match decl {
+        MemberDecl::Sub(sub) => sub.body.as_deref(),
+        _ => None,
+    }
 }
 
 /// The condition of the guard the member `decl` writes: its trailing

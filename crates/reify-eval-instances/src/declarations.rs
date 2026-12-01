@@ -4,19 +4,21 @@
 //! nothing parses one back.
 //!
 //! An instance, a root or a sub, holds its definition as a constant; a sub
-//! also holds the arguments its declarer wrote, and binds that declarer as
-//! its writer. A cell binds its unit and the instance its unit's names are
+//! also holds the arguments its declarer wrote, and the members it wrote in
+//! the sub's braces where it wrote braces, and binds that declarer as its
+//! writer. A cell binds its unit and the instance its unit's names are
 //! read through, or, with no unit, the root marker passed from its
 //! instance. A cell given a braces argument under a guard binds that
 //! guard's `k` and the units on either side of it in place of a unit. A
 //! constraint binds its unit and its own instance, as a cell of its own
-//! unit does. The verdict on an instance's arguments binds that
-//! instance and the parameters given an argument; the summary binds it and
-//! the steps it reads, which the instance hands it, so neither reads the
-//! instance's own result. Every member an instance declares, a guard cell
-//! included, is declared under the guards it is written under
-//! ([`under_guards`]): it binds its declarer and their `k`, outermost
-//! first, and reads them before anything else.
+//! unit does; one written in a sub's braces also binds the writer passed
+//! on, as a braces cell does. The verdict on an instance's arguments binds
+//! that instance and the parameters given an argument; the summary binds it
+//! and the steps it reads, which the instance hands it, so neither reads
+//! the instance's own result. Every member an instance declares, a guard
+//! cell included, is declared under the guards it is written under
+//! ([`under_guards`]): it binds its declarer and their guard cells' steps,
+//! outermost first, and reads them before anything else.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref, Step};
@@ -26,6 +28,7 @@ use crate::failure::InstanceFailure;
 use crate::kind_ids;
 use crate::step_map;
 use crate::written_arguments::WrittenArguments;
+use crate::written_braces::WrittenBraces;
 
 /// A definition's member table.
 pub(crate) const TABLE: &str = "table";
@@ -59,13 +62,16 @@ pub(crate) const ARGUMENT_GUARD: &str = "argument_guard";
 pub(crate) const DEFINITION: &str = "definition";
 /// The arguments a sub's declarer wrote.
 pub(crate) const ARGUMENTS: &str = "arguments";
+/// The members a sub's declarer wrote in its braces; bound only on a sub
+/// written with braces.
+pub(crate) const BRACES: &str = "braces";
 /// The parameters an instance's declarer wrote an argument for.
 pub(crate) const GIVEN: &str = "given";
 /// What a summary reads.
 pub(crate) const READS: &str = "reads";
 /// The instance that declares a guarded member, whose guard cells it reads.
 pub(crate) const DECLARER: &str = "declarer";
-/// The `k` of each guard a member is under, outermost first.
+/// The step of each guard cell a member is under, outermost first.
 pub(crate) const GUARDS: &str = "guards";
 
 pub(crate) fn member_kinds_key() -> InputKey {
@@ -167,9 +173,26 @@ pub(crate) fn cell(source: &CellSource) -> Declaration {
     }
 }
 
-/// A constraint of the instance that declares it, evaluating `unit`.
-pub(crate) fn constraint(unit: &InputKey) -> Declaration {
-    own_unit(Declaration::new(kind_ids::CONSTRAINT), unit)
+/// Where a constraint's verdict comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ConstraintSource {
+    /// The unit at `unit`, its names read at the constraint's own instance.
+    Own { unit: InputKey },
+    /// A constraint written in a sub's braces: the writer's unit at `unit`,
+    /// a bare name read at the constraint's own instance and `self` at the
+    /// writer.
+    Braces { unit: InputKey },
+}
+
+/// A constraint of the instance that declares it, as `source` says.
+pub(crate) fn constraint(source: &ConstraintSource) -> Declaration {
+    let declaration = Declaration::new(kind_ids::CONSTRAINT);
+    match source {
+        ConstraintSource::Own { unit } => own_unit(declaration, unit),
+        ConstraintSource::Braces { unit } => {
+            own_unit(declaration, unit).bind(WRITER, Binding::Passed(Ref::binding(WRITER)))
+        }
+    }
 }
 
 /// `declaration` evaluating `unit`, its names read at its declarer.
@@ -222,18 +245,20 @@ pub(crate) fn summary(reads: &SummaryReads) -> Declaration {
         )
 }
 
-/// What a sub instantiates: its definition, and the arguments its declarer
-/// wrote.
+/// What a sub instantiates: its definition, the arguments its declarer
+/// wrote, and the members it wrote in the sub's braces, if it wrote braces.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Instantiation {
     pub(crate) definition: DefinitionName,
     pub(crate) arguments: WrittenArguments,
+    pub(crate) braces: Option<WrittenBraces>,
 }
 
-/// `declaration` under the guards `guards`, outermost first, which its
-/// node reads before anything else ([`crate::guards::hold`]); unchanged
-/// under none. Every member an instance declares goes through here.
-pub(crate) fn under_guards(declaration: Declaration, guards: &[u64]) -> Declaration {
+/// `declaration` under the guard cells at `guards`, steps of its declarer,
+/// outermost first, which its node reads before anything else
+/// ([`crate::guards::hold`]); unchanged under none. Every member an
+/// instance declares goes through here.
+pub(crate) fn under_guards(declaration: Declaration, guards: &[Step]) -> Declaration {
     if guards.is_empty() {
         return declaration;
     }
@@ -265,7 +290,7 @@ pub(crate) fn unsupplied(failure: &InstanceFailure) -> Declaration {
 /// sub, declared by an instance that is a root or not. Under a root, `defs`
 /// and the table are places below the root; below one, they are passed on
 /// from the declarer, as is the table of member kinds. A sub's writer is
-/// its declarer.
+/// its declarer; its braces are bound only where it was written with them.
 pub(crate) fn member(kind: KindId, sub: Option<&Instantiation>, at_root: bool) -> Declaration {
     let defs = if at_root {
         Binding::Declarer(vec![step_map::defs()])
@@ -278,6 +303,7 @@ pub(crate) fn member(kind: KindId, sub: Option<&Instantiation>, at_root: bool) -
     let Some(Instantiation {
         definition,
         arguments,
+        braces,
     }) = sub
     else {
         return declaration;
@@ -287,12 +313,19 @@ pub(crate) fn member(kind: KindId, sub: Option<&Instantiation>, at_root: bool) -
     } else {
         Binding::Passed(Ref::binding(DEFS).step(step_map::definition(definition)))
     };
-    declaration
+    let declaration = declaration
         .bind(TABLE, table)
         .bind(DEFINITION, definition_constant(definition))
         .bind(
             ARGUMENTS,
             Binding::Constant(Input::of(arguments.clone(), arguments.content())),
         )
-        .bind(WRITER, Binding::Declarer(Vec::new()))
+        .bind(WRITER, Binding::Declarer(Vec::new()));
+    match braces {
+        Some(braces) => declaration.bind(
+            BRACES,
+            Binding::Constant(Input::of(braces.clone(), braces.content())),
+        ),
+        None => declaration,
+    }
 }

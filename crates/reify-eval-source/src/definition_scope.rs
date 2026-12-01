@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use reify_compiler::{
-    CompilationScope, TopologyTemplate, TraitContracts, UnitRegistry, assoc_fn_keys,
+    CompilationScope, CompiledGuardedGroup, CompiledPort, GuardedDeclGroup, SubComponentDecl,
+    TopologyTemplate, TraitContracts, UnitRegistry, ValueCellDecl, assoc_fn_keys,
 };
 use reify_core::{DefinitionName, Type};
 
@@ -179,6 +180,68 @@ fn type_param_bounds(own: &TopologyTemplate) -> impl Iterator<Item = (String, Ve
     })
 }
 
+/// Whether `own` declares a member `name` that a bare name compiled in its
+/// scope binds to, present or not: one [`scope_over`] registers, so a check
+/// against it agrees with how such a name resolves.
+pub(crate) fn declares(own: &TopologyTemplate, name: &str) -> bool {
+    registered(own).any(|member| member.name() == name)
+}
+
+/// A member of a definition's template that [`scope_over`] registers: one a
+/// bare name compiled in its scope binds to, present or not.
+enum Registered<'t> {
+    /// A value cell, other than one the existing compile makes for itself.
+    Cell(&'t ValueCellDecl),
+    /// A cell of a guarded group, present as the group's guard says.
+    GuardedCell(&'t CompiledGuardedGroup, &'t ValueCellDecl),
+    Sub(&'t SubComponentDecl),
+    /// A realization, by its name.
+    Realization(&'t str),
+    Port(&'t CompiledPort),
+    MatchGroup(&'t GuardedDeclGroup),
+}
+
+impl Registered<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Cell(cell) | Self::GuardedCell(_, cell) => &cell.id.member,
+            Self::Sub(sub) => &sub.name,
+            Self::Realization(name) => name,
+            Self::Port(port) => &port.name,
+            Self::MatchGroup(group) => &group.name,
+        }
+    }
+}
+
+/// Each member of `own` that [`scope_over`] registers, in the order it
+/// registers them.
+fn registered(own: &TopologyTemplate) -> impl Iterator<Item = Registered<'_>> {
+    let cells = own
+        .value_cells
+        .iter()
+        .filter(|cell| !cell.id.member.starts_with("__"))
+        .map(Registered::Cell);
+    let guarded = own.guarded_groups.iter().flat_map(|group| {
+        group
+            .member_decls()
+            .map(move |cell| Registered::GuardedCell(group, cell))
+    });
+    let subs = own.sub_components.iter().map(Registered::Sub);
+    let realizations = own
+        .realizations
+        .iter()
+        .filter_map(|realization| realization.name.as_deref())
+        .map(Registered::Realization);
+    let ports = own.ports.iter().map(Registered::Port);
+    let groups = own.match_arm_groups.iter().map(Registered::MatchGroup);
+    cells
+        .chain(guarded)
+        .chain(subs)
+        .chain(realizations)
+        .chain(ports)
+        .chain(groups)
+}
+
 /// The scope the expressions of `own` compile in, over `registry` and
 /// `units`, before its trait contracts are applied.
 fn scope_over<'u>(
@@ -190,71 +253,74 @@ fn scope_over<'u>(
     scope.is_entity_scope = true;
     scope.set_template_registry(registry);
     scope.set_unit_registry(units);
-    for cell in own
-        .value_cells
-        .iter()
-        .filter(|c| !c.id.member.starts_with("__"))
-    {
-        scope.register(&cell.id.member, cell.cell_type.clone());
-    }
-    for group in &own.guarded_groups {
-        for cell in group.member_decls() {
-            scope.register_guarded(
+    for member in registered(own) {
+        match member {
+            Registered::Cell(cell) => scope.register(&cell.id.member, cell.cell_type.clone()),
+            Registered::GuardedCell(group, cell) => scope.register_guarded(
                 &cell.id.member,
                 cell.cell_type.clone(),
                 group.guard_value_cell.clone(),
-            );
+            ),
+            Registered::Sub(sub) => register_sub(&mut scope, sub, registry),
+            Registered::Realization(name) => {
+                scope.geometry_realization_names.insert(name.to_string());
+            }
+            Registered::Port(port) => {
+                scope.port_names.insert(port.name.clone());
+            }
+            Registered::MatchGroup(group) => {
+                let arms = group
+                    .arms
+                    .iter()
+                    .filter_map(|arm| match &arm.arm_type {
+                        Type::StructureRef(arm_def) => registry
+                            .get(arm_def)
+                            .map(|child| (arm_def.clone(), member_types(child))),
+                        _ => None,
+                    })
+                    .collect();
+                scope.register_match_arm_group(&group.name, group.clone());
+                scope
+                    .match_arm_group_arm_member_types
+                    .insert(group.name.clone(), arms);
+            }
         }
     }
-    for sub in &own.sub_components {
-        let element = sub.element_structure_name().to_string();
+    scope
+}
+
+/// Register the sub `sub` in `scope`: its element's name, whether it is a
+/// collection or keyed, and, for an element `registry` holds, its members,
+/// associated functions and traits.
+fn register_sub<'u>(
+    scope: &mut CompilationScope<'u>,
+    sub: &SubComponentDecl,
+    registry: &'u HashMap<String, &'u TopologyTemplate>,
+) {
+    let element = sub.element_structure_name().to_string();
+    scope
+        .sub_component_types
+        .insert(sub.name.clone(), element.clone());
+    if sub.is_collection {
+        scope.collection_sub_names.insert(sub.name.clone());
+    }
+    if !sub.keyed_members.is_empty() {
+        scope.keyed_sub_keys.insert(
+            sub.name.clone(),
+            sub.keyed_members.iter().map(|k| k.0.clone()).collect(),
+        );
+    }
+    if let Some(child) = registry.get(&element) {
         scope
-            .sub_component_types
-            .insert(sub.name.clone(), element.clone());
-        if sub.is_collection {
-            scope.collection_sub_names.insert(sub.name.clone());
-        }
-        if !sub.keyed_members.is_empty() {
-            scope.keyed_sub_keys.insert(
-                sub.name.clone(),
-                sub.keyed_members.iter().map(|k| k.0.clone()).collect(),
-            );
-        }
-        if let Some(child) = registry.get(&element) {
-            scope
-                .sub_member_types
-                .insert(sub.name.clone(), member_types(child));
-            scope
-                .sub_assoc_fn_keys
-                .insert(element.clone(), assoc_fn_keys(child));
-            scope
-                .sub_structure_traits
-                .insert(element, child.trait_bounds.clone());
-        }
-    }
-    scope
-        .geometry_realization_names
-        .extend(own.realizations.iter().filter_map(|r| r.name.clone()));
-    scope
-        .port_names
-        .extend(own.ports.iter().map(|p| p.name.clone()));
-    for group in &own.match_arm_groups {
-        let arms = group
-            .arms
-            .iter()
-            .filter_map(|arm| match &arm.arm_type {
-                Type::StructureRef(arm_def) => registry
-                    .get(arm_def)
-                    .map(|child| (arm_def.clone(), member_types(child))),
-                _ => None,
-            })
-            .collect();
-        scope.register_match_arm_group(&group.name, group.clone());
+            .sub_member_types
+            .insert(sub.name.clone(), member_types(child));
         scope
-            .match_arm_group_arm_member_types
-            .insert(group.name.clone(), arms);
+            .sub_assoc_fn_keys
+            .insert(element.clone(), assoc_fn_keys(child));
+        scope
+            .sub_structure_traits
+            .insert(element, child.trait_bounds.clone());
     }
-    scope
 }
 
 /// A child template's member types, as the compiler records a sub's members.

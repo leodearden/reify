@@ -1,4 +1,5 @@
 built = [
+    "braces",
     "compile-error",
     "constraint",
     "edits",
