@@ -366,6 +366,27 @@ Matrix<M: Nat, N: Nat, Q: Dimension>
 
 Separate type for general M x N rectangular arrays. `Tensor<2, N, Q>` implicitly converts to `Matrix<N, N, Q>` but NOT the reverse (an arbitrary square matrix is not necessarily a physics tensor with correct transformation properties).
 
+**Direction:**
+
+`Direction` is a finite, dimensionless, unit, signed 3-vector: a joint axis, a face normal, the way a load points. It is a type of its own, distinct from every `Vector3<Q>`, from `Orientation` and from the `Axis`, `Plane` and `Frame` datums. Unit length is an invariant of the value, enforced where a Direction is made, and it is a different property from being dimensionless.
+
+Construction:
+- `dir(x, y, z)` from three dimensionless components (`Int`, `Real` or a dimensionless `Scalar`), normalised;
+- `dir(v)` from a `Vector3<Dimensionless>`, normalised;
+- the projections `axis.dir`, `plane.normal` and `frame.x` / `.y` / `.z`.
+
+A zero or non-finite input to `dir` is an `E_DegenerateDirection` error, and a dimensioned component (`dir(1mm, 0, 0)`) is a `DimensionedArgRejected` error. `vector(d)` is the named conversion from a Direction to a `Vector3<Dimensionless>`. No acceptance site coerces in either direction: a `vec3(..)` where a Direction is expected is an error hinting `write dir(x, y, z)`.
+
+Operators:
+- `-d` is a `Direction`;
+- `s * d` is a `Vector3<Q>` for a `Scalar<Q>` `s` (`Vector3<Dimensionless>` for a bare number);
+- `dot(d1, d2)` is a `Real`, `cross(d1, d2)` a `Vector3<Dimensionless>` (not normalised), and `angle(d1, d2)` an `Angle`;
+- `d.x`, `d.y` and `d.z` are `Real`, and `normalize(d)` is the identity.
+
+Every other operation on a Direction, such as `d + x`, `d * d`, `magnitude(d)`, or `dot` with a vector operand, is an error whose message ends `write vector(d)`. `d == d` is an error too: a Direction is not an equatable kind.
+
+`Vector3<Dimensionless>` stays the type of a dimensionless vector that is not a direction, such as a mode shape or a Jacobian column. The contract is `docs/prds/v0_6/direction-typing.md` §5.
+
 **Orientation:**
 
 Opaque type representing rotation in N-dimensional space. Language does NOT commit to a representation. Construction from any common representation:
@@ -905,7 +926,7 @@ fn footprint(surface: Surface) -> Scalar<Area> { ... }
 fn footprint(solid: Solid) -> Scalar<Area> { ... }
 
 // Valid: same name, different arity
-fn align<G: Transformable>(geometry: G, axis: Vector3<Dimensionless>, angle: Angle) -> G { ... }
+fn align<G: Transformable>(geometry: G, axis: Direction, angle: Angle) -> G { ... }
 fn align<G: Transformable>(geometry: G, orientation: Orientation<3>) -> G { ... }
 ```
 
@@ -1644,14 +1665,14 @@ Standard library selectors:
 | `@edge(name_or_expr)` | A named or computed edge |
 | `@body(name_or_expr)` | A named or computed volume region |
 
-**Preferred selector form.** Use function-call predicate/role selectors (`faces_by_normal(body, +Z)`, `face(body, …)`, `created_by_feature(…)`) or the already-spec'd `@region(surface, predicate)` ad-hoc form (see the `@region` example in the code block above and the table row). A `let`-bound selector content-hashes its query tree (excluding ephemeral kernel handles) and is therefore re-eval-stable — this is the language's naming mechanism; no new string namespace is introduced. *(The `faces_by_normal(body, +Z)` two-arg form is the **P0 target surface** using direction-literal sugar; it is not yet shipping. The compiling form today is the three-arg `faces_by_normal(solid, vec3(0,0,1), 1deg)` — see the v0.1 compatibility note below.)*
+**Preferred selector form.** Use function-call predicate/role selectors (`faces_by_normal(body, +Z)`, `face(body, …)`, `created_by_feature(…)`) or the already-spec'd `@region(surface, predicate)` ad-hoc form (see the `@region` example in the code block above and the table row). A `let`-bound selector content-hashes its query tree (excluding ephemeral kernel handles) and is therefore re-eval-stable — this is the language's naming mechanism; no new string namespace is introduced. *(The `faces_by_normal(body, +Z)` two-arg form is the **P0 target surface** using direction-literal sugar; it is not yet shipping. The compiling form today is the three-arg `faces_by_normal(solid, dir(0, 0, 1), 1deg)` — see the v0.1 compatibility note below.)*
 
 > **`@face("string")` deprecated (D5).** The string-key form `@face("top")` (and analogously `@edge("name")`, `@body("name")`) is **deprecated** — it contradicts spec §1.3 #1 (Regularity) / #4 (keywords over symbols) and the first-class-identifier convention, and is currently non-functional on every kernel (the role dict resolves via `LeafQuery::Named`, whose resolver arm returns empty + `TopologyTagStale`). Replace with function-call selectors or `@region(surface, predicate)`.
 
-**Geometry selector stability.** Predicate selectors (`faces_by_normal(body, +Z)` *(P0 target; shipping form: `faces_by_normal(solid, vec3(0,0,1), tol)`)*, `face(body, …)`) resolve on any kernel that can answer the geometric predicate. Provenance/role selectors (`created_by_feature(…)`) resolve only where a construction-history attribute table exists; they are fail-closed on raw mesh, SDF, and voxel representations with no history.
+**Geometry selector stability.** Predicate selectors (`faces_by_normal(body, +Z)` *(P0 target; shipping form: `faces_by_normal(solid, dir(0, 0, 1), tol)`)*, `face(body, …)`) resolve on any kernel that can answer the geometric predicate. Provenance/role selectors (`created_by_feature(…)`) resolve only where a construction-history attribute table exists; they are fail-closed on raw mesh, SDF, and voxel representations with no history.
 
 v0.1 compatibility:
-- **Computed features:** Selectors using geometric queries (e.g., `faces_by_normal(solid, vec3(0, 0, 1), 1deg)`) are the stable, preferred form.
+- **Computed features:** Selectors using geometric queries (e.g., `faces_by_normal(solid, dir(0, 0, 1), 1deg)`) are the stable, preferred form.
 - **Failure behavior:** When a selector cannot resolve, the ad-hoc port's frame becomes `Value::Undef`, and any constraints referencing it propagate `undef` or become `indeterminate`. A diagnostic is emitted identifying the broken selector and the parameter change that caused the failure.
 
 Strengthened persistent naming and advanced topological queries are deferred to v0.2 (see Section 18 and `docs/prds/naming-convergence/P0-region-reference-layer-model.md`).
