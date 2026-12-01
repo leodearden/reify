@@ -2350,7 +2350,7 @@ The logical operators are not guards. For `and` and `or` the result does not dep
 **D2/INV-4 note:** A discriminant whose variant tag is determined always selects that arm, even when a payload field is `undef`. The `undef` payload is bound to the field binder and propagates through the arm body per the normal `undef`-propagation rules (§9.2.7). This is distinct from a wholly-`undef` discriminant (second row above, D3), where no arm can be selected. See `examples/m6_data_carrying_enum_undef.ri` for an observable example (`Circle { radius: undef }` selects the `Circle` arm; `area` evaluates to `undef`).
 
 <!-- sc-anchor: sc-1c448a -->
-**Effects:** Arms follow the rule of §9.2.4. Only the selected arm is evaluated: an arm that is not selected raises no diagnostic and makes no kernel query, and an `undef` discriminant evaluates no arm. Scheduling is not lazy here either: every value any arm reads is still realized and ordered before the `match`, whichever arm is selected.
+**Effects:** Arms follow the rule of §9.2.4. Only the selected arm is evaluated: an arm that is not selected raises no evaluation-time diagnostic and makes no kernel query, and an `undef` discriminant evaluates no arm. Scheduling is not lazy here either: every value any arm reads is still realized and ordered before the `match`, whichever arm is selected.
 
 <!-- sc-anchor: sc-e56c05 -->
 #### 9.2.6 Collection Operations
