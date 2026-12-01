@@ -9,6 +9,7 @@ use crate::cause::Class;
 use crate::cell_result::CellResult;
 use crate::elements::Elements;
 use crate::failure::InstanceFailure;
+use crate::forall_block::BlockElements;
 use crate::instance::PresentInstance;
 use crate::summary_result::{Group, SummaryResult};
 use crate::verdict::{Verdict, VerdictState};
@@ -16,7 +17,7 @@ use crate::verdict::{Verdict, VerdictState};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAnswer {
     Absent,
-    /// An instance, or a collection of instances.
+    /// An instance, a collection of instances, or a forall block.
     Present,
     /// A cell's value.
     Value(reify_ir::Value),
@@ -113,7 +114,7 @@ pub enum AnswerFailure {
 /// The answer a value gives.
 pub(crate) fn of_value(value: &Erased) -> HostAnswer {
     let any: &dyn Any = value;
-    if any.is::<PresentInstance>() || any.is::<Elements>() {
+    if any.is::<PresentInstance>() || any.is::<Elements>() || any.is::<BlockElements>() {
         HostAnswer::Present
     } else if let Some(cell) = any.downcast_ref::<CellResult>() {
         HostAnswer::Value(cell.value.clone())

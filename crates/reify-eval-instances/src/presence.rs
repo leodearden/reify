@@ -13,8 +13,9 @@ use crate::content::content_of;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PresenceUndetermined {
-    /// The cell whose value was undefined: a guard cell, or the count cell
-    /// of a list collection.
+    /// Where the undefined value was read: a guard cell, the count cell of
+    /// a list collection, or, for a forall block, the collection whose
+    /// presence that left undetermined.
     pub(crate) undefined_at: Ref,
     pub(crate) class: Class,
 }
