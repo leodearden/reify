@@ -271,6 +271,42 @@
           "stderr_contains": "E_MODULE_PATH_MISMATCH"
         }
       }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) ζ-a #9640 CLI check fixture, declared in CTOR_CONFORMANCE_REJECTION_FIXTURES by task 9651. PRE (ζ-a #9640 committed this fixture's CLI acceptance test RED, ahead of retyping the joint axis to Direction). POST: the ctor ArgTypeMismatch names Direction with the dir(x, y, z) hint; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "crates/reify-cli/tests/fixtures/joint_direction_axis_rejections.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'axis' has type 'Vector3<Int>' but param 'axis' requires type 'Direction'; write dir(x, y, z)"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) ζ-a #9640 CLI check fixture, declared in CTOR_CONFORMANCE_REJECTION_FIXTURES by task 9651. PRE (ζ-a #9640 committed this fixture's CLI acceptance test RED, ahead of retyping the joint axis to Direction). POST: the ctor ArgTypeMismatch names Direction; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "crates/reify-cli/tests/fixtures/joint_direction_axis_rejections.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'axis' has type 'String' but param 'axis' requires type 'Direction'"
+        }
+      }
+    },
+    {
+      "capability": "S15 T6 pressure-load fixture, retyped by direction-typing κ #9649 (docs/prds/v0_6/direction-typing.md) and declared in CTOR_CONFORMANCE_REJECTION_FIXTURES by task 9651. PRE (S15 γ #8683 up to κ, per the fixture header: reify eval exited 1 with one eval-time ComputeInputMalformed UnknownVariant naming the String \"tangential\"). POST: the String at PressureLoad's `direction : PressureDirection` is a check-time ctor ArgTypeMismatch; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/s15_pressure_direction_unknown.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "argument 'direction' has type 'String' but param 'direction' requires type 'Enum(PressureDirection)'"
+        }
+      }
     }
   ]
 }

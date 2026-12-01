@@ -1673,7 +1673,7 @@ is_occt_crate() {
 #     dcr_reader_ctor_dimension_silent.ri,
 #     dcr_shaper_frequency_dimension_silent.ri,
 #     dcr_solver_load_dropped_dimensioned.ri,
-#     dcr_yield_stress_dimension_silent.ri), direction_typing_p1_bad_*.ri and
+#     dcr_yield_stress_dimension_silent.ri) and
 #     s8_geometry_ctor_conformance_inline.ri.
 #     That target compiles the whole tracked corpus and cross-checks each entry
 #     against the warning it excuses, and its gate-resident liveness guard
@@ -1691,7 +1691,9 @@ is_occt_crate() {
 #     direction_b09_point_load_vector_rejected.ri,
 #     direction_b10_mass_properties_origin_rejected.ri,
 #     direction_b21_pressure_direction_string_rejected.ri,
-#     direction_b22_datum_slots_rejected.ri), keyed by
+#     direction_b22_datum_slots_rejected.ri), the direction-typing PRD §4
+#     study probes direction_typing_p1_bad_*.ri, and
+#     s15_pressure_direction_unknown.ri (also listed above), keyed by
 #     (file, param) in CTOR_CONFORMANCE_REJECTION_FIXTURES, whose entries that
 #     target also cross-checks against the probe-set asserting each file is
 #     rejected.
