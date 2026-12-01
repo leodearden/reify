@@ -25,6 +25,12 @@
 //!   - B21 `Fixed` ≡ `Normal` byte identity: reify-eval-fea-tests
 //!     `fixed_pressure_directions_against_normal_on_a_box`;
 //!   - B24: reify-compiler harness_doc_chunks `fence_gate`.
+//!
+//! Not observable at the CLI: B16's "first solves". `reify check` registers no
+//! constraint for a `relate { parallel(..) }` relation, so a violated relation
+//! and a deleted one print the same `All constraints satisfied.` (measured).
+//! B16's accept half therefore asserts only that the Direction form checks and
+//! evaluates clean.
 
 use std::process::ExitStatus;
 
@@ -483,10 +489,14 @@ fn b14_orient_axis_angle_takes_a_direction_axis() {
     );
 }
 
-/// B15: a Vector3 at `faces_by_normal` is rejected; the Direction forms of
-/// both selectors select.
+/// B15: a Vector3 at `faces_by_normal` is rejected. With Directions,
+/// `faces_by_normal` selects the one top face, and `edges_parallel_to` selects
+/// the four x-parallel edges of a 20 × 10 × 10 mm box, measured by the volume a
+/// 1 mm fillet over them leaves. An empty selection fails the fillet. One
+/// x-parallel edge fewer leaves 4.3 mm³ more, and the four y- or z-parallel
+/// edges leave 8.6 mm³ more, so a 1 mm³ tolerance tells them apart.
 #[test]
-fn b15_directional_selectors_take_directions() {
+fn b15_directional_selectors_take_directions_and_select() {
     let stderr = check_rejects(B15_REJECTS);
     assert_one_error(
         &stderr,
@@ -495,22 +505,25 @@ fn b15_directional_selectors_take_directions() {
 
     let stdout = evaluates_clean(B15_ACCEPTS);
     assert_values(&stdout, &[("B15.n", "dir(0, 0, 1)")]);
-    let edges = value_of(&stdout, "B15.along_x");
+
+    const CUBIC_MM_IN_M3: f64 = 1e-9;
+    let fillet_cut_per_x_edge_mm3 = (1.0 - std::f64::consts::FRAC_PI_4) * 20.0;
+    let expected_m3 = (20.0 * 10.0 * 10.0 - 4.0 * fillet_cut_per_x_edge_mm3) * CUBIC_MM_IN_M3;
+    let volume_m3 = value_of(&stdout, "B15.rounded_volume")
+        .and_then(|value| value.strip_suffix(" m^3"))
+        .and_then(|magnitude| magnitude.parse::<f64>().ok());
     assert!(
-        edges.is_some_and(|value| value.starts_with("Selector(EdgeSelector:")),
-        "`edges_parallel_to` must yield an edge selector, got {edges:?}\nstdout: {stdout}"
+        volume_m3.is_some_and(|volume| (volume - expected_m3).abs() < CUBIC_MM_IN_M3),
+        "filleting the four x-parallel edges must leave {expected_m3} m^3, got {volume_m3:?}\n\
+         stdout: {stdout}"
     );
 }
 
-/// B16: `parallel` relates an axis's Direction; a converted Vector3 operand
-/// has no Direction projection.
+/// B16: the Direction form of `parallel` checks and evaluates clean; a
+/// converted Vector3 operand has no Direction projection.
 #[test]
-fn b16_parallel_relates_directions_not_vectors() {
-    let stdout = evaluates_clean(B16_ACCEPTS);
-    assert_values(
-        &stdout,
-        &[("B16.a", "axis(point(0 m, 0 m, 0 m), dir(0, 0, 1))")],
-    );
+fn b16_parallel_takes_a_direction_operand_not_a_vector() {
+    evaluates_clean(B16_ACCEPTS);
 
     let stderr = check_rejects(B16_REJECTS);
     assert_one_error(
