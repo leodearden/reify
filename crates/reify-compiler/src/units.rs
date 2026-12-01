@@ -4561,10 +4561,8 @@ mod tests {
     // than `Point3<Length>`, because the fallback CHAINS: `point3` is itself
     // unclaimed and adopts `0mm`'s type first.)
     //
-    // The LSP completion table (`crates/reify-lsp/src/completion.rs`) declares
-    // `plane_xy() -> Frame` and `axis_x() -> Vector` — wrong in BOTH arity and
-    // return type. The evaluator's `make_plane`/`make_axis`, not that table, is
-    // the source of truth for this audit.
+    // The evaluator's `make_plane`/`make_axis` is the source of truth for this
+    // audit.
 
     /// Build a typed placeholder argument for the arg-aware datum resolver.
     /// Only `result_type` is read, so a `Value::Undef` literal suffices —

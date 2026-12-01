@@ -966,38 +966,38 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
     },
     BuiltinFunctionInfo {
         name: "plane_xy",
-        signature: "plane_xy() -> Frame",
-        doc: "Returns the XY plane as a coordinate frame.",
+        signature: "plane_xy(z: Length) -> Plane",
+        doc: "The plane parallel to XY at offset `z` along Z (a Plane datum; its `.origin` is `point3(0mm, 0mm, z)` and its `.normal` is the Direction `dir(0, 0, 1)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "plane_xz",
-        signature: "plane_xz() -> Frame",
-        doc: "Returns the XZ plane as a coordinate frame.",
+        signature: "plane_xz(y: Length) -> Plane",
+        doc: "The plane parallel to XZ at offset `y` along Y (a Plane datum; its `.origin` is `point3(0mm, y, 0mm)` and its `.normal` is the Direction `dir(0, 1, 0)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "plane_yz",
-        signature: "plane_yz() -> Frame",
-        doc: "Returns the YZ plane as a coordinate frame.",
+        signature: "plane_yz(x: Length) -> Plane",
+        doc: "The plane parallel to YZ at offset `x` along X (a Plane datum; its `.origin` is `point3(x, 0mm, 0mm)` and its `.normal` is the Direction `dir(1, 0, 0)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "axis_x",
-        signature: "axis_x() -> Vector",
-        doc: "Returns the unit X axis vector.",
+        signature: "axis_x(origin: Point3<Length>) -> Axis",
+        doc: "The axis through `origin` along +X (an Axis datum; its `.dir` is `dir(1, 0, 0)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "axis_y",
-        signature: "axis_y() -> Vector",
-        doc: "Returns the unit Y axis vector.",
+        signature: "axis_y(origin: Point3<Length>) -> Axis",
+        doc: "The axis through `origin` along +Y (an Axis datum; its `.dir` is `dir(0, 1, 0)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "axis_z",
-        signature: "axis_z() -> Vector",
-        doc: "Returns the unit Z axis vector.",
+        signature: "axis_z(origin: Point3<Length>) -> Axis",
+        doc: "The axis through `origin` along +Z (an Axis datum; its `.dir` is `dir(0, 0, 1)`).",
         sort_group: "08-coordinate",
     },
     // --- 09-bbox: bounding box ---
@@ -1635,15 +1635,7 @@ mod tests {
 
         for name in ["box", "box_centered"] {
             let signature = served_signature(&items, name);
-            let params = signature
-                .split_once('(')
-                .and_then(|(_, rest)| rest.split_once(')'))
-                .map(|(params, _)| params)
-                .unwrap_or_else(|| panic!("{name}: signature has no parameter list: {signature}"));
-            let served: Vec<&str> = params
-                .split(',')
-                .map(|param| param.split(':').next().unwrap_or(param).trim())
-                .collect();
+            let served = served_param_names(&signature);
 
             let compiled = reify_test_support::compile_source(&format!(
                 "structure def S {{\n    let b = {name}(1, 2, 3)\n}}\n"
@@ -2808,6 +2800,21 @@ type Speed = Length
             .unwrap_or_else(|| panic!("{name}: completion has no detail (signature)"))
     }
 
+    /// The parameter names a served signature lists, in order: the text before
+    /// each `:` inside its first `(..)`. An empty `()` lists no parameters.
+    fn served_param_names(signature: &str) -> Vec<&str> {
+        let params = signature
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(params, _)| params)
+            .unwrap_or_else(|| panic!("signature has no parameter list: {signature}"));
+        params
+            .split(',')
+            .map(|param| param.split(':').next().unwrap_or(param).trim())
+            .filter(|param| !param.is_empty())
+            .collect()
+    }
+
     /// `dir` has two arities; the served signature must advertise both.
     #[test]
     fn dir_completion_advertises_both_arities() {
@@ -2821,6 +2828,77 @@ type Speed = Length
             assert!(
                 sig.contains(part),
                 "dir's served signature must carry {part:?}; got: {sig}"
+            );
+        }
+    }
+
+    /// The six axis-aligned datum constructors must be served with the
+    /// codomain and arity a real call has.
+    ///
+    /// Return type: the text after the served signature's final `->` must
+    /// equal the compiler's `cell_type` for `let d = <name>(<sample>)`, and
+    /// the type of the value that call evaluates to.
+    ///
+    /// Arity: the compiler's datum typing is arity-blind (`units.rs`
+    /// `datum_constructor_result_type`), so the source of truth is eval:
+    /// reify-stdlib geometry's `make_plane` / `make_axis` return `undef` for
+    /// any argument count but one. The served list must therefore name
+    /// exactly one parameter, and the one-argument call must evaluate to a
+    /// datum rather than `undef`.
+    #[test]
+    fn axis_aligned_datum_completion_rows_agree_with_the_compiler() {
+        let items = compute_completions(
+            reify_test_support::bracket_source(),
+            &test_uri(),
+            Position::new(1, 0),
+        );
+        let rows = [
+            ("plane_xy", "5mm"),
+            ("plane_xz", "5mm"),
+            ("plane_yz", "5mm"),
+            ("axis_x", "point3(0mm, 0mm, 0mm)"),
+            ("axis_y", "point3(0mm, 0mm, 0mm)"),
+            ("axis_z", "point3(0mm, 0mm, 0mm)"),
+        ];
+
+        for (name, sample) in rows {
+            let signature = served_signature(&items, name);
+            let served_return = signature
+                .rsplit_once("->")
+                .map(|(_, ret)| ret.trim())
+                .unwrap_or_else(|| panic!("{name}: signature has no return type: {signature}"));
+            let served_params = served_param_names(&signature);
+
+            let source = format!("structure def S {{\n    let d = {name}({sample})\n}}\n");
+            let compiled = reify_test_support::compile_source_with_stdlib(&source);
+            let compiler_type = reify_test_support::get_value_cell(&compiled, "d")
+                .cell_type
+                .to_string();
+            assert!(
+                matches!(compiler_type.as_str(), "Plane" | "Axis"),
+                "{name}({sample}) should compile to a Plane or Axis datum; got {compiler_type}"
+            );
+            assert_eq!(
+                served_return, compiler_type,
+                "{name}: the served signature `{signature}` must return the type \
+                 the compiler gives `{name}({sample})`"
+            );
+
+            let ctx = AnalysisContext::new(&source, &test_uri());
+            let evaluated_type = ctx
+                .get_value("S", "d")
+                .and_then(|value| value.try_infer_type())
+                .map(|ty| ty.to_string());
+            assert_eq!(
+                evaluated_type.as_deref(),
+                Some(compiler_type.as_str()),
+                "{name}({sample}) must evaluate to a {compiler_type}, not undef"
+            );
+            assert_eq!(
+                served_params.len(),
+                1,
+                "{name}: the served signature `{signature}` must name exactly the \
+                 one parameter `{name}({sample})` evaluates with"
             );
         }
     }
