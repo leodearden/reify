@@ -1,6 +1,7 @@
 built = [
     "compile-error",
     "constraint",
+    "edits",
     "eval-reads",
     "grammar-purpose",
     "guard",
