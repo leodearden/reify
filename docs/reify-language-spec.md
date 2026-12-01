@@ -2326,16 +2326,16 @@ if condition then expr_a else expr_b
 When the condition is determined, only the selected branch's determinacy matters. `if true then 5mm else undef` evaluates to `5mm`. The compiler does not attempt to prove branch equivalence when the condition is `undef` -- even `if undef then 5mm else 5mm` evaluates to `undef`.
 
 <!-- sc-anchor: sc-aea083 -->
-**Effects:** Only the selected branch is evaluated. The unselected branch raises no diagnostic and makes no kernel query, and a condition that is `undef` evaluates neither branch. This is language semantics, not an optimisation.
+**Effects:** Only the selected branch is evaluated. The unselected branch raises no evaluation-time diagnostic and makes no kernel query, and a condition that is `undef` evaluates neither branch. This is language semantics, not an optimisation.
 
 <!-- sc-anchor: sc-ce53a8 -->
 Scheduling is not lazy. Every value either branch reads, a geometry cell included, is still realized and ordered before the conditional, whichever branch is selected. What the unselected branch skips is the evaluation of its own expression, not the computation of the values it reads.
 
 <!-- sc-anchor: sc-8f38e3 -->
-So a conditional can guard a branch that would be an error, or an operation-contract failure, where the tested predicate fails. With `n = 0`, `if n > 0 then len / n else 0mm` is `0mm` and has no `undef` cause, where a bare `len / n` is `undef` with cause `OpContractFailed` (§9.2.9). With `slab` a box, whose `.plane` is ambiguous among its six faces, `if use_side then slab.plane else plane_yz(0mm)` raises no ambiguity error when `use_side` is `false`.
+So a conditional can guard a branch that would fail when evaluated, with an evaluation error or an operation-contract failure, where the tested predicate fails. With `n = 0`, `if n > 0 then len / n else 0mm` is `0mm` and has no `undef` cause, where a bare `len / n` is `undef` with cause `OpContractFailed` (§9.2.9). With `slab` a box, whose `.plane` is ambiguous among its six faces, `if use_side then slab.plane else plane_yz(0mm)` raises no ambiguity error when `use_side` is `false`.
 
 <!-- sc-anchor: sc-b12fec -->
-The logical operators are not guards. Their result does not depend on operand order (§9.2.3), and the language makes no promise about which operand of `and`, `or` or `implies` is evaluated. With `use_side` false, `use_side and slab.plane.normal.z == 1` and `slab.plane.normal.z == 1 and use_side` are both `false`, but either may still report the ambiguous `.plane`. Write a guard as a conditional: `if use_side then slab.plane.normal.z == 1 else false`.
+The logical operators are not guards. For `and` and `or` the result does not depend on operand order (§9.2.3), and the language makes no promise about which operand of `and`, `or` or `implies` is evaluated. With `use_side` false, `use_side and slab.plane.normal.z == 1` and `slab.plane.normal.z == 1 and use_side` are both `false`, but either may still report the ambiguous `.plane`. Write a guard as a conditional: `if use_side then slab.plane.normal.z == 1 else false`.
 
 <!-- sc-anchor: sc-2d7b07 -->
 #### 9.2.5 `match` Expressions
