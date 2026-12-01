@@ -225,6 +225,52 @@
           "stderr_contains": "argument 'p' has type 'Vector3<Int>' but param 'p' requires type 'Plane'"
         }
       }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §4 grammar-gate study probe, promoted to a rejection fixture by task 9651. PRE (every commit before δ #9637 promoted datum slots: an Int `S(f: 5)` at a `param f : Frame` slot checked clean). POST: the ctor ArgTypeMismatch names the Frame type; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_typing_p1_bad_int.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "param 'f' requires type 'Frame"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD §4 study probe direction_typing_p1_bad_int.ri, task 9651: its exit 1 comes from the Frame slot alone. PRE (the file declared `module p1_bad_int`, so reify check also printed E_MODULE_PATH_MISMATCH and the exit code was not attributable to the slot). POST: the module line matches the basename and no E_MODULE_PATH_MISMATCH is printed",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_typing_p1_bad_int.ri",
+      "expected": {
+        "observation": "absent",
+        "match": {
+          "stderr_contains": "E_MODULE_PATH_MISMATCH"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §4 grammar-gate study probe, promoted to a rejection fixture by task 9651. PRE (every commit before δ #9637 promoted datum slots: a String `S(f: \"hello\")` at a `param f : Frame` slot checked clean). POST: the ctor ArgTypeMismatch names the Frame type; reify check exits 1",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_typing_p1_bad_str.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "param 'f' requires type 'Frame"
+        }
+      }
+    },
+    {
+      "capability": "direction-typing PRD §4 study probe direction_typing_p1_bad_str.ri, task 9651: its exit 1 comes from the Frame slot alone. PRE (the file declared `module p1_bad_str`, so reify check also printed E_MODULE_PATH_MISMATCH and the exit code was not attributable to the slot). POST: the module line matches the basename and no E_MODULE_PATH_MISMATCH is printed",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/direction_typing_p1_bad_str.ri",
+      "expected": {
+        "observation": "absent",
+        "match": {
+          "stderr_contains": "E_MODULE_PATH_MISMATCH"
+        }
+      }
     }
   ]
 }
