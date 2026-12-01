@@ -1216,3 +1216,111 @@ fn a_guarded_count_constraint_keeps_its_guard() {
     assert_eq!(count.collection, count_of("xs"));
     assert_eq!(numbered(count.guard), Some((0, true)));
 }
+
+/// Each error of one of the three count rules (decision D13 item 2), with
+/// its message, in the order reported.
+fn count_errors(output: &SourceOutput) -> Vec<(DiagnosticCode, String)> {
+    let rules = [
+        DiagnosticCode::CollectionCountReadsOwnElements,
+        DiagnosticCode::CollectionCountHasNoSource,
+        DiagnosticCode::CollectionCountHasSeveralSources,
+    ];
+    output
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .filter_map(|d| Some((d.code?, d.message.clone())))
+        .filter(|(code, _)| rules.contains(code))
+        .collect()
+}
+
+/// A list collection's count is given by one count constraint, which does
+/// not read the collection's own elements.
+#[test]
+fn a_count_reading_its_own_elements_is_reported() {
+    let output = accepted(
+        "import std.si_units\n\
+         structure def Bolt { param rated_load : Force = 10kN }\n\
+         structure def Rack {\n    \
+             param load : Force = 35kN\n    \
+             sub bolts : List<Bolt>\n    \
+             constraint bolts.count == ceil(load / bolts[0].rated_load)\n\
+         }\n",
+    );
+    assert_eq!(
+        count_errors(&output),
+        vec![(
+            DiagnosticCode::CollectionCountReadsOwnElements,
+            "the count of `bolts` reads its own elements; write `let proto = Bolt()` and read \
+             `proto.rated_load`"
+                .to_string()
+        )]
+    );
+    let rack = table(&output, "Rack");
+    assert_eq!(of_kind(rack, MemberKind::CountConstraint).len(), 1);
+}
+
+#[test]
+fn a_list_collection_with_no_count_is_reported_and_a_keyed_one_is_not() {
+    let output = accepted(
+        "structure def Vent { param w : Length = 2mm }\n\
+         structure def Asm {\n    \
+             sub xs : List<Vent>\n    \
+             sub ks : Keyed<Vent> { \"a\" => { w = 1mm } }\n\
+         }\n",
+    );
+    assert_eq!(
+        count_errors(&output),
+        vec![(
+            DiagnosticCode::CollectionCountHasNoSource,
+            "nothing gives the count of `xs`; write `constraint self.xs.count == <n>`".to_string()
+        )]
+    );
+    assert_eq!(
+        member(table(&output, "Asm"), "xs").kind,
+        MemberKind::Collection
+    );
+}
+
+#[test]
+fn a_list_collection_with_several_counts_is_reported_once() {
+    let several = (
+        DiagnosticCode::CollectionCountHasSeveralSources,
+        "the count of `xs` is given by more than one count constraint; keep one".to_string(),
+    );
+    for counts in [
+        "constraint xs.count == 2  constraint xs.count == 3",
+        "constraint xs.count == 2 where on  constraint self.xs.count == 3 where !on  \
+         constraint 4 == xs.count",
+    ] {
+        let source = format!(
+            "structure def Vent {{ param w : Length = 2mm }}\n\
+             structure def Asm {{ param on : Bool = true  sub xs : List<Vent>  {counts} }}\n"
+        );
+        let output = accepted(&source);
+        assert_eq!(count_errors(&output), vec![several.clone()], "{counts}");
+        let asm = table(&output, "Asm");
+        assert!(
+            of_kind(asm, MemberKind::CountConstraint).len() >= 2,
+            "{counts}"
+        );
+    }
+}
+
+/// Two counts that read each other's elements, or a count that reads its
+/// own count, are cycles the core reports at run time, not compile errors.
+#[test]
+fn counts_reading_each_other_or_their_own_count_are_not_reported() {
+    for counts in [
+        "sub ys : List<Bolt>  constraint xs.count == ys[0].rated  \
+         constraint ys.count == xs[0].rated",
+        "constraint xs.count == xs.count + 1",
+    ] {
+        let source = format!(
+            "structure def Bolt {{ param rated : Int = 2 }}\n\
+             structure def Asm {{ sub xs : List<Bolt>  {counts} }}\n"
+        );
+        let output = accepted(&source);
+        assert_eq!(count_errors(&output), Vec::new(), "{counts}");
+    }
+}
