@@ -450,6 +450,34 @@ Geometric property traits: `Closed`, `Manifold`, `Orientable`, `Convex`, `Connec
 
 The `Geometry` supertrait is the parent of all geometric entity types. `Transformable` trait marks types that can be spatially transformed.
 
+#### 3.3.3 Values Read from Realized Geometry
+
+Some members are read from the solid an operation builds rather than computed from parameters: a feature's datums, and the geometry a selector selects. Written inline, such a member has the value it has let-bound, provided its geometry receiver is a cell: a let-bound geometry, or a selector over one. So these two build the same solid:
+
+```
+let ring = circular_pattern(peg, hub.axis, 6, 360deg)
+
+let a : Axis = hub.axis
+let ring = circular_pattern(peg, a, 6, 360deg)
+```
+
+What the guarantee covers today:
+
+- **Kinds.** The feature datums `.axis`, `.plane`, `.point` and `.dir` of a geometry or of a selector. A selector's geometry where it is consumed as geometry: bound to a `List<Geometry>` fn parameter (§4.9), `single(selector)`, `selector[i]`, and the selector argument of `fillet`, `chamfer` and `chamfer_asymmetric` (`edges`), `draft` (`faces`) and `shell_open` (`open_faces`).
+- **Positions.** Operation arguments at any depth, nested calls, user-function bodies and lambda bodies included; and `let`s, lets derived from such lets included.
+
+Where no realization ran, such a member is `undef` with cause `AwaitingRealization` (§9.2.9). A datum with several candidates is an error: a box's `.plane` could be any of its six faces.
+
+Not yet covered:
+
+- geometry queries: `volume`, `area`, `centroid`, `bounding_box`, `max_deviation` (#10156);
+- topology helpers that need the kernel (`adjacent_faces`, `shared_edges`, `closest_point`, …), `feature(g)`, and ad-hoc selectors such as `g @ face("top")` (#10157);
+- conformance predicates, kinematic queries and mass properties (#10158);
+- the positions: a constraint, a `param` default, a compute argument, and the members of `where`-guarded groups and match-declaration arms (#10160). An inline datum in a constraint is indeterminate today, so let-bind it first;
+- an overridden sub-instance: an inline member there is an error naming the instance, and a let-bound one holds the default instance's value (#10136).
+
+A member over an inline receiver, such as `revolve(..).axis`, is outside the guarantee.
+
 ### 3.4 Collection Types
 
 | Type          | Purpose |
@@ -1252,7 +1280,7 @@ structure def Fixture {
 | `List<T>` / `Set<T>` / `Map<K, V>` | a collection of the same kind | checked element by element |
 | `List<T>` / `Set<T>` / `Map<K, V>` | an empty `[]` | legal: its element type is unresolved and skipped. Typed enforcement belongs to [the expected-type pushdown stub](prds/expected-type-pushdown-return-field.md) |
 | `List<T>` / `Set<T>` / `Map<K, V>` | a non-collection value | illegal (wrapper shape) |
-| `List<Geometry>` | a single selector such as `face(body, "y_max")` | **illegal at construction sites** today, though legal as a `fn` argument (see Known limitations) |
+| `List<Geometry>` | a single selector such as `face(body, "y_max")` | **illegal at construction sites** today, though legal as a `fn` argument, where the callee receives the geometry it selects (see Known limitations) |
 | `List<Tr>` / `Set<Tr>` / `Option<Tr>`, `Tr` a trait | a structure conforming to `Tr`, directly or through refinement | legal |
 | `List<Tr>` / `Set<Tr>` / `Option<Tr>`, `Tr` a trait | a non-conforming structure | illegal |
 | bare trait `Tr` | anything | **not checked** in expression-position constructors (`let`, `fn` body, ...), a deliberate escape hatch; **checked** in both `sub` forms |
@@ -1292,7 +1320,7 @@ structure def Assembly {
 
 **Known limitations.** Each of these is a gap, not a rule:
 
-- **Known limitation (#7956).** A single selector given to a `List<Geometry>` field is rejected at construction sites, though the same argument to a `fn` parameter is accepted.
+- **Known limitation (#7956).** A single selector given to a `List<Geometry>` field is rejected at construction sites, though the same argument to a `fn` parameter is accepted. At a `fn` parameter the selector resolves to the geometry it selects wherever the call is evaluated against realized geometry (§3.3.3); with no realization the parameter holds the selector itself.
 - **Known limitation (#7958).** These field types are not yet checked and accept any argument: `Transform3`, `Orientation`, `Complex`, `Range`, `BoundingBox`, function types, and generic structure types.
 - **Known limitation (#8101).** A `Geometry`-typed field accepts any argument, though a `Geometry` parameter default is checked.
 - **Known limitation (#8121).** A scalar argument at a `Point` field (a bare number, a quantity of any dimension, or a scalar-returning call) is not rejected.
@@ -2400,7 +2428,7 @@ A read-only undef-cause tracer reconstructs the complete, deduplicated set of ro
 These causes classify as **expected** or **unexpected** (INV-SF-4, `docs/legibility/design-invariants.md`). `Unbound` and `UserUndef` are expected: the design is declaredly unfinished at that point. The rest are unexpected, because a mechanism failed to deliver a value: `SolveFailed`, `OpContractFailed`, and `AwaitingSolve` on a driver that resolves `auto` (§9.3, §10.2). What gates today: `reify check --strict` fails on every indeterminate constraint, whatever its cause. Plain `reify check` exits 0 for an indeterminate constraint and fails on errors, such as an infeasible solve or a strict `auto` missing a bound. Plain `check` does not yet fail on every unexpected cause: a constraint that reads a sub-instance member as `x.length` instead of `self.x.length` is reported INDETERMINATE (`operator undefined for these operand kinds: StructureInstance`), and `check` still exits 0.
 
 <!-- sc-anchor: sc-6f3e1d -->
-`AwaitingRealization` is the cause of a member that reads realized geometry, such as a feature's datum (`hub.axis`) or a selector's geometry (`single(sel)`, `sel[0]`), evaluated where no realization ran. It classifies as `AwaitingSolve` does: it is unexpected on a surface that realizes geometry, where the member is read from the built solid. `reify eval` renders it `awaiting realization`.
+`AwaitingRealization` is the cause of a member that reads realized geometry, such as a feature's datum (`hub.axis`) or a selector's geometry (`single(sel)`, `sel[0]`), evaluated where no realization ran (§3.3.3). It classifies as `AwaitingSolve` does: it is unexpected on a surface that realizes geometry, where the member is read from the built solid. `reify eval` renders it `awaiting realization`.
 
 <!-- sc-anchor: sc-66993d -->
 Three tooling surfaces expose the tracer: the CLI's `reify eval` (a `note: <cell> is undef (because: <causes>)` line per printed undef cell, widened to every undef cell with `--explain-undef`), the GUI parameter panel and hover (via the `reify-debug` MCP server), and the LSP hover. All three report the same underlying cause set for a given cell but apply surface-appropriate framing -- e.g. the CLI qualifies each cause by entity (`Tube.outer_diameter unbound`) where the GUI/LSP hover already has the entity in view (`outer_diameter unbound`). `reify check` and `reify build` do not run the tracer: they print each indeterminate constraint's direct reason, such as `undefined inputs: Plate.b`, where `reify eval` traces that cell to its root (`Plate.b is undef (because: Plate.a unbound)`).
