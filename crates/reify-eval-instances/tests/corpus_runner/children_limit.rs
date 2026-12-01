@@ -14,13 +14,15 @@ fn path(text: &str) -> InstancePath {
 
 /// Under a limit of 10 children per node, `Asm` is present: it declares
 /// `defs`, `vents`, `count[vents]`, `summary` and `arguments`, five. The
-/// collection `Asm.vents` fails `limit`: its value declares 50 elements
+/// collection `Asm.vents` fails `limit`: its value declares 10^12 elements
 /// and its summary, past 10. A path below it, `Asm.vents[0]`, answers the
-/// failure of that node.
+/// failure of that node. So many elements cannot be held in memory, so the
+/// answer also shows that the limit check counts a collection's steps only
+/// up to one past the setting.
 #[test]
 fn a_node_declaring_more_children_than_the_setting_fails_limit() {
     let source = "structure def Vent { param w : Length = 2mm }\n\
-                  structure def Asm { sub vents : List<Vent>  constraint vents.count == 50 }\n";
+                  structure def Asm { sub vents : List<Vent>  constraint vents.count == 1000000000000 }\n";
     let definitions = compile_entry(Path::new("/nonexistent/children-limit.ri"), source)
         .unwrap_or_else(|refusal| panic!("the second output lowers {source:?}: {refusal:?}"))
         .definitions;
