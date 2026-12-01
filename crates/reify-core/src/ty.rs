@@ -298,6 +298,22 @@
 //! passed and only on args that actually carry a quantity slot, so a placeholder
 //! scalar never reaches it (still accepted) and a `String` is rejected by the
 //! family check before it (still rejected).
+//!
+//! ## Direction: unit is not the same property as dimensionless
+//!
+//! [`Type::Direction`] is a finite, dimensionless, UNIT, signed 3-vector.
+//! Dimensionless is a fact about a quantity slot; unit length is an invariant on
+//! magnitude.  The two are orthogonal, so `Vector3<Dimensionless>` does not
+//! express a direction, and nothing in the quantity-slot rule above decides
+//! whether a value is one.  A dimensionless vector that is not a direction (a
+//! mode shape, a Jacobian column) stays `Vector3<Dimensionless>`.  The unit
+//! invariant has one home, `UnitVec3::from_vector` in
+//! `crates/reify-ir/src/direction.rs`, which `.ri` reaches only through
+//! `dir(..)`.  No acceptance site coerces between the two types, and `vector(d)`
+//! is the named conversion back.  The earlier ruling cited above, that
+//! direction/axis fields are typed `Vec3<Dimensionless>`, is superseded for its
+//! direction half by `docs/prds/v0_6/direction-typing.md` D1; that PRD's §5
+//! C1-C5 is the contract.
 
 use crate::dimension::DimensionVector;
 
