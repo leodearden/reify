@@ -3,12 +3,14 @@
 
 use std::path::Path;
 
-use reify_core::{DefinitionName, Diagnostic, DiagnosticCode, InstancePath, PathName, Severity};
+use reify_core::{
+    DefinitionName, Diagnostic, DiagnosticCode, InstancePath, PathName, Severity, Type,
+};
 use reify_eval_instances::{
     AnswerFailure, Class, Host, HostAnswer, InstanceFailure, Loaded, MemberKinds, Settings,
     Unbuilt, VerdictAnswer,
 };
-use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
+use reify_eval_source::{DeclaredType, DefinitionList, Member, MemberKind, compile_entry};
 
 use crate::expected_value;
 use crate::value_match::value_mismatch;
@@ -436,6 +438,86 @@ fn in_braces_self_is_the_writer_and_a_bare_name_the_instances_own() {
     );
     assert_value("Asm.r.t", &answered[0], "2.5 mm");
     assert_value("Asm.s.a", &answered[1], "6 mm");
+}
+
+/// The type the second output declares for the `let` `name` written in the
+/// braces of the sub `sub` of the definition `definition`.
+fn braces_let_type(
+    definitions: &DefinitionList,
+    definition: &str,
+    sub: &str,
+    name: &str,
+) -> DeclaredType {
+    let named = |member: &&Member, wanted: &str| {
+        member.name.as_ref().map(PathName::as_str) == Some(wanted)
+    };
+    let declarer = definitions
+        .get(&in_entry(definition))
+        .unwrap_or_else(|| panic!("the source defines `{definition}`"));
+    let braces = declarer
+        .members
+        .iter()
+        .find(|member| named(member, sub))
+        .and_then(|member| member.braces.as_ref())
+        .unwrap_or_else(|| panic!("`{definition}` writes braces on `{sub}`"));
+    braces
+        .iter()
+        .find(|member| named(member, name))
+        .map(|member| member.declared_type.clone())
+        .unwrap_or_else(|| panic!("the braces of `{sub}` write `{name}`"))
+}
+
+/// An untyped braces `let` reading a later one is typed by what it reads:
+/// the braces' own `b`, whether or not the writer has a member `b` too.
+#[test]
+fn an_untyped_braces_let_reading_a_later_one_is_typed_by_what_it_reads() {
+    const WITH_WRITER_B: &str = "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { param b : Bool = true  \
+         sub p : Plate { let a = b * 2  let b = 3mm  constraint a > 5mm } }\n";
+    const WITHOUT_WRITER_B: &str = "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { sub p : Plate { let a = b * 2  let b = 3mm  constraint a > 5mm } }\n";
+    for source in [WITH_WRITER_B, WITHOUT_WRITER_B] {
+        let definitions = compiled(source);
+        assert_eq!(
+            braces_let_type(&definitions, "Asm", "p", "a"),
+            DeclaredType::Value(Type::length()),
+            "the type of `a` in {source:?}"
+        );
+        let answered = answers(
+            source,
+            "Asm",
+            &MemberKinds::built(),
+            &["Asm.p/braces.a", "Asm.p/braces/constraint[0]"],
+        );
+        assert_value("Asm.p/braces.a", &answered[0], "6 mm");
+        assert_eq!(
+            answered[1],
+            HostAnswer::Verdict(VerdictAnswer::Satisfied),
+            "`Asm.p/braces/constraint[0]` of {source:?}"
+        );
+    }
+}
+
+/// Untyped braces `let`s reading each other have no type to give: each on
+/// the ring is a compile error. A typed `let` breaks the compile-time ring,
+/// which is then a run-time cycle, as `t = t / 2` is.
+#[test]
+fn untyped_braces_lets_reading_each_other_are_a_compile_error() {
+    let in_braces = |braces: &str| {
+        format!(
+            "structure def Plate {{ param t : Length = 3mm }}\n\
+             structure def Asm {{ sub p : Plate {{ {braces} }} }}\n"
+        )
+    };
+    compiled_with(
+        &in_braces("let a = b  let b = a * 1"),
+        &[DiagnosticCode::UnresolvedType, DiagnosticCode::UnresolvedType],
+    );
+    compiled_with(
+        &in_braces("let a = a * 2"),
+        &[DiagnosticCode::UnresolvedType],
+    );
+    compiled(&in_braces("let a : Length = b  let b = a * 1"));
 }
 
 /// An argument read at a sub of a sub is read at its own writer.
