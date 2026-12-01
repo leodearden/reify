@@ -74,6 +74,8 @@ mod cli_determinacy_intrinsics;
 mod cli_dfm_overhang;
 #[path = "harness_cli/cli_dfm_thickness.rs"]
 mod cli_dfm_thickness;
+#[path = "harness_cli/cli_direction_typing_matrix.rs"]
+mod cli_direction_typing_matrix;
 #[path = "harness_cli/cli_doc.rs"]
 mod cli_doc;
 #[path = "harness_cli/cli_eval_annotation_after_valued_member.rs"]
