@@ -503,6 +503,65 @@ fn hoist_member(
     }
 }
 
+/// Instantiated constraint-def predicates paired with their hoisted rewrites
+/// (task 10037).
+///
+/// A constraint def's inline geometry ctor lives in the def body, while the
+/// member-level `ConstraintInstDecl` carries only the def name and its
+/// arguments, so the rewrite cannot be stored on the member.
+/// [`desugar_inline_geometry_query_args`] records each top-level
+/// instantiation's predicates (as instantiated by its `instantiate` callback)
+/// with their rewrite, and the instantiation's expansion looks its own
+/// instantiated predicates up again. A key is the instantiated predicates
+/// themselves, compared exactly: the same expressions compiled in the same
+/// entity scope mean the same geometry, so a hit is always the right rewrite.
+#[derive(Debug, Default)]
+pub(crate) struct InstantiationHoists {
+    entries: Vec<(Vec<reify_ast::Expr>, Vec<reify_ast::Expr>)>,
+}
+
+impl InstantiationHoists {
+    /// The hoisted rewrite of `instantiated`, or `None` when no inline query
+    /// was hoisted out of those predicates.
+    pub(crate) fn rewritten(&self, instantiated: &[reify_ast::Expr]) -> Option<&[reify_ast::Expr]> {
+        self.entries
+            .iter()
+            .find(|(key, _)| key.as_slice() == instantiated)
+            .map(|(_, rewritten)| rewritten.as_slice())
+    }
+}
+
+/// What [`desugar_inline_geometry_query_args`] produced for one entity.
+pub(crate) struct DesugaredMembers {
+    /// The rewritten member list, minted `__geoq_<N>` lets included.
+    pub(crate) members: Vec<reify_ast::MemberDecl>,
+    /// The EXACT set of synthetic `__geoq_<N>` names minted. Realization
+    /// lowering keys [`crate::RealizationDecl::is_query_only`] off this set
+    /// rather than off a `__geoq_` name-prefix test, so a user-authored
+    /// `let __geoq_0 = box(...)` keeps ordinary product-geometry semantics.
+    pub(crate) query_only_names: HashSet<String>,
+    /// The rewritten predicates of every top-level constraint-def
+    /// instantiation that hoisted anything.
+    pub(crate) instantiation_hoists: InstantiationHoists,
+}
+
+/// The predicates `instantiate` yields for a `ConstraintInst` `member` when
+/// any of them carries a hoistable query; `None` for any other member.
+fn hoistable_instantiation(
+    member: &reify_ast::MemberDecl,
+    functions: &[CompiledFunction],
+    instantiate: &dyn Fn(&reify_ast::ConstraintInstDecl) -> Option<Vec<reify_ast::Expr>>,
+) -> Option<Vec<reify_ast::Expr>> {
+    let reify_ast::MemberDecl::ConstraintInst(inst) = member else {
+        return None;
+    };
+    instantiate(inst).filter(|predicates| {
+        predicates
+            .iter()
+            .any(|predicate| expr_has_hoistable_query(predicate, functions))
+    })
+}
+
 /// Desugar inline geometry-query arguments into synthetic geometry lets
 /// (task 5345). For each member whose [`hoist_scan_expr`] (`Let` value /
 /// `Param` default / `Constraint` predicate) contains a hoistable whole-handle
@@ -510,13 +569,9 @@ fn hoist_member(
 /// consuming member and rewrite the query arg[0] to reference them. Synthetic
 /// names are minted from a single structure-scoped counter in source+post-order.
 ///
-/// Returns `None` — and allocates nothing — when no member carries an inline
-/// geometry-query arg (the common path). Otherwise returns
-/// `(rewritten_members, minted_names)`, where `minted_names` is the EXACT set of
-/// synthetic `__geoq_<N>` names created by this call. Realization lowering keys
-/// [`crate::RealizationDecl::is_query_only`] off that set rather than off a
-/// `__geoq_` name-prefix test, so a user-authored `let __geoq_0 = box(...)`
-/// keeps ordinary product-geometry semantics.
+/// Returns `None` when no member carries an inline geometry-query arg (the
+/// common path); it then allocates nothing beyond what `instantiate` builds
+/// for the entity's `ConstraintInst` members.
 ///
 /// The rewritten member list becomes the single source consumed by all
 /// downstream `structure.members` walks in `compile_entity` (entity.rs).
@@ -527,7 +582,13 @@ fn hoist_member(
 ///   the TOP LEVEL, immediately before the outermost group: a geometry let
 ///   inside a guarded arm emits no realization, and every group-declared name
 ///   is registered in the flat entity scope, so the top-level let resolves the
-///   predicate's free names.
+///   predicate's free names;
+/// - top-level constraint-def instantiations (task 10037). `instantiate`
+///   yields an instantiation's def predicates with its arguments substituted,
+///   or `None` when it will not expand. The lets their queries hoist are
+///   minted immediately before the `ConstraintInst` member, which is kept
+///   unchanged; the rewritten predicates go to
+///   [`DesugaredMembers::instantiation_hoists`] for its expansion to read.
 ///
 /// Not descended: a `ConstraintInst` inside a guarded group (the guarded
 /// member compiler drops it, so a let minted for it would realize for
@@ -536,8 +597,9 @@ fn hoist_member(
 /// No guard is consulted, neither a member's `where` clause nor a group's
 /// guard. The synthetic realization is therefore unguarded: a known gap, not a
 /// contract, owned by #8450 and pinned by
-/// `known_gap_constraint_where_guard_does_not_gate_its_hoisted_realization` and
-/// `known_gap_guarded_group_does_not_gate_its_hoisted_realization`
+/// `known_gap_constraint_where_guard_does_not_gate_its_hoisted_realization`,
+/// `known_gap_guarded_group_does_not_gate_its_hoisted_realization` and
+/// `known_gap_where_guarded_constraint_def_instantiation_does_not_gate_its_hoisted_realization`
 /// (`tests/harness_geometry_solver/geometry_query_inline_arg_tests.rs`).
 ///
 /// The scope is bounded at TWO levels, both because a hoisted arg[0] is lifted
@@ -548,21 +610,45 @@ fn hoist_member(
 pub(crate) fn desugar_inline_geometry_query_args(
     members: &[reify_ast::MemberDecl],
     functions: &[CompiledFunction],
-) -> Option<(Vec<reify_ast::MemberDecl>, HashSet<String>)> {
-    let has_any = members
-        .iter()
-        .any(|m| member_has_hoistable_query(m, functions));
+    instantiate: &dyn Fn(&reify_ast::ConstraintInstDecl) -> Option<Vec<reify_ast::Expr>>,
+) -> Option<DesugaredMembers> {
+    let has_any = members.iter().any(|m| {
+        member_has_hoistable_query(m, functions)
+            || hoistable_instantiation(m, functions, instantiate).is_some()
+    });
     if !has_any {
         return None;
     }
 
     let mut out: Vec<reify_ast::MemberDecl> = Vec::with_capacity(members.len());
     let mut minted: HashSet<String> = HashSet::new();
+    let mut instantiation_hoists = InstantiationHoists::default();
     let mut counter: usize = 0;
     for member in members {
+        if let Some(instantiated) = hoistable_instantiation(member, functions, instantiate) {
+            if instantiation_hoists.rewritten(&instantiated).is_none() {
+                let mut rewritten = instantiated.clone();
+                for predicate in &mut rewritten {
+                    hoist_queries_in_expr(
+                        predicate,
+                        &mut counter,
+                        functions,
+                        &mut out,
+                        &mut minted,
+                    );
+                }
+                instantiation_hoists.entries.push((instantiated, rewritten));
+            }
+            out.push(member.clone());
+            continue;
+        }
         let mut member = member.clone();
         hoist_member(&mut member, &mut counter, functions, &mut out, &mut minted);
         out.push(member);
     }
-    Some((out, minted))
+    Some(DesugaredMembers {
+        members: out,
+        query_only_names: minted,
+        instantiation_hoists,
+    })
 }

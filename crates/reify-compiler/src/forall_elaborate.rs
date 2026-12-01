@@ -675,6 +675,7 @@ pub(crate) fn elaborate_forall_constraint(
                         &substituted_ci,
                         entity_name,
                         constraint_def_registry,
+                        &crate::geometry_query_hoist::InstantiationHoists::default(),
                         scope,
                         enum_defs,
                         functions,

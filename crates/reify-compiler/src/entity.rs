@@ -1,7 +1,9 @@
 use super::*;
 use crate::compile_builder::hash::hash_pragma;
 use crate::compile_builder::sketch_unsupported;
-use crate::geometry_query_hoist::desugar_inline_geometry_query_args;
+use crate::geometry_query_hoist::{
+    DesugaredMembers, InstantiationHoists, desugar_inline_geometry_query_args,
+};
 use crate::member_cell_decls::{
     build_auto_let_value_cell_decl, build_param_value_cell_decl, fixup_option_none_for_let,
     fixup_option_none_for_param, priv_flag_to_visibility, reject_keyed_value_position,
@@ -815,16 +817,34 @@ pub(crate) fn compile_entity(
     // runs here — not the borrow-only `EntityDefRef` `From` impls. The common
     // path (no inline geometry-query arg) clones nothing: `desugar_…` returns
     // `None`, the `map` is skipped, and `structure` is left borrowing the caller.
-    let desugared = desugar_inline_geometry_query_args(structure.members, functions);
-    // The EXACT set of synthetic `__geoq_<N>` names minted above; empty on the
-    // common (no-hoist) path. Realization lowering consults this to set
-    // `RealizationDecl::is_query_only` — see that field's docs for why a
-    // query-only realization must not displace real product geometry.
-    let query_only_names: HashSet<String> = desugared
-        .as_ref()
-        .map(|(_, minted)| minted.clone())
-        .unwrap_or_default();
-    let desugared_members = desugared.map(|(members, _)| members);
+    //
+    // task 10037: a constraint-def instantiation's predicates are handed to the
+    // desugar already instantiated, by the same `instantiate_constraint_predicates`
+    // its expansion uses, so the rewrites the desugar records in
+    // `instantiation_hoists` are keyed by exactly what the expansion looks up.
+    // An instantiation that will not expand (unknown def, unbound required
+    // param) is not instantiated, so it hoists nothing and adds no cascading
+    // `unresolved name` noise to its own diagnostic.
+    let instantiate = |inst: &reify_ast::ConstraintInstDecl| {
+        let def = *constraint_def_registry.get(&inst.name)?;
+        unbound_required_params(def, inst)
+            .next()
+            .is_none()
+            .then(|| instantiate_constraint_predicates(def, inst))
+    };
+    // `query_only_names` is the EXACT set of synthetic `__geoq_<N>` names minted
+    // above; empty on the common (no-hoist) path. Realization lowering consults
+    // it to set `RealizationDecl::is_query_only` — see that field's docs for why
+    // a query-only realization must not displace real product geometry.
+    let (desugared_members, query_only_names, instantiation_hoists) =
+        match desugar_inline_geometry_query_args(structure.members, functions, &instantiate) {
+            Some(DesugaredMembers {
+                members,
+                query_only_names,
+                instantiation_hoists,
+            }) => (Some(members), query_only_names, instantiation_hoists),
+            None => (None, HashSet::new(), InstantiationHoists::default()),
+        };
     let desugared_entity = desugared_members.as_ref().map(|members| EntityDefRef {
         name: structure.name,
         doc: structure.doc.clone(),
@@ -3611,6 +3631,7 @@ pub(crate) fn compile_entity(
                     ci,
                     entity_name,
                     constraint_def_registry,
+                    &instantiation_hoists,
                     &mut scope,
                     enum_defs,
                     functions,
@@ -5842,8 +5863,10 @@ pub(crate) fn trait_satisfies(
 ///   * Allocate one shared `inst_idx` for this instantiation by bumping the
 ///     `constraint_inst_counts` entry for `ci.name`, so all predicates from
 ///     this call share the same inst_idx and differ only by `pred_idx`.
-///   * Per predicate: substitute params with the named args, compile the
-///     resulting expression, build a `CompiledConstraint` whose label
+///   * Per predicate: substitute params with the named args
+///     ([`instantiate_constraint_predicates`]), take the desugar's hoisted
+///     rewrite of those predicates from `hoists` when it has one (task 10037),
+///     compile the result, build a `CompiledConstraint` whose label
 ///     follows the format `<name>#<inst_idx>[<pred_idx>]`, and either push
 ///     it onto `constraints` directly or route it through
 ///     `compile_per_decl_constraint_guard` if `ci.where_clause.is_some()`.
@@ -5854,11 +5877,16 @@ pub(crate) fn trait_satisfies(
 /// inst-idx provenance and the forall element index. Non-forall callers
 /// pass `None` to preserve the original `<name>#<inst_idx>[<pred_idx>]`
 /// label format unchanged.
+///
+/// `hoists` is the entity's [`InstantiationHoists`] table. The forall
+/// instantiation branch passes an empty one: a forall body is binder-scoped,
+/// so its inline queries are never hoisted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_constraint_inst(
     ci: &reify_ast::ConstraintInstDecl,
     entity_name: &str,
     constraint_def_registry: &HashMap<String, &CompiledConstraintDef>,
+    hoists: &InstantiationHoists,
     scope: &mut CompilationScope,
     enum_defs: &[reify_ir::EnumDef],
     functions: &[CompiledFunction],
@@ -5886,13 +5914,6 @@ pub(crate) fn expand_constraint_inst(
         }
     };
 
-    // Build name → Expr bindings map from the named args.
-    let arg_map: HashMap<String, reify_ast::Expr> = ci
-        .args
-        .iter()
-        .map(|(name, expr)| (name.clone(), expr.clone()))
-        .collect();
-
     // Validate: check for unknown argument names.
     let param_names: HashSet<&str> = def.params.iter().map(|p| p.name.as_str()).collect();
     for (arg_name, _) in &ci.args {
@@ -5912,20 +5933,18 @@ pub(crate) fn expand_constraint_inst(
 
     // Validate: check for missing required arguments.
     let mut has_validation_error = false;
-    for param in &def.params {
-        if !arg_map.contains_key(&param.name) && param.default.is_none() {
-            diagnostics.push(
-                Diagnostic::error(format!(
-                    "missing argument '{}' in constraint instantiation of '{}'",
-                    param.name, ci.name
-                ))
-                .with_label(DiagnosticLabel::new(
-                    ci.span,
-                    format!("argument '{}' is required", param.name),
-                )),
-            );
-            has_validation_error = true;
-        }
+    for param in unbound_required_params(def, ci) {
+        diagnostics.push(
+            Diagnostic::error(format!(
+                "missing argument '{}' in constraint instantiation of '{}'",
+                param.name, ci.name
+            ))
+            .with_label(DiagnosticLabel::new(
+                ci.span,
+                format!("argument '{}' is required", param.name),
+            )),
+        );
+        has_validation_error = true;
     }
     if has_validation_error {
         return;
@@ -6028,10 +6047,13 @@ pub(crate) fn expand_constraint_inst(
     // and compile the resulting expression in the calling entity's scope.
     // `annotations_optimized_target` was cached at def-compile time; clone it
     // directly per predicate rather than creating an extra intermediate clone.
-    let num_predicates = def.predicates.len();
-    for (pred_idx, predicate) in def.predicates.iter().enumerate() {
-        let substituted = substitute_expr(predicate, &arg_map);
-        let compiled_expr = compile_expr(&substituted, scope, enum_defs, functions, diagnostics);
+    let instantiated = instantiate_constraint_predicates(def, ci);
+    let predicates = hoists
+        .rewritten(&instantiated)
+        .unwrap_or(instantiated.as_slice());
+    let num_predicates = predicates.len();
+    for (pred_idx, predicate) in predicates.iter().enumerate() {
+        let compiled_expr = compile_expr(predicate, scope, enum_defs, functions, diagnostics);
 
         let id = ConstraintNodeId::new(entity_name, *constraint_index);
         let base_label = format!("{}#{}[{}]", ci.name, inst_idx, pred_idx);
@@ -6076,6 +6098,37 @@ pub(crate) fn expand_constraint_inst(
             constraints.push(cc);
         }
     }
+}
+
+/// `def`'s predicates with `ci`'s named arguments substituted for its params
+/// ([`substitute_expr`]). The one instantiation both [`expand_constraint_inst`]
+/// and the inline geometry-query desugar's `instantiate` callback use, so the
+/// desugar's [`InstantiationHoists`] keys are exactly what the expansion looks
+/// up.
+fn instantiate_constraint_predicates(
+    def: &CompiledConstraintDef,
+    ci: &reify_ast::ConstraintInstDecl,
+) -> Vec<reify_ast::Expr> {
+    let arg_map: HashMap<String, reify_ast::Expr> = ci
+        .args
+        .iter()
+        .map(|(name, expr)| (name.clone(), expr.clone()))
+        .collect();
+    def.predicates
+        .iter()
+        .map(|predicate| substitute_expr(predicate, &arg_map))
+        .collect()
+}
+
+/// The params of `def` with no default that `ci` binds no argument to. Any
+/// one of them stops the instantiation from expanding.
+fn unbound_required_params<'d>(
+    def: &'d CompiledConstraintDef,
+    ci: &reify_ast::ConstraintInstDecl,
+) -> impl Iterator<Item = &'d CompiledConstraintParam> {
+    def.params.iter().filter(|param| {
+        param.default.is_none() && !ci.args.iter().any(|(name, _)| *name == param.name)
+    })
 }
 
 /// Emit one `ConstraintArgTypeMismatch` per explicit arg whose compiled type
