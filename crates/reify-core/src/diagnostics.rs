@@ -5158,9 +5158,12 @@ pub enum DiagnosticCode {
     /// toolpath that does not parse or lays no bead) or a scalar positional
     /// input that is not a number, or holds a value outside a string- or
     /// kind-typed position's closed set (`UnknownVariant`: an unknown
-    /// `Support` type name, an unknown `PressureLoad.direction` spelling, an
-    /// unknown `FDMProcess.infill_pattern` variant), naming the value and
-    /// every supported spelling.
+    /// `Support` type name, an unknown `PressureDirection` variant on a
+    /// hand-built `PressureLoad`, an unknown `FDMProcess.infill_pattern`
+    /// variant), naming the value and every supported spelling, or holds a
+    /// value the shared datum decoder refuses at a `Direction`- or
+    /// `Frame`-typed position (`DatumRefused`: e.g. a `Fixed` pressure
+    /// direction whose `dir` is a raw vector).
     ///
     /// Ctor lowering fills every declared param, so a ctor-built value of the
     /// decoded structure never reaches the `Missing` arm. It is still

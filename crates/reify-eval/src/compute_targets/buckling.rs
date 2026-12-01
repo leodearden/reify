@@ -1310,7 +1310,7 @@ mod tests {
 
     use crate::arg_acceptance::FieldRejection;
     use crate::compute_targets::stdlib_inputs::test_support::{
-        down, gravity_load, named_target, pressure_load,
+        down, gravity_load, named_target, normal_pressure_direction, pressure_load,
     };
     use crate::compute_targets::stdlib_inputs::{DecodeFailure, InputDecodeError};
     use crate::compute_targets::{scalar, structure};
@@ -1332,7 +1332,7 @@ mod tests {
             pressure_load(
                 Value::Real(5.0e6),
                 named_target("x_max"),
-                Value::String("normal".into()),
+                normal_pressure_direction(),
             ),
         ]);
         assert_eq!(

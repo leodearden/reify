@@ -16,8 +16,9 @@
 use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use super::{
-    DecodeFailure, InputDecodeError, Target, decode_optional_target, required_direction,
-    required_field_or_bare, required_value,
+    DecodeFailure, InputDecodeError, Target, VariantPayload, closed_set_member,
+    decode_optional_target, read_direction, required_direction, required_field_or_bare,
+    required_variant_and_payload, spellings_of,
 };
 use crate::arg_acceptance::{acceleration_spec, force_spec, pressure_spec};
 
@@ -62,25 +63,26 @@ pub(crate) struct GravitySpec {
 }
 
 /// The direction a `PressureLoad` pushes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum PressureDirection {
     /// Along the face's inward normal.
     Normal,
+    /// Along `dir`, in the solve's global coordinates: not face-relative and
+    /// not projected onto the face (PRD `docs/prds/v0_6/direction-typing.md`
+    /// D9′).
+    Fixed { dir: UnitVec3 },
 }
 
-/// The `.ri` spelling of each [`PressureDirection`]: the one statement of
-/// that fact.
-const PRESSURE_DIRECTIONS: [(&str, PressureDirection); 1] = [("normal", PressureDirection::Normal)];
+/// The decoder of one [`PressureDirection`] variant's named-field payload.
+type PressureDirectionDecoder = fn(&VariantPayload) -> Result<PressureDirection, InputDecodeError>;
 
-const PRESSURE_DIRECTION_SPELLINGS: [&str; PRESSURE_DIRECTIONS.len()] = {
-    let mut spellings = [""; PRESSURE_DIRECTIONS.len()];
-    let mut i = 0;
-    while i < PRESSURE_DIRECTIONS.len() {
-        spellings[i] = PRESSURE_DIRECTIONS[i].0;
-        i += 1;
-    }
-    spellings
-};
+/// The `.ri` name of each [`PressureDirection`] variant and its payload
+/// decoder: the one statement of that set.
+const PRESSURE_DIRECTIONS: [(&str, PressureDirectionDecoder); 2] =
+    [("Normal", normal_direction), ("Fixed", fixed_direction)];
+
+const PRESSURE_DIRECTION_NAMES: [&str; PRESSURE_DIRECTIONS.len()] =
+    spellings_of(&PRESSURE_DIRECTIONS);
 
 /// The positional `loads` input, one [`LoadSpec`] per decoded item in order.
 pub(crate) fn decode_loads(value: &Value) -> Result<Vec<LoadSpec>, InputDecodeError> {
@@ -185,32 +187,35 @@ fn resolved_or_unresolved(
     }
 }
 
+/// `PressureLoad.direction`: a variant outside [`PRESSURE_DIRECTIONS`] is an
+/// `UnknownVariant`; the enum's type name is not checked.
 fn pressure_direction(data: &StructureInstanceData) -> Result<PressureDirection, InputDecodeError> {
-    match required_value(data, PRESSURE_LOAD, "direction")? {
-        Value::String(spelling) => PRESSURE_DIRECTIONS
-            .iter()
-            .find(|(known, _)| known == spelling)
-            .map(|(_, direction)| *direction)
-            .ok_or_else(|| {
-                InputDecodeError::new(
-                    PRESSURE_LOAD,
-                    Some("direction"),
-                    DecodeFailure::UnknownVariant {
-                        got: spelling.clone(),
-                        supported: &PRESSURE_DIRECTION_SPELLINGS,
-                    },
-                )
-            }),
-        Value::Undef => Err(InputDecodeError::new(
+    let (variant, payload) = required_variant_and_payload(data, PRESSURE_LOAD, "direction")?;
+    closed_set_member(
+        variant,
+        PRESSURE_LOAD,
+        "direction",
+        &PRESSURE_DIRECTIONS,
+        &PRESSURE_DIRECTION_NAMES,
+    )?(payload)
+}
+
+fn normal_direction(_payload: &VariantPayload) -> Result<PressureDirection, InputDecodeError> {
+    Ok(PressureDirection::Normal)
+}
+
+/// `Fixed { dir }`: an unresolved `dir` is `Unresolved`, and a value that is
+/// not a `Direction` is `DatumRefused`, each at `PressureLoad.direction`.
+fn fixed_direction(payload: &VariantPayload) -> Result<PressureDirection, InputDecodeError> {
+    match payload.iter().find(|(name, _)| name == "dir") {
+        Some((_, dir)) => Ok(PressureDirection::Fixed {
+            dir: read_direction(dir, PRESSURE_LOAD, Some("direction"))?,
+        }),
+        None => Err(InputDecodeError::wrong_shape(
             PRESSURE_LOAD,
             Some("direction"),
-            DecodeFailure::Unresolved,
-        )),
-        other => Err(InputDecodeError::wrong_shape(
-            PRESSURE_LOAD,
-            Some("direction"),
-            "String",
-            format!("{other:?}"),
+            "Fixed { dir: Direction }",
+            format!("{payload:?}"),
         )),
     }
 }
@@ -225,7 +230,8 @@ mod tests {
     use super::*;
     use crate::arg_acceptance::FieldRejection;
     use crate::compute_targets::stdlib_inputs::test_support::{
-        assert_one_coded_error, down, gravity_load, named_target, point_load, pressure_load,
+        assert_one_coded_error, down, fixed_pressure_direction, gravity_load, named_target,
+        normal_pressure_direction, point_load, pressure_load,
     };
     use crate::compute_targets::stdlib_inputs::{DecodeFailure, InputDecodeError, Target};
     use crate::compute_targets::{scalar, structure};
@@ -246,10 +252,6 @@ mod tests {
 
     fn g() -> Value {
         scalar(9.81, DimensionVector::ACCELERATION)
-    }
-
-    fn normal() -> Value {
-        Value::String("normal".into())
     }
 
     fn some(value: Value) -> Value {
@@ -315,7 +317,11 @@ mod tests {
         assert_eq!(
             decode(vec![
                 point_load(newtons(1000.0), direction_val(1.0, 0.0, 0.0)),
-                pressure_load(pascals(5.0e6), some(named_target("x_max")), normal()),
+                pressure_load(
+                    pascals(5.0e6),
+                    some(named_target("x_max")),
+                    normal_pressure_direction()
+                ),
                 gravity_load(g(), down()),
                 tip,
             ]),
@@ -346,12 +352,31 @@ mod tests {
             decode(vec![pressure_load(
                 pascals(1.0),
                 Value::Option(None),
-                normal()
+                normal_pressure_direction()
             )]),
             Ok(vec![LoadSpec::Pressure(PressureLoadSpec {
                 magnitude: 1.0,
                 face: None,
                 direction: PressureDirection::Normal,
+            })])
+        );
+    }
+
+    /// D9′: a `Fixed` pressure carries its payload's global direction.
+    #[test]
+    fn a_fixed_pressure_direction_decodes_its_direction() {
+        assert_eq!(
+            decode(vec![pressure_load(
+                pascals(1.0),
+                named_target("x_max"),
+                fixed_pressure_direction(direction_val(0.0, 1.0, 0.0)),
+            )]),
+            Ok(vec![LoadSpec::Pressure(PressureLoadSpec {
+                magnitude: 1.0,
+                face: Some(Target::Named("x_max".into())),
+                direction: PressureDirection::Fixed {
+                    dir: unit([0.0, 1.0, 0.0]),
+                },
             })])
         );
     }
@@ -368,7 +393,7 @@ mod tests {
         for magnitude in [pascals(3.0), Value::Real(3.0), Value::Int(3)] {
             assert!(
                 matches!(
-                    decode(vec![pressure_load(magnitude.clone(), named_target("x_min"), normal())])
+                    decode(vec![pressure_load(magnitude.clone(), named_target("x_min"), normal_pressure_direction())])
                         .as_deref(),
                     Ok([LoadSpec::Pressure(PressureLoadSpec { magnitude: m, .. })]) if *m == 3.0
                 ),
@@ -409,7 +434,11 @@ mod tests {
         let length = || scalar(2.0, DimensionVector::LENGTH);
         assert_rejected_at(&decode_err(point_load(length(), down())), "PointLoad.force");
         assert_rejected_at(
-            &decode_err(pressure_load(length(), named_target("x_max"), normal())),
+            &decode_err(pressure_load(
+                length(),
+                named_target("x_max"),
+                normal_pressure_direction(),
+            )),
             "PressureLoad.magnitude",
         );
         assert_rejected_at(
@@ -429,9 +458,16 @@ mod tests {
             Value::Vector(vec![Value::Real(1.0), Value::Undef, Value::Real(0.0)]),
         ];
         type LoadWithDirection = fn(Value) -> Value;
-        let loads: [(&str, LoadWithDirection); 2] = [
+        let loads: [(&str, LoadWithDirection); 3] = [
             ("PointLoad", |direction| point_load(newtons(1.0), direction)),
             ("Gravity", |direction| gravity_load(g(), direction)),
+            ("PressureLoad", |direction| {
+                pressure_load(
+                    pascals(1.0),
+                    named_target("x_max"),
+                    fixed_pressure_direction(direction),
+                )
+            }),
         ];
         for (input, load) in loads {
             for direction in &not_directions {
@@ -480,7 +516,10 @@ mod tests {
             (
                 structure(
                     "PressureLoad",
-                    vec![("face", named_target("x_max")), ("direction", normal())],
+                    vec![
+                        ("face", named_target("x_max")),
+                        ("direction", normal_pressure_direction()),
+                    ],
                 ),
                 "PressureLoad",
                 "magnitude",
@@ -513,12 +552,14 @@ mod tests {
         }
     }
 
+    /// The compiler refuses a variant outside `PressureDirection`, so only a
+    /// hand-built load reaches this arm.
     #[test]
     fn a_pressure_direction_outside_the_supported_set_is_an_unknown_variant() {
         let err = decode_err(pressure_load(
             pascals(1.0),
             named_target("x_max"),
-            Value::String("tangential".into()),
+            Value::enum_unit("PressureDirection", "Tangential"),
         ));
         assert_eq!(
             err,
@@ -526,8 +567,8 @@ mod tests {
                 "PressureLoad",
                 Some("direction"),
                 DecodeFailure::UnknownVariant {
-                    got: "tangential".into(),
-                    supported: &["normal"],
+                    got: "Tangential".into(),
+                    supported: &["Normal", "Fixed"],
                 },
             )
         );
@@ -546,20 +587,42 @@ mod tests {
             &decode_err(pressure_load(
                 pascals(1.0),
                 Value::String("x_max".into()),
-                normal(),
+                normal_pressure_direction(),
             )),
             "PressureLoad",
             Some("face"),
         );
     }
 
+    /// A non-enum direction, the retired `"normal"` String included, is a
+    /// WrongShape at `PressureLoad.direction`.
     #[test]
-    fn a_non_string_pressure_direction_is_a_wrong_shape() {
+    fn a_pressure_direction_that_is_not_an_enum_is_a_wrong_shape() {
+        for direction in [Value::Real(1.0), Value::String("normal".into())] {
+            assert_wrong_shape_at(
+                &decode_err(pressure_load(
+                    pascals(1.0),
+                    named_target("x_max"),
+                    direction,
+                )),
+                "PressureLoad",
+                Some("direction"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_fixed_pressure_direction_without_dir_is_a_wrong_shape() {
+        let fixed_without_dir = Value::Enum {
+            type_name: "PressureDirection".into(),
+            variant: "Fixed".into(),
+            payload: vec![],
+        };
         assert_wrong_shape_at(
             &decode_err(pressure_load(
                 pascals(1.0),
                 named_target("x_max"),
-                Value::Real(1.0),
+                fixed_without_dir,
             )),
             "PressureLoad",
             Some("direction"),
@@ -611,9 +674,18 @@ mod tests {
             point_load(Value::Undef, down()),
             point_load(newtons(1.0), Value::Undef),
             with_target(point_load(newtons(1.0), down()), Value::Undef),
-            pressure_load(Value::Undef, named_target("x_max"), normal()),
-            pressure_load(pascals(1.0), Value::Undef, normal()),
+            pressure_load(
+                Value::Undef,
+                named_target("x_max"),
+                normal_pressure_direction(),
+            ),
+            pressure_load(pascals(1.0), Value::Undef, normal_pressure_direction()),
             pressure_load(pascals(1.0), named_target("x_max"), Value::Undef),
+            pressure_load(
+                pascals(1.0),
+                named_target("x_max"),
+                fixed_pressure_direction(Value::Undef),
+            ),
             gravity_load(Value::Undef, down()),
             gravity_load(g(), Value::Undef),
         ];

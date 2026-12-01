@@ -4957,7 +4957,8 @@ fn collect_box_face_triangles(
 /// 3. For each triangle, call `apply_traction_load(f, FaceOrder::P1Tri, …)`.
 ///
 /// The traction vector is `magnitude` along the spec's [`PressureDirection`]
-/// (`Normal`: the face's inward normal). Accumulates additively into `f` —
+/// (`Normal`: the face's inward normal; `Fixed { dir }`: `dir` in global
+/// coordinates). Accumulates additively into `f` —
 /// composable with the tip load.
 ///
 /// **Performance note:** the full tet mesh is scanned once per `PressureSpec`
@@ -4982,6 +4983,7 @@ fn assemble_box_face_pressures(
         };
         let traction_direction = match spec.direction {
             PressureDirection::Normal => inward_normal,
+            PressureDirection::Fixed { dir } => dir.components(),
         };
         let traction = traction_direction.map(|component| spec.magnitude * component);
         let tris = collect_box_face_triangles(coords, tets, axis, at_max, extent, 1e-9);
@@ -7132,7 +7134,10 @@ mod tests {
         let pressure_fields: PersistentMap<String, Value> = [
             ("magnitude".to_string(), Value::Real(1.0e6)),
             ("face".to_string(), named_face("x_max")),
-            ("direction".to_string(), Value::String("normal".to_string())),
+            (
+                "direction".to_string(),
+                crate::compute_targets::stdlib_inputs::test_support::normal_pressure_direction(),
+            ),
         ]
         .into_iter()
         .collect();
@@ -7188,14 +7193,16 @@ mod tests {
         crate::compute_targets::scalar(p, DimensionVector::PRESSURE)
     }
 
-    fn normal_direction() -> Value {
-        Value::String("normal".to_string())
-    }
-
     /// One PressureLoad of 1 MPa on `face`, inward normal.
     fn one_pressure_on(face: Value) -> Value {
-        use crate::compute_targets::stdlib_inputs::test_support::pressure_load;
-        Value::List(vec![pressure_load(pascals(1.0e6), face, normal_direction())])
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            normal_pressure_direction, pressure_load,
+        };
+        Value::List(vec![pressure_load(
+            pascals(1.0e6),
+            face,
+            normal_pressure_direction(),
+        )])
     }
 
     /// T7: a pressure face that is not one of the synthetic box's six faces
@@ -7251,6 +7258,37 @@ mod tests {
                 magnitude: 1.0e6,
                 face: "x_max".to_string(),
                 direction: PressureDirection::Normal,
+            }]
+        );
+    }
+
+    /// D9′: a `Fixed` pressure reaches the box assembler with its global
+    /// direction, not the face's normal.
+    #[test]
+    fn collect_loads_carries_a_fixed_direction_to_the_pressure_spec() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            fixed_pressure_direction, pressure_load,
+        };
+        let loads = Value::List(vec![pressure_load(
+            pascals(1.0e6),
+            named_face("x_max"),
+            fixed_pressure_direction(reify_test_support::values::direction_val(0.0, 0.0, -1.0)),
+        )]);
+        let extracted = decode_and_collect_loads(&loads, 0.0).expect("a Fixed pressure reads");
+        assert!(
+            extracted.diagnostics.is_empty(),
+            "{:?}",
+            extracted.diagnostics
+        );
+        assert_eq!(
+            extracted.pressures,
+            vec![PressureSpec {
+                magnitude: 1.0e6,
+                face: "x_max".to_string(),
+                direction: PressureDirection::Fixed {
+                    dir: reify_ir::UnitVec3::from_vector([0.0, 0.0, -1.0])
+                        .expect("a unit fixture direction"),
+                },
             }]
         );
     }
@@ -7556,27 +7594,11 @@ mod tests {
         );
     }
 
-    /// step-3 RED (task 4264): box_face_pressure_conserves_resultant.
-    ///
-    /// Build a unit-cube [0,1]^3 mesh with 8 corner nodes and the standard
-    /// 6-tet Freudenthal connectivity (same hex split as solve_cantilever_fea).
-    /// Verify:
-    ///   (a) collect_box_face_triangles for x_max returns triangles whose
-    ///       total area equals 1.0 (±1e-9).
-    ///   (b) assemble_box_face_pressures with magnitude=1.0 on x_max yields
-    ///       global resultant Σf = (-1, 0, 0) within abs 1e-9 (pressure is
-    ///       inward on x_max → -x; Σf = -p·A·x̂).
-    ///
-    /// Achievability basis: kernel apply_traction_load already proves
-    /// Σf = face_area·traction (neumann.rs conservation tests + Lamé test 4113);
-    /// a tiling of the face sums to total area exactly.
-    ///
-    /// RED: collect_box_face_triangles / assemble_box_face_pressures / box_face_plane
-    ///      do not exist yet.
-    #[test]
-    fn box_face_pressure_conserves_resultant() {
-        // Unit-cube mesh: 8 corner nodes of [0,1]^3.
-        let coords: Vec<[f64; 3]> = vec![
+    /// The unit cube [0,1]^3: its 8 corner nodes and the standard 6-tet
+    /// Freudenthal split (the single-hex case of solve_cantilever_fea,
+    /// c[0..7] = nodes 0..7 for hx=hy=hz=0).
+    fn unit_cube_mesh() -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
+        let coords = vec![
             [0.0, 0.0, 0.0], // 0
             [1.0, 0.0, 0.0], // 1
             [1.0, 1.0, 0.0], // 2
@@ -7586,9 +7608,7 @@ mod tests {
             [1.0, 1.0, 1.0], // 6
             [0.0, 1.0, 1.0], // 7
         ];
-        // Freudenthal 6-tet split — identical to the single-hex case in
-        // solve_cantilever_fea (c[0..7] = nodes 0..7 for hx=hy=hz=0).
-        let tets: Vec<[usize; 4]> = vec![
+        let tets = vec![
             [0, 1, 2, 6], // T0
             [0, 2, 3, 6], // T1
             [0, 5, 1, 6], // T2
@@ -7596,6 +7616,42 @@ mod tests {
             [0, 4, 5, 6], // T4
             [0, 7, 4, 6], // T5
         ];
+        (coords, tets)
+    }
+
+    /// The force vector one pressure of `magnitude` 1 on the unit cube's
+    /// x_max face assembles to, pushing along `direction`.
+    fn unit_cube_x_max_pressure(direction: PressureDirection) -> Vec<f64> {
+        let (coords, tets) = unit_cube_mesh();
+        let mut f = vec![0.0_f64; 3 * coords.len()];
+        let specs = [PressureSpec {
+            magnitude: 1.0,
+            face: "x_max".to_string(),
+            direction,
+        }];
+        assemble_box_face_pressures(&mut f, &coords, &tets, &specs, 1.0, 1.0, 1.0);
+        f
+    }
+
+    fn resultant(f: &[f64]) -> [f64; 3] {
+        f.chunks_exact(3).fold([0.0; 3], |sum, dof| {
+            [sum[0] + dof[0], sum[1] + dof[1], sum[2] + dof[2]]
+        })
+    }
+
+    /// On the unit cube's x_max face (task 4264):
+    ///   (a) collect_box_face_triangles returns triangles whose total area
+    ///       equals 1.0 (±1e-9).
+    ///   (b) assemble_box_face_pressures with magnitude=1.0 yields global
+    ///       resultant Σf = (-1, 0, 0) within abs 1e-9 (pressure is inward on
+    ///       x_max → -x; Σf = -p·A·x̂).
+    ///
+    /// Achievability basis: kernel apply_traction_load already proves
+    /// Σf = face_area·traction (neumann.rs conservation tests + Lamé test 4113);
+    /// a tiling of the face sums to total area exactly.
+    #[test]
+    fn box_face_pressure_conserves_resultant() {
+        let (coords, tets) = unit_cube_mesh();
 
         // (a) Collect triangles on the x_max face (axis=0, at_max=true, extent=1.0).
         let tris = collect_box_face_triangles(&coords, &tets, 0, true, 1.0, 1e-9);
@@ -7624,19 +7680,7 @@ mod tests {
         );
 
         // (b) Assemble pressure loads; check global resultant Σf = (-1, 0, 0).
-        let mut f = vec![0.0_f64; 3 * coords.len()];
-        let specs = [PressureSpec {
-            magnitude: 1.0,
-            face: "x_max".to_string(),
-            direction: PressureDirection::Normal,
-        }];
-        assemble_box_face_pressures(&mut f, &coords, &tets, &specs, 1.0, 1.0, 1.0);
-
-        let (sum_x, sum_y, sum_z) = f
-            .chunks_exact(3)
-            .fold((0.0_f64, 0.0_f64, 0.0_f64), |(sx, sy, sz), dof| {
-                (sx + dof[0], sy + dof[1], sz + dof[2])
-            });
+        let [sum_x, sum_y, sum_z] = resultant(&unit_cube_x_max_pressure(PressureDirection::Normal));
         assert!(
             (sum_x - (-1.0)).abs() < 1e-9,
             "Σfx should be -1.0 (inward on x_max), got {sum_x}"
@@ -7645,11 +7689,39 @@ mod tests {
         assert!(sum_z.abs() < 1e-9, "Σfz should be 0.0, got {sum_z}");
     }
 
+    /// D9′: `Fixed { dir }` applies traction `magnitude * dir` in global
+    /// coordinates, neither face-relative nor projected onto the face.
+    #[test]
+    fn box_face_fixed_pressure_applies_magnitude_along_dir() {
+        let fixed = |dir: [f64; 3]| PressureDirection::Fixed {
+            dir: reify_ir::UnitVec3::from_vector(dir).expect("a unit fixture direction"),
+        };
+        let bits = |f: &[f64]| f.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+
+        // (a) The inward normal is Normal, bit for bit.
+        assert_eq!(
+            bits(&unit_cube_x_max_pressure(fixed([-1.0, 0.0, 0.0]))),
+            bits(&unit_cube_x_max_pressure(PressureDirection::Normal)),
+        );
+
+        // (b) A dir orthogonal to the face shears it; (c) an outward dir pulls.
+        for (dir, expected) in [
+            ([0.0, 0.0, -1.0], [0.0, 0.0, -1.0]),
+            ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ] {
+            let sum = resultant(&unit_cube_x_max_pressure(fixed(dir)));
+            assert!(
+                (0..3).all(|i| (sum[i] - expected[i]).abs() < 1e-9),
+                "dir {dir:?}: Σf should be {expected:?}, got {sum:?}"
+            );
+        }
+    }
+
     /// step-5 RED (task 4264): solve_cantilever_fea_with_x_max_pressure_compresses_inward.
     ///
     /// Geometry: length=1.0 m, width=0.1 m, height=0.1 m, isotropic steel
     /// (E=200 GPa, ν=0.3). tip_force=0.0, pressures=[PressureSpec{magnitude:1e6,
-    /// face:"x_max", direction:"normal"}] — root face x=0 is auto-clamped.
+    /// face:"x_max", direction:Normal}] — root face x=0 is auto-clamped.
     ///
     /// Expected (sign-only, no tight magnitude band):
     /// - result.converged == true

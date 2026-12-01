@@ -81,6 +81,20 @@ pub(crate) fn pressure_load(magnitude: Value, face: Value, direction: Value) -> 
     )
 }
 
+/// The default `PressureDirection.Normal`.
+pub(crate) fn normal_pressure_direction() -> Value {
+    Value::enum_unit("PressureDirection", "Normal")
+}
+
+/// `PressureDirection.Fixed { dir: dir }`.
+pub(crate) fn fixed_pressure_direction(dir: Value) -> Value {
+    Value::Enum {
+        type_name: "PressureDirection".to_string(),
+        variant: "Fixed".to_string(),
+        payload: vec![("dir".to_string(), dir)],
+    }
+}
+
 /// A `Gravity` load carrying every field the load decoder reads.
 pub(crate) fn gravity_load(magnitude: Value, direction: Value) -> Value {
     structure(

@@ -383,8 +383,23 @@ pub(crate) fn required_variant<'a>(
     input: &'static str,
     key: &'static str,
 ) -> Result<&'a str, InputDecodeError> {
+    required_variant_and_payload(data, input, key).map(|(variant, _)| variant)
+}
+
+/// The named fields a `Value::Enum` variant carries.
+pub(crate) type VariantPayload = [(String, Value)];
+
+/// The variant name and named-field payload of the enum-typed required field
+/// `key` of `data`, part of `input`, whatever the enum's type name.
+pub(crate) fn required_variant_and_payload<'a>(
+    data: &'a StructureInstanceData,
+    input: &'static str,
+    key: &'static str,
+) -> Result<(&'a str, &'a VariantPayload), InputDecodeError> {
     match required_value(data, input, key)? {
-        Value::Enum { variant, .. } => Ok(variant),
+        Value::Enum {
+            variant, payload, ..
+        } => Ok((variant, payload)),
         other => Err(unexpected_value(other, input, key, "an enum variant")),
     }
 }

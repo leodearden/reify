@@ -107,13 +107,13 @@ fn an_unknown_variant_fails_as_one_malformed_input_error_naming_the_supported_se
         input: "PressureLoad",
         field: Some("direction"),
         failure: DecodeFailure::UnknownVariant {
-            got: "tangential".into(),
-            supported: &["normal"],
+            got: "Tangential".into(),
+            supported: &["Normal", "Fixed"],
         },
     };
     let message = only_diagnostic(err.clone().into_failed(TARGET)).message;
     assert_malformed(err, "PressureLoad.direction");
-    for named in ["tangential", "normal"] {
+    for named in ["Tangential", "Normal", "Fixed"] {
         assert!(message.contains(named), "names {named}: {message:?}");
     }
 }
@@ -750,6 +750,49 @@ fn a_required_variant_reads_an_enum_variant_name_whatever_its_type() {
     assert_eq!(
         required_variant(&data("HandBuilt", vec![]), OWNER, "infill_pattern"),
         Err(at("infill_pattern", DecodeFailure::Missing))
+    );
+}
+
+#[test]
+fn a_required_variant_and_payload_reads_both_whatever_its_type() {
+    let payload = vec![(
+        "dir".to_string(),
+        reify_test_support::values::direction_val(0.0, 0.0, 1.0),
+    )];
+    for type_name in ["PressureDirection", "SomethingElse"] {
+        let fixed = owner(
+            "direction",
+            Value::Enum {
+                type_name: type_name.to_string(),
+                variant: "Fixed".to_string(),
+                payload: payload.clone(),
+            },
+        );
+        assert_eq!(
+            required_variant_and_payload(&fixed, OWNER, "direction"),
+            Ok(("Fixed", payload.as_slice()))
+        );
+        let normal = owner("direction", Value::enum_unit(type_name, "Normal"));
+        assert_eq!(
+            required_variant_and_payload(&normal, OWNER, "direction"),
+            Ok(("Normal", [].as_slice()))
+        );
+    }
+    assert_wrong_shape(
+        required_variant_and_payload(
+            &owner("direction", Value::String("normal".to_string())),
+            OWNER,
+            "direction",
+        ),
+        "direction",
+    );
+    assert_eq!(
+        required_variant_and_payload(&owner("direction", Value::Undef), OWNER, "direction"),
+        Err(at("direction", DecodeFailure::Unresolved))
+    );
+    assert_eq!(
+        required_variant_and_payload(&data("HandBuilt", vec![]), OWNER, "direction"),
+        Err(at("direction", DecodeFailure::Missing))
     );
 }
 
