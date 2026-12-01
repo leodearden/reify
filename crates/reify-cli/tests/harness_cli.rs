@@ -162,6 +162,8 @@ mod cli_strict_visibility;
 mod cli_purpose;
 #[path = "harness_cli/cli_purpose_stdlib.rs"]
 mod cli_purpose_stdlib;
+#[path = "harness_cli/cli_realized_world.rs"]
+mod cli_realized_world;
 #[path = "harness_cli/cli_report.rs"]
 mod cli_report;
 #[path = "harness_cli/cli_representation_within.rs"]

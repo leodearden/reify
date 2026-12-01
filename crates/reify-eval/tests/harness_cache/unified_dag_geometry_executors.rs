@@ -107,7 +107,7 @@ pub fn build_with_kernel_stdlib(
 /// resolves to a `List<Geometry>` only in the topology-selector post-process
 /// (legacy "P4"), which the legacy build loop runs AFTER every realization. So
 /// when the fillet realization dispatches (legacy "P2"), `e` is still unresolved
-/// and the 3-arg fillet eval arm (`geometry_ops.rs::compile_geometry_op`,
+/// and the 3-arg fillet eval arm (`geometry_ops.rs::compile_geometry_op_in`,
 /// `ModifyKind::Fillet`) hits its `other => Err("curated edge selection is not
 /// yet available on the current build pipeline …")` branch → the fillet
 /// realization is rolled back (C9) and NO `Fillet` op reaches the kernel.
@@ -1033,50 +1033,30 @@ fn unified_dag_residue_realizations_dispatch_exactly_once() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Amendment (reviewer_comprehensive, test_coverage): the NEGATIVE side of the
-// `hydrate_value_cell_in_loop` branch-(b) gate
-// (`realization_read_cells.contains(&cell.id)`). The POSITIVE side — a
-// realization-consumed selector resolving to a `List` — is pinned by
-// `unified_dag_curated_fillet_resolves_edges_in_loop`. The NEGATIVE side: a
-// COMPOSITION-ONLY selector cell (read by a `union`/`intersect`/`difference` value
-// cell, NOT by any realization) must NOT be in `realization_read_cells`, so branch
-// (b) is SKIPPED and it keeps its `Value::Selector` descriptor — which
-// `reconstruct_selector_value` REQUIRES of a composition child.
+// A curated fillet over a selector COMPOSITION whose children are let-bound
+// selectors. Every selector cell keeps its `Value::Selector` descriptor, which
+// `reconstruct_selector_value` requires of a composition child, and the fillet
+// reads the geometry its `edges` slot selects through the compiler's
+// `ResolveSelector`, answered at the fillet's Realize slot by the walk's
+// realized world (realized-world PRD §5.5, D9).
 //
-// Observability: asserting on the COMPOSED cell's final value cannot distinguish a
-// broken gate, because the whole-template `run_post_processes` re-runs AFTER the
-// schedule loop (engine_build.rs) and would re-resolve the composition to a
-// descriptor regardless. The gate is only observable through a realization
-// dispatched IN-LOOP: a curated fillet consuming the composition. If the gate were
-// dropped, the composition's child selectors would resolve to `List`s in-loop,
-// `reconstruct_selector_value` would reject them (→ `None`), the composition would
-// fail to resolve to a `List` before the fillet's scheduled slot, and the fillet
-// would dispatch with EMPTY edges (the all-edges fallback) — an already-recorded op
-// `run_post_processes` cannot un-record. So the fillet's non-empty edge list is the
-// reliable pin for the negative gate.
+// Observability: asserting on the COMPOSED cell's final value cannot tell a
+// broken resolution apart, because the whole-template `run_post_processes`
+// re-runs AFTER the schedule loop. Only the fillet dispatched IN-LOOP shows it:
+// had a child selector been resolved to a `List` before the composition, the
+// union would not reconstruct and the fillet would get no edges. So the
+// fillet's non-empty edge list is the pin.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Under `UnifiedDag`, a curated `fillet(b, combined, r)` whose edge arg is a
 /// selector COMPOSITION `combined = union(e1, e2)` over two composition-only edge
 /// selectors must dispatch with a resolved, non-empty `edges` list.
 ///
-/// Gate wiring: the fillet realization's dependency trace reads `combined` (+ `b`),
-/// NOT `e1`/`e2` directly — so `realization_read_cells = {combined, b}` and
-/// `e1`/`e2` are absent. `hydrate_value_cell_in_loop` therefore SKIPS branch (b)
-/// for `e1`/`e2` (keeping them `Value::Selector` descriptors) and TAKES branch (b)
-/// for `combined` (realization-read) → `resolve_selector_to_list(union(e1, e2))`,
-/// which `reconstruct_selector_value`-wraps the two surviving descriptors and
-/// resolves the union to a concrete `List<Geometry>` before the fillet's slot.
-///
-/// This pins BOTH sides of the gate at once: the negative side (`e1`/`e2`
-/// descriptors preserved — branch (b) skipped) is the precondition for the positive
-/// side (`combined` resolves to a `List` — branch (b) taken) to succeed. A dropped
-/// gate would resolve `e1`/`e2` to `List`s in-loop, break the union reconstruction,
-/// and leave the fillet with empty (all-edges) `edges`.
-///
-/// Structural assertion only (`edges` non-empty), mirroring
-/// `unified_dag_curated_fillet_resolves_edges_in_loop` — the OCCT volume-≠-all-fillet
-/// e2e is η's, per PRD §8.
+/// `e1`, `e2` and `combined` all keep their descriptors; the fillet's curated
+/// slot resolves `combined` to its concrete `List<Geometry>` at the fillet's
+/// slot. Structural assertion only (`edges` non-empty), mirroring
+/// `unified_dag_curated_fillet_resolves_edges_in_loop` — the OCCT
+/// volume-≠-all-fillet e2e is η's, per PRD §8.
 #[test]
 fn unified_dag_curated_fillet_over_selector_composition_resolves_edges() {
     // `e1`/`e2` feed the `union` COMPOSITION, never a realization; the fillet reads
@@ -1137,10 +1117,10 @@ fn unified_dag_curated_fillet_over_selector_composition_resolves_edges() {
         GeometryOp::Fillet { edges, .. } => assert!(
             !edges.is_empty(),
             "the curated fillet over `union(e1, e2)` must dispatch with a resolved, \
-             non-empty edge list — proving branch (b) was SKIPPED for the composition-only \
-             `e1`/`e2` (descriptors preserved) so `reconstruct_selector_value` could wrap \
-             them. An empty list means a child selector was wrongly resolved to a List \
-             in-loop and the union reconstruction failed (all-edges fallback)."
+             non-empty edge list: the composition-only `e1`/`e2` keep their descriptors \
+             so `reconstruct_selector_value` can wrap them. An empty list means a child \
+             selector was resolved to a List in-loop and the union reconstruction \
+             failed (all-edges fallback)."
         ),
         _ => unreachable!("filtered to Fillet above"),
     }

@@ -118,6 +118,7 @@ pub fn format_undef_causes(causes: &[reify_ir::UndefCause]) -> Option<String> {
                 format!("op contract failed ({code:?})")
             }
             reify_ir::UndefCause::UserUndef { .. } => "explicit undef".to_string(),
+            reify_ir::UndefCause::AwaitingRealization => "awaiting realization".to_string(),
         })
         .collect();
     Some(phrases.join(", "))

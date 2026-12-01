@@ -1120,9 +1120,7 @@
             name,
             "rotate",
             args,
-            &values,
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
         (result, diagnostics)
@@ -1168,9 +1166,7 @@
             "angle",
             "rotate",
             &args,
-            &values,
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert_eq!(
@@ -3246,9 +3242,7 @@
             &TransformKind::AffineApply,
             target_id,
             &args,
-            &values,
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -3280,9 +3274,7 @@
             &TransformKind::AffineApply,
             GeometryHandleId(7),
             &args,
-            &values,
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -3310,9 +3302,7 @@
             &TransformKind::AffineApply,
             GeometryHandleId(7),
             &args,
-            &values,
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -3341,9 +3331,7 @@
             &TransformKind::AffineApply,
             GeometryHandleId(7),
             &args,
-            &values,
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -12168,9 +12156,7 @@
             "width",
             reify_compiler::PrimitiveKind::Box,
             &args,
-            &values,
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -12199,9 +12185,7 @@
             "width",
             reify_compiler::PrimitiveKind::Box,
             &args,
-            &values,
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -12230,9 +12214,7 @@
             "width",
             reify_compiler::PrimitiveKind::Box,
             &args,
-            &values,
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&values, &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -19686,75 +19668,6 @@
         );
     }
 
-    /// `selector_is_provenance_leaf` classifies a single CreatedByFeature/
-    /// SplitByFeature leaf as `Some`, and every other leaf/composite as
-    /// `None` — sibling to `selector_is_attribute_role_leaf` (task 4831, P3β).
-    #[test]
-    fn selector_is_provenance_leaf_classifies_leaf_kinds() {
-        use reify_core::identity::RealizationNodeId;
-        use reify_ir::value::{LeafQuery, SelectorValue};
-
-        let target = reify_ir::value::GeometryHandleRef {
-            realization_ref: RealizationNodeId::new("W", 0),
-            upstream_values_hash: [0u8; 32],
-            kernel_handle: Some(GeometryHandleId(1)),
-        };
-        let fid = reify_ir::FeatureId::realization("W", 0);
-
-        let created = SelectorValue::leaf(
-            reify_core::ty::SelectorKind::Face,
-            target.clone(),
-            LeafQuery::CreatedByFeature(fid.clone()),
-        )
-        .expect("leaf");
-        assert!(
-            super::selector_is_provenance_leaf(&created).is_some(),
-            "a single CreatedByFeature leaf must classify as a provenance leaf"
-        );
-
-        let split = SelectorValue::leaf(
-            reify_core::ty::SelectorKind::Face,
-            target.clone(),
-            LeafQuery::SplitByFeature(fid),
-        )
-        .expect("leaf");
-        assert!(
-            super::selector_is_provenance_leaf(&split).is_some(),
-            "a single SplitByFeature leaf must classify as a provenance leaf"
-        );
-
-        let by_role = SelectorValue::leaf(
-            reify_core::ty::SelectorKind::Face,
-            target.clone(),
-            LeafQuery::ByRole(reify_ir::Role::MidSurfaceFace),
-        )
-        .expect("leaf");
-        assert!(
-            super::selector_is_provenance_leaf(&by_role).is_none(),
-            "a ByRole leaf must NOT classify as a provenance leaf"
-        );
-
-        let all =
-            SelectorValue::leaf(reify_core::ty::SelectorKind::Face, target.clone(), LeafQuery::All)
-                .expect("leaf");
-        assert!(
-            super::selector_is_provenance_leaf(&all).is_none(),
-            "an All leaf must NOT classify as a provenance leaf"
-        );
-
-        let created2 = SelectorValue::leaf(
-            reify_core::ty::SelectorKind::Face,
-            target,
-            LeafQuery::CreatedByFeature(reify_ir::FeatureId::realization("W", 0)),
-        )
-        .expect("leaf");
-        let composite = SelectorValue::union(vec![created, created2]).expect("union");
-        assert!(
-            super::selector_is_provenance_leaf(&composite).is_none(),
-            "a composite (Union) selector must NOT classify as a single provenance leaf"
-        );
-    }
-
     /// Multi-body fixture documenting the single-shell-per-design LIMITATION
     /// (design decision #4, reviewer suggestion 2, task 4536).
     ///
@@ -22735,6 +22648,28 @@
     // an honest diagnostic instead of a silent `Value::Undef`, and that the β
     // datum→datum path is NOT captured by the new branch.
 
+    /// [`super::try_eval_feature_datum_projection`] asking a world over a walk
+    /// of its own on `kernel`.
+    fn feature_datum_projection_in_a_fresh_walk(
+        expr: &reify_ir::CompiledExpr,
+        values: &reify_ir::ValueMap,
+        kernel: &mut dyn reify_ir::GeometryKernel,
+        swept_kinds: &crate::sweep_classifier::SweptKindTable,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<reify_ir::Value> {
+        let topology_attributes = reify_ir::TopologyAttributeTable::default();
+        let realized_reprs = HashMap::new();
+        let walk = crate::realized_world::RealizedWalk::new();
+        let world = RealizedWorld::new(
+            kernel,
+            swept_kinds,
+            &topology_attributes,
+            &realized_reprs,
+            &walk,
+        );
+        super::try_eval_feature_datum_projection(expr, values, &world, diagnostics)
+    }
+
     /// A feature→datum projection whose receiver STATICALLY types as a topology
     /// selector (`Type::Selector(_)`) but does not resolve to a realized
     /// `Value::GeometryHandle` must emit exactly one select-a-subfeature
@@ -22763,7 +22698,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -22812,7 +22747,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -22933,7 +22868,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -23015,7 +22950,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -23104,7 +23039,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -23180,7 +23115,7 @@
         let swept_kinds = crate::sweep_classifier::SweptKindTable::default();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let result = super::try_eval_feature_datum_projection(
+        let result = feature_datum_projection_in_a_fresh_walk(
             &expr,
             &values,
             &mut kernel,
@@ -23429,9 +23364,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             None,
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -23510,9 +23443,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -23554,9 +23485,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -23615,9 +23544,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
 
@@ -23680,9 +23607,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23723,9 +23648,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23770,9 +23693,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23816,9 +23737,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23855,9 +23774,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -23901,9 +23818,7 @@
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let result = super::eval_sub_pose(
             Some(&expr),
-            &ValueMap::new(),
-            &[],
-            &HashMap::new(),
+            &OpEnv::new(&ValueMap::new(), &[], &HashMap::new()),
             &mut diagnostics,
         );
         assert!(
@@ -26788,9 +26703,7 @@
         let result = super::try_eval_geometry_query(
             &expr,
             &named_steps,
-            &values,
-            &functions,
-            &meta_map,
+            &OpEnv::new(&values, &functions, &meta_map),
             &kernel,
             &mut diagnostics,
         );
@@ -26841,9 +26754,7 @@
         let result = super::try_eval_geometry_query(
             &expr,
             &named_steps,
-            &values,
-            &functions,
-            &meta_map,
+            &OpEnv::new(&values, &functions, &meta_map),
             &kernel,
             &mut diagnostics,
         );

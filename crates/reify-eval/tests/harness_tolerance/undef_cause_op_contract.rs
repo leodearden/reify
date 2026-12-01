@@ -1,5 +1,5 @@
 //! Integration tests for task 4323 (PRD undef-self-describing γ):
-//! op/builtin contract-failure reason sink — `record_op_contract_failures`.
+//! op/builtin contract-failure reason sink — `record_eval_time_undef_causes`.
 //!
 //! Signal assertions (real Engine::eval path, not synthetic snapshot construction):
 //! - BT5: `x = a + sqrt(neg)` with `a` unbound ⇒ tracer returns BOTH
@@ -10,7 +10,7 @@
 //! - G3/transparency: capture OFF ⇒ byte-identical (Value, DeterminacyState) per cell
 //!   AND empty undef_causes().
 //!
-//! RED until step-6 adds `record_op_contract_failures` to engine_eval.rs.
+//! RED until step-6 adds `record_eval_time_undef_causes` to engine_eval.rs.
 
 use reify_core::{DiagnosticCode, ValueCellId};
 use reify_eval::Engine;
@@ -38,13 +38,13 @@ fn op_contract_module() -> reify_compiler::CompiledModule {
 /// Cell `x = a + sqrt(neg)` with `a` unbound and `neg` determined negative:
 ///
 /// 1. The side-map records `OpContractFailed { code: OpContractViolation }` for `x`
-///    (γ's `record_op_contract_failures` re-evals `x`'s expr with a sink; the
+///    (γ's `record_eval_time_undef_causes` re-evals `x`'s expr with a sink; the
 ///    determined-input sqrt domain failure is the genuine cause).
 /// 2. `trace_undef_causes(x)` returns BOTH a `UndefCause::Unbound { param: a }` (via
 ///    the dep-walk from `a`'s side-map entry) AND the `OpContractFailed` from `x`'s
 ///    own entry — the tracer walks cell `x` itself first, then its dep edges.
 ///
-/// RED: step-6 (`record_op_contract_failures`) is not yet wired — `x` lacks an
+/// RED: step-6 (`record_eval_time_undef_causes`) is not yet wired — `x` lacks an
 /// `OpContractFailed` entry in the side-map.
 #[test]
 fn bt5_x_has_op_contract_failed_in_side_map_and_both_causes_in_tracer() {
@@ -252,7 +252,7 @@ fn g3_transparency_capture_off_is_byte_identical() {
 // MEASUREMENT behind the design — why this is a characterization floor and not a
 // reachability test of the never-overwrite gate itself:
 //
-//   `record_op_contract_failures` (crates/reify-eval/src/engine_eval.rs) has
+//   `record_eval_time_undef_causes` (crates/reify-eval/src/engine_eval.rs) has
 //   the INV-SF-1 never-overwrite half as its second gate,
 //   `if causes.contains_key(id) { continue; }`. That gate is NOT
 //   reachable from `.ri` source:
@@ -263,7 +263,7 @@ fn g3_transparency_capture_off_is_byte_identical() {
 //       (in crates/reify-compiler/src/member_cell_decls.rs, pinned by the
 //       `build_param_value_cell_decl_auto_branch_skips_compile_default` test in
 //       the same file). A `None` default_expr is skipped by
-//       `record_op_contract_failures`'s THIRD gate anyway,
+//       `record_eval_time_undef_causes`'s THIRD gate anyway,
 //       `let Some(default_expr) = &decl.default_expr else { continue; }`, so
 //       those two causes can never reach the `contains_key` check.
 //     - `Unbound` is likewise a required param with no default → same third gate.
@@ -365,7 +365,7 @@ fn classified_cause_is_never_relabelled_op_contract_failed() {
 }
 
 /// A6 floor, second α cause family: `UserUndef` and `AwaitingSolve` survive the
-/// `record_op_contract_failures` pass unrelabelled.
+/// `record_eval_time_undef_causes` pass unrelabelled.
 ///
 /// `UndefDemo` (`../fixtures/undef_causes_layer1.ri`) carries
 /// `param u: Real = undef` (UserUndef — the ONE α cause that co-occurs with
@@ -398,7 +398,7 @@ fn user_undef_and_awaiting_solve_survive_the_op_contract_pass() {
     assert!(
         !matches!(causes.get(&u_id), Some(UndefCause::OpContractFailed { .. })),
         "UserUndef 'u' must never be relabelled OpContractFailed by the \
-         record_op_contract_failures pass; got {:?}",
+         record_eval_time_undef_causes pass; got {:?}",
         causes.get(&u_id)
     );
 
@@ -411,7 +411,7 @@ fn user_undef_and_awaiting_solve_survive_the_op_contract_pass() {
     assert!(
         !matches!(causes.get(&k_id), Some(UndefCause::OpContractFailed { .. })),
         "AwaitingSolve 'k' must never be relabelled OpContractFailed by the \
-         record_op_contract_failures pass; got {:?}",
+         record_eval_time_undef_causes pass; got {:?}",
         causes.get(&k_id)
     );
 }

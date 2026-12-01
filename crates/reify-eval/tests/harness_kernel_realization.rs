@@ -82,6 +82,8 @@ mod realization_kernel_provenance;
 mod realization_produced_repr_pinning;
 #[path = "harness_kernel_realization/realization_read_api.rs"]
 mod realization_read_api;
+#[path = "harness_kernel_realization/realized_world_slots.rs"]
+mod realized_world_slots;
 #[path = "harness_kernel_realization/selective_eviction_changed_realizations.rs"]
 mod selective_eviction_changed_realizations;
 #[path = "harness_kernel_realization/shell_voxel_resolution_window.rs"]

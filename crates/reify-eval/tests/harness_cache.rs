@@ -45,6 +45,10 @@
 //! (task #8443) pins that a cross-kernel conversion intermediate leaves with its owner's
 //! eviction family, over a two-kernel test registry.
 //!
+//! `realized_world_tessellate` (task #10154) tests that a feature datum or a
+//! curated selection reaches its op on the tessellate entries, and which
+//! realizations a selective-warm render re-runs for it.
+//!
 //! Whole-unit size — this root, every `harness_cache/*.rs` module below, and the
 //! `common/differential.rs` include above, which escapes the module directory — is
 //! measured and capped by `tests/infra/test_harness_kloc_cap.sh` rule (a).
@@ -69,6 +73,8 @@ mod freshness_pending_compute_dispatch;
 mod freshness_propagation;
 #[path = "harness_cache/persistent_cache_compute_round_trip.rs"]
 mod persistent_cache_compute_round_trip;
+#[path = "harness_cache/realized_world_tessellate.rs"]
+mod realized_world_tessellate;
 #[path = "harness_cache/selective_demand_alpha.rs"]
 mod selective_demand_alpha;
 #[path = "harness_cache/selective_demand_beta.rs"]

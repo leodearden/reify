@@ -1,5 +1,6 @@
 // realized-world-evaluation PRD (docs/prds/v0_6/realized-world-evaluation.md) baseline, main dd2a97059a 2026-11-17.
 // Row B2. Today: `p` displays a plane; mirror still gets undef.
+// `p` still displays a plane; after #10154 mirror builds.
 module realized_world_datum_plane_let
 
 structure P {
