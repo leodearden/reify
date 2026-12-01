@@ -124,7 +124,7 @@ struct ExpectedArgument<'d> {
 /// `decl`, an unguarded single sub, that must have a unit of their own: each
 /// `let` and constraint written with no guard and no `auto`. Empty for every
 /// other member.
-fn braces_members(decl: &MemberDecl) -> Vec<usize> {
+fn braces_members_owning_a_unit(decl: &MemberDecl) -> Vec<usize> {
     let MemberDecl::Sub(sub) = decl else {
         return Vec::new();
     };
@@ -272,7 +272,7 @@ fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String>
                     .map(|what| format!("member {at} ({name:?}): {what}")),
             );
         }
-        for place in braces_members(decl) {
+        for place in braces_members_owning_a_unit(decl) {
             let listed = member
                 .braces
                 .as_ref()
