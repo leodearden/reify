@@ -1,0 +1,15 @@
+// direction-typing §6 B4 (task 9651): the stdlib datum constructors mint
+// Direction-bearing datums whose `.dir` / `.normal` print `dir(..)`.
+module direction_b04_stdlib_datum_directions
+
+structure def B04 {
+    let a = point3(0mm, 0mm, 0mm)
+    let b = point3(0mm, 10mm, 0mm)
+    let c = point3(10mm, 0mm, 0mm)
+    let ax = axis_through(a, b)
+    let axd = ax.dir
+    let pl = plane_through(a, c, b)
+    let pln = pl.normal
+    let xa = axis_x(a)
+    let xad = xa.dir
+}

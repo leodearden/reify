@@ -1,0 +1,10 @@
+// direction-typing §6 B20 (task 9651): `vector(d)` converts explicitly, and
+// converted vectors add.
+module direction_b20_vector_conversion
+
+structure def B20 {
+    let d = dir(0, 0, 1)
+    let e = dir(1, 0, 0)
+    let as_vector = vector(d)
+    let summed = vector(d) + vector(e)
+}

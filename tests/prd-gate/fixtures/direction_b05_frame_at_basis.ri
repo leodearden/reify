@@ -1,0 +1,9 @@
+// direction-typing §6 B5 (task 9651): `frame_at` projects its basis as
+// Directions; its basis rows are orthonormal.
+module direction_b05_frame_at_basis
+
+structure def B05 {
+    let o = point3(0mm, 0mm, 0mm)
+    let ident = frame_at(o, dir(1, 0, 0), dir(0, 0, 1))
+    let y = ident.y
+}
