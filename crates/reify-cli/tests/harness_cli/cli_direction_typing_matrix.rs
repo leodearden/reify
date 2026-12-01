@@ -39,6 +39,27 @@ const B05: &str = "tests/prd-gate/fixtures/direction_b05_frame_at_basis.ri";
 const B18: &str = "tests/prd-gate/fixtures/direction_b18_direction_operators.ri";
 const B19: &str = "tests/prd-gate/fixtures/direction_b19_direction_operator_errors.ri";
 const B20: &str = "tests/prd-gate/fixtures/direction_b20_vector_conversion.ri";
+const B07_ACCEPTS: &str = "tests/prd-gate/fixtures/direction_b07_fn_slot_accepts_directions.ri";
+const B07_REJECTS: &str = "tests/prd-gate/fixtures/direction_b07_fn_slot_rejects_vector.ri";
+const B09: &str = "tests/prd-gate/fixtures/direction_b09_point_load_dir.ri";
+const B10: &str = "tests/prd-gate/fixtures/direction_b10_mass_properties_no_origin.ri";
+const B12: &str = "tests/prd-gate/fixtures/direction_b12_transforms.ri";
+const B12P: &str = "tests/prd-gate/fixtures/direction_b12p_sweeps.ri";
+const B12PP: &str = "tests/prd-gate/fixtures/direction_b12pp_patterns_primitives.ri";
+const B13: &str = "tests/prd-gate/fixtures/direction_b13_scalar_forms_retired.ri";
+const B14_ACCEPTS: &str = "tests/prd-gate/fixtures/direction_b14_orient_axis_angle_dir.ri";
+const B14_REJECTS: &str =
+    "tests/prd-gate/fixtures/direction_b14_orient_axis_angle_vector_rejected.ri";
+const B15_ACCEPTS: &str = "tests/prd-gate/fixtures/direction_b15_selectors_dir.ri";
+const B15_REJECTS: &str =
+    "tests/prd-gate/fixtures/direction_b15_faces_by_normal_vector_rejected.ri";
+const B16_ACCEPTS: &str = "tests/prd-gate/fixtures/direction_b16_relate_parallel_dir.ri";
+const B16_REJECTS: &str = "tests/prd-gate/fixtures/direction_b16_relate_vector_operand_rejected.ri";
+const B17: &str = "tests/prd-gate/fixtures/direction_b17_datum_ops.ri";
+const B21: &str = "tests/prd-gate/fixtures/direction_b21_pressure_direction_enum.ri";
+const B23: &str = "tests/prd-gate/fixtures/direction_b23_frame_at_vector_rejected.ri";
+const B25_ACCEPTS: &str = "tests/prd-gate/fixtures/direction_b25_angle_directions.ri";
+const B25_REJECTS: &str = "tests/prd-gate/fixtures/direction_b25_angle_vector_rejected.ri";
 
 /// `reify <subcommand>` over the workspace-relative `fixture`, which must exist
 /// so that no assertion over its output can pass vacuously.
@@ -185,7 +206,8 @@ fn b03_dimensioned_dir_components_are_rejected() {
         "both dimensioned forms must be rejected\nstderr: {stderr}"
     );
     for cell in ["B03.scalar_mm", "B03.vector_mm"] {
-        let cause = format!("{cell} is undef (because: op contract failed (DimensionedArgRejected))");
+        let cause =
+            format!("{cell} is undef (because: op contract failed (DimensionedArgRejected))");
         assert!(
             combined.contains(&cause),
             "`{cell}` must carry the cause `{cause}`\n{combined}"
@@ -296,4 +318,283 @@ fn b20_vector_conversion_evaluates() {
             ("B20.summed", "vec(1, 0, 1)"),
         ],
     );
+}
+
+/// `stderr` carries `line` as exactly one `error:` line.
+#[track_caller]
+fn assert_one_error(stderr: &str, line: &str) {
+    let expected = format!("error: {line}");
+    assert_eq!(
+        error_lines(stderr)
+            .iter()
+            .filter(|l| **l == expected)
+            .count(),
+        1,
+        "expected one `{expected}`\nstderr: {stderr}"
+    );
+}
+
+/// Each `cell` printed a realized geometry.
+#[track_caller]
+fn assert_geometry_cells(stdout: &str, cells: &[&str]) {
+    for cell in cells {
+        let shown = value_of(stdout, cell);
+        assert!(
+            shown.is_some_and(|value| value.starts_with("<Geometry: ")),
+            "`{cell}` must evaluate to a geometry, got {shown:?}\nstdout: {stdout}"
+        );
+    }
+}
+
+/// B7: a Vector3 at a user `fn f(d: Direction)` slot finds no overload.
+#[test]
+fn b07_a_vector_at_a_user_direction_slot_has_no_overload() {
+    let stderr = check_rejects(B07_REJECTS);
+    assert_one_error(
+        &stderr,
+        "no matching overload for f(Vector3<Real>), candidates: f(Direction) -> Direction",
+    );
+}
+
+/// B7: a projected `a.dir` and a written `dir(..)` both fill the slot.
+#[test]
+fn b07_projected_and_written_directions_fill_a_user_direction_slot() {
+    let stdout = evaluates_clean(B07_ACCEPTS);
+    assert_values(
+        &stdout,
+        &[
+            ("B07.from_projection", "dir(0, 1, 0)"),
+            ("B07.from_dir", "dir(0, 1, 0)"),
+        ],
+    );
+}
+
+/// B9: a PointLoad carries its `dir(..)` direction.
+#[test]
+fn b09_point_load_carries_its_direction() {
+    let stdout = evaluates_clean(B09);
+    let load = value_of(&stdout, "B09.load");
+    assert!(
+        load.is_some_and(
+            |value| value.starts_with("PointLoad {") && value.contains("direction: dir(0, 0, -1)")
+        ),
+        "the load must carry `direction: dir(0, 0, -1)`, got {load:?}\nstdout: {stdout}"
+    );
+}
+
+/// B10: neither `mass_properties(..)` nor the ctor yields an `origin`.
+#[test]
+fn b10_mass_properties_has_no_origin() {
+    let stdout = evaluates_clean(B10);
+    for cell in ["B10.from_fn", "B10.from_ctor"] {
+        let shown = value_of(&stdout, cell);
+        assert!(
+            shown.is_some_and(|value| value.starts_with("MassProperties { com: ")
+                && value.ends_with("mass: 2.5 kg }")),
+            "`{cell}` must print a MassProperties of com, inertia and mass, got {shown:?}"
+        );
+    }
+    assert!(
+        !stdout.contains("origin"),
+        "no MassProperties may carry an origin\nstdout: {stdout}"
+    );
+}
+
+/// B12: the Direction forms of rotate, rotate_around and mirror build.
+#[test]
+fn b12_transform_direction_forms_build() {
+    let stdout = evaluates_clean(B12);
+    assert_geometry_cells(
+        &stdout,
+        &["B12.rotated", "B12.rotated_around", "B12.mirrored"],
+    );
+}
+
+/// B12′: the Direction and Axis forms of the sweeps build.
+#[test]
+fn b12p_sweep_direction_forms_build() {
+    let stdout = evaluates_clean(B12P);
+    assert_geometry_cells(
+        &stdout,
+        &[
+            "B12P.revolved",
+            "B12P.revolved_about_axis",
+            "B12P.revolved_full",
+            "B12P.extruded",
+            "B12P.extruded_symmetric",
+        ],
+    );
+}
+
+/// B12″: the Direction forms of the linear patterns, half_space and arc build.
+#[test]
+fn b12pp_pattern_and_primitive_direction_forms_build() {
+    let stdout = evaluates_clean(B12PP);
+    assert_geometry_cells(
+        &stdout,
+        &["B12PP.row", "B12PP.grid", "B12PP.upper", "B12PP.quarter"],
+    );
+}
+
+/// B13: each retired bare-scalar axis form is a compile error naming its
+/// Direction form.
+#[test]
+fn b13_retired_scalar_forms_name_their_direction_form() {
+    let stderr = check_rejects(B13);
+    for (callee, form) in [
+        ("rotate", "rotate(geo, dir(x, y, z), angle)"),
+        ("mirror", "mirror(geo, point3(x, y, z), dir(x, y, z))"),
+        (
+            "extrude_infinite",
+            "extrude_infinite(profile, dir(x, y, z))",
+        ),
+        (
+            "linear_pattern",
+            "linear_pattern(geo, dir(x, y, z), count, spacing)",
+        ),
+    ] {
+        let arity_error = format!("error: {callee}() expects ");
+        assert_eq!(
+            error_lines(&stderr)
+                .iter()
+                .filter(|line| line.starts_with(&arity_error) && line.contains(form))
+                .count(),
+            1,
+            "the retired `{callee}` form must be rejected naming `{form}`\nstderr: {stderr}"
+        );
+    }
+}
+
+/// B14: a Vector3 axis at `orient_axis_angle` is rejected; a Direction axis
+/// gives main's quaternion.
+#[test]
+fn b14_orient_axis_angle_takes_a_direction_axis() {
+    let stderr = check_rejects(B14_REJECTS);
+    assert_one_error(
+        &stderr,
+        "orient_axis_angle: axis argument expects Direction, got Vector3<Scalar[m]>; \
+         write dir(x, y, z)",
+    );
+
+    let stdout = evaluates_clean(B14_ACCEPTS);
+    assert_values(
+        &stdout,
+        &[("B14.q", "[0.7071067811865476, 0.7071067811865475, 0, 0]q")],
+    );
+}
+
+/// B15: a Vector3 at `faces_by_normal` is rejected; the Direction forms of
+/// both selectors select.
+#[test]
+fn b15_directional_selectors_take_directions() {
+    let stderr = check_rejects(B15_REJECTS);
+    assert_one_error(
+        &stderr,
+        "faces_by_normal: dir argument expects Direction, got Vector3<Real>; write dir(x, y, z)",
+    );
+
+    let stdout = evaluates_clean(B15_ACCEPTS);
+    assert_values(&stdout, &[("B15.n", "dir(0, 0, 1)")]);
+    let edges = value_of(&stdout, "B15.along_x");
+    assert!(
+        edges.is_some_and(|value| value.starts_with("Selector(EdgeSelector:")),
+        "`edges_parallel_to` must yield an edge selector, got {edges:?}\nstdout: {stdout}"
+    );
+}
+
+/// B16: `parallel` relates an axis's Direction; a converted Vector3 operand
+/// has no Direction projection.
+#[test]
+fn b16_parallel_relates_directions_not_vectors() {
+    let stdout = evaluates_clean(B16_ACCEPTS);
+    assert_values(
+        &stdout,
+        &[("B16.a", "axis(point(0 m, 0 m, 0 m), dir(0, 0, 1))")],
+    );
+
+    let stderr = check_rejects(B16_REJECTS);
+    assert_one_error(
+        &stderr,
+        "parallel: operand Vector3<Real> has no Direction projection",
+    );
+}
+
+/// B17: stdlib- and kernel-minted datums feed circular_pattern and mirror,
+/// inline and let-bound, and the kernel-minted ones project Directions.
+#[test]
+fn b17_minted_datums_feed_datum_ops_inline_and_let_bound() {
+    let stdout = evaluates_clean(B17);
+    assert_geometry_cells(
+        &stdout,
+        &[
+            "B17.stdlib_ring",
+            "B17.kernel_ring",
+            "B17.let_ring",
+            "B17.mirrored",
+            "B17.let_mirrored",
+        ],
+    );
+    assert_values(
+        &stdout,
+        &[("B17.axd", "dir(0, 1, 0)"), ("B17.pln", "dir(0, 0, 1)")],
+    );
+}
+
+/// B21: a PressureLoad takes `Normal` and a `Fixed` whose payload is a
+/// runtime `frame.z`.
+#[test]
+fn b21_pressure_direction_takes_normal_and_a_runtime_fixed_payload() {
+    let stdout = evaluates_clean(B21);
+    for (cell, direction) in [
+        ("B21.normal_load", "direction: PressureDirection::Normal,"),
+        (
+            "B21.fixed_load",
+            "direction: PressureDirection::Fixed { dir: dir(0, 0, 1) },",
+        ),
+    ] {
+        let shown = value_of(&stdout, cell);
+        assert!(
+            shown.is_some_and(
+                |value| value.starts_with("PressureLoad {") && value.contains(direction)
+            ),
+            "`{cell}` must carry `{direction}`, got {shown:?}\nstdout: {stdout}"
+        );
+    }
+}
+
+/// B23: Vector3 axes at `frame_at` are rejected at both Direction slots.
+#[test]
+fn b23_frame_at_rejects_vector_axes_at_both_slots() {
+    let stderr = check_rejects(B23);
+    for slot in ["x", "z"] {
+        assert_one_error(
+            &stderr,
+            &format!(
+                "frame_at: {slot} argument expects Direction, got Vector3<Int>; write dir(x, y, z)"
+            ),
+        );
+    }
+}
+
+/// B25: `angle` between two Directions is 90°; Vector3 operands are rejected
+/// with the `dir(..)` hint.
+#[test]
+fn b25_angle_takes_directions() {
+    let stdout = evaluates_clean(B25_ACCEPTS);
+    assert_values(&stdout, &[("B25.between", "1.5707963267948966 rad")]);
+
+    let stderr = check_rejects(B25_REJECTS);
+    for operand in ["a", "b"] {
+        let rejection = format!("error: angle: {operand} argument expects Direction, got Vector3<");
+        assert_eq!(
+            error_lines(&stderr)
+                .iter()
+                .filter(
+                    |line| line.starts_with(&rejection) && line.ends_with("; write dir(x, y, z)")
+                )
+                .count(),
+            1,
+            "the `{operand}` operand must be rejected with the dir hint\nstderr: {stderr}"
+        );
+    }
 }
