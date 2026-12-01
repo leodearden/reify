@@ -815,6 +815,10 @@ trait Leaf : Mid { param x : Real = 3.0 }
 structure def L : Leaf {}
 trait Req : Base { param x : Real }
 structure def R : Req {}
+structure def B : Base + Child {}
+trait Other { param x : Real = 5.0 }
+structure def U : Other + Child {}
+structure def W : Child + Other {}
 ",
     );
     let from = |name: &str| inherited_from(entry_definition(name));
@@ -846,6 +850,30 @@ structure def R : Req {}
     assert!(
         member(r, "x").unit.is_some(),
         "R's `x` has Base's default: {r:#?}"
+    );
+    assert_eq!(
+        provenance(table(&output, "B")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Child")),
+            (Some("y"), MemberKind::Cell, from("Child")),
+        ],
+        "a refining trait overrides a parent the bounds reached first"
+    );
+    assert_eq!(
+        provenance(table(&output, "U")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Other")),
+            (Some("y"), MemberKind::Cell, from("Child")),
+        ],
+        "a trait the refining one does not refine keeps the value, first in bound order"
+    );
+    assert_eq!(
+        provenance(table(&output, "W")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Child")),
+            (Some("y"), MemberKind::Cell, from("Child")),
+        ],
+        "between siblings the first in bound order keeps the value"
     );
     assert_eq!(
         error_codes(&output),
