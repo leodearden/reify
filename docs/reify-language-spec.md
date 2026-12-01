@@ -1453,7 +1453,7 @@ v0.1 statement scope: `connect` and `constraint` only.
 if condition then expr_a else expr_b
 ```
 
-Expression-level conditional (always has both branches, always produces a value). Not a statement-level `if`. When the condition is determined, only the selected branch contributes; the unselected branch's determinacy is irrelevant. When the condition is `undef`, the result is `undef`. See Section 9.2.4.
+Expression-level conditional (always has both branches, always produces a value). Not a statement-level `if`. When the condition is determined, only the selected branch contributes, and only that branch is evaluated; the unselected branch's determinacy is irrelevant. When the condition is `undef`, the result is `undef`. See Section 9.2.4.
 
 ### 5.6 Lambda Expressions
 
@@ -1538,7 +1538,7 @@ let area = match outline {
 
 A bare variant name (`Point`) or wildcard `_` that ignores the payload remains legal in any arm position.
 
-Exhaustiveness enforced. Wildcard `_` catches remaining cases. Multiple variants with `|`: `Socket | Button => recessed_drive`. No fall-through. When the discriminant is `undef`, the result is `undef` (see Section 9.2.5).
+Exhaustiveness enforced. Wildcard `_` catches remaining cases. Multiple variants with `|`: `Socket | Button => recessed_drive`. No fall-through, and only the selected arm is evaluated. When the discriminant is `undef`, the result is `undef` (see Section 9.2.5).
 
 ### 5.11 Indexing
 
@@ -2297,6 +2297,18 @@ if condition then expr_a else expr_b
 <!-- sc-anchor: sc-29c0df -->
 When the condition is determined, only the selected branch's determinacy matters. `if true then 5mm else undef` evaluates to `5mm`. The compiler does not attempt to prove branch equivalence when the condition is `undef` -- even `if undef then 5mm else 5mm` evaluates to `undef`.
 
+<!-- sc-anchor: sc-aea083 -->
+**Effects:** Only the selected branch is evaluated. The unselected branch raises no diagnostic and makes no kernel query, and a condition that is `undef` evaluates neither branch. This is language semantics, not an optimisation.
+
+<!-- sc-anchor: sc-ce53a8 -->
+Scheduling is not lazy. Every value either branch reads, a geometry cell included, is still realized and ordered before the conditional, whichever branch is selected. What the unselected branch skips is the evaluation of its own expression, not the computation of the values it reads.
+
+<!-- sc-anchor: sc-8f38e3 -->
+So a conditional can guard a branch that would be an error, or an operation-contract failure, where the tested predicate fails. With `n = 0`, `if n > 0 then len / n else 0mm` is `0mm` and has no `undef` cause, where a bare `len / n` is `undef` with cause `OpContractFailed` (§9.2.9). With `slab` a box, whose `.plane` is ambiguous among its six faces, `if use_side then slab.plane else plane_yz(0mm)` raises no ambiguity error when `use_side` is `false`.
+
+<!-- sc-anchor: sc-b12fec -->
+The logical operators are not guards. Their result does not depend on operand order (§9.2.3), and the language makes no promise about which operand of `and`, `or` or `implies` is evaluated. With `use_side` false, `use_side and slab.plane.normal.z == 1` and `slab.plane.normal.z == 1 and use_side` are both `false`, but either may still report the ambiguous `.plane`. Write a guard as a conditional: `if use_side then slab.plane.normal.z == 1 else false`.
+
 <!-- sc-anchor: sc-2d7b07 -->
 #### 9.2.5 `match` Expressions
 
@@ -2308,6 +2320,9 @@ When the condition is determined, only the selected branch's determinacy matters
 
 <!-- sc-anchor: sc-81a5d5 -->
 **D2/INV-4 note:** A discriminant whose variant tag is determined always selects that arm, even when a payload field is `undef`. The `undef` payload is bound to the field binder and propagates through the arm body per the normal `undef`-propagation rules (§9.2.7). This is distinct from a wholly-`undef` discriminant (second row above, D3), where no arm can be selected. See `examples/m6_data_carrying_enum_undef.ri` for an observable example (`Circle { radius: undef }` selects the `Circle` arm; `area` evaluates to `undef`).
+
+<!-- sc-anchor: sc-1c448a -->
+**Effects:** Arms follow the rule of §9.2.4. Only the selected arm is evaluated: an arm that is not selected raises no diagnostic and makes no kernel query, and an `undef` discriminant evaluates no arm. Scheduling is not lazy here either: every value any arm reads is still realized and ordered before the `match`, whichever arm is selected.
 
 <!-- sc-anchor: sc-e56c05 -->
 #### 9.2.6 Collection Operations
@@ -2380,9 +2395,12 @@ match outer {
 
 An undefined value carries no cause. A cell's or a constraint's result that is undefined or undetermined names, by ref, the undefined things it read. The reason for an undefined value is found by following those reads back to what was not there. The tracer below is that walk.
 
-A read-only undef-cause tracer reconstructs the complete, deduplicated set of root causes for an `undef` cell: `Unbound` (a required param with no value), `AwaitingSolve` (an `auto` param not yet resolved by the constraint solver), `SolveFailed` (the solve was infeasible or made no progress), `OpContractFailed` (an operation returned `undef` although every input was determined -- a type or contract violation), or `UserUndef` (an explicit `undef` literal). The tracer walks forward dependencies through undef cells only, so a value made `undef` by propagation (§9.2.1) reports its upstream roots, not itself.
+A read-only undef-cause tracer reconstructs the complete, deduplicated set of root causes for an `undef` cell: `Unbound` (a required param with no value), `AwaitingSolve` (an `auto` param not yet resolved by the constraint solver), `SolveFailed` (the solve was infeasible or made no progress), `OpContractFailed` (an operation returned `undef` although every input was determined -- a type or contract violation), `UserUndef` (an explicit `undef` literal), or `AwaitingRealization` (a member read from realized geometry where no realization ran). The tracer walks forward dependencies through undef cells only, so a value made `undef` by propagation (§9.2.1) reports its upstream roots, not itself.
 
 These causes classify as **expected** or **unexpected** (INV-SF-4, `docs/legibility/design-invariants.md`). `Unbound` and `UserUndef` are expected: the design is declaredly unfinished at that point. The rest are unexpected, because a mechanism failed to deliver a value: `SolveFailed`, `OpContractFailed`, and `AwaitingSolve` on a driver that resolves `auto` (§9.3, §10.2). What gates today: `reify check --strict` fails on every indeterminate constraint, whatever its cause. Plain `reify check` exits 0 for an indeterminate constraint and fails on errors, such as an infeasible solve or a strict `auto` missing a bound. Plain `check` does not yet fail on every unexpected cause: a constraint that reads a sub-instance member as `x.length` instead of `self.x.length` is reported INDETERMINATE (`operator undefined for these operand kinds: StructureInstance`), and `check` still exits 0.
+
+<!-- sc-anchor: sc-6f3e1d -->
+`AwaitingRealization` is the cause of a member that reads realized geometry, such as a feature's datum (`hub.axis`) or a selector's geometry (`single(sel)`, `sel[0]`), evaluated where no realization ran. It classifies as `AwaitingSolve` does: it is unexpected on a surface that realizes geometry, where the member is read from the built solid. `reify eval` renders it `awaiting realization`.
 
 <!-- sc-anchor: sc-66993d -->
 Three tooling surfaces expose the tracer: the CLI's `reify eval` (a `note: <cell> is undef (because: <causes>)` line per printed undef cell, widened to every undef cell with `--explain-undef`), the GUI parameter panel and hover (via the `reify-debug` MCP server), and the LSP hover. All three report the same underlying cause set for a given cell but apply surface-appropriate framing -- e.g. the CLI qualifies each cause by entity (`Tube.outer_diameter unbound`) where the GUI/LSP hover already has the entity in view (`outer_diameter unbound`). `reify check` and `reify build` do not run the tracer: they print each indeterminate constraint's direct reason, such as `undefined inputs: Plate.b`, where `reify eval` traces that cell to its root (`Plate.b is undef (because: Plate.a unbound)`).
