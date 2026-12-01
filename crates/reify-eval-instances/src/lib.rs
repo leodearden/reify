@@ -22,12 +22,14 @@ mod presence;
 mod step_map;
 mod summary;
 mod summary_result;
+mod table_site;
 #[cfg(test)]
 mod test_support;
 mod unit_key;
 mod unsupplied;
 mod verdict;
 mod written_arguments;
+mod written_braces;
 
 pub use cause::Class;
 pub use failure::{InstanceFailure, Unbuilt};

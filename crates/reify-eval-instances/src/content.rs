@@ -7,8 +7,8 @@
 //! destructured with no `..` and matched with no `_`, so a field or variant
 //! the second output adds is a compile error here rather than a content that
 //! silently stops covering it. A unit is hashed as its id: its tree and its
-//! content are not the table's. The arguments a sub's declarer wrote are
-//! hashed the same way.
+//! content are not the table's. The arguments a sub's declarer wrote, and
+//! the members it wrote in the sub's braces, are hashed the same way.
 
 use std::hash::{Hash, Hasher};
 
@@ -31,15 +31,20 @@ pub(crate) fn member_table_content(table: &MemberTable) -> Hash128 {
     content_of(&Table(table))
 }
 
-/// A member table, hashed as its count, then each member in order.
+/// A member table, hashed as [`hash_table`] hashes it.
 struct Table<'t>(&'t MemberTable);
 
 impl Hash for Table<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_usize(self.0.len());
-        for member in self.0 {
-            hash_member(member, state);
-        }
+        hash_table(self.0, state);
+    }
+}
+
+/// A member table, hashed as its count, then each member in order.
+pub(crate) fn hash_table<H: Hasher>(table: &MemberTable, state: &mut H) {
+    state.write_usize(table.len());
+    for member in table {
+        hash_member(member, state);
     }
 }
 
@@ -66,13 +71,13 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
     hash_arguments(arguments, state);
     state.write_usize(branches.len());
     for branch in branches {
-        Table(branch).hash(state);
+        hash_table(branch, state);
     }
     match braces {
         None => state.write_u8(0),
         Some(braces) => {
             state.write_u8(1);
-            Table(braces).hash(state);
+            hash_table(braces, state);
         }
     }
 }

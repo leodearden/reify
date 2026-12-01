@@ -90,11 +90,13 @@ impl PendingReader for Reader<'_> {
 }
 
 /// The core ref `reference` reads: its root's binding, then one member step
-/// per path step; or the part of it no kind builds yet. A `present` read
-/// reads the same ref as a value read of its path.
+/// per path step, a `let` written in a sub's braces being `/braces` and
+/// its name; or the part of it no kind builds yet. A `present` read reads
+/// the same ref as a value read of its path.
 ///
 /// A unit's reference holds only member, element, open and braces steps
-/// (reify-eval-source's reference walk); any other step is a broken table.
+/// (reify-eval-source's reference walk), and a braces step only before a
+/// member's; any other step is a broken table.
 fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
     match &reference.read {
         ReferenceRead::Value | ReferenceRead::Presence => {}
@@ -106,14 +108,25 @@ fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
         ReferenceRoot::Writer => WRITER,
         ReferenceRoot::Binder(_) => return Err(Unbuilt::ReadThroughBinder),
     };
-    reference
-        .steps
-        .iter()
-        .try_fold(Ref::binding(binding), |at, step| match step {
-            PathStep::Member(name) => Ok(at.step(step_map::member(name))),
-            PathStep::Element(_) => Err(Unbuilt::ElementStep),
-            PathStep::Open(_) => Err(Unbuilt::OpeningAValue),
-            PathStep::Braces => Err(Unbuilt::BracesStep),
+    let mut at = Ref::binding(binding);
+    let mut rest = reference.steps.as_slice();
+    while let Some((step, after)) = rest.split_first() {
+        rest = after;
+        at = at.step(match step {
+            PathStep::Member(name) => step_map::member(name),
+            PathStep::Braces => {
+                let Some((PathStep::Member(name), after)) = rest.split_first() else {
+                    panic!(
+                        "a unit's reference reads `/braces` only before a member's name, \
+                         not before {:?}",
+                        rest.first()
+                    )
+                };
+                rest = after;
+                step_map::braces_member(name)
+            }
+            PathStep::Element(_) => return Err(Unbuilt::ElementStep),
+            PathStep::Open(_) => return Err(Unbuilt::OpeningAValue),
             PathStep::Summary
             | PathStep::AsValue
             | PathStep::Defs(_)
@@ -131,5 +144,7 @@ fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
                 "a unit's reference holds only member, element, open and braces steps, \
                  not {step:?}"
             ),
-        })
+        });
+    }
+    Ok(at)
 }
