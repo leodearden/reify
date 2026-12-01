@@ -19,7 +19,7 @@ use crate::dependence::Dependence;
 use crate::input::{Input, InputKey};
 use crate::limits::Limits;
 use crate::outcome::{Erased, Outcome};
-use crate::path_table::PathId;
+use crate::path_table::{PathId, PathTable};
 use crate::rested_on::Read;
 use crate::snapshot::{Snapshot, SnapshotId};
 
@@ -156,6 +156,52 @@ struct Opened {
     supposed: BTreeMap<PathId, (Supposed, Dependence)>,
 }
 
+/// What a snapshot's live requests keep (contract 4.4): the entries they
+/// demand and everything those entries read. It is kept count by count, as
+/// answers are filed and demands come and go, and never worked out by
+/// walking from the demand.
+#[derive(Default)]
+struct Kept {
+    /// How many keep each path: the live demands on it, and the kept
+    /// entries whose reads name it, or its declaration.
+    keepers: BTreeMap<PathId, usize>,
+    /// The kept entries, which a new snapshot shares in structure.
+    entries: OrdMap<PathId, Entry>,
+    /// Which kept entries read each place.
+    readers: BTreeMap<Read, BTreeSet<PathId>>,
+}
+
+/// The place each read of `entry`, the answer at `path`, names: its own
+/// declaration is a read of its parent's answer, or of a root's snapshot
+/// input.
+fn read_keys<'a>(
+    path: PathId,
+    entry: &'a Entry,
+    paths: &'a PathTable,
+) -> impl Iterator<Item = Read> + 'a {
+    entry.reads.iter().map(move |(place, _)| match place {
+        Place::OwnDeclaration => match paths.parent(path) {
+            Some((parent, _)) => Read::Node(parent),
+            None => {
+                let root = paths
+                    .as_root(path)
+                    .expect("a path with no parent is a root");
+                Read::Input(InputKey::Root(root.clone()))
+            }
+        },
+        Place::Read(read) => read.clone(),
+    })
+}
+
+/// The path a read of `read` keeps: the node read, or the declarer whose
+/// declaration was read; a snapshot input is no path.
+fn kept_path(read: &Read) -> Option<PathId> {
+    match read {
+        Read::Node(path) | Read::Declaration(path) => Some(*path),
+        Read::Input(_) => None,
+    }
+}
+
 pub(crate) struct Index {
     inputs: OrdMap<InputKey, Input>,
     limits: Limits,
@@ -169,6 +215,8 @@ pub(crate) struct Index {
     declarers: OrdMap<PathId, Arc<Declaration>>,
     /// A view's opener and substitution; none for a snapshot.
     opened: Option<Opened>,
+    /// What a snapshot's live requests keep; nothing in a view's.
+    kept: Kept,
 }
 
 impl Index {
@@ -218,6 +266,119 @@ impl Index {
             .or_else(filed)
             .map(|declaration| &**declaration)
     }
+
+    /// The kept entries that read `read`, by path.
+    pub fn kept_readers(&self, read: &Read) -> impl Iterator<Item = PathId> + '_ {
+        self.kept.readers.get(read).into_iter().flatten().copied()
+    }
+
+    /// Whether the entry at `path` is kept.
+    pub fn is_kept(&self, path: PathId) -> bool {
+        self.kept.entries.contains_key(&path)
+    }
+
+    /// Adds a keeper to `path`, keeping its entry, and what that read, if it
+    /// was kept by none. Nothing is kept in a view.
+    fn add_keeper(&mut self, path: PathId, paths: &PathTable) {
+        if self.opened.is_some() {
+            return;
+        }
+        let mut newly = vec![path];
+        while let Some(path) = newly.pop() {
+            let keepers = self.kept.keepers.entry(path).or_default();
+            *keepers += 1;
+            if *keepers == 1 {
+                self.keep(path, paths, &mut newly);
+            }
+        }
+    }
+
+    /// Takes a keeper from `path`, letting its entry go, with what only that
+    /// kept, if it was its last.
+    fn remove_keeper(&mut self, path: PathId, paths: &PathTable) {
+        if self.opened.is_some() {
+            return;
+        }
+        let mut released = vec![path];
+        while let Some(path) = released.pop() {
+            let keepers = self
+                .kept
+                .keepers
+                .get_mut(&path)
+                .expect("a keeper taken from a path was added to it");
+            *keepers -= 1;
+            if *keepers > 0 {
+                continue;
+            }
+            self.kept.keepers.remove(&path);
+            if let Some(entry) = self.kept.entries.remove(&path) {
+                for read in read_keys(path, &entry, paths).collect::<Vec<_>>() {
+                    self.forget_reader(&read, path);
+                    released.extend(kept_path(&read));
+                }
+            }
+        }
+    }
+
+    /// Keeps the entry filed at `path`, if any, and links it as a reader of
+    /// each place it read, listing in `newly` each path those reads keep.
+    fn keep(&mut self, path: PathId, paths: &PathTable, newly: &mut Vec<PathId>) {
+        let Some(entry) = self.entries.get(&path) else {
+            return;
+        };
+        self.kept.entries.insert(path, entry.clone());
+        for read in read_keys(path, entry, paths) {
+            newly.extend(kept_path(&read));
+            self.kept.readers.entry(read).or_default().insert(path);
+        }
+    }
+
+    fn forget_reader(&mut self, read: &Read, reader: PathId) {
+        if let Some(readers) = self.kept.readers.get_mut(read) {
+            readers.remove(&reader);
+            if readers.is_empty() {
+                self.kept.readers.remove(read);
+            }
+        }
+    }
+
+    /// Files `entry` at `path`, in place of what was filed there, if
+    /// anything. A path that is kept keeps the new entry: what it reads is
+    /// kept before what the old one read is let go, so that what both read
+    /// stays kept throughout.
+    fn file(&mut self, path: PathId, entry: Entry, paths: &PathTable) {
+        let old = self.entries.insert(path, entry);
+        if self.opened.is_some() || !self.kept.keepers.contains_key(&path) {
+            return;
+        }
+        let entry = self
+            .entries
+            .get(&path)
+            .expect("an entry just filed is there");
+        let new_reads: Vec<_> = read_keys(path, entry, paths).collect();
+        self.kept.entries.insert(path, entry.clone());
+        for read in &new_reads {
+            self.kept
+                .readers
+                .entry(read.clone())
+                .or_default()
+                .insert(path);
+            if let Some(kept) = kept_path(read) {
+                self.add_keeper(kept, paths);
+            }
+        }
+        let Some(old) = old else {
+            return;
+        };
+        for read in read_keys(path, &old, paths).collect::<Vec<_>>() {
+            if !new_reads.contains(&read) {
+                self.forget_reader(&read, path);
+            }
+            if let Some(kept) = kept_path(&read) {
+                self.remove_keeper(kept, paths);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -245,6 +406,7 @@ impl Indexes {
                 entries: OrdMap::new(),
                 declarers: OrdMap::new(),
                 opened: None,
+                kept: Kept::default(),
             });
     }
 
@@ -283,6 +445,7 @@ impl Indexes {
                 parent,
                 supposed,
             }),
+            kept: Kept::default(),
         };
         self.views += 1;
         let state = StateId {
@@ -337,7 +500,7 @@ impl Indexes {
     /// If the index of `state` was never opened or has been dropped, or if
     /// `entry` depended on a substitution deeper than `state`'s own: a state
     /// sees no substitution of a view opened inside it.
-    pub fn file(&mut self, state: StateId, path: PathId, mut entry: Entry) {
+    pub fn file(&mut self, state: StateId, path: PathId, mut entry: Entry, paths: &PathTable) {
         let Some(index) = self.by_state.get_mut(&state) else {
             lost(state)
         };
@@ -350,7 +513,31 @@ impl Indexes {
         );
         self.filed += 1;
         entry.seq = self.filed;
-        index.entries.insert(path, entry);
+        index.file(path, entry, paths);
+    }
+
+    /// Adds a keeper to the path at `key`, a node a live request on its
+    /// snapshot demands (contract 4.4).
+    ///
+    /// # Panics
+    ///
+    /// If the index of `key`'s state was never opened or has been dropped.
+    pub fn keep_demand(&mut self, key: NodeKey, paths: &PathTable) {
+        self.of_mut(key.state).add_keeper(key.path, paths);
+    }
+
+    /// Takes a keeper from the path at `key`, which a request that has
+    /// ended demanded.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `key`'s state was never opened or has been dropped.
+    pub fn release_demand(&mut self, key: NodeKey, paths: &PathTable) {
+        self.of_mut(key.state).remove_keeper(key.path, paths);
+    }
+
+    fn of_mut(&mut self, state: StateId) -> &mut Index {
+        self.by_state.get_mut(&state).unwrap_or_else(|| lost(state))
     }
 
     /// Files `declaration` as that of the node at `path` in the index of

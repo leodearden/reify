@@ -157,15 +157,24 @@ impl Executor {
         request
     }
 
-    /// Ends `request`, then drops every node in progress that no live
-    /// request still waits on, directly or through what it reads (contract
+    /// Ends `request`, letting go of what only its demand kept, then drops
+    /// every node in progress that no live request still waits on, directly or through what it reads (contract
     /// 10). A running section such a body started is told through
     /// `cancelled`; what it makes is released when it is delivered.
     pub fn end(&mut self, request: Request) {
         self.core.refuse_foreign(request.id().core, "a request");
-        self.requests.end(request);
+        let demanded = self.requests.end(request);
+        self.release(demanded);
         self.drop_unwanted_work();
         self.prune();
+    }
+
+    /// Takes the keeper an ended request's demand was from each node it
+    /// demanded (contract 4.4).
+    fn release(&mut self, demanded: BTreeSet<NodeKey>) {
+        for key in demanded {
+            self.indexes.release_demand(key, &self.paths);
+        }
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
@@ -262,8 +271,9 @@ impl Executor {
         }
     }
 
-    /// Tells a path already answered in the snapshot at once; otherwise
-    /// the request wants it until it is answered. A request its budget has
+    /// Keeps the path at `path` for the request until it ends, and tells it
+    /// at once where it is already answered in the snapshot; otherwise the
+    /// request wants it until it is answered. A request its budget has
     /// ended is told nothing more.
     fn demand(&mut self, request: RequestId, snapshot: SnapshotId, path: &Path) {
         if !self.requests.is_live(request) {
@@ -273,6 +283,9 @@ impl Executor {
             state: StateId::of(snapshot),
             path: self.paths.intern(path),
         };
+        if self.requests.demand(request, key) {
+            self.indexes.keep_demand(key, &self.paths);
+        }
         if let Some(entry) = self.indexes.of(key.state).entry(key.path) {
             let answer = Answer::Final(entry.outcome.clone());
             return self.tell(request, key, answer);
@@ -350,6 +363,7 @@ impl Executor {
                     let waiting = finish::Waiting {
                         resolving: &mut self.resolving,
                         deferring: &mut self.deferring,
+                        paths: &self.paths,
                     };
                     let answered = finish::answered(
                         key,
@@ -595,7 +609,8 @@ impl Executor {
                 snapshot,
                 error: RequestError::PathsBudgetExhausted { budget },
             });
-            self.requests.end_id(request);
+            let demanded = self.requests.end_id(request);
+            self.release(demanded);
         }
         self.drop_unwanted_work();
         !self.unwanted(key)

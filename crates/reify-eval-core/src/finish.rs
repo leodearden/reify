@@ -102,10 +102,12 @@ pub(crate) struct Answered {
 /// The nodes waiting on another's answer rather than on reads of their
 /// own: the paths waiting on their parent, and the nodes deferring to the
 /// same path in the state their view was opened in, each with the level
-/// of the deepest substitution it had depended on when it deferred.
+/// of the deepest substitution it had depended on when it deferred; and
+/// the core's paths, which name what they wait on.
 pub(crate) struct Waiting<'a> {
     pub resolving: &'a mut BTreeSet<NodeKey>,
     pub deferring: &'a mut BTreeMap<NodeKey, Dependence>,
+    pub paths: &'a PathTable,
 }
 
 /// Files `entry` as the final answer at `key`, which no request wants and
@@ -119,7 +121,7 @@ pub(crate) fn answered(
     requests: &mut Requests,
     waiting: Waiting<'_>,
 ) -> Answered {
-    indexes.file(key.state, key.path, entry);
+    indexes.file(key.state, key.path, entry, waiting.paths);
     let (mut resolve, mut follow, mut resume) = (Vec::new(), Vec::new(), Vec::new());
     for waiter in waits.release(key) {
         if waiting.resolving.remove(&waiter) {

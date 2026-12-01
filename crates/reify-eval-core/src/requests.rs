@@ -1,5 +1,6 @@
-//! The live requests, and which nodes in progress each wants: one relation,
-//! seen from both ends, with one owner.
+//! The live requests, which nodes in progress each wants (one relation,
+//! seen from both ends, with one owner), and what each demands, kept until
+//! it ends (contract 4.4).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +33,9 @@ pub(crate) struct Requests {
     bounded_on: CountOn,
     wants: BTreeMap<RequestId, BTreeSet<NodeKey>>,
     wanted_by: BTreeMap<NodeKey, BTreeSet<RequestId>>,
+    /// The nodes each live request demands, answered or not, until it
+    /// ends: what it keeps.
+    demands: BTreeMap<RequestId, BTreeSet<NodeKey>>,
     /// What each live request has spent of its budget.
     allowances: BTreeMap<RequestId, Allowance>,
     opened: u64,
@@ -46,6 +50,7 @@ impl Requests {
             bounded_on: CountOn::default(),
             wants: BTreeMap::new(),
             wanted_by: BTreeMap::new(),
+            demands: BTreeMap::new(),
             allowances: BTreeMap::new(),
             opened: 0,
         }
@@ -65,6 +70,7 @@ impl Requests {
             self.bounded_on.add(snapshot);
         }
         self.wants.insert(id, BTreeSet::new());
+        self.demands.insert(id, BTreeSet::new());
         self.allowances.insert(id, allowance);
         Request { id }
     }
@@ -92,6 +98,31 @@ impl Requests {
             }
         }
         exhausted
+    }
+
+    /// Notes that the live request `request` demands `key` until it ends;
+    /// whether it did not already.
+    pub fn demand(&mut self, request: RequestId, key: NodeKey) -> bool {
+        self.demands
+            .get_mut(&request)
+            .is_some_and(|demanded| demanded.insert(key))
+    }
+
+    /// Every node a live request on `snapshot` demands, each once.
+    pub fn demanded_on(&self, snapshot: SnapshotId) -> BTreeSet<NodeKey> {
+        self.demands
+            .iter()
+            .filter(|(request, _)| self.on[*request] == snapshot)
+            .flat_map(|(_, demanded)| demanded.iter().copied())
+            .collect()
+    }
+
+    /// Whether a live request on `snapshot` still wants a node: it has not
+    /// been answered in full.
+    pub fn unfinished_on(&self, snapshot: SnapshotId) -> bool {
+        self.wants
+            .iter()
+            .any(|(request, wanted)| !wanted.is_empty() && self.on[request] == snapshot)
     }
 
     pub fn want(&mut self, request: RequestId, key: NodeKey) {
@@ -141,15 +172,16 @@ impl Requests {
             .collect()
     }
 
-    pub fn end(&mut self, request: Request) {
-        self.end_id(request.id);
+    /// Ends `request`, giving back what it demanded.
+    pub fn end(&mut self, request: Request) -> BTreeSet<NodeKey> {
+        self.end_id(request.id)
     }
 
-    /// Ends the request `id`, for the core's own use; ending it again does
-    /// nothing.
-    pub fn end_id(&mut self, id: RequestId) {
+    /// Ends the request `id`, for the core's own use, giving back what it
+    /// demanded; ending it again does nothing and gives back nothing.
+    pub fn end_id(&mut self, id: RequestId) -> BTreeSet<NodeKey> {
         let Some(snapshot) = self.on.remove(&id) else {
-            return;
+            return BTreeSet::new();
         };
         self.live_on.remove(snapshot);
         let allowance = self
@@ -167,6 +199,7 @@ impl Requests {
                 }
             }
         }
+        self.demands.remove(&id).unwrap_or_default()
     }
 }
 
