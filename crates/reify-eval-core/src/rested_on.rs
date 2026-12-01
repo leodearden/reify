@@ -276,6 +276,15 @@ impl<N: Ord + Copy> Recording<N> {
         });
     }
 
+    /// Notes that `node`, `depth` steps below its root, was dropped before
+    /// it answered (contract 10): where it had `depended`, what it read
+    /// becomes members, and the checks for a read no member can pin or a
+    /// node declared by an independent run apply, as for an answer;
+    /// otherwise what it read is forgotten.
+    pub fn dropped(&mut self, node: N, depended: bool, depth: usize) {
+        self.answered(node, depended, depth, false);
+    }
+
     /// Notes that a view of the run supposes `substitution`.
     pub fn supposes(&mut self, substitution: &Substitution) {
         for (r, outcome) in substitution.items() {

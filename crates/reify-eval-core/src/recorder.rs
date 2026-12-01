@@ -164,3 +164,17 @@ pub(crate) fn answered(
         recording.answered(key, entry.depended, paths.depth(key.path), about_paths);
     }
 }
+
+/// Notes that the node at `key` left the nodes in progress without
+/// answering, having `depended` by what it read so far.
+pub(crate) fn dropped(
+    key: NodeKey,
+    depended: bool,
+    indexes: &Indexes,
+    paths: &PathTable,
+    tasks: &mut BTreeMap<NodeKey, Task>,
+) {
+    if let Some(recording) = of(key.state, indexes, tasks) {
+        recording.dropped(key, depended, paths.depth(key.path));
+    }
+}
