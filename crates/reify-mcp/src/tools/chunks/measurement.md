@@ -29,11 +29,12 @@
      all UNPINNED prose here. Trap 2 is pinned on the compiler side instead, by
      crates/reify-compiler/tests/harness_geometry_solver/geometry_query_inline_arg_tests.rs::assert_hoist_scope
      whose three binder cases each assert exactly zero hoists and exactly one
-     `InlineGeometryQueryNotHoisted` compile error; the `forall`-body and purpose-body refusals by
-     crates/reify-compiler/tests/harness_geometry_solver/geometry_query_inline_arg_tests.rs::forall_body_binder_free_inline_query_is_a_compile_error
-     crates/reify-compiler/tests/harness_geometry_solver/geometry_query_inline_arg_tests.rs::purpose_inline_query_is_a_compile_error
-     Naming a whole-handle query as a
-     bare backticked identifier in the carve-out sentence is fine — only the CALL FORM is refused.
+     `InlineGeometryQueryNotHoisted` compile error. The `forall`-body and purpose-body refusals
+     are pinned by these two:
+       crates/reify-compiler/tests/harness_geometry_solver/geometry_query_inline_arg_tests.rs::forall_body_binder_free_inline_query_is_a_compile_error
+       crates/reify-compiler/tests/harness_geometry_solver/geometry_query_inline_arg_tests.rs::purpose_inline_query_is_a_compile_error
+     Naming a whole-handle query as a bare backticked identifier in the carve-out sentence is
+     fine — only the CALL FORM is refused.
      The closing marker sits directly after the third trap, so the **Worked reference** paragraph
      that ends this section is OUTSIDE the guarded region and may name any call form it likes.
 

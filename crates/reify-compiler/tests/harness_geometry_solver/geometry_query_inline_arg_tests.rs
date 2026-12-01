@@ -930,8 +930,7 @@ fn purpose_inline_query_is_a_compile_error() {
             "let v = volume(box(subject.w, subject.w, subject.w))",
         ),
     ] {
-        let source =
-            format!("{PURPOSE_SUBJECT}\n\npurpose review(subject : P) {{\n    {body}\n}}");
+        let source = format!("{PURPOSE_SUBJECT}\n\npurpose review(subject : P) {{\n    {body}\n}}");
         assert_hoist_scope(what, &source, 0, 1);
     }
 }
