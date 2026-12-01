@@ -13,6 +13,7 @@ use reify_eval_source::{MemberKind, MemberOrigin, MemberTable, SourceOutput, com
 use crate::compile_step::entry_file;
 use crate::corpus_tree::{self, LoadedEntry, Problem, SourceFile};
 use crate::parse_check::first_parse_fault;
+use crate::written_units::braces_members;
 
 /// The name a written member gives itself; `None` for a form that names
 /// nothing.
@@ -81,8 +82,26 @@ fn written_branches(decl: &MemberDecl) -> Vec<&[MemberDecl]> {
     }
 }
 
+/// How the braces table of the entry `member` departs from the braces the
+/// member `decl` writes, which it lowers one to one and in order.
+fn braces_problems(decl: &MemberDecl, member: &reify_eval_source::Member) -> Vec<String> {
+    match (braces_members(decl), &member.braces) {
+        (None, None) => Vec::new(),
+        (Some(written), Some(listed)) => {
+            let listed: Vec<&reify_eval_source::Member> = listed.iter().collect();
+            correspondence_problems(written, &listed)
+        }
+        (written, listed) => vec![format!(
+            "writes braces {:?}, its entry lists braces {:?}",
+            written.map(<[MemberDecl]>::len),
+            listed.as_ref().map(MemberTable::len)
+        )],
+    }
+}
+
 /// How the table entries `table` differ from the members `written`, which
-/// they lower one to one and in order.
+/// they lower one to one and in order. A sub's braces table is checked the
+/// same way against its braces.
 fn correspondence_problems(
     written: &[MemberDecl],
     table: &[&reify_eval_source::Member],
@@ -115,6 +134,11 @@ fn correspondence_problems(
                 member.kind
             ));
         }
+        problems.extend(
+            braces_problems(decl, member)
+                .into_iter()
+                .map(|what| format!("in the braces of member {at} ({expected_name:?}): {what}")),
+        );
         let branches = written_branches(decl);
         if branches.len() != member.branches.len() {
             problems.push(format!(
