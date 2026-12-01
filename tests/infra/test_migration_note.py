@@ -209,16 +209,27 @@ if verb == "check" and len(rest) == 1:
         print(f"{rest[0]}:1:1: {line}")
     sys.exit(case["rc"])
 if verb == "fix" and len(rest) == 2 and rest[0] == "--imports":
-    Path(rest[1]).write_bytes(behaviour["fix_text"].encode())
-    sys.exit(0)
+    fix, target = behaviour["fix"], Path(rest[1])
+    if target.name != fix["input_name"] or target.read_bytes() != fix["input_text"].encode():
+        sys.exit(65)
+    target.write_bytes(fix["output_text"].encode())
+    sys.exit(fix["rc"])
 sys.exit(64)
 """
 
 _FAITHFUL = {
     "check": {BEFORE.name: {"rc": 1, "lines": ["error: m"]},
               AFTER.name: {"rc": 0, "lines": []}},
-    "fix_text": "new\n",
+    "fix": {"input_name": BEFORE.name, "input_text": "old\n", "output_text": "new\n", "rc": 0},
 }
+
+
+def _with_check(name, rc, lines):
+    return {**_FAITHFUL, "check": {**_FAITHFUL["check"], name: {"rc": rc, "lines": lines}}}
+
+
+def _with_fix(**changes):
+    return {**_FAITHFUL, "fix": {**_FAITHFUL["fix"], **changes}}
 
 BEHAVIOUR_TESTS = ("test_before_fixtures_fail_with_the_quoted_errors",
                    "test_after_fixtures_pass_without_errors",
@@ -269,10 +280,14 @@ class FixtureBehaviourLifecycleTests(unittest.TestCase):
         self.assertIn(self.head, result.skipped[0][1])
 
     def test_no_built_binary_skips_with_the_freshness_reason(self):
+        env = {k: v for k, v in os.environ.items() if k != "REIFY_BIN"}
+        verdict = subprocess.run(["bash", str(mn.FRESHNESS), "resolve", str(self.repo)],
+                                 env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(verdict.returncode, 2, verdict)
         result = self._run()
         self.assertEqual(result.failures, [])
         self.assertEqual(len(result.skipped), 1, result.skipped)
-        self.assertIn("not built", result.skipped[0][1])
+        self.assertEqual(result.skipped[0][1], verdict.stdout.strip())
 
     def test_a_faithful_binary_passes_and_leaves_the_before_fixture_alone(self):
         self._behave(_FAITHFUL)
@@ -281,23 +296,43 @@ class FixtureBehaviourLifecycleTests(unittest.TestCase):
         self.assertEqual(result.testsRun, len(BEHAVIOUR_TESTS))
         self.assertEqual((self.repo / BEFORE).read_bytes(), b"old\n")
 
-    def test_a_fix_that_writes_other_bytes_fails_the_automatic_fix_test(self):
-        self._behave({**_FAITHFUL, "fix_text": "new \n"})
-        self.assertEqual(self._failed(self._run(self.fake)),
-                         ["test_automatic_fixes_turn_the_before_into_the_after"])
+    def _assert_only_failure(self, behaviour, test_name):
+        self._behave(behaviour)
+        self.assertEqual(self._failed(self._run(self.fake)), [test_name])
         self.assertEqual((self.repo / BEFORE).read_bytes(), b"old\n")
 
+    def test_a_fix_that_writes_other_bytes_fails_the_automatic_fix_test(self):
+        self._assert_only_failure(_with_fix(output_text="new \n"),
+                                  "test_automatic_fixes_turn_the_before_into_the_after")
+
+    def test_a_fix_that_exits_non_zero_fails_the_automatic_fix_test(self):
+        self._assert_only_failure(_with_fix(rc=1),
+                                  "test_automatic_fixes_turn_the_before_into_the_after")
+
+    def test_a_fix_run_on_anything_but_a_same_named_copy_of_the_before_fails(self):
+        for what, behaviour in (("renamed copy", _with_fix(input_name="other.ri")),
+                                ("copy of the after", _with_fix(input_text="new\n"))):
+            with self.subTest(what):
+                self._assert_only_failure(behaviour,
+                                          "test_automatic_fixes_turn_the_before_into_the_after")
+
     def test_a_check_that_accepts_the_before_fails_the_before_test(self):
-        self._behave({**_FAITHFUL, "check": {**_FAITHFUL["check"],
-                                             BEFORE.name: {"rc": 0, "lines": []}}})
-        self.assertEqual(self._failed(self._run(self.fake)),
-                         ["test_before_fixtures_fail_with_the_quoted_errors"])
+        self._assert_only_failure(_with_check(BEFORE.name, 0, []),
+                                  "test_before_fixtures_fail_with_the_quoted_errors")
+
+    def test_a_before_that_prints_other_or_repeated_errors_fails_the_before_test(self):
+        for lines in (["error: other"], ["error: m", "error: m"]):
+            with self.subTest(lines=lines):
+                self._assert_only_failure(_with_check(BEFORE.name, 1, lines),
+                                          "test_before_fixtures_fail_with_the_quoted_errors")
 
     def test_an_after_that_prints_an_error_fails_the_after_test(self):
-        self._behave({**_FAITHFUL, "check": {**_FAITHFUL["check"],
-                                             AFTER.name: {"rc": 0, "lines": ["error: m"]}}})
-        self.assertEqual(self._failed(self._run(self.fake)),
-                         ["test_after_fixtures_pass_without_errors"])
+        self._assert_only_failure(_with_check(AFTER.name, 0, ["error: m"]),
+                                  "test_after_fixtures_pass_without_errors")
+
+    def test_an_after_that_exits_non_zero_silently_fails_the_after_test(self):
+        self._assert_only_failure(_with_check(AFTER.name, 1, []),
+                                  "test_after_fixtures_pass_without_errors")
 
 
 class NoteStructureLifecycleTests(unittest.TestCase):

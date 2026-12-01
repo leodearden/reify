@@ -53,7 +53,7 @@ FRESHNESS = Path(__file__).resolve().parents[2] / "scripts/reify-bin-freshness.s
 FIXTURE_DIR = Path("tests/prd-gate/fixtures")
 LIFECYCLE_DOC = "docs/prds/alpha-spine.md D8"
 
-CHECK_HANG_GUARD_SECS = 300
+REIFY_HANG_GUARD_SECS = 300
 ERROR_PREFIXES = ("error: ", "Parse error: ")
 EXPECTED_INFO = "text"
 
@@ -330,10 +330,10 @@ class FixtureBehaviourChecks:
         try:
             proc = subprocess.run(
                 [self.reify, *args], capture_output=True, text=True,
-                timeout=CHECK_HANG_GUARD_SECS, cwd=self.SPEC.repo_root, check=False,
+                timeout=REIFY_HANG_GUARD_SECS, cwd=self.SPEC.repo_root, check=False,
             )
         except subprocess.TimeoutExpired:
-            self.fail(f"{subject}: reify {args[0]} exceeded the {CHECK_HANG_GUARD_SECS}s hang guard")
+            self.fail(f"{subject}: reify {args[0]} exceeded the {REIFY_HANG_GUARD_SECS}s hang guard")
         output = "\n".join((proc.stdout, proc.stderr))
         return proc.returncode, output, (
             f"{subject} rc={proc.returncode}\n{output}\n{self.SPEC.lifecycle_hint}")
