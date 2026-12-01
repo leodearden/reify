@@ -128,7 +128,8 @@ pub enum MemberOrigin {
     /// In the body of this trait, which the definition conforms to; the
     /// definition's own body declares no member of that name. For a cell
     /// several traits declare alike, the trait whose declaration supplies
-    /// its value, else the first that declares it.
+    /// its value (a refining trait over one it refines, else the first in
+    /// bound order), else the first that declares it.
     Inherited(DefinitionName),
 }
 

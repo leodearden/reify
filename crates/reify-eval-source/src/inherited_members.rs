@@ -2,7 +2,10 @@
 //! order they come before its own: each listed trait in turn, a trait's
 //! refinements before the trait, each trait once. A cell several traits
 //! declare alike is inherited once (spec 8.8), at its first declaration's
-//! place, from the declaration that supplies its value.
+//! place, from the declaration that supplies its value: a refining trait's
+//! over a trait it refines (spec 8), else the first in bound order.
+
+use std::collections::HashMap;
 
 use reify_ast::{MemberDecl, TraitBoundRef};
 use reify_compiler::{CompiledTrait, DefaultKind, RequirementKind};
@@ -23,8 +26,9 @@ pub(crate) struct InheritedMember<'p, 'm> {
 /// The members `definition`, declared in `module` with `bounds`, inherits.
 /// A bound naming no trait is reported and skipped. An unguarded `param` or
 /// `let` that different traits declare with one name and one type is one
-/// member, at its first declaration's place, lowered from the first
-/// declaration that supplies a value, else the first.
+/// member, at its first declaration's place, lowered from the declaration
+/// that supplies a value (a refining trait's over a trait it refines, else
+/// the first in bound order), else the first.
 pub(crate) fn inherited_members<'p, 'm>(
     definition: &DefinitionName,
     bounds: &[TraitBoundRef],
@@ -36,19 +40,29 @@ pub(crate) fn inherited_members<'p, 'm>(
         definition,
         modules,
         visited: Vec::new(),
+        refinements: Refinements::default(),
         members: Vec::new(),
         diagnostics,
     };
     for bound in bounds {
         walk.visit(module, &bound.name, bound.span);
     }
-    merged(walk.members)
+    let Walk {
+        members,
+        refinements,
+        ..
+    } = walk;
+    merged(members, &refinements)
 }
 
 /// `members` with each cell a different trait already declared alike folded
-/// into that declaration: the one that supplies a value stands for both,
-/// at the earlier one's place.
-fn merged<'p, 'm>(members: Vec<InheritedMember<'p, 'm>>) -> Vec<InheritedMember<'p, 'm>> {
+/// into that declaration, at the earlier one's place: the one that supplies
+/// a value stands for both, a refining trait's over a trait it refines, else
+/// the earlier one.
+fn merged<'p, 'm>(
+    members: Vec<InheritedMember<'p, 'm>>,
+    refinements: &Refinements,
+) -> Vec<InheritedMember<'p, 'm>> {
     let mut listed: Vec<InheritedMember<'p, 'm>> = Vec::with_capacity(members.len());
     for member in members {
         let alike = member.cell_signature().and_then(|signature| {
@@ -58,7 +72,7 @@ fn merged<'p, 'm>(members: Vec<InheritedMember<'p, 'm>>) -> Vec<InheritedMember<
         });
         match alike {
             Some(place) => {
-                if member.supplies_value() && !listed[place].supplies_value() {
+                if member.stands_for(&listed[place], refinements) {
                     listed[place] = member;
                 }
             }
@@ -132,19 +146,59 @@ impl<'m> InheritedMember<'_, 'm> {
             _ => false,
         }
     }
+
+    /// Whether this member, reached after the alike `listed` one, stands
+    /// for both: it supplies a value, and `listed` supplies none or is
+    /// declared by a trait this member's trait refines (spec 8: a refinement
+    /// can override defaults). The walk reaches every refined trait before
+    /// the traits refining it, so the later member is the only candidate.
+    fn stands_for(&self, listed: &InheritedMember<'_, '_>, refinements: &Refinements) -> bool {
+        self.supplies_value()
+            && (!listed.supplies_value() || refinements.refines(&self.from, &listed.from))
+    }
+}
+
+/// Each trait the walk reached, with every trait it refines, directly or
+/// through other traits.
+#[derive(Default)]
+struct Refinements(HashMap<DefinitionName, Vec<DefinitionName>>);
+
+impl Refinements {
+    /// Whether `refining` refines `refined`, directly or through other traits.
+    fn refines(&self, refining: &DefinitionName, refined: &DefinitionName) -> bool {
+        self.of(refining).contains(refined)
+    }
+
+    /// Every trait `trait_name` refines, directly or through other traits;
+    /// none for a trait whose refinements are not yet recorded.
+    fn of(&self, trait_name: &DefinitionName) -> &[DefinitionName] {
+        self.0.get(trait_name).map_or(&[], Vec::as_slice)
+    }
+
+    fn record(&mut self, trait_name: DefinitionName, refined: Vec<DefinitionName>) {
+        self.0.insert(trait_name, refined);
+    }
 }
 
 struct Walk<'w, 'p, 'm> {
     definition: &'w DefinitionName,
     modules: &'w ModuleSet<'p, 'm>,
     visited: Vec<DefinitionName>,
+    refinements: Refinements,
     members: Vec<InheritedMember<'p, 'm>>,
     diagnostics: &'w mut Vec<Diagnostic>,
 }
 
 impl<'p, 'm> Walk<'_, 'p, 'm> {
-    /// Collect the members of the trait `written` names in `module`.
-    fn visit(&mut self, module: &'p ModuleContext<'m>, written: &str, span: SourceSpan) {
+    /// Collect the members of the trait `written` names in `module`, and
+    /// record the traits it refines. Returns the trait's name, `None` when
+    /// `written` names no trait.
+    fn visit(
+        &mut self,
+        module: &'p ModuleContext<'m>,
+        written: &str,
+        span: SourceSpan,
+    ) -> Option<DefinitionName> {
         let Some(found) = self.modules.trait_named(module, written) else {
             self.diagnostics.push(
                 Diagnostic::error(format!(
@@ -154,15 +208,20 @@ impl<'p, 'm> Walk<'_, 'p, 'm> {
                 .with_code(DiagnosticCode::UnresolvedTrait)
                 .with_label(DiagnosticLabel::new(span, "this trait")),
             );
-            return;
+            return None;
         };
         if self.visited.contains(&found.name) {
-            return;
+            return Some(found.name);
         }
         self.visited.push(found.name.clone());
-        for refined in &found.decl.refinements {
-            self.visit(found.module, &refined.name, refined.span);
+        let mut refined = Vec::new();
+        for refinement in &found.decl.refinements {
+            if let Some(name) = self.visit(found.module, &refinement.name, refinement.span) {
+                refined.extend_from_slice(self.refinements.of(&name));
+                refined.push(name);
+            }
         }
+        self.refinements.record(found.name.clone(), refined);
         self.members
             .extend(found.decl.members.iter().map(|decl| InheritedMember {
                 decl,
@@ -170,6 +229,7 @@ impl<'p, 'm> Walk<'_, 'p, 'm> {
                 declared_by: found.compiled,
                 declared_in: found.module,
             }));
+        Some(found.name)
     }
 }
 
