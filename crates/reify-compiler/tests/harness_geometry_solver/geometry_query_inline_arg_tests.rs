@@ -423,17 +423,22 @@ fn realization_names(template: &reify_compiler::TopologyTemplate) -> Vec<(Option
         .collect()
 }
 
-/// Whether `expr` is `volume(<ValueRef>) <op> ..` — a whole-handle query that
+/// Whether `expr` is `<query>(<ValueRef>) <op> ..` — a whole-handle query that
 /// reads a hoisted let rather than an inline geometry call.
-fn is_volume_of_value_ref(expr: &reify_ir::CompiledExpr) -> bool {
+fn is_query_of_value_ref(expr: &reify_ir::CompiledExpr, query: &str) -> bool {
     let CompiledExprKind::BinOp { left, .. } = &expr.kind else {
         return false;
     };
     let CompiledExprKind::FunctionCall { function, args } = &left.kind else {
         return false;
     };
-    function.name == "volume"
+    function.name == query
         && matches!(args.as_slice(), [arg] if matches!(arg.kind, CompiledExprKind::ValueRef(_)))
+}
+
+/// [`is_query_of_value_ref`] for `volume`.
+fn is_volume_of_value_ref(expr: &reify_ir::CompiledExpr) -> bool {
+    is_query_of_value_ref(expr, "volume")
 }
 
 /// The inline `box(..)` in a constraint hoists into one query-only realization,
@@ -537,4 +542,120 @@ fn constraint_binder_scoped_query_is_not_hoisted_but_its_sibling_is() {
     constraint volume(box(w, w, w)) > w * w * w * 0.5 and (forall s in sizes: volume(box(s, s, s)) > s * s * s * 0.5)
 }"#;
     assert_hoist_scope("constraint with a quantifier-scoped conjunct", source, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Guarded groups (task 10037)
+//
+// A constraint inside a `where <guard> { … } else { … }` block hoists like a
+// top-level one. The synthetic `__geoq_<N>` lets are minted at the TOP LEVEL,
+// immediately before the outermost group: a geometry let inside a guarded arm
+// emits no realization, and every group-declared name is registered in the
+// flat entity scope, so a top-level let resolves the predicate's free names.
+// ---------------------------------------------------------------------------
+
+/// Constraints in a where arm, a nested where arm and an else arm all hoist,
+/// numbered in source+post order from one counter, into top-level query-only
+/// realizations. The group-declared `g` resolves inside its hoisted let, and
+/// the unguarded constraint keeps its source index.
+#[test]
+fn guarded_group_inline_query_args_hoist_into_top_level_query_only_realizations() {
+    let compiled = compile_clean(
+        r#"structure def GG {
+    param w : Length = 10mm
+    param on : Bool = true
+    constraint w > 1mm
+    where on {
+        param g : Length = 5mm
+        constraint volume(box(g, g, g)) > g * g * g * 0.5
+        where on {
+            constraint volume(box(w, w, w)) > w * w * w * 0.5
+        }
+    } else {
+        constraint area(box(w, w, w)) > w * w
+    }
+}"#,
+    );
+    let template = &compiled.templates[0];
+    assert_eq!(
+        realization_names(template),
+        [
+            (Some("__geoq_0"), true),
+            (Some("__geoq_1"), true),
+            (Some("__geoq_2"), true),
+        ],
+        "expected three top-level query-only realizations in source+post order"
+    );
+
+    let where_arms: Vec<bool> = template
+        .guarded_groups
+        .iter()
+        .flat_map(|g| &g.constraints)
+        .map(|c| is_query_of_value_ref(&c.expr, "volume"))
+        .collect();
+    assert_eq!(
+        where_arms,
+        [true, true],
+        "both where-arm constraints (outer and nested) read `volume(<ValueRef>)`"
+    );
+    let else_arms: Vec<bool> = template
+        .guarded_groups
+        .iter()
+        .flat_map(|g| &g.else_constraints)
+        .map(|c| is_query_of_value_ref(&c.expr, "area"))
+        .collect();
+    assert_eq!(
+        else_arms,
+        [true],
+        "the else-arm constraint reads `area(<ValueRef>)`"
+    );
+
+    let unguarded: Vec<&ConstraintNodeId> = template.constraints.iter().map(|c| &c.id).collect();
+    assert_eq!(
+        unguarded,
+        [&ConstraintNodeId::new("GG", 0)],
+        "only the unguarded `w > 1mm` is unconditional, at its source index"
+    );
+}
+
+/// KNOWN-GAP characterization pin, not a design contract, sibling to
+/// `known_gap_constraint_where_guard_does_not_gate_its_hoisted_realization`.
+/// A constraint inside a guarded group stays in that group, while the
+/// `__geoq_0` its query hoists is a TOP-LEVEL, unguarded realization.
+///
+/// Known gap until #8450 lands guard-gated realization and carries the
+/// group's guard onto `__geoq_0`, inverting this pin.
+#[test]
+fn known_gap_guarded_group_does_not_gate_its_hoisted_realization() {
+    let compiled = compile_clean(
+        r#"structure def GuardedBlock {
+    param w : Length = 10mm
+    param h : Length = 0mm
+    where h > 0mm {
+        constraint volume(box(w, w, h)) > w * w * h * 0.5
+    }
+}"#,
+    );
+    let template = &compiled.templates[0];
+    assert_eq!(
+        realization_names(template),
+        [(Some("__geoq_0"), true)],
+        "known gap: the hoisted realization is currently top-level, unguarded"
+    );
+    assert!(
+        template.constraints.is_empty(),
+        "the guarded constraint must not be unconditional: {:?}",
+        template.constraints
+    );
+    let guarded: Vec<bool> = template
+        .guarded_groups
+        .iter()
+        .flat_map(|g| &g.constraints)
+        .map(|c| is_volume_of_value_ref(&c.expr))
+        .collect();
+    assert_eq!(
+        guarded,
+        [true],
+        "the guarded group holds the constraint, reading the hoisted let"
+    );
 }

@@ -57,3 +57,46 @@ fn check_decides_a_constraint_over_an_inline_geometry_query() {
     );
     assert!(!big.status.success(), "a violated check must exit non-zero");
 }
+
+/// Task 10037: a constraint inside a guarded group, in its where arm or its else
+/// arm, is decided like a top-level one.
+#[test]
+fn check_decides_a_guarded_group_constraint_over_an_inline_geometry_query() {
+    if !reify_kernel_occt::OCCT_AVAILABLE {
+        eprintln!("skipping: OCCT unavailable, so no volume() can be realized");
+        return;
+    }
+
+    let ok = check_module(
+        "geog1",
+        "structure def GuardOn {\n    param w : Length = 10mm\n    \
+         param on : Bool = true\n    \
+         where on {\n        constraint volume(box(w, w, w)) > 1mm^3\n    }\n}",
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok.stdout);
+    let ok_stderr = String::from_utf8_lossy(&ok.stderr);
+    assert!(
+        ok_stdout.contains("OK GuardOn#constraint[0]") && !ok_stdout.contains("INDETERMINATE"),
+        "expected `OK GuardOn#constraint[0]`;\nstdout:\n{ok_stdout}\nstderr:\n{ok_stderr}"
+    );
+    assert!(
+        ok.status.success(),
+        "a satisfied check must exit 0: {:?}",
+        ok.status
+    );
+
+    let big = check_module(
+        "geog2",
+        "structure def GuardElse {\n    param w : Length = 10mm\n    \
+         param on : Bool = false\n    \
+         where on {\n        constraint w > 1mm\n    } else {\n        \
+         constraint volume(box(w, w, w)) > 1m^3\n    }\n}",
+    );
+    let big_stdout = String::from_utf8_lossy(&big.stdout);
+    let big_stderr = String::from_utf8_lossy(&big.stderr);
+    assert!(
+        big_stdout.contains("VIOLATED GuardElse#constraint[1]"),
+        "expected `VIOLATED GuardElse#constraint[1]`;\nstdout:\n{big_stdout}\nstderr:\n{big_stderr}"
+    );
+    assert!(!big.status.success(), "a violated check must exit non-zero");
+}
