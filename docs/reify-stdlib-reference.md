@@ -176,7 +176,7 @@ fn cross(a: Direction, b: Direction) -> Vector3<Dimensionless>
 fn normalize(d: Direction) -> Direction           // identity: a Direction is already unit
 ```
 
-A `Direction` (§3.1) is accepted by only these three overloads and `vector(d)`. `magnitude(d)`, `d + x`, `d - x`, `d * d`, and `dot` / `cross` with one Direction and one vector operand are compile errors whose message ends `write vector(d)`: convert explicitly, then do vector algebra on the result.
+Among the linalg functions, a `Direction` (§3.1) is accepted only by these three overloads and `vector(d)`. `magnitude(d)`, `d + x`, `d - x`, `d * d`, and `dot` / `cross` with one Direction and one vector operand are compile errors whose message ends `write vector(d)`: convert explicitly, then do vector algebra on the result.
 
 `determinant` and `inverse` evaluate for any N via dense linear algebra (nalgebra, task β); they are not limited to 2×2 or 3×3. `eigenvalues` returns the real spectrum `List<Scalar<Q>>` for symmetric or near-real matrices; if any eigenvalue has a non-negligible imaginary part the function returns `Undef` (not a silent projection). Use `complex_eigenvalues` (v0.6) for the full complex spectrum.
 
@@ -857,10 +857,10 @@ fn adjacent_faces(solid: Solid, face: Surface) -> List<Surface>
 fn shared_edges(face1: Surface, face2: Surface) -> List<Curve>
 fn edges_by_length(solid: Solid, range: Range<Length>) -> List<Curve>
 fn faces_by_area(solid: Solid, range: Range<Area>) -> List<Surface>
-fn faces_by_normal(solid: Solid, dir: Direction, tolerance: Angle) -> List<Surface>
-fn edges_parallel_to(solid: Solid, axis: Direction, tolerance: Angle) -> List<Curve>
-fn faces_perpendicular_to(solid: Solid, axis: Direction, tolerance: Angle) -> List<Surface>
-fn edges_perpendicular_to(solid: Solid, axis: Direction, tolerance: Angle) -> List<Curve>
+fn faces_by_normal(solid: Solid, dir: Direction, tol: Angle) -> List<Surface>
+fn edges_parallel_to(solid: Solid, axis: Direction, tol: Angle) -> List<Curve>
+fn faces_perpendicular_to(solid: Solid, axis: Direction, tol: Angle) -> List<Surface>
+fn edges_perpendicular_to(solid: Solid, axis: Direction, tol: Angle) -> List<Curve>
 fn edges_at_height(solid: Solid, height: Length, tolerance: Length) -> List<Curve>
 ```
 
