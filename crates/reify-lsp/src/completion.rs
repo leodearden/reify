@@ -1635,15 +1635,7 @@ mod tests {
 
         for name in ["box", "box_centered"] {
             let signature = served_signature(&items, name);
-            let params = signature
-                .split_once('(')
-                .and_then(|(_, rest)| rest.split_once(')'))
-                .map(|(params, _)| params)
-                .unwrap_or_else(|| panic!("{name}: signature has no parameter list: {signature}"));
-            let served: Vec<&str> = params
-                .split(',')
-                .map(|param| param.split(':').next().unwrap_or(param).trim())
-                .collect();
+            let served = served_param_names(&signature);
 
             let compiled = reify_test_support::compile_source(&format!(
                 "structure def S {{\n    let b = {name}(1, 2, 3)\n}}\n"
@@ -2808,6 +2800,21 @@ type Speed = Length
             .unwrap_or_else(|| panic!("{name}: completion has no detail (signature)"))
     }
 
+    /// The parameter names a served signature lists, in order: the text before
+    /// each `:` inside its first `(..)`. An empty `()` lists no parameters.
+    fn served_param_names(signature: &str) -> Vec<&str> {
+        let params = signature
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(params, _)| params)
+            .unwrap_or_else(|| panic!("signature has no parameter list: {signature}"));
+        params
+            .split(',')
+            .map(|param| param.split(':').next().unwrap_or(param).trim())
+            .filter(|param| !param.is_empty())
+            .collect()
+    }
+
     /// `dir` has two arities; the served signature must advertise both.
     #[test]
     fn dir_completion_advertises_both_arities() {
@@ -2860,16 +2867,7 @@ type Speed = Length
                 .rsplit_once("->")
                 .map(|(_, ret)| ret.trim())
                 .unwrap_or_else(|| panic!("{name}: signature has no return type: {signature}"));
-            let params = signature
-                .split_once('(')
-                .and_then(|(_, rest)| rest.split_once(')'))
-                .map(|(params, _)| params)
-                .unwrap_or_else(|| panic!("{name}: signature has no parameter list: {signature}"));
-            let served_params: Vec<&str> = params
-                .split(',')
-                .map(|param| param.split(':').next().unwrap_or(param).trim())
-                .filter(|param| !param.is_empty())
-                .collect();
+            let served_params = served_param_names(&signature);
 
             let source = format!("structure def S {{\n    let d = {name}({sample})\n}}\n");
             let compiled = reify_test_support::compile_source_with_stdlib(&source);
