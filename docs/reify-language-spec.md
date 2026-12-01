@@ -470,10 +470,10 @@ Where no realization ran, a feature datum (`.axis`, `.plane`, `.point`, `.dir`) 
 
 Not yet covered:
 
-- geometry queries: `volume`, `area`, `centroid`, `bounding_box`, `max_deviation` (#10156);
+- geometry queries: `volume`, `area`, `centroid`, `bounding_box`, `max_deviation`; and a `param` default that reads realized geometry (#10156);
 - topology helpers that need the kernel (`adjacent_faces`, `shared_edges`, `closest_point`, …), `feature(g)`, and ad-hoc selectors such as `g @ face("top")` (#10157);
 - conformance predicates, kinematic queries and mass properties (#10158);
-- the positions: a constraint, a `param` default, a compute argument, and the members of `where`-guarded groups and match-declaration arms (#10160). An inline datum in a constraint is indeterminate today, so let-bind it first;
+- the positions: a constraint, a compute argument, and the members of `where`-guarded groups and match-declaration arms (#10160). An inline datum in a constraint is indeterminate today, so let-bind it first;
 - an overridden sub-instance: an inline member there is an error naming the instance, and a let-bound one holds the default instance's value (#10136).
 
 A member over an inline receiver, such as `revolve(..).axis`, is outside the guarantee.
@@ -1280,7 +1280,7 @@ structure def Fixture {
 | `List<T>` / `Set<T>` / `Map<K, V>` | a collection of the same kind | checked element by element |
 | `List<T>` / `Set<T>` / `Map<K, V>` | an empty `[]` | legal: its element type is unresolved and skipped. Typed enforcement belongs to [the expected-type pushdown stub](prds/expected-type-pushdown-return-field.md) |
 | `List<T>` / `Set<T>` / `Map<K, V>` | a non-collection value | illegal (wrapper shape) |
-| `List<Geometry>` | a single selector such as `face(body, "y_max")` | **illegal at construction sites** today, though legal as a `fn` argument, where the callee receives the geometry it selects (see Known limitations) |
+| `List<Geometry>` | a single selector such as `face(body, "y_max")` | **illegal at construction sites** today, though legal as a `fn` argument, where the callee receives the geometry it selects once it is realized and the selector itself where no realization ran (§3.3.3; see Known limitations) |
 | `List<Tr>` / `Set<Tr>` / `Option<Tr>`, `Tr` a trait | a structure conforming to `Tr`, directly or through refinement | legal |
 | `List<Tr>` / `Set<Tr>` / `Option<Tr>`, `Tr` a trait | a non-conforming structure | illegal |
 | bare trait `Tr` | anything | **not checked** in expression-position constructors (`let`, `fn` body, ...), a deliberate escape hatch; **checked** in both `sub` forms |
