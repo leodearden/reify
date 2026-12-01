@@ -30,7 +30,7 @@ pub(crate) struct BlockElements {
 impl BlockElements {
     pub(crate) fn of(elements: &Elements) -> Self {
         Self {
-            steps: elements.steps(),
+            steps: elements.steps().collect(),
         }
     }
 }

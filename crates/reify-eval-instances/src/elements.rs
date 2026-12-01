@@ -31,16 +31,18 @@ pub(crate) enum ElementsBy {
 }
 
 impl Elements {
-    /// The step of each element, in order.
-    pub(crate) fn steps(&self) -> Vec<Step> {
+    /// The step of each element, yielded in order without being built up
+    /// front.
+    pub(crate) fn steps(&self) -> Box<dyn Iterator<Item = Step> + '_> {
         match &self.by {
-            ElementsBy::Positions(count) => (0..*count)
-                .map(|position| step_map::element(&PathElement::Index(position)))
-                .collect(),
-            ElementsBy::Keys(entries) => entries
-                .iter()
-                .map(|(key, _)| step_map::element(&PathElement::Key(key.clone())))
-                .collect(),
+            ElementsBy::Positions(count) => Box::new(
+                (0..*count).map(|position| step_map::element(&PathElement::Index(position))),
+            ),
+            ElementsBy::Keys(entries) => Box::new(
+                entries
+                    .iter()
+                    .map(|(key, _)| step_map::element(&PathElement::Key(key.clone()))),
+            ),
         }
     }
 

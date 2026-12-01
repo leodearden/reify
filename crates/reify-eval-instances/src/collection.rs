@@ -48,7 +48,7 @@ impl Kind for CollectionKind {
     fn declares(out: &Elements, step: &Step) -> Option<Declaration> {
         if *step == step_map::summary() {
             return Some(declarations::summary(&SummaryReads {
-                instances: out.steps(),
+                instances: out.steps().collect(),
                 ..SummaryReads::default()
             }));
         }
@@ -56,7 +56,7 @@ impl Kind for CollectionKind {
     }
 
     fn steps(out: &Elements) -> impl Iterator<Item = Step> {
-        out.steps().into_iter().chain([step_map::summary()])
+        out.steps().chain([step_map::summary()])
     }
 }
 
