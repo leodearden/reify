@@ -4,6 +4,8 @@
 //! outer view was opened in; two that each read the other's unknown
 //! through their own views are a ring and answer "cycle".
 
+use std::ops::RangeInclusive;
+
 use reify_eval_core::{
     Answer, Binding, Builder, Core, Cx, Declaration, Erased, Failure, Hash128, Input, InputKey,
     Kind, KindId, Outcome, OutsideFailure, Path, Produced, Ref, Snapshot, Step, Substitution,
@@ -223,6 +225,7 @@ fn builder() -> Builder {
         .and_then(|builder| builder.kind::<Logged>())
         .and_then(|builder| builder.kind::<Exceeds>())
         .and_then(|builder| builder.kind::<Planned>())
+        .and_then(|builder| builder.kind::<toy::Call>())
         .expect("the kinds of this module have ids of their own")
 }
 
@@ -1201,4 +1204,136 @@ fn an_outer_solve_runs_again_after_an_edit_only_its_inner_solve_s_trials_read() 
         core.counters().body_runs(Solve::ID) > runs,
         "the outer solve ran again after the edit"
     );
+}
+
+/// The input "calls": one site at [1], not looping, declaring a toy cell
+/// given the call's sum plus `offset`.
+fn calls(offset: i64) -> (InputKey, Input) {
+    let site = toy::site(&[1], false, offset, Declaration::new(toy::Cell::ID));
+    toy::named("calls", toy::Calls(vec![site]))
+}
+
+/// The child b's call declares at its one site.
+fn call_child() -> Binding {
+    down(&[n("call"), toy::call_step(&[1], None)])
+}
+
+/// Scope o under root: the outer toy solve a over n, whose one candidate
+/// is 2 and whose one constraint, a linear cell with factor 0 over b/m,
+/// reads the inner unknown through a's view and holds whatever m is; and
+/// the scope b passed n, whose solve reads n first, so that it follows a's
+/// trial, and owns m over `candidates` under c0 = `constraint`. b's call
+/// adds what `term` names, and its sites are the input "calls" at
+/// `offset`.
+fn call_under_nested_trials(
+    term: Binding,
+    constraint: Declaration,
+    candidates: RangeInclusive<i64>,
+    offset: i64,
+) -> Vec<(InputKey, Input)> {
+    let b = toy::members([
+        ("m", toy::solved_int(sib(&["s"]), 0)),
+        (
+            "s",
+            given_first(
+                passed("n"),
+                toy::input("m.problem"),
+                [sib(&["m"])],
+                [sib(&["c0"])],
+            ),
+        ),
+        ("call", toy::call([term], toy::input("calls"))),
+        ("c0", constraint),
+    ]);
+    let o = toy::members([
+        ("n", toy::solved_int(sib(&["a"]), 0)),
+        (
+            "a",
+            toy::solve(toy::input("a.problem"), [sib(&["n"])], [sib(&["c"])]),
+        ),
+        ("c", linear(&[(0, sib(&["b", "m"]))], 0)),
+        ("b", toy::scope("b.members").bind("n", sib(&["n"]))),
+    ]);
+    under_root(
+        "o",
+        o,
+        [
+            toy::named("b.members", b),
+            toy::named("a.problem", ints([2], 1)),
+            toy::named("m.problem", ints(candidates, 1)),
+            calls(offset),
+        ],
+    )
+}
+
+/// Asks for b/m and n on `core` at `offset`, checks the precondition that
+/// the trial which held dropped b's call, and returns what b/m and n gave
+/// once "calls" is edited to `edited`, with what a fresh core gives there.
+fn after_an_edit_to_the_call_s_sites(
+    inputs: impl Fn(i64) -> Vec<(InputKey, Input)>,
+    offset: i64,
+    before: [Got; 3],
+    edited: i64,
+) -> (Vec<Got>, Vec<Got>) {
+    let (m, n, call) = (
+        named(&["o", "b", "m"]),
+        named(&["o", "n"]),
+        named(&["o", "b", "call"]),
+    );
+    let [m_before, n_before, call_before] = before;
+    let mut core = core();
+    let snapshot = core.snapshot(inputs(offset));
+    assert_eq!(
+        ask(&mut core, &snapshot, &[&m, &n]),
+        vec![m_before, n_before]
+    );
+    let call_runs = core.counters().body_runs(toy::Call::ID);
+    assert_eq!(ask(&mut core, &snapshot, &[&call]), vec![call_before]);
+    assert_eq!(
+        core.counters().body_runs(toy::Call::ID),
+        call_runs + 1,
+        "the trial that held dropped the call as it declared the child c0 read, so no run \
+         of it there was filed: the precondition of this case"
+    );
+
+    let changed = inputs(edited);
+    let snapshot = core.snapshot(changed.iter().cloned());
+    let after = ask(&mut core, &snapshot, &[&m, &n]);
+    (after, fresh(&changed, &[&m, &n]))
+}
+
+#[test]
+fn a_stored_inner_solve_is_not_found_after_an_edit_to_what_a_call_dropped_under_its_nested_trials_read()
+ {
+    let over_m = |offset| {
+        let c0 = toy::cell_over([toy::constant(-3), call_child()]);
+        call_under_nested_trials(sib(&["m"]), c0, 1..=4, offset)
+    };
+    let (after, fresh) =
+        after_an_edit_to_the_call_s_sites(over_m, 0, [Got::Int(3), Got::Int(2), Got::Int(6)], 5);
+    assert_eq!(
+        after,
+        vec![Got::Int(1), Got::Int(2)],
+        "c0 = m + 5 - 3 first holds at m = 1: the call read m, the inner view's own \
+         unknown, and the sites, which changed"
+    );
+    assert_eq!(after, fresh, "as a fresh core answers the edited snapshot");
+}
+
+#[test]
+fn a_call_dropped_under_a_nested_view_that_depended_only_on_the_outer_trial_is_pinned_by_its_child_s_content()
+ {
+    let over_n = |offset| {
+        let c0 = linear(&[(1, sib(&["m"])), (-1, call_child())], 0);
+        call_under_nested_trials(passed("n"), c0, 0..=9, offset)
+    };
+    let (after, fresh) =
+        after_an_edit_to_the_call_s_sites(over_n, 0, [Got::Int(2), Got::Int(2), Got::Int(4)], 1);
+    assert_eq!(
+        after,
+        vec![Got::Int(3), Got::Int(2)],
+        "m - (n + 1) first holds at m = 3: the call read only n, the outer trial's, but \
+         the child c0 read changed"
+    );
+    assert_eq!(after, fresh, "as a fresh core answers the edited snapshot");
 }
