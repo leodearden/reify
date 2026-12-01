@@ -16,8 +16,9 @@
 use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use super::{
-    DecodeFailure, InputDecodeError, Target, decode_optional_target, required_direction,
-    required_field_or_bare, required_value,
+    DecodeFailure, InputDecodeError, Target, closed_set_member, decode_optional_target,
+    read_direction, required_direction, required_field_or_bare, required_variant_and_payload,
+    spellings_of,
 };
 use crate::arg_acceptance::{acceleration_spec, force_spec, pressure_spec};
 
@@ -72,19 +73,17 @@ pub(crate) enum PressureDirection {
     Fixed { dir: UnitVec3 },
 }
 
-/// The `.ri` spelling of each [`PressureDirection`]: the one statement of
-/// that fact.
-const PRESSURE_DIRECTIONS: [(&str, PressureDirection); 1] = [("normal", PressureDirection::Normal)];
+/// The decoder of one [`PressureDirection`] variant's named-field payload.
+type PressureDirectionDecoder =
+    fn(&[(String, Value)]) -> Result<PressureDirection, InputDecodeError>;
 
-const PRESSURE_DIRECTION_SPELLINGS: [&str; PRESSURE_DIRECTIONS.len()] = {
-    let mut spellings = [""; PRESSURE_DIRECTIONS.len()];
-    let mut i = 0;
-    while i < PRESSURE_DIRECTIONS.len() {
-        spellings[i] = PRESSURE_DIRECTIONS[i].0;
-        i += 1;
-    }
-    spellings
-};
+/// The `.ri` name of each [`PressureDirection`] variant and its payload
+/// decoder: the one statement of that set.
+const PRESSURE_DIRECTIONS: [(&str, PressureDirectionDecoder); 2] =
+    [("Normal", normal_direction), ("Fixed", fixed_direction)];
+
+const PRESSURE_DIRECTION_NAMES: [&str; PRESSURE_DIRECTIONS.len()] =
+    spellings_of(&PRESSURE_DIRECTIONS);
 
 /// The positional `loads` input, one [`LoadSpec`] per decoded item in order.
 pub(crate) fn decode_loads(value: &Value) -> Result<Vec<LoadSpec>, InputDecodeError> {
@@ -189,32 +188,35 @@ fn resolved_or_unresolved(
     }
 }
 
+/// `PressureLoad.direction`: a variant outside [`PRESSURE_DIRECTIONS`] is an
+/// `UnknownVariant`; the enum's type name is not checked.
 fn pressure_direction(data: &StructureInstanceData) -> Result<PressureDirection, InputDecodeError> {
-    match required_value(data, PRESSURE_LOAD, "direction")? {
-        Value::String(spelling) => PRESSURE_DIRECTIONS
-            .iter()
-            .find(|(known, _)| known == spelling)
-            .map(|(_, direction)| *direction)
-            .ok_or_else(|| {
-                InputDecodeError::new(
-                    PRESSURE_LOAD,
-                    Some("direction"),
-                    DecodeFailure::UnknownVariant {
-                        got: spelling.clone(),
-                        supported: &PRESSURE_DIRECTION_SPELLINGS,
-                    },
-                )
-            }),
-        Value::Undef => Err(InputDecodeError::new(
+    let (variant, payload) = required_variant_and_payload(data, PRESSURE_LOAD, "direction")?;
+    closed_set_member(
+        variant,
+        PRESSURE_LOAD,
+        "direction",
+        &PRESSURE_DIRECTIONS,
+        &PRESSURE_DIRECTION_NAMES,
+    )?(payload)
+}
+
+fn normal_direction(_payload: &[(String, Value)]) -> Result<PressureDirection, InputDecodeError> {
+    Ok(PressureDirection::Normal)
+}
+
+/// `Fixed { dir }`: an unresolved `dir` is `Unresolved`, and a value that is
+/// not a `Direction` is `DatumRefused`, each at `PressureLoad.direction`.
+fn fixed_direction(payload: &[(String, Value)]) -> Result<PressureDirection, InputDecodeError> {
+    match payload.iter().find(|(name, _)| name == "dir") {
+        Some((_, dir)) => Ok(PressureDirection::Fixed {
+            dir: read_direction(dir, PRESSURE_LOAD, Some("direction"))?,
+        }),
+        None => Err(InputDecodeError::wrong_shape(
             PRESSURE_LOAD,
             Some("direction"),
-            DecodeFailure::Unresolved,
-        )),
-        other => Err(InputDecodeError::wrong_shape(
-            PRESSURE_LOAD,
-            Some("direction"),
-            "String",
-            format!("{other:?}"),
+            "Fixed { dir: Direction }",
+            format!("{payload:?}"),
         )),
     }
 }
