@@ -815,8 +815,8 @@ pub(crate) fn compile_entity(
     // emission, value-cell compilation all read the shadowed list). Needs
     // `functions` for `is_geometry_let`'s user-defined-geometry-fn guard, so it
     // runs here — not the borrow-only `EntityDefRef` `From` impls. The common
-    // path (no inline geometry-query arg) clones nothing: `desugar_…` returns
-    // `None`, the `map` is skipped, and `structure` is left borrowing the caller.
+    // path (no inline geometry-query arg) clones no member: `desugar_…` returns
+    // `None`, and `structure` is left borrowing the caller.
     //
     // task 10037: a constraint-def instantiation's predicates are handed to the
     // desugar already instantiated, by the same `instantiate_constraint_predicates`
