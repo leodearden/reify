@@ -120,7 +120,6 @@ impl NestedDraws {
         let at_group = group_step("nest");
         let here = at.child(at_group.clone());
         let mut demandable = vec![
-            here.child(outer.clone()),
             here.child(outer),
             here.child(n),
             here.child(elems).child(index(0)).child(step("m")),
