@@ -168,7 +168,15 @@ fn diag<N: Nat, Q: Dimension>(list: List<Scalar<Q>>) -> Tensor<2,N,N,Q>
                                                   // N×N diagonal matrix; N inferred from list length
 fn identity(n: Int) -> Tensor<2,N,N,Dimensionless>  // N = n (runtime value)
                                                   // N×N identity matrix
+
+// Direction overloads (§3.1)
+fn dot(a: Direction, b: Direction) -> Real        // the cosine of the angle between them
+fn cross(a: Direction, b: Direction) -> Vector3<Dimensionless>
+                                                  // not normalised; dir(cross(a, b)) for a unit normal
+fn normalize(d: Direction) -> Direction           // identity: a Direction is already unit
 ```
+
+A `Direction` (§3.1) is accepted by only these three overloads and `vector(d)`. `magnitude(d)`, `d + x`, `d - x`, `d * d`, and `dot` / `cross` with one Direction and one vector operand are compile errors whose message ends `write vector(d)`: convert explicitly, then do vector algebra on the result.
 
 `determinant` and `inverse` evaluate for any N via dense linear algebra (nalgebra, task β); they are not limited to 2×2 or 3×3. `eigenvalues` returns the real spectrum `List<Scalar<Q>>` for symmetric or near-real matrices; if any eigenvalue has a non-negligible imaginary part the function returns `Undef` (not a silent projection). Use `complex_eigenvalues` (v0.6) for the full complex spectrum.
 
@@ -301,6 +309,26 @@ enum EulerConvention { XYZ, XZY, YXZ, YZX, ZXY, ZYX,   // Tait-Bryan
 **Qualified `EulerConvention` values only:** the convention argument must be a qualified enum value (`EulerConvention.XYZ`). A **bare** unqualified variant (`XYZ` alone) is not resolved and evaluates to `Undef`. A `String` is no longer accepted in any spelling — the lowercase-string path (`"xyz"`) and its case-sensitivity trap were removed in task #6082, and a String convention now raises a compile-time `ArgTypeMismatch` rather than silently evaluating to `Undef`.
 
 **Argument-order asymmetry, deliberate:** `orient_euler` takes its convention FIRST, `orient_to_euler` takes it LAST. `orient_euler` is a *constructor* whose convention is a mode selector for the three angles that follow, matching `R_xyz(a, b, c)` notation. `orient_to_euler` is a *decomposer*, so it is subject-first like its siblings `orient_log(q)` / `orient_to_axis_angle(q)` / `orient_inverse(q)`. Please do not "fix" the asymmetry by aligning them.
+
+#### Directions and construction datums
+
+```
+fn dir(x: Real, y: Real, z: Real) -> Direction    // each component an Int, a Real or a dimensionless Scalar
+fn dir(v: Vector3<Dimensionless>) -> Direction    // a Direction argument is returned unchanged
+fn vector(d: Direction) -> Vector3<Dimensionless> // the one conversion back
+
+fn frame_at(origin: Point3<Length>, x: Direction, z: Direction) -> Frame
+fn axis_through(a: Point3<Length>, b: Point3<Length>) -> Axis
+                                                  // origin a, along b - a
+fn plane_through(a: Point3<Length>, b: Point3<Length>, c: Point3<Length>) -> Plane
+                                                  // origin a, normal along (b - a) × (c - a)
+fn midplane(a: Plane, b: Plane) -> Plane          // origin halfway between the origins,
+                                                  // normal along a.normal + b.normal
+```
+
+A `Direction` is a unit, dimensionless, signed 3-vector: a joint axis, a face normal, the way a load points. `dir` normalises its input, so `dir(0, 0, 2)` is `dir(0, 0, 1)`. A zero or non-finite input is an `E_DegenerateDirection` error, and a dimensioned component (`dir(1mm, 0, 0)`) is a `DimensionedArgRejected` error; either leaves the cell `undef` and `reify eval` exits non-zero. The datum projections `axis.dir`, `plane.normal` and `frame.x` / `.y` / `.z` are Directions too. Nothing converts between `Direction` and `Vector3<Dimensionless>` in either direction on its own: a `vec3(..)` at a Direction slot is a check error hinting `write dir(x, y, z)`, and `vector(d)` is the explicit way back. `-d` is a Direction, `5mm * d` a `Vector3<Length>`, and `d.x` a `Real`; §1.3 lists the rest of the algebra.
+
+`frame_at` is Gram-Schmidt: it keeps `z`, takes `y` along `z × x` and re-derives `x` as `y × z`, so `x` need not be exactly perpendicular to `z`. A parallel `x` and `z` leave the frame `undef` with an `OpContractViolation` note, and so do coincident points for `axis_through`, collinear points for `plane_through` and opposed normals for `midplane`. The four constructors take their points as `Point3<Length>`; a bare point is a `DimensionedArgRejected` error. The contract these follow is `docs/prds/v0_6/direction-typing.md` §5.
 
 #### SO(3) and SE(3) operations (v0.2)
 
@@ -2173,6 +2201,47 @@ Coupling<P>::MotionValue         ⇒ P::MotionValue  // symbolic until P is subs
 ```
 
 `J::MotionValue` parameterises the binding and range types in §13.3–§13.4 so that `0mm .. 500mm` (a `Range<Length>`) is the natural sweep range for a `Prismatic` joint, `0deg .. 90deg` (a `Range<Angle>`) for a `Revolute`, and so on. For a `Coupling<Prismatic>` (such as the counter-mass in the worked example) the motion variable is also a `Length`, preserving dimensional coherence in the formula `value = ratio * other.value + offset`. The full projection-reduction algorithm (applied-base and type-param-base cases) is documented in PRD §4.3 (`docs/prds/type-args-and-assoc-type-projection.md`) and the as-built design note (`docs/design/assoc-type-projection-type-variants.md` §3).
+
+#### Flexure constructors (pseudo-rigid-body)
+
+The thirteen `prb_*` builtins build a compliant joint from a flexure's geometry and material: a closed-form spring on the joint's motion (Howell's pseudo-rigid-body model; `docs/prds/v0_3/compliant-joints-flexures.md`). The result plugs into `body`, `bind`, `sweep` and `snapshot` like a plain joint, and its compile-time type is `FlexureJoint`, a `DrivingJoint`. `flexure_compliance(j)` (in `std.flexures`) reads the stiffness and stress record a constructor caches on the joint.
+
+```
+// Revolute joints: neutral and declared_range are Angles
+fn prb_cantilever_beam(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                       axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_notch_circular(notch_radius: Length, web_thickness: Length, width: Length, material, pivot: Point3<Length>,
+                      axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_notch_elliptical(notch_radius: Length, web_thickness: Length, width: Length, material, pivot: Point3<Length>,
+                        axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_notch_right_circular(notch_radius: Length, web_thickness: Length, width: Length, material, pivot: Point3<Length>,
+                            axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_living_hinge(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                    axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_cross_spring_pivot(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                          axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_let_joint(length: Length, width: Length, thickness: Length, n_blades: Int, material, pivot: Point3<Length>,
+                 axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_cartwheel_flexure(blade_count: Int, blade_length: Length, blade_width: Length, blade_thickness: Length,
+                         material, pivot: Point3<Length>,
+                         axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+
+// Prismatic joints: neutral and declared_range are Lengths
+fn prb_fixed_fixed_beam(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                        axis: Direction[, neutral: Length[, declared_range: Length]]) -> FlexureJoint
+fn prb_prismatic_blade(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                       axis: Direction[, neutral: Length[, declared_range: Length]]) -> FlexureJoint
+fn prb_parallelogram_flexure(length: Length, width: Length, thickness: Length, blade_spacing: Length, material,
+                             motion_axis: Direction, pivot: Point3<Length>[, declared_range: Length]) -> FlexureJoint
+fn prb_double_parallelogram_flexure(length: Length, width: Length, thickness: Length, blade_spacing: Length, material,
+                                    motion_axis: Direction, pivot: Point3<Length>[, declared_range: Length]) -> FlexureJoint
+
+// Spherical joint: neutral and declared_range are Angles
+fn prb_two_axis_pivot(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                      axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+```
+
+The arguments are positional; the bracketed trailing ones are optional. `material` is a material structure carrying `youngs_modulus`, such as `Steel_AISI_1045()` from `std.materials.fea`; its optional `yield_stress` sets the safe range, and `prb_let_joint` also reads `poisson_ratio`. The axis is a `Direction`, written `dir(x, y, z)`, at every constructor: the sixth argument for most, the seventh for `prb_let_joint` and `prb_cartwheel_flexure` (after the pivot), and the sixth, before the pivot, for the two parallelogram stages, where it is named `motion_axis`. A `vec3(..)` there is a check error hinting `write dir(x, y, z)`. `prb_two_axis_pivot` checks its axis but does not store it, because its spherical joint has no axis. `neutral` is the joint's rest offset (default zero). `declared_range` is the half-width `h` of a symmetric operating range `±h`: it replaces the auto-computed safe range for the joint's range and the stress check, and the record keeps the safe range as `prb_validity_range`. A bad argument leaves the joint `undef`: a wrongly dimensioned argument or material field is a `DimensionedArgRejected` error, and a thickness that leaves no slender beam or notch ligament is an `E_FLEXURE_GEOMETRY_INVALID` error.
 
 ### 13.2 `std.mechanism.builder`
 
