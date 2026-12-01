@@ -162,7 +162,7 @@ fn applied(text: &str, edit: &Edit) -> Result<String, String> {
         declaration.span.end as usize,
     );
     let within = &text[start..end];
-    let found = within.matches(edit.replace.as_str()).count();
+    let found = occurrences(within, &edit.replace);
     if found != 1 {
         return Err(format!(
             "replaces {:?} in `{}`, which writes it {found} times, not once",
@@ -175,6 +175,13 @@ fn applied(text: &str, edit: &Edit) -> Result<String, String> {
         within.replacen(edit.replace.as_str(), &edit.by, 1),
         &text[end..]
     ))
+}
+
+/// How many places in `text` `old` starts at, overlapping ones included.
+fn occurrences(text: &str, old: &str) -> usize {
+    text.char_indices()
+        .filter(|(at, _)| text[*at..].starts_with(old))
+        .count()
 }
 
 /// `text`, `entry`'s entry `file` after `after_edit` (as written, where it
@@ -520,8 +527,22 @@ fn an_edits_old_text_not_found_exactly_once_fails_the_entry_by_name() {
         problem.contains(&twice.id.to_string())
             && problem.contains("edit 1")
             && problem.contains("1mm")
-            && problem.contains('2'),
+            && problem.contains(" 2 "),
         "the problem names the entry, the edit, the old text and its count: {problem}"
+    );
+
+    let overlapping = seeded(
+        "seeded-old-text-overlapping-itself-in-its-definition",
+        &one_edit("B", "11", "2"),
+        "structure def A { param t : Length = 1mm }\n\
+         structure def B { param t : Length = 111mm }\n",
+    );
+    let problem = sole_problem(&overlapping);
+    assert!(
+        problem.contains(&overlapping.id.to_string())
+            && problem.contains("edit 1")
+            && problem.contains(" 2 "),
+        "an old text written at two overlapping places is written twice: {problem}"
     );
 
     let missing = seeded(
@@ -533,7 +554,7 @@ fn an_edits_old_text_not_found_exactly_once_fails_the_entry_by_name() {
     assert!(
         problem.contains(&missing.id.to_string())
             && problem.contains("edit 1")
-            && problem.contains('0'),
+            && problem.contains(" 0 "),
         "the problem names the entry, the edit and the count: {problem}"
     );
 
