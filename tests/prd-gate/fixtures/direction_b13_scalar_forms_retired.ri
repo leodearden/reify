@@ -1,0 +1,12 @@
+// direction-typing §6 B13 (task 9651): each retired bare-scalar axis form is
+// a compile error naming its Direction form.
+module direction_b13_scalar_forms_retired
+
+structure def B13 {
+    let g = box(2mm, 2mm, 2mm)
+    let prof = circle(3mm)
+    let rotated = rotate(g, 0, 0, 1, 90deg)
+    let mirrored = mirror(g, 0mm, 0mm, 0mm, 0, 0, 1)
+    let extruded = extrude_infinite(prof, 0, 0, 1, "both")
+    let row = linear_pattern(g, 1, 0, 0, 3, 5mm)
+}

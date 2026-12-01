@@ -1,0 +1,11 @@
+// direction-typing §6 B9 (task 9651): a Vector3 at PointLoad's
+// `direction : Direction` is a check error; the old silent ×2 is unreachable.
+module direction_b09_point_load_vector_rejected
+
+import std.fea.multi_case
+import std.si_units
+
+structure def B09R {
+    let body = box(10mm, 10mm, 10mm)
+    let load = PointLoad(point: vertex(body, "tip"), force: 100N, direction: vec3(0, 0, -2))
+}
