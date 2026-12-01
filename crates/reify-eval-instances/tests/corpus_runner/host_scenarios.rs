@@ -458,8 +458,9 @@ fn an_argument_below_a_sub_is_read_at_its_writer() {
 /// argument, a false one the parameter's default, and an undefined one an
 /// undefined parameter, which leaves the verdict on arguments undetermined
 /// of the guard's class (D13 item 3; `u` is a root's parameter with no
-/// value). No corpus entry that runs at θ₁ pins this: the braces entries
-/// need `braces` (#10653).
+/// value). The corpus entry
+/// `braces-let-constraint-and-guarded-assignment-compiled` pins a false
+/// guard alone; this pins all three.
 #[test]
 fn a_guarded_argument_is_read_under_its_guard() {
     let answered = answers(
