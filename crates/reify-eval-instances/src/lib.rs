@@ -11,6 +11,7 @@ mod content;
 mod core_seam;
 mod declarations;
 mod definition_table;
+mod elements;
 mod failure;
 mod guards;
 mod host;
@@ -30,7 +31,7 @@ mod verdict;
 mod written_arguments;
 
 pub use cause::Class;
-pub use failure::{InstanceFailure, Unbuilt};
+pub use failure::{CountFailure, InstanceFailure, Unbuilt};
 pub use host::{
     AnswerFailure, BodyRuns, DemandError, GroupCounts, Host, HostAnswer, Loaded, Settings,
     SummaryAnswer, Totals, VerdictAnswer,

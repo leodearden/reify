@@ -81,7 +81,10 @@ pub(crate) async fn hold<T: Value>(cx: &Cx, kind: KindId) -> Result<(), Produced
             GuardReading::Failed => return Err(core_seam::blocked_by(at)),
             GuardReading::Undetermined(class) => class,
         };
-        let undetermined = PresenceUndetermined { guard: at, class };
+        let undetermined = PresenceUndetermined {
+            undefined_at: at,
+            class,
+        };
         return Err(core_seam::presence_undetermined(kind, &undetermined));
     }
     Ok(())

@@ -29,7 +29,17 @@
 //! evaluated under its guards; one at or below an alternative answers
 //! no-kind-supplied under a guard, and one whose row is empty, or that has
 //! no unit, no-kind-supplied; each keeps its `k`, so a later kind numbers
-//! nothing anew.
+//! nothing anew. A forall block is numbered among them and evaluated by the
+//! forall-block kind where it ranges over a collection path; over anything
+//! else it answers no-kind-supplied.
+//!
+//! A collection is declared as a sub of its elements' definition is, with
+//! its count cell, for a list, or its entries, for a keyed one. An instance
+//! declares `/count[name]` for each list collection its count constraints
+//! give the count of: a cell of the count constraint's unit, declared under
+//! that constraint's guards, which gives no verdict and takes no `k`. Where
+//! more than one count constraint names one collection, its count cell
+//! fails `count-given-more-than-once`, under no guard.
 //!
 //! An instance declares `/guard[k]` for each guard its table numbers (PRD
 //! 5.4): a cell of the guard's unit, read at the instance, declared under
@@ -43,21 +53,24 @@
 //! Every instance declares `summary` and `arguments`, the built-in verdict
 //! on its arguments, which is given the parameters its declarer wrote an
 //! argument for, each with its argument's braces guard and whether the
-//! instance's table declares it. The summary is handed what it reads: each constraint, each
-//! member that is an instance, every other named member and each guard
-//! cell; it reads the verdict on arguments, a fixed child, untold.
+//! instance's table declares it. The summary is handed what it reads: each
+//! constraint, each forall block, each member that is an instance or a
+//! collection, every other named member, and each guard and count cell; it
+//! reads the verdict on arguments, a fixed child, untold.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, InputKey, Kind, KindId, Produced, Ref, Step};
-use reify_eval_source::{ArgumentScope, DeclaredType, Guard, Member, MemberKind, MemberTable};
+use reify_eval_source::{
+    ArgumentScope, CollectionMember, DeclaredType, Guard, Member, MemberKind, MemberTable,
+};
 
 use crate::content::content_of;
 use crate::core_seam;
 use crate::declarations::{
-    self, ARGUMENTS, AT_ROOT, AtRoot, CellSource, DEFINITION, Given, Instantiation, MEMBER_KINDS,
-    SummaryReads, TABLE,
+    self, ARGUMENTS, AT_ROOT, AtRoot, CellSource, Collection, CollectionBy, DEFINITION, Given,
+    Instantiation, MEMBER_KINDS, SummaryReads, TABLE,
 };
-use crate::failure::{InstanceFailure, Unbuilt};
+use crate::failure::{CountFailure, InstanceFailure, Unbuilt};
 use crate::guards;
 use crate::kind_ids;
 use crate::member_kinds::MemberKinds;
@@ -68,14 +81,15 @@ use crate::written_arguments::{WrittenArgument, WrittenArguments};
 pub(crate) struct InstanceKind;
 
 /// An instance: whether it is a root, the members it declares, its
-/// constraints, the `k`th at position `k`, its guard cells, the guard
-/// cells of its arguments, and the parameters its declarer gave an
-/// argument.
+/// constraints, the `k`th at position `k`, the count cells of its list
+/// collections, its guard cells, the guard cells of its arguments, and the
+/// parameters its declarer gave an argument.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PresentInstance {
     at_root: bool,
     members: Vec<DeclaredMember>,
     constraints: Vec<DeclaredConstraint>,
+    counts: Vec<DeclaredCount>,
     guards: Vec<DeclaredGuard>,
     braces_guards: Vec<DeclaredBracesGuard>,
     given: Vec<Given>,
@@ -94,6 +108,15 @@ struct DeclaredMember {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeclaredConstraint {
     evaluated_by: ConstraintEvaluation,
+    guards: Vec<u64>,
+}
+
+/// The count cell of the list collection `collection`, how it is
+/// evaluated, and the guards it is declared under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DeclaredCount {
+    collection: PathName,
+    evaluated_by: Evaluation,
     guards: Vec<u64>,
 }
 
@@ -122,6 +145,8 @@ enum Evaluation {
         kind: KindId,
         sub: Option<Instantiation>,
     },
+    /// By the collection kind.
+    Collection(Collection),
     /// By the cell kind, from `source`.
     Cell(CellSource),
     /// By no kind: the member answers this failure.
@@ -133,6 +158,9 @@ enum Evaluation {
 enum ConstraintEvaluation {
     /// By the constraint kind, from the unit at the key.
     Constraint(InputKey),
+    /// By the forall-block kind, from the body at `body`, over the
+    /// collection at the core steps `over`.
+    ForallBlock { body: InputKey, over: Vec<Step> },
     /// By no kind: the constraint answers this failure.
     Failure(InstanceFailure),
 }
@@ -140,7 +168,7 @@ enum ConstraintEvaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -168,6 +196,14 @@ impl Kind for InstanceKind {
             let declaration = constraint.evaluated_by.declaration();
             return Some(declarations::under_guards(declaration, &constraint.guards));
         }
+        if let Some(collection) = step_map::count_name(step) {
+            let count = out
+                .counts
+                .iter()
+                .find(|count| count.collection == collection)?;
+            let declaration = count.evaluated_by.declaration(out.at_root);
+            return Some(declarations::under_guards(declaration, &count.guards));
+        }
         if let Some(k) = step_map::guard_index(step) {
             let guard = out.guards.iter().find(|guard| guard.k == k)?;
             let declaration = guard.evaluated_by.declaration(out.at_root);
@@ -194,6 +230,7 @@ impl Kind for InstanceKind {
         defs.into_iter()
             .chain(members)
             .chain(constraints)
+            .chain(out.count_steps())
             .chain(out.guard_steps())
             .chain(fixed)
     }
@@ -202,9 +239,17 @@ impl Kind for InstanceKind {
 impl PresentInstance {
     /// What the instance's summary reads.
     fn summary_reads(&self) -> SummaryReads {
-        let constraints = (0..self.constraints.len() as u64)
-            .map(step_map::constraint)
-            .collect();
+        let mut constraints = Vec::new();
+        let mut blocks = Vec::new();
+        for (k, constraint) in (0..).zip(&self.constraints) {
+            let read_as = match constraint.evaluated_by {
+                ConstraintEvaluation::ForallBlock { .. } => &mut blocks,
+                ConstraintEvaluation::Constraint(_) | ConstraintEvaluation::Failure(_) => {
+                    &mut constraints
+                }
+            };
+            read_as.push(step_map::constraint(k));
+        }
         let (instances, others): (Vec<&DeclaredMember>, Vec<&DeclaredMember>) = self
             .members
             .iter()
@@ -219,8 +264,16 @@ impl PresentInstance {
             constraints,
             instances: steps(instances),
             others: steps(others),
-            guards: self.guard_steps().collect(),
+            non_member_cells: self.guard_steps().chain(self.count_steps()).collect(),
+            blocks,
         }
+    }
+
+    /// The steps of the count cells of the instance's list collections.
+    fn count_steps(&self) -> impl Iterator<Item = Step> + '_ {
+        self.counts
+            .iter()
+            .map(|count| step_map::count(&count.collection))
     }
 
     /// The steps of the instance's guard cells, then of its arguments'.
@@ -236,9 +289,16 @@ impl PresentInstance {
 
 impl Evaluation {
     /// Whether a member evaluated so is an instance, made by the instance
-    /// kind of a definition.
+    /// kind of a definition, or a collection of instances: either declares
+    /// a `summary`.
     fn makes_an_instance(&self) -> bool {
-        matches!(self, Evaluation::Kind { kind, sub: Some(_) } if *kind == kind_ids::INSTANCE)
+        match self {
+            Evaluation::Kind { kind, sub: Some(_) } => *kind == kind_ids::INSTANCE,
+            Evaluation::Collection(_) => true,
+            Evaluation::Kind { sub: None, .. } | Evaluation::Cell(_) | Evaluation::Failure(_) => {
+                false
+            }
+        }
     }
 
     /// The child evaluated so, declared by an instance that is a root or
@@ -246,6 +306,7 @@ impl Evaluation {
     fn declaration(&self, at_root: bool) -> Declaration {
         match self {
             Evaluation::Kind { kind, sub } => declarations::member(*kind, sub.as_ref(), at_root),
+            Evaluation::Collection(collection) => declarations::collection(collection, at_root),
             Evaluation::Cell(source) => declarations::cell(source),
             Evaluation::Failure(failure) => declarations::unsupplied(failure),
         }
@@ -257,6 +318,9 @@ impl ConstraintEvaluation {
     fn declaration(&self) -> Declaration {
         match self {
             ConstraintEvaluation::Constraint(unit) => declarations::constraint(unit),
+            ConstraintEvaluation::ForallBlock { body, over } => {
+                declarations::forall_block(body, over)
+            }
             ConstraintEvaluation::Failure(failure) => declarations::unsupplied(failure),
         }
     }
@@ -279,18 +343,29 @@ async fn instance(cx: &Cx) -> Result<PresentInstance, Produced<PresentInstance>>
         definition: &definition,
         arguments: arguments.as_deref(),
     };
-    let members = declared_members(&table, &member_kinds, &scope);
-    let arguments = arguments.as_deref();
-    Ok(PresentInstance {
+    Ok(present_instance(at_root, &table, &member_kinds, &scope))
+}
+
+/// The instance of the member table `table` in `scope`, a root or not.
+fn present_instance(
+    at_root: bool,
+    table: &MemberTable,
+    member_kinds: &MemberKinds,
+    scope: &Scope<'_>,
+) -> PresentInstance {
+    let members = declared_members(table, member_kinds, scope);
+    let arguments = scope.arguments;
+    PresentInstance {
         at_root,
-        constraints: declared_constraints(&table, &member_kinds, &definition),
-        guards: declared_guards(&table, &definition),
+        constraints: declared_constraints(table, member_kinds, scope.definition),
+        counts: declared_counts(table, member_kinds, scope.definition),
+        guards: declared_guards(table, scope.definition),
         braces_guards: arguments.map(declared_braces_guards).unwrap_or_default(),
         given: arguments
             .map(|arguments| given(arguments, &members))
             .unwrap_or_default(),
         members,
-    })
+    }
 }
 
 /// The guard cell of each argument `arguments` writes under a guard: a
@@ -438,9 +513,8 @@ fn each_member<'t>(
 }
 
 /// Whether a member of kind `kind` gives a verdict, and so is numbered
-/// among an instance's constraints. A count constraint is not told apart
-/// from a constraint in the member table yet; the leaf that builds counts
-/// (#10649) excludes it here.
+/// among an instance's constraints; a count constraint gives its
+/// collection's count instead.
 fn gives_verdict(kind: MemberKind) -> bool {
     matches!(
         kind,
@@ -471,7 +545,8 @@ fn declared_constraints(
 
 /// How the constraint `member` of `definition`, written at `placement`, is
 /// evaluated: by the constraint kind where its row gives that kind and it
-/// has a unit.
+/// has a unit; by the forall-block kind where its row gives that kind, it
+/// has a unit and it ranges over a collection path.
 fn constraint_evaluation(
     member: &Member,
     placement: &Placement,
@@ -481,11 +556,80 @@ fn constraint_evaluation(
     if placement.in_alternative {
         return ConstraintEvaluation::Failure(no_kind_supplied(member, true));
     }
-    match (member_kinds.recipe(member.kind), member.unit) {
-        (Some(kind), Some(unit)) if kind == kind_ids::CONSTRAINT => {
-            ConstraintEvaluation::Constraint(unit_key::of(definition, unit))
+    let unsupplied = || ConstraintEvaluation::Failure(no_kind_supplied(member, false));
+    let (Some(kind), Some(unit)) = (member_kinds.recipe(member.kind), member.unit) else {
+        return unsupplied();
+    };
+    let unit = unit_key::of(definition, unit);
+    if kind == kind_ids::CONSTRAINT {
+        return ConstraintEvaluation::Constraint(unit);
+    }
+    match ranges_over(member) {
+        Some(over) if kind == kind_ids::FORALL_BLOCK => {
+            ConstraintEvaluation::ForallBlock { body: unit, over }
         }
-        _ => ConstraintEvaluation::Failure(no_kind_supplied(member, false)),
+        _ => unsupplied(),
+    }
+}
+
+/// The core steps, below its instance, of the collection the forall block
+/// `member` ranges over; none where it ranges over no collection path, or
+/// one with a step no kind declares.
+fn ranges_over(member: &Member) -> Option<Vec<Step>> {
+    match &member.collection {
+        Some(CollectionMember::Forall { over: Some(over) }) => step_map::core_steps(over).ok(),
+        _ => None,
+    }
+}
+
+/// The count cell of each list collection the count constraints of
+/// `table`, the member table of `definition`, give the count of, in the
+/// order of each collection's first count constraint.
+fn declared_counts(
+    table: &MemberTable,
+    member_kinds: &MemberKinds,
+    definition: &DefinitionName,
+) -> Vec<DeclaredCount> {
+    let mut counts: Vec<DeclaredCount> = Vec::new();
+    each_member(table, &Placement::default(), &mut |member, placement| {
+        let Some(CollectionMember::Count { collection }) = &member.collection else {
+            return;
+        };
+        if let Some(given) = counts
+            .iter_mut()
+            .find(|count| count.collection == *collection)
+        {
+            given.evaluated_by =
+                Evaluation::Failure(InstanceFailure::Count(CountFailure::GivenMoreThanOnce));
+            given.guards = Vec::new();
+            return;
+        }
+        counts.push(DeclaredCount {
+            collection: collection.clone(),
+            evaluated_by: count_evaluation(member, placement, member_kinds, definition),
+            guards: placement.under(member.guard),
+        });
+    });
+    counts
+}
+
+/// How the count cell the count constraint `member` of `definition`,
+/// written at `placement`, gives is evaluated: a cell of its unit where
+/// its row gives the cell kind.
+fn count_evaluation(
+    member: &Member,
+    placement: &Placement,
+    member_kinds: &MemberKinds,
+    definition: &DefinitionName,
+) -> Evaluation {
+    if placement.in_alternative {
+        return Evaluation::Failure(no_kind_supplied(member, true));
+    }
+    match (member_kinds.recipe(member.kind), member.unit) {
+        (Some(kind), Some(unit)) if kind == kind_ids::CELL => Evaluation::Cell(CellSource::Own {
+            unit: unit_key::of(definition, unit),
+        }),
+        _ => Evaluation::Failure(no_kind_supplied(member, false)),
     }
 }
 
@@ -552,9 +696,9 @@ fn evaluation(
 }
 
 /// How `name`, decided by its declaration `deciding`, is evaluated in
-/// `scope` by its row of the table of member kinds. A sub whose definition
-/// did not resolve has no table to make an instance of, so no kind
-/// evaluates it.
+/// `scope` by its row of the table of member kinds. A sub or a collection
+/// whose definition did not resolve has no table to make an instance of,
+/// so no kind evaluates it.
 fn by_row(
     name: &PathName,
     deciding: &Member,
@@ -574,10 +718,36 @@ fn by_row(
         }),
         DeclaredType::None | DeclaredType::Value(_) | DeclaredType::Written(_) => None,
     };
+    if kind == kind_ids::COLLECTION {
+        return match (sub, collection_by(name, deciding, scope)) {
+            (Some(elements), Some(by)) => Evaluation::Collection(Collection { elements, by }),
+            _ => Evaluation::Failure(no_kind_supplied(deciding, false)),
+        };
+    }
     if kind == kind_ids::INSTANCE && sub.is_none() {
         return Evaluation::Failure(no_kind_supplied(deciding, false));
     }
     Evaluation::Kind { kind, sub }
+}
+
+/// How many elements the collection `name`, declared by `member`, has in
+/// `scope`: its count cell's, for a list; its entries, each with the
+/// arguments the instance writes in its braces, for a keyed one.
+fn collection_by(name: &PathName, member: &Member, scope: &Scope<'_>) -> Option<CollectionBy> {
+    match member.collection.as_ref()? {
+        CollectionMember::List => Some(CollectionBy::Count(name.clone())),
+        CollectionMember::Keyed(entries) => Some(CollectionBy::Keys(
+            entries
+                .iter()
+                .map(|entry| {
+                    let arguments =
+                        WrittenArguments::new(scope.definition.clone(), entry.arguments.clone());
+                    (entry.key.clone(), arguments)
+                })
+                .collect(),
+        )),
+        CollectionMember::Count { .. } | CollectionMember::Forall { .. } => None,
+    }
 }
 
 /// How the cell `name`, declared by `member`, is evaluated in `scope`: from
@@ -634,10 +804,7 @@ mod tests {
     use reify_eval_core::{Kind, KindId, Step};
     use reify_eval_source::{DefinitionList, MemberKind};
 
-    use super::{
-        InstanceKind, PresentInstance, Scope, declared_constraints, declared_guards,
-        declared_members,
-    };
+    use super::{InstanceKind, PresentInstance, Scope, present_instance};
     use crate::declarations::{self, CellSource};
     use crate::kind_ids;
     use crate::member_kinds::MemberKinds;
@@ -666,27 +833,21 @@ mod tests {
 
     /// The instance of the entry definition `definition` of `definitions`,
     /// with no arguments written.
-    fn instance_of(definitions: &DefinitionList, definition: &str, at_root: bool) -> PresentInstance {
+    fn instance_of(
+        definitions: &DefinitionList,
+        definition: &str,
+        at_root: bool,
+    ) -> PresentInstance {
         let name = in_entry(definition);
         let table = &definitions
             .get(&name)
             .unwrap_or_else(|| panic!("the source defines {definition}"))
             .members;
-        PresentInstance {
-            at_root,
-            members: declared_members(
-                table,
-                &MemberKinds::built(),
-                &Scope {
-                    definition: &name,
-                    arguments: None,
-                },
-            ),
-            constraints: declared_constraints(table, &MemberKinds::built(), &name),
-            guards: declared_guards(table, &name),
-            braces_guards: Vec::new(),
-            given: Vec::new(),
-        }
+        let scope = Scope {
+            definition: &name,
+            arguments: None,
+        };
+        present_instance(at_root, table, &MemberKinds::built(), &scope)
     }
 
     fn member(name: &str) -> Step {
@@ -778,6 +939,9 @@ mod tests {
             kind_at(&root, &step_map::constraint(0)),
             kind_ids::FORALL_BLOCK
         );
-        assert_eq!(kind_at(&root, &step_map::constraint(1)), kind_ids::CONSTRAINT);
+        assert_eq!(
+            kind_at(&root, &step_map::constraint(1)),
+            kind_ids::CONSTRAINT
+        );
     }
 }

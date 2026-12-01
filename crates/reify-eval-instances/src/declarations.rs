@@ -17,8 +17,17 @@
 //! included, is declared under the guards it is written under
 //! ([`under_guards`]): it binds its declarer and their `k`, outermost
 //! first, and reads them before anything else.
+//!
+//! A collection is declared as a sub is, its definition its elements', and
+//! binds where its count is, a count cell of its declarer, for a list, or
+//! its entries, for a keyed one. Each element is an instance its collection
+//! declares, given the definition table, member table, table of member
+//! kinds and writer its collection was. A forall block binds its body, its
+//! own instance and the collection it ranges over; each constraint it
+//! declares is the constraint kind's, binding its block's body and
+//! instance, and the element it is about.
 
-use reify_core::{DefinitionName, PathName};
+use reify_core::{DefinitionName, PathKey, PathName};
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref, Step};
 
 use crate::content::content_of;
@@ -70,6 +79,13 @@ pub(crate) const READS: &str = "reads";
 pub(crate) const DECLARER: &str = "declarer";
 /// The `k` of each guard a member is under, outermost first.
 pub(crate) const GUARDS: &str = "guards";
+/// A list collection's count cell, a cell of the collection's declarer.
+pub(crate) const COUNT: &str = "count";
+/// A keyed collection's entries: each key, with the arguments its braces
+/// write.
+pub(crate) const KEYS: &str = "keys";
+/// The collection a forall block ranges over.
+pub(crate) const COLLECTION: &str = "collection";
 
 pub(crate) fn member_kinds_key() -> InputKey {
     InputKey::named("instances.member-kinds")
@@ -203,16 +219,19 @@ pub(crate) fn arguments_verdict(given: &[Given]) -> Declaration {
 }
 
 /// What a summary is told to read, each a step of its declarer: each
-/// constraint, whose verdict it reads; each member that is an instance,
-/// whose summary it reads; every other member; and each guard cell, whose
-/// failure only it counts. The verdict on arguments is a fixed child of
-/// every instance, which it reads untold.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// constraint, whose verdict it reads; each member that is an instance or a
+/// collection, whose summary it reads; every other member; each cell that
+/// is no member, a guard cell or a count cell, whose failure only it
+/// counts; and each forall block, whose summary it reads into its
+/// constraints. The verdict on arguments is a fixed child of every
+/// instance, which it reads untold.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct SummaryReads {
     pub(crate) constraints: Vec<Step>,
     pub(crate) instances: Vec<Step>,
     pub(crate) others: Vec<Step>,
-    pub(crate) guards: Vec<Step>,
+    pub(crate) non_member_cells: Vec<Step>,
+    pub(crate) blocks: Vec<Step>,
 }
 
 /// The summary of its declarer, reading what `reads` says.
@@ -231,6 +250,85 @@ pub(crate) fn summary(reads: &SummaryReads) -> Declaration {
 pub(crate) struct Instantiation {
     pub(crate) definition: DefinitionName,
     pub(crate) arguments: WrittenArguments,
+}
+
+/// What a collection is: its elements' definition, with the arguments its
+/// declarer wrote, and how many elements it has.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Collection {
+    pub(crate) elements: Instantiation,
+    pub(crate) by: CollectionBy,
+}
+
+/// How many elements a collection has.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CollectionBy {
+    /// A list: as many as the count cell of the collection of this name
+    /// says.
+    Count(PathName),
+    /// Keyed: one per entry, in source order, each with the arguments its
+    /// braces write.
+    Keys(Vec<(PathKey, WrittenArguments)>),
+}
+
+/// A collection, declared by an instance that is a root or not: as a sub of
+/// its elements' definition is, binding its count cell or its entries.
+pub(crate) fn collection(collection: &Collection, at_root: bool) -> Declaration {
+    let declaration = member(kind_ids::COLLECTION, Some(&collection.elements), at_root);
+    match &collection.by {
+        CollectionBy::Count(name) => {
+            declaration.bind(COUNT, Binding::Declarer(vec![step_map::count(name)]))
+        }
+        CollectionBy::Keys(entries) => declaration.bind(
+            KEYS,
+            Binding::Constant(Input::of(entries.clone(), content_of(entries))),
+        ),
+    }
+}
+
+/// An element of a collection: an instance of `definition`, given the
+/// arguments its entry wrote, which a list's elements have none of. Its
+/// definition table, member table, table of member kinds and writer are
+/// its collection's; it is no root and is under no guard.
+pub(crate) fn element(
+    definition: &DefinitionName,
+    arguments: Option<&WrittenArguments>,
+) -> Declaration {
+    let passed = |name: &str| Binding::Passed(Ref::binding(name));
+    let declaration = Declaration::new(kind_ids::INSTANCE)
+        .bind(DEFS, passed(DEFS))
+        .bind(MEMBER_KINDS, passed(MEMBER_KINDS))
+        .bind(TABLE, passed(TABLE))
+        .bind(DEFINITION, definition_constant(definition))
+        .bind(WRITER, passed(WRITER));
+    match arguments {
+        Some(arguments) => declaration.bind(
+            ARGUMENTS,
+            Binding::Constant(Input::of(arguments.clone(), arguments.content())),
+        ),
+        None => declaration,
+    }
+}
+
+/// A forall block of the instance that declares it, whose body is the unit
+/// at `body`, ranging over the collection at the core steps `over` below
+/// that instance.
+pub(crate) fn forall_block(body: &InputKey, over: &[Step]) -> Declaration {
+    own_unit(Declaration::new(kind_ids::FORALL_BLOCK), body)
+        .bind(COLLECTION, Binding::Declarer(over.to_vec()))
+}
+
+/// The constraint a forall block declares about the element at `element`
+/// of its collection: its block's body, its names read at its block's
+/// instance, and its variable the element.
+pub(crate) fn element_constraint(element: &Step) -> Declaration {
+    Declaration::new(kind_ids::CONSTRAINT)
+        .bind(UNIT, Binding::Passed(Ref::binding(UNIT)))
+        .bind(INSTANCE, Binding::Passed(Ref::binding(INSTANCE)))
+        .bind(
+            ELEMENT,
+            Binding::Passed(Ref::binding(COLLECTION).step(element.clone())),
+        )
 }
 
 /// `declaration` under the guards `guards`, outermost first, which its
