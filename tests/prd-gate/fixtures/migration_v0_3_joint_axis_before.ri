@@ -1,0 +1,5 @@
+import std.kinematic
+
+structure def Hinge {
+    let pin = Revolute(axis: vec3(0, 1, 0))
+}

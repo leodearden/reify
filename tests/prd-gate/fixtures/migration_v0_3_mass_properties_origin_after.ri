@@ -1,0 +1,6 @@
+import std.dynamics
+import std.ports
+
+structure def Link {
+    let props = MassProperties(mass: 2kg, com: point3(0mm, 0mm, 0mm), inertia: [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]])
+}

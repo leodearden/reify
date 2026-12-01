@@ -1,0 +1,12 @@
+import std.constitutive
+import std.materials.fea
+import std.ports
+import std.ports.mechanical
+
+structure def Bar {
+    param law: ConstitutiveLaw
+    port mount : out MechanicalPort {
+        param frame : Frame = frame_at(point3(0mm, 0mm, 0mm), dir(1, 0, 0), dir(0, 0, 1))
+    }
+    let material = AnisotropicMaterial(law: law, frame: frame_at(point3(0m, 0m, 0m), dir(0, 1, 0), dir(1, 0, 0)))
+}

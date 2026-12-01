@@ -1,0 +1,6 @@
+structure def Bracket {
+    let body = box(40mm, 20mm, 5mm)
+    let turned = rotate(body, dir(0, 0, 1), 90deg)
+    let swung = rotate_around(body, point3(20mm, 0mm, 0mm), dir(0, 0, 1), 45deg)
+    let flipped = mirror(body, point3(0mm, 0mm, 0mm), dir(1, 0, 0))
+}
