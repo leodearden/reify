@@ -2825,6 +2825,86 @@ type Speed = Length
         }
     }
 
+    /// The six axis-aligned datum constructors must be served with the
+    /// codomain and arity a real call has.
+    ///
+    /// Return type: the text after the served signature's final `->` must
+    /// equal the compiler's `cell_type` for `let d = <name>(<sample>)`, and
+    /// the type of the value that call evaluates to.
+    ///
+    /// Arity: the compiler's datum typing is arity-blind (`units.rs`
+    /// `datum_constructor_result_type`), so the source of truth is eval:
+    /// reify-stdlib geometry's `make_plane` / `make_axis` return `undef` for
+    /// any argument count but one. The served list must therefore name
+    /// exactly one parameter, and the one-argument call must evaluate to a
+    /// datum rather than `undef`.
+    #[test]
+    fn axis_aligned_datum_completion_rows_agree_with_the_compiler() {
+        let items = compute_completions(
+            reify_test_support::bracket_source(),
+            &test_uri(),
+            Position::new(1, 0),
+        );
+        let rows = [
+            ("plane_xy", "5mm"),
+            ("plane_xz", "5mm"),
+            ("plane_yz", "5mm"),
+            ("axis_x", "point3(0mm, 0mm, 0mm)"),
+            ("axis_y", "point3(0mm, 0mm, 0mm)"),
+            ("axis_z", "point3(0mm, 0mm, 0mm)"),
+        ];
+
+        for (name, sample) in rows {
+            let signature = served_signature(&items, name);
+            let served_return = signature
+                .rsplit_once("->")
+                .map(|(_, ret)| ret.trim())
+                .unwrap_or_else(|| panic!("{name}: signature has no return type: {signature}"));
+            let params = signature
+                .split_once('(')
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map(|(params, _)| params)
+                .unwrap_or_else(|| panic!("{name}: signature has no parameter list: {signature}"));
+            let served_params: Vec<&str> = params
+                .split(',')
+                .map(|param| param.split(':').next().unwrap_or(param).trim())
+                .filter(|param| !param.is_empty())
+                .collect();
+
+            let source = format!("structure def S {{\n    let d = {name}({sample})\n}}\n");
+            let compiled = reify_test_support::compile_source_with_stdlib(&source);
+            let compiler_type = reify_test_support::get_value_cell(&compiled, "d")
+                .cell_type
+                .to_string();
+            assert!(
+                matches!(compiler_type.as_str(), "Plane" | "Axis"),
+                "{name}({sample}) should compile to a Plane or Axis datum; got {compiler_type}"
+            );
+            assert_eq!(
+                served_return, compiler_type,
+                "{name}: the served signature `{signature}` must return the type \
+                 the compiler gives `{name}({sample})`"
+            );
+
+            let ctx = AnalysisContext::new(&source, &test_uri());
+            let evaluated_type = ctx
+                .get_value("S", "d")
+                .and_then(|value| value.try_infer_type())
+                .map(|ty| ty.to_string());
+            assert_eq!(
+                evaluated_type.as_deref(),
+                Some(compiler_type.as_str()),
+                "{name}({sample}) must evaluate to a {compiler_type}, not undef"
+            );
+            assert_eq!(
+                served_params.len(),
+                1,
+                "{name}: the served signature `{signature}` must name exactly the \
+                 one parameter `{name}({sample})` evaluates with"
+            );
+        }
+    }
+
     fn builtin_signature(name: &str) -> &'static str {
         BUILTIN_FUNCTIONS
             .iter()
