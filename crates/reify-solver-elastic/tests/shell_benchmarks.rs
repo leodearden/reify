@@ -340,23 +340,15 @@ fn assembly_elements_for<'a>(
 ///
 /// ## Diaphragm end (z=L/2): MacNeal-Harder "rigid end diaphragm" condition
 ///
-/// From MacNeal & Harder (1985): "Support: Rigid end diaphragm (v=0, w=0)"
-/// where v is the circumferential displacement and w = u_z is the axial.
+/// The end ring is rigid IN ITS OWN PLANE and free to slide axially: the
+/// diaphragm pins the in-plane translations
+///   u_x = 0, u_y = 0
+/// and leaves the axial u_z free, matching the roof helper's in-plane
+/// diaphragm in this file (`roof_quadrant_symmetry_bcs`). Pinning the axial
+/// u_z instead (and leaving the in-plane translations free) lets the ring
+/// ovalize, which the rigid diaphragm forbids.
 ///
-/// In global Cartesian (cylinder axis = z):
-///   w = u_z = 0  (axial constraint)
-///   v = −sin θ · u_x + cos θ · u_y = 0  (circumferential)
-///
-/// The exact circumferential constraint v=0 is an oblique (rotated) BC that
-/// cannot be expressed as a simple per-DOF constraint with the current API.
-/// For the OCTANT model:
-///   • Corner θ=0  (j=0, y=0 plane): v = u_y = 0 already from y=0 symmetry BC.
-///   • Corner θ=π/2 (j=nx, x=0 plane): v = −u_x = 0 already from x=0 symmetry BC.
-///   • Intermediate θ (j=1..nx-1): v=0 is omitted; these nodes can slide
-///     tangentially — an accepted coarse-mesh approximation. The radial degree
-///     of freedom (u_r) is intentionally left FREE so the cylinder can breathe.
-///
-/// θ_z=0 (torsion) is added for numerical robustness at interior diaphragm
+/// θ_z = 0 (torsion) is added for numerical robustness at interior diaphragm
 /// nodes not already stabilised by the symmetry-plane BCs.
 ///
 /// ## Symmetry at y=0 (θ=0): xz-plane
@@ -365,25 +357,12 @@ fn assembly_elements_for<'a>(
 /// ## Symmetry at x=0 (θ=π/2): yz-plane
 ///   u_x=0, θ_y=0, θ_z=0
 ///
-/// ## Mid-span symmetry at z=0
+/// ## Mid-span mirror symmetry at z=0
 ///
-/// Physical z-symmetry conditions for the Reissner-Mindlin shell:
-///   u_z = 0 (axial translation, antisymmetric about z=0).
-///   meridional rotation = 0: the director tilt in the z-direction must
-///     vanish at the symmetry plane. In cylindrical terms this is the
-///     rotation about the circumferential direction e_θ = (−sin θ, cos θ, 0):
-///       β = −sin θ · θ_x + cos θ · θ_y = 0  (oblique, varies with θ)
-///
-/// The oblique constraint cannot be expressed as a per-DOF BC with the
-/// current DirichletBc API except at axis-aligned corner nodes:
-///   θ=0   (j=0, is_y0):   −sin 0 · θ_x + cos 0 · θ_y = θ_y = 0
-///   θ=π/2 (j=nx, is_x0): −sin(π/2) · θ_x + cos(π/2) · θ_y = −θ_x = 0
-///
-/// For intermediate nodes (j=1..nx-1), the meridional rotation constraint is
-/// omitted — the same accepted approximation used for the tangential BC at the
-/// diaphragm end. These nodes are slightly more flexible than the symmetric
-/// reference solution; the resulting over-estimate is within the coarse-mesh
-/// tolerance band.
+/// Mirror symmetry about the z=0 plane pins the axial translation and, because
+/// the rotation is a pseudo-vector, both in-plane rotation components at EVERY
+/// z=0 node:
+///   u_z = 0, θ_x = 0, θ_y = 0
 ///
 /// Cross-reference: reviewer escalation `esc-3034-165`.
 fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) -> Vec<DirichletBc> {
@@ -428,9 +407,13 @@ fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) ->
 
         if is_diaphragm {
             bcs.push(DirichletBc {
-                dof: dof(2),
+                dof: dof(0),
                 value: 0.0,
-            }); // w = u_z = 0
+            }); // u_x = 0 (in-plane rigid)
+            bcs.push(DirichletBc {
+                dof: dof(1),
+                value: 0.0,
+            }); // u_y = 0 (in-plane rigid)
             bcs.push(DirichletBc {
                 dof: dof(5),
                 value: 0.0,
@@ -469,19 +452,14 @@ fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) ->
                 dof: dof(2),
                 value: 0.0,
             }); // u_z = 0
-            // Meridional rotation at axis-aligned corners only:
-            if is_y0 {
-                bcs.push(DirichletBc {
-                    dof: dof(4),
-                    value: 0.0,
-                }); // θ_y = 0 at θ=0
-            }
-            if is_x0 {
-                bcs.push(DirichletBc {
-                    dof: dof(3),
-                    value: 0.0,
-                }); // θ_x = 0 at θ=π/2
-            }
+            bcs.push(DirichletBc {
+                dof: dof(3),
+                value: 0.0,
+            }); // θ_x = 0 (mirror of the rotation pseudo-vector)
+            bcs.push(DirichletBc {
+                dof: dof(4),
+                value: 0.0,
+            }); // θ_y = 0 (mirror of the rotation pseudo-vector)
         }
     }
     bcs
@@ -496,7 +474,7 @@ fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) ->
 /// the file header in `shell_assembly.rs` for the K_NB ≡ 0 proof that
 /// shows flat-facet bubble enrichment is mathematically inert. The band
 /// here documents observed bare-MITC3 behaviour on a 4×4 octant mesh —
-/// roughly 6× under the published reference due to residual membrane
+/// roughly 7× under the published reference due to residual membrane
 /// locking on curved geometry.
 ///
 /// A thin cylindrical shell (R=300, L=600, t=3, E=3×10⁶, ν=0.3) is
@@ -516,11 +494,13 @@ fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) ->
 /// # Smoke-test envelope (bare MITC3, flat-facet)
 ///
 /// MacNeal-Harder (1985) reference: **1.8248×10⁻⁵**.
-/// Observed bare-MITC3 4×4 octant displacement: **3.0456×10⁻⁶** (~6× under).
-/// Acceptance band: `[1.5×10⁻⁶, 6.1×10⁻⁶]` — a factor-~2 window around the
-/// observed value to absorb normal numerical drift. A future curved-element
-/// MITC3+ implementation will move radial_disp UPWARD toward the published
-/// reference and require widening (or replacement) of this band.
+/// Observed bare-MITC3 4×4 octant displacement: **2.5191×10⁻⁶** (ratio 0.138,
+/// ~7.2× under).
+/// Acceptance band: `[1.5×10⁻⁶, 6.1×10⁻⁶]` — it sits 1.68× below and 2.42×
+/// above the observed value, a window that absorbs normal numerical drift. A
+/// future curved-element MITC3+ implementation will move radial_disp UPWARD
+/// toward the published reference and require widening (or replacement) of
+/// this band.
 #[test]
 fn pinched_cylinder_octant_smoke_test_radial_displacement_is_finite_and_inward() {
     const R: f64 = 300.0;
@@ -530,7 +510,8 @@ fn pinched_cylinder_octant_smoke_test_radial_displacement_is_finite_and_inward()
     const NY: usize = 4; // z-direction divisions
     const P: f64 = 1.0; // total applied load
     const MACNEAL_HARDER_REF: f64 = 1.8248e-5;
-    // Bare-MITC3 observed value is 3.0456e-6; band brackets observed × 2.
+    // Bare-MITC3 observed value is 2.5191e-6; the band sits 1.68× below and
+    // 2.42× above it.
     const LOWER: f64 = 1.5e-6;
     const UPPER: f64 = 6.1e-6;
 
@@ -583,7 +564,7 @@ fn pinched_cylinder_octant_smoke_test_radial_displacement_is_finite_and_inward()
         (LOWER..=UPPER).contains(&radial_disp),
         "pinched cylinder: radial_disp = {radial_disp:.6e} \
          outside bare-MITC3 envelope [{LOWER:.1e}, {UPPER:.1e}] \
-         (MacNeal-Harder reference {MACNEAL_HARDER_REF:.4e}; bare MITC3 ~6× under). \
+         (MacNeal-Harder reference {MACNEAL_HARDER_REF:.4e}; bare MITC3 ~7.2× under). \
          A future curved-element MITC3+ fix will exceed this band and require widening."
     );
 }
@@ -1558,9 +1539,9 @@ fn twisted_beam_flat_shell_tip_deflection_within_10_percent_of_reference() {
 /// - MITC3 successfully transitions from membrane-dominated response (thick
 ///   shell, t ≈ R) to bending-dominated response (thin shell, t ≪ R).
 /// - n(t) **increases** as t decreases: at t=1 (R/t=1, membrane regime)
-///   n ≈ 2.05; at t=0.01 (R/t=100, bending regime) n ≈ 27.4.
+///   n ≈ 1.67; at t=0.01 (R/t=100, bending regime) n ≈ 22.7.
 /// - The bending-dominated scaling u_r ~ P/(E·t³)·R² yields n ~ R²/t², so
-///   the factor ~13.4 increase in n from t=1.0 to t=0.01 is physically correct.
+///   the factor ~13.6 increase in n from t=1.0 to t=0.01 is physically correct.
 ///
 /// Note: bare flat-facet MITC3 (no curved-element MITC3+) still exhibits
 /// **faceting over-stiffness and lost membrane–bending coupling** on curved
@@ -1572,25 +1553,27 @@ fn twisted_beam_flat_shell_tip_deflection_within_10_percent_of_reference() {
 ///
 /// | Thickness t | R/t | n(t) = u_r·E·t/P | Regime           |
 /// |-------------|-----|------------------|------------------|
-/// | 1.0         |   1 | 2.0517           | thick/membrane   |
-/// | 0.1         |  10 | 11.843           | transitional     |
-/// | 0.01        | 100 | 27.411           | thin/bending     |
-/// | ratio [2]/[0] | — | 13.36            | INCREASING (✓)   |
+/// | 1.0         |   1 | 1.6709           | thick/membrane   |
+/// | 0.1         |  10 | 7.4138           | transitional     |
+/// | 0.01        | 100 | 22.6717          | thin/bending     |
+/// | ratio [2]/[0] | — | 13.57            | INCREASING (✓)   |
 ///
-/// A naive Reissner-Mindlin element would show ratio → 0 (collapsed), not 13.36.
+/// A naive Reissner-Mindlin element would show ratio → 0 (collapsed), not 13.57.
 ///
-/// # Regression bounds (pure, ~1.5× safety) — esc-3034-168
+/// # Regression bounds (pure pins; margins 1.24×–1.81×) — esc-3034-168
 ///
-/// The bounds below are **pure regression constants** calibrated against the
-/// observed n(t) values (see table above), not against any analytical
-/// reference. Each bound provides a ~1.5× safety margin: tight enough to catch
-/// a ≥1.5× regression while tolerating minor mesh/solver drift.
+/// The bounds below are **pure regression constants** (see table above), not
+/// derived from any analytical reference. They were calibrated against an
+/// earlier set of observed n(t) values and are unchanged by the corrected
+/// pinched-cylinder BCs; the margins to the current values are listed below.
+/// They stay tight enough to catch a ≥1.24× regression while tolerating minor
+/// mesh/solver drift.
 ///
 /// | Bound        | Value | Observed     | Margin |
 /// |--------------|-------|--------------|--------|
-/// | n floor      |  1.35 | min =  2.052 | 1.52×  |
-/// | n ceiling    | 41.0  | max = 27.41  | 1.50×  |
-/// | ratio floor  |  8.9  | 13.36        | 1.50×  |
+/// | n floor      |  1.35 | min =  1.671 | 1.24×  |
+/// | n ceiling    | 41.0  | max = 22.67  | 1.81×  |
+/// | ratio floor  |  8.9  | 13.57        | 1.52×  |
 ///
 /// Cross-reference: reviewer escalation `esc-3034-168`.
 ///
@@ -1641,42 +1624,42 @@ fn mitc3_thin_shell_pinched_cylinder_does_not_lock_under_decreasing_thickness() 
         n_vals[idx] = u_r * mat_e * t / P; // normalized dimensionless response
     }
 
-    // ── Assertions (pure regression bounds, ~1.5× safety margin) ────────────────
+    // ── Assertions (pure regression bounds, margins 1.24×–1.81×) ────────────────
     //
-    // Bounds calibrated against observed values (4×4 octant, R=1, L=2, E=1, ν=0.3, P=1):
-    //   n(t=1.0)  = 2.0517 →  floor=1.35 gives 1.52× margin below observed min
-    //   n(t=0.1)  = 11.843
-    //   n(t=0.01) = 27.411 →  ceiling=41 gives 1.50× margin above observed max
-    //   ratio     = 13.36  →  ratio_floor=8.9 gives 1.50× margin
+    // Observed values (4×4 octant, R=1, L=2, E=1, ν=0.3, P=1):
+    //   n(t=1.0)  = 1.6709 →  floor=1.35 gives 1.24× margin below observed min
+    //   n(t=0.1)  = 7.4138
+    //   n(t=0.01) = 22.6717 → ceiling=41 gives 1.81× margin above observed max
+    //   ratio     = 13.57  →  ratio_floor=8.9 gives 1.52× margin
     //
     // These are pure regression pins (not derived from any analytical reference).
-    // See doc-comment section "Regression bounds (pure, ~1.5× safety)" for rationale.
+    // See doc-comment section "Regression bounds (pure pins; margins 1.24×–1.81×)".
     for (idx, &t) in thicknesses.iter().enumerate() {
         let n = n_vals[idx];
         assert!(
             n > 1.35,
             "locking floor violated at t={t}: n(t)={n:.4e} < floor=1.35 \
-             (regression bound: 1.52× below observed MITC3 minimum 2.0517 at t=1.0; \
+             (regression bound: 1.24× below observed MITC3 minimum 1.6709 at t=1.0; \
              esc-3034-168). A naive Reissner-Mindlin element collapses n→0 at thin t."
         );
         assert!(
             n < 41.0,
             "locking ceiling violated at t={t}: n(t)={n:.4e} > ceiling=41.0 \
-             (regression bound: 1.50× above observed MITC3 maximum 27.411 at t=0.01; \
+             (regression bound: 1.81× above observed MITC3 maximum 22.6717 at t=0.01; \
              esc-3034-168). Indicates NaN, runaway, or a sign error in the assembly."
         );
     }
     // Ratio assertion: n(thin)/n(thick) must stay above 8.9.
     //
-    // Physically: MITC3 transitions from membrane-dominated (n≈2.05 at t=1.0) to
-    // bending-dominated (n≈27.4 at t=0.01) response — n INCREASES with thinner
+    // Physically: MITC3 transitions from membrane-dominated (n≈1.67 at t=1.0) to
+    // bending-dominated (n≈22.7 at t=0.01) response — n INCREASES with thinner
     // shells. A locking element produces n(thin) < n(thick), making ratio < 1.
-    // Observed ratio = 13.36; floor=8.9 is a 1.50× regression bound (esc-3034-168).
+    // Observed ratio = 13.57; floor=8.9 is a 1.52× regression bound (esc-3034-168).
     let ratio = n_vals[2] / n_vals[0]; // n(t=0.01) / n(t=1.0)
     assert!(
         ratio > 8.9,
         "locking detected: n(0.01)/n(1.0) = {ratio:.4e} < floor=8.9 \
-         (regression bound: 1.50× below observed ratio 13.36; esc-3034-168). \
+         (regression bound: 1.52× below observed ratio 13.57; esc-3034-168). \
          MITC3 should increase n as shell thins; ratio < 1 indicates spurious \
          stiffness blocking the bending-dominated response. \
          Observed: t=1.0→{:.4e}, t=0.1→{:.4e}, t=0.01→{:.4e}",
@@ -1922,8 +1905,8 @@ fn pinched_cylinder_octant_symmetry_bcs_pins_rigid_diaphragm_and_mirror_dofs() {
 ///
 /// | quantity              | value      | ratio to ref | band          |
 /// |-----------------------|------------|--------------|---------------|
-/// | flat MITC3+ radial    | 6.5245e-6  | 0.358        | [0.24, 0.54]  |
-/// | degenerate radial     | 2.8466e-6  | 0.156        | [0.10, 0.23]  |
+/// | flat MITC3+ radial    | 5.1962e-6  | 0.2848       | [0.24, 0.54]  |
+/// | degenerate radial     | 2.4192e-6  | 0.1326       | [0.10, 0.23]  |
 /// | MacNeal-Harder ref    | 1.8248e-5  | 1            |               |
 #[test]
 fn degenerate_and_flat_mitc3_plus_pinched_cylinder_honest_report() {
@@ -2041,13 +2024,14 @@ const PRE_REFINEMENT_HEMISPHERE_RATIO: f64 = 0.10;
 /// Asserting an absolute tolerance HERE would be a formulation-vs-bound false
 /// premise. This test is a directional non-ANS-vs-ANS comparison on the mesh of
 /// `degenerate_and_flat_mitc3_plus_pinched_cylinder_honest_report`: the non-ANS
-/// degenerate substrate is ~6.4× under-predicting (ample headroom for a clean directional
-/// move with no overshoot), so the ANS cure can only soften toward the reference.
+/// degenerate substrate is ~7.5× under-predicting (ratio 0.1326; the ANS ratio is
+/// 0.1652 — ample headroom for a clean directional move with no overshoot), so
+/// the ANS cure can only soften toward the reference.
 ///
 /// # Why the pinched cylinder (bending-dominated) and not the roof / hemisphere
 ///
 /// The pinched cylinder already runs the degenerate element end-to-end and is
-/// ~6.4× under — clear, well-signed headroom for a clean directional move. The
+/// ~7.5× under (0.1326) — clear, well-signed headroom for a clean directional move. The
 /// Scordelis-Lo free-edge mode was sign-reversed under the degenerate substrate
 /// in the task-4068 era; task 4065's K_BB curved-kinematics fix (commit
 /// 784465ab57) corrected the sign, and task 3513 now GREENs the Scordelis-Lo
@@ -2361,14 +2345,14 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
 ///
 /// | Quantity               | Value         |
 /// |------------------------|---------------|
-/// | radial (ANS inert)     | ≈ 3.359e-6    |
-/// | ratio (ANS inert)      | ≈ 0.184       |
-/// | radial (ANS + bubble)  | ≈ 5.646e-6    |
-/// | ratio (ANS + bubble)   | ≈ 0.309       |
-/// | gain                   | +68% (+0.125) |
+/// | radial (ANS inert)     | 3.0148e-6     |
+/// | ratio (ANS inert)      | 0.1652        |
+/// | radial (ANS + bubble)  | 4.9289e-6     |
+/// | ratio (ANS + bubble)   | 0.2701        |
+/// | gain                   | +63% (+0.105) |
 ///
 /// MacNeal-Harder reference: 1.8248e-5; absolute ~50%/4×4 target parked with
-/// deferred task 4136 (ratio 0.309 is meaningful progress but not yet ≥0.5).
+/// deferred task 4136 (ratio 0.2701 is meaningful progress but not yet ≥0.5).
 ///
 /// # Achievability (Schur/Loewner argument)
 ///
@@ -2378,7 +2362,7 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
 /// consistently with K_NB from the same degenerate kinematics).  Assembly preserves
 /// the order: K_assembled(bubble) ≼ K_assembled(ANS inert).  The radial displacement
 /// is work-conjugate to the point load (`= fᵀK⁻¹f`), so a softer K strictly
-/// increases it — hence ratio strictly rises above 0.184 toward 1.0.
+/// increases it — hence ratio strictly rises above the ANS-inert 0.1652 toward 1.0.
 ///
 /// # Relative / honest signal — no absolute band asserted
 ///
@@ -2467,7 +2451,7 @@ fn degenerate_shell_ans_bubble_pinched_cylinder_strictly_improves_over_inert_bas
         radial_bubble - radial_ans,
     );
     // Surface the measured ratio for FE review (no band-gaming; absolute target parked with 4136).
-    // OBSERVED 4×4: radial=5.646e-6, ratio=0.309 — see docstring for full measured-gain table.
+    // OBSERVED 4×4: radial=4.9289e-6, ratio=0.2701 — see docstring for full measured-gain table.
 }
 
 /// **Honest-report benchmark (task 4065 step-5/6).** Activating the rotation-bubble
