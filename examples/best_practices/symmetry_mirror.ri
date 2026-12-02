@@ -30,19 +30,23 @@ module symmetry_mirror
 //   NORMAL is a Direction:
 //       mirror(g, point3(0mm, 0mm, 0mm), dir(1, 0, 0))     // correct
 //       mirror(g, point3(0, 0, 0), dir(1, 0, 0))           // WRONG — bare-0 origin
-//   The wrong form is rejected at BUILD, when the origin is read: one error per
-//   component ("mirror: origin.x argument expects Length, got Int; pass a
-//   dimensioned length such as `5mm`", then the same for origin.y and
-//   origin.z), then "failed to compile geometry operation: missing or
-//   non-Length argument 'origin.x' for mirror". A normal that is not a
-//   Direction, such as `vec3(1, 0, 0)`, is rejected earlier, at compile time.
+//   The wrong form is rejected when the origin is read, which happens when the
+//   geometry is realized, so `reify check`, `reify eval` and `reify build` all
+//   reject it and exit 1: one error per component ("mirror: origin.x argument
+//   expects Length, got Int; pass a dimensioned length such as `5mm`", then
+//   the same for origin.y and origin.z), then "failed to compile geometry
+//   operation: missing or non-Length argument 'origin.x' for mirror". A normal
+//   that is not a Direction, such as `vec3(1, 0, 0)`, is rejected earlier, at
+//   compile time.
 //
 //   TRAP: the bare origin above, and the decoded-value route
 //   `mirror(g, plane_yz(0))` (whose error names `plane_yz: offset` instead),
 //   both make `reify check` exit 1, yet check still prints "All constraints
 //   satisfied." underneath the errors. Read check's stderr and exit status,
-//   never that trailing verdict line alone. That is measured behaviour, not a
-//   promise; re-measure rather than trusting this line.
+//   never that trailing verdict line alone, which speaks for the constraints
+//   only. The exit 1 is the contract: INV-SF-2 in
+//   docs/legibility/design-invariants.md makes any Error-severity diagnostic
+//   fail the command.
 //
 //   Plane constructors: plane_xy(z), plane_xz(y), plane_yz(x) — each takes
 //   EXACTLY ONE offset argument, naming the axis the plane spans (so the
