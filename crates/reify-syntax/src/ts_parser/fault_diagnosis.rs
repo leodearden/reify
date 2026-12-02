@@ -479,4 +479,141 @@ mod tests {
         );
         assert!(last_let_anchor_before(&[], 5).is_none());
     }
+
+    fn parse_error(start: usize, end: usize) -> ParseError {
+        ParseError::new(
+            "emitted by the lowering",
+            reify_core::SourceSpan::new(start as u32, end as u32),
+        )
+    }
+
+    fn byte_range(node: tree_sitter::Node<'_>) -> (u32, u32) {
+        (node.start_byte() as u32, node.end_byte() as u32)
+    }
+
+    fn rendered(errors: &[ParseError]) -> Vec<(String, u32, u32)> {
+        errors
+            .iter()
+            .map(|e| (e.message.clone(), e.span.start, e.span.end))
+            .collect()
+    }
+
+    fn faulty_children(root: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+        let mut cursor = root.walk();
+        root.children(&mut cursor)
+            .filter(|c| c.has_error())
+            .collect()
+    }
+
+    /// INV-SF-7's safety half: a faulty top-level construct the lowering said nothing about
+    /// gets one error, located at its first fault rather than across the whole construct.
+    #[test]
+    fn fault_backstop_reports_a_silent_faulty_child_once_at_its_first_fault() {
+        with_root("structure S<T: > { param x: Real = 1 }", |root| {
+            let backstop = fault_backstop(root, &[]);
+            assert_eq!(
+                rendered(&backstop),
+                vec![("syntax error in structure definition".to_string(), 13, 14)],
+            );
+        });
+    }
+
+    #[test]
+    fn fault_backstop_reports_each_silent_faulty_child_in_source_order() {
+        let source = "structure S<T: > { param x: Real = 1 }\ntrait T<X: > { param x: Real }";
+        with_root(source, |root| {
+            let messages: Vec<_> = fault_backstop(root, &[])
+                .into_iter()
+                .map(|e| e.message)
+                .collect();
+            assert_eq!(
+                messages,
+                vec![
+                    "syntax error in structure definition",
+                    "syntax error in trait declaration",
+                ],
+            );
+        });
+    }
+
+    /// "Touches" is inclusive at both ends, so a zero-width error (a MISSING token's span) at
+    /// a unit's edge counts as having reported that unit.
+    #[test]
+    fn fault_backstop_counts_a_touching_error_inclusively() {
+        with_root("\n\nstructure S<T: > { param x: Real = 1 }", |root| {
+            let units = faulty_children(root);
+            assert_eq!(units.len(), 1, "premise: exactly one faulty top-level child");
+            let (start, end) = (units[0].start_byte(), units[0].end_byte());
+
+            for (what, error) in [
+                ("zero-width at the unit's end byte", parse_error(end, end)),
+                ("ending exactly at the unit's start byte", parse_error(0, start)),
+                ("inside the unit", parse_error(start + 1, start + 2)),
+            ] {
+                let backstop = fault_backstop(root, &[error]);
+                assert!(
+                    backstop.is_empty(),
+                    "an error {what} must suppress the backstop, got {:?}",
+                    rendered(&backstop),
+                );
+            }
+
+            let backstop = fault_backstop(root, &[parse_error(0, 1)]);
+            assert_eq!(
+                backstop.len(),
+                1,
+                "a disjoint error must not suppress the backstop, got {:?}",
+                rendered(&backstop),
+            );
+        });
+    }
+
+    #[test]
+    fn fault_backstop_names_an_error_child_as_the_source_file() {
+        with_root("structure S { param a : Real = 1 }\n)", |root| {
+            let units = faulty_children(root);
+            assert!(
+                units.len() == 1 && units[0].is_error(),
+                "premise: exactly one faulty top-level child, an ERROR",
+            );
+            assert_eq!(
+                rendered(&fault_backstop(root, &[])),
+                vec![(
+                    "syntax error in source file".to_string(),
+                    units[0].start_byte() as u32,
+                    units[0].end_byte() as u32,
+                )],
+            );
+        });
+    }
+
+    /// An unclosed body at end of input makes the ROOT the ERROR, with every child clean, so
+    /// no child can be the faulty unit: the root itself must be.
+    #[test]
+    fn fault_backstop_covers_an_error_root_with_no_faulty_child() {
+        with_root("structure S {\n  param x: Real = 1\n", |root| {
+            assert!(root.is_error(), "premise: the root is an ERROR");
+            assert!(
+                faulty_children(root).is_empty(),
+                "premise: no root child has a fault"
+            );
+            let (start, end) = byte_range(root);
+            assert_eq!(
+                rendered(&fault_backstop(root, &[])),
+                vec![("syntax error in source file".to_string(), start, end)],
+            );
+        });
+    }
+
+    #[test]
+    fn fault_backstop_is_empty_on_a_clean_tree() {
+        with_root("structure S { param x: Real = 1 }", |root| {
+            let backstop = fault_backstop(root, &[]);
+            assert!(
+                backstop.is_empty(),
+                "a clean tree needs no backstop, got {:?}",
+                rendered(&backstop),
+            );
+        });
+    }
 }
