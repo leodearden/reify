@@ -4,10 +4,12 @@
 //! the counters G1 asserts on can see.
 
 use reify_eval_core::{
-    Answer, Builder, Core, Event, Input, InputKey, Kind, Limit, Path, Request, Snapshot, Step,
+    Answer, Binding, Builder, Core, Cx, Declaration, Event, Failure, Hash128, Input, InputKey,
+    Kind, KindId, Limit, Outcome, Path, Produced, Ref, Request, Snapshot, Space, Step, StepKey,
+    Wanted,
 };
 
-use crate::toy::{self, Cell, Collection, Guard, Scope};
+use crate::toy::{self, Cell, Collection, Contented, Guard, Scope};
 
 /// Members of root scope "root" of every structural kind: cells, one
 /// reading another; a scope; a guard that is absent and one that is
@@ -226,4 +228,126 @@ fn the_debug_mode_rederives_a_child_a_running_body_declared() {
     assert_eq!(seen.disagreed, Vec::<String>::new());
     assert_eq!((seen.finals, seen.answers_rederived), (2, 2));
     core.end(request);
+}
+
+/// The step `ChildAndX` declares its child at.
+fn child_step() -> Step {
+    Step::new(Space::Named("test.debug_mode"), StepKey::Name("c".into()))
+}
+
+/// Declares, at `child_step`, a cell over the constant 2, and reads the
+/// i64 at "x": both in one read where the bool at "together" is true, the
+/// child first otherwise. Answers their sum, or the first failure or
+/// absence.
+struct ChildAndX;
+
+impl Kind for ChildAndX {
+    type Out = i64;
+    const ID: KindId = KindId("test.child_and_x");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let child = toy::cell_over([toy::constant(2)]);
+        let x = Ref::binding("x");
+        let reads = match cx.read::<bool>(&Ref::binding("together")).await {
+            Outcome::Value(together) if *together => {
+                let both = [Wanted::child(child_step(), child), Wanted::Ref(x)];
+                cx.read_all::<i64>(&both).await
+            }
+            Outcome::Value(_) => vec![
+                cx.child::<i64>(child_step(), child).await,
+                cx.read::<i64>(&x).await,
+            ],
+            Outcome::Failure(failure) => return Produced::Outcome(Outcome::Failure(failure)),
+            Outcome::Absent => return Produced::Outcome(Outcome::Absent),
+        };
+        let mut sum = 0;
+        for read in reads {
+            match read {
+                Outcome::Value(value) => sum += *value,
+                other => return Produced::Outcome(other),
+            }
+        }
+        Produced::Outcome(Outcome::of(sum))
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// What a debug-mode core told, with R/P a `ChildAndX` whose "x" is its
+/// sibling X, declared `x`, beside `others`, and whose "together" is
+/// `together`: P's answer to a request for it, then its child's to a
+/// request for that, and what the two requests saw.
+fn told_after_its_declarer(
+    together: bool,
+    x: Declaration,
+    others: Vec<(InputKey, Input)>,
+) -> (Answer<i64>, Answer<i64>, Seen) {
+    let mut core = toy::with_every_kind()
+        .kind::<ChildAndX>()
+        .expect("a kind of the test's own")
+        .debug_mode()
+        .build();
+    let p = Declaration::new(ChildAndX::ID)
+        .bind("x", toy::sibling(&["X"]))
+        .bind("together", Binding::Constant(toy::input_of(together)));
+    let mut inputs = others;
+    inputs.extend(toy::root_scope("R", toy::members([("P", p), ("X", x)])));
+    let snapshot = core.snapshot(inputs);
+    let p = toy::below("R", &["P"]);
+    let c = p.child(child_step());
+    let (first, mut events) = toy::evaluate_to_idle(&mut core, &snapshot, &[&p]);
+    let (second, more) = toy::evaluate_to_idle(&mut core, &snapshot, &[&c]);
+    events.extend(more);
+    let told = (
+        toy::answer_at(&events, &first, &p).downcast::<i64>(),
+        toy::answer_at(&events, &second, &c).downcast::<i64>(),
+        Seen::of(&core, &events, &[&first, &second]),
+    );
+    core.end(first);
+    core.end(second);
+    told
+}
+
+/// P's "cycle" is a fact about paths and gets no verdict, so only the
+/// child is re-derived.
+#[test]
+fn the_debug_mode_rederives_a_body_declared_child_told_after_its_declarer_ends_on_a_ring() {
+    for together in [false, true] {
+        let ring = toy::cell_over([toy::sibling(&["P"])]);
+        let (p, c, seen) = told_after_its_declarer(together, ring, Vec::new());
+        assert_eq!(
+            (p, c),
+            (
+                Answer::Final(Outcome::Failure(Failure::Cycle)),
+                Answer::Final(Outcome::of(2_i64)),
+            ),
+            "together: {together}"
+        );
+        assert_eq!(seen.disagreed, Vec::<String>::new(), "together: {together}");
+        assert_eq!(seen.answers_rederived, 1, "together: {together}");
+    }
+}
+
+/// P's failure is its body's, stored, so it is re-derived too.
+#[test]
+fn the_debug_mode_rederives_a_body_declared_child_told_after_its_declarer_fails() {
+    let dividing = toy::divided(toy::cell(&["one"]), toy::input("zero"));
+    let inputs = vec![toy::named("one", 1_i64), toy::named("zero", 0_i64)];
+    let (p, c, seen) = told_after_its_declarer(false, dividing, inputs);
+    let division_by_zero = Failure::OfKind {
+        kind: Cell::ID,
+        code: toy::DIVISION_BY_ZERO,
+    };
+    assert_eq!(
+        (p, c),
+        (
+            Answer::Final(Outcome::Failure(division_by_zero)),
+            Answer::Final(Outcome::of(2_i64)),
+        )
+    );
+    assert_eq!(seen.disagreed, Vec::<String>::new());
+    assert_eq!(seen.answers_rederived, 2);
 }
