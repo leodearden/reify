@@ -44,15 +44,16 @@ use std::rc::Rc;
 use reify_eval_core::{Failure, Kind, Limit, Space, Step, StepKey};
 
 use super::case::Case;
-use super::dependence::{Seeds, Trace};
+use super::dependence::{Seeds, Trace, depended};
 use super::design::{
     Bind, Decl, Inputs, Key, ModelPath, ModelRef, Part, PartType, Site, ToyKind, Val, call_step,
     constraint, unknown,
 };
 use super::expected::{
     Expect, Expected, Invalid, Out, Typed, out_of, part_out, typed_bool, typed_calls, typed_decl,
-    typed_int, typed_members, typed_problem, typed_shape, typed_solution,
+    typed_int, typed_log, typed_members, typed_problem, typed_shape, typed_solution,
 };
+use crate::probe::{Log, Saw, Sight};
 use crate::toy;
 
 /// How deep the deepest supposition an answer depended on: none (0) is an
@@ -647,6 +648,7 @@ impl Reference {
             ToyKind::Call => self.call(path, &decl)?,
             ToyKind::Solve => self.solve(path, &decl)?,
             ToyKind::Solved(part_type) => self.solved(path, &decl, part_type)?,
+            ToyKind::Probe => self.probe(path, &decl)?,
         };
         let outcome = self.within_children(path, decl.kind, outcome);
         Ok(self.answered(Some(decl.kind), outcome))
@@ -1066,16 +1068,8 @@ impl Reference {
         };
         let tried_before = self.trials(at).len();
         for candidate in &problem.candidates {
-            let tried = match self.try_candidate(at, decl, candidate, problem.constraints) {
-                Err(deferral @ Halt::Defer { .. }) => {
-                    if let Some(trials) = self.trials.get_mut(at) {
-                        trials.truncate(tried_before);
-                    }
-                    return Err(deferral);
-                }
-                tried => tried?,
-            };
-            match tried {
+            let tried = self.try_candidate(at, decl, candidate, problem.constraints);
+            match self.unless_deferred(at, tried_before, tried)? {
                 Tried::Held => return Ok(Expect::Value(Out::Solution(candidate.clone()))),
                 Tried::Failed => {}
                 Tried::Ended(failure) => return Ok(Expect::Failure(failure)),
@@ -1087,14 +1081,27 @@ impl Reference {
         }))
     }
 
+    /// What trying one candidate of the view-opener at `at` gave. On a
+    /// deferral, the trials it ran since it had run `tried_before` are
+    /// dropped: its run runs again from its start once the deferred path is
+    /// answered.
+    fn unless_deferred<T>(
+        &mut self,
+        at: &ModelPath,
+        tried_before: usize,
+        tried: Result<T, Halt>,
+    ) -> Result<T, Halt> {
+        if let (Err(Halt::Defer { .. }), Some(trials)) = (&tried, self.trials.get_mut(at)) {
+            trials.truncate(tried_before);
+        }
+        tried
+    }
+
     /// Tries `candidate` as the solve at `at` does: its `constraints` are
     /// read one at a time in a trial supposing its unknowns to be the
     /// candidate's parts, which opens on the first read, and the trial
     /// stops at the first that does not hold. A constraint holds if it
-    /// reads absent or an i64 of zero or more. In a trial, a solve whose
-    /// frame has not reached the trial's own level defers instead, before
-    /// its substitution is worked out; otherwise its trial is opened inside
-    /// this one, supposing what this one does as well as its own.
+    /// reads absent or an i64 of zero or more.
     fn try_candidate(
         &mut self,
         at: &ModelPath,
@@ -1105,29 +1112,55 @@ impl Reference {
         if constraints == 0 {
             return Ok(Tried::Held);
         }
+        let mut trial = match self.open_trial(at, decl, candidate)? {
+            Ok(trial) => trial,
+            Err(failure) => return Ok(Tried::Ended(failure)),
+        };
+        let held = self.constraints_hold(at, decl, &mut trial, constraints);
+        self.file_trial(at, trial, &held);
+        Ok(if held? { Tried::Held } else { Tried::Failed })
+    }
+
+    /// Opens the trial of `candidate` the view-opener at `at` reads its
+    /// constraints in, supposing its unknowns to be the candidate's parts.
+    /// In a trial, an opener whose frame has not reached the trial's own
+    /// level defers instead, before its substitution is worked out;
+    /// otherwise its trial opens inside this one, supposing what this one
+    /// does as well as its own. A substitution naming no place of its own
+    /// is the opener's failure.
+    fn open_trial(
+        &mut self,
+        at: &ModelPath,
+        decl: &Rc<Decl>,
+        candidate: &[Part],
+    ) -> Result<Result<Trial, Failure>, Halt> {
         if self.reached() < self.level() {
             return Err(Halt::Defer { path: at.clone() });
         }
         let supposed = match self.substitution(at, decl, candidate)? {
             Ok(supposed) => supposed,
-            Err(failure) => return Ok(Tried::Ended(failure)),
+            Err(failure) => return Ok(Err(failure)),
         };
         let mut suppositions = self.suppositions.clone();
         suppositions.push(Rc::new(Supposition {
             opener: at.clone(),
             supposed,
         }));
-        let mut trial = Trial {
+        Ok(Ok(Trial {
             reference: Reference::supposing(Rc::clone(&self.inputs), suppositions),
             demand: Vec::new(),
             deferrals: Vec::new(),
             resolved_deferring: 0,
-        };
-        let held = self.constraints_hold(at, decl, &mut trial, constraints);
-        if !matches!(held, Err(Halt::Defer { .. })) {
+        }))
+    }
+
+    /// Files `trial` among the trials of the view-opener at `at`, unless
+    /// what was `read` in it halted at a deferral, which leaves no trial
+    /// behind.
+    fn file_trial<T>(&mut self, at: &ModelPath, trial: Trial, read: &Result<T, Halt>) {
+        if !matches!(read, Err(Halt::Defer { .. })) {
             self.trials.entry(at.clone()).or_default().push(trial);
         }
-        Ok(if held? { Tried::Held } else { Tried::Failed })
     }
 
     /// The outcome a trial of the solve at `at` supposes at each place its
@@ -1166,13 +1199,7 @@ impl Reference {
         constraints: u64,
     ) -> Result<bool, Halt> {
         for index in 0..constraints {
-            let read = match self.target(at, decl, &bare(&constraint(index)))? {
-                Target::Settled(outcome) => outcome,
-                Target::Path(path) => {
-                    trial.demand.push(path.clone());
-                    self.read_in(at, trial, &path)?.expected.outcome.clone()
-                }
-            };
+            let (_, read) = self.read_constraint(at, decl, trial, index)?;
             let held = match typed_int(read) {
                 Typed::Value(value) => value >= 0,
                 Typed::Absent => true,
@@ -1183,6 +1210,82 @@ impl Reference {
             }
         }
         Ok(true)
+    }
+
+    /// What the constraint `index` of the view-opener at `at` reads in
+    /// `trial`, resolved here: the place it names, if any, and its outcome.
+    fn read_constraint(
+        &mut self,
+        at: &ModelPath,
+        decl: &Rc<Decl>,
+        trial: &mut Trial,
+        index: u64,
+    ) -> Result<(Option<ModelPath>, Expect), Halt> {
+        Ok(match self.target(at, decl, &bare(&constraint(index)))? {
+            Target::Settled(outcome) => (None, outcome),
+            Target::Path(path) => {
+                trial.demand.push(path.clone());
+                let outcome = self.read_in(at, trial, &path)?.expected.outcome.clone();
+                (Some(path), outcome)
+            }
+        })
+    }
+
+    /// The problem at "problem": absent or a failure is its answer. Then,
+    /// for each candidate in order, every constraint read in a trial opened
+    /// as a solve's opens, each with whether it depended on the trial's own
+    /// substitution: its log of those reads is its answer. A run a trial's
+    /// deferral stops leaves no trial behind, as a solve's does.
+    fn probe(&mut self, at: &ModelPath, decl: &Rc<Decl>) -> Result<Expect, Halt> {
+        let problem = match typed_problem(self.read_binding(at, decl, "problem")?) {
+            Typed::Value(problem) => problem,
+            Typed::Absent => return Ok(Expect::Absent),
+            Typed::Failure(failure) => return Ok(Expect::Failure(failure)),
+        };
+        let tried_before = self.trials(at).len();
+        let mut log = Vec::new();
+        for candidate in &problem.candidates {
+            let logged = self.log_candidate(at, decl, candidate, problem.constraints);
+            match self.unless_deferred(at, tried_before, logged)? {
+                Ok(trial) => log.push(trial),
+                Err(failure) => return Ok(Expect::Failure(failure)),
+            }
+        }
+        Ok(Expect::Value(Out::Log(Log(log))))
+    }
+
+    /// What the probe at `at` logs for `candidate`: each of its
+    /// `constraints` read in the candidate's trial, flagged by whether the
+    /// place read depended on the trial's own substitution, a settled read
+    /// never; nothing, with no constraint, as no read opens the trial; or
+    /// the failure of a substitution naming no place of its own.
+    fn log_candidate(
+        &mut self,
+        at: &ModelPath,
+        decl: &Rc<Decl>,
+        candidate: &[Part],
+        constraints: u64,
+    ) -> Result<Result<Vec<Saw>, Failure>, Halt> {
+        if constraints == 0 {
+            return Ok(Ok(Vec::new()));
+        }
+        let mut trial = match self.open_trial(at, decl, candidate)? {
+            Ok(trial) => trial,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        let reads: Result<Vec<_>, Halt> = (0..constraints)
+            .map(|index| self.read_constraint(at, decl, &mut trial, index))
+            .collect();
+        let logged = reads.map(|reads| {
+            let own = depended(&trial.reference, &trial.own_seeds());
+            let saw = |(place, outcome): (Option<ModelPath>, Expect)| Saw {
+                depended: place.is_some_and(|place| own.contains(&place)),
+                sight: sight(outcome),
+            };
+            reads.into_iter().map(saw).collect()
+        });
+        self.file_trial(at, trial, &logged);
+        logged.map(Ok)
     }
 
     /// The answer at `path` in `trial`, which the solve at `at` opened. A
@@ -1305,6 +1408,22 @@ impl Trace for Reference {
     fn declaring_run(&self, path: &ModelPath) -> Option<(&ModelPath, usize)> {
         let (call, reached) = self.declaring_runs.get(path)?;
         Some((call, *reached))
+    }
+}
+
+/// What a probe's read of `outcome` as an i64 gives: where the value read
+/// is another probe's log, that log.
+fn sight(outcome: Expect) -> Sight {
+    match typed_int(outcome.clone()) {
+        Typed::Value(value) => Sight::Int(value),
+        Typed::Absent => Sight::Absent,
+        Typed::Failure(Failure::WrongType { found, .. }) if found == type_name::<Log>() => {
+            match typed_log(outcome) {
+                Typed::Value(log) => Sight::Log(log),
+                _ => unreachable!("a value of the log's type reads as a log"),
+            }
+        }
+        Typed::Failure(failure) => Sight::Failed(failure),
     }
 }
 

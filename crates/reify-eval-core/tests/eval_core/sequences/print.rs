@@ -7,7 +7,7 @@ use reify_eval_core::{Limit, Link, Space, Step, StepKey};
 use super::case::{Case, HostEvent, Then};
 use super::design::{
     Bind, Decl, Key, ModelPath, PartType, Site, ToyKind, Val, call, cell, collection, constraint,
-    guard, measure, picker, scope, shape, solve, solved_flag, solved_int, unknown,
+    guard, measure, picker, probe, scope, shape, solve, solved_flag, solved_int, unknown,
 };
 use crate::toy;
 
@@ -237,18 +237,27 @@ fn decl_text(decl: &Decl) -> String {
     format!("decl({}, [{}])", kind_text(decl.kind), list(bindings))
 }
 
-/// A declaration of a solve or a solved part as the constructor that
-/// makes it, where one does.
+/// A declaration of a solve, a probe or a solved part as the constructor
+/// that makes it, where one does.
 fn solve_text(decl: &Decl) -> Option<String> {
     let bound = |name: &str| decl.bindings.get(name).cloned();
     if let Some(problem) = bound("problem") {
         let unknowns: Vec<_> = (0..).map_while(|at| bound(&unknown(at))).collect();
         let constraints: Vec<_> = (0..).map_while(|at| bound(&constraint(at))).collect();
-        let made = solve(problem.clone(), unknowns.clone(), constraints.clone());
+        let (made, name) = match decl.kind {
+            ToyKind::Probe => (
+                probe(problem.clone(), unknowns.clone(), constraints.clone()),
+                "probe",
+            ),
+            _ => (
+                solve(problem.clone(), unknowns.clone(), constraints.clone()),
+                "solve",
+            ),
+        };
         return (*decl == made).then(|| {
             let (unknowns, constraints) = (unknowns.iter(), constraints.iter());
             format!(
-                "solve({}, [{}], [{}])",
+                "{name}({}, [{}], [{}])",
                 bind_text(&problem),
                 list(unknowns.map(bind_text)),
                 list(constraints.map(bind_text))

@@ -351,6 +351,7 @@ impl Generator {
             ToyKind::Shape | ToyKind::Measure => unreachable!("a root is never on the kernel"),
             ToyKind::Call => unreachable!("no call is drawn here"),
             ToyKind::Solve | ToyKind::Solved(_) => unreachable!("no solve is drawn here"),
+            ToyKind::Probe => unreachable!("no probe is drawn here"),
         }
     }
 
@@ -390,6 +391,7 @@ impl Generator {
             ToyKind::Call => self.member_call(&at, level, earlier, needed),
             ToyKind::Shape | ToyKind::Measure => unreachable!("the kernel takes a cell's place"),
             ToyKind::Solve | ToyKind::Solved(_) => unreachable!("no solve is drawn here"),
+            ToyKind::Probe => unreachable!("no probe is drawn here"),
         }
     }
 
@@ -1302,6 +1304,7 @@ mod tests {
             ToyKind::Shape | ToyKind::Measure => features.kernel,
             ToyKind::Call => features.call,
             ToyKind::Solve | ToyKind::Solved(_) => features.solve,
+            ToyKind::Probe => false,
         }
     }
 
