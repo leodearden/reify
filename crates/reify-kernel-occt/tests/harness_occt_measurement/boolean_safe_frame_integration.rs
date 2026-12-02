@@ -6,13 +6,16 @@
 //! a clip returned 0 volume and a bore removed nothing. Every expected value here is
 //! analytic: a 3mm disk swept through a 40mm box encloses `pi * r^2 * depth`, with the
 //! depth measured along the box's z-extent whatever the sweep's slant (Cavalieri).
+//!
+//! Operands whose semi-infinite edges run both ways along one axis have no such
+//! correction, so every boolean entry point refuses them rather than compute one.
 
 #![cfg(has_occt)]
 
 use std::f64::consts::PI;
 
 use crate::common::{self, BBox};
-use reify_ir::{GeometryHandleId, GeometryOp, GeometryQuery, HistoryRecord, Value};
+use reify_ir::{GeometryError, GeometryHandleId, GeometryOp, GeometryQuery, HistoryRecord, Value};
 use reify_kernel_occt::OcctKernel;
 
 const RADIUS_M: f64 = 3.0e-3;
@@ -316,4 +319,56 @@ fn framed_boolean_history_is_indexed_in_world_coordinates() {
         AXIS_ALIGNED_REL_TOL,
         "volume the history-tracked cut removes from the box",
     );
+}
+
+fn assert_refused_as_opposed<T: std::fmt::Debug>(
+    entry_point: &str,
+    outcome: Result<T, GeometryError>,
+) {
+    match outcome {
+        Err(GeometryError::OperationFailed(msg)) => {
+            for needle in ["semi-infinite", "(0, 0, 1)", "(0, 0, -1)"] {
+                assert!(
+                    msg.contains(needle),
+                    "{entry_point}: refusal must mention {needle:?}, got: {msg}"
+                );
+            }
+        }
+        other => panic!(
+            "{entry_point} must refuse opposed semi-infinite operands with \
+             OperationFailed, got {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn opposed_semi_infinite_operands_are_refused_at_every_boolean_entry_point() {
+    let mut kernel = OcctKernel::new();
+    let profile = disk(&mut kernel);
+    let up = prism(&mut kernel, profile, [0.0, 0.0, 1.0]);
+    let down = prism(&mut kernel, profile, [0.0, 0.0, -1.0]);
+
+    let union = kernel.execute(&GeometryOp::Union {
+        left: up,
+        right: down,
+    });
+    assert_refused_as_opposed("execute(Union)", union);
+    let difference = kernel.execute(&GeometryOp::Difference {
+        left: up,
+        right: down,
+    });
+    assert_refused_as_opposed("execute(Difference)", difference);
+    let intersection = kernel.execute(&GeometryOp::Intersection {
+        left: up,
+        right: down,
+    });
+    assert_refused_as_opposed("execute(Intersection)", intersection);
+    let fused = kernel.boolean_fuse_with_history(up, down);
+    assert_refused_as_opposed("boolean_fuse_with_history", fused);
+    let cut = kernel.boolean_cut_with_history(up, down);
+    assert_refused_as_opposed("boolean_cut_with_history", cut);
+    let common = kernel.boolean_common_with_history(up, down);
+    assert_refused_as_opposed("boolean_common_with_history", common);
+    let fused_all = kernel.fuse_all(&[up, down]);
+    assert_refused_as_opposed("fuse_all", fused_all);
 }

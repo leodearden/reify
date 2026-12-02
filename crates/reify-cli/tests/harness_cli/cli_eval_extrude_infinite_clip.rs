@@ -1,6 +1,7 @@
 //! `reify eval` of booleans between a box and a semi-infinite prism pointing down
 //! (#9654). Volumes are compared within a relative tolerance against their analytic
-//! values: a 3mm disk crossing 20mm of box encloses 180*pi mm^3.
+//! values: a 3mm disk crossing 20mm of box encloses 180*pi mm^3. A boolean of two
+//! prisms pointing opposite ways is refused with an error instead.
 
 use crate::common;
 
@@ -48,4 +49,38 @@ fn eval_prints_the_downward_clip_volumes() {
              stdout: {stdout}\nstderr: {stderr}"
         );
     }
+}
+
+#[test]
+fn eval_refuses_opposed_semi_infinite_operands_instead_of_printing_a_volume() {
+    let path = common::fixture_path("extrude_infinite_opposed_rays.ri");
+    let (status, stdout, stderr) = common::run_subcommand("eval", &path);
+    let context = format!("stdout: {stdout}\nstderr: {stderr}");
+
+    assert!(
+        !status.success(),
+        "a refused boolean must fail the eval\n{context}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "OpposedRays.v = undef"),
+        "stdout must carry the exact line `OpposedRays.v = undef`\n{context}"
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.starts_with("OpposedRays.v = 0")),
+        "the refused boolean must not print a volume\n{context}"
+    );
+    assert!(
+        error_lines(&stderr)
+            .iter()
+            .any(|line| line.contains("semi-infinite")),
+        "stderr must carry an `error:` line naming the semi-infinite operands\n{context}"
+    );
+    assert!(
+        stderr.lines().any(|line| line.starts_with("note:")
+            && line.contains("OpposedRays.v")
+            && line.contains("OpContractViolation")),
+        "stderr must carry a `note:` line for OpposedRays.v naming OpContractViolation\n{context}"
+    );
 }

@@ -1,0 +1,11 @@
+// extrude_infinite_opposed_rays.ri — CLI eval fixture for #9654: a boolean of two
+// semi-infinite prisms pointing opposite ways along one axis is refused with a
+// geometry error, never evaluated to a silent volume.
+
+module extrude_infinite_opposed_rays
+
+structure def OpposedRays {
+    let c = circle(3mm)
+    let g = intersection(extrude_infinite(c, dir(0, 0, 1)), extrude_infinite(c, dir(0, 0, -1)))
+    let v = volume(g)
+}
