@@ -1361,6 +1361,145 @@ mod tests {
     }
 }
 
+/// `check`'s ordering and fingerprints, read from the findings' fields.
+mod field_reads {
+    use super::*;
+    use reify_audit::GitCommit;
+    use std::collections::BTreeSet;
+
+    /// Runs `check` over `files` (all tracked) with the task DB seeded from
+    /// `rows`, plus any extra tracked paths and git answers `configure` adds.
+    fn check_tree(
+        files: &[(&str, &str)],
+        rows: &[(&str, i64, &str, &str)],
+        configure: impl FnOnce(&mut MockGitOps),
+    ) -> Vec<Finding> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for (path, content) in files {
+            write_file(root, path, content);
+        }
+        crate::common::schema::seed_tasks_db_at_with_metadata(
+            &root.join(".taskmaster/tasks/tasks.db"),
+            rows,
+        );
+        let mut git = MockGitOps::new();
+        git.set_ls_files(files.iter().map(|(path, _)| path.to_string()).collect());
+        configure(&mut git);
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let jc = MockJCodemunchOps::new();
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
+        reify_audit::ptodo::check(&ctx)
+    }
+
+    /// One tree whose sweep yields every PTODO kind.
+    fn every_kind_findings() -> Vec<Finding> {
+        check_tree(
+            &[
+                ("untracked.rs", "// TODO: wire   this\n"),
+                ("malformed.rs", "// TODO(task δ): migrate\n"),
+                ("phantom.rs", "// tracked as a follow-up task\n"),
+                ("bare_ignore.rs", "#[ignore]\nfn f() {}\n"),
+                ("orphaned.rs", "// TODO(#4444): x\n"),
+                ("parked.rs", "// TODO(#42): perf, see anchor\n"),
+                ("unknown.rs", "// TODO(#9999): placeholder\n"),
+                ("g_allow_orphaned.rs", "// G-allow: task #1234 const-slice registry\n"),
+                ("g_allow_unknown.rs", "// G-allow: task #9998 unknown owner\n"),
+                ("crates/new/old.rs", "fn moved() {}\n"),
+            ],
+            &[
+                ("master", 4444, "done", "{}"),
+                ("master", 42, "deferred", r#"{"do_not_complete":true}"#),
+                ("master", 1234, "done", "{}"),
+                ("master", 50, "pending", r#"{"files":["crates/deleted.rs"]}"#),
+                ("master", 51, "pending", r#"{"files":["crates/old.rs"]}"#),
+            ],
+            |git| {
+                git.set_last_commit_for_path(
+                    "crates/deleted.rs",
+                    GitCommit { sha: "beef01".to_string(), subject: "rm crates/deleted.rs".to_string() },
+                );
+                git.set_last_commit_for_path(
+                    "crates/old.rs",
+                    GitCommit { sha: "abc123".to_string(), subject: "absorb old.rs".to_string() },
+                );
+                git.set_rename_target_for_path("crates/old.rs", "abc123", "crates/new/old.rs");
+            },
+        )
+    }
+
+    /// What the summary-parsing `ptodo::fingerprint` returned for
+    /// [`every_kind_findings`], recorded before task 8808 deleted it.
+    const RECORDED_FINGERPRINTS: [&str; 11] = [
+        "bare_ignore.rs :: bare-ignore :: #[ignore]",
+        "g_allow_orphaned.rs :: g-allow-orphaned :: #1234 status=done: // G-allow: task #1234 const-slice registry",
+        "g_allow_unknown.rs :: g-allow-unknown-id :: #9998: // G-allow: task #9998 unknown owner",
+        "malformed.rs :: malformed-cite :: // TODO(task δ): migrate",
+        "orphaned.rs :: orphaned :: #4444 status=done: // TODO(#4444): x",
+        "parked.rs :: parked-on-anchor :: #42 status=deferred (do_not_complete): // TODO(#42): perf, see anchor",
+        "phantom.rs :: phantom-tracking :: // tracked as a follow-up task",
+        "unknown.rs :: unknown-id :: #9999: // TODO(#9999): placeholder",
+        "untracked.rs :: untracked :: // TODO: wire this",
+        "50 :: task-cites-deleted-path :: task #50 cites deleted path 'crates/deleted.rs' (last touched beef01)",
+        "51 :: task-cites-renamed-path :: task #51 cites renamed path 'crates/old.rs' (renamed to 'crates/new/old.rs' in abc123)",
+    ];
+
+    #[test]
+    fn every_ptodo_kind_keeps_its_recorded_fingerprint() {
+        let findings = every_kind_findings();
+        for kind in PtodoKind::ALL {
+            assert!(
+                findings.iter().any(|f| f.kind() == Kind::PTodo(*kind)),
+                "the tree must yield a {kind:?} finding; got {findings:?}"
+            );
+        }
+
+        let fingerprints: BTreeSet<String> = findings.iter().map(Finding::fingerprint).collect();
+        let recorded: BTreeSet<String> =
+            RECORDED_FINGERPRINTS.iter().map(|fp| fp.to_string()).collect();
+        assert_eq!(fingerprints, recorded);
+    }
+
+    /// G-allow findings take their place in the path-keyed order by the line
+    /// they carry, among the structural findings of the same file.
+    #[test]
+    fn g_allow_findings_sort_by_their_line_among_the_structural_ones() {
+        let source = [
+            "fn a() {}",
+            "// TODO: early",
+            "fn b() {}",
+            "fn c() {}",
+            "fn d() {}",
+            "fn e() {}",
+            "fn f() {}",
+            "fn g() {}",
+            "// G-allow: task #1234 first owner",
+            "// G-allow: task #5678 second owner",
+            "// TODO: late",
+        ]
+        .join("\n");
+        let findings = check_tree(
+            &[("ordered.rs", &source)],
+            &[("master", 1234, "done", "{}"), ("master", 5678, "done", "{}")],
+            |_| {},
+        );
+
+        let order: Vec<(Kind, Option<usize>)> = findings.iter().map(|f| (f.kind(), f.line())).collect();
+        assert_eq!(
+            order,
+            [
+                (Kind::PTodo(PtodoKind::Untracked), Some(2)),
+                (Kind::PTodo(PtodoKind::GAllowOrphaned), Some(9)),
+                (Kind::PTodo(PtodoKind::GAllowOrphaned), Some(10)),
+                (Kind::PTodo(PtodoKind::Untracked), Some(11)),
+            ],
+        );
+        for f in findings.iter().filter(|f| f.kind() == Kind::PTodo(PtodoKind::GAllowOrphaned)) {
+            assert!(!f.detail().contains("line "), "detail carries no line: {:?}", f.detail());
+        }
+    }
+}
+
 }
 
 // -----------------------------------------------------------------------

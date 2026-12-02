@@ -898,6 +898,220 @@ mod tests {
         }
     }
 
+    /// `fingerprint()` is `"{subject_key} :: {token} :: {detail}"` with the
+    /// detail's whitespace folded, read from the fields. Each case keeps the
+    /// expected string the summary-parsing `ptodo::fingerprint` pinned.
+    mod fingerprint {
+        use crate::kind::{Kind, PtodoKind};
+        use crate::model::{Finding, Severity};
+
+        fn ptodo_at_line(kind: PtodoKind, path: &str, line: usize, detail: &str) -> Finding {
+            Finding::at_line(Kind::PTodo(kind), Severity::Medium, path, line, None, detail)
+        }
+
+        #[test]
+        fn a_structural_finding_drops_the_line_and_folds_whitespace() {
+            let finding =
+                ptodo_at_line(PtodoKind::Untracked, "crates/foo/bar.rs", 12, "   // TODO: wire   this");
+            assert_eq!(finding.fingerprint(), "crates/foo/bar.rs :: untracked :: // TODO: wire this");
+        }
+
+        #[test]
+        fn a_malformed_cite_folds_like_any_structural_finding() {
+            let finding = ptodo_at_line(
+                PtodoKind::MalformedCite,
+                "crates/reify-eval/src/dispatcher.rs",
+                5,
+                "// TODO(task-3445): some  text",
+            );
+            assert_eq!(
+                finding.fingerprint(),
+                "crates/reify-eval/src/dispatcher.rs :: malformed-cite :: // TODO(task-3445): some text",
+            );
+        }
+
+        #[test]
+        fn an_orphaned_cite_keeps_its_id_and_status() {
+            let finding = ptodo_at_line(
+                PtodoKind::Orphaned,
+                "crates/reify-eval/src/engine_purposes.rs",
+                7,
+                "#4551 status=done: // FIXME(#4551): x",
+            );
+            assert_eq!(
+                finding.fingerprint(),
+                "crates/reify-eval/src/engine_purposes.rs :: orphaned :: #4551 status=done: // FIXME(#4551): x",
+            );
+        }
+
+        #[test]
+        fn an_unknown_id_keeps_its_id() {
+            let finding = ptodo_at_line(
+                PtodoKind::UnknownId,
+                "crates/reify-solver/src/lib.rs",
+                99,
+                "#9999: // TODO(#9999): placeholder",
+            );
+            assert_eq!(
+                finding.fingerprint(),
+                "crates/reify-solver/src/lib.rs :: unknown-id :: #9999: // TODO(#9999): placeholder",
+            );
+        }
+
+        #[test]
+        fn a_phantom_tracking_claim_folds_whitespace() {
+            let finding = ptodo_at_line(
+                PtodoKind::PhantomTracking,
+                "crates/reify-core/src/primitives.rs",
+                59,
+                "// work   tracked separately",
+            );
+            assert_eq!(
+                finding.fingerprint(),
+                "crates/reify-core/src/primitives.rs :: phantom-tracking :: // work tracked separately",
+            );
+        }
+
+        #[test]
+        fn a_bare_ignore_is_its_attribute() {
+            let finding =
+                ptodo_at_line(PtodoKind::BareIgnore, "crates/reify-eval/tests/connect_eval.rs", 12, "#[ignore]");
+            assert_eq!(
+                finding.fingerprint(),
+                "crates/reify-eval/tests/connect_eval.rs :: bare-ignore :: #[ignore]",
+            );
+        }
+
+        #[test]
+        fn a_parked_anchor_keeps_its_status_and_flag() {
+            let finding = ptodo_at_line(
+                PtodoKind::ParkedOnAnchor,
+                "crates/foo/bar.rs",
+                7,
+                "#42 status=deferred (do_not_complete): // TODO(#42): perf",
+            );
+            assert_eq!(
+                finding.fingerprint(),
+                "crates/foo/bar.rs :: parked-on-anchor :: #42 status=deferred (do_not_complete): // TODO(#42): perf",
+            );
+        }
+
+        #[test]
+        fn an_inverse_lane_finding_is_keyed_by_its_task_id() {
+            let finding = Finding::for_task(
+                Kind::PTodo(PtodoKind::TaskCitesDeletedPath),
+                Severity::Medium,
+                "4592",
+                "task #4592   cites deleted path 'a.rs' (last touched abc)",
+            );
+            assert_eq!(
+                finding.fingerprint(),
+                "4592 :: task-cites-deleted-path :: task #4592 cites deleted path 'a.rs' (last touched abc)",
+            );
+        }
+
+        /// A bare kind's summary carries no token, but its fingerprint does:
+        /// the token is read from the kind, not parsed out of the summary.
+        #[test]
+        fn a_bare_kind_is_fingerprinted_with_its_token() {
+            let finding = Finding::for_task(
+                Kind::P5PhantomDone,
+                Severity::Medium,
+                "7",
+                "weird summary with no colon",
+            );
+            assert_eq!(finding.fingerprint(), "7 :: phantom-done :: weird summary with no colon");
+        }
+
+        #[test]
+        fn every_internal_whitespace_run_folds_to_one_space() {
+            let finding = ptodo_at_line(PtodoKind::Untracked, "a.rs", 1, "a\t\n  b   c");
+            assert_eq!(finding.fingerprint(), "a.rs :: untracked :: a b c");
+        }
+
+        #[test]
+        fn leading_and_trailing_whitespace_is_trimmed() {
+            for detail in ["   abc", "abc   ", "  abc  "] {
+                let finding = ptodo_at_line(PtodoKind::Untracked, "a.rs", 1, detail);
+                assert_eq!(finding.fingerprint(), "a.rs :: untracked :: abc", "detail {detail:?}");
+            }
+        }
+
+        #[test]
+        fn an_all_whitespace_detail_leaves_an_empty_text_field() {
+            for detail in ["    ", "\t\n ", ""] {
+                let finding = ptodo_at_line(PtodoKind::Untracked, "a.rs", 1, detail);
+                assert_eq!(finding.fingerprint(), "a.rs :: untracked :: ", "detail {detail:?}");
+            }
+        }
+    }
+
+    /// `sort_key()` orders findings by pattern, then subject, then line.
+    mod sort_key {
+        use crate::kind::{Kind, Pattern, PtodoKind, UnexaminedScope};
+        use crate::model::{Finding, Severity};
+
+        fn ptodo_at_line(kind: PtodoKind, path: &str, line: usize) -> Finding {
+            Finding::at_line(Kind::PTodo(kind), Severity::Medium, path, line, None, "x")
+        }
+
+        fn phantom_done(task_id: &str) -> Finding {
+            Finding::for_task(Kind::P5PhantomDone, Severity::High, task_id, "x")
+        }
+
+        #[test]
+        fn findings_sort_by_pattern_then_subject_then_line() {
+            let mut findings = vec![
+                ptodo_at_line(PtodoKind::Orphaned, "b.rs", 1),
+                ptodo_at_line(PtodoKind::Untracked, "a.rs", 10),
+                Finding::run_level(Kind::P1TaskUnexamined(UnexaminedScope::Run), Severity::Low, "x"),
+                ptodo_at_line(PtodoKind::GAllowOrphaned, "a.rs", 9),
+                phantom_done("10"),
+                Finding::for_task(Kind::P1TaskUnexamined(UnexaminedScope::Task), Severity::Low, "3", "x"),
+                phantom_done("9"),
+            ];
+            findings.sort_by_key(Finding::sort_key);
+
+            let order: Vec<(Pattern, &str, Option<usize>)> =
+                findings.iter().map(|f| (f.pattern(), f.subject_key(), f.line())).collect();
+            assert_eq!(
+                order,
+                [
+                    (Pattern::P5PhantomDone, "9", None),
+                    (Pattern::P5PhantomDone, "10", None),
+                    (Pattern::P1TaskUnexamined, "3", None),
+                    (Pattern::P1TaskUnexamined, "", None),
+                    (Pattern::PTodo, "a.rs", Some(9)),
+                    (Pattern::PTodo, "a.rs", Some(10)),
+                    (Pattern::PTodo, "b.rs", Some(1)),
+                ],
+            );
+        }
+
+        /// Several findings on one line of one file tie, so a stable sort
+        /// keeps them in the order the detector emitted them.
+        #[test]
+        fn findings_on_one_line_tie_whatever_their_kind_or_detail() {
+            let orphaned = Finding::at_line(
+                Kind::PTodo(PtodoKind::Orphaned),
+                Severity::High,
+                "a.rs",
+                4,
+                None,
+                "#9 status=done: x",
+            );
+            let unknown = Finding::at_line(
+                Kind::PTodo(PtodoKind::UnknownId),
+                Severity::Medium,
+                "a.rs",
+                4,
+                None,
+                "#10: x",
+            );
+            assert_eq!(orphaned.sort_key(), unknown.sort_key());
+        }
+    }
+
     /// The nine-field record `tests/common/task_json.rs` and
     /// `scripts/smoke-predone-hook.sh` write into a `--tasks-file` still
     /// parses: the hold facts default to "no edges, nothing set".
