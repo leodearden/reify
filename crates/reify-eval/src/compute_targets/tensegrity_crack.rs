@@ -1063,4 +1063,206 @@ mod tests {
             "unexpected entry-arity message: {err}"
         );
     }
+
+    // ── crack_tensegrity / crack_node_index ───────────────────────────────────
+
+    use reify_solver_elastic::MemberKind;
+    use reify_test_support::point3;
+    use reify_test_support::tensegrity_fixtures::tensegrity;
+
+    fn three_points() -> Vec<Value> {
+        vec![
+            point3(0.0, 0.0, 0.0),
+            point3(1.0, 0.0, 0.0),
+            point3(0.0, 2.0, 0.0),
+        ]
+    }
+
+    fn with_field(t: Value, key: &str, value: Option<Value>) -> Value {
+        let Value::StructureInstance(mut data) = t else {
+            panic!("fixture must be a StructureInstance, got {t:?}");
+        };
+        match value {
+            Some(v) => data.fields.insert(key.to_string(), v),
+            None => data.fields.remove(&key.to_string()),
+        }
+        Value::StructureInstance(data)
+    }
+
+    fn index_rows(rows: Vec<Vec<Value>>) -> Value {
+        Value::List(rows.into_iter().map(Value::List).collect())
+    }
+
+    fn ints(indices: &[i64]) -> Vec<Value> {
+        indices.iter().map(|&i| Value::Int(i)).collect()
+    }
+
+    /// Three nodes, one strut, one cable, one surface.
+    fn well_formed() -> Value {
+        tensegrity(three_points(), &[[0, 2]], &[[0, 1]], Some(&[[0, 1, 2]]))
+    }
+
+    fn form_find_error(t: &Value) -> String {
+        crack_tensegrity(t, "form_find", FF_CODE).expect_err("fixture should be refused")
+    }
+
+    #[test]
+    fn crack_tensegrity_splits_members_into_pairs_and_kernel_kinds() {
+        let t = tensegrity(three_points(), &[[0, 2]], &[[0, 1], [1, 2]], Some(&[[0, 1, 2]]));
+        assert_eq!(
+            crack_tensegrity(&t, "form_find", FF_CODE),
+            Ok(KernelTopology {
+                nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+                members: vec![(0, 2), (0, 1), (1, 2)],
+                kinds: vec![MemberKind::Strut, MemberKind::Cable, MemberKind::Cable],
+                surfaces: vec![(0, 1, 2)],
+            })
+        );
+    }
+
+    #[test]
+    fn crack_tensegrity_takes_kinds_from_the_declared_group() {
+        let cables_only = tensegrity(three_points(), &[], &[[0, 1], [1, 2]], None);
+        let topology = crack_tensegrity(&cables_only, "form_find", FF_CODE).expect("decodes");
+        assert_eq!(topology.kinds, vec![MemberKind::Cable, MemberKind::Cable]);
+        assert!(topology.surfaces.is_empty());
+    }
+
+    #[test]
+    fn crack_tensegrity_words_a_non_tensegrity_per_consumer() {
+        for (consumer, code) in [
+            ("form_find", FF_CODE),
+            ("tensegrity_load", TL_CODE),
+            ("membrane_load", ML_CODE),
+        ] {
+            assert_eq!(
+                crack_tensegrity(&Value::Real(1.0), consumer, code),
+                Err(format!("{code}: {consumer} expected a Tensegrity structure, got Real(1.0)"))
+            );
+        }
+    }
+
+    #[test]
+    fn crack_tensegrity_locates_node_faults() {
+        let flat = Value::Point(vec![Value::length(0.0), Value::length(0.0)]);
+        let string_coordinate = Value::Point(vec![
+            Value::length(0.0),
+            Value::length(0.0),
+            Value::String("x".to_string()),
+        ]);
+        assert_eq!(
+            form_find_error(&with_field(well_formed(), "nodes", None)),
+            "E_FormFindInfeasible: Tensegrity.nodes must be a list of points, got None"
+        );
+        assert_eq!(
+            form_find_error(&with_field(well_formed(), "nodes", Some(Value::Int(5)))),
+            "E_FormFindInfeasible: Tensegrity.nodes must be a list of points, got Some(Int(5))"
+        );
+        assert_eq!(
+            form_find_error(&tensegrity(
+                vec![point3(0.0, 0.0, 0.0), flat.clone()],
+                &[[0, 1]],
+                &[],
+                None
+            )),
+            format!("E_FormFindInfeasible: Tensegrity.nodes[1] must be a 3-component point, got {flat:?}")
+        );
+        assert_eq!(
+            form_find_error(&tensegrity(
+                vec![string_coordinate, point3(1.0, 0.0, 0.0)],
+                &[[0, 1]],
+                &[],
+                None
+            )),
+            "E_FormFindInfeasible: Tensegrity.nodes[0] has a non-numeric coordinate"
+        );
+    }
+
+    #[test]
+    fn crack_tensegrity_locates_member_faults() {
+        assert_eq!(
+            form_find_error(&with_field(well_formed(), "cables", None)),
+            "E_FormFindInfeasible: Tensegrity.cables must be a list of index pairs, got None"
+        );
+        assert_eq!(
+            form_find_error(&with_field(
+                well_formed(),
+                "struts",
+                Some(index_rows(vec![ints(&[0, 1, 2])]))
+            )),
+            "E_FormFindInfeasible: Tensegrity.struts[0] must be a 2-element index list"
+        );
+        assert_eq!(
+            form_find_error(&with_field(
+                well_formed(),
+                "cables",
+                Some(index_rows(vec![vec![Value::Real(0.0), Value::Int(1)]]))
+            )),
+            "E_FormFindInfeasible: Tensegrity.cables[0] must be two integer indices"
+        );
+        assert_eq!(
+            form_find_error(&tensegrity(three_points(), &[[-1, 0]], &[], None)),
+            "E_FormFindInfeasible: Tensegrity.struts[0] start index -1 is out of range 0..3"
+        );
+        assert_eq!(
+            form_find_error(&tensegrity(three_points(), &[], &[[0, 1], [0, 3]], None)),
+            "E_FormFindInfeasible: Tensegrity.cables[1] end index 3 is out of range 0..3"
+        );
+    }
+
+    #[test]
+    fn crack_tensegrity_locates_surface_faults() {
+        let with_surfaces = |value: Value| with_field(well_formed(), "surfaces", Some(value));
+        assert_eq!(
+            form_find_error(&with_surfaces(Value::Int(5))),
+            "E_FormFindInfeasible: Tensegrity.surfaces must be a list of index triples, got Some(Int(5))"
+        );
+        assert_eq!(
+            form_find_error(&with_surfaces(index_rows(vec![ints(&[0, 1])]))),
+            "E_FormFindInfeasible: Tensegrity.surfaces[0] must be a 3-element index list"
+        );
+        assert_eq!(
+            form_find_error(&with_surfaces(index_rows(vec![vec![
+                Value::Int(0),
+                Value::Real(1.0),
+                Value::Int(2),
+            ]]))),
+            "E_FormFindInfeasible: Tensegrity.surfaces[0] must be three integer indices"
+        );
+        assert_eq!(
+            form_find_error(&with_surfaces(index_rows(vec![ints(&[0, 1, 3])]))),
+            "E_FormFindInfeasible: Tensegrity.surfaces[0].2 index 3 is out of range 0..3"
+        );
+    }
+
+    /// The deliberate delta: tensegrity_load used to skip `surfaces`; the one
+    /// decoder reads every field for every consumer.
+    #[test]
+    fn crack_tensegrity_rejects_malformed_surfaces_for_tensegrity_load_too() {
+        let t = with_field(
+            tensegrity(three_points(), &[[0, 2]], &[[0, 1]], None),
+            "surfaces",
+            Some(index_rows(vec![ints(&[0, 1])])),
+        );
+        assert_eq!(
+            crack_tensegrity(&t, "tensegrity_load", TL_CODE),
+            Err(
+                "E_TensegrityLoadInfeasible: Tensegrity.surfaces[0] must be a 3-element index list"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn crack_node_index_admits_in_range_and_locates_out_of_range() {
+        assert_eq!(crack_node_index(2, 3, "supports[0]", TL_CODE), Ok(2));
+        assert_eq!(
+            crack_node_index(9, 3, "supports[0]", TL_CODE),
+            Err("E_TensegrityLoadInfeasible: supports[0] index 9 is out of range 0..3".to_string())
+        );
+        assert_eq!(
+            crack_node_index(-1, 3, "anchors[1]", FF_CODE),
+            Err("E_FormFindInfeasible: anchors[1] index -1 is out of range 0..3".to_string())
+        );
+    }
 }

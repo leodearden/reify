@@ -79,6 +79,7 @@ MODAL_OPTIONS_PARAMS = ("n_modes", "boundary_conditions", "damping", "shift_freq
                         "max_iters", "reference_direction", "element_order")
 BUCKLING_OPTIONS_PARAMS = ("n_modes", "mode", "sigma", "tol", "max_iters", "auto_dense",
                            "element_order")
+TENSEGRITY_PARAMS = ("struts", "cables", "surfaces")
 # One decoded-param-read row per (structure, param): (slug, params, lowered_by).
 DECODED_PARAM_STRUCTURES = (
     ("elastic-material", ELASTIC_MATERIAL_PARAMS, "α #8674"),
@@ -90,6 +91,7 @@ DECODED_PARAM_STRUCTURES = (
     ("elastic-options", ELASTIC_OPTIONS_PARAMS, "β #8679"),
     ("modal-options", MODAL_OPTIONS_PARAMS, "β #8679"),
     ("buckling-options", BUCKLING_OPTIONS_PARAMS, "β #8679"),
+    ("tensegrity", TENSEGRITY_PARAMS, "φ #9295"),
 )
 GEOMETRY_OPS = "crates/reify-eval/src/geometry_ops.rs"
 PARAM_LABEL_ALLOWLIST = {
@@ -185,8 +187,9 @@ DECODED_PARAMS = tuple((decoded_param_row_id(slug, param), param, lowered_by)
 
 
 def decoded_param_read_row(production, row_id, param, lowered_by):
-    """C1 inv 1: a declared param is read only by its decoder in stdlib_inputs.
-    `production` is reify-eval's production files outside stdlib_inputs."""
+    """C1 inv 1: a declared param is read only by its decoder, in stdlib_inputs or,
+    for Tensegrity, reify-stdlib's tensegrity_topology. `production` is
+    reify-eval's production files outside stdlib_inputs."""
     baseline, lowered_by = DECODED_PARAM_RESIDUALS.get(row_id, (0, lowered_by))
     return rcr.Row(row_id=row_id,
                    construct=param_literal(param),
