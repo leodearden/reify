@@ -542,3 +542,36 @@ fn registry_result_type_forwards_a_field_argument_to_the_resolver_unmodified() {
          the compiler's registry seam"
     );
 }
+
+// ── `RepresentationWithin` is a Bool constraint verb (#7035, τ8) ────────────
+
+/// `RepresentationWithin(subject, bound)` is typed `Bool` through its registry
+/// row, so a constraint written with it is a `Bool` and draws no
+/// non-Bool-constraint warning. Before the row, the first-arg fallback typed
+/// the call as its subject's structure.
+#[test]
+fn representation_within_is_typed_bool_through_the_registry() {
+    assert_eq!(
+        registry_result_type(
+            "RepresentationWithin",
+            &[Type::StructureRef("S".to_string()), Type::length()],
+        ),
+        Some(Type::Bool),
+        "RepresentationWithin(S, Length) types Bool through the registry seam"
+    );
+
+    let module = compile_with_stdlib_helper(
+        "structure S { param r : Length = 1mm }\n\
+         structure C {\n    param subject : S\n    constraint RepresentationWithin(subject, 1mm)\n}\n",
+    );
+    let non_bool: Vec<_> = module
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("constraint expression has type"))
+        .collect();
+    assert!(
+        non_bool.is_empty(),
+        "a RepresentationWithin constraint draws no non-Bool-constraint \
+         diagnostic: {non_bool:#?}"
+    );
+}

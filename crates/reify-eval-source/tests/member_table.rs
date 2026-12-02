@@ -1273,3 +1273,26 @@ fn a_constraint_whose_expression_does_not_compile_has_no_unit_and_no_second_erro
     assert_eq!(constraint.len(), 1, "`B` writes one constraint");
     assert_eq!(constraint[0].unit, None, "the constraint has no unit");
 }
+
+/// A valid `RepresentationWithin` constraint is a `Bool`: the compiler types
+/// the call through its registry row, not as its subject's structure, so the
+/// constraint keeps its unit and reports nothing.
+#[test]
+fn a_representation_within_constraint_is_a_bool_and_keeps_its_unit() {
+    let output = accepted(
+        "structure def S { param r : Length = 1mm }\n\
+         structure def C { param subject : S  constraint RepresentationWithin(subject, 1mm) }\n",
+    );
+    assert!(
+        error_codes(&output).is_empty(),
+        "a RepresentationWithin constraint reports nothing: {:#?}",
+        output.diagnostics
+    );
+    let c = table(&output, "C");
+    let constraint = constraints(c);
+    assert_eq!(constraint.len(), 1, "`C` writes one constraint");
+    assert!(
+        constraint[0].unit.is_some(),
+        "the RepresentationWithin constraint keeps its unit"
+    );
+}
