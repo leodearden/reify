@@ -151,6 +151,91 @@ pub fn limits_on_a_call_and_its_child_under_a_trial() -> Family {
     }
 }
 
+/// A solve over a call's child, instantiated at two depths: at root/a,
+/// and one scope down at root/deep/a. The child is one step below its
+/// solve, so under a depth setting of 3 it answers at root/a and is too
+/// deep at root/deep/a: a result stored at the one place applies at the
+/// other only where every node its trials reached is within the setting
+/// there too (contract 6, 7.6). The depth setting and the unrelated
+/// input vary.
+pub fn a_solve_over_a_call_s_child_at_two_depths() -> Family {
+    let instance = || toy::scope("instance.members");
+    let depth = |bound: u64| Some(toy::input_of(bound));
+    let below = |place: &[&str], member: &str| toy::below("root", &[place, &[member]].concat());
+    let (shallow, deep): (&[&str], &[&str]) = (&["a"], &["deep", "a"]);
+    Family {
+        name: "a solve over a call's child at two depths",
+        fixed: vec![
+            toy::root("root", toy::scope("root.members")),
+            toy::named(
+                "root.members",
+                toy::members([("a", instance()), ("deep", toy::scope("deep.members"))]),
+            ),
+            toy::named("deep.members", toy::members([("a", instance())])),
+            toy::named("instance.members", members_over_a_call_s_child(false)),
+            (InputKey::named("problem"), ints(1..=4, 1)),
+            (InputKey::named("calls"), calls(1, 0).expect("a value")),
+        ],
+        varied: vec![
+            Varied {
+                key: InputKey::limit(Limit::Depth),
+                values: vec![("unset", None), ("3", depth(3)), ("4", depth(4))],
+            },
+            unrelated(),
+        ],
+        asked: vec![below(shallow, "solve"), below(deep, "solve")],
+        never_asked: vec![below(shallow, "k"), below(deep, "k"), below(deep, "c0")],
+        places: vec![toy::below("root", shallow), toy::below("root", deep)],
+    }
+}
+
+/// A solve over k whose constraint c0 reads the child of a call that
+/// never reads k: the call's run does not depend on a trial, and the
+/// child it declares does, reading k through the call's binding "x". The
+/// child is 1 + offset + k and c0 = child - 3. Nothing a member can pin
+/// holds the child's declaration, so the solve is filed nowhere (contract
+/// 6); were it filed, an edit to the sites would not make it miss. The
+/// sites' offset, the candidates of k and the unrelated input vary.
+pub fn a_constraint_over_a_child_an_independent_call_declared() -> Family {
+    let child = Binding::Declarer(vec![Step::named("call"), child_at(1)]);
+    let call = toy::call([toy::constant(1)], toy::input("calls")).bind("x", toy::sibling(&["k"]));
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("solve", solve_over("k", &["c0"])),
+            ("k", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("call", call),
+            ("c0", toy::cell_over([toy::constant(-3), child])),
+        ]),
+    );
+    let reading_x = Declaration::new(toy::Cell::ID).bind("1", Binding::Passed(Ref::binding("x")));
+    let sites = |offset| {
+        let site = toy::site(&[1], false, offset, reading_x.clone());
+        Some(toy::input_of(toy::Calls(vec![site])))
+    };
+    Family {
+        name: "a constraint over a child an independent call declared",
+        fixed: vec![members, root],
+        varied: vec![
+            varied(
+                "calls",
+                vec![("child = 1 + k", sites(0)), ("child = k - 4", sites(-5))],
+            ),
+            varied(
+                "problem",
+                vec![
+                    ("k in 1..=4", Some(ints(1..=4, 1))),
+                    ("k in 3..=4", Some(ints(3..=4, 1))),
+                ],
+            ),
+            unrelated(),
+        ],
+        asked: vec![toy::member("solve"), toy::member("call")],
+        never_asked: vec![toy::member("k"), toy::member("c0")],
+        places: Vec::new(),
+    }
+}
+
 /// The members of an instance: a solve over u with u >= 0 and
 /// u + other >= 10, other being the instance's own binding.
 fn instance_members() -> Input {
