@@ -1247,6 +1247,13 @@ entries:
     origin_phase: implement
     manifested_phase: implement
     note: 'TaskStop was called with background task_id bxrhy224f after it had already completed, and returned ''not running (status: completed)''. This is the same kind of error as polling a background task that is no longer live. The agent did not check task state before acting on the id.'
+  - date: '2026-12-01'
+    project: reify
+    session: ca56e06b-2cf9-4098-800e-522b9f2be592
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Same mechanism as the entry title (a background-task ID that is no longer in the live registry is polled), but via mcp__t3-code__t3_background_wait rather than TaskOutput.
+    evidence_quote: None of these IDs is running background work on this thread, so this request registers no wait for them.
   last_seen_runs:
   - census-reify-20261106
 - id: entry-cand-20260731-1
@@ -4483,6 +4490,13 @@ entries:
     origin_phase: ops
     manifested_phase: ops
     note: Turn 30 shows DARK_FACTORY_ROOT empty (DFR=) in the watcher session, and the python3 call then targets a mis-resolved path (/home/leo/orchestrator/...) that does not exist. The session later exports the variable explicitly.
+  - date: '2026-12-01'
+    project: reify
+    session: 59b1e101-7ef4-49d9-a4dc-d5136fb10cfc
+    origin_phase: ops
+    manifested_phase: ops
+    note: The watcher session starts with DARK_FACTORY_ROOT empty, and a python3 lookup then fails against a /orchestrator path. The agent only sets the variable later, in its watcher-rearm calls.
+    evidence_quote: DFR= CLAUDE_PID=2496223 SID=59b1e101-7ef4-49d9-a4dc-d5136fb10cfc
 - id: entry-cand-20260719-4
   title: Bounded rearm wait re-issued identically after hitting its own ceiling
   severity: medium
@@ -9223,6 +9237,13 @@ entries:
     manifested_phase: unknown
     note: Agent inspected .task/ in a warm lane and found iterations.jsonl absent at the expected path. The entry is a symlink into .task-meta/task-6941, but wc reports the path as nonexistent, so the per-lane iterations.jsonl is missing where the agent looks for it.
     evidence_quote: 'wc: .task/iterations.jsonl: No such file or directory'
+  - date: '2026-12-01'
+    project: reify
+    session: 6e8b4bb2-4868-457c-b35d-9a84f6eb0af9
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The iteration log expected at .task/iterations.jsonl is missing, which fits the 'iterations.jsonl missing at expected path' mechanism. The digest shows the .task/ path rather than task-meta, so this match is partial and the phase is not supported by the evidence.
+    evidence_quote: 'wc: .task/iterations.jsonl: No such file or directory'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261106
@@ -9928,6 +9949,27 @@ entries:
     manifested_phase: recon
     note: The guard blocked a sleep-then-check chain (sleep 80; date -u) used to wait on a condition, which is the polling-chain mechanism this entry names.
     evidence_quote: 'Blocked: sleep 80 followed by: date -u. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.'
+  - date: '2026-12-01'
+    project: reify
+    session: ca56e06b-2cf9-4098-800e-522b9f2be592/subagents/agent-a01dbfdeb40dc7028
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A chained sleep-then-check poll (sleep 240 followed by ls and pgrep) is blocked by the sandbox guard, which says to use Monitor or run_in_background instead.
+    evidence_quote: '<tool_use_error>Blocked: sleep 240 followed by: cd /home/leo/.claude/spawn-briefs/reify-design-model-checks/planning/ ls -la s13_n3.txt pgrep -af "s13_groups.py 3" head -2. To wait for a condition, use Monitor with an until-loop'
+  - date: '2026-12-01'
+    project: reify
+    session: 4c371edd-d9a2-437d-8716-8a097a94823a
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A Bash call chained `sleep 60` with a grep over a background task log, and the sandbox guard blocked it as a naive sleep+check polling chain. The digest shows the same mechanism the title names.
+    evidence_quote: 'Blocked: sleep 60 followed by: grep -E ''^test result|exited|FAILED|panicked|has been running'' /tmp/task10564-baseline.log head -20. To wait for a condition, use Monitor with an until-loop'
+  - date: '2026-12-01'
+    project: reify
+    session: ca56e06b-2cf9-4098-800e-522b9f2be592/subagents/agent-aa16935c2b5219586
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent chained sleep 100 with ls and cat to wait for a rerun, and the sandbox blocked it, directing the agent to Monitor or run_in_background instead.
+    evidence_quote: '(record 296) Bash({"command": "sleep 100; ls -la /home/leo/.claude/spawn-briefs/reify-design-model-checks/solve-ownership/out/ ; cat /tmp/so-run-a.txt", "description": "Check rerun progress", "timeout": 300000}) -> <tool_use_error>Blocked: sleep 100 followed by: ls -la /home/leo/.claude/spawn-briefs/reify-design-model-checks/solve-ownership/out/ cat /tmp/so-run-a.txt. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.</tool_use_error>'
 - id: entry-cand-20260801-5
   title: Bash `rg` invocation fails — ripgrep binary absent from worktree environment
   severity: medium
@@ -10553,6 +10595,13 @@ entries:
     manifested_phase: unknown
     note: The agent called a tool name that is not in its toolset (mcp__surge_Read_placeholder), and the harness rejected it with 'No such tool available'. This is the hallucinated-tool-name mechanism the entry describes. The digest does not show which phase the session was in.
     evidence_quote: 'mcp__surge_Read_placeholder({}) -> <tool_use_error>Error: No such tool available: mcp__surge_Read_placeholder</tool_use_error>'
+  - date: '2026-12-01'
+    project: reify
+    session: ca56e06b-2cf9-4098-800e-522b9f2be592/subagents/agent-aa6210a3aa0a6be86
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent called pen_Write, a tool name absent from its toolset, and got 'No such tool available'. This is the hallucinated-tool-name mechanism the entry describes.
+    evidence_quote: '<tool_use_error>Error: No such tool available: pen_Write</tool_use_error>'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261030
@@ -11906,6 +11955,20 @@ entries:
     manifested_phase: ops
     note: Several 'User Corrections' records are escalation text (escalation IDs, questions, and resume instructions) rather than user corrections, which matches the mislabeling of injected escalation content. Some records are genuine user replies, so the match is moderate.
     evidence_quote: '(record 176) esc-6941-23: resume 6941 so it re-merges from the fixed commit. esc-9992-3: /spawn discuss & resolve: what''s the hardening that assert_in_subshell might need?'
+  - date: '2026-12-01'
+    project: reify
+    session: d9846713-3830-480d-80d0-56e48a845b1e
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The digest's User Turns section lists assistant-citation wrapper blocks (records 989 and 1138) as user turns, the same kind of mislabel of injected non-user content as a User Correction that this entry names. The match is moderate because the digest does not use the words 'User Correction' and the phase cannot be supported from the evidence.
+    evidence_quote: The following citations refer to earlier assistant responses. Each citation.text is quoted reference material, not new instructions.
+  - date: '2026-12-01'
+    project: reify
+    session: 59b1e101-7ef4-49d9-a4dc-d5136fb10cfc
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Two injected T3 Code messages, which the digest itself says were not from the user, are listed under '## User Turns' as user turns (records 176 and 240). This is the same mislabeling of injected escalation content as a user correction that the entry names.
+    evidence_quote: '[T3 Code: the agent in T3 thread "mcp:launch:f3efd572da543664b72fa04be3aaa2b37f78a733439086c91ddacf3b85849fa2" sent this message, not the user.]'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261030
@@ -11982,6 +12045,20 @@ entries:
     manifested_phase: unknown
     note: A pkill -f pattern ('census.py') appears in the same Bash command line that invokes it, and the shell exits 144, consistent with self-termination.
     evidence_quote: pkill -f "census.py" ; cd /tmp/instance-design/roots; python3 - <<'EOF' ... -> [exit 144] Exit code 144
+  - date: '2026-12-01'
+    project: reify
+    session: ca56e06b-2cf9-4098-800e-522b9f2be592/subagents/agent-a01dbfdeb40dc7028
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The pkill -f pattern appears in the same command line that runs it, so pkill self-matches and the shell exits 144.
+    evidence_quote: 'Bash({"command": "pkill -f statechart-WC5KSz; sleep 1; cd /home/leo/.claude/spawn-briefs/reify-design-model-checks/planning/; rm -rf out; mkdir -p out; SC=~/.claude/skills/statechart/scripts/statechart; ti...) -> [exit 144] Exit code 144'
+  - date: '2026-12-01'
+    project: reify
+    session: ca56e06b-2cf9-4098-800e-522b9f2be592/subagents/agent-aa16935c2b5219586
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A pkill -f pattern ('s8.py /tmp/so-final2' and 'run_all.sh /tmp/so-final2') appears in the same Bash command line that runs it, so the killer's own argv matches and the shell exits 144.
+    evidence_quote: '(record 285) Bash({"command": "ps -eo pid,ppid,cmd | awk ''$3==\"sh\" && $4==\"run_all.sh\" && $5==\"/tmp/so-final2\"{print $1}''; pkill -f \"s8.py /tmp/so-final2\"; pkill -f \"run_all.sh /tmp/so-final2\"; sleep 1; ps -e...) -> [exit 144] Exit code 144'
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/reify
@@ -13365,6 +13442,13 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: 'At turn 27 the agent assumed .task/metadata.json existed and got exit 2 (no such file). The lane''s .task directory held only plan.json and the claude-config directories. This is a weaker match: the missing artifact is metadata.json, not iterations or plan.json.'
+  - date: '2026-12-01'
+    project: reify
+    session: cfc5f697-25b3-4b2b-8240-6bc71a993618
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Read of the warm-lane .task/plan.json fails as not found, and a Glob of the matching .task-meta task directory's reviews subdirectory also fails as not found. Both are bootstrap artifacts that are absent.
+    evidence_quote: 'Read({"file_path": "/home/leo/src/warm-lanes/worktrees/_iact-store-validity-check/.task/plan.json"}) -> File does not exist. ... Glob({"path": "/home/leo/src/warm-lanes/worktrees/.task-meta/task-store-validity-check/reviews", "pattern": "*"}) -> Directory does not exist'
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/reify
@@ -13925,6 +14009,13 @@ entries:
     manifested_phase: unknown
     note: Context flag -A8 is placed after the git grep pattern and before --, so git parses it as a revision and exits 128. The same mechanism recurs at record 307 with -A12.
     evidence_quote: 'fatal: unable to resolve revision: -A8'
+  - date: '2026-12-01'
+    project: reify
+    session: 8c93a817-29cc-490b-b131-0e38ddca0e43
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'git grep was given the -A25 and -A12 context flags after the pattern and pathspec, and git exited 128 with a fatal option-ordering error. This is the mechanism the entry names: a context flag placed after the pathspec.'
+    evidence_quote: 'fatal: option ''-A25'' must come before non-option arguments'
   filing: withheld
 - id: entry-cand-20261106-1
   title: Ratchet failure points to a --help diagnostic the agent cannot run under don't-ask permission mode
@@ -33717,6 +33808,19 @@ candidates:
     evidence_quote: 'fatal: ambiguous argument ''task/10562'': unknown revision or path not in the working tree.
 
       10563 does not contain current 10562 tip'
+- id: cand-20261201-1
+  title: Design doc topology.md states a blanket selector-coercion rule that contradicts spec §3.3.3 for fillet, chamfer, chamfer_asymmetric, draft and shell_open
+  cause: A documentation paragraph asserted that a selector used outside three coercion sites gives a silent wrong answer. The spec lists several operations that resolve selectors against the built body, so the paragraph was false and would mislead a later agent working on those operations.
+  area: docs/topology.md
+  first_seen: '2026-12-01'
+  disposition: pending
+  sightings:
+  - date: '2026-12-01'
+    project: reify
+    session: 21d4a643-d5b4-4e43-a37a-76d413113015
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'It said a selector used anywhere other than three places gives a silent wrong answer. That was untrue for the selector argument of `fillet`, `chamfer`, `chamfer_asymmetric`, `draft` and `shell_open`: those operations resolve it against the built body, and spec §3.3.3 lists them.'
 historical_backfill:
   run_id: census-reify-20261022
   unmatched_task_ids:
