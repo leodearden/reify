@@ -2909,6 +2909,76 @@ type Speed = Length
         }
     }
 
+    /// The return type a served signature advertises: the text after its last
+    /// `->`, trimmed.
+    fn served_return(signature: &str) -> &str {
+        signature
+            .rsplit_once("->")
+            .map(|(_, ret)| ret.trim())
+            .unwrap_or_else(|| panic!("signature has no return type: {signature}"))
+    }
+
+    /// The text of a type before its first `<`, trimmed: `List<Int>` -> `List`.
+    fn type_head(ty: &str) -> &str {
+        ty.split('<').next().unwrap_or(ty).trim()
+    }
+
+    /// For each row, the served return type's head must equal the head of the
+    /// compiler's cell type for a real call AND the head of the type that call
+    /// evaluates to. Head means the text before the first `<`, trimmed.
+    #[test]
+    fn completion_return_heads_agree_with_the_compiler_and_evaluator() {
+        let items = compute_completions(
+            reify_test_support::bracket_source(),
+            &test_uri(),
+            Position::new(1, 0),
+        );
+        let rows = [
+            (
+                "eigenvalues",
+                "let m = matrix([[2.0, 0.0], [0.0, 3.0]])",
+                "eigenvalues(m)",
+            ),
+            ("mod", "", "mod(7, 3)"),
+        ];
+
+        for (name, setup, call) in rows {
+            let signature = served_signature(&items, name);
+            let served_head = type_head(served_return(&signature));
+
+            let source = format!("structure def S {{\n    {setup}\n    let r = {call}\n}}\n");
+            let compiled = reify_test_support::compile_source_with_stdlib(&source);
+            let errors = reify_test_support::errors_only(&compiled);
+            assert!(
+                errors.is_empty(),
+                "{call} must compile cleanly; got: {errors:?}"
+            );
+            let compiler_type = reify_test_support::get_value_cell(&compiled, "r")
+                .cell_type
+                .to_string();
+
+            let ctx = AnalysisContext::new(&source, &test_uri());
+            let evaluated_type = ctx
+                .get_value("S", "r")
+                .and_then(|value| value.try_infer_type())
+                .map(|ty| ty.to_string())
+                .unwrap_or_else(|| panic!("{call} must evaluate to a typed value, not undef"));
+
+            let compiler_head = type_head(&compiler_type);
+            let evaluated_head = type_head(&evaluated_type);
+            assert_eq!(
+                served_head, compiler_head,
+                "{name}: the served signature `{signature}` must return the head of the \
+                 compiler type `{compiler_type}` for `{call}`"
+            );
+            assert_eq!(
+                served_head, evaluated_head,
+                "{name}: the served signature `{signature}` must return the head of the \
+                 evaluated type `{evaluated_type}` for `{call}`"
+            );
+        }
+    }
+
     /// Number of top-level parameters in a served signature, ignoring commas
     /// nested inside `<..>` generics.
     fn served_param_count(signature: &str) -> usize {
