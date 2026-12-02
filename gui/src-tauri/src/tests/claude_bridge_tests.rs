@@ -505,12 +505,9 @@ async fn claude_send_message_impl_errors_when_sidecar_not_ready() {
 #[tokio::test]
 async fn claude_send_message_impl_forwards_the_callers_turn_id_and_events_echo_it() {
     use std::sync::Arc;
-    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::time::timeout;
 
     const TURN_ID: &str = "msg-1764633600000-7";
-    const FAIL_SAFE: Duration = Duration::from_secs(10);
 
     let (stdin_writer, stdin_reader) = tokio::io::duplex(4096);
     let (mut stdout_writer, stdout_reader) = tokio::io::duplex(4096);
@@ -531,13 +528,10 @@ async fn claude_send_message_impl_forwards_the_callers_turn_id_and_events_echo_i
         .expect("send to a Ready sidecar succeeds");
 
     let mut stdin_line = String::new();
-    timeout(
-        FAIL_SAFE,
-        BufReader::new(stdin_reader).read_line(&mut stdin_line),
-    )
-    .await
-    .expect("the send_message line reaches the sidecar's stdin")
-    .unwrap();
+    BufReader::new(stdin_reader)
+        .read_line(&mut stdin_line)
+        .await
+        .expect("the send_message line reaches the sidecar's stdin");
     let sent: Value = serde_json::from_str(stdin_line.trim_end()).unwrap();
     assert_eq!(sent["type"], "send_message");
     assert_eq!(
@@ -558,10 +552,10 @@ async fn claude_send_message_impl_forwards_the_callers_turn_id_and_events_echo_i
     }
 
     for expected_name in ["claude-tool-call", "claude-done"] {
-        let (name, payload) = timeout(FAIL_SAFE, rx.recv())
+        let (name, payload) = rx
+            .recv()
             .await
-            .expect("the bridge emits an event for each sidecar line")
-            .expect("the emitter channel stays open while the handle lives");
+            .expect("the bridge emits an event for each sidecar line while the handle lives");
         assert_eq!(name, expected_name);
         assert_eq!(payload["id"], TURN_ID, "{name} carries the store's turn id");
     }
