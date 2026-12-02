@@ -14,7 +14,7 @@ mod unit_exponent;
 
 use fault_diagnosis::{
     MAX_DIAGNOSTICS, collect_let_anchors, fault_backstop, faults_strictly_inside,
-    first_error_or_missing_descendant, last_let_anchor_before,
+    first_error_or_missing_descendant, last_let_anchor_before, node_ids,
 };
 
 /// Check a child node for errors before lowering it. If the node has errors, refuse it
@@ -844,10 +844,11 @@ impl<'a> Lowering<'a> {
     fn diagnose_error_root(&self, root: tree_sitter::Node, debris: &[tree_sitter::Node]) {
         let faulty = |n: &tree_sitter::Node| n.has_error() || n.is_error() || n.is_missing();
         if debris.iter().any(faulty) {
+            let debris_ids = node_ids(debris);
             let mut cursor = root.walk();
             let dispatched: Vec<_> = root
                 .children(&mut cursor)
-                .filter(|child| !child.is_extra() && !debris.contains(child))
+                .filter(|child| !child.is_extra() && !debris_ids.contains(&child.id()))
                 .collect();
             self.diagnose_error_node(root, &dispatched, "source file");
         } else if let Some(&open) = debris.first() {

@@ -26,6 +26,8 @@
 //! `ERROR`-node facts — which fault earns which message, and how the budget is spent — stays
 //! with `Lowering::diagnose_error_node`.
 
+use std::collections::HashSet;
+
 use reify_ast::ParseError;
 use reify_core::SourceSpan;
 
@@ -81,10 +83,13 @@ pub(super) fn faults_strictly_inside<'t>(
     skipped: &[tree_sitter::Node<'t>],
 ) -> Vec<tree_sitter::Node<'t>> {
     let mut out = Vec::new();
+    let skipped_ids = node_ids(skipped);
     let mut cursor = node.walk();
     if !cursor.goto_first_child() {
         return out;
     }
+    // The cursor's depth below `node`, kept by hand (see [`at_skipped_child`]).
+    let mut depth: usize = 1;
     // Fault nodes the walk has descended INTO, each paired with `out.len()` at that moment.
     // On the ascent an unchanged length proves nothing broken lies below, making the node
     // itself innermost. Depth-bounded, and only fault nodes are ever pushed.
@@ -92,9 +97,10 @@ pub(super) fn faults_strictly_inside<'t>(
     loop {
         let cur = cursor.node();
         // A skipped child is treated like a clean subtree: not entered, not recorded.
-        let skip = at_skipped_child(&cursor, skipped);
+        let skip = at_skipped_child(depth, cur, &skipped_ids);
         let cur_is_fault = !skip && (cur.is_error() || cur.is_missing());
         if !skip && cur.has_error() && cursor.goto_first_child() {
+            depth += 1;
             // Something MAY be broken deeper down — keep narrowing.
             if cur_is_fault {
                 descended_faults.push((cur, out.len()));
@@ -111,6 +117,7 @@ pub(super) fn faults_strictly_inside<'t>(
             if !cursor.goto_parent() {
                 return out;
             }
+            depth -= 1;
             let parent = cursor.node();
             if let Some(&(fault, mark)) = descended_faults.last()
                 && fault == parent
@@ -219,8 +226,9 @@ pub(super) struct LetAnchor {
 /// pruned by `has_error()` here (a `let` keyword usually sits in a perfectly clean part of the
 /// debris), so a per-fault walk costs O(faults × nodes); on a badly broken file that is the
 /// whole point of the bound, and `reify_syntax::parse` runs on the LSP's per-keystroke path
-/// where a transiently malformed large file is the normal state. One pass plus a binary search
-/// per fault (see [`Lowering::diagnose_error_node`]) makes it O(nodes + faults × log n).
+/// where a transiently malformed large file is the normal state. One pass, O(1) per node
+/// including the `skipped` test (see [`at_skipped_child`]), plus a binary search per fault
+/// (see [`Lowering::diagnose_error_node`]) makes it O(nodes + faults × log n).
 ///
 /// The search is confined to `node`'s subtree minus `skipped` (direct children of `node`), so
 /// an unrelated well-formed `let` elsewhere in the file, or inside a declaration the lowering
@@ -245,10 +253,13 @@ pub(super) fn collect_let_anchors<'t>(
     skipped: &[tree_sitter::Node<'t>],
 ) -> Vec<LetAnchor> {
     let mut out: Vec<LetAnchor> = Vec::new();
+    let skipped_ids = node_ids(skipped);
     let mut cursor = node.walk();
     if !cursor.goto_first_child() {
         return out;
     }
+    // The cursor's depth below `node`, kept by hand (see [`at_skipped_child`]).
+    let mut depth: usize = 1;
     // Brace nesting relative to `node`, and the depth at which the most recent `fn` keyword
     // appeared. Together they answer "is this `let` inside a function body?" for a `let` whose
     // own binding node recovery destroyed: `fn_scope` is armed by an `fn` keyword and DISARMED
@@ -258,7 +269,7 @@ pub(super) fn collect_let_anchors<'t>(
     let mut fn_scope: Option<usize> = None;
     loop {
         let cur = cursor.node();
-        let skip = at_skipped_child(&cursor, skipped);
+        let skip = at_skipped_child(depth, cur, &skipped_ids);
         if !skip && !cur.is_named() {
             match cur.kind() {
                 "fn" => fn_scope = Some(brace_depth),
@@ -292,6 +303,7 @@ pub(super) fn collect_let_anchors<'t>(
             }
         }
         if !skip && cursor.goto_first_child() {
+            depth += 1;
             continue;
         }
         loop {
@@ -301,17 +313,28 @@ pub(super) fn collect_let_anchors<'t>(
             if !cursor.goto_parent() || cursor.node() == node {
                 return out;
             }
+            depth -= 1;
         }
     }
 }
 
-/// Is `cursor` on one of `skipped`, a direct child of the node its walk started from? Only
-/// depth 1 is tested, so a deep walk pays no membership test per node.
-fn at_skipped_child<'t>(
-    cursor: &tree_sitter::TreeCursor<'t>,
-    skipped: &[tree_sitter::Node<'t>],
+/// Is `node`, reached `depth` levels below the node a walk started from, one of the skipped
+/// direct children whose ids are `skipped_ids`? O(1) per node.
+///
+/// `depth` is the walk's own counter, never `TreeCursor::depth`: in tree-sitter 0.24 that
+/// re-counts the cursor's whole stack on every call, so asking it per node made a walk cost
+/// O(nodes × depth) rather than O(nodes).
+fn at_skipped_child(
+    depth: usize,
+    node: tree_sitter::Node<'_>,
+    skipped_ids: &HashSet<usize>,
 ) -> bool {
-    cursor.depth() == 1 && skipped.contains(&cursor.node())
+    depth == 1 && skipped_ids.contains(&node.id())
+}
+
+/// The ids of `nodes`, for an O(1) membership test. Node ids are unique within one tree.
+pub(super) fn node_ids(nodes: &[tree_sitter::Node<'_>]) -> HashSet<usize> {
+    nodes.iter().map(tree_sitter::Node::id).collect()
 }
 
 /// The LAST anchor in `anchors` starting strictly before byte offset `before`, or `None`.
