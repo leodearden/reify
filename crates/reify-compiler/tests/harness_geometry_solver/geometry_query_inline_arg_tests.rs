@@ -755,8 +755,30 @@ fn query_value_ref(expr: &reify_ir::CompiledExpr) -> Option<&ValueCellId> {
     }
 }
 
+/// The `ValueCellId`s the args of `realization`'s `Primitive(Box)` op read,
+/// in arg order.
+fn primitive_box_reads(realization: &reify_compiler::RealizationDecl) -> Vec<&ValueCellId> {
+    realization
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            CompiledGeometryOp::Primitive {
+                kind: PrimitiveKind::Box,
+                args,
+            } => Some(args),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|(_, arg)| match &arg.kind {
+            CompiledExprKind::ValueRef(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Two instantiations of one def each hoist their own box into their own
-/// query-only realization; labels and `arg_bindings` are unchanged.
+/// query-only realization, built from their own argument and read by their
+/// own predicate; labels and `arg_bindings` are unchanged.
 #[test]
 fn constraint_def_instantiation_inline_query_arg_hoists_per_instantiation() {
     let compiled = compile_clean(
@@ -812,9 +834,26 @@ structure def Two {
         "each instantiated predicate reads `volume(<ValueRef>)`: {:?}",
         template.constraints
     );
-    assert_ne!(
-        reads[0], reads[1],
-        "each instantiation reads its own synthetic cell"
+    assert_eq!(
+        reads,
+        [
+            Some(&ValueCellId::new("Two", "__geoq_0")),
+            Some(&ValueCellId::new("Two", "__geoq_1")),
+        ],
+        "each instantiation reads the synthetic cell minted for it, in order"
+    );
+    let box_reads: Vec<Vec<&ValueCellId>> = template
+        .realizations
+        .iter()
+        .map(primitive_box_reads)
+        .collect();
+    assert_eq!(
+        box_reads,
+        [
+            vec![&ValueCellId::new("Two", "a"); 3],
+            vec![&ValueCellId::new("Two", "b"); 3],
+        ],
+        "`__geoq_0` is built from MinVol#0's `a` and `__geoq_1` from MinVol#1's `b`"
     );
     for constraint in &template.constraints {
         let bound: Vec<&str> = constraint
@@ -1100,6 +1139,48 @@ structure def C7 {
     constraint MinVol(w: g)
 }"#;
     assert_hoist_scope("instantiation over a `where`-declared `g`", source, 0, 1);
+}
+
+/// The refused query sits in the def body every instantiation shares, so the
+/// error also points at the instantiation whose argument caused it: here
+/// `MinVol(w: g)`, not `MinVol(w: a)`, which lifts.
+#[test]
+fn refused_instantiation_query_is_labelled_at_its_instantiation() {
+    let source = r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def C10 {
+    param a : Length = 10mm
+    param on : Bool = true
+    param g : Length = 5mm where on
+    constraint MinVol(w: a)
+    constraint MinVol(w: g)
+}"#;
+    assert_hoist_scope("instantiation-site label", source, 1, 1);
+    let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_geoq_inst"));
+    let compiled = compile(&parsed);
+    let labelled: Vec<Vec<&str>> = not_hoisted_errors(&compiled.diagnostics)
+        .iter()
+        .map(|d| {
+            d.labels
+                .iter()
+                .map(|l| &source[l.span.start as usize..l.span.end as usize])
+                .collect()
+        })
+        .collect();
+    assert_eq!(labelled.len(), 1, "one refusal: {labelled:?}");
+    assert!(
+        labelled[0][0].starts_with("box(w, w, w)"),
+        "the primary label stays on the def body's geometry: {labelled:?}"
+    );
+    assert!(
+        labelled[0][1..]
+            .iter()
+            .any(|text| text.contains("MinVol(w: g)")),
+        "a label points at the refused instantiation: {labelled:?}"
+    );
 }
 
 /// In one arm, the query over the unconditional `w` is lifted and the query
