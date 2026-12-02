@@ -52,12 +52,13 @@ pub use sketch::{
 // reify-expr; `JacobianModel` keeps its `Seeds` private, so no seed type
 // crosses this boundary.
 pub use dual_jacobian::{Jacobian, JacobianError, JacobianModel, residual_jacobian};
-pub use solver::{DimensionalSolver, TrialModel};
+pub use solver::DimensionalSolver;
 // γ cost_robustness_tradeoff (task #4791): re-exported so integration tests can
 // compute the λ=0 Chebyshev-centre reference independently of the tradeoff blend
 // dispatch under test (see `cost_robustness_tradeoff_blend.rs`).
 pub use solver::build_centrality_objective;
 pub use solvespace::{SolveSpaceSolver, solve_sketch};
+pub use trial::TrialModel;
 
 use std::ops::ControlFlow;
 use std::sync::OnceLock;

@@ -690,7 +690,7 @@ fn backtrack_all(
         // `EvalContext::new` for the same reason. Passing `None` keeps the fold
         // and the forward-check reading the SAME context shape, so this call
         // adds no dispatch capability cpsat did not already have.
-        crate::solver::fold_dependent_cells(
+        crate::trial::fold_dependent_cells(
             assignment,
             ctx.dependent_cells
                 .iter()
@@ -1087,7 +1087,7 @@ impl CpSatSolver {
                 // `EvalContext::new` for the same reason. Passing `None` keeps
                 // scoring and pruning reading the same context shape, so this
                 // adds no dispatch capability cpsat did not already have.
-                let full = crate::solver::build_scoring_values(
+                let full = crate::trial::build_scoring_values(
                     &problem.current_values,
                     &solution,
                     &problem.dependent_cells,

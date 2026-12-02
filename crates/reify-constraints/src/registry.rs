@@ -1120,7 +1120,7 @@ fn solve_lexicographic(
                     // user asked for on a model where the hook works everywhere else.
                     // Same two-sides-of-one-constraint-on-two-value-maps class as the
                     // stale-`current_values` defect this block already documents.
-                    let scored = crate::solver::build_scoring_values(
+                    let scored = crate::trial::build_scoring_values(
                         &current_values,
                         &values,
                         &base.dependent_cells,
