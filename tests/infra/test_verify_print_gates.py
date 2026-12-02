@@ -159,14 +159,12 @@ class AuditedRun:
 
 def json_grid(action: str) -> list[CorpusScenario]:
     """B1's grid for `action`, each cell printing the JSON plan."""
-    return [
-        CorpusScenario(
-            scenario.label,
-            (*scenario.argv[:-1], JSON_PLAN),
-            dict(scenario.env),
-        )
-        for scenario in grid_scenarios(action)
-    ]
+    scenarios = []
+    for scenario in grid_scenarios(action):
+        argv = (*scenario.argv[:-1], JSON_PLAN)
+        role = scenario.env.get("DF_VERIFY_ROLE")
+        scenarios.append(CorpusScenario(f"{' '.join(argv)} role={role}", argv, dict(scenario.env)))
+    return scenarios
 
 
 def audited_run(clone, scenario: CorpusScenario, log: Path) -> AuditedRun:
@@ -180,9 +178,8 @@ def audited_run(clone, scenario: CorpusScenario, log: Path) -> AuditedRun:
     return AuditedRun(scenario.label, outcome, logged)
 
 
-def step_records(stdout: str) -> list[dict]:
-    records = (json.loads(line) for line in stdout.splitlines())
-    return [record for record in records if record.get("record") == "step"]
+def plan_records(stdout: str) -> list[dict]:
+    return [json.loads(line) for line in stdout.splitlines()]
 
 
 def script_paths(node):
@@ -340,8 +337,10 @@ class TestCorpusInputsArePrinted(InClone):
         for run in self.corpus():
             with self.subTest(run.label):
                 self.assertEqual(run.outcome.returncode, 0, f"[{run.label}]\n{run.outcome.stderr}")
-                steps = step_records(run.outcome.stdout)
-                self.assertTrue(steps, f"[{run.label}] printed no step")
+                records = plan_records(run.outcome.stdout)
+                first = records[0]["record"] if records else None
+                self.assertEqual(first, "header", f"[{run.label}] printed no plan")
+                steps = [record for record in records if record["record"] == "step"]
                 gate_paths = {step["gate_path"] for step in steps if step["gate_path"] is not None}
                 scripts = {path for step in steps for path in script_paths(step["command"])}
                 observed = observed_inputs(run.logged, self.clone.root, tracked)

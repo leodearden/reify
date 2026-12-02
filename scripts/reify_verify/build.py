@@ -21,7 +21,7 @@ plan_invocation joins the diagnostics in stage order:
 The steps come from EMITTERS, in bash's phase order. Each emitter declares
 the gate paths its steps may name, and build_steps refuses a step whose
 gate_path its emitter did not declare, so the declarations stay the complete
-list a later --print-gates reads (PRD D12).
+list --print-gates reads (PRD D12).
 """
 
 import os

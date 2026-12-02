@@ -3,8 +3,8 @@
 Each seam is a typed record: a BashCall for a library function, a BashExport
 for a variable a library exports, a DataFile for a data file, a SourcedFile
 for a shell file sourced for what it exports, a ScriptCall for a repo script
-run as a program. Each module declares the constants it uses, so a later
---print-gates (PRD D15) can collect them from the modules. run, ask,
+run as a program. Each module declares the constants it uses, and
+--print-gates (PRD D15) collects them from the modules. run, ask,
 read_export and source_delta each fork ONE `bash -c` per call; run_script
 forks the script itself. Paths, the function name and its arguments travel as argv
 and are never interpolated into the script text. A lib is sourced and called
