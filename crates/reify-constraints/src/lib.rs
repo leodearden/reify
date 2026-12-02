@@ -22,6 +22,8 @@ pub mod sketch;
 mod slvs_sys;
 mod solver;
 mod solvespace;
+// Test-only: every item in it is `#[cfg(test)]`; its module doc says why.
+mod test_support;
 pub mod trust_region;
 
 pub use classifier::ConstraintClassifier;
