@@ -486,6 +486,43 @@ fn a_module_declaration_at_the_top_of_an_error_root_file_is_kept() {
     );
 }
 
+/// A `module` line that follows recovery debris is not at the top of the file, whether or not
+/// the root is an ERROR: it is refused, and the file declares no module path.
+#[test]
+fn a_module_declaration_after_debris_under_an_error_root_is_refused() {
+    let source = "x )\nmodule a.b\nstructure S {\n  param x: Real = 1\n";
+    assert_root_is_error(source);
+    assert!(
+        with_cst(source, |root| {
+            let first = root.child(0).expect("premise: the root has a child");
+            let second = root.child(1).expect("premise: the root has a second child");
+            first.is_error() && second.kind() == "module_declaration" && !second.has_error()
+        }),
+        "premise: an ERROR child, then a clean module_declaration, opens {source:?}",
+    );
+
+    let module = parse(source);
+    let rendered = module.render_errors(source);
+    assert_eq!(
+        module.declared_module_path, None,
+        "a module path was declared after debris; errors: {rendered:?}",
+    );
+    assert!(
+        !module
+            .declarations
+            .iter()
+            .any(|d| matches!(d, reify_ast::Declaration::Module(_))),
+        "a module declaration after debris was kept: {:?}",
+        module.declarations,
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|e| e.contains("module declaration must be at the top of the file")),
+        "the misplaced module declaration was not reported: {rendered:?}",
+    );
+}
+
 /// The root diagnosis reads only the recovery debris. A declaration that `lower_source_file`
 /// dispatched is clean here, so nothing in it may be blamed: its well-formed `let` is not
 /// the anchor of a separator report about the break that follows it.
