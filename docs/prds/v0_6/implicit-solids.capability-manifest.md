@@ -2,6 +2,8 @@
 
 PRD: `docs/prds/v0_6/implicit-solids.md` (landed via carrier #8388). Machine-readable twin: `implicit-solids.capability-manifest.yaml`, one block per leaf α … ω (22 labels; φ and υ were added at decompose). The batch's two out-of-plan tasks have no manifest block: #7393 (existing; rescoped at decompose to the isosurface-under-check residual after ε) and #8411 (the Fidget evaluator re-open decision, which owns `crates/reify-kernel-fidget`).
 
+**Held 2026-12-02 (Leo).** The PRD's open leaves are held until the geometry and compute design of the new evaluation engine (milestone #10611); the PRD's header says how. The bindings and delivered checks below were bound for the old engine. Several name files of the superseded realization-pipeline PRD that never came to exist. A leaf that the geometry PRD's decompose carries forward needs its rows here, in the `.yaml` twin and in its task's `metadata.delivered_checks` rewritten (#10611's details, section F).
+
 **Evidence base.** Bound 2026-10-08 against main `586b793377`. Code is cited by symbol (`crate/src/file.rs::symbol`), never by line, because main moves fast; re-locate lines at implementation time. Behavioural probes used `target/debug/reify` built 2026-10-06. Every probe touches a long-standing surface, and the fixtures were re-probed on 2026-10-08. The phase-A seats read the records of the out-of-batch producers on 2026-10-08: #6308, #6366, #6660, #7052, #6871, #5505, #5500, #5499, #6007, #7383, #8260 and #6313. The edges below come from those records and from the lead's rulings, not from assumption.
 
 Binding vocabulary:

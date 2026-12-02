@@ -2,6 +2,17 @@
 
 **Milestone:** v0_6 · **Status:** active — authored 2026-10-14/15 (pass 1, `23390a9d75`); decomposed 2026-10-15 (pass 2): α #9062, β #9063, γ #9064, δ #9065, ε #9066, ζ #9067, η #9068, θ #9069, ι #9070, κ #9071, λ #9072, μ #9073, χ #9074, ν #9075, ξ #9076, ο #9077, π #9078, ρ #9079, σ #9080, τ #9081, υ #9082, ω #9083 (ω close); rulings OQ1–OQ7 (§7); gap-fill 2026-10-16: τ₂ #9276, ξ #9076 / ο #9077 amended · **Approach:** B + H
 
+**Hold (2026-12-02):** every pending leaf of this PRD (#9068–#9083, #9276) is held behind holder
+task #10937. Asked what should happen to the three GUI structure programs when the alpha gate
+resolved, Leo chose "Hold behind a new holder". This PRD was written before the decision of
+2026-11-24 to build a new evaluation engine and does not account for it; every pending leaf sits
+behind leaves of the GUI backend PRD, which restructure the GUI's adapter onto the old engine.
+The session-layer PRD session (milestone #10551, requirement 21) re-reads each held leaf against
+that design before it decomposes: released as written, rewritten, replaced, or cancelled. A leaf
+is released by removing its dependency on #10937. One defect left the hold the same day: the chat
+turn id (finding fk-67feaf8cc7e2, folded into ξ #9076 and ο #9077 on 2026-10-16) has a point fix
+of its own, #10938; the typed bridge port stays in ξ and ο.
+
 Authored 2026-10-14 by the S26 `/team /prd` session of program `review-all-reify-20261010`
 (`plans/review-all-program-reify-20261012.md`, stream **S26 GUI frontend**, wave 3, mode spawn,
 L/medium). Ruling source: the program doc §Resolved decisions → "S26 GUI frontend: generated wire
