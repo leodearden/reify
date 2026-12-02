@@ -467,6 +467,9 @@ pub(crate) fn crack_index_triples(
 }
 
 #[cfg(test)]
+mod topology_decode_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use reify_core::DimensionVector;
