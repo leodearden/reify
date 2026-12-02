@@ -245,21 +245,25 @@ assert "shim cargo WAS invoked — the rebuild path ran, so this was rc 125 not 
 #
 # On the hook-gated `--scope staged` main-landing path REIFY_AUDIT_NO_COLD_BUILD
 # is deliberately unset, so the guard degrades to mode=rebuild.  When that
-# rebuild is a legitimate no-op — cargo's fingerprint says up-to-date — against
-# an on-disk mtime still older than the last crates/reify-audit commit (a
-# warm-lane seeded target/ with stamped mtimes), the guard returns 125 while the
-# binary stays executable, and test_reify_audit_ptodo.sh sets RATCHET_SKIP=1.
+# rebuild FAILS, or when $REIFY_AUDIT_BIN is not cargo's own artifact, the guard
+# returns 125 while the binary stays executable (since #7691 a successful
+# rebuild of cargo's own target/release/reify-audit returns 0, even as a no-op
+# against a stamped target/), and test_reify_audit_ptodo.sh sets RATCHET_SKIP=1.
 # The fingerprint ratchet ((a)+(b)) then never runs while the (c)-(g) hard gate,
 # which is High-severity only, still exits green — so a MEDIUM phantom-tracking
 # marker can ride a main landing past a green gate.  REIFY_PTODO_RATCHET_REQUIRED=1
 # is the caller's declaration that the ratchet is not optional on this path.
 #
 # Fixture: a two-line executable stub with a year-2000 mtime.  reify_audit_is_stale
-# only STATS the binary (portable_mtime plus a `-f` presence check,
-# scripts/reify-audit-freshness.sh:190-233) and never executes it, so the stub
+# (scripts/reify-audit-freshness.sh) never executes the binary: it consults a
+# `<bin>.build-record` (the stub has none) and then stats its mtime, so the stub
 # reproduces present-but-stale exactly — no real detector, no sqlite3, no real
-# cargo.  The enforcement point under test fires before any fixture is minted or
-# scenario runs, so the stub's uselessness as a detector costs nothing.
+# cargo.  The shim cargo exits 0, but the stub lives outside cargo's target dir,
+# so it is not cargo's own artifact and the #7691 cargo-authority rule does not
+# vouch for it: the guard keeps the mtime verdict, and the stub gets the same
+# rc 125 a failed rebuild gives a real present binary.  The enforcement point
+# under test fires before any fixture is minted or scenario runs, so the stub's
+# uselessness as a detector costs nothing.
 # ---------------------------------------------------------------------------
 echo ""
 echo "--- Invoking test_reify_audit_ptodo.sh with a PRESENT-but-stale binary, ratchet REQUIRED ---"
