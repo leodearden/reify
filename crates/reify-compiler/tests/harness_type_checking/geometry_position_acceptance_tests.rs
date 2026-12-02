@@ -625,3 +625,41 @@ fn rejected_member_inside_a_fold_operand_is_reported_once() {
     single_error_with_code(&module, DiagnosticCode::StructureMemberNotFound);
     assert_no_not_geometry_rejection(&module);
 }
+
+/// `sweep(<profile>, path)` with a helix path.
+fn sweep_source(profile: &str) -> String {
+    consumer_source(
+        &format!("sweep({profile}, path)"),
+        "let path = helix(5mm, 2mm, 20mm)",
+    )
+}
+
+#[track_caller]
+fn assert_member_not_found_reported(module: &CompiledModule) {
+    assert!(
+        !errors_with_code(module, DiagnosticCode::StructureMemberNotFound).is_empty(),
+        "the unknown member must be reported, got: {:?}",
+        messages(module)
+    );
+}
+
+// The value-level compile reports the member error more than once here, and the
+// nested case also trips the profile precondition; neither comes from the slot
+// reporter under test, so no exact Error count is asserted.
+
+/// RED: the sweep slot reporter added "sweep() profile (argument 1) must be
+/// a geometry expression" after the member error.
+#[test]
+fn rejected_member_in_a_sweep_slot_is_not_retyped_by_the_slot() {
+    let module = compile_source(&sweep_source("c.nope"));
+    assert_member_not_found_reported(&module);
+    assert_no_not_geometry_rejection(&module);
+}
+
+/// RED: as above, for a profile whose nested boolean lowering failed.
+#[test]
+fn rejected_nested_lowering_in_a_sweep_slot_is_not_retyped_by_the_slot() {
+    let module = compile_source(&sweep_source("difference(circle(5mm), c.nope)"));
+    assert_member_not_found_reported(&module);
+    assert_no_not_geometry_rejection(&module);
+}
