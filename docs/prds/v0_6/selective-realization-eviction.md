@@ -41,8 +41,15 @@ of θ (D8) — deferred until "`RealizationNodeData` result hashing exists." It 
   cache-hits) — today it is the full all-bodies count.
 - **No stale geometry.** Across the staleness corpus (param edit, guard flip, collection grow,
   source edit) the selective path serves geometry **content-equivalent** to what the
-  wholesale-flush baseline would have produced, and classifies every realization identically as a
-  cache **hit or miss** — never a handle the flush would have evicted. Equivalence is asserted on
+  wholesale-flush baseline would have produced, and its cache **hit or miss** per realization
+  follows the baseline-as-oracle rule (below) — never a handle the flush would have evicted. The
+  baseline empties the cache on every edit, so it misses *every* realization; "the two regimes
+  agree on hit/miss" is therefore false by construction whenever selective eviction hits anything,
+  and is not the criterion. Instead the selective regime must **MISS** realization R iff R was not
+  cache-resident before the edit (new, newly active, unnamed, or no demanded tolerance) or the
+  baseline's served canonical shape for R changed across the edit; otherwise it must **HIT**. The
+  baseline's own all-MISS behaviour is a separate premise lock, and each scenario pins a
+  non-empty expected-HIT set so the oracle cannot pass vacuously. Equivalence is asserted on
   the *content* of the served geometry (canonical shape), NOT on `GeometryHandleId`: that id is a
   content-blind per-session counter (`crates/reify-ir/src/geometry.rs`, minted by fetch-and-increment
   and deliberately kept monotonic across `reset`), so two regimes that execute different numbers of
@@ -209,7 +216,7 @@ The unified-DAG red-team scoped this out of θ (D8) because the incremental mach
 | Collection grow (`forall`/count change) | edit raises a collection count, re-emitting realizations | new members execute; pre-existing members with unchanged inputs hit; structural re-elaboration leaves no orphaned stale entry (composes with 4530's rebuild invariant) |
 | `edit_source` recompile | source edit changes one body's op, leaves another's identical | changed body evicted; identical body's entry survives (via old-graph/new-graph input-cone diff); covers D7 (no 4713 dependency) |
 | Tolerance interplay | unaffected realization cached at `tol=1e-6`; affected one shares `entity`-adjacent buckets | partial-order lookup on survivors unchanged; only changed `(entity_id,*)` family removed |
-| Differential equivalence (the gate) | run the full staleness corpus under wholesale-flush AND selective eviction | every served realization is **content-equivalent** across regimes (canonical shape of the served geometry), AND each realization's cache **hit/miss classification** matches. NOT `GeometryHandleId` byte-equality — the id is a content-blind session counter, so it necessarily diverges once the two regimes execute different realization counts |
+| Differential equivalence (the gate) | run the full staleness corpus under wholesale-flush AND selective eviction | every served realization is **content-equivalent** across regimes (canonical shape of the served geometry), AND the selective regime's per-realization cache hit/miss matches the **baseline-as-oracle** rule: **MISS** R iff R was not cache-resident before the edit (new, newly active, unnamed, no demanded tolerance) or the baseline's served canonical shape for R changed across the edit, else **HIT**. The baseline's own all-MISS behaviour (it flushes the cache on every edit via the public `Engine::clear_realization_cache()`) is a separate premise lock, and each scenario pins a non-empty expected-HIT set so the oracle cannot pass vacuously. NOT literal cross-regime hit/miss agreement (false by construction: the baseline misses everything), and NOT `GeometryHandleId` byte-equality — the id is a content-blind session counter, so it necessarily diverges once the two regimes execute different realization counts. Realized in `crates/reify-eval/tests/harness_cache/selective_eviction_staleness_differential.rs` (module doc "Hit/miss (ii)"; task #6925) |
 
 The δ task names the differential corpus + these boundary cases; the γ task names the superseded
 contract-lock tests; ε names the two dispatch-count e2es — closing G2's loop.
@@ -279,11 +286,17 @@ dependency edges at decompose time per `preferences_cross_prd_deps_real_edges`.
   *grammar_confirmed: true.*
 - **δ — staleness differential corpus (the H boundary test).** The §6 corpus (param edit, guard
   flip, collection grow, `edit_source` recompile, tolerance interplay) under both
-  wholesale-flush and selective regimes; assert every served realization is content-equivalent
-  (canonical shape) AND that each realization's cache hit/miss classification matches across
-  regimes. Do NOT assert `GeometryHandleId` byte-equality — see §6's gate row.
-  *Modules:* `crates/reify-eval/tests/`. *Signal:* **leaf** — corpus green; selective ≡ wholesale on
-  served geometry content and on hit/miss classification. *grammar_confirmed: true.*
+  wholesale-flush and selective regimes (the baseline is the selective engine's edit followed by the
+  public `Engine::clear_realization_cache()`); assert every served realization is content-equivalent
+  (canonical shape) AND that the selective regime's hit/miss follows the baseline-as-oracle rule:
+  MISS R iff R was not cache-resident before the edit or the baseline's served canonical shape for R
+  changed across the edit, else HIT — with a non-empty expected-HIT set pinned per scenario and the
+  baseline's all-MISS behaviour locked as a separate premise. Do NOT assert literal cross-regime
+  hit/miss agreement (the baseline misses every realization) nor `GeometryHandleId` byte-equality —
+  see §6's gate row. *Modules:* `crates/reify-eval/tests/` (landed as
+  `harness_cache/selective_eviction_staleness_differential.rs`, #6925). *Signal:* **leaf** — corpus
+  green; selective ≡ wholesale on served geometry content, and selective hit/miss ≡ the oracle.
+  *grammar_confirmed: true.*
 - **ε — e2e: slider drag re-executes kernel ops only for the affected body.** Multi-body isolating
   fixture; `edit_param` feeding body A → `last_dispatch_count() == ops(A)` (`< all-bodies`);
   no-realization edit → `== 0`. Pin the scheduler via the `Engine::set_build_scheduler` test seam
