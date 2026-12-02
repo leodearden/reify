@@ -4,10 +4,11 @@
 //! ## What this pins
 //!
 //! The modal family's error paths return `ComputeOutcome::Failed`, so the
-//! engine marks the result cell failed and writes `Value::Undef` to it. Before,
-//! they completed with a structurally valid `ModalResult` carrying no modes, so
-//! a consumer reading the result without inspecting the diagnostics channel saw
-//! a plausible empty solve.
+//! engine marks the result cell `Freshness::Failed` and writes it no value: the
+//! cell is absent from `EvalResult.values`, which reads as `Value::Undef`.
+//! Before, they completed with a structurally valid `ModalResult` carrying no
+//! modes, so a consumer reading the result without inspecting the diagnostics
+//! channel saw a plausible empty solve.
 //!
 //! ## Fixture
 //!
@@ -22,8 +23,9 @@
 //! file.
 
 use reify_core::{Diagnostic, Severity, ValueCellId};
+use reify_eval::cache::NodeId;
 use reify_eval::compute_targets::register_compute_fns;
-use reify_ir::Value;
+use reify_ir::{Freshness, Value};
 use reify_test_support::{errors_only, make_simple_engine, parse_and_compile_with_stdlib};
 
 /// The message-prefix code of the density guard's Error.
@@ -62,9 +64,19 @@ structure def NoMassProbe {
 }
 "#;
 
-/// Compile `source`, asserting it compiles clean, evaluate it, and return the
-/// `NoMassProbe.<cell>` value together with the eval diagnostics.
-fn eval_cell(source: &str, cell: &str) -> (Value, Vec<Diagnostic>) {
+/// What one evaluation left in a `NoMassProbe` cell.
+struct CellEval {
+    /// The cell's value; a cell the engine wrote no value to reads as `Undef`.
+    value: Value,
+    /// The cell's freshness: `Failed` when its compute node failed.
+    freshness: Freshness,
+    /// The eval diagnostics.
+    diagnostics: Vec<Diagnostic>,
+}
+
+/// Compile `source`, asserting it compiles clean, evaluate it, and return what
+/// it left in `NoMassProbe.<cell>`.
+fn eval_cell(source: &str, cell: &str) -> CellEval {
     let compiled = parse_and_compile_with_stdlib(source);
     assert!(
         errors_only(&compiled).is_empty(),
@@ -75,32 +87,40 @@ fn eval_cell(source: &str, cell: &str) -> (Value, Vec<Diagnostic>) {
     let mut engine = make_simple_engine();
     register_compute_fns(&mut engine);
     let eval_result = engine.eval(&compiled);
-    let value = eval_result
-        .values
-        .get(&ValueCellId::new("NoMassProbe", cell))
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!(
-                "NoMassProbe.{cell} not found; diagnostics: {:#?}",
-                eval_result.diagnostics
-            )
-        });
-    (value, eval_result.diagnostics.clone())
+    let id = ValueCellId::new("NoMassProbe", cell);
+    CellEval {
+        value: eval_result.values.get_or_undef(&id),
+        freshness: engine.freshness(&NodeId::Value(id)),
+        diagnostics: eval_result.diagnostics.clone(),
+    }
+}
+
+/// Assert the probe cell `cell` failed: its freshness is `Failed`, which an
+/// unknown cell never reports, and it holds no value.
+fn assert_failed_cell(cell: &str, eval: &CellEval) {
+    assert!(
+        matches!(eval.freshness, Freshness::Failed { .. }),
+        "NoMassProbe.{cell} must be Failed; got {:?}; diagnostics: {:#?}",
+        eval.freshness,
+        eval.diagnostics
+    );
+    assert_eq!(
+        eval.value,
+        Value::Undef,
+        "a failed NoMassProbe.{cell} must hold no value, never a result a consumer \
+         could read as a solve with no modes; got {:?}",
+        eval.value
+    );
 }
 
 /// A modal solve over a material with no mass density fails its cell: the `r`
-/// cell is `Undef`, never a `ModalResult` with no modes, and the eval reports
-/// exactly one Error, the density guard's.
+/// cell is `Failed` and `Undef`, never a `ModalResult` with no modes, and the
+/// eval reports exactly one Error, the density guard's.
 #[test]
 fn a_modal_solve_with_no_mass_density_fails_its_cell() {
-    let (r, diagnostics) = eval_cell(NO_MASS_SOURCE, "r");
-
-    assert_eq!(
-        r,
-        Value::Undef,
-        "a failed modal solve must leave its result cell Undef, not a ModalResult \
-         a consumer could read as a solve with no modes; got {r:?}"
-    );
+    let r = eval_cell(NO_MASS_SOURCE, "r");
+    assert_failed_cell("r", &r);
+    let diagnostics = &r.diagnostics;
 
     let errors: Vec<&Diagnostic> = diagnostics
         .iter()

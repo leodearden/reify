@@ -256,9 +256,10 @@ structure def RayleighDamping : DampingDescriptor {
 // compiler cannot catch it. A `MaterialDamping` solve over such a material is
 // an eval-time ERROR that names the offending material and the fix
 // (`E_ModalDampingMaterialNotDamped`, produced by `run_modal_analysis` in
-// crates/reify-eval/src/modal_ops.rs), returning an empty modal result rather
-// than modes carrying `damping_ratio = 0` — a silent zero would be
-// indistinguishable from a genuinely undamped model (PRD §C6, INV-SF-2/SF-6).
+// crates/reify-eval/src/modal_ops.rs), failing the solve (the result cell is
+// Undef) rather than returning modes carrying `damping_ratio = 0` — a silent
+// zero would be indistinguishable from a genuinely undamped model (PRD §C6,
+// INV-SF-2/SF-6).
 //
 // ANGULAR-RATE CROSS-REFERENCE. `extra`'s coefficients are consumed against the
 // SAME ω = 2π·f as `RayleighDamping`'s own — see the ANGULAR-RATE TRAP note on

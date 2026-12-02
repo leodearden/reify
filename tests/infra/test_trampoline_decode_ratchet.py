@@ -255,8 +255,10 @@ def rows(root):
                 construct=INLINE_FAILED,
                 view=rcr.View.CODE,
                 paths=STDLIB_INPUTS_CONSUMERS,
-                baseline=8, target=8,
-                lowered_by="hold: non-decode outcomes, S16 trampoline factoring"),
+                baseline=9, target=9,
+                lowered_by="hold: non-decode outcomes, S16 trampoline factoring; "
+                           "ζ₀ #9287 raised it by modal_failure, modal_ops.rs's "
+                           "single modal non-decode Failed point"),
         rcr.Row(row_id="inline-failed-shell-extract",
                 construct=INLINE_FAILED,
                 view=rcr.View.CODE,

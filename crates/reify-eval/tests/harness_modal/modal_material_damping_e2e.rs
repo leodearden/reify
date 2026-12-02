@@ -75,8 +75,9 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 use reify_core::ValueCellId;
+use reify_eval::cache::NodeId;
 use reify_eval::compute_targets::register_compute_fns;
-use reify_ir::Value;
+use reify_ir::{Freshness, Value};
 use reify_test_support::{errors_only, make_simple_engine, parse_and_compile_with_stdlib};
 
 /// The Rayleigh β the `_rayl` and `_both` arms declare, in seconds. Kept as a
@@ -585,9 +586,12 @@ structure def DampedProbe {
 
 /// What one probe evaluation produced.
 struct ProbeEval {
-    /// The `r` result cell: a `ModalResult`, or `Undef` when the solve failed.
+    /// The `r` result cell: a `ModalResult`, or `Undef` when the solve failed
+    /// (a failed cell is written no value).
     r: Value,
-    /// The `n_modes_returned` cell.
+    /// The `r` cell's freshness: `Failed` when the solve failed.
+    r_freshness: Freshness,
+    /// The `n_modes_returned` cell, `Undef` when it was written no value.
     n_modes_returned: Value,
     /// The eval diagnostics.
     diagnostics: Vec<reify_core::Diagnostic>,
@@ -620,29 +624,13 @@ fn eval_diagnostics(struct_name: &str, source: &str) -> ProbeEval {
     let mut engine = make_simple_engine();
     register_compute_fns(&mut engine);
     let eval_result = engine.eval(&compiled);
-    let r = eval_result
-        .values
-        .get(&ValueCellId::new(struct_name, "r"))
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!(
-                "{struct_name}.r not found; diagnostics: {:#?}",
-                eval_result.diagnostics
-            )
-        });
-    let n_modes_returned = eval_result
-        .values
-        .get(&ValueCellId::new(struct_name, "n_modes_returned"))
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!(
-                "{struct_name}.n_modes_returned not found; diagnostics: {:#?}",
-                eval_result.diagnostics
-            )
-        });
+    let r_id = ValueCellId::new(struct_name, "r");
     ProbeEval {
-        r,
-        n_modes_returned,
+        r: eval_result.values.get_or_undef(&r_id),
+        r_freshness: engine.freshness(&NodeId::Value(r_id)),
+        n_modes_returned: eval_result
+            .values
+            .get_or_undef(&ValueCellId::new(struct_name, "n_modes_returned")),
         diagnostics: eval_result.diagnostics.clone(),
     }
 }
@@ -666,7 +654,12 @@ fn eval_diagnostics(struct_name: &str, source: &str) -> ProbeEval {
 /// the nonzero exit.
 #[test]
 fn material_damping_over_a_non_damped_material_is_a_coded_eval_error() {
-    let ProbeEval { r, diagnostics, .. } = eval_diagnostics(
+    let ProbeEval {
+        r,
+        r_freshness,
+        diagnostics,
+        ..
+    } = eval_diagnostics(
         "NotDampedProbe",
         &NOT_DAMPED_SOURCE_TEMPLATE.replace("{damping}", "MaterialDamping()"),
     );
@@ -717,7 +710,12 @@ fn material_damping_over_a_non_damped_material_is_a_coded_eval_error() {
 
     // (vi) NO MODES CARRYING ζ = 0. B8's normative wording is "eval error
     // naming the material; NOT damping_ratio = 0", so an Error alongside a full
-    // modes list still fails the signal. The solve FAILS, so its cell is Undef.
+    // modes list still fails the signal. The solve FAILS, so its cell is
+    // Failed and holds no value.
+    assert!(
+        matches!(r_freshness, Freshness::Failed { .. }),
+        "the rejection must FAIL the solve's cell; got {r_freshness:?}"
+    );
     assert_eq!(
         r,
         Value::Undef,

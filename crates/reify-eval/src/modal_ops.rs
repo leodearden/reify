@@ -222,12 +222,16 @@ pub(crate) struct ModalCoreResult {
     /// Frobenius norm `‖K‖_F` of the full assembled stiffness matrix —
     /// the companion `ModalResult.stiffness_matrix_norm` diagnostic (PRD §4.1).
     pub(crate) stiffness_matrix_norm: f64,
-    /// Non-fatal diagnostics surfaced by the solve: `W_ModalRigidBodyMode` (a
+    /// Diagnostics surfaced by the solve: `W_ModalRigidBodyMode` (a
     /// near-zero / rigid-body mode → possible under-constraint) and
     /// `W_ModalConvergence` (fewer modes converged than requested). Message-
     /// based (`code: None`) per design_decision #6; the trampoline forwards
-    /// these into the `ComputeOutcome` (step 14).
+    /// these into the `ComputeOutcome` (step 14). When `fault` is not
+    /// [`ModalSolveFault::None`] they also carry the refusal's `Error`.
     pub(crate) diagnostics: Vec<Diagnostic>,
+    /// Why the eigensolve returned nothing, when it refused; the trampoline
+    /// fails the solve on any fault other than [`ModalSolveFault::None`].
+    fault: ModalSolveFault,
 }
 
 /// The assembled, BC- and `n_modes`-independent product of the modal solve: the
@@ -646,6 +650,7 @@ pub(crate) fn eigensolve_modal(
         mass_matrix_norm,
         stiffness_matrix_norm,
         diagnostics,
+        fault,
     }
 }
 
@@ -1163,11 +1168,32 @@ fn solve_generalized_eigen(
 }
 
 // ---------------------------------------------------------------------------
+// Modal-family failure
+// ---------------------------------------------------------------------------
+
+/// The modal family's one non-decode failure: a [`ComputeOutcome::Failed`]
+/// carrying `diagnostics`, at least one of which is an `Error`, so a loud modal
+/// failure can never be built quiet. Decode failures go through
+/// [`InputDecodeError::into_failed`] instead.
+fn modal_failure(diagnostics: Vec<Diagnostic>) -> ComputeOutcome {
+    debug_assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.severity == reify_core::Severity::Error),
+        "a modal failure carries at least one Severity::Error diagnostic; got {diagnostics:?}"
+    );
+    ComputeOutcome::Failed {
+        diagnostics,
+        structured_detail: vec![],
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Trampoline density guard (E_ModalNoMassMatrix)
 // ---------------------------------------------------------------------------
 
 /// Extract the material's mass density (kg/m³) for the consistent mass matrix,
-/// or short-circuit to a degenerate result.
+/// or fail the solve.
 ///
 /// The trampoline's first guard. The consistent mass matrix is
 /// `M = ∫ ρ NᵀN dV` — it cannot be assembled without a positive mass density,
@@ -1177,10 +1203,9 @@ fn solve_generalized_eigen(
 ///
 /// Returns `Ok(density)` for a positive `density` scalar (expected dimension
 /// `MASS_DENSITY`; read in SI = kg/m³). Otherwise returns `Err(outcome)`, where
-/// `outcome` is a [`ComputeOutcome::Completed`] carrying an `E_ModalNoMassMatrix`
-/// `Error` diagnostic and a degenerate empty-modes `ModalResult` — the
-/// trampoline forwards this verbatim (step 14). Message-based diagnostic
-/// (`code: None`) per design_decision #6.
+/// `outcome` is a [`ComputeOutcome::Failed`] carrying an `E_ModalNoMassMatrix`
+/// `Error` diagnostic — the trampoline forwards this verbatim (step 14).
+/// Message-based diagnostic (`code: None`) per design_decision #6.
 ///
 /// The dimension tag is intentionally NOT asserted here (the guard predicate is
 /// "missing or ≤ 0", mirroring buckling's permissive `Scalar { si_value, .. }`
@@ -1195,7 +1220,7 @@ fn solve_generalized_eigen(
 /// until the step-14 trampoline consumes it; until then only the step-11 unit
 /// test calls it.
 #[allow(clippy::result_large_err)]
-fn extract_density_or_degenerate(material: &Value) -> Result<f64, ComputeOutcome> {
+fn require_mass_density(material: &Value) -> Result<f64, ComputeOutcome> {
     // Marshal the material density into Option<f64>, keeping the existing
     // Scalar-only + positivity predicate (modal's own "no usable density" guard;
     // `> 0.0` also rejects NaN). Then delegate to the shared rung-walk so the
@@ -1215,23 +1240,16 @@ fn extract_density_or_degenerate(material: &Value) -> Result<f64, ComputeOutcome
     }
 }
 
-/// Build the degenerate short-circuit outcome for a missing / non-positive mass
-/// density: an `E_ModalNoMassMatrix` `Error` diagnostic plus an empty-modes
-/// `ModalResult` (no eigenproblem was solved).
+/// Build the failed outcome for a missing / non-positive mass density: an
+/// `E_ModalNoMassMatrix` `Error` diagnostic (no eigenproblem was solved).
 fn no_mass_matrix_outcome() -> ComputeOutcome {
     let diagnostic = Diagnostic::error(
         "E_ModalNoMassMatrix: the material carries no positive mass density \
          (`density` missing or ≤ 0), so the consistent mass matrix M cannot be \
          assembled and the free-vibration eigenproblem Kφ = λMφ is undefined; \
-         returning an empty modal result.",
+         the modal solve fails.",
     );
-    ComputeOutcome::Completed {
-        result: degenerate_modal_result(),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: vec![diagnostic],
-        structured_detail: vec![],
-    }
+    modal_failure(vec![diagnostic])
 }
 
 /// The runtime type name of a material value, for a diagnostic's subject.
@@ -1246,17 +1264,16 @@ fn material_type_name(val: &Value) -> &str {
     }
 }
 
-/// Build the degenerate short-circuit outcome for a `MaterialDamping` solve over
-/// a material that does not conform to `trait Damped` (task #6878, PRD leaf β
-/// §C6): an `E_ModalDampingMaterialNotDamped` `Error` diagnostic plus an
-/// empty-modes `ModalResult`.
+/// Build the failed outcome for a `MaterialDamping` solve over a material that
+/// does not conform to `trait Damped` (task #6878, PRD leaf β §C6): an
+/// `E_ModalDampingMaterialNotDamped` `Error` diagnostic.
 ///
 /// Fourth member of this file's eval-time-precondition-failure family, copying
-/// [`no_mass_matrix_outcome`]'s shape exactly (message-prefix code, degenerate
-/// result value, `new_warm_state: None`, `cost_per_byte: None`, empty
-/// `structured_detail`, short-circuit return placed before the expensive work).
+/// [`no_mass_matrix_outcome`]'s shape exactly (message-prefix code, a
+/// [`modal_failure`] outcome, short-circuit return placed before the expensive
+/// work).
 ///
-/// THE EMPTY RESULT IS THE POINT, not a side effect. B8's normative wording is
+/// THE FAILURE IS THE POINT, not a side effect. B8's normative wording is
 /// "eval error naming the material; NOT `damping_ratio = 0`". Returning valid
 /// frequencies alongside the Error would still put a literal `damping_ratio = 0`
 /// on the author's result surface — the exact artifact the signal forbids — and a
@@ -1278,17 +1295,11 @@ fn material_not_damped_outcome(material_type_name: &str) -> ComputeOutcome {
          crates/reify-compiler/stdlib/materials_fea.ri; (2) use one of the \
          conforming stdlib presets, which already declare a `loss_factor`; or \
          (3) switch the descriptor to `RayleighDamping(alpha, beta)` or \
-         `NoDamping()`, neither of which needs one. An EMPTY modal result is \
-         returned rather than modes carrying `damping_ratio = 0`, because a \
-         silent zero would be indistinguishable from a genuinely undamped model."
+         `NoDamping()`, neither of which needs one. The solve fails rather \
+         than returning modes with `damping_ratio = 0`, because a silent zero \
+         would be indistinguishable from a genuinely undamped model."
     ));
-    ComputeOutcome::Completed {
-        result: degenerate_modal_result(),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: vec![diagnostic],
-        structured_detail: vec![],
-    }
+    modal_failure(vec![diagnostic])
 }
 
 /// Returns the topology `Value` to embed in a ModalResult.
@@ -1452,9 +1463,10 @@ impl ModalTrampolineRun {
 /// from `phi_full` (length `3·n_nodes`) into `n_nodes` per-node `Vector3`,
 /// `(0,0,0)` at every Dirichlet-constrained node.
 ///
-/// A material with no positive `density` short-circuits to a degenerate
-/// empty-modes result plus an `E_ModalNoMassMatrix` Error (the
-/// [`extract_density_or_degenerate`] guard) — no mesh / eigensolve runs.
+/// A material with no positive `density` fails the solve with an
+/// `E_ModalNoMassMatrix` Error (the [`require_mass_density`] guard) — no mesh /
+/// eigensolve runs. An eigensolve the solver refuses ([`ModalSolveFault`]) fails
+/// the solve too, and donates no warm state.
 // G-allow: modal::free_vibration ComputeFn entry point (task #4066, done) — reached only via the fn-pointer registered in compute_targets::register_compute_fns (mod.rs:140), which the orphan audit cannot trace. Wired + tested in this file.
 pub(crate) fn run_modal_analysis(
     value_inputs: &[Value],
@@ -1476,9 +1488,9 @@ pub(crate) fn run_modal_analysis(
     }
 
     // ── (1) density guard — no M without a positive density (short-circuit) ──
-    // The guard's degenerate outcome already carries new_warm_state = None, so a
-    // missing density neither reuses nor donates a cache (reused_assembly = false).
-    let density = match extract_density_or_degenerate(&value_inputs[0]) {
+    // The guard's outcome is Failed, so a missing density neither reuses nor
+    // donates a cache (reused_assembly = false).
+    let density = match require_mass_density(&value_inputs[0]) {
         Ok(d) => d,
         Err(outcome) => {
             return ModalTrampolineRun {
@@ -1648,6 +1660,27 @@ pub(crate) fn run_modal_analysis(
         &eigen_opts,
     );
 
+    // BC-realization notes FIRST, then the damping plan's, then the solve's own:
+    // an author reading a `W_ModalRigidBodyMode` warning wants the realization
+    // that produced it above the warning, not below. The damping notes sit
+    // between them because they describe the same INPUT-interpretation stage as
+    // the BC realization (what the trampoline made of the options you wrote),
+    // whereas `core.diagnostics` reports what the SOLVE then found. Ordering is
+    // deterministic by construction — all three are plain appends, none depends
+    // on iteration order.
+    let mut diagnostics = bc_diagnostics;
+    diagnostics.extend(damping_diagnostics);
+    diagnostics.extend(core.diagnostics);
+
+    // A refused eigensolve returned no modes: the solve fails, carrying every
+    // note gathered above beside the refusal's Error, and donates nothing.
+    if core.fault != ModalSolveFault::None {
+        return ModalTrampolineRun {
+            outcome: modal_failure(diagnostics),
+            reused_assembly,
+        };
+    }
+
     // ── (6) modes list: one Mode StructureInstance per returned mode ─────────
     // phi_full and frequencies are pushed in lockstep by solve_modal_core; assert
     // the invariant in debug builds so a future upstream change trips loudly.
@@ -1754,7 +1787,7 @@ pub(crate) fn run_modal_analysis(
     }));
 
     // ── (8) donate the assembled (K, M) as warm state (task κ) ───────────────
-    // `run_compute_dispatch` donates `new_warm_state` to the Compute node on a
+    // `run_compute_dispatch` donates the warm state to the Compute node on a
     // Completed outcome (and restores the prior on Cancelled/Failed). `key` is a
     // `Copy` ModalCacheKey, so reusing it from the (5) match guard is fine.
     // `cost_per_byte` is the reciprocal of the cache's estimated byte size — a
@@ -1770,25 +1803,8 @@ pub(crate) fn run_modal_analysis(
     } else {
         None
     };
-    let new_warm_state = Some(state);
-    // BC-realization notes FIRST, then the damping plan's, then the solve's own:
-    // an author reading a `W_ModalRigidBodyMode` warning wants the realization
-    // that produced it above the warning, not below. The damping notes sit
-    // between them because they describe the same INPUT-interpretation stage as
-    // the BC realization (what the trampoline made of the options you wrote),
-    // whereas `core.diagnostics` reports what the SOLVE then found. Ordering is
-    // deterministic by construction — all three are plain appends, none depends
-    // on iteration order.
-    let mut diagnostics = bc_diagnostics;
-    diagnostics.extend(damping_diagnostics);
-    diagnostics.extend(core.diagnostics);
-    let outcome = ComputeOutcome::Completed {
-        result,
-        new_warm_state,
-        cost_per_byte,
-        diagnostics,
-        structured_detail: vec![],
-    };
+    let outcome =
+        ComputeOutcome::completed_with_warm_state(result, diagnostics, state, cost_per_byte);
     ModalTrampolineRun {
         outcome,
         reused_assembly,
@@ -3505,7 +3521,7 @@ struct ModalDampingPlan {
 /// inherits the rejection rather than having to remember it.
 ///
 /// `clippy::result_large_err` is allowed for the same reason its sibling guard
-/// [`extract_density_or_degenerate`] allows it, and deliberately by the same
+/// [`require_mass_density`] allows it, and deliberately by the same
 /// mechanism so the two read alike: the `Err` carries a [`ComputeOutcome`] that
 /// [`run_modal_analysis`] returns BY VALUE and consumes immediately (the whole
 /// compute contract traffics in by-value `ComputeOutcome`), so boxing this
@@ -4390,7 +4406,7 @@ mod tests {
         assemble_mechanism_km,
         assemble_modal_km, build_beam_mesh, build_dirichlet_bcs,
         degenerate_displacement_history, degenerate_modal_result, displacement_at_trampoline,
-        eigensolve_modal, extract_density_or_degenerate,
+        eigensolve_modal, require_mass_density,
         extract_loss_factor, face_company, face_realization,
         frobenius_norm,
         modal_convergence_warning,
@@ -6892,29 +6908,29 @@ mod tests {
     /// guard and yields `Ok(density)` (PRD diagnostics; design_decision #6:
     /// message-based, `code: None`).
     ///
-    /// RED: `extract_density_or_degenerate` is absent until step 12.
+    /// RED: `require_mass_density` is absent until step 12.
     #[test]
     fn trampoline_density_guard_flags_missing_or_nonpositive_density() {
         // (a) missing `density` field → Failed with E_ModalNoMassMatrix.
-        match extract_density_or_degenerate(&material_with_density(None)) {
+        match require_mass_density(&material_with_density(None)) {
             Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("missing density must short-circuit; got Ok({d})"),
         }
 
         // (b) zero density → Failed (≤ 0 fails the guard).
-        match extract_density_or_degenerate(&material_with_density(Some(0.0))) {
+        match require_mass_density(&material_with_density(Some(0.0))) {
             Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("zero density must short-circuit; got Ok({d})"),
         }
 
         // (c) negative density → Failed.
-        match extract_density_or_degenerate(&material_with_density(Some(-1.0))) {
+        match require_mass_density(&material_with_density(Some(-1.0))) {
             Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("negative density must short-circuit; got Ok({d})"),
         }
 
         // (d) positive density → Ok(density), no short-circuit.
-        match extract_density_or_degenerate(&material_with_density(Some(7850.0))) {
+        match require_mass_density(&material_with_density(Some(7850.0))) {
             Ok(got) => assert!(
                 (got - 7850.0).abs() < 1e-9,
                 "positive density must pass through unchanged; got {got}",
@@ -11619,9 +11635,9 @@ mod tests {
         // ── shared positive-density material ────────────────────────────────
         let material = material_with_density(Some(7850.0));
 
-        // (1) Modal path: extract_density_or_degenerate reads the density
+        // (1) Modal path: require_mass_density reads the density
         //     directly from the material Value.
-        let modal_rho = match extract_density_or_degenerate(&material) {
+        let modal_rho = match require_mass_density(&material) {
             Ok(rho) => rho,
             Err(_) => panic!("positive density must pass the modal guard"),
         };
@@ -11668,7 +11684,7 @@ mod tests {
 
         // (4) Modal STRICT tail: missing density → E_ModalNoMassMatrix, never water.
         let missing_material = material_with_density(None);
-        match extract_density_or_degenerate(&missing_material) {
+        match require_mass_density(&missing_material) {
             Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("missing density must short-circuit; got Ok({d})"),
         }
