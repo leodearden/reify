@@ -63,6 +63,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed=cpp/occt_wrapper.h");
     println!("cargo:rerun-if-changed=cpp/occt_wrapper.cpp");
+    println!("cargo:rerun-if-changed=cpp/boolean_safe_frame.h");
+    println!("cargo:rerun-if-changed=cpp/boolean_safe_frame.cpp");
     println!("cargo:rerun-if-changed=src/ffi.rs");
 
     // Build the cxx bridge + C++ wrapper
@@ -70,6 +72,7 @@ fn main() {
     let mut build = cxx_build::bridge("src/ffi.rs");
     build
         .file("cpp/occt_wrapper.cpp")
+        .file("cpp/boolean_safe_frame.cpp")
         .include(&include_dir)
         .include(crate_dir.join("cpp"))
         .include(&out_dir)

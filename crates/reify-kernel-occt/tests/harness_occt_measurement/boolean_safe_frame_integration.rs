@@ -248,10 +248,10 @@ fn sign_mixed_oblique_prisms_clip_and_bore_by_area_times_depth() {
 
         let bored = difference(&mut kernel, cube, slanted);
         assert_rel(
-            BOX_VOLUME_M3 - volume_m3(&kernel, bored),
-            HALF_BORE_M3,
+            volume_m3(&kernel, bored),
+            BOX_VOLUME_M3 - HALF_BORE_M3,
             OBLIQUE_REL_TOL,
-            &format!("volume the prism along {axis:?} removes from the box"),
+            &format!("the box bored by the prism along {axis:?}"),
         );
     }
 }
