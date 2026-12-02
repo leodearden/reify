@@ -37,6 +37,7 @@ mod ignore_attribute;
 use crate::ptodo_promise::is_owner_position;
 use ignore_attribute::{IgnoreForm, extract_ignore_reason, ignore_attr};
 use crate::scan_util::{contains_word, is_word_byte};
+use crate::kind::enum_with_all;
 use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
 use rusqlite::OptionalExtension;
 use std::collections::HashSet;
@@ -1149,23 +1150,6 @@ pub fn is_swept_ext(path: &str) -> bool {
 // -----------------------------------------------------------------------
 // §8.3 per-file classification
 // -----------------------------------------------------------------------
-
-/// Declares a fieldless enum together with its `ALL` list from ONE variant
-/// list, so a variant cannot exist without being in `ALL`.
-macro_rules! enum_with_all {
-    (
-        $(#[$enum_meta:meta])*
-        enum $name:ident { $($(#[$variant_meta:meta])* $variant:ident,)+ }
-    ) => {
-        $(#[$enum_meta])*
-        enum $name { $($(#[$variant_meta])* $variant,)+ }
-
-        impl $name {
-            /// Every variant, in declaration order.
-            const ALL: &'static [$name] = &[$($name::$variant),+];
-        }
-    };
-}
 
 enum_with_all! {
     /// The structural-lane finding kinds α emits (severity per
