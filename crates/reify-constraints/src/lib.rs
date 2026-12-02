@@ -9,6 +9,7 @@ mod cpsat;
 mod decompose;
 mod dependent_reads;
 mod discrete_fallback;
+mod domain;
 mod dual_jacobian;
 pub mod hc4;
 mod inequality;
