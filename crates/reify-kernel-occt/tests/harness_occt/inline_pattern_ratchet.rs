@@ -5,9 +5,10 @@
 //! crate's sources and holds it to a committed baseline. The rule is
 //! one-directional: live ≤ baseline. A new instance needs a visible baseline
 //! edit in the same diff; there is no allow-comment escape hatch. Later leaves
-//! (γ2, ε, θ, δ) add rows here. Equal validation messages across entry points
-//! are a behavioural property, guarded by `op_args_entry_point_parity.rs`, not
-//! a row here. γ2's rows (iv)–(vi) share one homed-uses mechanism: named
+//! (γ2, ε, θ, δ) add rows here; ι's rows (viii)–(x) home each lib.rs
+//! partition's OCCT calls in history.rs, query.rs and execute.rs. Equal
+//! validation messages across entry points are a behavioural property, guarded
+//! by `op_args_entry_point_parity.rs`, not a row here. γ2's rows (iv)–(vi) share one homed-uses mechanism: named
 //! identifiers used only inside their home fns, every home seen using one.
 //! Row (vii) bans a `map_err` whose closure discards its argument (`|_|`,
 //! `|_e|`) to mint a `QueryError`, `ExportError` or `TessError`
@@ -1317,6 +1318,52 @@ fn row_vii_no_discarding_map_err_mints_invalid_handle() {
     );
 }
 
+// ── rows (viii)–(x): ι's lib.rs partition ───────────────────────────────────
+
+// Each row homes one family of OCCT builders or readers in the partition
+// module that owns it. Only an `ffi::` call counts: the history.rs free fns
+// and the lib.rs facades share the boolean builders' names.
+
+const ROW_VIII: HomedRow = HomedRow {
+    id: "viii",
+    idents: &[
+        "boolean_fuse_with_history",
+        "boolean_cut_with_history",
+        "boolean_common_with_history",
+        "make_fillet_with_history",
+        "make_fillet_edges_with_history",
+        "make_chamfer_with_history",
+        "make_chamfer_edges_with_history",
+        "make_chamfer_asymmetric_edges_with_history",
+        "make_prism_with_history",
+        "make_revolve_with_history",
+        "make_pipe_with_history",
+        "make_loft_with_history",
+    ],
+    receivers: Some(&["ffi::"]),
+    homes: &[
+        ("history.rs", "boolean_fuse_with_history"),
+        ("history.rs", "boolean_cut_with_history"),
+        ("history.rs", "boolean_common_with_history"),
+        ("history.rs", "fillet_with_history"),
+        ("history.rs", "fillet_edges_with_history"),
+        ("history.rs", "chamfer_with_history"),
+        ("history.rs", "chamfer_edges_with_history"),
+        ("history.rs", "chamfer_asymmetric_edges_with_history"),
+        ("history.rs", "extrude_with_history"),
+        ("history.rs", "revolve_with_history"),
+        ("history.rs", "sweep_with_history"),
+        ("history.rs", "loft_with_history"),
+    ],
+    baseline: 0,
+    remedy: "build through the history::*_with_history primitive",
+};
+
+#[test]
+fn row_viii_history_builders_only_in_history_rs() {
+    assert_homed_row(&ROW_VIII);
+}
+
 // ── self-tests: scanner ─────────────────────────────────────────────────────
 
 /// A synthetic source written as an indented raw string, minus its leading
@@ -2333,4 +2380,48 @@ mod tests {
     let scan = row_vii_scan("src/lib.rs", src);
     assert!(scan.live.is_empty(), "{scan:?}");
     assert_eq!(scan.heads, 0, "no production `map_err(|_|` head remains");
+}
+
+// ── self-tests: rows (viii)–(x) ─────────────────────────────────────────────
+
+#[test]
+fn row_viii_counts_only_ffi_calls_outside_history_rs() {
+    let inlined = snippet(
+        r#"
+pub(crate) fn execute(store: &mut ShapeStore, op: &GeometryOp) -> R {
+    let history = ffi::ffi::make_prism_with_history(profile, 0.0, 0.0, distance)
+        .map_err(op_failed)?;
+}
+"#,
+    );
+    assert_eq!(
+        homed_live_lines(&ROW_VIII, "src/execute.rs", inlined),
+        vec![2]
+    );
+
+    let facade = snippet(
+        r#"
+pub fn boolean_fuse_with_history(&mut self, l: GeometryHandleId, r: GeometryHandleId) -> R {
+    history::boolean_fuse_with_history(&mut self.store, l, r)
+}
+"#,
+    );
+    let scan = homed_scan(&ROW_VIII, "src/lib.rs", facade);
+    assert!(scan.live.is_empty(), "{scan:?}");
+
+    let homed = snippet(
+        r#"
+pub(crate) fn extrude_with_history(store: &mut ShapeStore, profile_id: GeometryHandleId) -> R {
+    let history = ffi::ffi::make_prism_with_history(profile_shape, 0.0, 0.0, distance)
+        .map_err(op_failed)?;
+}
+"#,
+    );
+    let scan = homed_scan(&ROW_VIII, "src/history.rs", homed);
+    assert!(scan.live.is_empty(), "{scan:?}");
+    assert!(
+        scan.homes_seen
+            .contains(&("history.rs".to_owned(), "extrude_with_history".to_owned())),
+        "{scan:?}"
+    );
 }
