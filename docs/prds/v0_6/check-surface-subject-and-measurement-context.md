@@ -176,24 +176,30 @@ Subsumed at decompose (cancelled with a reason naming the leaf): #7991 → β, #
 
 ## §8 — Ratchet member
 
-`tests/infra/test_check_surface_ratchets.py` (stdlib unittest; `test_check_surface_ratchets.sh` wrapper; `run-all-classification.manifest` row and a `nothing-vacuous-and-unowned` census row in the same diff) on #8730's `rust_construct_ratchet` engine. Its production view skips inline `#[cfg(test)]` modules but counts external test files under `src/`, so every row names **explicit production files** (a not-yet-existing file globs to nothing). Rows whose constructs no other task moves are baselined by α; rows whose files sibling tasks rewrite before S12 reaches them are **added by the lowering leaf at target**, as a regression guard, so no sibling landing ever turns a row STALE or over-baseline.
+`tests/infra/test_check_surface_ratchets.py` (stdlib unittest; `test_check_surface_ratchets.sh` wrapper; `run-all-classification.manifest` row and a `nothing-vacuous-and-unowned` census row in the same diff) on #8730's `rust_construct_ratchet` engine. Its production view skips inline `#[cfg(test)]` modules but counts external test files under `src/`, so every row names **explicit production files**. A row path that matches no file reds the member (`rust_construct_ratchet._scope` records it as missing and `RowResult.violation` reports it), so a row names only files that exist when the row is added. A leaf that moves a row's construct into another file, or renames or deletes a file a row names, re-points the row in its own diff; otherwise the row reds STALE below its baseline, or on the missing path. α baselines the rows marked "α". Every other row is added by its lowering leaf, at target, as a regression guard. Every leaf that adds a row depends on α, directly (μ, ε1) or through its prerequisites (ζ1, δ), so the member file exists before any of them adds to it.
 
-| Row | Construct | Files | Dated count | Target | Added by | Lowered by |
+Counts measured with the engine at `e919716629` (2026-12-02); the first counts were dated 2026-10-13 (`cef0d08edc`). α re-measures at its own base, and its baselines are authoritative.
+
+| Row | Construct | Files | Count | Target | Added by | Lowered by |
 |---|---|---|---|---|---|---|
-| C1 | selector `\.(starts_with\|contains)\((claim\|&needle)` | `crates/reify-eval/src/engine_constraints.rs`, `crates/reify-eval/src/engine_build.rs` | 3 | 0 | β (at 0) | β |
-| C2 | claim-grammar constants and parsers (`INDETERMINACY_*`, `CONSTRAINT_CLAIM_PREFIX`, `VIOLATION_INFIX`) | `crates/reify-cli/src/check_verdict.rs`, `crates/reify-cli/src/main.rs` | 4 code lines | 0 | β (at 0) | β |
-| C3 | `violated_messages` | `crates/reify-lsp/src/diagnostics.rs` | 2 | 0 | α | γ |
-| C4 | verdict-grammar format strings outside reify-constraints' `verdict` module | `crates/reify-constraints/src/lib.rs`, `crates/reify-eval/src/engine_constraints.rs`, `crates/reify-lsp/src/diagnostics.rs` | 7 | 0 | α | β (4), γ (3) |
-| C5 | `realization_belongs_to` | `crates/reify-eval/src/tolerance_combine.rs`, `crates/reify-eval/src/representation_within.rs` | 2 | 0 | α | ε2 |
-| C6 | `self.(achieved_repr_tol\|realization_handles\|capture_repr_tol)` | `crates/reify-eval/src/engine_constraints.rs` | 8 | 0 | ε1 (at 0) | ε1 |
-| C7 | `conforms_to_(trait\|output)` | `crates/reify-eval/src/{bom_report,engine_build,tolerance_combine}.rs`, `gui/src-tauri/src/engine.rs`, `gui/src-tauri/src/engine/display_routing.rs`, `gui/src-tauri/src/engine/entity_tree.rs` | 13 regex hits | 0 | μ (at 0) | μ |
-| C8 | guard-value `Bool(true\|false)` branch arms | `crates/reify-eval/src/{engine_constraints,graph,invariants}.rs` | 6 | 0 | α | κ |
-| C9 | inline `trait_registry` / `template_by_name` `.insert(` | `crates/reify-eval/src/engine_constraints.rs` | 8 | 0 | α | μ (registry), η (template map) |
-| C10 | `DiagnosticInfo {` literals | `gui/src-tauri/src/engine.rs`, `gui/src-tauri/src/engine/projection.rs` | 3 | 0 | δ (at 0) | δ |
-| C11 | `"(unresolved-source\|hot-reload-error)"` | `gui/src-tauri/src/engine.rs` | 3 | 0 | α | δ |
+| C1 | selector `\.(starts_with\|contains)\((claim\|&needle)` | `crates/reify-eval/src/engine_constraints.rs`, `crates/reify-eval/src/engine_build.rs` | — | — | not added | none: β #9024 is cancelled |
+| C2 | claim-grammar constants and parsers (`INDETERMINACY_*`, `CONSTRAINT_CLAIM_PREFIX`, `VIOLATION_INFIX`) | `crates/reify-cli/src/check_verdict.rs`, `crates/reify-cli/src/main.rs` | — | — | not added | none: β #9024 is cancelled |
+| C3 | `violated_messages` | `crates/reify-lsp/src/diagnostics.rs` | 2 | 2 (frozen) | α | none: γ #9025 is narrowed to its stage-function split |
+| C4 | verdict-grammar format strings `"constraint {…} violated\|indeterminate` | `crates/reify-constraints/src/lib.rs`, `crates/reify-eval/src/engine_constraints.rs`, `crates/reify-eval/src/unmeasured_attribution.rs`, `crates/reify-lsp/src/diagnostics.rs` | 7 | 7 (frozen) | α | none: β #9024 is cancelled and γ #9025 narrowed |
+| C5 | `realization_belongs_to` | `crates/reify-eval/src/tolerance_combine.rs` | 2 | 0 | α | ε2; λ moves it to `representation_within.rs` and re-points the row |
+| C6 | `self.(achieved_repr_tol\|realization_handles\|capture_repr_tol)` | `crates/reify-eval/src/engine_constraints.rs` | 8 | 0 | ε1 (at 0) | ε1, held behind #10510 |
+| C7 | `conforms_to_(trait\|output)` | `crates/reify-eval/src/{bom_report,engine_build,tolerance_combine}.rs`, `gui/src-tauri/src/engine.rs`, and S25 γ #8939's `engine/display_routing.rs` and `engine/entity_tree.rs` if they exist when μ lands | 13 regex hits | 0 | μ (at 0) | μ |
+| C8 | guard-value `Bool(true\|false)` match arms | `crates/reify-eval/src/{engine_constraints,graph,invariants}.rs` | 6 | 0 | α | κ, held behind #10510 |
+| C9 | inline `trait_registry` / `template_by_name` `.insert(` | `crates/reify-eval/src/engine_constraints.rs` | 0 | 0 | α (regression guard) | #5524 step 6, `7d3fff1eec`, before α |
+| C10 | `DiagnosticInfo {` literals | `gui/src-tauri/src/engine.rs`, and `gui/src-tauri/src/engine/projection.rs` if S25 ε #8941 has created it | 3 | 0 | δ (at 0) | δ, held behind #10937 |
+| C11 | `"(unresolved-source\|hot-reload-error)"` | `gui/src-tauri/src/engine.rs` | 3 | 0 | α | δ, held behind #10937 |
 | C12 | `fn module_has_` | `crates/reify-cli/src/module_capabilities.rs`, `crates/reify-cli/src/main.rs` | 6 | 0 | ζ1 (at 0) | ζ1 |
-| C13 | `"DFMSeverity"` recognition | `crates/reify-eval/src/engine_constraints.rs`, `crates/reify-eval/src/dfm_spec.rs` | 2 | 1 | α | θ |
-| C14 | `constraint_checker.check(` | `crates/reify-eval/src/engine_constraints.rs` | 5 | 1 | ι (at 1) | ι |
+| C13 | `"DFMSeverity"` recognition | `crates/reify-eval/src/engine_constraints.rs` | 2 | 1 | α | θ, which moves the rule-spec group to `dfm_spec.rs` and re-points the row |
+| C14 | `constraint_checker.check(` | `crates/reify-eval/src/engine_constraints.rs` | — | — | not added | none: ι #9016 is cancelled |
+
+- **C1, C2 and C14 are not added.** Their leaves were cancelled on 2026-11-26 (§0). Their constructs live in the old pipeline, which the new evaluation engine replaces (`docs/notes/old-evaluation-core-hold.md`). C14's construct no longer occurs: #10033 routed `dispatch_constraints`' five language-level checks through `Engine::check_language_level`.
+- **C3 and C4 are frozen at their baselines.** No S12 leaf lowers them. On the new engine a verdict names its subject by a relative address, and how the language server selects a verdict belongs to the session layer, #10551. The engine passes or fails on the baseline, so a frozen row still reds on one added construct. C4's files add `unmeasured_attribution.rs`: #6667 moved the RepresentationWithin Info producer, `unmeasured_constraint_attribution`, there from `dispatch_constraints`.
+- **C9 is already 0.** #5524 step 6 replaced both inline builds, in `measure_gdt_conformance` and `enumerate_gdt_callouts`, with lookups through the module's `DefEnv`. α declares the row at 0 as a regression guard. μ no longer lowers it, and η #9026 is cancelled.
 
 ## §9 — Decomposition plan
 
