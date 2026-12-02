@@ -897,3 +897,21 @@ fn scenario_h4() {
         "a member whose guard is a root's parameter with no value"
     );
 }
+
+/// Reproduces defect `explore:20261201T132751:1`: a definition declared twice
+/// was loaded as a mix of its two declarations.
+#[test]
+fn a_definition_declared_twice_loads_its_first_declaration_only() {
+    let definitions = compiled_with(
+        "structure def A { param t : Length = 1mm }\nstructure def A { param w : Length = 2mm }\n",
+        &[DiagnosticCode::DuplicateDefinition],
+    );
+    let mut host = Host::new();
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("A")],
+        &Settings::default(),
+    );
+    assert_value("A.t", &ask(&mut host, &loaded, "A.t"), "1 mm");
+}
