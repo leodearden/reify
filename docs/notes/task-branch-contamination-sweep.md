@@ -113,7 +113,7 @@ Resolved in this order; the order *is* the invariant, and it is total:
 
 | Verdict | Meaning |
 |---|---|
-| `UNKNOWN` | the branch was not measured: the store was not read, the id is not in this tag's non-terminal set, or the git measurement failed (no such branch, unresolvable `--main-ref`, non-git `--repo`, failed diff) |
+| `UNKNOWN` | the branch was not measured: the store was not read, the id is not in this tag's non-terminal set, the git measurement failed (no such branch, unresolvable `--main-ref`, non-git `--repo`, failed diff), or a commit citation's verdict could not be computed (a grep in `scripts/lib_task_citation.sh` failed) |
 | `UNDECLARED` | the task declares no files. **Never** downgraded to `OUT-OF-SCOPE` |
 | `PEER-FILES` | some foreign path is declared by a live task other than this one |
 | `OUT-OF-SCOPE` | the foreign set is non-empty, but no live task declares any of it |
@@ -304,10 +304,11 @@ mutation-injection check proving the assertion can fail:
   stderr and still exits 0. Never add a third exit code — an environment fault must not be able to
   make a non-gating advisory consult gate.
 * **R4** — fail-safe degradation: an unreadable store, an id absent from the tag's non-terminal
-  set, an unresolvable ref, a failed diff or a failed SQL engine degrades the affected row (or the
-  whole report) to `UNKNOWN` with a warning on stderr, never an abort. The verdict is decided
-  *before* measurement, so a degraded row carries `-` in every column and can never be read as a
-  benign one. Fleet mode's "emit no row at all" is **not** a degradation channel for any ref it can
+  set, an unresolvable ref, a failed diff, a failed SQL engine or an uncomputable commit-citation
+  verdict degrades the affected row (or the whole report) to `UNKNOWN` with a warning on stderr,
+  never an abort. Every cause goes through one funnel that resets the whole row, so a degraded row
+  carries `-` in every column and can never be read as a benign one, even for the citation cause,
+  which is found part-way through measurement. Fleet mode's "emit no row at all" is **not** a degradation channel for any ref it can
   see: a ref is dropped only on the store's positive evidence about it, each such reason carrying
   its own counter. The single degradation with no row to live in — a non-git `--repo` — is reported
   as the whole-report `repo_unusable=1` token instead, still on stdout and still never an exit
