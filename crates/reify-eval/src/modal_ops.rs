@@ -1975,8 +1975,8 @@ fn assemble_mechanism_km(
                     "E_MechanismModalNoMass: body at list index {i}{body_id_tag} has \
                      an unresolvable mass (no MassProperties solid). The lumped \
                      generalized-coordinate eigenproblem Kφ = λMφ requires a known \
-                     scalar mass for every spanning-tree body — returning an empty \
-                     modal result.",
+                     scalar mass for every spanning-tree body — the modal solve \
+                     fails.",
                 )));
                 return (None, diagnostics);
             }
@@ -1988,21 +1988,20 @@ fn assemble_mechanism_km(
                     "E_MechanismModalNoMass: body at list index {i}{body_id_tag} has \
                      a MassProperties solid but MassProperties::from_value could not \
                      extract its scalar mass. The lumped generalized-coordinate \
-                     eigenproblem Kφ = λMφ is undefined — returning an empty \
-                     modal result.",
+                     eigenproblem Kφ = λMφ is undefined — the modal solve fails.",
                 )));
                 return (None, diagnostics);
             }
         };
         // Guard: a zero or negative diagonal mass makes Kφ=λMφ singular.
-        // Route to the degenerate result rather than letting inf/NaN propagate
-        // from solve_eigen_dense into the returned frequencies.
+        // Fail the solve rather than letting inf/NaN propagate from
+        // solve_eigen_dense into the returned frequencies.
         if mass <= 0.0 {
             diagnostics.push(Diagnostic::error(format!(
                 "E_MechanismModalNoMass: body at list index {i}{body_id_tag} has \
                  non-positive mass ({mass} kg). The lumped generalized-coordinate \
                  model requires mass > 0 to form a positive-definite M matrix — \
-                 returning an empty modal result.",
+                 the modal solve fails.",
             )));
             return (None, diagnostics);
         }
@@ -2199,9 +2198,8 @@ const MECHANISM_MODAL_ANALYSIS: &str = "mechanism_modal_analysis";
 /// rigid joints).  First-mode λ₀ = k/m (closed-form exact for diagonal
 /// system) → f = √λ₀/(2π) Hz via [`eigenvalue_to_frequency_hz`].
 ///
-/// Returns a degenerate empty-modes `ModalResult` with an `Error` diagnostic
-/// when the mechanism has no spanning-tree bodies or a body mass is
-/// unresolvable.
+/// Fails with an `Error` diagnostic when the mechanism has no spanning-tree
+/// bodies or a body mass is unresolvable.
 ///
 /// **`ModalOptions.n_modes` is respected**: the returned modes list is
 /// truncated to `n_modes` when `n_modes < n_physical_modes`.
@@ -2220,8 +2218,7 @@ const MECHANISM_MODAL_ANALYSIS: &str = "mechanism_modal_analysis";
 /// uncoupled frequencies for true coupled multi-body modes.
 ///
 /// Closed-chain mechanisms (any non-empty `loop_closures` list) are not
-/// supported and return the degenerate result. Only open-chain mechanisms are
-/// handled.
+/// supported and fail the solve. Only open-chain mechanisms are handled.
 fn run_mechanism_modal(
     value_inputs: &[Value],
     _prior_warm_state: Option<&OpaqueState>,
@@ -2248,15 +2245,9 @@ fn run_mechanism_modal(
                 "E_MechanismModalClosedChain: closed-chain mechanisms (non-empty \
                  loop_closures) are not supported by the lumped generalized-coordinate \
                  modal model. Only open-chain mechanisms (spanning-tree topologies) are \
-                 handled — returning an empty modal result.",
+                 handled — the modal solve fails.",
             );
-            return ComputeOutcome::Completed {
-                result: degenerate_modal_result(),
-                new_warm_state: None,
-                cost_per_byte: None,
-                diagnostics: vec![diag],
-                structured_detail: vec![],
-            };
+            return modal_failure(vec![diag]);
         }
     }
 
@@ -2273,16 +2264,10 @@ fn run_mechanism_modal(
                     "E_MechanismModalNoMass: the mechanism has no spanning-tree bodies \
                      or a body's mass is unresolvable or non-positive; the lumped \
                      generalized-coordinate eigenproblem Kφ = λMφ is undefined — \
-                     returning an empty modal result.",
+                     the modal solve fails.",
                 ));
             }
-            return ComputeOutcome::Completed {
-                result: degenerate_modal_result(),
-                new_warm_state: None,
-                cost_per_byte: None,
-                diagnostics,
-                structured_detail: vec![],
-            };
+            return modal_failure(diagnostics);
         }
     };
     // Norms of the PHYSICAL lumped M and K, taken before the step-(2) anchor
@@ -2413,9 +2398,9 @@ fn run_mechanism_modal(
     // silence.
     //
     // Placement: after assembly succeeded and before the modes are shaped.  A
-    // degenerate mechanism (closed chain, unresolvable mass) early-returns above
-    // with its own `E_MechanismModal*` Error and has no modes to damp, so the
-    // Error is the louder and correct signal there.
+    // mechanism that cannot be solved (closed chain, unresolvable mass) fails
+    // above with its own `E_MechanismModal*` Error and has no modes to damp, so
+    // the Error is the louder and correct signal there.
     let raw_options = value_inputs.get(1).unwrap_or(&Value::Undef);
     let options = match MechanismModalOptions::decode(raw_options) {
         Ok(options) => options,
@@ -2514,13 +2499,7 @@ fn run_mechanism_modal(
         mass_matrix_norm,
         stiffness_matrix_norm,
     );
-    ComputeOutcome::Completed {
-        result,
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics,
-        structured_detail: vec![],
-    }
+    ComputeOutcome::completed(result, diagnostics)
 }
 
 // G-allow: modal::mechanism_modal ComputeFn entry point (task #4271, done) — reached
