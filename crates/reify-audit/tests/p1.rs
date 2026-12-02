@@ -22,9 +22,10 @@ mod p1 {
 
 use crate::common::mcp_mock::spawn_mock_mcp;
 use reify_audit::jcodemunch_client::RealJCodemunchOps;
+use reify_audit::kind::{Kind, UnexaminedScope};
 use reify_audit::{
     AuditContext, ChangedSymbol, DeadSymbol, DeclSuppression, DoneProvenance, EvidenceRef, Finding,
-    JCodemunchOps, LayerViolation, MockGitOps, MockJCodemunchOps, Pattern, Severity,
+    JCodemunchOps, LayerViolation, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject,
     SymbolReference, TaskMetadata, UntestedSymbol, p1_producer_orphan,
 };
 use rusqlite::Connection;
@@ -235,6 +236,8 @@ mod tests {
             f.severity()
         );
         assert_eq!(f.subject_key(), "7001");
+        assert_eq!(f.kind(), Kind::P1ProducerOrphan);
+        assert_eq!(f.subject(), &Subject::Task("7001".to_string()));
         assert!(
             f.evidence().iter().any(|e| matches!(
                 e,
@@ -859,6 +862,8 @@ mod tests {
         );
         let f = unexamined[0];
         assert_eq!(f.subject_key(), "task_A", "it must name the failed task; got {f:?}");
+        assert_eq!(f.kind(), Kind::P1TaskUnexamined(UnexaminedScope::Task));
+        assert_eq!(f.subject(), &Subject::Task("task_A".to_string()));
         assert_eq!(
             f.severity(),
             Severity::Low,
@@ -1064,6 +1069,8 @@ mod tests {
         assert_eq!(f.pattern(), Pattern::P1TaskUnexamined);
         assert_eq!(f.severity(), Severity::Low);
         assert_eq!(f.subject_key(), "", "got {f:?}");
+        assert_eq!(f.kind(), Kind::P1TaskUnexamined(UnexaminedScope::Run));
+        assert_eq!(f.subject(), &Subject::Run);
         assert_eq!(f.evidence(), [], "the run cites nothing");
     }
 

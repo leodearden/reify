@@ -18,9 +18,10 @@ mod common;
 mod p5 {
 
 use crate::common::schema::{seed_db, insert_event, insert_task_completed_event};
+use reify_audit::kind::{Kind, PtodoKind, UnexaminedScope};
 use reify_audit::{
     AuditContext, ChangedSymbol, DeclSuppression, DoneProvenance, EvidenceRef, Finding, GitCommit,
-    MockGitOps, MockJCodemunchOps, Pattern, Severity, TaskMetadata, p5_phantom_done,
+    MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TaskMetadata, p5_phantom_done,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -191,20 +192,112 @@ mod tests {
             }
         }
 
-        // Finding: destructure every field by name.
-        let Finding {
-            pattern: _,
-            severity: _,
-            task_id: _,
-            summary: _,
-            evidence: _,
-        } = Finding {
-            pattern: Pattern::P5PhantomDone,
-            severity: Severity::Low,
-            task_id: "0".to_string(),
-            summary: "s".to_string(),
-            evidence: vec![],
+        // Finding: built through each constructor, read through every accessor.
+        let file = |path: &str| EvidenceRef::File { path: path.to_string() };
+        let at_line = Finding::at_line(
+            Kind::PTodo(PtodoKind::Untracked),
+            Severity::High,
+            "a.rs",
+            3,
+            Some("f".to_string()),
+            "// TODO: x",
+        );
+        let at_path = Finding::at_path(
+            Kind::PLayerViolation,
+            Severity::Low,
+            "crates/x",
+            "crates/x imports crates/y",
+        );
+        let for_task = Finding::for_task(Kind::P5PhantomDone, Severity::Medium, "7", "no provenance")
+            .with_evidence(file("b.rs"));
+        let run_level = Finding::run_level(
+            Kind::P1TaskUnexamined(UnexaminedScope::Run),
+            Severity::Low,
+            "P1 ran without jcodemunch",
+        );
+        let read = |f: &Finding| -> (
+            Pattern,
+            Kind,
+            Severity,
+            Subject,
+            String,
+            String,
+            Vec<EvidenceRef>,
+            Option<usize>,
+            String,
+        ) {
+            (
+                f.pattern(),
+                f.kind(),
+                f.severity(),
+                f.subject().clone(),
+                f.subject_key().to_string(),
+                f.detail().to_string(),
+                f.evidence().to_vec(),
+                f.line(),
+                f.summary().to_string(),
+            )
         };
+        assert_eq!(
+            read(&at_line),
+            (
+                Pattern::PTodo,
+                Kind::PTodo(PtodoKind::Untracked),
+                Severity::High,
+                Subject::Path("a.rs".to_string()),
+                "a.rs".to_string(),
+                "// TODO: x".to_string(),
+                vec![EvidenceRef::FileLine {
+                    path: "a.rs".to_string(),
+                    line: 3,
+                    symbol: Some("f".to_string()),
+                }],
+                Some(3),
+                "untracked: line 3: // TODO: x".to_string(),
+            ),
+        );
+        assert_eq!(
+            read(&at_path),
+            (
+                Pattern::PLayerViolation,
+                Kind::PLayerViolation,
+                Severity::Low,
+                Subject::Path("crates/x".to_string()),
+                "crates/x".to_string(),
+                "crates/x imports crates/y".to_string(),
+                vec![file("crates/x")],
+                None,
+                "crates/x imports crates/y".to_string(),
+            ),
+        );
+        assert_eq!(
+            read(&for_task),
+            (
+                Pattern::P5PhantomDone,
+                Kind::P5PhantomDone,
+                Severity::Medium,
+                Subject::Task("7".to_string()),
+                "7".to_string(),
+                "no provenance".to_string(),
+                vec![file("b.rs")],
+                None,
+                "no provenance".to_string(),
+            ),
+        );
+        assert_eq!(
+            read(&run_level),
+            (
+                Pattern::P1TaskUnexamined,
+                Kind::P1TaskUnexamined(UnexaminedScope::Run),
+                Severity::Low,
+                Subject::Run,
+                String::new(),
+                "P1 ran without jcodemunch".to_string(),
+                vec![],
+                None,
+                "task-unexamined: P1 ran without jcodemunch".to_string(),
+            ),
+        );
 
         // GitCommit: destructure every field by name.
         let GitCommit { sha: _, subject: _ } = GitCommit {
@@ -320,6 +413,8 @@ mod tests {
         assert_eq!(f.pattern, Pattern::P5PhantomDone);
         assert_eq!(f.severity, Severity::High);
         assert_eq!(f.task_id, "3242");
+        assert_eq!(f.kind(), Kind::P5PhantomDone);
+        assert_eq!(f.subject(), &Subject::Task("3242".to_string()));
 
         // Evidence must include a MetadataFiles ref naming the missing path.
         let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
@@ -403,6 +498,8 @@ mod tests {
             "Cargo.lock-only divergence must downgrade to Low; got {:?}",
             f.severity
         );
+        assert_eq!(f.kind(), Kind::P5PhantomDone);
+        assert_eq!(f.subject(), &Subject::Task("2000".to_string()));
         assert!(
             f.summary.to_lowercase().contains("cargo.lock"),
             "summary should mention Cargo.lock; got {:?}",
@@ -583,6 +680,8 @@ mod tests {
         assert_eq!(f.pattern, Pattern::P5MetadataFilesGitignored);
         assert_eq!(f.severity, Severity::Medium);
         assert_eq!(f.task_id, "6000");
+        assert_eq!(f.kind(), Kind::P5MetadataFilesGitignored);
+        assert_eq!(f.subject(), &Subject::Task("6000".to_string()));
         assert!(
             f.summary.to_lowercase().contains("gitignored"),
             "summary should mention gitignored entry; got {:?}",
@@ -2911,6 +3010,8 @@ mod tests {
         let f = h1_findings[0];
         assert_eq!(f.severity, Severity::Medium, "H1 must fire at Medium; got {:?}", f.severity);
         assert_eq!(f.task_id, "H1T1");
+        assert_eq!(f.kind(), Kind::P5TestsAssertEmpty);
+        assert_eq!(f.subject(), &Subject::Task("H1T1".to_string()));
         // Evidence must cite the test file.
         let file_ev = f.evidence.iter().find_map(|e| match e {
             EvidenceRef::File { path } => Some(path.as_str()),
@@ -3105,6 +3206,8 @@ mod tests {
         let f = h2_findings[0];
         assert_eq!(f.severity, Severity::Medium, "H2 must fire at Medium; got {:?}", f.severity);
         assert_eq!(f.task_id, "H2T1");
+        assert_eq!(f.kind(), Kind::P5LivePathStranded);
+        assert_eq!(f.subject(), &Subject::Task("H2T1".to_string()));
         // Evidence must cite the symbol's file.
         let file_ev = f.evidence.iter().find_map(|e| match e {
             EvidenceRef::File { path } => Some(path.as_str()),
@@ -3608,6 +3711,8 @@ mod tests {
         assert_eq!(f.severity(), Severity::Low);
         assert_eq!(f.subject_key(), "", "got {f:?}");
         assert_eq!(f.evidence(), [], "the run cites nothing");
+        assert_eq!(f.kind(), Kind::P5LivePathUnexamined(UnexaminedScope::Run));
+        assert_eq!(f.subject(), &Subject::Run);
     }
 
     /// H2's failed query: a cross-crate done task whose `get_changed_symbols`
@@ -3690,6 +3795,8 @@ mod tests {
         let f = unexamined[0];
         assert_eq!(f.severity, Severity::Low, "Low keeps the exit code neutral");
         assert_eq!(f.task_id, "H2FP5");
+        assert_eq!(f.kind(), Kind::P5LivePathUnexamined(UnexaminedScope::Task));
+        assert_eq!(f.subject(), &Subject::Task("H2FP5".to_string()));
         assert!(
             f.summary.contains("h2fp5_commit^1..h2fp5_commit"),
             "the summary must name the range that went unexamined; got {:?}",

@@ -668,7 +668,7 @@ mod tests {
     /// invariant every constructor asserts.
     mod located {
         use crate::kind::{Kind, PdiagKind, PprdStatusKind, PtodoKind, UnexaminedScope};
-        use crate::model::{EvidenceRef, Finding, Severity};
+        use crate::model::{EvidenceRef, Finding, Severity, Subject};
 
         fn file_line(path: &str, line: usize, symbol: Option<&str>) -> EvidenceRef {
             EvidenceRef::FileLine {
@@ -801,6 +801,54 @@ mod tests {
             let g = task_unexamined_run_level();
             assert_eq!(g.pattern(), Kind::P1TaskUnexamined(UnexaminedScope::Run).pattern());
             assert_eq!(g.severity(), Severity::Low);
+        }
+
+        #[test]
+        fn kind_is_what_was_given() {
+            assert_eq!(untracked_at_line_12().kind(), Kind::PTodo(PtodoKind::Untracked));
+            assert_eq!(ratchet_at_path().kind(), Kind::PDiag(PdiagKind::Ratchet));
+            assert_eq!(phantom_done_for_task_7().kind(), Kind::P5PhantomDone);
+            assert_eq!(
+                task_unexamined_run_level().kind(),
+                Kind::P1TaskUnexamined(UnexaminedScope::Run),
+            );
+        }
+
+        #[test]
+        fn subject_is_the_path_the_task_or_the_run() {
+            assert_eq!(untracked_at_line_12().subject(), &Subject::Path("a.rs".to_string()));
+            assert_eq!(
+                ratchet_at_path().subject(),
+                &Subject::Path("crates/x/src/a.rs".to_string()),
+            );
+            assert_eq!(phantom_done_for_task_7().subject(), &Subject::Task("7".to_string()));
+            assert_eq!(task_unexamined_run_level().subject(), &Subject::Run);
+        }
+
+        /// The detail is what the constructor was given: no token, no
+        /// `line N: `.
+        #[test]
+        fn detail_is_the_given_text_without_token_or_line() {
+            assert_eq!(untracked_at_line_12().detail(), "   // TODO: x");
+            assert_eq!(ratchet_at_path().detail(), "crates/x/src/a.rs has 2 code-less site(s)");
+            assert_eq!(
+                phantom_done_for_task_7().detail(),
+                "metadata.status=done but no provenance",
+            );
+            assert_eq!(task_unexamined_run_level().detail(), "P1 ran without jcodemunch this run");
+
+            let g_allow = Finding::at_line(
+                Kind::PTodo(PtodoKind::GAllowOrphaned),
+                Severity::High,
+                "crates/x/src/a.rs",
+                9,
+                None,
+                "#1 status=done: // G-allow: x",
+            );
+            assert_eq!(g_allow.detail(), "#1 status=done: // G-allow: x");
+            assert!(!g_allow.detail().contains("line 9"), "got {:?}", g_allow.detail());
+            assert!(!g_allow.detail().contains("g-allow-orphaned"), "got {:?}", g_allow.detail());
+            assert_eq!(g_allow.summary(), "g-allow-orphaned: line 9: #1 status=done: // G-allow: x");
         }
 
         /// `subject_key()` is the string the legacy `task_id` carried.

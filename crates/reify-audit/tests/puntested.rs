@@ -16,9 +16,10 @@
 
 mod puntested {
 
+use reify_audit::kind::Kind;
 use reify_audit::{
     AuditContext, EvidenceRef, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity, UntestedSymbol, puntested,
+    Severity, Subject, UntestedSymbol, puntested,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -98,6 +99,8 @@ mod tests {
             "crates/reify-core/src/solver.rs",
             "a PUNTESTED finding is about the symbol's file"
         );
+        assert_eq!(f.kind(), Kind::PUntested);
+        assert_eq!(f.subject(), &Subject::Path("crates/reify-core/src/solver.rs".to_string()));
 
         assert!(
             f.summary().contains("legacy_relax"),
@@ -280,6 +283,8 @@ mod tests {
         assert_eq!(f.pattern(), Pattern::PUntestedUnexamined, "got {f:?}");
         assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
         assert_eq!(f.subject_key(), "", "the failed query is about the whole run; got {f:?}");
+        assert_eq!(f.kind(), Kind::PUntestedUnexamined);
+        assert_eq!(f.subject(), &Subject::Run);
         for needle in ["get_untested_symbols", TIMEOUT] {
             assert!(
                 f.summary().contains(needle),

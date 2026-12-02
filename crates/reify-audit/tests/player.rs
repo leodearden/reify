@@ -16,9 +16,10 @@
 
 mod player {
 
+use reify_audit::kind::Kind;
 use reify_audit::{
     AuditContext, EvidenceRef, LayerViolation, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity, player,
+    Severity, Subject, player,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -78,6 +79,8 @@ mod tests {
             "crates/reify-ast/src/parser.rs",
             "a PLAYER finding is about the importing file"
         );
+        assert_eq!(f.kind(), Kind::PLayerViolation);
+        assert_eq!(f.subject(), &Subject::Path("crates/reify-ast/src/parser.rs".to_string()));
 
         assert!(
             f.summary().contains("crates/reify-ast/src/parser.rs"),
@@ -219,6 +222,8 @@ mod tests {
         assert_eq!(f.pattern(), Pattern::PLayerViolationUnexamined, "got {f:?}");
         assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
         assert_eq!(f.subject_key(), "", "the failed query is about the whole run; got {f:?}");
+        assert_eq!(f.kind(), Kind::PLayerViolationUnexamined);
+        assert_eq!(f.subject(), &Subject::Run);
         for needle in ["get_layer_violations", TIMEOUT] {
             assert!(
                 f.summary().contains(needle),

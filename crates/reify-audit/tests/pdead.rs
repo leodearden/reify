@@ -16,9 +16,10 @@
 
 mod pdead {
 
+use reify_audit::kind::Kind;
 use reify_audit::{
     AuditContext, DeadSymbol, EvidenceRef, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity, pdead_dead_code,
+    Severity, Subject, pdead_dead_code,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -148,6 +149,8 @@ mod tests {
         assert_eq!(findings.len(), 1, "got {findings:?}");
         let f = &findings[0];
         assert_eq!(f.subject_key(), "crates/reify-x/src/b.rs");
+        assert_eq!(f.kind(), Kind::PDeadCode);
+        assert_eq!(f.subject(), &Subject::Path("crates/reify-x/src/b.rs".to_string()));
         assert_eq!(
             f.evidence()[0],
             EvidenceRef::FileLine {
@@ -247,6 +250,8 @@ mod tests {
         assert_eq!(f.pattern(), Pattern::PDeadCodeUnexamined, "got {f:?}");
         assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
         assert_eq!(f.subject_key(), "", "the failed query is about the whole run; got {f:?}");
+        assert_eq!(f.kind(), Kind::PDeadCodeUnexamined);
+        assert_eq!(f.subject(), &Subject::Run);
         for needle in ["get_dead_code_v2", TIMEOUT] {
             assert!(
                 f.summary().contains(needle),

@@ -13,9 +13,10 @@
 
 mod p2 {
 
+use reify_audit::kind::Kind;
 use reify_audit::{
-    AuditContext, EvidenceRef, MockGitOps, MockJCodemunchOps, Pattern, Severity, TaskMetadata,
-    p2_consumer_stub,
+    AuditContext, EvidenceRef, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject,
+    TaskMetadata, p2_consumer_stub,
 };
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -127,6 +128,8 @@ mod tests {
         );
         for f in &findings {
             assert_eq!(f.pattern, Pattern::P2ConsumerStub, "wrong pattern: {:?}", f);
+            assert_eq!(f.kind(), Kind::P2ConsumerStub, "wrong kind: {f:?}");
+            assert_eq!(f.subject(), &Subject::Task(task_id.to_string()), "got {f:?}");
             // Family-i (crates/x/i.rs — `// fixme`) is Severity::Low after the
             // step-10 FIXME-downgrade impl; all other families remain Medium.
             let expected_severity = if f.evidence.iter().any(|e| match e {

@@ -15,9 +15,10 @@ mod common;
 
 mod ptodo {
 
+use reify_audit::kind::{Kind, PtodoKind};
 use reify_audit::{
     AuditContext, EvidenceRef, Finding, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity,
+    Severity, Subject,
 };
 use rusqlite::Connection;
 use std::path::Path;
@@ -99,6 +100,11 @@ mod tests {
         assert_eq!(
             finding_for("untracked.rs").evidence()[0],
             EvidenceRef::FileLine { path: "untracked.rs".to_string(), line: 1, symbol: None },
+        );
+        assert_eq!(finding_for("untracked.rs").kind(), Kind::PTodo(PtodoKind::Untracked));
+        assert_eq!(
+            finding_for("untracked.rs").subject(),
+            &Subject::Path("untracked.rs".to_string()),
         );
 
         // Per-kind severity: untracked→High; malformed-cite→Medium; phantom-tracking→Medium.
@@ -1378,7 +1384,8 @@ mod tests {
 
 mod inverse {
     use crate::common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
-    use reify_audit::{EvidenceRef, GitCommit, MockGitOps, Pattern, Severity};
+    use reify_audit::kind::{Kind, PtodoKind};
+    use reify_audit::{EvidenceRef, GitCommit, MockGitOps, Pattern, Severity, Subject};
     use std::collections::HashSet;
 
     fn tracked(paths: &[&str]) -> HashSet<String> {
@@ -1422,6 +1429,8 @@ mod inverse {
         assert_eq!(f.pattern(), Pattern::PTodo, "pattern: {f:?}");
         assert_eq!(f.severity(), Severity::Medium, "severity: {f:?}");
         assert_eq!(f.subject_key(), "42", "task_id must equal the task id: {f:?}");
+        assert_eq!(f.kind(), Kind::PTodo(PtodoKind::TaskCitesDeletedPath));
+        assert_eq!(f.subject(), &Subject::Task("42".to_string()));
         assert!(
             f.summary().starts_with("task-cites-deleted-path:"),
             "summary must start with kind prefix: {}",
@@ -1870,7 +1879,8 @@ mod inverse {
 
 mod liveness {
     use crate::common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
-    use reify_audit::{EvidenceRef, Pattern, Severity};
+    use reify_audit::kind::{Kind, PtodoKind};
+    use reify_audit::{EvidenceRef, Pattern, Severity, Subject};
 
     /// Build a single cited-marker tuple `(path, line, ids, text)` — the shape
     /// `check` collects from `scan_file`'s `Cited` entries.
@@ -1894,6 +1904,8 @@ mod liveness {
         assert!(f.summary().contains("#4444"), "summary must carry id: {}", f.summary());
         assert!(f.summary().contains("done"), "summary must carry status: {}", f.summary());
         assert_eq!(f.subject_key(), "a.rs");
+        assert_eq!(f.kind(), Kind::PTodo(PtodoKind::Orphaned));
+        assert_eq!(f.subject(), &Subject::Path("a.rs".to_string()));
         assert_eq!(
             f.evidence(),
             [EvidenceRef::FileLine { path: "a.rs".to_string(), line: 2, symbol: None }],
@@ -2104,7 +2116,8 @@ mod liveness {
 
 mod g_allow_liveness {
     use crate::common::schema::{insert_task, seed_tasks_db};
-    use reify_audit::{EvidenceRef, Pattern, Severity};
+    use reify_audit::kind::{Kind, PtodoKind};
+    use reify_audit::{EvidenceRef, Pattern, Severity, Subject};
 
     fn marker(path: &str, line: usize, ids: &[u32], text: &str) -> (String, usize, Vec<u32>, String) {
         (path.to_string(), line, ids.to_vec(), text.to_string())
@@ -2128,6 +2141,8 @@ mod g_allow_liveness {
         assert!(f.summary().contains("#3429"), "must carry id: {}", f.summary());
         assert!(f.summary().contains("cancelled"), "must carry status: {}", f.summary());
         assert_eq!(f.subject_key(), "src/x.rs");
+        assert_eq!(f.kind(), Kind::PTodo(PtodoKind::GAllowOrphaned));
+        assert_eq!(f.subject(), &Subject::Path("src/x.rs".to_string()));
         assert_eq!(
             f.evidence()[0],
             EvidenceRef::FileLine { path: "src/x.rs".to_string(), line: 10, symbol: None },

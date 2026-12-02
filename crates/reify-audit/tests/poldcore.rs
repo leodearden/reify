@@ -9,8 +9,9 @@
 mod common;
 
 use common::fixtures::legacy_meta;
+use reify_audit::kind::{Kind, PoldCoreKind};
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, MockGitOps, MockJCodemunchOps, Pattern, Severity,
+    AuditContext, EvidenceRef, Finding, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject,
     TaskMetadata,
 };
 use rusqlite::Connection;
@@ -152,6 +153,8 @@ fn only_the_task_with_no_edge_and_no_release_is_reported() {
     assert_eq!(finding.pattern, Pattern::POldCoreHold);
     assert_eq!(finding.severity, Severity::High);
     assert_eq!(finding.task_id, "900");
+    assert_eq!(finding.kind(), Kind::POldCoreHold(PoldCoreKind::HoldMissed));
+    assert_eq!(finding.subject(), &Subject::Task("900".to_string()));
     assert!(
         finding.summary.starts_with(HOLD_MISSED),
         "{}",
@@ -192,6 +195,11 @@ fn a_task_whose_only_held_file_is_registration_only_is_low() {
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert_eq!(findings[0].severity, Severity::Low);
     assert_eq!(findings[0].pattern, Pattern::POldCoreHold);
+    assert_eq!(
+        findings[0].kind(),
+        Kind::POldCoreHold(PoldCoreKind::HoldMissedRegistrationOnly),
+    );
+    assert_eq!(findings[0].subject(), &Subject::Task("900".to_string()));
     assert!(
         findings[0]
             .summary
@@ -348,6 +356,8 @@ fn assert_one_holder_state(findings: &[Finding], defects: &[&str]) {
     assert_eq!(finding.pattern, Pattern::POldCoreHold);
     assert_eq!(finding.severity, Severity::High);
     assert_eq!(finding.task_id, HOLDER);
+    assert_eq!(finding.kind(), Kind::POldCoreHold(PoldCoreKind::HolderState));
+    assert_eq!(finding.subject(), &Subject::Task(HOLDER.to_string()));
     assert_eq!(
         finding.evidence,
         vec![EvidenceRef::File {
@@ -430,6 +440,8 @@ fn assert_only_list_fault(findings: &[Finding], named: &[&str]) {
     assert_eq!(finding.pattern, Pattern::POldCoreHold);
     assert_eq!(finding.severity, Severity::High);
     assert_eq!(finding.task_id, HOLD_LIST);
+    assert_eq!(finding.kind(), Kind::POldCoreHold(PoldCoreKind::HoldListInvalid));
+    assert_eq!(finding.subject(), &Subject::Path(HOLD_LIST.to_string()));
     assert!(
         finding.summary.starts_with(HOLD_LIST_INVALID),
         "{}",

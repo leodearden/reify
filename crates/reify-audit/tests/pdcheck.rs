@@ -15,9 +15,10 @@ mod common;
 mod pdcheck {
 
 use common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
+use reify_audit::kind::{Kind, PdeliveredCheckKind};
 use reify_audit::{
     AuditContext, EvidenceRef, Finding, GitCommit, GitOps, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity,
+    Severity, Subject,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -200,6 +201,11 @@ fn unsatisfiable_row_with_rename_target_emits_high_finding() {
         "an unsatisfiable expect=present row blocks every dependent forever: {f:?}"
     );
     assert_eq!(f.task_id, "5778", "task_id: {f:?}");
+    assert_eq!(
+        f.kind(),
+        Kind::PDeliveredCheckPath(PdeliveredCheckKind::UnsatisfiablePath),
+    );
+    assert_eq!(f.subject(), &Subject::Task("5778".to_string()));
     assert!(
         f.summary.starts_with("delivered-check-unsatisfiable-path:"),
         "summary must lead with the kind prefix: {}",
@@ -374,6 +380,11 @@ fn vacuous_absent_row_emits_medium_finding() {
         Severity::Medium,
         "a vacuous check is a silent hole, not an outage: {f:?}"
     );
+    assert_eq!(
+        f.kind(),
+        Kind::PDeliveredCheckPath(PdeliveredCheckKind::VacuousAbsentPath),
+    );
+    assert_eq!(f.subject(), &Subject::Task("5790".to_string()));
     assert!(
         f.summary.starts_with("delivered-check-vacuous-absent-path:"),
         "summary must lead with the vacuous kind prefix: {}",
