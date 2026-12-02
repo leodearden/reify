@@ -5,8 +5,10 @@
 //! paths budget, which it may do only when the demand needs more paths
 //! resolved than the budget allows, and must do then for the first request
 //! on a snapshot, and a fresh core asked for the same paths in another
-//! order answers the same (the order check). What the run reached is
-//! counted, so a test can show it is not vacuous.
+//! order answers the same (the order check). The core runs in the debug
+//! mode, and a final answer it re-derives otherwise from its snapshot's
+//! index fails the run (check 3). What the run reached is counted, so a
+//! test can show it is not vacuous.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +22,8 @@ use super::charge::charged;
 use super::design::{Inputs, Key, ModelPath, ModelRef, ToyKind, Val, to_core};
 use super::expected::{Expect, Expected, Out};
 use super::fresh::{Answered, FreshMismatch, Order, fresh_check};
-use super::mismatch::Mismatch;
+use super::inherited_shapes::{self, Side};
+use super::mismatch::{Mismatch, SeenRederived};
 use super::nested_shapes;
 use super::reach::{Reach, Shape};
 use super::reference::{Reference, Trial};
@@ -133,10 +136,11 @@ fn is_limit_failure(read: &Expect) -> bool {
 }
 
 /// A core with every honest toy kind and the toy kernel, built on
-/// `store`.
+/// `store`, in the debug mode: every final answer it tells is re-derived
+/// from its snapshot's index (check 3).
 pub fn toy_core(store: Store) -> Core {
     toy::ungated(
-        toy::with_every_kind().on_store(store),
+        toy::with_every_kind().debug_mode().on_store(store),
         &toy::Watch::default(),
     )
 }
@@ -183,8 +187,25 @@ struct Opened {
     ended_by_budget: bool,
     /// Whether it was told the answer of a solve.
     told_solve: bool,
+    /// What it inherited, as the first request on a snapshot edited from
+    /// one whose live requests were each answered in full.
+    inheriting: Option<Inheriting>,
     demanded: BTreeMap<Path, ModelPath>,
     told: BTreeSet<Path>,
+}
+
+impl Opened {
+    fn answered_in_full(&self) -> bool {
+        self.told.len() == self.demanded.len()
+    }
+}
+
+/// What a request that inherited took over: the snapshot its own was
+/// edited from, and the paths the live requests there demanded.
+#[derive(Clone)]
+struct Inheriting {
+    from: usize,
+    kept: Vec<ModelPath>,
 }
 
 /// A solve answer the session checked.
@@ -306,6 +327,8 @@ impl Session {
             self.close(request, Then::End);
         }
         self.core.drain();
+        let rederived = self.core.counters().answers_rederived();
+        self.reach.reached_times(Shape::AnswerRederived, rederived);
         Ok(())
     }
 
@@ -415,6 +438,10 @@ impl Session {
         let solve_runs = self.solve_runs();
         let first_on_snapshot = !self.opened_on.contains_key(&snapshot.id());
         let solve_runs_at_first_open = *self.opened_on.entry(snapshot.id()).or_insert(solve_runs);
+        let inheriting = first_on_snapshot.then(|| self.inheriting(on)).flatten();
+        if inheriting.is_some() {
+            self.reach.reached(Shape::Inherited);
+        }
         let handle = self.core.evaluate(
             &snapshot,
             Demand::of(demanded.keys().cloned()),
@@ -431,11 +458,45 @@ impl Session {
             solve_runs_at_first_open,
             ended_by_budget: false,
             told_solve: false,
+            inheriting,
             demanded,
             told: BTreeSet::new(),
         };
         self.requests.insert(id, opened);
         id
+    }
+
+    /// What the first request on snapshot `on` inherits, read from the
+    /// session's own record: from the snapshot it was edited from, when a
+    /// live request is on that one, each live request there was answered
+    /// in full, and the two hold equal limit settings.
+    fn inheriting(&self, on: usize) -> Option<Inheriting> {
+        let from = self.edited_from[on]?;
+        let source = self.snapshots[from].id();
+        let live: Vec<&Opened> = self
+            .requests
+            .values()
+            .filter(|opened| opened.handle.is_some())
+            .filter(|opened| self.snapshots[opened.snapshot].id() == source)
+            .collect();
+        let limits = |inputs: &Inputs| -> Vec<(Key, Val)> {
+            let limits = inputs
+                .iter()
+                .filter(|(key, _)| matches!(key, Key::Limit(_)));
+            limits
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        };
+        let inherits = !live.is_empty()
+            && live.iter().all(|opened| opened.answered_in_full())
+            && limits(&self.models[from]) == limits(&self.models[on]);
+        let kept = live
+            .iter()
+            .flat_map(|opened| opened.demanded.values().cloned());
+        inherits.then(|| Inheriting {
+            from,
+            kept: kept.collect(),
+        })
     }
 
     fn close(&mut self, request: RequestId, then: Then) {
@@ -457,7 +518,20 @@ impl Session {
                     ..
                 } => self.answered(at, request, path, answer)?,
                 Event::Ended { request, error, .. } => self.ended(at, request, error)?,
-                Event::Progress { .. } | Event::Disagreed { .. } => {}
+                Event::Disagreed {
+                    request,
+                    path,
+                    rederived,
+                    ..
+                } => {
+                    return Err(Mismatch::Disagreed {
+                        event: at,
+                        snapshot: self.opened(request).snapshot,
+                        path: self.model_path(&path),
+                        rederived: SeenRederived::of(rederived),
+                    });
+                }
+                Event::Progress { .. } => {}
             }
         }
         Ok(())
@@ -635,7 +709,44 @@ impl Session {
                 path: model_path,
             });
         }
+        let opened = &self.requests[&request];
+        if opened.answered_in_full()
+            && let Some(inheriting) = opened.inheriting.clone()
+        {
+            let demanded: Vec<ModelPath> = opened.demanded.values().cloned().collect();
+            self.inheritance_census(&inheriting, snapshot, &demanded);
+        }
         Ok(())
+    }
+
+    /// Counts the shapes reached by the request on `on` demanding
+    /// `demanded`, answered in full, which inherited `inheriting`, as the
+    /// reference decides them for both snapshots.
+    fn inheritance_census(&mut self, inheriting: &Inheriting, on: usize, demanded: &[ModelPath]) {
+        let from = inheriting.from;
+        for path in &inheriting.kept {
+            if self.reference(from).answer(path).is_err() {
+                return;
+            }
+        }
+        self.reference(on);
+        let (before, after) = self.references.split_at_mut(on);
+        let (Some(earlier), Some(later)) = (before[from].as_mut(), after[0].as_mut()) else {
+            unreachable!("both references were made above, the earlier first")
+        };
+        let earlier = Side {
+            inputs: &self.models[from],
+            reference: earlier,
+            demanded: &inheriting.kept,
+        };
+        let later = Side {
+            inputs: &self.models[on],
+            reference: later,
+            demanded,
+        };
+        for shape in inherited_shapes::shapes(earlier, later) {
+            self.reach.reached(shape);
+        }
     }
 
     /// Counts the solve at `solve`, told on `snapshot` to a request opened

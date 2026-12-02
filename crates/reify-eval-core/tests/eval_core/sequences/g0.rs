@@ -11,9 +11,13 @@
 //! deferred to the snapshot, and pairs of solves reading each other's
 //! unknowns through their views) in
 //! designs that may hold rings of waits and limit settings, with
-//! evaluations that may be given a paths budget, at the gate's fixed
-//! seeds, pass check 1, check 2, the order check and the budget check, and
-//! together reach every shape the census names, so the run is not vacuous.
+//! evaluations that may be given a paths budget, and requests left live on
+//! a snapshot an edit is then evaluated on, so that the new snapshot
+//! inherits what is kept there (contract 4.4), at the gate's fixed seeds,
+//! pass check 1, check 2, check 3 (the debug mode re-derives every final
+//! answer told from its snapshot's index and agrees), the order check and
+//! the budget check, and together reach every shape the census names, so
+//! the run is not vacuous.
 //! REIFY_EVAL_CORE_SEQUENCES=N widens the run to seeds 1..=N outside the
 //! gate (PRD 5.5).
 

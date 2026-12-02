@@ -3,11 +3,33 @@
 
 use std::fmt;
 
-use reify_eval_core::{Path, RequestError};
+use reify_eval_core::{Answer, Path, Rederived, RequestError};
 
 use super::design::ModelPath;
 use super::expected::Invalid;
 use super::seen::Seen;
+
+/// What the debug mode found re-deriving a final answer, in a form that
+/// compares: another outcome, a stored chain reading a path the index has
+/// not answered, or a chain reaching a key where nothing is filed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SeenRederived {
+    Outcome(Box<Seen>),
+    Unanswered(Path),
+    NothingFiled,
+}
+
+impl SeenRederived {
+    pub fn of(rederived: Rederived) -> Self {
+        match rederived {
+            Rederived::Outcome(outcome) => {
+                SeenRederived::Outcome(Box::new(Seen::of_answer(Answer::Final(outcome))))
+            }
+            Rederived::Unanswered(path) => SeenRederived::Unanswered(path),
+            Rederived::NothingFiled => SeenRederived::NothingFiled,
+        }
+    }
+}
 
 /// What a check found wrong. `event` is the index of the host event after
 /// which it was seen, `snapshot` the index of the snapshot concerned.
@@ -104,6 +126,15 @@ pub enum Mismatch {
         snapshot: usize,
         invalid: Invalid,
     },
+    /// In the debug mode, the core re-derived the final answer it told at
+    /// `path` from its snapshot's index and found otherwise (contract 4.4,
+    /// check 3 of PRD 5.5).
+    Disagreed {
+        event: usize,
+        snapshot: usize,
+        path: ModelPath,
+        rederived: SeenRederived,
+    },
 }
 
 /// Which check a mismatch failed, for keeping a shrunk case on the same
@@ -122,6 +153,7 @@ pub enum MismatchKind {
     Order,
     OrderUnanswered,
     Invalid,
+    Disagreed,
 }
 
 impl Mismatch {
@@ -139,6 +171,7 @@ impl Mismatch {
             Mismatch::Order { .. } => MismatchKind::Order,
             Mismatch::OrderUnanswered { .. } => MismatchKind::OrderUnanswered,
             Mismatch::Invalid { .. } => MismatchKind::Invalid,
+            Mismatch::Disagreed { .. } => MismatchKind::Disagreed,
         }
     }
 }
@@ -262,6 +295,16 @@ impl fmt::Display for Mismatch {
             } => write!(
                 f,
                 "after event {event}, snapshot {snapshot} has no reference answer: {invalid:?}"
+            ),
+            Mismatch::Disagreed {
+                event,
+                snapshot,
+                path,
+                rederived,
+            } => write!(
+                f,
+                "after event {event}, at {path:?} on snapshot {snapshot}: the debug mode, \
+                 re-deriving the answer told from the core's index, found {rederived:?}"
             ),
         }
     }

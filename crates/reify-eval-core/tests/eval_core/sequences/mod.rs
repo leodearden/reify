@@ -10,6 +10,7 @@ mod faulty;
 mod fresh;
 mod g0;
 mod generator;
+mod inherited_shapes;
 mod mismatch;
 mod nested_draws;
 mod nested_shapes;
