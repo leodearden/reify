@@ -175,6 +175,24 @@ pub(crate) struct Declared<D = Arc<Declaration>> {
     pub under_declared_child: bool,
 }
 
+impl<D> Declared<D> {
+    /// The same, with its declaration `f` of this one's.
+    pub fn map_declaration<E>(self, f: impl FnOnce(D) -> E) -> Declared<E> {
+        let Declared {
+            declaration,
+            dependence,
+            read,
+            under_declared_child,
+        } = self;
+        Declared {
+            declaration: f(declaration),
+            dependence,
+            read,
+            under_declared_child,
+        }
+    }
+}
+
 /// An outcome a view supposes at a path, with its content.
 #[derive(Clone)]
 pub(crate) struct Supposed {

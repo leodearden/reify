@@ -611,19 +611,7 @@ impl Executor {
         {
             recorder::declared_by_independent_run(key, &self.indexes, &mut self.tasks);
         }
-        let Declared {
-            declaration,
-            dependence,
-            read,
-            under_declared_child,
-        } = declared;
-        let declared = Declared {
-            declaration: Outcome::Value(declaration),
-            dependence,
-            read,
-            under_declared_child,
-        };
-        self.work_out(key, declared)
+        self.work_out(key, declared.map_declaration(Outcome::Value))
     }
 
     /// Works out the path at `key`, which resolved to `declared`, or which
@@ -639,46 +627,38 @@ impl Executor {
             return None;
         }
         self.counters.count_path_resolved();
-        let Declared {
-            declaration,
-            dependence,
-            read,
-            under_declared_child,
-        } = declared;
-        let declaration = match declaration {
+        let declared = declared.map_declaration(|declaration| match declaration {
             Outcome::Value(_) => {
                 let depth = self.paths.depth(key.path);
                 let limits = self.indexes.of(key.state).limits();
                 limit_check::depth(depth, limits).map_or(declaration, Outcome::Failure)
             }
             other => other,
-        };
-        let (content, outcome) = match declaration {
+        });
+        let (content, outcome) = match &declared.declaration {
             Outcome::Value(_) if let Some(runs_in) = self.opener_runs_in(key) => {
                 self.await_opener(key, runs_in);
                 return None;
             }
             Outcome::Value(declaration) => {
+                let declaration = Arc::clone(declaration);
                 if let Some((supposed, level)) = self.indexes.of(key.state).supposed(key.path) {
                     let entry = Entry::supposed(supposed, level, declaration);
                     return Some(Work::Answered(key, entry));
                 }
-                let declared = Declared {
-                    declaration,
-                    dependence,
-                    read,
-                    under_declared_child,
-                };
-                self.look_up(key, declared);
+                self.look_up(key, declared.map_declaration(|_| declaration));
                 return None;
             }
-            Outcome::Failure(failure) => (Content::of_failure(&failure), Outcome::Failure(failure)),
+            Outcome::Failure(failure) => (
+                Content::of_failure(failure),
+                Outcome::Failure(failure.clone()),
+            ),
             Outcome::Absent => (Content::absent(), Outcome::Absent),
         };
         let entry = Entry {
-            reads: index::own_declaration(read),
-            under_declared_child,
-            ..Entry::settled(outcome, content, dependence)
+            reads: index::own_declaration(declared.read),
+            under_declared_child: declared.under_declared_child,
+            ..Entry::settled(outcome, content, declared.dependence)
         };
         Some(Work::Answered(key, entry))
     }
