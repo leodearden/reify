@@ -12,13 +12,18 @@ tasks:
       : ConstitutiveLaw, body : Solid, loads, supports, options) in crates/reify-compiler/stdlib/solver_elastic.ri,
       @optimized("solver::elastic_static"), sharing one Rust trampoline with the dims
       overloads and selecting the body layout by branching on the Value shape of arg
-      1 (Value::GeometryHandle). A1 copies this dispatch shape for modal.'
+      1 (Value::GeometryHandle). A1 copies this dispatch shape for modal. CORRECTED
+      2026-12-02 by #10972: #5498 folded modal_analysis_fns.ri into modal_analysis.ri
+      (c9f479d23b), so delivered_check.paths now names crates/reify-compiler/stdlib/modal_analysis.ri,
+      home of pub fn modal_analysis where A1 adds the body overload; pattern and expect
+      unchanged, and the pattern was absent from the old file and is absent from the
+      new one, so the check stays RED until A1 lands.'
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: body\s*:\s*Solid
       paths:
-      - crates/reify-compiler/stdlib/modal_analysis_fns.ri
+      - crates/reify-compiler/stdlib/modal_analysis.ri
       expect: present
   - name: realization-input-channel-is-n-ary-today
     binding: capability->producer (substrate, wired-on-main; probed 2026-09-01) —
