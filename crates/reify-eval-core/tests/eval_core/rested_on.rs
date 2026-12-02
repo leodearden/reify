@@ -883,6 +883,12 @@ fn calls(offset: i64) -> (InputKey, Input) {
     toy::named("calls", toy::Calls(vec![site]))
 }
 
+/// The child that the member "call" of the bound node's declarer declares
+/// at its one site.
+fn a_call_s_child() -> Binding {
+    Binding::Declarer(vec![Step::named("call"), toy::call_step(&[1], None)])
+}
+
 /// A toy solve over k, tried at each of `candidates` in order, whose one
 /// constraint c0 reads the child of a call over k, never the call itself:
 /// the child is k + offset, so c0 = k + offset - 3. Offset 0 solves k = 3,
@@ -892,7 +898,6 @@ fn solve_over_a_call_s_child(
     offset: i64,
     candidates: RangeInclusive<i64>,
 ) -> Vec<(InputKey, Input)> {
-    let child = Binding::Declarer(vec![Step::named("call"), toy::call_step(&[1], None)]);
     let [members, root] = toy::root_scope(
         "root",
         toy::members([
@@ -902,7 +907,7 @@ fn solve_over_a_call_s_child(
                 "call",
                 toy::call([toy::sibling(&["k"])], toy::input("calls")),
             ),
-            ("c0", toy::cell_over([toy::constant(-3), child])),
+            ("c0", toy::cell_over([toy::constant(-3), a_call_s_child()])),
         ]),
     );
     vec![
@@ -996,6 +1001,214 @@ fn a_solve_over_a_call_s_child_is_found_in_the_store_after_an_unrelated_edit() {
         1,
         "nothing the trials rested on changed, so the solve is found in the store"
     );
+}
+
+/// A model of the probe of instance arguments whose solve's one constraint
+/// is a call's child: its inputs, the solved path demanded and the call's
+/// path.
+struct CallProbe {
+    model: &'static str,
+    inputs: Vec<(InputKey, Input)>,
+    solved: Path,
+    call: Path,
+}
+
+/// D (`binding_of_the_root`) with a call's child as the constraint: the
+/// root binds k to the input `key`, and its call adds u and k passed along,
+/// so the child is u + k + `offset`. The call's passed hop ends at the
+/// root, so only the call reads the root's declaration.
+fn binding_of_the_root_read_by_a_call(key: &str, offset: i64) -> CallProbe {
+    let members = toy::members([
+        (
+            "solve",
+            toy::solve(
+                toy::input("problem"),
+                [toy::sibling(&["u"])],
+                [a_call_s_child()],
+            ),
+        ),
+        ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+        (
+            "call",
+            toy::call(
+                [toy::sibling(&["u"]), Binding::Passed(Ref::binding("k"))],
+                toy::input("calls"),
+            ),
+        ),
+    ]);
+    CallProbe {
+        model: "D",
+        inputs: probed(vec![
+            toy::root("root", instance("root", [("k", toy::input(key))])),
+            toy::named("root.members", members),
+            toy::named("k1", 4_i64),
+            toy::named("k2", 7_i64),
+            calls(offset),
+        ]),
+        solved: toy::member("u"),
+        call: toy::member("call"),
+    }
+}
+
+/// E (`constraint_as_argument`) with a call's child as the constraint:
+/// root/slot binds limit to the child of root's call, which reads slot/u,
+/// so the child is slot/u + `offset`.
+fn constraint_as_argument_from_a_call(offset: i64) -> CallProbe {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("slot", instance("slot", [("limit", a_call_s_child())])),
+            (
+                "call",
+                toy::call([toy::sibling(&["slot", "u"])], toy::input("calls")),
+            ),
+        ]),
+    );
+    CallProbe {
+        model: "E",
+        inputs: probed(vec![
+            members,
+            root,
+            slot_with_constraint_argument(),
+            calls(offset),
+        ]),
+        solved: toy::below("root", &["slot", "u"]),
+        call: toy::member("call"),
+    }
+}
+
+/// F (`unknown_as_argument`) with a call's child as the constraint: slot's
+/// call reads slot's argument x passed along, so the child is x +
+/// `offset`.
+fn unknown_as_argument_read_by_a_call(offset: i64) -> CallProbe {
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("slot", instance("slot", [("x", toy::sibling(&["x"]))])),
+            ("x", toy::solved_int(toy::sibling(&["slot", "solve"]), 0)),
+        ]),
+    );
+    let slot = toy::members([
+        (
+            "solve",
+            toy::solve(
+                toy::input("problem"),
+                [Binding::Passed(Ref::binding("x"))],
+                [a_call_s_child()],
+            ),
+        ),
+        (
+            "call",
+            toy::call([Binding::Passed(Ref::binding("x"))], toy::input("calls")),
+        ),
+    ]);
+    CallProbe {
+        model: "F",
+        inputs: probed(vec![
+            members,
+            root,
+            toy::named("slot.members", slot),
+            calls(offset),
+        ]),
+        solved: toy::member("x"),
+        call: toy::below("root", &["slot", "call"]),
+    }
+}
+
+/// The probe's solved path answered alone on a snapshot of `inputs`,
+/// rendered.
+fn solved_alone(core: &mut Core, inputs: &[(InputKey, Input)], probe: &CallProbe) -> String {
+    let snapshot = core.snapshot(inputs.iter().cloned());
+    let answer = toy::answer_alone(core, &snapshot, &probe.solved);
+    rendered(vec![answer]).remove(0)
+}
+
+#[test]
+fn a_solve_whose_constraint_is_a_call_s_child_reading_an_instance_argument_is_found_in_the_store_after_an_unrelated_edit()
+ {
+    for probe in [
+        binding_of_the_root_read_by_a_call("k1", -10),
+        constraint_as_argument_from_a_call(-6),
+        unknown_as_argument_read_by_a_call(-6),
+    ] {
+        let model = probe.model;
+        let expected = fresh(with_calls, &probe.inputs, &[&probe.solved]).remove(0);
+        assert_eq!(expected, "6", "{model}");
+
+        let mut core = with_calls().build();
+        assert_eq!(
+            solved_alone(&mut core, &probe.inputs, &probe),
+            expected,
+            "{model}"
+        );
+        assert_eq!(core.counters().body_runs(Solve::ID), 1, "{model}");
+        let call_runs = core.counters().body_runs(toy::Call::ID);
+        let snapshot = core.snapshot(probe.inputs.iter().cloned());
+        toy::answer_alone(&mut core, &snapshot, &probe.call);
+        assert_eq!(
+            core.counters().body_runs(toy::Call::ID),
+            call_runs + 1,
+            "{model}: the trial that held dropped the call as it declared the child the solve \
+             read, so no run of it there was filed: the precondition of this case"
+        );
+
+        let mut core = with_calls().build();
+        let unrelated = edited(&probe.inputs, [toy::named("unrelated", 1_i64)]);
+        for inputs in [&probe.inputs, &unrelated] {
+            assert_eq!(solved_alone(&mut core, inputs, &probe), expected, "{model}");
+        }
+        assert_eq!(
+            core.counters().body_runs(Solve::ID),
+            1,
+            "{model}: nothing the trials rested on changed, so the solve is found in the store"
+        );
+    }
+}
+
+#[test]
+fn a_stored_solve_over_a_call_s_child_reading_an_instance_argument_is_not_found_after_an_edit_to_what_the_dropped_call_read()
+ {
+    for (case, base, changed, expected) in [
+        (
+            "D, the root binds k to k2",
+            binding_of_the_root_read_by_a_call("k1", -10),
+            binding_of_the_root_read_by_a_call("k2", -10),
+            "3",
+        ),
+        (
+            "D, the call's child is offset by -9",
+            binding_of_the_root_read_by_a_call("k1", -10),
+            binding_of_the_root_read_by_a_call("k1", -9),
+            "5",
+        ),
+        (
+            "E, the call's child is offset by -3",
+            constraint_as_argument_from_a_call(-6),
+            constraint_as_argument_from_a_call(-3),
+            "3",
+        ),
+        (
+            "F, the call's child is offset by -3",
+            unknown_as_argument_read_by_a_call(-6),
+            unknown_as_argument_read_by_a_call(-3),
+            "3",
+        ),
+    ] {
+        let mut core = with_calls().build();
+        assert_eq!(solved_alone(&mut core, &base.inputs, &base), "6", "{case}");
+        let answer = solved_alone(&mut core, &changed.inputs, &changed);
+        assert_eq!(
+            vec![answer.clone()],
+            fresh(with_calls, &changed.inputs, &[&changed.solved]),
+            "{case}"
+        );
+        assert_eq!(answer, expected, "{case}");
+        assert_eq!(
+            core.counters().body_runs(Solve::ID),
+            2,
+            "{case}: what the dropped call read under the trials changed"
+        );
+    }
 }
 
 /// Reads the i64 at "x" and answers it: a node of its own kind, so that
