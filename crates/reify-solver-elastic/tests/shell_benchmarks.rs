@@ -321,10 +321,23 @@ fn normalize3(v: [f64; 3]) -> [f64; 3] {
 /// # Returns
 ///
 /// `Vec<AssemblyElement<'_>>` in the same order as `connectivity`.
+///
+/// # Panics
+///
+/// Panics unless there is exactly one stiffness per connectivity entry: a
+/// shorter slice would silently drop elements and read a too-soft, plausible-
+/// looking response.
 fn assembly_elements_for<'a>(
     connectivity: &'a [[usize; 3]],
     stiffness: &'a [ElementStiffness],
 ) -> Vec<AssemblyElement<'a>> {
+    assert_eq!(
+        stiffness.len(),
+        connectivity.len(),
+        "assembly_elements_for: {} element stiffnesses for {} triangles",
+        stiffness.len(),
+        connectivity.len()
+    );
     connectivity
         .iter()
         .zip(stiffness.iter())
@@ -1477,40 +1490,19 @@ fn scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band() {
 /// pinched-cylinder smoke test for the same rationale.
 #[test]
 fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outward() {
-    const R: f64 = 10.0;
-    const T: f64 = 0.04;
-    const NX: usize = 4; // polar angle (φ) divisions
-    const NY: usize = 4; // azimuthal angle (θ) divisions
-    const MACNEAL_HARDER_REF: f64 = 0.0940;
-
-    let mat = IsotropicElastic {
-        youngs_modulus: 6.825e7,
-        poisson_ratio: 0.3,
-    };
-
-    // RED: `hemisphere_quadrant_mesh` is not yet defined — compile error expected.
-    let (nodes, connectivity) = hemisphere_quadrant_mesh(NX, NY);
-    let n_nodes = nodes.len();
+    let bench = hemisphere_benchmark(4);
 
     // Build per-element stiffness via the production code path.
-    let stiffness = build_shell_stiffnesses(&nodes, &connectivity, T, &mat);
-    let elements = assembly_elements_for(&connectivity, &stiffness);
-
-    // BCs: x=0/y=0 mirror symmetry.  tol=0.5 is well inside every inter-node
-    // arc-length on the 4×4 mesh (≈ 3.1 in the φ-direction).
-    let tol = 0.5_f64;
-    let bcs = hemisphere_quadrant_symmetry_bcs(&nodes, tol);
-
-    // Loads: P/2 at each of the quadrant's two load points. The first entry is
-    // the outward +x load at (R, 0, 0), whose DOF is the measured u_x.
-    let point_loads = hemisphere_quadrant_loads(&nodes, R, tol);
-    let radial_dof = point_loads[0].0;
-
-    let u = solve_shell_system(&elements, n_nodes, &bcs, &point_loads);
+    let stiffness = build_shell_stiffnesses(
+        &bench.nodes,
+        &bench.connectivity,
+        bench.thickness,
+        &bench.material,
+    );
 
     // Radial displacement at (R, 0, 0): the radial direction is +x at this
     // equator point, so the radial displacement = u_x (positive = outward).
-    let radial_disp = u[radial_dof];
+    let radial_disp = bench.response(&stiffness);
 
     // Order-of-magnitude envelope around the bare-MITC3 output (~4.72e-3) and
     // the published reference (0.0940), wide enough to absorb a change of
@@ -1534,7 +1526,8 @@ fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outw
         "hemisphere smoke test: radial_disp = {radial_disp:.4e} outside \
          envelope [{SMOKE_FLOOR:.0e}, {SMOKE_CEIL:.0e}]. Bare MITC3 4×4 \
          gives ~4.72e-3; published MacNeal-Harder reference is \
-         {MACNEAL_HARDER_REF:.4e}."
+         {:.4e}.",
+        bench.reference
     );
 }
 
@@ -2517,7 +2510,8 @@ fn degenerate_element_stiffness_diagonals_stay_nonnegative_when_directors_oppose
 /// MacNeal-Harder hemisphere (§3.5): quadrant mesh (4×4), R=10, T=0.04,
 /// E=6.825e7, ν=0.3, with x=0/y=0 mirror-symmetry BCs and the two-point
 /// quadrant load of [`hemisphere_quadrant_loads`] (+1 F_x at (R,0,0), −1 F_y at
-/// (0,R,0)).  Mesh, BCs and loads are shared with
+/// (0,R,0)).  The whole model, directors included, is
+/// [`hemisphere_benchmark`]`(4)`, shared with
 /// [`hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outward`].
 ///
 /// Measured 4×4 radial displacement at (R,0,0): degenerate 1.1273e-3, ANS
@@ -2531,42 +2525,23 @@ fn degenerate_element_stiffness_diagonals_stay_nonnegative_when_directors_oppose
 /// benchmarks remain unchanged.
 #[test]
 fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
-    const R: f64 = 10.0;
-    const T: f64 = 0.04;
-    const NX: usize = 4; // polar angle (φ) divisions
-    const NY: usize = 4; // azimuthal angle (θ) divisions
     // Loose runaway ceiling: ~10.6× above the MacNeal-Harder reference (0.0940).
     // Absolute accuracy is covered by the reference-anchored tests.
     const SMOKE_CEIL: f64 = 1.0;
 
-    let mat = IsotropicElastic {
-        youngs_modulus: 6.825e7,
-        poisson_ratio: 0.3,
-    };
-
-    let (nodes, connectivity) = hemisphere_quadrant_mesh(NX, NY);
-    let n_nodes = nodes.len();
-
     // Analytic outward radial directors: sphere centred at origin, so the
     // outward surface normal at node n is normalize(n).
-    let directors: Vec<[f64; 3]> =
-        nodes.iter().map(|n| normalize3([n[0], n[1], n[2]])).collect();
-
-    // BCs: x=0/y=0 mirror symmetry.  tol=0.5 is well inside every inter-node
-    // arc-length on the 4×4 mesh.
-    let tol = 0.5_f64;
-    let bcs = hemisphere_quadrant_symmetry_bcs(&nodes, tol);
-
-    // Loads: P/2 at each of the quadrant's two load points; the first entry is
-    // the outward +x load at (R, 0, 0), whose DOF is the measured u_x.
-    let point_loads = hemisphere_quadrant_loads(&nodes, R, tol);
-    let radial_dof = point_loads[0].0;
+    let bench = hemisphere_benchmark(4);
 
     // ── Non-ANS degenerate substrate ─────────────────────────────────────────
-    let k_deg = build_shell_stiffnesses_degenerate(&nodes, &connectivity, &directors, T, &mat);
-    let e_deg = assembly_elements_for(&connectivity, &k_deg);
-    let u_deg = solve_shell_system(&e_deg, n_nodes, &bcs, &point_loads);
-    let radial_deg = u_deg[radial_dof]; // u_x at (R,0,0): outward = positive
+    let k_deg = build_shell_stiffnesses_degenerate(
+        &bench.nodes,
+        &bench.connectivity,
+        &bench.directors,
+        bench.thickness,
+        &bench.material,
+    );
+    let radial_deg = bench.response(&k_deg); // u_x at (R,0,0): outward = positive
 
     assert!(
         radial_deg.is_finite(),
@@ -2585,11 +2560,14 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
     );
 
     // ── ANS-membrane degenerate substrate ────────────────────────────────────
-    let k_ans =
-        build_shell_stiffnesses_degenerate_ans(&nodes, &connectivity, &directors, T, &mat);
-    let e_ans = assembly_elements_for(&connectivity, &k_ans);
-    let u_ans = solve_shell_system(&e_ans, n_nodes, &bcs, &point_loads);
-    let radial_ans = u_ans[radial_dof];
+    let k_ans = build_shell_stiffnesses_degenerate_ans(
+        &bench.nodes,
+        &bench.connectivity,
+        &bench.directors,
+        bench.thickness,
+        &bench.material,
+    );
+    let radial_ans = bench.response(&k_ans);
 
     assert!(
         radial_ans.is_finite(),
@@ -2773,53 +2751,37 @@ fn degenerate_shell_ans_bubble_pinched_cylinder_strictly_improves_over_inert_bas
 /// The absolute ~50%/4×4 target is the subject of decision gate #4136.
 #[test]
 fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
-    const R: f64 = 10.0;
-    const T: f64 = 0.04;
-    const NX: usize = 4; // polar angle (φ) divisions
-    const NY: usize = 4; // azimuthal angle (θ) divisions
-    const MACNEAL_HARDER_REF: f64 = 0.0940; // published reference radial displacement
     const SMOKE_CEIL: f64 = 1.0; // runaway ceiling: ~10.6× above reference
 
-    let mat = IsotropicElastic {
-        youngs_modulus: 6.825e7,
-        poisson_ratio: 0.3,
-    };
-
-    let (nodes, connectivity) = hemisphere_quadrant_mesh(NX, NY);
-    let n_nodes = nodes.len();
-
-    // Analytic outward radial directors: sphere centred at origin.
-    let directors: Vec<[f64; 3]> =
-        nodes.iter().map(|n| normalize3([n[0], n[1], n[2]])).collect();
-
-    // Mirror-symmetry BCs: x=0 / y=0 planes.
-    let tol = 0.5_f64;
-    let bcs = hemisphere_quadrant_symmetry_bcs(&nodes, tol);
-
-    // Loads: P/2 at each of the quadrant's two load points — same as 4068/4069
-    // tests; the first entry is the outward +x load at (R, 0, 0), whose DOF is
-    // the measured u_x.
-    let point_loads = hemisphere_quadrant_loads(&nodes, R, tol);
-    let radial_dof = point_loads[0].0;
+    // Same model as the 4068/4069 hemisphere tests: analytic outward radial
+    // directors, x=0 / y=0 mirror-symmetry BCs, P/2 at both load points; the
+    // response is u_x at (R, 0, 0).
+    let bench = hemisphere_benchmark(4);
 
     // ANS-inert baseline on the same mesh: bubble K_NB disabled.
     // Gating the non-regression check against the live baseline (not a frozen constant)
     // catches a future case where the inert substrate improves but the bubble coupling
     // degrades — a frozen constant would pass silently; the live baseline would not.
-    let k_ans =
-        build_shell_stiffnesses_degenerate_ans(&nodes, &connectivity, &directors, T, &mat);
-    let e_ans = assembly_elements_for(&connectivity, &k_ans);
-    let u_ans = solve_shell_system(&e_ans, n_nodes, &bcs, &point_loads);
-    let radial_ans = u_ans[radial_dof]; // u_x at (R,0,0): outward = positive
+    let k_ans = build_shell_stiffnesses_degenerate_ans(
+        &bench.nodes,
+        &bench.connectivity,
+        &bench.directors,
+        bench.thickness,
+        &bench.material,
+    );
+    let radial_ans = bench.response(&k_ans); // u_x at (R,0,0): outward = positive
 
     // ANS+bubble degenerate substrate (task 4065).
-    let k_bubble =
-        build_shell_stiffnesses_degenerate_ans_bubble(&nodes, &connectivity, &directors, T, &mat);
-    let e_bubble = assembly_elements_for(&connectivity, &k_bubble);
-    let u_bubble = solve_shell_system(&e_bubble, n_nodes, &bcs, &point_loads);
-    let radial_bubble = u_bubble[radial_dof]; // u_x at (R,0,0): outward = positive
+    let k_bubble = build_shell_stiffnesses_degenerate_ans_bubble(
+        &bench.nodes,
+        &bench.connectivity,
+        &bench.directors,
+        bench.thickness,
+        &bench.material,
+    );
+    let radial_bubble = bench.response(&k_bubble); // u_x at (R,0,0): outward = positive
 
-    let ratio = radial_bubble.abs() / MACNEAL_HARDER_REF;
+    let ratio = radial_bubble.abs() / bench.reference;
 
     // Finite and physically signed (outward, positive) under the outward radial load.
     assert!(
