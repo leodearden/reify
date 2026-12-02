@@ -1056,6 +1056,17 @@ mod tests {
         );
     }
 
+    /// A run with no usable jcodemunch session examined no task, so its one
+    /// unexamined finding is about the whole run: no task id, no path.
+    #[test]
+    fn the_run_level_unexamined_finding_is_about_no_task_and_no_path() {
+        let f = p1_producer_orphan::run_unexamined("E_JC_INDEX_STALE");
+        assert_eq!(f.pattern(), Pattern::P1TaskUnexamined);
+        assert_eq!(f.severity(), Severity::Low);
+        assert_eq!(f.subject_key(), "", "got {f:?}");
+        assert_eq!(f.evidence(), [], "the run cites nothing");
+    }
+
     /// The other half of the distinction: a range jcodemunch answered with no
     /// symbol is an ordinary no-op, not an unexamined task. The mock answers
     /// an unkeyed range with an empty `Ok`.

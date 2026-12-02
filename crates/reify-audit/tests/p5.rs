@@ -3565,6 +3565,51 @@ mod tests {
         );
     }
 
+    /// A sweep that reaches H2 with no usable jcodemunch session examined no
+    /// task, so its one unexamined finding is about the whole run: no task
+    /// id, no path.
+    #[test]
+    fn h2_run_level_unexamined_finding_is_about_no_task_and_no_path() {
+        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        let git = MockGitOps::new();
+        let jc = MockJCodemunchOps::new();
+        let mut task_metadata = HashMap::new();
+        task_metadata.insert(
+            "H2RUN".to_string(),
+            TaskMetadata {
+                task_id: "H2RUN".to_string(),
+                status: "done".to_string(),
+                files: vec![
+                    "crates/reify-compiler/src/compile.rs".to_string(),
+                    "crates/reify-eval/src/lib.rs".to_string(),
+                ],
+                done_provenance: Some(DoneProvenance {
+                    kind: Some("merged".to_string()),
+                    commit: Some("h2run_commit".to_string()),
+                    note: None,
+                }),
+                title: "Cross-crate task H2 would query".to_string(),
+                prd: None,
+                consumer_ref: None,
+                audit_foundation: None,
+                done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
+            },
+        );
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
+
+        let f = p5_phantom_done::live_path_run_unexamined(&ctx, "E_JC_INDEX_STALE")
+            .expect("a sweep reaching a cross-crate done task records H2 unexamined");
+        assert_eq!(f.pattern(), Pattern::P5LivePathUnexamined);
+        assert_eq!(f.severity(), Severity::Low);
+        assert_eq!(f.subject_key(), "", "got {f:?}");
+        assert_eq!(f.evidence(), [], "the run cites nothing");
+    }
+
     /// H2's failed query: a cross-crate done task whose `get_changed_symbols`
     /// query FAILS was not examined, so its zero `P5LivePathStranded`
     /// findings must not read as clean. It yields exactly one Low
