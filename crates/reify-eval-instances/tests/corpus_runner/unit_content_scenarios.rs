@@ -108,18 +108,14 @@ fn has_own_unit(decl: &MemberDecl, errors: &[SourceSpan]) -> bool {
         MemberDecl::Param(param) => param.where_clause.is_none(),
         MemberDecl::Let(binding) => binding.where_clause.is_none(),
         MemberDecl::Constraint(constraint) => {
-            constraint.where_clause.is_none() && !holds_error(constraint.expr.span, errors)
+            constraint.where_clause.is_none()
+                && !errors
+                    .iter()
+                    .any(|error| holds(constraint.expr.span, *error))
         }
         _ => false,
     };
     owns && own_expression(decl).is_some()
-}
-
-/// Whether one of `errors` lies within `span`.
-fn holds_error(span: SourceSpan, errors: &[SourceSpan]) -> bool {
-    errors
-        .iter()
-        .any(|error| span.start <= error.start && error.end <= span.end)
 }
 
 /// The spans an error `output` reported is labelled at.
