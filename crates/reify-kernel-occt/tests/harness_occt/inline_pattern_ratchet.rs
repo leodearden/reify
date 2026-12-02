@@ -1364,6 +1364,34 @@ fn row_viii_history_builders_only_in_history_rs() {
     assert_homed_row(&ROW_VIII);
 }
 
+// `query_face_normal` is not an ident: sweep_pose.rs's pose check calls it in
+// production, outside query.rs.
+const ROW_IX: HomedRow = HomedRow {
+    id: "ix",
+    idents: &[
+        "query_volume",
+        "query_area",
+        "query_centroid",
+        "query_face_centroid",
+        "query_bbox",
+        "query_distance",
+        "query_moment_of_inertia",
+        "query_inertia_tensor",
+        "query_edge_length",
+        "query_edge_tangent",
+        "query_volume_measurement",
+    ],
+    receivers: Some(&["ffi::"]),
+    homes: &[("query.rs", "query"), ("query.rs", "volume_measurement")],
+    baseline: 0,
+    remedy: "answer through query::query / query::volume_measurement",
+};
+
+#[test]
+fn row_ix_query_ffi_only_in_query_rs() {
+    assert_homed_row(&ROW_IX);
+}
+
 // ── self-tests: scanner ─────────────────────────────────────────────────────
 
 /// A synthetic source written as an indented raw string, minus its leading
@@ -2422,6 +2450,33 @@ pub(crate) fn extrude_with_history(store: &mut ShapeStore, profile_id: GeometryH
     assert!(
         scan.homes_seen
             .contains(&("history.rs".to_owned(), "extrude_with_history".to_owned())),
+        "{scan:?}"
+    );
+}
+
+#[test]
+fn row_ix_flags_a_query_ffi_call_outside_query_rs_and_clears_at_home() {
+    let inlined = snippet(
+        r#"
+pub fn query(&self, query: &GeometryQuery) -> Result<Value, QueryError> {
+    let vol = ffi::ffi::query_volume(shape).map_err(q)?;
+}
+"#,
+    );
+    assert_eq!(homed_live_lines(&ROW_IX, "src/lib.rs", inlined), vec![2]);
+
+    let homed = snippet(
+        r#"
+pub(crate) fn query(store: &ShapeStore, query: &GeometryQuery) -> Result<Value, QueryError> {
+    let vol = ffi::ffi::query_volume(shape).map_err(q)?;
+}
+"#,
+    );
+    let scan = homed_scan(&ROW_IX, "src/query.rs", homed);
+    assert!(scan.live.is_empty(), "{scan:?}");
+    assert!(
+        scan.homes_seen
+            .contains(&("query.rs".to_owned(), "query".to_owned())),
         "{scan:?}"
     );
 }
