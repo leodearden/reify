@@ -1,0 +1,379 @@
+//! INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md), safety half, at
+//! the public seam: whenever the Rust tree-sitter CST of a source has an ERROR or MISSING
+//! node, `reify_syntax::parse(..).errors` is non-empty, with an error located at the fault
+//! (docs/prds/v0_6/syntax-lowering-contract.md D1, D2).
+//!
+//! The CST is read only to check each case's premise, so a stale case reds as a stale case
+//! rather than passing or failing for the wrong reason. Sources are inlined: a fixture is
+//! named by its stem only.
+
+use std::fs;
+use std::path::PathBuf;
+
+use reify_ast::ParsedModule;
+use reify_core::ModulePath;
+use reify_test_support::workspace_root::workspace_root;
+use tree_sitter::Node;
+
+fn parse(source: &str) -> ParsedModule {
+    reify_syntax::parse(source, ModulePath::single("fault_backstop_test"))
+}
+
+fn with_cst<R>(source: &str, f: impl FnOnce(Node<'_>) -> R) -> R {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_reify::language().into())
+        .expect("Error loading Reify grammar");
+    let tree = parser
+        .parse(source, None)
+        .expect("tree-sitter returned no tree");
+    f(tree.root_node())
+}
+
+fn cst_has_error(source: &str) -> bool {
+    with_cst(source, |root| root.has_error())
+}
+
+/// Does some ERROR or MISSING node of `root`'s tree (the root included) contain `offset`,
+/// inclusive at both ends so a zero-width MISSING node counts?
+fn fault_node_covers(root: Node<'_>, offset: usize) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if !node.has_error() {
+            continue;
+        }
+        if (node.is_error() || node.is_missing())
+            && node.start_byte() <= offset
+            && offset <= node.end_byte()
+        {
+            return true;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+    }
+    false
+}
+
+// ── The tree-sitter corpus ──────────────────────────────────────────────────
+
+/// One entry of a `tree-sitter-reify/test/corpus/*.txt` file.
+struct CorpusEntry {
+    file: String,
+    name: String,
+    source: String,
+    /// The expected tree (tree-sitter CLI output) has an `(ERROR` or `(MISSING` node.
+    expects_fault: bool,
+}
+
+impl CorpusEntry {
+    fn label(&self) -> String {
+        format!("{}: {}", self.file, self.name)
+    }
+}
+
+fn is_rule(line: &str, ch: char) -> bool {
+    line.len() >= 3 && line.chars().all(|c| c == ch)
+}
+
+/// The lines before the next `ch` rule, consuming the rule, and whether one was found.
+fn take_through_rule<'t>(
+    lines: &mut impl Iterator<Item = &'t str>,
+    ch: char,
+) -> (Vec<&'t str>, bool) {
+    let mut taken = Vec::new();
+    for line in lines.by_ref() {
+        if is_rule(line, ch) {
+            return (taken, true);
+        }
+        taken.push(line);
+    }
+    (taken, false)
+}
+
+/// Each entry is an `=` rule, its name line(s), an `=` rule, the source, a `-` rule, and the
+/// expected tree up to the next entry's opening `=` rule. Leading `;` comments are skipped,
+/// and `;` lines inside an expected tree are comments, not tree.
+fn parse_corpus_file(file: &str, text: &str) -> Vec<CorpusEntry> {
+    let mut lines = text.lines().skip_while(|line| !is_rule(line, '='));
+    let mut entries = Vec::new();
+    if lines.next().is_none() {
+        return entries;
+    }
+    loop {
+        let (name, closed) = take_through_rule(&mut lines, '=');
+        assert!(closed, "{file}: entry {name:?} has no closing `=` rule");
+        let (source, closed) = take_through_rule(&mut lines, '-');
+        assert!(
+            closed,
+            "{file}: entry {name:?} has no `-` rule after its source"
+        );
+        let (tree, more) = take_through_rule(&mut lines, '=');
+        let expects_fault = tree
+            .iter()
+            .filter(|line| !line.starts_with(';'))
+            .any(|line| line.contains("(ERROR") || line.contains("(MISSING"));
+        entries.push(CorpusEntry {
+            file: file.to_string(),
+            name: name.join(" "),
+            source: source.join("\n").trim_matches('\n').to_string(),
+            expects_fault,
+        });
+        if !more {
+            return entries;
+        }
+    }
+}
+
+fn corpus_fault_entries() -> Vec<CorpusEntry> {
+    let dir = workspace_root().join("tree-sitter-reify/test/corpus");
+    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+        .map(|entry| entry.expect("corpus directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .flat_map(|path| {
+            let text = fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            let file = path.file_name().expect("file name").to_string_lossy();
+            parse_corpus_file(&file, &text)
+        })
+        .filter(|entry| entry.expects_fault)
+        .collect()
+}
+
+#[test]
+fn corpus_has_enough_fault_entries_to_test_anything() {
+    let count = corpus_fault_entries().len();
+    assert!(
+        count >= 8,
+        "found {count} corpus entries with an ERROR/MISSING expected tree, expected at least 8: \
+         the corpus reader has probably stopped recognising entries",
+    );
+}
+
+#[test]
+fn corpus_fault_entries_fault_in_the_rust_runtime() {
+    let divergent: Vec<String> = corpus_fault_entries()
+        .iter()
+        .filter(|entry| !cst_has_error(&entry.source))
+        .map(CorpusEntry::label)
+        .collect();
+    assert!(
+        divergent.is_empty(),
+        "runtime disagrees with corpus (corpus trees are tree-sitter CLI output): these entries \
+         expect a fault, but their Rust tree is clean: {divergent:#?}",
+    );
+}
+
+#[test]
+fn corpus_fault_entries_yield_parse_errors() {
+    let silent: Vec<String> = corpus_fault_entries()
+        .iter()
+        .filter(|entry| cst_has_error(&entry.source) && parse(&entry.source).errors.is_empty())
+        .map(CorpusEntry::label)
+        .collect();
+    assert!(
+        silent.is_empty(),
+        "these corpus entries have a CST fault but parse with no error: {silent:#?}",
+    );
+}
+
+// ── Probes ──────────────────────────────────────────────────────────────────
+
+/// A source with a CST fault at byte `fault_at`, which `parse` must report there.
+struct Probe {
+    origin: &'static str,
+    source: &'static str,
+    fault_at: usize,
+    /// The exact error count, for a source whose fault the lowering already reports itself:
+    /// the backstop must not add a second error for it.
+    exact_errors: Option<usize>,
+}
+
+const SLC_ROOT_ERROR: &str =
+    "param purpose field purpose occurrence enum : derived <\nstructure S { param a : Real = 1 }\n";
+
+const ROOT_ERROR_7810: &str = "structure S {\n  param x: Real = 1\n  constraint x > 0 ) (\n    x < 10mm\n    x != 3mm ( (\n  let d = 1\n}\n";
+
+const fn probe(origin: &'static str, source: &'static str, fault_at: usize) -> Probe {
+    Probe {
+        origin,
+        source,
+        fault_at,
+        exact_errors: None,
+    }
+}
+
+const fn probe_exact(origin: &'static str, source: &'static str, fault_at: usize) -> Probe {
+    Probe {
+        origin,
+        source,
+        fault_at,
+        exact_errors: Some(1),
+    }
+}
+
+const PROBES: &[Probe] = &[
+    probe(
+        "slc_purpose_param_missing (#8080)",
+        "purpose P(x: ) { }\n",
+        12,
+    ),
+    probe(
+        "slc_purpose_body_error",
+        "purpose P(x: Real) { param y: }\n",
+        21,
+    ),
+    probe(
+        "slc_trait_body_port",
+        "trait T { param a : Length\n port p : out T }\n",
+        33,
+    ),
+    probe(
+        "slc_struct_header_fault",
+        "structure S<T: > { param a : Real = 1 }\n",
+        13,
+    ),
+    probe(
+        "slc_annotation_arg_fault",
+        "@foo(1 +)\nstructure S { param a : Real = 1 }\n",
+        8,
+    ),
+    probe(
+        "slc_field_analytical_fault (fk-653f242d7f93)",
+        "field def F : Length -> Real { source = analytical { 1 + } }\n",
+        56,
+    ),
+    probe(
+        "slc_field_imported_fault",
+        "field def F : Length -> Real { source = imported { path = \"a.vdb\" format = } }\n",
+        74,
+    ),
+    probe("slc_root_error", SLC_ROOT_ERROR, 0),
+    probe("#7810 root-ERROR fixture", ROOT_ERROR_7810, 47),
+    probe(
+        "decl_passes_purpose_body_sub_swallowed",
+        "structure Plate {\n    param t : Length = 2mm\n}\n\npurpose Stiff(p: Plate) {\n    sub q = Plate()\n    constraint p.t > 1mm\n}\n",
+        78,
+    ),
+    probe_exact("#8080 control", "purpose P(x: Real) { let y = }", 28),
+    probe_exact(
+        "#8275 structure type param",
+        "structure S<T: > { param x: Real = 1 }",
+        13,
+    ),
+    probe_exact(
+        "#8275 structure type param default",
+        "structure S<T = > { param x: Real = 1 }",
+        14,
+    ),
+    probe_exact(
+        "#8275 structure refinement args",
+        "structure S : A<Real { param x: Real = 1 }",
+        20,
+    ),
+    probe_exact(
+        "#8275 occurrence type param",
+        "occurrence O<T: > { param x: Real = 1 }",
+        14,
+    ),
+    probe_exact(
+        "#8275 constraint def type param",
+        "constraint def C<T: > { param x: Real\n x > 0 }",
+        18,
+    ),
+    probe_exact(
+        "#8275 trait type param",
+        "trait T<X: > { param x: Real }",
+        9,
+    ),
+    probe_exact("#8275 trait refinement", "trait T : { param x: Real }", 8),
+    probe_exact("#8275 control: enum type param", "enum E<T: > { A }", 8),
+    probe_exact(
+        "#8275 control: fn type param",
+        "fn f<T: >(x: T) -> T { x }",
+        6,
+    ),
+    probe_exact(
+        "#8275 control: structure refinement",
+        "structure S : { param x: Real = 1 }",
+        12,
+    ),
+    probe(
+        "#8081 annotation operand",
+        "@foo(1 +)\nstructure S { param x: Real }",
+        8,
+    ),
+    probe(
+        "#8081 annotation empty argument",
+        "@foo(1,, 2)\nstructure S { param x: Real }",
+        6,
+    ),
+    probe(
+        "#8081 pragma empty argument",
+        "#version(0.1,,)\nimport a.b",
+        12,
+    ),
+    probe_exact(
+        "PRD §7: an attributed child is not doubled",
+        "structure S { let y = }",
+        21,
+    ),
+    probe(
+        "unclosed body at end of input: the zero-width MISSING `}` after `{`",
+        "structure S {\n",
+        13,
+    ),
+];
+
+#[test]
+fn probe_table_is_not_vacuous() {
+    assert!(
+        PROBES.len() >= 20,
+        "only {} probe rows; the table should hold at least 20",
+        PROBES.len(),
+    );
+}
+
+#[test]
+fn every_probe_reports_a_parse_error_at_its_fault() {
+    let mut stale = Vec::new();
+    let mut failures = Vec::new();
+    for probe in PROBES {
+        if !with_cst(probe.source, |root| fault_node_covers(root, probe.fault_at)) {
+            stale.push(format!(
+                "{}: byte {} lies in no ERROR/MISSING node of {:?}",
+                probe.origin, probe.fault_at, probe.source,
+            ));
+            continue;
+        }
+        let module = parse(probe.source);
+        let located = module.errors.iter().any(|e| {
+            (e.span.start as usize) <= probe.fault_at && probe.fault_at <= e.span.end as usize
+        });
+        let count_ok = probe.exact_errors.is_none_or(|n| module.errors.len() == n);
+        if !located || !count_ok {
+            failures.push(format!(
+                "{}: expected {} error(s) with one at byte {}, got {:?} for {:?}",
+                probe.origin,
+                probe
+                    .exact_errors
+                    .map_or_else(|| "≥1".to_string(), |n| n.to_string()),
+                probe.fault_at,
+                module.render_errors(probe.source),
+                probe.source,
+            ));
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "stale probe rows (the row's premise, not the parser, is wrong): {stale:#?}",
+    );
+    assert!(
+        failures.is_empty(),
+        "CST faults not reported at the fault: {failures:#?}",
+    );
+}
