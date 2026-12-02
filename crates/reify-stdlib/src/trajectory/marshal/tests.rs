@@ -499,7 +499,8 @@ use super::super::test_polynomials::{cubic_p, cubic_dp, cubic_ddp};
 /// ts = [0.0, 1.0, 2.5, 4.0] with values = cubic_p(t) and endpoint slopes
 /// equal to the exact cubic derivative (cubic_dp(0) / cubic_dp(4)). A
 /// clamped cubic whose boundary slopes equal the exact cubic derivatives
-/// reproduces p, p', p'' exactly (spline.rs:1187 tolerance 1e-12).
+/// reproduces p, p', p'' exactly (tolerance 1e-12 in
+/// `spline.rs::cubic_clamped_spline_reproduces_general_cubic_exactly`).
 fn clamped_cubic_profile() -> Value {
     let ts = [0.0_f64, 1.0, 2.5, 4.0];
     let wps: Vec<Value> = ts
@@ -592,7 +593,8 @@ fn single_real(v: &Value, ctx: &str) -> f64 {
 
 /// `evaluate_profile_dot(profile, t)` returns `[cubic_dp(t)]` within
 /// `SPLINE_TOL`. A clamped cubic whose endpoint slopes equal the exact
-/// cubic first-derivative reproduces p' exactly (spline.rs:1187).
+/// cubic first-derivative reproduces p' exactly
+/// (`spline.rs::cubic_clamped_spline_reproduces_general_cubic_exactly`).
 /// RED because `eval_trajectory` still returns `Some(Value::Undef)` for
 /// `"evaluate_profile_dot"`.
 #[test]

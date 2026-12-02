@@ -29,9 +29,6 @@
 //! - `crates/reify-compiler/src/module_dag.rs`: `with_cfg`,
 //!   `compile_project_with_entry_source_cfg`
 //! - `crates/reify-runtime/src/commitment.rs`: `default_overrides`
-//! - `crates/reify-stdlib/src/trajectory/trampoline.rs`:
-//!   `value_to_multijoint_spline`, `value_to_modal_model`,
-//!   `value_to_mechanism_model`
 //! - `crates/reify-lsp/src/analysis.rs`: `count_members_recursive`
 //! - `crates/reify-lsp/src/completion.rs`: `determine_context`
 //!
@@ -313,8 +310,7 @@ fn assert_pins_are_g_allow_marked(result: &serde_json::Value, pins: &[(&str, &st
 /// references; these functions have a genuine same-file caller but no external
 /// caller, so the tool misclassifies them as orphans.
 ///
-/// Covers 11 functions across 8 files (module_dag.rs hosts 2 pins,
-/// trampoline.rs hosts 3).
+/// Covers 8 functions across 7 files (module_dag.rs hosts 2 pins).
 #[test]
 fn same_file_caller_false_positives_are_g_allow_marked() {
     let Some(result) = cached_audit() else {
@@ -350,19 +346,6 @@ fn same_file_caller_false_positives_are_g_allow_marked() {
         (
             "crates/reify-runtime/src/commitment.rs",
             "default_overrides",
-        ),
-        // stdlib trampoline: all three called within trampoline.rs
-        (
-            "crates/reify-stdlib/src/trajectory/trampoline.rs",
-            "value_to_multijoint_spline",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/trampoline.rs",
-            "value_to_modal_model",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/trampoline.rs",
-            "value_to_mechanism_model",
         ),
         // lsp: count_members_recursive called within analysis.rs
         (
