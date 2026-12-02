@@ -803,9 +803,7 @@ fn hemisphere_quadrant_symmetry_bcs(nodes: &[[f64; 3]], tol: f64) -> Vec<Dirichl
 /// MacNeal-Harder load the full hemisphere with alternating ±2 radial point
 /// loads at four equator points. Each of those points lies on a symmetry plane
 /// of the quadrant, so the quadrant carries half of each load: P/2 = 1 at each
-/// of its two points. (The single P/4 at one point, which the hemisphere tests
-/// applied before, models neither point and converges to about 0.27 of the
-/// reference.)
+/// of its two points.
 ///
 /// The first entry is the load at `(R, 0, 0)`; its DOF index is also the u_x DOF
 /// whose displacement MacNeal-Harder report (reference 0.0940).
@@ -1884,10 +1882,8 @@ fn twisted_beam_flat_shell_tip_deflection_within_10_percent_of_reference() {
 /// # Regression bounds (pure pins; margins 1.24×–1.81×) — esc-3034-168
 ///
 /// The bounds below are **pure regression constants** (see table above), not
-/// derived from any analytical reference. They were calibrated against an
-/// earlier set of observed n(t) values and are unchanged by the corrected
-/// pinched-cylinder BCs; the margins to the current values are listed below.
-/// They stay tight enough to catch a ≥1.24× regression while tolerating minor
+/// derived from any analytical reference; the margins to the observed values
+/// are listed below. They stay tight enough to catch a ≥1.24× regression while tolerating minor
 /// mesh/solver drift.
 ///
 /// | Bound        | Value | Observed     | Margin |
@@ -2104,11 +2100,6 @@ fn flat_plate_cantilever_under_tip_load_displaces_in_load_direction() {
 /// θ_x and θ_y at EVERY z=0 node (mirror symmetry of the rotation
 /// pseudo-vector), not only at the axis-aligned corners.
 ///
-/// The previous expectation of this test pinned the axial u_z at the diaphragm
-/// instead and gave a mid-arc z=0 node only u_z. That encoded the axial-diaphragm
-/// defect: the end ring was free to ovalize, so flat MITC3+ overshot the
-/// reference at 16×16.
-///
 /// # Node layout
 ///
 /// ```text
@@ -2204,19 +2195,17 @@ fn pinched_cylinder_octant_symmetry_bcs_pins_rigid_diaphragm_and_mirror_dofs() {
 /// decision gate #4136: neither the curved stack (0.270) nor flat MITC3+ (0.285)
 /// reaches 0.5 on the 4×4 pinched cylinder.
 ///
-/// # Why the pinched cylinder (bending-dominated) and not the roof / hemisphere
+/// # Why the pinched cylinder (bending-dominated)
 ///
-/// A bending/faceting-dominated benchmark is where directors-alone measurably
-/// help; on the membrane-dominated hemisphere (R/t=250) the reintroduced lock
-/// would mask the gain — reviewers should NOT expect improvement there. The
-/// Scordelis-Lo roof was evaluated empirically at 4×4 under the degenerate
-/// substrate and initially showed a sign-reversed free-edge mode; task 4065's
-/// K_BB curved-kinematics fix (commit 784465ab57) corrected the sign, and task
-/// 3513 now GREENs the Scordelis-Lo absolute published band (correctly-signed
-/// downward deflection ~0.2312, ratio ~0.765 of the 0.3024 reference, at 4×4).
-/// The pinched cylinder remains the directional (relative) benchmark here
-/// because the relative gain from directors-alone is cleaner on a purely
-/// bending-dominated problem; the Scordelis-Lo result is the absolute band test.
+/// The pinched cylinder is the bending-dominated benchmark, where flat MITC3+ and
+/// the degenerate substrate are compared with no ANS in either. Directors alone
+/// do NOT help there: the non-ANS degenerate substrate reads 0.1326, below flat
+/// MITC3+ (0.2848) and even below bare MITC3 (0.138), because per-node directors
+/// without ANS reintroduce membrane locking, so the degenerate substrate is
+/// stiffer than both flat kernels. The absolute published bands live elsewhere:
+/// `scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band` for the
+/// roof and `hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band`
+/// for the hemisphere.
 ///
 /// # Observed (4×4 octant, t=3, R=300, E=3e6, ν=0.3)
 ///
@@ -2309,20 +2298,17 @@ fn degenerate_and_flat_mitc3_plus_pinched_cylinder_honest_report() {
 /// 0.1652 — ample headroom for a clean directional move with no overshoot), so
 /// the ANS cure can only soften toward the reference.
 ///
-/// # Why the pinched cylinder (bending-dominated) and not the roof / hemisphere
+/// # Why the pinched cylinder (bending-dominated)
 ///
-/// The pinched cylinder already runs the degenerate element end-to-end and is
-/// ~7.5× under (0.1326) — clear, well-signed headroom for a clean directional move. The
-/// Scordelis-Lo free-edge mode was sign-reversed under the degenerate substrate
-/// in the task-4068 era; task 4065's K_BB curved-kinematics fix (commit
-/// 784465ab57) corrected the sign, and task 3513 now GREENs the Scordelis-Lo
-/// absolute published band (correctly-signed downward deflection ~0.2312, ratio
-/// ~0.765 of the 0.3024 reference, at 4×4).  This test keeps the pinched
-/// cylinder as the directional (relative) benchmark because the relative gain
-/// from the ANS membrane field is cleanest on that geometry; see
-/// `scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band` for the
-/// absolute band.  On the membrane-dominated hemisphere (R/t=250) the ANS field
-/// moves the degenerate ratio from 0.012 to 0.371 at 4×4.
+/// The ANS membrane field cures the parasitic membrane energy that per-node
+/// directors add to the inextensional bending mode, and the bending-dominated
+/// pinched cylinder exercises exactly that mode. The non-ANS degenerate
+/// substrate is ~7.5× under there (0.1326), which leaves clear, well-signed
+/// headroom for a clean directional move. The same direction shows on the
+/// hemisphere (R/t=250), where the ANS field moves the degenerate ratio from
+/// 0.012 to 0.371 at 4×4; this test pins it on the pinched cylinder only. The
+/// Scordelis-Lo roof's absolute band is
+/// `scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band`.
 #[test]
 fn degenerate_shell_ans_membrane_pinched_cylinder_moves_toward_reference() {
     const R: f64 = 300.0;
@@ -2514,7 +2500,7 @@ fn degenerate_element_stiffness_diagonals_stay_nonnegative_when_directors_oppose
 ///       signal: before the fix both variants gave negative / inward displacement
 ///       because det(J)<0 on the hemisphere mesh flipped K),
 ///   (c) **< 1.0** — loose runaway ceiling matching the smoke test's `SMOKE_CEIL`
-///       (10× above the MacNeal-Harder reference of 0.0940; prevents a solver
+///       (~10.6× above the MacNeal-Harder reference of 0.0940; prevents a solver
 ///       blow-up from masquerading as a pass).
 ///
 /// **No absolute MacNeal-Harder band is asserted here.** The reference-anchored
@@ -2792,7 +2778,7 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
     const NX: usize = 4; // polar angle (φ) divisions
     const NY: usize = 4; // azimuthal angle (θ) divisions
     const MACNEAL_HARDER_REF: f64 = 0.0940; // published reference radial displacement
-    const SMOKE_CEIL: f64 = 1.0; // runaway ceiling: 10× above reference
+    const SMOKE_CEIL: f64 = 1.0; // runaway ceiling: ~10.6× above reference
 
     let mat = IsotropicElastic {
         youngs_modulus: 6.825e7,
@@ -2819,7 +2805,7 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
     // ANS-inert baseline on the same mesh: bubble K_NB disabled.
     // Gating the non-regression check against the live baseline (not a frozen constant)
     // catches a future case where the inert substrate improves but the bubble coupling
-    // degrades — the frozen 0.10 gate would pass silently; the live gate would not.
+    // degrades — a frozen constant would pass silently; the live baseline would not.
     let k_ans =
         build_shell_stiffnesses_degenerate_ans(&nodes, &connectivity, &directors, T, &mat);
     let e_ans = assembly_elements_for(&connectivity, &k_ans);
@@ -2845,7 +2831,7 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
         "ANS+bubble hemisphere: radial_disp = {radial_bubble:.4e} must be positive \
          (outward) under +F_x load; sign reversal indicates a B/BC/load bug"
     );
-    // Runaway ceiling: 10× above the MacNeal-Harder reference.
+    // Runaway ceiling: ~10.6× above the MacNeal-Harder reference.
     assert!(
         radial_bubble < SMOKE_CEIL,
         "ANS+bubble hemisphere: radial_disp = {radial_bubble:.4e} exceeds the \
