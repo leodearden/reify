@@ -24,18 +24,6 @@
 //! enum (the shared `reify-core` `DiagnosticCode` set is out of this task's
 //! scope). Eval-path diagnostic surfacing is deferred per the `mechanism.rs`
 //! precedent and asserted only at the pure-function level.
-//!
-//! # Dead-code suppression
-//!
-//! The pure lowering layer (`lower_gcode` + its result types) is built and
-//! tested here ahead of the `eval_trajectory` marshalling arm that consumes it
-//! (task ο step-12). The collected `warnings` are asserted only at the
-//! pure-function level — the `eval_builtin` path has no diagnostic sink to
-//! surface them through (deferred per the `mechanism.rs` precedent) — so in a
-//! non-test build several fields/variants are written-but-never-read. Suppress
-//! the lint module-wide rather than scattering per-item allows, mirroring the
-//! sibling `spline` submodule.
-#![allow(dead_code)]
 
 use reify_core::DimensionVector;
 use reify_ir::Value;
@@ -157,15 +145,6 @@ pub(crate) struct GcodeImportResult {
 }
 
 impl GcodeImportResult {
-    /// An empty result: no segments, no parse error, no warnings.
-    fn empty() -> Self {
-        GcodeImportResult {
-            segments: Vec::new(),
-            parse_error: None,
-            warnings: Vec::new(),
-        }
-    }
-
     /// A short-circuited result carrying a parse error and no segments. The
     /// `reify_gcode::ParseError` is reused verbatim as the `E_GcodeParseError`
     /// carrier (1-indexed line + dialect-specific reason).
