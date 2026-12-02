@@ -332,8 +332,8 @@ assert "control: with the export stripped, the gate child records REIFY_GATE_EXC
 # default is a default. An operator who deliberately wants full local heavy
 # coverage — the behaviour every local land had before task 6485 — asks for it
 # with REIFY_GATE_EXCLUDE_HEAVY=0 and gets it, paying the heavy set's runtime on
-# every local land. A heavy hang on that path is still attributed by name:
-# nextest's 2160s per-test ceiling sits below the 3600s debug --workspace wall
+# every local land. A heavy hang on that path is still attributed by name,
+# because DA6's ceiling is sized to fit inside this path's debug wall
 # (docs/prds/offline-deep-test-lane.md DA5, DA6).
 #
 # Invoked directly rather than through land(), because land()'s whole job is to
