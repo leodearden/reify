@@ -24,6 +24,8 @@ You should see:
 All constraints satisfied.
 ```
 
+`reify check` also builds the design's geometry, so it reports the geometry and kernel errors that `reify build` would (it does not run FEA). Like `eval` and `build`, it exits 1 whenever it prints an `error:` line, even if its last line says "All constraints satisfied." That line speaks for the constraints only.
+
 ## 2. Build a STEP file
 
 ```sh
@@ -58,10 +60,10 @@ Try changing `radius : Length = 50mm` to `200mm`. Re-run `reify build` and open 
 The `mm` suffix is meaningful: the unit is part of the type. Try `radius : Length = 50` (no unit) — `reify check` rejects the file before checking anything, and exits 1:
 
 ```
-error: argument 'radius' has type 'Int' but param 'radius' requires type 'Scalar[m]'; pass a dimensioned Length literal such as `1m`
+error: parameter 'radius' declared `Scalar[m]` but its initializer evaluates to `Int`; declared type and initializer dimension must agree
 ```
 
-### An unfinished input is indeterminate, not a failure
+### An unfinished input leaves a constraint indeterminate
 
 Delete the default instead (`param radius : Length`). `radius` now has no value, so the constraint that reads it cannot be decided either way:
 
@@ -74,11 +76,22 @@ error: all geometry operations failed; no geometry output produced
 No constraints violated (1 indeterminate).
 ```
 
-Plain `reify check` still exits 0. An unbound parameter is an *expected* cause of indeterminacy, because the design is deliberately unfinished (INV-SF-4 in [design-invariants](legibility/design-invariants.md)). The geometry errors are the cylinder that cannot be built without a radius. `reify check --strict` fails, exit 1, on any INDETERMINATE constraint:
+The constraint is INDETERMINATE, not violated: an unbound parameter is an *expected* cause of indeterminacy, because the design is deliberately unfinished (INV-SF-4 in [design-invariants](legibility/design-invariants.md)). The cylinder that reads `radius` cannot be built without it, though, and those geometry `error:` lines make plain `reify check` exit 1, like `eval` and `build`.
+
+`--strict` is a separate gate, and it covers INDETERMINATE constraints only. Delete the default of a parameter that no geometry reads (`param hole_count : Int`) and plain `reify check` reports the indeterminate constraint, with no error, and exits 0:
+
+```
+  OK Flange#constraint[0]
+  INDETERMINATE Flange#constraint[1]: undefined inputs: Flange.hole_count
+warning: constraint Flange#constraint[1] indeterminate: undefined inputs: Flange.hole_count
+No constraints violated (1 indeterminate).
+```
+
+`reify check --strict` prints the same lines, then fails, exit 1, in place of the last one:
 
 ```
 Strict check failed: 1 constraint(s) INDETERMINATE:
-  Flange#constraint[0]: undefined inputs: Flange.radius
+  Flange#constraint[1]: undefined inputs: Flange.hole_count
 ```
 
 ### Let the solver choose a value
@@ -155,3 +168,5 @@ If one fails to parse or check, that's a real bug — please report it (see [REA
 **(Source builds) `reify build` hangs for minutes** — first run on a fresh checkout includes a tree-sitter generate (60s) and OCCT C++ compile (a few minutes). Subsequent runs are fast.
 
 **`reify check` reports "Parse error"** — the `.ri` file uses a feature that's not yet stable. Try `m5_geometry.ri` to confirm your install is healthy, then file an issue with the failing file.
+
+**`reify check` exits nonzero but I didn't write a `constraint`** (or: check said fine, but my part is wrong) — `check` fails on any Error-severity diagnostic: compile, eval, geometry/kernel or constraint. That is INV-SF-2 in [design-invariants](legibility/design-invariants.md), and `eval` and `build` follow the same rule. So a module with no constraints still exits 1 when its geometry fails, and it can still end with "All constraints satisfied.", which is about constraints only. Read the `error:` lines and the exit status, not that last line. `--strict` is separate and unchanged: it additionally fails on INDETERMINATE constraints and has no bearing on errors (see "An unfinished input leaves a constraint indeterminate" in section 3).
