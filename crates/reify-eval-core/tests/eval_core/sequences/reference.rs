@@ -253,6 +253,12 @@ impl Trial {
             .filter_map(|(path, answer)| Some((path, &*answer.as_ref().ok()?.expected)))
     }
 
+    /// What the trial answered at `path`, if it answered there.
+    pub fn answer(&self, path: &ModelPath) -> Option<&Expected> {
+        let answered = self.reference.answers.get(path)?.as_ref().ok()?;
+        Some(&answered.expected)
+    }
+
     /// The view-openers the trial deferred, in order.
     pub fn deferrals(&self) -> &[Deferral] {
         &self.deferrals

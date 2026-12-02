@@ -10,19 +10,30 @@
 use std::collections::BTreeSet;
 
 use super::dependence::{Trace, declaration_depended, depended};
-use super::design::{ModelPath, ToyKind};
-use super::expected::{Expect, Expected};
+use super::design::ModelPath;
+use super::expected::{Expect, Out};
 use super::reach::Shape;
 use super::reference::{Reference, Trial};
 
 /// The shapes of flag that the reads of the trials of the probe at
-/// `probe`, answered in `reference`, reached.
-pub fn shapes(reference: &Reference, probe: &ModelPath) -> BTreeSet<Shape> {
+/// `probe`, answered in `reference` as `answer`, reached: none unless
+/// `answer` is its log.
+pub fn shapes(reference: &Reference, probe: &ModelPath, answer: &Expect) -> BTreeSet<Shape> {
+    if !is_log(answer) {
+        return BTreeSet::new();
+    }
     reference
         .trials(probe)
         .iter()
         .flat_map(trial_shapes)
         .collect()
+}
+
+/// Whether `outcome` is a probe's log, the one answer that carries its
+/// reads' flags to check 1. A probe that filed a trial and then answered
+/// otherwise, as "cycle" on a ring through it, carried none of them.
+fn is_log(outcome: &Expect) -> bool {
+    matches!(outcome, Expect::Value(Out::Log(_)))
 }
 
 /// The shapes of flag that the reads of `trial` reached.
@@ -32,7 +43,7 @@ fn trial_shapes(trial: &Trial) -> BTreeSet<Shape> {
     let own = depended(worked, &seeds);
     let mut reached = BTreeSet::new();
     for place in trial.demand() {
-        let answer = answer_at(trial, place);
+        let answer = trial.answer(place);
         let declaration = declaration_depended(worked, &own, &seeds, place);
         match answer.map(|answer| &answer.outcome) {
             Some(Expect::Failure(_)) => reached.insert(Shape::ViewReadFailure),
@@ -57,18 +68,11 @@ fn trial_shapes(trial: &Trial) -> BTreeSet<Shape> {
         if deferred_and_answered(trial, place) {
             reached.insert(Shape::ViewReadDeferredOpener);
         }
-        if answer.is_some_and(|answer| answer.node == Some(ToyKind::Probe)) {
+        if answer.is_some_and(|answer| is_log(&answer.outcome)) {
             reached.extend(inner_shapes(worked, place));
         }
     }
     reached
-}
-
-/// What `trial` answered at `place`, if it answered there.
-fn answer_at<'a>(trial: &'a Trial, place: &ModelPath) -> Option<&'a Expected> {
-    trial
-        .answers()
-        .find_map(|(path, answer)| (path == place).then_some(answer))
 }
 
 /// Whether `trial` deferred the opener at `place` and it was answered
@@ -105,9 +109,10 @@ mod tests {
     use std::collections::BTreeSet;
     use std::iter;
 
-    use reify_eval_core::Step;
+    use reify_eval_core::{Failure, Step};
 
     use super::super::design::*;
+    use super::super::expected::Expect;
     use super::super::generator::gate_cases;
     use super::super::reach::Shape;
     use super::super::reference::Reference;
@@ -276,8 +281,8 @@ mod tests {
     fn census(design: Inputs) -> BTreeSet<Shape> {
         let probe = path("r", [step("probe")]);
         let mut reference = Reference::new(design);
-        reference.answer(&probe).expect("the design is valid");
-        shapes(&reference, &probe)
+        let answer = reference.answer(&probe).expect("the design is valid");
+        shapes(&reference, &probe, &answer.outcome)
     }
 
     #[test]
@@ -311,6 +316,26 @@ mod tests {
         );
     }
 
+    /// A probe that filed a trial and then answered "cycle", its second
+    /// read reaching itself, carried no flag to check 1, so the census
+    /// counts none of its first read's.
+    #[test]
+    fn a_probe_that_did_not_answer_its_log_reaches_no_shape_of_flag() {
+        let design = probe_root(vec![read(&["free"]), read(&["probe"])], false);
+        let probe = path("r", [step("probe")]);
+        let mut reference = Reference::new(design);
+        let answer = reference.answer(&probe).expect("the design is valid");
+        assert_eq!(answer.outcome, Expect::Failure(Failure::Cycle));
+        assert!(
+            !reference.trials(&probe).is_empty(),
+            "the probe filed the trial whose read reached it"
+        );
+        assert_eq!(
+            shapes(&reference, &probe, &answer.outcome),
+            BTreeSet::new()
+        );
+    }
+
     /// Every shape of flag is reached by some probe the gate's cases
     /// demand, answered in a snapshot as G0's census would count it.
     #[test]
@@ -325,7 +350,7 @@ mod tests {
                     let answer =
                         answered.unwrap_or_else(|invalid| panic!("seed {seed}: {invalid:?}"));
                     if answer.node == Some(ToyKind::Probe) {
-                        reached.extend(shapes(&reference, path));
+                        reached.extend(shapes(&reference, path, &answer.outcome));
                     }
                 }
             }

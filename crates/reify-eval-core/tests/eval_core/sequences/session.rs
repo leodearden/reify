@@ -922,7 +922,7 @@ impl Session {
             reached.extend(nested_shapes::shapes(reference, path));
         }
         if expected.node == Some(ToyKind::Probe) {
-            reached.extend(flag_shapes::shapes(reference, path));
+            reached.extend(flag_shapes::shapes(reference, path, &expected.outcome));
         }
         for shape in reached {
             self.reach.reached(shape);
