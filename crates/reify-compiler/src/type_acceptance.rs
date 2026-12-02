@@ -187,14 +187,14 @@ fn scalar_family_or_unexamined(param: &Type, arg: &Type) -> ArgVerdict<'static> 
 }
 
 /// The quantity-slot rule of crates/reify-core/src/ty.rs ("Point / Vector quantity-slot
-/// convention"): param side strict, arg side tolerant (owner #9568 for the arg side).
+/// convention").
 fn quantity_verdict<'t>(param: &'t Type, arg: &'t Type) -> ArgVerdict<'t> {
     let (Some(param_q), Some(arg_q)) = (quantity_slot(param), quantity_slot(arg)) else {
         return ArgVerdict::Accept;
     };
     match (
-        param_quantity_slot_dimension(param_q),
-        arg_quantity_slot_dimension(arg_q),
+        quantity_slot_dimension(param_q),
+        quantity_slot_dimension(arg_q),
     ) {
         (Some(param_dim), Some(arg_dim)) if param_dim != arg_dim => {
             ArgVerdict::QuantityConflict { param_q, arg_q }
@@ -232,20 +232,12 @@ fn scalar_param_arg_defers_at_scalar_slot(param_type: &Type, arg_ty: &Type) -> b
     matches!(param_type, Type::Scalar { .. }) && matches!(arg_ty, Type::ScalarParam(_))
 }
 
-/// Arg side of the quantity rule, tolerant: a dimensionless `Scalar` names no dimension
-/// (crates/reify-core/src/ty.rs, "Point / Vector quantity-slot convention").
-fn arg_quantity_slot_dimension(quantity: &Type) -> Option<DimensionVector> {
-    match quantity {
-        Type::Scalar { dimension } if !dimension.is_dimensionless() => Some(*dimension),
-        _ => None,
-    }
-}
-
-/// Param side of the quantity rule, strict: every `Scalar` names its dimension
-/// (crates/reify-core/src/ty.rs, "Point / Vector quantity-slot convention").
-fn param_quantity_slot_dimension(quantity: &Type) -> Option<DimensionVector> {
+/// The dimension a quantity slot names, on either side; a `ScalarParam` names none
+/// (D4-5). Rule: crates/reify-core/src/ty.rs, "Point / Vector quantity-slot convention".
+fn quantity_slot_dimension(quantity: &Type) -> Option<DimensionVector> {
     match quantity {
         Type::Scalar { dimension } => Some(*dimension),
+        Type::Int => Some(DimensionVector::DIMENSIONLESS),
         _ => None,
     }
 }
