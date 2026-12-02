@@ -32,7 +32,7 @@ use super::seen::Seen;
 use super::trials_rested_on::{
     Member, RestedOn, SolveAt, at_sibling_instances, before_view, declared_otherwise, edit_shapes,
 };
-use crate::probe::Probe;
+use crate::probe::{Log, Probe};
 use crate::toy;
 
 /// What the cell at `cell` reads at `at`, the ref it is blocked by: one of
@@ -141,9 +141,15 @@ fn is_limit_failure(read: &Expect) -> bool {
 /// `store`, in the debug mode: every final answer it tells is re-derived
 /// from its snapshot's index (check 3).
 pub fn toy_core(store: Store) -> Core {
+    core_with_probe::<Probe>(store)
+}
+
+/// `toy_core` with `P` registered in the probe's place, so that a core
+/// built with another probe differs from it in that one kind.
+pub fn core_with_probe<P: Kind<Out = Log>>(store: Store) -> Core {
     toy::ungated(
         toy::with_every_kind()
-            .kind::<Probe>()
+            .kind::<P>()
             .expect("the probe's id is not a toy kind's")
             .debug_mode()
             .on_store(store),

@@ -4,15 +4,14 @@
 
 use std::marker::PhantomData;
 
-use reify_eval_core::{Core, Cx, Kind, KindId, Outcome, Produced, Store};
+use reify_eval_core::{Cx, Kind, KindId, Outcome, Produced};
 
 use super::case::{Case, HostEvent, Then};
 use super::design::*;
 use super::generator::gate_cases;
 use super::mismatch::MismatchKind;
-use super::session::{check, toy_core};
+use super::session::{check, core_with_probe, toy_core};
 use crate::probe::{Log, Probe, Saw, Sight};
-use crate::toy;
 
 /// A wrong rule for a probe's flag: what it reports for a read that gave
 /// `sight` and depended as `depended` says.
@@ -94,15 +93,6 @@ fn misreported<F: Fault>(log: &Log) -> Log {
         .collect())
 }
 
-/// A core with every toy kind and the faulty probe in the probe's place:
-/// the only builder that registers it, so no other test sees it.
-fn faulty_core<F: Fault>(store: Store) -> Core {
-    let builder = toy::with_every_kind()
-        .kind::<FaultyProbe<F>>()
-        .expect("the probe's id is not a toy kind's");
-    toy::ungated(builder.debug_mode().on_store(store), &toy::Watch::default())
-}
-
 /// The root r holding n, a cell over "n0" = 1, and the probe log over n,
 /// trying 2 and 3, whose reads are a cell over n, a cell over "i0", the
 /// member none, which nothing declares, a cell over n divided by zero, and
@@ -153,9 +143,13 @@ fn probe_case() -> Case {
     }
 }
 
-/// Whether check 1 reports the probe with the fault `F` on `case`.
+/// Whether check 1 reports the probe with the fault `F` on `case`, on the
+/// core under test with that probe in the honest one's place: the only
+/// core that registers it, so no other test sees it, and one that differs
+/// from the honest core in that kind alone.
 fn caught<F: Fault>(case: &Case) -> bool {
-    check(case, &faulty_core::<F>).is_err_and(|mismatch| mismatch.kind() == MismatchKind::Reference)
+    let faulty = check(case, &core_with_probe::<FaultyProbe<F>>);
+    faulty.is_err_and(|mismatch| mismatch.kind() == MismatchKind::Reference)
 }
 
 /// `caught` instantiated at one fault.
