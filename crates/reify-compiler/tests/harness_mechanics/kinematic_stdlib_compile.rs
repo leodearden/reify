@@ -225,7 +225,7 @@ fn conforming_joints_have_driving_joint_bound() {
 // Catch regressions that delete a field or change its type to another
 // still-resolvable type (e.g. Vec3→Int, dropping one of Planar's two axes).
 // Joint axis fields are `Direction` (task #9640; directions since task 5848).
-// JointValue is still a `Real` alias (trajectory.ri :: JointValue) and resolves
+// JointValue is still a `Real` alias (kinematic.ri :: JointValue) and resolves
 // to Type::dimensionless_scalar().
 
 /// Cylindrical's constrained-DOF compliance groups (task 7163) are APPENDED
@@ -687,7 +687,7 @@ fn snapshot_has_correct_params() {
         fv.cell_type,
         Type::List(Box::new(Type::dimensionless_scalar())),
         "Snapshot.free_values should be Type::List(Real) \
-         (JointValue = Real alias, trajectory.ri :: JointValue)"
+         (JointValue = Real alias, kinematic.ri :: JointValue)"
     );
 
     let is_sing = params

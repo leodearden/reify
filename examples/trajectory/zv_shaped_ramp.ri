@@ -33,7 +33,7 @@ structure def ZvShapedRamp {
     let shaper = ZVShaper(target_frequency: 10Hz, damping_ratio: 0.05)
 
     // Two-waypoint linear ramp over [0 s, 1 s], one joint (scalar Real).
-    // JointValue = Real per `pub type JointValue = Real` in trajectory.ri.
+    // JointValue = Real per `pub type JointValue = Real` in kinematic.ri.
     // vels / accels are Option<List<JointValue>> with no defaults; CubicSpline
     // interpolation needs only positions, so both are set to none.
     let wp0 = Waypoint(
