@@ -357,6 +357,16 @@ fn assert_rejected_as_documented(form: &str) {
 /// the two fence-walk tests below.
 const GEOMETRY_ARGS_SECTION: &str = "## Dimensioned Geometry Arguments";
 
+/// [`GEOMETRY_ARGS_SECTION`]'s title, as failure messages name the section.
+fn geometry_args_title() -> &'static str {
+    GEOMETRY_ARGS_SECTION.trim_start_matches("## ")
+}
+
+/// units.md's [`GEOMETRY_ARGS_SECTION`], as failure messages name it.
+fn geometry_args_label() -> String {
+    format!("{UNITS_CHUNK_PATH} § {}", geometry_args_title())
+}
+
 /// The distinct callee names of the ```` ```reify ```` fences in
 /// [`GEOMETRY_ARGS_SECTION`].
 fn geometry_args_fence_callee_names() -> Vec<String> {
@@ -364,10 +374,9 @@ fn geometry_args_fence_callee_names() -> Vec<String> {
         &read_chunk(UNITS_CHUNK_PATH),
         GEOMETRY_ARGS_SECTION,
         UNITS_CHUNK_PATH,
-        "Dimensioned Geometry Arguments",
+        geometry_args_title(),
     );
-    let section_label = format!("{UNITS_CHUNK_PATH} § Dimensioned Geometry Arguments");
-    callee_names(&fence_call_forms(&section, &section_label))
+    callee_names(&fence_call_forms(&section, &geometry_args_label()))
 }
 
 /// Every form units.md's migration idiom turns on is CALLED, in parsed code, by
@@ -401,10 +410,11 @@ fn units_reify_fences_call_the_migration_idiom_sentinels() {
     // fence-verified demonstration that the legitimately-bare tail really is
     // accepted.
     let called = geometry_args_fence_callee_names();
+    let section = geometry_args_label();
     for sentinel in ["box", "mirror"] {
         assert!(
             called.iter().any(|name| name == sentinel),
-            "anti-vacuity: no ```{REIFY_TAG} fence in {UNITS_CHUNK_PATH} calls `{sentinel}` — the \
+            "anti-vacuity: no ```{REIFY_TAG} fence in {section} calls `{sentinel}` — the \
              documented migration idiom is no longer compile-verified, so a form the compiler \
              outright rejects could ship as the recommended fix. The scan matches the info string \
              BYTE-EXACTLY, so a bare ``` fence or a ```reify-rejected fence is invisible to it. \
@@ -450,13 +460,14 @@ const UNITS_FENCE_NAME_ALLOWLIST: &[&str] = &[
 #[test]
 fn documented_call_names_in_units_chunk_are_real_registry_entries() {
     let names = geometry_args_fence_callee_names();
+    let section = geometry_args_label();
 
     // Anti-vacuity. An emptied scan — the ```reify tag dropped, or the fence
     // rewritten as prose or into a form with no calls — would otherwise iterate
     // zero times and pass while protecting nothing.
     assert!(
         !names.is_empty(),
-        "no call names were extracted from {UNITS_CHUNK_PATH}'s ```{REIFY_TAG} fences — the \
+        "no call names were extracted from the ```{REIFY_TAG} fences of {section} — the \
          registry check has nothing to verify and gives NO protection. Either the fence tag was \
          dropped, or the migration idiom was rewritten without call forms."
     );
@@ -467,7 +478,7 @@ fn documented_call_names_in_units_chunk_are_real_registry_entries() {
     for sentinel in ["box", "mirror"] {
         assert!(
             names.iter().any(|n| n == sentinel),
-            "no ```{REIFY_TAG} fence in {UNITS_CHUNK_PATH} CALLS `{sentinel}` — the migration \
+            "no ```{REIFY_TAG} fence in {section} CALLS `{sentinel}` — the migration \
              idiom no longer demonstrates the form it is supposed to. Names seen: {names:?}"
         );
     }
@@ -476,7 +487,14 @@ fn documented_call_names_in_units_chunk_are_real_registry_entries() {
         assert!(
             registry_family(name).is_some() || UNITS_FENCE_NAME_ALLOWLIST.contains(&name.as_str()),
             "{}",
-            phantom_name_panic(UNITS_CHUNK_PATH, "its ```reify fences", name)
+            phantom_name_panic(
+                UNITS_CHUNK_PATH,
+                &format!(
+                    "the ```reify fences of its `{}` section",
+                    geometry_args_title()
+                ),
+                name
+            )
         );
     }
 }
