@@ -1280,6 +1280,7 @@ mod tests {
             solve: true,
             nested: true,
             inherit: true,
+            probe: true,
         };
         assert_eq!(Features::every(), every);
         assert!(!Features::structure().cycles);
@@ -1288,6 +1289,7 @@ mod tests {
         assert!(!Features::structure().call);
         assert!(!Features::structure().solve);
         assert!(!Features::structure().inherit);
+        assert!(!Features::structure().probe);
         for seed in GATE_SEEDS {
             let case = generate(seed, every, GATE_EVENTS);
             assert_eq!(gate_case(seed), case, "seed {seed}");
@@ -1304,7 +1306,7 @@ mod tests {
             ToyKind::Shape | ToyKind::Measure => features.kernel,
             ToyKind::Call => features.call,
             ToyKind::Solve | ToyKind::Solved(_) => features.solve,
-            ToyKind::Probe => false,
+            ToyKind::Probe => features.probe,
         }
     }
 
@@ -1323,6 +1325,7 @@ mod tests {
             solve: false,
             nested: false,
             inherit: false,
+            probe: false,
         };
         let every = Features::every();
         let some_off = [
@@ -1344,6 +1347,10 @@ mod tests {
                 solve: false,
                 ..every
             },
+            Features {
+                probe: false,
+                ..every
+            },
         ];
         for features in some_off {
             for seed in GATE_SEEDS {
@@ -1353,7 +1360,7 @@ mod tests {
                     .into_iter()
                     .any(|(_, value)| matches!(value, Val::Problem(_)));
                 assert!(
-                    features.solve || !problems,
+                    features.solve || features.probe || !problems,
                     "seed {seed}, {features:?}: a problem"
                 );
                 for decl in decls(&case) {
@@ -1622,7 +1629,7 @@ mod tests {
     }
 
     #[test]
-    fn with_nested_off_every_solve_the_gate_seeds_draw_is_one_view_deep() {
+    fn with_nested_off_every_view_opener_the_gate_seeds_draw_is_one_view_deep() {
         let nested_off = Features {
             nested: false,
             ..Features::every()
@@ -1639,12 +1646,12 @@ mod tests {
                 }
                 for trial in reference.every_trial() {
                     trials += 1;
-                    let solve = trial
-                        .answers()
-                        .find(|(_, answer)| answer.node == Some(ToyKind::Solve));
+                    let opener = trial.answers().find(|(_, answer)| {
+                        matches!(answer.node, Some(ToyKind::Solve | ToyKind::Probe))
+                    });
                     assert!(
-                        solve.is_none(),
-                        "seed {seed}, snapshot {snapshot}: a trial answered {solve:?}"
+                        opener.is_none(),
+                        "seed {seed}, snapshot {snapshot}: a trial answered {opener:?}"
                     );
                 }
             }
@@ -1832,6 +1839,7 @@ mod tests {
             ToyKind::Solve,
             ToyKind::Solved(PartType::Int),
             ToyKind::Solved(PartType::Flag),
+            ToyKind::Probe,
         ];
         assert_eq!(kinds, BTreeSet::from(all));
         let counts = [

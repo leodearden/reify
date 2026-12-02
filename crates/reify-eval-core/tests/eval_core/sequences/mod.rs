@@ -19,6 +19,7 @@ mod nested_shapes;
 mod order;
 mod print;
 mod printed_faulty_cell;
+mod probe_draws;
 mod reach;
 mod reduce;
 mod reference;

@@ -8,6 +8,7 @@ use reify_eval_core::{Core, Cx, Kind, KindId, Outcome, Produced, Store};
 
 use super::case::{Case, HostEvent, Then};
 use super::design::*;
+use super::generator::gate_cases;
 use super::mismatch::MismatchKind;
 use super::session::{check, toy_core};
 use crate::probe::{Log, Probe, Saw, Sight};
@@ -174,4 +175,31 @@ fn a_probe_misreporting_whether_its_reads_depended_is_caught_by_check_1() {
     ] {
         assert!(caught, "{fault}");
     }
+}
+
+/// Each fault is caught at some gate case the honest probe passes: the
+/// generated probe reads what each misreport gets wrong.
+#[test]
+fn each_misreporting_probe_is_caught_by_check_1_at_a_gate_case_the_honest_probe_passes() {
+    let mut uncaught: Vec<(&str, fn(&Case) -> bool)> = vec![
+        ("never depended", caught::<NeverDepended>),
+        ("always depended", caught::<AlwaysDepended>),
+        ("failures not depended", caught::<FailuresNotDepended>),
+        ("absent not depended", caught::<AbsentNotDepended>),
+    ];
+    for (_, case) in gate_cases() {
+        if uncaught.is_empty() {
+            break;
+        }
+        let (here, still): (Vec<_>, Vec<_>) =
+            uncaught.iter().copied().partition(|(_, caught)| caught(&case));
+        if !here.is_empty() && check(&case, &toy_core).is_ok() {
+            uncaught = still;
+        }
+    }
+    let faults: Vec<&str> = uncaught.iter().map(|(fault, _)| *fault).collect();
+    assert!(
+        faults.is_empty(),
+        "no gate case the honest probe passes catches the faults {faults:?}"
+    );
 }
