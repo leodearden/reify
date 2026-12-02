@@ -36,3 +36,6 @@
 
 #[path = "harness_modal/modal_material_damping_e2e.rs"]
 mod modal_material_damping_e2e;
+
+#[path = "harness_modal/modal_error_paths_fail_e2e.rs"]
+mod modal_error_paths_fail_e2e;

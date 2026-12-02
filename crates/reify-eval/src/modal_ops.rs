@@ -4785,6 +4785,28 @@ mod tests {
         )
     }
 
+    /// An eigensolve the solver refuses fails the solve. With no supports the
+    /// beam keeps its rigid-body null space, so `K_free` is singular and the
+    /// solver takes the dense route, which is unaffordable above
+    /// [`DENSE_FALLBACK_MAX_DIM`]: no modes are computed, and the outcome is a
+    /// `Failed` carrying the rigid-body warning beside the refusal's Error.
+    #[test]
+    fn free_vibration_without_supports_above_the_dense_ceiling_fails() {
+        assert!(
+            3 * build_beam_mesh(0.5, 0.05, 0.05).nodes.len() > DENSE_FALLBACK_MAX_DIM,
+            "premise: the fixture beam's free DOF count must exceed the dense-fallback ceiling"
+        );
+        let diagnostics = assert_failed_with_error(
+            run_free_vibration_with_supports(vec![]),
+            "E_ModalNoModesComputed",
+        );
+        assert!(
+            diagnostics.iter().any(|d| d.severity == Severity::Warning
+                && d.message.starts_with("W_ModalRigidBodyMode")),
+            "the refusal keeps its W_ModalRigidBodyMode companion; got {diagnostics:?}"
+        );
+    }
+
     /// A support kind the solver does not know is refused naming it and the
     /// trait, never realized as a clamp.
     #[test]
@@ -6835,49 +6857,27 @@ mod tests {
         beta: 0.0,
     };
 
-    /// Assert the density-guard short-circuit: the returned outcome is a
-    /// `Completed` carrying (a) an `Error` diagnostic whose message starts
-    /// `"E_ModalNoMassMatrix"` and (b) a degenerate `ModalResult` whose `modes`
-    /// list is empty (no eigenproblem was solved). No panic on any path.
-    fn assert_no_mass_degenerate(outcome: ComputeOutcome) {
-        let ComputeOutcome::Completed {
-            result,
-            diagnostics,
-            ..
-        } = outcome
-        else {
-            panic!("expected a Completed degenerate outcome, got a non-Completed variant");
+    /// Assert that `outcome` is a `Failed` carrying an `Error` diagnostic whose
+    /// message starts with `mnemonic`, and return its diagnostics for any
+    /// further message checks. A failed outcome has no result to inspect.
+    fn assert_failed_with_error(outcome: ComputeOutcome, mnemonic: &str) -> Vec<Diagnostic> {
+        let ComputeOutcome::Failed { diagnostics, .. } = outcome else {
+            panic!("expected a Failed outcome carrying {mnemonic}, got {outcome:?}");
         };
-
-        // (a) an Error diagnostic identifies the no-mass-matrix condition.
-        let has_err = diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error && d.message.starts_with("E_ModalNoMassMatrix"));
         assert!(
-            has_err,
-            "expected an Error starting \"E_ModalNoMassMatrix\"; got {diagnostics:?}",
+            diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.message.starts_with(mnemonic)),
+            "expected an Error starting {mnemonic:?}; got {diagnostics:?}",
         );
+        diagnostics
+    }
 
-        // (b) the result is a degenerate ModalResult with an empty modes list.
-        let data = match &result {
-            Value::StructureInstance(d) => d,
-            other => panic!("expected a ModalResult StructureInstance, got {other:?}"),
-        };
-        assert_eq!(
-            data.type_name, "ModalResult",
-            "degenerate result must be a ModalResult, got {}",
-            data.type_name,
-        );
-        match data.fields.get("modes") {
-            Some(Value::List(modes)) => assert!(
-                modes.is_empty(),
-                "degenerate ModalResult.modes must be empty; got {} modes",
-                modes.len(),
-            ),
-            other => {
-                panic!("expected ModalResult.modes to be an (empty) Value::List, got {other:?}")
-            }
-        }
+    /// Assert the density guard's failure: the outcome is a `Failed` carrying an
+    /// `Error` diagnostic whose message starts `"E_ModalNoMassMatrix"`. No panic
+    /// on any path.
+    fn assert_no_mass_failure(outcome: ComputeOutcome) {
+        assert_failed_with_error(outcome, "E_ModalNoMassMatrix");
     }
 
     /// step-11 (RED → GREEN in step-12): no-mass-matrix density guard at the
@@ -6885,9 +6885,9 @@ mod tests {
     ///
     /// The consistent mass matrix `M` cannot be assembled without a positive
     /// mass density, and `Kφ = λMφ` is meaningless with no `M`. So the
-    /// trampoline's density-extraction entry must short-circuit — emit an
-    /// `E_ModalNoMassMatrix` Error and a degenerate empty-modes `ModalResult` —
-    /// when the material carries no usable `density` (missing or ≤ 0), rather
+    /// trampoline's density-extraction entry must fail the solve with an
+    /// `E_ModalNoMassMatrix` Error when the material carries no usable
+    /// `density` (missing or ≤ 0), rather
     /// than panicking or assembling/eigensolving. A positive density passes the
     /// guard and yields `Ok(density)` (PRD diagnostics; design_decision #6:
     /// message-based, `code: None`).
@@ -6895,21 +6895,21 @@ mod tests {
     /// RED: `extract_density_or_degenerate` is absent until step 12.
     #[test]
     fn trampoline_density_guard_flags_missing_or_nonpositive_density() {
-        // (a) missing `density` field → degenerate + E_ModalNoMassMatrix.
+        // (a) missing `density` field → Failed with E_ModalNoMassMatrix.
         match extract_density_or_degenerate(&material_with_density(None)) {
-            Err(outcome) => assert_no_mass_degenerate(outcome),
+            Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("missing density must short-circuit; got Ok({d})"),
         }
 
-        // (b) zero density → degenerate (≤ 0 fails the guard).
+        // (b) zero density → Failed (≤ 0 fails the guard).
         match extract_density_or_degenerate(&material_with_density(Some(0.0))) {
-            Err(outcome) => assert_no_mass_degenerate(outcome),
+            Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("zero density must short-circuit; got Ok({d})"),
         }
 
-        // (c) negative density → degenerate.
+        // (c) negative density → Failed.
         match extract_density_or_degenerate(&material_with_density(Some(-1.0))) {
-            Err(outcome) => assert_no_mass_degenerate(outcome),
+            Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("negative density must short-circuit; got Ok({d})"),
         }
 
@@ -8844,7 +8844,7 @@ mod tests {
         /// Solve with an arbitrary material value and damping descriptor.
         /// `damping: None` omits the field entirely — the `Absent` case, which
         /// is a distinct classification from an explicit `NoDamping()`.
-        fn solve(material: Value, damping: Option<Value>) -> (Vec<Value>, Vec<Diagnostic>) {
+        fn solve(material: Value, damping: Option<Value>) -> ComputeOutcome {
             let mut option_fields = vec![
                 ("n_modes".to_string(), Value::Int(3)),
                 (
@@ -8866,20 +8866,24 @@ mod tests {
                 length_scalar(0.1),
                 modal_options(option_fields),
             ];
-            let outcome = solve_modal_analysis_trampoline(
+            solve_modal_analysis_trampoline(
                 &value_inputs,
                 &[],
                 &Value::Undef,
                 None,
                 &CancellationHandle::new(),
-            );
+            )
+        }
+
+        /// The modes list and diagnostics of an accepted (Completed) solve.
+        fn completed_modes(outcome: ComputeOutcome) -> (Vec<Value>, Vec<Diagnostic>) {
             let ComputeOutcome::Completed {
                 result,
                 diagnostics,
                 ..
             } = outcome
             else {
-                panic!("expected a Completed outcome");
+                panic!("expected a Completed outcome, got {outcome:?}");
             };
             let Value::StructureInstance(data) = &result else {
                 panic!("expected a ModalResult StructureInstance, got {result:?}")
@@ -8891,11 +8895,15 @@ mod tests {
         }
 
         // ── THE REJECTION. A material with a density (so the more fundamental
-        // E_ModalNoMassMatrix guard passes) but NO loss_factor. ──────────────
+        // E_ModalNoMassMatrix guard passes) but NO loss_factor. The solve
+        // FAILS: no modes carrying ζ = 0 reach the author's result surface. ──
         {
-            let (modes, diagnostics) = solve(
-                material_with_density(Some(STEEL_DENSITY)),
-                Some(struct_instance("MaterialDamping", vec![])),
+            let diagnostics = assert_failed_with_error(
+                solve(
+                    material_with_density(Some(STEEL_DENSITY)),
+                    Some(struct_instance("MaterialDamping", vec![])),
+                ),
+                CODE,
             );
 
             let errors: Vec<&Diagnostic> = diagnostics
@@ -8930,27 +8938,17 @@ mod tests {
                      `{needle}`; got: {message}"
                 );
             }
-            // DEGENERATE RESULT, not modes carrying ζ = 0. B8's normative
-            // wording is "eval error naming the material; NOT damping_ratio = 0".
-            assert!(
-                modes.is_empty(),
-                "the rejection must return the DEGENERATE empty-modes result — a \
-                 consumer reading ModalResult without inspecting diagnostics \
-                 would otherwise be back in the silent-zero shape (PRD §C6); got \
-                 {} modes",
-                modes.len()
-            );
         }
 
         // ── THE BOUNDARY: η = 0.0 is a CONFORMER and must be ACCEPTED. ───────
         {
-            let (modes, diagnostics) = solve(
+            let (modes, diagnostics) = completed_modes(solve(
                 damped_material(0.0),
                 Some(struct_instance(
                     "MaterialDamping",
                     vec![("extra".to_string(), rayleigh_damping(0.0, 1e-4))],
                 )),
-            );
+            ));
             assert!(
                 !diagnostics.iter().any(|d| d.message.contains(CODE)),
                 "a material declaring `loss_factor = 0.0` CONFORMS to `Damped` — \
@@ -8994,7 +8992,8 @@ mod tests {
             ("RayleighDamping", Some(rayleigh_damping(0.0, 1e-4))),
             ("absent", None),
         ] {
-            let (modes, diagnostics) = solve(material_with_density(Some(STEEL_DENSITY)), damping);
+            let (modes, diagnostics) =
+                completed_modes(solve(material_with_density(Some(STEEL_DENSITY)), damping));
             assert!(
                 !diagnostics.iter().any(|d| d.message.contains(CODE)),
                 "{label}: a material with no loss_factor is perfectly valid under \
@@ -11266,14 +11265,9 @@ mod tests {
             damped_material(-0.5),
             damped_material(f64::NAN),
         ] {
-            let outcome = run_free_vibration_damped(material, material_damping());
-            let ComputeOutcome::Completed { diagnostics, .. } = &outcome else {
-                panic!("the not-damped rejection Completes degenerate, got {outcome:?}");
-            };
-            assert!(
-                diagnostics.iter().any(|d| d.severity == Severity::Error
-                    && d.message.contains("E_ModalDampingMaterialNotDamped")),
-                "{diagnostics:?}"
+            assert_failed_with_error(
+                run_free_vibration_damped(material, material_damping()),
+                "E_ModalDampingMaterialNotDamped",
             );
         }
     }
@@ -11675,7 +11669,7 @@ mod tests {
         // (4) Modal STRICT tail: missing density → E_ModalNoMassMatrix, never water.
         let missing_material = material_with_density(None);
         match extract_density_or_degenerate(&missing_material) {
-            Err(outcome) => assert_no_mass_degenerate(outcome),
+            Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("missing density must short-circuit; got Ok({d})"),
         }
 

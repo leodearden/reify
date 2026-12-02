@@ -583,8 +583,18 @@ structure def DampedProbe {
 }
 "#;
 
+/// What one probe evaluation produced.
+struct ProbeEval {
+    /// The `r` result cell: a `ModalResult`, or `Undef` when the solve failed.
+    r: Value,
+    /// The `n_modes_returned` cell.
+    n_modes_returned: Value,
+    /// The eval diagnostics.
+    diagnostics: Vec<reify_core::Diagnostic>,
+}
+
 /// Compile + eval `source`, asserting only that it COMPILES clean, and return
-/// `(mode count returned, eval diagnostics)`.
+/// its [`ProbeEval`].
 ///
 /// Deliberately does NOT assert eval is clean — these arms are exactly about
 /// what eval says.
@@ -594,7 +604,7 @@ structure def DampedProbe {
 /// material, plus `MaterialDamping` over a `Damped` one) and each is evaluated
 /// exactly once, so a cache would add a keyed map and buy nothing. If a future
 /// leaf adds a second reader of one of these sources, memoize then.
-fn eval_diagnostics(struct_name: &str, source: &str) -> (i64, Vec<reify_core::Diagnostic>) {
+fn eval_diagnostics(struct_name: &str, source: &str) -> ProbeEval {
     let compiled = parse_and_compile_with_stdlib(source);
     // (i) The source must COMPILE with no error-severity diagnostics. This is a
     // deliberately EVAL-time rejection, not a check-time one — the compiler
@@ -610,17 +620,31 @@ fn eval_diagnostics(struct_name: &str, source: &str) -> (i64, Vec<reify_core::Di
     let mut engine = make_simple_engine();
     register_compute_fns(&mut engine);
     let eval_result = engine.eval(&compiled);
-    let n = eval_result
+    let r = eval_result
+        .values
+        .get(&ValueCellId::new(struct_name, "r"))
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "{struct_name}.r not found; diagnostics: {:#?}",
+                eval_result.diagnostics
+            )
+        });
+    let n_modes_returned = eval_result
         .values
         .get(&ValueCellId::new(struct_name, "n_modes_returned"))
-        .map(num)
+        .cloned()
         .unwrap_or_else(|| {
             panic!(
                 "{struct_name}.n_modes_returned not found; diagnostics: {:#?}",
                 eval_result.diagnostics
             )
         });
-    (n as i64, eval_result.diagnostics.clone())
+    ProbeEval {
+        r,
+        n_modes_returned,
+        diagnostics: eval_result.diagnostics.clone(),
+    }
 }
 
 /// **B8 — a `MaterialDamping` solve over a non-`Damped` material is a LOUD,
@@ -642,7 +666,7 @@ fn eval_diagnostics(struct_name: &str, source: &str) -> (i64, Vec<reify_core::Di
 /// the nonzero exit.
 #[test]
 fn material_damping_over_a_non_damped_material_is_a_coded_eval_error() {
-    let (n_modes, diagnostics) = eval_diagnostics(
+    let ProbeEval { r, diagnostics, .. } = eval_diagnostics(
         "NotDampedProbe",
         &NOT_DAMPED_SOURCE_TEMPLATE.replace("{damping}", "MaterialDamping()"),
     );
@@ -693,13 +717,14 @@ fn material_damping_over_a_non_damped_material_is_a_coded_eval_error() {
 
     // (vi) NO MODES CARRYING ζ = 0. B8's normative wording is "eval error
     // naming the material; NOT damping_ratio = 0", so an Error alongside a full
-    // modes list still fails the signal.
+    // modes list still fails the signal. The solve FAILS, so its cell is Undef.
     assert_eq!(
-        n_modes, 0,
-        "the rejection must return the DEGENERATE empty-modes ModalResult, not \
-         a full modes list whose damping_ratio is 0 — a consumer reading \
-         ModalResult without inspecting diagnostics would otherwise be back in \
-         the silent-zero shape (PRD §C6). Got {n_modes} modes."
+        r,
+        Value::Undef,
+        "the rejection must FAIL the solve, leaving the result cell Undef — not \
+         a modes list whose damping_ratio is 0, which a consumer reading \
+         ModalResult without inspecting diagnostics would read as the \
+         silent-zero shape (PRD §C6). Got {r:?}"
     );
 }
 
@@ -740,7 +765,11 @@ fn the_not_damped_rejection_stays_silent_for_every_valid_combination() {
     ];
 
     for (label, struct_name, source) in cases {
-        let (n_modes, diagnostics) = eval_diagnostics(struct_name, &source);
+        let ProbeEval {
+            n_modes_returned,
+            diagnostics,
+            ..
+        } = eval_diagnostics(struct_name, &source);
         assert!(
             !diagnostics.iter().any(|d| d.message.contains(NOT_DAMPED_CODE)),
             "{label}: must emit NO {NOT_DAMPED_CODE} diagnostic at any \
@@ -753,10 +782,11 @@ fn the_not_damped_rejection_stays_silent_for_every_valid_combination() {
             "{label}: is a valid solve and must produce no Error diagnostics at \
              all; got {diagnostics:#?}"
         );
+        let n_modes = num(&n_modes_returned);
         assert!(
-            n_modes > 0,
+            n_modes > 0.0,
             "{label}: must still return a full modes list, got {n_modes} modes \
-             — a guard that degenerates a VALID solve is worse than no guard"
+             — a guard that fails a VALID solve is worse than no guard"
         );
     }
 }
