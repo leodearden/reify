@@ -1,5 +1,6 @@
 //! `GeometryOp` execution over a [`ShapeStore`]: the per-op arms, the op→history
-//! dispatcher, and the constructive helpers they share.
+//! dispatcher, the constructive helpers the arms share (transform, draft,
+//! shell), and the other constructive entry points (split, compound, n-ary fuse).
 //!
 //! Module DAG: `docs/prds/v0_6/occt-crate-internals.md` §3.
 
