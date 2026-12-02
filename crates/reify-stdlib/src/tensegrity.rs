@@ -316,8 +316,11 @@ fn tensegrity_surfaces(args: &[Value]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tensegrity_topology::TensegrityTopology;
     use reify_core::DimensionVector;
     use reify_ir::StructureTypeId;
+    use reify_test_support::tensegrity_fixtures::tensegrity;
+    use reify_test_support::{point3, vec3};
 
     fn length(m: f64) -> Value {
         Value::Scalar { si_value: m, dimension: DimensionVector::LENGTH }
@@ -666,6 +669,172 @@ mod tests {
         assert!(
             tensegrity_surfaces(&[t]).is_undef(),
             "malformed node (2-component Point) should be Undef"
+        );
+    }
+
+    // ── agreement with the decoder ────────────────────────────────────────────
+
+    fn with_field(t: Value, key: &str, value: Value) -> Value {
+        let Value::StructureInstance(mut data) = t else {
+            panic!("fixture must be a StructureInstance, got {t:?}");
+        };
+        data.fields.insert(key.to_string(), value);
+        Value::StructureInstance(data)
+    }
+
+    fn renamed(t: Value, type_name: &str) -> Value {
+        let Value::StructureInstance(mut data) = t else {
+            panic!("fixture must be a StructureInstance, got {t:?}");
+        };
+        data.type_name = type_name.to_string();
+        Value::StructureInstance(data)
+    }
+
+    fn three_points() -> Vec<Value> {
+        vec![
+            point3(0.0, 0.0, 0.0),
+            point3(1.0, 0.0, 0.0),
+            point3(0.5, 1.0, 0.0),
+        ]
+    }
+
+    fn wire_field<'a>(wire: &'a Value, name: &str) -> &'a Value {
+        match wire {
+            Value::StructureInstance(data) => data
+                .fields
+                .get(name)
+                .unwrap_or_else(|| panic!("wire has no field {name}: {wire:?}")),
+            other => panic!("expected a TensegrityWire, got {other:?}"),
+        }
+    }
+
+    fn wires(t: Value) -> Vec<Value> {
+        match tensegrity_wires(&[t]) {
+            Value::List(wires) => wires,
+            other => panic!("expected a list of wires, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accessors_are_undef_exactly_when_the_decoder_refuses() {
+        let string_component = Value::Point(vec![
+            length(0.0),
+            Value::String("x".to_string()),
+            length(0.0),
+        ]);
+        let fixtures = [
+            (
+                "valid line-only",
+                tensegrity(three_points(), &[[0, 1]], &[[1, 2]], None),
+            ),
+            (
+                "valid with surfaces",
+                tensegrity(three_points(), &[[0, 1]], &[[1, 2]], Some(&[[0, 1, 2]])),
+            ),
+            (
+                "vector nodes",
+                tensegrity(
+                    vec![vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0)],
+                    &[[0, 1]],
+                    &[],
+                    None,
+                ),
+            ),
+            (
+                "well-formed struts, 2-element surfaces row",
+                with_field(
+                    tensegrity(three_points(), &[[0, 1]], &[], None),
+                    "surfaces",
+                    Value::List(vec![Value::List(vec![Value::Int(0), Value::Int(1)])]),
+                ),
+            ),
+            (
+                "out-of-range strut, absent surfaces",
+                tensegrity(three_points(), &[[0, 5]], &[], None),
+            ),
+            (
+                "surfaces = Undef, valid nodes",
+                with_field(
+                    tensegrity(three_points(), &[[0, 1]], &[], None),
+                    "surfaces",
+                    Value::Undef,
+                ),
+            ),
+            (
+                "string node component",
+                tensegrity(
+                    vec![string_component, point3(1.0, 0.0, 0.0)],
+                    &[[0, 1]],
+                    &[],
+                    None,
+                ),
+            ),
+            (
+                "out-of-range strut",
+                tensegrity(three_points(), &[[0, 5]], &[], Some(&[[0, 1, 2]])),
+            ),
+            (
+                "type_name NotATensegrity",
+                renamed(
+                    tensegrity(three_points(), &[[0, 1]], &[], None),
+                    "NotATensegrity",
+                ),
+            ),
+        ];
+
+        for (label, t) in fixtures {
+            let refused = TensegrityTopology::from_value(&t).is_err();
+            assert_eq!(
+                tensegrity_wires(&[t.clone()]).is_undef(),
+                refused,
+                "{label}: tensegrity_wires Undef should equal decoder refusal ({refused})"
+            );
+            assert_eq!(
+                tensegrity_surfaces(&[t]).is_undef(),
+                refused,
+                "{label}: tensegrity_surfaces Undef should equal decoder refusal ({refused})"
+            );
+        }
+    }
+
+    #[test]
+    fn wires_forward_vector_node_components_verbatim() {
+        let from = vec3(0.0, 0.0, 0.0);
+        let to = vec3(1.0, 2.0, 3.0);
+        let wires = wires(tensegrity(
+            vec![from.clone(), to.clone()],
+            &[[0, 1]],
+            &[],
+            None,
+        ));
+        assert_eq!(wires.len(), 1, "expected one wire, got {wires:?}");
+        let wire = &wires[0];
+
+        assert_eq!(
+            wire_field(wire, "kind"),
+            &Value::String("strut".to_string())
+        );
+        assert_eq!(wire_field(wire, "from_index"), &Value::Int(0));
+        assert_eq!(wire_field(wire, "to_index"), &Value::Int(1));
+        let (Value::Vector(from_components), Value::Vector(to_components)) = (&from, &to) else {
+            panic!("vec3 must build Vector nodes");
+        };
+        for (axis, name) in ["x", "y", "z"].iter().enumerate() {
+            assert_eq!(
+                wire_field(wire, &format!("{name}1")),
+                &from_components[axis]
+            );
+            assert_eq!(wire_field(wire, &format!("{name}2")), &to_components[axis]);
+        }
+    }
+
+    #[test]
+    fn wire_kind_comes_from_the_declared_group() {
+        let wires = wires(tensegrity(three_points(), &[], &[[0, 1]], None));
+        assert_eq!(wires.len(), 1, "expected one wire, got {wires:?}");
+        assert_eq!(
+            wire_field(&wires[0], "kind"),
+            &Value::String("cable".to_string())
         );
     }
 }
