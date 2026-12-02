@@ -702,6 +702,47 @@ fn snapshot_has_correct_params() {
 }
 
 #[test]
+fn joint_value_is_a_pub_alias_declared_by_std_kinematic() {
+    let why = "JointValue lives in std.kinematic so that std.kinematic needs no \
+               import of std.trajectory: std.modal.analysis imports std.kinematic \
+               (for Mechanism), and std.trajectory imports std.modal.analysis";
+
+    let kinematic_aliases = &load_stdlib_module().type_aliases;
+    let joint_value = kinematic_aliases
+        .iter()
+        .find(|a| a.name == "JointValue")
+        .unwrap_or_else(|| {
+            panic!(
+                "std/kinematic should declare `pub type JointValue = Real`; {why}. \
+                 Got type_aliases: {:?}",
+                kinematic_aliases
+                    .iter()
+                    .map(|a| &a.name)
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert!(joint_value.is_pub, "JointValue should be pub; {why}");
+    assert_eq!(
+        joint_value.resolved_type,
+        Some(Type::dimensionless_scalar()),
+        "JointValue should resolve to the dimensionless scalar Snapshot.free_values \
+         carries; {why}"
+    );
+
+    let trajectory = stdlib_loader::load_stdlib()
+        .iter()
+        .find(|m| m.path.to_string() == "std/trajectory")
+        .expect("stdlib should contain std/trajectory module");
+    assert!(
+        !trajectory
+            .type_aliases
+            .iter()
+            .any(|a| a.name == "JointValue"),
+        "std/trajectory should not declare JointValue; {why}"
+    );
+}
+
+#[test]
 fn sweep_dim_has_correct_params() {
     let template = find_structure("SweepDim");
     let params = param_cells(template);
