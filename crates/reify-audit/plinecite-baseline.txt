@@ -652,6 +652,7 @@ crates/reify-stdlib/src/trajectory/impulse_shaper.rs :: spline.rs:14
 crates/reify-stdlib/src/trajectory/tots.rs :: kinematic.ri:145
 crates/reify-stdlib/src/trajectory/tots.rs :: kinematic.ri:214
 crates/reify-stdlib/src/trajectory/tots.rs :: solver_elastic.ri:660
+crates/reify-stdlib/src/trajectory/trampoline.rs :: spline.rs:1187
 crates/reify-syntax/src/member_continuation.rs :: designs/litter_tray/bottom_deck.ri:65
 crates/reify-syntax/src/ts_parser.rs :: ts_parser.rs:1582
 crates/reify-syntax/src/ts_parser.rs :: ts_parser.rs:2174
