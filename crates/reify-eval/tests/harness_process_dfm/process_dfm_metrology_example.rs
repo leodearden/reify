@@ -11,7 +11,7 @@
 //! `process_dfm_measure.rs`.  A CI run on a host without the OCCT kernel
 //! therefore shows all three tests as "passed" but having made no assertions.
 //! **Compile coverage for the example file in that environment is provided by
-//! `crates/reify-compiler/tests/examples_smoke.rs`**, which discovers
+//! `crates/reify-compiler/tests/harness_compilation_surface/examples_smoke.rs`**, which discovers
 //! `examples/**/*.ri` automatically and gates on Error-severity compile
 //! diagnostics — no OCCT kernel required.  The integration assertions here
 //! (build + check + diagnostic multiset) are deliberately OCCT-gated because
@@ -48,16 +48,13 @@ fn assert_dfm_diagnostic_count(result: &reify_eval::CheckResult, substr: &str, c
 fn make_occt_engine() -> reify_eval::Engine {
     let checker = reify_constraints::SimpleConstraintChecker;
     let kernel = reify_kernel_occt::OcctKernelHandle::spawn();
-    reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)))
+    reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)))
 }
 
 fn load_and_compile_example() -> reify_compiler::CompiledModule {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/process/std_process_dfm_metrology.ri"
-    );
-    let source = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("failed to read example file {path}: {e}"));
+    let path = reify_test_support::examples_corpus::examples_dir().join("process/std_process_dfm_metrology.ri");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read example file {}: {e}", path.display()));
     reify_test_support::parse_and_compile_with_stdlib(&source)
 }
 

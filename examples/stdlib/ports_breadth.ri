@@ -9,19 +9,23 @@
 // Three η integration signals are exercised here:
 //   (a) ThreadSpec derived lets (M6×1 ISO 68-1 numerics) — via ThreadAssembly.spec
 //   (b) Asymmetric-LocatedPort warning — MechanicalPort (located) ↔ ThermalPort
-//       (non-located) bare connect emits connect.rs:344's warning
+//       (non-located) bare connect emits the asymmetric-LocatedPort warning in
+//       `compile_connection` (reify-compiler connect.rs)
 //   (c) HydraulicPort multi-domain conformance — FluidPort+MechanicalPort diamond
 //       resolves; zero Error diagnostics
 //
 // This file is auto-covered by examples_smoke.rs (directory walk).
 
-// All types here come from the stdlib prelude with no inline redeclaration:
-// std.ports supplies Frame3; the three submodules supply the port traits,
-// ThreadSpec, and the thread/fluid enums.
-import std.ports
+// All types here come from the std imports below, with no inline
+// redeclaration: the three std.ports submodules supply the port traits,
+// ThreadSpec, and the thread/fluid enums; a port frame is the built-in
+// `Frame` datum.
+
+import std.ports.fluid
 import std.ports.mechanical
 import std.ports.thermal
-import std.ports.fluid
+import std.si_units
+import std.units
 
 // ── (a) Signal: ThreadSpec derived-let eval numerics ─────────────────────────
 // ThreadAssembly.spec is an M6×1 ISO metric thread.
@@ -29,7 +33,6 @@ import std.ports.fluid
 //   minor_diameter ≈ 0.0049175m  (6mm − 1mm·1.0825)
 //   pitch_diameter ≈ 0.0053505m  (6mm − 1mm·0.6495)
 //   tap_drill      == 0.005m     (6mm − 1mm)
-
 structure def ThreadAssembly {
     sub spec = ThreadSpec(
         system: ThreadSystem.ISO_Metric,
@@ -42,18 +45,13 @@ structure def ThreadAssembly {
 // ── (b) Signal: asymmetric-LocatedPort warning from stdlib-derived ports ──────
 // MechanicalPort refines LocatedPort (β restructure, landed task 4255).
 // ThermalPort refines only Port.
-// Bare `connect mech -> heat` triggers connect.rs:344's asymmetric-LocatedPort
-// warning — the integration point PRD §0 highlights ("previously unreachable
+// Bare `connect mech -> heat` triggers the asymmetric-LocatedPort warning in
+// `compile_connection` (reify-compiler connect.rs) — the integration point PRD §0 highlights ("previously unreachable
 // from stdlib-derived ports").
 
 structure def AsymmetricRig {
     port mech : out MechanicalPort {
-        param frame : Frame3 = Frame3(
-            origin: vec3(0mm, 0mm, 0mm),
-            x_axis: vec3(1, 0, 0),
-            y_axis: vec3(0, 1, 0),
-            z_axis: vec3(0, 0, 1)
-        )
+        param frame : Frame = frame_at(point3(0mm, 0mm, 0mm), dir(1, 0, 0), dir(0, 0, 1))
     }
     port heat : in ThermalPort {
         param heat_flow : Power = 10W
@@ -79,12 +77,7 @@ structure def HydroConformer {
         param flow_rate : VolumetricFlowRate = 1gal / 1s
         param medium : String = "hydraulic_oil"
         param fluid_type : FluidType = FluidType.Liquid
-        param frame : Frame3 = Frame3(
-            origin: vec3(0mm, 0mm, 0mm),
-            x_axis: vec3(1, 0, 0),
-            y_axis: vec3(0, 1, 0),
-            z_axis: vec3(0, 0, 1)
-        )
+        param frame : Frame = frame_at(point3(0mm, 0mm, 0mm), dir(1, 0, 0), dir(0, 0, 1))
         param fitting_type : FittingStandard = FittingStandard.NPT
     }
 }

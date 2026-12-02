@@ -19,14 +19,10 @@
 // mark-driven refine and two solves, which bounds end-to-end wallclock while
 // still proving the refine ran. `max_dofs` is set high enough not to bind first.
 // So the budget guarantees `NotConverged`, a dof ceiling that does not bind, and
-// exactly one mark-driven refine — but it does NOT fix WHICH reason reports the
-// stop. The stall gate sits ABOVE the iteration cap in the loop's termination
-// precedence, so both are live at the second solve, and the stall wins whenever
-// that one refine fails to drop the global indicator by more than
-// `STALL_MIN_RELATIVE_DROP` (10%) — which it does not do reproducibly. The
-// terminal reason is therefore `MaxIterations` OR `Stalled`; task 7414 relocated
-// that discrimination to a deterministic unit pin
-// (`adaptive_refinement_tests.rs::stall_pre_empts_the_iteration_cap`).
+// exactly one mark-driven refine. The iteration cap binds at the second solve,
+// so the terminal reason is `MaxIterations`; why a binding cap fixes the reason:
+// the "Termination precedence" section of `run_adaptive_refinement`
+// (crates/reify-solver-elastic/src/adaptive.rs).
 //
 // No `target` field on the Load/Support: BC selection stays coordinate-based
 // (clamp x_min, load x_max), which is the only BC model that survives a remesh —
@@ -34,13 +30,18 @@
 // mesh, and a remesh preserves no index, so their presence forces the uniform
 // fallback lane by design.
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
 structure FeaBodyCantileverAdaptive {
     let material = Steel_AISI_1045()
 
     let body = box(1000mm, 100mm, 100mm)
 
-    let tip_load = PointLoad(point: "tip", force: 1000.0)
-    let mount = FixedSupport(target: "root")
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+    let mount = FixedSupport(target: face(body, "root"))
 
     let result = solve_elastic_static(
         material,

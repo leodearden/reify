@@ -8,17 +8,27 @@ mod analysis;
 mod branch_signature;
 mod calculus;
 mod complex;
+mod ctor_member_order;
+mod datum_projection;
 mod dual;
+mod dual_builtin_rules;
+mod dual_env;
 mod dual_eval;
+mod dual_seeds;
 mod field_reductions;
 pub mod interp;
 pub mod kleene;
+mod non_differentiable;
 mod option_recovery;
+mod reader;
+mod realized;
 pub mod sampled;
 mod sampled_fd;
 mod sanitize;
+mod scope_chain;
+mod upstream_values_hash;
 
-// Task #6672 (solver-unification ε): the forward-mode AD surface.  The three
+// Task #6672 (solver-unification ε): the forward-mode AD surface.  The AD
 // modules are PRIVATE and these flat re-exports are the only path to them, so
 // `reify_expr::Tangent` is not merely the preferred spelling over
 // `reify_expr::dual::Tangent` — it is the reachable one, and consumers (η
@@ -30,19 +40,29 @@ pub use branch_signature::{
     RESERVED_PATH_SEGMENTS, KinkKind, KinkSite, ReductionKind, first_divergence,
 };
 pub use dual::{DualValue, Tangent};
-pub use dual_eval::{
-    DualEnv, NonDifferentiable, Seeds, eval_dual, eval_dual_with_env, jacobian_row,
-    jacobian_row_with_env,
-};
+pub use dual_env::DualEnv;
+pub use dual_eval::{eval_dual, eval_dual_with_env, jacobian_row, jacobian_row_with_env};
+pub use dual_seeds::Seeds;
+pub use non_differentiable::NonDifferentiable;
+pub use reader::{CellRead, PendingReader};
+pub use realized::{RealizedAnswer, RealizedQueries};
+pub use upstream_values_hash::realization_upstream_values_hash;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use reify_ast::QuantifierKind;
-use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, FIELD_ENTITY_PREFIX, SourceSpan, Type, ValueCellId};
+use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, FIELD_ENTITY_PREFIX, Rational, SourceSpan, Type, ValueCellId};
 use reify_core::overload::{slot_matches_head_tier, slot_matches_wildcard_tier};
-use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, CompiledPattern, DeterminacyPredicateKind, DeterminacyState, FieldSourceKind, InterpolationKind, PersistentMap, SampledField, SampledGridKind, SelectorKind, StructureInstanceData, StructureTypeId, UnOp, UndefCause, Value, ValueMap, quaternion_is_finite};
+use reify_core::scalar_tolerance::scalars_equal;
+use reify_ir::realized_query::{DatumMember, RealizedQueryKind, SelectorCoercion};
+use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, CompiledPattern, CtorGeometryLet, DeterminacyPredicateKind, DeterminacyState, FieldSourceKind, InterpolationKind, PersistentMap, SampledField, SampledGridKind, SelectorKind, StructureInstanceData, StructureTypeId, UnOp, UndefCause, Value, ValueMap, quaternion_is_finite};
+
+use ctor_member_order::{CtorMember, ctor_member_order};
+use datum_projection::{datum_vec3, eval_datum_projection, eval_self_datum_projection};
+use reader::{CellReader, RoundReader};
+use scope_chain::{Frame, ScopeChain};
 
 /// Maximum recursion depth for user-defined function calls.
 const MAX_RECURSION_DEPTH: u32 = 256;
@@ -78,7 +98,10 @@ pub type SymbolicSelectorCtorFn =
 
 /// Evaluation context: provides values, user-defined functions, and recursion tracking.
 pub struct EvalContext<'a> {
-    /// Current values of all cells.
+    /// The store this context was built over. Evaluation never reads it: every
+    /// cell read goes through `scope`, whose reader is this store and whose frames
+    /// hold the local binders, so a child context keeps the same store. Public
+    /// because code outside this crate reads it.
     pub values: &'a ValueMap,
     /// User-defined functions available for evaluation.
     pub functions: &'a [CompiledFunction],
@@ -112,7 +135,7 @@ pub struct EvalContext<'a> {
     /// for every call site that does not attach the sink (A1/G3 transparency:
     /// main-eval values are byte-identical with and without a sink attached).
     ///
-    /// The engine's `record_op_contract_failures` helper attaches this sink during
+    /// The engine's `record_eval_time_undef_causes` helper attaches this sink during
     /// the post-eval re-evaluation pass; callers that want to test the sink
     /// directly can use `with_undef_cause_sink`.
     pub undef_causes: Option<&'a RefCell<Vec<UndefCause>>>,
@@ -130,18 +153,26 @@ pub struct EvalContext<'a> {
     ///
     /// When `Some`, `eval_user_function_call` probes `d.dispatch(target, args)` for any
     /// call whose resolved `CompiledFunction::optimized_target` is `Some(target)`, using
-    /// it in place of ordinary body-eval when it returns `Some(value)`. When `None` (the
-    /// default), or when the probe returns `None`, evaluation falls through to body-eval
-    /// unchanged — preserving legacy behaviour for every caller that does not attach a
-    /// dispatcher (the compiler, LSP, standalone eval, and all ad-hoc test contexts).
+    /// it in place of ordinary body-eval when it returns `Resolved(value)`. When `None`
+    /// (the default), or when the probe returns anything but `Resolved`, evaluation falls
+    /// through to body-eval unchanged — preserving legacy behaviour for every caller that
+    /// does not attach a dispatcher (the compiler, LSP, standalone eval, and all ad-hoc
+    /// test contexts).
     ///
-    /// Wired by `reify-eval`'s `Engine` via `OptimizedComputeDispatcher` at the handful of
-    /// call sites that invoke the constraint solver.
+    /// Wired by `reify-eval`'s `Engine` via `OptimizedComputeDispatcher` wherever it
+    /// invokes the constraint solver or the constraint checker.
     pub compute_dispatch: Option<&'a dyn reify_ir::ComputeDispatch>,
     /// Optional kernel-free selector-ctor capability (task #7875); see
     /// [`SymbolicSelectorCtorFn`] for the contract. When `None`, a selector ctor the
     /// builtins do not know evaluates to `Value::Undef` (legacy behaviour).
     pub symbolic_selector_ctor: Option<SymbolicSelectorCtorFn>,
+    /// Optional realized world (realized-world evaluation PRD §5.2). When
+    /// `Some`, a realization-dependent member (a feature's datum) is the
+    /// world's answer; when `None`, it is `Undef` awaiting realization.
+    /// Inherited by every child scope.
+    pub realized: Option<&'a dyn RealizedQueries>,
+    /// The scope every cell read goes through: local frames over the store's reader.
+    scope: ScopeChain<'a>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -158,6 +189,8 @@ impl<'a> EvalContext<'a> {
             containment: None,
             compute_dispatch: None,
             symbolic_selector_ctor: None,
+            realized: None,
+            scope: ScopeChain::over(values),
         }
     }
 
@@ -174,6 +207,8 @@ impl<'a> EvalContext<'a> {
             containment: None,
             compute_dispatch: None,
             symbolic_selector_ctor: None,
+            realized: None,
+            scope: ScopeChain::over(values),
         }
     }
 
@@ -191,6 +226,8 @@ impl<'a> EvalContext<'a> {
             containment: None,
             compute_dispatch: None,
             symbolic_selector_ctor: None,
+            realized: None,
+            scope: ScopeChain::over(values),
         }
     }
 
@@ -224,7 +261,7 @@ impl<'a> EvalContext<'a> {
     /// into the sink at each op/builtin site that returns `Value::Undef` with
     /// ALL inputs determined (genuine domain/contract failure, not propagated undef).
     ///
-    /// The cell-level drain boundary in `record_op_contract_failures` (reify-eval)
+    /// The cell-level drain boundary in `record_eval_time_undef_causes` (reify-eval)
     /// re-stamps the span with the owning cell's `decl.span`; the push site itself
     /// uses an empty placeholder span because `CompiledExpr` carries no span
     /// (spans are lost at compile).
@@ -265,15 +302,48 @@ impl<'a> EvalContext<'a> {
         self
     }
 
-    /// Create a child context with a new scope (for function body evaluation).
-    fn with_scope<'b>(&self, values: &'b ValueMap) -> EvalContext<'b>
+    /// Attach the realized world a realization-dependent member asks. Inherited
+    /// by every child scope.
+    pub fn with_realized_queries(mut self, q: &'a dyn RealizedQueries) -> Self {
+        self.realized = Some(q);
+        self
+    }
+
+    /// Read every store cell through `reader` instead of `values` — **test-only**:
+    /// with an empty `values`, a read that bypasses the reader sees nothing.
+    #[cfg(test)]
+    pub(crate) fn with_reader(mut self, reader: &'a dyn crate::reader::CellReader) -> Self {
+        self.scope = ScopeChain::over(reader);
+        self
+    }
+
+    /// A child context, one recursion level deeper, reading through `frame`.
+    fn with_frame<'b>(&self, frame: &'b Frame<'b>) -> EvalContext<'b>
+    where
+        'a: 'b,
+    {
+        self.child(frame.chain(), self.recursion_depth + 1)
+    }
+
+    /// This context's functions, depth and attachments, with no local frame,
+    /// reading every store cell through `reader`.
+    fn reading_from<'b>(&self, reader: &'b dyn CellReader) -> EvalContext<'b>
+    where
+        'a: 'b,
+    {
+        self.child(ScopeChain::over(reader), self.recursion_depth)
+    }
+
+    /// This context's store, functions and attachments, reading through
+    /// `scope` at `recursion_depth`.
+    fn child<'b>(&self, scope: ScopeChain<'b>, recursion_depth: u32) -> EvalContext<'b>
     where
         'a: 'b,
     {
         EvalContext {
-            values,
+            values: self.values,
             functions: self.functions,
-            recursion_depth: self.recursion_depth + 1,
+            recursion_depth,
             meta: self.meta,
             determinacy: self.determinacy,
             diagnostics: self.diagnostics,
@@ -281,8 +351,47 @@ impl<'a> EvalContext<'a> {
             containment: self.containment,
             compute_dispatch: self.compute_dispatch,
             symbolic_selector_ctor: self.symbolic_selector_ctor,
+            realized: self.realized,
+            scope,
         }
     }
+
+    /// The value of cell `id` in this context's scope.
+    fn read(&self, id: &ValueCellId) -> Value {
+        self.scope.read(id)
+    }
+
+    /// Whether every operand outside an arm is evaluated, so that one round
+    /// asks for every cell the expression reads: true under a reader that may
+    /// answer "not here yet", false under the old engine's.
+    fn reads_every_operand(&self) -> bool {
+        self.scope.reader().may_answer_not_here_yet()
+    }
+
+    /// A mark to hand [`Self::pending_since`] after evaluating some operands.
+    fn pending_mark(&self) -> PendingMark {
+        PendingMark(self.scope.reader().not_here_yet_count())
+    }
+
+    /// Whether a read made since `mark` was answered "not here yet". Every node
+    /// a pending read is an operand of is pending, so the operands evaluated
+    /// since `mark` are pending exactly when this is true.
+    fn pending_since(&self, mark: PendingMark) -> bool {
+        self.scope.reader().not_here_yet_count() != mark.0
+    }
+}
+
+/// How many reads had been answered "not here yet" when the mark was taken.
+#[derive(Clone, Copy)]
+struct PendingMark(usize);
+
+/// What [`eval_expr_or_pending`] gives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Evaluated {
+    /// Every read the evaluation made was here: its value.
+    Value(Value),
+    /// A read the evaluation made was answered "not here yet".
+    Pending,
 }
 
 /// Evaluate a compiled expression against an evaluation context.
@@ -296,7 +405,7 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
     match &expr.kind {
         CompiledExprKind::Literal(v) => v.clone(),
 
-        CompiledExprKind::ValueRef(id) => ctx.values.get_or_undef(id),
+        CompiledExprKind::ValueRef(id) => ctx.read(id),
 
         CompiledExprKind::CrossSubGeometryRef(_id) => {
             // This variant must be consumed by the bare-let drop site in
@@ -343,7 +452,13 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
         CompiledExprKind::UnOp { op, operand } => eval_unop(*op, operand, ctx),
 
         CompiledExprKind::FunctionCall { function, args } => {
+            let mark = ctx.pending_mark();
             let evaluated_args: Vec<Value> = args.iter().map(|a| eval_expr(a, ctx)).collect();
+            // A built-in is not run with a pending argument, nor is the
+            // interpolation renderer, which would render the stand-in.
+            if ctx.pending_since(mark) {
+                return Value::Undef;
+            }
             // __interp_render intercept — MUST sit before the strict-Undef
             // short-circuit below. This placement is load-bearing: the
             // determinacy decision (PRD §6.3, task 3964) requires that an
@@ -362,6 +477,9 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             // Strict Undef propagation: if any arg is Undef, short-circuit
             if evaluated_args.iter().any(|v| v.is_undef()) {
                 return Value::Undef;
+            }
+            if let Some(element) = probe_single_of_selector(&function.name, &evaluated_args, ctx) {
+                return element;
             }
             // Field operations: sample, gradient, divergence, curl
             // These need access to the eval context for lambda application,
@@ -571,28 +689,16 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
                 // `list`, expect each call to return a list, and concatenate
                 // the per-element results into a single flat list. Intercepted
                 // here (rather than in `reify_stdlib::eval_builtin`) because
-                // applying the lambda requires `EvalContext` — the same reason
-                // map/filter/fold are dispatched from `eval_method_call`.
+                // applying the lambda requires `EvalContext`.
                 //
                 // Convention: silent `Value::Undef` on type errors (non-list
                 // input, non-lambda second arg, lambda result not a list,
                 // wrong lambda arity). Matches the existing list-helper
-                // convention; see task 2698 design decisions.
+                // convention; see task 2698 design decisions. Body in
+                // `eval_flat_map_dispatch` (`#[inline(never)]`) so its loop
+                // locals stay off this recursive frame.
                 "flat_map" if evaluated_args.len() == 2 => {
-                    match (&evaluated_args[0], &evaluated_args[1]) {
-                        (Value::List(items), lambda @ Value::Lambda { .. }) => {
-                            let mut out: Vec<Value> = Vec::with_capacity(items.len());
-                            for item in items {
-                                let r = apply_lambda(lambda, std::slice::from_ref(item), ctx);
-                                match r {
-                                    Value::List(sub) => out.extend(sub),
-                                    _ => return Value::Undef,
-                                }
-                            }
-                            Value::List(out)
-                        }
-                        _ => Value::Undef,
-                    }
+                    eval_flat_map_dispatch(&evaluated_args, ctx)
                 }
                 // worst_case(mcr, lambda): dispatched here (not in
                 // `reify_stdlib::eval_builtin` → `eval_fea`) because applying
@@ -637,8 +743,8 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
                     // resolves to a captured `__field.<name>` cell. The compiler's
                     // `phase_augment_composed_captures` pass injects these cells
                     // into the lambda's `captures`, so by the time we reach this
-                    // arm — inside `apply_lambda`, with captures already cloned
-                    // into `ctx.values` — the field is in scope. We dispatch via
+                    // arm — inside `apply_lambda`, with the captures in the
+                    // lambda body's frame — the field is in scope. We dispatch via
                     // `apply_lambda_with_point_unpacking` to mirror the `sample`
                     // path. Builtins intercepted by the NAMED arms above (whole-
                     // field `max`/`min`/`argmax`/`argmin`, `flat_map`,
@@ -650,7 +756,7 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
                     // `Undef` from the cell lookup and fall through to
                     // `eval_builtin` unchanged.
                     let field_id = ValueCellId::new(FIELD_ENTITY_PREFIX, &function.name);
-                    let candidate = ctx.values.get_or_undef(&field_id);
+                    let candidate = ctx.read(&field_id);
                     if let Value::Field { lambda, .. } = &candidate
                         && evaluated_args.len() == 1
                     {
@@ -664,10 +770,10 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
                     // Post-Undef builtin diagnostics: when a stackup / multi-load-
                     // case (`linear_combine`) / AffineMap-constructor or
                     // transform_exp / inverse-dynamics / iso_it_tolerance /
-                    // orient_exp builtin returns `Value::Undef`, classify and emit
-                    // its specific diagnostic into the ctx sink.
-                    // The six name families are disjoint, so at most one diagnose
-                    // helper fires for a single Undef. Consolidated into one
+                    // orient_exp / dir builtin returns `Value::Undef`, classify and
+                    // emit its specific diagnostic into the ctx sink.
+                    // The classifiers' name families are disjoint, so at most one
+                    // diagnose helper fires for a single Undef. Consolidated into one
                     // `#[inline(never)]` helper so the owned `Diagnostic` locals
                     // live in that helper's frame, NOT on every recursive `eval_expr`
                     // frame — keeping the 3 MiB test-thread stack under
@@ -713,9 +819,12 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
         }
 
         CompiledExprKind::Match { discriminant, arms } => {
+            let mark = ctx.pending_mark();
             let disc_val = eval_expr(discriminant, ctx);
             // §9.2.5 — wholly-undef discriminant short-circuits before any arm is tried.
-            if disc_val.is_undef() {
+            // So does one that read a cell not here yet: no arm is chosen on a pending
+            // discriminant, whatever its tag.
+            if disc_val.is_undef() || ctx.pending_since(mark) {
                 return Value::Undef;
             }
             match &disc_val {
@@ -729,8 +838,8 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
                                 // scope so binders are confined to exactly this arm's body.
                                 // Mirrors the `apply_lambda` child-scope idiom (lib.rs:2848).
                                 // Body extracted into `eval_variant_bind_arm` (`#[inline(never)]`)
-                                // to keep this recursive frame small — the `ValueMap` child
-                                // clone and loop locals would otherwise sit on every
+                                // to keep this recursive frame small — the binders' `ValueMap`,
+                                // its frame and loop locals would otherwise sit on every
                                 // `eval_expr` frame and overflow the 3 MiB test-thread stack
                                 // at MAX_RECURSION_DEPTH (pinned by
                                 // `eval_user_fn_recursion_depth_exceeded`).
@@ -764,7 +873,13 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             then_branch,
             else_branch,
         } => {
+            let mark = ctx.pending_mark();
             let cond = eval_expr(condition, ctx);
+            // No arm is chosen on a condition that read a cell not here yet,
+            // whatever its value.
+            if ctx.pending_since(mark) {
+                return Value::Undef;
+            }
             match cond {
                 Value::Bool(true) => eval_expr(then_branch, ctx),
                 Value::Bool(false) => eval_expr(else_branch, ctx),
@@ -793,13 +908,15 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
                 // yet). Wrong-arity calls fall straight through to
                 // eval_user_function_call without paying arg-evaluation cost here
                 // and without triggering double-evaluation on the decline path.
+                let mark = ctx.pending_mark();
                 let evaluated_args: Vec<Value> =
                     args.iter().map(|a| eval_expr(a, ctx)).collect();
                 // Strict Undef propagation: return Undef directly (consistent with
                 // eval_user_function_call's own Undef check) so the decline path
                 // does not re-evaluate the args a second time inside
-                // eval_user_function_call.
-                if evaluated_args.iter().any(|v| v.is_undef()) {
+                // eval_user_function_call. The solve runs only on defined
+                // arguments, under either reader, and never on a pending one.
+                if evaluated_args.iter().any(|v| v.is_undef()) || ctx.pending_since(mark) {
                     return Value::Undef;
                 }
                 return eval_solve_load_cases(&evaluated_args, ctx);
@@ -873,7 +990,7 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
         } => {
             let mut capture_map = ValueMap::new();
             for cap_id in captures {
-                capture_map.insert(cap_id.clone(), ctx.values.get_or_undef(cap_id));
+                capture_map.insert(cap_id.clone(), ctx.read(cap_id));
             }
             Value::Lambda {
                 params: params
@@ -920,12 +1037,26 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             method,
             args,
         } => {
+            // No method takes an argument.
+            if !args.is_empty() {
+                evaluate_if_reading_every_operand(std::slice::from_ref(&**object), ctx);
+                evaluate_if_reading_every_operand(args, ctx);
+                return Value::Undef;
+            }
+            // `self.<datum>` projects the structure's identity frame; its
+            // `__self` receiver has no cell to evaluate.
+            if let Some(datum) = eval_self_datum_projection(&object.result_type, method) {
+                return datum;
+            }
+            let mark = ctx.pending_mark();
             let obj = eval_expr(object, ctx);
             if obj.is_undef() {
                 return Value::Undef;
             }
-            let evaluated_args: Vec<Value> = args.iter().map(|a| eval_expr(a, ctx)).collect();
-            eval_method_call(&obj, method, &evaluated_args, &expr.result_type, ctx)
+            if let Some(datum) = probe_feature_datum(&obj, method, mark, ctx) {
+                return datum;
+            }
+            eval_method_call(&obj, method, &expr.result_type)
         }
 
         CompiledExprKind::OptionNone => Value::Option(None),
@@ -1098,13 +1229,8 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
         // lowering time (reify-expr stays registry-free,
         // design-decision-2; type_id is the StructureTypeId(0) placeholder,
         // identity is (name, version) per esc-3540-177 RULING 2+3).
-        // Evaluate every supplied `ordered_arg` in declaration order, then
-        // fill each `default` whose name is NOT covered by an ordered_arg,
-        // evaluated in the SAME `EvalContext` — so a default that is itself
-        // a structure ctor recurses through `eval_expr` and yields a nested
-        // `Value::StructureInstance`. An `Undef` field value is kept in its
-        // own slot: the structure is still constructed (no
-        // `FunctionCall`-style strict whole-value short-circuit).
+        // Ordered args first, then the uncovered defaults, the geometry lets
+        // and the lets in dependency order; see `eval_structure_instance_ctor`.
         CompiledExprKind::StructureInstanceCtor {
             type_id,
             type_name,
@@ -1112,6 +1238,7 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             ordered_args,
             defaults,
             lets,
+            geometry_lets,
             span,
         } => eval_structure_instance_ctor(
             *type_id,
@@ -1120,17 +1247,64 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             ordered_args,
             defaults,
             lets,
+            geometry_lets,
             *span,
             ctx,
         ),
 
-        // task 4118 (γ): Selector→List<Geometry> coercion node. In the
-        // registry-free evaluator this is a PASSTHROUGH — evaluate the inner
-        // selector (yielding a `Value::Selector`) and return it unchanged.
-        // Resolving the selector into a concrete `Value::List` of geometry
-        // handles requires a `GeometryKernel`, so the real coercion happens in
-        // the kernel-bearing post-process (reify-eval), not here.
-        CompiledExprKind::ResolveSelector { selector } => eval_expr(selector, ctx),
+        CompiledExprKind::VariantCtor {
+            type_name,
+            variant,
+            payload,
+        } => eval_variant_ctor(type_name, variant, payload, ctx),
+
+        CompiledExprKind::ResolveSelector { selector } => eval_resolve_selector(selector, ctx),
+    }
+}
+
+/// Evaluate `expr` under `ctx`'s functions and attachments, reading every
+/// store cell from `reader` (the new engine's store) rather than `ctx`'s.
+///
+/// The evaluation is [`Evaluated::Pending`] when any read it made was answered
+/// "not here yet". The walk reads on past such a read, so one call asks for
+/// every cell the expression reads: every operand, quantifier element and
+/// argument is evaluated, except the arms of an `if` or a `match`, of which
+/// only the one its condition takes is, and none when the condition is
+/// pending.
+///
+/// While an operand is pending, nothing that acts beyond giving a value runs:
+/// no built-in is dispatched (nor the selector hook), no `@optimized`
+/// function's compute dispatch probed, no `solve_load_cases` solve run, no
+/// user function entered and no function of `map_or` or `map_err` applied.
+/// Pure operations, the operators and the option-recovery combinators
+/// (`unwrap_or`, `ok_or`, ...), do run on the stand-in; the evaluation is then
+/// pending, so their value is discarded.
+///
+/// Two ways the outcome can differ from [`eval_expr`]'s over the same cells:
+/// - An operand evaluated only for the cells it reads (the right operand of a
+///   logical operator its left decides, a method call's arguments, the
+///   argument of `map_or` or `map_err` that the subject does not use) pushes
+///   to `ctx`'s runtime-diagnostic and undef-cause sinks like any other
+///   evaluation, so a round can carry a diagnostic or an `OpContractFailed`
+///   cause the old engine never produces. Whether to detach the sinks for
+///   such operands is for the adapter, #10645.
+/// - An attached [`SymbolicSelectorCtorFn`] is handed the local binders in
+///   scope but no store cell: the new engine's store is not a map. A hook
+///   that reads store cells from that map, as reify-eval's does to evaluate
+///   the call's arguments, sees none, so such a selector call can give Undef
+///   here where `eval_expr` builds a selector. The fix is owned by #10645.
+// G-allow: consumed by the instances-on-the-core adapter, task #10645
+pub fn eval_expr_or_pending(
+    expr: &CompiledExpr,
+    ctx: &EvalContext,
+    reader: &dyn PendingReader,
+) -> Evaluated {
+    let round = RoundReader::new(reader);
+    let value = eval_expr(expr, &ctx.reading_from(&round));
+    if round.not_here_yet_count() == 0 {
+        Evaluated::Value(value)
+    } else {
+        Evaluated::Pending
     }
 }
 
@@ -1150,13 +1324,20 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
 ///
 /// No registry lookup — reify-expr stays registry-free (design-decision-2);
 /// `type_id` is the `StructureTypeId(0)` placeholder, identity is
-/// `(type_name, version)` per esc-3540-177 RULING 2+3. `ordered_args`
-/// evaluate in declaration order; each `default` whose name is not covered
-/// by an ordered arg fills its slot, evaluated in the SAME `EvalContext`
-/// (so a default that is itself a structure ctor recurses through
-/// `eval_expr` → nested `Value::StructureInstance`). An `Undef` field value
-/// is kept in its own slot — the structure is still constructed (no
-/// `FunctionCall`-style strict whole-value short-circuit).
+/// `(type_name, version)` per esc-3540-177 RULING 2+3.
+///
+/// `ordered_args` evaluate first, in stored order, against `ctx`. Then the
+/// `defaults` no ordered arg covers, the `geometry_lets` and the `lets`
+/// evaluate as ONE list, in the dependency order [`ctor_member_order`] gives
+/// (task 10098): a member sees every sibling it reads, whichever was declared
+/// first, as at template scope and under a `sub`. A geometry let whose inputs
+/// resolve in member scope becomes a symbolic handle there only, never a field
+/// (task 10352): a field member whose value would carry such a handle holds
+/// Undef in its place, so only a selector consumes it. A default that is
+/// itself a structure ctor recurses through `eval_expr` → nested
+/// `Value::StructureInstance`. An
+/// `Undef` field value is kept in its own slot — the structure is still
+/// constructed (no `FunctionCall`-style strict whole-value short-circuit).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_structure_instance_ctor(
@@ -1166,6 +1347,7 @@ fn eval_structure_instance_ctor(
     ordered_args: &[(String, CompiledExpr)],
     defaults: &[(String, CompiledExpr)],
     lets: &[(String, CompiledExpr)],
+    geometry_lets: &[CtorGeometryLet],
     span: Option<SourceSpan>,
     ctx: &EvalContext,
 ) -> Value {
@@ -1173,13 +1355,47 @@ fn eval_structure_instance_ctor(
     for (name, arg) in ordered_args {
         fields.insert(name.clone(), eval_expr(arg, ctx));
     }
-    for (name, def) in defaults {
-        if !fields.contains_key(name) {
-            fields.insert(name.clone(), eval_expr(def, ctx));
+    // A non-literal member evaluates against `member_scope`, not `ctx`: the
+    // compiler lowers a sibling read in a structure-def default or let to
+    // `ValueRef(ValueCellId::new(type_name, member))`, a cell the caller's
+    // value map carries only by accident, and never for a fn-returned ctor
+    // (task 5494). A sealed frame holds the member scope only, which is correct
+    // because a well-compiled member reads only its own structure's cells. The child is
+    // built lazily, so a ctor whose members are all literals pays nothing, and
+    // every field result is written into both maps, so `child` stays equal to
+    // `member_scope(type_name, &fields)` plus the geometry members' symbolic
+    // handles, which stay out of `fields` (uniform-member-access.md D5).
+    let members: Vec<CtorMember> = defaults
+        .iter()
+        .filter(|(name, _)| !fields.contains_key(name))
+        .map(CtorMember::Field)
+        .chain(geometry_lets.iter().map(CtorMember::Geometry))
+        .chain(lets.iter().map(CtorMember::Field))
+        .collect();
+    let mut child: Option<ValueMap> = None;
+    let mut minted: Vec<Value> = Vec::new();
+    for member in ctor_member_order(type_name, members) {
+        let (name, expr) = match member {
+            CtorMember::Field(field) => field,
+            CtorMember::Geometry(geometry) => {
+                let scope = child.get_or_insert_with(|| member_scope(type_name, &fields));
+                minted.extend(insert_symbolic_geometry_member(
+                    type_name, geometry, scope, ctx,
+                ));
+                continue;
+            }
+        };
+        let value = if matches!(expr.kind, CompiledExprKind::Literal(_)) {
+            eval_expr(expr, ctx)
+        } else {
+            let scope = child.get_or_insert_with(|| member_scope(type_name, &fields));
+            let frame = ctx.scope.sealed_frame(scope);
+            without_minted_handles(eval_expr(expr, &ctx.with_frame(&frame)), &minted)
+        };
+        if let Some(scope) = child.as_mut() {
+            scope.insert(ValueCellId::new(type_name, name.as_str()), value.clone());
         }
-    }
-    if !lets.is_empty() {
-        materialize_template_lets(type_name, lets, &mut fields, ctx);
+        fields.insert(name.clone(), value);
     }
     Value::StructureInstance(Box::new(
         reify_ir::StructureInstanceData {
@@ -1192,82 +1408,208 @@ fn eval_structure_instance_ctor(
     ))
 }
 
-/// Eagerly materialize template `Let` cells into a just-built structure
-/// instance's `fields` map (task-4342, step-6).
+/// Put a ctor's geometry let into its member `scope` as a symbolic handle,
+/// hashed over the realization's upstream args evaluated in that scope, so a
+/// sibling selector over it resolves as at template scope and under a `sub`.
 ///
-/// Marked `#[inline(never)]` for the same reason `eval_structure_instance_ctor`
-/// is hoisted out: the locals here (a `ValueMap` plus loop temporaries) must
-/// NOT inflate `eval_expr`'s stack frame or widen the frame the
-/// `eval_user_fn_recursion_depth_exceeded` safety test relies on.  This
-/// function is called only when `!lets.is_empty()`, so the deep user-fn path
-/// (no struct lets) never pays the extra frame.
+/// A handle is minted only when every input the fold evaluates resolves in
+/// member scope: one hashed over an unresolved input names no geometry the
+/// template or a `sub` produces. Otherwise the member stays out of scope, and a
+/// sibling selector over it is Undef. Returns the minted handle, if any.
 ///
-/// Algorithm: build a child `reify_ir::ValueMap` keyed by
-/// `ValueCellId::new(type_name, member)` from the already-populated `fields`,
-/// then iterate `lets` in declaration order.  For each let evaluate its
-/// compiled expr against `ctx.with_scope(&child)` (so earlier lets are visible
-/// to later ones), and write the result into BOTH the child map and `fields`.
+/// The fold evaluates with no realized world: a realized value is not part of
+/// a realization's identity, and the engine's own fold never sees one.
+///
+/// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
 #[inline(never)]
-fn materialize_template_lets(
+fn insert_symbolic_geometry_member(
     type_name: &str,
-    lets: &[(String, CompiledExpr)],
-    fields: &mut PersistentMap<String, Value>,
+    geometry: &CtorGeometryLet,
+    scope: &mut ValueMap,
     ctx: &EvalContext,
-) {
-    // Build a child ValueMap keyed by ValueCellId::new(type_name, member)
-    // from the already-populated `fields` (params + defaults filled in by
-    // eval_structure_instance_ctor).  The child scope lets the let exprs
-    // reference sibling params by their ValueCellId (entity == type_name).
-    //
-    // PERFORMANCE NOTE: this loop performs an O(fields) deep-clone — one
-    // `value.clone()` per param/default in the struct.  For structures with
-    // many fields instantiated in hot loops this adds up.  In practice,
-    // tolerancing-style derives are cheap arithmetic and this path is gated on
-    // `!lets.is_empty()` in the caller, so structs with no derived lets pay
-    // nothing.  If profiling ever shows this on a hot path, consider an
-    // overlay/COW scope that borrows from `fields` directly rather than copying
-    // every entry (analogous to how `ctx.with_scope` borrows without cloning the
-    // full value map).
-    let mut child = ValueMap::new();
-    for (member, value) in fields.iter() {
-        child.insert(ValueCellId::new(type_name, member.as_str()), value.clone());
+) -> Option<Value> {
+    let frame = ctx.scope.sealed_frame(scope);
+    let member_ctx = EvalContext {
+        realized: None,
+        ..ctx.with_frame(&frame)
+    };
+    let mut unresolved = false;
+    let upstream_values_hash = realization_upstream_values_hash(&geometry.upstream_args, |e| {
+        let value = eval_expr(e, &member_ctx);
+        unresolved |= value.contains_undef();
+        value
+    });
+    if unresolved {
+        return None;
     }
+    let handle = Value::GeometryHandle {
+        realization_ref: geometry.realization.clone(),
+        upstream_values_hash,
+        kernel_handle: None,
+    };
+    scope.insert(
+        ValueCellId::new(type_name, geometry.member.as_str()),
+        handle.clone(),
+    );
+    Some(handle)
+}
 
-    // Evaluate lets in declaration order.  For each let:
-    //   1. evaluate its compiled expr against ctx.with_scope(&child) — the
-    //      temporary borrow is released after eval_expr returns, so
-    //      child.insert on the next line is safe;
-    //   2. insert the result into `child` so later lets see earlier ones;
-    //   3. insert into `fields` for the final StructureInstance.
-    //
-    // Declaration order is a valid eval order: the compiler enforces left-to-right
-    // scoping (a let can only reference earlier params/lets), so no topological
-    // sort or cycle guard is needed here (unlike elaborate_child_lets_only).
-    //
-    // SCOPE INVARIANT (suggestion 2): `ctx.with_scope(&child)` REPLACES the value
-    // map entirely.  This is intentional and correct for structure-def lets because:
-    //
-    //   (a) The compiler compiles each let expr in a `CompilationScope` that only
-    //       registers the structure's own param names and earlier lets
-    //       (entity.rs:1107 / entity.rs:4107,4136).  Any identifier not in that
-    //       scope produces a compile error or an unresolved-ICE Undef expr — so a
-    //       well-compiled let expr can only carry `ValueRef(ValueCellId{entity ==
-    //       type_name, ...})` refs, all of which are present in `child`.
-    //
-    //   (b) The `sub`-path reference implementation (`elaborate_child_lets_only`,
-    //       reify-eval/src/unfold.rs:570-574) ALSO evaluates let exprs against a
-    //       child-scoped context (`eval_ctx_with_meta(&child_values, ...)`), not
-    //       the full module ValueMap.  Our behavior is therefore identical to the
-    //       sub baseline, guaranteeing sub-consistency by construction.
-    //
-    // If a future language feature adds module-level constants accessible inside
-    // structure-def lets (analogous to C++ `static constexpr`), the child scope
-    // would need to be layered over `ctx.values` for unresolved ids.  For now no
-    // such feature exists; the invariant is enforced by the compiler.
-    for (name, let_expr) in lets {
-        let value = eval_expr(let_expr, &ctx.with_scope(&child));
-        child.insert(ValueCellId::new(type_name, name.as_str()), value.clone());
-        fields.insert(name.clone(), value);
+/// `value` with every handle in `minted` replaced by `Undef`, at any depth. A
+/// ctor's symbolic geometry handle serves selectors in member scope only, so a
+/// field member that carries one by value holds Undef in its place, while a
+/// selector beside it keeps what it resolved over the handle.
+fn without_minted_handles(value: Value, minted: &[Value]) -> Value {
+    let is_minted = |v: &Value| minted.contains(v);
+    if minted.is_empty() || !value.any_deep(&is_minted) {
+        return value;
+    }
+    value.map_deep(&|v| is_minted(v).then_some(Value::Undef))
+}
+
+/// Build a `Value::Enum` for a runtime enum-variant constructor (task 7456),
+/// evaluating each payload expr in stored (declaration) order.
+///
+/// PRD data-carrying-enums D2: an `Undef` field value stays in its own slot
+/// and the enum is still constructed — the tag is determined, so a `match`
+/// selects the arm and only that binder is undef. `#[inline(never)]` for the
+/// reason given on [`eval_structure_instance_ctor`].
+#[inline(never)]
+fn eval_variant_ctor(
+    type_name: &str,
+    variant: &str,
+    payload: &[(String, CompiledExpr)],
+    ctx: &EvalContext,
+) -> Value {
+    Value::Enum {
+        type_name: type_name.to_string(),
+        variant: variant.to_string(),
+        payload: payload
+            .iter()
+            .map(|(name, field)| (name.clone(), eval_expr(field, ctx)))
+            .collect(),
+    }
+}
+
+/// A structure instance's members as a child value scope: each field keyed by
+/// `ValueCellId::new(type_name, member)`, the cell a structure-def default or
+/// let compiles a sibling reference to.
+///
+/// The scope holds no outer cell: it is entered as a sealed frame. Should
+/// structure-def members ever read module-level constants, it would have to be
+/// entered as an open frame instead.
+///
+/// PERFORMANCE NOTE: an O(fields) deep-clone — one `value.clone()` per field.
+/// `eval_structure_instance_ctor` builds it only on its first non-literal
+/// member, so a ctor whose members are all literals pays nothing.  If
+/// profiling ever shows this on a hot path, consider an overlay/COW scope that
+/// borrows from `fields` directly rather than copying every entry (analogous
+/// to how a frame borrows its bindings rather than copying the scope below it).
+fn member_scope(type_name: &str, fields: &PersistentMap<String, Value>) -> ValueMap {
+    let mut scope = ValueMap::new();
+    for (member, value) in fields.iter() {
+        scope.insert(ValueCellId::new(type_name, member.as_str()), value.clone());
+    }
+    scope
+}
+
+/// A feature datum (`.axis`, `.plane`, `.point`, `.dir`) of a realized
+/// geometry receiver, a `GeometryHandle` or a `Selector`: the attached realized
+/// world's answer, or `Undef` awaiting realization when there is no world.
+///
+/// `None` lets the ordinary member projection run: for any other member or
+/// receiver, and when a read made since `mark` was pending, since a pending
+/// operand runs nothing beyond giving a value.
+///
+/// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
+#[inline(never)]
+fn probe_feature_datum(
+    obj: &Value,
+    method: &str,
+    mark: PendingMark,
+    ctx: &EvalContext,
+) -> Option<Value> {
+    if ctx.pending_since(mark) {
+        return None;
+    }
+    let member = DatumMember::from_method(method)?;
+    if !matches!(obj, Value::GeometryHandle { .. } | Value::Selector(_)) {
+        return None;
+    }
+    let kind = RealizedQueryKind::FeatureDatum(member);
+    Some(ask_realized_world(&kind, std::slice::from_ref(obj), ctx))
+}
+
+/// The realized world's answer to `kind` over `args` as a value. An answer
+/// with no value is `Undef`, its cause pushed into the undef-cause sink.
+fn ask_realized_world(kind: &RealizedQueryKind, args: &[Value], ctx: &EvalContext) -> Value {
+    let answer = match ctx.realized {
+        Some(world) => world.resolve(kind, args),
+        None => RealizedAnswer::AwaitingRealization,
+    };
+    let cause = match answer {
+        RealizedAnswer::Value(value) => return value,
+        RealizedAnswer::AwaitingRealization => UndefCause::AwaitingRealization,
+        RealizedAnswer::Failed(cause) => cause,
+    };
+    if let Some(sink) = ctx.undef_causes {
+        sink.borrow_mut().push(cause);
+    }
+    Value::Undef
+}
+
+/// `ResolveSelector`: the geometry the inner selector selects, as the attached
+/// realized world answers it. The node is value-driven: any value other than a
+/// `Value::Selector` (a list already, say) passes through unchanged, as does
+/// the selector itself when there is no world, the world awaits realization,
+/// or a read made while evaluating it was pending.
+///
+/// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
+#[inline(never)]
+fn eval_resolve_selector(selector: &CompiledExpr, ctx: &EvalContext) -> Value {
+    let mark = ctx.pending_mark();
+    let value = eval_expr(selector, ctx);
+    if !matches!(value, Value::Selector(_)) || ctx.pending_since(mark) {
+        return value;
+    }
+    coerce_selector_in_world(SelectorCoercion::List, &value, ctx).unwrap_or(value)
+}
+
+/// `single(selector)`: the selector's one element, as the attached realized
+/// world answers it. `None` leaves the call to the builtin: for any other call
+/// or argument, with no world, and while the world awaits realization. The
+/// caller has already declined every call with a pending argument.
+///
+/// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
+#[inline(never)]
+fn probe_single_of_selector(name: &str, args: &[Value], ctx: &EvalContext) -> Option<Value> {
+    match args {
+        [selector @ Value::Selector(_)] if name == "single" => {
+            coerce_selector_in_world(SelectorCoercion::Single, selector, ctx)
+        }
+        _ => None,
+    }
+}
+
+/// The attached realized world's answer to coercing `selector`. `None` keeps
+/// the value the evaluator has without a world: when none is attached, and
+/// while the world awaits realization. A failed answer is `Undef`, its cause
+/// pushed into the undef-cause sink.
+fn coerce_selector_in_world(
+    coercion: SelectorCoercion,
+    selector: &Value,
+    ctx: &EvalContext,
+) -> Option<Value> {
+    let world = ctx.realized?;
+    let kind = RealizedQueryKind::SelectorGeometry(coercion);
+    match world.resolve(&kind, std::slice::from_ref(selector)) {
+        RealizedAnswer::Value(value) => Some(value),
+        RealizedAnswer::AwaitingRealization => None,
+        RealizedAnswer::Failed(cause) => {
+            if let Some(sink) = ctx.undef_causes {
+                sink.borrow_mut().push(cause);
+            }
+            Some(Value::Undef)
+        }
     }
 }
 
@@ -1283,12 +1625,22 @@ fn materialize_template_lets(
 /// frame the guard relies on. The `Value::StructureInstance` arm here is the
 /// SIR-α (task 3540) field-projection path; lowering site is
 /// `CompiledExpr::index_access` in `reify-compiler/src/expr.rs`.
+///
+/// An index into a `Value::Selector` asks the realized world for that element.
 #[inline(never)]
 fn eval_index_access(object: &CompiledExpr, index: &CompiledExpr, ctx: &EvalContext) -> Value {
+    let mark = ctx.pending_mark();
     let obj = eval_expr(object, ctx);
     let idx = eval_expr(index, ctx);
     if obj.is_undef() || idx.is_undef() {
         return Value::Undef;
+    }
+    if let (Value::Selector(_), Value::Int(i)) = (&obj, &idx)
+        && let Ok(i) = usize::try_from(*i)
+        && !ctx.pending_since(mark)
+        && let Some(element) = coerce_selector_in_world(SelectorCoercion::Index(i), &obj, ctx)
+    {
+        return element;
     }
     match (&obj, &idx) {
         (Value::List(items), Value::Int(i)) => {
@@ -1320,6 +1672,9 @@ fn eval_index_access(object: &CompiledExpr, index: &CompiledExpr, ctx: &EvalCont
 ///   not a LENGTH-dimensioned scalar.
 /// - `SelectorKind::Face | SelectorKind::Edge`: returns `Value::Undef` as a
 ///   placeholder for `Engine::post_process_ad_hoc_selectors` to overwrite.
+///
+/// Under a reader that may answer "not here yet" every argument is evaluated
+/// first, whatever decides the result (see [`evaluate_if_reading_every_operand`]).
 fn eval_ad_hoc_selector(
     selector_kind: &SelectorKind,
     args: &[CompiledExpr],
@@ -1330,9 +1685,11 @@ fn eval_ad_hoc_selector(
             // @point(x, y, z): evaluate 3 coord args; if all are
             // LENGTH-dimensioned scalars, build Frame{origin, identity_basis}.
             if args.len() != 3 {
+                evaluate_if_reading_every_operand(args, ctx);
                 return Value::Undef;
             }
             let mut si_coords = [0.0_f64; 3];
+            let mut every_coord_a_length = true;
             for (i, arg) in args.iter().enumerate() {
                 match eval_expr(arg, ctx) {
                     Value::Scalar { si_value, dimension }
@@ -1340,8 +1697,12 @@ fn eval_ad_hoc_selector(
                     {
                         si_coords[i] = si_value;
                     }
+                    _ if ctx.reads_every_operand() => every_coord_a_length = false,
                     _ => return Value::Undef,
                 }
+            }
+            if !every_coord_a_length {
+                return Value::Undef;
             }
             let origin = Value::Point(
                 si_coords
@@ -1366,7 +1727,10 @@ fn eval_ad_hoc_selector(
         // (Engine::post_process_ad_hoc_selectors) patches these cells
         // via kernel.extract_faces/edges + resolve_unique_by_attribute.
         // Return Undef here as a placeholder for the engine to overwrite.
-        SelectorKind::Face | SelectorKind::Edge => Value::Undef,
+        SelectorKind::Face | SelectorKind::Edge => {
+            evaluate_if_reading_every_operand(args, ctx);
+            Value::Undef
+        }
     }
 }
 
@@ -1439,10 +1803,10 @@ fn eval_ad_hoc_selector(
 /// candidate. With `is_generic == false` the head tier's `heads_unifiable` arm
 /// is gated off and head genuinely IS a subset of wildcard — the same relation
 /// [`reify_core::overload`]'s module doc states. So tier 2 CAN drop a
-/// non-generic candidate: a concrete param facing an arg that CARRIES a type
-/// param without BEING a bare `Type::TypeParam` (e.g. `Option<T>`) passes tier
-/// 3's arg-side `type_carries_type_param` disjunct (D4) and fails tier 2's
-/// bare-`TypeParam` one. Being a filter over tier 3's survivors, tier 2 can
+/// non-generic candidate: a concrete same-head param facing an arg whose heads
+/// unify only through an R1 placeholder slot (e.g. `Result<Length, String>` vs
+/// `Result<Length, ?E>`) passes tier 3 and fails tier 2's bare-user-`TypeParam`
+/// disjunct. Being a filter over tier 3's survivors, tier 2 can
 /// still only ever narrow — never admit a candidate tier 3 rejected.
 ///
 /// The narrowing is per-CANDIDATE but its effect is per-SET, and the
@@ -1564,21 +1928,33 @@ fn eval_compiled_function_with_values(
     }
     for (binding_name, binding_expr) in &func.body.let_bindings {
         let val = {
-            let body_ctx = ctx.with_scope(&scope);
-            eval_expr(binding_expr, &body_ctx)
+            let frame = ctx.scope.sealed_frame(&scope);
+            eval_expr(binding_expr, &ctx.with_frame(&frame))
         };
         scope.insert(ValueCellId::new(&func.name, binding_name), val);
     }
-    eval_expr(&func.body.result_expr, &ctx.with_scope(&scope))
+    let frame = ctx.scope.sealed_frame(&scope);
+    eval_expr(&func.body.result_expr, &ctx.with_frame(&frame))
 }
 
 /// Evaluate a user-defined function call.
+///
+/// A function is not entered with a pending argument. Under the old engine's
+/// reader it is not entered with an undefined one either; under a reader that
+/// may answer "not here yet" it is (decision D10(d)), though an `@optimized`
+/// function is dispatched only when every argument is defined.
 fn eval_user_function_call(function_name: &str, args: &[CompiledExpr], ctx: &EvalContext) -> Value {
     // Evaluate arguments
+    let mark = ctx.pending_mark();
     let evaluated_args: Vec<Value> = args.iter().map(|a| eval_expr(a, ctx)).collect();
+    if ctx.pending_since(mark) {
+        return Value::Undef;
+    }
 
-    // Strict Undef propagation: if any arg is Undef, short-circuit
-    if evaluated_args.iter().any(|v| v.is_undef()) {
+    // Strict Undef propagation under the old engine's reader: if any arg is
+    // Undef, short-circuit.
+    let every_arg_defined = !evaluated_args.iter().any(|v| v.is_undef());
+    if !every_arg_defined && !ctx.reads_every_operand() {
         return Value::Undef;
     }
 
@@ -1596,9 +1972,13 @@ fn eval_user_function_call(function_name: &str, args: &[CompiledExpr], ctx: &Eva
         None => return Value::Undef, // no matching function
     };
 
-    // `@optimized` compute-dispatch hook (task #4880). See `try_compute_dispatch` doc
-    // for why this is a separate `#[inline(never)]` call rather than inline `if let`s.
-    if let Some(v) = try_compute_dispatch(func, &evaluated_args, ctx) {
+    // `@optimized` compute-dispatch hook (task #4880). See
+    // `try_compute_dispatch_reporting_fallback`'s doc for why this is a separate
+    // `#[inline(never)]` call rather than inline `if let`s. A dispatcher takes
+    // determined arguments only (`ComputeDispatch::dispatch`'s contract).
+    if every_arg_defined
+        && let Some(v) = try_compute_dispatch_reporting_fallback(func, &evaluated_args, ctx)
+    {
         return v;
     }
 
@@ -1610,7 +1990,23 @@ fn eval_user_function_call(function_name: &str, args: &[CompiledExpr], ctx: &Eva
 /// when `func.optimized_target` names a registered ComputeNode AND `ctx` carries a
 /// dispatcher, return its result in place of body-eval. Returns `None` — meaning
 /// "fall through to body-eval unchanged" — when there is no `optimized_target`, no
-/// dispatcher is attached, or the dispatcher defers on this target.
+/// dispatcher is attached, or the dispatcher returns anything but `Resolved`.
+///
+/// The dual evaluator's probe: it evaluates the body its own way, so it reports no
+/// fallback. Plain evaluation uses [`try_compute_dispatch_reporting_fallback`].
+#[inline(never)]
+fn try_compute_dispatch(func: &CompiledFunction, args: &[Value], ctx: &EvalContext) -> Option<Value> {
+    let target = func.optimized_target.as_ref()?;
+    ctx.compute_dispatch?
+        .dispatch(target, args)
+        .resolved_value()
+}
+
+/// [`try_compute_dispatch`] for plain evaluation, which also tells the dispatcher how
+/// a `Failed` dispatch was recovered: the body is evaluated here and its value both
+/// returned and reported through `ComputeDispatch::fell_back_after_failure`, so a
+/// dispatcher can tell a failure that left `Undef` behind from one the body covered.
+/// `None` still means "evaluate the body" (no target, no dispatcher, `Unregistered`).
 ///
 /// Extracted to its own `#[inline(never)]` function, rather than inlined `if let`
 /// chains in `eval_user_function_call`, so its locals do not enlarge that function's
@@ -1618,11 +2014,25 @@ fn eval_user_function_call(function_name: &str, args: &[CompiledExpr], ctx: &Eva
 /// call chain, whose per-frame size is budgeted against the 3 MiB test-thread stack at
 /// `MAX_RECURSION_DEPTH` (256) levels — same rationale as `eval_variant_bind_arm` /
 /// `eval_structure_instance_ctor` / `eval_fn_field`; pinned by
-/// `eval_user_fn_recursion_depth_exceeded`.
+/// `eval_user_fn_recursion_depth_exceeded`. Only the `Failed` arm keeps this frame on
+/// that chain.
 #[inline(never)]
-fn try_compute_dispatch(func: &CompiledFunction, args: &[Value], ctx: &EvalContext) -> Option<Value> {
+fn try_compute_dispatch_reporting_fallback(
+    func: &CompiledFunction,
+    args: &[Value],
+    ctx: &EvalContext,
+) -> Option<Value> {
     let target = func.optimized_target.as_ref()?;
-    ctx.compute_dispatch?.dispatch(target, args)
+    let dispatch = ctx.compute_dispatch?;
+    match dispatch.dispatch(target, args) {
+        reify_ir::ComputeDispatchOutcome::Resolved(value) => Some(value),
+        reify_ir::ComputeDispatchOutcome::Unregistered => None,
+        reify_ir::ComputeDispatchOutcome::Failed(failure) => {
+            let fallback = eval_compiled_function_with_values(func, args, ctx);
+            dispatch.fell_back_after_failure(target, failure, &fallback);
+            Some(fallback)
+        }
+    }
 }
 
 /// Give the kernel-free selector-ctor capability (task #7875) a chance to build a
@@ -1641,7 +2051,8 @@ fn resolve_symbolic_selector_on_undef(
         return result;
     };
     let mut diags = Vec::new();
-    let minted = mint(expr, ctx.values, &mut diags);
+    let visible = ctx.scope.visible_values();
+    let minted = mint(expr, &visible, &mut diags);
     if let Some(sink) = ctx.diagnostics {
         sink.borrow_mut().extend(diags);
     }
@@ -1651,7 +2062,7 @@ fn resolve_symbolic_selector_on_undef(
 /// Evaluate a `VariantBind` match arm body in a child scope with payload fields inserted.
 ///
 /// Extracted from `eval_expr`'s `Match` arm and marked `#[inline(never)]` to keep that
-/// recursive function's stack frame small — the `ValueMap` child clone and loop-local `val`
+/// recursive function's stack frame small — the binders' `ValueMap`, its frame and loop-local `val`
 /// would otherwise sit on every `eval_expr` frame and overflow the 3 MiB test-thread stack
 /// at `MAX_RECURSION_DEPTH` (256) levels of user-fn recursion (same rationale as
 /// `eval_structure_instance_ctor` / `eval_fn_field`; pinned by
@@ -1661,7 +2072,7 @@ fn resolve_symbolic_selector_on_undef(
 /// INV-4/D2: missing or unknown payload fields bind `Value::Undef`; undef propagates
 /// through the body naturally.
 ///
-/// **Recursion depth:** `ctx.with_scope` deliberately increments `recursion_depth` by 1
+/// **Recursion depth:** `ctx.with_frame` deliberately increments `recursion_depth` by 1
 /// (consistent with `apply_lambda`). A `VariantBind` arm therefore consumes one recursion
 /// slot per nesting level, whereas bare `Variant`/`Wildcard` arms call `eval_expr` on
 /// `ctx` directly and do not. In practice match nesting is source-bounded (bounded by the
@@ -1674,7 +2085,7 @@ fn eval_variant_bind_arm(
     body: &CompiledExpr,
     ctx: &EvalContext,
 ) -> Value {
-    let mut child = ctx.values.clone();
+    let mut bindings = ValueMap::new();
     for (field_name, cell) in binders {
         // INV-4/D2 — bind the payload value as-is; an undef payload field binds
         // Value::Undef, which then propagates through the body naturally.
@@ -1685,9 +2096,10 @@ fn eval_variant_bind_arm(
             .find(|(f, _)| f == field_name)
             .map(|(_, v)| v.clone())
             .unwrap_or(Value::Undef);
-        child.insert(cell.clone(), val);
+        bindings.insert(cell.clone(), val);
     }
-    eval_expr(body, &ctx.with_scope(&child))
+    let frame = ctx.scope.open_frame(&bindings);
+    eval_expr(body, &ctx.with_frame(&frame))
 }
 
 /// Evaluate a Quantifier (`forall` / `exists`) expression.
@@ -1723,9 +2135,12 @@ fn eval_variant_bind_arm(
 ///   collection, bind each element value under `variable_id`, evaluate the
 ///   predicate.
 ///
-/// Both modes share Kleene short-circuit semantics: forall short-circuits on
-/// `false`, exists short-circuits on `true`, `Undef` is tracked through the
-/// loop and yields `Undef` if no short-circuit fired.
+/// Both modes share Kleene short-circuit semantics ([`QuantifierFold`]): forall
+/// short-circuits on `false`, exists short-circuits on `true`, `Undef` is
+/// tracked through the loop and yields `Undef` if no short-circuit fired.
+/// Under a reader that may answer "not here yet" the predicate is evaluated
+/// for every element, so one round asks for every cell, and the outcome is
+/// the same.
 fn eval_quantifier(
     kind: QuantifierKind,
     variable_id: &ValueCellId,
@@ -1748,7 +2163,7 @@ fn eval_quantifier(
             })
             .collect();
 
-        let mut has_undef = false;
+        let mut fold = QuantifierFold::new(kind);
         for cell_id in &cell_ids {
             let mut pred_clone = predicate.clone();
             pred_clone.remap_cell(variable_id, cell_id);
@@ -1763,33 +2178,24 @@ fn eval_quantifier(
             // references the loop variable by name without going through
             // `remap_cell` still sees a live binding instead of
             // `Value::Undef`. Cost is one map insert per iteration.
-            let mut scope = ctx.values.clone();
-            let cell_value = ctx.values.get_or_undef(cell_id);
-            scope.insert(variable_id.clone(), cell_value);
+            let mut binding = ValueMap::new();
+            binding.insert(variable_id.clone(), ctx.read(cell_id));
+            let frame = ctx.scope.open_frame(&binding);
 
-            let pred_val = eval_expr(&pred_clone, &ctx.with_scope(&scope));
-            match (kind, pred_val) {
-                (QuantifierKind::ForAll, Value::Bool(false)) => return Value::Bool(false),
-                (QuantifierKind::ForAll, Value::Bool(true)) => {}
-                (QuantifierKind::Exists, Value::Bool(true)) => return Value::Bool(true),
-                (QuantifierKind::Exists, Value::Bool(false)) => {}
-                (_, Value::Undef) => has_undef = true,
-                (_, _) => return Value::Undef, // type error
+            let pred_val = eval_expr(&pred_clone, &ctx.with_frame(&frame));
+            if fold.take(pred_val) && !ctx.reads_every_operand() {
+                break;
             }
         }
-        return if has_undef {
-            Value::Undef
-        } else {
-            match kind {
-                QuantifierKind::ForAll => Value::Bool(true),
-                QuantifierKind::Exists => Value::Bool(false),
-            }
-        };
+        return fold.outcome();
     }
 
     // ── Value-iteration fallback ──────────────────────────────────────────
+    // A collection that read a cell not here yet has no known elements: no
+    // body is evaluated over it.
+    let mark = ctx.pending_mark();
     let coll_val = eval_expr(collection, ctx);
-    if coll_val.is_undef() {
+    if coll_val.is_undef() || ctx.pending_since(mark) {
         return Value::Undef;
     }
 
@@ -1800,43 +2206,63 @@ fn eval_quantifier(
         _ => return Value::Undef, // not a collection
     };
 
-    match kind {
-        QuantifierKind::ForAll => {
-            // Kleene forall: false short-circuits, undef tracked
-            let mut has_undef = false;
-            for elem in &elements {
-                let pred_val = eval_pred_for_value_elem(elem, variable_id, predicate, ctx);
-                match pred_val {
-                    Value::Bool(false) => return Value::Bool(false),
-                    Value::Bool(true) => {}
-                    Value::Undef => has_undef = true,
-                    _ => return Value::Undef, // type error
+    let mut fold = QuantifierFold::new(kind);
+    for elem in &elements {
+        let pred_val = eval_pred_for_value_elem(elem, variable_id, predicate, ctx);
+        if fold.take(pred_val) && !ctx.reads_every_operand() {
+            break;
+        }
+    }
+    fold.outcome()
+}
+
+/// A quantifier's Kleene outcome over the predicate values taken so far: the
+/// first deciding value (`false` for forall, `true` for exists, a non-Bool's
+/// type error), else `Undef` when some value was `Undef`, else the neutral
+/// value (`true` for forall, `false` for exists).
+struct QuantifierFold {
+    kind: QuantifierKind,
+    decided: Option<Value>,
+    has_undef: bool,
+}
+
+impl QuantifierFold {
+    fn new(kind: QuantifierKind) -> Self {
+        Self {
+            kind,
+            decided: None,
+            has_undef: false,
+        }
+    }
+
+    /// Take one element's predicate value; true once the outcome is decided.
+    /// A value taken after that changes nothing.
+    fn take(&mut self, pred_val: Value) -> bool {
+        if self.decided.is_none() {
+            match (self.kind, pred_val) {
+                (QuantifierKind::ForAll, Value::Bool(false)) => {
+                    self.decided = Some(Value::Bool(false))
                 }
-            }
-            if has_undef {
-                Value::Undef
-            } else {
-                Value::Bool(true)
+                (QuantifierKind::Exists, Value::Bool(true)) => {
+                    self.decided = Some(Value::Bool(true))
+                }
+                (_, Value::Bool(_)) => {}
+                (_, Value::Undef) => self.has_undef = true,
+                (_, _) => self.decided = Some(Value::Undef), // type error
             }
         }
-        QuantifierKind::Exists => {
-            // Kleene exists: true short-circuits, undef tracked
-            let mut has_undef = false;
-            for elem in &elements {
-                let pred_val = eval_pred_for_value_elem(elem, variable_id, predicate, ctx);
-                match pred_val {
-                    Value::Bool(true) => return Value::Bool(true),
-                    Value::Bool(false) => {}
-                    Value::Undef => has_undef = true,
-                    _ => return Value::Undef, // type error
-                }
+        self.decided.is_some()
+    }
+
+    fn outcome(self) -> Value {
+        self.decided.unwrap_or(if self.has_undef {
+            Value::Undef
+        } else {
+            match self.kind {
+                QuantifierKind::ForAll => Value::Bool(true),
+                QuantifierKind::Exists => Value::Bool(false),
             }
-            if has_undef {
-                Value::Undef
-            } else {
-                Value::Bool(false)
-            }
-        }
+        })
     }
 }
 
@@ -1859,9 +2285,10 @@ fn eval_pred_for_value_elem<'a>(
     predicate: &CompiledExpr,
     ctx: &EvalContext<'a>,
 ) -> Value {
-    // Bind the element value in the scope (existing behaviour).
-    let mut scope = ctx.values.clone();
-    scope.insert(variable_id.clone(), elem.clone());
+    // Bind the element value in an open frame over the current scope.
+    let mut binding = ValueMap::new();
+    binding.insert(variable_id.clone(), elem.clone());
+    let frame = ctx.scope.open_frame(&binding);
 
     if let Some(det) = ctx.determinacy {
         // Extend the determinacy snapshot with the loop variable's binding so
@@ -1900,31 +2327,19 @@ fn eval_pred_for_value_elem<'a>(
         if !ext_det.contains_key(variable_id) {
             ext_det.insert(variable_id.clone(), (elem.clone(), loop_var_state));
         }
-        // Directly construct EvalContext merging the new scope and extended
-        // determinacy snapshot.  Both are local, but they outlive the
-        // eval_expr call within this function.  All other fields are borrowed
-        // from `ctx` at the outer lifetime 'a, which is longer — coercion is
-        // sound (covariant lifetime shrink for shared references).
+        // The frame's child context, with the extended determinacy snapshot.
         eval_expr(
             predicate,
             &EvalContext {
-                values: &scope,
                 determinacy: Some(&ext_det),
-                functions: ctx.functions,
-                recursion_depth: ctx.recursion_depth + 1,
-                meta: ctx.meta,
-                diagnostics: ctx.diagnostics,
-                undef_causes: ctx.undef_causes,
-                containment: ctx.containment,
-                compute_dispatch: ctx.compute_dispatch,
-                symbolic_selector_ctor: ctx.symbolic_selector_ctor,
+                ..ctx.with_frame(&frame)
             },
         )
     } else {
         // No determinacy context — fall through to existing behaviour.
         // DeterminacyPredicate without a snapshot already returns Undef
         // (the else branch in eval_expr), so no special handling needed.
-        eval_expr(predicate, &ctx.with_scope(&scope))
+        eval_expr(predicate, &ctx.with_frame(&frame))
     }
 }
 
@@ -1966,8 +2381,12 @@ fn interp_render(value: &Value) -> String {
 /// Emit the post-`Undef` builtin diagnostics — stackup (§4.4), multi-load-case
 /// FEA (`linear_combine`, task #10), the geometry-builtin dimension family (see
 /// `geometry_diagnose`'s own doc for the name list), inverse-dynamics body
-/// mass, ISO tolerancing, and the `orient_exp` rotation-vector dimension gate
-/// (#6080) — for a builtin call whose `result` is `Value::Undef`.
+/// mass, ISO tolerancing, the orientation builtins (`orient_exp`'s
+/// rotation-vector dimension gate, #6080, and a non-Direction at
+/// `orient_axis_angle` / `orient_look_at` / `orient_basis`'s Direction
+/// positions), the `dir` direction constructor (`direction_diagnose`), and the
+/// joint LENGTH positions (`joints_diagnose`) — for a builtin call whose
+/// `result` is `Value::Undef`.
 ///
 /// Extracted from `eval_expr`'s `FunctionCall` arm — and marked
 /// `#[inline(never)]` — for the same stack-frame-shrinking reason as
@@ -1978,52 +2397,80 @@ fn interp_render(value: &Value) -> String {
 /// levels of recursive user-fn evaluation (pinned by
 /// `eval_user_fn_recursion_depth_exceeded`).
 ///
-/// The six name families (stackup math builtins / `"linear_combine"` / the
-/// geometry-builtin family (`geometry_diagnose`) / inverse-dynamics /
-/// `"iso_it_tolerance"` / `"orient_exp"`) are disjoint, so at most one of the
-/// six classifiers returns `Some` for any single `Undef`; each returns `None`
+/// The classifiers' name families (stackup math builtins / `"linear_combine"` /
+/// the geometry-builtin family (`geometry_diagnose`) / dynamics /
+/// `"iso_it_tolerance"` / `"orient_exp"`, `"orient_axis_angle"`,
+/// `"orient_look_at"`, `"orient_basis"` / `"dir"` / `"transform_at"`,
+/// `"couple"`, `"screw"`, `"rack_and_pinion"`) are disjoint, so at most
+/// one classifier returns `Some` for any single `Undef`; each returns `None`
 /// for every other name or for valid input, making this a cheap no-op for
 /// ordinary builtins.
+///
+/// A classified `DimensionedArgRejected` also records that specific code as
+/// the cell's `UndefCause::OpContractFailed` (PRD-5 §7 I5), via
+/// [`record_classified_cause`].
 #[inline(never)]
 fn emit_undef_builtin_diagnostics(name: &str, args: &[Value], result: &Value, ctx: &EvalContext) {
-    if !matches!(result, Value::Undef) {
+    // The classifiers run when EITHER sink is attached: the undef-cause capture
+    // pass (`record_eval_time_undef_causes`) re-evaluates with a cause sink and no
+    // diagnostics sink, and it is the pass that records the I5 cause below. With
+    // capture on, an Undef builtin cell is therefore classified once per pass.
+    if !matches!(result, Value::Undef) || (ctx.diagnostics.is_none() && ctx.undef_causes.is_none())
+    {
         return;
     }
-    let Some(sink) = ctx.diagnostics else {
-        return;
-    };
-    // §4.4 stackup error diagnostics (empty/invalid chain, bad samples).
-    if let Some(diag) = reify_stdlib::stackup_diagnose(name, args) {
-        sink.borrow_mut().push(diag);
+    let classified = [
+        // §4.4 stackup error diagnostics (empty/invalid chain, bad samples).
+        reify_stdlib::stackup_diagnose(name, args),
+        // Multi-load-case FEA failures (empty/unknown-case weights, incompatible meshes).
+        reify_stdlib::fea_diagnose(name, args),
+        // Geometry-builtin diagnostics: one classifier with severity split by
+        // fault class. See `geometry_diagnose`'s own doc for the per-name breakdown.
+        reify_stdlib::geometry_diagnose(name, args),
+        // Dynamics: inverse-dynamics body mass / compliance, and the
+        // `mass_properties` / `point_mass` argument dimensions.
+        reify_stdlib::dynamics_diagnose(name, args),
+        // ISO 286-1 tolerancing: out-of-envelope iso_it_tolerance (grade outside
+        // IT5–IT18 / nominal > 500 mm) — well-typed but unsupported, surfaced as
+        // Severity::Error instead of a silent Undef.
+        reify_stdlib::tolerancing_diagnose(name, args),
+        // Orientation builtins. Rotation-vector dimension (#6080): `orient_exp`
+        // requires Vector3<Angle>, since log(q) = axis * angle. DIMENSIONLESS
+        // used to be the accepted spelling, so this Severity::Error is the
+        // migration mechanism for that breaking change rather than a silent
+        // Undef. And a non-Direction that reaches orient_axis_angle /
+        // orient_look_at / orient_basis's Direction positions at eval ->
+        // ArgTypeMismatch.
+        reify_stdlib::orientation_diagnose(name, args),
+        // `dir`: dimensioned component -> DimensionedArgRejected; zero or
+        // non-finite vector -> E_DegenerateDirection.
+        reify_stdlib::direction_diagnose(name, args),
+        // Joint LENGTH positions (transform_at / couple / screw / rack_and_pinion):
+        // a refused bare number -> DimensionedArgRejected.
+        reify_stdlib::joints_diagnose(name, args),
+    ];
+    for diag in classified.into_iter().flatten() {
+        record_classified_cause(ctx, result, &diag);
+        if let Some(sink) = ctx.diagnostics {
+            sink.borrow_mut().push(diag);
+        }
     }
-    // Multi-load-case FEA failures (empty/unknown-case weights, incompatible meshes).
-    if let Some(diag) = reify_stdlib::fea_diagnose(name, args) {
-        sink.borrow_mut().push(diag);
-    }
-    // Geometry-builtin diagnostics: post-`Undef`-only, one classifier with
-    // severity split by fault class, disjoint from the sibling hooks here.
-    // See `geometry_diagnose`'s own doc comment for the per-name breakdown.
-    if let Some(diag) = reify_stdlib::geometry_diagnose(name, args) {
-        sink.borrow_mut().push(diag);
-    }
-    // Inverse-dynamics Undef: body has no resolvable mass.
-    if let Some(diag) = reify_stdlib::dynamics_diagnose(name, args) {
-        sink.borrow_mut().push(diag);
-    }
-    // ISO 286-1 tolerancing: out-of-envelope iso_it_tolerance (grade outside
-    // IT5–IT18 / nominal > 500 mm) — well-typed but unsupported, surfaced as
-    // Severity::Error instead of a silent Undef. Post-Undef-only, same
-    // (name,&[Value])->Option<Diagnostic> shape as stackup/fea/geometry/dynamics.
-    if let Some(diag) = reify_stdlib::tolerancing_diagnose(name, args) {
-        sink.borrow_mut().push(diag);
-    }
-    // Rotation-vector dimension (#6080): `orient_exp` requires Vector3<Angle>,
-    // since log(q) = axis * angle. DIMENSIONLESS used to be the accepted
-    // spelling, so this Severity::Error is the migration mechanism for that
-    // breaking change rather than a silent Undef. Post-Undef-only, same
-    // (name,&[Value])->Option<Diagnostic> shape as the five above.
-    if let Some(diag) = reify_stdlib::orientation_diagnose(name, args) {
-        sink.borrow_mut().push(diag);
+}
+
+/// The one cause-recording rule of the classifier hooks (PRD-5 §7 I5): a
+/// `DimensionedArgRejected` classified for an `Undef` result records that
+/// SPECIFIC code as the cell's `UndefCause::OpContractFailed`.
+///
+/// Every hook that can classify a dimension rejection calls this —
+/// [`emit_undef_builtin_diagnostics`], [`emit_flexure_diagnostics`] and
+/// [`emit_snapshot_diagnostics`] — and each runs before the generic
+/// `OpContractViolation` push in `eval_expr`'s `FunctionCall` arm. The engine
+/// keeps the first `OpContractFailed` per cell, so the specific code is the
+/// one recorded. A no-op with no undef-cause sink attached.
+#[inline(never)]
+fn record_classified_cause(ctx: &EvalContext, result: &Value, diag: &Diagnostic) {
+    if result.is_undef() && diag.code == Some(DiagnosticCode::DimensionedArgRejected) {
+        push_op_contract_failure(ctx, DiagnosticCode::DimensionedArgRejected);
     }
 }
 
@@ -2045,12 +2492,21 @@ fn emit_undef_builtin_diagnostics(name: &str, args: &[Value], result: &Value, ct
 /// is a cheap no-op for every other builtin. The standing
 /// `W_FlexureFatigueCheckMissing` Info advisory is deduped to once per eval
 /// session (per sink): pushed only if the sink does not already carry that code.
+///
+/// Like [`emit_undef_builtin_diagnostics`], it also runs in the undef-cause
+/// capture pass (a cause sink and no diagnostics sink), where a classified
+/// dimension rejection records its specific cause via
+/// [`record_classified_cause`].
 #[inline(never)]
 fn emit_flexure_diagnostics(name: &str, args: &[Value], result: &Value, ctx: &EvalContext) {
-    let Some(sink) = ctx.diagnostics else {
+    if ctx.diagnostics.is_none() && ctx.undef_causes.is_none() {
         return;
-    };
+    }
     for diag in reify_stdlib::flexure_diagnose(name, args, result) {
+        record_classified_cause(ctx, result, &diag);
+        let Some(sink) = ctx.diagnostics else {
+            continue;
+        };
         if diag.code == Some(DiagnosticCode::FlexureFatigueCheckMissing) {
             // NOTE(perf, deferred): the once-per-session fatigue dedup re-scans
             // the whole sink for the code on every emitting flexure-ctor call —
@@ -2113,13 +2569,20 @@ fn emit_dfm_diagnostics(name: &str, args: &[Value], result: &Value, ctx: &EvalCo
 /// `Vec` for every non-`center_of_mass` name, so this is a cheap no-op for
 /// other builtins. Extracted `#[inline(never)]` for the same stack-shrinking
 /// reason as `emit_flexure_diagnostics` and `emit_dfm_diagnostics`.
+///
+/// Like [`emit_flexure_diagnostics`], it also runs in the undef-cause capture
+/// pass, recording a classified dimension rejection's specific cause via
+/// [`record_classified_cause`].
 #[inline(never)]
 fn emit_snapshot_diagnostics(name: &str, args: &[Value], result: &Value, ctx: &EvalContext) {
-    let Some(sink) = ctx.diagnostics else {
+    if ctx.diagnostics.is_none() && ctx.undef_causes.is_none() {
         return;
-    };
+    }
     for diag in reify_stdlib::snapshot_diagnose(name, args, result) {
-        sink.borrow_mut().push(diag);
+        record_classified_cause(ctx, result, &diag);
+        if let Some(sink) = ctx.diagnostics {
+            sink.borrow_mut().push(diag);
+        }
     }
 }
 
@@ -2235,14 +2698,22 @@ fn eval_worst_case_dispatch(args: &[Value], ctx: &EvalContext) -> Value {
         _ => return Value::Undef,
     };
     let mut best: Option<(String, f64)> = None;
+    let mut every_key_a_string = true;
     for (case_key, elastic_result) in cases {
         // Guard: every case key must be a String (BTreeMap iteration is then
         // lexicographic on the UTF-8 bytes, giving the tie-break invariant).
+        // Under a reader that may answer "not here yet" the lambda is still
+        // applied to every case's value, and the call is Undef after the loop.
         let name = match case_key {
-            Value::String(s) => s.clone(),
+            Value::String(s) => Some(s.clone()),
+            _ if ctx.reads_every_operand() => None,
             _ => return Value::Undef,
         };
         let field_val = apply_lambda(lambda, std::slice::from_ref(elastic_result), ctx);
+        let Some(name) = name else {
+            every_key_a_string = false;
+            continue;
+        };
         // Guard: lambda must return a Sampled Field (or a value with a finite
         // numeric max). `compute_max` returns Undef on non-Field / non-Sampled
         // / empty-data inputs; `as_f64` then returns None and the case is
@@ -2263,9 +2734,38 @@ fn eval_worst_case_dispatch(args: &[Value], ctx: &EvalContext) -> Value {
             }
         }
     }
+    if !every_key_a_string {
+        return Value::Undef;
+    }
     match best {
         Some((name, _)) => Value::String(name),
         None => Value::Undef,
+    }
+}
+
+/// `flat_map(list, lambda)`: apply `lambda` to each element of `list`, expect
+/// each call to return a list, and concatenate the results; `Undef` when any
+/// result is not a list (or on a non-list / non-lambda argument). The old
+/// engine's reader stops at the first such result; a reader that may answer
+/// "not here yet" applies `lambda` to every element first.
+#[inline(never)]
+fn eval_flat_map_dispatch(args: &[Value], ctx: &EvalContext) -> Value {
+    let [Value::List(items), lambda @ Value::Lambda { .. }] = args else {
+        return Value::Undef;
+    };
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+    let mut every_result_a_list = true;
+    for item in items {
+        match apply_lambda(lambda, std::slice::from_ref(item), ctx) {
+            Value::List(sub) => out.extend(sub),
+            _ if ctx.reads_every_operand() => every_result_a_list = false,
+            _ => return Value::Undef,
+        }
+    }
+    if every_result_a_list {
+        Value::List(out)
+    } else {
+        Value::Undef
     }
 }
 
@@ -2481,18 +2981,9 @@ fn invoke_solve_elastic_static(args: &[Value], ctx: &EvalContext) -> Value {
     // loop in a single place).
     let result = eval_compiled_function_with_values(func, args, ctx);
     if result.is_undef() {
-        // The contract body `ElasticResult()` compiles as
-        // `CompiledExprKind::FunctionCall` (not `StructureInstanceCtor`) because
-        // `ElasticResult` is declared in the same module as `solve_elastic_static`,
-        // and `phase_functions` only builds the template registry from the prelude
-        // (modules *before* `solver_elastic.ri`) when compiling function bodies.
-        // `ElasticResult` is absent from that prelude registry, so the
-        // ctor-lowering path never fires and the call is emitted as `FunctionCall`,
-        // which `eval_builtin` does not recognise → Undef.
-        //
-        // Synthesise the intended `Value::StructureInstance` fallback so callers in
-        // non-trampoline contexts (e.g. `make_simple_engine()`) receive a non-Undef
-        // placeholder — consistent with the docstring's contract-body-fallback
+        // The contract body yielded Undef. Synthesise the intended
+        // `Value::StructureInstance` fallback so callers in non-trampoline
+        // contexts (e.g. `make_simple_engine()`) receive a non-Undef placeholder — consistent with the docstring's contract-body-fallback
         // description.  The real ElasticResult (with displacement, stress, etc.) is
         // produced by the `@optimized` trampoline in engine_eval.rs; the simple
         // StructureInstance here is only the stub path.
@@ -2515,27 +3006,6 @@ fn invoke_solve_elastic_static(args: &[Value], ctx: &EvalContext) -> Value {
     result
 }
 
-/// Shared positive-count core for BOTH `generate` forms — the free-function
-/// `eval_generate_dispatch` and the method-form `eval_method_call` `"generate"`
-/// arm (task 3994).  Applies `lambda` to the indices `0..count` (each passed as
-/// `Value::Int(idx)`) and collects the results into a `Value::List`
-/// (length-preserving — an `Undef` body result becomes an `Undef` element).
-///
-/// `(0..count)` is empty when `count <= 0`, so a non-positive `count` yields `[]`.
-/// The NEGATIVE-count POLICY therefore lives at each call site, NOT here: the
-/// free-function form rejects `count < 0` with `GenerateNegativeCount` BEFORE
-/// calling this, while the method form passes its count straight through and
-/// inherits the silent-`[]` empty-range semantics (a deliberate, documented
-/// divergence — see the two call sites).  Extracting the loop keeps the two forms
-/// from drifting apart on the shared apply-per-index behaviour.
-fn generate_index_list(count: i64, lambda: &Value, ctx: &EvalContext) -> Value {
-    Value::List(
-        (0..count)
-            .map(|idx| apply_lambda(lambda, &[Value::Int(idx)], ctx))
-            .collect(),
-    )
-}
-
 /// Evaluate the free-function `generate(n, |i| expr)` combinator (task 3994,
 /// structural-query ζ).  Applies the lambda to indices `0..n-1` in order and
 /// collects the results into a `Value::List`.
@@ -2555,14 +3025,9 @@ fn generate_index_list(count: i64, lambda: &Value, ctx: &EvalContext) -> Value {
 ///     `Undef` body result becomes an `Undef` element).  `n == 0` → `[]`.
 ///   - any other shape → `Value::Undef` (silent-Undef discipline, like `flat_map`).
 ///
-/// Models the positive-count loop on the existing method-form `generate` arm
-/// (`eval_method_call`, the `"generate"` case).
-///
 /// A negative count is a runtime contract failure (PRD §2.3): it emits the named
 /// `DiagnosticCode::GenerateNegativeCount` (a `Severity::Error` → CLI stderr +
-/// non-zero exit) and yields `Undef`.  This DIVERGES deliberately from the
-/// method-form arm, which silently yields `[]` for a negative count (`(0..neg)`
-/// is an empty range).
+/// non-zero exit) and yields `Undef`.
 #[inline(never)]
 fn eval_generate_dispatch(args: &[Value], ctx: &EvalContext) -> Value {
     // Silent-Undef discipline: wrong arity returns Undef instead of panicking.
@@ -2586,9 +3051,12 @@ fn eval_generate_dispatch(args: &[Value], ctx: &EvalContext) -> Value {
                 );
                 return Value::Undef;
             }
-            // `(0..*n)` is empty for `n == 0` (→ `[]`). Shared with the method
-            // form via `generate_index_list` (the negative case is handled above).
-            generate_index_list(*n, lambda, ctx)
+            // `(0..*n)` is empty for `n == 0` (→ `[]`).
+            Value::List(
+                (0..*n)
+                    .map(|idx| apply_lambda(lambda, &[Value::Int(idx)], ctx))
+                    .collect(),
+            )
         }
         _ => Value::Undef,
     }
@@ -2919,9 +3387,15 @@ fn push_eval_error(ctx: &EvalContext, msg: &str, code: DiagnosticCode) {
 /// 2. `eval_binop`, after the strict undef-propagation check (both operands
 ///    are determined at that point; an Undef result is a genuine contract failure).
 ///
+/// Both push the generic `OpContractViolation`. The one SPECIFIC cause is
+/// `DimensionedArgRejected` (PRD-5 §7 I5, task 6922), pushed by
+/// [`record_classified_cause`] when a classifier hook rejects an argument's
+/// dimension; every hook runs before site 1, and the engine keeps the first
+/// `OpContractFailed` per cell, so the specific code wins.
+///
 /// Uses an **empty placeholder span** (`SourceSpan::default()`) because
 /// `CompiledExpr` carries no span (spans are lost at compile). The engine's
-/// drain boundary (`record_op_contract_failures`) re-stamps the span with the
+/// drain boundary (`record_eval_time_undef_causes`) re-stamps the span with the
 /// owning cell's `decl.span` before writing to the side-map.
 ///
 /// When `ctx.undef_causes` is `None`, this function is a complete no-op —
@@ -2932,7 +3406,7 @@ fn push_op_contract_failure(ctx: &EvalContext, code: DiagnosticCode) {
         sink.borrow_mut().push(UndefCause::OpContractFailed {
             code,
             // Placeholder span: CompiledExpr carries no span (spans are lost at
-            // compile).  The engine's drain boundary (record_op_contract_failures)
+            // compile).  The engine's drain boundary (record_eval_time_undef_causes)
             // re-stamps this with the owning cell's decl.span before writing to
             // the side-map.
             span: SourceSpan::empty(0),
@@ -2970,22 +3444,27 @@ fn push_op_contract_failure(ctx: &EvalContext, code: DiagnosticCode) {
 /// Reify eval can have observable effects — a failing contract/op pushes a
 /// diagnostic into the RefCell-backed `EvalContext` — so eagerly evaluating the
 /// unused branch could surface a spurious diagnostic that a lazy map_or would
-/// not.  This mirrors Rust's own `Option::map_or` laziness.
+/// not.  This mirrors Rust's own `Option::map_or` laziness. Under a reader that
+/// may answer "not here yet" every argument is evaluated up front instead (see
+/// [`CombinatorArg`]), and a pending one makes the call pending with `f` unapplied.
 ///
 /// Precondition: `args.len() == 3` (guaranteed by the caller's arity gate).
 fn eval_map_or(args: &[CompiledExpr], ctx: &EvalContext) -> Value {
+    let mark = ctx.pending_mark();
     let subject = eval_expr(&args[0], ctx);
+    let dflt = CombinatorArg::of(&args[1], ctx);
+    let f = CombinatorArg::of(&args[2], ctx);
+    if ctx.pending_since(mark) {
+        return Value::Undef;
+    }
     match subject {
-        // some(x) -> apply f to the inner value; `dflt` (args[1]) is NOT evaluated.
-        Value::Option(Some(inner)) => {
-            let f = eval_expr(&args[2], ctx);
-            apply_lambda(&f, &[*inner], ctx)
-        }
-        // none -> dflt; the function arg `f` (args[2]) is NOT evaluated.
-        Value::Option(None) => eval_expr(&args[1], ctx),
-        // undef subject (Kleene INV-2) — propagate Undef; neither branch evaluated.
+        // some(x) -> f(x)
+        Value::Option(Some(inner)) => apply_lambda(&f.into_value(ctx), &[*inner], ctx),
+        // none -> dflt
+        Value::Option(None) => dflt.into_value(ctx),
+        // undef subject (Kleene INV-2) -> Undef
         Value::Undef => Value::Undef,
-        // non-Option subject (type error) — degrade gracefully; neither branch evaluated.
+        // non-Option subject (type error) -> Undef
         _ => Value::Undef,
     }
 }
@@ -3034,12 +3513,19 @@ fn eval_map_or(args: &[CompiledExpr], ctx: &EvalContext) -> Value {
 /// Evaluation is LAZY: `f` (args[1]) is only evaluated in the `Err` arm,
 /// mirroring `eval_map_or`'s laziness convention (the Ok-case never evaluates
 /// `f`, so a failing/side-effecting `f` expression never runs when unneeded).
+/// Under a reader that may answer "not here yet" `f` is evaluated up front, as
+/// in `eval_map_or`, and applied only to an `Err` payload.
 ///
 /// Precondition: `args.len() == 2` (guaranteed by the caller's arity gate).
 fn eval_map_err(args: &[CompiledExpr], ctx: &EvalContext) -> Value {
+    let mark = ctx.pending_mark();
     let subject = eval_expr(&args[0], ctx);
+    let f = CombinatorArg::of(&args[1], ctx);
+    if ctx.pending_since(mark) {
+        return Value::Undef;
+    }
     match subject {
-        // Ok{..} -> return the subject unchanged; `f` (args[1]) is NOT evaluated.
+        // Ok{..} -> the subject unchanged
         Value::Enum {
             ref type_name,
             ref variant,
@@ -3051,7 +3537,7 @@ fn eval_map_err(args: &[CompiledExpr], ctx: &EvalContext) -> Value {
             ref variant,
             ref payload,
         } if type_name == "Result" && variant == "Err" => {
-            let f = eval_expr(&args[1], ctx);
+            let f = f.into_value(ctx);
             // The compiler (variant_construct.rs) guarantees every `Err`
             // payload carries exactly one field named "error" — surface a
             // violation via debug_assert (a wiring bug, not a user-reachable
@@ -3080,10 +3566,35 @@ fn eval_map_err(args: &[CompiledExpr], ctx: &EvalContext) -> Value {
                 payload: vec![("error".to_string(), mapped)],
             }
         }
-        // undef subject (Kleene INV-2) — propagate Undef; f is NOT evaluated.
+        // undef subject (Kleene INV-2) -> Undef
         Value::Undef => Value::Undef,
-        // non-Result subject (type error) — degrade gracefully; f is NOT evaluated.
+        // non-Result subject (type error) -> Undef
         _ => Value::Undef,
+    }
+}
+
+/// An argument of `map_or` / `map_err` that only some subjects use: evaluated
+/// up front under a reader that may answer "not here yet", so that one round
+/// asks for every cell it reads, and otherwise only when a subject uses it.
+enum CombinatorArg<'e> {
+    Evaluated(Value),
+    Unevaluated(&'e CompiledExpr),
+}
+
+impl<'e> CombinatorArg<'e> {
+    fn of(expr: &'e CompiledExpr, ctx: &EvalContext) -> Self {
+        if ctx.reads_every_operand() {
+            CombinatorArg::Evaluated(eval_expr(expr, ctx))
+        } else {
+            CombinatorArg::Unevaluated(expr)
+        }
+    }
+
+    fn into_value(self, ctx: &EvalContext) -> Value {
+        match self {
+            CombinatorArg::Evaluated(value) => value,
+            CombinatorArg::Unevaluated(expr) => eval_expr(expr, ctx),
+        }
     }
 }
 
@@ -3114,7 +3625,8 @@ pub fn apply_lambda(lambda: &Value, args: &[Value], ctx: &EvalContext) -> Value 
                 eval_map.insert(id.clone(), arg.clone());
             }
 
-            eval_expr(body, &ctx.with_scope(&eval_map))
+            let frame = ctx.scope.sealed_frame(&eval_map);
+            eval_expr(body, &ctx.with_frame(&frame))
         }
         _ => Value::Undef,
     }
@@ -3321,21 +3833,17 @@ pub(crate) fn apply_lambda_with_point_unpacking(
 ///
 /// `items` is the 7-element lambda-slot list documented on
 /// `reify_ir::FieldSourceKind::AsPrintedZones`:
-/// `[aabb_min, aabb_max, params, cos_threshold, mat_wall, mat_skin, mat_infill]`,
-/// where `params` is itself a `Value::List` of 7 numbers
-/// `[walls, top_bottom_layers, layer_height, line_width, bx, by, bz]`.
+/// `[aabb_min, aabb_max, params, cos_threshold, mat_wall, mat_skin, mat_infill]`.
 ///
-/// Reconstructs the γ [`reify_fdm::AxisAlignedBox`] / [`reify_fdm::ZoneProcessParams`],
+/// Reconstructs the γ [`reify_fdm::AxisAlignedBox`] and
+/// [`reify_fdm::ZoneProcessParams`] (via [`as_printed_zone_params`]),
 /// classifies the query point `at` into a Wall / Skin / Infill zone via
 /// [`reify_fdm::classify_point`], and returns the matching precomputed material
 /// value (`mat_wall` / `mat_skin` / `mat_infill`). Returns [`Value::Undef`] if
-/// any stored datum is malformed (non-Point AABB corners, wrong-arity or
-/// non-numeric `params`, non-numeric threshold) or `at` is not a 3-component
-/// `Point`/`Vector`.
+/// any stored datum is malformed (non-finite or non-Point AABB corners, a
+/// `params` slot [`as_printed_zone_params`] refuses, non-numeric threshold) or
+/// `at` is not a 3-component `Point`/`Vector`.
 fn sample_as_printed_zones(items: &[Value], at: &Value) -> Value {
-    let Value::List(params) = &items[2] else {
-        return Value::Undef;
-    };
     let (Some(min), Some(max), Some(point)) =
         (datum_vec3(&items[0]), datum_vec3(&items[1]), datum_vec3(at))
     else {
@@ -3344,23 +3852,10 @@ fn sample_as_printed_zones(items: &[Value], at: &Value) -> Value {
     let Some(cos_threshold) = items[3].as_f64() else {
         return Value::Undef;
     };
-    // params = [walls, top_bottom_layers, layer_height, line_width, bx, by, bz]
-    let Some(p) = params
-        .iter()
-        .map(|v| v.as_f64())
-        .collect::<Option<Vec<f64>>>()
-        .filter(|p| p.len() == 7)
-    else {
+    let Some(zone_params) = as_printed_zone_params(&items[2]) else {
         return Value::Undef;
     };
     let aabb = reify_fdm::AxisAlignedBox { min, max };
-    let zone_params = reify_fdm::ZoneProcessParams {
-        walls: p[0] as u32,
-        top_bottom_layers: p[1] as u32,
-        layer_height: p[2],
-        line_width: p[3],
-        build_direction: [p[4], p[5], p[6]],
-    };
     match reify_fdm::classify_point(&aabb, &zone_params, cos_threshold, point) {
         reify_fdm::Zone::Wall => items[4].clone(),
         reify_fdm::Zone::Skin => items[5].clone(),
@@ -3368,161 +3863,58 @@ fn sample_as_printed_zones(items: &[Value], at: &Value) -> Value {
     }
 }
 
-/// Extract three finite numeric components from a 3-component `Point` or
-/// `Vector` value. Returns `None` for any other shape or a non-finite
-/// component. Mirrors `reify_eval::geometry_ops::point3_components` (which is
-/// `pub(crate)` to reify-eval and so unreachable across the crate boundary).
-fn datum_vec3(v: &Value) -> Option<[f64; 3]> {
-    let comps = match v {
-        Value::Point(c) | Value::Vector(c) if c.len() == 3 => c,
-        _ => return None,
-    };
-    let a = comps[0].as_f64().filter(|f| f.is_finite())?;
-    let b = comps[1].as_f64().filter(|f| f.is_finite())?;
-    let c = comps[2].as_f64().filter(|f| f.is_finite())?;
-    Some([a, b, c])
-}
-
-/// Normalize a 3-vector to unit length. `None` if the magnitude is non-finite
-/// or below the degeneracy floor (a zero/near-zero direction is not a valid
-/// unit `Direction`).
-fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
-    let mag = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if mag.is_finite() && mag > 1e-12 {
-        Some([v[0] / mag, v[1] / mag, v[2] / mag])
-    } else {
-        None
-    }
-}
-
-/// Project a stored direction/normal `Point`/`Vector` to a unit `Direction`,
-/// or `Undef` if the vector is degenerate or malformed.
-fn vec3_to_direction(v: &Value) -> Value {
-    match datum_vec3(v).and_then(unit3) {
-        Some([x, y, z]) => Value::Direction { x, y, z },
-        None => Value::Undef,
-    }
-}
-
-/// Column `axis` (0=x, 1=y, 2=z) of the rotation matrix for the unit quaternion
-/// `(w, x, y, z)` — i.e. the rotated world basis vector, a unit `Direction`.
-/// The quaternion is normalized first; `None` for a non-finite or zero
-/// quaternion. The column formulas match `reify_stdlib::orientation`'s
-/// row-major `R` (and `quat_rotate`'s active `q·v·q*` convention).
-fn quat_basis_axis(w: f64, x: f64, y: f64, z: f64, axis: usize) -> Option<[f64; 3]> {
-    let n = (w * w + x * x + y * y + z * z).sqrt();
-    if !n.is_finite() || n < 1e-12 {
+/// Decode the `AsPrintedZones` `params` slot, a 7-element `Value::List`
+/// `[walls, top_bottom_layers, layer_height, line_width, bx, by, bz]`, under
+/// the element typing `reify-eval`'s FEA reader enforces: the two band widths
+/// are `Length` scalars and every other element is a `Value::Real`. `None` for
+/// any other shape, or when the decoded params violate
+/// [`reify_fdm::ZoneProcessParams::is_finite`].
+fn as_printed_zone_params(params: &Value) -> Option<reify_fdm::ZoneProcessParams> {
+    let Value::List(params) = params else {
         return None;
-    }
-    let (w, x, y, z) = (w / n, x / n, y / n, z / n);
-    let col = match axis {
-        0 => [
-            1.0 - 2.0 * (y * y + z * z),
-            2.0 * (x * y + w * z),
-            2.0 * (x * z - w * y),
-        ],
-        1 => [
-            2.0 * (x * y - w * z),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z + w * x),
-        ],
-        2 => [
-            2.0 * (x * z + w * y),
-            2.0 * (y * z - w * x),
-            1.0 - 2.0 * (x * x + y * y),
-        ],
-        _ => return None,
     };
-    Some(col)
-}
-
-/// Project a `Frame` basis axis (`.x`/`.y`/`.z`) to a unit `Direction`.
-fn frame_axis_direction(basis: &Value, axis: usize) -> Value {
-    match basis {
-        Value::Orientation { w, x, y, z } => match quat_basis_axis(*w, *x, *y, *z, axis) {
-            Some([dx, dy, dz]) => Value::Direction {
-                x: dx,
-                y: dy,
-                z: dz,
-            },
-            None => Value::Undef,
-        },
-        _ => Value::Undef,
-    }
-}
-
-/// Project a `Frame` to its `.xy_plane`: a `Plane` at the frame origin whose
-/// normal is the frame's z-axis.
-fn frame_xy_plane(origin: &Value, basis: &Value) -> Value {
-    match basis {
-        Value::Orientation { w, x, y, z } => match quat_basis_axis(*w, *x, *y, *z, 2) {
-            Some([nx, ny, nz]) => Value::Plane {
-                origin: Box::new(origin.clone()),
-                normal: Box::new(Value::Vector(vec![
-                    Value::Real(nx),
-                    Value::Real(ny),
-                    Value::Real(nz),
-                ])),
-            },
-            None => Value::Undef,
-        },
-        _ => Value::Undef,
-    }
-}
-
-/// Evaluate a datum-projection member access (task 4382 β) on a datum receiver
-/// (`Axis`/`Plane`/`Frame`/`Direction`). Returns `Some(value)` when `obj` is a
-/// datum and `method` is one of that datum's projection members (the projection
-/// is `Undef` if the datum's internals are degenerate/malformed); returns
-/// `None` for any non-datum receiver or unrecognized member, so the regular
-/// collection/tensor method dispatch proceeds unchanged.
-///
-/// The compiler (expr.rs `MemberAccess` datum-projection branch) only lowers
-/// *valid* projections to a `MethodCall`, so the disallowed cases (e.g. the
-/// ambiguous `frame.dir`, or `axis.x`) never reach eval; the `_ => None` arms
-/// are defensive.
-fn eval_datum_projection(obj: &Value, method: &str) -> Option<Value> {
-    match obj {
-        Value::Axis { origin, direction } => match method {
-            "dir" => Some(vec3_to_direction(direction)),
-            "origin" => Some((**origin).clone()),
-            _ => None,
-        },
-        Value::Plane { origin, normal } => match method {
-            "normal" => Some(vec3_to_direction(normal)),
-            "origin" => Some((**origin).clone()),
-            _ => None,
-        },
-        Value::Frame { origin, basis } => match method {
-            "x" => Some(frame_axis_direction(basis, 0)),
-            "y" => Some(frame_axis_direction(basis, 1)),
-            "z" => Some(frame_axis_direction(basis, 2)),
-            "origin" => Some((**origin).clone()),
-            "xy_plane" => Some(frame_xy_plane(origin, basis)),
-            _ => None,
-        },
-        Value::Direction { x, y, z } => match method {
-            "x" => Some(Value::Real(*x)),
-            "y" => Some(Value::Real(*y)),
-            "z" => Some(Value::Real(*z)),
-            _ => None,
-        },
+    let [
+        walls,
+        top_bottom_layers,
+        layer_height,
+        line_width,
+        bx,
+        by,
+        bz,
+    ] = params.as_slice()
+    else {
+        return None;
+    };
+    let real = |v: &Value| match v {
+        Value::Real(r) => Some(*r),
         _ => None,
-    }
+    };
+    let length = |v: &Value| match v {
+        Value::Scalar {
+            si_value,
+            dimension,
+        } if *dimension == DimensionVector::LENGTH => Some(*si_value),
+        _ => None,
+    };
+    let zone_params = reify_fdm::ZoneProcessParams {
+        walls: real(walls)? as u32,
+        top_bottom_layers: real(top_bottom_layers)? as u32,
+        layer_height: length(layer_height)?,
+        line_width: length(line_width)?,
+        build_direction: [real(bx)?, real(by)?, real(bz)?],
+    };
+    zone_params.is_finite().then_some(zone_params)
 }
 
-/// Evaluate a method call on a collection value, or a datum-projection member
-/// access on a datum receiver (Axis/Plane/Frame/Direction → see
-/// [`eval_datum_projection`]).
-fn eval_method_call(
-    obj: &Value,
-    method: &str,
-    args: &[Value],
-    result_type: &Type,
-    ctx: &EvalContext,
-) -> Value {
+/// Evaluate a zero-argument member projection (collection, range, complex,
+/// tensor, or datum — see [`eval_datum_projection`]). Reify has no method-call
+/// syntax (GR-040), so the compiler never emits an argument-bearing `MethodCall`,
+/// and the `eval_expr` site refuses one before calling this.
+fn eval_method_call(obj: &Value, method: &str, result_type: &Type) -> Value {
     // Datum-projection member access (task 4382 β): `axis.dir`, `plane.normal`,
-    // `frame.x/.y/.z`, `frame.origin`, `frame.xy_plane`, `direction.x/.y/.z`.
+    // `frame.x/.y/.z`, `frame.origin`, `frame.xy_plane/.yz_plane/.zx_plane`,
+    // `direction.x/.y/.z`. (`self.<datum>` is answered before its receiver is
+    // evaluated, by `eval_self_datum_projection` in `eval_expr`.)
     // Dispatched ONLY for datum receivers, so the collection/tensor arms below
     // (including the `"x"|"y"|"z"` Tensor arm) are unaffected for everything
     // else: a non-datum receiver yields `None` here and falls through.
@@ -3548,109 +3940,27 @@ fn eval_method_call(
             Value::Map(entries) => Value::Int(entries.len() as i64),
             _ => Value::Undef,
         },
-        "contains" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            let needle = &args[0];
-            match obj {
-                Value::List(items) => Value::Bool(items.contains(needle)),
-                Value::Set(items) => Value::Bool(items.contains(needle)),
-                Value::Range {
-                    lower,
-                    upper,
-                    lower_inclusive,
-                    upper_inclusive,
-                } => {
-                    // Undef needle propagates immediately.
-                    if needle.is_undef() {
-                        return Value::Undef;
-                    }
-                    // Check lower bound (if present).
-                    if let Some(lo) = lower {
-                        let cmp_result = if *lower_inclusive {
-                            eval_cmp(lo, needle, |a, b| a <= b)
-                        } else {
-                            eval_cmp(lo, needle, |a, b| a < b)
-                        };
-                        match cmp_result {
-                            Value::Bool(true) => {}
-                            Value::Bool(false) => return Value::Bool(false),
-                            _ => return Value::Undef,
-                        }
-                    }
-                    // Check upper bound (if present).
-                    if let Some(hi) = upper {
-                        let cmp_result = if *upper_inclusive {
-                            eval_cmp(needle, hi, |a, b| a <= b)
-                        } else {
-                            eval_cmp(needle, hi, |a, b| a < b)
-                        };
-                        match cmp_result {
-                            Value::Bool(true) => {}
-                            Value::Bool(false) => return Value::Bool(false),
-                            _ => return Value::Undef,
-                        }
-                    }
-                    Value::Bool(true)
-                }
+        "lower" => match obj {
+            Value::Range { lower, .. } => match lower {
+                Some(lo) => Value::Option(Some(lo.clone())),
+                None => Value::Option(None),
+            },
+            _ => Value::Undef,
+        },
+        "upper" => match obj {
+            Value::Range { upper, .. } => match upper {
+                Some(hi) => Value::Option(Some(hi.clone())),
+                None => Value::Option(None),
+            },
+            _ => Value::Undef,
+        },
+        "span" => match obj {
+            Value::Range { lower, upper, .. } => match (lower, upper) {
+                (Some(lo), Some(hi)) => eval_sub(hi, lo),
                 _ => Value::Undef,
-            }
-        }
-        "lower" => {
-            if !args.is_empty() {
-                return Value::Undef;
-            }
-            match obj {
-                Value::Range { lower, .. } => match lower {
-                    Some(lo) => Value::Option(Some(lo.clone())),
-                    None => Value::Option(None),
-                },
-                _ => Value::Undef,
-            }
-        }
-        "upper" => {
-            if !args.is_empty() {
-                return Value::Undef;
-            }
-            match obj {
-                Value::Range { upper, .. } => match upper {
-                    Some(hi) => Value::Option(Some(hi.clone())),
-                    None => Value::Option(None),
-                },
-                _ => Value::Undef,
-            }
-        }
-        "span" => {
-            if !args.is_empty() {
-                return Value::Undef;
-            }
-            match obj {
-                Value::Range { lower, upper, .. } => match (lower, upper) {
-                    (Some(lo), Some(hi)) => eval_sub(hi, lo),
-                    _ => Value::Undef,
-                },
-                _ => Value::Undef,
-            }
-        }
-        "union" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            match (obj, &args[0]) {
-                (Value::Set(a), Value::Set(b)) => Value::Set(a.union(b).cloned().collect()),
-                _ => Value::Undef,
-            }
-        }
-        "intersection" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            match (obj, &args[0]) {
-                (Value::Set(a), Value::Set(b)) => Value::Set(a.intersection(b).cloned().collect()),
-                _ => Value::Undef,
-            }
-        }
+            },
+            _ => Value::Undef,
+        },
         "keys" => match obj {
             Value::Map(entries) => Value::List(entries.keys().cloned().collect()),
             _ => Value::Undef,
@@ -3659,24 +3969,6 @@ fn eval_method_call(
             Value::Map(entries) => Value::List(entries.values().cloned().collect()),
             _ => Value::Undef,
         },
-        "contains_key" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            match obj {
-                Value::Map(entries) => Value::Bool(entries.contains_key(&args[0])),
-                _ => Value::Undef,
-            }
-        }
-        "difference" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            match (obj, &args[0]) {
-                (Value::Set(a), Value::Set(b)) => Value::Set(a.difference(b).cloned().collect()),
-                _ => Value::Undef,
-            }
-        }
         "sum" => match obj {
             Value::List(items) => {
                 if items.is_empty() {
@@ -3707,161 +3999,9 @@ fn eval_method_call(
             }
             _ => Value::Undef,
         },
-        "map" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            let lambda = &args[0];
-            match obj {
-                Value::List(items) => {
-                    let results: Vec<Value> = items
-                        .iter()
-                        .map(|item| apply_lambda(lambda, std::slice::from_ref(item), ctx))
-                        .collect();
-                    Value::List(results)
-                }
-                _ => Value::Undef,
-            }
-        }
-        "all" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            let lambda = &args[0];
-            match obj {
-                Value::List(items) => {
-                    let mut has_undef = false;
-                    for item in items {
-                        match apply_lambda(lambda, std::slice::from_ref(item), ctx) {
-                            Value::Bool(false) => return Value::Bool(false),
-                            Value::Bool(true) => {}
-                            Value::Undef => has_undef = true,
-                            _ => return Value::Undef,
-                        }
-                    }
-                    if has_undef {
-                        Value::Undef
-                    } else {
-                        Value::Bool(true)
-                    }
-                }
-                _ => Value::Undef,
-            }
-        }
-        "any" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            let lambda = &args[0];
-            match obj {
-                Value::List(items) => {
-                    let mut has_undef = false;
-                    for item in items {
-                        match apply_lambda(lambda, std::slice::from_ref(item), ctx) {
-                            Value::Bool(true) => return Value::Bool(true),
-                            Value::Bool(false) => {}
-                            Value::Undef => has_undef = true,
-                            _ => return Value::Undef,
-                        }
-                    }
-                    if has_undef {
-                        Value::Undef
-                    } else {
-                        Value::Bool(false)
-                    }
-                }
-                _ => Value::Undef,
-            }
-        }
-        "fold" => {
-            if args.len() != 2 {
-                return Value::Undef;
-            }
-            let init = &args[0];
-            let lambda = &args[1];
-            // Validate lambda arity upfront (fold requires exactly 2 params: acc, item)
-            if let Value::Lambda { params, .. } = lambda
-                && params.len() != 2
-            {
-                return Value::Undef;
-            }
-            match obj {
-                Value::List(items) => {
-                    let mut acc = init.clone();
-                    for item in items {
-                        acc = apply_lambda(lambda, &[acc, item.clone()], ctx);
-                        if acc.is_undef() {
-                            return Value::Undef;
-                        }
-                    }
-                    acc
-                }
-                _ => Value::Undef,
-            }
-        }
-        "concat" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            match (obj, &args[0]) {
-                (Value::List(a), Value::List(b)) => {
-                    let mut result = a.clone();
-                    result.extend(b.iter().cloned());
-                    Value::List(result)
-                }
-                _ => Value::Undef,
-            }
-        }
-        // Method-form `xs.generate(count, |i| …)` (receiver must be a `List`;
-        // contents ignored). It SHARES the positive-count core
-        // (`generate_index_list`) with the free-function `generate(n, |i| …)` form
-        // (`eval_generate_dispatch`), but DELIBERATELY DIVERGES on a negative
-        // count: the method form yields `[]` silently (the `(0..count)`
-        // empty-range), whereas the free function emits the named
-        // `GenerateNegativeCount` diagnostic (task 3994 / PRD §2.3). Reconciling
-        // the two negative-count policies is intentionally out of scope (a flagged
-        // follow-up); the free-function form is the spec deliverable. A user moving
-        // between the forms gets `[]` here vs. a diagnostic there for the same
-        // invalid count — both individually correct and tested.
-        "generate" => {
-            if args.len() != 2 {
-                return Value::Undef;
-            }
-            let count = match &args[0] {
-                Value::Int(n) => *n,
-                _ => return Value::Undef,
-            };
-            let lambda = &args[1];
-            match obj {
-                Value::List(_) => generate_index_list(count, lambda, ctx),
-                _ => Value::Undef,
-            }
-        }
-        "filter" => {
-            if args.len() != 1 {
-                return Value::Undef;
-            }
-            let lambda = &args[0];
-            match obj {
-                Value::List(items) => {
-                    let mut results = Vec::new();
-                    for item in items {
-                        let pred = apply_lambda(lambda, std::slice::from_ref(item), ctx);
-                        match pred {
-                            Value::Bool(true) => results.push(item.clone()),
-                            Value::Bool(false) => {} // skip
-                            Value::Undef => results.push(item.clone()), // conservative: retain when predicate is unknown
-                            _ => return Value::Undef, // type error: non-Bool predicate
-                        }
-                    }
-                    Value::List(results)
-                }
-                _ => Value::Undef,
-            }
-        }
         // Complex number methods are in complex.rs.
         "magnitude" | "phase" | "conjugate" | "re" | "im" => {
-            match complex::eval_complex_method(obj, method, args) {
+            match complex::eval_complex_method(obj, method) {
                 Some(v) => v,
                 None => Value::Undef,
             }
@@ -3937,7 +4077,9 @@ fn eval_binop(op: BinOp, left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalCo
 
 /// Kleene AND: false ∧ Undef = false
 ///
-/// Delegates truth-table folding to [`kleene::kleene_and`] while preserving:
+/// Delegates truth-table folding to [`kleene::kleene_and`] while preserving
+/// (the right operand is still read under a reader that may answer "not here
+/// yet", see [`decided_by_left`]):
 /// - Short-circuit on type error (non-bool/non-undef left → `Value::Undef`,
 ///   right not evaluated).
 /// - Short-circuit on absorbing element (`False` left → `Value::Bool(false)`,
@@ -3946,11 +4088,11 @@ fn eval_and(left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalContext) -> Val
     let lv = eval_expr(left, ctx);
     let lk = match kleene::KBool::try_from(&lv) {
         Ok(k) => k,
-        Err(_) => return Value::Undef,
+        Err(_) => return decided_by_left(Value::Undef, right, ctx),
     };
     // Short-circuit on absorbing element: False ∧ anything = False.
     if matches!(lk, kleene::KBool::False) {
-        return Value::Bool(false);
+        return decided_by_left(Value::Bool(false), right, ctx);
     }
     let rv = eval_expr(right, ctx);
     let rk = match kleene::KBool::try_from(&rv) {
@@ -3962,7 +4104,9 @@ fn eval_and(left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalContext) -> Val
 
 /// Kleene OR: true ∨ Undef = true
 ///
-/// Delegates truth-table folding to [`kleene::kleene_or`] while preserving:
+/// Delegates truth-table folding to [`kleene::kleene_or`] while preserving
+/// (the right operand is still read under a reader that may answer "not here
+/// yet", see [`decided_by_left`]):
 /// - Short-circuit on type error (non-bool/non-undef left → `Value::Undef`,
 ///   right not evaluated).
 /// - Short-circuit on absorbing element (`True` left → `Value::Bool(true)`,
@@ -3971,11 +4115,11 @@ fn eval_or(left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalContext) -> Valu
     let lv = eval_expr(left, ctx);
     let lk = match kleene::KBool::try_from(&lv) {
         Ok(k) => k,
-        Err(_) => return Value::Undef,
+        Err(_) => return decided_by_left(Value::Undef, right, ctx),
     };
     // Short-circuit on absorbing element: True ∨ anything = True.
     if matches!(lk, kleene::KBool::True) {
-        return Value::Bool(true);
+        return decided_by_left(Value::Bool(true), right, ctx);
     }
     let rv = eval_expr(right, ctx);
     let rk = match kleene::KBool::try_from(&rv) {
@@ -3999,11 +4143,11 @@ fn eval_implies(left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalContext) ->
     let lv = eval_expr(left, ctx);
     let lk = match kleene::KBool::try_from(&lv) {
         Ok(k) => k,
-        Err(_) => return Value::Undef,
+        Err(_) => return decided_by_left(Value::Undef, right, ctx),
     };
     // Short-circuit on vacuous element: False ⇒ anything = True.
     if matches!(lk, kleene::KBool::False) {
-        return Value::Bool(true);
+        return decided_by_left(Value::Bool(true), right, ctx);
     }
     let rv = eval_expr(right, ctx);
     let rk = match kleene::KBool::try_from(&rv) {
@@ -4011,6 +4155,27 @@ fn eval_implies(left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalContext) ->
         Err(_) => return Value::Undef,
     };
     kleene::kleene_implies(lk, rk).into()
+}
+
+/// The value `decided` that a logical operator's left operand gave, without
+/// evaluating `right` under the old engine's reader, and after evaluating it
+/// under one that may answer "not here yet": only the condition of an `if` or
+/// a `match` decides whether something is read.
+fn decided_by_left(decided: Value, right: &CompiledExpr, ctx: &EvalContext) -> Value {
+    evaluate_if_reading_every_operand(std::slice::from_ref(right), ctx);
+    decided
+}
+
+/// Evaluate `exprs` whose values are not needed, for the cells they read,
+/// under a reader that may answer "not here yet", so that one round asks for
+/// every cell an expression reads outside the arms of an `if` or a `match`.
+/// Under the old engine's reader nothing is evaluated.
+fn evaluate_if_reading_every_operand(exprs: &[CompiledExpr], ctx: &EvalContext) {
+    if ctx.reads_every_operand() {
+        for expr in exprs {
+            eval_expr(expr, ctx);
+        }
+    }
 }
 
 /// Apply a binary operation component-wise to two equal-length component slices,
@@ -4071,11 +4236,28 @@ fn scale_components(
     }
 }
 
+/// Int overflow (a `None` from a checked `i64` op) is `Undef`, never a panic
+/// or a wrapped value.
+#[inline]
+fn int_or_undef(checked: Option<i64>) -> Value {
+    checked.map_or(Value::Undef, Value::Int)
+}
+
+/// A result whose dimension overflows `Rational` (a `None` from a checked
+/// dimension op) is `Undef`, never a panic.
+#[inline]
+fn dimensioned_or_undef(
+    dimension: Option<DimensionVector>,
+    build: impl FnOnce(DimensionVector) -> Value,
+) -> Value {
+    dimension.map_or(Value::Undef, build)
+}
+
 /// Negate a scalar (leaf) value: Int, Real, Scalar, or Complex.
 /// Returns `Value::Undef` for non-negatable types or Int overflow.
 fn neg_scalar(v: Value) -> Value {
     match v {
-        Value::Int(i) => i.checked_neg().map(Value::Int).unwrap_or(Value::Undef),
+        Value::Int(i) => int_or_undef(i.checked_neg()),
         Value::Real(r) => Value::Real(-r),
         Value::Scalar {
             si_value,
@@ -4120,7 +4302,8 @@ fn negate_components(components: &[Value], wrap: fn(Vec<Value>) -> Value) -> Val
 }
 
 /// Recursively negate a value.  Handles all negatable variants: Int, Real,
-/// Scalar, Complex, Tensor, Vector, and Matrix (canonicalized to nested Tensor).
+/// Scalar, Complex, Tensor, Vector, Matrix (canonicalized to nested Tensor),
+/// and Direction (the antiparallel direction, direction-typing C6).
 /// Point negation is explicitly undefined (spec 3.3.1).
 pub(crate) fn negate_value(v: Value) -> Value {
     match v {
@@ -4130,6 +4313,7 @@ pub(crate) fn negate_value(v: Value) -> Value {
         Value::Tensor(components) => negate_components(&components, Value::Tensor),
         Value::Vector(components) => negate_components(&components, Value::Vector),
         Value::Matrix(rows) => negate_value(Value::Matrix(rows).canonicalize_matrix()),
+        Value::Direction(u) => Value::Direction(u.negated()),
         // Affine geometry: point negation is undefined (spec 3.3.1)
         Value::Point(_) => Value::Undef,
         _ => Value::Undef,
@@ -4224,7 +4408,7 @@ fn guard_dimensionless_complex(re: f64, im: f64, dimension: DimensionVector) -> 
 
 pub(crate) fn eval_add(lv: &Value, rv: &Value) -> Value {
     match (lv, rv) {
-        (Value::Int(a), Value::Int(b)) => Value::Int(a + b),
+        (Value::Int(a), Value::Int(b)) => int_or_undef(a.checked_add(*b)),
         (Value::Real(a), Value::Real(b)) => Value::Real(a + b),
         (Value::Int(a), Value::Real(b)) | (Value::Real(b), Value::Int(a)) => {
             Value::Real(*a as f64 + b)
@@ -4328,7 +4512,7 @@ pub(crate) fn eval_add(lv: &Value, rv: &Value) -> Value {
 
 pub(crate) fn eval_sub(lv: &Value, rv: &Value) -> Value {
     match (lv, rv) {
-        (Value::Int(a), Value::Int(b)) => Value::Int(a - b),
+        (Value::Int(a), Value::Int(b)) => int_or_undef(a.checked_sub(*b)),
         (Value::Real(a), Value::Real(b)) => Value::Real(a - b),
         (Value::Int(a), Value::Real(b)) => Value::Real(*a as f64 - b),
         (Value::Real(a), Value::Int(b)) => Value::Real(a - *b as f64),
@@ -4510,7 +4694,7 @@ fn make_components_3(x: f64, y: f64, z: f64, dim: DimensionVector) -> Vec<Value>
 
 pub(crate) fn eval_mul(lv: &Value, rv: &Value) -> Value {
     match (lv, rv) {
-        (Value::Int(a), Value::Int(b)) => Value::Int(a * b),
+        (Value::Int(a), Value::Int(b)) => int_or_undef(a.checked_mul(*b)),
         (Value::Real(a), Value::Real(b)) => Value::Real(a * b),
         (Value::Int(a), Value::Real(b)) | (Value::Real(b), Value::Int(a)) => {
             Value::Real(*a as f64 * b)
@@ -4527,11 +4711,11 @@ pub(crate) fn eval_mul(lv: &Value, rv: &Value) -> Value {
                 im: bi,
                 dimension: bd,
             },
-        ) => Value::Complex {
+        ) => dimensioned_or_undef(ad.checked_mul(bd), |dimension| Value::Complex {
             re: ar * br - ai * bi,
             im: ar * bi + ai * br,
-            dimension: ad.mul(bd),
-        },
+            dimension,
+        }),
         // Scalar * Scalar: multiply values, add dimension exponents
         (
             Value::Scalar {
@@ -4542,7 +4726,9 @@ pub(crate) fn eval_mul(lv: &Value, rv: &Value) -> Value {
                 si_value: b,
                 dimension: bd,
             },
-        ) => Value::from_real_scalar(a * b, ad.mul(bd)),
+        ) => dimensioned_or_undef(ad.checked_mul(bd), |dimension| {
+            Value::from_real_scalar(a * b, dimension)
+        }),
         // Scalar * dimensionless numeric
         (
             Value::Scalar {
@@ -4594,11 +4780,11 @@ pub(crate) fn eval_mul(lv: &Value, rv: &Value) -> Value {
                 im,
                 dimension: cd,
             },
-        ) => Value::Complex {
+        ) => dimensioned_or_undef(cd.checked_mul(sd), |dimension| Value::Complex {
             re: re * si_value,
             im: im * si_value,
-            dimension: cd.mul(sd),
-        },
+            dimension,
+        }),
         // Complex * Int | Int * Complex: dimensionless multiplier preserves dimension
         (Value::Complex { re, im, dimension }, Value::Int(n))
         | (Value::Int(n), Value::Complex { re, im, dimension }) => Value::Complex {
@@ -4612,6 +4798,19 @@ pub(crate) fn eval_mul(lv: &Value, rv: &Value) -> Value {
             re: re * r,
             im: im * r,
             dimension: *dimension,
+        },
+        // Direction * scalar or scalar * Direction: scale the unit components
+        // → Vector (direction-typing C6). Every other Direction pairing is
+        // Undef here, before the aggregate arms below can recurse a
+        // Direction into each component.
+        (Value::Direction(u), other) | (other, Value::Direction(u)) => match other {
+            Value::Int(_) | Value::Real(_) | Value::Scalar { .. } => scale_components(
+                &u.components().map(Value::Real),
+                other,
+                eval_mul,
+                Value::Vector,
+            ),
+            _ => Value::Undef,
         },
         // Scalar * Tensor or Tensor * Scalar: scale each component
         (Value::Tensor(components), scalar) | (scalar, Value::Tensor(components))
@@ -4794,15 +4993,11 @@ pub(crate) fn eval_div(lv: &Value, rv: &Value) -> Value {
     }
 
     match (lv, rv) {
-        (Value::Int(a), Value::Int(b)) => {
-            if *b == 0 {
-                Value::Undef
-            } else if a % b == 0 {
-                Value::Int(a / b)
-            } else {
-                Value::Real(*a as f64 / *b as f64)
-            }
-        }
+        (Value::Int(a), Value::Int(b)) => match a.checked_rem(*b) {
+            Some(0) => int_or_undef(a.checked_div(*b)),
+            Some(_) => Value::Real(*a as f64 / *b as f64),
+            None => Value::Undef,
+        },
         (Value::Real(a), Value::Real(b)) => Value::Real(a / b),
         (Value::Int(a), Value::Real(b)) => Value::Real(*a as f64 / b),
         (Value::Real(a), Value::Int(b)) => Value::Real(a / *b as f64),
@@ -4817,10 +5012,11 @@ pub(crate) fn eval_div(lv: &Value, rv: &Value) -> Value {
                 dimension: bd,
             },
         ) => {
-            let result_dim = ad.div(bd);
             // Route through the value-layer chokepoint: a dimension-cancelling
             // quotient (e.g. L/L) collapses to Value::Real (Invariant V).
-            Value::from_real_scalar(a / b, result_dim)
+            dimensioned_or_undef(ad.checked_div(bd), |dimension| {
+                Value::from_real_scalar(a / b, dimension)
+            })
         }
         // Scalar / dimensionless
         (
@@ -4847,11 +5043,14 @@ pub(crate) fn eval_div(lv: &Value, rv: &Value) -> Value {
         // Scalar{DIMENSIONLESS}, is now Real. Routed through the chokepoint so a
         // fully-cancelling reciprocal still collapses to Real (Invariant V).
         (Value::Real(a), Value::Scalar { si_value, dimension }) => {
-            Value::from_real_scalar(a / si_value, DimensionVector::DIMENSIONLESS.div(dimension))
+            let recip_dim = DimensionVector::DIMENSIONLESS.checked_div(dimension);
+            dimensioned_or_undef(recip_dim, |d| Value::from_real_scalar(a / si_value, d))
         }
         (Value::Int(a), Value::Scalar { si_value, dimension }) => {
-            let recip_dim = DimensionVector::DIMENSIONLESS.div(dimension);
-            Value::from_real_scalar(*a as f64 / si_value, recip_dim)
+            let recip_dim = DimensionVector::DIMENSIONLESS.checked_div(dimension);
+            dimensioned_or_undef(recip_dim, |d| {
+                Value::from_real_scalar(*a as f64 / si_value, d)
+            })
         }
         // Complex / Complex: (a+bi)/(c+di) = ((ac+bd)+(bc-ad)i)/(c²+d²)
         // NOTE: No sanitize_value here — by design, matching eval_mul Complex*Complex (lib.rs:2185).
@@ -4874,11 +5073,11 @@ pub(crate) fn eval_div(lv: &Value, rv: &Value) -> Value {
             if denom == 0.0 {
                 Value::Undef
             } else {
-                Value::Complex {
+                dimensioned_or_undef(ad.checked_div(bd), |dimension| Value::Complex {
                     re: (ar * br + ai * bi) / denom,
                     im: (ai * br - ar * bi) / denom,
-                    dimension: ad.div(bd),
-                }
+                    dimension,
+                })
             }
         }
         // Complex / Scalar: divide re/im, combine dimensions
@@ -4892,11 +5091,11 @@ pub(crate) fn eval_div(lv: &Value, rv: &Value) -> Value {
                 si_value,
                 dimension: sd,
             },
-        ) => Value::Complex {
+        ) => dimensioned_or_undef(cd.checked_div(sd), |dimension| Value::Complex {
             re: re / si_value,
             im: im / si_value,
-            dimension: cd.div(sd),
-        },
+            dimension,
+        }),
         // Complex / Int: preserve dimension
         (Value::Complex { re, im, dimension }, Value::Int(n)) => Value::Complex {
             re: re / *n as f64,
@@ -4942,7 +5141,9 @@ pub(crate) fn eval_mod(lv: &Value, rv: &Value) -> Value {
             if *b == 0 {
                 Value::Undef
             } else {
-                Value::Int(a % b)
+                // A remainder always fits an i64; `wrapping_rem` is `%` made total
+                // for `i64::MIN % -1` (exactly 0, but `%` panics on it).
+                Value::Int(a.wrapping_rem(*b))
             }
         }
         (Value::Real(a), Value::Real(b)) => {
@@ -4975,14 +5176,21 @@ pub(crate) fn eval_pow(lv: &Value, rv: &Value) -> Value {
     // so the wrapping is zero-cost for the common case.
     // (task-4106 step-6)
     let result = match (lv, rv) {
+        // Exponent domain is [i32::MIN, u32::MAX]: a non-negative exponent stays
+        // Int (exact, or Undef on overflow), a negative one is a Real reciprocal
+        // power, and anything wider is Undef rather than silently truncated.
         (Value::Int(base), Value::Int(exp)) => {
-            if *exp >= 0 && *exp <= i32::MAX as i64 {
-                Value::Int(base.pow(*exp as u32))
+            if let Ok(e) = u32::try_from(*exp) {
+                int_or_undef(base.checked_pow(e))
+            } else if let Ok(e) = i32::try_from(*exp) {
+                Value::Real((*base as f64).powi(e))
             } else {
-                Value::Real((*base as f64).powi(*exp as i32))
+                Value::Undef
             }
         }
-        (Value::Real(base), Value::Int(exp)) => Value::Real(base.powi(*exp as i32)),
+        (Value::Real(base), Value::Int(exp)) => {
+            i32::try_from(*exp).map_or(Value::Undef, |e| Value::Real(base.powi(e)))
+        }
         (Value::Real(base), Value::Real(exp)) => Value::Real(base.powf(*exp)),
         (Value::Int(base), Value::Real(exp)) => Value::Real((*base as f64).powf(*exp)),
         // Scalar ^ Int: raise value, multiply dimension exponents.
@@ -4997,9 +5205,13 @@ pub(crate) fn eval_pow(lv: &Value, rv: &Value) -> Value {
             Value::Int(n),
         ) => match i8::try_from(*n) {
             // Route through the value-layer chokepoint: a zero exponent cancels
-            // the dimension (dimension.pow(0) = DIMENSIONLESS) and collapses to
-            // Value::Real (Invariant V). The outer sanitize_value wrap stays.
-            Ok(n_i8) => Value::from_real_scalar(si_value.powi(n_i8 as i32), dimension.pow(n_i8)),
+            // the dimension (dimension^0 = DIMENSIONLESS) and collapses to
+            // Value::Real (Invariant V); a dimension exponent that overflows
+            // `Rational` is Undef. The outer sanitize_value wrap stays.
+            Ok(n_i8) => dimensioned_or_undef(
+                dimension.checked_pow_rational(Rational::new(i16::from(n_i8), 1)),
+                |d| Value::from_real_scalar(si_value.powi(n_i8 as i32), d),
+            ),
             Err(_) => Value::Undef,
         },
         _ => Value::Undef,
@@ -5007,28 +5219,42 @@ pub(crate) fn eval_pow(lv: &Value, rv: &Value) -> Value {
     sanitize::sanitize_value(result)
 }
 
-pub(crate) fn eval_eq(lv: &Value, rv: &Value) -> Value {
+/// The single dimension-comparability rule shared by `==`/`!=` and the order
+/// operators: two Scalars of different dimension, or a dimensioned Scalar
+/// against any non-Scalar, have no verdict. A dimensionless Scalar is a plain
+/// quantity: post-Invariant V (task 4374/β) no arithmetic op produces one, but
+/// literals, defaults, map values and deserialized state still can, so it
+/// compares numerically through `as_f64`.
+fn dimensions_incomparable(lv: &Value, rv: &Value) -> bool {
+    match (lv, rv) {
+        (Value::Scalar { dimension: da, .. }, Value::Scalar { dimension: db, .. }) => da != db,
+        (Value::Scalar { dimension, .. }, _) | (_, Value::Scalar { dimension, .. }) => {
+            !dimension.is_dimensionless()
+        }
+        _ => false,
+    }
+}
+
+/// The language's `==` verdict on two evaluated operands: `Undef` when
+/// [`dimensions_incomparable`] holds. Scalar and Real operands compare through
+/// [`reify_core::scalar_tolerance`]; public so the DimensionalSolver's
+/// equality-row acceptance calls this same function (#6653) instead of
+/// re-deriving the dimension and Int dispatch.
+pub fn eval_eq(lv: &Value, rv: &Value) -> Value {
+    if dimensions_incomparable(lv, rv) {
+        return Value::Undef;
+    }
     match (lv, rv) {
         (Value::Bool(a), Value::Bool(b)) => Value::Bool(a == b),
         (Value::Int(a), Value::Int(b)) => Value::Bool(a == b),
         (Value::String(a), Value::String(b)) => Value::Bool(a == b),
-        // Scalar-vs-Scalar: compare dimensions first
         (
             Value::Scalar {
                 si_value: a,
-                dimension: da,
+                dimension,
             },
-            Value::Scalar {
-                si_value: b,
-                dimension: db,
-            },
-        ) => {
-            if da != db {
-                Value::Bool(false)
-            } else {
-                Value::Bool(a == b)
-            }
-        }
+            Value::Scalar { si_value: b, .. },
+        ) => Value::Bool(scalars_equal(*a, *b, *dimension)),
         // Enum-vs-Enum equality: same type → compare variant, different type → false
         (
             Value::Enum {
@@ -5050,25 +5276,12 @@ pub(crate) fn eval_eq(lv: &Value, rv: &Value) -> Value {
         }
         // Enum vs non-Enum: always false
         (Value::Enum { .. }, _) | (_, Value::Enum { .. }) => Value::Bool(false),
-        // Scalar vs non-Scalar. A *dimensioned* Scalar (e.g. a Length) is never
-        // equal to a bare number, so this is `false`. A *dimensionless* Scalar
-        // is just a plain quantity, though: post-Invariant V (task 4374/β) no
-        // arithmetic op produces one (producers route through from_real_scalar),
-        // but eq operands also come from literals, struct/field defaults, map
-        // values, and deserialized state — non-arithmetic sources that can still
-        // carry a Scalar{DIMENSIONLESS}. So keep the `!dimension.is_dimensionless()`
-        // guard and let such a value fall through to the as_f64 numeric
-        // comparison below rather than silently flipping it to `false`.
-        // (Scalar-vs-Scalar is handled by the earlier arm.)
-        (Value::Scalar { dimension, .. }, _) | (_, Value::Scalar { dimension, .. })
-            if !dimension.is_dimensionless() =>
-        {
-            Value::Bool(false)
-        }
         _ => {
             // Int / Real / dimensionless Scalar numeric comparison via as_f64.
             match (lv.as_f64(), rv.as_f64()) {
-                (Some(a), Some(b)) => Value::Bool(a == b),
+                (Some(a), Some(b)) => {
+                    Value::Bool(scalars_equal(a, b, DimensionVector::DIMENSIONLESS))
+                }
                 _ => Value::Undef,
             }
         }
@@ -5082,40 +5295,18 @@ pub(crate) fn eval_ne(lv: &Value, rv: &Value) -> Value {
     }
 }
 
+/// The language's order verdict on two evaluated operands: `Undef` when
+/// [`dimensions_incomparable`] holds, and for any Enum operand.
 pub(crate) fn eval_cmp(lv: &Value, rv: &Value, cmp: fn(f64, f64) -> bool) -> Value {
+    if dimensions_incomparable(lv, rv) {
+        return Value::Undef;
+    }
     match (lv, rv) {
-        // Scalar-vs-Scalar: compare dimensions first
-        (
-            Value::Scalar {
-                si_value: a,
-                dimension: da,
-            },
-            Value::Scalar {
-                si_value: b,
-                dimension: db,
-            },
-        ) => {
-            if da != db {
-                Value::Undef
-            } else {
-                Value::Bool(cmp(*a, *b))
-            }
+        (Value::Scalar { si_value: a, .. }, Value::Scalar { si_value: b, .. }) => {
+            Value::Bool(cmp(*a, *b))
         }
         // Enum comparison: no ordering on enums
         (Value::Enum { .. }, _) | (_, Value::Enum { .. }) => Value::Undef,
-        // Scalar vs non-Scalar. A *dimensioned* Scalar is incomparable to a bare
-        // number → Undef. A *dimensionless* Scalar is a plain quantity, though:
-        // post-Invariant V (task 4374/β) no arithmetic op produces one, but cmp
-        // operands also come from literals, struct/field defaults, map values,
-        // and deserialized state — non-arithmetic sources that can still carry a
-        // Scalar{DIMENSIONLESS}. So keep the `!dimension.is_dimensionless()`
-        // guard and let such a value fall through to the as_f64 numeric
-        // comparison below. (Scalar-vs-Scalar is handled by the earlier arm.)
-        (Value::Scalar { dimension, .. }, _) | (_, Value::Scalar { dimension, .. })
-            if !dimension.is_dimensionless() =>
-        {
-            Value::Undef
-        }
         // Fallback: Int / Real / dimensionless Scalar numeric comparison via as_f64.
         _ => match (lv.as_f64(), rv.as_f64()) {
             (Some(a), Some(b)) => Value::Bool(cmp(a, b)),
@@ -6039,8 +6230,8 @@ mod tests {
     }
 
     #[test]
-    fn eq_scalar_different_dimensions_is_false() {
-        // 0.005 LENGTH == 0.005 MASS should be false (different dimensions)
+    fn eq_scalar_different_dimensions_is_undef() {
+        // 0.005 LENGTH == 0.005 MASS is Undef (incomparable dimensions), like `<`
         let left = lit(
             Value::Scalar {
                 si_value: 0.005,
@@ -6059,10 +6250,7 @@ mod tests {
         );
         let expr = CompiledExpr::binop(BinOp::Eq, left, right, Type::Bool);
         let values = ValueMap::new();
-        match eval_expr(&expr, &EvalContext::simple(&values)) {
-            Value::Bool(false) => {}
-            other => panic!("expected Bool(false), got {:?}", other),
-        }
+        assert!(eval_expr(&expr, &EvalContext::simple(&values)).is_undef());
     }
 
     #[test]
@@ -6129,8 +6317,8 @@ mod tests {
     }
 
     #[test]
-    fn eq_dimensioned_scalar_vs_int_is_false() {
-        // Scalar{5.0, LENGTH} == Int(5) should be false
+    fn eq_dimensioned_scalar_vs_int_is_undef() {
+        // Scalar{5.0, LENGTH} == Int(5) is Undef: a Length is incomparable to a bare number
         let left = lit(
             Value::Scalar {
                 si_value: 5.0,
@@ -6141,15 +6329,12 @@ mod tests {
         let right = lit(Value::Int(5), Type::Int);
         let expr = CompiledExpr::binop(BinOp::Eq, left, right, Type::Bool);
         let values = ValueMap::new();
-        match eval_expr(&expr, &EvalContext::simple(&values)) {
-            Value::Bool(false) => {}
-            other => panic!("expected Bool(false), got {:?}", other),
-        }
+        assert!(eval_expr(&expr, &EvalContext::simple(&values)).is_undef());
     }
 
     #[test]
-    fn ne_scalar_different_dimensions_is_true() {
-        // 0.005 LENGTH != 0.005 MASS should be true
+    fn ne_scalar_different_dimensions_is_undef() {
+        // 0.005 LENGTH != 0.005 MASS is Undef (incomparable dimensions), like `<`
         let left = lit(
             Value::Scalar {
                 si_value: 0.005,
@@ -6168,17 +6353,15 @@ mod tests {
         );
         let expr = CompiledExpr::binop(BinOp::Ne, left, right, Type::Bool);
         let values = ValueMap::new();
-        match eval_expr(&expr, &EvalContext::simple(&values)) {
-            Value::Bool(true) => {}
-            other => panic!("expected Bool(true), got {:?}", other),
-        }
+        assert!(eval_expr(&expr, &EvalContext::simple(&values)).is_undef());
     }
 
     #[test]
-    fn eq_scalar_same_value_different_dimension_is_false() {
-        // Scalar{5.0, LENGTH} == Scalar{5.0, MASS} should be false
+    fn eq_scalar_same_value_different_dimension_is_undef() {
+        // Scalar{5.0, LENGTH} == Scalar{5.0, MASS} is Undef.
         // Regression guard for task 38: different dimensions must never compare equal,
         // even when the numeric si_value is identical (5mm == 5kg was silently true).
+        // That is now enforced as Undef, never Bool(true).
         let left = lit(
             Value::Scalar {
                 si_value: 5.0,
@@ -6197,10 +6380,43 @@ mod tests {
         );
         let expr = CompiledExpr::binop(BinOp::Eq, left, right, Type::Bool);
         let values = ValueMap::new();
-        match eval_expr(&expr, &EvalContext::simple(&values)) {
-            Value::Bool(false) => {}
-            other => panic!("expected Bool(false), got {:?}", other),
+        assert!(eval_expr(&expr, &EvalContext::simple(&values)).is_undef());
+    }
+
+    #[test]
+    fn eq_ne_and_cmp_agree_on_dimension_incomparable_operands() {
+        let mass = Value::Scalar {
+            si_value: 1.0,
+            dimension: DimensionVector::MASS,
+        };
+        for (left, right) in [
+            (mm_val(3.0), Value::Real(3.0)),
+            (Value::Real(3.0), mm_val(3.0)),
+            (mm_val(3.0), Value::Int(3)),
+            (mm_val(3.0), Value::Bool(true)),
+            (mm_val(3.0), Value::String("3mm".to_string())),
+            (mm_val(3.0), Value::enum_unit("Fit", "Loose")),
+            (mm_val(1.0), mass),
+        ] {
+            assert_eq!(
+                eval_eq(&left, &right),
+                Value::Undef,
+                "{left:?} == {right:?}"
+            );
+            assert_eq!(
+                eval_ne(&left, &right),
+                Value::Undef,
+                "{left:?} != {right:?}"
+            );
+            assert_eq!(
+                eval_cmp(&left, &right, |a, b| a < b),
+                Value::Undef,
+                "{left:?} < {right:?}"
+            );
         }
+
+        assert_eq!(eval_eq(&mm_val(3.0), &mm_val(3.0)), Value::Bool(true));
+        assert_eq!(eval_ne(&mm_val(3.0), &mm_val(4.0)), Value::Bool(true));
     }
 
     // ── Enum eval tests ──────────────────────────────────
@@ -6568,6 +6784,7 @@ mod tests {
             lets.into_iter()
                 .map(|(n, e)| (n.to_string(), e))
                 .collect(),
+            Vec::new(),
             None, // test fixture: no user source span
             Type::StructureRef(name.to_string()),
         )
@@ -6712,6 +6929,7 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            Vec::new(),
             span,
             Type::StructureRef(name.to_string()),
         )
@@ -6754,7 +6972,45 @@ mod tests {
     //
     // `eval_expr` on a `StructureInstanceCtor` carrying `lets` must eagerly
     // materialize derived members into `fields`.  RED until step-6 implements
-    // `materialize_template_lets` (currently a stub that does nothing).
+    // let materialization.
+
+    /// task 5494: a non-literal default that references a SIBLING param is
+    /// evaluated in the instance's own member scope, not the caller's — the
+    /// outer value map here is empty, so an outer-scope lookup would be Undef.
+    #[test]
+    fn ctor_default_referencing_a_sibling_param_sees_the_instance() {
+        let y_default = CompiledExpr::binop(
+            BinOp::Add,
+            vref("P", "x", Type::dimensionless_scalar()),
+            lit(Value::Real(1.0), Type::dimensionless_scalar()),
+            Type::dimensionless_scalar(),
+        );
+        let double_y = CompiledExpr::binop(
+            BinOp::Add,
+            vref("P", "y", Type::dimensionless_scalar()),
+            vref("P", "y", Type::dimensionless_scalar()),
+            Type::dimensionless_scalar(),
+        );
+        let expr = sct_with_lets(
+            "P",
+            1,
+            vec![("x", lit(Value::Real(2.0), Type::dimensionless_scalar()))],
+            vec![("y", y_default)],
+            vec![("double_y", double_y)],
+        );
+        let values = ValueMap::new();
+        match eval_expr(&expr, &EvalContext::simple(&values)) {
+            Value::StructureInstance(data) => {
+                assert_eq!(data.fields.get(&"y".to_string()), Some(&Value::Real(3.0)));
+                assert_eq!(
+                    data.fields.get(&"double_y".to_string()),
+                    Some(&Value::Real(6.0)),
+                    "a let reads the default the member scope was extended with"
+                );
+            }
+            other => panic!("expected StructureInstance, got {:?}", other),
+        }
+    }
 
     /// (a) single `let sum = a + b` over two Real params; (e) fields.len()
     /// counts params + materialized lets.
@@ -7262,7 +7518,8 @@ mod tests {
         // per-`eval_expr`-frame stack budget that the 15 doc comments in this file
         // quoting a "MiB test-thread stack" cite as the reason for their
         // `#[inline(never)]` / hoisted-locals discipline (`eval_variant_bind_arm`,
-        // `eval_structure_instance_ctor`, `eval_fn_field`, `try_compute_dispatch`, …).
+        // `eval_structure_instance_ctor`, `eval_fn_field`,
+        // `try_compute_dispatch_reporting_fallback`, …).
         // It can only serve as that pin while the stack it runs on is small enough that
         // a frame-size regression actually overflows it — so the size is an explicit,
         // MEASURED ratchet, and raising it to buy headroom silently retires every one of
@@ -7272,6 +7529,9 @@ mod tests {
         // needs strictly less), by bisecting this constant:
         //   * before task #4880:  overflows at 1792 KiB, passes at 2048 KiB
         //   * after  task #4880:  overflows at 2048 KiB, passes at 2304 KiB
+        //   * after  task #10641: overflows at 2048 KiB, passes at 2304 KiB (in 64 KiB
+        //     steps: overflows at 2176 KiB, passes at 2240 KiB; the tree before it,
+        //     on the same toolchain, overflows at 2240 KiB and passes at 2304 KiB)
         // i.e. adding `EvalContext::compute_dispatch` cost ~256 KiB across the chain
         // (< 1 KiB per level) and pushed the requirement just past the 2 MiB that Rust's
         // test harness gives a SPAWNED test thread — which is why this wrapper exists at
@@ -8040,7 +8300,7 @@ mod tests {
     // Pin the runtime fallthrough that turns a `field_name(p)` call inside
     // a composed lambda body into a dispatch to the captured
     // `__field.<field_name>` cell. The `_ =>` arm of the FunctionCall match
-    // (eval_expr) checks ctx.values for a `Value::Field` keyed by the
+    // (eval_expr) reads the current scope for a `Value::Field` keyed by the
     // resolved `__field.<name>` cell ID; if present, it dispatches via
     // `apply_lambda_with_point_unpacking`. Otherwise it falls through to
     // `reify_stdlib::eval_builtin` (preserving the prior behavior for
@@ -9195,8 +9455,8 @@ mod tests {
         // comparable with a bare Real.
         assert_eq!(
             eval_eq(&mm_val(3.0), &Value::Real(3.0)),
-            Value::Bool(false),
-            "Length == Real must be false"
+            Value::Undef,
+            "Length == Real must be Undef, like Length < Real"
         );
         assert_eq!(
             eval_cmp(&mm_val(3.0), &Value::Real(3.0), |a, b| a < b),
@@ -9453,9 +9713,9 @@ mod tests {
     // RED until step-8 wires emit_snapshot_diagnostics immediately after
     // emit_dfm_diagnostics in the FunctionCall post-process.
 
-    /// Build an axis_x unit vector (1,0,0) for test snapshots.
+    /// Build the +X joint axis direction for test snapshots.
     fn snap_axis_x() -> Value {
-        Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)])
+        reify_test_support::direction_val(1.0, 0.0, 0.0)
     }
 
     /// Build a two-body snapshot where body 0 has `solid0` placed at world
@@ -9925,12 +10185,15 @@ mod tests {
     }
 
     /// A `ComputeDispatch` that resolves exactly one target (`"test::stress"`) to a
-    /// fixed non-`Undef` `Scalar`, and defers (returns `None`) for everything else.
+    /// fixed non-`Undef` `Scalar`, and is `Unregistered` for everything else.
     struct StubDispatch;
 
     impl reify_ir::ComputeDispatch for StubDispatch {
-        fn dispatch(&self, target: &str, _args: &[Value]) -> Option<Value> {
-            (target == "test::stress").then(|| Value::Scalar {
+        fn dispatch(&self, target: &str, _args: &[Value]) -> reify_ir::ComputeDispatchOutcome {
+            if target != "test::stress" {
+                return reify_ir::ComputeDispatchOutcome::Unregistered;
+            }
+            reify_ir::ComputeDispatchOutcome::Resolved(Value::Scalar {
                 si_value: 42.0,
                 dimension: DimensionVector::DIMENSIONLESS,
             })
@@ -9977,6 +10240,64 @@ mod tests {
             },
             "dispatch hook attached and resolves the target -> hook result wins over body-eval; got {:?}",
             result,
+        );
+    }
+
+    /// Fails `"test::stress"` (`Unregistered` for everything else) and records every
+    /// fallback reported back to it.
+    #[derive(Default)]
+    struct FailingStubDispatch {
+        reported: std::sync::Mutex<Vec<(String, Value)>>,
+    }
+
+    impl reify_ir::ComputeDispatch for FailingStubDispatch {
+        fn dispatch(&self, target: &str, _args: &[Value]) -> reify_ir::ComputeDispatchOutcome {
+            if target != "test::stress" {
+                return reify_ir::ComputeDispatchOutcome::Unregistered;
+            }
+            reify_ir::ComputeDispatchOutcome::Failed(reify_ir::ComputeDispatchFailure {
+                kind: reify_ir::ComputeFailureKind::Failed,
+                diagnostics: vec![Diagnostic::error("stiffness matrix is singular")],
+            })
+        }
+
+        fn fell_back_after_failure(
+            &self,
+            target: &str,
+            _failure: reify_ir::ComputeDispatchFailure,
+            fallback: &Value,
+        ) {
+            self.reported
+                .lock()
+                .unwrap()
+                .push((target.to_owned(), fallback.clone()));
+        }
+    }
+
+    /// A `Failed` dispatch falls back to body-eval exactly as `Unregistered` does, and
+    /// the body's value is reported back to the dispatcher that failed.
+    #[test]
+    fn a_failed_dispatch_falls_back_to_the_body_and_reports_its_value() {
+        let mut stress_fn = make_optimized_stub_fn();
+        stress_fn.body.result_expr = lit(Value::Real(7.0), Type::dimensionless_scalar());
+        stress_fn.content_hash = ContentHash::of(b"stress_optimized_defined_body");
+        let call_expr = make_stress_call_expr(b"call_stress_failing_hook");
+        let values = ValueMap::new();
+        let functions = [stress_fn];
+        let dispatch = FailingStubDispatch::default();
+        let ctx = EvalContext::new(&values, &functions).with_compute_dispatch(&dispatch);
+
+        let result = eval_expr(&call_expr, &ctx);
+
+        assert_eq!(
+            result,
+            Value::Real(7.0),
+            "the body's value stands in for the failed call"
+        );
+        assert_eq!(
+            *dispatch.reported.lock().unwrap(),
+            vec![("test::stress".to_string(), Value::Real(7.0))],
+            "the fallback is reported once, against the failed target"
         );
     }
 

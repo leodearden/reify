@@ -802,7 +802,7 @@ mod tests {
             is_aux: false,
             // Hand-built member-path fixtures are always product geometry; the
             // `__geoq_<N>` query-only flag is minted only by the inline
-            // geometry-query hoist in entity.rs (task 5345).
+            // geometry-query hoist in geometry_query_hoist.rs (task 5345).
             is_query_only: false,
             list_binding: None,
             operations: Vec::new(),

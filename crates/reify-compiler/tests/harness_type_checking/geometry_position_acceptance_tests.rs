@@ -425,7 +425,7 @@ fn instance_member_endpoint_fails_loudly_at_build_until_realized() {
 #[test]
 fn dogfood_pattern_of_a_sub_is_rejected_at_check_naming_its_type() {
     let module = compile_source(&consumer_source(
-        "linear_pattern(p, 1, 0, 0, 4, 20mm)",
+        "linear_pattern(p, dir(1, 0, 0), 4, 20mm)",
         "sub p = Plate()",
     ));
     let d = single_error_with_code(&module, DiagnosticCode::GeometryOperandNotGeometry);
@@ -446,7 +446,7 @@ fn dogfood_pattern_of_a_sub_is_rejected_at_check_naming_its_type() {
 #[test]
 fn dogfood_pattern_of_a_bare_sub_member_lowers_to_the_sub_ref() {
     let bare = compile_source(&consumer_source(
-        "linear_pattern(p.body, 1, 0, 0, 4, 20mm)",
+        "linear_pattern(p.body, dir(1, 0, 0), 4, 20mm)",
         "sub p = Plate()",
     ));
     assert_no_errors(&bare);
@@ -455,7 +455,7 @@ fn dogfood_pattern_of_a_bare_sub_member_lowers_to_the_sub_ref() {
         &GeomRef::Sub("p.body".to_string())
     );
     let prefixed = compile_source(&consumer_source(
-        "linear_pattern(self.p.body, 1, 0, 0, 4, 20mm)",
+        "linear_pattern(self.p.body, dir(1, 0, 0), 4, 20mm)",
         "sub p = Plate()",
     ));
     assert_no_errors(&prefixed);

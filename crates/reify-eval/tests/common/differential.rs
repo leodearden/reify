@@ -103,7 +103,7 @@ use reify_test_support::{MockGeometryKernel, compile_source, compile_source_with
 /// unneeded registration only widens blast radius. Add it only if a corpus build
 /// actually surfaces that target's trampoline-missing diagnostic.
 fn fresh_engine(scheduler: BuildScheduler, kernel: Box<dyn GeometryKernel>) -> Engine {
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), Some(kernel));
     reify_eval::compute_targets::register_compute_fns(&mut engine);
     engine.set_build_scheduler(scheduler);
     engine
@@ -815,10 +815,9 @@ pub const SEED_CORPUS: &[CorpusCase] = &[
 // programs, not a hand-rolled paraphrase). Discharges the "+ tests/golden corpus"
 // clause of §8-ζ.
 //
-// `include_str!` resolves relative to THIS file, but the `#[path]`-include leaves
-// that ambiguous; `concat!(env!("CARGO_MANIFEST_DIR"), …)` pins the path to the
-// crate manifest dir (`crates/reify-eval`) unambiguously regardless of where the
-// module is textually included.
+// `include_str!` resolves relative to the file that holds the macro (this one,
+// `tests/common/`), even when the module is `#[path]`-included, and a wrong
+// path fails to compile.
 //
 // Every entry starts with an EMPTY allow-list: these are user-facing programs the
 // unified driver MUST reproduce byte-for-byte. A divergence that shows up here is
@@ -826,84 +825,55 @@ pub const SEED_CORPUS: &[CorpusCase] = &[
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `examples/structure-instance.ri` — SIR-α: flat + nested structure-instance
-/// construction (Steel/PointLoad/Beam/NestedAssembly). Pure value evaluation, no
-/// geometry. (golden: `tests/golden/structure_instance.txt`.)
-const SRC_STRUCTURE_INSTANCE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/structure-instance.ri"
-));
+/// construction (Steel/PointLoad/Beam/NestedAssembly), with symbolic selectors
+/// over geometry lets at template scope and inside let-constructed instances.
+/// (golden: `tests/golden/structure_instance.txt`.)
+const SRC_STRUCTURE_INSTANCE: &str = include_str!("../../../../examples/structure-instance.ri");
 
 /// `examples/tensegrity_t_prism.ri` — T0a/T1b: a `Tensegrity` instance, an
 /// `@optimized` `form_find_free` ComputeNode, and `tensegrity_wires`. Exercises
 /// list values + the optimized-trampoline path. (golden:
 /// `tests/golden/tensegrity_t_prism.txt`.)
-const SRC_TENSEGRITY_T_PRISM: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/tensegrity_t_prism.ri"
-));
+const SRC_TENSEGRITY_T_PRISM: &str = include_str!("../../../../examples/tensegrity_t_prism.ri");
 
 /// `examples/tensegrity_membrane_patch.ri` — M0: a `Tensegrity` with a
 /// `surfaces` field, a `Membrane`, and `tensegrity_surfaces`. (golden:
 /// `tests/golden/tensegrity_membrane_patch.txt`.)
-const SRC_TENSEGRITY_MEMBRANE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/tensegrity_membrane_patch.ri"
-));
+const SRC_TENSEGRITY_MEMBRANE: &str = include_str!("../../../../examples/tensegrity_membrane_patch.ri");
 
 /// `examples/materials_starter_library.ri` — SIR-β-mat: the three wave-2
 /// materials + member-access field reads. (golden:
 /// `tests/golden/materials_starter_library.txt`.)
-const SRC_MATERIALS_LIBRARY: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/materials_starter_library.ri"
-));
+const SRC_MATERIALS_LIBRARY: &str = include_str!("../../../../examples/materials_starter_library.ri");
 
 /// `examples/spec-shape-physical.ri` — GHR-ζ: a `Bracket : Physical` with a
 /// concrete `box(10mm,20mm,30mm)` geometry + a `Material`, whose `mass`/`centroid`
 /// derive from geometry queries. (golden: `tests/golden/spec_shape_physical.txt`.)
-const SRC_SPEC_SHAPE_PHYSICAL: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/spec-shape-physical.ri"
-));
+const SRC_SPEC_SHAPE_PHYSICAL: &str = include_str!("../../../../examples/spec-shape-physical.ri");
 
 /// `examples/pattern_composition.ri` — geometry breadth: `linear_pattern_2d`
 /// (degenerate/grid/composed), `arbitrary_pattern`, and a `union_all` boolean
 /// fold across multiple `box` primitives (multiple realizations per structure).
-const SRC_PATTERN_COMPOSITION: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/pattern_composition.ri"
-));
+const SRC_PATTERN_COMPOSITION: &str = include_str!("../../../../examples/pattern_composition.ri");
 
 /// `examples/m9_constraint_def.ri` — constraint breadth: `constraint def`s
 /// (single/multi-predicate, `pub`), structures consuming them, named args out of
 /// declaration order, and `where`-guarded active/inactive constraints.
-const SRC_M9_CONSTRAINT_DEF: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/m9_constraint_def.ri"
-));
+const SRC_M9_CONSTRAINT_DEF: &str = include_str!("../../../../examples/m9_constraint_def.ri");
 
 /// `examples/m5_guarded_enum.ri` — control-flow breadth: an `enum`, a
 /// `where`-guarded param group (`where shape == Shape.Round { … } else { … }`),
 /// and a `match` expression.
-const SRC_M5_GUARDED_ENUM: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/m5_guarded_enum.ri"
-));
+const SRC_M5_GUARDED_ENUM: &str = include_str!("../../../../examples/m5_guarded_enum.ri");
 
 /// `examples/m6_data_carrying_enum.ri` — data-carrying-enum breadth: named-field
 /// variant construction + payload-binding `match` arms (ζ integration gate, #3946).
-const SRC_M6_DATA_CARRYING_ENUM: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/m6_data_carrying_enum.ri"
-));
+const SRC_M6_DATA_CARRYING_ENUM: &str = include_str!("../../../../examples/m6_data_carrying_enum.ri");
 
 /// `examples/cost_aggregation.ri` — aggregation breadth: `Costed : Buy` line
 /// items and a dimension-preserving `[…].sum : Scalar<Money>` total over a
 /// two-`sub` BOM assembly.
-const SRC_COST_AGGREGATION: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/cost_aggregation.ri"
-));
+const SRC_COST_AGGREGATION: &str = include_str!("../../../../examples/cost_aggregation.ri");
 
 /// A FRESH [`MockGeometryKernel`] seeded so `examples/spec-shape-physical.ri`'s
 /// geometry QUERIES resolve identically under BOTH schedulers. `Bracket.geometry =
@@ -1085,7 +1055,7 @@ structure SmallPart {
 ///
 /// SHAPE NOTE — `param part : Solid` (NOT `let part = box(…)`): the
 /// constraint→realization edge δ's guard walks is `geometry_cell`, populated by
-/// `EvaluationGraph::from_templates` ONLY for a value cell whose `cell_type ==
+/// `EvaluationGraph::from_env` ONLY for a value cell whose `cell_type ==
 /// Type::Geometry` (a `Solid` cell IS `Type::Geometry`) whose member name matches
 /// the realization's name. A `let part = box(…)` inferred-type binding leaves
 /// `geometry_cell == None`, so `collect_constraint_realization_reads` finds no
@@ -1301,31 +1271,39 @@ pub const SELECTIVE_DEMAND_EXCL_PARAM_EDITED_SRC: &str = r#"pub structure Select
 ///   `Pending`) and un-hiding it makes `holes` demanded AND `Pending` — exactly
 ///   Part B's candidate shape in `refresh_and_gate_demanded_realizations`.
 ///
-/// WHAT ITS SOLE CONSUMER ACTUALLY PINS TODAY (review esc-5385-7). The only test
-/// using this fixture, `edit_param_rebuild_keeps_geometry_list_resolved_and_refreshed`,
-/// is a FULL-SCOPE build → `edit_param` → rebuild test: it never calls
-/// `set_demand_selective`, so the demand-cone transitions described above are set
-/// up by this source but not taken by that test. It asserts that an edited param
-/// re-realizes all three elements as live handles with a changed
-/// `upstream_values_hash` — i.e. the rebuild path, not the demand path.
-///
-/// The selective-demand transitions this fixture was shaped for are #6460's to
-/// drive, and they are RED today: under `set_demand_selective` a second, no-op
-/// `tessellate_snapshot` returns `List([Undef, Undef, Undef])` where full scope
-/// returns live handles both times. That is a realization-NAME (`holes#k`) versus
-/// cell-MEMBER (`holes`) correspondence gap, not a write-back-guard problem — the
-/// monotone write-back guard once hypothesized here was MEASURED INERT for a
-/// geometry-list cell (such a cell never holds a resolved value in
-/// `snapshot.values` in any path) and was removed. The fixture and its
-/// `assert_live_handle_list` / `geometry_list_upstream_hashes` helpers are left in
-/// this harness deliberately, so #6460 can add its selective-demand tests without
-/// re-authoring them.
+/// ITS CONSUMERS, all in `harness_cache/selective_demand_redemand_staleness.rs`:
+/// - `edit_param_rebuild_keeps_geometry_list_resolved_and_refreshed` is a
+///   FULL-SCOPE build → `edit_param` → rebuild test (review esc-5385-7): it never
+///   calls `set_demand_selective`, so it pins the rebuild path, not the demand
+///   path.
+/// - `set_demand_selective_on_a_strict_subset_of_a_geometry_lists_elements_still_resolves_the_whole_list`
+///   drives a FIRST tessellate under a selective cone.
+/// - The three reuse-pass tests (task #6460) drive the demand-cone transitions
+///   described above: a repeat no-op tessellate, a hide → un-hide of `merged`,
+///   and the no-op pass after an edit. Each pins that a pass which re-executes
+///   nothing serves `holes` backed exactly as the scalar let `a` is, with the
+///   identity of the pass that built it — never `List([Undef; 3])`.
 pub const SELECTIVE_DEMAND_GEOM_LIST_SRC: &str = r#"pub structure SelectiveGeomList {
     param r : Length = 5mm
     param h : Length = 20mm
     let a = box(10mm, 10mm, 10mm)
     let holes = generate(3, |i| cylinder(r, h))
     let merged = union_all(holes)
+}"#;
+
+/// Geometry-LIST let whose elements read DIFFERENT params (task #6460).
+///
+/// `parts#0 = cylinder(r, h)` and `parts#1 = box(w, w, w)`, so editing `w`
+/// changes only `parts#1`'s inputs. Under selective demand the next
+/// `tessellate_snapshot` then re-executes `parts#1` and hash-exempts `parts#0`:
+/// a PARTLY re-executed list, which [`SELECTIVE_DEMAND_GEOM_LIST_SRC`]'s
+/// `generate(3, |i| cylinder(r, h))` cannot produce because every element reads
+/// the same params.
+pub const SELECTIVE_DEMAND_HETEROGENEOUS_GEOM_LIST_SRC: &str = r#"pub structure SelectiveHeteroGeomList {
+    param r : Length = 5mm
+    param h : Length = 20mm
+    param w : Length = 10mm
+    let parts = [cylinder(r, h), box(w, w, w)]
 }"#;
 
 /// A FRESH [`MockGeometryKernel`] seeded with valid bbox replies for the first
@@ -1462,7 +1440,7 @@ pub const WARM_AUTO_CONST_LET_SRC: &str = r#"structure WarmAutoConstLet {
 /// eval_cached back-prop tests which need a solver to exercise the
 /// `SolveResult::Solved` arm but do NOT need geometry (kernel is `None`).
 pub fn fresh_engine_with_solver(scheduler: BuildScheduler) -> Engine {
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None)
+    let mut engine = Engine::new(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(SimpleConstraintChecker), None)
         .with_solver(Box::new(DimensionalSolver));
     engine.set_build_scheduler(scheduler);
     engine

@@ -1,0 +1,13 @@
+tests = "a trait that refines another overrides its default, directly or through a trait between them."
+rule = "spec 8 (trait refinement can override defaults); spec 8.8 and PRD 5.2 (one member for a cell several traits declare alike)."
+provenance = "task 10880, review of the cross-trait merge."
+needs = ["instance"]
+answer_basis = "traced. Child's default 2.0 overrides Base's 1.0 in S, Leaf's 3.0 overrides Base's in L through Mid; both are unused, so roots."
+
+[[expect]]
+path = "S.x"
+value = "2"
+
+[[expect]]
+path = "L.x"
+value = "3"

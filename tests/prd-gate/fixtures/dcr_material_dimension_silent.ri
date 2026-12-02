@@ -1,5 +1,8 @@
 module dcr_material_dimension_silent
 
+import std.materials.mechanical
+import std.units
+
 // D3 decompose-phase RED before-image for PRD `docs/prds/v0_6/dimension-checked-readers.md`
 // leaf β (boundary row B4).
 //
@@ -31,12 +34,12 @@ module dcr_material_dimension_silent
 //   compile, so prb_cantilever_beam and material_field_si never run and no
 //   spring_rate is produced. Machine pin: the gate-resident
 //   `ctor_conformance_corpus_residual_entries_are_all_live` (reify-compiler,
-//   harness_compilation_surface/ctor_conformance_corpus_survey.rs).
+//   harness_ctor_conformance_survey/disposition.rs).
 //   The positive twin `dcr_material_dimension_correct.ri` re-measured EXIT 0,
 //   spring_rate 1.3802083333333335, unchanged.
 //   How β (#6941) reads B4 instead: docs/notes/ctor-conformance-flip-leaf-signals.md.
 
 structure def DcrMaterialDimensionSilent {
     let m = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 200mm)
-    let j = prb_cantilever_beam(20mm, 5mm, 0.5mm, m, point3(0mm, 0mm, 0mm), vec3(0.0, 1.0, 0.0))
+    let j = prb_cantilever_beam(20mm, 5mm, 0.5mm, m, point3(0mm, 0mm, 0mm), dir(0.0, 1.0, 0.0))
 }

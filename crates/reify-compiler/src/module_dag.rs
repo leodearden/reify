@@ -6,13 +6,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 
-use reify_core::{Diagnostic, DiagnosticLabel, ModulePathParseError, SourceSpan};
-use reify_ir::ConstraintChecker;
+use reify_core::{Diagnostic, DiagnosticCode, ModulePath, ModulePathParseError};
 
 use crate::CompiledModule;
-use crate::cfg::{CfgSet, cfg_satisfied};
+use crate::cfg::{CfgSet, import_cfg_satisfied};
+use crate::compile_builder::pre_pass::{ExpectedPathOrigin, attach_module_path_diag};
+use crate::re_exports::ReExports;
 
 /// Resolves import dot-paths to filesystem paths.
 ///
@@ -93,23 +94,99 @@ enum StdlibMode {
     Embedded,
 }
 
+/// Where the units a [`ModuleDag`] compiles get their `std.*` modules from.
+///
+/// In both regimes every cfg-satisfied import is followed and a unit sees
+/// builtins plus its import tier, nothing else (stdlib-namespace NS-V1). Each
+/// variant decides together where a `std.*` path resolves, how a unit is
+/// parsed, and whether its NS-V2 fix-its are attached.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum StdlibVisibility {
+    /// `std.*` resolves filesystem first with an embedded fallback,
+    /// [`StdlibMode`] all-or-nothing, and units parse bare. An embedded
+    /// module is copied into [`ModuleDag::modules`], which its callers read.
+    /// Used by `compile_project*` until stdlib-namespace η #5500 deletes the
+    /// filesystem route.
+    Imported,
+    /// `std.*` resolves from the embedded stdlib only, never the resolver's
+    /// `stdlib_root`, and an embedded module is borrowed, never copied;
+    /// units parse with the stdlib enum names seeded, and each file-backed
+    /// unit carries its NS-V2 fix-its. Used by
+    /// [`crate::program::compile_program`].
+    EmbeddedStd,
+}
+
+impl StdlibVisibility {
+    fn parse(self, source: &str, module_path: reify_core::ModulePath) -> reify_ast::ParsedModule {
+        match self {
+            Self::Imported => reify_syntax::parse(source, module_path),
+            Self::EmbeddedStd => crate::parse_with_stdlib(source, module_path),
+        }
+    }
+
+    /// Compile one unit against its import tier. Import units always use the
+    /// compile-time stub checker; only a program's entry receives a real one.
+    fn compile_unit(
+        self,
+        parsed: &reify_ast::ParsedModule,
+        imports: &[&CompiledModule],
+        cfg: &CfgSet,
+    ) -> CompiledModule {
+        let mut compiled = crate::compile_with_prelude_refs(parsed, imports);
+        if self == Self::EmbeddedStd {
+            let fixits = crate::import_headers::std_import_fixits(parsed, &compiled, imports, cfg);
+            compiled.diagnostics.extend(fixits);
+        }
+        compiled
+    }
+}
+
+/// The source text a user module was compiled from, keyed by its dotted
+/// module path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleSource {
+    /// Dotted module path (`a.b`), the same key `ModuleDag::modules` uses.
+    pub module_key: String,
+    /// The file the source was read from (or, for a program entry, the path
+    /// the caller named it by).
+    pub path: PathBuf,
+    /// The exact text that was compiled.
+    pub source: String,
+}
+
 /// The module dependency DAG.
 ///
 /// Tracks compiled modules, detects cycles, and provides topological ordering.
 pub struct ModuleDag {
-    /// Compiled modules keyed by canonical path.
+    /// Compiled modules keyed by canonical path: every module compiled from
+    /// a file, and every embedded stdlib module a DAG built by
+    /// [`ModuleDag::new`] or [`ModuleDag::with_cfg`] followed.
     pub modules: HashMap<String, CompiledModule>,
+    /// The embedded stdlib modules a [`StdlibVisibility::EmbeddedStd`] DAG
+    /// has followed, borrowed, keyed like `modules`.
+    embedded_std: HashMap<String, &'static CompiledModule>,
     /// Post-order traversal (leaves first) — topological sort.
     pub topo_order: Vec<String>,
-    /// Modules currently being compiled (for cycle detection).
-    /// IndexSet preserves insertion order (= DFS traversal order), enabling
-    /// the cycle error to show the actual import chain.
-    in_progress: IndexSet<String>,
+    /// Modules currently being compiled, each with the file it is compiled
+    /// from. Insertion order is DFS traversal order, so the cycle error shows
+    /// the actual import chain, and the last entry is the module whose import
+    /// is being followed.
+    in_progress: IndexMap<String, PathBuf>,
     /// Source committed on the first `std.*` resolution (all-or-nothing invariant).
     stdlib_mode: Option<StdlibMode>,
     /// Active compile-time configuration for evaluating `#cfg(...)` predicates.
     /// `CfgSet::default()` means no cfg constraints — all imports are followed.
     cfg: CfgSet,
+    /// Source of every module compiled from a file, keyed like `modules`.
+    /// Embedded-stdlib modules have no entry.
+    sources: HashMap<String, ModuleSource>,
+    /// How the stdlib becomes visible to the units this DAG compiles.
+    stdlib: StdlibVisibility,
+    /// Each module's re-export edges (resolution-unification D-7), keyed like
+    /// `modules`. For a file-compiled module, the `pub import` targets its
+    /// walk followed (a cfg-gated-out import is never an edge); for an
+    /// embedded stdlib module, every `pub import` it was built with.
+    re_exports: ReExports,
 }
 
 /// Build an "invalid module path" [`Diagnostic`] vec.
@@ -229,20 +306,6 @@ fn partial_overlay_diag(
     }
 }
 
-/// Attach a module-path declaration diagnostic (§7.1/§7.2) to `compiled` if warranted.
-///
-/// Encapsulates the `check_module_path_decl` call and diagnostic push shared by the
-/// user-module entry points in this file. Call sites that can receive stdlib modules
-/// (i.e. `compile_module`) must guard with `!is_std_path` before calling this.
-fn attach_module_path_diag(compiled: &mut CompiledModule, parsed: &reify_ast::ParsedModule) {
-    if let Some(diag) = crate::compile_builder::pre_pass::check_module_path_decl(
-        parsed.declared_module_path.as_ref(),
-        &parsed.path,
-    ) {
-        compiled.diagnostics.push(diag);
-    }
-}
-
 impl Default for ModuleDag {
     fn default() -> Self {
         Self::new()
@@ -253,11 +316,41 @@ impl ModuleDag {
     pub fn new() -> Self {
         Self {
             modules: HashMap::new(),
+            embedded_std: HashMap::new(),
             topo_order: Vec::new(),
-            in_progress: IndexSet::new(),
+            in_progress: IndexMap::new(),
             stdlib_mode: None,
             cfg: CfgSet::default(),
+            sources: HashMap::new(),
+            stdlib: StdlibVisibility::Imported,
+            re_exports: ReExports::default(),
         }
+    }
+
+    /// The source a successfully compiled, file-backed module was compiled
+    /// from. `None` for embedded-stdlib modules and for unknown keys.
+    pub fn source(&self, module_key: &str) -> Option<&ModuleSource> {
+        self.sources.get(module_key)
+    }
+
+    /// The module `module_key` this DAG holds, compiled from a file or
+    /// embedded.
+    pub(crate) fn module(&self, module_key: &str) -> Option<&CompiledModule> {
+        self.modules
+            .get(module_key)
+            .or_else(|| self.embedded_std.get(module_key).copied())
+    }
+
+    /// Remove the module `module_key` from this DAG, copying it out if it is
+    /// a borrowed embedded one.
+    pub(crate) fn remove_module(&mut self, module_key: &str) -> Option<CompiledModule> {
+        self.modules
+            .remove(module_key)
+            .or_else(|| self.embedded_std.remove(module_key).cloned())
+    }
+
+    fn holds(&self, module_key: &str) -> bool {
+        self.modules.contains_key(module_key) || self.embedded_std.contains_key(module_key)
     }
 
     /// Construct a `ModuleDag` with an active `CfgSet` for `#cfg(...)` gating.
@@ -269,12 +362,110 @@ impl ModuleDag {
         Self { cfg, ..Self::new() }
     }
 
+    /// Construct a `ModuleDag` under `cfg` that resolves every `std.*` import
+    /// from the embedded stdlib only (see [`StdlibVisibility::EmbeddedStd`]).
+    pub(crate) fn with_embedded_std(cfg: CfgSet) -> Self {
+        Self {
+            cfg,
+            stdlib: StdlibVisibility::EmbeddedStd,
+            ..Self::new()
+        }
+    }
+
+    /// `true` iff this DAG follows `import`: its `#cfg(...)` predicates hold.
+    /// The one import gate, shared by the in-walk loop and by a program
+    /// entry's direct imports.
+    pub(crate) fn follows_import(&self, import: &reify_ast::ImportDecl) -> bool {
+        import_cfg_satisfied(import, &self.cfg)
+    }
+
+    /// Follow the stdlib import `module_path` without the filesystem: a bare
+    /// `std` is refused with a coded [`DiagnosticCode::BareStdImport`] Error,
+    /// and a `std.*` path is inserted from the embedded stdlib, or refused
+    /// with a coded [`DiagnosticCode::UnknownStdModule`] Error when it has no
+    /// such module. Needs no resolver, so a compile with no file can call it.
+    pub(crate) fn follow_std(&mut self, module_path: &str) -> Result<(), Vec<Diagnostic>> {
+        if module_path == "std" {
+            return Err(vec![bare_std_import_diag(self.in_progress.last())]);
+        }
+        if self.insert_embedded_std(module_path)? {
+            Ok(())
+        } else {
+            Err(vec![unknown_std_module_diag(module_path)])
+        }
+    }
+
+    /// Insert the embedded stdlib module `module_path`, with every module
+    /// before it in the stdlib's topological order (its import closure among
+    /// them) and their re-export edges, unless already present. `false` when
+    /// the embedded stdlib has no such module.
+    fn insert_embedded_std(&mut self, module_path: &str) -> Result<bool, Vec<Diagnostic>> {
+        let target =
+            ModulePath::from_dotted(module_path).map_err(|e| diag_invalid_path(module_path, e))?;
+        let stdlib = crate::stdlib_loader::load_stdlib();
+        let Some(idx) = stdlib.iter().position(|m| m.path == target) else {
+            return Ok(false);
+        };
+        // Insert-prefix invariant: if stdlib[k] is held, then stdlib[0..=k]
+        // are all held (any earlier call that reached index k inserted the
+        // full prefix 0..=k). So scan down from idx for the largest held
+        // index j and insert stdlib[j+1..=idx].
+        //
+        // Each inserted module records its re-export edges as it was built:
+        // every `pub import`, with no `#cfg` filter, because the stdlib build
+        // compiles a module against all its declared imports. Topological
+        // order means every edge target is inserted before the module that
+        // re-exports it.
+        let start = (0..=idx)
+            .rev()
+            .find(|&j| self.holds(&stdlib[j].path.to_dotted()))
+            .map(|j| j + 1)
+            .unwrap_or(0);
+        for embedded in &stdlib[start..=idx] {
+            let dotted = embedded.path.to_dotted();
+            self.re_exports.record_compiled(embedded);
+            self.topo_order.push(dotted.clone());
+            match self.stdlib {
+                StdlibVisibility::Imported => {
+                    self.modules.insert(dotted, embedded.clone());
+                }
+                StdlibVisibility::EmbeddedStd => {
+                    self.embedded_std.insert(dotted, embedded);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The import tier of a unit whose followed direct imports are `direct`,
+    /// in precedence order (resolution-unification D-6, D-7): each direct
+    /// import, followed depth-first by every module it re-exports along
+    /// followed `pub import` edges, each module once, at its first position.
+    /// A direct import that failed to compile is still listed, with no
+    /// edges, unless its path is not a module path, which names no module.
+    pub(crate) fn visible_imports(&self, direct: &[&str]) -> Vec<String> {
+        let mut tier = IndexSet::new();
+        for path in direct
+            .iter()
+            .filter_map(|path| ModulePath::from_dotted(path).ok())
+        {
+            self.re_exports.extend_closure(&path, &mut tier);
+        }
+        tier.iter().map(ModulePath::to_dotted).collect()
+    }
+
     /// Compile a module and all its transitive dependencies.
     ///
     /// Performs DFS with cycle detection. Returns diagnostics on error.
     ///
     /// Imports with `#cfg(...)` predicates that are not satisfied by `self.cfg`
     /// are skipped entirely (not recursed into, not included in the prelude).
+    /// A bare `std` path is refused before any resolution, in both regimes,
+    /// with a coded [`DiagnosticCode::BareStdImport`] Error.
+    /// Under [`StdlibVisibility::EmbeddedStd`] a `std.*` path resolves from the
+    /// embedded stdlib only, and an unknown one is a coded
+    /// [`DiagnosticCode::UnknownStdModule`] Error; the precedence rules below
+    /// apply to the `Imported` regime only.
     ///
     /// **Stdlib resolution precedence for `std.*` paths:**
     ///
@@ -310,7 +501,7 @@ impl ModuleDag {
         resolver: &ModuleResolver,
     ) -> Result<(), Vec<Diagnostic>> {
         // Already compiled — skip
-        if self.modules.contains_key(module_path) {
+        if self.holds(module_path) {
             return Ok(());
         }
 
@@ -320,8 +511,8 @@ impl ModuleDag {
             // gives only the cycle members, excluding any non-cycle ancestors.
             // Appending module_path at the end closes the cycle visually.
             let chain: Vec<&str> = self.in_progress[cycle_start..]
-                .iter()
-                .map(|s| s.as_str())
+                .keys()
+                .map(String::as_str)
                 .collect();
             let mut arrow_chain = chain.join(" -> ");
             arrow_chain.push_str(" -> ");
@@ -332,13 +523,18 @@ impl ModuleDag {
             ))]);
         }
 
-        // Detect std.* / bare std paths for embedded-stdlib fallback.
-        // Filesystem lookup is always tried first; the embedded stdlib is only
-        // consulted when the filesystem cannot resolve the module (e.g., no
-        // stdlib_root directory on disk). This preserves the behaviour of
-        // compile_project_stdlib_unit_collision_mentions_stdlib, which places a
-        // real units.ri under stdlib_root and expects the filesystem version to win.
-        let is_std_path = module_path == "std" || module_path.starts_with("std.");
+        // A bare `std` is refused in both regimes, by `follow_std`'s gate.
+        let is_std_path = is_std_import_path(module_path);
+        if module_path == "std" || (is_std_path && self.stdlib == StdlibVisibility::EmbeddedStd) {
+            return self.follow_std(module_path);
+        }
+
+        // Imported regime: the filesystem lookup is tried first and the
+        // embedded stdlib only when the filesystem cannot resolve the module
+        // (e.g., no stdlib_root directory on disk). This preserves the
+        // behaviour of compile_project_stdlib_unit_collision_mentions_stdlib,
+        // which places a real units.ri under stdlib_root and expects the
+        // filesystem version to win.
 
         // `commit_fs_mode` is set to true in the Ok-and-std branch when we are
         // about to commit filesystem mode for the first time. We defer the actual
@@ -381,46 +577,17 @@ impl ModuleDag {
                         &resolver.stdlib_root,
                     )]);
                 }
-                // Consult the embedded stdlib. We commit to Embedded mode only after
-                // confirming the module exists there — an unknown std.* path (e.g. a
-                // typo like "std.unknonwn") must not taint the mode for subsequent
-                // valid imports.
-                let target = reify_core::ModulePath::from_dotted(module_path)
-                    .map_err(|e| diag_invalid_path(module_path, e))?;
-                let stdlib = crate::stdlib_loader::load_stdlib();
-                if let Some(idx) = stdlib.iter().position(|m| m.path == target) {
-                    // Commit embedded mode now that we know the module is present.
-                    if self.stdlib_mode.is_none() {
-                        self.stdlib_mode = Some(StdlibMode::Embedded);
-                    }
-                    // Found in embedded stdlib. Insert all modules up to and including
-                    // the target in topological order. The stdlib slice is itself
-                    // topologically ordered: module at index i was compiled against
-                    // all modules at indices 0..i.
-                    //
-                    // Insert-prefix invariant: if stdlib[k] is present in self.modules,
-                    // then stdlib[0..=k] are all present (because any prior fallback call
-                    // that reached index k must have inserted the full prefix 0..=k).
-                    // We exploit this invariant via a backward walk: scan from idx
-                    // downward to find the largest already-present index j, then insert
-                    // stdlib[j+1..=idx] unconditionally (no per-entry contains_key).
-                    // This is faster on repeat calls with overlapping prefixes and makes
-                    // the invariant explicit in code.
-                    let start = (0..=idx)
-                        .rev()
-                        .find(|&j| self.modules.contains_key(&stdlib[j].path.0.join(".")))
-                        .map(|j| j + 1)
-                        .unwrap_or(0);
-                    for embedded in &stdlib[start..=idx] {
-                        let dotted = embedded.path.0.join(".");
-                        self.topo_order.push(dotted.clone());
-                        self.modules.insert(dotted, embedded.clone());
-                    }
-                    return Ok(());
+                // Consult the embedded stdlib. Embedded mode is committed only
+                // once the module is found there, so an unknown std.* path (e.g.
+                // a typo like "std.unknonwn") does not taint the mode for
+                // subsequent valid imports; it surfaces the original fs error.
+                if !self.insert_embedded_std(module_path)? {
+                    return Err(vec![fs_err]);
                 }
-                // Unknown std.* submodule — surface the original fs error so callers
-                // get a clear diagnostic rather than a silent no-op.
-                return Err(vec![fs_err]);
+                if self.stdlib_mode.is_none() {
+                    self.stdlib_mode = Some(StdlibMode::Embedded);
+                }
+                return Ok(());
             }
             Err(fs_err) => return Err(vec![fs_err]),
         };
@@ -435,56 +602,73 @@ impl ModuleDag {
             ))]
         })?;
 
-        let parsed = reify_syntax::parse(
-            &source,
-            reify_core::ModulePath::from_dotted(module_path)
-                .map_err(|e| diag_invalid_path(module_path, e))?,
-        );
+        let module =
+            ModulePath::from_dotted(module_path).map_err(|e| diag_invalid_path(module_path, e))?;
+        let parsed = self.stdlib.parse(&source, module.clone());
 
+        // One coded, file-attributed Error per parse error: the failure surfaces
+        // on the importing entry, so it must name the file it came from.
         if !parsed.errors.is_empty() {
             return Err(parsed
-                .errors
-                .iter()
-                .map(|e| Diagnostic::error(e.message.clone()))
+                .render_errors(&source)
+                .into_iter()
+                .map(|located| {
+                    Diagnostic::error(format!(
+                        "parse error in imported module '{}' at {}:{}",
+                        module_path,
+                        fs_path.display(),
+                        located
+                    ))
+                    .with_code(DiagnosticCode::ImportedModuleParseError)
+                })
                 .collect());
         }
 
         // Mark in-progress for cycle detection
-        self.in_progress.insert(module_path.to_string());
+        self.in_progress
+            .insert(module_path.to_string(), fs_path.clone());
 
         // Use inner closure to guarantee in_progress cleanup on all exit paths
-        let result = (|| -> Result<CompiledModule, Vec<Diagnostic>> {
-            // Single pass: compile each import dependency and collect its path.
-            // Merges the previous two-pass pattern (compile + collect_import_preludes)
-            // into one iteration over parsed.declarations.
+        let result = (|| -> Result<(CompiledModule, Vec<ModulePath>), Vec<Diagnostic>> {
+            // Single pass: compile each import dependency and collect its path,
+            // and the path of each `pub import` as a re-export edge.
             // Imports with unsatisfied `#cfg(...)` predicates are skipped entirely.
             let mut import_paths: Vec<String> = Vec::new();
+            let mut pub_targets: Vec<ModulePath> = Vec::new();
             for decl in &parsed.declarations {
                 if let reify_ast::Declaration::Import(import) = decl {
-                    if !import_cfg_satisfied(import, &self.cfg) {
+                    if !self.follows_import(import) {
                         continue;
                     }
                     self.compile_module(&import.path, resolver)?;
                     import_paths.push(import.path.clone());
+                    if import.is_pub {
+                        pub_targets.push(
+                            ModulePath::from_dotted(&import.path)
+                                .map_err(|e| diag_invalid_path(&import.path, e))?,
+                        );
+                    }
                 }
             }
 
             // Block-scope the shared borrows of self.modules so they are
             // dropped before the later self.modules.insert call.
             let compiled = {
-                // Topological ordering guarantees every import was just compiled and inserted.
-                // Use .map().expect() so a violation is loud in both debug and release builds.
-                let preludes: Vec<&CompiledModule> = import_paths
+                let direct: Vec<&str> = import_paths.iter().map(String::as_str).collect();
+                // Every visible module is a direct import or one it re-exports,
+                // all compiled during the recursion above. Use .map().expect()
+                // so a violation is loud in both debug and release builds.
+                let preludes: Vec<&CompiledModule> = self
+                    .visible_imports(&direct)
                     .iter()
                     .map(|p| {
-                        self.modules
-                            .get(p.as_str())
+                        self.module(p)
                             .expect("invariant: import compiled before prelude collection")
                     })
                     .collect();
-                crate::compile_with_prelude_refs(&parsed, &preludes)
+                self.stdlib.compile_unit(&parsed, &preludes, &self.cfg)
             };
-            Ok(compiled)
+            Ok((compiled, pub_targets))
         })();
 
         // Always remove from in-progress, whether the inner block succeeded or failed.
@@ -493,7 +677,7 @@ impl ModuleDag {
         self.in_progress.shift_remove(module_path);
 
         // Propagate error after cleanup
-        let mut compiled = result?;
+        let (mut compiled, pub_targets) = result?;
 
         // Commit filesystem mode now that the module has compiled successfully.
         // Deferred from the Ok-and-std match arm above so that a parse/compile
@@ -519,18 +703,23 @@ impl ModuleDag {
             self.stdlib_mode = Some(StdlibMode::FileSystem);
         }
 
-        // Enforce module-path declaration (spec §7.1/§7.2, task γ).
-        // Skip stdlib modules: none of the stdlib .ri files declare `module`, so
-        // emitting W_MODULE_DECL_MISSING for every std.* import would be spurious
-        // noise under the FileSystem stdlib path. The embedded path is unaffected
-        // (stdlib modules are inserted directly; they never reach this branch).
-        if !is_std_path {
-            attach_module_path_diag(&mut compiled, &parsed);
-        }
+        // Enforce module-path declaration (spec §7.1/§7.2, task γ), std modules
+        // included. Embedded stdlib modules are inserted above and never reach
+        // here; the stdlib build checked their headers already.
+        attach_module_path_diag(&mut compiled, &parsed, ExpectedPathOrigin::FileLocation);
 
         // Record in post-order (only on success)
         self.topo_order.push(module_path.to_string());
         self.modules.insert(module_path.to_string(), compiled);
+        self.sources.insert(
+            module_path.to_string(),
+            ModuleSource {
+                module_key: module_path.to_string(),
+                path: fs_path,
+                source,
+            },
+        );
+        self.re_exports.record(module, pub_targets);
 
         Ok(())
     }
@@ -624,20 +813,6 @@ mod tests {
     }
 }
 
-/// Returns `true` iff all `#cfg(...)` predicates on `import` are satisfied by `cfg`.
-///
-/// An import with no `cfg_predicates` is vacuously satisfied (always followed).
-/// Stacked `#cfg` pragmas are ANDed: all must be satisfied (PRD D-1).
-///
-/// This is the canonical import-gating predicate. It is `pub` so the GUI's
-/// dirty-buffer bridge (`gui/src-tauri/src/engine.rs`) can gate its direct
-/// imports through the same definition instead of re-inlining
-/// `cfg_predicates.iter().all(cfg_satisfied)`, which could otherwise drift from
-/// this semantics.
-pub fn import_cfg_satisfied(import: &reify_ast::ImportDecl, cfg: &CfgSet) -> bool {
-    import.cfg_predicates.iter().all(|p| cfg_satisfied(p, cfg))
-}
-
 /// Compile a project starting from an entry file.
 ///
 /// Builds the full module DAG, detects cycles, and returns modules in
@@ -699,10 +874,7 @@ pub fn compile_project_with_entry_source_cfg(
     resolver: &ModuleResolver,
     cfg: &CfgSet,
 ) -> Result<Vec<CompiledModule>, Vec<Diagnostic>> {
-    let entry_name = entry_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("main");
+    let entry_name = entry_module_name(entry_path);
     let module_path = reify_core::ModulePath::single(entry_name);
     let parsed = reify_syntax::parse(entry_source, module_path);
 
@@ -716,37 +888,35 @@ pub fn compile_project_with_entry_source_cfg(
 
     let mut dag = ModuleDag::with_cfg(cfg.clone());
 
-    // Recursively compile imports that satisfy the active cfg.
-    for decl in &parsed.declarations {
-        if let reify_ast::Declaration::Import(import) = decl {
-            if !import_cfg_satisfied(import, cfg) {
-                continue;
+    // The entry's followed direct imports, through the DAG's one import gate,
+    // shared by the compile loop and the prelude so they cannot drift.
+    let direct: Vec<&str> = parsed
+        .declarations
+        .iter()
+        .filter_map(|d| match d {
+            reify_ast::Declaration::Import(import) if dag.follows_import(import) => {
+                Some(import.path.as_str())
             }
-            dag.compile_module(&import.path, resolver)?;
-        }
+            _ => None,
+        })
+        .collect();
+
+    // Recursively compile the followed imports.
+    for import_path in &direct {
+        dag.compile_module(import_path, resolver)?;
     }
 
-    // Collect imported modules as prelude so their pub units (and other
+    // Collect the entry's import tier as prelude so its pub units (and other
     // exported definitions) are visible in the entry module.
     // Block-scope the preludes so the shared borrows of dag.modules are
     // dropped before the mutable borrow in dag.modules.insert below.
-    // Only satisfied imports were compiled above, so the same gate is applied
-    // here to avoid a `.expect()` panic on an uncompiled (gated-out) import.
     let compiled_entry = {
-        let preludes: Vec<&CompiledModule> = parsed
-            .declarations
+        let preludes: Vec<&CompiledModule> = dag
+            .visible_imports(&direct)
             .iter()
-            .filter_map(|d| {
-                if let reify_ast::Declaration::Import(import) = d {
-                    Some(import)
-                } else {
-                    None
-                }
-            })
-            .filter(|import| import_cfg_satisfied(import, cfg))
-            .map(|import| {
+            .map(|path| {
                 dag.modules
-                    .get(&import.path)
+                    .get(path)
                     .expect("invariant: satisfied import compiled before entry prelude collection")
             })
             .collect();
@@ -756,7 +926,11 @@ pub fn compile_project_with_entry_source_cfg(
     // parsed.path == ModulePath::single(entry_name) by construction (D-6).
     // Entry source is always a user module, so no stdlib exclusion needed.
     let mut compiled_entry = compiled_entry;
-    attach_module_path_diag(&mut compiled_entry, &parsed);
+    attach_module_path_diag(
+        &mut compiled_entry,
+        &parsed,
+        ExpectedPathOrigin::FileLocation,
+    );
     let entry_key = entry_name.to_string();
     dag.topo_order.push(entry_key.clone());
     dag.modules.insert(entry_key, compiled_entry);
@@ -771,228 +945,40 @@ pub fn compile_project_with_entry_source_cfg(
     Ok(modules)
 }
 
-/// `true` iff `path` addresses the standard library (`std` or `std.*`).
-///
-/// Such imports are skipped by [`compile_entry_with_stdlib_cfg`]: the full
-/// stdlib is already seeded into the prelude via `stdlib_loader::load_stdlib()`,
-/// so resolving `std.*` through the DAG would be redundant work.
-fn is_std_import_path(path: &str) -> bool {
-    path == "std" || path.starts_with("std.")
+/// The module name of a program entry: its file stem, or `main` when the path
+/// has no UTF-8 stem.
+pub(crate) fn entry_module_name(entry_path: &Path) -> &str {
+    entry_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main")
 }
 
-/// Merge the `pub` templates of already-compiled direct imports into `entry`'s
-/// own template list, **first-wins** with a `Warning` on every name collision.
-///
-/// This is the single home of the cross-import template-merge policy shared by
-/// [`compile_entry_with_stdlib_cfg`] (the CLI `reify check` bridge) and the
-/// GUI's `compile_entry_with_imports` (dirty-buffer bridge). Keeping the policy
-/// — the visibility filter, the first-wins de-dup, and the collision-warning
-/// wording — in one place ensures the two callers cannot drift (e.g. a fix to
-/// the collision logic landing in only one of them).
-///
-/// - `entry_origin` is the entry module's own path/name, used only to label
-///   entry-vs-import collisions in the warning message.
-/// - `imports` is the ordered list of `(import path, compiled module)` pairs for
-///   the **followed** (cfg-satisfied, non-`std`) direct imports. Callers own the
-///   gating; this function merges whatever it is given, in order.
-///
-/// Only `Visibility::Public` imported templates are merged — private imports
-/// must not leak, mirroring compile-time import semantics. A template name that
-/// already exists (declared by the entry or merged from an earlier import) is
-/// skipped and a `Severity::Warning` is pushed onto `entry.diagnostics` naming
-/// both declaring sides and the `first-wins` policy. The warning is phrased
-/// kind-neutrally ("imported pub template") because `templates` can hold
-/// non-structure template kinds.
-pub fn merge_imported_pub_templates(
-    entry: &mut CompiledModule,
-    entry_origin: &str,
-    imports: &[(&str, &CompiledModule)],
-) {
-    // `templates_origin` (template name → declaring module path) is pre-seeded
-    // with the entry's own templates so BOTH entry-vs-import and
-    // import-vs-import collisions emit a Warning naming both sides.
-    let mut templates_origin: HashMap<String, String> = HashMap::new();
-    for tmpl in &entry.templates {
-        templates_origin.insert(tmpl.name.clone(), entry_origin.to_string());
-    }
-    for &(import_path, imported_module) in imports {
-        for template in &imported_module.templates {
-            if template.visibility != crate::Visibility::Public {
-                continue;
-            }
-            if let Some(prior_origin) = templates_origin.get(&template.name) {
-                entry.diagnostics.push(
-                    Diagnostic::warning(format!(
-                        "imported pub template '{}' declared in both '{}' and '{}'; first-wins",
-                        template.name, prior_origin, import_path
-                    ))
-                    .with_label(DiagnosticLabel::new(
-                        SourceSpan::prelude(),
-                        "cross-import collision",
-                    )),
-                );
-                continue;
-            }
-            // Whole-template clone — per-member visibility is PRESERVED, NOT
-            // stripped (task #3978 δ, PRD §6). A `priv` member (priv param/sub
-            // → Visibility::Private, priv port → is_priv) of an imported `pub`
-            // def must remain private so cross-module dot-access to it is gated
-            // by the same `expr.rs` member-access enforcement used in-module.
-            // Stripping member visibility here would silently un-hide priv
-            // members across the import boundary; `priv_import_boundary_tests.rs`
-            // is the regression guard.
-            entry.templates.push(template.clone());
-            templates_origin.insert(template.name.clone(), import_path.to_string());
-        }
-    }
+/// `true` iff `path` addresses the standard library (`std` or `std.*`), which
+/// resolves through the stdlib rather than the resolver's project root.
+pub(crate) fn is_std_import_path(path: &str) -> bool {
+    path.split('.').next() == Some(crate::name_env::STDLIB_ROOT_SEGMENT)
 }
 
-/// Compile an entry module for `reify check` with the full stdlib prelude seeded
-/// **and** a `#cfg(...)`-gated user-import DAG.
-///
-/// This is the bridge `reify check` needs that neither existing compiler entry
-/// point provides alone:
-/// - [`crate::compile_with_stdlib`] seeds the stdlib prelude but follows no
-///   user-import DAG (single module only).
-/// - [`compile_project_with_entry_source_cfg`] gates imports by `#cfg(...)` but
-///   does **not** seed the stdlib prelude.
-///
-/// Mirrors the GUI's `compile_entry_with_imports` bridge — `load_stdlib()`
-/// chained with user-import refs → [`crate::PreludeContext`] →
-/// [`crate::compile_with_prelude_context`] — and layers Task γ's cfg gating on
-/// top: imports whose `#cfg(...)` predicates are unsatisfied against `cfg` are
-/// skipped entirely (not compiled, not added to the prelude). `std.*` imports
-/// are also skipped because the full stdlib is already present via
-/// `load_stdlib()`.
-///
-/// **Diagnostics-embedded contract.** A *satisfied* import that points at a
-/// missing or broken module surfaces its failure as `Error`-severity
-/// diagnostics on the returned [`CompiledModule`] rather than as an `Err`,
-/// matching [`crate::compile_with_stdlib`]'s contract so the CLI's "any Error
-/// diagnostic → exit non-zero" logic handles gated-DAG import failures
-/// uniformly. A *gated-out* import is inert (its module is never resolved), so
-/// it can never produce such an error (mirrors γ's
-/// `cfg_gating_unsatisfied_import_never_resolved`).
-///
-/// Delegates to [`compile_entry_with_stdlib_cfg_checked`] with the default
-/// [`crate::compile_builder::auto_type_param_phase::CompileTimeIndeterminateChecker`]
-/// stub. For callers that need to inject a real [`ConstraintChecker`], use
-/// [`compile_entry_with_stdlib_cfg_checked`] directly.
-pub fn compile_entry_with_stdlib_cfg(
-    parsed: &reify_ast::ParsedModule,
-    resolver: &ModuleResolver,
-    cfg: &CfgSet,
-) -> CompiledModule {
-    compile_entry_with_stdlib_cfg_checked(
-        parsed,
-        resolver,
-        cfg,
-        &crate::compile_builder::auto_type_param_phase::CompileTimeIndeterminateChecker,
-    )
-}
-
-/// Like [`compile_entry_with_stdlib_cfg`], but accepts an explicit
-/// [`ConstraintChecker`] for compile-time `auto:` candidate feasibility.
-///
-/// Recursive import compiles (inside the DAG walk) keep the stub checker to
-/// bound β's blast radius per design decision §4. Only the entry module's
-/// compile call (`compile_with_prelude_context_checked`) receives `checker`.
-///
-/// **Entry/import asymmetry — constant constraints:** this boundary is
-/// intentional but is visible for constant-foldable constraints (e.g.
-/// `constraint 0 > 1`): a module with such a constraint will have its
-/// `auto:` candidates rejected when compiled as the *entry* (real checker
-/// applied) but accepted when compiled as an *import* (stub → Indeterminate).
-/// For cell-dependent constraints the compile-time `ValueMap` is empty (Undef),
-/// so both paths return `Indeterminate` and no divergence is observable.
-/// The integration test `compile_entry_with_stdlib_cfg_checked_import_uses_stub`
-/// pins this as a regression guard. Threading `checker` into DAG-walk import
-/// compiles for consistent cross-role resolution is left as a follow-up.
-pub fn compile_entry_with_stdlib_cfg_checked(
-    parsed: &reify_ast::ParsedModule,
-    resolver: &ModuleResolver,
-    cfg: &CfgSet,
-    checker: &dyn ConstraintChecker,
-) -> CompiledModule {
-    let mut dag = ModuleDag::with_cfg(cfg.clone());
-
-    // Compute the FOLLOWED direct imports once: non-`std` imports whose
-    // `#cfg(...)` predicates are satisfied by `cfg`. The compile loop, the
-    // prelude-refs collection, and the pub-template merge below all reuse this
-    // single list, so the gate cannot drift between them (and each import's cfg
-    // predicates are evaluated once rather than three times).
-    let followed_imports: Vec<&reify_ast::ImportDecl> = parsed
-        .declarations
-        .iter()
-        .filter_map(|decl| match decl {
-            reify_ast::Declaration::Import(import) => Some(import),
-            _ => None,
-        })
-        .filter(|import| !is_std_import_path(&import.path) && import_cfg_satisfied(import, cfg))
-        .collect();
-
-    // Compile each followed import. Collect — do NOT early-return on —
-    // import-compile errors so a broken import still lets the entry compile
-    // (with the failure surfaced as a diagnostic below).
-    // NOTE: recursive import compiles use the stub checker (bounded blast radius).
-    let mut import_error_diags: Vec<Diagnostic> = Vec::new();
-    for import in &followed_imports {
-        if let Err(diags) = dag.compile_module(&import.path, resolver) {
-            import_error_diags.extend(diags);
-        }
-    }
-
-    // Build the prelude: the full stdlib (always seeded, target-independent)
-    // chained with the followed user imports that actually compiled. A
-    // satisfied-but-failed import is absent from `dag.modules`, so `filter_map`
-    // over `.get()` skips it (its error is already collected); an `.expect()`
-    // would panic on that path, which is why this differs from
-    // `compile_project_with_entry_source_cfg` (which early-returns on import
-    // error and so can assume presence).
-    let stdlib_modules = crate::stdlib_loader::load_stdlib();
-    let mut compiled = {
-        let user_import_refs: Vec<&CompiledModule> = followed_imports
-            .iter()
-            .filter_map(|import| dag.modules.get(&import.path))
-            .collect();
-
-        let prelude_refs: Vec<&CompiledModule> = stdlib_modules
-            .iter()
-            .chain(user_import_refs.iter().copied())
-            .collect();
-
-        crate::compile_with_prelude_context_checked(
-            parsed,
-            &crate::PreludeContext::new(&prelude_refs),
-            checker,
-        )
+/// The Error for a bare `import std` (stdlib-namespace §10 Q3), naming the
+/// importing unit when one declares it; `None` when the program entry does.
+fn bare_std_import_diag(importer: Option<(&String, &PathBuf)>) -> Diagnostic {
+    let refusal = "bare `import std` is not allowed; write `import std.prelude` for the \
+                   curated core, or import the `std.*` module that defines a name";
+    let message = match importer {
+        None => refusal.to_string(),
+        Some((key, path)) => format!("in imported module '{key}' ({}): {refusal}", path.display()),
     };
+    Diagnostic::error(message)
+        .with_code(DiagnosticCode::BareStdImport)
+        .with_candidates(["std.prelude"])
+}
 
-    // Enforce module-path declaration (spec §7.1/§7.2, task γ). The entry source
-    // is always a user module, so no stdlib exclusion is needed.
-    attach_module_path_diag(&mut compiled, parsed);
-
-    // Surface any import-compile failures as diagnostics on the entry module.
-    compiled.diagnostics.extend(import_error_diags);
-
-    // Merge `pub` templates from the followed direct imports into the entry's
-    // `compiled.templates` so cross-module entities (e.g. a `sub` whose
-    // structure is declared in a followed platform module) resolve for
-    // downstream eval. The first-wins merge policy + collision warning live in
-    // the shared `merge_imported_pub_templates` helper so this CLI bridge and
-    // the GUI's `compile_entry_with_imports` cannot drift. A
-    // satisfied-but-failed import is absent from `dag.modules`, so `filter_map`
-    // over `.get()` skips it (mirroring the prelude build above).
-    let entry_origin = compiled.path.0.join(".");
-    let merge_inputs: Vec<(&str, &CompiledModule)> = followed_imports
-        .iter()
-        .filter_map(|import| {
-            dag.modules
-                .get(&import.path)
-                .map(|module| (import.path.as_str(), module))
-        })
-        .collect();
-    merge_imported_pub_templates(&mut compiled, &entry_origin, &merge_inputs);
-
-    compiled
+/// The Error for a `std.*` path the embedded stdlib has no module for. An
+/// embedded-only resolution reads no file, so it names only the dotted path.
+fn unknown_std_module_diag(module_path: &str) -> Diagnostic {
+    Diagnostic::error(format!(
+        "unknown std module '{module_path}': the standard library has no module at that path"
+    ))
+    .with_code(DiagnosticCode::UnknownStdModule)
 }

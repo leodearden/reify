@@ -1,23 +1,27 @@
 //! Integration tests for the `reify-audit` CLI binary.
 //!
-//! Tests invoke the compiled binary via `env!("CARGO_BIN_EXE_reify-audit")`
+//! Tests invoke the compiled binary via `test_package::bin_exe("reify-audit")`
 //! and assert on stdout, stderr, and exit codes.
 //!
 //! User-observable signal:
 //!   `cargo test -p reify-audit --test cli`
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::thread;
 use std::time::Duration;
 
+use reify_test_support::test_package;
+
 mod common;
+
+use common::mcp_mock::{
+    Framing, MockServer, ResultShape, spawn_mock_mcp, spawn_mock_mcp_on, spawn_mock_mcp_shaped,
+};
 
 /// The per-call fail-soft breadcrumb literals, shared with
 /// `tests/jcodemunch_live.rs`.
@@ -64,18 +68,15 @@ fn task_fixture_with_files(
 
 /// Absolute path to this workspace's git repository root.
 ///
-/// `CARGO_MANIFEST_DIR` is `<root>/crates/reify-audit`, so two levels up is the
-/// worktree root. Tests that exercise `path_tracked_on` must point
+/// Tests that exercise `path_tracked_on` must point
 /// `--project-root` at a REAL git repo — a bare `tempfile::tempdir()` is not one,
 /// so every `git ls-tree` there fails and `path_tracked_on` fail-safes to
 /// `false` for every path, which would make an "absent from main" assertion
 /// vacuously true.
 fn repo_root() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
+    reify_test_support::workspace_root::workspace_root()
         .canonicalize()
-        .expect("canonicalize repo root from CARGO_MANIFEST_DIR/../..")
+        .expect("canonicalize the workspace root")
 }
 
 /// Write tasks.json with the given task fixtures to `dir/tasks.json`.
@@ -189,7 +190,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 ///
 /// Builds every invocation through `common::git_env::git_cmd`, as does
 /// `tests/real_git_ops.rs` — both now share the single
-/// `reify_audit::git_env` constructor. That is load-bearing, not tidiness:
+/// `reify_git_env::command` constructor. That is load-bearing, not tidiness:
 /// under a git hook, `GIT_INDEX_FILE` (a *temporary* index, especially for
 /// `git commit --only`) and `GIT_DIR` are exported into the whole process
 /// tree and override `-C <tempdir>`, so a bare `git -C <tempdir> add .`
@@ -217,11 +218,12 @@ fn git_init_commit_all(dir: &Path) {
 mod cli {
     use super::*;
 
-    /// Smoke test: `--help` exits 0 and mentions the four key flags.
+    /// Smoke test: `--help` exits 0, mentions the key flags, and no longer
+    /// lists the deleted `--since`.
     #[test]
     fn binary_help_succeeds() {
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .arg("--help")
             .output()
             .expect("failed to invoke reify-audit --help");
@@ -236,7 +238,7 @@ mod cli {
         );
 
         let stdout = String::from_utf8_lossy(&out.stdout);
-        for flag in &["--task", "--pre-done", "--since", "--pattern", "--jcodemunch-url", "--no-jcodemunch"] {
+        for flag in &["--task", "--pre-done", "--pattern", "--jcodemunch-url", "--no-jcodemunch"] {
             assert!(
                 stdout.contains(flag),
                 "--help stdout must contain '{}'\nFull stdout:\n{}",
@@ -244,6 +246,10 @@ mod cli {
                 stdout
             );
         }
+        assert!(
+            !stdout.contains("--since"),
+            "--help must not list the deleted --since\nFull stdout:\n{stdout}"
+        );
     }
 
     /// `--print-repo-id` must print exactly the same identity
@@ -258,8 +264,8 @@ mod cli {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let project_root = tmp.path();
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args(["--print-repo-id", "--project-root"])
             .arg(project_root)
             .output()
@@ -289,8 +295,8 @@ mod cli {
     fn print_repo_id_honours_jcodemunch_repo_override() {
         let tmp = tempfile::tempdir().expect("create tempdir");
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args(["--print-repo-id", "--project-root"])
             .arg(tmp.path())
             .args(["--jcodemunch-repo", "leodearden/reify"])
@@ -401,7 +407,7 @@ mod cli {
     fn index_script_repo_id_agrees_between_the_rust_and_bash_producers() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let code_index = tmp.path().join("code-index");
-        let bin = Path::new(env!("CARGO_BIN_EXE_reify-audit"));
+        let bin = test_package::bin_exe("reify-audit");
         // A path that cannot exec forces the cold-checkout branch.
         let absent = tmp.path().join("no-such-reify-audit");
 
@@ -413,7 +419,7 @@ mod cli {
 
         for project_root in [ordinary.as_path(), spaced.as_path(), Path::new("/")] {
             let (rust_id, rust_from, rust_err) =
-                index_script_repo_id(project_root, &code_index, bin);
+                index_script_repo_id(project_root, &code_index, &bin);
             assert!(
                 rust_from.contains("--print-repo-id"),
                 "the binary leg must be answered by reify-audit for {}; \
@@ -499,8 +505,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "3242",
@@ -604,9 +610,9 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
+        let bin = test_package::bin_exe("reify-audit");
         let run = |task_id: &str| {
-            Command::new(bin)
+            Command::new(&bin)
                 .args([
                     "--task",
                     task_id,
@@ -706,8 +712,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "3242",
@@ -760,7 +766,7 @@ mod cli {
     ///
     /// This must be a subprocess test, not a library one: `std::env::set_var`
     /// is process-global and would race sibling tests under `cargo test`'s
-    /// thread-per-test model (the same hazard `tests/common/git_env.rs`
+    /// thread-per-test model (the same hazard `tests/common/replay.rs`
     /// documents at length for `GIT_DIR`).
     #[test]
     fn pre_done_warn_only_env_downgrades_refusal_to_low() {
@@ -778,9 +784,9 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
+        let bin = test_package::bin_exe("reify-audit");
         let run = |warn_only: bool| {
-            let mut cmd = Command::new(bin);
+            let mut cmd = Command::new(&bin);
             cmd.args([
                 "--task",
                 "63451",
@@ -919,8 +925,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "9911",
@@ -973,10 +979,10 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
+        let bin = test_package::bin_exe("reify-audit");
 
         // --- Spot-check on done/merged task (expect at least P5 High) ---
-        let out = Command::new(bin)
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "3242",
@@ -1009,7 +1015,7 @@ mod cli {
         );
 
         // --- Spot-check on pending task (expect zero findings) ---
-        let out2 = Command::new(bin)
+        let out2 = Command::new(&bin)
             .args([
                 "--task",
                 "7777",
@@ -1041,10 +1047,10 @@ mod cli {
         );
     }
 
-    /// `--since <date> --pattern P5` emits only the phantom-done finding;
-    /// a corroborated task produces no P5 finding.
+    /// A `--pattern P5` sweep emits only the phantom-done finding; a
+    /// corroborated task produces no P5 finding.
     #[test]
-    fn since_window_with_pattern_filter() {
+    fn pattern_p5_sweep_reports_only_phantom_done_findings() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
 
@@ -1073,13 +1079,12 @@ mod cli {
         // Corroborate 9999: runs.db check passes, git check trivially passes (no files).
         insert_completed_event(&runs_db, "9999");
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
-                "--since",
-                "2026-05-01",
                 "--pattern",
                 "P5",
+                "--no-jcodemunch",
                 "--tasks-file",
                 tasks_file.to_str().unwrap(),
                 "--runs-db",
@@ -1088,7 +1093,7 @@ mod cli {
                 dir.to_str().unwrap(),
             ])
             .output()
-            .expect("invoke reify-audit --since --pattern P5");
+            .expect("invoke reify-audit --pattern P5");
 
         let stderr = String::from_utf8_lossy(&out.stderr);
         let findings = parse_findings_from_stderr(&stderr);
@@ -1128,6 +1133,51 @@ mod cli {
         );
     }
 
+    /// A default sweep — no `--pattern` or `--task` — over more than fifty
+    /// tasks runs to completion. The whole corpus is the sweep contract
+    /// (`docs/prds/v0_6/reify-audit-typed-findings-and-registry-lanes.md` D6),
+    /// so no corpus size is refused: there is no panic in a debug build and no
+    /// "unbounded backlog" breadcrumb in either profile.
+    #[test]
+    fn default_sweep_over_more_than_fifty_tasks_does_not_panic() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let dir = tmp.path();
+        let tasks: Vec<serde_json::Value> = (0..51)
+            .map(|i| task_fixture_with_files(&format!("3000{i:02}"), "pending", None, None, &[]))
+            .collect();
+        let tasks_file = write_tasks_json(dir, &tasks);
+        let runs_db = write_empty_runs_db(dir);
+
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
+            .args([
+                "--no-jcodemunch",
+                "--tasks-file",
+                tasks_file.to_str().unwrap(),
+                "--runs-db",
+                runs_db.to_str().unwrap(),
+                "--project-root",
+                dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke reify-audit default sweep over 51 tasks");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "a default sweep over 51 pending tasks must exit 0; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr_has_parseable_findings_array(&stderr),
+            "a completed sweep emits its findings array; stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked at") && !stderr.contains("unbounded backlog"),
+            "no corpus size is refused; stderr:\n{stderr}"
+        );
+    }
+
     /// `--pre-done --pattern P1` must error with exit 125 (infrastructure error),
     /// not silently run P5 or P1.
     #[test]
@@ -1138,8 +1188,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task", "1",
                 "--pre-done",
@@ -1160,34 +1210,40 @@ mod cli {
         );
     }
 
-    /// `--pre-done --since <date>` must error with exit 125.
+    /// `--since` never narrowed any detector and is gone: the binary rejects
+    /// it as an unknown flag with exit 125 and emits no findings array.
     #[test]
-    fn pre_done_and_since_is_an_error() {
+    fn since_is_an_unknown_flag() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
         let tasks = vec![task_fixture("1", "done", Some("merged"), Some("abc"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
-                "--task", "1",
-                "--pre-done",
-                "--since", "2026-05-01",
+                "--since", "2026-01-01",
                 "--tasks-file", tasks_file.to_str().unwrap(),
                 "--runs-db", runs_db.to_str().unwrap(),
                 "--project-root", dir.to_str().unwrap(),
             ])
             .output()
-            .expect("invoke reify-audit --pre-done --since");
+            .expect("invoke reify-audit --since");
 
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
             Some(125),
-            "--pre-done --since must exit 125; got {:?}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
+            "--since must exit 125; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("unknown flag '--since'"),
+            "--since must be rejected as an unknown flag; stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr_has_parseable_findings_array(&stderr),
+            "a rejected argv runs no detector; stderr:\n{stderr}"
         );
     }
 
@@ -1211,8 +1267,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "4200",
@@ -1261,8 +1317,8 @@ mod cli {
         // `common::net` for why port 0 has no TOCTOU window.
         let unreachable_url = common::net::unreachable_mcp_url();
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "1",
@@ -1333,8 +1389,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "4201",
@@ -1396,8 +1452,8 @@ mod cli {
         let runs_db = write_empty_runs_db(dir);
         git_init_commit_all(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "7113",
@@ -1443,10 +1499,11 @@ mod cli {
     /// Duplicate flags follow last-wins semantics.
     ///
     /// The pre-done hook wrapper (`scripts/reify-audit-predone-wrapper.sh`)
-    /// passes `--tasks-file <snapshot> --runs-db <db> --project-root <root>`
-    /// *before* forwarding `$@`. Callers can override any of those defaults by
-    /// appending their own flags. This test locks that the last `--tasks-file`
-    /// occurrence wins, so the wrapper's assumption never silently breaks.
+    /// passes `--runs-db <db> --project-root <root>` *before* forwarding
+    /// `$@`. Callers can override any of those defaults by
+    /// appending their own flags. This test observes last-wins through
+    /// `--tasks-file`, the one flag a hermetic fixture can observe, so the
+    /// wrapper's assumption never silently breaks.
     ///
     /// See the `parse_args` doc-comment in `src/bin/reify-audit.rs` for the
     /// authoritative description of the last-wins contract.
@@ -1463,8 +1520,8 @@ mod cli {
         // A non-existent tasks file (the first --tasks-file; should lose).
         let nonexistent = dir.join("does-not-exist.json");
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "dup-test-1",
@@ -1506,8 +1563,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "P1",
@@ -1537,71 +1594,7 @@ mod cli {
         );
     }
 
-    /// P1 with an unreachable jcodemunch endpoint fails soft to Noop:
-    /// exits 0, produces zero findings, and emits a fallback breadcrumb.
-    ///
-    /// The old contract (exit 125) is inverted: jcodemunch is an optional
-    /// substrate, so an unreachable endpoint degrades P1 to zero findings
-    /// while still running P2/P5. Exit 125 is reserved for genuine arg/IO
-    /// misconfiguration (e.g. unreadable tasks-file, bad runs-db).
-    #[test]
-    fn p1_unreachable_jcodemunch_fails_soft_to_noop() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let dir = tmp.path();
-
-        let tasks = vec![task_fixture("1", "pending", None, None)];
-        let tasks_file = write_tasks_json(dir, &tasks);
-        let runs_db = write_empty_runs_db(dir);
-
-        let unreachable_url = common::net::unreachable_mcp_url();
-
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
-            .args([
-                "--pattern", "P1",
-                "--jcodemunch-url", &unreachable_url,
-                "--tasks-file", tasks_file.to_str().unwrap(),
-                "--runs-db", runs_db.to_str().unwrap(),
-                "--project-root", dir.to_str().unwrap(),
-            ])
-            .output()
-            .expect("invoke reify-audit --pattern P1 unreachable jcodemunch");
-
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "--pattern P1 with unreachable jcodemunch must fail-soft to exit 0; got {:?}\nstdout: {}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            stderr
-        );
-
-        // Zero findings (P1 degrades to Noop).
-        let findings = parse_findings_from_stderr(&stderr);
-        assert!(
-            findings.is_empty(),
-            "P1 with unreachable jcodemunch must produce zero findings; got:\n{:#}",
-            serde_json::Value::Array(findings)
-        );
-
-        // Fallback breadcrumb must appear on stderr, pinned to the endpoint
-        // under test. Loose substrings will not do: the binary independently
-        // emits "tasks.db unreachable at ... advisory lanes degraded", so a
-        // bare `contains("unreachable")`/`contains("degrad")` is satisfied
-        // whether or not the jcodemunch arm ever ran.
-        let breadcrumb = format!("jcodemunch unreachable at '{unreachable_url}'");
-        assert!(
-            stderr.contains(&breadcrumb),
-            "stderr must contain the fail-soft breadcrumb `{breadcrumb}`; stderr:\n{stderr}"
-        );
-        assert!(
-            stderr.contains("P1 degraded to zero findings"),
-            "stderr breadcrumb must describe the fail-soft degradation; stderr:\n{stderr}"
-        );
-    }
-
-    /// Default sweep (no --pattern/--task/--since) survives an unreachable
+    /// Default sweep (no --pattern/--task) survives an unreachable
     /// jcodemunch endpoint: P5 still runs and detects phantom-done tasks, exit
     /// code is non-zero (findings found), and the fallback breadcrumb appears.
     #[test]
@@ -1616,8 +1609,8 @@ mod cli {
 
         let unreachable_url = common::net::unreachable_mcp_url();
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--jcodemunch-url", &unreachable_url,
                 "--tasks-file", tasks_file.to_str().unwrap(),
@@ -1696,8 +1689,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--jcodemunch-url", &url,
                 "--tasks-file", tasks_file.to_str().unwrap(),
@@ -1790,8 +1783,8 @@ mod cli {
 
         let unreachable_url = common::net::unreachable_mcp_url();
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern", "P1",
                 "--no-jcodemunch",
@@ -1838,8 +1831,8 @@ mod cli {
 
         let unreachable_url = common::net::unreachable_mcp_url();
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task", "42",
                 "--pre-done",
@@ -1858,6 +1851,18 @@ mod cli {
              got {:?}\nstderr: {}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
+        );
+        // The hot path never binds a seam it needed, so it never records a
+        // fallback.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let findings = parse_findings_from_stderr(&stderr);
+        assert!(
+            !findings.iter().any(|f| matches!(
+                f["pattern"].as_str(),
+                Some("P1TaskUnexamined" | "P5LivePathUnexamined")
+            )),
+            "--pre-done must record nothing as unexamined; findings:\n{:#}",
+            serde_json::Value::Array(findings)
         );
     }
 
@@ -1878,8 +1883,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &[]);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "PDEAD",
@@ -1923,8 +1928,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &[]);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "PUNTESTED",
@@ -1973,8 +1978,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &[]);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "PLAYER",
@@ -2021,6 +2026,60 @@ mod cli {
     /// `layer_violations_from_wire` → `player::check` → `Finding{pattern:PLayerViolation, ...}`.
     #[test]
     fn player_dispatch_forwards_canned_layer_violation() {
+        assert_one_canned_layer_violation(&run_player_with_canned_violation(Framing::Json));
+    }
+
+    /// SSE sibling of `player_dispatch_forwards_canned_layer_violation`: the
+    /// same canned violation and the same assertions, with the mock answering
+    /// `initialize` and `tools/call` as `text/event-stream` frames. Proves the
+    /// jcodemunch client decodes SSE-framed replies end-to-end, not just the
+    /// fused-memory client the `http_loader` SSE tests cover.
+    #[test]
+    fn player_dispatch_via_sse_forwards_canned_layer_violation() {
+        assert_one_canned_layer_violation(&run_player_with_canned_violation(Framing::Sse));
+    }
+
+    /// A jcodemunch `initialize` reply whose SSE `data:` payload is not JSON
+    /// is refused at construction, so the run fail-softs to zero findings and
+    /// exit 0 — and the breadcrumb names the decode refusal itself.
+    ///
+    /// The handshake-refused label alone would be a weak green: any non-MCP
+    /// reply prints the same prefix. "SSE data parse" is what proves the
+    /// malformed payload was refused rather than skipped. The empty findings
+    /// array doubles as the never-reached-`tools/call` guard: had the canned
+    /// responder been reached, its violation would surface as a finding.
+    #[test]
+    fn player_via_sse_malformed_data_fails_soft_with_the_data_parse_breadcrumb() {
+        let out = run_player_with_canned_violation(Framing::SseMalformedData);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "a malformed SSE `initialize` reply must fail soft (exit 0), not refuse; \
+             got {:?}\nstderr: {stderr}",
+            out.status.code(),
+        );
+        assert!(
+            stderr.contains(breadcrumbs::CONSTRUCTION_HANDSHAKE_REFUSED),
+            "expected the handshake-refused construction breadcrumb; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("SSE data parse"),
+            "expected the breadcrumb to name the SSE data-parse refusal; stderr: {stderr}"
+        );
+        let findings = parse_findings_from_stderr(&stderr);
+        assert!(
+            findings.is_empty(),
+            "a refused handshake must never reach `tools/call`; got findings:\n{:#}",
+            serde_json::Value::Array(findings)
+        );
+    }
+
+    /// Run `--pattern PLAYER` against a mock jcodemunch speaking `framing`,
+    /// whose `get_layer_violations` answers one canned
+    /// `crates/reify-cli` → `crates/reify-kernel` violation.
+    fn run_player_with_canned_violation(framing: Framing) -> std::process::Output {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
 
@@ -2042,7 +2101,7 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &[]);
         let runs_db = write_empty_runs_db(dir);
 
-        let mock = spawn_mock_mcp(|_args| {
+        let mock = spawn_mock_mcp_shaped(framing, ResultShape::StructuredContent, |_args| {
             Some(serde_json::json!({
                 "violations": [{
                     "from": "crates/reify-cli",
@@ -2055,8 +2114,8 @@ mod cli {
             }))
         });
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "PLAYER",
@@ -2075,7 +2134,12 @@ mod cli {
             .expect("invoke reify-audit --pattern PLAYER with mock jcodemunch");
 
         mock.stop();
+        out
+    }
 
+    /// Exactly one `PLayerViolation/Low` finding, carrying the canned
+    /// violation of [`run_player_with_canned_violation`] directionally.
+    fn assert_one_canned_layer_violation(out: &std::process::Output) {
         // PLayerViolation is Severity::Low → high_severity_exit_code == 0.
         assert_eq!(
             out.status.code(),
@@ -2118,41 +2182,6 @@ mod cli {
         );
     }
 
-    /// `--pattern P5` with an unreachable jcodemunch URL must NOT exit 125 —
-    /// P5 never contacts jcodemunch.
-    #[test]
-    fn sweep_pattern_p5_skips_jcodemunch() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let dir = tmp.path();
-
-        let tasks = vec![task_fixture("77", "pending", None, None)];
-        let tasks_file = write_tasks_json(dir, &tasks);
-        let runs_db = write_empty_runs_db(dir);
-
-        let unreachable_url = common::net::unreachable_mcp_url();
-
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
-            .args([
-                "--pattern", "P5",
-                "--jcodemunch-url", &unreachable_url,
-                "--tasks-file", tasks_file.to_str().unwrap(),
-                "--runs-db", runs_db.to_str().unwrap(),
-                "--project-root", dir.to_str().unwrap(),
-            ])
-            .output()
-            .expect("invoke reify-audit --pattern P5 with closed jcodemunch url");
-
-        assert_ne!(
-            out.status.code(),
-            Some(125),
-            "--pattern P5 must not contact jcodemunch (exit 125 would mean it did); \
-             got {:?}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
     // -------------------------------------------------------------------
     // comma-separated --pattern integration tests (step-1 RED, step-2 GREEN)
     // -------------------------------------------------------------------
@@ -2169,8 +2198,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "3242",
@@ -2229,8 +2258,8 @@ mod cli {
         let tasks_file = write_tasks_json(dir, &[]);
         let runs_db = write_empty_runs_db(dir);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "P1,BOGUS",
@@ -2292,15 +2321,15 @@ mod cli {
         let repo = tempfile::tempdir().expect("create repo tempdir");
         let aux = tempfile::tempdir().expect("create aux tempdir");
 
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ptodo");
+        let fixtures = test_package::manifest_dir().join("tests/fixtures/ptodo");
         copy_dir_recursive(&fixtures, repo.path());
         git_init_commit_all(repo.path());
 
         let tasks_file = write_tasks_json(aux.path(), &[]);
         let runs_db = write_empty_runs_db(aux.path());
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "PTODO",
@@ -2463,7 +2492,7 @@ mod cli {
         let repo = tempfile::tempdir().expect("create repo tempdir");
         let aux = tempfile::tempdir().expect("create aux tempdir");
 
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ptodo");
+        let fixtures = test_package::manifest_dir().join("tests/fixtures/ptodo");
         copy_dir_recursive(&fixtures, repo.path());
         git_init_commit_all(repo.path());
 
@@ -2476,8 +2505,8 @@ mod cli {
         // than one copy here and one in the replay harness.
         let decoy = common::git_env::decoy_repo();
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let mut cmd = Command::new(bin);
+        let bin = test_package::bin_exe("reify-audit");
+        let mut cmd = Command::new(&bin);
         cmd.args([
             "--pattern",
             "PTODO",
@@ -2583,7 +2612,7 @@ mod cli {
     /// Adding a `ptodo_*` test raises the selection freely; losing one fails.
     #[test]
     fn hook_env_replay_of_ptodo_git_fixture_tests() {
-        common::git_env::replay_self_under_hook_git_env(&["cli::ptodo_"], 5);
+        common::replay::replay_self_under_hook_git_env(&["cli::ptodo_"], 5);
     }
 
     /// §6.7 PTODO liveness degradation (end-to-end): `--pattern PTODO` over a
@@ -2615,8 +2644,8 @@ mod cli {
         let tasks_file = write_tasks_json(aux.path(), &[]);
         let runs_db = write_empty_runs_db(aux.path());
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "PTODO",
@@ -2711,8 +2740,8 @@ mod cli {
         let tasks_file = write_tasks_json(aux.path(), &[]);
         let runs_db = write_empty_runs_db(aux.path());
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "PTODO",
@@ -2798,8 +2827,8 @@ mod cli {
         let tasks_file = write_tasks_json(aux.path(), &[]);
         let runs_db = write_empty_runs_db(aux.path());
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .env("REIFY_PTODO_TASKS_DB", &override_db)
             .args([
                 "--pattern",
@@ -2902,15 +2931,15 @@ mod cli {
         let repo = tempfile::tempdir().expect("create repo tempdir");
         let aux = tempfile::tempdir().expect("create aux tempdir");
 
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdiag");
+        let fixtures = test_package::manifest_dir().join("tests/fixtures/pdiag");
         copy_dir_recursive(&fixtures, repo.path());
         git_init_commit_all(repo.path());
 
         let tasks_file = write_tasks_json(aux.path(), &[]);
         let runs_db = write_empty_runs_db(aux.path());
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern",
                 "PDIAG",
@@ -3031,18 +3060,16 @@ mod cli {
         let repo = tempfile::tempdir().expect("create repo tempdir");
         let aux = tempfile::tempdir().expect("create aux tempdir");
 
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdiag");
+        let fixtures = test_package::manifest_dir().join("tests/fixtures/pdiag");
         copy_dir_recursive(&fixtures, repo.path());
         git_init_commit_all(repo.path());
 
         let tasks_file = write_tasks_json(aux.path(), &[]);
         let runs_db = write_empty_runs_db(aux.path());
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
-                "--since",
-                "1970-01-01",
                 "--no-jcodemunch",
                 "--project-root",
                 repo.path().to_str().unwrap(),
@@ -3073,7 +3100,7 @@ mod cli {
     /// (SELF-MATCH DISCIPLINE, as above). One copy is one code-less site, so
     /// the file's code-less count is exactly `n`.
     fn pdiag_ratchet_source(n: u32) -> String {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdiag_ratchet");
+        let dir = test_package::manifest_dir().join("tests/fixtures/pdiag_ratchet");
         let header = std::fs::read_to_string(dir.join("header.rs.template"))
             .expect("read pdiag_ratchet/header.rs.template");
         let block = std::fs::read_to_string(dir.join("site_block.rs.template"))
@@ -3115,10 +3142,9 @@ mod cli {
 
         // Lift the REAL committed manifest — not a synthetic stand-in, so the
         // test also fails if the shipped manifest stops parsing.
-        let baseline_text = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("pdiag-baseline.txt"),
-        )
-        .expect("read the committed crates/reify-audit/pdiag-baseline.txt");
+        let baseline_text =
+            std::fs::read_to_string(test_package::manifest_dir().join("pdiag-baseline.txt"))
+                .expect("read the committed crates/reify-audit/pdiag-baseline.txt");
         let baseline = reify_audit::pdiag::parse_baseline(&baseline_text)
             .expect("the committed pdiag-baseline.txt must parse");
 
@@ -3151,9 +3177,9 @@ mod cli {
         let tasks_file = write_tasks_json(aux.path(), &[]);
         let runs_db = write_empty_runs_db(aux.path());
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
+        let bin = test_package::bin_exe("reify-audit");
         let run = || {
-            Command::new(bin)
+            Command::new(&bin)
                 .args([
                     "--pattern",
                     "PDIAG",
@@ -3234,517 +3260,6 @@ mod cli {
     }
 }
 
-// -----------------------------------------------------------------------
-// HTTP-loader test harness (--fused-memory-url path)
-// -----------------------------------------------------------------------
-//
-// These tests exercise the production loader path (no --tasks-file). A tiny
-// blocking HTTP server stands in for fused-memory; it speaks just enough of
-// MCP streamable-HTTP to answer `initialize`, `notifications/initialized`,
-// and a single `tools/call get_task` per session.
-//
-// "Just enough" now includes assigning a session id: the `initialize`
-// response carries an `Mcp-Session-Id` header (see [`MOCK_SESSION_ID`]),
-// because `JcodemunchClient` treats an initialize response with no
-// server-assigned session as a hard `Protocol` failure. The mock answers
-// the header but does not police it — see
-// [`write_response_with_session`] for why enforcement is off the table.
-//
-// Dual wire framing: every JSON-framed test has an SSE-framed sibling that
-// calls [`spawn_mock_mcp_shaped`] directly with an explicit [`Framing`] and
-// [`ResultShape`] (e.g. `spawn_mock_mcp_shaped(Framing::Sse,
-// ResultShape::ContentText, ...)`), threaded through
-// [`write_response_framed`]. JSON drives `FusedMemoryClient::post`'s
-// bare-body `else` branch; [`Framing::Sse`] drives its
-// `ctype.contains("text/event-stream")` branch, and the mock wraps the
-// body as a realistic `event: message\ndata: <json>\n\n` frame rather
-// than a bare `data:` line so the client's line-scan is genuinely
-// exercised rather than getting lucky on a single-line body.
-// [`Framing::SseNoData`] and [`Framing::SseMalformedData`] are the SSE
-// branch's two failure modes — a data-less keep-alive-shaped frame, and a
-// `data:` line whose payload isn't valid JSON — for locking `post()`'s
-// "no SSE data line in response" and "SSE data parse" refusals
-// respectively. The `notifications/initialized` leg always answers 202
-// with an empty body under ALL framings: that matches real MCP, and
-// `post()` short-circuits on status 202 before it ever sniffs
-// content-type, so SSE-framing that leg would be untestable fiction.
-// Independently, [`ResultShape`] selects the `tools/call` result envelope
-// (`structuredContent` vs the `content[0].text` fallback), mirroring
-// `call_tool`'s two decode branches.
-//
-// All of this is purely additive: `spawn_mock_mcp`, `spawn_mock_mcp_on`,
-// `write_response` and `write_response_with_session` keep their exact
-// pre-existing signatures and just delegate into the framing/shape-aware
-// cores (`spawn_mock_mcp_on_shaped`, `write_response_framed`,
-// `spawn_mock_mcp_shaped`). That is deliberate — those four helpers have 13
-// call sites elsewhere in this file, in suites unrelated to this SSE work,
-// and a signature change would have dragged all of them into this diff.
-
-/// A single HTTP request the mock's accept loop observed, captured so
-/// tests can assert on it (e.g. session-id-on-every-POST). Header names
-/// are stored ASCII-lowercased at capture time (`ureq` sends them
-/// lowercase anyway, but [`ObservedRequest::header`] does a
-/// case-insensitive lookup regardless so an assertion never depends on
-/// that).
-struct ObservedRequest {
-    /// The JSON-RPC `method` field from the request body (`initialize`,
-    /// `notifications/initialized`, `tools/call`) — NOT the HTTP verb,
-    /// which is always POST for every request this mock accepts.
-    rpc_method: String,
-    headers: Vec<(String, String)>,
-}
-
-impl ObservedRequest {
-    /// Case-insensitive header lookup by name.
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-/// Read a complete HTTP/1.1 request from `stream`, returning every request
-/// header (name lowercased) alongside the body as a JSON Value. Assumes
-/// Content-Length is present (which `ureq` always sets for `send_json`).
-/// Returns `None` on EOF / parse failure.
-fn read_request(stream: &mut TcpStream) -> Option<(Vec<(String, String)>, serde_json::Value)> {
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut headers: Vec<(String, String)> = Vec::new();
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some((name, value)) = trimmed.split_once(':') {
-            let name = name.trim().to_ascii_lowercase();
-            let value = value.trim().to_string();
-            if name == "content-length" {
-                content_length = value.parse().ok()?;
-            }
-            headers.push((name, value));
-        }
-    }
-    let body = if content_length == 0 {
-        serde_json::Value::Null
-    } else {
-        let mut buf = vec![0u8; content_length];
-        reader.read_exact(&mut buf).ok()?;
-        serde_json::from_slice(&buf).ok()?
-    };
-    Some((headers, body))
-}
-
-/// The session id this mock assigns on `initialize`.
-///
-/// `JcodemunchClient` requires the server to assign one — an `initialize`
-/// response with no `Mcp-Session-Id` header is a hard `Protocol` failure —
-/// so without this the mock would no longer stand in for a live seam at
-/// all. Deliberately not 32 lowercase hex, so it can never be confused
-/// with a client-minted id.
-const MOCK_SESSION_ID: &str = "mock-mcp-session";
-
-/// Which wire framing the mock's accept loop answers with. Mirrors the two
-/// branches `FusedMemoryClient::post` distinguishes on `content-type`:
-/// [`Framing::Json`] drives the `else` bare-JSON-body branch,
-/// [`Framing::Sse`] drives the `ctype.contains("text/event-stream")`
-/// branch.
-#[derive(Clone, Copy, PartialEq)]
-enum Framing {
-    Json,
-    Sse,
-    /// A degenerate SSE frame carrying no `data:` line at all — just
-    /// `event: message\n\n`, as a keep-alive/comment-only chunk might
-    /// look. Exercises `post()`'s "no SSE data line in response"
-    /// refusal — one of the SSE branch's two failure modes; see
-    /// [`Framing::SseMalformedData`] for the other. The `body` argument
-    /// passed to [`write_response_framed`] is ignored under this
-    /// variant: there is by definition no data to carry.
-    SseNoData,
-    /// An SSE frame WITH a `data:` line, but whose payload is not valid
-    /// JSON — `event: message\ndata: {not json\n\n`. Exercises `post()`'s
-    /// "SSE data parse" refusal, the SSE branch's other failure mode
-    /// alongside [`Framing::SseNoData`]. Verified uncovered anywhere else
-    /// in the crate: `fused_memory_client.rs`'s own `mod tests` never
-    /// constructs a `FusedMemoryClient` or exercises `post()` at all. As
-    /// with `SseNoData`, the `body` argument passed to
-    /// [`write_response_framed`] is ignored under this variant: the
-    /// payload is fixed garbage regardless of what the caller asked to
-    /// send.
-    SseMalformedData,
-}
-
-/// Which JSON-RPC `result` envelope shape the mock's `tools/call` arm
-/// builds. Mirrors the two branches `FusedMemoryClient::call_tool`
-/// distinguishes: [`ResultShape::StructuredContent`] drives the
-/// `result.structuredContent` early return; [`ResultShape::ContentText`]
-/// drives the `result.content[].text` fallback. The `None` /
-/// error-envelope branch (task not found) is shape-independent and stays
-/// the same under either variant.
-#[derive(Clone, Copy, PartialEq)]
-enum ResultShape {
-    StructuredContent,
-    ContentText,
-}
-
-fn write_response(stream: &mut TcpStream, status: u16, body: &[u8]) {
-    write_response_with_session(stream, status, None, body)
-}
-
-/// As [`write_response`], but additionally emits an `Mcp-Session-Id`
-/// response header when `session` is `Some`.
-///
-/// Only the `initialize` arm needs it: assigning the session is the
-/// server's job, and every later request carries the id back on the
-/// request side. The mock deliberately does NOT *enforce* the contract
-/// (no 404 on an inbound id, no 400 on a missing one) — the same responder
-/// backs the `--fused-memory-url` loader tests, and `fused_memory_client`
-/// still mints its own id and sends it on `initialize`, so enforcement
-/// would turn all of those red. The jcodemunch-side contract is locked
-/// gate-resident by the hermetic unit tests in `jcodemunch_client.rs`,
-/// which assert the request headers directly.
-///
-/// Always [`Framing::Json`] — thin wrapper over [`write_response_framed`]
-/// kept byte-identical for its 13 existing call sites. Call
-/// `write_response_framed` directly to answer with SSE framing.
-fn write_response_with_session(
-    stream: &mut TcpStream,
-    status: u16,
-    session: Option<&str>,
-    body: &[u8],
-) {
-    write_response_framed(stream, status, session, Framing::Json, body);
-}
-
-/// As [`write_response_with_session`], but with the wire framing an
-/// explicit parameter rather than always JSON.
-///
-/// Under [`Framing::Sse`] the body is wrapped as a realistic MCP
-/// streamable-HTTP frame — `event: message\ndata: <json>\n\n` — rather
-/// than a bare `data:` line. The `event:` line and trailing blank line
-/// matter: they prove the client's `post()` SSE branch's `body.lines()`
-/// scan actually skips a non-`data:` line rather than getting lucky on a
-/// single-line body. `Content-Length` is computed over the WRAPPED bytes,
-/// matching what a real server would send. [`Framing::SseNoData`] and
-/// [`Framing::SseMalformedData`] instead ignore `body` entirely and wrap a
-/// fixed, framing-specific payload — see their own doc comments.
-fn write_response_framed(
-    stream: &mut TcpStream,
-    status: u16,
-    session: Option<&str>,
-    framing: Framing,
-    body: &[u8],
-) {
-    let status_text = match status {
-        200 => "OK",
-        202 => "Accepted",
-        _ => "OK",
-    };
-    let content_type = match framing {
-        Framing::Json => "application/json",
-        Framing::Sse | Framing::SseNoData | Framing::SseMalformedData => "text/event-stream",
-    };
-    let framed_body = match framing {
-        Framing::Json => body.to_vec(),
-        Framing::Sse => {
-            let mut framed = Vec::with_capacity(body.len() + 32);
-            framed.extend_from_slice(b"event: message\n");
-            framed.extend_from_slice(b"data: ");
-            framed.extend_from_slice(body);
-            framed.extend_from_slice(b"\n\n");
-            framed
-        }
-        Framing::SseNoData => b"event: message\n\n".to_vec(),
-        Framing::SseMalformedData => b"event: message\ndata: {not json\n\n".to_vec(),
-    };
-    let mut header = format!(
-        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        framed_body.len()
-    );
-    if let Some(session) = session {
-        header.push_str(&format!("Mcp-Session-Id: {session}\r\n"));
-    }
-    header.push_str("\r\n");
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(&framed_body);
-}
-
-/// Handle returned by [`spawn_mock_mcp`]. Carries the bound `SocketAddr`
-/// directly so the stop helper doesn't need to re-parse the URL (a brittle
-/// approach that hangs the test runner forever if the URL shape ever
-/// changes).
-struct MockServer {
-    url: String,
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-    /// Every request the accept loop has observed so far, under both
-    /// framings. See [`MockServer::observed_handle`].
-    observed: Arc<Mutex<Vec<ObservedRequest>>>,
-}
-
-/// Spawn a one-shot mock MCP server on an OS-assigned ephemeral port.
-/// `task_responder` is given the `tools/call` arguments and returns the
-/// JSON-RPC `result` value to send back (or `None` to return an error
-/// envelope). Returns a [`MockServer`] handle; the caller calls
-/// [`MockServer::stop`] (or lets it drop) to tear down.
-///
-/// Thin wrapper over [`spawn_mock_mcp_on`], which takes an already-bound
-/// listener so a caller can place the responder at a *chosen* address.
-fn spawn_mock_mcp<F>(task_responder: F) -> MockServer
-where
-    F: Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    spawn_mock_mcp_on(listener, task_responder)
-}
-
-/// Spawn a one-shot mock MCP server on an OS-assigned ephemeral port with
-/// an explicit wire `framing` and `tools/call` result `shape`. The single
-/// entry point for every SSE scenario in this suite — call sites name the
-/// framing/shape combination directly, e.g.
-/// `spawn_mock_mcp_shaped(Framing::Sse, ResultShape::ContentText, ...)`,
-/// rather than through a differently-named wrapper per combination. See
-/// [`spawn_mock_mcp_on_shaped`] for the accept-loop details, including
-/// exactly which leg stays JSON-shaped regardless (the
-/// `notifications/initialized` 202).
-///
-/// `spawn_mock_mcp` and `spawn_mock_mcp_on` are deliberately NOT built on
-/// this: they have 13 call sites elsewhere in this file predating this
-/// task's SSE work (see the harness section doc comment above), and this
-/// function exists precisely so those two can keep their exact
-/// pre-existing signatures untouched.
-fn spawn_mock_mcp_shaped<F>(framing: Framing, shape: ResultShape, task_responder: F) -> MockServer
-where
-    F: Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    spawn_mock_mcp_on_shaped(listener, framing, shape, task_responder)
-}
-
-/// Spawn a one-shot mock MCP server on an already-bound `listener`, speaking
-/// JSON framing with the `structuredContent` result shape. Thin
-/// [`Framing::Json`]/[`ResultShape::StructuredContent`] wrapper over
-/// [`spawn_mock_mcp_on_shaped`]; see that function for the accept-loop
-/// details (non-blocking poll, stop-flag teardown, per-leg responses).
-fn spawn_mock_mcp_on<F>(listener: TcpListener, task_responder: F) -> MockServer
-where
-    F: Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static,
-{
-    spawn_mock_mcp_on_shaped(
-        listener,
-        Framing::Json,
-        ResultShape::StructuredContent,
-        task_responder,
-    )
-}
-
-/// Spawn a one-shot mock MCP server on an ALREADY-BOUND `listener`, deriving
-/// the advertised `addr`/`url` from `listener.local_addr()`. Lets a caller
-/// stand a real MCP responder at a specific address (e.g. to play the
-/// adversary in a port-recycling regression lock) rather than at whatever
-/// ephemeral port the OS hands out.
-///
-/// `framing` (see [`Framing`]) selects the wire framing every response in
-/// the session is written with, EXCEPT the `notifications/initialized`
-/// leg, which always answers 202 with an empty body regardless of framing
-/// — that matches real MCP, and `FusedMemoryClient::post` short-circuits
-/// on status 202 before sniffing content-type, so SSE-framing that leg
-/// would be untestable fiction. `shape` (see [`ResultShape`]) selects the
-/// `tools/call` result envelope shape independently of `framing`.
-///
-/// The accept loop uses a short `set_nonblocking` poll so it wakes
-/// periodically to check the stop flag even without a wakeup connection —
-/// that way a stop request can't hang the test runner.
-fn spawn_mock_mcp_on_shaped<F>(
-    listener: TcpListener,
-    framing: Framing,
-    shape: ResultShape,
-    task_responder: F,
-) -> MockServer
-where
-    F: Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static,
-{
-    let addr = listener.local_addr().expect("local_addr");
-    let url = format!("http://127.0.0.1:{}/mcp/", addr.port());
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_clone = Arc::clone(&stop);
-    let observed: Arc<Mutex<Vec<ObservedRequest>>> = Arc::new(Mutex::new(Vec::new()));
-    let observed_clone = Arc::clone(&observed);
-    let responder = Arc::new(task_responder);
-
-    // Non-blocking accept with a short poll so the accept loop wakes
-    // regularly enough to notice the stop flag even if the wakeup
-    // connection in `stop()` never lands.
-    listener
-        .set_nonblocking(true)
-        .expect("set_nonblocking on mock listener");
-
-    let handle = thread::spawn(move || {
-        loop {
-            if stop_clone.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut stream = match listener.accept() {
-                Ok((s, _)) => s,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(_) => {
-                    // Backoff for non-WouldBlock errors (e.g. EMFILE on
-                    // a constrained CI box) so the accept loop doesn't
-                    // peg a CPU until the test's overall timeout.
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-            };
-            // Restore blocking semantics on the accepted stream so the
-            // BufReader inside read_request() doesn't busy-loop.
-            let _ = stream.set_nonblocking(false);
-            let (headers, body) = match read_request(&mut stream) {
-                Some(pair) => pair,
-                None => continue,
-            };
-            let method = body
-                .get("method")
-                .and_then(|m| m.as_str())
-                .unwrap_or("")
-                .to_string();
-            let req_id = body.get("id").cloned();
-
-            // Record the request BEFORE dispatching to the responder, and
-            // release the lock immediately — the responder (a test
-            // closure) never runs while this lock is held, so a panic
-            // inside it cannot poison `observed`.
-            {
-                let mut log = observed_clone.lock().unwrap_or_else(|e| e.into_inner());
-                log.push(ObservedRequest {
-                    rpc_method: method.clone(),
-                    headers,
-                });
-            }
-
-            match method.as_str() {
-                "initialize" => {
-                    let resp = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "protocolVersion": "2024-11-05",
-                            "capabilities": {},
-                            "serverInfo": {"name": "mock-mcp", "version": "0.1"}
-                        }
-                    });
-                    write_response_framed(
-                        &mut stream,
-                        200,
-                        Some(MOCK_SESSION_ID),
-                        framing,
-                        resp.to_string().as_bytes(),
-                    );
-                }
-                "notifications/initialized" => {
-                    // Always 202/empty regardless of `framing` — see the
-                    // doc comment above for why SSE-framing this leg would
-                    // be untestable fiction.
-                    write_response(&mut stream, 202, b"");
-                }
-                "tools/call" => {
-                    let args = body
-                        .get("params")
-                        .and_then(|p| p.get("arguments"))
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
-                    let resp_value = match responder(&args) {
-                        Some(structured) => {
-                            let result = match shape {
-                                ResultShape::StructuredContent => {
-                                    serde_json::json!({"structuredContent": structured, "content": []})
-                                }
-                                ResultShape::ContentText => serde_json::json!({
-                                    "content": [{"type": "text", "text": structured.to_string()}]
-                                }),
-                            };
-                            serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": result
-                            })
-                        }
-                        None => serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {"code": -32000, "message": "task not found"}
-                        }),
-                    };
-                    write_response_framed(
-                        &mut stream,
-                        200,
-                        None,
-                        framing,
-                        resp_value.to_string().as_bytes(),
-                    );
-                }
-                _ => {
-                    write_response_framed(&mut stream, 200, None, framing, b"{}");
-                }
-            }
-        }
-    });
-
-    MockServer {
-        url,
-        addr,
-        stop,
-        handle: Some(handle),
-        observed,
-    }
-}
-
-impl MockServer {
-    fn url(&self) -> &str {
-        &self.url
-    }
-
-    /// A handle to the observed-request log, rather than a snapshot copy.
-    /// `stop` takes `self` by value, so a caller that wants a race-free
-    /// read of the log AFTER stopping (which joins the accept thread) must
-    /// grab this handle first and read through it once `stop()` returns.
-    fn observed_handle(&self) -> Arc<Mutex<Vec<ObservedRequest>>> {
-        Arc::clone(&self.observed)
-    }
-
-    /// Signal the accept loop to exit and join the thread. Uses the bound
-    /// `SocketAddr` directly (no URL parsing) — a stop request will always
-    /// reach the loop, plus the loop's own non-blocking poll guarantees it
-    /// wakes even if the wakeup connection is dropped.
-    fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Best-effort wakeup; the non-blocking accept poll is the safety
-        // net so this can fail without hanging the test.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for MockServer {
-    fn drop(&mut self) {
-        // Idempotent shutdown if the test never called `.stop()` (e.g. on
-        // panic). Mirrors `stop()` minus the join — we let the thread
-        // tear down on its own to avoid blocking the drop path.
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
-    }
-}
-
 mod http_loader {
     use super::*;
 
@@ -3776,8 +3291,8 @@ mod http_loader {
             }))
         });
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task", "9999",
                 "--pre-done",
@@ -3806,9 +3321,9 @@ mod http_loader {
     /// Proves what the JSON sibling does not: the full three-POST MCP
     /// handshake and the `get_task` `structuredContent` decode complete
     /// when the server answers `Content-Type: text/event-stream` instead
-    /// of `application/json` — i.e. `post()`'s
-    /// `ctype.contains("text/event-stream")` branch is exercised
-    /// end-to-end through the real binary for the first time.
+    /// of `application/json` — i.e. `mcp_wire::decode_body`'s
+    /// `contains("text/event-stream")` branch is exercised through
+    /// `FusedMemoryClient::post` end-to-end via the real binary.
     ///
     /// Also locks the session-id-on-every-POST contract on this same run
     /// (folded in here rather than kept as its own test — a second full
@@ -3857,8 +3372,8 @@ mod http_loader {
         });
         let observed = mock.observed_handle();
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "9998",
@@ -3978,8 +3493,8 @@ mod http_loader {
             }))
         });
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "9997",
@@ -4034,8 +3549,8 @@ mod http_loader {
             }))
         });
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task", "4242",
                 "--pre-done",
@@ -4076,8 +3591,8 @@ mod http_loader {
 
         let mock = spawn_mock_mcp(|_args| None);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task", "0000",
                 "--pre-done",
@@ -4120,8 +3635,8 @@ mod http_loader {
         let mock =
             spawn_mock_mcp_shaped(Framing::Sse, ResultShape::StructuredContent, |_args| None);
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "9995",
@@ -4161,8 +3676,9 @@ mod http_loader {
     /// Negative SSE lock: a data-less SSE frame (e.g. a keep-alive or
     /// comment-only chunk, no `data:` line at all) on the `initialize`
     /// leg must be refused rather than silently treated as an empty or
-    /// successful response. Exercises `post()`'s "no SSE data line in
-    /// response" refusal — one of the SSE branch's two failure modes; see
+    /// successful response. Exercises the "no SSE data line in response"
+    /// refusal `post()` gets from `mcp_wire::decode_body` — one of the SSE
+    /// branch's two failure modes; see
     /// [`pre_done_via_http_loader_sse_malformed_data_exits_125`] below for
     /// the other (a `data:` line whose payload isn't valid JSON).
     #[test]
@@ -4188,8 +3704,8 @@ mod http_loader {
             },
         );
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "9994",
@@ -4226,14 +3742,10 @@ mod http_loader {
 
     /// Negative SSE lock: an SSE `data:` line whose payload is not valid
     /// JSON must be refused rather than silently treated as an empty or
-    /// successful response. Exercises `post()`'s "SSE data parse" refusal
-    /// — the SSE branch's other failure mode, sibling to
+    /// successful response. Exercises the "SSE data parse" refusal
+    /// `post()` gets from `mcp_wire::decode_body` — the SSE branch's other
+    /// failure mode, sibling to
     /// [`pre_done_via_http_loader_sse_no_data_line_exits_125`] above.
-    /// Verified uncovered anywhere else in the crate before this test:
-    /// `fused_memory_client.rs`'s own `mod tests` only covers
-    /// `parse_iso8601_to_epoch`, `days_from_civil` and
-    /// `task_metadata_from_wire` — it never constructs a
-    /// `FusedMemoryClient` or exercises `post()` at all.
     #[test]
     fn pre_done_via_http_loader_sse_malformed_data_exits_125() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4255,8 +3767,8 @@ mod http_loader {
             },
         );
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task",
                 "9993",
@@ -4291,7 +3803,51 @@ mod http_loader {
         );
     }
 
-    /// Sweep path via HTTP loader: `--since` (no `--pre-done`) routes
+    /// The parameters the live fused-memory server's `get_tasks` declares:
+    /// dark-factory `fused-memory/src/fused_memory/server/tools.py::get_tasks`,
+    /// whose arguments `server/unknown_argument_guard.py` checks on every call.
+    const FUSED_MEMORY_GET_TASKS_DECLARED: &[&str] = &[
+        "project_root",
+        "tag",
+        "page_size",
+        "offset",
+        "statuses",
+        "fields",
+    ];
+
+    /// A `spawn_mock_mcp` responder that answers like the live fused-memory
+    /// server's `get_tasks`: a call naming an argument the tool does not
+    /// declare is refused with the server's `unknown_argument` reply rather
+    /// than ignored, and any other call gets `tasks`.
+    fn live_get_tasks_responder(
+        tasks: serde_json::Value,
+    ) -> impl Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static {
+        move |args| {
+            let provided: Vec<&str> = args
+                .as_object()
+                .map(|arguments| arguments.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let unknown: Vec<&str> = provided
+                .iter()
+                .copied()
+                .filter(|name| !FUSED_MEMORY_GET_TASKS_DECLARED.contains(name))
+                .collect();
+            if unknown.is_empty() {
+                return Some(serde_json::json!({"tasks": tasks}));
+            }
+            Some(serde_json::json!({
+                "error": format!(
+                    "get_tasks was called with argument(s) it does not declare: {}",
+                    unknown.join(", ")
+                ),
+                "code": "unknown_argument",
+                "declared": FUSED_MEMORY_GET_TASKS_DECLARED,
+                "provided": provided,
+            }))
+        }
+    }
+
+    /// Sweep path via HTTP loader: a sweep (no `--pre-done`) routes
     /// through `get_tasks` + `collect_tasks_recursive` and must flatten
     /// subtasks before handing them to the detectors. This guards the
     /// parent/subtask plumbing that the pre-done tests don't exercise
@@ -4306,56 +3862,48 @@ mod http_loader {
         // Corroborate the parent so only the subtask should fire P5.
         insert_completed_event(&runs_db, "5000");
 
-        let mock = spawn_mock_mcp(|args| {
-            // Sweep path sends `get_tasks` with `with_subtasks: true`. The
-            // pre-done hot path sends `get_task` with `id`. Distinguish
-            // here so the mock can return the expected shape.
-            if args.get("id").is_some() {
-                return Some(serde_json::Value::Null);
-            }
-            Some(serde_json::json!({
-                "tasks": [
+        // The mock answers like the live server, which refuses a `get_tasks`
+        // argument it does not declare instead of ignoring it.
+        let mock = spawn_mock_mcp(live_get_tasks_responder(serde_json::json!([
+            {
+                "id": 5000,
+                "title": "Parent task",
+                "status": "done",
+                "updatedAt": "2026-05-16T07:39:04Z",
+                "metadata": {
+                    "files": [],
+                    "done_provenance": {"kind": "merged", "commit": "cafe", "note": null}
+                },
+                "subtasks": [
                     {
-                        "id": 5000,
-                        "title": "Parent task",
+                        "id": "5000.1",
+                        "title": "Phantom subtask",
                         "status": "done",
                         "updatedAt": "2026-05-16T07:39:04Z",
                         "metadata": {
-                            "files": [],
-                            "done_provenance": {"kind": "merged", "commit": "cafe", "note": null}
-                        },
-                        "subtasks": [
-                            {
-                                "id": "5000.1",
-                                "title": "Phantom subtask",
-                                "status": "done",
-                                "updatedAt": "2026-05-16T07:39:04Z",
-                                "metadata": {
-                                    "files": ["crates/reify-audit/src/lib.rs"],
-                                    "done_provenance": {
-                                        "kind": "merged",
-                                        "commit": "deadbeef",
-                                        "note": null
-                                    }
-                                }
+                            "files": ["crates/reify-audit/src/lib.rs"],
+                            "done_provenance": {
+                                "kind": "merged",
+                                "commit": "deadbeef",
+                                "note": null
                             }
-                        ]
+                        }
                     }
                 ]
-            }))
-        });
+            }
+        ])));
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
-                "--since", "2026-05-01",
                 "--pattern", "P5",
+                "--no-jcodemunch",
                 "--fused-memory-url", mock.url(),
                 "--runs-db", runs_db.to_str().unwrap(),
                 "--project-root", dir.to_str().unwrap(),
             ])
             .output()
-            .expect("invoke reify-audit --since (sweep)");
+            .expect("invoke reify-audit (sweep)");
 
         mock.stop();
 
@@ -4400,8 +3948,8 @@ mod http_loader {
         // `common::net` for why port 0 has no TOCTOU window.
         let url = common::net::unreachable_mcp_url();
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--task", "1234",
                 "--pre-done",
@@ -4417,6 +3965,73 @@ mod http_loader {
             Some(125),
             "connection refused must exit 125; stderr: {}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Pre-done via HTTP loader: a fused-memory that accepts the call but
+    /// stalls its `get_task` reply must cost the hook a diagnosable 125,
+    /// not dark-factory's 30 s hook kill (`pre_done_hook_timeout`), which
+    /// would also hold the project's task-mutation write lock for all 30 s.
+    ///
+    /// The reply is held for [`STALL`]: past the pre-done fetch budget, yet
+    /// inside the 30 s per-request cap, so only a pre-done budget cuts it
+    /// short. It is a corroborated task, so a binary that waited it out
+    /// would exit 0, not 125. The test therefore pins the budget below
+    /// `STALL`. It asserts no elapsed time; `released` only lets the mock
+    /// stop waiting once the binary has exited.
+    #[test]
+    fn pre_done_via_http_loader_stalled_get_task_exits_125_inside_the_hook_timeout() {
+        const STALL: Duration = Duration::from_secs(20);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let runs_db = write_empty_runs_db(dir);
+        insert_completed_event(&runs_db, "9999");
+
+        let released = Arc::new(AtomicBool::new(false));
+        let released_in_mock = Arc::clone(&released);
+        let mock = spawn_mock_mcp(move |_args| {
+            let stalled_at = std::time::Instant::now();
+            while !released_in_mock.load(Ordering::Relaxed) && stalled_at.elapsed() < STALL {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Some(serde_json::json!({
+                "id": "9999",
+                "title": "Mock task 9999",
+                "status": "done",
+                "updatedAt": "2026-05-16T07:39:04Z",
+                "metadata": {
+                    "files": [],
+                    "done_provenance": {"kind": "merged", "commit": "cafebabe", "note": null}
+                }
+            }))
+        });
+
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
+            .args([
+                "--task", "9999",
+                "--pre-done",
+                "--fused-memory-url", mock.url(),
+                "--runs-db", runs_db.to_str().unwrap(),
+                "--project-root", dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke reify-audit");
+
+        released.store(true, Ordering::Relaxed);
+        mock.stop();
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(125),
+            "a get_task reply stalled past the pre-done budget must exit 125; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("error loading task 9999 from fused-memory")
+                && stderr.contains("timed out"),
+            "the 125 must name the stalled fetch as a timeout; stderr: {stderr}"
         );
     }
 
@@ -4440,29 +4055,18 @@ mod http_loader {
         // serialized.
         let oversized_title = "x".repeat(11 * 1024 * 1024);
 
-        let mock = spawn_mock_mcp(move |args| {
-            // Sweep path sends `get_tasks` (no `id`). Pre-done path sends
-            // `get_task` with `id`. Return Null for any `get_task` calls
-            // (there should be none in a sweep, but guard anyway).
-            if args.get("id").is_some() {
-                return Some(serde_json::Value::Null);
+        let mock = spawn_mock_mcp(live_get_tasks_responder(serde_json::json!([
+            {
+                "id": 1,
+                "status": "pending",
+                "title": oversized_title,
+                "metadata": {}
             }
-            Some(serde_json::json!({
-                "tasks": [
-                    {
-                        "id": 1,
-                        "status": "pending",
-                        "title": oversized_title,
-                        "metadata": {}
-                    }
-                ]
-            }))
-        });
+        ])));
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
-                "--since", "2026-01-01",
                 "--pattern", "P1",
                 "--no-jcodemunch",
                 "--fused-memory-url", mock.url(),
@@ -4478,7 +4082,8 @@ mod http_loader {
         assert_ne!(
             out.status.code(),
             Some(125),
-            "oversized corpus must NOT overflow (exit 125 = ureq cap hit); stderr:\n{stderr}"
+            "oversized corpus must NOT overflow (exit 125 = the loader refused the corpus: \
+             the ureq cap, or a get_tasks refusal); see stderr:\n{stderr}"
         );
         assert_eq!(
             out.status.code(),
@@ -4505,10 +4110,9 @@ mod http_loader {
         // adapter is `{}` (no `tasks` array).
         let mock = spawn_mock_mcp(|_args| Some(serde_json::json!({})));
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
-                "--since", "1970-01-01",
                 "--fused-memory-url", mock.url(),
                 "--runs-db", runs_db.to_str().unwrap(),
                 "--project-root", dir.to_str().unwrap(),
@@ -4556,11 +4160,9 @@ mod http_loader {
             Some(serde_json::json!({}))
         });
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
-                "--since",
-                "1970-01-01",
                 "--fused-memory-url",
                 mock.url(),
                 "--runs-db",
@@ -4609,6 +4211,7 @@ mod freshness_gate {
     use crate::common::index_fixture::{
         expected_repo_id, index_db_path, init_git_repo_with_one_commit, write_index_db,
     };
+    use crate::common::mcp_mock::{InitializeReply, MockConfig, spawn_mock_mcp_configured};
 
     const BOGUS_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -4662,8 +4265,8 @@ mod freshness_gate {
         }
 
         fn run_raw(&self, pattern: &[&str], extra: &[&str]) -> std::process::Output {
-            let bin = env!("CARGO_BIN_EXE_reify-audit");
-            let mut cmd = Command::new(bin);
+            let bin = test_package::bin_exe("reify-audit");
+            let mut cmd = Command::new(&bin);
             cmd.args(pattern);
             cmd.args([
                 "--tasks-file", self.tasks_file.to_str().unwrap(),
@@ -4689,8 +4292,8 @@ mod freshness_gate {
             env: &[(&str, Option<&str>)],
             extra: &[&str],
         ) -> std::process::Output {
-            let bin = env!("CARGO_BIN_EXE_reify-audit");
-            let mut cmd = Command::new(bin);
+            let bin = test_package::bin_exe("reify-audit");
+            let mut cmd = Command::new(&bin);
             cmd.args(["--pattern", pattern]);
             cmd.args([
                 "--tasks-file", self.tasks_file.to_str().unwrap(),
@@ -5001,16 +4604,16 @@ mod freshness_gate {
     }
 
     /// B7 — detectors that never touch jcodemunch must be unaffected by a
-    /// stale index. `needs_jcodemunch` is false for a P2/P5-only run, so no
-    /// client is constructed and the gate is unreachable. A gate that fired
-    /// here would turn every P2/P5 sweep red on any machine with a stale
+    /// stale index. `needs_jcodemunch` is false for a P2/PDSSENTINEL-only run,
+    /// so no client is constructed and the gate is unreachable. A gate that
+    /// fired here would turn every such sweep red on any machine with a stale
     /// corpus it never consults.
     #[test]
     fn b7_non_jcodemunch_patterns_ignore_a_stale_index() {
         let s = scenario();
         write_index_db(&s.index_dir, &s.repo_id, Some(BOGUS_SHA), 12);
 
-        let out = s.run("P2,P5", &[]);
+        let out = s.run("P2,PDSSENTINEL", &[]);
         let stderr = String::from_utf8_lossy(&out.stderr);
 
         assert_eq!(out.status.code(), Some(0), "stderr:\n{stderr}");
@@ -5058,6 +4661,70 @@ mod freshness_gate {
         );
     }
 
+    /// BOUNDARY B3 — a responder that assigns a session id but answers
+    /// `initialize` with a body that is not an MCP `InitializeResult` (here a
+    /// bare `{}`) is not a live seam, so the binary must take the
+    /// CONSTRUCTION fail-soft exactly as it does for a serve that is down.
+    ///
+    /// No index is written, on purpose. Had the handshake been accepted, the
+    /// §4.3 gate would find no index under this jcodemunch-only run set and
+    /// refuse with `E_JC_INDEX_EMPTY` / exit 125. So the absence of every
+    /// `E_JC_INDEX_` marker, next to the handshake-refused breadcrumb, is what
+    /// shows construction failed rather than being admitted.
+    #[test]
+    fn non_mcp_initialize_responder_takes_the_construction_fail_soft() {
+        let s = scenario();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let config = MockConfig {
+            initialize: InitializeReply::Raw {
+                status: 200,
+                body: "{}",
+            },
+            ..MockConfig::default()
+        };
+        let mock = spawn_mock_mcp_configured(listener, config, |_args| None);
+        let mock_url = mock.url().to_string();
+        let out = s.run("PLAYER", &["--jcodemunch-url", &mock_url]);
+        mock.stop();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "a non-MCP initialize reply must fail-soft like a down serve, not \
+             refuse; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "{} '{}'",
+                breadcrumbs::CONSTRUCTION_HANDSHAKE_REFUSED,
+                mock_url
+            )),
+            "the handshake must have been REJECTED, taking the handshake-refused \
+             construction breadcrumb; stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(breadcrumbs::CONSTRUCTION_UNREACHABLE),
+            "the responder ANSWERED, so it must not be labelled unreachable; \
+             stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("E_JC_INDEX_"),
+            "the §4.3 gate must not have run: it only runs after a successful \
+             handshake; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr_has_parseable_findings_array(&stderr),
+            "a fail-soft run still emits its findings array; stderr:\n{stderr}"
+        );
+        let findings = parse_findings_from_stderr(&stderr);
+        assert!(
+            findings.is_empty(),
+            "the degraded seam answers nothing, so PLAYER has nothing to \
+             report; got {findings:?}\nstderr:\n{stderr}"
+        );
+    }
+
     /// Overwrite `tasks_file` with ONE P1-eligible done task pinned to
     /// `commit`, replacing whatever `scenario()` put there.
     ///
@@ -5100,8 +4767,8 @@ mod freshness_gate {
     /// Exit 0 (the seam fail-softs, it does not refuse); no `E_JC_INDEX_`
     /// marker (the §4.3 gate ADMITTED the run, so a detector really did
     /// execute and the breadcrumb the caller asserts on is reachable); no
-    /// `jcodemunch unreachable at` (the handshake SUCCEEDED, so this is the
-    /// PER-CALL layer and not the CONSTRUCTION one).
+    /// `breadcrumbs::CONSTRUCTION` label (the handshake SUCCEEDED, so this is
+    /// the PER-CALL layer and not the CONSTRUCTION one).
     ///
     /// Shared by all three `per_call_fail_soft_*` tests rather than written
     /// three times over — the shape `jcodemunch_live.rs::assert_live_leg`
@@ -5122,24 +4789,27 @@ mod freshness_gate {
              detector ever ran and the per-call breadcrumb is unreachable; \
              stderr:\n{stderr}"
         );
-        assert!(
-            !stderr.contains("jcodemunch unreachable at"),
-            "the handshake must have SUCCEEDED, or this would be the \
-             CONSTRUCTION fail-soft layer rather than the PER-CALL one; \
-             stderr:\n{stderr}"
-        );
+        for label in breadcrumbs::CONSTRUCTION {
+            assert!(
+                !stderr.contains(label),
+                "the handshake must have SUCCEEDED, or this would be the \
+                 CONSTRUCTION fail-soft layer (`{label}`) rather than the \
+                 PER-CALL one; stderr:\n{stderr}"
+            );
+        }
     }
 
-    /// PER-CALL FAIL-SOFT — the vacuous pass that survives every other check.
+    /// PER-CALL FAIL-SOFT, PDEAD — the anti-rot lock for
+    /// `breadcrumbs::PDEAD_GET_DEAD_CODE`.
     ///
     /// CONSUMER: `jcodemunch_live.rs::assert_live_leg`, via
-    /// `breadcrumbs::PDEAD_CALL`. This test is the anti-rot lock for that
-    /// literal. The seam tests over there prove `assert_live_leg` FIRES on a
-    /// given string; they cannot prove that string is what the binary actually
-    /// emits. This test observes the breadcrumb come out of the REAL binary on
-    /// the ordinary merge gate, so a reword of the `eprintln!` in
-    /// `RealJCodemunchOps::get_dead_code`'s `Err` arm turns THIS test red
-    /// instead of silently reverting the capstone to vacuous.
+    /// `breadcrumbs::PDEAD_CALL`. The seam tests over there prove
+    /// `assert_live_leg` FIRES on a given string; they cannot prove that
+    /// string is what the binary actually emits. This test observes the
+    /// breadcrumb come out of the REAL binary on the ordinary merge gate, so a
+    /// reword of the `eprintln!` that `RealJCodemunchOps::call_or_fail`
+    /// renders for `get_dead_code` turns THIS test red instead of leaving the
+    /// capstone asserting the absence of a string that can no longer appear.
     ///
     /// Both consumers read the SAME constant, so a reword is one edit in
     /// `tests/common/breadcrumbs.rs` and both move together. When each binary
@@ -5148,57 +4818,22 @@ mod freshness_gate {
     /// absence of a string that could no longer appear — PRD §2.4's failure
     /// mode displaced one file over.
     ///
-    /// The sibling below (`serve_down_fail_soft_takes_precedence_over_a_stale_index`,
-    /// above) pins the CONSTRUCTION layer; this pins the PER-CALL layer. They
-    /// are independent: a per-call failure happens AFTER a successful
-    /// handshake, which is exactly what the first four assertions here
-    /// document — this run is indistinguishable from success without the
-    /// fifth.
+    /// `serve_down_fail_soft_takes_precedence_over_a_stale_index` (above)
+    /// pins the CONSTRUCTION layer; this pins the PER-CALL layer. They are
+    /// independent: a per-call failure happens AFTER a successful handshake.
+    /// The contract itself — one Low `PDeadCodeUnexamined` in place of the
+    /// sweep — is `assert_per_call_fail_soft`'s, shared with PUNTESTED and
+    /// PLAYER.
     ///
     /// HERMETIC and gate-resident, like the rest of this module: no serve, no
     /// network, no `uvx`, no `#[ignore]`.
     #[test]
-    fn per_call_fail_soft_is_a_vacuous_pass_the_capstone_must_catch() {
-        let s = scenario();
-        // FRESH index, so the §4.3 gate ADMITS. Required: under a
-        // jcodemunch-only run set a stale/empty index hard-exits 125 BEFORE
-        // any `tools/call`, and no breadcrumb could ever be reached.
-        write_index_db(&s.index_dir, &s.repo_id, Some(&s.live_head), 7);
-
-        // `None` => HTTP 200 carrying a top-level JSON-RPC `error` envelope,
-        // which `JcodemunchClient::call_tool` maps to `LoadError::Protocol` —
-        // landing on precisely the `Err` arm that prints the breadcrumb.
-        // `initialize` and `notifications/initialized` are still answered
-        // normally, so `RealJCodemunchOps::new` SUCCEEDS and the construction
-        // fail-soft stays silent.
-        let mock = spawn_mock_mcp(|_args| None);
-        let out = s.run("PDEAD", &["--jcodemunch-url", mock.url()]);
-        // Tear the mock down BEFORE asserting so a failing assertion cannot
-        // leak the accept thread into the rest of the run (the convention
-        // every other mock-using test in this file follows; `Drop` alone sets
-        // the flag without joining the thread).
-        mock.stop();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-
-        // --- the four assertions that ALL PASS on this vacuous run ---
-        assert_admitted_after_a_successful_handshake(&out, &stderr);
-        let findings = parse_findings_from_stderr(&stderr);
-        assert!(
-            findings.is_empty(),
-            "the errored op returns Vec::new(), so PDEAD's array must be \
-             empty here; got {findings:?}\nstderr:\n{stderr}"
-        );
-
-        // --- the fifth, and the only one that can tell the difference ---
-        assert!(
-            stderr.contains(breadcrumbs::PDEAD_GET_DEAD_CODE),
-            "the real binary must emit the per-call fail-soft breadcrumb this \
-             run's emptiness is EXPLAINED BY. Every assertion above passed, so \
-             without this one the run is indistinguishable from a genuine \
-             zero-finding success. If the `eprintln!` at \
-             the Err arm of RealJCodemunchOps::get_dead_code was reworded, \
-             update breadcrumbs::PDEAD_GET_DEAD_CODE — the live capstone reads the \
-             same constant and moves with it.\nstderr:\n{stderr}"
+    fn per_call_fail_soft_on_pdead() {
+        assert_per_call_fail_soft(
+            "PDEAD",
+            "PDeadCodeUnexamined",
+            "get_dead_code_v2",
+            breadcrumbs::PDEAD_GET_DEAD_CODE,
         );
     }
 
@@ -5208,15 +4843,21 @@ mod freshness_gate {
     /// CONSUMER: `jcodemunch_live.rs::assert_live_leg`, via
     /// `breadcrumbs::P1_CALL`, which reads the same
     /// `breadcrumbs::P1_GET_CHANGED_SYMBOLS` this test asserts on — so a
-    /// reword of the `eprintln!` in `RealJCodemunchOps::get_changed_symbols`'s
-    /// `Err` arm is one edit and both consumers move.
+    /// reword of the `eprintln!` that `RealJCodemunchOps::call_or_fail`
+    /// renders for `get_changed_symbols` is one edit and both consumers move.
     ///
     /// `find_references` is NOT asserted HERE, and could not be: this
-    /// responder errors every tool, so `get_changed_symbols` returns no
-    /// symbol, so `p1_producer_orphan::check`'s `for symbol in ...` loop —
-    /// which is where the `find_references` call lives — never runs its body. That is a property of THIS responder, not of the harness —
+    /// responder errors every tool, so `get_changed_symbols` errors and
+    /// `p1_producer_orphan::check` records the task as unexamined and moves
+    /// on before its per-symbol loop, where the `find_references` call
+    /// lives. That is a property of THIS responder, not of the harness —
     /// the sibling below (`per_call_fail_soft_on_p1s_second_call`) dispatches
     /// on the arguments to reach it.
+    ///
+    /// The findings array is what makes this run distinguishable from a clean
+    /// one. The failed query surfaces as one Low `P1TaskUnexamined` for the
+    /// task it left unexamined, so the run still exits 0 but no longer reads
+    /// as "P1 found nothing".
     #[test]
     fn per_call_fail_soft_on_the_p1_pair() {
         let s = scenario();
@@ -5230,10 +4871,28 @@ mod freshness_gate {
 
         assert_admitted_after_a_successful_handshake(&out, &stderr);
         let findings = parse_findings_from_stderr(&stderr);
+        assert_eq!(
+            findings.len(),
+            1,
+            "the failed get_changed_symbols must surface as exactly one \
+             finding; got {findings:?}\nstderr:\n{stderr}"
+        );
+        let finding = &findings[0];
+        assert_eq!(finding["pattern"], "P1TaskUnexamined", "got {finding:?}");
+        assert_eq!(
+            finding["severity"], "Low",
+            "Low keeps the exit code neutral; got {finding:?}"
+        );
+        assert_eq!(
+            finding["task_id"], "synthetic-per-call-p1",
+            "got {finding:?}"
+        );
         assert!(
-            findings.is_empty(),
-            "get_changed_symbols returned Vec::new(), so P1 has nothing to \
-             report; got {findings:?}\nstderr:\n{stderr}"
+            finding["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&s.live_head),
+            "the summary must name the range left unexamined; got {finding:?}"
         );
 
         assert!(
@@ -5249,9 +4908,9 @@ mod freshness_gate {
     /// PER-CALL FAIL-SOFT, P1's SECOND call — the anti-rot lock for
     /// `breadcrumbs::P1_FIND_REFERENCES`.
     ///
-    /// The sibling above errors EVERY tool, so `get_changed_symbols` returns
-    /// nothing and `find_references` is never reached. That is a limitation of
-    /// that responder, not of the mock: `spawn_mock_mcp`'s closure receives
+    /// The sibling above errors EVERY tool, so its `get_changed_symbols`
+    /// errors, P1 records the task as unexamined, and `find_references` is
+    /// never reached. That is a limitation of that responder, not of the mock: `spawn_mock_mcp`'s closure receives
     /// the `tools/call` arguments, and the two calls are trivially
     /// distinguishable — `get_changed_symbols` sends
     /// `{repo, since_sha, until_sha}` while `find_references` sends
@@ -5274,6 +4933,11 @@ mod freshness_gate {
     /// finds no `#[allow(dead_code)]` / `#[cfg(test)]` above the declaration.
     /// A symbol that tripped either guard would be skipped before
     /// `find_references` was ever called, and this test would pass vacuously.
+    ///
+    /// The findings array is the second half of the lock. A failed lookup is
+    /// not an answer of "no caller", so the run must carry no
+    /// `P1ProducerOrphan` for `seed` (which `/audit` would auto-file as a
+    /// `Wire seed consumer` task), and one Low `P1TaskUnexamined` naming it.
     ///
     /// HERMETIC and gate-resident: no serve, no network, no `uvx`, no
     /// `#[ignore]`.
@@ -5310,28 +4974,42 @@ mod freshness_gate {
         );
 
         // The symbol flowed all the way through: find_references errored, so
-        // it returned no reference, so P1 found no non-test caller and
-        // reported the orphan. Asserting the FINDING (not emptiness) is what
-        // proves the row survived decode + enrichment + every per-symbol
-        // suppression guard.
+        // P1 SKIPPED `seed` rather than reading the failure as "no caller",
+        // and recorded the task as unexamined, naming the symbol. A finding
+        // that names `seed` (not emptiness) is what proves the row survived
+        // decode + enrichment + every per-symbol suppression guard and reached
+        // the find_references call.
         let findings = parse_findings_from_stderr(&stderr);
+        assert!(
+            !findings.iter().any(|f| f["pattern"] == "P1ProducerOrphan"),
+            "a failed find_references proves nothing about callers, so it must \
+             never become an orphan; got {findings:?}\nstderr:\n{stderr}"
+        );
         assert_eq!(
             findings.len(),
             1,
-            "expected exactly the one orphan finding for `seed`; \
+            "expected exactly the one unexamined finding for the task; \
              got {findings:?}\nstderr:\n{stderr}"
         );
+        let finding = &findings[0];
+        assert_eq!(finding["pattern"], "P1TaskUnexamined", "got {finding:?}");
         assert_eq!(
-            findings[0]["pattern"], "P1ProducerOrphan",
-            "the finding must come from the P1 detector; \
-             got {:?}",
-            findings[0]
+            finding["severity"], "Low",
+            "Low keeps the exit code neutral; got {finding:?}"
+        );
+        assert_eq!(
+            finding["task_id"], "synthetic-per-call-p1",
+            "got {finding:?}"
+        );
+        let summary = finding["summary"].as_str().unwrap_or_default();
+        assert!(
+            summary.contains("`seed`"),
+            "the finding must name the symbol the mock returned, or the row \
+             did not actually reach the detector; got {finding:?}"
         );
         assert!(
-            findings[0]["summary"].as_str().unwrap_or_default().contains("`seed`"),
-            "the finding must name the symbol the mock returned, or the row \
-             did not actually reach the detector; got {:?}",
-            findings[0]
+            summary.contains(&s.live_head),
+            "the summary must name the task's range; got {finding:?}"
         );
 
         assert!(
@@ -5341,6 +5019,109 @@ mod freshness_gate {
              the Err arm of RealJCodemunchOps::find_references was reworded, \
              update breadcrumbs::P1_FIND_REFERENCES — the live capstone reads the \
              same constant.\nstderr:\n{stderr}"
+        );
+    }
+
+    /// The `Err`-arm breadcrumbs of `RealJCodemunchOps::get_untested_symbols`
+    /// and `::get_layer_violations`. Each has one consumer, the lock below it,
+    /// so they live here rather than in `breadcrumbs.rs`, which holds only
+    /// literals the live capstone also reads (its `P1_CALL` doc excludes these).
+    const PUNTESTED_GET_UNTESTED_SYMBOLS: &str = "jcodemunch get_untested_symbols:";
+    const PLAYER_GET_LAYER_VIOLATIONS: &str = "jcodemunch get_layer_violations:";
+
+    /// The corpus-level PER-CALL contract PDEAD, PUNTESTED and PLAYER share,
+    /// stated once. Runs one jcodemunch-only `pattern` after a successful
+    /// handshake against a responder that errors every `tools/call`, and
+    /// asserts: admitted; a findings array holding exactly one Low,
+    /// empty-`task_id` `unexamined` finding whose summary names the failed
+    /// wire `tool` (the detector's one query is its whole sweep, so the
+    /// failure replaces the run's result); and `breadcrumb` on stderr, which
+    /// pins that `Err` arm's `eprintln!` against the real binary.
+    ///
+    /// The index is FRESH because every caller's run set is jcodemunch-only,
+    /// so a stale or empty index would exit 125 before any `tools/call`.
+    ///
+    /// The responder's `None` is HTTP 200 carrying a top-level JSON-RPC
+    /// `error` envelope, which `JcodemunchClient::call_tool` maps to
+    /// `LoadError::Protocol` — landing on precisely the `Err` arm under test.
+    /// `initialize` and `notifications/initialized` are still answered
+    /// normally, so `RealJCodemunchOps::new` SUCCEEDS and the construction
+    /// fail-soft stays silent.
+    fn assert_per_call_fail_soft(pattern: &str, unexamined: &str, tool: &str, breadcrumb: &str) {
+        let s = scenario();
+        write_index_db(&s.index_dir, &s.repo_id, Some(&s.live_head), 7);
+
+        let mock = spawn_mock_mcp(|_args| None);
+        let out = s.run(pattern, &["--jcodemunch-url", mock.url()]);
+        // Tear the mock down BEFORE asserting so a failing assertion cannot
+        // leak the accept thread into the rest of the run (`Drop` alone sets
+        // the flag without joining the thread).
+        mock.stop();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert_admitted_after_a_successful_handshake(&out, &stderr);
+        assert!(
+            stderr_has_parseable_findings_array(&stderr),
+            "{pattern} must still print a findings array — an absent one must \
+             not pass for an empty one; stderr:\n{stderr}"
+        );
+        let findings = parse_findings_from_stderr(&stderr);
+        assert_eq!(
+            findings.len(),
+            1,
+            "the failed {tool} must surface as exactly one finding; \
+             got {findings:?}\nstderr:\n{stderr}"
+        );
+        let finding = &findings[0];
+        assert_eq!(finding["pattern"], unexamined, "got {finding:?}");
+        assert_eq!(
+            finding["severity"], "Low",
+            "Low keeps the exit code neutral; got {finding:?}"
+        );
+        assert_eq!(
+            finding["task_id"], "",
+            "{pattern} is repo-wide; got {finding:?}"
+        );
+        assert!(
+            finding["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(tool),
+            "the summary must name the failed tool `{tool}`; got {finding:?}"
+        );
+        assert!(
+            stderr.contains(breadcrumb),
+            "the real binary must emit `{breadcrumb}`. If that Err arm's \
+             `eprintln!` was reworded, update the const that spells it.\
+             \nstderr:\n{stderr}"
+        );
+    }
+
+    /// PER-CALL FAIL-SOFT, PUNTESTED — locks the breadcrumb
+    /// `RealJCodemunchOps::call_or_fail` renders for `get_untested_symbols`
+    /// against the real binary.
+    /// HERMETIC and gate-resident.
+    #[test]
+    fn per_call_fail_soft_on_puntested() {
+        assert_per_call_fail_soft(
+            "PUNTESTED",
+            "PUntestedUnexamined",
+            "get_untested_symbols",
+            PUNTESTED_GET_UNTESTED_SYMBOLS,
+        );
+    }
+
+    /// PER-CALL FAIL-SOFT, PLAYER — locks the breadcrumb
+    /// `RealJCodemunchOps::call_or_fail` renders for `get_layer_violations`
+    /// against the real binary.
+    /// HERMETIC and gate-resident.
+    #[test]
+    fn per_call_fail_soft_on_player() {
+        assert_per_call_fail_soft(
+            "PLAYER",
+            "PLayerViolationUnexamined",
+            "get_layer_violations",
+            PLAYER_GET_LAYER_VIOLATIONS,
         );
     }
 
@@ -5370,12 +5151,13 @@ mod freshness_gate {
     /// corpus.
     ///
     /// The default sweep runs P2, P5, PTODO and PDSSENTINEL alongside P1, and
-    /// none of those four consult jcodemunch at all. Refusing the process here
-    /// would delete four working detectors' output over one stale index — and
+    /// only P5's H2 pass among them consults jcodemunch. Refusing the process
+    /// here would delete four working detectors' output over one stale index —
+    /// and
     /// §4.2 makes that the EXPECTED case, not an anomaly: identity is now
     /// per-checkout, so every task worktree derives an id nothing has indexed.
-    /// A default `reify-audit --since <date>` from any warm lane with the
-    /// serve up would exit 125 with zero findings.
+    /// A default sweep from any warm lane with the serve up would exit 125
+    /// with zero findings.
     ///
     /// So the corpus is still never queried (the Noop seam answers every
     /// jcodemunch call with nothing), but the run completes and emits its
@@ -5400,14 +5182,29 @@ mod freshness_gate {
             "the non-jcodemunch detectors must still emit their findings; stderr:\n{stderr}"
         );
         // Degraded, not silent: the marker keeps the condition machine-
-        // detectable, and the breadcrumb names what was lost.
+        // detectable, and P1 records itself unexamined for this run.
         assert!(
             stderr.contains("E_JC_INDEX_STALE"),
             "the degraded sweep must still carry the marker; stderr:\n{stderr}"
         );
+        let findings = parse_findings_from_stderr(&stderr);
+        let p1_unexamined: Vec<&serde_json::Value> = findings
+            .iter()
+            .filter(|f| f["pattern"].as_str() == Some("P1TaskUnexamined"))
+            .collect();
+        assert_eq!(
+            p1_unexamined.len(),
+            1,
+            "exactly one run-level P1TaskUnexamined; findings:\n{:#}",
+            serde_json::Value::Array(findings.clone())
+        );
+        assert_eq!(p1_unexamined[0]["task_id"].as_str(), Some(""));
         assert!(
-            stderr.contains("degraded to zero findings"),
-            "the breadcrumb must name what was lost; stderr:\n{stderr}"
+            p1_unexamined[0]["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("E_JC_INDEX_STALE")),
+            "the record must carry the index refusal; got {:#}",
+            p1_unexamined[0]
         );
     }
 
@@ -5495,8 +5292,8 @@ mod freshness_gate {
         std::fs::create_dir_all(&non_git).expect("create non-git root");
         let mock = spawn_jcodemunch_mock();
 
-        let bin = env!("CARGO_BIN_EXE_reify-audit");
-        let out = Command::new(bin)
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
             .args([
                 "--pattern", "P1",
                 "--tasks-file", s.tasks_file.to_str().unwrap(),
@@ -5611,8 +5408,8 @@ mod wire_identity {
 
     impl Fixture {
         fn run(&self, url: &str, extra: &[&str]) -> std::process::Output {
-            let bin = env!("CARGO_BIN_EXE_reify-audit");
-            let mut cmd = Command::new(bin);
+            let bin = test_package::bin_exe("reify-audit");
+            let mut cmd = Command::new(&bin);
             cmd.args([
                 "--pattern", "PLAYER",
                 "--jcodemunch-url", url,

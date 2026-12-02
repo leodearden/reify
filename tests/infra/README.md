@@ -5,7 +5,17 @@ Shell meta-tests for reify's infrastructure scripts (`scripts/lib_portable.sh`,
 
 ## Auto-discovery
 
-`run_all.sh` discovers and runs every file matching `test_*.sh` in this directory.
+`run_all.sh` discovers through ONE predicate, `classification_discovered_set` in
+[`run-all-classification-lib.sh`](run-all-classification-lib.sh): regular files
+(symlinks followed) matching `test_*.sh` in this directory, minus
+`test_helpers.sh`, sorted with `LC_ALL=C`. Every branch consumes it — the pool,
+legacy `REIFY_RUN_ALL_POOL_DISABLE=1`, `REIFY_RUN_ALL_MEMBER_SUBSET` and
+`--scope host-infra` — and so does the `REIFY_RUN_ALL_SUBSET_COUNT_ONLY` probe.
+The member subset, the H3 exclusion and the host-exclusive bucket are filters
+over its output, so native `test_*.py` discovery (#7445) is a change to that
+one function. The adoption-ratchet row `inline-discovery-loop` holds
+`run_all.sh` at zero code lines spelling a `test_*` glob (see "Adoption
+ratchet" below).
 To add a new meta-test, create `test_<name>.sh` — it will be picked up automatically
 on the next `run_all.sh` invocation and in CI.
 
@@ -59,6 +69,13 @@ task #7445. The deadline-capable-suite derivation
 two together, so a ported member keeps its roster place and its
 non-vacuity check. Making `test_*.py` discovery native — which would retire
 this wrapper idiom — is task #7445.
+
+**Moves are not authorship (D7).** New *assertions* are Python (stdlib
+`unittest` + `.sh` wrapper + manifest row). A satellite that *receives*
+existing bash blocks from an h14 partition stays bash: that is a
+behaviour-preserving move, not new authorship, consistent with the policy's
+"no scheduled mass migration". See PRD
+`docs/prds/v0_6/run-all-runner-infra-harness.md` §3 D7 and the migration policy.
 
 ## Shared test helpers
 
@@ -163,8 +180,10 @@ and the assertions about contention pass vacuously or fail for the wrong reason.
 Where the holder is itself self-timed it can also be **overrun**: the grace eats
 into the hold, so the contention window shrinks below what the assertions need.
 `slot_holder_handshake_lib.sh` closes the first side with a causal barrier
-(`holder_wait_until_held`, `holder_wait_for_marker`) and the second with a
-test-released holder (`holder_spawn_gated` / `holder_release`).
+(`holder_wait_until_held`, `holder_wait_for_marker`, or
+`holder_wait_until_waiter_queued` when the contended party is a blocked
+*waiter* rather than the holder) and the second with a test-released holder
+(`holder_spawn_gated` / `holder_release`).
 
 A `sleep <number>` statement is flagged iff it carries no `holder-sleep:allow`
 token and either:
@@ -197,17 +216,11 @@ sleep 0.3  # holder-sleep:allow — one-sided: the check below can only
 The reason should say why the fixed interval cannot produce a false PASS, so
 the exemption is auditable.
 
-**Current blessed survivors** (as of task #6247):
+**Current blessed survivors** (as of task #7359):
 - `test_jobserver_balancer.sh` Block 19b: a kernel-reap grace after `kill -9`,
   not a holder handshake at all — nothing holds a lock across it.  It matches
   clause 1 on the lone word *grace*, which is exactly the lexeme over-reach the
   escape exists for.
-- `test_seed_warm_lane.sh` H5d and H9: the settle before each "not done yet"
-  check.  Those checks are one-sided — the holder genuinely holds the lane lock
-  until the test kills it, so an outrun settle can only false-FAIL, never
-  false-pass.  Converting them to a real `holder_wait_until_held` barrier is the
-  better fix, but it is a behavioural change rather than an annotation and is
-  filed as a follow-up.
 
 **Nothing enforces this list**, for the same reason as `wallclock:allow` above:
 `grep -rn 'holder-sleep:allow' tests/infra/*.sh` is the authority, and this
@@ -246,8 +259,8 @@ the `LANE-LOCK RELEASE CONTRACT` block at the flock acquire in
 and a copy in this file would be one more site to update in lockstep.
 
 The permanent regression guards are hermetic and live in
-`test_seed_warm_lane.sh` — `H4b`/`H4e` (structural release marker) and `H7b`
-(an inherited FD 9 is never unlocked), plus **`H4c`**, which forks a live
+`test_seed_warm_lane.sh` — `Q4b`/`Q4e` (structural release marker) and `Q7b`
+(an inherited FD 9 is never unlocked), plus **`Q4c`**, which forks a live
 holder of a dup of seed's lane-lock FD and asserts the lock reads back free
 anyway; that last one is the only guard that fails if the release runs but has
 no effect.  This soak is the instrument for re-measuring the rate if the
@@ -284,7 +297,7 @@ allow-listed**, because flagging either would be actively harmful:
   requires a *local* open, so a file that merely inherits the descriptor is
   never considered and the guard is incapable of advising a release it has no
   right to advise.  (Whence `scripts/seed-warm-lane.sh` installs its release
-  trap *inside* the branch that opened the FD; `test_seed_warm_lane.sh`'s `H7b`
+  trap *inside* the branch that opened the FD; `test_seed_warm_lane.sh`'s `Q7b`
   pins that.)
 
 The all-clear is only worth as much as the instrument, so three liveness
@@ -362,6 +375,40 @@ plus a `--scope staged` selector) does not apply.
 Premise, detection cases and the all-clear's liveness controls:
 `test_fd_probe_self_reference.py`.
 
+## Python helper scripts live in a private directory
+
+`python3 <file>.py` puts the file's directory first on `sys.path`, and
+Python's `FileFinder` re-lists a `sys.path` directory whenever its mtime has
+changed. A helper minted as `mktemp /tmp/x_XXXXXX.py` therefore makes every
+`import` re-list the shared `/tmp` (~275K entries, touched constantly by other
+agents): seconds per helper run, which pushed `test_cpu_governance_config.sh`
+past its 1200s `run_all.sh` budget (task #10282, esc-9886-1). A world-writable
+directory on `sys.path` also lets any module planted beside the helper (a
+`yaml.py`, say) shadow its imports.
+
+Mint a private directory and give the helper a fixed name inside it, one that
+is not an importable module's name:
+
+```bash
+_PARSE_DIR="$(mktemp -d /tmp/foo_parse_XXXXXX)"
+trap 'rm -rf "$_PARSE_DIR"' EXIT    # or: _TMPDIRS+=("$_PARSE_DIR")
+_PARSE_PY="$_PARSE_DIR/foo_parse.py"
+```
+
+`test_no_shared_tmp_python_helpers.sh` flags a non-comment `mktemp` that
+mints a `.py` file (a template ending `.py`, or `--suffix=.py`) without `-d`,
+whatever its base directory. The corpus is `git ls-files -- '*.sh' 'hooks/*'`,
+the same pathspec the guards above scan (each spells out its own copy).
+
+**Scope, honestly.** It reads one line at a time, so a `mktemp` call split
+across lines is missed, and it sees only `mktemp`: a fixed-name write such as
+`cat > /tmp/x.py` and Python-side `tempfile` use are not flagged. A call's
+arguments end at the first `)`, so a template holding its own `$(...)`, as in
+`mktemp "$(dirname "$x")/h_XXXXXX.py"`, is cut short and missed.
+
+Premise, detection cases and the all-clear's liveness controls:
+`test_no_shared_tmp_python_helpers.py`.
+
 ## Cited test-path resolution (`cited-test-path-baseline.manifest`)
 
 `test_cited_test_paths_resolve.sh` guards a single contract: **prose that
@@ -400,7 +447,8 @@ A file is excluded from the scan when the citation shape appears in it as the
 gate's own *subject matter* rather than as a reference a reader is meant to
 follow — repointing a mention falsifies the record carrying it, so a finding
 against one is never actionable.  The list lives in
-`cited_test_path_exclusions()` and has two kinds of member.
+`cited_test_path_exclusions()` and has two kinds of member: structural and
+contingent.
 
 The gate's own three artifacts (the baseline, the lib, the gate) are excluded
 **structurally** — the baseline is ~300 rows each ending in a stale cited path,
@@ -416,6 +464,14 @@ includes remediation-shaped `fix` / `fix_where` fields — unpopulated today, bu
 they *would* carry live references.  If either starts being written, revisit
 the exclusion.  The vacuity floor cannot signal this for you: the codebook is
 ~0.83% of the citation corpus, far below anything the floor's bounds resolve.
+
+`docs/notes/agent-build-settings-bench-census.jsonl` is excluded
+**structurally**.  It is task 10169's census of agent cargo builds, an event log
+written once from archived agent transcripts.  Each row records a past edit or
+build event, so every test path in it is recorded payload: mention, not use.
+Repointing a row would falsify the history it records, and the finding would
+recur on every later test move, so it is never actionable.  Ruling: Leo,
+2026-11-22, esc-10169-3.
 
 ### Fingerprint grammar
 
@@ -455,6 +511,159 @@ The floor observes the **corpus** (index units and citation occurrences), never
 the findings and never the baseline, and fails if the scan collapses toward
 zero.  Its bounds are conservative lower bounds on *the instrument working*,
 not targets for the tree.
+
+## Adoption ratchet (`adoption-ratchet.manifest`)
+
+`test_infra_adoption_ratchet.sh` counts the code lines matching each row's ERE
+in [`adoption-ratchet.manifest`](adoption-ratchet.manifest) and reds only when
+a count EXCEEDS its ceiling — one-directional, like the cited-test-path
+ratchet. The row grammar lives in the manifest header. Measure with
+`python3 tests/infra/adoption_ratchet.py`. Each extraction leaf of PRD
+`docs/prds/v0_6/run-all-runner-infra-harness.md` adds its row at its
+post-extraction count.
+
+## Compiler namespace ratchet (`compiler-namespace-ratchet-baseline.txt`)
+
+`test_compiler_namespace_ratchet.sh` holds reify-compiler's glob re-exports and
+glob imports at an exact baseline, so each leaf of PRD
+`docs/prds/v0_6/compiler-module-namespace.md` lowers its row in the same diff.
+Contract: that PRD's §4 C7. The counters are `COUNTERS` in
+`test_compiler_namespace_ratchet.py`; the counting rules are the module
+docstring of the engine, `source_count_ratchet.py`.
+
+A new count ratchet picks its engine by shape: an exact two-way baseline over
+Rust production code, skipping `#[cfg(test)]` child files, is
+`source_count_ratchet.py`; a one-way ceiling over any path glob is
+`adoption_ratchet.py` (above).
+
+## Verify event channel
+
+`REIFY_VERIFY_EVENT_LOG` names a JSON-lines file: the verify tree's structured
+event channel (task 8685). Dark-factory allocates the path and exports it per
+verify invocation (PRD D5). `scripts/verify.sh` is not edited; the variable
+passes through its environment to `run_all.sh` and to every `slot_acquire`
+caller. The contract and its consumer rules are PRD
+`docs/prds/v0_6/run-all-runner-infra-harness.md` §4 (C1–C4). This section is
+reify's working reference for it.
+
+**Inert when unset**: no file is created, and the text output is
+byte-identical with and without the channel.
+
+### Writers
+
+`scripts/lib_event_log.sh` is the one encoder (sourced-only). Its header is
+the single home of the emitters' positional signatures and of the writer
+contract: inert when unset, one line per record within `EVENT_LOG_LINE_MAX`
+bytes, list fields fitted to that cap, never fatal.
+
+- `run_all.sh` writes `run_start`, `member_start`, `member_finish`,
+  `phase_finish` and `run_finish`, on every branch (pool, serial, member
+  subset, `--scope host-infra`).
+- `scripts/lib_slot_acquire.sh::slot_emit_timeout` writes `slot_timeout` for
+  every finite-WAIT deadline in the verify tree, after its unchanged
+  `@@REIFY_SLOT_TIMEOUT@@` text line. `emitter` is `slot_acquire`'s optional
+  7th argument. It defaults to the basename of the file that called
+  `slot_acquire` (`lib_test_semaphore.sh`, `cargo-test-occt-gated.sh`,
+  `lib_lane_x_flock.sh`), and to `unknown` when there is no caller file (a
+  `bash -c` body). `run_all.sh`'s pool worker passes `run_all_pool`.
+
+The lib has a second sink, `EVENT_LOG_COPY_TO`: a path every record is also
+appended to, held in a shell variable its caller never exports, so only that
+shell and its subshells write it. `run_all.sh` moves
+`REIFY_RUN_ALL_TIMING_OUT` (the per-step file `scripts/verify.sh` allocates for
+the verify ledger) into it at startup and unsets the input. The step file
+therefore holds the same records as the channel, the pool workers' soft
+`slot_timeout` records included, whether or not the channel is set, and no
+member inherits either path.
+
+### Schema (v1)
+
+Every record carries `"v":1`, `"ts_ns"`, `"pid"` and `"event"`. Any integer
+or boolean field may be `null`; the lib header says when.
+
+| `event` | Fields | Written by |
+|---|---|---|
+| `run_start` | `run_id`, `scope` (`all`/`host-infra`), `branch` (`pool`/`serial`/`subset`/`host-infra`), `discovered` | `run_all.sh`, once discovery is known |
+| `member_start` | `member` (basename), `attempt` (1/2), `mode` (`capture`/`stream`) | `_ra_run_member` |
+| `member_finish` | `member`, `attempt`, `rc`, `verdict` (`PASS`/`FAIL`/`FLAKY_PASS`/`SKIP`), `duration_ms`, `queued_ns`, `started_ns`, `ended_ns`, `fail_detail` (list), `fail_detail_omitted` | `_ra_record_result`, once per member; `_ra_record_subset_skip` for `SKIP` |
+| `phase_finish` | `phase` (`pool`/`serial`/`retry` on the pool branch, `serial` on every serial branch), `started_ns`, `ended_ns` | `_ra_phase_finish`, once per phase, at its end |
+| `slot_timeout` | `reason`, `slots`, `waited`, `disposition` (`fatal`/`soft`), `lock`, `emitter` | `slot_emit_timeout` |
+| `build_cache` | `mode` (`canon`/`real_path`), `policy` (`shared`/`mixed`/`incremental`), `backend` (`shared`/`local_fallback`/`none`), `reason` (`""`, `store_unreachable`, `store_lost`, `store_not_configured`, `read_only_server`, `legacy_build_dir`, `canon_unavailable`), `hits`, `misses`, `write_errors`, `uncached_machine_flags`, `detached_server`, `store_attempts` (int), `wall_secs`, `cpu_secs` (number), `subcommand` (cargo's, or `""` for `exec`) | `scripts/canon_cache.py` through `event_log_emit_build_cache`, once per supervised outermost `scripts/canon_run.py` invocation (which ones: `docs/notes/sccache-key-path-sensitivity.md`) |
+| `run_finish` | `discovered`, `failures`, `failed`, `flaky`, `skipped` (lists), `interrupted`, `names_omitted` | `run_all.sh`, once per run: whichever of the normal path, `_ra_on_term` and the worktree-gone exit 99 comes first |
+
+The same `build_cache` line is appended to `<build dir>/.reify-canon-journal.jsonl`,
+the invocation journal, whether or not the channel is set.
+
+Two `build_cache` fields do not mean what their names suggest:
+
+- `pid` is the pid of the short-lived shell that wrote the record, not the
+  supervisor's, so nothing can be joined on it.
+- `cpu_secs` is the processor time of every descendant of the invocation.
+  When another tree's outermost invocation runs inside it (canonical-build-path
+  boundary row 14), that tree's whole build is included, and that tree writes
+  its own row too. A sum of `cpu_secs` over rows counts such a tree twice;
+  `hits` and `misses` are not affected.
+
+The `*_ns` fields are epoch nanoseconds on the `ts_ns` clock
+(`event_log_clock_ns`). A `member_finish` times the attempt it reports, so a
+retried member's record times its retry. `queued_ns` is set only for a pool
+member's attempt 1: the moment its worker began waiting for a slot.
+`duration_ms` is `(ended_ns - started_ns)` in whole milliseconds.
+
+This leaf refines C2 in three places, and the refinements are contract:
+
+- A `SKIP` record carries `attempt` 0, and `rc`, `duration_ms`, `queued_ns`,
+  `started_ns` and `ended_ns` all null.
+- `fail_detail` keeps the newest `_RA_FAIL_DETAIL_MAX` sanitized FAIL lines,
+  each cut to the lib's `EVENT_LOG_DETAIL_ENTRY_MAX` and always valid UTF-8,
+  and newer entries win when the line cap bites.
+  `fail_detail_omitted` counts every line left out. The text FAILED-DETAIL
+  block comes from the same bound, so no reader parses its omitted-count
+  indicator line.
+- `run_finish.failures` is always exact. `failed`, then `flaky`, then
+  `skipped` are filled from one byte budget, so the kept names are a prefix of
+  their concatenation. `names_omitted` counts the names left out, which means
+  `failed` can be truncated to fit the cap while `failures` is not.
+
+### Reader
+
+The parser lives in `scripts/verify_events_lib.py` (stdlib only, safe under
+`python3 -I`), which `scripts/verify-ledger.py` shares to fold a step file into
+its record. `tests/infra/verify_events.py` is the CLI and query module over
+it. Readers never parse JSON in bash.
+
+```
+python3 -I tests/infra/verify_events.py summary PATH
+python3 -I tests/infra/verify_events.py query PATH [--event E] [--where K=V ...] [--count]
+python3 -I tests/infra/verify_events.py wait PATH [--event E] [--where K=V ...] [--count N] --timeout S
+```
+
+`summary` prints `key=value` scalars, `query` prints matching records as JSON
+lines, and `wait` exits 0 once enough records match or 1 when the timeout
+passes. Imported, `verify_events_lib` offers `read_events(path)` (a frozen
+`Events` with `records`, `skipped_lines` and `channel_present`), and
+`verify_events` offers `select`, `summarize` and `wait_for` over it. The
+parser applies C3 rule 1: a line that is not a v1 JSON object (it fails
+`json.loads`, or its `v` is not the integer 1) is skipped and counted, and a
+file with no `run_start` is "channel absent".
+
+### Isolation (C4)
+
+Members never see the variable: `_ra_spawn_member` runs every member under
+`env -u REIFY_VERIFY_EVENT_LOG`. A deadline a member hits writes no record to
+the parent channel, so every `slot_timeout` there comes from a process that is
+not a member. A member that runs a nested `run_all.sh` and needs a channel
+sets its own.
+
+### Copy-list consequence
+
+`scripts/lib_slot_acquire.sh` sources `lib_event_log.sh` by a double-quoted
+literal path, so the encoder is in `scripts/verify.sh`'s transitive source
+closure (`verify.sh` → `lib_test_semaphore.sh` → `lib_slot_acquire.sh` →
+`lib_event_log.sh`). Every hand-maintained `--print-plan` fixture copy list
+must include it. When one does not,
+`copy_list_preflight_lib.sh::assert_source_closure_copied` names it with a
+`copy-list drift: missing lib_event_log.sh` line.
 
 ## Assert behaviour, not source prose
 
@@ -503,17 +712,142 @@ selector.  Why, and the existing instances:
 [`docs/legibility/landing-contract.md`](../../docs/legibility/landing-contract.md)
 §3; when to re-check them: §5.
 
+## Signals ignored on entry (nohup, bare `&`)
+
+A non-interactive bash cannot trap or reset a signal that was `SIG_IGN` when it
+started: `trap '…' SIG` returns 0 and installs nothing, and `trap -p SIG` keeps
+printing `trap -- '' SIG<SIG>`. The disposition is inherited by every
+descendant. `nohup` ignores HUP, and a bare `cmd &` from a shell without job
+control ignores INT and QUIT. `run_all.sh`'s own pool form `( … ) &` was
+measured NOT to leak it (child `SigIgn` 0), so the gate is unaffected. An
+operator or agent who backgrounds a sweep with `nohup` or a bare `&` is
+affected. Diagnose with `grep SigIgn /proc/self/status`, where bit (sig−1) is
+set per ignored signal: `…01` under nohup, `…06` under a bare `&`.
+
+A suite that probes trap behaviour owns two jobs:
+
+- **Construct** the disposition its probe child needs with
+  `env --default-signal=SIG child` (GNU coreutils ≥ 8.31). Scope it to that
+  child, never to the suite: a suite with HUP reset is killable by the very
+  hangup it was nohup'd against.
+- **Detect** the residual case in the probe itself (no reset on this host, or a
+  wrapper that re-ignores it) and report a loud `SKIP`, never a contract `FAIL`.
+
+Worked example: `test_nextest_absent_lib.sh` arm 10c, pinned hermetically by
+arms 10i–10l. `set -m` (`test_with_jcodemunch_serve.sh`) is a narrower tool:
+it avoids bash's OWN async-INT ignore for a child the suite launches, but
+cannot undo a disposition the suite inherited. To background a sweep, use the
+harness's own backgrounding or `( setsid cmd ) &`; a bare `setsid cmd &` still
+ignores INT and QUIT (measured `SigIgn` `…06`).
+
+## Cargo registry inputs: a verdict never depends on the cache
+
+The rule (Leo, 2026-11-09): a verifying test passes or fails on the merits of
+what it tests, whatever state the cache is in. A cache only makes things
+faster; it is never part of correctness. A member that reads cargo with
+`--offline`/`--frozen` therefore obtains those inputs itself, before its first
+assertion, scoped like the read it feeds:
+
+```bash
+source "$SCRIPT_DIR/test_helpers.sh"
+source "$SCRIPT_DIR/cargo_inputs_lib.sh"
+
+_suite_fetch_cargo_inputs() {
+    cargo_inputs_fetch --target "$host" --manifest-path "$REPO_ROOT/gui/src-tauri/Cargo.toml"
+}
+assert_infra_input "the registry holds the locked inputs" \
+    "$CARGO_INPUTS_UNAVAILABLE_RC" _suite_fetch_cargo_inputs
+```
+
+Pass `--target <triple>` only when the read filters to one platform
+(`--filter-platform`, `cargo tree --target`); an unfiltered `cargo metadata`
+needs every target's crates and still fails after a host-only fetch.
+
+**Classification.** `cargo_inputs_fetch` runs `cargo fetch --locked` and
+parses cargo's output once, at the boundary:
+
+- rc 0: the inputs are present (silent).
+- cargo's output matches a known network/offline signature (`unable to update
+  registry`, `download of … failed`, `offline mode (via`, …): the registry
+  could not be reached. It prints a column-0
+  `@@REIFY_INFRA_UNAVAILABLE@@ kind=cargo_fetch` line on stderr and returns
+  `$CARGO_INPUTS_UNAVAILABLE_RC` (75).
+- anything else, such as a stale lock (`cannot update the lock file … because
+  --locked was passed`): a defect in the tree. It returns 1 and
+  `assert_infra_input` records a FAIL. Unrecognised output defaults to FAIL so
+  a tree defect is never hidden as infrastructure.
+
+**The infrastructure verdict.** On 75, `assert_infra_input` ends the member
+through `test_summary_infra_unavailable`: an assertion that already FAILed
+wins (exit 1); otherwise it prints an `INFRASTRUCTURE:` line and exits 75
+(EX_TEMPFAIL), with no FAIL line. Never a skip and never a FAIL.
+
+**A cargo build killed by its own timeout.** A build a member bounds with
+`timeout` and that is killed (exit 124) reached no verdict: a cold sccache or
+target dir, or a wait on the build-directory lock, can push it past the bound.
+That is the same infrastructure verdict: a column-0
+`@@REIFY_INFRA_UNAVAILABLE@@ kind=cargo_timeout` line on stderr, then exit 75.
+It is never a SKIP (a vacuous pass) and never a FAIL.
+`test_tree_sitter_pipeline.sh`'s `run_guarded_cargo_check` is the first user.
+That suite stops at the first such case, because each timeout spends 300s of
+its 30m selective-infra wall, and an assertion that already FAILed still wins.
+A build that hangs on a real defect also reads as 75, on every run: the guard
+prints the tail of cargo's output so a lock wait can be told from a hang.
+
+**Why network is not a gate constraint.** `verify_env` sets no
+`CARGO_NET_OFFLINE`, and the gate's own `cargo check` / clippy / nextest run
+online and download on a cold registry, so a host with no network and a cold
+registry already fails the gate's Rust steps. The member's job is to report
+that case honestly.
+
+**The cold pins need network on every run, even on a warm host.** The
+in-suite cold pins (`test_run_gui_scripts.sh` Test 43 and
+`test_affected_crates_lib.sh`'s cold-registry pin) each fetch from crates.io
+into an empty private `CARGO_HOME`: ~432MB (host target) plus ~1.3GB (all
+targets), about 1.7GB per run, paid again when run_all's serial retry reruns a
+failed member. Before task 9993 neither member needed network once the shared
+registry was warm. Now a host with no network and a WARM registry, or a
+crates.io outage, ends each of them with exit 75 at its pin.
+`test_affected_crates_lib.sh`'s pin sits mid-suite, so its later sections do
+not run.
+
+**run_all.sh still counts exit 75 as FAIL.** So until follow-up #10002 lands
+(`RESULT:` and the event schema dark-factory reads), a network blip during a
+cold pin reads as a gate FAIL rather than as INFRASTRUCTURE.
+
+**Cost.** A warm `cargo fetch --locked` needs no network and takes 0.6-2s.
+Measured cold (cargo 1.96): host target only, ~432MB and 18-38s; all targets,
+~1.3GB and ~26s. `test_cargo_inputs_lib.py` pins the lib's classification and
+runs every adopting member with an empty `CARGO_HOME` and
+`CARGO_NET_OFFLINE=true`: each must stop at its fetch with exit 75.
+
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `run_all.sh` | Discovery runner — runs all `test_*.sh` files |
-| `test_helpers.sh` | Shared library: `assert()` and `test_summary()` |
+| `run_all.sh` | Discovery runner — runs every member `classification_discovered_set` returns |
+| `run-all-classification-lib.sh` | Shared library: the discovery predicate (`classification_discovered_set`) and the manifest bucket accessors |
+| `run-all-member-budget-lib.sh` | Shared library: runs one member under its wall-clock budget in a process group of its own (`member_budget_run`) and attributes a timeout (`member_budget_exceeded`) |
+| `run-all-member-tmpdir-lib.sh` | Shared library: runs one member with a private, flock-leased TMPDIR that is removed when it exits (`member_tmpdir_run`), and removes the unleased ones a killed run left behind (`member_tmpdir_reap`); neither removes a dir a live process was started with as its TMPDIR |
+| `adoption_ratchet.py` | Adoption-ratchet engine and report CLI |
+| `adoption-ratchet.manifest` | Adoption-ratchet rows (grammar in its header) |
+| `test_infra_adoption_ratchet.sh` | Regression guard: no adoption-ratchet row exceeds its ceiling |
+| `test_infra_adoption_ratchet.py` | Its stdlib-unittest body, driving `adoption_ratchet.py` |
+| `source_count_ratchet.py` | Shared engine: counts line constructs in Rust production files against an exact baseline |
+| `compiler-namespace-ratchet-baseline.txt` | Exact counts for the compiler namespace ratchet |
+| `test_compiler_namespace_ratchet.sh` | Regression guard: reify-compiler glob re-exports and glob imports match their exact baseline |
+| `test_compiler_namespace_ratchet.py` | Its stdlib-unittest body, driving `source_count_ratchet.py` |
+| `test_helpers.sh` | Shared library: `assert()` and `test_summary()`, plus the infrastructure verdict `assert_infra_input()` / `test_summary_infra_unavailable()` |
+| `cargo_inputs_lib.sh` | Shared library: `cargo_inputs_fetch`, a suite's locked cargo inputs classified as present, unavailable (75) or a tree defect |
+| `test_cargo_inputs_lib.sh` | Tests `cargo_inputs_lib.sh` and that every member sourcing it stops at its fetch on a cold, offline registry |
+| `test_cargo_inputs_lib.py` | Its stdlib-unittest body |
 | `cited-test-path-lib.sh` | Shared library: cited-test-path scan, resolve and fingerprint derivation |
 | `cited-test-path-baseline.manifest` | Grandfather baseline for the cited-test-path ratchet |
 | `test_cited_test_paths_resolve.sh` | Regression guard: prose citing a `crates/*/tests/**.rs` path that no longer resolves |
 | `test_fd_probe_self_reference.sh` | Regression guard: a /proc probe of the current process's fd 1 inside a command substitution (reads the capture pipe) |
 | `test_fd_probe_self_reference.py` | Its stdlib-unittest body, driving `scripts/check-fd-probe-self-reference.py` |
+| `test_no_shared_tmp_python_helpers.sh` | Regression guard: a helper `.py` minted as a bare mktemp file (puts a shared temp dir on sys.path) |
+| `test_no_shared_tmp_python_helpers.py` | Its stdlib-unittest body |
 | `test_flock_detached_fork_guard.sh` | Regression guard: a locally-opened flock FD held across a detached `&` fork with no `flock -u` release |
 | `test_no_new_wallclock_upper_bounds.sh` | Regression guard: static-grep for new wall-clock upper-bound asserts |
 | `test_npm_ci_hardening.sh` | Tests npm ci guard conventions in dark-factory-orchestrator.yaml |
@@ -525,3 +859,6 @@ selector.  Why, and the existing instances:
 | `test_sync_comments_grep.sh` | Tests sync_comments grep pattern correctness |
 | `test_test_helpers.sh` | Tests the `test_helpers.sh` shared library |
 | `test_tree_sitter_pipeline.sh` | Integration tests for `scripts/tree-sitter-generate.sh` |
+| `verify_events.py` | Stdlib reader and CLI for the `REIFY_VERIFY_EVENT_LOG` verify event channel |
+| `test_verify_events.sh` | Tests the verify event channel: its writers, member isolation and `verify_events.py` |
+| `test_verify_events.py` | Its stdlib-unittest body |

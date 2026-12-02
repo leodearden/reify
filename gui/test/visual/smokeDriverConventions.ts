@@ -287,10 +287,13 @@ export function findSmokeDriverConventionViolations(source: string): SmokeDriver
 export const SMOKE_DRIVERS = [
   "smoke_appearance_e2e.mjs",
   "smoke_diagnostics_e2e.mjs",
+  "smoke_edges_toggle_e2e.mjs",
   "smoke_find_uses.mjs",
+  "smoke_launcher_e2e.mjs",
   "smoke_mesh_count_parity_e2e.mjs",
   "smoke_multi_pane_e2e.mjs",
   "smoke_rail_lengthening_e2e.mjs",
+  "smoke_slider_write_back_e2e.mjs",
   "smoke_surface_finish_viewport_e2e.mjs",
 ];
 

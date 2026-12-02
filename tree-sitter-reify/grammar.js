@@ -19,6 +19,14 @@ function callTail($) {
 }
 
 /**
+ * Precedence of the prefix forms whose last child is an unterminated
+ * expression: lambda body, quantifier predicate, conditional else-branch.
+ * Below `implies` (-15), the loosest operator, so each body extends as far
+ * right as possible. Ruling: docs/reify-language-spec.md §16.
+ */
+const TRAILING_BODY_PREC = -16;
+
+/**
  * The set of member alternatives shared by `_member` and `_guard_member`.
  * Keeping them in a single source of truth prevents the two lists from
  * silently drifting when a new member form is added to one but forgotten in
@@ -45,6 +53,7 @@ function commonMembers($) {
     $.annotation,
     $.pragma,
     $.match_arm_decl_block,
+    $.purpose_application,
   ];
 }
 
@@ -79,8 +88,11 @@ module.exports = grammar({
     // bytes between `"`, `{`, and `}` delimiters — including whitespace — that
     // would otherwise be eaten by the extras `/\s/` rule.  Aliased to the visible
     // `string_chunk` node at each call site in `interpolated_string`.
-    // ENUM ORDER: must remain the LAST entry so appending preserves all prior indices.
     $._string_content,
+    // SELECTOR_AT: the ad_hoc_selector `@`, emitted by scanner.c only when it
+    // shares its base expression's line (spec §6.1.3).
+    // ENUM ORDER: must remain the LAST entry so appending preserves all prior indices.
+    $._selector_at,
   ],
 
   extras: $ => [
@@ -97,6 +109,7 @@ module.exports = grammar({
     [$.let_declaration],
     [$.constraint_declaration],
     [$.constraint_instantiation],
+    [$.purpose_application],
     [$.minimize_declaration],
     [$.maximize_declaration],
     [$.sub_declaration],
@@ -320,6 +333,8 @@ module.exports = grammar({
       '}',
     ),
 
+    // `port_declaration` is deliberately absent: trait-required ports are deferred.
+    // See docs/prds/v0_6/generic-assemblies-interface-traits.md (milestone #7882).
     trait_member: $ => choice(
       $.param_declaration,
       $.let_declaration,
@@ -330,6 +345,7 @@ module.exports = grammar({
       $.function_signature,
       $.annotation,
       $.pragma,
+      $.purpose_application,
     ),
 
     // ── Field definition ─────────────────────────────────────
@@ -419,6 +435,16 @@ module.exports = grammar({
       $.default_declaration,
       $.pragma,
       $.structure_definition,
+      $.purpose_application,
+    ),
+
+    // Member line applying a purpose to the entity it is written in
+    // (instances-on-the-core PRD, D2). Arguments are a call's arguments.
+    purpose_application: $ => seq(
+      'purpose',
+      field('name', $.identifier),
+      callTail($),
+      optional(field('guard', $.where_clause)),
     ),
 
     // ── Constraint definition (top-level) ────────────────────
@@ -1599,6 +1625,7 @@ module.exports = grammar({
 
     // ── Expressions ─────────────────────────────────────────
     // Precedence (low → high):
+    //  -16: trailing bodies (lambda, quantifier, conditional else) — see TRAILING_BODY_PREC
     //  -15: implies (keyword, right-assoc) — loosest in language
     //  -14: or  (keyword, left-assoc)
     //  -13: and (keyword, left-assoc)
@@ -1645,7 +1672,7 @@ module.exports = grammar({
 
     // ── Lambda expression ─────────────────────────────────
     // |params| body — body extends as far right as possible (lowest precedence)
-    lambda_expression: $ => prec.right(0, seq(
+    lambda_expression: $ => prec.right(TRAILING_BODY_PREC, seq(
       '|',
       commaSep($.lambda_param),
       '|',
@@ -1688,7 +1715,7 @@ module.exports = grammar({
     // ── Quantifier expression ─────────────────────────────
     // forall x in collection: predicate
     // exists x in collection: predicate
-    quantifier_expression: $ => prec.right(0, seq(
+    quantifier_expression: $ => prec.right(TRAILING_BODY_PREC, seq(
       field('quantifier', choice('forall', 'exists')),
       field('variable', $.identifier),
       'in',
@@ -1822,7 +1849,7 @@ module.exports = grammar({
       prec(7, seq(field('op', '!'), field('operand', $._expression))),
     ),
 
-    conditional_expression: $ => prec.right(0, seq(
+    conditional_expression: $ => prec.right(TRAILING_BODY_PREC, seq(
       'if',
       field('condition', $._expression),
       'then',
@@ -1927,6 +1954,8 @@ module.exports = grammar({
     // character ahead and only fire when the operator is immediately adjacent AND the
     // next character is a valid unit-start ([A-Za-z_(]).  This prevents `25USD/1kg`
     // from greedily attempting the div arm when `/` is followed by a digit.
+    // Both external tokens are aliased to anonymous `*` / `/`, so
+    // `child_by_field_name("op")` exposes the operator; U+00B7 lexes as `*`.
     // ^ uses token.immediate to disambiguate from the value-level binary `^` operator in
     // binary_expression (prec.right 8): unit_expr pow fires only when ^ is adjacent (no
     // whitespace), while value-level ^ fires in the normal whitespace-permitted context.
@@ -1934,28 +1963,31 @@ module.exports = grammar({
     unit_expr: $ => choice(
       prec.left(1, seq(
         field('left', $.unit_expr),
-        field('op', choice($._unit_mul_op, $._unit_div_op)),
+        field('op', choice(alias($._unit_mul_op, '*'), alias($._unit_div_op, '/'))),
         field('right', $.unit_expr),
       )),
       // NOTE: `field('base', $.unit_expr)` technically allows another pow expression
       // as base (e.g. `m^2^3`), producing Pow(Pow(m,2),3) deterministically (left-to-
       // right, since token.immediate('^') greedy-matches the second ^ immediately after
-      // the integer exponent).  PRD §3.2 does not address nested-pow in unit_expr; this
+      // the exponent).  PRD §3.2 does not address nested-pow in unit_expr; this
       // grammar accepts it without ambiguity.  If future PRD revisions restrict pow-base
       // to atoms only, replace `$.unit_expr` here with a narrower hidden rule (_unit_atom:
       // alias(immediate_identifier, unit_name) | paren-unit_expr) and update corpus tests.
       prec(2, seq(
         field('base', $.unit_expr),
         field('op', token.immediate('^')),
-        field('exponent', $.signed_integer),
+        field('exponent', $.unit_exponent),
       )),
       seq(token.immediate('('), $.unit_expr, token.immediate(')')),
       alias($.immediate_identifier, $.unit_name),
     ),
 
-    // Integer exponent for unit_expr pow arm (e.g. ^2, ^-1).
-    // token.immediate enforces contiguity with the preceding ^ operator.
-    signed_integer: $ => token.immediate(/-?\d+/),
+    // Exponent for the unit_expr pow arm: an integer (^2, ^-1) or a rational
+    // (^1/2, ^-1/2). token.immediate enforces contiguity with the preceding ^.
+    // The token is only valid after the unit-pow ^, so its greedy match makes a
+    // contiguous ^p/q ONE rational exponent. The spelling rules this token does
+    // not express are PRD docs/prds/unit-expressions.md §3.2.
+    unit_exponent: $ => token.immediate(/-?\d+(\/\d+)?/),
 
     // An identifier that must immediately follow the previous token (no whitespace)
     immediate_identifier: $ => token.immediate(/[a-zA-Z_][a-zA-Z0-9_]*/),
@@ -2047,9 +2079,10 @@ module.exports = grammar({
     // ── Ad-hoc port selector ────────────────────────────────
     // expr @ ident(args) — selects a port on a substructure using a named selector
     // Binds tighter than index_access (prec 9) but looser than member_access (prec 11)
+    // The `@` must be on its base's line; an `@` that begins a line is an annotation.
     ad_hoc_selector: $ => prec.left(10, seq(
       field('base', $._expression),
-      '@',
+      alias($._selector_at, '@'),
       field('selector', $.identifier),
       callTail($),
     )),

@@ -28,7 +28,8 @@
 //! 1. **documented** — word-boundary match in ≥1 `chunks/*.md`;
 //! 2. **allowed** — its registry entry line carries
 //!    `// pdoccover:allow — <reason>` (reason mandatory);
-//! 3. **baselined** — listed in `crates/reify-audit/pdoccover-baseline.txt`.
+//! 3. **ledgered** — a bare-name row in the ratchet ledger (see "The
+//!    ratchet ledger").
 //!
 //! Anything else is an offender.
 //!
@@ -36,7 +37,8 @@
 //!
 //! Reverse census: every **call-shaped** name mentioned in a chunk (an
 //! identifier immediately followed by `(`) must exist somewhere in the
-//! compiler/stdlib sources. Names that do not are fabrications.
+//! compiler/stdlib sources. Names that do not are fabrications, unless the
+//! line is allow-marked or the ledger carries a `<chunk path>:<name>` row.
 //!
 //! ### The existence oracle is deliberately asymmetric
 //!
@@ -66,8 +68,8 @@
 //! 2. **`@` left delimiter** — `pipe@region(outer)` is an ad-hoc port/region
 //!    designator on a value (connect.md:52; docs/reify-language-spec.md:1488,
 //!    §D5); the same rule as (1), a different delimiter for the same shape.
-//! 3. **[`RI_KEYWORDS`] membership** — the language's full reserved-word set
-//!    (spec §2.10), not just declaration keywords: `Trait::fn(args)` reads
+//! 3. **[`reify_syntax::KEYWORDS`] membership** — the language's full keyword
+//!    table (spec §2.10), not just declaration keywords: `Trait::fn(args)` reads
 //!    as a call to `fn`, `auto(free)` reads as a call to `auto`; no keyword
 //!    is ever a builtin.
 //! 4. **file-scoped [`ri_declared_name`]** — a name this chunk's own
@@ -111,23 +113,22 @@
 //! - a "single-character argument" metavariable rule (to catch
 //!   `predicate(x)` specifically) was measured to ALSO drop `determined`,
 //!   `constrained`, `undetermined` and `partially_determined` — FOUR names,
-//!   exactly those of spec §2.10:221's ten-name carve-out that this corpus
+//!   exactly those of spec §2.10's ten-name carve-out that this corpus
 //!   documents in the `f(x)` shape, and every one of them a standard
 //!   library FUNCTION the spec is explicit is not a keyword, so filter 3
 //!   deliberately leaves all four claimable. Blinding the lane to four real
 //!   builtins to win one metavariable is the wrong trade. (`some(spec)` is
 //!   dropped by the rejected rule too, but is NOT part of that cost and
-//!   must not be counted as a fifth: `some` is a §2.10:212 value-literal
+//!   must not be counted as a fifth: `some` is a §2.10 value-literal
 //!   KEYWORD, filter 3 already drops it unconditionally, and
-//!   `ri_keywords_excludes_the_spec_carve_outs` omits it from the carve-out
+//!   `keyword_filter_excludes_the_spec_carve_outs` omits it from the carve-out
 //!   list for exactly that reason.)
 //!
 //! Do not add a context-modelling filter to [`chunk_call_mentions`] without
-//! updating this section and the floor guard's anchor set. Because two
-//! false positives remain rather than zero, the omission lane is still the
-//! more trustworthy half, which is one more reason the CLI arm stays
-//! opt-in — and the reason #5480's gate must leave `fabricated-name:`
-//! report-only (see "δ's gate keys on the OMISSION categories only").
+//! updating this section and the floor guard's anchor set. A residual false
+//! positive is settled by a `pdoccover:allow — <reason>` marker on its line
+//! or a `<chunk path>:<name>` ledger row, never by widening a filter — so
+//! the gate covers every category.
 //!
 //! **No residual count is pinned in this comment as an invariant.** The two
 //! SHAPES above are the invariant; any site or count cited is a dated
@@ -142,17 +143,18 @@
 //!
 //! ## Finding categories
 //!
-//! All five ride at [`Severity::High`] under the single [`Pattern::PDocCover`]
+//! All ride at [`Severity::High`] under the single [`Pattern::PDocCover`]
 //! variant, carried as a stable summary prefix (PTODO's `kind`-as-prefix
 //! convention, `lib.rs` §PTodo):
 //!
 //! | Prefix | Meaning |
 //! |---|---|
-//! | `undocumented-name:` | registry name with no chunk mention, no allow, no baseline |
-//! | `fabricated-name:` | chunk documents a call-shaped name that exists nowhere in source |
-//! | `stale-baseline-entry:` | baselined name that IS documented — ratchet honesty |
+//! | `undocumented-name:` | registry name with no chunk mention, no allow, no ledger row |
+//! | `fabricated-name:` | chunk documents a call-shaped name that exists nowhere in source, no ledger row |
+//! | `stale-baseline-entry:` | ledger row that settles no live debt — ratchet honesty |
 //! | `stale-allow-entry:` | allow-marked name that IS documented — ratchet honesty |
 //! | `allow-missing-reason:` | `pdoccover:allow` with no reason body — confers NO exemption |
+//! | `census-empty:` / `no-chunks:` | a [`DegenerateInputs`] tree — the ONLY finding, never a vacuous clean |
 //!
 //! ## Escape hatch
 //!
@@ -174,52 +176,27 @@
 //! text scanner, PRD §(b)). No regex crate: the audit crate has none and must
 //! not gain one.
 //!
-//! ## CLI posture — opt-in, for now
+//! ## CLI posture — opt-in, like PDIAG
 //!
-//! `run_pdoccover` in `bin/reify-audit.rs` uses `is_some_and`, so PDOCCOVER
-//! runs only under an explicit `--pattern PDOCCOVER`. Its two structural
-//! siblings PTODO and PDSSENTINEL use `is_none_or` and ride the default sweep;
-//! the difference is severity plus backlog. These findings are High and the
-//! exit code is the High-severity count, so with an unseeded baseline and a
-//! documentation backlog still to work through, joining the default sweep
-//! today would turn every audit run non-zero.
-//! It joins when #5480 seeds the baseline and the residual reaches zero — the
-//! warn-first-then-ratchet path PTODO took.
+//! The DETECTORS row in `bin/reify-audit.rs` keeps PDOCCOVER out of the
+//! pattern-less default sweep. Its findings are High and the exit code is
+//! the High-severity count, so a ledger drifting against an unrelated edit
+//! would move every bare `reify-audit` exit code. The hard gate is
+//! `tests/infra/test_reify_audit_pdoccover.sh`, which selects the pattern
+//! explicitly and runs it against the committed ledger.
 //!
-//! ## The #5480 seam
+//! ## The ratchet ledger
 //!
-//! This task ships the detector and [`baseline_candidates`]. It ships NO
-//! baseline file, NO `--emit-baseline` flag, NO generator binary, NO
-//! `tests/infra/` script and NO `run-all-classification.manifest` row — all of
-//! those are #5480 (δ). [`baseline_candidates`] is the single derivation δ's
-//! regenerator calls, sharing [`omission_dispositions`] with [`check`] so a
-//! generated baseline cannot disagree with the ratchet that checks it.
-//!
-//! ### δ's gate keys on the OMISSION categories only
-//!
-//! Normative for #5480, recorded here because #5480's own text says this
-//! pattern "needs no change" and would otherwise inherit the constraint
-//! silently. The ratchet has ONE channel and it is omission-shaped: the
-//! baseline file is a flat list of NAMES, and [`baseline_candidates`] selects
-//! [`Disposition::Undocumented`] alone. A `fabricated-name:` finding therefore
-//! has no ratchet channel at all — it is suppressible only by hand-editing a
-//! `pdoccover:allow` marker onto the mentioning chunk line, one at a time.
-//!
-//! #5647 landed the mention-side narrowing described above, but the
-//! conclusion is UNCHANGED: a hard gate over ALL five categories would still
-//! land carrying unsuppressable false positives, because two residual false
-//! positives remain — not zero — and the ratchet's one channel is
-//! name-shaped, so neither `compute_moi` nor `predicate` is suppressible by
-//! baseline. So δ's gate keys on `undocumented-name:`, `stale-baseline-entry:`,
-//! `stale-allow-entry:` and `allow-missing-reason:`; `fabricated-name:` stays
-//! REPORT-ONLY. Two ways to lift that, whichever comes first: a per-line
-//! `pdoccover:allow` marker on each of the two chunk lines (traits.md:9 and
-//! constraints.md:50 — constraints.md:51 repeats the same name, and the
-//! per-(file, name) dedup subsumes it, so one marker settles both), or the
-//! baseline format grows `path:name` rows and the disposition logic covers
-//! fabrications so the ratchet absorbs them the way it absorbs omissions.
-//! Either is a deliberate decision with a test behind it — neither is a
-//! silent widening of the gate.
+//! Both lanes are baseline-BLIND: each returns its non-debt findings plus its
+//! debt keyed by [`BaselineRow`], and [`check`] settles that debt against the
+//! committed `crates/reify-audit/pdoccover-baseline.txt`. A bare `<name>` row
+//! absorbs an `undocumented-name:`; a `<chunk path>:<name>` row absorbs that
+//! chunk's `fabricated-name:` for the name. A row is stale iff removing it
+//! changes no other finding, and every stale row is a `stale-baseline-entry:`.
+//! [`baseline_ledger`] is the one derivation behind both [`check`] and the
+//! `pdoccover-baseline-gen` bin, so a regenerated ledger cannot disagree with
+//! the ratchet that checks it. Row grammar and set algebra:
+//! [`crate::pdoccover_baseline`].
 //!
 //! ## Both scanners are deliberately format-agnostic
 //!
@@ -235,7 +212,7 @@
 //! itself (the `.`/`@` left delimiter, the `(...)` elision) or a whole-
 //! `content` set built from the SAME line-level [`ri_declared_name`] grammar
 //! the oracle already uses (the file-scoped declaration filter), or a static
-//! set membership test ([`RI_KEYWORDS`]). None inspects a heading, a fence
+//! set membership test ([`reify_syntax::KEYWORDS`]). None inspects a heading, a fence
 //! tag, a table pipe or any other markdown structure, so a chunk reformat
 //! still cannot break extraction — only a change to the `.ri` grammar these
 //! filters key on could.
@@ -259,10 +236,16 @@
 //! relaxing the floor restores the exact silent-false-clean failure the guard
 //! exists to prevent.
 
-use crate::scan_util::{allow_marker_body, contains_word, find_word_boundary_token, is_word_byte};
+use crate::comment_lex::{BlockDepth, lex_line, literal_len};
+use crate::pdoccover_baseline::{BASELINE_PATH, BaselineRow, parse_baseline};
+use crate::ratchet_ledger::{Ledger, committed_rows};
+use crate::scan_util::{
+    allow_marker_body, contains_word, find_word_boundary_token, is_identifier_shaped, is_word_byte,
+};
 use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 // -----------------------------------------------------------------------
 // Paths
@@ -273,10 +256,6 @@ pub const UNITS_PATH: &str = "crates/reify-compiler/src/units.rs";
 
 /// The documentation chunk corpus directory prefix.
 pub const CHUNKS_PREFIX: &str = "crates/reify-mcp/src/tools/chunks/";
-
-/// Ratchet baseline. **Seeded by #5480, not by this task** — absent or empty
-/// is a supported state and yields an empty allow-set with no error.
-pub const BASELINE_PATH: &str = "crates/reify-audit/pdoccover-baseline.txt";
 
 // -----------------------------------------------------------------------
 // Registry model
@@ -314,113 +293,28 @@ const ALLOW_TOKEN: &str = "pdoccover:allow";
 /// The identifier suffix that marks a const as a builtin-name registry.
 const REGISTRY_SUFFIX: &str = "_NAMES";
 
-/// Strip a trailing `// …` line comment from `line`, returning the code part.
+/// Strip every comment from `line`: the `/* … */` spans, whose open state
+/// carries across lines in `depth`, and the `// …` tail. The code [`lex_line`]
+/// reports is joined with a single space, so bracket depth and quoted-token
+/// extraction both see only real code. Without this a `/* … "phantom" … */`
+/// span inside a registry body, or a `"box", // renamed from "cube"` tail,
+/// would contribute a name that exists nowhere in the compiler.
 ///
-/// Quote-aware: a `//` inside a double-quoted string literal is NOT a comment
-/// start. Without this, an entry line whose trailing comment itself contains a
-/// quoted token (`"box", // renamed from "cube"`) would contribute a phantom
-/// registry entry.
-fn strip_line_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_str = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_str => i += 1, // skip the escaped byte
-            b'"' => in_str = !in_str,
-            b'/' if !in_str && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                return &line[..i];
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    line
-}
-
-/// Strip `/* … */` block-comment spans from `line`, tracking open state across
-/// lines via `in_block`.
-///
-/// Returns the code outside any block comment, with the commented spans
-/// replaced by a space so bracket depth and quoted-token extraction both see
-/// only real code. Without this a `/* … "phantom" … */` span inside a registry
-/// body would contribute a name that exists nowhere in the compiler.
-///
-/// Quote-aware in the same sense as [`strip_line_comment`]: a `/*` inside a
-/// string literal does not open a block comment. Nested block comments (legal
-/// in Rust) are depth-counted.
-/// Operates on BYTES, accumulating into a `Vec<u8>` rather than slicing the
-/// `&str`. `units.rs` doc-comments contain non-ASCII (`§`, `→`, em dashes), and
-/// any `&line[i..i+1]`-style slice would panic on a multibyte char boundary.
-/// Every retained byte is copied verbatim, so multibyte sequences survive
-/// intact; every dropped span is delimited by ASCII `/*`/`*/`/`//`, so a drop
-/// can never split a char.
-///
-/// Returns [`Cow::Borrowed`] for the overwhelmingly common line that has
-/// nothing to strip. With no open block and no `/` anywhere, the loop below
-/// provably copies the input byte-for-byte: depth can only rise through the
-/// `/*` arm, the `//` break needs a `/`, and every other arm (including the
-/// in-string `\` escape, which pushes both of its bytes) falls through to a
-/// verbatim push. So the early-out is an identity, not an approximation — and
-/// it matters, because [`known_name_index`] runs this over the whole oracle
-/// corpus (~200k lines of compiler and stdlib source on the real tree) and
-/// every allocation it makes there is immediately discarded by
-/// [`strip_line_comment`]/[`quoted_tokens`].
-fn strip_block_comments<'a>(line: &'a str, depth: &mut usize) -> Cow<'a, str> {
-    if *depth == 0 && !line.contains('/') {
-        return Cow::Borrowed(line);
-    }
-    let bytes = line.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut in_str = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if *depth > 0 {
-            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                *depth += 1;
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                *depth -= 1;
-                out.push(b' ');
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'\\' if in_str => {
-                // Copy the backslash and the first byte of the escaped char.
-                // A multibyte escaped char's continuation bytes are copied by
-                // the default arm on subsequent iterations.
-                out.push(bytes[i]);
-                if i + 1 < bytes.len() {
-                    out.push(bytes[i + 1]);
-                }
-                i += 2;
-                continue;
-            }
-            b'"' => in_str = !in_str,
-            // A `//` line comment outside a string ends the line; everything
-            // after it (including a `/*`) is comment text, never code.
-            b'/' if !in_str && i + 1 < bytes.len() && bytes[i + 1] == b'/' => break,
-            b'/' if !in_str && i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                *depth += 1;
-                out.push(b' ');
-                i += 2;
-                continue;
-            }
-            _ => {}
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    // Lossy is unreachable in practice (every retained byte comes from a valid
-    // &str and sequences are never split), but it keeps this infallible rather
-    // than panicking inside a fail-safe detector.
-    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+/// Allocates only when two or more code spans must be joined; a line with one
+/// span or none is borrowed. That matters because [`known_name_index`] runs
+/// this over the whole oracle corpus (~200k lines of compiler and stdlib
+/// source on the real tree), and every allocation it makes there is
+/// immediately discarded by [`quoted_tokens`].
+fn strip_comments<'a>(line: &'a str, depth: &mut BlockDepth) -> Cow<'a, str> {
+    let mut code: Option<Cow<'a, str>> = None;
+    *depth = lex_line(line, *depth, |span| {
+        let text = &line[span];
+        code = Some(match code.take() {
+            None => Cow::Borrowed(text),
+            Some(joined) => Cow::Owned(joined.into_owned() + " " + text),
+        });
+    });
+    code.unwrap_or(Cow::Borrowed(""))
 }
 
 /// `true` when `line` carries a `pdoccover:allow` marker at all — with or
@@ -465,42 +359,20 @@ fn is_cfg_test_attr(code: &str) -> bool {
 ///
 /// Used ONLY for brace counting: a `{` inside `"unknown unit: {}"` must not
 /// move the module-nesting depth that decides what is inside `#[cfg(test)]`
-/// scope. Char literals are recognised only in the exact `'x'` / `'\x'` shapes
-/// so a lifetime (`&'static str`) is never mistaken for an unterminated one —
-/// which would swallow every brace to the end of the line.
+/// scope. The literals are the shapes [`literal_len`] measures, which keeps a
+/// lifetime from swallowing every brace to the end of the line.
 fn blank_literals(code: &str) -> String {
     let bytes = code.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                out.push(b' ');
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                    }
-                    out.push(b' ');
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    out.push(b' ');
-                    i += 1;
-                }
+        match literal_len(bytes, i) {
+            Some(len) => {
+                out.resize(out.len() + len, b' ');
+                i += len;
             }
-            // `'x'` (3 bytes) or `'\x'` (4 bytes) only — anything else is a
-            // lifetime and is copied through untouched.
-            b'\'' if i + 2 < bytes.len() && bytes[i + 2] == b'\'' => {
-                out.extend_from_slice(b"   ");
-                i += 3;
-            }
-            b'\'' if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' => {
-                out.extend_from_slice(b"    ");
-                i += 4;
-            }
-            b => {
-                out.push(b);
+            None => {
+                out.push(bytes[i]);
                 i += 1;
             }
         }
@@ -611,7 +483,7 @@ struct CodeView {
 /// depth both carry across lines, so neither can be done lazily per line.
 fn code_view(units_src: &str) -> CodeView {
     let lines: Vec<&str> = units_src.lines().collect();
-    let mut block_depth = 0usize;
+    let mut block_depth = BlockDepth::default();
     let mut brace_depth: i32 = 0;
     // A `#[cfg(test)]` attribute has been seen and its item not yet identified.
     let mut pending_cfg_test = false;
@@ -621,8 +493,7 @@ fn code_view(units_src: &str) -> CodeView {
     let mut in_test: Vec<bool> = Vec::with_capacity(lines.len());
 
     for raw in &lines {
-        let no_block = strip_block_comments(raw, &mut block_depth);
-        let code = strip_line_comment(&no_block).to_string();
+        let code = strip_comments(raw, &mut block_depth).into_owned();
         let is_attr = is_attribute_line(&code);
 
         if is_attr && is_cfg_test_attr(&code) {
@@ -705,7 +576,7 @@ fn code_view(units_src: &str) -> CodeView {
 /// Scope is tracked by brace depth over the same forward pass, with string and
 /// char literals blanked ([`blank_literals`]) so a `{` inside a message
 /// template cannot shift it.
-// G-allow: consumed by check()/baseline_candidates() in-module, and by the registry-path brittle-parse floor guard in tests/pdoccover.rs — a separate crate, so pub is required.
+// G-allow: consumed by check()/baseline_ledger() in-module, and by the registry-path brittle-parse floor guard in tests/pdoccover.rs — a separate crate, so pub is required.
 pub fn extract_registries(units_src: &str) -> Vec<Registry> {
     let lines: Vec<&str> = units_src.lines().collect();
     let CodeView {
@@ -973,7 +844,7 @@ fn allow_marker_reason(line: &str) -> Option<&str> {
 /// heading, table cell, bold-prefixed prose, bare prose — counts as
 /// documented. PRD §(b) disposition 1 asks for exactly that, and it is what
 /// makes the index immune to a chunk reformat.
-// G-allow: consumed by check()/baseline_candidates() in-module and by unit tests.
+// G-allow: consumed by check()/baseline_ledger() in-module and by unit tests.
 pub fn documented_names(names: &[String], chunk_sources: &[(String, String)]) -> BTreeSet<String> {
     names
         .iter()
@@ -984,20 +855,6 @@ pub fn documented_names(names: &[String], chunk_sources: &[(String, String)]) ->
         })
         .cloned()
         .collect()
-}
-
-/// `true` when `s` is identifier-shaped end-to-end: `[A-Za-z_][A-Za-z0-9_]*`.
-///
-/// The admission test for existence evidence. Without it a message template
-/// (`"unresolved type: {}"`), a phrase or a chunk id would enter the oracle and
-/// arbitrary prose could vouch for a fabricated call.
-fn is_identifier_shaped(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    match bytes.next() {
-        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {}
-        _ => return false,
-    }
-    bytes.all(is_word_byte)
 }
 
 /// Leading `[A-Za-z0-9_]` run of `tok` — the identifier at the head of a token
@@ -1014,6 +871,18 @@ fn leading_ident(tok: &str) -> &str {
 ///
 /// `structure` and `occurrence` are the two-word forms (`structure def X`) and
 /// are handled by consuming the `def` token before the name.
+///
+/// ## Deliberately narrower than [`reify_syntax::KEYWORDS`]
+///
+/// This list drives [`ri_declared_name`], which feeds the existence ORACLE
+/// ([`known_name_index`]) for `.ri` stdlib sources. Widening it to the full
+/// keyword table would make `let foo`, `param foo`, `port foo` and `sub foo`
+/// parse as declarations of `foo`, admitting local bindings into the oracle
+/// and vouching for names the compiler never provides — turning the
+/// fabrication lane into a false-negative machine. The mention side has the
+/// opposite polarity (a keyword before `(` is grammar, never a claim), so
+/// [`chunk_call_mentions`] filters on the full table, and ONLY there. Do not
+/// fold the two together.
 const RI_DECL_KEYWORDS: &[&str] = &[
     "fn",
     "unit",
@@ -1025,60 +894,6 @@ const RI_DECL_KEYWORDS: &[&str] = &[
     "joint",
     "structure",
     "occurrence",
-];
-
-/// Every reserved word in the language grammar — mention-side only.
-///
-/// = docs/reify-language-spec.md §2.10 "Keywords (Complete Post-Review List)"
-/// (:191-219) / §17 alphabetical appendix (:2880-2897, "Total: 46 keywords" —
-/// the two forms agree exactly) UNION [`RI_DECL_KEYWORDS`]. `joint` is a
-/// grammar-only keyword that post-dates the spec table.
-///
-/// The superset-of-[`RI_DECL_KEYWORDS`] property is what makes widening the
-/// mention-side filter unable to regress the narrower filter a63c892eea
-/// already shipped — but it is ENFORCED BY TEST, not by construction. This
-/// is a hand-maintained flat literal in which the declaration keywords are
-/// re-typed inline rather than spliced in, so
-/// `ri_keywords_is_a_superset_of_ri_decl_keywords` is the only thing that
-/// will notice a new `RI_DECL_KEYWORDS` entry which was not also added here.
-/// Add to both; do not read the "UNION" above as a mechanism.
-///
-/// DELIBERATELY EXCLUDED, both pinned by tests:
-/// - the spec's "Removed keywords (not part of v0.1)" (`derived`, `require`,
-///   `dimension`, :219) — none is part of the language at all;
-/// - the spec's "Not keywords (standard library functions)" (`determined`,
-///   `constrained`, `undetermined`, `partially_determined`, `point3`,
-///   `vec3`, `point2`, `vec2`, `project`, `geo_equiv`, :221) — these are real
-///   builtins, and admitting them here would silently drop every chunk claim
-///   naming one (`ri_keywords_excludes_the_spec_carve_outs`, and against the
-///   real `units.rs` census, `ri_keywords_never_collides_with_the_real_registry_census`
-///   in tests/pdoccover.rs).
-///
-/// ## A separate const from `RI_DECL_KEYWORDS`, deliberately not unified
-///
-/// `RI_DECL_KEYWORDS` also drives [`ri_declared_name`], which feeds the
-/// existence ORACLE ([`known_name_index`]) for `.ri` stdlib sources. Widening
-/// *that* function to the full reserved-word set would make `let foo`,
-/// `param foo`, `port foo` and `sub foo` parse as declarations of `foo`,
-/// admitting local bindings into the oracle and vouching for names the
-/// compiler never provides — turning the fabrication lane into a
-/// false-negative machine. The mention side has the opposite polarity (a
-/// keyword before `(` is grammar, never a claim), so the wider set is
-/// correct there, and ONLY there. Do not fold the two consts together.
-// G-allow: consumed by chunk_call_mentions in-module, and by the
-// keyword-vs-builtin collision guard in tests/pdoccover.rs — a separate
-// crate, so pub is required.
-pub const RI_KEYWORDS: &[&str] = &[
-    "and", "as", "auto", "chain", "connect", "constraint", "def", "else", "enum", "exists",
-    "false", "field", "fn", "forall", "if", "implies", "import", "in", "let", "map", "match",
-    "maximize", "meta", "minimize", "module", "none", "not", "occurrence", "or", "out", "param",
-    "port", "pub", "purpose", "self", "set", "some", "structure", "sub", "then", "trait", "true",
-    "type", "undef", "unit", "where",
-    // From RI_DECL_KEYWORDS only — a grammar-only keyword that post-dates
-    // the spec table (kept so this const stays a superset; the superset
-    // property is enforced by ri_keywords_is_a_superset_of_ri_decl_keywords,
-    // not by how this literal is written).
-    "joint",
 ];
 
 /// Name declared by a `.ri` line, if it is a declaration at all.
@@ -1137,16 +952,15 @@ pub fn known_name_index(sources: &[(String, String)]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for (path, content) in sources {
         let is_ri = path.ends_with(".ri");
-        let mut block_depth = 0usize;
+        let mut block_depth = BlockDepth::default();
         for raw in content.lines() {
-            let no_block = strip_block_comments(raw, &mut block_depth);
-            let code = strip_line_comment(&no_block);
+            let code = strip_comments(raw, &mut block_depth);
             if is_ri {
-                if let Some(name) = ri_declared_name(code) {
+                if let Some(name) = ri_declared_name(&code) {
                     out.insert(name.to_string());
                 }
             } else {
-                for tok in quoted_tokens(code) {
+                for tok in quoted_tokens(&code) {
                     if is_identifier_shaped(&tok) {
                         out.insert(tok);
                     }
@@ -1217,8 +1031,8 @@ fn in_oracle_scope(path: &str) -> bool {
 ///
 /// 1. **`.` left delimiter** and 2. **`@` left delimiter** — one rule with
 ///    two delimiters, described above.
-/// 3. **[`RI_KEYWORDS`] membership** — the language's FULL reserved-word set
-///    (spec §2.10), not just the declaration keywords [`ri_declared_name`]
+/// 3. **[`reify_syntax::KEYWORDS`] membership** — the language's FULL keyword
+///    table (spec §2.10), not just the declaration keywords [`ri_declared_name`]
 ///    parses with: `Trait::fn(args)` in prose about static dispatch reads as
 ///    a call to `fn`, and `auto(free)` reads as a call to `auto`; no keyword
 ///    is ever a builtin.
@@ -1288,11 +1102,11 @@ pub fn chunk_call_mentions(content: &str) -> Vec<(String, usize)> {
             if start > 0 && matches!(bytes[start - 1], b'.' | b'@') {
                 continue;
             }
-            // A reserved word is never a builtin (`Trait::fn(args)`,
+            // A keyword is never a builtin (`Trait::fn(args)`,
             // `auto(free)`), and a name this CHUNK declares anywhere is
             // defined by its own example source, not claimed of the
             // compiler.
-            if RI_KEYWORDS.contains(&name) || declared_names.contains(name) {
+            if reify_syntax::lookup_keyword(name).is_some() || declared_names.contains(name) {
                 continue;
             }
             // An argument list that is literally `(...)` is a schematic
@@ -1328,7 +1142,7 @@ pub fn chunk_call_mentions(content: &str) -> Vec<(String, usize)> {
 /// one the filters drop (`auto(free)`, `pipe@region(x)`,
 /// `translate(primitive(...))`, or a name the chunk declares elsewhere) —
 /// otherwise widening the filters silently shrinks coverage of a category
-/// #5480 hard-gates, and PRD design decision 7's guarantee that "the escape
+/// the gate hard-gates, and PRD design decision 7's guarantee that "the escape
 /// hatch can never become un-reviewable" quietly stops holding. One function
 /// rather than two walks, so the narrowed and raw views can never disagree
 /// about what a call site IS.
@@ -1454,29 +1268,11 @@ struct Inputs {
     /// does not have to re-run `ls_files()`.
     tracked: Vec<String>,
     /// `*_NAMES` registries from `units.rs`; empty when it is untracked or
-    /// unreadable (fail-safe: a missing census reports nothing, it does not
-    /// report everything).
+    /// unreadable — [`DegenerateInputs::EmptyCensus`], one finding rather
+    /// than nothing or everything.
     registries: Vec<Registry>,
     /// Pre-read `(path, content)` for every tracked `chunks/*.md`, path-sorted.
     chunk_sources: Vec<(String, String)>,
-    /// Names listed in the ratchet baseline; empty when the file is absent,
-    /// untracked, unreadable or empty.
-    baseline: BTreeSet<String>,
-}
-
-/// Names listed in a `pdoccover-baseline.txt`.
-///
-/// One name per line. Blank lines and `#` comment lines are skipped, so the
-/// file can carry a regeneration header. An empty file yields an empty set —
-/// indistinguishable from an absent one, which is exactly PRD leaf γ's
-/// "baseline may be empty/absent at this stage" contract.
-fn parse_baseline(content: &str) -> BTreeSet<String> {
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_string)
-        .collect()
 }
 
 /// `true` when `path` is a documentation chunk in the MCP corpus.
@@ -1486,16 +1282,14 @@ fn is_chunk_path(path: &str) -> bool {
 
 /// Gather the inputs BOTH lanes need — deliberately not the oracle sources.
 ///
-/// Path membership comes from `ctx.git.ls_files()` — content from `std::fs`,
+/// Path membership comes from `ctx.git().ls_files()` — content from `std::fs`,
 /// mirroring `pdssentinel::check`. Only tracked files participate, so a stray
 /// untracked `units.rs.orig` or a scratch chunk never perturbs the census.
 ///
-/// The fabrication lane's ~8MB oracle read is split out into
-/// [`load_oracle_sources`] so [`baseline_candidates`] — whose only consumer is
-/// #5480's regenerator, and which touches nothing but `registries`,
-/// `chunk_sources` and `baseline` — does not pay for it on every run.
+/// The committed ledger is deliberately NOT an input: both lanes are blind to
+/// it, and only [`audit`] reads it, via [`committed_rows`].
 fn load_inputs(ctx: &AuditContext<'_>) -> Inputs {
-    let mut tracked: Vec<String> = ctx.git.ls_files();
+    let mut tracked: Vec<String> = ctx.git().ls_files();
     tracked.sort();
 
     let registries = if tracked.iter().any(|p| p == UNITS_PATH) {
@@ -1512,19 +1306,10 @@ fn load_inputs(ctx: &AuditContext<'_>) -> Inputs {
         .filter_map(|p| ctx.read_relative(p).map(|c| (p.clone(), c)))
         .collect();
 
-    let baseline = if tracked.iter().any(|p| p == BASELINE_PATH) {
-        ctx.read_relative(BASELINE_PATH)
-            .map(|c| parse_baseline(&c))
-            .unwrap_or_default()
-    } else {
-        BTreeSet::new()
-    };
-
     Inputs {
         tracked,
         registries,
         chunk_sources,
-        baseline,
     }
 }
 
@@ -1582,43 +1367,41 @@ fn keyed(category: &'static str, name: &str, path: &str, detail: String) -> Keye
     }
 }
 
-/// What the three-way disposition — plus its two ratchet-honesty readings —
-/// resolves one census name to. Exactly one variant per name, by construction:
-/// making this an enum rather than a set of independent booleans is what
-/// enforces the "at most one finding per name" rule below at the type level.
+/// One lane's output, split by what the ledger can absorb: `debt` maps each
+/// ledger row to the finding it would absorb — exactly what [`check`] reports
+/// against an EMPTY baseline — and `findings` holds everything else.
+#[derive(Default)]
+struct LaneResults {
+    findings: Vec<Keyed>,
+    debt: BTreeMap<BaselineRow, Keyed>,
+}
+
+/// What one census name resolves to. Exactly one variant per name, by
+/// construction: an enum rather than independent booleans is what enforces
+/// the "at most one finding per name" rule below at the type level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Disposition {
-    /// Documented, with no suppression channel left pointing at it. Nothing to
-    /// report — the goal state.
+    /// Documented, with no allow marker left pointing at it — the goal state.
     Clean,
-    /// Undocumented, but a well-formed allow marker or a baseline entry
-    /// accounts for it. Nothing to report, and NOT a baseline candidate: it is
-    /// already suppressed.
-    Exempt,
+    /// Undocumented, but a well-formed allow marker accounts for it. Not debt.
+    Allowed,
     /// `pdoccover:allow` with no reason body. Confers no exemption, and is a
-    /// defect on its own terms. Deliberately not a baseline candidate —
-    /// baselining it would freeze a malformed marker into the ratchet instead
-    /// of prompting the one edit that fixes it.
+    /// defect on its own terms — deliberately not debt, since ledgering it
+    /// would freeze a malformed marker instead of prompting the one edit that
+    /// fixes it.
     AllowMissingReason,
     /// Documented, yet still allow-marked. Carries the now-obsolete reason so
     /// the finding can quote it back.
     StaleAllow(String),
-    /// Documented, yet still listed in the baseline file.
-    StaleBaseline,
-    /// Undocumented with no exemption channel — the offender the lane exists to
-    /// find, and the ONLY variant [`baseline_candidates`] selects.
+    /// Undocumented with no allow marker — omission debt.
     Undocumented,
 }
 
-/// Resolve every census name to exactly one [`Disposition`].
+/// Resolve every census name to exactly one [`Disposition`] — the single
+/// source of truth for the omission lane. Baseline-blind: the ledger settles
+/// [`Disposition::Undocumented`] debt afterwards, in [`check`].
 ///
-/// **The single source of truth for the omission lane.** Both consumers read
-/// it: [`omission_findings`] renders the reportable dispositions as findings,
-/// and [`baseline_candidates`] selects [`Disposition::Undocumented`]. Neither
-/// re-derives anything, which is what makes #5480's generated baseline and the
-/// ratchet that checks it structurally incapable of disagreeing.
-///
-/// ## Exemption precedence — at most ONE disposition per census name
+/// ## Precedence — at most ONE disposition per census name
 ///
 /// A name that trips several conditions is reported once, under the category
 /// naming the edit that resolves it. Emitting two findings for one defect
@@ -1630,15 +1413,11 @@ enum Disposition {
 ///    whatever the name's documentation status, and because this finding
 ///    subsumes the `undocumented-name:` the name would otherwise earn — the
 ///    one edit that adds a reason resolves both readings.
-/// 2. **Documented** → not an omission. But a suppression channel still
-///    pointed at it is now dead weight, so an allow marker yields
-///    `stale-allow-entry:` and a baseline entry yields
-///    `stale-baseline-entry:`. Allow is checked first: it is the cheaper
-///    deletion and lives next to the name. A name that is somehow both loses
-///    the allow marker first and surfaces again next run for the baseline
-///    entry — one finding, one edit, converging.
-/// 3. **Undocumented** → a well-formed allow marker or a baseline entry
-///    exempts it; otherwise `undocumented-name:`.
+/// 2. **Documented** → not an omission, but a surviving allow marker is dead
+///    weight: `stale-allow-entry:`. A baseline row for the name is equally
+///    dead, and the ledger reports it in the same run.
+/// 3. **Undocumented** → a well-formed allow marker exempts it; otherwise it
+///    is debt.
 fn omission_dispositions(inputs: &Inputs) -> Vec<(CensusName, Disposition)> {
     let census = census_names(&inputs.registries);
     let names: Vec<String> = census.iter().map(|c| c.name.clone()).collect();
@@ -1647,22 +1426,15 @@ fn omission_dispositions(inputs: &Inputs) -> Vec<(CensusName, Disposition)> {
     census
         .into_iter()
         .map(|c| {
-            let name = c.name.as_str();
-
-            // (1) A malformed escape hatch is a defect on its own terms.
             let d = if c.allow_missing_reason {
                 Disposition::AllowMissingReason
-            } else if documented.contains(name) {
-                // (2) Documented: the name is covered, so any surviving
-                // suppression channel is stale.
-                match (&c.allow, inputs.baseline.contains(name)) {
-                    (Some(reason), _) => Disposition::StaleAllow(reason.clone()),
-                    (None, true) => Disposition::StaleBaseline,
-                    (None, false) => Disposition::Clean,
+            } else if documented.contains(c.name.as_str()) {
+                match &c.allow {
+                    Some(reason) => Disposition::StaleAllow(reason.clone()),
+                    None => Disposition::Clean,
                 }
-            } else if c.allow.is_some() || inputs.baseline.contains(name) {
-                // (3) Undocumented, but a well-formed channel exempts it.
-                Disposition::Exempt
+            } else if c.allow.is_some() {
+                Disposition::Allowed
             } else {
                 Disposition::Undocumented
             };
@@ -1671,18 +1443,15 @@ fn omission_dispositions(inputs: &Inputs) -> Vec<(CensusName, Disposition)> {
         .collect()
 }
 
-/// Omission lane, including its two ratchet-honesty siblings.
-///
-/// Pure rendering of [`omission_dispositions`] — every disposition rule lives
-/// there, so this function and [`baseline_candidates`] cannot drift apart.
-fn omission_findings(inputs: &Inputs) -> Vec<Keyed> {
-    let mut out = Vec::new();
+/// Omission lane: pure rendering of [`omission_dispositions`].
+fn omission_findings(inputs: &Inputs) -> LaneResults {
+    let mut out = LaneResults::default();
     for (c, disposition) in omission_dispositions(inputs) {
         let name = c.name.as_str();
         let declared_at = format!("{} ({UNITS_PATH}:{})", c.const_name, c.line);
         match disposition {
-            Disposition::Clean | Disposition::Exempt => {}
-            Disposition::AllowMissingReason => out.push(keyed(
+            Disposition::Clean | Disposition::Allowed => {}
+            Disposition::AllowMissingReason => out.findings.push(keyed(
                 "allow-missing-reason",
                 name,
                 UNITS_PATH,
@@ -1692,7 +1461,7 @@ fn omission_findings(inputs: &Inputs) -> Vec<Keyed> {
                      document the name under {CHUNKS_PREFIX}",
                 ),
             )),
-            Disposition::StaleAllow(reason) => out.push(keyed(
+            Disposition::StaleAllow(reason) => out.findings.push(keyed(
                 "stale-allow-entry",
                 name,
                 UNITS_PATH,
@@ -1701,26 +1470,21 @@ fn omission_findings(inputs: &Inputs) -> Vec<Keyed> {
                      `{ALLOW_TOKEN} — {reason}` marker is obsolete; delete the marker",
                 ),
             )),
-            Disposition::StaleBaseline => out.push(keyed(
-                "stale-baseline-entry",
-                name,
-                BASELINE_PATH,
-                format!(
-                    "— documented under {CHUNKS_PREFIX} but still listed in \
-                     {BASELINE_PATH}; delete the line so the ratchet keeps \
-                     meaning residual debt",
-                ),
-            )),
-            Disposition::Undocumented => out.push(keyed(
-                "undocumented-name",
-                name,
-                UNITS_PATH,
-                format!(
-                    "— declared in {declared_at}, mentioned in no chunk under \
-                     {CHUNKS_PREFIX}; document it, or mark the entry line \
-                     `// {ALLOW_TOKEN} — <reason>`",
-                ),
-            )),
+            Disposition::Undocumented => {
+                out.debt.insert(
+                    BaselineRow::Undocumented(c.name.clone()),
+                    keyed(
+                        "undocumented-name",
+                        name,
+                        UNITS_PATH,
+                        format!(
+                            "— declared in {declared_at}, mentioned in no chunk under \
+                             {CHUNKS_PREFIX}; document it, or mark the entry line \
+                             `// {ALLOW_TOKEN} — <reason>`",
+                        ),
+                    ),
+                );
+            }
         }
     }
     out
@@ -1733,7 +1497,9 @@ fn omission_findings(inputs: &Inputs) -> Vec<Keyed> {
 /// read of the corpus feeds both directions, which is the whole point of
 /// making this one detector rather than two.
 ///
-/// Deduped per (chunk file, name) at the FIRST occurrence: a name documented in
+/// Each surviving mention is fabrication DEBT keyed by its ledger row,
+/// `<chunk path>:<name>`, so it is deduped per (chunk file, name) at the
+/// FIRST occurrence: a name documented in
 /// a heading, a table and a fence is one defect, not three, and reporting the
 /// first mention keeps the reported line stable as later mentions come and go.
 /// Dedup is per-file rather than global because each chunk that repeats a
@@ -1757,7 +1523,7 @@ fn omission_findings(inputs: &Inputs) -> Vec<Keyed> {
 /// mention-side filters: each filter added there would silently stop reporting
 /// malformed markers on the lines it drops (`auto(free)`, `pipe@region(x)`,
 /// `translate(primitive(...))`, `solid.volume()`, or any name the chunk
-/// declares elsewhere), shrinking a category #5480 hard-gates without anything
+/// declares elsewhere), shrinking a category the gate hard-gates without anything
 /// going RED. `reasonless_marker_survives_every_mention_side_filter` in
 /// tests/pdoccover.rs pins one case per filter.
 ///
@@ -1773,7 +1539,7 @@ fn omission_findings(inputs: &Inputs) -> Vec<Keyed> {
 ///   representative name is the LEFTMOST call shape on it. Keying the report by
 ///   name instead would make `translate(primitive(...), 0, 0, -h/2)` cost two
 ///   findings and `f(g(h(x)))` three — a count that varies with how the marked
-///   line is written, in one of the four categories #5480 hard-gates. Two
+///   line is written, in a category the gate hard-gates. Two
 ///   markers that happen to share a representative name are still two defects
 ///   and two findings, each citing its own line, because each is its own edit.
 ///   Pinned by `reasonless_marker_costs_exactly_one_finding_per_marker_line`.
@@ -1789,19 +1555,17 @@ fn omission_findings(inputs: &Inputs) -> Vec<Keyed> {
 ///   charging one mistake twice — which is exactly what
 ///   `reasonless_marker_on_a_filtered_line_still_subsumes_the_fabrication`
 ///   forbids. The residue is self-healing (writing the reason body restores
-///   the fabrication verdict), the marked line does textually name the token,
-///   and `fabricated-name:` is report-only for δ. Pinned by
+///   the fabrication verdict) and the marked line does textually name the
+///   token. Pinned by
 ///   `reasonless_marker_subsumes_a_fabrication_it_names_only_as_a_receiver`.
 ///
 /// Residual, and deliberately left: a reasonless marker on a line with NO
 /// call-shaped token at all still reports nothing, because a finding here is
-/// keyed by NAME and such a line offers none. Reporting it would need a
-/// path:line-keyed channel, which is #5480's baseline-format work, not this
-/// lane's.
-fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<Keyed> {
+/// keyed by NAME and such a line offers none.
+fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> LaneResults {
     let known = known_name_index(&load_oracle_sources(ctx, inputs));
 
-    let mut out = Vec::new();
+    let mut out = LaneResults::default();
     for (path, content) in &inputs.chunk_sources {
         let mentions = chunk_call_mentions(content);
 
@@ -1814,7 +1578,7 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<Keyed> {
         // (`auto(free)`, `pipe@region(x)`, `translate(primitive(...))`, or a
         // name the chunk declares elsewhere), and sourcing this pass from the
         // narrowed view would then make the malformed marker invisible — a
-        // false-clean on a category #5480 hard-gates, and precisely the hole in
+        // false-clean on a category the gate hard-gates, and precisely the hole in
         // PRD design decision 7 that the line-order independence also closes.
         //
         // The two shapes differ on purpose (see this function's doc comment):
@@ -1844,7 +1608,7 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<Keyed> {
         // `mentions` at all. `check()` sorts the whole list, so emitting here
         // does not fix the reported order.
         for (marker_line, name) in &reasonless_lines {
-            out.push(keyed(
+            out.findings.push(keyed(
                 "allow-missing-reason",
                 name,
                 path,
@@ -1856,22 +1620,21 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<Keyed> {
             ));
         }
 
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-
         for (name, line_no) in mentions {
             // The malformed marker was reported instead, whatever line it sits
             // on relative to this mention. Keyed on the RAW names of the marked
             // lines, so this subsumes slightly more than the marker reported —
             // a documented, self-healing false negative (doc comment, "One
             // marker, one finding — and one wider subsumption set").
-            if reasonless_names.contains(name.as_str()) {
+            if reasonless_names.contains(name.as_str()) || known.contains(&name) {
                 continue;
             }
-            if known.contains(&name) {
-                continue;
-            }
-            if seen.insert(name.clone()) {
-                out.push(keyed(
+            let row = BaselineRow::Fabricated {
+                chunk: path.clone(),
+                name: name.clone(),
+            };
+            out.debt.entry(row).or_insert_with(|| {
+                keyed(
                     "fabricated-name",
                     &name,
                     path,
@@ -1881,8 +1644,8 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<Keyed> {
                          `{ALLOW_TOKEN} — <reason>` if it is deliberately ahead of the \
                          implementation",
                     ),
-                ));
-            }
+                )
+            });
         }
     }
     out
@@ -1892,70 +1655,133 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<Keyed> {
 // check() — entry point
 // -----------------------------------------------------------------------
 
-/// Run both drift directions over the working tree.
+/// Why the tree cannot be audited. Either enumeration coming back empty makes
+/// every committed row of one kind read as stale — so a shrink-only
+/// regeneration would silently wipe the file — and a failed `git ls-files`
+/// empties both, so a quiet [`check`] would be an all-clear from a run that
+/// scanned nothing. [`baseline_ledger`] refuses the tree; [`check`] reports it
+/// as its only finding.
 ///
-/// Findings are deterministically ordered by `(category, name)` — the category
-/// prefixes sort lexicographically, so the emitted list is byte-identical
-/// between runs over an unchanged tree and diffs cleanly between runs over a
-/// changed one. Unreadable files are skipped fail-safe (no finding, no panic).
-pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
+/// There is no empty-oracle variant: `units.rs` is itself in oracle scope, so
+/// a non-empty census always seeds a non-empty oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DegenerateInputs {
+    /// No identifier-shaped registry name in a tracked, readable `units.rs`.
+    EmptyCensus,
+    /// No tracked, readable chunk under [`CHUNKS_PREFIX`].
+    NoChunks,
+}
+
+impl fmt::Display for DegenerateInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let empty = match self {
+            Self::EmptyCensus => format!("the registry census of {UNITS_PATH} is empty"),
+            Self::NoChunks => format!("no tracked chunk under {CHUNKS_PREFIX} is readable"),
+        };
+        write!(
+            f,
+            "{empty}, so {BASELINE_PATH} cannot be settled — every committed row \
+             would read as stale. Check that the run is inside the git worktree, \
+             that --project-root points at it, and that `git ls-files` succeeds there."
+        )
+    }
+}
+
+/// Both lanes over the working tree, plus the committed ledger their debt is
+/// settled against — the one computation behind [`check`] and
+/// [`baseline_ledger`], and so the one place a degenerate tree is refused.
+struct Audit {
+    lanes: LaneResults,
+    ledger: Ledger<BaselineRow>,
+}
+
+fn audit(ctx: &AuditContext<'_>) -> Result<Audit, DegenerateInputs> {
     let inputs = load_inputs(ctx);
-    let mut keyed = omission_findings(&inputs);
-    keyed.extend(fabrication_findings(ctx, &inputs));
-    keyed.sort_by(|a, b| {
+    if census_names(&inputs.registries).is_empty() {
+        return Err(DegenerateInputs::EmptyCensus);
+    }
+    if inputs.chunk_sources.is_empty() {
+        return Err(DegenerateInputs::NoChunks);
+    }
+    let mut lanes = omission_findings(&inputs);
+    let fabrication = fabrication_findings(ctx, &inputs);
+    lanes.findings.extend(fabrication.findings);
+    lanes.debt.extend(fabrication.debt);
+    let ledger = Ledger {
+        live: lanes.debt.keys().cloned().collect(),
+        committed: committed_rows(ctx, &inputs.tracked, BASELINE_PATH, parse_baseline),
+    };
+    Ok(Audit { lanes, ledger })
+}
+
+/// [`check`]'s whole answer for a degenerate tree: one finding naming the
+/// empty input, instead of verdicts settled against inputs it never read.
+fn degenerate_inputs_finding(degenerate: DegenerateInputs) -> Keyed {
+    let (category, input) = match degenerate {
+        DegenerateInputs::EmptyCensus => ("census-empty", UNITS_PATH),
+        DegenerateInputs::NoChunks => ("no-chunks", CHUNKS_PREFIX),
+    };
+    keyed(category, input, input, format!("— {degenerate}"))
+}
+
+/// The finding for a committed row that absorbs nothing, named by the row's
+/// own text so the line to delete is the one quoted.
+fn stale_baseline_entry(row: &BaselineRow) -> Keyed {
+    keyed(
+        "stale-baseline-entry",
+        &row.to_string(),
+        BASELINE_PATH,
+        format!(
+            "— listed in {BASELINE_PATH} but matches no live debt, so it absorbs \
+             nothing; delete the line, or regenerate with \
+             `cargo run -p reify-audit --bin pdoccover-baseline-gen`",
+        ),
+    )
+}
+
+/// Run both drift directions over the working tree and settle their debt
+/// against the committed ledger: every non-debt finding, the live debt the
+/// ledger lacks ([`Ledger::new_debt`]), and one `stale-baseline-entry:` per
+/// row no live debt matches ([`Ledger::stale`]).
+///
+/// The invariant, for both row kinds: **a baseline row is stale iff removing
+/// it would change no other finding.**
+///
+/// A degenerate tree ([`DegenerateInputs`]) yields exactly one
+/// `census-empty:` or `no-chunks:` finding instead, so a failed `git ls-files`
+/// reds the gate rather than passing it.
+///
+/// Findings are deterministically ordered by `(category, name, path)` — the
+/// category prefixes sort lexicographically, so the emitted list is
+/// byte-identical between runs over an unchanged tree and diffs cleanly
+/// between runs over a changed one. An unreadable file is skipped (no
+/// finding, no panic).
+pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
+    let Audit { lanes, ledger } = match audit(ctx) {
+        Ok(audit) => audit,
+        Err(degenerate) => return vec![degenerate_inputs_finding(degenerate).finding],
+    };
+    let LaneResults {
+        mut findings,
+        mut debt,
+    } = lanes;
+    findings.extend(ledger.new_debt().iter().filter_map(|row| debt.remove(row)));
+    findings.extend(ledger.stale().iter().map(stale_baseline_entry));
+    findings.sort_by(|a, b| {
         a.category
             .cmp(b.category)
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.path.cmp(&b.path))
     });
-    keyed.into_iter().map(|k| k.finding).collect()
+    findings.into_iter().map(|k| k.finding).collect()
 }
 
-/// The single shared derivation #5480's baseline regenerator consumes: the
-/// sorted, deduped set of names that [`check`] reports as `undocumented-name:`.
-///
-/// Exported so generation and the ratchet can never disagree (PRD §6.6's
-/// `ptodo-baseline-gen` lesson). The guarantee is structural, not a convention
-/// two functions agree to keep: this and [`check`] both read
-/// [`omission_dispositions`], selecting from one resolution rather than each
-/// re-deriving it. `tests/pdoccover.rs` pins the two outputs equal as sets AND
-/// as sequences.
-///
-/// Sorted and deduped for free — [`census_names`] is keyed by name in a
-/// `BTreeMap`, so a name declared in several registries appears once and the
-/// generated baseline file diffs cleanly against the next run.
-///
-/// Excludes, by design: documented names (not debt), allow-marked and
-/// already-baselined names (debt already accounted for), reasonless markers (a
-/// defect to fix, not debt to freeze) and fabrications (a chunk defect with no
-/// registry entry to key on).
-///
-/// ## The fabrication exclusion is a constraint on #5480's gate
-///
-/// Because this is the ONLY ratchet channel and it is name-keyed, a
-/// `fabricated-name:` finding cannot be baselined at all — only hand-marked
-/// with `pdoccover:allow`, per chunk line. #5480's hard gate must therefore key
-/// on the omission categories only, leaving `fabricated-name:` report-only
-/// until the baseline format grows `path:name` rows and
-/// [`omission_dispositions`] is generalised to cover fabrications (#5647
-/// narrowed the mention side to two residual shapes; it did not add a
-/// ratchet channel — see [`chunk_call_mentions`]). Module header, "δ's gate
-/// keys on the OMISSION categories only", has the full rationale.
-///
-/// Reads only what the omission lane needs — [`load_inputs`], not
-/// [`load_oracle_sources`] — so a regenerator run does not pay for the
-/// fabrication lane's ~8MB compiler/stdlib scan it would never consult.
-///
-/// **Scope** — this task ships NO `--emit-baseline` flag, NO
-/// `pdoccover-baseline-gen` binary and NO baseline file. All three are #5480's
-/// deliverables; this is the function they call.
-// G-allow: #5480's entry point (PRD open question 1); no in-repo caller yet by design.
-pub fn baseline_candidates(ctx: &AuditContext<'_>) -> Vec<String> {
-    omission_dispositions(&load_inputs(ctx))
-        .into_iter()
-        .filter(|(_, d)| *d == Disposition::Undocumented)
-        .map(|(c, _)| c.name)
-        .collect()
+/// The live debt and the committed ledger, for the generator — the SAME
+/// derivation [`check`] settles, so a regenerated ledger is by construction
+/// one the ratchet accepts. Refuses a degenerate tree rather than deriving a
+/// ledger that would wipe the committed one.
+pub fn baseline_ledger(ctx: &AuditContext<'_>) -> Result<Ledger<BaselineRow>, DegenerateInputs> {
+    audit(ctx).map(|audit| audit.ledger)
 }
 
 // -----------------------------------------------------------------------
@@ -2097,8 +1923,7 @@ pub const SOME_OTHER: &[&str] = &["not_a_registry"];
         );
     }
 
-    /// The comment stripper must BORROW the common line and allocate only when
-    /// it actually rewrites something.
+    /// The comment stripper must BORROW the common, comment-free line.
     ///
     /// `known_name_index` runs it over ~200k lines of compiler and stdlib
     /// source per fabrication-lane run; an unconditional `Vec<u8>` + `String`
@@ -2106,8 +1931,8 @@ pub const SOME_OTHER: &[&str] = &["not_a_registry"];
     /// The early-out must also be an IDENTITY, so the same-output assertions
     /// below matter as much as the borrow ones.
     #[test]
-    fn strip_block_comments_borrows_when_there_is_nothing_to_strip() {
-        let mut depth = 0usize;
+    fn strip_comments_borrows_when_there_is_nothing_to_strip() {
+        let mut depth = BlockDepth::default();
         for line in [
             "    \"is_watertight\",",
             "pub const GEOMETRY_FUNCTION_NAMES: &[&str] = &[",
@@ -2115,32 +1940,56 @@ pub const SOME_OTHER: &[&str] = &["not_a_registry"];
             "    let msg = \"unresolved unit: {} — see §3\";",
             "    let escaped = \"a\\\"b\";",
         ] {
-            let got = strip_block_comments(line, &mut depth);
+            let got = strip_comments(line, &mut depth);
             assert!(
                 matches!(got, Cow::Borrowed(_)),
                 "{line:?} has nothing to strip and must not allocate"
             );
             assert_eq!(got, line, "the early-out must be an identity");
-            assert_eq!(depth, 0, "{line:?} must not open a block");
+            assert_eq!(
+                depth,
+                BlockDepth::default(),
+                "{line:?} must not open a block"
+            );
         }
 
-        // Anything that actually rewrites still returns an owned String, and
-        // still rewrites correctly.
-        let mut depth = 0usize;
-        let got = strip_block_comments("\"a\", /* \"phantom\" */ \"b\",", &mut depth);
-        assert!(matches!(got, Cow::Owned(_)), "a stripped line is owned");
+        // Anything that actually rewrites still rewrites correctly.
+        let mut depth = BlockDepth::default();
+        let got = strip_comments("\"a\", /* \"phantom\" */ \"b\",", &mut depth);
         assert_eq!(quoted_tokens(&got), vec!["a".to_string(), "b".to_string()]);
-        assert_eq!(depth, 0);
+        assert_eq!(depth, BlockDepth::default());
 
         // An OPEN block is stripped even with no `/` on the line — the
-        // early-out must not fire on depth > 0.
-        let mut depth = 1usize;
-        let got = strip_block_comments("still inside the comment", &mut depth);
+        // early-out must not fire on an open depth.
+        let mut depth = BlockDepth::default();
+        strip_comments("/* opened", &mut depth);
+        let got = strip_comments("still inside the comment", &mut depth);
         assert!(
-            matches!(got, Cow::Owned(_)) && got.is_empty(),
+            got.is_empty(),
             "a line inside an open block must be dropped, got {got:?}"
         );
-        assert_eq!(depth, 1, "the block is still open");
+        assert_ne!(depth, BlockDepth::default(), "the block is still open");
+        assert_eq!(strip_comments("x */ y", &mut depth), " y");
+    }
+
+    /// A `'"'` char literal must not open a phantom string that hides the
+    /// real block comment after it.
+    #[test]
+    fn strip_comments_is_char_literal_aware() {
+        let mut depth = BlockDepth::default();
+        let got = strip_comments("let q = '\"'; /* \"phantom\" */ \"b\",", &mut depth);
+        assert_eq!(got, "let q = '\"';   \"b\",");
+        assert_eq!(depth, BlockDepth::default());
+    }
+
+    /// `strip_comments` alone owns `//` stripping, so a char literal must not
+    /// flip quote parity and leak the tail's quoted token.
+    #[test]
+    fn strip_comments_drops_a_line_comment_after_a_char_literal() {
+        let mut depth = BlockDepth::default();
+        let got = strip_comments("    '\"' => \"x\", // renamed from \"y\"", &mut depth);
+        assert_eq!(got, "    '\"' => \"x\", ");
+        assert_eq!(depth, BlockDepth::default());
     }
 
     /// Three spellings that mean exactly what `pub const X_NAMES: &[&str]`
@@ -3360,7 +3209,7 @@ A `type(x)` or `unit(y)` in prose is grammar, not a call.
 
     /// Non-function call-shaped syntax that reads like a call but is grammar,
     /// not an API claim. `auto(free)` is the real `parameters.md:13` shape (a
-    /// value literal/keyword, spec §2.10:207); `some(...)` is a language-level
+    /// value literal/keyword, spec §2.10); `some(...)` is a language-level
     /// `Option` constructor intercepted before general function resolution
     /// (crates/reify-compiler/src/expr.rs:2222-2223, "some() is a
     /// language-level constructor, not a user-defined function" — `none` gets
@@ -3385,16 +3234,16 @@ A `type(x)` or `unit(y)` in prose is grammar, not a call.
         );
     }
 
-    /// The carve-out that stops [`RI_KEYWORDS`] rotting into a false-negative
-    /// machine. docs/reify-language-spec.md:221 explicitly lists these as
-    /// "Not keywords (standard library functions)" — every one must still be
-    /// extracted as a claim when written call-shaped, and none may be a
-    /// `RI_KEYWORDS` member. The spec's "Removed keywords" (`derived`,
-    /// `require`, `dimension`, :219) are likewise absent — they are not part
-    /// of v0.1 at all, so admitting them as keywords would silently disarm a
-    /// chunk that (incorrectly) still calls them.
+    /// The carve-out that stops the keyword filter rotting into a
+    /// false-negative machine. docs/reify-language-spec.md §2.10 explicitly
+    /// lists these as "Not keywords (standard library functions)" — every one
+    /// must still be extracted as a claim when written call-shaped, and none
+    /// may be a [`reify_syntax::KEYWORDS`] row. The spec's "Removed keywords"
+    /// (`derived`, `require`, `dimension`) are likewise absent — they are not
+    /// part of v0.1 at all, so admitting them as keywords would silently
+    /// disarm a chunk that (incorrectly) still calls them.
     #[test]
-    fn ri_keywords_excludes_the_spec_carve_outs() {
+    fn keyword_filter_excludes_the_spec_carve_outs() {
         for name in [
             "determined",
             "constrained",
@@ -3408,9 +3257,9 @@ A `type(x)` or `unit(y)` in prose is grammar, not a call.
             "geo_equiv",
         ] {
             assert!(
-                !RI_KEYWORDS.contains(&name),
+                reify_syntax::lookup_keyword(name).is_none(),
                 "{name:?} is a spec §2.10 standard-library function, not a \
-                 keyword — it must not be in RI_KEYWORDS"
+                 keyword — it must not be a reify_syntax::KEYWORDS row"
             );
             let hits = chunk_call_mentions(&format!("`{name}(x)`\n"));
             assert_eq!(
@@ -3423,24 +3272,24 @@ A `type(x)` or `unit(y)` in prose is grammar, not a call.
 
         for removed in ["derived", "require", "dimension"] {
             assert!(
-                !RI_KEYWORDS.contains(&removed),
-                "{removed:?} is a REMOVED keyword (spec :219, not part of \
-                 v0.1) — it must not be in RI_KEYWORDS"
+                reify_syntax::lookup_keyword(removed).is_none(),
+                "{removed:?} is a REMOVED keyword (spec §2.10, not part of \
+                 v0.1) — it must not be a reify_syntax::KEYWORDS row"
             );
         }
     }
 
-    /// `RI_KEYWORDS` must be a strict superset of [`RI_DECL_KEYWORDS`], so
-    /// widening the mention-side filter can never regress the declaration-
+    /// Every [`RI_DECL_KEYWORDS`] word is a [`reify_syntax::KEYWORDS`] row,
+    /// so the mention-side keyword filter can never regress the declaration-
     /// keyword filter a63c892eea already shipped.
     #[test]
-    fn ri_keywords_is_a_superset_of_ri_decl_keywords() {
+    fn every_ri_decl_keyword_is_a_keyword_table_row() {
         for kw in RI_DECL_KEYWORDS {
             assert!(
-                RI_KEYWORDS.contains(kw),
-                "{kw:?} is in RI_DECL_KEYWORDS but not RI_KEYWORDS — the \
-                 widening must never lose a keyword the narrower filter \
-                 already had"
+                reify_syntax::lookup_keyword(kw).is_some(),
+                "{kw:?} is in RI_DECL_KEYWORDS but is not a \
+                 reify_syntax::KEYWORDS row — the mention filter must never \
+                 lose a keyword the narrower filter already had"
             );
         }
     }

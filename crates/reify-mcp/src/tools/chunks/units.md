@@ -75,10 +75,10 @@ structure def Bracket {
     // "20 by default" — it is rejected outright.
     let plate = box(20mm, 20mm, plate_h)
 
-    // `mirror` carries both halves of the rule in one call: the PIVOT POINT
-    // (ox, oy, oz) is length-semantic, so bare `0` is rejected there too —
-    // while the AXIS DIRECTION (1, 0, 0) is a unit vector and stays bare.
-    let mirrored = mirror(plate, 0mm, 0mm, 0mm, 1, 0, 0)
+    // `mirror` carries both halves of the rule in one call: the ORIGIN is a
+    // point of lengths, so bare `0` is rejected there too — while the NORMAL
+    // is a Direction whose components stay bare.
+    let mirrored = mirror(plate, point3(0mm, 0mm, 0mm), dir(1, 0, 0))
 
     // Dividing a length by a bare number preserves the length, so the
     // hand-centring idiom needs no extra unit on `-plate_h/2`.
@@ -115,33 +115,29 @@ box(20, 20, 10)                    -->  box(20mm, 20mm, 10mm)
 box(0, 0, 0)                       -->  box(0mm, 0mm, 0mm)                    // D1: no special case for zero
 translate(g, 0, 0, 5)              -->  translate(g, 0mm, 0mm, 5mm)
 fillet(box(10mm, 10mm, 10mm), 1)   -->  fillet(box(10mm, 10mm, 10mm), 1mm)
-mirror(g, 0, 0, 0, 1, 0, 0)        -->  mirror(g, 0mm, 0mm, 0mm, 1, 0, 0)     // trailing axis stays bare
 ```
-
-The `mirror` row is the one to read twice: the pivot `0, 0, 0` becomes `0mm, 0mm, 0mm` while the
-axis direction `1, 0, 0` stays exactly as it was. One call, both halves of the rule.
 
 Every rejection reads the same way — one diagnostic per offending argument, so a `box` with three
 bare dimensions reports three:
 
 ```text
-box: width argument expects Length, got Int; pass a dimensioned length such as `5mm`
+box: size_x argument expects Length, got Int; pass a dimensioned length such as `5mm`
 ```
 
 The `pass a dimensioned length such as `5mm`` tail is `reify-core::units::LENGTH_MIGRATION_HINT`,
 rendered by both the compile-time and the run-time check, so one authoring mistake reads identically
 whichever layer catches it.
 
-**Which command catches it.** `reify eval` and `reify build` reject every form above — exit 1,
-every time. `reify check` is **not** equivalent. It prints the same `error:` lines, but its EXIT
-CODE depends on which layer owns the constructor's argument slots.
+**Which command catches it.** `reify eval`, `reify build` and `reify check` all reject every form
+above with exit 1. What differs under `reify check` is WHERE it stops, and that depends on which
+layer owns the constructor's argument slots.
 
-`box`, `translate`, `fillet`, `rotate_around` and the pivot triple of 7-argument `mirror` are
-checked by the **compiler**, and `reify check` exits 1 on a bare argument. `helix`, `polygon`,
-`arc`, `line_segment`, `interp`, `bezier` and `nurbs` have no compile-time length slot at all:
-their bare arguments are caught only at build/eval time, so `reify check` prints the rejection,
-adds `failed to compile geometry operation: missing or non-Length argument '<arg>' for <op>`, and
-then **exits 0**.
+`box`, `translate` and `fillet` are checked by the **compiler**: `reify check` stops before
+evaluating anything, so it prints no verdict. `helix`, `polygon`, `arc`, `line_segment`, `interp`,
+`bezier` and `nurbs` have no compile-time length slot at all, and neither do the `point3` origin of
+`mirror` and the `point3` pivot of `rotate_around`: their bare arguments are caught at build/eval
+time, so `reify check` evaluates the constraints first, prints `All constraints satisfied.` beside
+the `error:` lines, and still **exits 1**.
 
 <!-- These rows are the SAME rule as the block above; they differ only in which layer sees them.
      The ```reify-rejected-at-eval tag is matched BYTE-EXACTLY and carries the OPPOSITE
@@ -151,18 +147,27 @@ then **exits 0**.
      added for one of these, that test goes RED and the row must move to the other block in the
      same commit — so this note cannot outlive the gap it warns about. Same row format.
 
-     THAT HAS ALREADY HAPPENED ONCE. `mirror` was a third row here until its 7-argument pivot
-     triple gained compile-layer `ox`/`oy`/`oz` LENGTH slots; the test went red naming the row, and
-     it now sits in the ```reify-rejected block above. Do not re-add it here. -->
+     A ROW HAS ALREADY MOVED BOTH WAYS. `mirror` left this block when its 7-argument pivot triple
+     gained compile-layer `ox`/`oy`/`oz` LENGTH slots, and came back when direction-typing ι-a
+     replaced that form with `mirror(g, point3(..), dir(..))`: no compile-layer slot kind
+     describes a point, so the `point3` origin is gated only at build, by `accept_length_point3`.
+
+     Moving a row between the two blocks also moves its row in cli_check_bare_length_exit.rs to
+     the other `Layer`. -->
 
 ```reify-rejected-at-eval
-helix(10, 2, 50)             -->  helix(10mm, 2mm, 50mm)
-polygon(0, 0, 10, 0, 5, 10)  -->  polygon(0mm, 0mm, 10mm, 0mm, 5mm, 10mm)
+helix(10, 2, 50)                          -->  helix(10mm, 2mm, 50mm)
+polygon(0, 0, 10, 0, 5, 10)               -->  polygon(0mm, 0mm, 10mm, 0mm, 5mm, 10mm)
+mirror(g, point3(0, 0, 0), dir(1, 0, 0))  -->  mirror(g, point3(0mm, 0mm, 0mm), dir(1, 0, 0))  // the normal stays bare
 ```
 
-**So gate a design on `reify eval` or `reify build`, never on `reify check`'s exit status alone.**
-The exit-code gap is a known residual, tracked in
-`docs/prds/v0_6/check-diagnostic-truthfulness.md`.
+The `mirror` row is the one to read twice: the origin `point3(0, 0, 0)` becomes
+`point3(0mm, 0mm, 0mm)` while the normal `dir(1, 0, 0)` stays exactly as it was. One call, both
+halves of the rule.
+
+**So read `reify check`'s exit status and its `error:` lines, never its verdict line alone.**
+`All constraints satisfied.` speaks for the declared constraints only. The exit gate is decision D3
+of `docs/prds/v0_6/check-diagnostic-truthfulness.md`.
 
 <!-- SYNC: which claim in this section is pinned by an executable test, and which is prose — so the
      unpinned ones are visibly unpinned rather than looking equally guarded.
@@ -183,31 +188,53 @@ The exit-code gap is a known residual, tracked in
     crates/reify-eval/tests/harness_geometry/modify_sweep_length_units_e2e.rs::bare_fillet_source_carries_both_layers_with_distinct_codes
   the eval-only constructors are invisible to the COMPILER — PINNED by
     units_chunk_smoke.rs::documented_eval_only_rejections_are_invisible_to_the_compile_layer
-  `reify check` EXITS 1 on a bare `mirror` pivot — PINNED at the CLI seam by
-    crates/reify-cli/tests/harness_cli/cli_check.rs::check_rejects_bare_scalar_mirror_origin_before_reaching_build
-  the REST of `reify check`'s EXIT CODE (1 for box/translate/fillet, 0 for helix/polygon) —
-    UNPINNED, prose only. Measured 2026-08-30 against a debug `reify` binary; the guards in this
-    harness compile in-process and never run the CLI, so nothing here observes an exit status.
-    Re-verify before relying on it. Residual tracked in
-    docs/prds/v0_6/check-diagnostic-truthfulness.md.
+  `reify check` EXITS 1 with no verdict line on a bare argument to the compiler-checked
+    constructors above, and 0 on its migration — PINNED at the CLI seam by
+    crates/reify-cli/tests/harness_cli_check/cli_check_bare_length_exit.rs::check_exits_1_before_its_verdict_on_a_bare_compiler_checked_length
+  `reify check` EXITS 1 after its verdict line on a bare argument to the eval-checked
+    constructors above, and 0 on its migration — PINNED at the CLI seam by
+    crates/reify-cli/tests/harness_cli_check/cli_check_bare_length_exit.rs::check_exits_1_after_its_verdict_on_a_bare_eval_checked_length
   a unit in a DIMENSIONLESS slot is not reported — UNPINNED, prose only. Measured 2026-08-30:
-    scale(g, 2mm) accepted, dimensioned axis direction in mirror and linear_pattern accepted.
-    Re-verify before relying on it. -->
+    scale(g, 2mm) accepted.
+    Re-verify before relying on it.
+  a vec3(..) in a DIRECTION-typed slot IS reported, dimensioned or not (direction-typing θ-b) —
+    at check for the four directional selectors and arity-2 angle, PINNED by
+    crates/reify-compiler/tests/harness_type_checking/selector_angle_direction_slot_tests.rs;
+    at eval for offset_curve's direction, PINNED by
+    crates/reify-eval/src/geometry_ops/tests.rs::compile_geometry_op_offset_curve_3arg_vector_is_rejected_with_the_dir_hint
+  and at check for rotate's and rotate_around's axis and mirror's normal (direction-typing ι-a) —
+    rotate's and mirror's PINNED by
+    crates/reify-compiler/tests/harness_type_checking/builtin_arg_signature_tests.rs::rotate_vector_axis_is_rejected_with_the_dir_hint
+    crates/reify-compiler/tests/harness_type_checking/builtin_arg_signature_tests.rs::mirror_vector_normal_is_rejected_with_the_dir_hint
+    rotate_around's axis is the same Direction slot kind, not separately pinned
+  and at check for linear_pattern's direction (direction-typing ι-c) — PINNED by
+    crates/reify-compiler/tests/harness_type_checking/builtin_arg_signature_tests.rs::linear_pattern_vector_direction_is_rejected_with_the_dir_hint
+  a dimensioned dir() component, dir(1mm, 0, 0), is rejected at eval — PINNED by
+    crates/reify-cli/tests/harness_cli/cli_eval_dir_builtin.rs::eval_dimensioned_dir_exits_nonzero_with_a_dimension_error -->
 
-**What legitimately stays bare.** Not every geometry argument is a length. Unit-vector and
-axis-direction components, repeat counts, NURBS weights, knot values, polynomial degrees, `scale`
-factors and indices are dimensionless by construction, and putting a unit on one of them says
-something the author does not mean.
+**What legitimately stays bare.** Not every geometry argument is a length. Repeat counts, NURBS
+weights, knot values, polynomial degrees, `scale` factors and indices are dimensionless by
+construction, and putting a unit on one of them says something the author does not mean.
 
 That half is an **authoring rule you uphold, not one the compiler enforces** — the gate runs in one
-direction only. Measured 2026-08-30: `scale(g, 2mm)` is accepted, as is a dimensioned axis direction
-in `mirror` or `linear_pattern`. So a unit in a dimensionless slot will not be reported; write these
-bare because it is what you mean, not because you will be told.
+direction only. Measured 2026-08-30: `scale(g, 2mm)` is accepted. So a unit in a dimensionless
+slot will not be reported; write these bare because it is what you mean, not because you will be
+told.
 
+A direction is not in that half. It is a typed `Direction`, written `dir(x, y, z)` with bare
+components, and both directions of the rule are enforced for it. The four directional selectors,
+`angle`'s operands, `rotate`'s and `rotate_around`'s axis, `mirror`'s, `half_space`'s and `arc`'s
+normal, `offset_curve`'s and `linear_pattern`'s direction, `linear_pattern_2d`'s two directions and
+the direction of `revolve`, `revolve_full`,
+`extrude_infinite` and `extrude_infinite_symmetric` take a typed operand, so a `vec3(…)` there, dimensioned or not, is rejected (at check for all but
+`offset_curve`, at eval for `offset_curve`); write `dir(x, y, z)`. And a dimensioned component,
+`dir(1mm, 0, 0)`, is rejected at eval as `DimensionedArgRejected`.
+
+<!-- LENGTH-ARGS-XREF -->
 **Which argument of which constructor is length-semantic** is catalogued per position in the
-`geometry` chunk — topic `geometry` of `reify_language_reference` — constructor by constructor,
-under "Dimensioned arguments". This section states the rule and the idiom; that one enumerates the
-positions — read it before dimensioning an unfamiliar signature.
+`geometry` chunk — topic `geometry` of `reify_language_reference` — constructor by constructor.
+This section states the rule and the idiom; that one enumerates the positions — read it before
+dimensioning an unfamiliar signature.
 
 Worked, compile-gated exemplar: `examples/best_practices/dimensioned_arguments.ri`.
 
@@ -238,7 +265,7 @@ it demonstrates the algebra but not the arithmetic. `arc2` is the direction an
 author usually wants: an arc length computed from an angle that was *not* derived
 from a ratio.
 
-Always the **no-space** literal: `1rad`. The spaced form `1 rad` is `Parse error: syntax error in structure body`.
+Always the **no-space** literal: `1rad`. The spaced form `1 rad` is `` Parse error: syntax error in structure body — if `rad` in `x` is a unit, it must follow its number with no whitespace: write `1rad` in place of `1 rad` ``.
 
 This is not a style preference — the crossing is what makes the binding compile. On an annotated `param`/`let` whose initializer is an *expression*, omitting it is a hard error:
 
@@ -267,7 +294,7 @@ The verbatim compiler wording for these is transcribed once, in the compile-gate
 
 Drop the annotation and the error becomes silence instead: `let arc = r * known` evaluates clean to `0.005 m·rad`, which is not a Length and will not compose with one.
 
-Honest scope: this bites at annotated bindings over expressions, not universally. A bare *literal* still widens silently (`param theta : Angle = 2.5` evaluates to `2.5`, dimension erased; `sin(2.5)` is accepted). See "Enforcement honesty (D7)" in `docs/legibility/design-invariants.md`.
+Honest scope: this bites at annotated bindings, not universally. A bare *literal* at an annotated `param`/`let` is rejected too (`param theta : Angle = 2.5` errors `ParamDefaultTypeMismatch`), but `sin(2.5)` is still accepted. See "Enforcement honesty (D7)" in `docs/legibility/design-invariants.md`.
 
 No field or tensor operator manufactures `rad` from a derivative — gradient, divergence, curl and laplacian stay pure quotient (`INV-AD-2 quotient-pure-derivative-algebra`). The catalogue of sites where `rad` legitimately enters is in `docs/legibility/design-invariants.md` under "Crossing catalogue and identities"; the governing rule is `INV-AD-1 angle-crossings-explicit`.
 

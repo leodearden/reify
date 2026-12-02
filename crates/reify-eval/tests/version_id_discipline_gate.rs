@@ -468,8 +468,7 @@ impl Engine {
 /// Recursively collect every `.rs` file under `dir` (including
 /// subdirectories). Unreadable entries/directories are silently skipped —
 /// this only ever walks our own crate's `src/` directory, which is
-/// expected to be readable. Mirrors `no_stale_undef_invariant_gate.rs`'s
-/// `collect_ri_files`, filtering `.rs` instead of `.ri`.
+/// expected to be readable.
 fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -490,7 +489,7 @@ fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 /// allocate/read API family — see the module doc comment.
 #[test]
 fn no_raw_version_id_use_outside_allocator() {
-    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src_dir = reify_test_support::test_package::manifest_dir().join("src");
     let mut files = Vec::new();
     collect_rs_files(&src_dir, &mut files);
 

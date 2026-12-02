@@ -1,5 +1,5 @@
 use nalgebra::{Complex, DMatrix};
-use reify_core::DimensionVector;
+use reify_core::{DimensionVector, Rational};
 use reify_ir::Value;
 
 use crate::helpers::{binary, sanitize_value, tensor_components_f64, unary};
@@ -52,7 +52,12 @@ pub(crate) fn eval_matrix(name: &str, args: &[Value]) -> Option<Value> {
                 //      (singular→det≈0 value; singular→Undef for inverse).
                 _ => DMatrix::from_row_slice(n, n, &data).determinant(),
             };
-            let result_dim = dim.pow(n as i8);
+            let Some(result_dim) = i16::try_from(n)
+                .ok()
+                .and_then(|n| dim.checked_pow_rational(Rational::new(n, 1)))
+            else {
+                return Value::Undef;
+            };
             if result_dim == DimensionVector::DIMENSIONLESS {
                 sanitize_value(Value::Real(det))
             } else {
@@ -71,10 +76,8 @@ pub(crate) fn eval_matrix(name: &str, args: &[Value]) -> Option<Value> {
             if n != ncols {
                 return Value::Undef;
             }
-            let inv_dim = if dim == DimensionVector::DIMENSIONLESS {
-                DimensionVector::DIMENSIONLESS
-            } else {
-                DimensionVector::DIMENSIONLESS.div(&dim)
+            let Some(inv_dim) = DimensionVector::DIMENSIONLESS.checked_div(&dim) else {
+                return Value::Undef;
             };
             match n {
                 1 => {
@@ -167,7 +170,9 @@ pub(crate) fn eval_matrix(name: &str, args: &[Value]) -> Option<Value> {
             };
             let nrows = a_vals.len();
             let ncols = b_vals.len();
-            let result_dim = a_dim.mul(&b_dim);
+            let Some(result_dim) = a_dim.checked_mul(&b_dim) else {
+                return Value::Undef;
+            };
             let mut data = Vec::with_capacity(nrows * ncols);
             for ai in &a_vals {
                 for bj in &b_vals {

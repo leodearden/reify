@@ -91,7 +91,7 @@ fn moment_of_inertia_dimensioned_density_gives_no_arg_type_mismatch() {
 #[test]
 fn faces_by_normal_length_tol_gives_arg_type_mismatch() {
     let compiled = compile_struct_body(
-        "    let dir = vec3(0.0, 0.0, 1.0)\n    let sel = faces_by_normal(b, dir, 5.0mm)\n",
+        "    let up = dir(0, 0, 1)\n    let sel = faces_by_normal(b, up, 5.0mm)\n",
     );
     let arg_type_mismatches: Vec<_> = compiled
         .diagnostics
@@ -121,7 +121,7 @@ fn faces_by_normal_length_tol_gives_arg_type_mismatch() {
 #[test]
 fn faces_by_normal_angle_tol_gives_no_arg_type_mismatch() {
     let compiled = compile_struct_body(
-        "    let dir = vec3(0.0, 0.0, 1.0)\n    let sel = faces_by_normal(b, dir, 1deg)\n",
+        "    let up = dir(0, 0, 1)\n    let sel = faces_by_normal(b, up, 1deg)\n",
     );
     let arg_type_mismatches: Vec<_> = compiled
         .diagnostics
@@ -194,7 +194,7 @@ fn edges_at_height_length_args_give_no_arg_type_mismatch() {
 #[test]
 fn edges_parallel_to_angle_tol_gives_no_arg_type_mismatch() {
     let compiled = compile_struct_body(
-        "    let dir = vec3(0.0, 0.0, 1.0)\n    let sel = edges_parallel_to(b, dir, 1deg)\n",
+        "    let up = dir(0, 0, 1)\n    let sel = edges_parallel_to(b, up, 1deg)\n",
     );
     let arg_type_mismatches: Vec<_> = compiled
         .diagnostics
@@ -234,7 +234,7 @@ fn arg_type_mismatch_errors(
 /// emitted from two wiring sites.
 #[test]
 fn linear_pattern_bare_spacing_gives_one_arg_type_mismatch() {
-    let compiled = compile_struct_body("    let p = linear_pattern(b, 1, 0, 0, 5, 10)\n");
+    let compiled = compile_struct_body("    let p = linear_pattern(b, dir(1, 0, 0), 5, 10)\n");
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(
         errors.len(),
@@ -257,7 +257,7 @@ fn linear_pattern_bare_spacing_gives_one_arg_type_mismatch() {
 /// wrong reason (e.g. a slot that fires on every `linear_pattern` call).
 #[test]
 fn linear_pattern_dimensioned_spacing_gives_no_arg_type_mismatch() {
-    let compiled = compile_struct_body("    let p = linear_pattern(b, 1, 0, 0, 5, 10mm)\n");
+    let compiled = compile_struct_body("    let p = linear_pattern(b, dir(1, 0, 0), 5, 10mm)\n");
     let errors = arg_type_mismatch_errors(&compiled);
     assert!(
         errors.is_empty(),
@@ -282,7 +282,7 @@ fn linear_pattern_dimensioned_spacing_gives_no_arg_type_mismatch() {
 /// friendly `"Angle"` used on the expected side of other slots' messages.
 #[test]
 fn linear_pattern_wrong_dimension_spacing_gives_one_arg_type_mismatch() {
-    let compiled = compile_struct_body("    let p = linear_pattern(b, 1, 0, 0, 5, 10deg)\n");
+    let compiled = compile_struct_body("    let p = linear_pattern(b, dir(1, 0, 0), 5, 10deg)\n");
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(
         errors.len(),
@@ -321,7 +321,7 @@ fn linear_pattern_wrong_dimension_spacing_gives_one_arg_type_mismatch() {
 fn nested_linear_pattern_bare_spacing_emits_exactly_one_diagnostic() {
     let compiled = compile_struct_body(
         "    let c = box(1mm, 1mm, 1mm)\n\
-         \x20   let u = union(linear_pattern(b, 1, 0, 0, 5, 10), c)\n",
+         \x20   let u = union(linear_pattern(b, dir(1, 0, 0), 5, 10), c)\n",
     );
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(
@@ -340,8 +340,9 @@ fn nested_linear_pattern_bare_spacing_emits_exactly_one_diagnostic() {
 /// grid scattered cutting tools hundreds of metres from the plate.
 #[test]
 fn linear_pattern_2d_bare_spacing1_gives_one_arg_type_mismatch() {
-    let compiled =
-        compile_struct_body("    let g = linear_pattern_2d(b, 1, 0, 0, 3, 10, 0, 1, 0, 4, 20mm)\n");
+    let compiled = compile_struct_body(
+        "    let g = linear_pattern_2d(b, dir(1, 0, 0), 3, 10, dir(0, 1, 0), 4, 20mm)\n",
+    );
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(
         errors.len(),
@@ -367,7 +368,7 @@ fn linear_pattern_2d_bare_spacing1_gives_one_arg_type_mismatch() {
 #[test]
 fn linear_pattern_2d_dimensioned_spacings_give_no_arg_type_mismatch() {
     let compiled = compile_struct_body(
-        "    let g = linear_pattern_2d(b, 1, 0, 0, 3, 10mm, 0, 1, 0, 4, 20mm)\n",
+        "    let g = linear_pattern_2d(b, dir(1, 0, 0), 3, 10mm, dir(0, 1, 0), 4, 20mm)\n",
     );
     let errors = arg_type_mismatch_errors(&compiled);
     assert!(
@@ -453,7 +454,7 @@ const ANGLE_HINT: &str = "pass a dimensioned angle such as `45deg` or `1.5rad`";
 /// one says nothing about the other.
 #[test]
 fn linear_pattern_bare_int_spacing_message_carries_the_migration_hint() {
-    let compiled = compile_struct_body("    let p = linear_pattern(b, 1, 0, 0, 5, 10)\n");
+    let compiled = compile_struct_body("    let p = linear_pattern(b, dir(1, 0, 0), 5, 10)\n");
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(
         errors.len(),
@@ -488,7 +489,7 @@ fn linear_pattern_bare_int_spacing_message_carries_the_migration_hint() {
 /// keeps the two layers independently observable as they do.
 #[test]
 fn length_slot_rejection_uses_the_compile_layer_code_not_the_eval_layer_one() {
-    let compiled = compile_struct_body("    let p = linear_pattern(b, 1, 0, 0, 5, 10)\n");
+    let compiled = compile_struct_body("    let p = linear_pattern(b, dir(1, 0, 0), 5, 10)\n");
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(errors.len(), 1, "diagnostics: {:#?}", compiled.diagnostics);
     assert_eq!(
@@ -521,7 +522,7 @@ fn length_slot_rejection_uses_the_compile_layer_code_not_the_eval_layer_one() {
 #[test]
 fn angle_slot_rejection_carries_the_migration_hint() {
     let compiled = compile_struct_body(
-        "    let dir = vec3(0.0, 0.0, 1.0)\n    let sel = faces_by_normal(b, dir, 5)\n",
+        "    let up = dir(0, 0, 1)\n    let sel = faces_by_normal(b, up, 5)\n",
     );
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(
@@ -548,7 +549,7 @@ fn angle_slot_rejection_carries_the_migration_hint() {
 #[test]
 fn angle_slot_rejection_uses_the_compile_layer_code_not_the_eval_layer_one() {
     let compiled = compile_struct_body(
-        "    let dir = vec3(0.0, 0.0, 1.0)\n    let sel = faces_by_normal(b, dir, 5)\n",
+        "    let up = dir(0, 0, 1)\n    let sel = faces_by_normal(b, up, 5)\n",
     );
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(errors.len(), 1, "diagnostics: {:#?}", compiled.diagnostics);
@@ -595,7 +596,7 @@ fn angle_slot_rejection_uses_the_compile_layer_code_not_the_eval_layer_one() {
 #[test]
 fn builtin_slot_and_ctor_conformance_length_hints_are_deliberately_different() {
     let builtin = {
-        let compiled = compile_struct_body("    let p = linear_pattern(b, 1, 0, 0, 5, 10)\n");
+        let compiled = compile_struct_body("    let p = linear_pattern(b, dir(1, 0, 0), 5, 10)\n");
         let errors = arg_type_mismatch_errors(&compiled);
         assert_eq!(errors.len(), 1, "diagnostics: {:#?}", compiled.diagnostics);
         errors[0].message.clone()
@@ -657,8 +658,8 @@ fn builtin_slot_and_ctor_conformance_length_hints_are_deliberately_different() {
 ///
 /// All three, not just the first: the eval layer reads a multi-slot builtin's
 /// whole set in ONE `required_length_values` call precisely so an author fixes
-/// `width`, `height` and `depth` in a single edit rather than one per rebuild
-/// (`crates/reify-eval/src/arg_acceptance.rs`'s "all-at-once discipline"). The
+/// `size_x`, `size_y` and `size_z` in a single edit rather than one per rebuild
+/// (`crates/reify-ir/src/arg_acceptance.rs`'s "all-at-once discipline"). The
 /// compile layer must not degrade that to a one-at-a-time drip, so the count is
 /// asserted, not just non-emptiness.
 ///
@@ -673,14 +674,14 @@ fn box_bare_dimensions_are_rejected_once_per_axis() {
     assert_eq!(
         messages,
         vec![
-            "box: width argument expects Length, got Int; \
+            "box: size_x argument expects Length, got Int; \
              pass a dimensioned length such as `5mm`",
-            "box: height argument expects Length, got Int; \
+            "box: size_y argument expects Length, got Int; \
              pass a dimensioned length such as `5mm`",
-            "box: depth argument expects Length, got Int; \
+            "box: size_z argument expects Length, got Int; \
              pass a dimensioned length such as `5mm`",
         ],
-        "a bare box(20, 20, 10) must be diagnosed at width, height AND depth, \
+        "a bare box(20, 20, 10) must be diagnosed at size_x, size_y AND size_z, \
          each rendering the full C1 template.\nAll diagnostics: {:#?}",
         compiled.diagnostics
     );
@@ -791,9 +792,10 @@ fn statically_invisible_primitive_operand_stays_silent_at_compile_time() {
 /// `box_centered` lowers to `PrimitiveKind::Box`, and the eval-layer gate
 /// renders its `{builtin}` prefix from that kind's `Display`
 /// (`crates/reify-eval/src/geometry_ops.rs`'s `prim_box` passes `kind` as
-/// `kind_label`; `crates/reify-compiler/src/types.rs:1394` writes `"box"`), so
-/// eval says `box:` for a bare `box_centered(20, 20, 10)`. The compile layer is
-/// keyed on the CALL, so it says `box_centered:`.
+/// `kind_label`; the `PrimitiveKind::Box` arm of its `Display` impl in
+/// `crates/reify-compiler/src/types.rs` writes `"box"`), so eval says `box:` for
+/// a bare `box_centered(20, 20, 10)`. The compile layer is keyed on the CALL, so
+/// it says `box_centered:`.
 ///
 /// This is the ONE place decision D9's "byte-identical" wording does NOT hold,
 /// and it holds this way DELIBERATELY: the compile layer knows the name that
@@ -813,11 +815,11 @@ fn centered_alias_slots_name_the_surface_builtin_not_the_lowered_kind() {
     assert_eq!(
         messages,
         vec![
-            "box_centered: width argument expects Length, got Int; \
+            "box_centered: size_x argument expects Length, got Int; \
              pass a dimensioned length such as `5mm`",
-            "box_centered: height argument expects Length, got Int; \
+            "box_centered: size_y argument expects Length, got Int; \
              pass a dimensioned length such as `5mm`",
-            "box_centered: depth argument expects Length, got Int; \
+            "box_centered: size_z argument expects Length, got Int; \
              pass a dimensioned length such as `5mm`",
         ],
         "the compile slot must name the SURFACE call `box_centered`, not the \
@@ -992,70 +994,34 @@ fn nested_primitive_keeps_one_diagnostic_per_axis() {
     assert_eq!(
         messages,
         vec![
-            "box: width argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "box: height argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "box: depth argument expects Length, got Int; pass a dimensioned length such as `5mm`",
+            "box: size_x argument expects Length, got Int; pass a dimensioned length such as `5mm`",
+            "box: size_y argument expects Length, got Int; pass a dimensioned length such as `5mm`",
+            "box: size_z argument expects Length, got Int; pass a dimensioned length such as `5mm`",
         ],
         "all three axes must survive the duplicate drop.\nAll diagnostics: {:#?}",
         compiled.diagnostics
     );
 }
 
-// ── Task 5750 amendment: message-level pins for the ORIGIN/PIVOT rows ────────
+// ── Task 5750 amendment: message-level pin for the PIVOT row ─────────────────
 
-/// SIGNAL — a bare `revolve` axis ORIGIN is rejected, naming `ox`/`oy`/`oz`.
+/// NARROWING — a bare `rotate_around` `Point3` PIVOT draws no slot mismatch.
 ///
-/// The straddle row: the origin is a point in space (gated), while the axis
-/// DIRECTION `0, 0, 1` in this same call is legitimately bare and must stay
-/// silent. The `90deg` angle is written DIMENSIONED so this row isolates the
-/// origin triple — the angle has its own gated slot and its own test, and
-/// leaving it bare here would silently turn `errors.len() == 3` into 4 while
-/// the assertion message still claimed three. Three errors, not six or seven.
+/// Direction-typing ι-a retired the 8-arg `px`/`py`/`pz` form, whose pivot
+/// triple held LENGTH slots here. The pivot is now one `Point3` value, which no
+/// `ExpectedArg` kind describes, so the check-time rejection is gone by design
+/// and `accept_length_point3` rejects the bare components at build instead
+/// (pinned by `reify-cli`'s `units_length_boundary_gate.rs`). The angle is
+/// dimensioned so the only candidate for a mismatch is the pivot.
 #[test]
-fn revolve_bare_origin_is_rejected_naming_the_origin_components() {
-    let compiled = compile_struct_body(
-        "    let profile = rectangle(10mm, 10mm)\n\
-         \x20   let r = revolve(profile, 0, 0, 0, 0, 0, 1, 90deg)\n",
-    );
-    let messages: Vec<&str> = arg_type_mismatch_errors(&compiled)
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect();
-    assert_eq!(
-        messages,
-        vec![
-            "revolve: ox argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "revolve: oy argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "revolve: oz argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-        ],
-        "only the axis ORIGIN is gated here — the axis direction must stay silent \
-         and the angle is already dimensioned.\nAll diagnostics: {:#?}",
-        compiled.diagnostics
-    );
-}
-
-/// SIGNAL — a bare `rotate_around` PIVOT is rejected, naming `px`/`py`/`pz`.
-///
-/// Same straddle shape as `revolve`'s, on the TRANSFORM row: the pivot is
-/// gated and the axis direction is not. The angle is written dimensioned for
-/// the same reason — it carries its own slot, and this row's `errors.len()`
-/// must stay a statement about the pivot alone.
-#[test]
-fn rotate_around_bare_pivot_is_rejected_naming_the_pivot_components() {
-    let compiled = compile_struct_body("    let r = rotate_around(b, 0, 0, 0, 0, 0, 1, 90deg)\n");
-    let messages: Vec<&str> = arg_type_mismatch_errors(&compiled)
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect();
-    assert_eq!(
-        messages,
-        vec![
-            "rotate_around: px argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "rotate_around: py argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "rotate_around: pz argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-        ],
-        "only the PIVOT is gated here — the axis direction must stay silent and \
-         the angle is already dimensioned.\nAll diagnostics: {:#?}",
+fn rotate_around_bare_point3_pivot_draws_no_check_time_slot_mismatch() {
+    let compiled =
+        compile_struct_body("    let r = rotate_around(b, point3(0, 0, 0), dir(0, 0, 1), 90deg)\n");
+    let errors = arg_type_mismatch_errors(&compiled);
+    assert!(
+        errors.is_empty(),
+        "the Point3 pivot has no compile-time slot; it is gated at build.\n\
+         All diagnostics: {:#?}",
         compiled.diagnostics
     );
 }
@@ -1063,65 +1029,33 @@ fn rotate_around_bare_pivot_is_rejected_naming_the_pivot_components() {
 // ── Task 5662: mirror / circular_pattern ORIGIN triples, end to end ──────────
 //
 // PRD `docs/prds/v0_6/units-length-gate-completion.md`, the pattern-origin row
-// task 5652 deferred and this task closes. Same straddle shape as the `revolve`
-// and `rotate_around` rows above: the origin is a point in space (gated), the
-// direction components beside it are dimensionless unit vectors (never gated).
+// task 5652 deferred and this task closes. The origin is a point in space
+// (gated), the direction components beside it are dimensionless unit vectors
+// (never gated). `mirror`'s 7-arg origin triple was the other half until
+// direction-typing ι-a retired it.
 
-/// SIGNAL — a bare 7-arg `mirror` plane ORIGIN is rejected, naming `ox`/`oy`/`oz`.
+/// NARROWING — a bare `mirror` `Point3` ORIGIN draws no slot mismatch.
 ///
-/// Three errors, not six: the plane NORMAL `1, 0, 0` in this same call is a
-/// dimensionless unit vector and must stay silent.
+/// The `mirror` twin of
+/// `rotate_around_bare_point3_pivot_draws_no_check_time_slot_mismatch`: the
+/// retired 7-arg form's `ox`/`oy`/`oz` LENGTH slots have no successor, because
+/// the origin is now one `Point3` value gated at build.
 #[test]
-fn mirror_bare_origin_is_rejected_naming_the_origin_components() {
-    let compiled = compile_struct_body("    let m = mirror(b, 0, 0, 0, 1, 0, 0)\n");
-    let messages: Vec<&str> = arg_type_mismatch_errors(&compiled)
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect();
-    assert_eq!(
-        messages,
-        vec![
-            "mirror: ox argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "mirror: oy argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "mirror: oz argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-        ],
-        "only the plane ORIGIN is gated — the plane normal must stay \
-         silent.\nAll diagnostics: {:#?}",
-        compiled.diagnostics
-    );
-}
-
-/// SIGNAL — a bare 9-arg `circular_pattern` axis ORIGIN is rejected, naming
-/// `ox`/`oy`/`oz`.
-///
-/// Three errors, not seven: the axis DIRECTION `0, 0, 1`, the Int `count` and
-/// the `60deg` angle in this same call must all stay silent. The direction and
-/// count are never slotted; the angle IS slotted (PRD 3 leaf ζ), and is silent
-/// here because `60deg` SATISFIES its slot.
-#[test]
-fn circular_pattern_bare_origin_is_rejected_naming_the_origin_components() {
-    let compiled =
-        compile_struct_body("    let p = circular_pattern(b, 12, 0, 0, 0, 0, 1, 6, 60deg)\n");
-    let messages: Vec<&str> = arg_type_mismatch_errors(&compiled)
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect();
-    assert_eq!(
-        messages,
-        vec![
-            "circular_pattern: ox argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "circular_pattern: oy argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-            "circular_pattern: oz argument expects Length, got Int; pass a dimensioned length such as `5mm`",
-        ],
-        "only the bare axis ORIGIN may fire — the direction and count are \
-         unslotted and the dimensioned angle satisfies its slot.\n\
+fn mirror_bare_point3_origin_draws_no_check_time_slot_mismatch() {
+    let compiled = compile_struct_body("    let m = mirror(b, point3(0, 0, 0), dir(1, 0, 0))\n");
+    let errors = arg_type_mismatch_errors(&compiled);
+    assert!(
+        errors.is_empty(),
+        "the Point3 origin has no compile-time slot; it is gated at build.\n\
          All diagnostics: {:#?}",
         compiled.diagnostics
     );
 }
 
-/// BOUNDARY ok — dimensioned scalar origins on both builtins produce NO
-/// `ArgTypeMismatch`.
+/// BOUNDARY ok — a dimensioned `mirror` `Point3` origin produces NO
+/// `ArgTypeMismatch`. (`circular_pattern`'s scalar origin triple was the other
+/// case until direction-typing ι-c retired that form; its origin now reaches it
+/// only inside an `Axis`.)
 ///
 /// A no-error guard that holds both BEFORE and after the slots land (this
 /// file's Case-2/4/5 convention): before, because there is no slot to fire;
@@ -1129,10 +1063,8 @@ fn circular_pattern_bare_origin_is_rejected_naming_the_origin_components() {
 /// reject the bare form specifically, not the shape of the call.
 #[test]
 fn dimensioned_pattern_origins_give_no_arg_type_mismatch() {
-    let compiled = compile_struct_body(
-        "    let m = mirror(b, 0mm, 0mm, 0mm, 1, 0, 0)\n\
-         \x20   let p = circular_pattern(b, 12mm, 0mm, 0mm, 0, 0, 1, 6, 60deg)\n",
-    );
+    let compiled =
+        compile_struct_body("    let m = mirror(b, point3(0mm, 0mm, 0mm), dir(1, 0, 0))\n");
     let errors = arg_type_mismatch_errors(&compiled);
     assert!(
         errors.is_empty(),
@@ -1146,11 +1078,9 @@ fn dimensioned_pattern_origins_give_no_arg_type_mismatch() {
 ///
 /// Also a no-error guard holding both before and after — but the one that
 /// matters most, because index 1 EXISTS in both of these calls, holding a
-/// `Plane` / an `Axis`. It is the arity guard on each arm, not the
-/// `compiled_args.get(index)` bounds check, that keeps them quiet; an
-/// arity-agnostic `ox@1 LENGTH` slot would demand a Length of a Plane here, on
-/// correct code. `circular_pattern`'s value form does slot its angle@3 (PRD 3
-/// leaf ζ), which `60deg` satisfies.
+/// `Plane` / an `Axis`, and no slot may name it: an `ox@1 LENGTH` slot would
+/// demand a Length of a Plane here, on correct code. `circular_pattern` does
+/// slot its angle@3 (PRD 3 leaf ζ), which `60deg` satisfies.
 #[test]
 fn pattern_value_forms_give_no_arg_type_mismatch() {
     let compiled = compile_struct_body(
@@ -1164,54 +1094,6 @@ fn pattern_value_forms_give_no_arg_type_mismatch() {
          dimensioned, so no ArgTypeMismatch may fire.\nAll diagnostics: {:#?}",
         compiled.diagnostics
     );
-}
-
-/// MEASURED DIVERGENCE — `circular_pattern`'s compile slot names the SURFACE
-/// builtin, while the eval layer names the LOWERED KIND; `mirror` does not
-/// diverge at all.
-///
-/// The twin of `centered_alias_slots_name_the_surface_builtin_not_the_lowered_kind`,
-/// and the second instance of that class. `circular_pattern` lowers to
-/// `PatternKind::Circular`, whose `Display` — the eval layer's `kind_label` — is
-/// `"circular"` (`crates/reify-compiler/src/types.rs:1748`), so eval says
-/// `circular:` where this layer says `circular_pattern:`. `PatternKind::Mirror`
-/// displays as `"mirror"` (types.rs:1749), so for `mirror` the two layers agree
-/// byte-for-byte and decision D9's "byte-identical" wording holds unmodified.
-///
-/// Both halves are pinned — the divergence AND its absence — because a reader
-/// who saw only the divergence might "fix" it in the wrong direction, by
-/// teaching the compile layer to report the lowered kind for both.
-#[test]
-fn circular_pattern_slot_names_the_surface_builtin_not_the_lowered_kind() {
-    let compiled =
-        compile_struct_body("    let p = circular_pattern(b, 12, 0, 0, 0, 0, 1, 6, 60deg)\n");
-    let messages: Vec<&str> = arg_type_mismatch_errors(&compiled)
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect();
-    for message in &messages {
-        assert!(
-            message.starts_with("circular_pattern: "),
-            "the compile slot must name the SURFACE call `circular_pattern`, not \
-             the lowered `circular` kind the eval layer reports; got {message:?}"
-        );
-    }
-    assert_eq!(messages.len(), 3, "expected the origin triple: {messages:#?}");
-
-    // The negative half: `mirror` is NOT an alias, so no prefix divergence.
-    let compiled = compile_struct_body("    let m = mirror(b, 0, 0, 0, 1, 0, 0)\n");
-    let messages: Vec<&str> = arg_type_mismatch_errors(&compiled)
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect();
-    for message in &messages {
-        assert!(
-            message.starts_with("mirror: "),
-            "`PatternKind::Mirror` displays as \"mirror\", so the compile and eval \
-             layers must agree byte-for-byte here; got {message:?}"
-        );
-    }
-    assert_eq!(messages.len(), 3, "expected the origin triple: {messages:#?}");
 }
 
 // ── Task 6862: a dimension-kinded generic param at a LENGTH slot ─────────────
@@ -1315,6 +1197,7 @@ fn dim_kinded_wrong_dimension_source() -> String {
 /// primitive_profile_length_units_e2e.rs`'s `build_compiled`.
 fn build_diagnostics(compiled: &reify_compiler::CompiledModule) -> Vec<reify_core::Diagnostic> {
     let mut engine = reify_eval::Engine::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(reify_test_support::mocks::MockConstraintChecker::new()),
         Some(Box::new(
             reify_test_support::mocks::MockGeometryKernel::new(),
@@ -1523,23 +1406,22 @@ fn wrong_dimension_through_a_non_generic_fn_is_rejected_at_the_call_site() {
 // from `ANGLE_HINT` — the hard-coded drift pin above, not the implementation's
 // const — so a reworded hint reds here rather than sliding through.
 
-/// SIGNAL — a bare 5-arg `rotate` angle is rejected, naming `angle`.
+/// SIGNAL — a bare `rotate` angle is rejected, naming `angle`.
 ///
 /// `rotate` is the headline case because a bare angle there is a
-/// wrong-by-default hazard: `rotate(b, 0, 0, 1, 45)` reads the `45` as
+/// wrong-by-default hazard: `rotate(b, dir(0, 0, 1), 45)` reads the `45` as
 /// RADIANS, i.e. roughly seven full turns.
 ///
-/// Exactly ONE error: the axis DIRECTION `0, 0, 1` is a dimensionless unit
-/// vector and must stay silent, so a count of four would mean the arm gated the
-/// direction as well.
+/// Exactly ONE error: the `dir(0, 0, 1)` axis satisfies its Direction slot and
+/// must stay silent, so a second error would mean the axis slot misfired.
 #[test]
 fn rotate_bare_angle_is_rejected_naming_the_angle() {
-    let compiled = compile_struct_body("    let r = rotate(b, 0, 0, 1, 45)\n");
+    let compiled = compile_struct_body("    let r = rotate(b, dir(0, 0, 1), 45)\n");
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(
         errors.len(),
         1,
-        "expected exactly 1 ArgTypeMismatch — the axis DIRECTION must stay \
+        "expected exactly 1 ArgTypeMismatch — the Direction axis must stay \
          silent.\nAll diagnostics: {:#?}",
         compiled.diagnostics
     );
@@ -1552,39 +1434,112 @@ fn rotate_bare_angle_is_rejected_naming_the_angle() {
 /// BOUNDARY (PRD row B4) — the 2-arg Orientation overload must NOT mis-fire.
 ///
 /// The other half of the arity guard, and the half a slot table gets wrong
-/// silently. `rotate(target, orientation)` is task 4166's overload: index 4
-/// does not exist and index 1 holds an `Orientation` VALUE. An arity-agnostic
-/// `angle@4` arm would be rescued here only by `compiled_args.get(4)` returning
-/// None — an accident of the SHORT call that says nothing about an arm's
-/// correctness, per the HAZARD block in `builtin_signatures.rs`.
+/// silently. `rotate(target, orientation)` is task 4166's overload: index 1
+/// holds an `Orientation` VALUE. Since direction-typing ι-a (task 9646) the
+/// 3-arg form slots a Direction `axis` at that same index 1, so an
+/// arity-agnostic arm would fire on this correct call; no
+/// `compiled_args.get(index)` bounds check can rescue it, per the HAZARD block
+/// in `builtin_signatures.rs`.
 #[test]
 fn rotate_orientation_overload_yields_no_arg_type_mismatch() {
     let compiled = compile_struct_body("    let r = rotate(b, orient_identity())\n");
     let errors = arg_type_mismatch_errors(&compiled);
     assert!(
         errors.is_empty(),
-        "`rotate(b, orient_identity())` is correct code — the ANGLE slot must be \
-         keyed to arity 5 and expose nothing here.\nAll diagnostics: {:#?}",
+        "`rotate(b, orient_identity())` is correct code — the axis and ANGLE slots \
+         must be keyed to arity 3 and expose nothing here.\nAll diagnostics: {:#?}",
+        compiled.diagnostics
+    );
+}
+
+// ── direction-typing ι-a (task 9646): the Direction-taking forms ──────────
+//
+// `rotate(geo, axis, angle)`, `rotate_around(geo, pivot, axis, angle)` and
+// `mirror(geo, origin, normal)` slot their axis/normal as a Direction. The
+// Point3 pivot/origin has no compile-time slot: `accept_length_point3` gates
+// it at build.
+
+/// The `dir(…)` fix hint, hard-coded on purpose: this is a DRIFT PIN, so
+/// reading `DIRECTION_MIGRATION_HINT` here would make it a tautology.
+const DIRECTION_HINT: &str = "write dir(x, y, z)";
+
+/// SIGNAL — a `vec3` axis on the 3-arg `rotate` is one Direction mismatch.
+#[test]
+fn rotate_vector_axis_is_rejected_with_the_dir_hint() {
+    let compiled = compile_struct_body("    let r = rotate(b, vec3(0, 0, 1), 90deg)\n");
+    let errors = arg_type_mismatch_errors(&compiled);
+    let messages: Vec<&str> = errors.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [format!(
+            "rotate: axis argument expects Direction, got Vector3<Int>; {DIRECTION_HINT}"
+        )],
+        "All diagnostics: {:#?}",
+        compiled.diagnostics
+    );
+}
+
+/// CLEAN — the 4-arg `rotate_around` draws no slot mismatch: the retired 8-arg
+/// form's `px`/`py`/`pz` LENGTH slots must not fire on the pivot or axis.
+#[test]
+fn rotate_around_direction_form_yields_no_arg_type_mismatch() {
+    let compiled = compile_struct_body(
+        "    let r = rotate_around(b, point3(0mm, 0mm, 0mm), dir(0, 0, 1), 90deg)\n",
+    );
+    let errors = arg_type_mismatch_errors(&compiled);
+    assert!(
+        errors.is_empty(),
+        "correct code must stay silent.\nAll diagnostics: {:#?}",
+        compiled.diagnostics
+    );
+}
+
+/// SIGNAL — a `vec3` normal on the 3-arg `mirror` is one Direction mismatch.
+#[test]
+fn mirror_vector_normal_is_rejected_with_the_dir_hint() {
+    let compiled =
+        compile_struct_body("    let m = mirror(b, point3(0mm, 0mm, 0mm), vec3(1, 0, 0))\n");
+    let errors = arg_type_mismatch_errors(&compiled);
+    let messages: Vec<&str> = errors.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [format!(
+            "mirror: normal argument expects Direction, got Vector3<Int>; {DIRECTION_HINT}"
+        )],
+        "All diagnostics: {:#?}",
+        compiled.diagnostics
+    );
+}
+
+/// CLEAN — the 3-arg `mirror` with a Direction normal draws no mismatch.
+#[test]
+fn mirror_direction_form_yields_no_arg_type_mismatch() {
+    let compiled =
+        compile_struct_body("    let m = mirror(b, point3(0mm, 0mm, 0mm), dir(1, 0, 0))\n");
+    let errors = arg_type_mismatch_errors(&compiled);
+    assert!(
+        errors.is_empty(),
+        "correct code must stay silent.\nAll diagnostics: {:#?}",
         compiled.diagnostics
     );
 }
 
 /// SIGNAL — a bare `revolve` angle is rejected, naming `angle`.
 ///
-/// The origin triple is written dimensioned so the count isolates the angle:
-/// exactly one error means the ANGLE slot fired and nothing else did.
+/// The origin and direction are written correctly so the count isolates the
+/// angle: exactly one error means the ANGLE slot fired and nothing else did.
 #[test]
 fn revolve_bare_angle_is_rejected_naming_the_angle() {
     let compiled = compile_struct_body(
         "    let profile = rectangle(10mm, 10mm)\n\
-         \x20   let r = revolve(profile, 0mm, 0mm, 0mm, 0, 0, 1, 90)\n",
+         \x20   let r = revolve(profile, point3(0mm, 0mm, 0mm), dir(0, 0, 1), 90)\n",
     );
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(
         errors.len(),
         1,
-        "expected exactly 1 ArgTypeMismatch — the origin is dimensioned and the \
-         axis DIRECTION must stay silent.\nAll diagnostics: {:#?}",
+        "expected exactly 1 ArgTypeMismatch — the origin is a dimensioned point \
+         and the direction a dir(...).\nAll diagnostics: {:#?}",
         compiled.diagnostics
     );
     assert_eq!(
@@ -1599,14 +1554,15 @@ fn revolve_bare_angle_is_rejected_naming_the_angle() {
 /// isolates the angle.
 #[test]
 fn rotate_around_bare_angle_is_rejected_naming_the_angle() {
-    let compiled =
-        compile_struct_body("    let r = rotate_around(b, 0mm, 0mm, 0mm, 0, 0, 1, 90)\n");
+    let compiled = compile_struct_body(
+        "    let r = rotate_around(b, point3(0mm, 0mm, 0mm), dir(0, 0, 1), 90)\n",
+    );
     let errors = arg_type_mismatch_errors(&compiled);
     assert_eq!(
         errors.len(),
         1,
         "expected exactly 1 ArgTypeMismatch — the pivot is dimensioned and the \
-         axis DIRECTION must stay silent.\nAll diagnostics: {:#?}",
+         Direction axis must stay silent.\nAll diagnostics: {:#?}",
         compiled.diagnostics
     );
     assert_eq!(
@@ -1617,23 +1573,21 @@ fn rotate_around_bare_angle_is_rejected_naming_the_angle() {
 
 /// BOUNDARY (PRD row B2b) — `revolve_full` must gain NO angle slot.
 ///
-/// The two-way test of the PRD-1/PRD-3 seam. `revolve_full`'s call arity is 7
+/// The two-way test of the PRD-1/PRD-3 seam. `revolve_full`'s call arity is 3
 /// and its 2π is SYNTHESIZED at lowering, so there is no user-written position
-/// to gate. This fails loudly if the split is written as an arity-agnostic
-/// shared `"revolve" | "revolve_full"` arm that happens to be saved by
-/// `compiled_args.get(7)` returning None — because then any `revolve_full` call
-/// reaching index 7 by some other route would fire, and because the arm would
-/// be stating a layout it does not have.
+/// to gate. This fails loudly if `revolve_full` shares `revolve`'s arity-4 arm,
+/// whose angle slot at index 3 would then sit past the call's last argument
+/// and state a layout `revolve_full` does not have.
 #[test]
 fn revolve_full_yields_no_arg_type_mismatch() {
     let compiled = compile_struct_body(
         "    let profile = rectangle(10mm, 10mm)\n\
-         \x20   let r = revolve_full(profile, 0mm, 0mm, 0mm, 0, 1, 0)\n",
+         \x20   let r = revolve_full(profile, point3(0mm, 0mm, 0mm), dir(0, 1, 0))\n",
     );
     let errors = arg_type_mismatch_errors(&compiled);
     assert!(
         errors.is_empty(),
-        "`revolve_full(profile, 0mm, 0mm, 0mm, 0, 1, 0)` is correct code — its \
+        "`revolve_full(profile, point3(0mm, 0mm, 0mm), dir(0, 1, 0))` is correct code — its \
          angle is injected by the compiler, not written by the author.\n\
          All diagnostics: {:#?}",
         compiled.diagnostics
@@ -1647,12 +1601,14 @@ fn revolve_full_yields_no_arg_type_mismatch() {
 /// made `arc` report both bare angles together: stopping at the first would
 /// degrade the fix to two edit-build cycles for one authoring mistake.
 ///
-/// The centre and radius are dimensioned here so the count is a statement about
-/// the ANGLE slots alone — they are Length-semantic but deliberately unslotted,
-/// which the unit test states positively.
+/// The centre and radius are dimensioned and the normal is a Direction here, so
+/// the count is a statement about the ANGLE slots alone — the centre and radius
+/// are Length-semantic but deliberately unslotted, which the unit test states
+/// positively.
 #[test]
 fn arc_bare_angles_are_both_rejected_in_one_pass() {
-    let compiled = compile_struct_body("    let c = arc(0mm, 0mm, 0mm, 5mm, 0, 90, 0, 0, 1)\n");
+    let compiled =
+        compile_struct_body("    let c = arc(point3(0mm, 0mm, 0mm), 5mm, 0, 90, dir(0, 0, 1))\n");
     let messages: Vec<&str> = arg_type_mismatch_errors(&compiled)
         .iter()
         .map(|d| d.message.as_str())
@@ -1663,8 +1619,41 @@ fn arc_bare_angles_are_both_rejected_in_one_pass() {
             format!("arc: start_angle argument expects Angle, got Int; {ANGLE_HINT}"),
             format!("arc: end_angle argument expects Angle, got Int; {ANGLE_HINT}"),
         ],
-        "both angles must be reported together, and the axis DIRECTION must stay \
-         silent.\nAll diagnostics: {:#?}",
+        "both angles must be reported together, and the Direction normal must \
+         stay silent.\nAll diagnostics: {:#?}",
+        compiled.diagnostics
+    );
+}
+
+/// TRIPWIRE — the constrained-sketch `arc(start, centre, end)` must never draw
+/// the geometry `arc`'s slot mismatches.
+///
+/// The geometry `arc` slot arm is arity-agnostic and checks index 2 as an
+/// Angle, which is a point in the sketch form. Today the sketch block is
+/// rejected before its members reach `check_builtin_arg_types`, so this holds
+/// without any guard. When #5508 lowers sketch members through that check, it
+/// must guard the `arc` arm with `arg_count == 5`, or this test goes red.
+#[test]
+fn sketch_arc_three_point_form_draws_no_geometry_arc_slot_mismatch() {
+    let compiled = compile_source_with_stdlib(
+        r#"
+structure def SketchArc {
+    sketch profile {
+        let b = point(10mm, 0mm)
+        let c1 = arc(point(9mm, 1mm), b, point(10mm, 2mm))
+    }
+}
+"#,
+    );
+    let arc_mismatches: Vec<&str> = arg_type_mismatch_errors(&compiled)
+        .iter()
+        .map(|d| d.message.as_str())
+        .filter(|m| m.starts_with("arc:"))
+        .collect();
+    assert!(
+        arc_mismatches.is_empty(),
+        "a sketch arc/3 drew the geometry arc/5 slot checks: {arc_mismatches:?}\n\
+         All diagnostics: {:#?}",
         compiled.diagnostics
     );
 }
@@ -1720,32 +1709,45 @@ fn draft_curated_form_does_not_reject_its_face_selector() {
     );
 }
 
-/// SIGNAL — a bare `circular_pattern` angle is rejected at BOTH forms, naming
-/// `angle`.
+/// SIGNAL — a bare `circular_pattern` angle is rejected, naming `angle`.
 ///
-/// Two separate compiles, each keyed independently (PRD row B4's third
-/// clause): the angle is arg8 of the 9-arg scalar form and arg3 of the 4-arg
-/// value form. Exactly one error each — the dimensioned origin, the axis
-/// DIRECTION, the decoded `Axis` value and the Int `count` must all stay
-/// silent.
+/// The angle is arg3 of `circular_pattern(target, axis, count, angle)`, the
+/// only form since direction-typing ι-c. Exactly one error — the decoded `Axis`
+/// value and the Int `count` must stay silent.
 #[test]
-fn circular_pattern_bare_angle_is_rejected_at_both_forms() {
-    for body in [
-        "    let p = circular_pattern(b, 0mm, 0mm, 0mm, 0, 0, 1, 6, 360)\n",
-        "    let p = circular_pattern(b, axis_z(point3(0mm, 0mm, 0mm)), 6, 360)\n",
-    ] {
-        let compiled = compile_struct_body(body);
-        let messages: Vec<&str> = arg_type_mismatch_errors(&compiled)
-            .iter()
-            .map(|d| d.message.as_str())
-            .collect();
-        assert_eq!(
-            messages,
-            vec![format!(
-                "circular_pattern: angle argument expects Angle, got Int; {ANGLE_HINT}"
-            )],
-            "body {body:?}: exactly the angle must be rejected.\nAll diagnostics: {:#?}",
-            compiled.diagnostics
-        );
-    }
+fn circular_pattern_bare_angle_is_rejected() {
+    let body = "    let p = circular_pattern(b, axis_z(point3(0mm, 0mm, 0mm)), 6, 360)\n";
+    let compiled = compile_struct_body(body);
+    let messages: Vec<&str> = arg_type_mismatch_errors(&compiled)
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        vec![format!(
+            "circular_pattern: angle argument expects Angle, got Int; {ANGLE_HINT}"
+        )],
+        "body {body:?}: exactly the angle must be rejected.\nAll diagnostics: {:#?}",
+        compiled.diagnostics
+    );
+}
+
+// ── direction-typing ι-c (task 9648): linear_pattern's Direction ──────────
+
+/// SIGNAL — a `vec3` direction on the 4-arg `linear_pattern` is one Direction
+/// mismatch. The spacing is dimensioned so the count isolates the direction.
+#[test]
+fn linear_pattern_vector_direction_is_rejected_with_the_dir_hint() {
+    let compiled = compile_struct_body("    let p = linear_pattern(b, vec3(1, 0, 0), 5, 10mm)\n");
+    let errors = arg_type_mismatch_errors(&compiled);
+    let messages: Vec<&str> = errors.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [format!(
+            "linear_pattern: direction argument expects Direction, got Vector3<Int>; \
+             {DIRECTION_HINT}"
+        )],
+        "All diagnostics: {:#?}",
+        compiled.diagnostics
+    );
 }

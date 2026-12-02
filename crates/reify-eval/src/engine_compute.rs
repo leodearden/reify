@@ -11,7 +11,9 @@
 use std::collections::{HashMap, HashSet};
 
 use reify_core::{ComputeNodeId, ContentHash, Diagnostic, DiagnosticCode, ValueCellId, VersionId};
-use reify_ir::{OpaqueState, Value};
+use reify_ir::{
+    ComputeDispatchFailure, ComputeDispatchOutcome, ComputeFailureKind, OpaqueState, Value,
+};
 
 use crate::cache::NodeId;
 use crate::graph::CancellationHandle;
@@ -135,16 +137,14 @@ impl crate::Engine {
     /// - registry entirely EMPTY ⇒
     ///   [`Severity::Warning`](reify_core::Severity::Warning). An empty compute
     ///   registry means the driver declared a trampoline-free posture rather
-    ///   than forgetting one trampoline. `reify check` (whose `cmd_check`
-    ///   constructs its engines without ever calling
-    ///   `register_compute_trampolines`) and `reify-lsp` (`Engine::new` with no
-    ///   registration) are both in that posture, and reporting a posture as an
-    ///   `error:` while exiting 0 is the loud/silent mismatch this task closes.
+    ///   than forgetting one trampoline. `reify-lsp` (`Engine::new` with no
+    ///   registration) is in that posture, and reporting a posture as an
+    ///   `error:` is the loud/silent mismatch this task closes.
     /// - registry NON-empty ⇒ [`Severity::Error`](reify_core::Severity::Error).
     ///   A driver that registered SOME trampolines and is still missing THIS
-    ///   one is a genuine defect. `reify eval` and `reify build` both register
-    ///   the 19-target production bundle, so they stay on this arm and the
-    ///   diagnostic keeps gating their exit codes.
+    ///   one is a genuine defect. `reify check`, `reify eval` and `reify build`
+    ///   all register the 19-target production bundle, so they stay on this arm
+    ///   and the diagnostic keeps gating their exit codes.
     ///
     /// The [`DiagnosticCode`] is the SAME on both arms by design: the code
     /// names the cause, the severity reports how much the caller's posture
@@ -199,9 +199,9 @@ impl crate::Engine {
 ///    one `Severity::Error`. An `Err` carrying only a Warning is incoherent,
 ///    and would be silently swallowed by `reify build` / `reify eval`'s
 ///    `has_error_diagnostic` exit gate — a returned failure that stops gating.
-/// 3. `reify check` — the driver whose loud/silent mismatch task 5311 closes —
-///    can only ever reach the two SOFT sites, traced end to end. Nothing
-///    user-observable is lost by leaving these two unconditional.
+/// 3. Every CLI driver (`reify check`, `reify eval`, `reify build`) registers
+///    the production bundle, so the predicate would yield Error for them
+///    anyway.
 ///
 /// Both HARD sites are guarded positively by
 /// `dispatch_compute_node_unregistered_target_is_error_and_coded_even_on_an_empty_registry`
@@ -215,8 +215,8 @@ pub(crate) fn hard_no_trampoline_diagnostic(target: &str) -> Diagnostic {
 }
 
 // Task #5079 / PRD compute-fea-hardening.md D1 (Contract C2): the
-// `catch_unwind` crash-safety floor in `Engine::invoke_compute_trampoline`
-// below is a documented no-op under `panic = "abort"` (the process would
+// `catch_unwind` crash-safety floor in `call_compute_fn_guarded` below is a
+// documented no-op under `panic = "abort"` (the process would
 // still abort instead of converting a panicking `ComputeFn` into
 // `ComputeOutcome::Failed`). No `panic = "abort"` override exists anywhere
 // in the workspace today, so this cfg is inert — but it is a hard
@@ -225,13 +225,61 @@ pub(crate) fn hard_no_trampoline_diagnostic(target: &str) -> Diagnostic {
 // no other test signal.
 #[cfg(panic = "abort")]
 compile_error!(
-    "reify-eval requires panic = \"unwind\": Engine::invoke_compute_trampoline's \
+    "reify-eval requires panic = \"unwind\": call_compute_fn_guarded's \
      catch_unwind crash-safety floor (task #5079) is a no-op under panic = \"abort\" and \
      would silently stop converting panicking ComputeFn calls into \
      ComputeOutcome::Failed. If this crate must build with panic = \"abort\", the \
      hardening needs a different mechanism (e.g. isolating dispatch in a subprocess) \
      before this guard can be removed."
 );
+
+/// Call `f` for `target` under the crash-safety floor, so a panicking
+/// `ComputeFn` becomes `ComputeOutcome::Failed` carrying one Error diagnostic
+/// naming the target and the panic payload.
+///
+/// Task #5079 (INV-FEA-2 / PRD compute-fea-hardening.md D1, Contract C2): the
+/// single guarded compute-dispatch point. `Engine::invoke_compute_trampoline`
+/// (and through it `run_compute_dispatch` and `Engine::dispatch_compute_node`)
+/// and `OptimizedComputeDispatcher::dispatch` all route through here. Any new
+/// dispatch path must do the same rather than calling a resolved `ComputeFn`
+/// directly.
+///
+/// `AssertUnwindSafe` is sound (every capture is a shared, unmutated
+/// reference); the `panic = "abort"` no-op case is pinned by the
+/// `compile_error!` above. The panic hook is left installed, so caught panics
+/// still print to stderr — accepted, including the volume under a
+/// repeatedly-panicking target in a hot loop (esc-5079-3). Other accepted
+/// limitations (FFI/native aborts escape uncaught; no rollback of pre-panic
+/// side effects) are detailed in the PRD, not repeated here.
+fn call_compute_fn_guarded(
+    f: ComputeFn,
+    target: &str,
+    value_inputs: &[Value],
+    realization_inputs: &[RealizationReadHandle],
+    options: &Value,
+    prior_warm_state: Option<&OpaqueState>,
+    cancellation: &CancellationHandle,
+) -> ComputeOutcome {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f(
+            value_inputs,
+            realization_inputs,
+            options,
+            prior_warm_state,
+            cancellation,
+        )
+    }));
+    match result {
+        Ok(outcome) => outcome,
+        Err(payload) => ComputeOutcome::Failed {
+            diagnostics: vec![Diagnostic::error(format!(
+                "compute trampoline '{target}' panicked: {}",
+                reify_core::panic_payload_to_string(payload.as_ref())
+            ))],
+            structured_detail: vec![],
+        },
+    }
+}
 
 impl crate::Engine {
     /// Invoke the registered compute trampoline for `target` with the supplied
@@ -257,41 +305,15 @@ impl crate::Engine {
         cancellation: &CancellationHandle,
     ) -> Option<ComputeOutcome> {
         let f = self.compute_registry.fns.get(target).copied()?;
-        // Task #5079 (INV-FEA-2 / PRD compute-fea-hardening.md D1, Contract
-        // C2): the single guarded compute-dispatch point — both
-        // `run_compute_dispatch` (below) and `Engine::dispatch_compute_node`
-        // (engine_admin.rs) route through here, so a panicking `ComputeFn`
-        // uniformly becomes `ComputeOutcome::Failed`. Any new dispatch path
-        // must do the same rather than calling `compute_registry.fns.get(..)`
-        // + `f(..)` directly.
-        //
-        // `AssertUnwindSafe` is sound (every capture is a shared, unmutated
-        // reference); the `panic = "abort"` no-op case is pinned by the
-        // `compile_error!` above. The panic hook is left installed, so caught
-        // panics still print to stderr — accepted, including the volume
-        // under a repeatedly-panicking target in a hot loop (esc-5079-3).
-        // Other accepted limitations (FFI/native aborts escape uncaught; no
-        // rollback of pre-panic side effects) are detailed in the PRD, not
-        // repeated here.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            f(
-                value_inputs,
-                realization_inputs,
-                options,
-                prior_warm_state,
-                cancellation,
-            )
-        }));
-        Some(match result {
-            Ok(outcome) => outcome,
-            Err(payload) => ComputeOutcome::Failed {
-                diagnostics: vec![Diagnostic::error(format!(
-                    "compute trampoline '{target}' panicked: {}",
-                    reify_core::panic_payload_to_string(payload.as_ref())
-                ))],
-                structured_detail: vec![],
-            },
-        })
+        Some(call_compute_fn_guarded(
+            f,
+            target,
+            value_inputs,
+            realization_inputs,
+            options,
+            prior_warm_state,
+            cancellation,
+        ))
     }
 
     /// Run the full in-flight ComputeNode dispatch lifecycle for `c_id` —
@@ -395,8 +417,8 @@ impl crate::Engine {
             .or_else(|| self.warm_pool.cost_per_byte_of(&compute_node))
             .unwrap_or(0.0);
         // Cache-miss → pool-hit fallback. Use `checkout` (which discards
-        // the LRU stamp internally) rather than `checkout_with_lru_stamp`
-        // + `.map(|(state, _)| state)`: the prior state is restored back
+        // the LRU stamp internally) rather than `checkout_with_lru_stamp_and_cost`
+        // + `.map(|(state, _, _)| state)`: the prior state is restored back
         // to the CACHE on Cancelled/Failed/unregistered (not back to the
         // pool), so the pool's original `last_accessed` stamp has no
         // downstream consumer here. The next engine_edit cycle that re-
@@ -431,7 +453,11 @@ impl crate::Engine {
             && crate::compute_persist::is_persistable_target(target)
         {
             match crate::compute_persist::persistent_lookup(cache_dir, target, cache_key) {
-                Some((result, replayed)) => {
+                Some(crate::persistent_cache::WithDiagnostics {
+                    value: result,
+                    diagnostics: replayed,
+                    structured_detail: replayed_detail,
+                }) => {
                     // Fold hook — mirrors the Completed arm.
                     if target == "shell-extract::extract" {
                         crate::shell_extract_compute::fold_mid_surface_attributes_into_table(
@@ -453,23 +479,21 @@ impl crate::Engine {
                         0.0,  // cost_per_byte unknown for a cache hit
                     );
                     self.persistent_hit_count += 1;
-                    // Task 7245: replay the diagnostics the original solve
-                    // emitted, through the SAME tuple slot the fresh
-                    // (trampoline) path uses. Every consumer already does
-                    // `diagnostics.extend(diags)` on it, so a warm serve needs
-                    // no consumer change to say what the cold serve said.
+                    // Tasks 7245 / 7345: replay the diagnostics and the
+                    // structured detail the original solve emitted, through
+                    // the SAME tuple slots the fresh (trampoline) path uses.
+                    // The eval-path consumers already `extend` from both, so
+                    // a warm serve there says what the cold serve said with
+                    // no consumer change. The engine_build hydration/cascade
+                    // sites drop the structured-detail slot on BOTH paths.
                     //
                     // #5062 / INV-EVAL-3 (each diagnostic has exactly one owner
                     // per serve — replayed XOR freshly-pushed, never both)
-                    // holds STRUCTURALLY here, with no flag and no dedup pass:
-                    // this arm `return`s on a HIT and falls through to
-                    // `invoke_compute_trampoline` only on a MISS, so a single
-                    // dispatch can never do both.
-                    //
-                    // The 3rd element stays `vec![]`: `structured_detail`
-                    // replay is the same defect class through a different
-                    // codec, deferred to #7345.
-                    return Ok((result, replayed, vec![]));
+                    // holds STRUCTURALLY for both lists, with no flag and no
+                    // dedup pass: this arm `return`s on a HIT and falls through
+                    // to `invoke_compute_trampoline` only on a MISS, so a
+                    // single dispatch can never do both.
+                    return Ok((result, replayed, replayed_detail));
                 }
                 None => {
                     self.persistent_miss_count += 1;
@@ -700,16 +724,19 @@ impl crate::Engine {
                 if let Some(cache_dir) = self.persistent_cache_dir.as_deref()
                     && crate::compute_persist::is_persistable_target(target)
                 {
-                    // Task 7245: the trampoline's diagnostics are stored
-                    // alongside the value so a later warm serve can replay
-                    // them. Borrowed here, before the `Ok((..))` below moves
-                    // `diagnostics` out.
+                    // Tasks 7245 / 7345: the trampoline's diagnostics and
+                    // structured detail are stored alongside the value so a
+                    // later warm serve can replay both. Cloned here, before
+                    // the `Ok((..))` below moves them out.
                     crate::compute_persist::persistent_write(
                         cache_dir,
                         target,
                         cache_key,
-                        &effective_value,
-                        &diagnostics,
+                        crate::persistent_cache::WithDiagnostics {
+                            diagnostics: diagnostics.clone(),
+                            structured_detail: structured_detail.clone(),
+                            value: &effective_value,
+                        },
                     );
                 }
                 // θ / task 3427 step-4: return effective_value (prior on
@@ -989,10 +1016,11 @@ impl crate::Engine {
 /// Owned, `Send + Sync` [`reify_ir::ComputeDispatch`] adapter over a snapshot
 /// of an [`Engine`](crate::Engine)'s compute-fn registry (task #4880).
 ///
-/// Wires the `DimensionalSolver` cost loop (via `reify_expr::EvalContext`'s
-/// `compute_dispatch` hook) to the same `@optimized` trampolines the engine's
-/// own `ComputeNode` lowering dispatches to, so an `@optimized` function
-/// evaluated from inside a constraint-solve candidate (e.g.
+/// Wires the `DimensionalSolver` cost loop and the post-solve constraint
+/// checker (via `reify_expr::EvalContext`'s `compute_dispatch` hook) to the
+/// same `@optimized` trampolines the engine's own `ComputeNode` lowering
+/// dispatches to, so an `@optimized` function evaluated from inside a
+/// constraint-solve candidate or a checked constraint (e.g.
 /// `solve_elastic_static` under a `minimize .. where ..` auto-resolution)
 /// returns its real trampoline result instead of falling through to
 /// body-eval `Undef`.
@@ -1025,23 +1053,29 @@ impl crate::Engine {
 /// and no prior warm state (cold per-candidate solves; cross-candidate
 /// warm-start is a future perf-only enhancement).
 ///
+/// ## Outcome mapping
+///
+/// `Completed{result}` -> `Resolved(result)`; `Failed{diagnostics}` ->
+/// `Failed{kind: Failed, diagnostics}`; `Cancelled` -> `Failed{kind:
+/// Cancelled, diagnostics: []}`; a target with no registered `ComputeFn` ->
+/// `Unregistered`. Callers fall back to body-eval on every non-`Resolved` arm;
+/// the constraint checker additionally reads `Failed` to attribute an
+/// Indeterminate verdict (task #10036).
+///
 /// ## Panic containment
 ///
-/// It also mirrors the `catch_unwind` guard task #5079 put on
-/// [`Engine::invoke_compute_trampoline`] (INV-FEA-2 / PRD
+/// It shares the single guarded call, `call_compute_fn_guarded`, with
+/// [`Engine::invoke_compute_trampoline`] (task #5079, INV-FEA-2 / PRD
 /// `docs/prds/compute-fea-hardening.md` contract C2), rather than calling the
-/// resolved `ComputeFn` raw. It cannot simply CALL `invoke_compute_trampoline`
-/// — that needs an `&Engine`, which is exactly the borrow this owned snapshot
-/// exists to avoid — so the guard is reproduced here, and the two must be kept
-/// in step.
+/// resolved `ComputeFn` raw, so a panic surfaces as `Failed{kind: Failed}`
+/// carrying the same "compute trampoline 'T' panicked: …" diagnostic.
 ///
 /// This is not defensive decoration. `dispatch` is reached from
 /// `reify_expr::eval_expr` inside `ConstraintCostFunction::cost`, i.e. from
 /// underneath argmin's `Executor`, which does not catch panics — so an
 /// unguarded panicking trampoline would unwind straight out of `Engine::eval`
-/// into the CLI/GUI instead of degrading to `Failed` -> `None` -> ordinary
-/// body-eval. It fires once per Nelder-Mead trial point, and the compute
-/// targets it reaches (`compute_targets/elastic_static.rs`) panic on
+/// into the CLI/GUI. It fires once per Nelder-Mead trial point, and the
+/// compute targets it reaches (`compute_targets/elastic_static.rs`) panic on
 /// malformed input by design.
 #[derive(Debug, Clone)]
 pub struct OptimizedComputeDispatcher {
@@ -1052,12 +1086,8 @@ impl OptimizedComputeDispatcher {
     /// Snapshot `engine`'s registered `@optimized` compute-fn map.
     ///
     /// `pub(crate)`: constructing one only makes sense from this crate's own
-    /// auto-resolution call sites — the four in engine_eval.rs (cold per-template,
-    /// warm per-template, merged-cluster ranked, warm merged-cluster) and the two
-    /// in engine_edit.rs (`edit_param`, `edit_source`) — which alone have both an
-    /// `&Engine` and the reason to bridge it into a [`reify_ir::ComputeDispatch`]
-    /// for the constraint solver. (An earlier draft of this list also named
-    /// `concurrent.rs`; that module no longer exists.)
+    /// constraint-solver and constraint-checker call sites, which alone have both
+    /// an `&Engine` and the reason to bridge it into a [`reify_ir::ComputeDispatch`].
     pub(crate) fn from_engine(engine: &crate::Engine) -> Self {
         Self::from_registry(&engine.compute_registry)
     }
@@ -1078,24 +1108,20 @@ impl OptimizedComputeDispatcher {
 }
 
 impl reify_ir::ComputeDispatch for OptimizedComputeDispatcher {
-    fn dispatch(&self, target: &str, args: &[Value]) -> Option<Value> {
-        let f = self.fns.get(target).copied()?;
+    fn dispatch(&self, target: &str, args: &[Value]) -> ComputeDispatchOutcome {
+        let Some(f) = self.fns.get(target).copied() else {
+            return ComputeDispatchOutcome::Unregistered;
+        };
         let cancellation = CancellationHandle::new();
-        // Task #5079's `catch_unwind` guard, reproduced (see the type's
-        // "Panic containment" doc for why this cannot delegate to
-        // `Engine::invoke_compute_trampoline` and why an unguarded call here
-        // escapes `Engine::eval` entirely). `AssertUnwindSafe` is sound for
-        // the same reason it is there: every capture is a shared, unmutated
-        // reference. A caught panic collapses to `None`, which is this
-        // trait's documented "fall back to ordinary body evaluation" signal —
-        // the same outcome a `Failed` outcome already produces.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            f(args, &[], &Value::Undef, None, &cancellation)
-        }));
-        match outcome {
-            Ok(ComputeOutcome::Completed { result, .. }) => Some(result),
-            Ok(ComputeOutcome::Failed { .. }) | Ok(ComputeOutcome::Cancelled) => None,
-            Err(_) => None,
+        let failure = |kind, diagnostics| {
+            ComputeDispatchOutcome::Failed(ComputeDispatchFailure { kind, diagnostics })
+        };
+        match call_compute_fn_guarded(f, target, args, &[], &Value::Undef, None, &cancellation) {
+            ComputeOutcome::Completed { result, .. } => ComputeDispatchOutcome::Resolved(result),
+            ComputeOutcome::Failed { diagnostics, .. } => {
+                failure(ComputeFailureKind::Failed, diagnostics)
+            }
+            ComputeOutcome::Cancelled => failure(ComputeFailureKind::Cancelled, vec![]),
         }
     }
 }
@@ -1159,7 +1185,7 @@ mod tests {
 
     #[test]
     fn register_and_dispatch_registered_target_returns_some() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::identity", identity_fn as ComputeFn);
         assert!(
             engine.compute_dispatch("test::identity").is_some(),
@@ -1171,7 +1197,7 @@ mod tests {
 
     #[test]
     fn dispatch_unregistered_target_returns_none() {
-        let engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         assert!(
             engine.compute_dispatch("nonexistent::target").is_none(),
             "expected None for unregistered target"
@@ -1183,7 +1209,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "test::identity")]
     fn register_duplicate_target_panics_naming_target() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::identity", identity_fn as ComputeFn);
         // Second registration with the same target must panic.
         engine.register_compute_fn("test::identity", identity_fn as ComputeFn);
@@ -1247,7 +1273,7 @@ mod tests {
     fn run_compute_dispatch_pre_cancelled_returns_dispatch_error_cancelled() {
         use crate::engine_compute::DispatchError;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::cancellable_eps1a", cancellable_fn as ComputeFn);
 
         let cell = ValueCellId::new("T", "b");
@@ -1307,7 +1333,7 @@ mod tests {
     fn run_compute_dispatch_failed_trampoline_returns_dispatch_error_failed_with_diags() {
         use crate::engine_compute::DispatchError;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::always_failed_eps1b", always_failed_fn as ComputeFn);
 
         let cell = ValueCellId::new("T", "b");
@@ -1383,7 +1409,7 @@ mod tests {
         use crate::engine_compute::DispatchError;
 
         // No register_compute_fn call at all — the registry stays EMPTY.
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         assert!(
             engine
                 .compute_dispatch("test::never_registered_eps5311")
@@ -1467,7 +1493,7 @@ mod tests {
     fn run_compute_dispatch_panicking_trampoline_becomes_dispatch_error_failed() {
         use crate::engine_compute::DispatchError;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::panic_run_compute_dispatch",
             panics_str_fn as ComputeFn,
@@ -1536,7 +1562,7 @@ mod tests {
     /// (regression: the happy path survives the signature change).
     #[test]
     fn run_compute_dispatch_completed_trampoline_returns_ok_and_flips_vc_to_final() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::identity_eps1c", identity_fn as ComputeFn);
 
         let cell = ValueCellId::new("T", "b");
@@ -1662,7 +1688,7 @@ mod tests {
             *m.lock().unwrap() = None;
         }
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::zeta_tracer", zeta_tracer_fn as ComputeFn);
 
         let cell = ValueCellId::new("T", "ztp");
@@ -1758,7 +1784,7 @@ mod tests {
 
     #[test]
     fn run_compute_dispatch_completed_donates_new_warm_state_and_cost_to_cache() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::zeta_donate_7", donate_7_fn as ComputeFn);
 
         let cell = ValueCellId::new("T", "donate");
@@ -1868,7 +1894,7 @@ mod tests {
         // G2 signal #2: a cold dispatch (no prior warm state) with cost_per_byte:None
         // must populate cost_per_byte > 0.0 from measured wall time.
         // RED: today unwrap_or(0.0) stores exactly 0.0.
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::cold_sleep", cold_sleep_fn as ComputeFn);
 
         let cell = ValueCellId::new("T", "cold_cell");
@@ -1970,7 +1996,7 @@ mod tests {
         // Premise: post-fix c_wall = elapsed_secs / 1_000_000 ≤ 0.5/1e6 = 5e-7
         // even for a 500ms hiccup; comfortably < 0.125. Bound requires
         // elapsed > 125000 s to break — not a guessed threshold.
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::cold_wall_1mb", cold_wall_1mb_fn as ComputeFn);
         engine.register_compute_fn("test::traj_style_8byte", traj_style_8byte_fn as ComputeFn);
 
@@ -2076,7 +2102,7 @@ mod tests {
         // Prior cold measurement: cost = 0.5 s/byte (seeded directly).
         // Warm re-dispatch returns cost_per_byte: None.
         // Expected: cost preserved at 0.5 (not clobbered to 0.0).
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::warm_redispatch_none_cost",
             warm_redispatch_none_cost_fn as ComputeFn,
@@ -2174,7 +2200,7 @@ mod tests {
 
     #[test]
     fn run_compute_dispatch_completed_with_none_warm_state_creates_no_compute_entry() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::zeta_no_warm_no_cost",
             no_warm_no_cost_fn as ComputeFn,
@@ -2250,7 +2276,7 @@ mod tests {
     fn run_compute_dispatch_cancelled_restores_prior_warm_state_to_cache() {
         use crate::engine_compute::DispatchError;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::zeta_cancelled_restore", cancellable_fn as ComputeFn);
 
         let cell = ValueCellId::new("T", "crc");
@@ -2336,7 +2362,7 @@ mod tests {
     fn run_compute_dispatch_failed_restores_prior_warm_state_to_cache() {
         use crate::engine_compute::DispatchError;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::zeta_failed_restore", always_failed_fn as ComputeFn);
 
         let cell = ValueCellId::new("T", "frc");
@@ -2417,7 +2443,7 @@ mod tests {
     fn run_compute_dispatch_cancelled_with_no_prior_leaves_cache_warm_state_none() {
         use crate::engine_compute::DispatchError;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::zeta_cancelled_no_prior", cancellable_fn as ComputeFn);
 
         let cell = ValueCellId::new("T", "cnp");
@@ -2497,7 +2523,7 @@ mod tests {
             *m.lock().unwrap() = None;
         }
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::zeta_idempotent_cancellable",
             cancellable_fn as ComputeFn,
@@ -2592,7 +2618,7 @@ mod tests {
     // in `warm_pool` and the cache Compute entry has been invalidated
     // (engine_edit.rs:2275-2303). At the next dispatch, run_compute_dispatch's
     // cache-miss → pool-hit fallback (engine_compute.rs:275-282) TAKES the
-    // prior out via `checkout_with_lru_stamp`, which REMOVES the pool entry.
+    // prior out via `checkout`, which REMOVES the pool entry.
     // So at the moment the trampoline returns Cancelled / Failed / unregistered:
     //   - The cache has NO Compute entry (engine_edit invalidated it).
     //   - The pool has NO entry (checkout took it).
@@ -2622,7 +2648,7 @@ mod tests {
     fn run_compute_dispatch_cancelled_with_pool_only_prior_survives_into_cache() {
         use crate::engine_compute::DispatchError;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::zeta_pool_only_cancelled",
             cancellable_fn as ComputeFn,
@@ -2746,7 +2772,7 @@ mod tests {
             *m.lock().unwrap() = None;
         }
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::zeta_pool_only_idem_cancellable",
             cancellable_fn as ComputeFn,
@@ -2923,7 +2949,7 @@ mod tests {
             fn on_iteration(&self, _update: &SolverProgressUpdate) {}
         }
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::ctx_observer", ctx_observer_progress_fn as ComputeFn);
 
         // Install sink and a NON-cancelled handle.
@@ -2987,7 +3013,7 @@ mod tests {
             fn on_iteration(&self, _update: &SolverProgressUpdate) {}
         }
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::ctx_observer_cancelled",
             ctx_observer_cancel_fn as ComputeFn,
@@ -3335,7 +3361,7 @@ mod tests {
         };
 
         fn make_engine() -> Engine {
-            Engine::new(Box::new(MockConstraintChecker::new()), None)
+            Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None)
         }
 
         fn make_geometry_handle_value(realization_ref: RealizationNodeId) -> Value {
@@ -3748,7 +3774,7 @@ mod tests {
         entity: &str,
         seed_tolerance: bool,
     ) -> (Engine, Value, Value, ContentHash, ContentHash) {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("solver::elastic_static", compute_fn);
 
         let cell = ValueCellId::new(entity, "result");
@@ -3903,7 +3929,7 @@ mod tests {
 
         // ── (b) non-opted-in target → new value (NotOptedIn) ─────────────────
         {
-            let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+            let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
             // "test::identity" is not in the significance-filter opt-in allowlist.
             engine.register_compute_fn("test::identity_s5b", identity_fn as ComputeFn);
 
@@ -4014,7 +4040,7 @@ mod tests {
     ) -> (crate::cache::EvalOutcome, bool) {
         use crate::cache::EvalOutcome;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("solver::elastic_static", compute_fn);
 
         let out_cell = ValueCellId::new(entity, "result");
@@ -4288,7 +4314,7 @@ mod tests {
     /// where the 3rd element is the structured_detail vec unchanged.
     #[test]
     fn run_compute_dispatch_completed_structured_detail_threads_to_ok_tuple() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::structured_completed_s1",
             structured_completed_fn as ComputeFn,
@@ -4345,7 +4371,7 @@ mod tests {
     fn run_compute_dispatch_failed_structured_detail_threads_to_dispatch_error() {
         use crate::engine_compute::DispatchError;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::structured_failed_s1",
             structured_failed_fn as ComputeFn,
@@ -4396,25 +4422,43 @@ mod tests {
         }
     }
 
-    // ── task #4880 step-7 RED / step-8 GREEN: OptimizedComputeDispatcher ────
+    // ── task #4880 / #10036: OptimizedComputeDispatcher ─────────────────────
     //
     // `OptimizedComputeDispatcher` is the OWNED `reify_ir::ComputeDispatch`
-    // adapter this task's producer wiring (steps 9-10) attaches to the
-    // `DimensionalSolver` cost loop via `from_engine`. It is built here (not
-    // in an external `tests/*.rs` integration test) because `from_engine` is
-    // `pub(crate)` — the owned snapshot must never outlive/alias the `&self`
-    // solver borrow taken inside the engine's `&mut self` eval loops (task
-    // #4880 design decision), so external crates have no business
-    // constructing one directly.
+    // adapter attached to the `DimensionalSolver` cost loop and the constraint
+    // checker via `from_engine`. It is built here (not in an external
+    // `tests/*.rs` integration test) because `from_engine` is `pub(crate)` —
+    // the owned snapshot must never outlive/alias the `&self` solver borrow
+    // taken inside the engine's `&mut self` eval loops (task #4880 design
+    // decision), so external crates have no business constructing one
+    // directly.
     //
     // `dispatch` mirrors `Engine::dispatch_compute_node`'s semantics exactly:
     // empty realization_inputs, `&Value::Undef` options, no prior warm state,
-    // a fresh `CancellationHandle` per call; `Completed{result}` -> `Some`,
-    // `Failed`/`Cancelled`/unregistered -> `None`.
+    // a fresh `CancellationHandle` per call. Mapping (task #10036):
+    // `Completed{result}` -> `Resolved(result)`; `Failed{diagnostics}` (a
+    // caught panic included) -> `Failed{kind: Failed, diagnostics}`;
+    // `Cancelled` -> `Failed{kind: Cancelled, diagnostics: []}`; no
+    // registered ComputeFn -> `Unregistered`.
+
+    fn dispatch_one(fn_target: &'static str, f: ComputeFn) -> reify_ir::ComputeDispatchOutcome {
+        let mut engine = Engine::new(
+            crate::SolverPosture::SolverFree,
+            Box::new(MockConstraintChecker::new()),
+            None,
+        );
+        engine.register_compute_fn(fn_target, f);
+        let d = OptimizedComputeDispatcher::from_engine(&engine);
+        let args = [Value::Scalar {
+            si_value: 1.0,
+            dimension: reify_core::DimensionVector::DIMENSIONLESS,
+        }];
+        reify_ir::ComputeDispatch::dispatch(&d, fn_target, &args)
+    }
 
     #[test]
     fn optimized_compute_dispatcher_dispatches_registered_target() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::probe", identity_fn as ComputeFn);
 
         let d = OptimizedComputeDispatcher::from_engine(&engine);
@@ -4423,64 +4467,117 @@ mod tests {
             dimension: reify_core::DimensionVector::DIMENSIONLESS,
         };
 
-        assert_eq!(
-            reify_ir::ComputeDispatch::dispatch(&d, "test::probe", std::slice::from_ref(&probe)),
-            Some(probe),
-            "a registered target must dispatch to its ComputeFn's Completed result"
+        let outcome =
+            reify_ir::ComputeDispatch::dispatch(&d, "test::probe", std::slice::from_ref(&probe));
+        assert!(
+            matches!(&outcome, reify_ir::ComputeDispatchOutcome::Resolved(v) if *v == probe),
+            "a registered target must dispatch to its ComputeFn's Completed result, got {outcome:?}"
         );
     }
 
     #[test]
-    fn optimized_compute_dispatcher_unregistered_target_returns_none() {
-        let engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+    fn optimized_compute_dispatcher_unregistered_target_is_unregistered() {
+        let engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         let d = OptimizedComputeDispatcher::from_engine(&engine);
         let args = [Value::Scalar {
             si_value: 1.0,
             dimension: reify_core::DimensionVector::DIMENSIONLESS,
         }];
 
-        assert_eq!(
-            reify_ir::ComputeDispatch::dispatch(&d, "unregistered::x", &args),
-            None,
-            "an unregistered target (no ComputeFn registered) must dispatch to None"
+        let outcome = reify_ir::ComputeDispatch::dispatch(&d, "unregistered::x", &args);
+        assert!(
+            matches!(outcome, reify_ir::ComputeDispatchOutcome::Unregistered),
+            "an unregistered target (no ComputeFn registered) must dispatch to Unregistered, \
+             got {outcome:?}"
         );
     }
 
     /// Task #5079's crash-safety floor (INV-FEA-2) applied to THIS dispatch
-    /// path: a panicking `ComputeFn` must become `None` — the trait's
-    /// "fall back to ordinary body evaluation" signal — not an unwind.
+    /// path: a panicking `ComputeFn` must become a `Failed` outcome carrying
+    /// the panic diagnostic, not an unwind.
     ///
     /// WHY THIS NEEDS ITS OWN TEST rather than riding on
-    /// `invoke_compute_trampoline`'s. `OptimizedComputeDispatcher` cannot call
-    /// `invoke_compute_trampoline` (that needs an `&Engine`, the borrow the
-    /// owned snapshot exists to avoid), so it reproduces the `catch_unwind`
-    /// guard instead — and a reproduced guard is exactly the kind that drifts
-    /// back out. Dropping it would not fail any other test in this crate: this
-    /// path is reached only from `reify_expr::eval_expr` under argmin's
-    /// `Executor`, which does not catch panics, so the unwind would surface as
-    /// a CLI/GUI crash rather than a red test.
+    /// `invoke_compute_trampoline`'s: this path is reached only from
+    /// `reify_expr::eval_expr` under argmin's `Executor`, which does not catch
+    /// panics, so a dispatcher that stopped routing through the shared guard
+    /// would surface as a CLI/GUI crash rather than a red test anywhere else.
     ///
-    /// Reuses `panics_str_fn` (below) — the same fixture the
-    /// `invoke_compute_trampoline` panic tests use, so the two guards are
-    /// pinned against identical input.
+    /// Reuses `panics_str_fn` (below) and the assertion shape of
+    /// `invoke_compute_trampoline_str_panic_becomes_failed_outcome`, so the two
+    /// dispatch paths are pinned against identical input.
     #[test]
     fn optimized_compute_dispatcher_catches_panicking_trampoline() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
-        engine.register_compute_fn("test::panics", panics_str_fn as ComputeFn);
+        let outcome = dispatch_one("test::panics", panics_str_fn as ComputeFn);
+        match outcome {
+            reify_ir::ComputeDispatchOutcome::Failed(reify_ir::ComputeDispatchFailure {
+                kind: reify_ir::ComputeFailureKind::Failed,
+                diagnostics,
+            }) => {
+                assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+                let d = &diagnostics[0];
+                assert!(
+                    d.severity == reify_core::Severity::Error
+                        && d.message.contains("test::panics")
+                        && d.message.contains("panicked")
+                        && d.message.contains("boom_str"),
+                    "expected an Error diagnostic naming the target, \"panicked\", and \
+                     the panic payload \"boom_str\", got {diagnostics:?}",
+                );
+            }
+            other => panic!(
+                "a panicking ComputeFn reached through OptimizedComputeDispatcher must be \
+                 caught and reported as Failed{{kind: Failed}}, got {other:?}"
+            ),
+        }
+    }
 
-        let d = OptimizedComputeDispatcher::from_engine(&engine);
-        let args = [Value::Scalar {
-            si_value: 1.0,
-            dimension: reify_core::DimensionVector::DIMENSIONLESS,
-        }];
+    #[test]
+    fn optimized_compute_dispatcher_failed_trampoline_carries_its_diagnostics() {
+        let outcome = dispatch_one("test::fails", always_failed_fn as ComputeFn);
+        match outcome {
+            reify_ir::ComputeDispatchOutcome::Failed(reify_ir::ComputeDispatchFailure {
+                kind: reify_ir::ComputeFailureKind::Failed,
+                diagnostics,
+            }) => {
+                assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+                assert_eq!(diagnostics[0].severity, reify_core::Severity::Error);
+                assert_eq!(diagnostics[0].message, "test trampoline always fails");
+            }
+            other => panic!(
+                "a Failed ComputeOutcome must dispatch to Failed{{kind: Failed}} with the \
+                 trampoline's own diagnostics, got {other:?}"
+            ),
+        }
+    }
 
-        assert_eq!(
-            reify_ir::ComputeDispatch::dispatch(&d, "test::panics", &args),
-            None,
-            "a panicking ComputeFn reached through OptimizedComputeDispatcher must be \
-             caught and reported as None (fall through to body-eval), not unwind into \
-             the constraint solver's cost loop"
-        );
+    /// Returns `Cancelled` unconditionally. The dispatcher creates a fresh,
+    /// never-cancelled handle per call, so `cancellable_fn` cannot drive this
+    /// arm.
+    fn always_cancelled_fn(
+        _value_inputs: &[Value],
+        _realization_inputs: &[RealizationReadHandle],
+        _options: &Value,
+        _prior_warm_state: Option<&OpaqueState>,
+        _cancellation: &CancellationHandle,
+    ) -> ComputeOutcome {
+        ComputeOutcome::Cancelled
+    }
+
+    #[test]
+    fn optimized_compute_dispatcher_cancelled_trampoline_is_a_cancelled_failure() {
+        let outcome = dispatch_one("test::cancels", always_cancelled_fn as ComputeFn);
+        match outcome {
+            reify_ir::ComputeDispatchOutcome::Failed(reify_ir::ComputeDispatchFailure {
+                kind: reify_ir::ComputeFailureKind::Cancelled,
+                diagnostics,
+            }) => {
+                assert!(diagnostics.is_empty(), "got {diagnostics:?}");
+            }
+            other => panic!(
+                "a Cancelled ComputeOutcome must dispatch to Failed{{kind: Cancelled}}, \
+                 got {other:?}"
+            ),
+        }
     }
 
     // ── Task #5079 step-1: RED — catch_unwind crash-safety floor ───────────
@@ -4535,7 +4632,7 @@ mod tests {
     /// panic payload text — not an unwind out of this test.
     #[test]
     fn invoke_compute_trampoline_str_panic_becomes_failed_outcome() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::panic_str", panics_str_fn as ComputeFn);
 
         let result = engine.invoke_compute_trampoline(
@@ -4570,7 +4667,7 @@ mod tests {
     /// naming the target, "panicked", AND the panic payload text.
     #[test]
     fn invoke_compute_trampoline_string_panic_becomes_failed_outcome() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::panic_string", panics_string_fn as ComputeFn);
 
         let result = engine.invoke_compute_trampoline(
@@ -4654,7 +4751,7 @@ mod tests {
     /// panicking ones in (a)/(b).
     #[test]
     fn invoke_compute_trampoline_read_then_panic_fn_undef_material_becomes_failed_outcome() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(
             "test::read_then_panic",
             panics_on_undef_material_fn as ComputeFn,
@@ -4687,40 +4784,6 @@ mod tests {
         }
     }
 
-    // ── Task #5079 step-3: RED — diagnostic enrichment ──────────────────────
-    //
-    // `reify_core::panic_payload_to_string` is exercised directly below in
-    // isolation. Its output is also asserted as a substring of the `Failed`
-    // diagnostic message built by tests (a)/(b) above: each of those drives
-    // the exact same `invoke_compute_trampoline` call already used for the
-    // target/"panicked" wording check, so the payload-text assertion lives
-    // alongside it on the same diagnostic rather than in a separate test.
-
-    /// (h) `reify_core::panic_payload_to_string` must extract the payload
-    /// text from both `&str` and `String` panic payloads, and fall back to a
-    /// fixed message for any other payload type.
-    #[test]
-    fn panic_payload_to_string_extracts_str_string_and_falls_back() {
-        let str_payload: Box<dyn std::any::Any + Send> = Box::new("boom_str");
-        assert_eq!(
-            reify_core::panic_payload_to_string(str_payload.as_ref()),
-            "boom_str"
-        );
-
-        let string_payload: Box<dyn std::any::Any + Send> =
-            Box::new(String::from("boom_string"));
-        assert_eq!(
-            reify_core::panic_payload_to_string(string_payload.as_ref()),
-            "boom_string"
-        );
-
-        let other_payload: Box<dyn std::any::Any + Send> = Box::new(42i32);
-        assert_eq!(
-            reify_core::panic_payload_to_string(other_payload.as_ref()),
-            "<non-string panic payload>"
-        );
-    }
-
     // ── Task #5079 step-5: RED — dispatch_compute_node must share the guard ──
     //
     // `Engine::dispatch_compute_node` (engine_admin.rs) is a SECOND public
@@ -4742,7 +4805,7 @@ mod tests {
     /// the panic unwind out of the process.
     #[test]
     fn dispatch_compute_node_catches_panicking_trampoline() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn("test::panic_dispatch", panics_str_fn as ComputeFn);
 
         let diags = engine
@@ -4796,60 +4859,62 @@ mod tests {
         }
     }
 
-    /// A persistent HIT must return the diagnostics the original solve emitted.
-    ///
-    /// This is the defect at the dispatch boundary: the hit arm returns the
-    /// reconstructed `Value` but hardcodes `vec![]` for the diagnostics, so a
-    /// warm serve is silent where the cold serve warned. Every consumer does
-    /// `diagnostics.extend(diags)` on this tuple slot, so an empty vec means the
-    /// warning vanishes for the whole rest of the session.
-    #[test]
-    fn persistent_hit_returns_the_replayed_diagnostics() {
+    /// The smallest `ElasticResult` a seeded persistent entry needs: a 1×1×1
+    /// cell grid (2×2×2 nodes) with every slab sized to match.
+    fn minimal_seed_elastic_result() -> reify_compute_contract::ElasticResult {
+        let total_nodes: usize = 2 * 2 * 2;
+        reify_compute_contract::ElasticResult {
+            displacement: vec![1.0; total_nodes * 3],
+            stress: vec![2.0; total_nodes * 9],
+            max_von_mises: 42.0,
+            converged: true,
+            iterations: 5,
+            solve_time_ms: 100,
+            shell_channels: None,
+            grid_bounds_min: [0.0, 0.0, 0.0],
+            grid_bounds_max: [1.0, 1.0, 1.0],
+            grid_counts: [1, 1, 1],
+            divergence: vec![3.0; total_nodes],
+            gradient: vec![4.0; total_nodes * 9],
+            curl: vec![5.0; total_nodes * 3],
+            aposteriori: None,
+        }
+    }
+
+    /// What one dispatch against a seeded persistent entry observed.
+    struct SeededEntryServe {
+        /// How often [`never_called_trampoline`] ran during the dispatch.
+        trampoline_runs: usize,
+        persistent_hits: u64,
+        diagnostics: Vec<reify_core::Diagnostic>,
+        structured_detail: Vec<StructuredComputeDetail>,
+    }
+
+    /// Seed `seed` under `cache_key` in a fresh on-disk cache, then run one
+    /// `solver::elastic_static` dispatch for that key with
+    /// [`never_called_trampoline`] registered, so whatever comes back on a HIT
+    /// was replayed, never freshly produced.
+    fn dispatch_against_seeded_entry(
+        seed: &crate::persistent_cache::WithDiagnostics<reify_compute_contract::ElasticResult>,
+        cache_key: reify_core::ContentHash,
+    ) -> SeededEntryServe {
         use crate::cache::{CachedResult, NodeCache, NodeId};
         use crate::deps::DependencyTrace;
-        use crate::persistent_cache::{
-            ENGINE_VERSION_HASH, ElasticResult, WithDiagnostics, write_entry,
-        };
-        use reify_core::{ComputeNodeId, ContentHash, Severity, ValueCellId, VersionId};
+        use crate::persistent_cache::{ENGINE_VERSION_HASH, write_entry};
+        use reify_core::{ComputeNodeId, ValueCellId, VersionId};
         use reify_ir::{DeterminacyState, Freshness};
         use std::sync::atomic::Ordering;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let cache_key = ContentHash(0x7245_aaaa_7245_aaaa_7245_aaaa_7245_aaaa_u128);
-        let warning = reify_core::Diagnostic::warning(
-            "shell candidate too thick for shell elements; falling back to tet mesh",
-        )
-        .with_code(reify_core::DiagnosticCode::ShellTooThick);
-
-        // Seed a persistent entry that CARRIES the warning.
-        let total_nodes: usize = 2 * 2 * 2;
-        write_entry::<WithDiagnostics<ElasticResult>>(
+        write_entry(
             tmp.path(),
             ENGINE_VERSION_HASH,
             &format!("{cache_key}"),
-            &WithDiagnostics {
-                diagnostics: vec![warning.clone()],
-                value: ElasticResult {
-                    displacement: vec![1.0; total_nodes * 3],
-                    stress: vec![2.0; total_nodes * 9],
-                    max_von_mises: 42.0,
-                    converged: true,
-                    iterations: 5,
-                    solve_time_ms: 100,
-                    shell_channels: None,
-                    grid_bounds_min: [0.0, 0.0, 0.0],
-                    grid_bounds_max: [1.0, 1.0, 1.0],
-                    grid_counts: [1, 1, 1],
-                    divergence: vec![3.0; total_nodes],
-                    gradient: vec![4.0; total_nodes * 9],
-                    curl: vec![5.0; total_nodes * 3],
-                    aposteriori: None,
-                },
-            },
+            seed,
         )
         .expect("test seed write_entry must succeed");
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
         engine.register_compute_fn(
             "solver::elastic_static",
@@ -4869,7 +4934,7 @@ mod tests {
         );
 
         let count_before = PERSISTENT_REPLAY_DISPATCH_COUNT.load(Ordering::SeqCst);
-        let (_value, diagnostics, _detail) = engine
+        let (_value, diagnostics, structured_detail) = engine
             .run_compute_dispatch(
                 &c_id,
                 std::slice::from_ref(&cell),
@@ -4883,22 +4948,97 @@ mod tests {
             )
             .expect("the hit path must succeed");
 
+        SeededEntryServe {
+            trampoline_runs: PERSISTENT_REPLAY_DISPATCH_COUNT.load(Ordering::SeqCst) - count_before,
+            persistent_hits: engine.persistent_hit_count(),
+            diagnostics,
+            structured_detail,
+        }
+    }
+
+    /// A persistent HIT must return the diagnostics the original solve emitted.
+    ///
+    /// This is the defect at the dispatch boundary: the hit arm returns the
+    /// reconstructed `Value` but hardcodes `vec![]` for the diagnostics, so a
+    /// warm serve is silent where the cold serve warned. Every consumer does
+    /// `diagnostics.extend(diags)` on this tuple slot, so an empty vec means the
+    /// warning vanishes for the whole rest of the session.
+    #[test]
+    fn persistent_hit_returns_the_replayed_diagnostics() {
+        use crate::persistent_cache::WithDiagnostics;
+        use reify_core::{ContentHash, Severity};
+
+        let warning = reify_core::Diagnostic::warning(
+            "shell candidate too thick for shell elements; falling back to tet mesh",
+        )
+        .with_code(reify_core::DiagnosticCode::ShellTooThick);
+
+        // Seed a persistent entry that CARRIES the warning.
+        let serve = dispatch_against_seeded_entry(
+            &WithDiagnostics {
+                diagnostics: vec![warning],
+                structured_detail: Vec::new(),
+                value: minimal_seed_elastic_result(),
+            },
+            ContentHash(0x7245_aaaa_7245_aaaa_7245_aaaa_7245_aaaa_u128),
+        );
+
         assert_eq!(
-            PERSISTENT_REPLAY_DISPATCH_COUNT.load(Ordering::SeqCst) - count_before,
-            0,
+            serve.trampoline_runs, 0,
             "the trampoline must not run — otherwise these diagnostics would be \
              fresh, not replayed",
         );
         assert_eq!(
-            engine.persistent_hit_count(),
-            1,
+            serve.persistent_hits, 1,
             "the dispatch must have been served from the on-disk cache",
         );
+        let diagnostics = &serve.diagnostics;
         assert!(
             diagnostics.iter().any(|d| d.severity == Severity::Warning
                 && d.code == Some(reify_core::DiagnosticCode::ShellTooThick)),
             "the persistent hit must replay the seeded ShellTooThick warning \
              through the same tuple slot the trampoline path uses, got {diagnostics:?}",
+        );
+    }
+
+    /// A persistent HIT must return the structured detail the original solve
+    /// emitted, through the same third tuple slot the trampoline path fills.
+    ///
+    /// The seeded payload is the live Completed-path one: elastic_static emits
+    /// `Unconstrained` with all six rigid-body modes for an unsupported body.
+    #[test]
+    fn persistent_hit_returns_the_replayed_structured_detail() {
+        use crate::persistent_cache::WithDiagnostics;
+        use reify_core::ContentHash;
+        use reify_solver_elastic::DofDirection;
+
+        let seeded = vec![StructuredComputeDetail::Fea(
+            FeaDiagnosticDetail::Unconstrained {
+                rigid_body_modes: DofDirection::all_rigid_body_modes().into(),
+            },
+        )];
+        let serve = dispatch_against_seeded_entry(
+            &WithDiagnostics {
+                diagnostics: Vec::new(),
+                structured_detail: seeded.clone(),
+                value: minimal_seed_elastic_result(),
+            },
+            ContentHash(0x7345_bbbb_7345_bbbb_7345_bbbb_7345_bbbb_u128),
+        );
+
+        assert_eq!(
+            serve.trampoline_runs, 0,
+            "the trampoline must not run — otherwise this detail would be \
+             fresh, not replayed",
+        );
+        assert_eq!(
+            serve.persistent_hits, 1,
+            "the dispatch must have been served from the on-disk cache",
+        );
+        assert_eq!(
+            serve.structured_detail, seeded,
+            "the persistent hit must replay the seeded structured detail exactly \
+             once through the third tuple slot",
         );
     }
 }

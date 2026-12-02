@@ -157,6 +157,7 @@ pub fn compute_completions_in_context(
         }
         CursorContext::StructureBody { ref structure_name } => {
             push_keywords(&mut items, BODY_KEYWORDS);
+            push_keywords(&mut items, CONTEXTUAL_BODY_KEYWORDS);
             push_keywords(&mut items, EXPR_KEYWORDS);
             push_builtins(&mut items);
             push_type_names(&mut items);
@@ -218,24 +219,8 @@ fn push_builtins(items: &mut Vec<CompletionItem>) {
     }
 }
 
-/// The qualifier [`LENGTH_GATED_EXAMPLES`] attaches to `half_space`'s row —
-/// the one builtin here whose signature mixes a LENGTH-gated slot group
-/// (`px`/`py`/`pz`) with a legitimately dimensionless one (`nx`/`ny`/`nz`,
-/// the outward normal) — the same ORIGIN-vs-DIRECTION split
-/// `arg_acceptance`'s module doc draws for the same builtin
-/// (crates/reify-eval/src/arg_acceptance.rs) — so the general units clause
-/// would otherwise read as covering the normal too. This is the SPOT for the
-/// qualifier's wording and for why it exists: both the renderer
-/// ([`builtin_doc_with_length_gate_note`]) and
-/// `tests::gated_length_builtins_advertise_their_dimension_requirement` read
-/// this const by symbol, so a reword can never silently leave the test's
-/// negative arm (every row without this qualifier must NOT carry it) passing
-/// vacuously.
-const DIMENSIONLESS_NORMAL_NOTE: &str =
-    " Its outward normal (`nx`/`ny`/`nz`) is a dimensionless direction and stays bare.";
-
-/// Per-builtin dimensioned example, plus an optional extra doc qualifier,
-/// for entries whose LENGTH-semantic arguments Contract C gates (task 6450).
+/// Per-builtin dimensioned example, for entries whose LENGTH-semantic
+/// arguments Contract C gates (task 6450).
 /// Keyed by name rather than new `BuiltinFunctionInfo` fields so the other
 /// ~80 non-geometry entries need no touch. This is NOT a restatement of the
 /// authoritative position table — that table is `pub(crate)` to
@@ -243,54 +228,46 @@ const DIMENSIONLESS_NORMAL_NOTE: &str =
 /// module doc, crates/reify-eval/src/arg_acceptance.rs) — it is pinned
 /// BEHAVIOURALLY by
 /// `completion::tests::gated_length_builtins_advertise_their_dimension_requirement`,
-/// which asserts the bare form of every row here is actually rejected, the
-/// dimensioned form actually evaluates clean, and the qualifier (if any) is
-/// attached to exactly the right row.
-///
-/// Only `half_space` carries a qualifier today — see
-/// [`DIMENSIONLESS_NORMAL_NOTE`] for its wording and the reason it exists.
+/// which asserts the bare form of every compile-checked row here is actually
+/// rejected and the dimensioned form actually evaluates clean.
 ///
 /// Positions elsewhere in `BUILTIN_FUNCTIONS` deliberately left
 /// dimensionless, scoped to what actually appears in this table (the wider
 /// gated families named in task 6450's own description — patterns,
 /// translate/rotate_around, revolve, line_segment, arc, helix, interp,
 /// bezier, nurbs poles, ... — have no entry here at all, so naming them
-/// would invent a residual with no surface). The full "deliberately NOT
-/// gated" enumeration lives in `arg_acceptance`'s module doc — cited, not
-/// restated here (G7).
+/// would invent a residual with no surface).
 ///
-/// RESIDUAL: this table is a snapshot of the families gated as of task 5750
-/// (leaf η — see `builtin_signatures.rs`'s module doc, which attributes the
-/// PRIMITIVE/PROFILE compile-layer slots this table mirrors to that task),
-/// taken before the units-length-gate-completion PRD's closure guard (task
-/// ι) has landed to close the gated set by construction. TODO(#5752): once ι
-/// lands, re-check this table against its allowlist — the gated set can
-/// still grow via ι's downstream siblings.
-const LENGTH_GATED_EXAMPLES: &[(&str, &str, Option<&'static str>)] = &[
-    ("box", "box(20mm, 10mm, 30mm)", None),
-    ("cylinder", "cylinder(5mm, 20mm)", None),
-    ("sphere", "sphere(10mm)", None),
-    ("box_centered", "box_centered(20mm, 10mm, 30mm)", None),
-    ("cylinder_centered", "cylinder_centered(5mm, 20mm)", None),
-    ("cone", "cone(10mm, 5mm, 20mm)", None),
-    ("rounded_box", "rounded_box(20mm, 20mm, 10mm, 2mm)", None),
-    ("torus", "torus(20mm, 5mm)", None),
+/// Which positions are gated, and which are deliberately left bare, is pinned
+/// by reify-eval's units-length closure guard
+/// (crates/reify-eval/tests/harness_geometry/units_length_closure_guard.rs).
+/// This table mirrors that guard's verdicts for the `01-geometry` rows, and
+/// `tests::length_gated_tables_stay_in_sync` reds when a `01-geometry`
+/// signature types a slot `Length` without a row here.
+const LENGTH_GATED_EXAMPLES: &[(&str, &str)] = &[
+    ("box", "box(20mm, 10mm, 30mm)"),
+    ("cylinder", "cylinder(5mm, 20mm)"),
+    ("sphere", "sphere(10mm)"),
+    ("box_centered", "box_centered(20mm, 10mm, 30mm)"),
+    ("cylinder_centered", "cylinder_centered(5mm, 20mm)"),
+    ("cone", "cone(10mm, 5mm, 20mm)"),
+    ("rounded_box", "rounded_box(20mm, 20mm, 10mm, 2mm)"),
+    ("torus", "torus(20mm, 5mm)"),
     (
         "half_space",
-        "half_space(0mm, 0mm, 0mm, 0, 0, 1)",
-        Some(DIMENSIONLESS_NORMAL_NOTE),
+        "half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1))",
     ),
-    ("wedge", "wedge(20mm, 20mm, 10mm, 5mm)", None),
-    ("rectangle", "rectangle(20mm, 10mm)", None),
-    ("circle", "circle(10mm)", None),
-    ("rounded_rect", "rounded_rect(20mm, 20mm, 2mm)", None),
-    ("polygon", "polygon(0mm, 0mm, 10mm, 0mm, 5mm, 10mm)", None),
-    ("ellipse", "ellipse(10mm, 5mm)", None),
+    ("wedge", "wedge(20mm, 20mm, 10mm, 5mm)"),
+    ("rectangle", "rectangle(20mm, 10mm)"),
+    ("circle", "circle(10mm)"),
+    ("rounded_rect", "rounded_rect(20mm, 20mm, 2mm)"),
+    ("polygon", "polygon(0mm, 0mm, 10mm, 0mm, 5mm, 10mm)"),
+    ("ellipse", "ellipse(10mm, 5mm)"),
 ];
 
 /// Render a builtin's popup documentation, appending a units clause built
-/// from the shared [`LENGTH_MIGRATION_HINT`] const plus that row's optional
-/// qualifier, for entries in [`LENGTH_GATED_EXAMPLES`]. `doc` cannot carry
+/// from the shared [`LENGTH_MIGRATION_HINT`] const, for entries in
+/// [`LENGTH_GATED_EXAMPLES`]. `doc` cannot carry
 /// the units clause baked in as a `&'static str` literal: `concat!` only
 /// accepts literal tokens, not a named `const` (confirmed —
 /// `concat!("...", LENGTH_MIGRATION_HINT, "...")` fails to compile with
@@ -305,14 +282,13 @@ const LENGTH_GATED_EXAMPLES: &[(&str, &str, Option<&'static str>)] = &[
 fn builtin_doc_with_length_gate_note(info: &BuiltinFunctionInfo) -> String {
     match LENGTH_GATED_EXAMPLES
         .iter()
-        .find(|(name, _, _)| *name == info.name)
+        .find(|(name, _)| *name == info.name)
     {
-        Some((_, example, qualifier)) => {
+        Some((_, example)) => {
             format!(
                 "{} Length arguments must be dimensioned — a bare number would mean SI metres \
-                 and is rejected; {LENGTH_MIGRATION_HINT}, e.g. `{example}`.{}",
-                info.doc,
-                qualifier.unwrap_or("")
+                 and is rejected; {LENGTH_MIGRATION_HINT}, e.g. `{example}`.",
+                info.doc
             )
         }
         None => info.doc.to_string(),
@@ -340,9 +316,9 @@ fn push_type_names(items: &mut Vec<CompletionItem>) {
 /// Driving the loop from the parse rather than from `compiled.type_aliases` buys
 /// three things:
 ///
-/// 1. **Determinism.** `into_compiled` drains a `HashMap`, so its `Vec` order
-///    varies per process under std's `RandomState`. Source order does not, and
-///    these items carry no `sort_text` to re-impose an order downstream.
+/// 1. **Source order.** `compiled.type_aliases` is in name order, completion
+///    wants source order, and these items carry no `sort_text` to re-impose an
+///    order downstream, so the order must come from the parse.
 /// 2. **A single signature source.** `format_type_alias_signature` takes the
 ///    parsed `reify_ast::TypeAliasDecl`, which is always available here —
 ///    keeping the completion `detail` byte-identical to hover with no divergent
@@ -354,9 +330,9 @@ fn push_type_names(items: &mut Vec<CompletionItem>) {
 ///
 ///    Note what is NOT a reason: `type_expr` being `None`. Every entry in
 ///    `compiled.type_aliases` has `type_expr == Some(..)`, parameterized or
-///    not — both `resolve_alias_dfs` registration sites clone it
-///    unconditionally (`crates/reify-compiler/src/type_resolution.rs:3790`
-///    and `:3827`) and `into_compiled` carries it through verbatim. The `None`
+///    not — `resolve_alias_dfs` clones it unconditionally at both of its
+///    registrations, the cycle placeholder and the resolved path, and
+///    `into_compiled` carries it through verbatim. The `None`
 ///    arm arises only for NON-PARAMETRIC PRELUDE entries built by
 ///    `from_compiled_for_prelude`, and those are excluded from
 ///    `type_aliases` by `seeded_names`. So `type_expr.is_none()` is not a
@@ -475,6 +451,12 @@ pub(crate) const BODY_KEYWORDS: &[&str] = &[
     "where",
 ];
 
+/// Statement keywords that the grammar reads as keywords only at the head of a
+/// body statement; anywhere else they stay ordinary identifiers
+/// (`let chain = a < b`). They complete beside [`BODY_KEYWORDS`] but are not
+/// reserved words, so, unlike that list, rename accepts them as new names.
+pub(crate) const CONTEXTUAL_BODY_KEYWORDS: &[&str] = &["chain"];
+
 /// Keywords valid inside expressions (conditions, values, operators).
 pub(crate) const EXPR_KEYWORDS: &[&str] =
     &["if", "then", "else", "and", "or", "not", "true", "false"];
@@ -497,8 +479,8 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
     // --- 01-geometry: solid geometry primitives ---
     BuiltinFunctionInfo {
         name: "box",
-        signature: "box(width: Length, height: Length, depth: Length) -> Solid",
-        doc: "Creates a rectangular box solid centred at the origin.",
+        signature: "box(size_x: Length, size_y: Length, size_z: Length) -> Solid",
+        doc: "Creates a rectangular box solid centred at the origin. size_x/size_y/size_z are the X/Y/Z extents (the positional width, depth, height).",
         sort_group: "01-geometry",
     },
     BuiltinFunctionInfo {
@@ -515,8 +497,8 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
     },
     BuiltinFunctionInfo {
         name: "box_centered",
-        signature: "box_centered(width: Length, depth: Length, height: Length) -> Solid",
-        doc: "Creates a rectangular box solid centred at the origin.",
+        signature: "box_centered(size_x: Length, size_y: Length, size_z: Length) -> Solid",
+        doc: "Creates a rectangular box solid centred at the origin. size_x/size_y/size_z are the X/Y/Z extents (the positional width, depth, height).",
         sort_group: "01-geometry",
     },
     BuiltinFunctionInfo {
@@ -545,8 +527,8 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
     },
     BuiltinFunctionInfo {
         name: "half_space",
-        signature: "half_space(px: Length, py: Length, pz: Length, nx: Real, ny: Real, nz: Real) -> Solid",
-        doc: "Creates an unbounded half-space solid. The boundary plane passes through (px, py, pz) with outward normal (nx, ny, nz) pointing toward the retained material side. Unbounded=true: use with boolean intersection to obtain bounded results.",
+        signature: "half_space(origin: Point3<Length>, normal: Direction) -> Solid",
+        doc: "Creates an unbounded half-space solid. The boundary plane passes through `origin` (a `point3` of lengths) with the outward `normal` (a Direction, `dir(x, y, z)`) pointing toward the retained material side. Unbounded=true: use with boolean intersection to obtain bounded results.",
         sort_group: "01-geometry",
     },
     BuiltinFunctionInfo {
@@ -787,6 +769,12 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
         sort_group: "04-linalg",
     },
     BuiltinFunctionInfo {
+        name: "dir",
+        signature: "dir(x: Real, y: Real, z: Real) -> Direction | dir(v: Vector3<Dimensionless>) -> Direction",
+        doc: "Unit Direction from three dimensionless components (Int, Real or dimensionless Scalar) or a Vector3<Dimensionless>; a dimensioned component is rejected, and a zero or non-finite vector is an E_DegenerateDirection error.",
+        sort_group: "04-linalg",
+    },
+    BuiltinFunctionInfo {
         name: "magnitude",
         signature: "magnitude(v: Vector) -> Real",
         doc: "Euclidean length of vector `v`.",
@@ -947,20 +935,20 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
     },
     BuiltinFunctionInfo {
         name: "orient_basis",
-        signature: "orient_basis(x_axis: Vector, y_axis: Vector, z_axis: Vector) -> Orientation",
-        doc: "Constructs an orientation from three orthonormal basis vectors.",
+        signature: "orient_basis(x_axis: Direction, y_axis: Direction, z_axis: Direction) -> Orientation",
+        doc: "Constructs an orientation from three mutually orthogonal, right-handed unit Directions (`dir(x, y, z)`), the rotated frame's x, y and z axes.",
         sort_group: "07-orientation",
     },
     BuiltinFunctionInfo {
         name: "orient_axis_angle",
-        signature: "orient_axis_angle(axis: Vector, angle: Angle) -> Orientation",
-        doc: "Constructs an orientation from an axis vector and a rotation angle.",
+        signature: "orient_axis_angle(axis: Direction, angle: Angle) -> Orientation",
+        doc: "Constructs an orientation from a unit Direction axis (`dir(x, y, z)`) and a rotation angle.",
         sort_group: "07-orientation",
     },
     BuiltinFunctionInfo {
         name: "orient_look_at",
-        signature: "orient_look_at(forward: Vector, up: Vector) -> Orientation",
-        doc: "Constructs an orientation whose local Z axis points along `forward`, using `up` to resolve the remaining rotation about that axis.",
+        signature: "orient_look_at(forward: Direction, up: Direction) -> Orientation",
+        doc: "Constructs an orientation whose local Z axis points along the unit Direction `forward`, using the Direction `up` to resolve the remaining rotation about that axis. Both are spelled `dir(x, y, z)`.",
         sort_group: "07-orientation",
     },
     // --- 08-coordinate: coordinate frames, planes, axes ---
@@ -978,38 +966,38 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
     },
     BuiltinFunctionInfo {
         name: "plane_xy",
-        signature: "plane_xy() -> Frame",
-        doc: "Returns the XY plane as a coordinate frame.",
+        signature: "plane_xy(z: Length) -> Plane",
+        doc: "The plane parallel to XY at offset `z` along Z (a Plane datum; its `.origin` is `point3(0mm, 0mm, z)` and its `.normal` is the Direction `dir(0, 0, 1)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "plane_xz",
-        signature: "plane_xz() -> Frame",
-        doc: "Returns the XZ plane as a coordinate frame.",
+        signature: "plane_xz(y: Length) -> Plane",
+        doc: "The plane parallel to XZ at offset `y` along Y (a Plane datum; its `.origin` is `point3(0mm, y, 0mm)` and its `.normal` is the Direction `dir(0, 1, 0)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "plane_yz",
-        signature: "plane_yz() -> Frame",
-        doc: "Returns the YZ plane as a coordinate frame.",
+        signature: "plane_yz(x: Length) -> Plane",
+        doc: "The plane parallel to YZ at offset `x` along X (a Plane datum; its `.origin` is `point3(x, 0mm, 0mm)` and its `.normal` is the Direction `dir(1, 0, 0)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "axis_x",
-        signature: "axis_x() -> Vector",
-        doc: "Returns the unit X axis vector.",
+        signature: "axis_x(origin: Point3<Length>) -> Axis",
+        doc: "The axis through `origin` along +X (an Axis datum; its `.dir` is `dir(1, 0, 0)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "axis_y",
-        signature: "axis_y() -> Vector",
-        doc: "Returns the unit Y axis vector.",
+        signature: "axis_y(origin: Point3<Length>) -> Axis",
+        doc: "The axis through `origin` along +Y (an Axis datum; its `.dir` is `dir(0, 1, 0)`).",
         sort_group: "08-coordinate",
     },
     BuiltinFunctionInfo {
         name: "axis_z",
-        signature: "axis_z() -> Vector",
-        doc: "Returns the unit Z axis vector.",
+        signature: "axis_z(origin: Point3<Length>) -> Axis",
+        doc: "The axis through `origin` along +Z (an Axis datum; its `.dir` is `dir(0, 0, 1)`).",
         sort_group: "08-coordinate",
     },
     // --- 09-bbox: bounding box ---
@@ -1170,6 +1158,23 @@ mod tests {
         // (a top-level keyword) is not expected here after position-aware narrowing.
     }
 
+    /// The completion lists are UX tables over the language's keywords: every
+    /// word they offer is a `reify_syntax::KEYWORDS` row. Membership only — the
+    /// lists may offer rename-accepted words, so rename policy is not checked.
+    #[test]
+    fn completion_keywords_are_keyword_table_rows() {
+        for w in TOP_LEVEL_KEYWORDS
+            .iter()
+            .chain(BODY_KEYWORDS)
+            .chain(EXPR_KEYWORDS)
+        {
+            assert!(
+                reify_syntax::lookup_keyword(w).is_some(),
+                "completion offers {w:?}, which is not a reify_syntax::KEYWORDS row"
+            );
+        }
+    }
+
     #[test]
     fn completions_include_scope_identifiers() {
         let source = reify_test_support::bracket_source();
@@ -1311,7 +1316,7 @@ mod tests {
         /// lightweight `AnalysisContext::check()` pipeline reify-lsp itself
         /// uses, hence assertable here.
         CompileCheck,
-        /// The name is deliberately UNSLOTTED at compile time, so its gate
+        /// The row's Length positions have no compile slot, so its gate
         /// fires only from inside `reify-eval`'s realization loop
         /// (`engine_build.rs`), under `build()`/`realize_for_check()` — which
         /// `AnalysisContext::from_parsed` never calls (the "C2" lightweight
@@ -1329,7 +1334,10 @@ mod tests {
         /// in the same file; neither its nor `rounded_rect`'s fully-bare form
         /// has a test pinning the hint text. That gap is filed as a
         /// follow-up rather than fixed here — reify-eval is outside this
-        /// task's `reify-lsp`-only scope.
+        /// task's `reify-lsp`-only scope. `half_space`'s bare origin
+        /// component is pinned as rejected, naming `origin.z`, by
+        /// `half_space_bare_origin_component_is_rejected_at_build`
+        /// (crates/reify-eval/tests/harness_geometry/direction_pattern_primitive_forms_e2e.rs).
         BuildOnly,
     }
     use GateReach::{BuildOnly, CompileCheck};
@@ -1343,22 +1351,9 @@ mod tests {
     fn dimensioned_example(name: &str) -> &'static str {
         LENGTH_GATED_EXAMPLES
             .iter()
-            .find(|(n, _, _)| *n == name)
+            .find(|(n, _)| *n == name)
             .unwrap_or_else(|| panic!("{name}: no LENGTH_GATED_EXAMPLES entry"))
             .1
-    }
-
-    /// The same row's optional doc qualifier (see [`DIMENSIONLESS_NORMAL_NOTE`]),
-    /// looked up the same way as [`dimensioned_example`] so
-    /// `gated_length_builtins_advertise_their_dimension_requirement`'s
-    /// positive/negative qualifier assertions are a data lookup rather than a
-    /// name-keyed branch mirroring the renderer's.
-    fn qualifier_for(name: &str) -> Option<&'static str> {
-        LENGTH_GATED_EXAMPLES
-            .iter()
-            .find(|(n, _, _)| *n == name)
-            .unwrap_or_else(|| panic!("{name}: no LENGTH_GATED_EXAMPLES entry"))
-            .2
     }
 
     /// One row per empirically-gated `01-geometry` builtin (task 6450):
@@ -1369,14 +1364,13 @@ mod tests {
     /// `length_gated_tables_stay_in_sync`, which also
     /// asserts the two tables name the same builtins and that every
     /// `LENGTH_GATED_EXAMPLES` row is a real `BUILTIN_FUNCTIONS` entry).
-    /// `half_space` deliberately leaves `nx`/`ny`/`nz` bare — see
-    /// [`DIMENSIONLESS_NORMAL_NOTE`] for why.
     ///
-    /// The three `BuildOnly` rows are exactly the three names this table
-    /// shares with `LENGTH_GATED_EXAMPLES` that have NO arm in
-    /// `builtin_signatures.rs`'s `builtin_arg_slots` (they fall through its
-    /// `_ => &[]`): `rounded_box` / `rounded_rect` lower to boolean composes,
-    /// and `polygon`'s variadic vertex stream is excluded there by design.
+    /// The four `BuildOnly` rows are exactly the names whose Length positions
+    /// have no compile slot in `builtin_signatures.rs`'s `builtin_arg_slots`:
+    /// `rounded_box` / `rounded_rect` lower to boolean composes, `polygon`'s
+    /// variadic vertex stream is excluded there by design, and `half_space`'s
+    /// only Length position is its Point3 origin, which no slot kind describes
+    /// (its one slot is the Direction normal).
     const GATED_LENGTH_BUILTIN_ROWS: &[(&str, &str, GateReach)] = &[
         ("box", "box(20, 10, 30)", CompileCheck),
         ("cylinder", "cylinder(5, 20)", CompileCheck),
@@ -1386,7 +1380,11 @@ mod tests {
         ("cone", "cone(10, 5, 20)", CompileCheck),
         ("rounded_box", "rounded_box(20, 20, 10, 2)", BuildOnly),
         ("torus", "torus(20, 5)", CompileCheck),
-        ("half_space", "half_space(0, 0, 0, 0, 0, 1)", CompileCheck),
+        (
+            "half_space",
+            "half_space(point3(0, 0, 0), dir(0, 0, 1))",
+            BuildOnly,
+        ),
         ("wedge", "wedge(20, 20, 10, 5)", CompileCheck),
         ("rectangle", "rectangle(20, 10)", CompileCheck),
         ("circle", "circle(10)", CompileCheck),
@@ -1411,13 +1409,13 @@ mod tests {
     /// added to `LENGTH_GATED_EXAMPLES` alone would ship a doc claim with no
     /// behavioural pin at all, and a typo'd or stale `LENGTH_GATED_EXAMPLES`
     /// key is simply never looked up by `builtin_doc_with_length_gate_note`'s
-    /// `find` and never reds. All three are exactly the failure modes the
-    /// TODO(#5752) residual anticipates as the gated set grows.
+    /// `find` and never reds. All three are failure modes that open up as the
+    /// gated set grows.
     #[test]
     fn length_gated_tables_stay_in_sync() {
         let example_names: HashSet<&str> = LENGTH_GATED_EXAMPLES
             .iter()
-            .map(|(name, _, _)| *name)
+            .map(|(name, _)| *name)
             .collect();
         let row_names: HashSet<&str> = GATED_LENGTH_BUILTIN_ROWS
             .iter()
@@ -1487,8 +1485,7 @@ mod tests {
     /// rows — not merely none containing the hint, so a wrong-arity or
     /// misspelled example reds here instead of shipping into the popup
     /// unnoticed. (c) the served `documentation` contains both the hint and
-    /// the dimensioned example, for all 15 rows, plus [`qualifier_for`]'s
-    /// qualifier where the row has one.
+    /// the dimensioned example, for all 15 rows.
     #[test]
     fn gated_length_builtins_advertise_their_dimension_requirement() {
         use reify_core::units::LENGTH_MIGRATION_HINT;
@@ -1541,23 +1538,6 @@ mod tests {
                 doc_text.contains(dimensioned),
                 "{name}: served documentation should show the dimensioned example `{dimensioned}`, got: {doc_text}"
             );
-
-            // Pinning both directions (a row's own qualifier present; every
-            // other row's absent) means deleting a qualifier, or
-            // mis-attaching it to the wrong builtin, reds here — see
-            // DIMENSIONLESS_NORMAL_NOTE for why half_space is the only row
-            // with one today.
-            match qualifier_for(name) {
-                Some(qualifier) => assert!(
-                    doc_text.contains(qualifier),
-                    "{name}: served documentation should contain its qualifier, got: {doc_text}"
-                ),
-                None => assert!(
-                    !doc_text.contains(DIMENSIONLESS_NORMAL_NOTE),
-                    "{name}: served documentation should not carry \
-                     half_space's DIMENSIONLESS_NORMAL_NOTE qualifier, got: {doc_text}"
-                ),
-            }
         }
     }
 
@@ -1609,19 +1589,12 @@ mod tests {
     /// neighbour elsewhere — e.g. `02-numeric`'s `sqrt(x: Real)`.
     ///
     /// Two checks per row: the negative `!detail.contains(": Real")`, and a
-    /// positive `detail.contains(": Length")`. The negative alone passes for
-    /// a signature with NO type annotations at all — `polygon`'s shape
-    /// before its coordinates were retyped — so the positive check is what
-    /// actually closes that gap, uniformly for every row.
-    ///
-    /// `half_space` needs a different negative check: its signature mixes a
-    /// gated and a dimensionless slot group (the same split
-    /// [`DIMENSIONLESS_NORMAL_NOTE`] documents), which would trip a blanket
-    /// `!detail.contains(": Real")` even though nothing is wrong. So
-    /// `half_space` checks its three gated slot names by substring (`px:
-    /// Length` etc.) instead of banning `Real` from the whole signature;
-    /// every other row here has no non-gated slot at all, so the blanket
-    /// check is exact for them.
+    /// positive `detail.contains("Length")`, which also matches a
+    /// `Point3<Length>` slot. The negative alone passes for a signature with
+    /// NO type annotations at all — `polygon`'s shape before its coordinates
+    /// were retyped — so the positive check is what actually closes that gap,
+    /// uniformly for every row. `half_space`'s outward normal is additionally
+    /// pinned as a `Direction` (direction-typing ι-c).
     #[test]
     fn geometry_completion_signatures_type_gated_slots_as_length() {
         let source = reify_test_support::bracket_source();
@@ -1630,28 +1603,61 @@ mod tests {
         for (name, _, _) in GATED_LENGTH_BUILTIN_ROWS {
             let name = *name;
             let detail = served_signature(&items, name);
-            if name == "half_space" {
-                // Gated slots only — see the doc comment above.
-                for slot in ["px", "py", "pz"] {
-                    assert!(
-                        detail.contains(&format!("{slot}: Length")),
-                        "{name}: gated slot `{slot}` should be typed Length, got: {detail}"
-                    );
-                    assert!(
-                        !detail.contains(&format!("{slot}: Real")),
-                        "{name}: gated slot `{slot}` should not be typed Real, got: {detail}"
-                    );
-                }
-                continue;
-            }
             assert!(
                 !detail.contains(": Real"),
                 "{name}: signature should not type any gated slot as Real, got: {detail}"
             );
             assert!(
-                detail.contains(": Length"),
+                detail.contains("Length"),
                 "{name}: signature should type at least one gated slot as \
                  Length, got: {detail}"
+            );
+        }
+
+        let half_space = served_signature(&items, "half_space");
+        assert!(
+            half_space.contains("normal: Direction"),
+            "half_space's outward normal is a Direction, got: {half_space}"
+        );
+    }
+
+    /// The editor names box's parameters the way a diagnostic names them, in
+    /// the same order.
+    ///
+    /// `served` is the parameter list completion advertises; `compiler` is the
+    /// slot each `ArgTypeMismatch` blames for a bare `<name>(1, 2, 3)`, in
+    /// emission order. An author told "box: size_y argument expects Length"
+    /// must find `size_y` at that position in the signature popup.
+    #[test]
+    fn box_signatures_name_the_compiler_slots_in_order() {
+        let source = reify_test_support::bracket_source();
+        let items = compute_completions(source, &test_uri(), Position::new(1, 0));
+
+        for name in ["box", "box_centered"] {
+            let signature = served_signature(&items, name);
+            let served = served_param_names(&signature);
+
+            let compiled = reify_test_support::compile_source(&format!(
+                "structure def S {{\n    let b = {name}(1, 2, 3)\n}}\n"
+            ));
+            let compiler: Vec<&str> = compiled
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == Some(reify_core::DiagnosticCode::ArgTypeMismatch))
+                .filter_map(|d| reify_test_support::named_length_argument(&d.message))
+                .collect();
+
+            assert_eq!(
+                compiler.len(),
+                3,
+                "{name}: a bare {name}(1, 2, 3) should blame three LENGTH slots; \
+                 diagnostics: {:#?}",
+                compiled.diagnostics
+            );
+            assert_eq!(
+                served, compiler,
+                "{name}: the served signature `{signature}` must name the slots \
+                 the compiler's diagnostics name, in order"
             );
         }
     }
@@ -1858,6 +1864,82 @@ mod tests {
         assert!(
             !keyword_labels.contains(&"import"),
             "body should NOT include 'import'"
+        );
+    }
+
+    fn keyword_labels(items: &[CompletionItem]) -> Vec<&str> {
+        items
+            .iter()
+            .filter(|i| i.kind == Some(CompletionItemKind::KEYWORD))
+            .map(|k| k.label.as_str())
+            .collect()
+    }
+
+    /// `chain` starts a body statement, so it completes where one can begin and
+    /// nowhere inside an expression.
+    #[test]
+    fn completion_offers_chain_keyword_where_a_body_statement_can_start() {
+        let source = reify_test_support::bracket_source();
+        // Line 6 is the empty line between params and lets, inside the body.
+        let in_body = compute_completions(source, &test_uri(), Position::new(6, 0));
+        assert!(
+            keyword_labels(&in_body).contains(&"chain"),
+            "a body statement position should include 'chain'"
+        );
+
+        let source = "structure Foo {\n    let x = \n}";
+        // Line 1, col 12 is after "    let x = " — inside the expression.
+        let in_expression = compute_completions(source, &test_uri(), Position::new(1, 12));
+        assert!(
+            !keyword_labels(&in_expression).contains(&"chain"),
+            "an expression position should NOT include 'chain'"
+        );
+    }
+
+    /// A contextual keyword is an identifier everywhere but at the head of a body
+    /// statement, so, unlike the reserved [`BODY_KEYWORDS`], it stays a legal
+    /// rename target. Both halves are checked: rename accepts the name, and the
+    /// parser reads the renamed buffer back clean.
+    #[test]
+    fn contextual_body_keywords_remain_legal_rename_targets() {
+        let source = "structure S {\n    param a: Length = 1mm\n    let total = a * 2\n    constraint total > 0mm\n}";
+        let parse = |text: &str| reify_syntax::parse(text, reify_core::ModulePath::single("test"));
+        let parsed = parse(source);
+        assert!(
+            parsed.errors.is_empty(),
+            "fixture must parse clean: {:?}",
+            parsed.errors
+        );
+        let on_total = crate::convert::offset_to_position(
+            source,
+            source.find("total").expect("fixture declares `total`") as u32,
+        );
+        let rename_to = |new_name: &str| {
+            crate::references::compute_rename(source, &parsed, &test_uri(), on_total, new_name)
+        };
+
+        assert!(
+            CONTEXTUAL_BODY_KEYWORDS.contains(&"chain"),
+            "`chain` is the contextual keyword this test exists for"
+        );
+        for keyword in CONTEXTUAL_BODY_KEYWORDS {
+            assert!(
+                rename_to(keyword).is_some(),
+                "renaming a binding to the contextual keyword `{keyword}` must be accepted"
+            );
+            let renamed = parse(&source.replace("total", keyword));
+            assert!(
+                renamed.errors.is_empty(),
+                "`{keyword}` must re-parse clean as an identifier: {:?}",
+                renamed.errors
+            );
+        }
+
+        // A reserved body keyword is still refused, so the acceptance above is
+        // down to the keyword being contextual and not to the cursor position.
+        assert!(
+            rename_to("let").is_none(),
+            "a reserved keyword must stay refused as a rename target"
         );
     }
 
@@ -2111,12 +2193,11 @@ mod tests {
         );
     }
 
-    /// Order pin. `TypeAliasRegistry::into_compiled` drains a
-    /// `HashMap<String, TypeAliasEntry>`, so iterating `compiled.type_aliases`
-    /// yielded a different order per process under std's `RandomState`, and these
-    /// items set no `sort_text` to re-impose one. Driving the loop from the parse
-    /// makes the order source order. The three names are deliberately ordered so
-    /// source order differs from alphabetical, catching a sort-by-name too.
+    /// Order pin. `compiled.type_aliases` is in name order, and these items set
+    /// no `sort_text` to re-impose another, so driving the loop from the parse is
+    /// what makes the order source order. The three names are deliberately
+    /// ordered so source order differs from alphabetical: iterating the compiled
+    /// list, or any sort-by-name, fails this test.
     #[test]
     fn completion_type_aliases_are_offered_in_source_order() {
         let source = "type Zeta = Length / Time\ntype Alpha = Bool\ntype Mid = Length\n\
@@ -2132,7 +2213,7 @@ mod tests {
         assert_eq!(
             aliases,
             vec!["Zeta", "Alpha", "Mid"],
-            "aliases must be offered in source order, not HashMap order"
+            "aliases must be offered in source order, not name order"
         );
     }
 
@@ -2587,6 +2668,7 @@ type Speed = Length
             func_labels.contains(&"normalize"),
             "should include 'normalize'"
         );
+        assert!(func_labels.contains(&"dir"), "should include 'dir'");
         assert!(
             func_labels.contains(&"magnitude"),
             "should include 'magnitude'"
@@ -2716,6 +2798,109 @@ type Speed = Length
             .detail
             .clone()
             .unwrap_or_else(|| panic!("{name}: completion has no detail (signature)"))
+    }
+
+    /// The parameter names a served signature lists, in order: the text before
+    /// each `:` inside its first `(..)`. An empty `()` lists no parameters.
+    fn served_param_names(signature: &str) -> Vec<&str> {
+        let params = signature
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(params, _)| params)
+            .unwrap_or_else(|| panic!("signature has no parameter list: {signature}"));
+        params
+            .split(',')
+            .map(|param| param.split(':').next().unwrap_or(param).trim())
+            .filter(|param| !param.is_empty())
+            .collect()
+    }
+
+    /// `dir` has two arities; the served signature must advertise both.
+    #[test]
+    fn dir_completion_advertises_both_arities() {
+        let items = compute_completions(
+            reify_test_support::bracket_source(),
+            &test_uri(),
+            Position::new(1, 0),
+        );
+        let sig = served_signature(&items, "dir");
+        for part in ["dir(x", "dir(v", "-> Direction"] {
+            assert!(
+                sig.contains(part),
+                "dir's served signature must carry {part:?}; got: {sig}"
+            );
+        }
+    }
+
+    /// The six axis-aligned datum constructors must be served with the
+    /// codomain and arity a real call has.
+    ///
+    /// Return type: the text after the served signature's final `->` must
+    /// equal the compiler's `cell_type` for `let d = <name>(<sample>)`, and
+    /// the type of the value that call evaluates to.
+    ///
+    /// Arity: the compiler's datum typing is arity-blind (`units.rs`
+    /// `datum_constructor_result_type`), so the source of truth is eval:
+    /// reify-stdlib geometry's `make_plane` / `make_axis` return `undef` for
+    /// any argument count but one. The served list must therefore name
+    /// exactly one parameter, and the one-argument call must evaluate to a
+    /// datum rather than `undef`.
+    #[test]
+    fn axis_aligned_datum_completion_rows_agree_with_the_compiler() {
+        let items = compute_completions(
+            reify_test_support::bracket_source(),
+            &test_uri(),
+            Position::new(1, 0),
+        );
+        let rows = [
+            ("plane_xy", "5mm"),
+            ("plane_xz", "5mm"),
+            ("plane_yz", "5mm"),
+            ("axis_x", "point3(0mm, 0mm, 0mm)"),
+            ("axis_y", "point3(0mm, 0mm, 0mm)"),
+            ("axis_z", "point3(0mm, 0mm, 0mm)"),
+        ];
+
+        for (name, sample) in rows {
+            let signature = served_signature(&items, name);
+            let served_return = signature
+                .rsplit_once("->")
+                .map(|(_, ret)| ret.trim())
+                .unwrap_or_else(|| panic!("{name}: signature has no return type: {signature}"));
+            let served_params = served_param_names(&signature);
+
+            let source = format!("structure def S {{\n    let d = {name}({sample})\n}}\n");
+            let compiled = reify_test_support::compile_source_with_stdlib(&source);
+            let compiler_type = reify_test_support::get_value_cell(&compiled, "d")
+                .cell_type
+                .to_string();
+            assert!(
+                matches!(compiler_type.as_str(), "Plane" | "Axis"),
+                "{name}({sample}) should compile to a Plane or Axis datum; got {compiler_type}"
+            );
+            assert_eq!(
+                served_return, compiler_type,
+                "{name}: the served signature `{signature}` must return the type \
+                 the compiler gives `{name}({sample})`"
+            );
+
+            let ctx = AnalysisContext::new(&source, &test_uri());
+            let evaluated_type = ctx
+                .get_value("S", "d")
+                .and_then(|value| value.try_infer_type())
+                .map(|ty| ty.to_string());
+            assert_eq!(
+                evaluated_type.as_deref(),
+                Some(compiler_type.as_str()),
+                "{name}({sample}) must evaluate to a {compiler_type}, not undef"
+            );
+            assert_eq!(
+                served_params.len(),
+                1,
+                "{name}: the served signature `{signature}` must name exactly the \
+                 one parameter `{name}({sample})` evaluates with"
+            );
+        }
     }
 
     fn builtin_signature(name: &str) -> &'static str {

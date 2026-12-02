@@ -1,5 +1,9 @@
 module adv_beta_v7_degraded_arith
 
+import std.materials.fea
+import std.modal.analysis
+import std.modal.mechanism.fns
+
 // Fixture (β ADVERSARY, docs/prds/v0_6/result-field-vacuity-closure.md leaf β).
 //
 // V7 asserts "every degraded-declared field of a degenerate/degraded modal
@@ -14,7 +18,7 @@ structure def AdvBetaV7DegradedArith {
     let steel = Steel_AISI_1045()
     let z_carriage_mass = 0.5kg
     let z_flexure = prb_parallelogram_flexure(
-        20mm, 5mm, 0.5mm, 10mm, steel, vec3(0, 0, 1), point3(0mm, 0mm, 0mm))
+        20mm, 5mm, 0.5mm, 10mm, steel, dir(0, 0, 1), point3(0mm, 0mm, 0mm))
     let m0 = mechanism()
     let carriage = body(m0, point_mass(z_carriage_mass), z_flexure)
     let z_modal = mechanism_modal_analysis(carriage, ModalOptions())

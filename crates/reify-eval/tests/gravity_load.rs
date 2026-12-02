@@ -11,6 +11,7 @@
 
 use reify_core::{DimensionVector, Severity, ValueCellId};
 use reify_ir::{PersistentMap, Value};
+use reify_test_support::values::direction_val;
 use reify_test_support::{
     collect_errors, compile_source_with_stdlib, make_simple_engine, parse_and_compile_with_stdlib,
 };
@@ -25,9 +26,8 @@ fn field<'a>(m: &'a PersistentMap<String, Value>, k: &str) -> Option<&'a Value> 
 /// `Value::StructureInstance` with `type_name == "Gravity"`, whose `magnitude`
 /// field is `Value::Scalar { dimension: ACCELERATION, si_value ≈ 9.80665 }`
 /// (from the `STANDARD_GRAVITY()` default), and whose `direction` field is
-/// `Value::Vector([0.0, 0.0, -1.0])` (the canonical −Z unit vector; task 5905
-/// retyped the param to `Vector3<Dimensionless>`, so its `vec3(...)` default
-/// materialises as `Value::Vector`).
+/// the `Direction` `dir(0.0, 0.0, -1.0)`, exactly −Z (direction-typing ζ-b,
+/// #9641).
 ///
 /// RED: `Gravity(…)` is an unknown constructor today — falls through to
 /// `Value::Undef` — so the `StructureInstance` branch is never reached.
@@ -81,36 +81,21 @@ structure def GravityFixture {
                     other
                 ),
             }
-            // direction default = vec3(0.0, 0.0, -1.0) → Value::Vector (task 5905)
-            match field(&data.fields, "direction") {
-                Some(Value::Vector(items)) => {
-                    assert_eq!(
-                        items.len(),
-                        3,
-                        "Gravity().direction must have 3 elements; got {:?}",
-                        items
-                    );
-                    assert_eq!(
-                        items[0],
-                        Value::Real(0.0),
-                        "Gravity().direction[0] must be 0.0"
-                    );
-                    assert_eq!(
-                        items[1],
-                        Value::Real(0.0),
-                        "Gravity().direction[1] must be 0.0"
-                    );
-                    assert_eq!(
-                        items[2],
-                        Value::Real(-1.0),
-                        "Gravity().direction[2] must be -1.0 (−Z default)"
-                    );
-                }
-                other => panic!(
-                    "Gravity.direction must be Value::Vector([0.0, 0.0, -1.0]); got {:?}",
-                    other
-                ),
-            }
+            // direction default = dir(0.0, 0.0, -1.0), exactly −Z
+            let direction = field(&data.fields, "direction");
+            assert_eq!(
+                direction,
+                Some(&direction_val(0.0, 0.0, -1.0)),
+                "Gravity().direction must be dir(0, 0, -1)"
+            );
+            let Some(Value::Direction(unit)) = direction else {
+                unreachable!("checked equal to a Direction above");
+            };
+            assert_eq!(
+                unit.components().map(f64::to_bits),
+                [0.0, 0.0, -1.0].map(f64::to_bits),
+                "the default −Z is exact: {unit:?}"
+            );
         }
         other => panic!("expected Value::StructureInstance for GravityFixture.g — got {other:?}"),
     }
@@ -162,37 +147,13 @@ structure def GravityMagOverride {
                     other
                 ),
             }
-            // direction must retain its vec3(0,0,-1) default when only magnitude is overridden
-            match field(&data.fields, "direction") {
-                Some(Value::Vector(items)) => {
-                    assert_eq!(
-                        items.len(),
-                        3,
-                        "direction must have 3 elements; got {:?}",
-                        items
-                    );
-                    assert_eq!(
-                        items[0],
-                        Value::Real(0.0),
-                        "direction[0] must be 0.0 (default)"
-                    );
-                    assert_eq!(
-                        items[1],
-                        Value::Real(0.0),
-                        "direction[1] must be 0.0 (default)"
-                    );
-                    assert_eq!(
-                        items[2],
-                        Value::Real(-1.0),
-                        "direction[2] must be -1.0 (default −Z) when only magnitude is overridden"
-                    );
-                }
-                other => panic!(
-                    "Gravity direction must retain default [0,0,-1] when only magnitude is \
-                     overridden; got {:?}",
-                    other
-                ),
-            }
+            // direction must retain its dir(0,0,-1) default when only magnitude is overridden
+            assert_eq!(
+                field(&data.fields, "direction"),
+                Some(&direction_val(0.0, 0.0, -1.0)),
+                "Gravity direction must retain the dir(0, 0, -1) default when only \
+                 magnitude is overridden"
+            );
         }
         other => {
             panic!("expected Value::StructureInstance for GravityMagOverride.g — got {other:?}")
@@ -201,21 +162,15 @@ structure def GravityMagOverride {
 }
 
 /// task 4439 step-1: `Gravity` with an explicit direction override round-trips
-/// correctly — `direction` must be `Value::Vector([1.0, 0.0, 0.0])` (task 5905:
-/// the param is `Vector3<Dimensionless>`, so the override is spelled `vec3(...)`).
-///
-/// Both params are supplied in declaration order (`magnitude` first, `direction`
-/// second) because structure-def constructors use positional binding — the same
-/// pattern as `PointLoad(point: "", force: 0.0, direction: vec3(…))` in
-/// `point_load_direction_field_default_and_override`
-/// (`structure_instance_e2e.rs`).
+/// correctly — `direction` must be the `Direction` `dir(1.0, 0.0, 0.0)`
+/// (direction-typing ζ-b, #9641: the param is `Direction`).
 ///
 /// RED: same unknown-ctor path as above.
 #[test]
 fn gravity_direction_override_round_trips() {
     const SOURCE: &str = r#"
 structure def GravityDirOverride {
-    let g = Gravity(magnitude: STANDARD_GRAVITY(), direction: vec3(1.0, 0.0, 0.0))
+    let g = Gravity(magnitude: STANDARD_GRAVITY(), direction: dir(1.0, 0.0, 0.0))
 }
 "#;
 
@@ -230,36 +185,11 @@ structure def GravityDirOverride {
         .unwrap_or_else(|| panic!("GravityDirOverride.g cell missing from eval result"));
 
     match g {
-        Value::StructureInstance(data) => match field(&data.fields, "direction") {
-            Some(Value::Vector(items)) => {
-                assert_eq!(
-                    items.len(),
-                    3,
-                    "Gravity direction override must have 3 elements; got {:?}",
-                    items
-                );
-                assert_eq!(
-                    items[0],
-                    Value::Real(1.0),
-                    "Gravity direction override[0] must be 1.0"
-                );
-                assert_eq!(
-                    items[1],
-                    Value::Real(0.0),
-                    "Gravity direction override[1] must be 0.0"
-                );
-                assert_eq!(
-                    items[2],
-                    Value::Real(0.0),
-                    "Gravity direction override[2] must be 0.0"
-                );
-            }
-            other => panic!(
-                "Gravity direction override must be Value::Vector([1.0, 0.0, 0.0]); \
-                     got {:?}",
-                other
-            ),
-        },
+        Value::StructureInstance(data) => assert_eq!(
+            field(&data.fields, "direction"),
+            Some(&direction_val(1.0, 0.0, 0.0)),
+            "Gravity(direction: dir(1, 0, 0)).direction must round-trip"
+        ),
         other => {
             panic!("expected Value::StructureInstance for GravityDirOverride.g — got {other:?}")
         }
@@ -316,16 +246,14 @@ structure def GravityMagAccess {
 }
 
 /// Member-access chain `self.g.direction` reads through the `Gravity` structure
-/// instance and resolves to `Value::Vector([0.0, 0.0, -1.0])` — the canonical
-/// −Z unit vector default.
+/// instance and resolves to the `Direction` `dir(0.0, 0.0, -1.0)` — the
+/// canonical −Z default.
 ///
-/// Covers the member-access evaluator path for the `Vector3<Dimensionless>`-valued
-/// `direction` field, which is materially distinct from the scalar `magnitude`
-/// member-access shape tested above.  `PressureLoad.direction` is a `String`;
-/// this is the first Load-conformer whose `direction` is a 3-vector, so this
-/// test exercises a distinct read-through path.  (task 5905 retyped the field
-/// from `List<Real>` under trajectory.ri's direction-field rule; the value
-/// therefore materialises as `Value::Vector`, not `Value::List`.)
+/// Covers the member-access evaluator path for the `Direction`-valued
+/// `direction` field (direction-typing ζ-b, #9641), which is materially
+/// distinct from the scalar `magnitude` member-access shape tested above.
+/// `PressureLoad.direction` is a `PressureDirection` enum, so this exercises a
+/// distinct read-through path.
 #[test]
 fn gravity_member_access_direction() {
     const SOURCE: &str = r#"
@@ -345,35 +273,11 @@ structure def GravityDirAccess {
         .get(&id)
         .unwrap_or_else(|| panic!("GravityDirAccess.direction cell missing from eval result"));
 
-    match dir {
-        Value::Vector(items) => {
-            assert_eq!(
-                items.len(),
-                3,
-                "self.g.direction must have 3 elements; got {:?}",
-                items
-            );
-            assert_eq!(
-                items[0],
-                Value::Real(0.0),
-                "self.g.direction[0] must be 0.0"
-            );
-            assert_eq!(
-                items[1],
-                Value::Real(0.0),
-                "self.g.direction[1] must be 0.0"
-            );
-            assert_eq!(
-                items[2],
-                Value::Real(-1.0),
-                "self.g.direction[2] must be -1.0 (−Z default)"
-            );
-        }
-        other => panic!(
-            "self.g.direction must resolve to Value::Vector([0.0, 0.0, -1.0]); \
-             got {other:?}"
-        ),
-    }
+    assert_eq!(
+        dir,
+        &direction_val(0.0, 0.0, -1.0),
+        "self.g.direction must resolve to dir(0, 0, -1)"
+    );
 }
 
 /// task 4439 step-1: `param load : Load = Gravity()` compiles without any
@@ -401,12 +305,12 @@ structure def LoadHolder {
     );
 }
 
-/// task 4439 step-1: `[Gravity()]` and `[Gravity(), PointLoad()]` fill a
+/// task 4439 step-1: `[Gravity()]` and `[Gravity(), PointLoad(point: ..)]` fill a
 /// `List<Load>` ctor-arg slot without Error diagnostics — the literal
 /// `[g] : List<Load>` user-observable signal.
 ///
 /// Tests both homogeneous (`[Gravity()]`) and heterogeneous
-/// (`[Gravity(), PointLoad()]`) list forms.
+/// (`[Gravity(), PointLoad(point: vertex(body, "tip"))]`) list forms.
 ///
 /// RED: same unresolved-constructor path as above.
 #[test]
@@ -416,8 +320,9 @@ structure def LoadListConsumer {
     param loads : List<Load>
 }
 structure def Usage {
+    let body = box(1m, 0.1m, 0.1m)
     sub a = LoadListConsumer(loads: [Gravity()])
-    sub b = LoadListConsumer(loads: [Gravity(), PointLoad()])
+    sub b = LoadListConsumer(loads: [Gravity(), PointLoad(point: vertex(body, "tip"))])
 }
 "#;
 

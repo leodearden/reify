@@ -1,5 +1,6 @@
-//! End-to-end smoke test for `normal(Surface, Point3<Length>) -> Vector3<Dimensionless>`
-//! (task 3615, PRD `docs/prds/v0_3/kernel-geometry-queries.md` §9 KGQ-ζ).
+//! End-to-end smoke test for `normal(Surface, Point3<Length>) -> Direction`
+//! (task 3615, PRD `docs/prds/v0_3/kernel-geometry-queries.md` §9 KGQ-ζ; typed a
+//! `Direction` by direction-typing θ-b, task 9645).
 //!
 //! The fixture `examples/kernel_queries/normal_smoke.ri` contains:
 //!
@@ -14,8 +15,8 @@
 //! Two assertions:
 //!
 //! 1. **COMPILE-LEVEL** (always) — `normal_smoke.ri` parses + typechecks and
-//!    the `NormalSmoke.n` cell's compile-time type is `Type::vec3(Type::dimensionless_scalar())`
-//!    (dimensionless Vector3), proving the `units.rs` GEOMETRY_QUERY_NAMES
+//!    the `NormalSmoke.n` cell's compile-time type is `Type::Direction`,
+//!    proving the `units.rs` GEOMETRY_QUERY_NAMES
 //!    registration and `geometry_query_result_type` arm wire the cell type
 //!    through the compiler.  At engine runtime the `solid` arg is a
 //!    `TopAbs_SOLID` handle — `resolve_geometry_handle_arg` resolves it but
@@ -35,26 +36,26 @@
 //!    (step-1).
 //!
 //! The `Normal` helper dispatch arm (`TopologySelectorHelper::Normal`,
-//! `dispatch_normal_vector3`) and its four mock-kernel unit tests (step-5/6)
+//! `dispatch_normal_direction`) and its mock-kernel unit tests (step-5/6)
 //! together prove the `try_eval_topology_selector` path; this smoke test pins
 //! the compile-type contract and OCCT FFI reachability.
 //!
 //! Modelled on `kernel_queries_contains.rs` (same Surface + Point3 arg shape)
-//! and `kernel_queries_angle_smoke.rs` (CARGO_MANIFEST_DIR path + type
+//! and `kernel_queries_angle_smoke.rs` (run-time example path + type
 //! assertion pattern).
 
 use reify_core::Type;
 use reify_ir::{GeometryOp, GeometryQuery, Value};
-use reify_test_support::{errors_only, parse_and_compile_with_stdlib};
 
-const NORMAL_SMOKE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/kernel_queries/normal_smoke.ri"
-);
+use super::fixture_scaffolding::read_and_compile_fixture;
+
+fn normal_smoke_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("kernel_queries/normal_smoke.ri")
+}
 
 /// Pins the user-observable signal for KGQ-ζ:
 ///
-/// - `NormalSmoke.n` must have compile-time type `Type::vec3(Type::dimensionless_scalar())`,
+/// - `NormalSmoke.n` must have compile-time type `Type::Direction`,
 ///   verifying the `units.rs` registration wires the cell type correctly.
 /// - `GeometryQuery::FaceNormalAt` through the real OCCT kernel returns
 ///   `Ok(Value::String(_))`, confirming the `OcctKernel::query()` dispatch
@@ -62,22 +63,15 @@ const NORMAL_SMOKE_PATH: &str = concat!(
 ///
 /// Skips the OCCT-backed assertion cleanly when OCCT is not available.
 #[test]
-fn normal_smoke_compiles_as_vec3_real_and_face_normal_at_ffis() {
-    // ── assertion 1: fixture exists, compiles, NormalSmoke.n typed Vec3<Real> ──
+fn normal_smoke_compiles_as_direction_and_face_normal_at_ffis() {
+    // ── assertion 1: fixture exists, compiles, NormalSmoke.n typed Direction ──
 
-    // Read the fixture unconditionally so a missing file fails even on
-    // OCCT-less runners — fixture presence is a CI contract independent of OCCT.
-    let source = std::fs::read_to_string(NORMAL_SMOKE_PATH)
-        .expect("examples/kernel_queries/normal_smoke.ri should exist (task 3615 step-8)");
-
-    // Validate fixture compilation unconditionally — a grammar or type-system
-    // regression (e.g. `normal` signature change) should fail on every runner.
-    let compiled = parse_and_compile_with_stdlib(&source);
-    assert!(
-        errors_only(&compiled).is_empty(),
-        "examples/kernel_queries/normal_smoke.ri should compile with no \
-         error-severity diagnostics, got:\n{:#?}",
-        errors_only(&compiled)
+    // Read and compile the fixture unconditionally — a missing file or a grammar
+    // or type-system regression (e.g. `normal` signature change) should fail on
+    // every runner, independent of OCCT.
+    let compiled = read_and_compile_fixture(
+        &normal_smoke_path(),
+        "examples/kernel_queries/normal_smoke.ri (task 3615 step-8)",
     );
 
     // Locate the NormalSmoke topology template.
@@ -87,9 +81,8 @@ fn normal_smoke_compiles_as_vec3_real_and_face_normal_at_ffis() {
         .find(|t| t.name == "NormalSmoke")
         .expect("NormalSmoke structure should exist in normal_smoke.ri");
 
-    // The `n = normal(solid, pt)` cell must typecheck as Vector3<Dimensionless>.
-    // Set by `geometry_query_result_type("normal") → Type::vec3(Type::dimensionless_scalar())` in
-    // crates/reify-compiler/src/units.rs (KGQ-ζ, task 3615 step-4).
+    // The `n = normal(solid, pt)` cell must typecheck as a Direction, set by
+    // `geometry_query_result_type("normal")` in crates/reify-compiler/src/units.rs.
     let n_cell = tmpl
         .value_cells
         .iter()
@@ -98,9 +91,8 @@ fn normal_smoke_compiles_as_vec3_real_and_face_normal_at_ffis() {
 
     assert_eq!(
         n_cell.cell_type,
-        Type::vec3(Type::dimensionless_scalar()),
-        "NormalSmoke.n should have type Type::vec3(Type::dimensionless_scalar()) \
-         (dimensionless Vector3, KGQ-ζ registration), got: {:?}",
+        Type::Direction,
+        "NormalSmoke.n should have type Type::Direction, got: {:?}",
         n_cell.cell_type
     );
 
@@ -116,9 +108,9 @@ fn normal_smoke_compiles_as_vec3_real_and_face_normal_at_ffis() {
     // Build box(10mm × 10mm × 10mm) centred at origin.
     let box_handle = kernel
         .execute(&GeometryOp::Box {
-            width: Value::Real(0.01),
-            height: Value::Real(0.01),
-            depth: Value::Real(0.01),
+            size_x: Value::Real(0.01),
+            size_y: Value::Real(0.01),
+            size_z: Value::Real(0.01),
         })
         .expect("box(10mm, 10mm, 10mm) should build successfully");
 

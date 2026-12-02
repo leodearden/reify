@@ -62,6 +62,8 @@ mod engine_eval_commit_migration;
 mod joint_drive_cluster_formation;
 #[path = "harness_engine/reset_per_build_state_classification.rs"]
 mod reset_per_build_state_classification;
+#[path = "harness_engine/toleranced_equality_verdicts.rs"]
+mod toleranced_equality_verdicts;
 // Task #5196's capstone acceptance e2e lands here for the same reason #5056's
 // did: a NEW top-level `tests/*.rs` in a consolidatable crate would be an
 // anti-re-accretion violation (scripts/check-harness-baseline-registration.sh,
@@ -97,6 +99,9 @@ mod let_tracing_transitive_e2e;
 // same anti-re-accretion reason as #5196's and #5360's above.
 #[path = "harness_engine/instance_path_underdetermined_e2e.rs"]
 mod instance_path_underdetermined_e2e;
+// Task #6655's BT5 end to end: an interval-refutable model reports the proof.
+#[path = "harness_engine/interval_refutation_e2e.rs"]
+mod interval_refutation_e2e;
 // Task #5240's `eval_cached` guarded-groups fall-through tests land here for the
 // same anti-re-accretion reason as #5196's and #5360's above. They are
 // also a topical fit: they drive `Engine::eval_cached`, the engine-level
@@ -140,6 +145,21 @@ mod polymorphic_zero_trait_eval;
 // layout and stays a grandfathered top-level standalone.
 #[path = "harness_engine/instance_scope_param_default_order.rs"]
 mod instance_scope_param_default_order;
+// Readers shared by the two ctor-built-instance modules below, declared first
+// so each one's `use crate::ctor_instance_support::…` reads top-down.
+#[path = "harness_engine/ctor_instance_support.rs"]
+mod ctor_instance_support;
+// Task #10098's ctor-built-instance member-order pins land here beside #7418's.
+#[path = "harness_engine/ctor_instance_member_order.rs"]
+mod ctor_instance_member_order;
+// Task #10352's let-constructed-instance geometry-selector pins land beside #10098's.
+#[path = "harness_engine/ctor_instance_geometry_selector.rs"]
+mod ctor_instance_geometry_selector;
+// Task #10015's cold instance-scope guarded-template-let pins land here for the
+// same anti-re-accretion reason as #5196's and #5360's above, beside #7418's
+// `unfold.rs` instance-scope pins.
+#[path = "harness_engine/instance_scope_guarded_template_let.rs"]
+mod instance_scope_guarded_template_let;
 // Task #5417's DIC γ runtime-half e2e lands here for the same anti-re-accretion
 // reason as #5196's and #5360's above.
 #[path = "harness_engine/objective_consumption_e2e.rs"]
@@ -152,3 +172,55 @@ mod relate_static_verification_e2e;
 // as #5196's and #5360's above.
 #[path = "harness_engine/discrete_default_on_e2e.rs"]
 mod discrete_default_on_e2e;
+// Task #5418's DIC δ carrier e2e lands here for the same anti-re-accretion
+// reason as #5417's and #5415's above.
+#[path = "harness_engine/indeterminate_reason_carrier_e2e.rs"]
+mod indeterminate_reason_carrier_e2e;
+// Task #6689's posture-taking constructor pins land here for the same
+// anti-re-accretion reason as #5196's and #5360's above.
+#[path = "harness_engine/solver_posture_construction.rs"]
+mod solver_posture_construction;
+// Task #6667's viewport-attribution pins land here for the same anti-re-accretion
+// reason as #5196's and #5360's above.
+#[path = "harness_engine/viewport_unmeasured_attribution.rs"]
+mod viewport_unmeasured_attribution;
+// Task #6100's first-class frame-datum eval regressions land here for the same
+// anti-re-accretion reason as #5196's and #5360's above.
+#[path = "harness_engine/first_class_frame_datum_eval.rs"]
+mod first_class_frame_datum_eval;
+// Task #9572's stdlib-preset density pins land here for the same
+// anti-re-accretion reason as #5196's and #5360's above.
+#[path = "harness_engine/stdlib_material_preset_density_e2e.rs"]
+mod stdlib_material_preset_density_e2e;
+// Task #8393's stdlib-fn-in-user-fn-body e2e lands here for the same
+// anti-re-accretion reason as #5196's and #5360's above.
+#[path = "harness_engine/stdlib_fn_in_user_fn_body_e2e.rs"]
+mod stdlib_fn_in_user_fn_body_e2e;
+// Task #5516's DefEnv pins land here for the same anti-re-accretion reason as
+// #5196's and #5360's above. They drive the authoritative definition
+// environment (made authoritative by #5522) over programs built by
+// `reify_compiler::program::compile_program`.
+#[path = "harness_engine/def_env.rs"]
+mod def_env;
+// Task #5522's `Engine::load` pins land here for the same reason: they drive the
+// engine's definition environment over a loaded `CompiledProgram`.
+#[path = "harness_engine/engine_load.rs"]
+mod engine_load;
+// Task #8102's instance-scope symbolic geometry/selector mint pins land here for
+// the same anti-re-accretion reason as #5196's and #5360's above. They are also
+// a topical fit: they drive `Engine::eval` over `sub` instantiations to pin
+// what `unfold.rs` commits for geometry and selector cells.
+#[path = "harness_engine/instance_scope_symbolic_mint.rs"]
+mod instance_scope_symbolic_mint;
+// Task #5763's dimensioned-construction ε constraint-verdict pins land here for
+// the same anti-re-accretion reason as #5196's and #5360's above.
+#[path = "harness_engine/dimensioned_param_default_constraint_verdicts.rs"]
+mod dimensioned_param_default_constraint_verdicts;
+// Task #10033's checker-side `@optimized` dispatch pins land here for the same
+// anti-re-accretion reason as #5196's and #5360's above.
+#[path = "harness_engine/constraint_check_optimized_dispatch.rs"]
+mod constraint_check_optimized_dispatch;
+// Task #9869's relate-failure carrier pin lands here for the same
+// anti-re-accretion reason as #5196's and #5360's above.
+#[path = "harness_engine/relate_failure_carrier_e2e.rs"]
+mod relate_failure_carrier_e2e;

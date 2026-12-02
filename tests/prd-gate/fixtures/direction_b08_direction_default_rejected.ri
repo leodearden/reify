@@ -1,0 +1,11 @@
+// direction-typing §6 B8 (task 9651): a Vector3 default at a
+// `param d : Direction` is an ArgTypeMismatch with the dir hint.
+module direction_b08_direction_default_rejected
+
+structure def A {
+    param d : Direction = vec3(0, 0, 1)
+}
+
+structure def B08 {
+    let a = A()
+}

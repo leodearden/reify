@@ -8,7 +8,7 @@
 // exercised as inline-source diagnostic assertions in std_fields_surface_e2e.rs.
 //
 // This file is auto-covered by:
-//   - crates/reify-compiler/tests/examples_smoke.rs (compile-clean bulk walk)
+//   - crates/reify-compiler/tests/harness_compilation_surface/examples_smoke.rs (compile-clean bulk walk)
 //   - crates/reify-eval/tests/std_fields_surface_e2e.rs (eval gate + OCCT B5)
 //
 // ── Boundary signals per §11 PRD ─────────────────────────────────────────────
@@ -30,6 +30,9 @@
 //                       = clamp(6.0, [10.0, 200.0]) = 10.0 (6.0 < lo → clamps to lo)
 //
 // ── Top-level field defs (shared between StdFieldsSurface and RestrictSurface) ─
+
+import std.fields
+import std.si_units
 
 // f_double(x) = 2.0 * x   (B9: compose input / B1/B10: used directly via fn_field inline)
 field def f_double : Real -> Real { source = analytical { |x| 2.0 * x } }

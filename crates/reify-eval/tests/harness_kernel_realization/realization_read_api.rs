@@ -44,6 +44,7 @@ use reify_ir::{
     ElementOrderTag, InterpolationKind, OpaqueState, SampledField, SampledGridKind, Value,
     VolumeConnectivity, VolumeMesh,
 };
+use reify_test_support::stdlib_defaults::stdlib_default_instance;
 use reify_test_support::{make_simple_engine, parse_and_compile_with_stdlib};
 
 use std::sync::Arc;
@@ -177,36 +178,19 @@ fn probe_observes_volume_mesh_content_structurally() {
 
 // ── step-4 impl: real openvdb SDF helpers (cfg(has_openvdb)) ─────────────────
 
-/// Closed-box triangle mesh (8 vertices, 12 triangles, ±1 mm on each axis).
-///
-/// Mirrors `src/realization_content.rs::box_2mm` verbatim — the canonical
-/// fixture for openvdb SDF integration assertions.
-#[cfg(has_openvdb)]
-fn box_mesh() -> reify_ir::Mesh {
-    let v: Vec<f32> = vec![
-        -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0,
-        1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
-    ];
-    #[rustfmt::skip]
-    let i: Vec<u32> = vec![
-        0,2,1, 0,3,2,  4,5,6, 4,6,7,  0,1,5, 0,5,4,
-        2,3,7, 2,7,6,  0,4,7, 0,7,3,  1,2,6, 1,6,5,
-    ];
-    reify_ir::Mesh { vertices: v, indices: i, normals: None }
-}
-
-/// Build a REAL openvdb-derived [`SampledField`] for the `box_mesh()` body.
+/// Build a REAL openvdb-derived [`SampledField`] for a closed ±1 mm box.
 ///
 /// Mirrors the path in `src/realization_content.rs::project_voxel_with_openvdb_kernel_returns_sampled_field`:
-/// `OpenVdbKernel::new().ingest_mesh(&box_mesh())` → `densify_grid_to_sampled(handle.id)`.
+/// `OpenVdbKernel::new().ingest_mesh(&box_mesh(1.0, 1.0, 1.0))` → `densify_grid_to_sampled(handle.id)`.
 #[cfg(has_openvdb)]
 fn real_box_sdf() -> SampledField {
     use reify_ir::GeometryKernel;
     use reify_kernel_openvdb::kernel_real::OpenVdbKernel;
+    use reify_kernel_openvdb::test_fixtures::box_mesh;
 
     let mut kernel = OpenVdbKernel::new();
     let handle = kernel
-        .ingest_mesh(&box_mesh())
+        .ingest_mesh(&box_mesh(1.0, 1.0, 1.0))
         .expect("ingest_mesh must succeed for a valid closed box");
     kernel
         .densify_grid_to_sampled(handle.id)
@@ -552,25 +536,7 @@ fn assert_dual_source_diagnostic(diagnostics: &[reify_core::Diagnostic]) {
 /// assertion clearly distinguishes which geometry source was used.
 #[cfg(has_openvdb)]
 fn thin_panel_mesh() -> reify_ir::Mesh {
-    let v: Vec<f32> = vec![
-        // z = 0.0 face (bottom)
-        0.0, 0.0, 0.0,    4.0, 0.0, 0.0,    4.0, 4.0, 0.0,    0.0, 4.0, 0.0,
-        // z = 0.3125 face (top)
-        0.0, 0.0, 0.3125, 4.0, 0.0, 0.3125, 4.0, 4.0, 0.3125, 0.0, 4.0, 0.3125,
-    ];
-    #[rustfmt::skip]
-    let i: Vec<u32> = vec![
-        // bottom (z=0): CCW looking down (-z outward)
-        0,2,1, 0,3,2,
-        // top (z=0.3125): CCW looking up (+z outward)
-        4,5,6, 4,6,7,
-        // sides
-        0,1,5, 0,5,4,  // y=0
-        2,3,7, 2,7,6,  // y=4
-        0,4,7, 0,7,3,  // x=0
-        1,2,6, 1,6,5,  // x=4
-    ];
-    reify_ir::Mesh { vertices: v, indices: i, normals: None }
+    reify_kernel_openvdb::test_fixtures::axis_aligned_box([0.0; 3], [4.0, 4.0, 0.3125])
 }
 
 /// Build a REAL openvdb-derived [`SampledField`] for the `thin_panel_mesh()`.
@@ -635,7 +601,7 @@ fn shell_extract_prefers_real_body_sdf_tracks_real_extents() {
     );
 
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef],
+        &[stdlib_default_instance("ElasticOptions")],
         &[handle],
         &Value::Undef,
         None,
@@ -677,7 +643,7 @@ fn shell_extract_falls_back_to_slab_when_realization_absent() {
     let slab = Value::SampledField(slab_field());
 
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef, slab],
+        &[stdlib_default_instance("ElasticOptions"), slab],
         &[],
         &Value::Undef,
         None,
@@ -706,7 +672,7 @@ fn shell_extract_falls_back_to_slab_when_realization_absent() {
 #[test]
 fn shell_extract_both_absent_fails_with_dual_source_diagnostic() {
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef],
+        &[stdlib_default_instance("ElasticOptions")],
         &[],
         &Value::Undef,
         None,
@@ -986,7 +952,7 @@ fn ri_box_realizes_with_nonzero_hash_and_shell_extract_consumes_real_openvdb_sdf
             Some(RealizedContent::Sdf(Arc::new(real_sdf))),
         );
         let outcome = shell_extract_compute_fn(
-            &[Value::Undef],
+            &[stdlib_default_instance("ElasticOptions")],
             &[handle],
             &Value::Undef,
             None,
@@ -1012,7 +978,7 @@ fn ri_box_realizes_with_nonzero_hash_and_shell_extract_consumes_real_openvdb_sdf
     {
         let slab = Value::SampledField(slab_field());
         let outcome = shell_extract_compute_fn(
-            &[Value::Undef, slab],
+            &[stdlib_default_instance("ElasticOptions"), slab],
             &[],
             &Value::Undef,
             None,

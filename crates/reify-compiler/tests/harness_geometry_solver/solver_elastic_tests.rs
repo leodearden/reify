@@ -11,7 +11,7 @@
 //! at the structure-def level.
 //!
 //! All tests use the production-path `load_stdlib_module()` helper that
-//! exercises the same embedded + sequential-prelude compilation path as
+//! exercises the same embedded + strict (declared-imports) compilation path as
 //! production. This mirrors the helper trio in `materials_fea_tests.rs`.
 
 use reify_compiler::*;
@@ -57,7 +57,8 @@ fn param_cells(template: &TopologyTemplate) -> Vec<&ValueCellDecl> {
 
 /// Return the `std/solver/elastic` CompiledModule from the production stdlib
 /// loader. Exercises the exact same code path as production: embedded source,
-/// sequential compilation with growing prelude, OnceLock caching.
+/// each stdlib module compiled against its declared imports (strict build),
+/// OnceLock caching.
 ///
 /// Panics if the module is not found — which is the expected failure mode
 /// until step-2 lands the .ri file and loader registration.
@@ -1537,14 +1538,9 @@ fn elastic_result_aposteriori_field_defaults_match_spec() {
 /// defaults and no constraints — it is a data-only output container analogous
 /// to `ElasticResult` (no user-configurable knobs).
 ///
-/// For tet results the engine populates all three channels with the same field
-/// (no through-thickness variation); for shell results the MITC3+ kernel
-/// produces distinct top/mid/bottom integration-point stress distributions.
-///
-/// Rust-side sibling: `crates/reify-solver-elastic/src/shell_result.rs::ShellStress`.
-/// Both definitions must stay shape-aligned (top/mid/bottom only); a parity
-/// cross-check will be added in engine-integration tasks T18-T20 when both
-/// sides are actually consumed together.
+/// Tet results leave `ElasticResult.shell_channels` Undef; shell results carry
+/// distinct MITC3+ top/mid/bottom layers (see the `ShellStress` block in
+/// stdlib solver_elastic.ri).
 #[test]
 fn shell_stress_struct_has_top_mid_bottom_field_params() {
     let template = find_structure("ShellStress");

@@ -1,0 +1,11 @@
+// direction-typing §6 B7 (task 9651): a projected and a written Direction
+// both fill a user `fn f(d: Direction)` slot.
+module direction_b07_fn_slot_accepts_directions
+
+fn f(d: Direction) -> Direction { d }
+
+structure def B07 {
+    let a = axis_y(point3(0mm, 0mm, 0mm))
+    let from_projection = f(a.dir)
+    let from_dir = f(dir(0, 1, 0))
+}

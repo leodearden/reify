@@ -83,6 +83,9 @@ std
     query        // interferes(), interferes_with(), min_clearance()
   result
     mod.ri         // Result<T,E>, unwrap_or, is_ok, is_err, or_else, map_err, ok_or
+  fea              // StressInvariants — result of stress_invariants()
+  solver
+    elastic        // ElementOrder, ElasticOptions, ElasticResult, solve_elastic_static (§16)
 ```
 
 ---
@@ -165,7 +168,15 @@ fn diag<N: Nat, Q: Dimension>(list: List<Scalar<Q>>) -> Tensor<2,N,N,Q>
                                                   // N×N diagonal matrix; N inferred from list length
 fn identity(n: Int) -> Tensor<2,N,N,Dimensionless>  // N = n (runtime value)
                                                   // N×N identity matrix
+
+// Direction overloads (§3.1)
+fn dot(a: Direction, b: Direction) -> Real        // the cosine of the angle between them
+fn cross(a: Direction, b: Direction) -> Vector3<Dimensionless>
+                                                  // not normalised; dir(cross(a, b)) for a unit normal
+fn normalize(d: Direction) -> Direction           // identity: a Direction is already unit
 ```
+
+Among the linalg functions, a `Direction` (§3.1) is accepted only by these three overloads and `vector(d)`. `magnitude(d)`, `d + x`, `d - x`, `d * d`, and `dot` / `cross` with one Direction and one vector operand are compile errors whose message ends `write vector(d)`: convert explicitly, then do vector algebra on the result.
 
 `determinant` and `inverse` evaluate for any N via dense linear algebra (nalgebra, task β); they are not limited to 2×2 or 3×3. `eigenvalues` returns the real spectrum `List<Scalar<Q>>` for symmetric or near-real matrices; if any eigenvalue has a non-negligible imaginary part the function returns `Undef` (not a silent projection). Use `complex_eigenvalues` (v0.6) for the full complex spectrum.
 
@@ -216,7 +227,7 @@ The spec names for `abs` and `arg` are *modulus* and *argument* respectively.
 
 ### 2.2 `std.units.si`
 
-Complete SI base units (`m`, `kg`, `s`, `A`, `K`, `rad`, `mol`, `cd`) with all SI prefixes (quecto through quetta). Derived units include: `N`, `J`, `W`, `Pa`, `V`, `ohm`, `S`, `F`, `H`, `Wb`, `T`, `Hz`, `rpm`, `rad_per_s`, `Pa_s`, `lm`, `lx`, `Bq`, `Gy`, `Sv`, `eV`, `bar`, `mbar`, with all common prefixes. The bare, un-prefixed `A`, `mol`, and `cd` resolve as unit literals (e.g. `1A`, `1mol`, `1cd`); previously only their prefixed forms (`mA`/`kA`, `mmol`, `mcd`) were available.
+Complete SI base units (`m`, `kg`, `s`, `A`, `K`, `rad`, `mol`, `cd`) with all SI prefixes (quecto through quetta). Derived units include: `N`, `J`, `W`, `Pa`, `V`, `ohm`, `S`, `F`, `H`, `Wb`, `T`, `Hz`, `rpm`, `rad_per_s`, `Pa_s`, `lm`, `lx`, `Bq`, `Gy`, `Sv`, `eV`, `bar`, `mbar`, with all common prefixes. The bare, un-prefixed `A`, `mol`, and `cd` resolve as unit literals (e.g. `1A`, `1mol`, `1cd`); previously only their prefixed forms (`mA`/`kA`, `mmol`, `mcd`) were available. They are declared in `std.units`, so they also compose in compound units (`1A^2`, `2mol/m^3`, `5cd/m^2`).
 
 Temperature offset: `degC : Temperature offset 273.15K`
 
@@ -251,6 +262,15 @@ fn ELEMENTARY_CHARGE()         -> Charge             -- 1.602176634e-19 C       
 
 Reify has no top-level `const`; dimensionful values carry their dimension via the zero-arg function's return type, while dimensionless math constants (`pi`, `tau`, `e`) are bare compiler builtins.
 
+**Pressure-power aliases.** `units.ri` declares two more `pub type` aliases in its physical-constants alias block, alongside the constants' return-type aliases. They name powers of pressure that have no standard named quantity, so the names are positional: the digit is the exponent. Both are usable from user code.
+
+```
+pub type Pressure2 = Pressure * Pressure     // Pa²  — StressInvariants.i2 (§15)
+pub type Pressure3 = Pressure2 * Pressure    // Pa³  — StressInvariants.i3 (§15)
+```
+
+`Pressure3` chains through `Pressure2` because a type-alias right-hand side admits neither `^` nor parentheses (the same grammar limit that makes `StefanBoltzmannDim` spell T⁴ as four repeated factors).
+
 ---
 
 ## 3. `std.geometry`
@@ -263,11 +283,11 @@ fn point3<Q: Dimension>(x: Scalar<Q>, y: Scalar<Q>, z: Scalar<Q>) -> Point3<Q>
 fn vec2<Q: Dimension>(x: Scalar<Q>, y: Scalar<Q>) -> Vector2<Q>
 fn vec3<Q: Dimension>(x: Scalar<Q>, y: Scalar<Q>, z: Scalar<Q>) -> Vector3<Q>
 
-fn orient_axis_angle(axis: Vector3<Dimensionless>, angle: Angle) -> Orientation<3>
+fn orient_axis_angle(axis: Direction, angle: Angle) -> Orientation<3>
 fn orient_quaternion(w: Real, x: Real, y: Real, z: Real) -> Orientation<3>
 fn orient_euler(convention: EulerConvention, a: Angle, b: Angle, c: Angle) -> Orientation<3>
-fn orient_basis(x_axis: Vector3<Dimensionless>, y_axis: Vector3<Dimensionless>, z_axis: Vector3<Dimensionless>) -> Orientation<3>
-fn orient_look_at(forward: Vector3<Dimensionless>, up: Vector3<Dimensionless>) -> Orientation<3>
+fn orient_basis(x_axis: Direction, y_axis: Direction, z_axis: Direction) -> Orientation<3>
+fn orient_look_at(forward: Direction, up: Direction) -> Orientation<3>
 let orient_identity : Orientation<3>
 
 fn frame3(origin: Point3<Length>, basis: Orientation<3>) -> Frame<3>
@@ -290,6 +310,26 @@ enum EulerConvention { XYZ, XZY, YXZ, YZX, ZXY, ZYX,   // Tait-Bryan
 
 **Argument-order asymmetry, deliberate:** `orient_euler` takes its convention FIRST, `orient_to_euler` takes it LAST. `orient_euler` is a *constructor* whose convention is a mode selector for the three angles that follow, matching `R_xyz(a, b, c)` notation. `orient_to_euler` is a *decomposer*, so it is subject-first like its siblings `orient_log(q)` / `orient_to_axis_angle(q)` / `orient_inverse(q)`. Please do not "fix" the asymmetry by aligning them.
 
+#### Directions and construction datums
+
+```
+fn dir(x: Real, y: Real, z: Real) -> Direction    // each component an Int, a Real or a dimensionless Scalar
+fn dir(v: Vector3<Dimensionless>) -> Direction    // a Direction argument is returned unchanged
+fn vector(d: Direction) -> Vector3<Dimensionless> // the one conversion back
+
+fn frame_at(origin: Point3<Length>, x: Direction, z: Direction) -> Frame
+fn axis_through(a: Point3<Length>, b: Point3<Length>) -> Axis
+                                                  // origin a, along b - a
+fn plane_through(a: Point3<Length>, b: Point3<Length>, c: Point3<Length>) -> Plane
+                                                  // origin a, normal along (b - a) × (c - a)
+fn midplane(a: Plane, b: Plane) -> Plane          // origin halfway between the origins,
+                                                  // normal along a.normal + b.normal
+```
+
+A `Direction` is a unit, dimensionless, signed 3-vector: a joint axis, a face normal, the way a load points. `dir` normalises its input, so `dir(0, 0, 2)` is `dir(0, 0, 1)`. A zero or non-finite input is an `E_DegenerateDirection` error, and a dimensioned component (`dir(1mm, 0, 0)`) is a `DimensionedArgRejected` error; either leaves the cell `undef` and `reify eval` exits non-zero. The datum projections `axis.dir`, `plane.normal` and `frame.x` / `.y` / `.z` are Directions too. Nothing converts between `Direction` and `Vector3<Dimensionless>` in either direction on its own: a `vec3(..)` at a Direction slot is a check error hinting `write dir(x, y, z)`, and `vector(d)` is the explicit way back. `-d` is a Direction, `5mm * d` a `Vector3<Length>`, and `d.x` a `Real`; §1.3 lists the rest of the algebra.
+
+`frame_at` is Gram-Schmidt: it keeps `z`, takes `y` along `z × x` and re-derives `x` as `y × z`, so `x` need not be exactly perpendicular to `z`. A parallel `x` and `z` leave the frame `undef` with an `OpContractViolation` note, and so do coincident points for `axis_through`, collinear points for `plane_through` and opposed normals for `midplane`. The four constructors take their points as `Point3<Length>`; a bare point is a `DimensionedArgRejected` error. The contract these follow is `docs/prds/v0_6/direction-typing.md` §5.
+
 #### SO(3) and SE(3) operations (v0.2)
 
 Added to support the closed-chain kinematic loop-closure solver — see
@@ -310,7 +350,7 @@ fn orient_inverse(q: Orientation<3>) -> Orientation<3>
 fn orient_log(q: Orientation<3>) -> Vector3<Angle>                   // axis * angle (rotation vector)
 fn orient_exp(rot_vec: Vector3<Angle>) -> Orientation<3>             // inverse of orient_log
 fn orient_slerp(a: Orientation<3>, b: Orientation<3>, t: Real) -> Orientation<3>
-fn orient_to_axis_angle(q: Orientation<3>) -> Map { axis: Vector3<Dimensionless>, angle: Angle }
+fn orient_to_axis_angle(q: Orientation<3>) -> Map { axis: Direction, angle: Angle }
 fn orient_to_euler(q: Orientation<3>, convention: EulerConvention) -> List<Angle>  // 3 elements
 
 // SE(3) — rigid-body transforms on Transform<3>
@@ -459,13 +499,15 @@ unaffected: `transform3_identity` builds `Length` zeros.
 **Scope: this seam only.** The gate above is *not* evidence that the transform
 family is uniformly `Length`-only. `transform3`'s signature above declares
 `translation: Vector3<Length>`, but the evaluator applies no dimension check to
-it — only a 3-component `Vector` shape check — and `transform_compose` /
-`transform_inverse` propagate whatever dimension they are handed. So
-`transform3(orient_identity(), vec3(1.0, 2.0, 3.0))` still constructs, composes,
-and inverts without complaint; the rejection surfaces only downstream at
-`transform_log`. That asymmetry is deliberate and owned elsewhere — task #6089
-rules `Transform` translation `Length` and stamps the constructor arms, and
-#5747 (R12/R8) narrows the affine and pose-decode readers.
+it — only a 3-component `Vector` shape check — and `transform_compose`
+propagates whatever dimension it is handed. So
+`transform3(orient_identity(), vec3(1.0, 2.0, 3.0))` still constructs and
+composes without complaint; the rejection surfaces only downstream, at
+`transform_log` or at the two consumers RULING #6089 gates: `transform_inverse`
+and `affine_from_transform` reject a non-`Length` translation with a
+`DimensionedArgRejected` Error naming `t.translation`. The constructor and
+compose narrowing is owned by #7625, and #5747 (R12/R8) narrows the affine and
+pose-decode readers.
 
 By CONTRAST, `joint_jacobian` (§13.1) shares the `Map { angular, linear }` shape
 but its columns are ∂pose/∂q, **not** twists — a revolute column's linear part is
@@ -480,9 +522,9 @@ joint's local frame. Giving those columns their own structure, and correcting
 
 **Note on the signatures below:** these describe the target `std.geometry` stdlib
 API — the structured/typed argument forms designers should expect. The
-compiler's current lowering for a few of these constructors (`polygon`,
-`line_segment`, `arc`, `interp`, `bezier`, `nurbs`) accepts only flat positional
-coordinate arguments rather than the structured types shown; each is annotated
+compiler's current lowering for a few of these constructors (`polygon`, `line_segment`,
+`interp`, `bezier`, `nurbs`) accepts only flat
+positional coordinate arguments rather than the structured types shown; each is annotated
 below with a `// current compiler form:` comment giving the form that compiles
 today.
 
@@ -490,7 +532,8 @@ The flat form is only a SHAPE divergence, not a units one: every argument the
 structured signature types as a `Length` must still be written dimensioned in
 the flat form (`0mm`, not `0`), and a bare number is rejected rather than read
 as SI metres. Arguments the structured signature types as `Real` or `Int` —
-weights, knots, degrees, counts, and direction components — stay dimensionless.
+weights, knots, degrees and counts — stay dimensionless. A direction is never a
+group of flat components: it is one `Direction` argument, written `dir(x, y, z)`.
 
 **3D solids:**
 
@@ -505,12 +548,21 @@ fn torus(major_radius: Length, minor_radius: Length) -> Solid
 fn wedge(width: Length, depth: Length, height: Length, top_width: Length) -> Solid
 fn rounded_box(width: Length, depth: Length, height: Length, corner_r: Length) -> Solid
 
-// Planned — not yet implemented; see tracking task 3465 / PRD docs/prds/geometry-primitive-constructors.md
-// fn half_space(plane: Plane) -> Solid     // Unbounded -- Solid no longer implies Bounded
+fn half_space(origin: Point3<Length>, normal: Direction) -> Solid     // Unbounded — Bounded = false
+// `origin` is a point ON the boundary plane and `normal` the OUTWARD normal
+// toward the retained material. Being unbounded, it must be intersected with a
+// finite solid before export or a mass-property query, e.g.
+// intersection(half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)), box(40mm, 40mm, 40mm))
+// Worked example: examples/half_space.ri.
 
-// Planned — not yet implemented (Bounded=false producer, tracked by task 3466);
-// see PRD docs/prds/geometry-primitive-constructors.md §"Out of scope"
-// fn extrude_infinite(profile: Surface, direction: Vector3<Length>) -> Solid
+fn extrude_infinite(profile: Surface, direction: Direction) -> Solid             // Unbounded — Bounded = false
+fn extrude_infinite_symmetric(profile: Surface, direction: Direction) -> Solid   // Unbounded — Bounded = false
+// `extrude_infinite` sweeps the profile to infinity along `direction` only;
+// `extrude_infinite_symmetric` sweeps it both ways. Being unbounded, either
+// must be intersected with a finite solid before export or a mass-property
+// query, e.g.
+// intersection(extrude_infinite(circle(5mm), dir(0, 0, 1)), box(20mm, 20mm, 10mm))
+// Worked example: examples/extrude_infinite.ri.
 ```
 
 **Anchoring & orientation.** Three distinct anchor conventions coexist across the solids above —
@@ -522,16 +574,18 @@ convention changes:
 
 | Primitive | Anchor | Notes |
 |---|---|---|
-| `box` | centred at origin, all 3 axes | corner at `(-w/2, -h/2, -d/2)` internally |
+| `box` | centred at origin, all 3 axes | corner at `(-width/2, -depth/2, -height/2)` — width/depth/height are the X/Y/Z extents, which diagnostics and completion name `size_x`/`size_y`/`size_z` |
 | `box_centered` | centred at origin, all 3 axes | op-identical alias of `box`, for symmetry with `cylinder_centered` |
 | `sphere` | centred at origin | |
 | `torus` | centred at origin; axis is +Z | |
 | `cylinder` | base at z=0, axis +Z, x/y centred | top face at `z = height`; NOT centred on z |
-| `cylinder_centered` | z-centred at origin, axis +Z, x/y centred | `cylinder` + `translate(z=-height/2)`, composed for you |
+| `cylinder_centered` | z-centred at origin, axis +Z, x/y centred | `translate(cylinder(radius, height), 0mm, 0mm, -height/2)`, composed for you |
 | `cone` | base at z=0, axis +Z, x/y centred | bottom radius at z=0, top radius at z=height |
+| `tube` | base at z=0, axis +Z, x/y centred | outer `cylinder` minus inner `cylinder` (§3.3), so it inherits `cylinder`'s anchor |
 | `wedge` | min-corner at origin, +X/+Y/+Z octant | the one primitive anchored at a corner |
 | `rounded_box` | centred at origin, all 3 axes | same anchor as `box`; the 4 vertical (plan-view) edges are rounded to `corner_r` |
 | `rounded_rect` (2D) | planar XY at z=0, centred at origin | same anchor as `rectangle`; all 4 corners rounded to `corner_r` |
+| `polygon` (2D) | planar XY at z=0; positioned by its explicit vertices | not auto-centred, unlike the other 2D shapes |
 
 `cylinder`/`cone` sit base-first on the origin along +Z; `box`/`sphere`/`torus` are centred;
 `wedge` sits corner-first in the +octant. Prefer `cylinder_centered`/`box_centered` over a manual
@@ -571,9 +625,7 @@ the caller's explicit vertex coordinates, not auto-centred.
 fn line_segment<N: Nat>(start: Point<N,Length>, end: Point<N,Length>) -> Curve
 // current compiler form: line_segment(x1, y1, z1, x2, y2, z2) — 6 flat
 // scalars; see geometry_curve.rs:22
-fn arc(center: Point3<Length>, radius: Length, start_angle: Angle, end_angle: Angle) -> Curve
-// current compiler form: arc(cx, cy, cz, radius, start_angle, end_angle, ax,
-// ay, az) — 9 flat args (adds an explicit axis ax/ay/az); see geometry_curve.rs:47
+fn arc(center: Point3<Length>, radius: Length, start_angle: Angle, end_angle: Angle, normal: Direction) -> Curve
 fn helix(radius: Length, pitch: Length, height: Length) -> Curve
 fn interp<N: Nat>(points: List<Point<N,Length>>) -> Curve
 // current compiler form: same list -> flat-args divergence as `polygon` /
@@ -588,10 +640,48 @@ fn nurbs<N: Nat>(control_points: List<Point<N,Length>>, weights: List<Real>, kno
 // weights and knots are the `Int`/`Real` above and stay dimensionless. Knot
 // count is n_points + degree + 1. e.g.
 // nurbs(1, 2, 0mm, 0mm, 0mm, 10mm, 0mm, 0mm, 1, 1, 0, 0, 1, 1)
-
-// Planned — not yet implemented; standalone feature; see PRD docs/prds/geometry-primitive-constructors.md
-// fn nurbs_surface(/* NURBS surface parameters */) -> Surface
 ```
+
+**Free-form & implicit surfaces:**
+
+```
+fn nurbs_surface(control_points: List<List<Point3<Length>>>, weights: List<List<Real>>,
+                 u_knots: List<Real>, v_knots: List<Real>, u_degree: Int, v_degree: Int) -> Surface
+// The six arguments differ in SHAPE: control_points is a NESTED (u-major × v)
+// grid of point3(...) and weights a matching nested grid of reals, but
+// u_knots/v_knots are FLAT clamped knot vectors and the degrees are plain
+// integers. A bilinear patch (degree 1 × 1):
+// nurbs_surface([[point3(0mm,0mm,0mm),point3(0mm,10mm,0mm)],[point3(10mm,0mm,0mm),point3(10mm,10mm,5mm)]],
+//               [[1.0,1.0],[1.0,1.0]], [0,0,1,1], [0,0,1,1], 1, 1)
+fn isosurface(grid: Geometry) -> Solid
+fn isosurface(grid: Geometry, iso: Length) -> Solid
+fn isosurface(grid: Geometry, iso: Length, adaptive: Bool) -> Solid
+// Marching cubes over a Voxel-repr grid; a BRep or Mesh operand is voxelized
+// first. Omitted, iso resolves to 0.0 and adaptive to false at evaluation. The
+// iso:/adaptive: labels are the recommended spelling but bind POSITIONALLY
+// (2nd argument → iso, 3rd → adaptive), so adaptive cannot be passed without iso.
+```
+
+A NURBS patch is neither Closed nor Planar, so it is not a valid profile for
+`extrude`/`revolve`/`sweep`/`loft`. `isosurface`'s result is a `Solid` (Bounded,
+Watertight, Connected), not a bare mesh handle.
+
+**GD&T tolerance zones:**
+
+```
+fn zone_slab(face: Surface, width: Length) -> Solid
+fn zone_cylinder(axis: Curve, width: Length) -> Solid
+fn zone_annulus(axis: Curve, nominal_radius: Length, width: Length, length: Length) -> Solid
+fn zone_profile(solid: Solid, width: Length) -> Solid
+```
+
+Each builds a tolerance zone as a real `Solid` centred on its input (`±width/2`).
+`zone_slab` takes a face or 2D profile, not a solid; `zone_profile` is its
+solid-input sibling. `zone_cylinder`'s `width` is the zone DIAMETER, and its
+extent is the axis wire's own length. `zone_annulus`' `length` is accepted and
+validated but unused: the axis wire sets its extent too. Worked example of all
+four: `examples/tolerancing/gdt_zones.ri`. The GD&T tolerance traits are
+§7.2's.
 
 ### 3.3 `std.geometry.compound`
 
@@ -631,7 +721,7 @@ fn offset_solid(solid: Solid, distance: Length) -> Solid
 fn offset_surface(surface: Surface, distance: Length) -> Surface
 fn offset_curve(curve: Curve, distance: Length) -> Curve             // 2D unambiguous
 fn offset_curve(curve: Curve, distance: Length, reference: Surface) -> Curve  // 3D with reference
-fn offset_curve(curve: Curve, distance: Length, direction: Vector3<Dimensionless>) -> Curve  // 3D with direction
+fn offset_curve(curve: Curve, distance: Length, direction: Direction) -> Curve  // 3D with direction
 fn draft(solid: Solid, faces: List<Surface>, angle: Angle, neutral_plane: Plane) -> Solid
 fn split(solid: Solid, tool: Plane) -> List<Solid>                   // + multiple overloads
 fn thicken(surface: Surface, thickness: Length) -> Solid
@@ -645,20 +735,40 @@ fn extrude(profile: Surface, distance: Length) -> Solid
 fn extrude_to(profile: Surface, target: Surface) -> Solid
 fn extrude_symmetric(profile: Surface, distance: Length) -> Solid
 fn revolve(profile: Surface, axis: Axis, angle: Angle) -> Solid
-fn revolve_full(profile: Surface, axis: Axis) -> Solid
+fn revolve(profile: Surface, origin: Point3<Length>, direction: Direction, angle: Angle) -> Solid
+fn revolve_full(profile: Surface, origin: Point3<Length>, direction: Direction) -> Solid   // a full 360deg turn
 fn sweep(profile: Surface, path: Curve) -> Solid
 fn sweep_guided(profile: Surface, path: Curve, guide: Curve) -> Solid
 fn loft(profiles: List<Surface>) -> Solid
 fn loft_guided(profiles: List<Surface>, guides: List<Curve>) -> Solid
 ```
 
+The unbounded (Bounded = false) variant `extrude_infinite` is documented in §3.2, beside `half_space`, the other unbounded producer.
+
+`sweep` transports the profile **exactly as posed**. It never re-orients the
+profile onto the path's start frame, so the body encloses
+`(profile area) x (spine displacement . profile normal)` — pose the profile
+yourself, and a profile lying in the spine's own plane sweeps edge-on and
+encloses nothing. `pipe` (§3.3) is the contrasting member: it *does* build its
+circle on the path's start frame, which is why it needs no posing.
+
+A profile posed so the path's start tangent sits less than **4 degrees** out of
+the profile's plane is rejected with a typed error rather than silently
+realizing a degenerate body. The error reports the path's measured start
+tangent, and the rotation that aligns the profile with it follows from that
+tangent; for a **+Y** one it is:
+
+```
+sweep(rotate(circle(3mm), dir(1, 0, 0), -90deg), path)
+```
+
 ### 3.7 `std.geometry.transform`
 
 ```
-fn translate<G: Transformable>(geometry: G, displacement: Vector3<Length>) -> G
-fn rotate<G: Transformable>(geometry: G, axis: Vector3<Dimensionless>, angle: Angle) -> G
+fn translate<G: Transformable>(geometry: G, displacement: Vector3<Length>) -> G  // not implemented — see note below
+fn rotate<G: Transformable>(geometry: G, axis: Direction, angle: Angle) -> G
 fn rotate<G: Transformable>(geometry: G, orientation: Orientation<3>) -> G
-fn rotate_around<G: Transformable>(geometry: G, point: Point3<Length>, axis: Vector3<Dimensionless>, angle: Angle) -> G
+fn rotate_around<G: Transformable>(geometry: G, pivot: Point3<Length>, axis: Direction, angle: Angle) -> G
 fn scale<G: Transformable>(geometry: G, factor: Real) -> G              // Uniform
 fn scale<G: Transformable>(geometry: G, factors: Vector3<Real>) -> G    // Per-axis (non-rigid)
 fn apply_transform<G: Transformable>(geometry: G, transform: Transform<3>) -> G
@@ -668,15 +778,18 @@ Note: `scale` is non-rigid -- does not compose with `Transform<3>`.
 
 **Implementation status (2026-07, `docs/prds/geometry-transforms-frames-projection.md`):** `apply_transform`, `rotate(geometry, orientation: Orientation<3>)`, and `scale(geometry, factors: Vector3<Real>)` are implemented by this PRD.
 
+**Not implemented — the vector-argument `translate` (2026-12):** `translate(geometry, displacement)` takes its displacement as one `Vector3<Length>` value, and a call written in that form is rejected by the compiler's arity check. The shipped form takes scalar components: `translate(geometry, dx, dy, dz)`. `rotate` and `rotate_around` ship as listed: the axis is a `Direction`, written `dir(x, y, z)`, and `rotate_around`'s pivot a `Point3<Length>`. The accepted arities are owned by `compile_transform_op` in `crates/reify-compiler/src/geometry_transform.rs`; the agent-facing `stdlib` language-reference chunk (`crates/reify-mcp/src/tools/chunks/stdlib.md`) documents the shipped forms.
+
 **LSP completion scope:** `apply_transform` is exposed as a named completion in the editor's completion catalog (`crates/reify-lsp/src/completion.rs`); `rotate` and `scale` are not. This mirrors the catalog's pre-existing convention of listing geometry constructors and generic single-purpose helpers by name while omitting multi-argument geometry-operation verbs (`translate`, `union`, `extrude`, etc.) — a completion-catalog scoping choice, not an implementation gap.
 
 ### 3.8 `std.geometry.pattern`
 
 ```
 fn mirror<G: Transformable>(geometry: G, plane: Plane) -> G
-fn linear_pattern<G: Transformable>(geometry: G, direction: Vector3<Length>, count: Int, spacing: Length) -> List<G>
+fn mirror<G: Transformable>(geometry: G, origin: Point3<Length>, normal: Direction) -> G
+fn linear_pattern<G: Transformable>(geometry: G, direction: Direction, count: Int, spacing: Length) -> List<G>
 fn circular_pattern<G: Transformable>(geometry: G, axis: Axis, count: Int, angle: Angle) -> List<G>
-fn linear_pattern_2d<G: Transformable>(geometry: G, dir1: Vector3<Length>, count1: Int, spacing1: Length, dir2: Vector3<Length>, count2: Int, spacing2: Length) -> List<G>
+fn linear_pattern_2d<G: Transformable>(geometry: G, direction1: Direction, count1: Int, spacing1: Length, direction2: Direction, count2: Int, spacing2: Length) -> List<G>
 fn arbitrary_pattern<G: Transformable>(geometry: G, transforms: List<Transform<3>>) -> List<G>
 ```
 
@@ -704,7 +817,7 @@ fn geo_equiv(a: Geometry, b: Geometry, tolerance: Length) -> Bool
 **Angular:**
 
 ```
-fn angle(a: Vector3<Dimensionless>, b: Vector3<Dimensionless>) -> Angle
+fn angle(a: Direction, b: Direction) -> Angle
 fn angle_between_surfaces(a: Surface, b: Surface) -> Angle
 ```
 
@@ -730,7 +843,7 @@ fn bounding_box<G: Geometry>(geometry: G) -> BoundingBox
 **Surface/curve analysis:**
 
 ```
-fn normal(surface: Surface, at: Point3<Length>) -> Vector3<Dimensionless>
+fn normal(surface: Surface, at: Point3<Length>) -> Direction
 fn curvature(curve: Curve, at: Point3<Length>) -> Scalar<Length^(-1)>
 fn curvature(surface: Surface, at: Point3<Length>) -> Matrix<2, 2, Length^(-1)>
 ```
@@ -744,8 +857,10 @@ fn adjacent_faces(solid: Solid, face: Surface) -> List<Surface>
 fn shared_edges(face1: Surface, face2: Surface) -> List<Curve>
 fn edges_by_length(solid: Solid, range: Range<Length>) -> List<Curve>
 fn faces_by_area(solid: Solid, range: Range<Area>) -> List<Surface>
-fn faces_by_normal(solid: Solid, direction: Vector3<Dimensionless>, tolerance: Angle) -> List<Surface>
-fn edges_parallel_to(solid: Solid, direction: Vector3<Dimensionless>, tolerance: Angle) -> List<Curve>
+fn faces_by_normal(solid: Solid, dir: Direction, tol: Angle) -> List<Surface>
+fn edges_parallel_to(solid: Solid, axis: Direction, tol: Angle) -> List<Curve>
+fn faces_perpendicular_to(solid: Solid, axis: Direction, tol: Angle) -> List<Surface>
+fn edges_perpendicular_to(solid: Solid, axis: Direction, tol: Angle) -> List<Curve>
 fn edges_at_height(solid: Solid, height: Length, tolerance: Length) -> List<Curve>
 ```
 
@@ -834,12 +949,12 @@ trait Watertight : Closed + Manifold              // Printable/meshable
 
 structure def Plane {
     param origin : Point3<Length>
-    param normal : Vector3<Dimensionless>
+    param normal : Direction
 }
 
 structure def Axis {
     param origin : Point3<Length>
-    param direction : Vector3<Dimensionless>
+    param dir : Direction
 }
 
 structure def BoundingBox {
@@ -897,7 +1012,7 @@ Note the asymmetry: declaring `: Closed + Manifold` separately does **not** shor
 trait Physical {
     param geometry : Solid
     param material : Material
-    let mass = volume(geometry) * material.density
+    pub let mass = volume(geometry) * material.density
     let centroid = centroid(geometry)
     constraint material.density > 0
 }
@@ -964,15 +1079,8 @@ trait Port {
 
 enum Directionality { In, Out, Bidi }
 
-structure def Frame3 {
-    param origin : Vector3<Length>
-    param x_axis : Vector3<Length>
-    param y_axis : Vector3<Length>
-    param z_axis : Vector3<Length>
-}
-
 trait LocatedPort : Port {
-    param frame : Frame3
+    param frame : Frame
 }
 
 trait RegionPort : LocatedPort {
@@ -1009,7 +1117,7 @@ structure def ThreadSpec {
 
     let minor_diameter = nominal_diameter - pitch * 1.0825
     let pitch_diameter = nominal_diameter - pitch * 0.6495
-    let tap_drill = nominal_diameter - pitch
+    pub let tap_drill = nominal_diameter - pitch
     let clearance_hole = nominal_diameter + pitch * 0.5
 }
 
@@ -1021,13 +1129,13 @@ trait MotivePort : MechanicalPort
 trait RotaryPort : MotivePort {
     param max_speed : AngularVelocity
     param max_torque : Torque
-    param axis : Vector3<Length>
+    param axis : Direction
 }
 trait LinearPort : MotivePort {
     param max_speed : Velocity
     param max_force : Force
     param stroke : Length
-    param axis : Vector3<Length>
+    param axis : Direction
 }
 trait GuidePort : MechanicalPort {
     param degrees_of_freedom : Int
@@ -1392,8 +1500,8 @@ structure def Fit {
     param hole_tolerance : DimensionalTolerance
     param shaft_tolerance : DimensionalTolerance
     param fit_type : FitCategory
-    let max_clearance = hole_tolerance.upper_limit - shaft_tolerance.lower_limit
-    let min_clearance = hole_tolerance.lower_limit - shaft_tolerance.upper_limit
+    pub let max_clearance = hole_tolerance.upper_limit - shaft_tolerance.lower_limit
+    pub let min_clearance = hole_tolerance.lower_limit - shaft_tolerance.upper_limit
 }
 enum FitCategory { Clearance, Transition, Interference }
 
@@ -1401,7 +1509,7 @@ structure def ISOToleranceGrade {
     param grade : Int
     param nominal_min : Length
     param nominal_max : Length
-    let tolerance_value = iso_it_tolerance(nominal_min, nominal_max, grade)  // ISO 286-1 IT5–IT18, nominal ≤500mm
+    pub let tolerance_value = iso_it_tolerance(nominal_min, nominal_max, grade)  // ISO 286-1 IT5–IT18, nominal ≤500mm
 }
 ```
 
@@ -1412,7 +1520,7 @@ trait GeometricTolerance {
     param tolerance_value : Length
     param feature : Geometry
     param material_condition : MaterialCondition = MaterialCondition.RFS
-    let nominal_zone = ...  // scalar effective zone SIZE (Length) = effective_tolerance_zone(tolerance_value, material_condition, departure); geometric-region form deferred (needs zone-construction kernel op — out of scope)
+    pub let nominal_zone = ...  // scalar effective zone SIZE (Length) = effective_tolerance_zone(tolerance_value, material_condition, departure); geometric-region form deferred (needs zone-construction kernel op — out of scope)
 }
 enum MaterialCondition { MMC, LMC, RFS }
 
@@ -1456,6 +1564,9 @@ constraint def Conforms {
     // Handles MMC/LMC/RFS material condition expansion
 }
 ```
+
+A tolerance zone as a real `Solid` — `zone_slab`, `zone_cylinder`, `zone_annulus`,
+`zone_profile` — is built by §3.2's GD&T tolerance-zone constructors.
 
 ### 7.3 `std.tolerancing.surface`
 
@@ -1760,11 +1871,31 @@ and `source`/`mesh` on `AnalysisResult` were never shipped — task 341.)
 **Stress post-processing (`std.analysis.stress`):**
 
 ```
+// Pointwise — a concrete 3×3 stress tensor (e.g. 100MPa * outer(e1, e1))
+fn von_mises(stress: Tensor<2, 3, Pressure>) -> Pressure
+fn principal_stresses(stress: Tensor<2, 3, Pressure>) -> List<Pressure>
+fn safety_factor(stress: Tensor<2, 3, Pressure>, yield_strength: Pressure) -> Real
+fn max_shear(stress: Tensor<2, 3, Pressure>) -> Pressure
+
+// Field-lifted — the same reduction at every sample point (e.g. ElasticResult.stress, §16)
 fn von_mises(stress: Field<Point3<Length>, Tensor<2, 3, Pressure>>) -> Field<Point3<Length>, Scalar<Pressure>>
-fn principal_stresses(stress: Field<Point3<Length>, Tensor<2, 3, Pressure>>) -> List<Field<Point3<Length>, Scalar<Pressure>>>
+fn principal_stresses(stress: Field<Point3<Length>, Tensor<2, 3, Pressure>>) -> Field<Point3<Length>, List<Scalar<Pressure>>>
 fn safety_factor(stress: Field<Point3<Length>, Tensor<2, 3, Pressure>>, yield_strength: Pressure) -> Field<Point3<Length>, Scalar<Dimensionless>>
 fn max_shear(stress: Field<Point3<Length>, Tensor<2, 3, Pressure>>) -> Field<Point3<Length>, Scalar<Pressure>>
 ```
+
+The argument's shape picks the form: a `Field` argument takes the field-lifted
+path, a concrete tensor the pointwise one. The pointwise form is the one PRD
+v0_3/structural-analysis-fea.md task 5 specifies, ruled by #2884:
+`von_mises(stress: Tensor<2,3,Pressure>) -> Pressure`. Each field-lifted form is
+that reduction applied at every sample point. `principal_stresses` yields the
+three principal stresses in ascending order — over a field, every sample is
+that three-element list. The tensor argument is not dimension-checked today, so
+`von_mises`, `max_shear` and `principal_stresses` carry the tensor's own
+quantity: a dimensionless tensor yields `Real` (the same rule §15 states for
+`stress_invariants`).
+
+`stress_invariants`, the fifth stress-tensor reduction, is documented with its result structure in §15 (`std.fea`). Unlike the four above, it takes a concrete 3×3 tensor only and has no `Field` form.
 
 ---
 
@@ -1810,7 +1941,8 @@ fn laplacian<N: Nat, Q: Dimension>(field: Field<Point<N,Length>, Scalar<Q>>) -> 
 **`ElasticResult` derivative channels.** Distinct from the operators above:
 these are *result channels* populated by `solve_elastic_static`, not operators
 you apply. They are documented here so the operator `curl` and the result
-channel `curl` sit adjacent and cannot be confused.
+channel `curl` sit adjacent and cannot be confused. The full `ElasticResult`
+declaration, and which channels each solve route fills, is in §16.3.
 
 ```
 ElasticResult.curl         : Field<Point3<Length>, Vector3<Real>>    // ∇×u
@@ -1999,13 +2131,19 @@ This hierarchy is enforced via nominal conformance, not merely declared: `bind`/
 
 The parametric spelling `Coupling<P>` and the projected associated type `P::MotionValue` above are the stdlib's own internal nominal-generic declarations, which the compiler resolves and enforces today. Writing a *user*-authored generic function or structure parameterized over an arbitrary joint kind (`fn foo<J: DrivingJoint>(j: J) -> ...` in user code) requires general user-defined generics, a separate, broader language feature that has not shipped — tracked by the generics PRD (tasks 4232/4235); `Coupling<P>` should be read as a forward-reference to that surface, not as evidence it already exists for user code. At runtime every joint kind, `Coupling<P>` included, is still represented as an untyped `Value::Map` — the nominal types above are compile-time-only tags.
 
-`Axis` (the `revolute()` parameter type and the `joint_axis(Revolute)` return type below) is a placeholder name owned by the geometry-transforms cluster, not by `std.mechanism`: at runtime it is a plain `Vector3<Length>`-shaped value today, and its promotion to a distinct nominal type is tracked there.
+A joint axis is a `Direction` (§3.1), written `dir(x, y, z)`, for every joint kind: `prismatic`, `revolute` and `cylindrical` take it as their first argument, `planar` takes two, the joint structures declare `axis : Direction`, and `joint_axis` returns it as stored. A `vec3(..)` there is a check error hinting `write dir(x, y, z)`. It is a direction only, not the `Axis` datum of §3.10: where the joint sits is the optional pivot argument.
+
+**Joint compliance — free vs constrained DOFs.** Each joint structure splits its six relative DOFs into *free* DOFs, which are its motion, and *constrained* DOFs. A free DOF may carry a spring (`spring_rate`; `none` means genuinely free, not rigid). Each symmetry group of constrained DOFs has one optional, isotropic compliance field, such as `radial_stiffness` or `tilt_stiffness`. Its default, `none`, is an ideal-rigid constraint. A free DOF has no compliance field, so `Prismatic(…, axial_stiffness: …)` is rejected with `E_CTOR_UNKNOWN_FIELD`. Only assembly modal analysis reads these fields, and kinematics ignores them. Joints built by the lowercase constructors below carry none and are ideal-rigid. A kind's groups are its declared `*_stiffness` params in `crates/reify-compiler/stdlib/kinematic.ri`, and the "Constrained-DOF compliance" block there gives each group's DOF directions.
+
+```
+let bearing = Prismatic(axis: dir(1, 0, 0), radial_stiffness: some(200N/um), tilt_stiffness: some(5000N*m/rad^2))
+```
 
 **Constructors:**
 
 ```
-fn prismatic(axis: Vector3<Dimensionless>, range: Range<Length>) -> Prismatic
-fn revolute(axis: Axis, range: Range<Angle>) -> Revolute
+fn prismatic(axis: Direction, range: Range<Length>) -> Prismatic
+fn revolute(axis: Direction, range: Range<Angle>) -> Revolute
 fn couple<P: DrivingJoint + HasMotion>(other: P, ratio: Real, offset: P::MotionValue = zero) -> Coupling<P>
 fn fixed() -> Fixed
 ```
@@ -2015,9 +2153,9 @@ fn fixed() -> Fixed
 **`joint_axis`, `joint_range`, `joint_ratio`, and `joint_offset` accessors:**
 
 ```
-fn joint_axis(j: Prismatic) -> Vector3<Dimensionless>
+fn joint_axis(j: Prismatic) -> Direction
 fn joint_range(j: Prismatic) -> Range<Length>
-fn joint_axis(j: Revolute) -> Axis
+fn joint_axis(j: Revolute) -> Direction
 fn joint_range(j: Revolute) -> Range<Angle>
 fn joint_ratio(j: Coupling<P>) -> Real
 fn joint_offset(j: Coupling<P>) -> P::MotionValue
@@ -2063,6 +2201,47 @@ Coupling<P>::MotionValue         ⇒ P::MotionValue  // symbolic until P is subs
 ```
 
 `J::MotionValue` parameterises the binding and range types in §13.3–§13.4 so that `0mm .. 500mm` (a `Range<Length>`) is the natural sweep range for a `Prismatic` joint, `0deg .. 90deg` (a `Range<Angle>`) for a `Revolute`, and so on. For a `Coupling<Prismatic>` (such as the counter-mass in the worked example) the motion variable is also a `Length`, preserving dimensional coherence in the formula `value = ratio * other.value + offset`. The full projection-reduction algorithm (applied-base and type-param-base cases) is documented in PRD §4.3 (`docs/prds/type-args-and-assoc-type-projection.md`) and the as-built design note (`docs/design/assoc-type-projection-type-variants.md` §3).
+
+#### Flexure constructors (pseudo-rigid-body)
+
+The thirteen `prb_*` builtins build a compliant joint from a flexure's geometry and material: a closed-form spring on the joint's motion (Howell's pseudo-rigid-body model; `docs/prds/v0_3/compliant-joints-flexures.md`). The result plugs into `body`, `bind`, `sweep` and `snapshot` like a plain joint, and its compile-time type is `FlexureJoint`, a `DrivingJoint`. `flexure_compliance(j)` (in `std.flexures`) reads the stiffness and stress record a constructor caches on the joint.
+
+```
+// Revolute joints: neutral and declared_range are Angles
+fn prb_cantilever_beam(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                       axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_notch_circular(notch_radius: Length, web_thickness: Length, width: Length, material, pivot: Point3<Length>,
+                      axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_notch_elliptical(notch_radius: Length, web_thickness: Length, width: Length, material, pivot: Point3<Length>,
+                        axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_notch_right_circular(notch_radius: Length, web_thickness: Length, width: Length, material, pivot: Point3<Length>,
+                            axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_living_hinge(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                    axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_cross_spring_pivot(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                          axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_let_joint(length: Length, width: Length, thickness: Length, n_blades: Int, material, pivot: Point3<Length>,
+                 axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+fn prb_cartwheel_flexure(blade_count: Int, blade_length: Length, blade_width: Length, blade_thickness: Length,
+                         material, pivot: Point3<Length>,
+                         axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+
+// Prismatic joints: neutral and declared_range are Lengths
+fn prb_fixed_fixed_beam(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                        axis: Direction[, neutral: Length[, declared_range: Length]]) -> FlexureJoint
+fn prb_prismatic_blade(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                       axis: Direction[, neutral: Length[, declared_range: Length]]) -> FlexureJoint
+fn prb_parallelogram_flexure(length: Length, width: Length, thickness: Length, blade_spacing: Length, material,
+                             motion_axis: Direction, pivot: Point3<Length>[, declared_range: Length]) -> FlexureJoint
+fn prb_double_parallelogram_flexure(length: Length, width: Length, thickness: Length, blade_spacing: Length, material,
+                                    motion_axis: Direction, pivot: Point3<Length>[, declared_range: Length]) -> FlexureJoint
+
+// Spherical joint: neutral and declared_range are Angles
+fn prb_two_axis_pivot(length: Length, width: Length, thickness: Length, material, pivot: Point3<Length>,
+                      axis: Direction[, neutral: Angle[, declared_range: Angle]]) -> FlexureJoint
+```
+
+The arguments are positional; the bracketed trailing ones are optional. `material` is a material structure carrying `youngs_modulus`, such as `Steel_AISI_1045()` from `std.materials.fea`; its optional `yield_stress` sets the safe range, and `prb_let_joint` also reads `poisson_ratio`. The axis is a `Direction`, written `dir(x, y, z)`, at every constructor: the sixth argument for most, the seventh for `prb_let_joint` and `prb_cartwheel_flexure` (after the pivot), and the sixth, before the pivot, for the two parallelogram stages, where it is named `motion_axis`. A `vec3(..)` there is a check error hinting `write dir(x, y, z)`. `prb_two_axis_pivot` checks its axis but does not store it, because its spherical joint has no axis. `neutral` is the joint's rest offset (default zero). `declared_range` is the half-width `h` of a symmetric operating range `±h`: it replaces the auto-computed safe range for the joint's range and the stress check, and the record keeps the safe range as `prb_validity_range`. A bad argument leaves the joint `undef`: a wrongly dimensioned argument or material field is a `DimensionedArgRejected` error, and a thickness that leaves no slender beam or notch ligament is an `E_FLEXURE_GEOMETRY_INVALID` error.
 
 ### 13.2 `std.mechanism.builder`
 
@@ -2231,3 +2410,229 @@ Recovery is driven by the subject (first argument): an `Ok` yields its carried v
 | `map_err(r, f)` | `r` unchanged (`f` not applied) | `Err { error: f(e) }` | `undef` |
 
 `ok_or(o, err)` is the `Option` → `Result` bridge: `some(x) -> Ok { value: x }`, `none -> Err { error: err }`, `undef -> undef`.
+
+---
+
+## 15. `std.fea` — stress-invariant result structure
+
+`std.fea` (`crates/reify-compiler/stdlib/fea.ri`) declares the named structure the `stress_invariants` builtin returns.
+
+```
+structure def StressInvariants {
+    param i1 : Pressure     // I1 = tr(σ)                                                 (Pa)
+    param i2 : Pressure2    // I2 = (tr(σ)² − tr(σ²)) / 2  — sum of principal 2×2 minors  (Pa²)
+    param i3 : Pressure3    // I3 = det(σ)                                                (Pa³)
+}
+
+fn stress_invariants(stress: Tensor<2, 3, Pressure>) -> StressInvariants
+```
+
+The fields hold the three classical scalar invariants of a symmetric 3×3 Cauchy stress tensor. They are unchanged by a rotation of the coordinate frame. Expanded, I2 = σxx·σyy + σyy·σzz + σzz·σxx − σxy² − σyz² − σzx². Each field carries the matching power of the tensor's dimension (Pressure, Pressure², Pressure³; see §2.4 for the `Pressure2`/`Pressure3` aliases).
+
+The fields are dimension-checked: `inv.i1` passes where a `Pressure` is demanded, `inv.i2` where a `Pressure2` is demanded, and `inv.i3` where a `Pressure3` is demanded.
+
+`stress_invariants` takes exactly one argument, a concrete 3×3 tensor such as `matrix([[...]])` of Pa values. The tensor must be symmetric: asymmetric input is a precondition violation, asserted in debug builds; release builds read only the upper triangle. Any other argument evaluates to `undef`: a non-tensor, a non-3×3 matrix, or a `Field`. The result type stays `StressInvariants` even for a `Field` argument, because evaluation has no `Field` form for this reduction (contrast the reductions in §10). A dimensionless input tensor yields plain `Real` values in all three fields.
+
+Worked example — the `INVARIANT_POWERS_FIXTURE` in `crates/reify-eval/tests/harness_fea_solver_e2e/fea_stress_reductions_smoke.rs`, whose values are asserted there:
+
+```
+let stress = matrix([[2.0e6Pa, 0.0Pa,   0.0Pa],
+                     [0.0Pa,   3.0e6Pa, 0.0Pa],
+                     [0.0Pa,   0.0Pa,   5.0e6Pa]])
+
+let inv = stress_invariants(stress)
+// inv.i1 = 10 MPa   (1.0e7 Pa)    — I1 = 2 + 3 + 5
+// inv.i2 = 31 MPa²  (3.1e13 Pa²)  — I2 = 2·3 + 3·5 + 2·5
+// inv.i3 = 30 MPa³  (3.0e19 Pa³)  — I3 = 2·3·5
+```
+
+---
+
+## 16. `std.solver.elastic` — linear-elastic static FEA
+
+`std.solver.elastic` (`crates/reify-compiler/stdlib/solver_elastic.ri`) declares the option and result types of the linear-elastic static solver and its entry point, `solve_elastic_static`. The types it consumes come from other modules, not covered in this section — read their source files: the material traits `ConstitutiveLaw` and `ElasticMaterial` from `std.materials.fea` (`crates/reify-compiler/stdlib/materials_fea.ri`), the orthotropic, transverse-isotropic and anisotropic materials from `std.constitutive` (`crates/reify-compiler/stdlib/constitutive.ri`), and the `Load` / `Support` marker traits of its load and support lists from `std.fea.types` (`crates/reify-compiler/stdlib/fea_types.ri`). The shapes, defaults and constraints of the declarations below are pinned by `crates/reify-compiler/tests/harness_geometry_solver/solver_elastic_tests.rs`.
+
+### 16.1 Option and status enums
+
+```
+enum ElementOrder { P1, P2 }          // linear (4-node) or quadratic (10-node) tetrahedra
+enum ShellForce { Off, Auto, On }     // shell routing: never / classify by shell_threshold / always
+enum BudgetReason { TargetMissed, MaxIterations, MaxDofs, Stalled }
+enum ConvergenceStatus {
+    Converged { final_indicator: Real },    // final global relative energy-norm error
+    NotConverged { reason: BudgetReason }   // adaptive loop stopped short of target_accuracy
+}
+enum QoIDescriptor {}                 // empty stub — accepted and ignored
+```
+
+`BudgetReason` names what stopped the adaptive refinement loop: its budget ran out with the error estimate still above `target_accuracy` (`TargetMissed`), it hit the `max_refinement_iterations` cap (`MaxIterations`), the next refinement would exceed `max_dofs` (`MaxDofs`), or the error estimate stopped improving (`Stalled`). `QoIDescriptor` reserves a type for future goal-oriented error estimation; it has no variants yet.
+
+### 16.2 `ElasticOptions`
+
+```
+// Every param and constraint declaration in this fence — name, type and default —
+// matches solver_elastic.ri; comments here are editorial. Which knobs the solver
+// reads today is stated in the table below, not in these comments.
+structure def ElasticOptions {
+    param element_order : ElementOrder = ElementOrder.P1
+    param mesh_size : Option<Length> = none
+    param max_iter : Int = 1000
+    param cg_tolerance : Real = 0.000001         // = 1e-6, dimensionless
+    param threads : Option<Int> = none
+    param shell_threshold : Real = 0.2           // dimensionless
+    param shell_voxel_size : Option<Length> = none
+    param shell_branch_prune_ratio : Real = 1.0  // dimensionless
+    param shell_force : ShellForce = ShellForce.Auto
+    param force_tet : Bool = false
+    param require_hex_wedge : Bool = false
+    param deterministic : Bool = false
+    param target_accuracy : Real = 0.05          // dimensionless
+    param max_refinement_iterations : Int = 5
+    param max_dofs : Int = 5000000
+    param target_quantity_of_interest : Option<QoIDescriptor> = none
+    param adaptive : Bool = false
+
+    constraint max_iter > 0
+    constraint cg_tolerance > 0
+    constraint cg_tolerance < 1
+    constraint shell_threshold > 0
+    constraint shell_threshold < 1
+    constraint shell_branch_prune_ratio > 0
+    constraint !(force_tet && require_hex_wedge)
+    constraint target_accuracy > 0
+    constraint target_accuracy < 1
+    constraint max_refinement_iterations >= 0
+    constraint max_dofs > 0
+}
+```
+
+Every param has a default, so a bare `ElasticOptions()` is the standard setup; override knobs by name, e.g. `ElasticOptions(adaptive: true, target_accuracy: 0.02)`. The constraints cover every knob, including the ones `solve_elastic_static` does not read today:
+
+| Knob | Meaning | Read by `solve_elastic_static` today? |
+|---|---|---|
+| `element_order` | P1 or P2 tetrahedra | **No** — the static solve always assembles P1. `BucklingOptions` and `ModalOptions` declare their own `element_order`, which those solvers honour. |
+| `mesh_size` | target mesh edge length; `none` = solver's choice | **No** |
+| `max_iter` | conjugate-gradient (CG) iteration cap | **No** — the static solve uses its own fixed CG tolerance and iteration cap |
+| `cg_tolerance` | CG relative-residual convergence threshold | **No** — see `max_iter` |
+| `threads` | worker-thread count; `none` = host CPU count | **Yes**; small problems run single-threaded whatever the value |
+| `shell_threshold` | thickness/extent ratio below which `Auto` picks the shell route | **Yes**, on the box-dimension overloads; the `body : Solid` overload always solves as a solid |
+| `shell_voxel_size` | voxel size for medial-axis extraction; `none` = solver's choice | **No** — any value is discarded |
+| `shell_branch_prune_ratio` | medial-axis branch-pruning threshold | **No effect on the result** — read only by the shell route's medial-axis extraction step, which today runs on a stand-in slab rather than the body |
+| `shell_force` | shell routing: `Off` solid, `Auto` classify by `shell_threshold`, `On` shell | **Yes**, as `shell_threshold` |
+| `force_tet` | disable hex/wedge promotion | **No** — the static solve meshes tetrahedra only |
+| `require_hex_wedge` | make a fall-back to tetrahedra an error | **No** — see `force_tet` |
+| `deterministic` | single-threaded, fixed-order reductions: bit-identical results across runs and machines | **Yes** |
+| `target_accuracy` | relative energy-norm error target of the adaptive loop | **Yes**, with `adaptive: true`; a non-default value without it draws a warning |
+| `max_refinement_iterations` | refinement-iteration cap; `0` = coarse pass only | **Yes**, as `target_accuracy` |
+| `max_dofs` | degrees-of-freedom cap on a refined mesh | **Yes**, as `target_accuracy` |
+| `target_quantity_of_interest` | goal-oriented error-estimation hook | **No**, by design — `QoIDescriptor` is an empty stub |
+| `adaptive` | opt into a-posteriori adaptive refinement | **Yes**, on the solid route with an isotropic material; any other material draws a warning and gets a single solve. The shell route ignores it. |
+
+The declarations depart from PRD `docs/prds/v0_3/structural-analysis-fea.md` in two ways. The PRD's `Integer` (e.g. `iterations : Integer`) is spelled `Int`, Reify's builtin name. And the PRD's defaults for `mesh_size` (an automatic size) and `threads` (`num_cpus::get()`, every hardware thread) cannot be written as `.ri` defaults, so both ship as `Option<T> = none`, meaning "no preference": the solver picks the value (for `threads`, the host CPU count).
+
+### 16.3 `ElasticResult` and `ShellStress`
+
+```
+// Every param and constraint declaration in this fence — name, type and default —
+// matches solver_elastic.ri; comments here are editorial.
+structure def ElasticResult {
+    param displacement : Field<Point3<Length>, Vector3<Length>>
+    param stress : Field<Point3<Length>, Tensor<2, 3, Pressure>>
+    param divergence : Field<Point3<Length>, Real>                  // tr(ε), volumetric strain
+    param gradient : Field<Point3<Length>, Tensor<2, 3, Real>>      // ∇u
+    param curl : Field<Point3<Length>, Vector3<Dimensionless>>      // ∇×u
+    param rotation : Field<Point3<Length>, Vector3<Angle>>          // ∇×u / 2
+    param shear_angles : Field<Point3<Length>, Vector3<Angle>>      // (γ_yz, γ_zx, γ_xy)
+    param frame : Field<Point3<Length>, Matrix<3, 3, Real>>
+    param shell_channels : ShellStress
+    param max_von_mises : Pressure
+    param converged : Bool
+    param iterations : Int
+    param error_indicator : Option<Field<Point3<Length>, Pressure>> = none
+    param global_relative_energy_error : Option<Real> = none
+    param convergence_status : ConvergenceStatus = Converged { final_indicator: 0.0 }
+
+    constraint iterations >= 0
+    constraint max_von_mises >= 0
+}
+
+structure def ShellStress {
+    param top : Field<Point3<Length>, Tensor<2, 3, Pressure>>
+    param mid : Field<Point3<Length>, Tensor<2, 3, Pressure>>
+    param bottom : Field<Point3<Length>, Tensor<2, 3, Pressure>>
+}
+```
+
+`solve_elastic_static` builds the result; constructing one yourself is not meaningful. Which fields it fills depends on the route the solve took (§16.2's `shell_force`):
+
+| Field | Solid (tetrahedral) result | Shell result |
+|---|---|---|
+| `displacement` | sampled field | `undef` |
+| `stress` | sampled field | mid-surface stress |
+| `divergence`, `gradient`, `curl`, `rotation`, `shear_angles` | sampled fields | `undef` |
+| `frame` | `undef` | `undef` |
+| `shell_channels` | `undef` | `ShellStress`; `mid` equals `stress` |
+| `max_von_mises`, `converged`, `iterations` | set | set |
+| `error_indicator`, `global_relative_energy_error`, `convergence_status` | the adaptive loop's values when it ran (§16.2's `adaptive`), else the defaults | the defaults |
+
+`max_von_mises` is the peak von Mises stress over the mesh's elements — on a shell result, over the top, mid and bottom layers. It is not the same number as `max(von_mises(result.stress))` (§10): `stress` is resampled from the element values onto a sample grid, and on a solid result that field reduction is never higher, so `max_von_mises` is the more conservative yield check. `converged` and `iterations` report the conjugate-gradient solve against the solver's own iteration cap, not `ElasticOptions.max_iter` (§16.2), so `iterations` can exceed `max_iter`. The defaults of the three a-posteriori fields — `none`, `none` and `Converged { final_indicator: 0.0 }` — are what a single-shot, non-adaptive solve reports. For what the derivative channels mean — why `curl` is dimensionless and `rotation` / `shear_angles` carry `Angle` — see §11's "`ElasticResult` derivative channels".
+
+### 16.4 `solve_elastic_static`
+
+```
+@optimized("solver::elastic_static")
+pub fn solve_elastic_static(
+    material  : ConstitutiveLaw,
+    length    : Length,
+    width     : Length,
+    height    : Length,
+    loads     : List<Load>,
+    supports  : List<Support>,
+    options   : ElasticOptions = ElasticOptions()
+) -> ElasticResult
+
+@optimized("solver::elastic_static")
+pub fn solve_elastic_static(
+    material  : Field<Point3<Length>, AnisotropicMaterial>,
+    length    : Length,
+    width     : Length,
+    height    : Length,
+    loads     : List<Load>,
+    supports  : List<Support>
+) -> ElasticResult
+
+@optimized("solver::elastic_static")
+pub fn solve_elastic_static(
+    material  : ConstitutiveLaw,
+    body      : Solid,
+    loads     : List<Load>,
+    supports  : List<Support>,
+    options   : ElasticOptions = ElasticOptions()
+) -> ElasticResult
+
+pub structure def FEAMaterialInput {
+    param material : ElasticMaterial
+}
+```
+
+All three overloads dispatch to the same solver; their `.ri` bodies are fallbacks that never run.
+
+- **Homogeneous box** (first overload): solves a `length` × `width` × `height` box of one material. `material` accepts any `ConstitutiveLaw` conformer directly — an `ElasticMaterial` such as `Steel_AISI_1045()`, or an `OrthotropicMaterial` / `TransverseIsotropicMaterial`. `options` may be omitted.
+- **Heterogeneous box** (second overload): the same box, with a spatially varying `Field<Point3<Length>, AnisotropicMaterial>` such as `as_printed_material` produces. It has no `options` parameter, so every knob takes its default.
+- **Body** (third overload): realizes `body` to a tetrahedral mesh and solves on that mesh, always as a solid — the shell route is box-only. `options` may be omitted.
+
+`loads` and `supports` take list literals of conformers, e.g. `[PointLoad(...)]` and `[FixedSupport(...)]`. The conformers — `PointLoad`, `PressureLoad`, `TractionLoad`, `BodyForce` and `Gravity` for loads, `FixedSupport` and `PinnedSupport` for supports — are declared in `crates/reify-compiler/stdlib/fea_multi_case.ri`. `docs/stdlib/multi-load-fea.md` shows them in use and covers solving several load cases at once.
+
+`FEAMaterialInput` wraps a material — `FEAMaterialInput(material: mat)` — so that its `.material` is typed `ElasticMaterial`. It was introduced so a concrete material could reach `solve_buckling`'s `material : ElasticMaterial` parameter, and the buckling examples still use it that way. Neither solver needs it today: `solve_elastic_static` and `solve_buckling` both accept a conformer such as `Steel_AISI_1045()` directly, and the wrapped and direct forms give the same result.
+
+Worked example — `examples/fea_cantilever_smoke.ri`, built by `crates/reify-cli/tests/harness_cli/cli_build_fea.rs`, solves a clamped steel cantilever under a tip load:
+
+```
+let material = Steel_AISI_1045()
+let body = box(length, width, height)
+let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+let mount = FixedSupport(target: face(body, "root"))
+let result = solve_elastic_static(
+    material, length, width, height, [tip_load], [mount], ElasticOptions()
+)
+```

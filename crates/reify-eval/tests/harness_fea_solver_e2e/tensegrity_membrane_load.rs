@@ -25,20 +25,15 @@
 //! - `surface_slack`     : `List<Bool>` — per patch.
 //! - `converged`         : `Bool`.
 
+use crate::failed_diagnostics::{assert_mentions, joined_failure_messages, joined_messages};
 use reify_core::DimensionVector;
 use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, StructureTypeId, Value};
-use reify_test_support::make_simple_engine;
+use reify_test_support::{
+    make_simple_engine, meters, point3, read_real_or_scalar, read_real_or_scalar3,
+};
 
 // ---- Value-construction helpers (mirror tensegrity_t3b_load.rs) -------------
-
-/// A Length-typed coordinate Scalar (SI metres).
-fn length(m: f64) -> Value {
-    Value::Scalar {
-        si_value: m,
-        dimension: DimensionVector::LENGTH,
-    }
-}
 
 /// A Force-typed Scalar (SI newtons).
 fn force(n: f64) -> Value {
@@ -64,33 +59,9 @@ fn area(a: f64) -> Value {
     }
 }
 
-/// A 3-component `Value::Point` node coordinate (Length scalars).
-fn node(x: f64, y: f64, z: f64) -> Value {
-    Value::Point(vec![length(x), length(y), length(z)])
-}
-
 /// A 3-component `Value::Vector` force load (Force scalars).
 fn force_vec(fx: f64, fy: f64, fz: f64) -> Value {
     Value::Vector(vec![force(fx), force(fy), force(fz)])
-}
-
-/// Extract an f64 from a Scalar (any dimension) or a bare Real.
-fn coord(v: &Value) -> f64 {
-    match v {
-        Value::Scalar { si_value, .. } => *si_value,
-        Value::Real(r) => *r,
-        other => panic!("expected a Scalar/Real component, got {other:?}"),
-    }
-}
-
-/// Crack a 3-component displacement `Value::Vector`/`Value::Point` into `[f64; 3]`.
-fn vec3(v: &Value) -> [f64; 3] {
-    match v {
-        Value::Vector(c) | Value::Point(c) if c.len() == 3 => {
-            [coord(&c[0]), coord(&c[1]), coord(&c[2])]
-        }
-        other => panic!("expected a 3-component Vector, got {other:?}"),
-    }
 }
 
 /// A combined pavilion `Tensegrity` value: a flat membrane patch braced by one
@@ -107,11 +78,11 @@ fn vec3(v: &Value) -> [f64; 3] {
 /// index 1 the cable; the `prestress` payload must follow that order.
 fn combined_pavilion() -> Value {
     let nodes = Value::List(vec![
-        node(1.0, 0.0, 0.0),
-        node(0.0, 1.0, 0.0),
-        node(0.0, 0.0, 0.0),
-        node(0.0, 0.0, 1.0),
-        node(0.0, 0.0, -1.0),
+        point3(1.0, 0.0, 0.0),
+        point3(0.0, 1.0, 0.0),
+        point3(0.0, 0.0, 0.0),
+        point3(0.0, 0.0, 1.0),
+        point3(0.0, 0.0, -1.0),
     ]);
     let struts = Value::List(vec![Value::List(vec![Value::Int(2), Value::Int(4)])]);
     let cables = Value::List(vec![Value::List(vec![Value::Int(2), Value::Int(3)])]);
@@ -177,7 +148,7 @@ fn combined_pavilion_payload() -> Vec<Value> {
         // [6] per-triangle surface prestress (one patch).
         Value::List(vec![pressure(sigma)]),
         // [7] membrane thickness, [8] membrane youngs, [9] membrane poisson.
-        length(t),
+        meters(t),
         pressure(e_fab),
         Value::Real(nu_fab),
     ]
@@ -236,16 +207,16 @@ fn trampoline_combined_pavilion_solves() {
     let displacements = list_field(&fields, "displacements");
     assert_eq!(displacements.len(), 5, "one displacement per node");
     for (i, d) in displacements.iter().enumerate() {
-        let u = vec3(d);
+        let u = read_real_or_scalar3(d, &format!("displacements[{i}]"));
         assert!(
             u.iter().all(|c| c.is_finite()),
             "displacement[{i}] must be finite (non-Undef), got {u:?}",
         );
     }
-    let u_center = vec3(&displacements[2]);
+    let u_center = read_real_or_scalar3(&displacements[2], "displacements[2]");
     assert!(u_center[2] < 0.0, "free center moves toward the -z load, got {u_center:?}");
     for &anchor in &[0usize, 1, 3, 4] {
-        let u = vec3(&displacements[anchor]);
+        let u = read_real_or_scalar3(&displacements[anchor], &format!("displacements[{anchor}]"));
         assert!(
             u.iter().all(|c| c.abs() < 1e-9),
             "anchored node {anchor} must not move, got {u:?}",
@@ -257,21 +228,26 @@ fn trampoline_combined_pavilion_solves() {
     let member_forces = list_field(&fields, "member_forces");
     assert_eq!(member_forces.len(), 2, "one member force per line member");
     for (i, f) in member_forces.iter().enumerate() {
-        assert!(coord(f).is_finite(), "member_forces[{i}] must be finite, got {f:?}");
+        let force = read_real_or_scalar(f, &format!("member_forces[{i}]"));
+        assert!(
+            force.is_finite(),
+            "member_forces[{i}] must be finite, got {f:?}"
+        );
     }
     let member_force_deltas = list_field(&fields, "member_force_deltas");
     assert_eq!(member_force_deltas.len(), 2, "one delta per line member");
     for (i, d) in member_force_deltas.iter().enumerate() {
+        let delta = read_real_or_scalar(d, &format!("member_force_deltas[{i}]"));
         assert!(
-            coord(d).is_finite(),
+            delta.is_finite(),
             "member_force_deltas[{i}] must be finite, got {d:?}",
         );
     }
     // The cable (index 1) stays in tension (taut) under the downward pull.
+    let cable_force = read_real_or_scalar(&member_forces[1], "member_forces[1]");
     assert!(
-        coord(&member_forces[1]) > 0.0,
-        "cable (member 1) stays in tension, got {}",
-        coord(&member_forces[1]),
+        cable_force > 0.0,
+        "cable (member 1) stays in tension, got {cable_force}",
     );
 
     // member_slack: per line member, none slack (cable stays taut; struts never
@@ -291,7 +267,12 @@ fn trampoline_combined_pavilion_solves() {
             Value::List(comps) => {
                 assert_eq!(comps.len(), 3, "Δσ[{p}] encodes 3 Voigt components");
                 for (k, c) in comps.iter().enumerate() {
-                    assert!(coord(c).is_finite(), "Δσ[{p}][{k}] must be finite, got {c:?}");
+                    let component =
+                        read_real_or_scalar(c, &format!("surface_stress_deltas[{p}][{k}]"));
+                    assert!(
+                        component.is_finite(),
+                        "Δσ[{p}][{k}] must be finite, got {c:?}"
+                    );
                 }
             }
             other => panic!("surface_stress_deltas[{p}] must be a List, got {other:?}"),
@@ -305,7 +286,10 @@ fn trampoline_combined_pavilion_solves() {
     match &principals[0] {
         Value::List(pair) => {
             assert_eq!(pair.len(), 2, "principal pair is [min, max]");
-            let (min, max) = (coord(&pair[0]), coord(&pair[1]));
+            let (min, max) = (
+                read_real_or_scalar(&pair[0], "surface_principal_stresses[0][0]"),
+                read_real_or_scalar(&pair[1], "surface_principal_stresses[0][1]"),
+            );
             assert!(min.is_finite() && max.is_finite(), "principals must be finite");
             assert!(min <= max, "principal pair must be sorted [min, max], got [{min}, {max}]");
             assert!(min > 0.0, "taut patch keeps a positive minimum principal, got {min}");
@@ -370,13 +354,13 @@ fn trampoline_upward_load_slackens_cable() {
     let member_forces = list_field(&fields, "member_forces");
     assert_eq!(member_forces.len(), 2, "one member force per line member");
     assert_eq!(
-        coord(&member_forces[1]),
+        read_real_or_scalar(&member_forces[1], "member_forces[1]"),
         0.0,
         "a dropped (slack) cable reports zero total force, got {:?}",
         member_forces[1],
     );
     assert!(
-        coord(&member_forces[0]).is_finite(),
+        read_real_or_scalar(&member_forces[0], "member_forces[0]").is_finite(),
         "the active strut reports a finite force, got {:?}",
         member_forces[0],
     );
@@ -385,13 +369,13 @@ fn trampoline_upward_load_slackens_cable() {
     // force fell from the +3000 N prestress to 0); the strut delta stays finite.
     let member_force_deltas = list_field(&fields, "member_force_deltas");
     assert_eq!(member_force_deltas.len(), 2, "one delta per line member");
+    let cable_delta = read_real_or_scalar(&member_force_deltas[1], "member_force_deltas[1]");
     assert!(
-        (coord(&member_force_deltas[1]) - (-3_000.0)).abs() < 1e-6,
-        "a dropped cable's force delta cancels its +3000 N prestress, got {}",
-        coord(&member_force_deltas[1]),
+        (cable_delta - (-3_000.0)).abs() < 1e-6,
+        "a dropped cable's force delta cancels its +3000 N prestress, got {cable_delta}",
     );
     assert!(
-        coord(&member_force_deltas[0]).is_finite(),
+        read_real_or_scalar(&member_force_deltas[0], "member_force_deltas[0]").is_finite(),
         "the active strut reports a finite force delta, got {:?}",
         member_force_deltas[0],
     );
@@ -399,7 +383,7 @@ fn trampoline_upward_load_slackens_cable() {
     // displacements: the free center now moves UP toward the +z load (the mirror of
     // the downward happy-path case); anchors stay put.
     let displacements = list_field(&fields, "displacements");
-    let u_center = vec3(&displacements[2]);
+    let u_center = read_real_or_scalar3(&displacements[2], "displacements[2]");
     assert!(
         u_center[2] > 0.0,
         "free center moves toward the +z load, got {u_center:?}",
@@ -444,11 +428,7 @@ fn solver_membrane_load_target_is_registered() {
             other => panic!("expected a MembraneLoadResult StructureInstance, got {other:?}"),
         },
         Err(diags) => {
-            let joined = diags
-                .iter()
-                .map(|d| d.message.as_str())
-                .collect::<Vec<_>>()
-                .join(" | ");
+            let joined = joined_messages(&diags);
             panic!(
                 "solver::membrane_load must be a registered ComputeNode target, but \
                  dispatch returned the unregistered-target Err: {joined}"
@@ -481,36 +461,16 @@ fn assert_failed_infeasible(outcome: ComputeOutcome, needle: &str) {
 ///
 /// Every needle is checked against ONE flattened diagnostic set, so a caller
 /// invokes the trampoline once and the assertions provably describe the same
-/// message rather than several independently-produced ones. It is also the
-/// single site where a `Failed` outcome's diagnostics are flattened; the
-/// single-needle form above delegates here rather than re-spelling that.
+/// message rather than several independently-produced ones. The flattening and
+/// the needle checks live in `tests/common/failed_diagnostics.rs`; the
+/// single-needle form above delegates here.
 fn assert_failed_infeasible_needles(outcome: ComputeOutcome, must: &[&str], must_not: &[&str]) {
-    match outcome {
-        ComputeOutcome::Failed { diagnostics, .. } => {
-            let joined = diagnostics
-                .iter()
-                .map(|d| d.message.as_str())
-                .collect::<Vec<_>>()
-                .join(" | ");
-            assert!(
-                joined.contains("E_MembraneLoadInfeasible"),
-                "expected an E_MembraneLoadInfeasible diagnostic, got: {joined}"
-            );
-            for &needle in must {
-                assert!(
-                    joined.contains(needle),
-                    "expected the diagnostic to mention {needle:?}, got: {joined}"
-                );
-            }
-            for &needle in must_not {
-                assert!(
-                    !joined.contains(needle),
-                    "expected the diagnostic NOT to mention {needle:?}, got: {joined}"
-                );
-            }
-        }
-        other => panic!("expected ComputeOutcome::Failed, got {other:?}"),
-    }
+    let joined = joined_failure_messages(outcome);
+    assert!(
+        joined.contains("E_MembraneLoadInfeasible"),
+        "expected an E_MembraneLoadInfeasible diagnostic, got: {joined}"
+    );
+    assert_mentions(&joined, must, must_not);
 }
 
 /// (a) Every node listed as a support ⇒ empty free set: the kernel has no free
@@ -574,12 +534,12 @@ fn trampoline_out_of_range_support_is_failed() {
 /// the CG Jacobi preconditioner on a missing diagonal.
 fn pavilion_with_orphan() -> Value {
     let nodes = Value::List(vec![
-        node(1.0, 0.0, 0.0),
-        node(0.0, 1.0, 0.0),
-        node(0.0, 0.0, 0.0),
-        node(0.0, 0.0, 1.0),
-        node(0.0, 0.0, -1.0),
-        node(5.0, 5.0, 5.0), // node 5 — FREE ORPHAN: no member/patch, not a support
+        point3(1.0, 0.0, 0.0),
+        point3(0.0, 1.0, 0.0),
+        point3(0.0, 0.0, 0.0),
+        point3(0.0, 0.0, 1.0),
+        point3(0.0, 0.0, -1.0),
+        point3(5.0, 5.0, 5.0), // node 5 — FREE ORPHAN: no member/patch, not a support
     ]);
     let struts = Value::List(vec![Value::List(vec![Value::Int(2), Value::Int(4)])]);
     let cables = Value::List(vec![Value::List(vec![Value::Int(2), Value::Int(3)])]);
@@ -695,7 +655,7 @@ fn trampoline_swapped_membrane_section_units_is_failed() {
     let mut value_inputs = combined_pavilion_payload();
     // [7] membrane_thickness := a Pressure, [8] membrane_youngs := a Length.
     value_inputs[7] = pressure(1.0e6);
-    value_inputs[8] = length(0.01);
+    value_inputs[8] = meters(0.01);
     assert_failed_infeasible(call_membrane_load(&value_inputs), "wrong unit");
     assert_failed_infeasible(call_membrane_load(&value_inputs), "membrane_thickness");
 }
@@ -755,7 +715,7 @@ fn trampoline_length_in_load_component_is_failed() {
     // [4] loads := five entries (one per node) with loads[1].y a Length.
     value_inputs[4] = Value::List(vec![
         force_vec(0.0, 0.0, 0.0),
-        Value::Vector(vec![force(0.0), length(50.0), force(0.0)]),
+        Value::Vector(vec![force(0.0), meters(50.0), force(0.0)]),
         force_vec(0.0, 0.0, 0.0),
         force_vec(0.0, 0.0, 0.0),
         force_vec(0.0, 0.0, 0.0),

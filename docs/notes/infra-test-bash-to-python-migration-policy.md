@@ -87,6 +87,15 @@ implementation** and confirming the port catches each mutant. In the one port
 done so far, one of five mutants was *missed* on the first pass and the
 assertion had to be strengthened. That is the entire argument for doing this.
 
+### Partition satellites are moves, not authorship
+
+A satellite that *receives* existing bash blocks from an h14 partition stays
+bash: relocating a block is behaviour-preserving, not new authorship, so Arm 1
+does not apply to it and no scheduled mass migration follows from it. Only new
+assertions are Python. Source: PRD
+`docs/prds/v0_6/run-all-runner-infra-harness.md` §3 D7, confirmed by lead
+ruling R-3 (§9).
+
 ---
 
 ## Why — the evidence
@@ -167,6 +176,39 @@ five was fixed by porting it.** Ranks #1–#3 were closed by a library fix in
 bash, and #4/#5 are bash fixes too. The migration is a maintainability policy,
 not the flake remedy.
 
+### Deferred port: `test_cpu_load_governance.sh`
+
+Flake fixes #9698 and #10023 and the latent ROW2_3 window fix in #10025 landed
+in bash without the Arm 2 port. The member is 4,174 lines (1,613 code lines,
+165 `assert` sites) on main `48f6c7710b`. The port is a follow-up filed from
+#10025, ticket `tkt_0RX3200X6BDCWCTZS2F97VFF4J`. It must keep:
+
+- **Node id and class.** `test_cpu_load_governance.sh` stays the node: a thin
+  wrapper running the same-stem `.py`, manifest row `host-exclusive`. Its
+  CLASSIFY cycle takes its name from `$BASH_SOURCE`; key it on the wrapper.
+- **The dialect** in "The Python dialect a port must emit" above.
+- **Stdout other suites grep.** `test_cpu_load_governance_deflake.sh` drives
+  it under `REIFY_CPU_GOV_TEST_GATES_ONLY` (armed by
+  `REIFY_GOVTEST_TEST_MODE`) under a 120 s output-silence stall guard
+  (`_run_with_stall_guard "$_SUT_STALL_S"`) and greps the six
+  `SKIP <NAME>: host does not support cgroup governance` lines (FIXTURE-6,
+  ROW1-2, ROW1-1, ROW2_3, CONFINE-APPLIED, ROW4), `GATES_ONLY=1 IGNORED` and
+  `Cycle SELF`. It needs no `Results:` line on the seam path.
+  `test_govtest_slice_reaper.sh` Block F drives it under
+  `REIFY_CPU_GOV_TEST_LIFECYCLE_ONLY` (armed by `REIFY_GOVTEST_TEST_MODE`) and
+  greps `LIFECYCLE_ONLY=1 IGNORED` and `Cycle SELF`. It also needs no
+  `Results:` line on the seam path and unit names derived from one pid (F3).
+- **Teardown on SIGTERM, SIGINT and SIGHUP**, as the EXIT trap gives today:
+  only SIGKILL may strand units.
+- **Its bash libraries:** `load_tolerance_lib.sh` (`quiet_box_met`),
+  `govtest_slice_reaper_lib.sh` (also used by
+  `test_cpu_governed_exec_hostexcl.sh`), `lib_cgroup.sh`,
+  `run-all-classification-lib.sh`, `test_helpers.sh`.
+- **FIXTURE-3's `timeout 10` bound** is a wall-clock upper bound: wait for
+  #7445 Part B (cost 2 below), or keep that cycle in a `.sh` member.
+- **The checks:** cost 4's `requires-full-gate` on every new file, and
+  mutation validation ("What a port is" above).
+
 ---
 
 ## Mechanics
@@ -217,12 +259,14 @@ it is wrapped: wrapping it while red would land a red gate member.
 ### `run_all.sh` discovery is deliberately unchanged — and what that costs
 
 Teaching discovery to glob `test_*.py` was considered and rejected **for task
-7430 only**: it means editing a predicate duplicated at `run_all.sh:1347`,
-`:1456` and `:2013` plus `classification_discovered_set`
-(`run-all-classification-lib.sh:177`), changing the manifest grammar, and
-re-satisfying four bidirectional asserts in `test_run_all_classification.sh` —
-a large blast radius on load-bearing verify-pipeline artifacts, inside a task
-whose purpose was *reducing* infra-gate reds.
+7430 only**: it meant editing a discovery predicate then duplicated across
+`run_all.sh`'s branches, changing the manifest grammar, and re-satisfying four
+bidirectional asserts in `test_run_all_classification.sh` — a large blast
+radius on load-bearing verify-pipeline artifacts, inside a task whose purpose
+was *reducing* infra-gate reds. Since task #8678 the predicate has ONE home,
+`classification_discovered_set` in `run-all-classification-lib.sh`, consumed by
+every `run_all.sh` branch, so #7445's discovery half is a one-function change
+plus the manifest grammar and those classification asserts.
 
 That deferral has four measured costs. All are real; none is hidden — though
 cost 4 below *was*, and how it stayed off this list is part of its entry:

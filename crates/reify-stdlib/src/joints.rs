@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
-use reify_core::DimensionVector;
-use reify_ir::{Value, quaternion_is_finite};
+use reify_core::{Diagnostic, DimensionVector};
+use reify_ir::arg_acceptance::ArgRejection;
+use reify_ir::{Value, decode_direction, quaternion_is_finite};
 
 use crate::dynamics::spatial::SpatialVector6;
 use crate::helpers::trig_input;
@@ -19,15 +20,14 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
             if args.len() != 2 && args.len() != 3 {
                 return Some(Value::Undef);
             }
-            if validate_axis(&args[0]).is_none() {
+            if axis_components(&args[0]).is_none() {
                 return Some(Value::Undef);
             }
             if validate_range(&args[1], DimensionVector::LENGTH).is_none() {
                 return Some(Value::Undef);
             }
-            // The axis is stored as the raw (potentially unnormalized) input.
-            // `transform_at` normalizes it to unit length at evaluation time.
-            // `joint_axis` returns this raw value — see its doc-comment.
+            // The stored axis is the unit Direction itself; `joint_axis`
+            // returns it unchanged.
             let origin = if args.len() == 3 {
                 match pivot_to_origin(&args[2]) {
                     Some(o) => Some(o),
@@ -44,15 +44,14 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
             if args.len() != 2 && args.len() != 3 {
                 return Some(Value::Undef);
             }
-            if validate_axis(&args[0]).is_none() {
+            if axis_components(&args[0]).is_none() {
                 return Some(Value::Undef);
             }
             if validate_range(&args[1], DimensionVector::ANGLE).is_none() {
                 return Some(Value::Undef);
             }
-            // The axis is stored as the raw (potentially unnormalized) input.
-            // `transform_at` normalizes it to unit length at evaluation time.
-            // `joint_axis` returns this raw value — see its doc-comment.
+            // The stored axis is the unit Direction itself; `joint_axis`
+            // returns it unchanged.
             let origin = if args.len() == 3 {
                 match pivot_to_origin(&args[2]) {
                     Some(o) => Some(o),
@@ -68,30 +67,25 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
         // §"Decomposition plan" task 6.
         //
         // Signature: planar(axis_x, axis_y, range_x, range_y, range_theta)
-        // where axis_x ⊥ axis_y (both dimensionless Vector3, finite, non-zero),
-        // range_x / range_y are LENGTH ranges, range_theta is an ANGLE range.
-        // The raw (unnormalised) axes are stored in the Map; normalisation happens
-        // at `transform_at` time — matching the prismatic/revolute precedent.
+        // where axis_x ⊥ axis_y (both Directions), range_x / range_y are LENGTH
+        // ranges, range_theta is an ANGLE range. The two unit Directions are
+        // stored in the Map unchanged.
         "planar" => {
             if args.len() != 5 {
                 return Some(Value::Undef);
             }
-            // Validate axis_x: dimensionless Vector3, finite, non-zero.
-            let comps_x = match validate_axis(&args[0]) {
+            let unit_x = match axis_components(&args[0]) {
                 Some(c) => c,
                 None => return Some(Value::Undef),
             };
-            // Validate axis_y: dimensionless Vector3, finite, non-zero.
-            let comps_y = match validate_axis(&args[1]) {
+            let unit_y = match axis_components(&args[1]) {
                 Some(c) => c,
                 None => return Some(Value::Undef),
             };
-            // Perpendicularity check: `|dot(unit_x, unit_y)| < 1e-9`.  Normalise
-            // each axis first so the dot product is in cos-angle units.  Rationale
-            // and FP-tolerance discussion live on `unit_axes_xy_from_planar_map`
+            // Perpendicularity check: `|dot(unit_x, unit_y)| < 1e-9`, in
+            // cos-angle units because both axes are unit.  Rationale and
+            // FP-tolerance discussion live on `unit_axes_xy_from_planar_map`
             // (single source of truth; see also docs/prds/v0_2/per-purpose-tolerance.md).
-            let unit_x = unit_normalize(comps_x);
-            let unit_y = unit_normalize(comps_y);
             let dot = unit_x[0] * unit_y[0] + unit_x[1] * unit_y[1] + unit_x[2] * unit_y[2];
             if dot.abs() >= 1e-9 {
                 return Some(Value::Undef);
@@ -142,17 +136,14 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
         // task 5.
         //
         // Signature: cylindrical(axis, translation_range, rotation_range)
-        // where axis is a dimensionless Vector3 (finite, non-zero), translation_range
-        // is a LENGTH range (bounded), and rotation_range is an ANGLE range (bounded).
-        // The raw (unnormalised) axis is stored; normalisation happens at
-        // `transform_at` and `joint_jacobian` time — matching the prismatic /
-        // revolute / planar precedent.
+        // where axis is a Direction, translation_range is a LENGTH range
+        // (bounded), and rotation_range is an ANGLE range (bounded). The unit
+        // Direction is stored unchanged.
         "cylindrical" => {
             if args.len() != 3 {
                 return Some(Value::Undef);
             }
-            // Validate axis: dimensionless Vector3, finite, non-zero.
-            if validate_axis(&args[0]).is_none() {
+            if axis_components(&args[0]).is_none() {
                 return Some(Value::Undef);
             }
             // Validate translation_range: bounded, LENGTH-dimensioned.
@@ -269,12 +260,12 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
                     };
                     // Extract x (metres), y (metres), theta (radians).
                     let x = match length_input(&items[0]) {
-                        Some(v) => v,
-                        None => return Some(Value::Undef),
+                        Ok(Some(v)) => v,
+                        Ok(None) | Err(_) => return Some(Value::Undef),
                     };
                     let y = match length_input(&items[1]) {
-                        Some(v) => v,
-                        None => return Some(Value::Undef),
+                        Ok(Some(v)) => v,
+                        Ok(None) | Err(_) => return Some(Value::Undef),
                     };
                     let theta = match trig_input(&items[2]) {
                         Some(v) => v,
@@ -458,8 +449,8 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
                     // both helpers reject wrong-dim Scalars and non-finite values.
                     let v_si = if parent_kind == "prismatic" {
                         match length_input(&args[1]) {
-                            Some(d) => d,
-                            None => return Some(Value::Undef),
+                            Ok(Some(d)) => d,
+                            Ok(None) | Err(_) => return Some(Value::Undef),
                         }
                     } else {
                         match trig_input(&args[1]) {
@@ -532,13 +523,13 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
                 Some(r) => r,
                 None => return Some(Value::Undef),
             };
-            // Extract offset: use parent-dimension-keyed helper (length_input / trig_input)
-            // so bare Real/Int is accepted in addition to correctly-dimensioned Scalar.
+            // Extract offset: use parent-dimension-keyed helper (length_input / trig_input):
+            // a prismatic offset must be a LENGTH, a revolute one an ANGLE or bare radians.
             let offset_si = if args.len() == 3 {
                 if is_prismatic {
                     match length_input(&args[2]) {
-                        Some(d) => d,
-                        None => return Some(Value::Undef),
+                        Ok(Some(d)) => d,
+                        Ok(None) | Err(_) => return Some(Value::Undef),
                     }
                 } else {
                     match trig_input(&args[2]) {
@@ -585,8 +576,8 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
             }
             // Parse lead as a LENGTH value (SI metres).
             let lead_si = match length_input(&args[1]) {
-                Some(v) => v,
-                None => return Some(Value::Undef),
+                Ok(Some(v)) => v,
+                Ok(None) | Err(_) => return Some(Value::Undef),
             };
             // Compute the dimensionless ratio: lead / (2π).
             let ratio = lead_si / (2.0 * std::f64::consts::PI);
@@ -658,8 +649,8 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
             }
             // Parse pitch_radius as a LENGTH value (SI metres).
             let pitch_radius_si = match length_input(&args[1]) {
-                Some(v) => v,
-                None => return Some(Value::Undef),
+                Ok(Some(v)) => v,
+                Ok(None) | Err(_) => return Some(Value::Undef),
             };
             // ratio = pitch_radius (dimensionless scaling factor for the coupling).
             let ratio = pitch_radius_si;
@@ -677,11 +668,8 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
             if args.len() != 1 {
                 return Some(Value::Undef);
             }
-            // Returns the axis as stored at construction — the raw, potentially
-            // unnormalized input vector.  `transform_at` normalizes to unit
-            // length when computing the resulting Transform; this accessor
-            // preserves the original value so callers can inspect what was
-            // passed to `prismatic`/`revolute`.
+            // Returns the axis as stored at construction: the joint's unit
+            // Direction, exactly as passed to `prismatic`/`revolute`.
             match &args[0] {
                 Value::Map(m) => m
                     .get(&Value::String("axis".to_string()))
@@ -764,6 +752,60 @@ pub(crate) fn eval_joints(name: &str, args: &[Value]) -> Option<Value> {
         }
         _ => return None,
     })
+}
+
+/// Post-`Value::Undef` classifier for the joint builtins that read a LENGTH
+/// position (`transform_at`, `couple`, `screw`, `rack_and_pinion`), drained by
+/// reify-expr's `emit_undef_builtin_diagnostics`. A position refused by
+/// dimension, a bare number included, is one `DimensionedArgRejected` Error
+/// naming the argument; an unresolved (`Value::Undef`) argument is never
+/// diagnosed.
+pub fn diagnose(name: &str, args: &[Value]) -> Option<Diagnostic> {
+    let (arg, rejection) = refused_length_position(name, args)?;
+    Some(rejection.to_error(name, &arg))
+}
+
+/// The first LENGTH position of `name(args)` that [`length_input`] refuses,
+/// with its argument name: exactly the positions the [`eval_joints`] arms read.
+fn refused_length_position(name: &str, args: &[Value]) -> Option<(String, ArgRejection)> {
+    let refused = |arg: &str, v: &Value| length_input(v).err().map(|r| (arg.to_string(), r));
+    match (name, args) {
+        ("screw", [_, lead]) => refused("lead", lead),
+        ("rack_and_pinion", [_, pitch_radius]) => refused("pitch_radius", pitch_radius),
+        ("couple", [parent, _, offset]) if joint_kind(parent) == Some("prismatic") => {
+            refused("offset", offset)
+        }
+        ("transform_at", [joint, v]) => match (joint_kind(joint)?, v) {
+            ("prismatic", _) => refused("v", v),
+            ("planar", Value::List(items)) if items.len() == 3 => {
+                refused("v[0]", &items[0]).or_else(|| refused("v[1]", &items[1]))
+            }
+            ("cylindrical", Value::List(items)) if items.len() == 2 => refused("v[0]", &items[0]),
+            ("coupling", _)
+                if joint_field(joint, "parent").and_then(joint_kind) == Some("prismatic") =>
+            {
+                refused("v", v)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The `kind` string of a joint Map; `None` for any other value.
+fn joint_kind(joint: &Value) -> Option<&str> {
+    match joint_field(joint, "kind")? {
+        Value::String(kind) => Some(kind),
+        _ => None,
+    }
+}
+
+/// The `key` field of a joint Map; `None` for any other value.
+fn joint_field<'a>(joint: &'a Value, key: &str) -> Option<&'a Value> {
+    match joint {
+        Value::Map(map) => map.get(&Value::String(key.to_string())),
+        _ => None,
+    }
 }
 
 /// Compute the SE(3) twist column for a joint Map.
@@ -1171,35 +1213,27 @@ fn ratio_input(v: &Value) -> Option<f64> {
     }
 }
 
-/// Extract metres from a `transform_at` value argument for a Prismatic joint.
+/// Read metres from a joint LENGTH position (a prismatic displacement, a
+/// planar / cylindrical length component, a coupling offset, a screw lead, a
+/// rack pitch radius).
 ///
-/// Accepts:
-/// - `Value::Scalar { dimension: LENGTH, .. }` — si_value is metres.
-/// - `Value::Real(r)` / `Value::Int(i)` — treated as metres directly.
+/// - `Ok(Some(m))`: accepted, a finite LENGTH `Value::Scalar`.
+/// - `Ok(None)`: unresolved (`Value::Undef`) or non-finite.
+/// - `Err`: refused by dimension — a bare `Value::Real` / `Value::Int` included,
+///   which would otherwise read as metres (the 10-vs-10mm hazard).
 ///
-/// Returns `None` for any other variant (wrong dimension, non-finite).
-fn length_input(v: &Value) -> Option<f64> {
-    match v {
-        Value::Scalar {
-            si_value,
-            dimension,
-        } => {
-            if *dimension == DimensionVector::LENGTH && si_value.is_finite() {
-                Some(*si_value)
-            } else {
-                None
-            }
-        }
-        Value::Real(r) if r.is_finite() => Some(*r),
-        Value::Int(i) => Some(*i as f64),
-        _ => None,
-    }
+/// The value path maps both non-accepted arms to `Value::Undef`; [`diagnose`]
+/// reports the `Err`. The one LENGTH motion-component reader is
+/// [`crate::loop_closure::length_component`], shared with the loop-closure
+/// binding reader so a bound and a driven displacement accept the same values.
+fn length_input(v: &Value) -> Result<Option<f64>, ArgRejection> {
+    crate::loop_closure::length_component(v)
 }
 
 /// Extract `(dist, theta)` from a cylindrical motion-variable argument.
 ///
 /// Accepts a 2-element `Value::List` whose elements are:
-/// - `items[0]`: a length scalar (LENGTH-dim Scalar, or bare Real/Int as metres)
+/// - `items[0]`: a length scalar (LENGTH-dim Scalar; a bare number is refused)
 /// - `items[1]`: an angle scalar (ANGLE-dim Scalar, or bare Real/Int as radians)
 ///
 /// Returns `None` if:
@@ -1221,27 +1255,16 @@ fn cylindrical_motion_vars(value: &Value) -> Option<(f64, f64)> {
         Value::List(items) if items.len() == 2 => items,
         _ => return None,
     };
-    let dist = length_input(&items[0])?;
+    let dist = length_input(&items[0]).ok().flatten()?;
     let theta = trig_input(&items[1])?;
     Some((dist, theta))
 }
 
-/// Unit-normalise a 3-component array.
-///
-/// The caller must have already validated the input via [`validate_axis`],
-/// which guarantees non-zero, finite magnitude — so the division is safe.
-/// Shared by the `"planar"` constructor (perpendicularity check), by
-/// [`unit_axes_xy_from_planar_map`], and by [`unit_axis_from_map`], so the
-/// normalisation formula lives in exactly one place.
-fn unit_normalize(comps: [f64; 3]) -> [f64; 3] {
-    let mag = (comps[0] * comps[0] + comps[1] * comps[1] + comps[2] * comps[2]).sqrt();
-    [comps[0] / mag, comps[1] / mag, comps[2] / mag]
-}
-
-/// Extract and unit-normalise both `"axis_x"` and `"axis_y"` from a planar joint Map.
+/// Extract the unit components of both `"axis_x"` and `"axis_y"` from a planar
+/// joint Map.
 ///
 /// Returns `Some((unit_x, unit_y))` on success, `None` if either field is
-/// missing, fails [`validate_axis`] validation, or the two axes are not
+/// missing or not a Direction ([`axis_components`]), or the two axes are not
 /// perpendicular (`|dot(unit_x, unit_y)| >= 1e-9`).
 ///
 /// The perpendicularity predicate uses the same tolerance (1e-9) and formula as
@@ -1278,10 +1301,8 @@ fn unit_normalize(comps: [f64; 3]) -> [f64; 3] {
 fn unit_axes_xy_from_planar_map(map: &BTreeMap<Value, Value>) -> Option<([f64; 3], [f64; 3])> {
     let axis_x_val = map.get(&Value::String("axis_x".to_string()))?;
     let axis_y_val = map.get(&Value::String("axis_y".to_string()))?;
-    let cx = validate_axis(axis_x_val)?;
-    let cy = validate_axis(axis_y_val)?;
-    let unit_x = unit_normalize(cx);
-    let unit_y = unit_normalize(cy);
+    let unit_x = axis_components(axis_x_val)?;
+    let unit_y = axis_components(axis_y_val)?;
     // Perpendicularity guard — mirrors the constructor check at joints.rs:67-76.
     // Parallel or anti-parallel axes produce a zero cross product, which would
     // yield a degenerate (all-zero) rotation axis in the `transform_at` planar
@@ -1294,31 +1315,16 @@ fn unit_axes_xy_from_planar_map(map: &BTreeMap<Value, Value>) -> Option<([f64; 3
     Some((unit_x, unit_y))
 }
 
-/// Look up the `"axis"` field in a joint map, validate it via [`validate_axis`],
-/// and return the unit-normalized `[x, y, z]` components.
-///
-/// Returns `None` if the field is absent or validation fails.
-/// Both the `"prismatic"` and `"revolute"` arms of `transform_at` call this
-/// helper to avoid duplicating the axis lookup and normalization logic.
+/// Look up the `"axis"` field in a joint map and return its unit `[x, y, z]`
+/// components, or `None` if the field is absent or not a Direction.
 fn unit_axis_from_map(map: &BTreeMap<Value, Value>) -> Option<[f64; 3]> {
-    let axis_val = map.get(&Value::String("axis".to_string()))?;
-    let comps = validate_axis(axis_val)?;
-    Some(unit_normalize(comps))
+    axis_components(map.get(&Value::String("axis".to_string()))?)
 }
 
-/// Validate an axis value: must be a Vector3 of dimensionless components,
-/// all finite, with non-zero magnitude.
-///
-/// Returns `Some([x, y, z])` (the raw components, not normalized) on success,
-/// `None` on any failure.
-///
-/// Delegates to [`crate::helpers::validate_dimensionless_unit_axis_vec3`], the
-/// shared helper that unifies axis-validation across the joints, supports, and
-/// loads modules. The wrapper is preserved (rather than replacing every call
-/// site) so the existing rustdoc cross-references in this file (e.g. on
-/// `unit_axes_xy_from_planar_map` and `unit_axis_from_map`) remain valid.
-fn validate_axis(value: &Value) -> Option<[f64; 3]> {
-    crate::helpers::validate_dimensionless_unit_axis_vec3(value)
+/// The unit components of a Direction axis; `None` for any other value (a
+/// Vector is not a direction).
+fn axis_components(value: &Value) -> Option<[f64; 3]> {
+    decode_direction(value).ok().map(|unit| unit.components())
 }
 
 /// Validate a range value: must be `Value::Range` with both lower and upper
@@ -1429,6 +1435,7 @@ pub(crate) const DRIVING_JOINT_KINDS: &[&str] =
 /// Used by `snapshot::eval_snapshot` (`bind` arm) and
 /// `sweep::eval_sweep` (`dim` / `sweep` / `sweep_grid` arms) to reject
 /// coupling and fixed joints before constructing a binding or sweep-dim Map.
+/// `loop_closure::is_driving_kind` is its typed twin for the loop-closure solve.
 ///
 /// Tied to [`DRIVING_JOINT_KINDS`] via `contains` so a future kind addition
 /// only needs to be made in the constant — the predicate follows automatically.
@@ -1501,9 +1508,8 @@ fn make_coupling(parent: Value, ratio: Value, offset: Value) -> Value {
 /// Build a planar joint `Value::Map` with the six-key layout:
 /// `"axis_x"`, `"axis_y"`, `"kind"`, `"range_theta"`, `"range_x"`, `"range_y"`.
 ///
-/// Keys are in BTreeMap alphabetical order.  Raw (potentially unnormalised) axes
-/// are stored — normalisation happens at `transform_at` time, matching the
-/// prismatic/revolute `make_joint` precedent.
+/// Keys are in BTreeMap alphabetical order.  The axes are the caller's unit
+/// Directions, stored unchanged, as in `make_joint`.
 fn make_planar(
     axis_x: Value,
     axis_y: Value,
@@ -1546,9 +1552,8 @@ fn make_spherical(range_angle: Value) -> Value {
 /// `"axis"`, `"kind"`, `"rotation_range"`, `"translation_range"`.
 ///
 /// Keys are in `BTreeMap` alphabetical order, mirroring `make_joint` /
-/// `make_planar` / `make_spherical`.  The raw (unnormalised) axis is
-/// stored; normalisation happens at `transform_at` / `joint_jacobian`
-/// time, matching the prismatic / revolute precedent.
+/// `make_planar` / `make_spherical`.  The axis is the caller's unit
+/// Direction, stored unchanged.
 ///
 /// Design intent (PRD task 5): the cylindrical joint is the flat composite
 /// of prismatic ⊕ revolute on a single shared axis.  Storing translation_range
@@ -1757,8 +1762,8 @@ fn transform_at_simple_joint(kind: &str, map: &BTreeMap<Value, Value>, value: &V
             };
             // Accept Length Scalar or bare Real/Int as metres
             let dist = match length_input(value) {
-                Some(d) => d,
-                None => return Value::Undef,
+                Ok(Some(d)) => d,
+                Ok(None) | Err(_) => return Value::Undef,
             };
             // length_input already enforces finiteness for the Scalar/Real
             // branches; the Int branch yields finite f64 by construction.
@@ -1817,14 +1822,15 @@ fn transform_at_simple_joint(kind: &str, map: &BTreeMap<Value, Value>, value: &V
 
 #[cfg(test)]
 mod tests {
-    use super::{JOINT_KINDS, is_joint_value};
+    use super::{JOINT_KINDS, diagnose, is_joint_value};
     use crate::eval_builtin;
     use crate::test_fixtures::{
         angle_range_0_to_pi, axis_x_unit, axis_y_unit, axis_z_unit, cylindrical_z_joint,
         length_range_0_to_1m, planar_xy_joint, spherical_joint,
     };
-    use reify_core::DimensionVector;
+    use reify_core::{DiagnosticCode, DimensionVector};
     use reify_ir::Value;
+    use reify_test_support::direction_val;
 
     // ── prismatic constructor: happy path ────────────────────────────────────
 
@@ -2134,7 +2140,7 @@ mod tests {
     }
 
     fn prismatic_y_joint() -> Value {
-        let axis = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis = direction_val(0.0, 1.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::length(0.0))),
             upper: Some(Box::new(Value::length(5.0))),
@@ -2145,7 +2151,7 @@ mod tests {
     }
 
     fn prismatic_z_joint() -> Value {
-        let axis = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]);
+        let axis = direction_val(0.0, 0.0, 1.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::length(-5.0))),
             upper: Some(Box::new(Value::length(5.0))),
@@ -2328,11 +2334,7 @@ mod tests {
     fn prismatic_transform_at_diagonal_axis() {
         // axis = [1,1,0]/√2, value = √2 m → translation = [1m, 1m, 0m]
         let sq2 = std::f64::consts::SQRT_2;
-        let axis = Value::Vector(vec![
-            Value::Real(1.0 / sq2),
-            Value::Real(1.0 / sq2),
-            Value::Real(0.0),
-        ]);
+        let axis = direction_val(1.0 / sq2, 1.0 / sq2, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::length(0.0))),
             upper: Some(Box::new(Value::length(10.0))),
@@ -2353,7 +2355,7 @@ mod tests {
     #[test]
     fn prismatic_transform_at_unnormalized_axis() {
         // axis = [2, 0, 0] (magnitude 2), value = 1m → normalized axis [1,0,0] → translation = [1m, 0, 0]
-        let axis = Value::Vector(vec![Value::Real(2.0), Value::Real(0.0), Value::Real(0.0)]);
+        let axis = direction_val(2.0, 0.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::length(0.0))),
             upper: Some(Box::new(Value::length(5.0))),
@@ -2372,17 +2374,21 @@ mod tests {
     }
 
     #[test]
-    fn prismatic_transform_at_bare_real_value() {
-        // bare Value::Real(0.5) accepted as 0.5 metres
-        let joint = prismatic_x_joint();
-        let result = eval_builtin("transform_at", &[joint, Value::Real(0.5)]);
-        assert_transform_approx(
-            &result,
-            (1.0, 0.0, 0.0, 0.0),
-            [0.5, 0.0, 0.0],
-            1e-12,
-            "prismatic X, bare Real(0.5)",
-        );
+    fn prismatic_transform_at_bare_value_refused() {
+        // A prismatic displacement is a LENGTH: a bare Real / Int is refused,
+        // and the refusal is named.
+        for bare in [Value::Real(0.5), Value::Int(1)] {
+            let args = [prismatic_x_joint(), bare.clone()];
+            assert!(
+                eval_builtin("transform_at", &args).is_undef(),
+                "bare {bare:?} displacement must be refused"
+            );
+            assert_eq!(
+                diagnose("transform_at", &args).and_then(|d| d.code),
+                Some(DiagnosticCode::DimensionedArgRejected),
+                "bare {bare:?} displacement refusal must be named"
+            );
+        }
     }
 
     // ── transform_at on Revolute: helpers ────────────────────────────────────
@@ -2392,7 +2398,7 @@ mod tests {
     }
 
     fn revolute_x_joint() -> Value {
-        let axis = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
+        let axis = direction_val(1.0, 0.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(0.0))),
             upper: Some(Box::new(Value::angle(std::f64::consts::PI))),
@@ -2403,7 +2409,7 @@ mod tests {
     }
 
     fn revolute_y_joint() -> Value {
-        let axis = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis = direction_val(0.0, 1.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(0.0))),
             upper: Some(Box::new(Value::angle(std::f64::consts::PI))),
@@ -2499,7 +2505,7 @@ mod tests {
     fn revolute_transform_at_unnormalized_axis() {
         // axis [0, 0, 2] (magnitude 2) with π/2 → same rotation as [0,0,1] with π/2
         let pi = std::f64::consts::PI;
-        let axis = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(2.0)]);
+        let axis = direction_val(0.0, 0.0, 2.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(0.0))),
             upper: Some(Box::new(Value::angle(pi))),
@@ -2795,24 +2801,24 @@ mod tests {
 
     #[test]
     fn joint_axis_prismatic_returns_stored_axis() {
-        let axis = axis_x_unit();
-        let joint = eval_builtin("prismatic", &[axis.clone(), length_range_0_to_1m()]);
-        assert_eq!(
-            eval_builtin("joint_axis", &[joint]),
-            axis,
-            "joint_axis(prismatic) should return stored axis"
+        let joint = eval_builtin(
+            "prismatic",
+            &[direction_val(0.0, 1.0, 0.0), length_range_0_to_1m()],
         );
+        let axis = eval_builtin("joint_axis", &[joint]);
+        assert_eq!(axis, direction_val(0.0, 1.0, 0.0));
+        assert_eq!(format!("{axis}"), "dir(0, 1, 0)");
     }
 
     #[test]
     fn joint_axis_revolute_returns_stored_axis() {
-        let axis = axis_z_unit();
-        let joint = eval_builtin("revolute", &[axis.clone(), angle_range_0_to_pi()]);
-        assert_eq!(
-            eval_builtin("joint_axis", &[joint]),
-            axis,
-            "joint_axis(revolute) should return stored axis"
+        let joint = eval_builtin(
+            "revolute",
+            &[direction_val(0.0, 0.0, 1.0), angle_range_0_to_pi()],
         );
+        let axis = eval_builtin("joint_axis", &[joint]);
+        assert_eq!(axis, direction_val(0.0, 0.0, 1.0));
+        assert_eq!(format!("{axis}"), "dir(0, 0, 1)");
     }
 
     #[test]
@@ -2837,6 +2843,232 @@ mod tests {
         assert!(
             eval_builtin("joint_axis", &[joint, Value::Real(0.0)]).is_undef(),
             "joint_axis with 2 args should return Undef"
+        );
+    }
+
+    // ── axes are Directions (direction-typing ζ-a) ───────────────────────────
+
+    fn origin_point() -> Value {
+        Value::Point(vec![
+            Value::length(0.0),
+            Value::length(0.0),
+            Value::length(0.0),
+        ])
+    }
+
+    fn map_field(joint: &Value, key: &str) -> Value {
+        match joint {
+            Value::Map(m) => m
+                .get(&Value::String(key.to_string()))
+                .cloned()
+                .unwrap_or(Value::Undef),
+            other => panic!("expected a joint Map, got {other:?}"),
+        }
+    }
+
+    /// Every axial ctor form, built around the given axis (`axis_y` is the
+    /// planar second axis, perpendicular to `axis`).
+    fn axial_joint_calls(axis: &Value, axis_y: &Value) -> Vec<(&'static str, Vec<Value>)> {
+        vec![
+            ("prismatic", vec![axis.clone(), length_range_0_to_1m()]),
+            (
+                "prismatic",
+                vec![axis.clone(), length_range_0_to_1m(), origin_point()],
+            ),
+            ("revolute", vec![axis.clone(), angle_range_0_to_pi()]),
+            (
+                "revolute",
+                vec![axis.clone(), angle_range_0_to_pi(), origin_point()],
+            ),
+            (
+                "cylindrical",
+                vec![axis.clone(), length_range_0_to_1m(), angle_range_0_to_pi()],
+            ),
+            (
+                "planar",
+                vec![
+                    axis.clone(),
+                    axis_y.clone(),
+                    length_range_0_to_1m(),
+                    length_range_0_to_1m(),
+                    angle_range_0_to_pi(),
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn axial_ctors_store_the_direction_axis_unchanged() {
+        let axis = direction_val(1.0, 1.0, 0.0);
+        let axis_y = direction_val(1.0, -1.0, 0.0);
+        for (name, args) in axial_joint_calls(&axis, &axis_y) {
+            let joint = eval_builtin(name, &args);
+            let key = if name == "planar" { "axis_x" } else { "axis" };
+            assert_eq!(map_field(&joint, key), axis, "{name}/{}", args.len());
+            if name == "planar" {
+                assert_eq!(map_field(&joint, "axis_y"), axis_y, "planar axis_y");
+            }
+        }
+    }
+
+    #[test]
+    fn axial_ctors_reject_the_vector_shapes_the_old_validator_accepted() {
+        let comps = || vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)];
+        let perpendicular = direction_val(1.0, 0.0, 0.0);
+        for vector_like in [
+            Value::Vector(comps()),
+            Value::Tensor(comps()),
+            Value::Point(comps()),
+        ] {
+            for (name, args) in axial_joint_calls(&vector_like, &perpendicular) {
+                assert!(
+                    eval_builtin(name, &args).is_undef(),
+                    "{name}/{} with a {vector_like:?} axis must be Undef",
+                    args.len()
+                );
+            }
+        }
+        let planar_vector_y = eval_builtin(
+            "planar",
+            &[
+                perpendicular,
+                Value::Vector(comps()),
+                length_range_0_to_1m(),
+                length_range_0_to_1m(),
+                angle_range_0_to_pi(),
+            ],
+        );
+        assert!(planar_vector_y.is_undef(), "a Vector axis_y must be Undef");
+    }
+
+    fn translation_bits(transform: &Value) -> [u64; 3] {
+        let Value::Transform { translation, .. } = transform else {
+            panic!("expected a Transform, got {transform:?}");
+        };
+        let Value::Vector(comps) = translation.as_ref() else {
+            panic!("expected a Vector translation, got {translation:?}");
+        };
+        std::array::from_fn(|i| comps[i].as_f64().expect("numeric component").to_bits())
+    }
+
+    #[test]
+    fn prismatic_translation_is_the_direction_components_times_the_distance() {
+        let axis = direction_val(1.0, 1.0, 0.0);
+        let Value::Direction(unit) = axis else {
+            unreachable!()
+        };
+        let joint = eval_builtin("prismatic", &[axis, length_range_0_to_1m()]);
+        let transform = eval_builtin("transform_at", &[joint, Value::length(0.2)]);
+        let expected = unit.components().map(|c| (0.2 * c).to_bits());
+        assert_eq!(
+            translation_bits(&transform),
+            expected,
+            "one normalisation: the stored unit components scale the distance exactly"
+        );
+    }
+
+    #[test]
+    fn basis_direction_axes_give_bitwise_identical_transforms() {
+        let joint = eval_builtin(
+            "prismatic",
+            &[direction_val(0.0, 0.0, 1.0), length_range_0_to_1m()],
+        );
+        let transform = eval_builtin("transform_at", &[joint, Value::length(-2.0)]);
+        assert_eq!(
+            translation_bits(&transform),
+            [0.0, 0.0, 1.0].map(|c: f64| (-2.0 * c).to_bits()),
+            "a signed-basis Direction scales the distance exactly as the vec3 basis did"
+        );
+
+        let joint = eval_builtin(
+            "revolute",
+            &[direction_val(0.0, 0.0, 1.0), angle_range_0_to_pi()],
+        );
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let transform = eval_builtin("transform_at", &[joint, Value::angle(half_pi)]);
+        let Value::Transform { rotation, .. } = &transform else {
+            panic!("expected a Transform, got {transform:?}");
+        };
+        assert_eq!(
+            **rotation,
+            super::axis_angle_quaternion(0.0, 0.0, 1.0, half_pi),
+            "a signed-basis Direction feeds the rotation unchanged"
+        );
+    }
+
+    #[test]
+    fn planar_rejects_non_perpendicular_directions() {
+        let joint = eval_builtin(
+            "planar",
+            &[
+                direction_val(1.0, 0.0, 0.0),
+                direction_val(1.0, 1.0, 0.0),
+                length_range_0_to_1m(),
+                length_range_0_to_1m(),
+                angle_range_0_to_pi(),
+            ],
+        );
+        assert!(joint.is_undef(), "non-perpendicular axes must be Undef");
+    }
+
+    #[test]
+    fn hand_built_maps_with_a_vector_axis_are_undef_at_use() {
+        let vector = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
+        let with_vector = |joint: Value, key: &str| -> Value {
+            let Value::Map(mut m) = joint else {
+                panic!("expected a joint Map");
+            };
+            m.insert(Value::String(key.to_string()), vector.clone());
+            Value::Map(m)
+        };
+        let prismatic = with_vector(
+            eval_builtin(
+                "prismatic",
+                &[direction_val(1.0, 0.0, 0.0), length_range_0_to_1m()],
+            ),
+            "axis",
+        );
+        let revolute = with_vector(
+            eval_builtin(
+                "revolute",
+                &[direction_val(1.0, 0.0, 0.0), angle_range_0_to_pi()],
+            ),
+            "axis",
+        );
+        let planar = with_vector(
+            eval_builtin(
+                "planar",
+                &[
+                    direction_val(1.0, 0.0, 0.0),
+                    direction_val(0.0, 1.0, 0.0),
+                    length_range_0_to_1m(),
+                    length_range_0_to_1m(),
+                    angle_range_0_to_pi(),
+                ],
+            ),
+            "axis_x",
+        );
+        for (label, joint, motion) in [
+            ("prismatic", prismatic, Value::length(0.1)),
+            ("revolute", revolute, Value::angle(0.1)),
+        ] {
+            assert!(
+                eval_builtin("transform_at", &[joint.clone(), motion.clone()]).is_undef(),
+                "{label}: transform_at"
+            );
+            assert!(
+                eval_builtin("joint_jacobian", &[joint, motion]).is_undef(),
+                "{label}: joint_jacobian"
+            );
+        }
+        let planar_motion = Value::List(vec![
+            Value::length(0.1),
+            Value::length(0.1),
+            Value::angle(0.1),
+        ]);
+        assert!(
+            eval_builtin("transform_at", &[planar, planar_motion]).is_undef(),
+            "planar: transform_at"
         );
     }
 
@@ -3174,30 +3406,24 @@ mod tests {
     }
 
     #[test]
-    fn couple_prismatic_int_offset_accepted() {
-        // Value::Int(1) is accepted by length_input for a prismatic parent
-        // and stored as Value::length(1.0)
+    fn couple_prismatic_bare_offset_refused() {
+        // A prismatic offset is a LENGTH: a bare Int / Real would read as
+        // metres (the 10-vs-10mm hazard), so length_input refuses both.
+        for bare in [Value::Int(1), Value::Real(1.5)] {
+            let args = [prismatic_x_joint(), Value::Real(1.0), bare.clone()];
+            assert!(
+                eval_builtin("couple", &args).is_undef(),
+                "bare {bare:?} prismatic offset must be refused"
+            );
+            assert_eq!(
+                diagnose("couple", &args).and_then(|d| d.code),
+                Some(DiagnosticCode::DimensionedArgRejected),
+                "bare {bare:?} prismatic offset refusal must be named"
+            );
+        }
         let result = eval_builtin(
             "couple",
-            &[prismatic_x_joint(), Value::Real(1.0), Value::Int(1)],
-        );
-        let map = match result {
-            Value::Map(m) => m,
-            other => panic!("expected Value::Map, got {:?}", other),
-        };
-        assert_eq!(
-            map.get(&Value::String("offset".to_string())),
-            Some(&Value::length(1.0)),
-            "Int(1) offset for prismatic should be stored as Value::length(1.0)"
-        );
-    }
-
-    #[test]
-    fn couple_prismatic_bare_real_offset_accepted() {
-        // bare Value::Real(1.5) is accepted by length_input for a prismatic parent
-        let result = eval_builtin(
-            "couple",
-            &[prismatic_x_joint(), Value::Real(1.0), Value::Real(1.5)],
+            &[prismatic_x_joint(), Value::Real(1.0), Value::length(1.5)],
         );
         let map = match result {
             Value::Map(m) => m,
@@ -3206,7 +3432,7 @@ mod tests {
         assert_eq!(
             map.get(&Value::String("offset".to_string())),
             Some(&Value::length(1.5)),
-            "Real(1.5) offset for prismatic should be stored as Value::length(1.5)"
+            "a LENGTH offset for prismatic is stored as given"
         );
     }
 
@@ -3485,16 +3711,15 @@ mod tests {
     }
 
     #[test]
-    fn coupling_prismatic_bare_real_value() {
-        // bare Real(0.5) accepted as 0.5 metres; ratio=1, offset=0 → [0.5,0,0]
+    fn coupling_prismatic_bare_real_value_refused() {
+        // A prismatic coupling's input is a LENGTH: bare Real(0.5) is refused,
+        // and the refusal is named.
         let c = eval_builtin("couple", &[prismatic_x_joint(), Value::Real(1.0)]);
-        let result = eval_builtin("transform_at", &[c, Value::Real(0.5)]);
-        assert_transform_approx(
-            &result,
-            (1.0, 0.0, 0.0, 0.0),
-            [0.5, 0.0, 0.0],
-            1e-12,
-            "coupling prismatic bare Real(0.5), ratio=1 → [0.5,0,0]",
+        let args = [c, Value::Real(0.5)];
+        assert!(eval_builtin("transform_at", &args).is_undef());
+        assert_eq!(
+            diagnose("transform_at", &args).and_then(|d| d.code),
+            Some(DiagnosticCode::DimensionedArgRejected)
         );
     }
 
@@ -3696,7 +3921,7 @@ mod tests {
     #[test]
     fn joint_jacobian_prismatic_unnormalized_axis() {
         // (c) prismatic with axis [2,0,0] (magnitude 2) is normalized to [1,0,0] in linear.
-        let axis = Value::Vector(vec![Value::Real(2.0), Value::Real(0.0), Value::Real(0.0)]);
+        let axis = direction_val(2.0, 0.0, 0.0);
         let range = length_range_0_to_1m();
         let joint = eval_builtin("prismatic", &[axis, range]);
         let result = eval_builtin("joint_jacobian", &[joint]);
@@ -3719,7 +3944,7 @@ mod tests {
     #[test]
     fn joint_jacobian_revolute_unnormalized_axis() {
         // Mirror of (c) for revolute: axis [0,0,2] → angular=[0,0,1].
-        let axis = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(2.0)]);
+        let axis = direction_val(0.0, 0.0, 2.0);
         let range = angle_range_0_to_pi();
         let joint = eval_builtin("revolute", &[axis, range]);
         let result = eval_builtin("joint_jacobian", &[joint]);
@@ -4985,8 +5210,8 @@ mod tests {
         // motion = [1m, 0m, 0rad]
         // → translation = 1 * unit_axis_x = [1/√2, 1/√2, 0], identity rotation
         let s2 = std::f64::consts::FRAC_1_SQRT_2; // 1/√2
-        let ax = Value::Vector(vec![Value::Real(s2), Value::Real(s2), Value::Real(0.0)]);
-        let ay = Value::Vector(vec![Value::Real(-s2), Value::Real(s2), Value::Real(0.0)]);
+        let ax = direction_val(s2, s2, 0.0);
+        let ay = direction_val(-s2, s2, 0.0);
         let joint = eval_builtin(
             "planar",
             &[
@@ -5032,8 +5257,8 @@ mod tests {
         //   = (cos(π/8), 0·sin(π/8), -1·sin(π/8), 0·sin(π/8))
         //   = (cos(π/8), 0, -sin(π/8), 0)
         let pi = std::f64::consts::PI;
-        let ax = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
-        let ay = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]);
+        let ax = direction_val(1.0, 0.0, 0.0);
+        let ay = direction_val(0.0, 0.0, 1.0);
         let joint = eval_builtin(
             "planar",
             &[
@@ -5279,11 +5504,7 @@ mod tests {
     #[test]
     fn joint_jacobian_planar_non_axis_aligned_uses_cross_product_plane_normal() {
         let inv_sqrt2 = 1.0 / std::f64::consts::SQRT_2;
-        let axis_y = Value::Vector(vec![
-            Value::Real(0.0),
-            Value::Real(inv_sqrt2),
-            Value::Real(inv_sqrt2),
-        ]);
+        let axis_y = direction_val(0.0, inv_sqrt2, inv_sqrt2);
         let pj = eval_builtin(
             "planar",
             &[
@@ -5382,7 +5603,7 @@ mod tests {
             Value::Real(0.0),
         ]);
         // Non-perpendicular: axis_y = [1,1,0] — dot with [1,0,0] = 1/√2 ≠ 0
-        let non_perp_y = Value::Vector(vec![Value::Real(1.0), Value::Real(1.0), Value::Real(0.0)]);
+        let non_perp_y = direction_val(1.0, 1.0, 0.0);
         // Parallel: axis_y = axis_x = [1,0,0]
         let parallel_y = axis_x_unit();
         // Angle-dimensioned range where LENGTH expected
@@ -5791,7 +6012,7 @@ mod tests {
         // (c) Build a general quaternion via orient_axis_angle([1,1,0], π/3).
         // The rotation sits on a non-axis-aligned axis, so all four quaternion
         // components are non-zero.
-        let axis_xy = Value::Vector(vec![Value::Real(1.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis_xy = direction_val(1.0, 1.0, 0.0);
         let q_general = eval_builtin("orient_axis_angle", &[axis_xy, Value::Real(pi / 3.0)]);
         let (gw, gx, gy, gz) = match &q_general {
             Value::Orientation { w, x, y, z } => (*w, *x, *y, *z),
@@ -5967,10 +6188,8 @@ mod tests {
         use crate::loop_closure_value::JointValue;
 
         let theta = std::f64::consts::FRAC_PI_4;
-        let q = eval_builtin(
-            "orient_axis_angle",
-            &[axis_z_unit(), Value::angle(theta)],
-        );
+        let z_axis = direction_val(0.0, 0.0, 1.0);
+        let q = eval_builtin("orient_axis_angle", &[z_axis, Value::angle(theta)]);
         let (qw, qx, qy, qz) = match q {
             Value::Orientation { w, x, y, z } => (w, x, y, z),
             other => panic!("orient_axis_angle returned non-Orientation: {:?}", other),
@@ -6199,7 +6418,7 @@ mod tests {
 
         // (b) unnormalised axis [2, 0, 0] → unit X; [d=1.0m, θ=π/2] → translation [1,0,0],
         //     rotation about +X by π/2 = (cos(π/4), sin(π/4), 0, 0).
-        let axis_2x = Value::Vector(vec![Value::Real(2.0), Value::Real(0.0), Value::Real(0.0)]);
+        let axis_2x = direction_val(2.0, 0.0, 0.0);
         let cyl_2x = eval_builtin(
             "cylindrical",
             &[axis_2x, length_range_0_to_1m(), angle_range_0_to_pi()],
@@ -6218,7 +6437,7 @@ mod tests {
 
         // (c) diagonal axis [1,1,0]/√2 unit; [d=√2 m, θ=0] → translation [1,1,0], identity rotation.
         let s2 = std::f64::consts::FRAC_1_SQRT_2;
-        let axis_diag = Value::Vector(vec![Value::Real(s2), Value::Real(s2), Value::Real(0.0)]);
+        let axis_diag = direction_val(s2, s2, 0.0);
         let cyl_diag = eval_builtin(
             "cylindrical",
             &[axis_diag, length_range_0_to_1m(), angle_range_0_to_pi()],
@@ -6266,7 +6485,7 @@ mod tests {
         assert_jacobian_list_two_columns(&result_x, [1.0, 0.0, 0.0], "cyl X unit");
 
         // (c) unnormalised axis [3, 4, 0] (magnitude 5) → unit [0.6, 0.8, 0]
-        let axis_345 = Value::Vector(vec![Value::Real(3.0), Value::Real(4.0), Value::Real(0.0)]);
+        let axis_345 = direction_val(3.0, 4.0, 0.0);
         let cyl_345 = eval_builtin(
             "cylindrical",
             &[axis_345, length_range_0_to_1m(), angle_range_0_to_pi()],
@@ -6357,10 +6576,9 @@ mod tests {
     /// argument. All listed shapes return Undef. Also includes two positive
     /// polarity cases: (1) a 2-element `Value::List` with the right dims that
     /// MUST return a Transform — guards against accidental over-rejection of
-    /// the canonical List container shape; (2) a bare `Value::Real` pair that
-    /// pins the `length_input`/`trig_input` bare-Real contract — without this,
-    /// a future tightening to require dimensioned Scalars could silently shrink
-    /// cylindrical's accepted input set.
+    /// the canonical List container shape; (2) a bare `Value::Real` angle that
+    /// pins `trig_input`'s bare-radians contract. A bare translation is refused
+    /// (`length_input` requires a LENGTH), so it sits in the Undef table.
     ///
     /// Container shape is List-only (mirrors the planar arm); a 2-element
     /// `Value::Vector` is rejected as a negative case to keep the joint-zoo
@@ -6407,6 +6625,10 @@ mod tests {
                 "Vector container (wrong shape — List required)",
                 Value::Vector(vec![Value::length(0.5), Value::angle(0.0)]),
             ),
+            (
+                "bare Real translation (would read as metres)",
+                Value::List(vec![Value::Real(0.5), Value::angle(0.0)]),
+            ),
         ];
 
         for (label, motion) in undef_cases {
@@ -6425,15 +6647,13 @@ mod tests {
             result
         );
 
-        // Positive polarity: bare-Real motion vars (interpreted as metres/radians).
-        // Locks in that length_input/trig_input accept Value::Real, mirroring the
-        // planar arm. Without this, a future tightening to require dimensioned
-        // Scalars could silently shrink cylindrical's accepted input set.
-        let bare_real_motion = Value::List(vec![Value::Real(0.5), Value::Real(0.0)]);
-        let result = eval_builtin("transform_at", &[cyl.clone(), bare_real_motion]);
+        // Positive polarity: a bare-Real angle still reads as radians
+        // (trig_input), mirroring the planar arm.
+        let bare_angle_motion = Value::List(vec![Value::length(0.5), Value::Real(0.0)]);
+        let result = eval_builtin("transform_at", &[cyl.clone(), bare_angle_motion]);
         assert!(
             matches!(&result, Value::Transform { .. }),
-            "transform_at(cyl, List[Real, Real]) must return Transform, got {:?}",
+            "transform_at(cyl, List[length, Real]) must return Transform, got {:?}",
             result
         );
     }
@@ -6443,7 +6663,7 @@ mod tests {
     /// Table-driven validation surface for the cylindrical constructor.
     ///
     /// Every row should produce `Value::Undef`. Covers wrong arg counts, axis
-    /// validation failures (reuses `validate_axis`'s contracts), translation_range
+    /// values that are not a Direction (`axis_components`), translation_range
     /// validation failures (LENGTH-typed bounded `Range`), and rotation_range
     /// validation failures (ANGLE-typed bounded `Range`). Mirrors the structure
     /// of `planar_invalid_args_returns_undef` and `spherical_invalid_args_returns_undef`.
@@ -6777,7 +6997,7 @@ mod tests {
     /// Both cylindrical columns share the same unit-normalized direction.
     #[test]
     fn motion_subspace_columns_cylindrical_unnormalized_axis_normalizes_both_columns() {
-        let axis = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(2.0)]);
+        let axis = direction_val(0.0, 0.0, 2.0);
         let joint = eval_builtin("cylindrical", &[axis, length_range_0_to_1m(), angle_range_0_to_pi()]);
         let cols = super::motion_subspace_columns(&joint)
             .expect("motion_subspace_columns on cylindrical joint should return Some");
@@ -6800,7 +7020,7 @@ mod tests {
     /// still returns column `[0,0,1, 0,0,0]`.
     #[test]
     fn motion_subspace_columns_revolute_unnormalized_axis_normalizes() {
-        let axis = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(2.0)]);
+        let axis = direction_val(0.0, 0.0, 2.0);
         let joint = eval_builtin("revolute", &[axis, angle_range_0_to_pi()]);
         let cols = super::motion_subspace_columns(&joint)
             .expect("motion_subspace_columns on revolute joint should return Some");
@@ -6821,7 +7041,7 @@ mod tests {
     /// still returns column `[0,0,0, 1,0,0]`.
     #[test]
     fn motion_subspace_columns_prismatic_unnormalized_axis_normalizes() {
-        let axis = Value::Vector(vec![Value::Real(2.0), Value::Real(0.0), Value::Real(0.0)]);
+        let axis = direction_val(2.0, 0.0, 0.0);
         let joint = eval_builtin("prismatic", &[axis, length_range_0_to_1m()]);
         let cols = super::motion_subspace_columns(&joint)
             .expect("motion_subspace_columns on prismatic joint should return Some");
@@ -7473,9 +7693,9 @@ mod tests {
     //
     // Tests for the `Value::Frame { origin, basis }` arm in `pivot_to_origin` (task 4394 δ).
 
-    /// Helper: create an orient_axis_angle(vec3(ax,ay,az), angle_rad) Value.
+    /// Helper: create an orient_axis_angle(dir(ax,ay,az), angle_rad) Value.
     fn make_orient_axis_angle(ax: f64, ay: f64, az: f64, angle_rad: f64) -> Value {
-        let axis = Value::Vector(vec![Value::Real(ax), Value::Real(ay), Value::Real(az)]);
+        let axis = direction_val(ax, ay, az);
         eval_builtin("orient_axis_angle", &[axis, Value::angle(angle_rad)])
     }
 
@@ -7889,63 +8109,40 @@ mod tests {
         }
     }
 
-    // ── task 5848: the decl/runtime divergence the retype corrects ───────────
+    // ── the five joint direction params require a Direction ──────────────────
 
-    /// Re-tag a dimensionless axis `Value::Vector` as LENGTH, keeping every
-    /// component number bit-identical. The two legs of the pin below then
-    /// differ ONLY in the dimension tag, so nothing else can explain a
-    /// rejection.
-    fn as_length_axis(axis: &Value) -> Value {
+    /// Re-spell a Direction axis as a dimensionless `Value::Vector` with
+    /// bit-identical components, so the two legs of the pin below differ ONLY
+    /// in the value's shape.
+    fn as_vector_axis(axis: &Value) -> Value {
         match axis {
-            Value::Vector(comps) => Value::Vector(
-                comps
-                    .iter()
-                    .map(|c| match c {
-                        Value::Real(r) => Value::length(*r),
-                        other => {
-                            panic!("as_length_axis: expected a Real component, got {other:?}")
-                        }
-                    })
-                    .collect(),
-            ),
-            other => panic!("as_length_axis: expected Value::Vector, got {other:?}"),
+            Value::Direction(unit) => {
+                Value::Vector(unit.components().map(Value::Real).to_vec())
+            }
+            other => panic!("as_vector_axis: expected Value::Direction, got {other:?}"),
         }
     }
 
-    /// Characterization pin for task 5848's ruling that stdlib direction fields
-    /// are DIMENSIONLESS: across ALL FIVE of the joint direction params the
-    /// evaluator ALREADY required a dimensionless axis and evaluated a
-    /// `Length`-dimensioned one to `Undef` — while `kinematic.ri` declared
-    /// `Vec3<Length>`.
-    ///
-    /// That is what makes the retype a CORRECTION rather than a risk. The old
-    /// declaration was not merely "observationally irrelevant"; it was actively
-    /// contradicted by `validate_dimensionless_unit_axis_vec3` (helpers.rs) at
-    /// every constructor guard, so `revolute(vec3(0mm, 0mm, 1mm), …)` was
-    /// already dead on arrival. Steps 1-2 made the declaration honest; they did
-    /// not change what the evaluator accepts.
+    /// The set of params the evaluator requires to be a Direction is exactly
+    /// the set kinematic.ri declares `Direction`, with no member unmatched on
+    /// either side. It isolates the value shape as the sole variable by
+    /// deriving the rejected vector axis from the accepted Direction.
     ///
     /// NOT a copy of the per-constructor validation surfaces
     /// (`prismatic_length_dimensioned_axis_returns_undef`,
     /// `revolute_length_dimensioned_axis_returns_undef`,
     /// `cylindrical_constructor_validation_table`,
-    /// `planar_invalid_args_returns_undef`). Each of those enumerates ONE
-    /// constructor's rejection set, mixing the dimension case in with arity,
-    /// arity-of-vector, zero, NaN and range cases. The claim here is the
-    /// cross-cutting one none of them states: the set of params the evaluator
-    /// requires dimensionless is exactly the set kinematic.ri now declares
-    /// dimensionless, with no member unmatched on either side — and it isolates
-    /// the dimension tag as the sole variable by deriving the rejected axis
-    /// from the accepted one.
+    /// `planar_invalid_args_returns_undef`), each of which enumerates ONE
+    /// constructor's rejection set.
     #[test]
-    fn every_retyped_joint_direction_param_requires_a_dimensionless_axis() {
+    fn every_joint_direction_param_requires_a_direction() {
         let lr = length_range_0_to_1m();
         let ar = angle_range_0_to_pi();
 
         // (kinematic.ri field, builtin — which is also the Map's "kind",
-        //  full arg list with every axis dimensionless, index of THIS field's
-        //  axis slot). The five entries are exactly the five params retyped in
-        //  kinematic.ri; Planar contributes two rows because it has two axes.
+        //  full arg list with every axis a Direction, index of THIS field's
+        //  axis slot). The five entries are exactly the five Direction params
+        //  of kinematic.ri; Planar contributes two rows because it has two axes.
         let cases: Vec<(&str, &str, Vec<Value>, usize)> = vec![
             (
                 "Prismatic.axis",
@@ -7992,27 +8189,26 @@ mod tests {
         ];
 
         for (field, builtin, args, axis_slot) in &cases {
-            // Leg 1 — dimensionless (what kinematic.ri now declares): the
+            // Leg 1 — a Direction (what kinematic.ri declares): the
             // constructor yields a well-formed joint Map.
             match eval_builtin(builtin, args) {
                 Value::Map(m) => assert_eq!(
                     m.get(&Value::String("kind".to_string())),
                     Some(&Value::String((*builtin).to_string())),
-                    "{field}: a dimensionless axis must construct a {builtin} joint Map"
+                    "{field}: a Direction axis must construct a {builtin} joint Map"
                 ),
                 other => panic!(
-                    "{field}: a dimensionless axis must construct a joint Map, got {other:?}"
+                    "{field}: a Direction axis must construct a joint Map, got {other:?}"
                 ),
             }
 
-            // Leg 2 — identical numbers, LENGTH tag (what kinematic.ri used to
-            // declare): rejected outright.
-            let mut dimensioned = args.clone();
-            dimensioned[*axis_slot] = as_length_axis(&args[*axis_slot]);
+            // Leg 2 — identical numbers as a dimensionless vector (what
+            // kinematic.ri used to declare): rejected outright.
+            let mut vector = args.clone();
+            vector[*axis_slot] = as_vector_axis(&args[*axis_slot]);
             assert!(
-                eval_builtin(builtin, &dimensioned).is_undef(),
-                "{field}: an axis carrying the SAME components with a LENGTH tag must \
-                 evaluate to Undef — this is the divergence task 5848's retype closes"
+                eval_builtin(builtin, &vector).is_undef(),
+                "{field}: a vector carrying the SAME components must evaluate to Undef"
             );
         }
     }

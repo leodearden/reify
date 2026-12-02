@@ -50,17 +50,21 @@ function captureListener(eventName: string) {
   };
 }
 
+/** A turn id shaped as the chat store mints it. */
+const TURN_ID = 'msg-1764633600000-1';
+
 beforeEach(() => {
   vi.clearAllMocks();
 });
 
 describe('claude invoke wrappers', () => {
-  it('claudeSendMessage calls invoke with command and text only', async () => {
+  it('claudeSendMessage forwards the store turn id unchanged, with the text and no context', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
-    await claudeSendMessage('hello world');
+    await claudeSendMessage(TURN_ID, 'hello world');
 
     expect(mockInvoke).toHaveBeenCalledWith('claude_send_message', {
+      id: TURN_ID,
       text: 'hello world',
       context: undefined,
     });
@@ -69,13 +73,14 @@ describe('claude invoke wrappers', () => {
   it('claudeSendMessage maps camelCase context to snake_case', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
-    await claudeSendMessage('fix this', {
+    await claudeSendMessage(TURN_ID, 'fix this', {
       selectedEntity: 'Box.body',
       diagnostics: ['error: type mismatch'],
       constraints: ['x > 0'],
     });
 
     expect(mockInvoke).toHaveBeenCalledWith('claude_send_message', {
+      id: TURN_ID,
       text: 'fix this',
       context: {
         selected_entity: 'Box.body',
@@ -88,7 +93,7 @@ describe('claude invoke wrappers', () => {
   it('claudeSendMessage maps currentFile and attachedContexts to snake_case', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
-    await claudeSendMessage('help me', {
+    await claudeSendMessage(TURN_ID, 'help me', {
       selectedEntity: 'Bracket.body',
       diagnostics: ['warning: unused variable'],
       constraints: ['width > 5'],
@@ -97,6 +102,7 @@ describe('claude invoke wrappers', () => {
     });
 
     expect(mockInvoke).toHaveBeenCalledWith('claude_send_message', {
+      id: TURN_ID,
       text: 'help me',
       context: {
         selected_entity: 'Bracket.body',
@@ -111,11 +117,12 @@ describe('claude invoke wrappers', () => {
   it('claudeSendMessage omits undefined-valued fields from wire context', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
-    await claudeSendMessage('hello', {
+    await claudeSendMessage(TURN_ID, 'hello', {
       selectedEntity: 'Bracket.w',
     });
 
     expect(mockInvoke.mock.calls[0][1]).toStrictEqual({
+      id: TURN_ID,
       text: 'hello',
       context: { selected_entity: 'Bracket.w' },
     });
@@ -124,9 +131,10 @@ describe('claude invoke wrappers', () => {
   it('claudeSendMessage normalizes empty context {} to undefined', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
-    await claudeSendMessage('hello', {});
+    await claudeSendMessage(TURN_ID, 'hello', {});
 
     expect(mockInvoke).toHaveBeenCalledWith('claude_send_message', {
+      id: TURN_ID,
       text: 'hello',
       context: undefined,
     });
@@ -135,12 +143,13 @@ describe('claude invoke wrappers', () => {
   it('claudeSendMessage normalizes all-undefined-fields context to undefined', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
-    await claudeSendMessage('hello', {
+    await claudeSendMessage(TURN_ID, 'hello', {
       selectedEntity: undefined,
       diagnostics: undefined,
     });
 
     expect(mockInvoke).toHaveBeenCalledWith('claude_send_message', {
+      id: TURN_ID,
       text: 'hello',
       context: undefined,
     });
@@ -149,12 +158,13 @@ describe('claude invoke wrappers', () => {
   it('claudeSendMessage preserves context when at least one field is defined', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
-    await claudeSendMessage('fix this', {
+    await claudeSendMessage(TURN_ID, 'fix this', {
       selectedEntity: undefined,
       diagnostics: ['error: type mismatch'],
     });
 
     expect(mockInvoke.mock.calls[0][1]).toStrictEqual({
+      id: TURN_ID,
       text: 'fix this',
       context: { diagnostics: ['error: type mismatch'] },
     });
@@ -179,7 +189,7 @@ describe('claude invoke wrappers', () => {
   it('claudeSendMessage propagates invoke rejection', async () => {
     mockInvoke.mockRejectedValue(new Error('IPC failed'));
 
-    await expect(claudeSendMessage('hello')).rejects.toThrow('IPC failed');
+    await expect(claudeSendMessage(TURN_ID, 'hello')).rejects.toThrow('IPC failed');
   });
 
   it('claudeAbort propagates invoke rejection', async () => {
@@ -194,42 +204,37 @@ describe('claude invoke wrappers', () => {
     await expect(claudeClearSession()).rejects.toThrow('IPC failed');
   });
 
-  it('claudePermissionDecision calls invoke with snake_case keys for minimal allow', async () => {
+  it('claudePermissionDecision sends minimal allow under the `decision` argument', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
     await claudePermissionDecision({ requestId: 'r1', behavior: 'allow' });
 
     expect(mockInvoke).toHaveBeenCalledWith('claude_permission_decision', {
-      request_id: 'r1',
-      behavior: 'allow',
+      decision: { request_id: 'r1', behavior: 'allow' },
     });
   });
 
-  it('claudePermissionDecision calls invoke with snake_case keys for deny with message', async () => {
+  it('claudePermissionDecision sends deny with message under the `decision` argument', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
     await claudePermissionDecision({ requestId: 'r2', behavior: 'deny', message: 'not allowed' });
 
     expect(mockInvoke).toHaveBeenCalledWith('claude_permission_decision', {
-      request_id: 'r2',
-      behavior: 'deny',
-      message: 'not allowed',
+      decision: { request_id: 'r2', behavior: 'deny', message: 'not allowed' },
     });
   });
 
-  it('claudePermissionDecision includes remember: true when set', async () => {
+  it('claudePermissionDecision includes remember: true under the `decision` argument when set', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
     await claudePermissionDecision({ requestId: 'r3', behavior: 'allow', remember: true });
 
     expect(mockInvoke).toHaveBeenCalledWith('claude_permission_decision', {
-      request_id: 'r3',
-      behavior: 'allow',
-      remember: true,
+      decision: { request_id: 'r3', behavior: 'allow', remember: true },
     });
   });
 
-  it('claudePermissionDecision includes updatedInput as updated_input in snake_case', async () => {
+  it('claudePermissionDecision sends updatedInput as updated_input under the `decision` argument', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
     await claudePermissionDecision({
@@ -239,13 +244,11 @@ describe('claude invoke wrappers', () => {
     });
 
     expect(mockInvoke).toHaveBeenCalledWith('claude_permission_decision', {
-      request_id: 'r4',
-      behavior: 'allow',
-      updated_input: { path: '/safe/path' },
+      decision: { request_id: 'r4', behavior: 'allow', updated_input: { path: '/safe/path' } },
     });
   });
 
-  it('claudePermissionDecision omits undefined optional fields from wire payload', async () => {
+  it('claudePermissionDecision omits undefined optional fields from the `decision` argument', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
     await claudePermissionDecision({
@@ -256,11 +259,38 @@ describe('claude invoke wrappers', () => {
       remember: undefined,
     });
 
-    const payload = (mockInvoke.mock.calls[0] as [string, Record<string, unknown>])[1];
-    expect(Object.keys(payload).sort()).toEqual(['behavior', 'request_id']);
-    expect(payload).not.toHaveProperty('message');
-    expect(payload).not.toHaveProperty('updated_input');
-    expect(payload).not.toHaveProperty('remember');
+    // toHaveBeenCalledWith treats an undefined-valued key as equal to an absent one,
+    // so pin the exact key set of the `decision` argument instead.
+    const { decision } = mockInvoke.mock.calls[0][1] as { decision: Record<string, unknown> };
+    expect(Object.keys(decision).sort()).toEqual(['behavior', 'request_id']);
+    expect(decision).not.toHaveProperty('message');
+    expect(decision).not.toHaveProperty('updated_input');
+    expect(decision).not.toHaveProperty('remember');
+  });
+
+  it('claudePermissionDecision sends exactly one top-level argument, `decision`, matching the command parameter', async () => {
+    mockInvoke.mockResolvedValue(undefined);
+
+    await claudePermissionDecision({
+      requestId: 'r7',
+      behavior: 'allow',
+      message: 'ok',
+      updatedInput: { a: 1 },
+      remember: true,
+    });
+
+    expect(mockInvoke.mock.calls[0]).toStrictEqual([
+      'claude_permission_decision',
+      {
+        decision: {
+          request_id: 'r7',
+          behavior: 'allow',
+          message: 'ok',
+          updated_input: { a: 1 },
+          remember: true,
+        },
+      },
+    ]);
   });
 
   it('claudePermissionDecision propagates invoke rejection', async () => {
@@ -1171,7 +1201,6 @@ import type {
   ToolResult,
   Done,
   ErrorMessage,
-  InboundToolResult,
 } from '../../sidecar/src/types';
 
 type Equals<A, B> =
@@ -1210,7 +1239,6 @@ type _AssertMapReturnType = AssertTrue<Equals<ReturnType<typeof mapContextToWire
 type _AssertTextDeltaPayload = AssertTrue<Equals<Omit<TextDelta, 'type'>, { id: string; content: string }>>;
 type _AssertThinkingDeltaPayload = AssertTrue<Equals<Omit<ThinkingDelta, 'type'>, { id: string; content: string }>>;
 type _AssertToolCallPayload = AssertTrue<Equals<Omit<ToolCall, 'type'>, { id: string; tool_use_id: string; tool_name: string; tool_input: Record<string, unknown> }>>;
-type _AssertInboundToolResultPayload = AssertTrue<Equals<Omit<InboundToolResult, 'type'>, { id: string; tool_use_id: string; tool_name: string; result: unknown }>>;
 type _AssertToolResultPayload = AssertTrue<Equals<Omit<ToolResult, 'type'>, { id: string; tool_name: string; result: unknown }>>;
 type _AssertDonePayload = AssertTrue<Equals<Omit<Done, 'type'>, { id: string }>>;
 type _AssertErrorMessagePayload = AssertTrue<Equals<Omit<ErrorMessage, 'type'>, { id: string; message: string }>>;

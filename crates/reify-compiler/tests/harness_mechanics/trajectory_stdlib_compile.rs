@@ -16,19 +16,22 @@
 //! `PiecewisePolynomialProfile` is declared at the structure-def level.
 //!
 //! All tests use the production-path `load_stdlib_module()` helper that
-//! exercises the same embedded + sequential-prelude compilation path as
+//! exercises the same embedded + strict (declared-imports) compilation path as
 //! production. This mirrors the helper trio in `buckling_stdlib_compile.rs`.
 
 use reify_compiler::*;
 use reify_core::*;
 use reify_ir::*;
-use reify_test_support::{collect_value_ref_members, compile_source_with_stdlib, errors_only};
+use reify_test_support::{
+    collect_value_ref_members, compile_source_with_stdlib, errors_only, get_function_in,
+};
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
 /// Return the `std/trajectory` CompiledModule from the production stdlib
 /// loader. Exercises the exact same code path as production: embedded source,
-/// sequential compilation with growing prelude, OnceLock caching.
+/// each stdlib module compiled against its declared imports (strict build),
+/// OnceLock caching.
 ///
 /// Panics if the module is not found — which is the expected failure mode
 /// until step-2 lands the .ri file and loader registration.
@@ -815,8 +818,9 @@ fn piecewise_polynomial_profile_constrains_waypoints_nonempty() {
 
     // RHS must be the literal `0`. Accept either `Int(0)` or `Real(0.0)`,
     // mirroring the future-proofing rationale established in
-    // `buckling_stdlib_compile.rs:357-358` /
-    // `solver_elastic_tests.rs:567-579`: `waypoints.count` is `Type::Int`
+    // `buckling_options_constrains_positivity_invariants` in
+    // buckling_stdlib_compile.rs / `elastic_options_constrains_positivity_invariants`
+    // in solver_elastic_tests.rs: `waypoints.count` is `Type::Int`
     // today so the `0` literal stays `Int`, but accepting `Real(0.0)` keeps
     // this test robust against a future literal-coercion change and
     // consistent with the precedent it explicitly cites.
@@ -841,7 +845,7 @@ fn piecewise_polynomial_profile_constrains_waypoints_nonempty() {
 ///
 /// `p : Profile` resolves to `Type::TraitObject("Profile")` — the same
 /// trait-typed param resolution verified by `fn_signature_resolves_stdlib_trait_name`
-/// in `fn_signature_type_resolution_tests.rs:60-86` (using `MaterialSpec`).
+/// in `fn_signature_type_resolution_tests.rs` (using `MaterialSpec`).
 /// `t : Time` resolves to `Type::Scalar { dimension: DimensionVector::TIME }` —
 /// already in use for `Waypoint.t` (trajectory_stdlib_compile.rs, step-9).
 /// Return type `List<JointValue>` = `List<Real>` via the module-level alias
@@ -895,7 +899,7 @@ fn evaluate_profile_ddot_fn_signature() {
 
 /// Look up the named param cell on `template` and return its `default_expr`.
 /// Panics with a clear message if the cell or its default is missing.
-/// Mirrors `require_default` in `modal_options_validation_tests.rs:97-106`.
+/// Mirrors `require_default` in `modal_options_validation_tests.rs`.
 fn require_default<'a>(template: &'a TopologyTemplate, member: &str) -> &'a CompiledExpr {
     let cell = template
         .value_cells
@@ -923,7 +927,7 @@ fn require_default<'a>(template: &'a TopologyTemplate, member: &str) -> &'a Comp
 /// `p : Profile` resolves to `Type::TraitObject("Profile")` (same as steps
 /// 21/23/25). `is_pub == true` for the same downstream-consumer reason.
 /// Single-param assertion mirrors `STANDARD_GRAVITY` (zero-param precedent)
-/// in `standard_gravity_tests.rs:22-50`.
+/// in `standard_gravity_function_present_in_std_units` (standard_gravity_tests.rs).
 #[test]
 fn profile_duration_fn_signature() {
     let module = load_stdlib_module();
@@ -963,6 +967,67 @@ fn profile_duration_fn_signature() {
         },
         "profile_duration return type should be Scalar<TIME>; got: {:?}",
         func.return_type
+    );
+}
+
+// ─── task 8119: scalar accessor bodies type as their declared returns ───────
+
+/// `profile_duration` and `peak_deviation` are one-call wrappers over the
+/// `profile_duration_at` / `peak_deviation_at` intrinsics. Each wrapper body
+/// must type as the wrapper's declared scalar return, so std/trajectory
+/// carries no `FnReturnTypeMismatch` — the precondition for #7007 raising
+/// that diagnostic to Error, which `build_stdlib_modules` refuses to load.
+#[test]
+fn scalar_accessor_bodies_type_as_their_declared_returns() {
+    let module = load_stdlib_module();
+    let cases = [
+        (
+            "profile_duration",
+            "profile_duration_at",
+            Type::Scalar {
+                dimension: DimensionVector::TIME,
+            },
+        ),
+        (
+            "peak_deviation",
+            "peak_deviation_at",
+            Type::Scalar {
+                dimension: DimensionVector::LENGTH,
+            },
+        ),
+    ];
+
+    for (wrapper, delegate, expected) in cases {
+        let func = get_function_in(module, wrapper);
+        assert_eq!(
+            func.return_type, expected,
+            "{wrapper} should declare return {expected:?}"
+        );
+
+        let body = &func.body.result_expr;
+        match &body.kind {
+            CompiledExprKind::FunctionCall { function, .. } => assert_eq!(
+                function.name, delegate,
+                "{wrapper}'s body should call {delegate}"
+            ),
+            other => panic!("{wrapper}'s body should be a call to {delegate}; got: {other:?}"),
+        }
+
+        assert_eq!(
+            body.result_type, expected,
+            "{wrapper}'s body `{delegate}(..)` types as {:?}, but {wrapper} declares {expected:?}",
+            body.result_type
+        );
+    }
+
+    let mismatches: Vec<_> = module
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(DiagnosticCode::FnReturnTypeMismatch))
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "std/trajectory should carry no FnReturnTypeMismatch; got: {mismatches:?}"
     );
 }
 
@@ -1553,21 +1618,16 @@ fn revolute_tots_half() -> TotsShaperHalf {
 ///       ([`per_joint_kind_dimension_vectors_are_distinct`] pins the latter),
 ///       (d) is also what stops the halves collapsing onto one spelling.
 ///
-/// `Mode` resolves via the growing-prelude cross-module mechanism —
-/// std.modal.analysis is loaded at slot 16 BEFORE std.trajectory at slot 17
-/// (stdlib_loader.rs:110-116). Type encoding: `Type::List(Box::new(
+/// `Mode` resolves through std.trajectory's `import std.modal.analysis`
+/// (the strict build orders std.modal.analysis BEFORE std.trajectory from that
+/// import). Type encoding: `Type::List(Box::new(
 /// Type::StructureRef("Mode")))` — identical to ModalResult.modes.
 ///
-/// ⚠ Duplicate-Mode note: the stdlib has TWO `structure def Mode` declarations
-/// with different field shapes — `modal_analysis.ri:187` (frequency, shape,
-/// participation_mass, damping_ratio) and `solver_buckling.ri:148` (eigenvalue,
-/// mode_shape). `Type::StructureRef("Mode")` carries only the name, so the
-/// assertion below cannot distinguish which Mode was bound by name resolution.
-/// Correct resolution is guaranteed by load order: slot 16 (std.modal.analysis)
-/// is compiled before slot 17 (std.trajectory), so the modal-analysis Mode wins
-/// the first-wins shadow rule. `modal_analysis.ri:137-141` documents this
-/// coexistence; if name-shadowing ever surfaces as a problem, the fallback is a
-/// one-line rename in `trajectory.ri`.
+/// `Type::StructureRef("Mode")` carries only the name, which is unambiguous:
+/// `Mode` is the stdlib's sole structure of that name (buckling's eigenpair
+/// is `BucklingMode` since task 5496), as the `Mode` block comment in
+/// `modal_analysis.ri` records, and the NS-P2 duplicate-pub-name scan in
+/// `stdlib_loader::build_stdlib_modules` keeps it so.
 ///
 /// Does NOT assert defaults or constraints — those are the other two bodies.
 /// Mirrors `piecewise_polynomial_profile_has_correct_param_shape` (step-17)
@@ -1679,8 +1739,8 @@ fn assert_tots_shaper_param_shape(half: TotsShaperHalf) {
 /// guarantees mechanically.
 ///
 /// Decimal-encoding discipline: Reify's grammar has no scientific notation,
-/// so 1e-6 is spelled as `0.000001` (same convention as modal_analysis.ri
-/// tol = 0.000000001 = 1e-9 at modal_analysis.ri:356). IEEE-754
+/// so 1e-6 is spelled as `0.000001` (same convention as `ModalOptions.tol =
+/// 0.000000001` = 1e-9 in modal_analysis.ri). IEEE-754
 /// round-to-nearest of these exact decimal literals is deterministic, so
 /// strict equality is safe.
 ///
@@ -2092,10 +2152,11 @@ structure def TotsKinematicLimitReadProbe {{
 /// and dim-incompatible with Frequency).
 ///
 /// Uses the HarmonicForce Frequency-constraint pattern
-/// (modal_options_validation_tests.rs:1296-1348) and the TOTSShaper
-/// trait-bounds + param-shape assertion style (step-35).
+/// (`harmonic_force_constrains_amplitude_and_frequency_positive` in
+/// modal_options_validation_tests.rs) and the TOTSShaper trait-bounds +
+/// param-shape assertion style ([`assert_tots_shaper_param_shape`], step-35).
 ///
-/// Landed alongside the structure_def in trajectory.ri:513-518.
+/// Landed alongside the structure_def in `trajectory.ri :: ZVShaper`.
 #[test]
 fn zv_shaper_struct_has_correct_param_shape_and_constraint() {
     // step-41
@@ -2243,7 +2304,7 @@ fn zv_shaper_struct_has_correct_param_shape_and_constraint() {
 ///
 /// Key distinction from ZVShaper: BOTH params have `default_expr.is_none()`.
 ///
-/// Landed alongside the structure_def in trajectory.ri:536-541.
+/// Landed alongside the structure_def in `trajectory.ri :: ZVDShaper`.
 #[test]
 fn zvd_shaper_struct_has_correct_param_shape_and_constraint() {
     // step-43
@@ -2377,9 +2438,10 @@ fn zvd_shaper_struct_has_correct_param_shape_and_constraint() {
 ///   (c) `vibration_tolerance <= 1`      — BinOp::Le, RHS Int(1)/Real(1.0)
 ///
 /// The vibration_tolerance ∈ (0,1] interval splits into two scalar predicates
-/// (same discipline as TOTSShaper, step-39 at line 1391-1477).
+/// (same discipline as TOTSShaper's step-39 body,
+/// [`assert_tots_shaper_constrains_design_param_invariants`]).
 ///
-/// Landed alongside the structure_def in trajectory.ri:570-578.
+/// Landed alongside the structure_def in `trajectory.ri :: EIShaper`.
 #[test]
 fn ei_shaper_struct_has_correct_param_shape_and_constraints() {
     // step-45
@@ -2575,7 +2637,7 @@ fn ei_shaper_struct_has_correct_param_shape_and_constraints() {
 /// `Type::List(TraitObject(...))` assertion shape
 /// (modal_options_validation_tests.rs).
 ///
-/// Landed alongside the structure_def in trajectory.ri:600-602.
+/// Landed alongside the structure_def in `trajectory.ri :: CascadedShaper`.
 #[test]
 fn cascaded_shaper_struct_has_correct_param_shape() {
     // step-47
@@ -2642,39 +2704,7 @@ fn cascaded_shaper_struct_has_correct_param_shape() {
     );
 }
 
-// ─── η (task 3859): EndEffectorTrack lazy-accessor helpers + tests ───────────
-
-/// Generic name-lookup helper used by [`find_trait`], [`find_enum`], and
-/// [`find_function`]. Returns the first item in `items` where
-/// `key(item) == name`, or panics with a descriptive message listing the
-/// available names.
-///
-/// `kind` labels the item type in the error string (e.g. `"fn"`, `"trait"`).
-/// `key` extracts the name string for comparison and error display.
-///
-/// Not used by [`find_structure`] — that helper additionally filters on
-/// `entity_kind` and emits `(name, entity_kind)` pairs in its error message.
-fn find_named<T>(
-    items: &'static [T],
-    name: &str,
-    kind: &str,
-    key: impl Fn(&T) -> &str,
-) -> &'static T {
-    let result = items.iter().find(|item| key(item) == name);
-    result.unwrap_or_else(|| {
-        panic!(
-            "expected `{kind} {name}` in std/trajectory, got: {:?}",
-            items.iter().map(&key).collect::<Vec<_>>()
-        )
-    })
-}
-
-/// Look up a compiled function by name within the `std/trajectory` module.
-fn find_function(name: &str) -> &'static CompiledFunction {
-    find_named(&load_stdlib_module().functions, name, "fn", |f| {
-        f.name.as_str()
-    })
-}
+// ─── η (task 3859): EndEffectorTrack lazy-accessor tests ─────────────────────
 
 // ─── step-29: EndEffectorTrack structure param shape ─────────────────────────
 
@@ -2710,7 +2740,9 @@ fn end_effector_track_struct_has_correct_param_shape() {
     // ModalResult lives in std/modal.analysis (not std/trajectory), so we
     // search across all stdlib modules. A string-equality StructureRef assertion
     // alone would pass even if the referenced name did not exist.
-    // (ModalResult shape is also fully verified by modal_options_validation_tests.rs:446.)
+    // (ModalResult shape is also fully verified by
+    // `modal_result_struct_has_correct_param_shape` in
+    // modal_options_validation_tests.rs.)
     assert!(
         stdlib_loader::load_stdlib()
             .iter()
@@ -2839,7 +2871,7 @@ fn end_effector_track_struct_has_correct_param_shape() {
 /// code.
 #[test]
 fn end_effector_track_fn_has_correct_signature() {
-    let func = find_function("end_effector_track");
+    let func = get_function_in(load_stdlib_module(), "end_effector_track");
 
     assert!(func.is_pub, "end_effector_track should be pub");
 
@@ -2896,7 +2928,7 @@ fn end_effector_track_fn_has_correct_signature() {
 /// dimension: DimensionVector::LENGTH }))` — one Length scalar per time sample.
 #[test]
 fn deviation_from_nominal_fn_has_correct_signature() {
-    let func = find_function("deviation_from_nominal");
+    let func = get_function_in(load_stdlib_module(), "deviation_from_nominal");
 
     assert!(func.is_pub, "deviation_from_nominal should be pub");
 
@@ -2957,7 +2989,7 @@ fn deviation_from_nominal_fn_has_correct_signature() {
 /// time sample).
 #[test]
 fn peak_deviation_fn_has_correct_signature() {
-    let func = find_function("peak_deviation");
+    let func = get_function_in(load_stdlib_module(), "peak_deviation");
 
     assert!(func.is_pub, "peak_deviation should be pub");
 
@@ -3415,7 +3447,7 @@ fn peak_deviation_face_selector_location_arg_compiles_clean() {
 structure PeakDevSelectorAccepts {
     let track   = EndEffectorTrack()
     let loc_box = box(10mm, 10mm, 10mm)
-    let loc_dir = vec3(1.0, 0.0, 0.0)
+    let loc_dir = dir(1, 0, 0)
     let loc_tol = 1deg
     let loc     = faces_by_normal(loc_box, loc_dir, loc_tol)
     let peak    = peak_deviation(track, loc)

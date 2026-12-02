@@ -1,3 +1,6 @@
+import std.si_units
+import std.trajectory
+
 // Time-Optimal Trajectory Shaping (TOTS) example  (task λ — 3872)
 //
 // Demonstrates TOTSShaper + input_shape(profile, shaper) construction
@@ -30,7 +33,7 @@
 // literal so JointLimit.max_force > 0 ctor constraint is always exercised.
 //
 // Verification: the reify-compiler examples_smoke gate
-// (`all_examples_parse_and_compile_with_stdlib`) auto-discovers this file and
+// (`all_examples_parse_and_compile_strict`) auto-discovers this file and
 // requires it to compile with ZERO Error-severity diagnostics.  The dedicated
 // regression test at
 //   crates/reify-compiler/tests/tots_optimal_ptp_example_tests.rs
@@ -63,7 +66,7 @@ structure def TotsOptimalPtp {
 
     // ── Per-joint actuator limit ──────────────────────────────────────────────
     // One JointLimit for the single translational DOF.
-    // max_force > 0 ctor constraint (trajectory.ri:530) is satisfied.
+    // max_force > 0 ctor constraint (`JointLimit`, trajectory.ri) is satisfied.
     // `max_force` is a dimensioned `Scalar<Force>` literal: `1000N` is 1000 N in
     // SI, exactly what the previous bare `1000.0` was already being read as, so
     // this spelling is magnitude-preserving.

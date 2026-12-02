@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use reify_eval::CancellationHandle;
+use reify_ir::ExportFormat;
 use reify_mcp::{SelectionInfo, SourceLocationInfo};
 
 use crate::claude_bridge::SidecarHandle;
@@ -305,8 +306,8 @@ pub fn update_source_impl(
 /// directly without requiring the `gui` feature gate or a Tauri runtime.
 ///
 /// Returns a `serde_json::Value` containing:
-/// * Existing keys: `meshes` (entity path + vertex/face counts), `values`,
-///   `constraints`, `files`.
+/// * Existing keys: `meshes` (entity path + vertex/face counts +
+///   `default_visible`), `values`, `constraints`, `files`.
 /// * New staleness keys: `compile_diagnostics`, `tessellation_diagnostics`,
 ///   `stale` (bool), `reload_error` (string or null).
 ///
@@ -320,6 +321,11 @@ pub fn update_source_impl(
 /// snapshot so `engine_state` (and the `mesh_stats` tool, which shares the same
 /// builder) stays consistent with `viewport_state.meshCount` — the complete scene
 /// the frontend accumulates — regardless of the live selective-demand scope.
+///
+/// Each mesh entry's `default_visible` is the ENGINE's hidden-by-default verdict
+/// for its realization (see [`realization_default_visibility`]), shared with
+/// [`mesh_stats_json`]. It is not what is drawn: user toggles, views and
+/// DisplayOutput routing live in the frontend, and `viewport_state` reports them.
 ///
 /// # One-snapshot invariant (task 4258)
 ///
@@ -357,6 +363,7 @@ pub fn engine_state_json(session: &mut EngineSession) -> Result<serde_json::Valu
     let gui_state = session
         .build_gui_state_full_scene()
         .map_err(|e| format!("build_gui_state_full_scene failed: {e}"))?;
+    let default_visible = realization_default_visibility(session);
 
     let meshes: Vec<serde_json::Value> = gui_state
         .meshes
@@ -367,6 +374,7 @@ pub fn engine_state_json(session: &mut EngineSession) -> Result<serde_json::Valu
                 "vertex_count": m.vertices.len() / 3,
                 "face_count": m.indices.len() / 3,
                 "has_normals": m.normals.is_some(),
+                "default_visible": default_visible.get(&m.entity_path).copied(),
             })
         })
         .collect();
@@ -411,6 +419,29 @@ pub fn engine_state_json(session: &mut EngineSession) -> Result<serde_json::Valu
     }))
 }
 
+/// Each realization's hidden-by-default verdict, keyed by the realization
+/// node's `entity_path` — the `Entity#realization[N]` key its mesh carries as
+/// `MeshData.entity_path`, and the key the frontend's auto-view joins on.
+/// `false` for aux and consumed-intermediate realizations (#5195).
+fn realization_default_visibility(session: &EngineSession) -> HashMap<String, bool> {
+    let mut visibility = HashMap::new();
+    let mut pending = session.get_entity_tree();
+    while let Some(node) = pending.pop() {
+        let crate::types::EntityTreeNode {
+            entity_path,
+            kind,
+            default_visible,
+            children,
+            ..
+        } = node;
+        if kind == "realization" {
+            visibility.insert(entity_path, default_visible);
+        }
+        pending.extend(children);
+    }
+    visibility
+}
+
 /// Histogram of a mesh's per-face `element_kind` bytes.
 ///
 /// Returns an empty map when `element_kind` is `None` (tet-only / non-shell meshes
@@ -442,18 +473,26 @@ pub(crate) fn element_kind_count(
 /// `handle_mesh_stats` delegates here.
 ///
 /// Uses [`EngineSession::build_gui_state_full_scene`] so the stats cover the FULL
-/// realized scene — one entry per rendered body — not the frontend's selective-
+/// realized scene — one entry per realized body — not the frontend's selective-
 /// demand incremental delta (the task 5348 under-report fix). Shares that builder
-/// with [`engine_state_json`], so the two debug reads can never drift apart.
+/// and [`realization_default_visibility`] with [`engine_state_json`], so the two
+/// debug reads cannot disagree about which meshes exist or which are hidden by
+/// default.
 ///
 /// Each entry carries `entity_path`, `vertex_count` (`vertices.len() / 3`),
 /// `face_count` (`indices.len() / 3`), `element_kind_count` (the per-face
-/// element-kind histogram via [`element_kind_count`]), and `bounding_box`
-/// (`{min, max}`, or `null` when the mesh has zero vertices).
+/// element-kind histogram via [`element_kind_count`]), `bounding_box`
+/// (`{min, max}`, or `null` when the mesh has zero vertices), and
+/// `default_visible` — the ENGINE's hidden-by-default verdict (`false` for aux
+/// and consumed-intermediate realizations, #5195; `null` if no entity-tree
+/// realization matched). What is actually drawn also depends on user toggles,
+/// views and DisplayOutput routing, all frontend-only; `viewport_state` reports
+/// that.
 pub fn mesh_stats_json(session: &mut EngineSession) -> Result<serde_json::Value, String> {
     let gui_state = session
         .build_gui_state_full_scene()
         .map_err(|e| format!("build_gui_state_full_scene failed: {e}"))?;
+    let default_visible = realization_default_visibility(session);
 
     let stats: Vec<serde_json::Value> = gui_state
         .meshes
@@ -489,7 +528,8 @@ pub fn mesh_stats_json(session: &mut EngineSession) -> Result<serde_json::Value,
                     serde_json::json!({"min": min, "max": max})
                 } else {
                     serde_json::json!(null)
-                }
+                },
+                "default_visible": default_visible.get(&m.entity_path).copied(),
             })
         })
         .collect();
@@ -666,28 +706,29 @@ pub fn disk_reload_edit(engine: Arc<Mutex<EngineSession>>, path: PathBuf) -> Eva
     })
 }
 
-/// Map an export-format SPELLING to the [`reify_ir::ExportFormat`] it names.
+/// Every export-format spelling a GUI export surface accepts, paired with the
+/// format it names; `stp` is an alias of `step`.
+pub(crate) const EXPORT_FORMAT_SPELLINGS: [(&str, ExportFormat); 5] = [
+    ("step", ExportFormat::Step),
+    ("stp", ExportFormat::Step),
+    ("stl", ExportFormat::Stl),
+    ("obj", ExportFormat::Obj),
+    ("3mf", ExportFormat::ThreeMF),
+];
+
+/// The ONE map from an export-format spelling to the [`ExportFormat`] it
+/// names, read by every GUI export surface: [`export_impl`],
+/// `TauriToolContext::export`, and the `reify_export` debug tool.
 ///
-/// Extracted from [`export_impl`] so the Tauri command and the reify-debug
-/// `reify_export` write tool (task 5097 δ) consult ONE map: which spellings
-/// are accepted is a contract an AI client and the GUI must agree on, and two
-/// hand-copied `match`es have nothing structural stopping one from gaining a
-/// format the other lacks.
+/// It names every format. Whether a format can be WRITTEN is the geometry
+/// kernel's decision, refused by the kernel itself.
 ///
-/// `mcp_context.rs`'s `TauriToolContext::export` calls this too, so all three
-/// export surfaces read ONE map. Re-homing that context is η's Phase 3, but
-/// the format map is not waiting on it: leaving a third hand-copied `match`
-/// there is exactly the drift this extraction exists to prevent.
-///
-/// The `Err` text is the message every caller surfaces verbatim —
-/// `TauriToolContext::export` wraps it in `ToolError::InvalidParams`
-/// unchanged.
-pub fn parse_export_format(format: &str) -> Result<reify_ir::ExportFormat, String> {
-    match format {
-        "step" | "stp" => Ok(reify_ir::ExportFormat::Step),
-        "stl" => Ok(reify_ir::ExportFormat::Stl),
-        _ => Err(format!("Unknown export format: {}", format)),
-    }
+/// Callers surface the `Err` text verbatim.
+pub fn parse_export_format(format: &str) -> Result<ExportFormat, String> {
+    EXPORT_FORMAT_SPELLINGS
+        .iter()
+        .find_map(|&(spelling, named)| (spelling == format).then_some(named))
+        .ok_or_else(|| format!("Unknown export format: {format}"))
 }
 
 /// Export geometry to a file.
@@ -730,7 +771,52 @@ pub fn save_file_impl(path: &str, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("Error writing {}: {}", path, e))
 }
 
-/// A [`GuiState`] fresh out of [`load_file_into_engine`], whose `files[].path`
+/// Create a new design at `path` (with `.ri` appended when its extension is not
+/// `ri`), holding [`crate::new_file_template::new_file_template`] for its stem,
+/// and read it back exactly as [`open_file_impl`] does, so the reply carries the
+/// canonical document key.
+///
+/// An existing file is refused, never overwritten: the native save dialog's
+/// overwrite prompt is the user's only other guard on an existing design.
+pub fn create_new_file_impl(path: &str) -> Result<FileData, String> {
+    use std::io::Write;
+
+    let target = if Path::new(path).extension().is_some_and(|ext| ext == "ri") {
+        path.to_string()
+    } else {
+        format!("{path}.ri")
+    };
+    let stem = Path::new(&target)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Before the file exists: this is the slow, panic-prone step, and a panic
+    // must not leave behind an empty file that refuses the retry.
+    let template = crate::new_file_template::new_file_template(&stem);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|e| format!("Error creating {target}: {e}"))?;
+    if let Err(e) = file.write_all(template.as_bytes()) {
+        // The file is ours (create_new): remove the partial write so a retry is not refused.
+        let _ = std::fs::remove_file(&target);
+        return Err(format!("Error creating {target}: {e}"));
+    }
+    open_file_impl(&target)
+}
+
+/// [`create_new_file_impl`], awaited on a large-stack thread: the template's
+/// parse can be the process's first stdlib compile, which must not run on the
+/// GTK main thread.
+pub async fn create_new_file_on_large_stack(path: String) -> Result<FileData, String> {
+    crate::large_stack::run_on_large_stack(move || create_new_file_impl(&path))
+        .await
+        .and_then(std::convert::identity)
+}
+
+/// A [`GuiState`] fresh out of an engine open (`load_file_into_engine` or
+/// [`open_document_even_if_rejected_in_engine`]), whose `files[].path`
 /// entries are still stem-only module keys rather than canonical absolute
 /// paths. The only way to get a plain [`GuiState`] back out is
 /// [`resolve`](Self::resolve) — that keeps the rewrite step paired with the
@@ -749,7 +835,7 @@ impl UnresolvedGuiState {
     /// `"{name}.ri"` (a stem-only key). This gives callers a stable absolute
     /// identity key regardless of how the original input path was spelled.
     ///
-    /// Deliberately a separate step from [`load_file_into_engine`] (#5193):
+    /// Deliberately a separate step from the engine open (#5193):
     /// it is filesystem I/O that touches no engine state, so
     /// callers call this AFTER releasing the engine lock that produced
     /// `self`, rather than holding the mutex across N
@@ -763,20 +849,46 @@ impl UnresolvedGuiState {
 /// Load `canonical` into the engine, adopting its identity via
 /// `EngineSession::load_file` (`FilePathUpdate::Set`).
 ///
-/// Shared choke-point for both open-file entry points — [`open_file_engine_impl`]
-/// (the normal Tauri command) and `debug_server::open_source_into_engine_and_refresh_baseline`
-/// (the debug bridge's open_file/load_fixture funnel) — so the load_file
-/// call cannot drift between them again (task #5193).
+/// The debug open funnel's choke-point
+/// (`debug_server::open_source_into_engine_and_refresh_baseline`, behind the
+/// debug bridge's open_file/load_fixture tools). It refuses a source the
+/// engine rejects, so those MCP tools report it as an error; the GUI's own
+/// open adopts such a file instead, through
+/// [`open_document_even_if_rejected_in_engine`]. Both adopt the opened file's
+/// identity on success rather than preserving the previously loaded one
+/// (task #5193).
 ///
 /// Returns an [`UnresolvedGuiState`]: callers MUST call
 /// [`UnresolvedGuiState::resolve`] to obtain a `GuiState` fit to hand to a
 /// caller. See that method's docs for why the step is separate rather than
 /// inlined here.
+///
+/// Gated to its consumer, the `#[cfg(feature = "gui")]` `debug_server`: in the
+/// default-feature build it would be dead code under clippy's `-D warnings`.
+#[cfg(feature = "gui")]
 pub(crate) fn load_file_into_engine(
     session: &mut EngineSession,
     canonical: &Path,
 ) -> Result<UnresolvedGuiState, String> {
     session.load_file(canonical).map(UnresolvedGuiState)
+}
+
+/// Open `canonical` as the engine's document via
+/// `EngineSession::open_document_even_if_rejected`: the GUI open funnel's
+/// choke-point, behind [`load_initial_file_impl`].
+///
+/// `Err` only for an unreadable file. A source the engine rejects still
+/// opens, as an uncompiled document whose state carries its diagnostics.
+///
+/// Returns an [`UnresolvedGuiState`], exactly as `load_file_into_engine`
+/// does: callers MUST call [`UnresolvedGuiState::resolve`].
+fn open_document_even_if_rejected_in_engine(
+    session: &mut EngineSession,
+    canonical: &Path,
+) -> Result<UnresolvedGuiState, String> {
+    session
+        .open_document_even_if_rejected(canonical)
+        .map(UnresolvedGuiState)
 }
 
 /// Rewrite each stem-only `GuiState::files[].path` entry to a canonical
@@ -819,6 +931,10 @@ fn rewrite_files_to_abs(state: &mut GuiState, canonical: &Path) {
 
 /// Load a file into the engine and return the initial state.
 ///
+/// `Err` means the file is unreadable or the engine failed (a panic). A file
+/// whose source the engine rejects opens as an uncompiled document: the state
+/// carries its buffer and compile diagnostics, with no geometry.
+///
 /// The input `path` is canonicalised to an absolute realpath via
 /// [`crate::path_key::canonicalize_document_key`], then handed to
 /// [`load_initial_file_impl`] — a THIN WRAPPER, deliberately: the two entry
@@ -845,9 +961,13 @@ pub fn open_file_evaluation(
 
 /// The ONE load-and-resolve body behind both file-open entry points: the
 /// startup **argv** launch ([`begin_initial_file_load`] → here) and File-Open
-/// ([`open_file_engine_impl`], which canonicalises and delegates), alongside
-/// `debug_server::open_source_into_engine_and_refresh_baseline` on the shared
-/// [`load_file_into_engine`] choke-point (#5193).
+/// ([`open_file_engine_impl`], which canonicalises and delegates), through the
+/// [`open_document_even_if_rejected_in_engine`] choke-point.
+///
+/// `Err` means the file is unreadable or the engine failed (a panic). A source
+/// the engine rejects opens as an uncompiled document whose state carries its
+/// diagnostics, so it can be repaired in place — unlike the debug open funnel
+/// on `load_file_into_engine`, which refuses it.
 ///
 /// `main()` previously called `EngineSession::load_file` inline and DISCARDED the
 /// returned `GuiState`, so [`UnresolvedGuiState::resolve`] never ran on the argv
@@ -883,17 +1003,61 @@ pub fn load_initial_file_impl(
     engine: &Mutex<EngineSession>,
     path: &Path,
 ) -> Result<GuiState, String> {
-    let state = crate::engine_lock::with_engine_lock(engine, |s| load_file_into_engine(s, path))
-        .and_then(std::convert::identity)?;
+    let state = crate::engine_lock::with_engine_lock(engine, |s| {
+        open_document_even_if_rejected_in_engine(s, path)
+    })
+    .and_then(std::convert::identity)?;
     Ok(state.resolve(path))
 }
 
-/// [`load_initial_file_impl`] as a queued snapshot of the argv file.
+/// Why the argv launch file failed to load: the file, and the load's error.
+///
+/// The file was unreadable or the engine failed; a source the engine rejects
+/// is not a failure, because it opens (see [`load_initial_file_impl`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InitialFileLoadFailure {
+    pub path: String,
+    pub error: String,
+}
+
+/// The argv launch's [`InitialFileLoadFailure`], written by the load's own
+/// queued job, so it is set before any later-queued request (the frontend's
+/// first `get_initial_state`) runs; the frontend takes it once.
+#[derive(Debug, Default)]
+pub struct InitialFileLoadFailureSlot(Mutex<Option<InitialFileLoadFailure>>);
+
+impl InitialFileLoadFailureSlot {
+    fn record(&self, failure: InitialFileLoadFailure) {
+        *self.lock() = Some(failure);
+    }
+
+    pub fn take(&self) -> Option<InitialFileLoadFailure> {
+        self.lock().take()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<InitialFileLoadFailure>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// [`load_initial_file_impl`] as a queued snapshot of the argv file, recording
+/// a failure in `failure_slot` before it replies. A source the engine rejects
+/// opens, so it records no failure.
 pub fn initial_file_evaluation(
     engine: Arc<Mutex<EngineSession>>,
     canonical: PathBuf,
+    failure_slot: Arc<InitialFileLoadFailureSlot>,
 ) -> EvalRequest<PublishedState> {
-    EvalRequest::snapshot(move || load_initial_file_impl(&engine, &canonical))
+    EvalRequest::snapshot(move || {
+        load_initial_file_impl(&engine, &canonical).inspect_err(|error| {
+            failure_slot.record(InitialFileLoadFailure {
+                path: canonical.to_string_lossy().into_owned(),
+                error: error.clone(),
+            })
+        })
+    })
 }
 
 /// Resolve the CLI argv path to a canonical [`PathBuf`] suitable for
@@ -928,13 +1092,19 @@ pub fn resolve_initial_file_path(path_str: &str) -> Option<PathBuf> {
 
 /// Queue the load of the argv file: its canonical path and the ticket the
 /// load's reply arrives on, or `None` when `argv_path` names no `.ri` file.
+/// A failed load is also recorded in `failure_slot`.
 pub fn begin_initial_file_load(
     queue: &Arc<EvalQueue>,
     engine: Arc<Mutex<EngineSession>>,
+    failure_slot: Arc<InitialFileLoadFailureSlot>,
     argv_path: &str,
 ) -> Option<(PathBuf, EvalTicket<PublishedState>)> {
     let canonical = resolve_initial_file_path(argv_path)?;
-    let load = queue.submit(initial_file_evaluation(engine, canonical.clone()));
+    let load = queue.submit(initial_file_evaluation(
+        engine,
+        canonical.clone(),
+        failure_slot,
+    ));
     Some((canonical, load))
 }
 

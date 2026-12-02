@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use reify_compiler::{
-    CompiledConstraint, CompiledModule, CompiledTrait, TopologyTemplate, satisfies_trait_bound,
+    CompiledConstraint, CompiledModule, TopologyTemplate, satisfies_trait_bound,
 };
 use reify_core::{
     ConstraintNodeId, Diagnostic, DiagnosticCode, DiagnosticLabel, DimensionVector, Severity,
@@ -13,13 +13,17 @@ use reify_core::{
 use reify_expr::{EvalContext, eval_expr};
 use reify_ir::{
     CompiledExpr, CompiledFunction, ConstraintDiagnostics, ConstraintInput,
-    ConstraintResult, DeterminacyState, GeometryHandleId, KernelHandle, OptimizedImplInput,
-    PersistentMap, ReprKind, Satisfaction, StructureInstanceData, StructureTypeId, Value,
-    ValueMap,
+    ConstraintResult, DeterminacyState, GeometryHandleId, IndeterminateReason, KernelHandle,
+    OptimizedImplInput, PersistentMap, ReprKind, Satisfaction, StructureInstanceData,
+    StructureTypeId, TransientReason, Value, ValueMap,
 };
 
 use crate::graph::EvaluationGraph;
 use crate::topology_selectors;
+use crate::unmeasured_attribution::{
+    MeasurementCapability, UnmeasuredMeasurement, measurement_unavailable,
+    unmeasured_constraint_attribution, unmeasured_reason,
+};
 use crate::{CheckResult, ConstraintCheckEntry, Engine, EngineError};
 
 // ── DFM auto-measurement types (task 4408 γ) ─────────────────────────────────
@@ -135,6 +139,79 @@ pub(crate) fn dfm_rule_spec(v: &Value) -> Option<DfmRuleSpec> {
     })
 }
 
+/// The values [`dfm_rule_spec`] and [`dfm_thickness_spec`] duck-type, in
+/// `measure_dfm_rules`' discovery order: (A) each template that could declare a
+/// rule, synthesized from its evaluated cells with its named geometry overlaid
+/// from `live_handles` when given; then (B) every evaluated value.
+pub(crate) fn dfm_rule_candidates<'a>(
+    module: &'a CompiledModule,
+    values: &'a ValueMap,
+    live_handles: Option<&'a HashMap<reify_core::RealizationNodeId, GeometryHandleId>>,
+) -> impl Iterator<Item = Cow<'a, Value>> + 'a {
+    let declared = module
+        .templates
+        .iter()
+        .filter(|t| may_declare_dfm_rule(t))
+        .filter_map(move |t| {
+            let mut data = template_instance_data(t, values);
+            if let Some(handles) = live_handles {
+                overlay_live_geometry(t, handles, &mut data);
+            }
+            (!data.fields.is_empty()).then(|| Cow::Owned(Value::StructureInstance(Box::new(data))))
+        });
+    declared.chain(values.iter().map(|(_, v)| Cow::Borrowed(v)))
+}
+
+/// Both DFM recognizers require a `severity` and an `applies_to` field, which a
+/// synthesized template instance takes only from its value cells.
+fn may_declare_dfm_rule(template: &TopologyTemplate) -> bool {
+    let declares = |member: &str| template.value_cells.iter().any(|c| c.id.member == member);
+    declares("severity") && declares("applies_to")
+}
+
+/// A template's evaluated value cells as a `StructureInstance` named after the
+/// template, so the DFM recognizers can duck-type a rule declared at module
+/// level (`structure def MyRule : DFMRule { ... }`).
+fn template_instance_data(template: &TopologyTemplate, values: &ValueMap) -> StructureInstanceData {
+    let mut fields = PersistentMap::new();
+    for cell_decl in &template.value_cells {
+        if let Some(val) = values.get(&cell_decl.id) {
+            fields.insert(cell_decl.id.member.clone(), val.clone());
+        }
+    }
+    StructureInstanceData {
+        type_id: StructureTypeId(0),
+        type_name: template.name.clone(),
+        version: template.version(),
+        fields,
+    }
+}
+
+/// Override / fill each named realization's field with its live kernel handle:
+/// a fresh `eval()` never invokes the kernel, so geometry cells are not live
+/// `Value::GeometryHandle`s until `build()` stamps `realization_handles`.
+fn overlay_live_geometry(
+    template: &TopologyTemplate,
+    live_handles: &HashMap<reify_core::RealizationNodeId, GeometryHandleId>,
+    data: &mut StructureInstanceData,
+) {
+    for realization in &template.realizations {
+        let Some(ref name) = realization.name else {
+            continue;
+        };
+        if let Some(&kernel_handle) = live_handles.get(&realization.id) {
+            data.fields.insert(
+                name.clone(),
+                Value::GeometryHandle {
+                    realization_ref: realization.id.clone(),
+                    upstream_values_hash: [0u8; 32],
+                    kernel_handle: Some(kernel_handle),
+                },
+            );
+        }
+    }
+}
+
 // ── DFM thickness measurement types (task 4426 ζ) ────────────────────────────
 
 /// A fully-parsed thickness DFM rule ready for the auto-measurement pass.
@@ -149,7 +226,7 @@ pub(crate) fn dfm_rule_spec(v: &Value) -> Option<DfmRuleSpec> {
 #[derive(Debug, Clone)]
 pub(crate) struct DfmThicknessSpec {
     /// The geometry handle ref for the rule's `subject` Solid.
-    /// Used by `measure_min_wall`/`measure_min_feature` (both consume `GeometryHandleRef`).
+    /// Passed to `Engine::measure_thickness_pair`.
     pub subject_ref: reify_ir::value::GeometryHandleRef,
     /// Process minimum feature size in SI metres (from `applies_to.min_feature_size`).
     ///
@@ -219,8 +296,9 @@ pub(crate) fn dfm_thickness_spec(v: &Value) -> Option<DfmThicknessSpec> {
 
 /// Compute the min-wall-thickness verdict for `diagnose("min_wall_thickness", ...)`.
 ///
-/// Maps the `Option<MinWallThickness>` from `Engine::measure_min_wall` to a
-/// `Value` verdict that `dfm_diagnose` can bridge to a diagnostic:
+/// Maps the `Option<MinWallThickness>` from the wall slot of
+/// `Engine::measure_thickness_pair` to a `Value` verdict that `dfm_diagnose`
+/// can bridge to a diagnostic:
 ///
 /// - `Some(Measured(t))` → `Value::Bool(t < min_feature_size_m)`: the only path
 ///   that can produce `Bool(true)` (violation) — a sub-`min_feature_size` wall.
@@ -407,6 +485,12 @@ impl Engine {
     /// logging, metrics, impls that share mutable state — are reproducible
     /// from run to run.
     ///
+    /// Every language-level check goes through [`Self::check_language_level`],
+    /// so an `@optimized` function call inside a checked constraint is
+    /// dispatched to the engine's compute registry, as the solver cost loop's
+    /// is since #4880: the post-solve verdict is computed from the trampoline
+    /// result, not from body-eval `Undef` (task 10033).
+    ///
     /// ## RepresentationWithin interception (task-4199 γ)
     ///
     /// `RepresentationWithin(subject, bound)` entries are peeled off the batch
@@ -417,8 +501,8 @@ impl Engine {
     /// language-level paths.  All results are woven back in caller (input)
     /// order via a slot vector so that neither path needs to know about the
     /// other.  The fast-path early-return (no registered impls, no
-    /// RepresentationWithin) is preserved so non-assertion modules incur zero
-    /// overhead (C2).
+    /// RepresentationWithin) is preserved so non-assertion modules skip the
+    /// interception pre-pass entirely (C2).
     ///
     /// ## Surfaces that do not measure (task-6169 ζ, C-SURFACE 1)
     ///
@@ -497,7 +581,7 @@ impl Engine {
                 functions,
                 determinacy,
             };
-            return (self.constraint_checker.check(&input), Vec::new());
+            return (self.check_language_level(&input), Vec::new());
         }
 
         // ── RepresentationWithin interception ─────────────────────────────────
@@ -604,25 +688,27 @@ impl Engine {
                     //
                     // Which REMEDY the reason names is a pure function of two
                     // engine fields with no loop-local input — see
-                    // [`Engine::unmeasured_reason`] for the three-cause taxonomy
-                    // and why the arms are ordered as they are.  `id` is embedded
+                    // `unmeasured_attribution::unmeasured_reason` for the three-cause
+                    // taxonomy and why the arms are ordered as they are.  `id` is embedded
                     // in the text so `labeled_diagnostics` can substitute a
                     // user-facing label, exactly as the language-level checker's
                     // message does.
-                    if matches!(satisfaction, Satisfaction::Indeterminate)
+                    //
+                    // The RECORDED reason, unlike the diagnostic, is set on every
+                    // Indeterminate (R1), the C1 case included.
+                    let indeterminate_reason = (satisfaction == Satisfaction::Indeterminate)
+                        .then(|| self.representation_within_indeterminate_reason());
+                    if let Some(reason) = &indeterminate_reason
                         && self.achieved_repr_tol.is_empty()
                     {
-                        let reason = self.unmeasured_reason();
-                        messages.push(
-                            Diagnostic::info(format!("constraint {id} indeterminate: {reason}"))
-                                .with_code(DiagnosticCode::ConstraintIndeterminate),
-                        );
+                        messages.push(unmeasured_constraint_attribution(&id, reason));
                     }
 
                     rw_slots[i] = Some(ConstraintResult {
                         id,
                         satisfaction,
                         diagnostics: ConstraintDiagnostics { messages },
+                        indeterminate_reason,
                     });
                     any_rw = true;
                 }
@@ -659,7 +745,7 @@ impl Engine {
                 functions,
                 determinacy,
             };
-            return (self.constraint_checker.check(&input), Vec::new());
+            return (self.check_language_level(&input), Vec::new());
         }
 
         // Mixed batch (some RepresentationWithin + some pass-through) or
@@ -683,7 +769,7 @@ impl Engine {
                 functions,
                 determinacy,
             };
-            let fallback_results = self.constraint_checker.check(&input);
+            let fallback_results = self.check_language_level(&input);
             assert_eq!(
                 fallback_results.len(),
                 indices.len(),
@@ -765,7 +851,7 @@ impl Engine {
                     functions,
                     determinacy,
                 };
-                let fallback_results = self.constraint_checker.check(&fallback_input);
+                let fallback_results = self.check_language_level(&fallback_input);
                 // INVARIANT ASSERT — intentional panic: `self.constraint_checker` is
                 // code we own (the language-level evaluator). A count mismatch from it
                 // is a *logic bug in our own code* and must fail loudly so it is caught
@@ -803,7 +889,7 @@ impl Engine {
                 functions,
                 determinacy,
             };
-            let fallback_results = self.constraint_checker.check(&input);
+            let fallback_results = self.check_language_level(&input);
             // Same invariant assert as in the OptimizedImpl-fallback branch above —
             // see the comment there for the full rationale. Short form: this is our
             // own code; a wrong count is a logic bug that must panic, not be handled
@@ -826,93 +912,57 @@ impl Engine {
             .collect();
         (constraint_results, dispatch_diagnostics)
     }
-    /// The reason clause for a `RepresentationWithin` Indeterminate on a run
-    /// whose `achieved_repr_tol` is empty (task-6169 ζ, C-SURFACE 1).
+
+    /// Run the language-level checker with the engine's `@optimized` compute
+    /// registry attached, so a constraint that calls an `@optimized` function
+    /// is decided from its trampoline result.
     ///
-    /// A pure function of two engine properties, because an empty map has THREE
-    /// distinct causes and each has a different fix:
-    ///   1. **No kernel able to tessellate the subject is registered** — this
-    ///      run cannot measure anything at all (a stub-mode binary, whichever
-    ///      subcommand asked) → the remedy is a kernel.
-    ///   2. **Capable kernel present, capture OFF** — nobody ever asked for a
-    ///      measurement on this surface (`reify build`, `reify eval`) → the
-    ///      remedy is `reify check`.
-    ///   3. **Capable kernel present, capture ON, still nothing measured** —
-    ///      tessellation ran (or would have) but produced no achieved deviation
-    ///      for THIS subject.
-    ///
-    /// Kernel capability is tested FIRST, ahead of `capture_repr_tol`, so the
-    /// remedy handed to the user is always TERMINAL.  Testing capture first
-    /// sent a stub-mode `reify build` into arm 2 — "run `reify check`" — whose
-    /// only answer on that same binary is arm 1's "build with OCCT": a two-hop
-    /// dead end, and a milder instance of the very defect class C-SURFACE 1
-    /// exists to remove.
-    ///
-    /// ## Why capability, not `default_kernel_name.is_none()`
-    ///
-    /// An earlier revision discriminated on `default_kernel_name.is_none()`.
-    /// That is **never true on any shipped binary**, so arm 1 was dead code on
-    /// exactly the surfaces it was written for.  `reify-kernel-manifold`'s
-    /// `inventory::submit!` is UNCONDITIONAL (no `cfg` gate — its `manifold3d`
-    /// dep compiles its own C++ tree, so there is no "manifold absent" case),
-    /// and `crates/reify-cli/src/main.rs`'s `extern crate reify_kernel_manifold
-    /// as _;` states verbatim that the `"manifold"` key is always present in
-    /// the binary's registry.  `pick_lexmin_brep_kernel` ends in
-    /// `.or_else(|| registered.values().next())`, so a stub-mode (no-OCCT)
-    /// binary still gets `default_kernel_name == Some("manifold")` — a
-    /// Mesh-only kernel that cannot tessellate the B-rep subject.  The old test
-    /// coverage passed only because `Engine::new(checker, None)` (unit tests)
-    /// is the sole shape that reaches an empty registry.
-    ///
-    /// So the question arm 1 must actually ask is not "is *a* kernel
-    /// registered" but "is a kernel that can produce the measurement
-    /// registered".  OCCT is the only BRep producer in the workspace
-    /// (`reify-kernel-occt`'s submit is `cfg(has_occt)`-gated; manifold claims
-    /// Mesh only, openvdb Voxel/Mesh), so `supports_any_repr(ReprKind::BRep)`
-    /// over this engine's own kernels is an exact test for "this binary was
-    /// built with OCCT".
-    ///
-    /// Capability is read off the static registry keyed by this engine's own
-    /// `geometry_kernels` names, because `GeometryKernel` is a behavioural
-    /// trait with no descriptor accessor — see
-    /// [`Engine::has_repr_capable_kernel`].  Kernel-absence is still read as a
-    /// fact about the BINARY rather than merely this engine because every
-    /// surface that both dispatches constraints and can carry a
-    /// `RepresentationWithin` builds its engine with
-    /// `Engine::with_registered_kernel` (`cmd_check`'s assertion branch,
-    /// `cmd_build`, the GUI session); `eval()` never dispatches constraints, so
-    /// the CLI's deliberately kernel-free `eval` engines cannot reach here.
-    ///
-    /// Emitting arm 2's remedy unconditionally would also put "run `reify
-    /// check`" into the diagnostics of the pre-`check()` pass inside
-    /// `tessellate_realizations` (engine_build.rs), which runs before the map is
-    /// populated and is therefore precisely a surface that DOES measure.
-    ///
-    /// Arm 3 is deliberately CAUSE-NEUTRAL and mentions neither `kernel` nor
-    /// `OCCT`.  Blaming the kernel there would be a false statement — one is
-    /// demonstrably registered — and exactly the INV-SF-4 misattribution this
-    /// task exists to remove, merely relocated from the operand kinds to the
-    /// kernel.  With a kernel present the engine genuinely cannot tell whether
-    /// the subject declares no realization at all, or declares one whose
-    /// type-name scan key could not be resolved, so it states the observable
-    /// fact and points at the actionable check rather than asserting a cause it
-    /// has not established.
-    fn unmeasured_reason(&self) -> &'static str {
-        if !self.has_repr_capable_kernel() {
-            "this run does not measure representation tolerance because no \
-             geometry kernel able to tessellate the subject is registered; \
-             such a geometry kernel is required — build with OCCT to evaluate \
-             this RepresentationWithin bound"
-        } else if !self.capture_repr_tol {
-            "this evaluation surface does not measure representation tolerance \
-             (no tessellation ran, so no achieved deviation exists for the \
-             subject); run `reify check` to evaluate this RepresentationWithin \
-             bound"
+    /// Only a call to a function carrying an `optimized_target` can dispatch,
+    /// so a batch whose `functions` carry none is checked without snapshotting
+    /// the registry.
+    fn check_language_level(&self, input: &ConstraintInput<'_>) -> Vec<ConstraintResult> {
+        let dispatcher = input
+            .functions
+            .iter()
+            .any(|f| f.optimized_target.is_some())
+            .then(|| crate::OptimizedComputeDispatcher::from_engine(self));
+        self.constraint_checker.check_with_dispatch(
+            input,
+            dispatcher
+                .as_ref()
+                .map(|d| d as &dyn reify_ir::ComputeDispatch),
+        )
+    }
+
+    /// The engine facts that select [`unmeasured_reason`]'s remedy.
+    fn measurement_capability(&self) -> MeasurementCapability {
+        MeasurementCapability {
+            brep_kernel: self.has_repr_capable_kernel(),
+            captures_repr_tol: self.capture_repr_tol,
+        }
+    }
+
+    /// The reason recorded on an Indeterminate whose `kind` of measurement
+    /// this run did not take.
+    pub(crate) fn unmeasured_indeterminate_reason(
+        &self,
+        kind: UnmeasuredMeasurement,
+    ) -> IndeterminateReason {
+        measurement_unavailable(unmeasured_reason(kind, self.measurement_capability()))
+    }
+
+    /// The reason recorded on a `RepresentationWithin` Indeterminate decided by
+    /// the engine. An empty `achieved_repr_tol` has the causes of
+    /// [`unmeasured_reason`]; a non-empty one means this surface DID measure,
+    /// just not this subject, so the reason names no kernel and no other
+    /// surface.
+    fn representation_within_indeterminate_reason(&self) -> IndeterminateReason {
+        if self.achieved_repr_tol.is_empty() {
+            self.unmeasured_indeterminate_reason(UnmeasuredMeasurement::RepresentationWithin)
         } else {
-            "no realization of the subject was tessellated on this run, so no \
-             achieved deviation exists for it and this run does not measure \
-             representation tolerance; check that the subject declares a \
-             realization"
+            measurement_unavailable(
+                "this run recorded no achieved representation deviation for the subject",
+            )
         }
     }
 
@@ -920,8 +970,8 @@ impl Engine {
     /// representation measurement a `RepresentationWithin` bound needs — i.e.
     /// one claiming at least one `(_, ReprKind::BRep)` pair.
     ///
-    /// This is the arm-1 discriminator of [`Engine::unmeasured_reason`]; see
-    /// that method's "Why capability, not `default_kernel_name.is_none()`"
+    /// This is the arm-1 discriminator of [`unmeasured_reason`]; see that
+    /// function's "Why capability, not `default_kernel_name.is_none()`"
     /// section for why kernel PRESENCE is the wrong question (manifold
     /// registers unconditionally, so no shipped binary has an empty registry).
     ///
@@ -941,7 +991,7 @@ impl Engine {
     /// synthetic `Engine::DEFAULT_KERNEL_NAME` key, NEVER under its real
     /// registry name.  That key resolves to `None` in the registry, so a
     /// lookup-only implementation hands back the benefit-of-the-doubt `true`
-    /// unconditionally and arm 1 of [`Engine::unmeasured_reason`] is dead on
+    /// unconditionally and arm 1 of [`unmeasured_reason`] is dead on
     /// exactly the surfaces it was written for (task 6169 review round).
     ///
     /// So the inventory-driven constructors record the picked registration's
@@ -979,7 +1029,9 @@ impl Engine {
     /// acceptable here for the same reason it is there — and more so: this runs
     /// only on the cold path where a `RepresentationWithin` already came back
     /// Indeterminate with an empty map, never on the C2 hot path, which returns
-    /// before any of this.
+    /// before any of this. The viewport pass also asks once per attributed
+    /// callout or DFM rule, where the production constructors' recorded answer
+    /// makes it a field read.
     fn has_repr_capable_kernel(&self) -> bool {
         // Construction-recorded answer wins: the inventory-driven constructors
         // are the only sites that hold the `KernelRegistration` the capability
@@ -1109,12 +1161,20 @@ impl Engine {
         result: ConstraintResult,
         label: Option<&str>,
     ) -> (ConstraintCheckEntry, Vec<Diagnostic>) {
+        debug_assert!(
+            result.indeterminate_reason.is_none()
+                || result.satisfaction == Satisfaction::Indeterminate,
+            "constraint {} records an indeterminate reason on a {:?} verdict",
+            result.id,
+            result.satisfaction,
+        );
         let mut msgs = result.diagnostics.messages;
         Self::labeled_diagnostics(&mut msgs, &result.id, label);
         let entry = ConstraintCheckEntry {
             id: result.id,
             label: label.map(|s| s.to_string()),
             satisfaction: result.satisfaction,
+            indeterminate_reason: result.indeterminate_reason,
         };
         (entry, msgs)
     }
@@ -1375,10 +1435,9 @@ impl Engine {
         // ε (task 3992): build the trait registry once for structural-query
         // expansion of constraint exprs (mirrors the Let-cell pass in
         // engine_eval.rs and the purpose precedent in engine_purposes.rs).
-        let sq_trait_registry = crate::structural_query::build_trait_registry(
-            self.prelude.iter().flat_map(|m| m.trait_defs.iter())
-                .chain(module.trait_defs.iter()),
-        );
+        let env_scope = self.env_of(module);
+        let env = env_scope.env();
+        let sq_trait_registry = crate::structural_query::build_trait_registry(env.traits());
 
         for template in &module.templates {
             let active_constraints = Self::collect_active_constraints(template, values);
@@ -1402,7 +1461,7 @@ impl Engine {
                     crate::structural_query::expand_constraint_expr(
                         &c.expr,
                         template,
-                        &module.templates,
+                        env,
                         values,
                         self.max_unfold_depth,
                         self.max_unfold_nodes,
@@ -1685,24 +1744,21 @@ impl Engine {
         (constraint_results, diagnostics, dfm_build_diagnostics)
     }
 
-    /// Realize the subject SDF **once** and run both min-wall-thickness and
-    /// min-feature-size extraction on the single [`reify_ir::SampledField`].
+    /// Realize the subject's field **once** and run both
+    /// [`reify_shell_extract::min_wall_thickness`] and
+    /// [`reify_shell_extract::min_feature_size_measure`] on that one
+    /// [`reify_ir::SampledField`] at one resolution floor `h`, so each
+    /// thickness spec costs one voxelization.
     ///
-    /// Avoids the double-voxelization that calling [`measure_min_wall`] and
-    /// [`measure_min_feature`] sequentially would incur — each internally calls
-    /// `realize_solid_sdf`, which runs the full
-    /// BRep → tessellate → ingest_mesh → densify_grid pipeline on every invocation.
-    /// With N thickness specs in `measure_dfm_rules` this pair helper halves
-    /// voxelization cost compared to two independent calls per spec.
-    ///
-    /// The voxel-spacing floor `h` is derived once from the realized grid and
-    /// shared between both extraction calls — they see the same field and the
-    /// same resolution floor.
+    /// `h` is the smallest of the field's three axis spacings. A field that
+    /// does not carry exactly three spacings is structurally invalid, so both
+    /// slots are `None` and neither extractor runs.
     ///
     /// # D5 invariant
     ///
     /// Every degradation path (`realize_solid_sdf` → `None`, OpenVDB kernel
-    /// absent, extraction `Err`) maps the corresponding slot to `None`.
+    /// absent, a field without exactly three spacings, extraction `Err`) maps
+    /// the corresponding slot to `None`.
     /// Callers map `None` / `BelowResolution` / `NoMeasurement` →
     /// `Value::Undef` (Indeterminate) — never a fabricated number or false
     /// Violated verdict.
@@ -1718,11 +1774,11 @@ impl Engine {
             return (None, None);
         };
 
-        // Derive h from the realized grid's own spacing.
-        // Uses the safe `iter().fold` form: returns f64::INFINITY on an empty
-        // spacing vec, which makes both extraction functions report BelowResolution
-        // (Indeterminate) rather than panicking — still preserves the D5 invariant.
-        let h = sdf.spacing.iter().copied().fold(f64::INFINITY, f64::min);
+        // A Regular3D field has exactly three axis spacings; any other length is invalid.
+        let &[sx, sy, sz] = sdf.spacing.as_slice() else {
+            return (None, None);
+        };
+        let h = sx.min(sy).min(sz);
 
         let wall = reify_shell_extract::min_wall_thickness(&sdf, h).ok();
         let feat = reify_shell_extract::min_feature_size_measure(&sdf, h).ok();
@@ -1743,6 +1799,9 @@ impl Engine {
     /// `RepresentationWithin` empty-`achieved_repr_tol` → Indeterminate path.
     ///
     /// # DFMRule discovery — two sources
+    ///
+    /// Both are enumerated by [`dfm_rule_candidates`], shared with the viewport
+    /// pass so the two discover the same rules.
     ///
     /// **(A) Top-level templates**: for each `module.templates` entry, the
     /// evaluator stores individual field cells (e.g. `OverhangRule.severity`)
@@ -1779,68 +1838,17 @@ impl Engine {
         // Subtracting/Parting (rejected by `dfm_rule_spec`) get thickness only.
         let mut thickness_specs: Vec<DfmThicknessSpec> = Vec::new();
 
-        // (A) Top-level templates — synthesize a StructureInstance from their
-        // evaluated cell values so that dfm_rule_spec can duck-type the shape.
-        //
-        // Geometry cells (e.g. `param subject : Solid = box(...)`) are NOT
-        // present as live `Value::GeometryHandle` in `eval_result.values` after
-        // a fresh `eval()` call: the kernel is not invoked during pure evaluation
-        // (only `build()` calls the kernel and stamps `realization_handles`).
-        // To expose live handles, we additionally iterate the template's named
-        // realizations and inject the handle from `self.realization_handles` so
-        // that `dfm_rule_spec` can find a non-None `subject_handle`.
-        for template in &module.templates {
-            let mut fields = PersistentMap::new();
-            for cell_decl in &template.value_cells {
-                if let Some(val) = values.get(&cell_decl.id) {
-                    fields.insert(cell_decl.id.member.clone(), val.clone());
-                }
-            }
-            // Override / fill geometry fields from live realization_handles.
-            // This is safe because realization_handles is a disjoint Engine
-            // field from geometry_kernels — both accessed in sequence, not
-            // simultaneously.
-            for realization in &template.realizations {
-                let Some(ref name) = realization.name else {
-                    continue;
-                };
-                if let Some(&kernel_handle) = self.realization_handles.get(&realization.id) {
-                    fields.insert(
-                        name.clone(),
-                        Value::GeometryHandle {
-                            realization_ref: realization.id.clone(),
-                            upstream_values_hash: [0u8; 32],
-                            kernel_handle: Some(kernel_handle),
-                        },
-                    );
-                }
-            }
-            if !fields.is_empty() {
-                let si = Value::StructureInstance(Box::new(StructureInstanceData {
-                    type_id: StructureTypeId(0),
-                    type_name: template.name.clone(),
-                    version: template.version(),
-                    fields,
-                }));
-                if let Some(spec) = dfm_rule_spec(&si)
-                    && spec.subject_handle.is_some()
-                {
-                    specs.push(spec);
-                }
-                if let Some(tspec) = dfm_thickness_spec(&si) {
-                    thickness_specs.push(tspec);
-                }
-            }
-        }
-
-        // (B) Sub-component StructureInstance values (task-3540 synthetic cells).
-        for (_, v) in values.iter() {
-            if let Some(spec) = dfm_rule_spec(v)
+        // Sources (A) and (B). Declared rules take their geometry from the live
+        // `realization_handles`, so `dfm_rule_spec` can find a non-None
+        // `subject_handle`; that map is a disjoint Engine field from
+        // `geometry_kernels`, borrowed only until this loop ends.
+        for candidate in dfm_rule_candidates(module, values, Some(&self.realization_handles)) {
+            if let Some(spec) = dfm_rule_spec(&candidate)
                 && spec.subject_handle.is_some()
             {
                 specs.push(spec);
             }
-            if let Some(tspec) = dfm_thickness_spec(v) {
+            if let Some(tspec) = dfm_thickness_spec(&candidate) {
                 thickness_specs.push(tspec);
             }
         }
@@ -1877,7 +1885,7 @@ impl Engine {
 
         // ── Overhang / draft pass ─────────────────────────────────────────────
         // Scoped so the mutable geometry_kernels borrow ends before the thickness
-        // pass calls `&mut self` via measure_min_wall / measure_min_feature.
+        // pass calls `&mut self` via measure_thickness_pair.
         if !specs.is_empty()
             && let Some(kernel) = self.geometry_kernels.get_mut(&kernel_name)
         {
@@ -1951,9 +1959,7 @@ impl Engine {
         // ── Thickness pass (measure_thickness_pair) ───────────────────────────
         // `measure_thickness_pair` calls `realize_solid_sdf` ONCE per subject and
         // runs both min_wall_thickness + min_feature_size_measure on the single
-        // SampledField — halving voxelization cost vs. back-to-back
-        // `measure_min_wall` / `measure_min_feature` (each internally calls
-        // `realize_solid_sdf`). The geometry_kernels borrow above is fully released
+        // SampledField. The geometry_kernels borrow above is fully released
         // so the `&mut self` call here has no borrow conflict.
         // On every degradation path (no OpenVDB kernel / BelowResolution /
         // NoMeasurement / None) the verdict is Value::Undef → dfm_diagnose emits
@@ -2019,37 +2025,17 @@ impl Engine {
     ) {
         // Fast no-op for non-GD&T modules (B4 / C2): keep every module without an
         // explicit-`actual` Conforms byte-identical and allocation-free.
-        let has_geometric_conforms = module
-            .templates
-            .iter()
-            .flat_map(template_constraints)
-            .any(is_geometric_conforms);
-        if !has_geometric_conforms {
+        if !declares_geometric_conforms(module) {
             return;
         }
 
         // ── Phase 1: resolve specs (immutable prelude/functions/handles borrows) ──
         let work: Vec<GdtConformanceWork> = {
-            // Trait + template registries (prelude + module), mirroring
+            // The module's environment's traits and templates, mirroring
             // `enumerate_gdt_callouts` so the GeometricTolerance walk is identical.
-            let mut trait_registry: HashMap<String, &CompiledTrait> = HashMap::new();
-            for prelude_mod in self.prelude {
-                for t in &prelude_mod.trait_defs {
-                    trait_registry.insert(t.name.clone(), t);
-                }
-            }
-            for t in &module.trait_defs {
-                trait_registry.insert(t.name.clone(), t);
-            }
-            let mut template_by_name: HashMap<&str, &TopologyTemplate> = HashMap::new();
-            for prelude_mod in self.prelude {
-                for t in &prelude_mod.templates {
-                    template_by_name.insert(t.name.as_str(), t);
-                }
-            }
-            for t in &module.templates {
-                template_by_name.insert(t.name.as_str(), t);
-            }
+            let env_scope = self.env_of(module);
+            let env = env_scope.env();
+            let trait_registry = crate::structural_query::build_trait_registry(env.traits());
 
             // Augment the eval value map with live realization handles before
             // evaluating the captured arg-bindings. A fresh `eval()` does NOT
@@ -2111,19 +2097,7 @@ impl Engine {
             let mut work = Vec::new();
             for template in &module.templates {
                 for c in Self::collect_active_constraints(template, values) {
-                    if !is_geometric_conforms(c) {
-                        continue;
-                    }
-                    let binding = |name: &str| {
-                        c.arg_bindings
-                            .iter()
-                            .find(|(n, _)| n == name)
-                            .map(|(_, e)| e)
-                    };
-                    let (Some(tol_expr), Some(act_expr)) =
-                        (binding("tolerance"), binding("actual"))
-                    else {
-                        // An `actual` with no `tolerance` is not a Conforms callout.
+                    let Some((tol_expr, act_expr)) = gdt_callout_operands(c) else {
                         continue;
                     };
 
@@ -2139,8 +2113,8 @@ impl Engine {
                                 );
                             }
                         };
-                        let conforms = template_by_name
-                            .get(data.type_name.as_str())
+                        let conforms = env
+                            .resolve_template(&data.type_name)
                             .map(|t| {
                                 satisfies_trait_bound(
                                     &t.trait_bounds,
@@ -2187,7 +2161,7 @@ impl Engine {
                             .get("material_condition")
                             .cloned()
                             .unwrap_or_else(|| Value::enum_unit("MaterialCondition", "RFS"));
-                        let feature_departure = binding("feature_departure")
+                        let feature_departure = arg_binding(c, "feature_departure")
                             .map(|e| eval_expr(e, &ctx))
                             .unwrap_or(Value::Scalar {
                                 si_value: 0.0,
@@ -2237,23 +2211,18 @@ impl Engine {
             .and_then(|n| self.geometry_kernels.get(n));
 
         for w in work {
-            let (satisfaction, diag): (Satisfaction, Option<Diagnostic>) = match w.resolution {
-                GdtConformanceResolution::Indeterminate(reason) => (
-                    Satisfaction::Indeterminate,
-                    Some(gdt_indeterminate_diag(w.span, &reason)),
-                ),
+            let (satisfaction, reason, diag) = match w.resolution {
+                GdtConformanceResolution::Indeterminate(detail) => gdt_unmeasured(w.span, detail),
                 GdtConformanceResolution::Resolved {
                     actual,
                     feature,
                     zone_m,
                 } => match &kernel {
-                    None => (
-                        Satisfaction::Indeterminate,
-                        Some(gdt_indeterminate_diag(
-                            w.span,
-                            "no geometry kernel available to measure the `actual` deviation \
-                             against the nominal feature",
-                        )),
+                    None => gdt_unmeasured(
+                        w.span,
+                        "no geometry kernel available to measure the `actual` deviation \
+                         against the nominal feature"
+                            .to_string(),
                     ),
                     Some(k) => {
                         let query = reify_ir::GeometryQuery::MaxDeviation {
@@ -2264,23 +2233,17 @@ impl Engine {
                         match k.query(&query) {
                             Ok(reply) => match measured_deviation_m(&reply) {
                                 Some(measured_m) => gdt_verdict(zone_m, measured_m, w.span),
-                                None => (
-                                    Satisfaction::Indeterminate,
-                                    Some(gdt_indeterminate_diag(
-                                        w.span,
-                                        &format!(
-                                            "geometry kernel returned an unusable MaxDeviation \
-                                             reply ({reply:?})"
-                                        ),
-                                    )),
+                                None => gdt_unmeasured(
+                                    w.span,
+                                    format!(
+                                        "geometry kernel returned an unusable MaxDeviation \
+                                         reply ({reply:?})"
+                                    ),
                                 ),
                             },
-                            Err(err) => (
-                                Satisfaction::Indeterminate,
-                                Some(gdt_indeterminate_diag(
-                                    w.span,
-                                    &format!("geometry kernel MaxDeviation query failed: {err}"),
-                                )),
+                            Err(err) => gdt_unmeasured(
+                                w.span,
+                                format!("geometry kernel MaxDeviation query failed: {err}"),
                             ),
                         }
                     }
@@ -2290,13 +2253,14 @@ impl Engine {
             // Weave: OVERRIDE the matching entry in caller order; push if absent
             // (defensive — the scalar path normally pre-populates it).
             if let Some(entry) = constraint_results.iter_mut().find(|e| e.id == w.id) {
-                entry.satisfaction = satisfaction;
+                entry.set_verdict(satisfaction, reason);
             } else {
-                constraint_results.push(ConstraintCheckEntry {
-                    id: w.id.clone(),
-                    label: Some("Conforms".to_string()),
+                constraint_results.push(ConstraintCheckEntry::new(
+                    w.id.clone(),
+                    Some("Conforms".to_string()),
                     satisfaction,
-                });
+                    reason,
+                ));
             }
             if let Some(d) = diag {
                 diagnostics.push(d);
@@ -2416,31 +2380,12 @@ impl Engine {
         module: &CompiledModule,
         values: &ValueMap,
     ) -> Vec<GdtCallout> {
-        // Build trait registry from prelude trait_defs + user module trait_defs.
-        // Stdlib traits like GeometricTolerance live in the prelude, not in
-        // module.trait_defs (which only holds user-defined traits).
-        let mut trait_registry: HashMap<String, &CompiledTrait> = HashMap::new();
-        for prelude_mod in self.prelude {
-            for t in &prelude_mod.trait_defs {
-                trait_registry.insert(t.name.clone(), t);
-            }
-        }
-        for t in &module.trait_defs {
-            trait_registry.insert(t.name.clone(), t);
-        }
-
-        // Build combined template lookup from prelude + user templates.
-        // Stdlib types (Flatness, Position, etc.) live in the prelude, not in
-        // module.templates (which only holds user-defined structure templates).
-        let mut template_by_name: HashMap<&str, &TopologyTemplate> = HashMap::new();
-        for prelude_mod in self.prelude {
-            for t in &prelude_mod.templates {
-                template_by_name.insert(t.name.as_str(), t);
-            }
-        }
-        for t in &module.templates {
-            template_by_name.insert(t.name.as_str(), t);
-        }
+        // Traits and templates resolve in the module's environment: stdlib
+        // traits like GeometricTolerance and stdlib types (Flatness, Position,
+        // etc.) live in the prelude, not in the module.
+        let env_scope = self.env_of(module);
+        let env = env_scope.env();
+        let trait_registry = crate::structural_query::build_trait_registry(env.traits());
 
         // Fast-path: if no evaluated StructureInstance value conforms to
         // GeometricTolerance, there are no GD&T callouts to collect.
@@ -2448,8 +2393,8 @@ impl Engine {
         // GeometricTolerance-conforming templates, so a template-only check would
         // be vacuously true for every module that loads the tolerancing stdlib.
         let has_gdt_instance = values.iter().any(|(_, v)| match v {
-            Value::StructureInstance(data) => template_by_name
-                .get(data.type_name.as_str())
+            Value::StructureInstance(data) => env
+                .resolve_template(&data.type_name)
                 .map(|t| {
                     satisfies_trait_bound(&t.trait_bounds, "GeometricTolerance", &trait_registry)
                 })
@@ -2478,7 +2423,7 @@ impl Engine {
                 };
 
                 // Look up the instance's template to check trait bounds.
-                let instance_tmpl = match template_by_name.get(instance_data.type_name.as_str()) {
+                let instance_tmpl = match env.resolve_template(&instance_data.type_name) {
                     Some(t) => t,
                     None => continue, // unknown type — skip; no false positive
                 };
@@ -2588,6 +2533,32 @@ fn is_geometric_conforms(c: &CompiledConstraint) -> bool {
     c.arg_bindings.iter().any(|(n, _)| n == "actual")
 }
 
+/// Whether any template declares a geometric Conforms, guard-blind: the fast
+/// no-op test of every GD&T conformance pass.
+pub(crate) fn declares_geometric_conforms(module: &CompiledModule) -> bool {
+    module
+        .templates
+        .iter()
+        .flat_map(template_constraints)
+        .any(is_geometric_conforms)
+}
+
+/// The `(tolerance, actual)` operands of a callout `measure_gdt_conformance`
+/// measures; `None` otherwise, since an `actual` with no `tolerance` is not a
+/// Conforms callout.
+pub(crate) fn gdt_callout_operands(
+    c: &CompiledConstraint,
+) -> Option<(&CompiledExpr, &CompiledExpr)> {
+    Some((arg_binding(c, "tolerance")?, arg_binding(c, "actual")?))
+}
+
+fn arg_binding<'c>(c: &'c CompiledConstraint, name: &str) -> Option<&'c CompiledExpr> {
+    c.arg_bindings
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, e)| e)
+}
+
 /// Tessellation deflection forwarded to [`reify_ir::GeometryQuery::MaxDeviation`]'s
 /// `tolerance` by [`Engine::measure_gdt_conformance`]. Mirrors
 /// `geometry_ops::MAX_DEVIATION_TESSELLATION_TOLERANCE_M` (= 0.0001 m) and
@@ -2634,18 +2605,15 @@ fn measured_deviation_m(reply: &Value) -> Option<f64> {
 /// else Violated with a diagnostic carrying the measured magnitude + zone width
 /// (both in mm). Mirrors the shipped scalar predicate `effective_tolerance_zone(...)
 /// >= measured_deviation`.
-fn gdt_verdict(
-    zone_m: f64,
-    measured_m: f64,
-    span: SourceSpan,
-) -> (Satisfaction, Option<Diagnostic>) {
+fn gdt_verdict(zone_m: f64, measured_m: f64, span: SourceSpan) -> GdtOutcome {
     if zone_m >= measured_m {
-        return (Satisfaction::Satisfied, None);
+        return (Satisfaction::Satisfied, None, None);
     }
     let measured_mm = measured_m * 1e3;
     let zone_mm = zone_m * 1e3;
     (
         Satisfaction::Violated,
+        None,
         Some(
             Diagnostic::error(format!(
                 "Conforms VIOLATED: measured deviation {measured_mm:.4} mm exceeds the \
@@ -2657,16 +2625,24 @@ fn gdt_verdict(
     )
 }
 
-/// Build the Indeterminate diagnostic for a geometric Conforms that could not be
-/// measured (missing kernel, unrealizable handle, kernel error). Warning, not
-/// error — Indeterminate never fails the check (C1).
-fn gdt_indeterminate_diag(span: SourceSpan, reason: &str) -> Diagnostic {
-    Diagnostic::warning(format!("Conforms INDETERMINATE: {reason}"))
+/// A woven geometric-Conforms verdict: the satisfaction, the reason recorded
+/// when it is Indeterminate, and the diagnostic reporting it.
+type GdtOutcome = (Satisfaction, Option<IndeterminateReason>, Option<Diagnostic>);
+
+/// The Indeterminate outcome for a geometric Conforms that could not be
+/// measured (missing kernel, unrealizable handle, kernel error). The warning is
+/// rendered from the recorded reason; Warning, not error — Indeterminate never
+/// fails the check (C1).
+fn gdt_unmeasured(span: SourceSpan, detail: String) -> GdtOutcome {
+    let reason =
+        IndeterminateReason::Transient(TransientReason::MeasurementUnavailable { detail });
+    let diagnostic = Diagnostic::warning(format!("Conforms INDETERMINATE: {reason}"))
         .with_code(DiagnosticCode::ConstraintIndeterminate)
         .with_label(DiagnosticLabel::new(
             span,
             "geometric conformance could not be measured",
-        ))
+        ));
+    (Satisfaction::Indeterminate, Some(reason), Some(diagnostic))
 }
 
 /// Extract a `Value::Enum` variant string from a `StructureInstanceData.fields` map.
@@ -3256,6 +3232,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod thickness_pair_tests;
+
 // ── η/4480 step-9: measure_gdt_conformance core logic (MockGeometryKernel) ─────
 //
 // Unit tests for `Engine::measure_gdt_conformance` — the check-time GD&T
@@ -3281,8 +3260,8 @@ mod gdt_conformance_tests {
     use reify_core::DimensionVector;
     use reify_core::identity::{RealizationNodeId, ValueCellId};
     use reify_ir::{
-        CompiledExprKind, GeometryHandleId, PersistentMap, Satisfaction, StructureInstanceData,
-        StructureTypeId, Value, ValueMap,
+        CompiledExprKind, GeometryHandleId, IndeterminateReason, PersistentMap, Satisfaction,
+        StructureInstanceData, StructureTypeId, TransientReason, Value, ValueMap,
     };
     use reify_test_support::{MockGeometryKernel, parse_and_compile_with_stdlib};
 
@@ -3411,13 +3390,14 @@ structure def Probe {
             0.0001,
             Value::Real(5e-4),
         );
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), Some(Box::new(mock)));
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), Some(Box::new(mock)));
 
         // Scalar path's pre-existing (default-Satisfied) entry, to be OVERRIDDEN.
         let mut results = vec![ConstraintCheckEntry {
             id: node_id.clone(),
             label,
             satisfaction: Satisfaction::Satisfied,
+            indeterminate_reason: None,
         }];
         let mut diags = Vec::new();
         engine.measure_gdt_conformance(&module, &values, &mut results, &mut diags);
@@ -3460,12 +3440,18 @@ structure def Probe {
             0.0001,
             Value::Real(0.0),
         );
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), Some(Box::new(mock)));
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), Some(Box::new(mock)));
 
+        // The scalar path's Indeterminate, with the reason it recorded, is the
+        // entry the geometric verdict upgrades.
+        let scalar_reason = IndeterminateReason::Transient(TransientReason::UndefInputs {
+            cells: vec![ref_cell(conforms, "actual")],
+        });
         let mut results = vec![ConstraintCheckEntry {
             id: node_id,
             label: None,
             satisfaction: Satisfaction::Indeterminate,
+            indeterminate_reason: Some(scalar_reason),
         }];
         let mut diags = Vec::new();
         engine.measure_gdt_conformance(&module, &values, &mut results, &mut diags);
@@ -3474,6 +3460,10 @@ structure def Probe {
             results[0].satisfaction,
             Satisfaction::Satisfied,
             "measured 0mm within the 0.1mm zone → Satisfied"
+        );
+        assert_eq!(
+            results[0].indeterminate_reason, None,
+            "an upgraded verdict must not keep the scalar path's stale reason"
         );
         assert!(
             !diags.iter().any(|d| d.message.contains("VIOLATED")),
@@ -3492,12 +3482,13 @@ structure def Probe {
         let values = geometric_values(conforms, GeometryHandleId(202), GeometryHandleId(101));
 
         // No geometry kernel.
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
 
         let mut results = vec![ConstraintCheckEntry {
             id: node_id,
             label: None,
             satisfaction: Satisfaction::Satisfied,
+            indeterminate_reason: None,
         }];
         let mut diags = Vec::new();
         engine.measure_gdt_conformance(&module, &values, &mut results, &mut diags);
@@ -3508,15 +3499,53 @@ structure def Probe {
             "no kernel → Indeterminate (never a false Violated)"
         );
         assert_ne!(results[0].satisfaction, Satisfaction::Violated);
+        let detail = measurement_unavailable_detail(&results[0]);
+        assert!(
+            detail.to_lowercase().contains("kernel"),
+            "the recorded reason must name the missing kernel: {detail}"
+        );
         let msg = diags
             .iter()
             .map(|d| d.message.as_str())
             .find(|m| m.contains("INDETERMINATE"))
             .unwrap_or_else(|| panic!("expected an INDETERMINATE diagnostic, got: {diags:#?}"));
-        assert!(
-            msg.to_lowercase().contains("kernel"),
-            "Indeterminate diagnostic must name the missing kernel: {msg}"
+        assert_eq!(
+            msg,
+            format!("Conforms INDETERMINATE: {detail}"),
+            "the warning is rendered from the recorded reason"
         );
+    }
+
+    /// The defensive push-if-absent arm records the same reason as the
+    /// override arm: an appended Indeterminate entry is never reasonless.
+    #[test]
+    fn explicit_actual_no_kernel_appended_entry_records_its_reason() {
+        let module = parse_and_compile_with_stdlib(GEOMETRIC_SOURCE);
+        let conforms = find_conforms(&module);
+        let values = geometric_values(conforms, GeometryHandleId(202), GeometryHandleId(101));
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
+
+        let mut results = Vec::new();
+        let mut diags = Vec::new();
+        engine.measure_gdt_conformance(&module, &values, &mut results, &mut diags);
+
+        assert_eq!(results.len(), 1, "the absent entry is appended");
+        assert_eq!(results[0].label.as_deref(), Some("Conforms"));
+        assert_eq!(results[0].satisfaction, Satisfaction::Indeterminate);
+        let detail = measurement_unavailable_detail(&results[0]);
+        assert!(
+            detail.to_lowercase().contains("kernel"),
+            "the recorded reason must name the missing kernel: {detail}"
+        );
+    }
+
+    fn measurement_unavailable_detail(entry: &ConstraintCheckEntry) -> &str {
+        match &entry.indeterminate_reason {
+            Some(IndeterminateReason::Transient(TransientReason::MeasurementUnavailable {
+                detail,
+            })) => detail,
+            other => panic!("expected a MeasurementUnavailable reason, got {other:?}"),
+        }
     }
 
     /// (d) A Conforms with NO explicit actual: the pass must leave its scalar
@@ -3533,12 +3562,13 @@ structure def Probe {
 
         // A kernel IS present — but with no explicit actual the pass must not run.
         let mock = MockGeometryKernel::new();
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), Some(Box::new(mock)));
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), Some(Box::new(mock)));
 
         let mut results = vec![ConstraintCheckEntry {
             id: node_id,
             label: Some("Conforms".to_string()),
             satisfaction: Satisfaction::Satisfied,
+            indeterminate_reason: None,
         }];
         let mut diags = Vec::new();
         engine.measure_gdt_conformance(&module, &ValueMap::new(), &mut results, &mut diags);
@@ -3627,7 +3657,7 @@ structure def Probe {
             .clone();
 
         // No geometry kernel → the geometric Conforms cannot measure → Indeterminate.
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
         let result = engine.check(&module);
 
         let entry = |id: &reify_core::ConstraintNodeId| {
@@ -3691,6 +3721,7 @@ mod unmeasured_reason_capability_tests {
     use reify_constraints::SimpleConstraintChecker;
 
     use crate::Engine;
+    use crate::unmeasured_attribution::{UnmeasuredMeasurement, unmeasured_reason};
 
     /// The shipped stub-mode shape, isolated to the ONE axis on which a
     /// CAPABILITY test differs from a PRESENCE test: a registered kernel that
@@ -3727,7 +3758,7 @@ mod unmeasured_reason_capability_tests {
     /// BOTH discriminators and cannot catch a regression here.
     #[test]
     fn registered_non_brep_default_kernel_is_not_measurement_capable() {
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
         if !engine.ensure_openvdb_kernel() {
             eprintln!(
                 "skipping stub-mode capability gate: OpenVDB is absent from this \
@@ -3748,7 +3779,10 @@ mod unmeasured_reason_capability_tests {
              measurement, however the lex-min picker selected it as default"
         );
 
-        let reason = engine.unmeasured_reason();
+        let reason = unmeasured_reason(
+            UnmeasuredMeasurement::RepresentationWithin,
+            engine.measurement_capability(),
+        );
         assert!(
             reason.contains("geometry kernel"),
             "INV-SF-4: the missing CAPABILITY is the established cause and is \
@@ -3789,7 +3823,7 @@ structure def Probe {
     param act : Geometry = box(1mm, 1mm, 1mm)
     param slack : Length = auto
     constraint Conforms(tolerance: tol, measured_deviation: 0mm, feature_departure: 0mm, actual: act)
-    constraint slack > 0.1mm
+    constraint slack > 0.1mm && slack < 1m
 }
 "#;
 
@@ -3798,9 +3832,9 @@ structure def Probe {
     param a : Length = auto
     param b : Length = auto
     param c : Length = auto
-    constraint a < 1mm
-    constraint b > 0mm
-    constraint c > 0mm
+    constraint a < 1mm && a > 0mm
+    constraint b > 0mm && b < 1m
+    constraint c > 0mm && c < 1m
 }
 "#;
 
@@ -3879,7 +3913,7 @@ structure def Probe {
             .id
             .clone();
 
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
         let checked = engine.check(&module);
         assert_eq!(
             satisfaction_of(&checked.constraint_results, &geometric_id),
@@ -3924,7 +3958,7 @@ structure def Probe {
         let constraints = probe_constraints(&module);
         let [a_id, b_id, c_id] = [0, 1, 2].map(|i| constraints[i].id.clone());
 
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
         let checked = engine.check(&module);
         for id in [&a_id, &b_id, &c_id] {
             assert_eq!(
@@ -3989,7 +4023,7 @@ structure def Probe {
     param b : Length = auto
     param k : Length = 1mm
     constraint k > 0mm
-    constraint a < 1mm
+    constraint a < 1mm && a > 0mm
     constraint k < 2mm
     constraint k >= 1mm
     constraint k <= 1mm
@@ -3998,7 +4032,7 @@ structure def Probe {
     constraint k > 0.2mm
     constraint k < 4mm
     constraint k > 0.3mm
-    constraint b > 0mm
+    constraint b > 0mm && b < 1m
 }
 "#;
 
@@ -4043,7 +4077,7 @@ structure def Probe {
         assert_eq!(constraints.len(), 11, "fixture declares eleven constraints");
         let (a_id, b_id) = (constraints[1].id.clone(), constraints[10].id.clone());
 
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
         let checked = engine.check(&module);
         assert_eq!(
             indeterminate_claims(&checked.diagnostics).len(),
@@ -4119,7 +4153,7 @@ structure def Probe {
     const SHARED_LABEL_SOURCE: &str = r#"
 constraint def MinWall {
     param wall: Length
-    wall > 2mm
+    wall > 2mm && wall < 1m
 }
 structure def A {
     param a : Length = auto
@@ -4139,7 +4173,7 @@ structure def B {
         cells: &[(&str, &str, f64)],
     ) -> (crate::CheckResult, Vec<ConstraintUpgrade>) {
         let module = parse_and_compile_with_stdlib(SHARED_LABEL_SOURCE);
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
         let checked = engine.check(&module);
         let labels: Vec<_> = checked
             .constraint_results
@@ -4224,7 +4258,7 @@ structure def B {
     #[test]
     fn replacement_with_no_upgrades_is_a_no_op() {
         let module = parse_and_compile_with_stdlib(ELEVEN_SOURCE);
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
         let checked = engine.check(&module);
         assert!(
             !checked.diagnostics.is_empty(),

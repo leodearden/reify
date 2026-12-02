@@ -81,6 +81,8 @@ The brief asks to "wire the solver dispatch so a typed `Gravity` is consumed **l
 > The `structure def Gravity : Load` code block and the **Rationale** paragraph that follow are retained as authored — they record the *basis* of the ruling, and rationale (i) (the `vec3(0 m/s^2, …)` parse failure that killed `Vector3<Acceleration>`) is still the live reason `magnitude` stays a scalar.
 >
 > *Cites in this note are by SYMBOL, not `file:line`, deliberately: a symbol cite survives arbitrary edits above it, and this PRD is live (Status: active). The as-of-2026-08-08 measured offsets for the 5905 retype — with the per-cite drift history — are recorded once, in the 2026-08-08 row of §10.9.1 in `docs/notes/dimensioned-construction-blast-radius-2026-07-29.md`; that row is the canonical home for the numbers, and it re-measures rather than assumes.*
+>
+> **Retyped again by direction-typing ζ-b (#9641).** `PointLoad.direction` and `Gravity.direction` are now `Direction = dir(0.0, 0.0, -1.0)`, a unit direction by construction (`docs/prds/v0_6/direction-typing.md` C1-C3). A vector argument is a check error carrying the hint `write dir(x, y, z)`, so the non-unit scaling the `Vector3<Dimensionless>` spelling allowed is unreachable. `PressureLoad.direction` is untouched: it is direction-typing κ's.
 
 Mirror `PointLoad`'s established field shape (force scalar + unit `direction : List<Real>`, fea_multi_case.ri:296-320):
 ```reify

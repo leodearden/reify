@@ -18,11 +18,10 @@ use reify_test_support::{
     check_source_with_stdlib as check_source, make_simple_engine, parse_and_compile_with_stdlib,
 };
 
-/// Absolute path to the example file, resolved at compile time from the crate root.
-const EXAMPLE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/integration_full_v01.ri"
-);
+/// Absolute path to the example file.
+fn example_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("integration_full_v01.ri")
+}
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -31,7 +30,7 @@ const EXAMPLE_PATH: &str = concat!(
 fn source() -> &'static str {
     static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     S.get_or_init(|| {
-        std::fs::read_to_string(EXAMPLE_PATH)
+        std::fs::read_to_string(example_path())
             .expect("examples/integration_full_v01.ri should exist")
     })
     .as_str()
@@ -699,9 +698,7 @@ fn purpose_compiled_and_activatable() {
     // purpose body is updated — both the test and the .ri source stay in sync automatically.
     // (See examples/integration_full_v01.ri: mfg_ready uses literal placeholder constraints;
     // replacing them with reflective `forall p in subject.geometric_params: determined(p)`
-    // is tracked as task #1904 — three missing pieces: StructureRef member-access compilation
-    // in expr.rs, filter-kind branches in traits.rs resolved_queries loop, and forall runtime
-    // expansion via ResolvedSchemaQuery.resolved_ids in reify-eval activate_purpose.)
+    // is owned by #8303.)
     let expected_extra = mfg_ready.constraints.len();
     assert!(
         expected_extra > 0,
@@ -844,8 +841,8 @@ fn test_runner_all_pass() {
 /// old generic "tracked as a follow-up task" phrasing to precise scoped // ptodo:allow test code quoting the banned phrase for assertion purposes
 /// references citing task #1904.
 ///
-/// Self-expiring scaffolding: delete this test when task #1904 lands and
-/// the placeholder constraints are replaced with real reflective syntax.
+/// Self-expiring scaffolding: delete this test when #8303 replaces the
+/// placeholder constraints with real reflective syntax.
 ///
 /// Assertions:
 /// 1. The old generic phrase is absent (regression guard).
@@ -866,7 +863,7 @@ fn purpose_follow_up_comment_is_precise() {
     // 2. Old vague "tracked as a follow-up task" phrase must be gone. // ptodo:allow test code quoting the banned phrase
     assert!(
         !src.contains("tracked as a follow-up task"), // ptodo:allow string literal in assertion, not a tracking claim
-        "Vague 'tracked as a follow-up task' phrase found — must be replaced with 'task #1904' reference"
+        "Vague 'tracked as a follow-up task' phrase found — must be replaced with 'task #1904' reference" // ptodo:allow quoted banned phrase
     );
 
     // 3. Precise follow-up task id must be present.

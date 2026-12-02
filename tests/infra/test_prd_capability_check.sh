@@ -2,7 +2,8 @@
 # Infrastructure test for task 4607 (prd-gate-exec α — capability probe runner).
 # Verifies that:
 #   1. python3 is on PATH
-#   2. scripts/test_prd_capability_check.py (stdlib unittest) exits 0
+#   2. scripts/test_pcc_*.py (stdlib unittest; every partition in one
+#      `unittest discover` run, sharing scripts/_pcc_test_support.py) exits 0
 #   3. scripts/prd-capability-check.py --help exits 0 (CLI smoke)
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
@@ -19,8 +20,8 @@
 # the SAME preflight through scripts/prd-gate-substrate-guard.sh, and neither
 # early-exits either: an unusable substrate drops only their GRAMMAR-kind rows
 # and their check-kind rows still run and are still asserted, behind a loud
-# banner naming what was dropped.  Here the preflight goes one step further and
-# is purely INFORMATIONAL — it gates nothing at all — because exactly ONE of
+# banner naming what was dropped.  Here the preflight goes one step further:
+# its exit code gates nothing at all, because exactly ONE of
 # this suite's unit tests needs the grammar substrate and every other one is
 # hermetic (count left unstated on purpose — it moves), so the suite self-skips
 # that single test from the inside.  Same house rule in all three, at three
@@ -29,12 +30,14 @@
 # coverage hole in exactly the sandboxed roles this work exists to serve.  The
 # SKIP line below is informational; both asserts still run.
 #
-# The preflight below runs at most one real tree-sitter subprocess, and a
-# time-bounded one (_SUBSTRATE_PROBE_TIMEOUT_S in prd-capability-check.py), so a
-# tree-sitter wedged on its own grammar lock reports unusable instead of hanging
-# this run.  "At most": a lane that never generated the grammar is answered from
-# the absent parser.c, before any subprocess is spent, and reports unusable for
-# that reason instead — the SKIP line below names whichever cause applied.
+# The preflight below first brings the grammar up to date through
+# scripts/tree-sitter-generate.sh, and reports unusable if it cannot.  Then it
+# runs at most one real tree-sitter parse, a time-bounded one
+# (_SUBSTRATE_PROBE_TIMEOUT_S in prd-capability-check.py), so a tree-sitter
+# wedged on its own grammar lock reports unusable instead of hanging this run.
+# The suite's own grammar-e2e guard makes the same prepare_grammar_substrate()
+# check, generation included, so whether the preflight ran never changes whether
+# the e2e runs; the SKIP line below only names, in this log, the cause that applied.
 
 set -euo pipefail
 
@@ -66,8 +69,8 @@ if [ "$SUBSTRATE_RC" -eq 75 ]; then
 fi
 
 # ── Unit tests ────────────────────────────────────────────────────────────
-assert "scripts/test_prd_capability_check.py exits 0" \
-    python3 "$REPO_ROOT/scripts/test_prd_capability_check.py"
+assert "scripts/test_pcc_*.py (every partition, one unittest run) exits 0" \
+    python3 -m unittest discover -s "$REPO_ROOT/scripts" -t "$REPO_ROOT/scripts" -p 'test_pcc_*.py'
 
 # ── CLI smoke ─────────────────────────────────────────────────────────────
 assert "scripts/prd-capability-check.py --help exits 0" \

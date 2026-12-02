@@ -43,16 +43,21 @@
 
 use std::path::{Path, PathBuf};
 
-use reify_compiler::module_dag::{ModuleResolver, compile_entry_with_stdlib_cfg};
-use reify_compiler::parse_with_stdlib;
-use reify_core::{DiagnosticCode, ModulePath, Severity};
 use reify_compiler::cfg::CfgSet;
-
-/// Workspace root, resolved at compile time from this crate's manifest dir.
-const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+use reify_compiler::module_dag::ModuleResolver;
+use reify_compiler::parse_with_stdlib;
+use reify_compiler::program::{CompiledProgram, compile_program_with_parsed_entry};
+use reify_core::{DiagnosticCode, ModulePath, Severity};
+use reify_ir::Satisfaction;
+use reify_test_support::examples_corpus::discover_ri_files;
+use reify_test_support::mocks::MockConstraintChecker;
+use reify_test_support::test_package;
+use reify_test_support::workspace_root::workspace_root;
 
 /// The stdlib root every corpus file is compiled against.
-const STDLIB_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/stdlib");
+fn stdlib_root() -> PathBuf {
+    test_package::manifest_dir().join("stdlib")
+}
 
 /// The corpus roots, as workspace-relative paths.
 ///
@@ -159,41 +164,30 @@ fn callee_of(message: &str) -> String {
 
 /// Path relative to the workspace root, forward-slash separated.
 fn workspace_relative(path: &Path) -> String {
-    path.strip_prefix(WORKSPACE_ROOT)
+    path.strip_prefix(workspace_root())
         .unwrap_or(path)
         .to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
-/// Recursively collect `*.ri` files under `dir`, sorted for deterministic
-/// reporting. A missing root is an empty result, not a panic — see
-/// `every_corpus_root_exists`, which is where that is diagnosed properly.
-fn collect_ri_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_ri_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("ri") {
-            out.push(path);
-        }
-    }
-}
-
 /// Every `.ri` file across both corpus roots, sorted.
+///
+/// Each root is walked by the shared `examples_corpus::discover_ri_files`,
+/// rooted at [`workspace_root`] so every path keeps the lexical prefix
+/// [`workspace_relative`] strips. A missing or unreadable root panics, naming
+/// the directory. The final sort is global: each root's slice arrives sorted,
+/// but `CORPUS_ROOTS` order is not path order.
 fn discover_corpus() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for root in CORPUS_ROOTS {
-        collect_ri_files(&Path::new(WORKSPACE_ROOT).join(root), &mut paths);
-    }
+    let mut paths: Vec<PathBuf> = CORPUS_ROOTS
+        .iter()
+        .flat_map(|root| discover_ri_files(&workspace_root().join(root)))
+        .collect();
     paths.sort();
     paths
 }
 
-/// Compile one corpus file exactly the way `reify check` does, and return its
-/// diagnostics — or `None` when the file cannot be parsed at all.
+/// Compile one corpus file exactly the way `reify check` does, and return the
+/// program — or `None` when the file cannot be parsed at all.
 ///
 /// # Why this entry point and not another
 ///
@@ -213,15 +207,16 @@ fn discover_corpus() -> Vec<PathBuf> {
 ///   and the rest of the FEA/dynamics/constants surface, every one of them a
 ///   real `pub fn` or `structure def` in `crates/reify-compiler/stdlib/`.
 ///
-/// [`compile_entry_with_stdlib_cfg`] is the one that does both — it is what
-/// `crates/reify-cli/src/main.rs` calls for `reify check` — so this sweep
-/// answers the same question a user's `reify check` would, which is exactly the
-/// question #5997 needs answered before it can turn these warnings into errors.
+/// The program compile does both. `reify check` enters it through
+/// [`compile_program_with_parsed_entry`], handing over the parse it already
+/// made, and so does this walker — so this sweep answers the same question a
+/// user's `reify check` would, which is exactly the question #5997 needs
+/// answered before it can turn these warnings into errors.
 ///
 /// `parse_with_stdlib` (not bare `parse`) matches: prelude-aware parsing is
 /// what makes `Type.Variant` references against stdlib enums resolve as
 /// `EnumAccess` rather than as errors.
-fn diagnostics_for(path: &Path) -> Option<Vec<reify_core::Diagnostic>> {
+fn program_for(path: &Path) -> Option<CompiledProgram> {
     let source = std::fs::read_to_string(path).ok()?;
     let stem = path.file_stem()?.to_string_lossy().into_owned();
 
@@ -237,9 +232,15 @@ fn diagnostics_for(path: &Path) -> Option<Vec<reify_core::Diagnostic>> {
     // import is skipped because `load_stdlib()` already seeded the whole
     // stdlib — but is passed truthfully rather than as a sentinel so the
     // resolver is constructed identically to the CLI's.
-    let resolver = ModuleResolver::new(path.parent()?, Path::new(STDLIB_ROOT));
-    let compiled = compile_entry_with_stdlib_cfg(&parsed, &resolver, &CfgSet::default());
-    Some(compiled.diagnostics)
+    let resolver = ModuleResolver::new(path.parent()?, stdlib_root());
+    Some(compile_program_with_parsed_entry(
+        path,
+        &source,
+        &parsed,
+        &resolver,
+        &CfgSet::default(),
+        &MockConstraintChecker::new().with_default(Satisfaction::Indeterminate),
+    ))
 }
 
 /// Walk the corpus and return every `UnresolvedFunction` violation, sorted.
@@ -252,21 +253,29 @@ fn sweep() -> Vec<Violation> {
         if skipped.contains(&rel.as_str()) {
             continue;
         }
-        let Some(diagnostics) = diagnostics_for(&path) else {
+        let Some(program) = program_for(&path) else {
             continue;
         };
         // A file that does not compile cleanly is out of scope — its warnings
         // are downstream of whatever is actually broken.
-        if diagnostics.iter().any(|d| d.severity == Severity::Error) {
+        if program
+            .entry()
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+        {
             continue;
         }
         let Ok(source) = std::fs::read_to_string(&path) else {
             continue;
         };
-        for d in &diagnostics {
-            if d.code != Some(DiagnosticCode::UnresolvedFunction) {
-                continue;
-            }
+        // An import's own warnings reach the entry as re-homed copies, whose
+        // spans no longer index this file; each is swept where it was raised,
+        // when the import's own file is swept.
+        for d in program
+            .entry_own_diagnostics()
+            .filter(|d| d.code == Some(DiagnosticCode::UnresolvedFunction))
+        {
             let offset = d.labels.first().map(|l| l.span.start).unwrap_or(0);
             violations.push(Violation {
                 file: rel.clone(),
@@ -327,20 +336,19 @@ fn corpus_has_no_unresolved_function_calls() {
 
 /// The sweep must actually be sweeping something.
 ///
-/// Without this, a typo in `CORPUS_ROOTS` or a `read_dir` that quietly returns
-/// nothing would make `corpus_has_no_unresolved_function_calls` pass
+/// Without this, a typo in `CORPUS_ROOTS` or a root that exists but holds no
+/// `.ri` files would make `corpus_has_no_unresolved_function_calls` pass
 /// vacuously — the classic way a corpus gate stops gating.
 #[test]
 fn every_corpus_root_exists_and_holds_ri_files() {
     for root in CORPUS_ROOTS {
-        let dir = Path::new(WORKSPACE_ROOT).join(root);
+        let dir = workspace_root().join(root);
         assert!(
             dir.is_dir(),
             "corpus root '{root}' does not exist at {} — CORPUS_ROOTS is stale",
             dir.display()
         );
-        let mut found = Vec::new();
-        collect_ri_files(&dir, &mut found);
+        let found = discover_ri_files(&dir);
         assert!(
             !found.is_empty(),
             "corpus root '{root}' contains no .ri files; the sweep over it is vacuous"
@@ -361,8 +369,13 @@ fn the_sweep_actually_compiles_most_of_the_corpus() {
     let clean = all
         .iter()
         .filter(|p| {
-            diagnostics_for(p)
-                .is_some_and(|ds| !ds.iter().any(|d| d.severity == Severity::Error))
+            program_for(p).is_some_and(|program| {
+                !program
+                    .entry()
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == Severity::Error)
+            })
         })
         .count();
     assert!(
@@ -382,7 +395,7 @@ fn the_sweep_actually_compiles_most_of_the_corpus() {
 #[test]
 fn deliberate_negatives_are_live_and_justified() {
     for (rel, reason) in DELIBERATE_NEGATIVES {
-        let path = Path::new(WORKSPACE_ROOT).join(rel);
+        let path = workspace_root().join(rel);
         assert!(
             path.is_file(),
             "DELIBERATE_NEGATIVES names '{rel}', which does not exist"

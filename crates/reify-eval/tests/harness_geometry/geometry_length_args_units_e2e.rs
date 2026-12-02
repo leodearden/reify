@@ -47,6 +47,7 @@ fn build_and_probe(
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
     let mut engine = Engine::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(MockConstraintChecker::new()),
         Some(Box::new(kernel)),
     );
@@ -147,36 +148,39 @@ fn translate_bare_component_drops_op_dimensioned_builds() {
 
 #[test]
 fn rotate_around_bare_pivot_drops_op_dimensioned_builds() {
-    // The axis `0, 0, 1` stays BARE in BOTH forms — a dimensionless unit
-    // vector, and the dimensioned control's zero-diagnostic assertion is what
-    // pins that. The ANGLE is now dimensioned in both arms: PRD 3 leaf γ gates
-    // it, so a bare angle here would fire γ's Error inside THIS file's LENGTH
-    // signal — including in the dimensioned control, whose whole assertion is
-    // that it emits none. Migrating only the bare arm would present γ's gate
-    // as a task-5623 length regression.
+    // Since direction-typing ι-a the pivot is one `point3(..)` value with no
+    // compile-time slot, so this is now the BUILD-layer witness:
+    // `accept_length_point3` names the bare component `pivot.x`. The
+    // `dir(0, 0, 1)` axis is identical in both forms, and the dimensioned
+    // control's zero-diagnostic assertion pins that it stays silent. The ANGLE
+    // is dimensioned in both arms: PRD 3 leaf γ gates it, so a bare angle here
+    // would fire γ's Error inside THIS file's LENGTH signal — including in the
+    // dimensioned control, whose whole assertion is that it emits none.
     assert_length_gate(
         "rotate_around",
-        "px",
+        "pivot.x",
         r#"structure def BareRotateAround {
-            let s = rotate_around(box(10mm, 10mm, 10mm), 5, 0, 0, 0, 0, 1, 1.5707963267948966rad)
+            let s = rotate_around(box(10mm, 10mm, 10mm), point3(5, 0, 0), dir(0, 0, 1), 1.5707963267948966rad)
         }"#,
         r#"structure def DimRotateAround {
-            let s = rotate_around(box(10mm, 10mm, 10mm), 5mm, 0mm, 0mm, 0, 0, 1, 1.5707963267948966rad)
+            let s = rotate_around(box(10mm, 10mm, 10mm), point3(5mm, 0mm, 0mm), dir(0, 0, 1), 1.5707963267948966rad)
         }"#,
         |op| matches!(op, GeometryOp::RotateAround { .. }),
     );
 }
 
+/// The revolve origin is a Point3, which no compile-time slot holds, so the
+/// BUILD gates its components under the names the retired scalar form used.
 #[test]
 fn revolve_bare_axis_origin_drops_op_dimensioned_builds() {
     assert_length_gate(
         "revolve",
         "ox",
         r#"structure def BareRevolve {
-            let s = revolve(rectangle(20mm, 10mm), -10, 0, 0, 0.0, 1.0, 0.0, 6.283185307179586rad)
+            let s = revolve(rectangle(20mm, 10mm), point3(-10, 0, 0), dir(0.0, 1.0, 0.0), 6.283185307179586rad)
         }"#,
         r#"structure def DimRevolve {
-            let s = revolve(rectangle(20mm, 10mm), -10mm, 0mm, 0mm, 0.0, 1.0, 0.0, 6.283185307179586rad)
+            let s = revolve(rectangle(20mm, 10mm), point3(-10mm, 0mm, 0mm), dir(0.0, 1.0, 0.0), 6.283185307179586rad)
         }"#,
         |op| matches!(op, GeometryOp::Revolve { .. }),
     );
@@ -201,12 +205,12 @@ fn line_segment_bare_endpoint_drops_op_dimensioned_builds() {
 fn arc_bare_center_drops_op_dimensioned_builds() {
     assert_length_gate(
         "arc",
-        "cx",
+        "center.x",
         r#"structure def BareArc {
-            let w = arc(0, 0, 0, 10, 0.0rad, 1.5707963267948966rad, 0, 0, 1)
+            let w = arc(point3(0, 0, 0), 10, 0.0rad, 1.5707963267948966rad, dir(0, 0, 1))
         }"#,
         r#"structure def DimArc {
-            let w = arc(0mm, 0mm, 0mm, 10mm, 0.0rad, 1.5707963267948966rad, 0, 0, 1)
+            let w = arc(point3(0mm, 0mm, 0mm), 10mm, 0.0rad, 1.5707963267948966rad, dir(0, 0, 1))
         }"#,
         |op| matches!(op, GeometryOp::Arc { .. }),
     );
@@ -314,10 +318,11 @@ fn nurbs_bare_pole_drops_op_dimensioned_builds() {
 /// build agree on a variadic PROFILE, a shape the R2 curve rows never exercise.
 ///
 /// Six args satisfies the compiler-side precondition (">= 6 args for 3 points",
-/// even count — `reify-compiler/src/geometry.rs:1631`), and the dimensioned
-/// control is byte-identical to the call already smoked by
-/// `crates/reify-compiler/tests/harness_doc_chunks/geometry_chunk_smoke.rs:213`
-/// so the doc example and this signal cannot drift.
+/// even count — the `"polygon"` arm of `compile_geometry_call_inner` in
+/// `reify-compiler/src/geometry.rs`), and the dimensioned control matches the
+/// `polygon(...)` call in the `geometry.md` chunk's ```` ```reify ```` fence
+/// (compiled by
+/// `crates/reify-compiler/tests/harness_doc_chunks/fence_gate.rs::every_reify_tagged_fence_compiles_clean`).
 #[test]
 fn polygon_bare_vertex_drops_op_dimensioned_builds() {
     assert_length_gate(
@@ -388,7 +393,7 @@ fn desugared_builtins_build_clean() {
         (
             "revolve_full",
             r#"structure def RevFull {
-                let s = revolve_full(rectangle(20mm, 10mm), -10mm, 0mm, 0mm, 0.0, 1.0, 0.0)
+                let s = revolve_full(rectangle(20mm, 10mm), point3(-10mm, 0mm, 0mm), dir(0.0, 1.0, 0.0))
             }"#,
         ),
     ] {

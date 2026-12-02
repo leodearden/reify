@@ -17,11 +17,10 @@ use reify_ir::{
 };
 use reify_test_support::{make_engine, parse_and_compile};
 
-/// Absolute path to the example file, resolved at compile time from the crate root.
-const EXAMPLE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/m9_determinacy.ri"
-);
+/// Absolute path to the example file.
+fn example_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("m9_determinacy.ri")
+}
 
 // -- Helper -------------------------------------------------------------------
 
@@ -352,7 +351,7 @@ fn partially_determined_false_for_auto_with_constraint() {
         r#"
         structure S {
             param x : Length = auto
-            constraint x > 0
+            constraint x > 0 && x < 1m
             let r = partially_determined(x)
         }
     "#,
@@ -593,7 +592,7 @@ fn determinacy_in_constraint() {
 #[test]
 fn determinacy_ri_parses_and_compiles() {
     let source =
-        std::fs::read_to_string(EXAMPLE_PATH).expect("examples/m9_determinacy.ri should exist");
+        std::fs::read_to_string(example_path()).expect("examples/m9_determinacy.ri should exist");
 
     let compiled = parse_and_compile(&source);
 
@@ -608,7 +607,7 @@ fn determinacy_ri_parses_and_compiles() {
 #[test]
 fn determinacy_ri_all_constraints_satisfied() {
     let source =
-        std::fs::read_to_string(EXAMPLE_PATH).expect("examples/m9_determinacy.ri should exist");
+        std::fs::read_to_string(example_path()).expect("examples/m9_determinacy.ri should exist");
 
     let compiled = parse_and_compile(&source);
 
@@ -644,13 +643,13 @@ fn determinacy_ri_constraints_satisfied_simple_checker() {
     use reify_constraints::SimpleConstraintChecker;
 
     let source =
-        std::fs::read_to_string(EXAMPLE_PATH).expect("examples/m9_determinacy.ri should exist");
+        std::fs::read_to_string(example_path()).expect("examples/m9_determinacy.ri should exist");
 
     let compiled = parse_and_compile(&source);
 
     // Use SimpleConstraintChecker — the real production checker.
     let checker = SimpleConstraintChecker;
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
 
     // check() internally calls eval() then checks constraints with determinacy context.
     let check = engine.check(&compiled);

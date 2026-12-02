@@ -40,19 +40,18 @@ pub(crate) fn is_persistable_target(target: &str) -> bool {
     PERSISTABLE_TARGETS.contains(&target)
 }
 
-/// Look up a prior result from the on-disk cache and reconstruct both the
-/// result [`reify_ir::Value`] and the diagnostics its original solve emitted,
-/// without re-running the trampoline.
+/// Look up a prior result from the on-disk cache and reconstruct the result
+/// [`reify_ir::Value`] together with the diagnostics and structured detail its
+/// original solve emitted, without re-running the trampoline.
 ///
-/// Returns `Some((value, diagnostics))` on a hit (the caller should complete
-/// the dispatch and return immediately, skipping `invoke_compute_trampoline`)
-/// or `None` on a miss or any read error (caller falls through to the normal
-/// invoke path).
+/// Returns `Some(entry)` on a hit (the caller should complete the dispatch and
+/// return immediately, skipping `invoke_compute_trampoline`) or `None` on a
+/// miss or any read error (caller falls through to the normal invoke path).
 ///
-/// The diagnostics come back through the same channel the trampoline's fresh
-/// diagnostics use, so a warm serve is indistinguishable from a cold one to
-/// every downstream consumer. `diagnostics` is empty for a solve that emitted
-/// none — an empty list is a hit, not a miss.
+/// The diagnostics and structured detail come back through the same channels
+/// the trampoline's fresh ones use, so a warm serve is indistinguishable from a
+/// cold one to every downstream consumer. Either list is empty for a solve that
+/// emitted none — empty lists are a hit, not a miss.
 ///
 /// Covered targets: `"solver::elastic_static"`, `"solver::buckling"`, and
 /// `"shell-extract::extract"` (task #4071).
@@ -73,7 +72,7 @@ pub(crate) fn persistent_lookup(
     cache_dir: &std::path::Path,
     target: &str,
     cache_key: reify_core::ContentHash,
-) -> Option<(reify_ir::Value, Vec<reify_core::Diagnostic>)> {
+) -> Option<crate::persistent_cache::WithDiagnostics<reify_ir::Value>> {
     debug_assert!(
         is_persistable_target(target),
         "persistent_lookup called for non-persistable target {:?}",
@@ -83,18 +82,15 @@ pub(crate) fn persistent_lookup(
     match target {
         "solver::elastic_static" => {
             match crate::persistent_cache::read_entry::<
-                crate::persistent_cache::WithDiagnostics<crate::persistent_cache::ElasticResult>,
+                crate::persistent_cache::WithDiagnostics<reify_compute_contract::ElasticResult>,
             >(
                 cache_dir,
                 crate::persistent_cache::ENGINE_VERSION_HASH,
                 &input_hash,
             ) {
-                Ok(Some(entry)) => Some((
-                    crate::compute_targets::elastic_static::value_from_elastic_result(
-                        &entry.value,
-                    ),
-                    entry.diagnostics,
-                )),
+                Ok(Some(entry)) => Some(entry.map_value(|er| {
+                    crate::compute_targets::elastic_static::value_from_elastic_result(&er)
+                })),
                 Ok(None) => None,
                 Err(e) => {
                     tracing::warn!(
@@ -118,10 +114,9 @@ pub(crate) fn persistent_lookup(
                 crate::persistent_cache::ENGINE_VERSION_HASH,
                 &input_hash,
             ) {
-                Ok(Some(entry)) => Some((
-                    crate::compute_targets::buckling::value_from_buckling_result(&entry.value),
-                    entry.diagnostics,
-                )),
+                Ok(Some(entry)) => Some(entry.map_value(|brc| {
+                    crate::compute_targets::buckling::value_from_buckling_result(&brc)
+                })),
                 Ok(None) => None,
                 Err(e) => {
                     tracing::warn!(
@@ -146,10 +141,9 @@ pub(crate) fn persistent_lookup(
                 crate::persistent_cache::ENGINE_VERSION_HASH,
                 &input_hash,
             ) {
-                Ok(Some(entry)) => Some((
-                    crate::shell_extract_compute::shell_extraction_result_to_value(&entry.value),
-                    entry.diagnostics,
-                )),
+                Ok(Some(entry)) => Some(entry.map_value(|ser| {
+                    crate::shell_extract_compute::shell_extraction_result_to_value(&ser)
+                })),
                 Ok(None) => None,
                 Err(e) => {
                     tracing::warn!(
@@ -172,14 +166,15 @@ pub(crate) fn persistent_lookup(
 ///
 /// # Behaviour
 ///
-/// Extracts a typed cache container from `result` via the target-specific
-/// bridge function, wraps it together with `diagnostics` in a
+/// Extracts a typed cache container from `entry.value` via the target-specific
+/// bridge function, swaps it into the same
 /// [`crate::persistent_cache::WithDiagnostics`] envelope, then calls
 /// [`crate::persistent_cache::write_entry`] (atomic temp+rename).
 ///
-/// `diagnostics` are the ones this dispatch's trampoline emitted. They are
-/// stored so a later warm serve can replay them; without them the on-disk
-/// cache would make every `W_*` warning first-run-only.
+/// `entry` carries the value plus the diagnostics and structured detail this
+/// dispatch's trampoline emitted. Both are stored so a later warm serve can
+/// replay them; without them the on-disk cache would make every `W_*` warning
+/// and every structured overlay first-run-only.
 ///
 /// Covered targets: `"solver::elastic_static"`, `"solver::buckling"`, and
 /// `"shell-extract::extract"` (task #4071).
@@ -200,8 +195,7 @@ pub(crate) fn persistent_write(
     cache_dir: &std::path::Path,
     target: &str,
     cache_key: reify_core::ContentHash,
-    result: &reify_ir::Value,
-    diagnostics: &[reify_core::Diagnostic],
+    entry: crate::persistent_cache::WithDiagnostics<&reify_ir::Value>,
 ) {
     debug_assert!(
         is_persistable_target(target),
@@ -213,7 +207,7 @@ pub(crate) fn persistent_write(
     match target {
         "solver::elastic_static" => {
             let Some(er) =
-                crate::compute_targets::elastic_static::elastic_result_from_value(result)
+                crate::compute_targets::elastic_static::elastic_result_from_value(entry.value)
             else {
                 tracing::warn!(
                     %cache_key,
@@ -223,15 +217,12 @@ pub(crate) fn persistent_write(
                 return;
             };
             if let Err(e) = crate::persistent_cache::write_entry::<
-                crate::persistent_cache::WithDiagnostics<crate::persistent_cache::ElasticResult>,
+                crate::persistent_cache::WithDiagnostics<reify_compute_contract::ElasticResult>,
             >(
                 cache_dir,
                 crate::persistent_cache::ENGINE_VERSION_HASH,
                 &input_hash,
-                &crate::persistent_cache::WithDiagnostics {
-                    diagnostics: diagnostics.to_vec(),
-                    value: er,
-                },
+                &entry.map_value(|_| er),
             ) {
                 tracing::warn!(
                     %e,
@@ -244,7 +235,7 @@ pub(crate) fn persistent_write(
         }
         "solver::buckling" => {
             let Some(brc) =
-                crate::compute_targets::buckling::buckling_result_from_value(result)
+                crate::compute_targets::buckling::buckling_result_from_value(entry.value)
             else {
                 tracing::warn!(
                     %cache_key,
@@ -261,10 +252,7 @@ pub(crate) fn persistent_write(
                 cache_dir,
                 crate::persistent_cache::ENGINE_VERSION_HASH,
                 &input_hash,
-                &crate::persistent_cache::WithDiagnostics {
-                    diagnostics: diagnostics.to_vec(),
-                    value: brc,
-                },
+                &entry.map_value(|_| brc),
             ) {
                 tracing::warn!(
                     %e,
@@ -278,7 +266,7 @@ pub(crate) fn persistent_write(
         }
         "shell-extract::extract" => {
             let Some(ser) =
-                crate::shell_extract_compute::value_to_shell_extraction_result(result)
+                crate::shell_extract_compute::value_to_shell_extraction_result(entry.value)
             else {
                 tracing::warn!(
                     %cache_key,
@@ -295,10 +283,7 @@ pub(crate) fn persistent_write(
                 cache_dir,
                 crate::persistent_cache::ENGINE_VERSION_HASH,
                 &input_hash,
-                &crate::persistent_cache::WithDiagnostics {
-                    diagnostics: diagnostics.to_vec(),
-                    value: ser,
-                },
+                &entry.map_value(|_| ser),
             ) {
                 tracing::warn!(
                     %e,
@@ -330,8 +315,9 @@ mod tests {
     use crate::engine_compute::{ComputeOutcome, RealizationReadHandle};
     use crate::graph::CancellationHandle;
     use crate::persistent_cache::{
-        ENGINE_VERSION_HASH, ElasticResult, WithDiagnostics, entry_bin_path, read_entry,
+        ENGINE_VERSION_HASH, WithDiagnostics, entry_bin_path, read_entry,
     };
+    use reify_compute_contract::ElasticResult;
 
     // ── FEA input helpers (cantilever-style, tet path) ────────────────────────
 
@@ -374,49 +360,25 @@ mod tests {
     ///
     /// The trampoline sums all point loads as a tip force applied at x=length.
     fn make_point_loads(force_n: f64) -> Value {
-        let fields: PersistentMap<String, Value> =
-            [("force".to_string(), Value::Real(force_n))].into_iter().collect();
-        Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "PointLoad".to_string(),
-            version: 1,
-            fields,
-        }))])
+        use crate::compute_targets::stdlib_inputs::test_support::{down, point_load};
+        Value::List(vec![point_load(Value::Real(force_n), down())])
     }
 
-    /// `Value::List` containing one `FixedSupport` (fields not inspected;
-    /// presence clamps all DOF at x=0).
+    /// `Value::List` containing one `FixedSupport(target: face(body, "root"))`,
+    /// which clamps all DOF at x=0.
     fn make_supports() -> Value {
-        Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "FixedSupport".to_string(),
-            version: 1,
-            fields: [].into_iter().collect(),
-        }))])
+        use crate::compute_targets::stdlib_inputs::test_support::{fixed_support, named_target};
+        Value::List(vec![fixed_support(named_target("root"))])
     }
 
-    /// `ElasticOptions` with `shell_force=Off` (forces the tet path regardless
-    /// of geometry aspect ratio) and `shell_threshold=0.2`.
+    /// The ctor-built `ElasticOptions(shell_force: Off)`: forces the tet path
+    /// regardless of geometry aspect ratio.
     fn make_options_tet() -> Value {
-        let fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("shell_threshold".to_string(), Value::Real(0.2)),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields,
-        }))
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[("shell_force", Value::enum_unit("ShellForce", "Off"))],
+        )
     }
 
     /// Build a minimal cantilever FEA `value_inputs` slice (tet path).
@@ -519,9 +481,9 @@ mod tests {
     /// Layout: 2×2×2 grid (counts=[1,1,1] → 2 nodes per axis → 8 total nodes).
     /// All channel slabs are filled with a distinguishable constant so
     /// serialisation round-trips can be spot-checked if needed.
-    fn minimal_elastic_result(max_vm: f64) -> crate::persistent_cache::ElasticResult {
+    fn minimal_elastic_result(max_vm: f64) -> ElasticResult {
         let total_nodes: usize = 2 * 2 * 2; // (counts[i]+1) per axis product
-        crate::persistent_cache::ElasticResult {
+        ElasticResult {
             displacement: vec![1.0; total_nodes * 3],
             stress: vec![2.0; total_nodes * 9],
             max_von_mises: max_vm,
@@ -560,7 +522,7 @@ mod tests {
     #[test]
     fn persistent_write_elastic_static_after_completed_dispatch() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
 
         // RED: `set_persistent_cache_dir` does not exist on Engine yet.
         // Step-6 adds it via engine_admin.rs.
@@ -656,7 +618,7 @@ mod tests {
     #[test]
     fn non_persistable_target_writes_nothing() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
 
         // RED: `set_persistent_cache_dir` not yet added.
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
@@ -709,7 +671,7 @@ mod tests {
     #[test]
     fn cache_dir_none_writes_nothing() {
         // Engine with NO cache dir (default — the gate fires and skips the write).
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         // Intentionally do NOT call set_persistent_cache_dir.
         crate::compute_targets::register_compute_fns(&mut engine);
 
@@ -792,13 +754,14 @@ mod tests {
             &input_hash,
             &WithDiagnostics {
                 diagnostics: Vec::new(),
+                structured_detail: Vec::new(),
                 value: er,
             },
         )
         .expect("test seed write_entry must succeed");
 
         // Fresh engine — same cache dir, counting trampoline registered.
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
         engine.register_compute_fn(
             "solver::elastic_static",
@@ -915,6 +878,7 @@ mod tests {
             &input_hash_a,
             &WithDiagnostics {
                 diagnostics: Vec::new(),
+                structured_detail: Vec::new(),
                 value: er,
             },
         )
@@ -923,7 +887,7 @@ mod tests {
         // Dispatch with KEY_B (no entry → miss → trampoline called).
         let key_b = ContentHash(0x5555_6666_7777_8888_5555_6666_7777_8888_u128);
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
         engine.register_compute_fn(
             "solver::elastic_static",
@@ -1104,13 +1068,14 @@ mod tests {
             &input_hash,
             &WithDiagnostics {
                 diagnostics: Vec::new(),
+                structured_detail: Vec::new(),
                 value: brc,
             },
         )
         .expect("test seed write_entry must succeed");
 
         // Fresh engine — same cache dir, counting trampoline for "solver::buckling".
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
         engine.register_compute_fn(
             "solver::buckling",
@@ -1230,6 +1195,7 @@ mod tests {
             &input_hash_a,
             &WithDiagnostics {
                 diagnostics: Vec::new(),
+                structured_detail: Vec::new(),
                 value: brc,
             },
         )
@@ -1238,7 +1204,7 @@ mod tests {
         // Dispatch with KEY_B — no persistent entry → miss.
         let key_b = ContentHash(0xbbbb_dcef_8765_4321_bbbb_dcef_8765_4321_u128);
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
         engine.register_compute_fn(
             "solver::buckling",
@@ -1375,6 +1341,22 @@ mod tests {
     /// that target's bridge reader expects.
     type PersistableTargetFixture = (&'static str, fn() -> Value);
 
+    /// One row per persistable target, in allowlist order. Each target is a row
+    /// because each has its own `persistent_lookup`/`persistent_write` arm.
+    fn persistable_target_fixtures() -> [PersistableTargetFixture; 3] {
+        let targets: [PersistableTargetFixture; 3] = [
+            ("solver::elastic_static", elastic_static_cache_value),
+            ("solver::buckling", buckling_cache_value),
+            ("shell-extract::extract", shell_extract_cache_value),
+        ];
+        assert_eq!(
+            targets.map(|(target, _)| target).as_slice(),
+            super::PERSISTABLE_TARGETS.as_slice(),
+            "every persistable target needs a row in this table, in allowlist order",
+        );
+        targets
+    }
+
     /// The persist bridge must replay a diagnostic of ANY severity on EVERY
     /// persistable target, verbatim in every field a consumer can key off.
     ///
@@ -1389,16 +1371,7 @@ mod tests {
     fn persist_bridge_replays_every_severity_on_every_persistable_target() {
         use reify_core::Severity;
 
-        let targets: [PersistableTargetFixture; 3] = [
-            ("solver::elastic_static", elastic_static_cache_value),
-            ("solver::buckling", buckling_cache_value),
-            ("shell-extract::extract", shell_extract_cache_value),
-        ];
-        assert_eq!(
-            targets.map(|(target, _)| target).as_slice(),
-            super::PERSISTABLE_TARGETS.as_slice(),
-            "every persistable target needs a row in this table, in allowlist order",
-        );
+        let targets = persistable_target_fixtures();
         let severities = [Severity::Info, Severity::Warning, Severity::Error];
 
         // ONE cache dir for every cell, so each cell's KEY is what selects its
@@ -1420,11 +1393,18 @@ mod tests {
                     tmp.path(),
                     target,
                     cache_key,
-                    &value,
-                    std::slice::from_ref(&written),
+                    WithDiagnostics {
+                        diagnostics: vec![written.clone()],
+                        structured_detail: vec![],
+                        value: &value,
+                    },
                 );
 
-                let (got_value, got_diags) = super::persistent_lookup(tmp.path(), target, cache_key)
+                let WithDiagnostics {
+                    value: got_value,
+                    diagnostics: got_diags,
+                    ..
+                } = super::persistent_lookup(tmp.path(), target, cache_key)
                     .unwrap_or_else(|| panic!("{cell}: the entry just written must be a hit"));
 
                 assert_eq!(
@@ -1456,6 +1436,50 @@ mod tests {
                     "{cell}: the machine-readable candidate list must survive",
                 );
             }
+        }
+    }
+
+    /// The persist bridge must replay every structured-detail overlay on EVERY
+    /// persistable target. The envelope is target-generic, so a target arm that
+    /// stored its own empty list would silently drop a warm serve's overlays.
+    #[test]
+    fn persist_bridge_replays_structured_detail_on_every_persistable_target() {
+        let written = crate::persistent_cache::all_fea_structured_detail();
+
+        // ONE cache dir for every row, so each row's KEY selects its entry.
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        for (target_index, (target, build_value)) in
+            persistable_target_fixtures().into_iter().enumerate()
+        {
+            let cache_key =
+                ContentHash(0x7345_0010_7345_0010_7345_0010_0000_0000_u128 | target_index as u128);
+            let value = build_value();
+
+            super::persistent_write(
+                tmp.path(),
+                target,
+                cache_key,
+                WithDiagnostics {
+                    diagnostics: vec![],
+                    structured_detail: written.clone(),
+                    value: &value,
+                },
+            );
+
+            let got = super::persistent_lookup(tmp.path(), target, cache_key)
+                .unwrap_or_else(|| panic!("{target}: the entry just written must be a hit"));
+
+            assert_eq!(
+                got.structured_detail, written,
+                "{target}: every overlay must be replayed exactly as written",
+            );
+            assert_eq!(
+                got.value.content_hash(),
+                value.content_hash(),
+                "{target}: carrying structured detail must not perturb the \
+                 reconstructed Value",
+            );
         }
     }
 
@@ -1548,7 +1572,7 @@ mod tests {
         c_id: &ComputeNodeId,
         cache_key: ContentHash,
     ) -> (Engine, Vec<reify_core::Diagnostic>) {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(cache_dir.to_path_buf()));
         engine.register_compute_fn(target, trampoline);
         engine.cache_store_mut().put(
@@ -1731,12 +1755,16 @@ mod tests {
             tmp.path(),
             "solver::buckling",
             cache_key,
-            &value,
-            std::slice::from_ref(&written),
+            WithDiagnostics {
+                diagnostics: vec![written.clone()],
+                structured_detail: vec![],
+                value: &value,
+            },
         );
 
-        let (_, got_diags) = super::persistent_lookup(tmp.path(), "solver::buckling", cache_key)
-            .expect("the entry just written must be a hit");
+        let got_diags = super::persistent_lookup(tmp.path(), "solver::buckling", cache_key)
+            .expect("the entry just written must be a hit")
+            .diagnostics;
 
         assert_eq!(got_diags.len(), 1, "got {got_diags:?}");
         let got = &got_diags[0];
@@ -1765,11 +1793,23 @@ mod tests {
             &minimal_elastic_result(7.0),
         );
 
-        super::persistent_write(tmp.path(), "solver::elastic_static", cache_key, &value, &[]);
+        super::persistent_write(
+            tmp.path(),
+            "solver::elastic_static",
+            cache_key,
+            WithDiagnostics {
+                diagnostics: vec![],
+                structured_detail: vec![],
+                value: &value,
+            },
+        );
 
-        let (got_value, got_diags) =
-            super::persistent_lookup(tmp.path(), "solver::elastic_static", cache_key)
-                .expect("the entry just written must be a hit");
+        let WithDiagnostics {
+            value: got_value,
+            diagnostics: got_diags,
+            ..
+        } = super::persistent_lookup(tmp.path(), "solver::elastic_static", cache_key)
+            .expect("the entry just written must be a hit");
 
         assert_eq!(got_value.content_hash(), value.content_hash());
         assert!(
@@ -1815,13 +1855,16 @@ mod tests {
             tmp.path(),
             "solver::elastic_static",
             cache_key,
-            &value,
-            std::slice::from_ref(&diag),
+            WithDiagnostics {
+                diagnostics: vec![diag.clone()],
+                structured_detail: vec![],
+                value: &value,
+            },
         );
 
-        let (_, got_diags) =
-            super::persistent_lookup(tmp.path(), "solver::elastic_static", cache_key)
-                .expect("the entry just written must be a hit");
+        let got_diags = super::persistent_lookup(tmp.path(), "solver::elastic_static", cache_key)
+            .expect("the entry just written must be a hit")
+            .diagnostics;
 
         assert_eq!(got_diags.len(), 1, "got {got_diags:?}");
         let got = &got_diags[0];

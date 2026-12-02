@@ -458,7 +458,7 @@ fn assert_all_value_variants_listed(v: &reify_ir::Value) {
         // 3D geometric primitives
         Value::Plane { .. } | Value::Axis { .. } | Value::BoundingBox { .. } => true,
         // Dimensionless 3D unit vector (task 4382 / β)
-        Value::Direction { .. } => true,
+        Value::Direction(_) => true,
         // Range
         Value::Range { .. } => true,
         // Matrix
@@ -733,11 +733,7 @@ fn checkpoint_value_variant_coverage() {
             ])),
         },
         // Dimensionless 3D unit vector (task 4382 / β)
-        Value::Direction {
-            x: 1.0,
-            y: 0.0,
-            z: 0.0,
-        },
+        Value::Direction(reify_ir::UnitVec3::from_vector([1.0, 0.0, 0.0]).unwrap()),
         // Range (1)
         Value::Range {
             lower: Some(Box::new(Value::Real(0.0))),
@@ -819,14 +815,7 @@ fn checkpoint_value_variant_coverage() {
 #[test]
 #[ignore = "slow subprocess; run explicitly with --include-ignored to verify test count floor"]
 fn test_count_floor() {
-    // Workspace root: CARGO_MANIFEST_DIR is the reify-eval crate directory at
-    // compile time; two parent steps reach the workspace root.
-    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = crate_dir
-        .parent()
-        .expect("crates/ parent")
-        .parent()
-        .expect("workspace root");
+    let workspace_root = reify_test_support::workspace_root::workspace_root();
 
     // Use the cargo binary from the current build (set by cargo's test harness).
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());

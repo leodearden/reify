@@ -55,6 +55,9 @@ use crate::datum_projection::{
     datum_projection_result_type, datum_projection_unavailable_hint, DatumProjectionResolution,
     DATUM_PROJECTION_MEMBERS,
 };
+use crate::trajectory_signatures::trajectory_scalar_intrinsic_result_type;
+use crate::type_compat::MulDivRefusal;
+use crate::source_unit_paths::{self, NotAPath};
 use reify_core::overload::slot_matches_wildcard_tier;
 
 /// Return a `CompiledExpr` poison literal (`Value::Undef, Type::Error`) for
@@ -110,7 +113,7 @@ pub(crate) fn make_poison_literal(
 /// `Undef` literal typed `result_type` (the accessed member's static type for
 /// the member form, the element `StructureRef` for the bare form, or
 /// `Type::Error` when unknown): a clean eval-graph failure, never a panic.
-fn keyed_missing_key_poison(
+pub(crate) fn keyed_missing_key_poison(
     diagnostics: &mut Vec<Diagnostic>,
     sub_name: &str,
     key: &str,
@@ -132,7 +135,7 @@ fn keyed_missing_key_poison(
 /// "unsupported in v1" message and label text live in ONE place (amend,
 /// suggestion 3). Emits the named diagnostic and returns an `Undef` literal
 /// typed `result_type`.
-fn keyed_computed_index_poison(
+pub(crate) fn keyed_computed_index_poison(
     diagnostics: &mut Vec<Diagnostic>,
     sub_name: &str,
     span: reify_core::SourceSpan,
@@ -145,6 +148,17 @@ fn keyed_computed_index_poison(
         .with_label(DiagnosticLabel::new(span, "computed key unsupported")),
     );
     CompiledExpr::literal(Value::Undef, result_type)
+}
+
+/// A parameter the structure declares: a `Param` cell, or an `Auto` cell whose
+/// visibility says param. This is the structure-ctor branch's view (b); its
+/// comment there says why a `Private` `Auto` cell is read as an auto `let`.
+pub(crate) fn is_declared_param(cell: &ValueCellDecl) -> bool {
+    match cell.kind {
+        ValueCellKind::Param => true,
+        ValueCellKind::Auto { .. } => cell.visibility == Visibility::Public,
+        _ => false,
+    }
 }
 
 /// Return a `Type::Error` poison sentinel for ICE-path producer sites that
@@ -172,8 +186,10 @@ fn make_poison_type(diagnostics: &mut Vec<Diagnostic>, diagnostic: Diagnostic) -
 }
 
 /// Emit the canonical `ArithOperandKind` diagnostic — "operator `{op}` is
-/// undefined for operand kinds `{left}` and `{right}`", labeled "unsupported
-/// operand kinds" — via [`make_poison_type`], poisoning to `Type::Error`.
+/// undefined for operand kinds `{left}` and `{right}`", plus "; write
+/// vector(d)" when either operand is a `Direction`
+/// ([`direction_operators::arith_operand_hint`]), labeled "unsupported operand
+/// kinds" — via [`make_poison_type`], poisoning to `Type::Error`.
 ///
 /// Shared by the Add/Sub dimensioned-Complex guard and the Mul/Div guard
 /// (task compiler-type-hygiene β2/5163) so the message/label form has one
@@ -186,13 +202,63 @@ fn poison_arith_operand_kind(
     right_ty: &Type,
     span: reify_core::SourceSpan,
 ) -> Type {
+    let hint = direction_operators::arith_operand_hint(left_ty, right_ty)
+        .map_or(String::new(), |hint| format!("; {hint}"));
     make_poison_type(
         diagnostics,
         Diagnostic::error(format!(
-            "operator `{op}` is undefined for operand kinds `{left_ty}` and `{right_ty}`",
+            "operator `{op}` is undefined for operand kinds `{left_ty}` and `{right_ty}`{hint}",
         ))
         .with_code(DiagnosticCode::ArithOperandKind)
         .with_label(DiagnosticLabel::new(span, "unsupported operand kinds")),
+    )
+}
+
+/// Emit the `DimensionExponentOverflow` diagnostic for a `*`/`/` whose
+/// combined dimension has an exponent that does not fit `Rational`, labeled on
+/// the operator node, via [`make_poison_type`], poisoning to `Type::Error`.
+fn poison_dimension_overflow(
+    diagnostics: &mut Vec<Diagnostic>,
+    op: &str,
+    left_ty: &Type,
+    right_ty: &Type,
+    span: reify_core::SourceSpan,
+) -> Type {
+    make_poison_type(
+        diagnostics,
+        Diagnostic::error(format!(
+            "the combined dimension of `{left_ty}` {op} `{right_ty}` has an exponent out of range",
+        ))
+        .with_code(DiagnosticCode::DimensionExponentOverflow)
+        .with_label(DiagnosticLabel::new(
+            span,
+            "combined dimension out of range",
+        )),
+    )
+}
+
+/// Emit the `DimensionExponentOverflow` diagnostic for a math builtin call
+/// whose result dimension has an exponent that does not fit `Rational`,
+/// naming the builtin and its argument types, labeled on the call node, via
+/// [`make_poison_type`], poisoning to `Type::Error`.
+fn poison_builtin_dimension_overflow(
+    diagnostics: &mut Vec<Diagnostic>,
+    name: &str,
+    args: &[CompiledExpr],
+    span: reify_core::SourceSpan,
+) -> Type {
+    let arg_types = args
+        .iter()
+        .map(|arg| arg.result_type.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    make_poison_type(
+        diagnostics,
+        Diagnostic::error(format!(
+            "the result dimension of `{name}({arg_types})` has an exponent out of range"
+        ))
+        .with_code(DiagnosticCode::DimensionExponentOverflow)
+        .with_label(DiagnosticLabel::new(span, "result dimension out of range")),
     )
 }
 
@@ -258,7 +324,11 @@ fn template_has_member(template: &TopologyTemplate, name: &str) -> bool {
 /// `member_path::value_cell_visibility`: a port may also declare `let` members,
 /// which default to `Visibility::Private` but are never externally accessible
 /// by name.
-fn port_member_is_priv(template: &TopologyTemplate, port_name: &str, member: &str) -> bool {
+pub(crate) fn port_member_is_priv(
+    template: &TopologyTemplate,
+    port_name: &str,
+    member: &str,
+) -> bool {
     template.ports.iter().any(|p| {
         // Short-circuit on the name check first so the `format!` allocation
         // below only happens for an actually-matching port, not on every
@@ -360,72 +430,85 @@ fn is_fallback_combinator(name: &str) -> bool {
     FALLBACK_COMBINATORS.contains(&name)
 }
 
-/// §7.2 syntactic-zero coercion for binary operator operands (task-4485/β).
+/// §7.2 zero coercion for binary operator operands (task-4485/β): the zero
+/// adopts its sibling's type.
 ///
-/// If exactly one operand is a **syntactic literal zero** (see
-/// [`type_compat::is_syntactic_zero_literal`]) whose compiled type is
-/// dimensionless (`Type::Int` or `Type::Scalar{DIMENSIONLESS}`) AND the other
-/// operand's compiled type is `Type::Scalar{D}` with non-dimensionless D,
-/// return `(left, right)` with the zero operand replaced by
-/// `CompiledExpr::literal(Value::Scalar{0.0, D}, Type::Scalar{D})`.
+/// An operand is a zero when it is a syntactic literal zero (see
+/// [`type_compat::is_syntactic_zero_literal`]) or a constant expression that
+/// folds to exactly zero ([`const_folds_to_zero`]), AND its compiled type is
+/// dimensionless (`Type::Int` or `Type::Scalar{DIMENSIONLESS}`).  When one
+/// operand is a zero, [`zero_adopting_sibling`] replaces it according to the
+/// sibling's compiled type:
+/// - a concrete `Type::Scalar{D}` with non-dimensionless D gives the
+///   dimensioned literal `Scalar{0.0, D}`;
+/// - a `Type::TypeParam` (a generic purpose subject's member such as
+///   `subject.width`, or a generic param), whose kind is known only at run
+///   time, gives `sibling * zero` (task 10398): whatever zero `eval_mul`
+///   produces for the sibling's runtime value.  For a Scalar, Int or Real that
+///   is a zero of the sibling's own kind and dimension.  For an aggregate
+///   (Vector, Point, Tensor, Direction, Complex) it is a zero aggregate, so
+///   `v + 0` on a Vector is `v`, and `p - 0` on a Point is `p - origin`, a
+///   Vector; a comparison against one still has no verdict.  For any other
+///   value (a String, Bool, Enum or structure instance, say) it is Undef, so
+///   the refusal is attributed to the `*`.  The sibling subtree is evaluated
+///   twice (evaluation is pure);
+/// - any other type leaves the zero unchanged.
 ///
-/// If the condition is not met (both zeros, both dimensionless, non-scalar
-/// sibling, etc.) the inputs are returned unchanged — this is a pure no-op for
-/// all HARD BOUND cases listed in §7.2.
+/// A dimensionless zero is never itself an adoptable sibling, so at most one
+/// operand is rewritten.  `Type::ScalarParam` siblings are deliberately not
+/// covered (owned by #7837).  The value layer is untouched: both forms are
+/// compile-time rewrites.
 ///
 /// Placed here (not `type_compat`) because it constructs `CompiledExpr` /
 /// `Value::Scalar` objects — it is not a pure type predicate.  Called from
-/// `compile_binop` BEFORE `infer_binop_type` so that the result type and the
-/// downstream Add/Sub dimension guard see the rewritten operands.
+/// `compile_binop`, for a single binary operator and for each pair of a
+/// chained comparison, BEFORE `infer_binop_type` so that the result type and
+/// the downstream dimension guards see the rewritten operands.
 fn coerce_zero_operand(
     left_ast: &reify_ast::Expr,
     left: CompiledExpr,
     right_ast: &reify_ast::Expr,
     right: CompiledExpr,
 ) -> (CompiledExpr, CompiledExpr) {
-    /// Returns `true` if `ty` is dimensionless: `Type::Int` or
-    /// `Type::Scalar` with `DIMENSIONLESS` dimension.
-    fn is_dimensionless(ty: &Type) -> bool {
-        match ty {
+    fn is_dimensionless_zero(ast: &reify_ast::Expr, compiled: &CompiledExpr) -> bool {
+        let dimensionless = match &compiled.result_type {
             Type::Int => true,
             Type::Scalar { dimension } => dimension.is_dimensionless(),
             _ => false,
-        }
+        };
+        dimensionless
+            && (type_compat::is_syntactic_zero_literal(ast) || const_folds_to_zero(compiled))
     }
 
-    // Left operand is zero (syntactic OR a dimensionless constant expression that
-    // folds to exactly 0, e.g. `1 - 1`), right is Scalar<D non-dimensionless>.
-    if (type_compat::is_syntactic_zero_literal(left_ast) || const_folds_to_zero(&left))
-        && is_dimensionless(&left.result_type)
-        && let Type::Scalar { dimension } = right.result_type
-        && !dimension.is_dimensionless()
-    {
-        return (
-            CompiledExpr::literal(
-                Value::Scalar { si_value: 0.0, dimension },
-                Type::Scalar { dimension },
-            ),
-            right,
-        );
+    if is_dimensionless_zero(left_ast, &left) {
+        (zero_adopting_sibling(left, &right), right)
+    } else if is_dimensionless_zero(right_ast, &right) {
+        let right = zero_adopting_sibling(right, &left);
+        (left, right)
+    } else {
+        (left, right)
     }
+}
 
-    // Right operand is zero (syntactic OR a dimensionless constant expression that
-    // folds to exactly 0, e.g. `1 - 1`), left is Scalar<D non-dimensionless>.
-    if (type_compat::is_syntactic_zero_literal(right_ast) || const_folds_to_zero(&right))
-        && is_dimensionless(&right.result_type)
-        && let Type::Scalar { dimension } = left.result_type
-        && !dimension.is_dimensionless()
-    {
-        return (
-            left,
-            CompiledExpr::literal(
-                Value::Scalar { si_value: 0.0, dimension },
-                Type::Scalar { dimension },
-            ),
-        );
+/// The operand [`coerce_zero_operand`] uses in place of `zero` when the other
+/// operand is `sibling`.
+fn zero_adopting_sibling(zero: CompiledExpr, sibling: &CompiledExpr) -> CompiledExpr {
+    match sibling.result_type {
+        Type::Scalar { dimension } if !dimension.is_dimensionless() => CompiledExpr::literal(
+            Value::Scalar {
+                si_value: 0.0,
+                dimension,
+            },
+            Type::Scalar { dimension },
+        ),
+        Type::TypeParam(_) => CompiledExpr::binop(
+            reify_ir::BinOp::Mul,
+            sibling.clone(),
+            zero,
+            sibling.result_type.clone(),
+        ),
+        _ => zero,
     }
-
-    (left, right)
 }
 
 /// Best-effort compile-time fold of a numeric operand to its SI magnitude.
@@ -1095,7 +1178,7 @@ const PURPOSE_REFLECTIVE_AGGREGATION_MEMBERS: &[&str] =
 ///
 /// Runtime enumeration (actually populating the list) is deferred to the β/γ
 /// tasks; this α task provides compiler-typing only.
-const STRUCTURAL_QUERY_ACCESSORS: &[&str] = &["children", "members", "descendants"];
+const STRUCTURAL_QUERY_ACCESSORS: &[&str] = &crate::source_unit_tables::StructuralQuery::NAMES;
 
 /// Entity-kind name that acts as the purpose-subject wildcard.
 ///
@@ -1147,7 +1230,7 @@ pub(crate) fn determinacy_intrinsic_member(name: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn compile_expr(
+pub fn compile_expr(
     expr: &reify_ast::Expr,
     scope: &CompilationScope,
     enum_defs: &[reify_ir::EnumDef],
@@ -1323,6 +1406,75 @@ fn build_user_function_call_expr(
     }
 }
 
+/// [`instantiate_return_type`] for a `CompiledFunction` callee.
+fn instantiate_call_return_type(
+    callee: &CompiledFunction,
+    call_name: &str,
+    arg_types: &[Type],
+    call_span: SourceSpan,
+) -> Result<Type, Diagnostic> {
+    instantiate_return_type(
+        !callee.type_params.is_empty(),
+        callee.params.iter().map(|(_, t)| t),
+        &callee.return_type,
+        call_name,
+        arg_types,
+        call_span,
+    )
+}
+
+/// The type a call yields once unification over `arg_types` binds its type
+/// parameters (task 4231 β); a non-generic callee keeps its `declared_return`
+/// (INV-6/D10). `arg_types` may be a strict prefix of `declared_params` (a
+/// default-padded call): trailing defaulted slots bind nothing, since a slot
+/// carrying a type parameter has no valid default (`FnParamDefaultTypeMismatch`
+/// at the definition). `Err` is the diagnostic to poison the call with: a
+/// double-binding (`E_FALLBACK_TYPE` for the recovery combinators, contract C-3
+/// in `docs/prds/v0_6/result-and-fallback.md`; else `E_FN_TYPE_ARG_CONFLICT`) or
+/// a BARE unbound type-/dimension-param result. A NESTED unbound param such as
+/// `Field<D, Real>` is tolerated: an enclosing call pins it (B5).
+fn instantiate_return_type<'p>(
+    is_generic: bool,
+    declared_params: impl IntoIterator<Item = &'p Type>,
+    declared_return: &Type,
+    call_name: &str,
+    arg_types: &[Type],
+    call_span: SourceSpan,
+) -> Result<Type, Diagnostic> {
+    if !is_generic {
+        return Ok(declared_return.clone());
+    }
+    let mut subst: std::collections::HashMap<String, Type> = std::collections::HashMap::new();
+    for (declared, arg_ty) in declared_params.into_iter().zip(arg_types.iter()) {
+        if let Err(conflict) = type_compat::unify(declared, arg_ty, &mut subst) {
+            let (code, prefix) = if is_fallback_combinator(call_name) {
+                (DiagnosticCode::FallbackType, "E_FALLBACK_TYPE: ")
+            } else {
+                (DiagnosticCode::FnTypeArgConflict, "")
+            };
+            let message = format!(
+                "{}conflicting type arguments for type parameter \
+                 '{}' in call to '{}': {} vs {}",
+                prefix, conflict.param, call_name, conflict.existing, conflict.incoming
+            );
+            return Err(Diagnostic::error(message)
+                .with_code(code)
+                .with_label(DiagnosticLabel::new(call_span, "conflicting type argument")));
+        }
+    }
+    let substituted = type_resolution::substitute_type_params(declared_return, &subst);
+    if matches!(substituted, Type::TypeParam(_) | Type::ScalarParam(_)) {
+        return Err(Diagnostic::error(format!(
+            "cannot infer type argument(s) for generic call to '{}': \
+             result type is undetermined",
+            call_name
+        ))
+        .with_code(DiagnosticCode::FnTypeArgUnresolved)
+        .with_label(DiagnosticLabel::new(call_span, "unresolved type argument")));
+    }
+    Ok(substituted)
+}
+
 /// Compile an `Expr` from the AST into a `CompiledExpr`, with guard context.
 ///
 /// When `current_guard` is Some, references to names guarded by a different
@@ -1410,6 +1562,57 @@ pub(crate) fn compile_expr_guarded_with_expected(
             )
         },
     )
+}
+
+/// The enum `object` names when `object.member` is an enum access: the
+/// parser's own rule (an identifier naming a known enum, then `.V`), applied
+/// with the compile env's bound enum set. The parser knows only the enum names
+/// it was seeded with, so an imported enum's `E.V` arrives here as a member
+/// access (PRD resolution-unification D-9).
+fn enum_access_type_name<'e>(
+    object: &'e reify_ast::Expr,
+    enum_defs: &[reify_ir::EnumDef],
+) -> Option<&'e str> {
+    match &object.kind {
+        reify_ast::ExprKind::Ident(name) if enum_defs.iter().any(|e| e.name == *name) => Some(name),
+        _ => None,
+    }
+}
+
+/// Lower `type_name.variant`: the variant's value, an unknown-variant Error, or
+/// a poison for an unknown enum type.
+fn compile_enum_access(
+    type_name: &str,
+    variant: &str,
+    span: reify_core::SourceSpan,
+    enum_defs: &[reify_ir::EnumDef],
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CompiledExpr {
+    // Look up the enum type in the registry
+    if let Some(enum_def) = enum_defs.iter().find(|e| e.name == type_name) {
+        if enum_def.contains_variant(variant) {
+            CompiledExpr::literal(
+                Value::enum_unit(type_name, variant),
+                Type::Enum(type_name.to_string()),
+            )
+        } else {
+            diagnostics.push(
+                Diagnostic::error(format!(
+                    "unknown variant '{}' on enum '{}'",
+                    variant, type_name
+                ))
+                .with_label(DiagnosticLabel::new(span, "unknown variant")),
+            );
+            CompiledExpr::literal(Value::Undef, Type::Enum(type_name.to_string()))
+        }
+    } else {
+        // Anti-cascade (task-448/task-1912/task-1921): poison to prevent follow-on cascade.
+        make_poison_literal(
+            diagnostics,
+            Diagnostic::error(format!("unknown enum type '{}'", type_name))
+                .with_label(DiagnosticLabel::new(span, "unknown enum")),
+        )
+    }
 }
 
 /// Inner body of [`compile_expr_guarded_with_expected`]. All recursion-depth
@@ -1549,10 +1752,12 @@ fn compile_expr_guarded_with_expected_inner(
                     CompiledExpr::literal(scalar_val, ty)
                 }
                 None => {
-                    diagnostics.push(
-                        Diagnostic::error(format!("unknown unit: {}", unit))
-                            .with_label(DiagnosticLabel::new(expr.span, "unrecognized unit")),
-                    );
+                    diagnostics.push(unit_resolve_error_to_diagnostic(
+                        &UnitResolveError::UnknownUnit {
+                            name: unit.clone(),
+                            span: expr.span,
+                        },
+                    ));
                     // Return an undef literal with dimensionless scalar type as a fallback.
                     // Using Scalar (not Real) keeps the type system consistent for quantity expressions.
                     CompiledExpr::literal(
@@ -1571,6 +1776,11 @@ fn compile_expr_guarded_with_expected_inner(
             CompiledExpr::literal(Value::String(s.clone()), Type::String)
         }
         reify_ast::ExprKind::Ident(name) => {
+            if let Some(unit) = scope.source_unit()
+                && let Some(read) = source_unit_paths::compile_bare_name(name, scope, unit)
+            {
+                return read;
+            }
             // Intercept `self` in entity scope — bare `self` resolves to StructureRef(entity_name).
             // In function scopes (is_entity_scope == false), self falls through to "unresolved name".
             if name == "self" && scope.is_entity_scope {
@@ -1665,8 +1875,13 @@ fn compile_expr_guarded_with_expected_inner(
                 for (i, op_str) in ops.iter().enumerate() {
                     match resolve_binop(op_str) {
                         Some(bin_op) => {
-                            let lhs = compiled_operands[i].clone();
-                            let rhs = compiled_operands[i + 1].clone();
+                            // §7.2 zero-coercion per pair, as in the single-comparison path.
+                            let (lhs, rhs) = coerce_zero_operand(
+                                operands[i],
+                                compiled_operands[i].clone(),
+                                operands[i + 1],
+                                compiled_operands[i + 1].clone(),
+                            );
                             // Operand-kind + dimension guard for each chained pair
                             // (task-4490/step-8 — same helper as the single-comparison path).
                             // The synthetic BinOp::And fold nodes built below bypass the
@@ -1724,11 +1939,9 @@ fn compile_expr_guarded_with_expected_inner(
             );
             match resolve_binop(op) {
                 Some(bin_op) => {
-                    // §7.2 zero-coercion: promote a syntactic literal `0`/`0.0`
-                    // (dimensionless) to `Scalar<D>(0.0)` when the sibling is
-                    // `Scalar<D>` with non-dimensionless D.  Applied BEFORE
-                    // `infer_binop_type` so result_type and the Add/Sub dimension
-                    // guard below both see the rewritten operands.
+                    // §7.2 zero-coercion (rule: `coerce_zero_operand`'s rustdoc).
+                    // Applied BEFORE `infer_binop_type` so result_type and the
+                    // Add/Sub dimension guard below both see the rewritten operands.
                     if matches!(
                         bin_op,
                         BinOp::Eq
@@ -1745,16 +1958,15 @@ fn compile_expr_guarded_with_expected_inner(
                     }
 
                     // Mul/Div (task compiler-type-hygiene β2 amendment round 3): compute
-                    // `infer_mul_div_result` exactly ONCE here and reuse the `Option` both
+                    // `infer_mul_div_result` exactly ONCE here and reuse the `Result` both
                     // for `result_type` (via `type_compat::mul_div_result_or_placeholder`,
                     // the same fallback `infer_binop_type`'s own Mul/Div arm delegates to)
-                    // and for the operand-kind guard's poison decision further below.
-                    // Previously each site called `infer_mul_div_result` independently, so
-                    // the guard's `is_none()` check and this placeholder fallback had to be
-                    // kept in lockstep only by convention. `mul_div_inferred` is `Some(_)`
-                    // (outer) exactly when `bin_op` is `Mul`/`Div`; the guard's `if let
-                    // Some(None) = &mul_div_inferred` below relies on that to stay a no-op
-                    // for every other operator.
+                    // and for the guards' poison decisions further below. Previously each
+                    // site called `infer_mul_div_result` independently, so the guard's
+                    // refusal check and this placeholder fallback had to be kept in
+                    // lockstep only by convention. `mul_div_inferred` is `Some(_)` (outer)
+                    // exactly when `bin_op` is `Mul`/`Div`; the guards' `Some(Err(..))`
+                    // matches below rely on that to stay a no-op for every other operator.
                     let mul_div_inferred = matches!(bin_op, BinOp::Mul | BinOp::Div).then(|| {
                         type_compat::infer_mul_div_result(
                             bin_op,
@@ -1967,11 +2179,15 @@ fn compile_expr_guarded_with_expected_inner(
                     // pre-existing placeholder UNCHANGED for this pairing;
                     // this guard overrides `result_type` exactly like the
                     // Mul/Div guard overrides its own placeholder below.
+                    // A `Direction` operand is the same reject (direction C6).
                     if matches!(bin_op, BinOp::Add | BinOp::Sub)
-                        && type_compat::add_sub_dimensioned_complex_reject(
+                        && (type_compat::add_sub_dimensioned_complex_reject(
                             &compiled_left.result_type,
                             &compiled_right.result_type,
-                        )
+                        ) || direction_operators::add_sub_direction_reject(
+                            &compiled_left.result_type,
+                            &compiled_right.result_type,
+                        ))
                     {
                         result_type = poison_arith_operand_kind(
                             diagnostics,
@@ -2058,13 +2274,14 @@ fn compile_expr_guarded_with_expected_inner(
                     // INV-COMP-3, `E_ArithOperandKind`).
                     //
                     // `infer_binop_type`'s `Mul`/`Div` arm delegates to
-                    // `infer_mul_div_result`, which returns `None` for any operand-kind
-                    // pairing the runtime evaluator (`eval_mul`/`eval_div`) has no
-                    // intentional arm for — a structural, kind-level `Value::Undef`. See
-                    // `infer_mul_div_result`'s doc for the full supported/unsupported
-                    // partition, pinned against the β1 runtime truth table. The `None`
-                    // itself was already computed once, above, into `mul_div_inferred` —
-                    // reused here instead of calling `infer_mul_div_result` a second time.
+                    // `infer_mul_div_result`, which returns `Err(OperandKinds)` for any
+                    // operand-kind pairing the runtime evaluator (`eval_mul`/`eval_div`)
+                    // has no intentional arm for — a structural, kind-level
+                    // `Value::Undef`. See `infer_mul_div_result`'s doc for the full
+                    // supported/unsupported partition, pinned against the β1 runtime
+                    // truth table. The refusal itself was already computed once, above,
+                    // into `mul_div_inferred` — reused here instead of calling
+                    // `infer_mul_div_result` a second time.
                     //
                     // Gradualism: skip (no poison, no diagnostic) when either operand
                     // matches `type_compat::is_mul_div_gradualism_skip` — mirrors the
@@ -2082,11 +2299,24 @@ fn compile_expr_guarded_with_expected_inner(
                     // cascades on that value (mirrors the Pow/Mod poison precedent).
                     // Diagnostic emission is shared with the Add/Sub dimensioned-Complex
                     // guard above via `poison_arith_operand_kind`.
-                    if let Some(None) = &mul_div_inferred
+                    //
+                    // A supported pairing whose combined dimension overflows `Rational`
+                    // (`Err(DimensionOverflow)`) is poisoned with its own code,
+                    // `E_DIMENSION_EXPONENT_OVERFLOW`; no operand of that pairing is a
+                    // gradualism skip, since only concrete dimensions can overflow.
+                    if let Some(Err(MulDivRefusal::OperandKinds)) = &mul_div_inferred
                         && !type_compat::is_mul_div_gradualism_skip(&compiled_left.result_type)
                         && !type_compat::is_mul_div_gradualism_skip(&compiled_right.result_type)
                     {
                         result_type = poison_arith_operand_kind(
+                            diagnostics,
+                            op,
+                            &compiled_left.result_type,
+                            &compiled_right.result_type,
+                            expr.span,
+                        );
+                    } else if let Some(Err(MulDivRefusal::DimensionOverflow)) = &mul_div_inferred {
+                        result_type = poison_dimension_overflow(
                             diagnostics,
                             op,
                             &compiled_left.result_type,
@@ -2223,6 +2453,24 @@ fn compile_expr_guarded_with_expected_inner(
             )
         }
         reify_ast::ExprKind::FunctionCall { name, args, arg_names } => {
+            // ── task 5494: same-module structure declared BELOW this fn ─────
+            //
+            // Checked before ANY `scope.template_registry` read: a structure
+            // declared below is absent from the registry, so a later read would
+            // misclassify the ctor (the `auto`-arg gate below), or fall through
+            // to the zero-arg return-type fallback, which merely WARNS and
+            // lowers a generic `FunctionCall` returning `Real` instead of `Foo`.
+            if let Some(diagnostic) = later_declared_structure_error(scope, name, expr.span) {
+                return make_poison_literal(diagnostics, diagnostic);
+            }
+            if name == "present"
+                && let Some(unit) = scope.source_unit()
+                && let Some(read) =
+                    source_unit_paths::compile_presence(args, arg_names, scope, unit, functions)
+            {
+                return read;
+            }
+
             // ── task 3808 (δ): semantic gate — reject `auto` in function-call args ──
             // Named-arg `auto` (both strict `ExprKind::Auto { free: false }` and free
             // `ExprKind::Auto { free: true }`) is valid only at a BINDING SITE (sub
@@ -2767,10 +3015,20 @@ fn compile_expr_guarded_with_expected_inner(
                 && let Some(template) = registry.get(name.as_str())
                 && template.entity_kind == EntityKind::Structure
             {
+                // The source-unit mode binds over the declared parameters, view
+                // (b) below, so an argument for an `auto` parameter reaches the
+                // instance request instead of a lenient `__arg{i}` slot.
+                let in_source_unit = scope.source_unit().is_some();
                 let params: Vec<(&str, Option<&CompiledExpr>)> = template
                     .value_cells
                     .iter()
-                    .filter(|vc| matches!(vc.kind, ValueCellKind::Param))
+                    .filter(|vc| {
+                        if in_source_unit {
+                            is_declared_param(vc)
+                        } else {
+                            matches!(vc.kind, ValueCellKind::Param)
+                        }
+                    })
                     .map(|vc| (vc.id.member.as_str(), vc.default_expr.as_ref()))
                     .collect();
                 // ── Two read-only VIEWS for the ε diagnostics below ───────────
@@ -2835,11 +3093,7 @@ fn compile_expr_guarded_with_expected_inner(
                 let declared_count = template
                     .value_cells
                     .iter()
-                    .filter(|vc| match vc.kind {
-                        ValueCellKind::Param => true,
-                        ValueCellKind::Auto { .. } => vc.visibility == Visibility::Public,
-                        _ => false,
-                    })
+                    .filter(|vc| is_declared_param(vc))
                     .count();
                 // --- By-name binder (task-4522) ---
                 // Named arg `p` binds to the template param named `p`;
@@ -2917,8 +3171,20 @@ fn compile_expr_guarded_with_expected_inner(
                     Vec::with_capacity(compiled_args.len());
                 for (pidx, (pname, _)) in params.iter().enumerate() {
                     if let Some(call_idx) = param_arg[pidx] {
-                        ordered_args
-                            .push(((*pname).to_string(), compiled_args[call_idx].clone()));
+                        // In the source-unit mode an `auto` argument is an
+                        // unknown of the instance that wrote it.
+                        let is_auto =
+                            matches!(args[call_idx].kind, reify_ast::ExprKind::Auto { .. });
+                        let argument = match scope.source_unit() {
+                            Some(unit) if is_auto => {
+                                let declared =
+                                    template.value_cells.iter().find(|vc| vc.id.member == *pname);
+                                let ty = declared.map_or(Type::Error, |vc| vc.cell_type.clone());
+                                unit.argument_unknown(pname, ty)
+                            }
+                            _ => compiled_args[call_idx].clone(),
+                        };
+                        ordered_args.push(((*pname).to_string(), argument));
                     }
                 }
                 // Unknown named args (no matching param): diagnose, then keep the
@@ -3083,6 +3349,22 @@ fn compile_expr_guarded_with_expected_inner(
                     ));
                 }
 
+                // In the source-unit mode the made instance reads its own
+                // defaults and lets from its own member table, so the caller's
+                // unit holds only the arguments it wrote.
+                if in_source_unit {
+                    return CompiledExpr::structure_instance_ctor(
+                        reify_ir::StructureTypeId(0),
+                        name.clone(),
+                        template.version(),
+                        ordered_args,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Some(expr.span),
+                        Type::StructureRef(name.clone()),
+                    );
+                }
                 // Compute defaults: uncovered params with a default_expr.
                 let defaults: Vec<(String, CompiledExpr)> = params
                     .iter()
@@ -3090,55 +3372,15 @@ fn compile_expr_guarded_with_expected_inner(
                     .filter(|(pidx, _)| param_arg[*pidx].is_none())
                     .filter_map(|(_, (n, d))| d.map(|e| ((*n).to_string(), e.clone())))
                     .collect();
-                // Collect the template's Let cells in declaration order (task-4342):
-                // each Let's compiled expr is stored in `default_expr`; the ctor
-                // carries them so eval can eagerly materialize derived members.
-                //
-                // Which Let kinds are intentionally included / excluded (suggestion 3):
-                //   INCLUDED:  all source-declared Let cells, whether Public or Private.
-                //     Private lets are included because they may be intermediate helpers
-                //     referenced by later Public lets (`priv let x = a*2; let y = x+1mm`).
-                //     Excluding them would silently break the Public let's evaluation.
-                //   EXCLUDED:  auto-synthesized `__count_<coll>` lets generated from
-                //     Constraint members (entity.rs:1483-1489).  These are compiler-internal
-                //     collection-count cells keyed by a private naming convention; they are
-                //     used by the engine's collection elaboration, not by ctor-path member
-                //     access, and their RHS may reference sub-component values unavailable
-                //     at ctor time.
-                //   EXCLUDED:  geometry-typed lets (γ, task #4954). Since γ, a top-level
-                //     geometry let ALSO emits a `Type::Geometry` value cell (previously it
-                //     emitted no cell at all, so this exclusion was vacuous — see the stale
-                //     comment this replaces). Eagerly materializing a geometry cell here would
-                //     shift `StructureInstanceCtor` cache identity beyond γ's ratified
-                //     value-cell shape change and diverge this (authoritative) phase from the
-                //     phase_functions skeleton builder, which still excludes geometry lets —
-                //     the exact cross-path ctor-lets inconsistency task 4342 exists to prevent.
-                //     Mirrors β's `cell_type != Type::Geometry` compute-value_inputs exclusion
-                //     (engine_eval.rs:262).
-                let lets: Vec<(String, CompiledExpr)> = template
-                    .value_cells
-                    .iter()
-                    .filter(|vc| {
-                        matches!(vc.kind, ValueCellKind::Let)
-                            // Exclude auto-synthesized collection-count lets (entity.rs:1482-1493).
-                            // These are compiler-internal cells whose RHS may reference
-                            // sub-component values that are unavailable at ctor construction time.
-                            && !vc.id.member.starts_with("__count_")
-                            && vc.cell_type != Type::Geometry
-                    })
-                    .filter_map(|vc| {
-                        vc.default_expr
-                            .as_ref()
-                            .map(|e| (vc.id.member.clone(), e.clone()))
-                    })
-                    .collect();
+                let members = crate::ctor_members::ctor_template_members(template);
                 return CompiledExpr::structure_instance_ctor(
                     reify_ir::StructureTypeId(0),
                     name.clone(),
                     template.version(),
                     ordered_args,
                     defaults,
-                    lets,
+                    members.lets,
+                    members.geometry_lets,
                     Some(expr.span),
                     Type::StructureRef(name.clone()),
                 );
@@ -3151,85 +3393,12 @@ fn compile_expr_guarded_with_expected_inner(
                     if let Some(msg) = deprecation_message(&matched_fn.annotations) {
                         emit_deprecation_warning("function", name, msg, expr.span, diagnostics);
                     }
-                    // Generic call (task 4231 β): infer type arguments by unifying
-                    // each declared param type against the concrete arg type, then
-                    // substitute the bound type parameters into the return type.
-                    // Non-generic fns (empty type_params) keep the exact
-                    // return_type.clone() path bit-for-bit unchanged (INV-6/D10).
-                    let result_type = if matched_fn.type_params.is_empty() {
-                        matched_fn.return_type.clone()
-                    } else {
-                        let mut subst: std::collections::HashMap<String, Type> =
-                            std::collections::HashMap::new();
-                        for ((_, declared), arg_ty) in
-                            matched_fn.params.iter().zip(arg_types.iter())
+                    let result_type =
+                        match instantiate_call_return_type(matched_fn, name, &arg_types, expr.span)
                         {
-                            // A type-param double-binding to two different types is
-                            // a call-site type-argument conflict (PRD D2 / §4.2).
-                            // For recovery combinators (unwrap_or / or_default /
-                            // fallback / get_or — the default-must-match-element
-                            // family), emit E_FALLBACK_TYPE + mnemonic (contract
-                            // C-3, PRD docs/prds/v0_6/result-and-fallback.md).
-                            // For all other generic fns, emit E_FN_TYPE_ARG_CONFLICT
-                            // bit-for-bit unchanged.  Both paths poison the call via
-                            // make_poison_literal (D3: result_type = Type::Error
-                            // inference sentinel, not a payload).
-                            if let Err(conflict) = type_compat::unify(declared, arg_ty, &mut subst)
-                            {
-                                let (code, prefix) = if is_fallback_combinator(name) {
-                                    (DiagnosticCode::FallbackType, "E_FALLBACK_TYPE: ")
-                                } else {
-                                    (DiagnosticCode::FnTypeArgConflict, "")
-                                };
-                                let message = format!(
-                                    "{}conflicting type arguments for type parameter \
-                                     '{}' in call to '{}': {} vs {}",
-                                    prefix,
-                                    conflict.param,
-                                    name,
-                                    conflict.existing,
-                                    conflict.incoming
-                                );
-                                return make_poison_literal(
-                                    diagnostics,
-                                    Diagnostic::error(message)
-                                        .with_code(code)
-                                        .with_label(DiagnosticLabel::new(
-                                            expr.span,
-                                            "conflicting type argument",
-                                        )),
-                                );
-                            }
-                        }
-                        let substituted = type_resolution::substitute_type_params(
-                            &matched_fn.return_type,
-                            &subst,
-                        );
-                        // A BARE top-level unbound type-param or dimension-param
-                        // means nothing pinned the result type (e.g. `make<T>() -> T`
-                        // called as `make()`, or `mk<Q: Dimension>(k: Real) -> Scalar<Q>`
-                        // called as `mk(3.0)` — Q undetermined): the call yields a
-                        // wholly-undetermined type → error + poison (task ζ / D8).
-                        // A NESTED unbound param (e.g. `Field<TypeParam(D), Real>`)
-                        // is TOLERATED — it is pinned by an enclosing call (B5,
-                        // PRD §8 / D3-decision).
-                        if matches!(substituted, Type::TypeParam(_) | Type::ScalarParam(_)) {
-                            return make_poison_literal(
-                                diagnostics,
-                                Diagnostic::error(format!(
-                                    "cannot infer type argument(s) for generic call to '{}': \
-                                     result type is undetermined",
-                                    name
-                                ))
-                                .with_code(DiagnosticCode::FnTypeArgUnresolved)
-                                .with_label(DiagnosticLabel::new(
-                                    expr.span,
-                                    "unresolved type argument",
-                                )),
-                            );
-                        }
-                        substituted
-                    };
+                            Ok(result_type) => result_type,
+                            Err(diagnostic) => return make_poison_literal(diagnostics, diagnostic),
+                        };
                     build_user_function_call_expr(name, compiled_args, result_type)
                 }
                 OverloadResolution::Ambiguous(candidates) => {
@@ -3260,7 +3429,6 @@ fn compile_expr_guarded_with_expected_inner(
                     if let Some((padded_fn, default_exprs)) =
                         try_default_padding(&named_candidates, &arg_types)
                     {
-                        let result_type = padded_fn.return_type.clone();
                         // Deprecation check: mirror the Resolved arm — warn if the
                         // padded function is @deprecated.
                         if let Some(msg) = deprecation_message(&padded_fn.annotations) {
@@ -3272,6 +3440,12 @@ fn compile_expr_guarded_with_expected_inner(
                                 diagnostics,
                             );
                         }
+                        let result_type = match instantiate_call_return_type(
+                            padded_fn, name, &arg_types, expr.span,
+                        ) {
+                            Ok(result_type) => result_type,
+                            Err(diagnostic) => return make_poison_literal(diagnostics, diagnostic),
+                        };
                         let mut padded_args = compiled_args;
                         padded_args.extend(default_exprs);
                         return build_user_function_call_expr(name, padded_args, result_type);
@@ -3290,7 +3464,12 @@ fn compile_expr_guarded_with_expected_inner(
                         if let Some(msg) = deprecation_message(&matched_fn.annotations) {
                             emit_deprecation_warning("function", name, msg, expr.span, diagnostics);
                         }
-                        let result_type = matched_fn.return_type.clone();
+                        let result_type = match instantiate_call_return_type(
+                            matched_fn, name, &arg_types, expr.span,
+                        ) {
+                            Ok(result_type) => result_type,
+                            Err(diagnostic) => return make_poison_literal(diagnostics, diagnostic),
+                        };
                         let coerced_args: Vec<CompiledExpr> = compiled_args
                             .into_iter()
                             .zip(matched_fn.params.iter())
@@ -3299,6 +3478,13 @@ fn compile_expr_guarded_with_expected_inner(
                             })
                             .collect();
                         return build_user_function_call_expr(name, coerced_args, result_type);
+                    }
+                    // task 5494: the call would pad, but the callee's defaults
+                    // are not compiled yet — say so, by name.
+                    if let Some(diagnostic) =
+                        pending_default_error(scope, name, &named_candidates, &arg_types, expr.span)
+                    {
+                        return make_poison_literal(diagnostics, diagnostic);
                     }
                     // User functions with this name exist, but none match — error with candidates
                     let candidate_sigs: Vec<String> = named_candidates
@@ -3312,6 +3498,14 @@ fn compile_expr_guarded_with_expected_inner(
                     // mismatch, tag with SelectorKindMismatch so both the composition
                     // path (BT1, units.rs) and the param-binding path (BT6) carry the
                     // same DiagnosticCode. Message and label are unchanged.
+                    //
+                    // task 5476 (PRD placeholder-type-eradication-ratchet §3.3 /
+                    // INV-SF-6): the GENERAL no-match — everything the 4581 predicate
+                    // does not claim — carries NoMatchingOverload
+                    // (E_NO_MATCHING_OVERLOAD). The selector branch above keeps
+                    // priority; this only fills in the previously-untagged else.
+                    // Message and label stay byte-identical in both branches, so only
+                    // the code distinguishes them.
                     let base_diag = Diagnostic::error(format!(
                         "no matching overload for {}({}), candidates: {}",
                         name,
@@ -3329,7 +3523,7 @@ fn compile_expr_guarded_with_expected_inner(
                     ) {
                         base_diag.with_code(DiagnosticCode::SelectorKindMismatch)
                     } else {
-                        base_diag
+                        base_diag.with_code(DiagnosticCode::NoMatchingOverload)
                     };
                     make_poison_literal(diagnostics, diag)
                 }
@@ -3419,26 +3613,42 @@ fn compile_expr_guarded_with_expected_inner(
                     // **Internal-arm precedence (within `NoUserFunctions`).** The arms
                     // below are checked in order: `is_geometry_query_helper` →
                     // `is_geometry_kinematic_query` → `is_geometry_topology_selector` →
+                    // `relation_fn_result_type` → `datum_constructor_result_type` →
                     // `is_geometry_query` → `selector_composition_result_type` (task 4119 δ)
-                    // → `is_geometry_function` →
+                    // → `is_tolerancing_marker` → `is_geometry_function` →
                     // `infer_list_helper_return_type` → `is_dynamics_query` →
                     // `is_dynamics_constructor` → `is_affine_map_constructor` →
+                    // `affine_map_algebra_result_type` →
                     // `is_math_typed_fn` → `is_joint_typed_fn` →
+                    // `is_flexure_typed_fn` (task #5476) →
+                    // `trajectory_scalar_intrinsic_result_type` (task #8119) →
                     // `registry_result_type` (the builtin-signature registry,
                     // task #6001 α — one arm replacing the former
                     // `is_analysis_typed_fn` and `is_parse_typed_fn` arms) →
                     // `fea_envelope_result_type` (#4629 W2) →
                     // `is_field_op` → `is_orientation_typed_fn` (task 5344) →
-                    // first-arg fallback. The five geometry-name families plus the
-                    // RBD-β `is_dynamics_query` family (task 3829), the task-4278
-                    // `is_dynamics_constructor` family, the std.fields α
-                    // `is_field_op` family (task 4219), and the #4629 W2
-                    // `fea_envelope_result_type` family are pinned disjoint in
-                    // `units.rs::tests::*_are_disjoint_from_other_families`,
-                    // so within this arm the ordering is unobservable — no name can
-                    // satisfy two predicates. `selector_composition_result_type` is
-                    // arg-aware (returns None for CSG non-selector operands) so CSG
-                    // `union`/`difference` still reach `is_geometry_function`.
+                    // `is_orientation_decomposer_fn` (tasks #6082/#6306) →
+                    // first-arg fallback. Every name family above is a
+                    // `BUILTIN_NAME_FAMILIES` row, and
+                    // `unresolved_function::tests::builtin_name_families_are_pairwise_disjoint`
+                    // pins the rows pairwise disjoint; the registry arm and the
+                    // relation arm's shared verbs `angle`/`distance` are pinned
+                    // disjoint from every row by
+                    // `registry_rows_and_shared_verbs_are_disjoint_from_every_family`.
+                    // So the ordering is unobservable unless an overlap those two
+                    // tests exempt lets an earlier arm shadow a later one. Such an
+                    // overlap is recorded either among the names allowlisted in
+                    // `unresolved_function::tests::INTENTIONAL_OVERLAPS` or in the
+                    // shared verbs' `GEOMETRY_QUERY_NAMES` exemption. There the
+                    // earlier arm either hands the shapes it declines on to the
+                    // later arm or wins by design, so check how the overlap is
+                    // resolved before reordering its arms: `INTENTIONAL_OVERLAPS`
+                    // records which applies to each of its names, and the shared
+                    // verbs ride the relation arm's arity gate (noted on that
+                    // arm). One worked example: `selector_composition_result_type`
+                    // is arg-aware (returns None for CSG non-selector operands) so
+                    // CSG `union`/`difference` still reach `is_geometry_function`.
+                    //
                     // task 4118 γ — list-helper selector coercion (insertion
                     // site #2). When `single(selector)` is called, wrap the
                     // `Selector(k)` argument in `ResolveSelector` so the helper
@@ -3478,6 +3688,21 @@ fn compile_expr_guarded_with_expected_inner(
                     // and the shared verbs `angle`/`distance` are policed only in
                     // their arity-3 DRIVE form (a no-op for the arity-2 query forms).
                     relation_signatures::check_relation_arg_types(
+                        name,
+                        &compiled_args,
+                        expr.span,
+                        diagnostics,
+                    );
+
+                    // Task 6249: a third diagnostic-only check, with the same
+                    // contract as the two above.
+                    math_signatures::check_forward_trig_arg_dimensions(
+                        name,
+                        &compiled_args,
+                        expr.span,
+                        diagnostics,
+                    );
+                    direction_operators::check_math_direction_operands(
                         name,
                         &compiled_args,
                         expr.span,
@@ -3568,6 +3793,21 @@ fn compile_expr_guarded_with_expected_inner(
                         // (with `RELATION_FN_NAMES`), resolved by the arity gate.
                         t
                     } else if is_geometry_query(name) {
+                        // task 10037: an inline geometry query the entity's hoist
+                        // left in place sits where no hoist reaches, or reads a
+                        // conditionally declared name, so it would be
+                        // Indeterminate in every run: refuse it. Only in the
+                        // existing mode, the one whose entities run the hoist;
+                        // the source-unit mode runs none, and #10611 owns what an
+                        // inline geometry ctor means there. The result type is
+                        // unchanged, so nothing cascades from the refusal.
+                        if scope.source_unit().is_none()
+                            && let Some(error) = crate::geometry_query_hoist::unhoisted_query_error(
+                                name, args, functions,
+                            )
+                        {
+                            diagnostics.push(error);
+                        }
                         // volume / area / length / perimeter / centroid /
                         // bounding_box / distance / contains / intersects /
                         // geo_equiv / angle / curvature / normal: the GHR-α /
@@ -3654,7 +3894,7 @@ fn compile_expr_guarded_with_expected_inner(
                         // at eval time. Uniform `StructureRef("MassProperties")`
                         // result (mirrors the `is_dynamics_query` arm above).
                         // Pinned disjoint from all sibling families by
-                        // `dynamics_constructor_names_are_disjoint_from_other_families`.
+                        // `builtin_name_families_are_pairwise_disjoint`.
                         Type::StructureRef("MassProperties".to_string())
                     } else if is_affine_map_constructor(name) {
                         // affine_scale / affine_shear_* / affine_translate /
@@ -3715,8 +3955,9 @@ fn compile_expr_guarded_with_expected_inner(
                         // from `Literal(Value::Int)` — since `Type::List` carries
                         // no length; for operations it computes the §3 DIMENSIONAL
                         // return type from the args' quantity dimensions via the
-                        // `DimensionVector` algebra (e.g. sqrt=Q.root(2),
-                        // dot=Q1·Q2, determinant=Q^N, inverse=Q⁻¹).
+                        // `DimensionVector` algebra (e.g. sqrt=Q^(1/2),
+                        // dot=Q1·Q2, determinant=Q^N, inverse=Q⁻¹); a result
+                        // exponent outside `Rational` is reported on the call.
                         // Setting `vec(...)` → `Vector{n,..}`,
                         // matrix/diag/identity → `Tensor{rank:2,n,..}`, and the
                         // operations → their Scalar/Vector/Tensor/List/Complex
@@ -3731,13 +3972,20 @@ fn compile_expr_guarded_with_expected_inner(
                         // variant with a best-effort `n` when the shape is not
                         // statically determinable. Both slices are pinned disjoint
                         // from the geometry/dynamics families AND from each other
-                        // (units.rs `math_typed_fn_names_are_disjoint_from_other_families`
-                        // + `math_operation_fn_names_are_disjoint_from_other_families`),
+                        // (units.rs `builtin_name_families_are_pairwise_disjoint`),
                         // so this arm's position in the ladder is unobservable.
                         // NOTE: `determinant(AffineMap)` → Real is served by the
                         // earlier `affine_map_algebra_result_type` arm above, so
                         // only Tensor/Matrix determinant args reach here.
-                        math_fn_result_type(name, &compiled_args)
+                        match math_fn_result_type(name, &compiled_args) {
+                            Ok(t) => t,
+                            Err(ResultDimensionOverflow) => poison_builtin_dimension_overflow(
+                                diagnostics,
+                                name,
+                                &compiled_args,
+                                expr.span,
+                            ),
+                        }
                     } else if is_joint_typed_fn(name) {
                         // §13 mechanism/joint constructor family (mechanism β,
                         // task 4311). Set the cell type up-front to the nominal
@@ -3759,6 +4007,47 @@ fn compile_expr_guarded_with_expected_inner(
                         // families by the units.rs disjointness test, so this
                         // arm's position in the ladder is unobservable.
                         joint_ctor_result_type(name, &compiled_args)
+                    } else if is_flexure_typed_fn(name) {
+                        // PRB flexure constructor family (placeholder-ratchet α,
+                        // PRD docs/prds/v0_6/placeholder-type-eradication-ratchet.md
+                        // §3.2, task #5476). All 13 prb_* ctors set the cell type
+                        // up-front to the nominal StructureRef("FlexureJoint") so
+                        // `flexure_compliance(joint: FlexureJoint)` matches a real
+                        // ctor result and REJECTS every bare literal through the
+                        // exact-equality overload filter (type_compat.rs).
+                        //
+                        // Falling through to the first-arg fallback instead
+                        // mis-types a flexure joint as its first geometric
+                        // argument's type — e.g. Scalar[LENGTH] from
+                        // notch_radius — which is exactly the placeholder PRD §2
+                        // names as the root cause: it made a bare `5mm`
+                        // statically indistinguishable from a real joint.
+                        //
+                        // Runtime stays Value::Map (esc-3845-91): StructureRef is
+                        // a representable cell type and value_type_kind_matches is
+                        // not enforced on let-cells. These cells already carry the
+                        // first-arg Scalar[LENGTH] mismatch today, so StructureRef
+                        // is strictly more correct. PRD §7.1's rejection of the
+                        // typed-joints migration is NOT reopened.
+                        //
+                        // Unlike the joint arm above, this family is name- AND
+                        // argument-agnostic — all 13 map to the one marker type,
+                        // so there is no Coupling-style args-aware branch. That
+                        // is why the resolver is a ZERO-ARG `flexure_joint_type()`
+                        // rather than the joint family's `(name, args)` shape:
+                        // neither would be consulted, and a signature that
+                        // accepts them would imply a dispatch that does not
+                        // exist.
+                        //
+                        // The family is pinned disjoint from all sibling families
+                        // by the units.rs disjointness test, so this arm's
+                        // position in the ladder is unobservable. The one hard
+                        // requirement is that it precede the first-arg fallback.
+                        flexure_joint_type()
+                    } else if let Some(t) = trajectory_scalar_intrinsic_result_type(name) {
+                        // `profile_duration_at` / `peak_deviation_at` — see
+                        // trajectory_signatures.rs.
+                        t
                     } else if registry_owns(name)
                         && let Some(t) = registry_result_type(
                             name,
@@ -3782,7 +4071,7 @@ fn compile_expr_guarded_with_expected_inner(
                         //
                         // Folding parse into the analysis POSITION is
                         // unobservable: `units.rs`'s
-                        // `registry_row_names_are_disjoint_from_legacy_families`
+                        // `builtin_name_families_are_pairwise_disjoint`
                         // pins every row name absent from every legacy sibling
                         // family slice, so at most one arm can ever claim a
                         // given name.
@@ -3799,9 +4088,16 @@ fn compile_expr_guarded_with_expected_inner(
                         // 3), so arg TYPES cross the boundary, not
                         // `CompiledExpr`s.
                         //
-                        // `None` means "not a registry row", so unseeded names
-                        // fall through to the arms below exactly as before —
-                        // I-REG-3's pre-ω carve-out. The call stays a
+                        // The fall-through is the `registry_owns` miss: an
+                        // unregistered name, an arity-overload group or a
+                        // Relation row reaches the arms below exactly as
+                        // before — I-REG-3's pre-ω carve-out. Past the guard,
+                        // `None` would mean an `ArgAware` resolver declined;
+                        // none does today, pinned by `harness_builtin_registry`'s
+                        // `registry_result_type_is_total_over_every_name_registry_owns`.
+                        // That failed `let Some` is where τ-numeric wires
+                        // `E_BuiltinArgShape` (PRD §3 decision 5) instead of
+                        // falling through silently. The call stays a
                         // `FunctionCall`: eval is untouched.
                         t
                     } else if is_fea_envelope_query(name) {
@@ -3828,7 +4124,7 @@ fn compile_expr_guarded_with_expected_inner(
                         // which is the same set `fea_envelope_result_type` matches
                         // on — so the `expect` is infallible here.
                         // The family is pinned disjoint from all sibling families
-                        // by `fea_envelope_names_are_disjoint_from_other_families`
+                        // by `builtin_name_families_are_pairwise_disjoint`
                         // in `units.rs`, so arm position is unobservable.
                         fea_envelope_result_type(name).expect(
                             "is_fea_envelope_query guarantees fea_envelope_result_type is Some",
@@ -3859,7 +4155,7 @@ fn compile_expr_guarded_with_expected_inner(
                         // laplacian lives in `reify-expr`; fn_field/from_samples/
                         // restrict/compose arrive in tasks β/γ/δ.  The FIELD_OP
                         // family is pinned disjoint from all sibling families
-                        // (units.rs `field_op_names_are_disjoint_from_other_families`),
+                        // (units.rs `builtin_name_families_are_pairwise_disjoint`),
                         // so this arm's position in the ladder is unobservable.
                         t
                     } else if is_orientation_typed_fn(name) {
@@ -3894,26 +4190,30 @@ fn compile_expr_guarded_with_expected_inner(
                         // units.rs disjointness test, so this arm's position in
                         // the ladder is unobservable.
                         orientation_typed_fn_result_type(name)
-                    } else if is_orientation_euler_fn(name) {
-                        // Euler DECOMPOSER (task #6082):
-                        // orient_to_euler(Orientation<3>, EulerConvention)
-                        //   → List<Angle>, the 3-element Value::List of ANGLE
-                        //   scalars eval actually returns. Typing it so is what
-                        //   lets the result flow into a `List<Angle>` parameter.
+                    } else if is_orientation_decomposer_fn(name) {
+                        // Orientation/transform DECOMPOSERS (tasks #6082,
+                        // #6306): orient_log, orient_to_euler,
+                        // orient_to_axis_angle, transform_log. The same two
+                        // eval dispatchers as the producer arm above, but these
+                        // return a rigid motion's COORDINATES (Vector3<Angle>,
+                        // List<Angle>, and two nominal StructureRefs over a
+                        // Value::Map) rather than the motion itself.
                         //
-                        // Its CONSTRUCTOR counterpart orient_euler is NOT in
-                        // this family — it is a fixed-nominal-type producer
-                        // already typed Orientation(3) by the #5344 arm above,
-                        // so that arm wins and this one never sees it. The two
-                        // slices are pinned disjoint in units.rs
-                        // (`orientation_euler_fn_names_are_disjoint_from_other_families`),
-                        // which also makes this arm's ladder position
-                        // unobservable.
+                        // This REPLACES the first-arg fallback below, whose
+                        // mistyping here was SILENT: all four take arguments,
+                        // so the zero-arg warning never fired. Task 5344
+                        // sharpened it, since orient_log(q) then inherited q's
+                        // Orientation(3). The two Map members rely on the joint
+                        // arm's StructureRef cell-typing safety argument
+                        // (esc-3845-91).
                         //
-                        // Rationale for the module split, and why neither name
-                        // may be declared as a bodied `.ri pub fn` instead:
-                        // see orientation_signatures.rs.
-                        orientation_euler_result_type(name)
+                        // Membership and every result-type ruling live ONCE, on
+                        // ORIENTATION_DECOMPOSER_FN_NAMES. The family is pinned
+                        // disjoint from every sibling (constructor family
+                        // included) by
+                        // `unresolved_function.rs::builtin_name_families_are_pairwise_disjoint`,
+                        // so this arm's ladder position is unobservable.
+                        orientation_decomposer_result_type(name)
                     } else {
                         // TERMINAL FIRST-ARG FALLBACK — the open end of the
                         // ladder. Any callee no arm above claimed is typed as
@@ -4097,6 +4397,9 @@ fn compile_expr_guarded_with_expected_inner(
             }
         }
         reify_ast::ExprKind::MemberAccess { object, member } => {
+            if let Some(type_name) = enum_access_type_name(object, enum_defs) {
+                return compile_enum_access(type_name, member, expr.span, enum_defs, diagnostics);
+            }
             // ── task #5385: constant-fold `<geometry-list let>.count` ──────────
             //
             // A geometry-list let (`let holes = generate(3, |i| cylinder(…))`)
@@ -4182,6 +4485,33 @@ fn compile_expr_guarded_with_expected_inner(
                 && let Some(elements) = scope.geometry_list_elements.get(list_name)
             {
                 return CompiledExpr::literal(Value::Int(elements.len() as i64), Type::Int);
+            }
+
+            // The source-unit mode resolves a path before the name-directed
+            // pre-pass below, which mints absolute ids.
+            if let Some(unit) = scope.source_unit() {
+                match source_unit_paths::compile_member_path(expr, scope, unit, diagnostics) {
+                    Ok(compiled) => return compiled,
+                    Err(NotAPath::ByReceiverType) => {
+                        let compiled_obj = compile_expr_guarded(
+                            object,
+                            scope,
+                            enum_defs,
+                            functions,
+                            diagnostics,
+                            current_guard,
+                            lambda_counter,
+                        );
+                        return member_access_by_receiver_type(
+                            compiled_obj,
+                            member,
+                            scope,
+                            expr.span,
+                            diagnostics,
+                        );
+                    }
+                    Err(NotAPath::Existing) => {}
+                }
             }
 
             // ── compiler-type-hygiene ε1: PART A — name-directed pre-pass ───────
@@ -4918,105 +5248,7 @@ fn compile_expr_guarded_with_expected_inner(
                 lambda_counter,
             );
 
-            // ── compiler-type-hygiene ε1 step-6: exhaustive receiver-type match ─
-            //
-            // THE RESHAPE (PRD docs/prds/v0_6/compiler-type-hygiene.md §7.4 /
-            // decision 8, INV-COMP-1). ONE exhaustive `match &compiled_obj
-            // .result_type` over all 39 `Type` variants, deliberately with NO
-            // `_` arm: a future 40th variant makes this fail to compile,
-            // forcing its author to make an explicit MemberAccess decision
-            // instead of silently inheriting the poison tail.
-            //
-            // The four special-receiver arms below partition a set of 11
-            // variants that is DISJOINT from the 28-variant tail arm (and from
-            // each other) — every `Type` variant appears in EXACTLY one arm —
-            // so, unlike the pre-step-6 if-chain, arm order cannot change
-            // which handler fires. That disjointness is also why the former
-            // `!compiled_obj.result_type.is_error()` guards ahead of the
-            // StructureRef/TraitObject and TypeParam checks are dropped here:
-            // they are subsumed by exhaustiveness — `Type::Error` is its own
-            // discriminant, grouped into the tail arm below, so an
-            // already-poisoned receiver can no longer reach a special handler
-            // at all. It always lands on `member_access_aggregation_or_
-            // unsupported`, whose own `is_error()` short-circuit (unchanged
-            // since step-2) propagates the poison exactly as before.
-            //
-            // Each handler's OWN doc comment (below) documents the
-            // intra-handler precedence it preserves verbatim from the
-            // pre-extraction if-chain (e.g. purpose-subject reflection running
-            // before StructureInstance projection inside
-            // `member_access_on_structure_like`).
-            //
-            // Collection-aggregation (`count`/`sum`/`keys`/`values`) is
-            // deliberately NOT its own arm and NOT hoisted ahead of this
-            // match: it is name-directed but NOT order-independent across
-            // receiver KINDS — `structRef.count` / `traitObj.count` / a
-            // non-ValueRef `typeParam.count` must keep resolving via their own
-            // handler (StructureMemberNotFound / projection / poison), not
-            // the receiver-agnostic `Type::Int` arm inside the tail. So it
-            // stays the shared residual: the 28 plain variants below map to
-            // it directly, and the 3 fall-through handlers (TypeParam
-            // non-ValueRef, datum non-projection-member, feature
-            // aggregation-member) delegate to it internally as their own
-            // residual.
-            match &compiled_obj.result_type {
-                Type::StructureRef(_) | Type::TraitObject(_) => member_access_on_structure_like(
-                    compiled_obj,
-                    member,
-                    scope,
-                    expr.span,
-                    diagnostics,
-                ),
-                Type::TypeParam(_) => {
-                    member_access_on_type_param(compiled_obj, member, scope, expr.span, diagnostics)
-                }
-                Type::Axis
-                | Type::Plane
-                | Type::Frame(_)
-                | Type::Direction
-                | Type::Point { .. } => {
-                    member_access_on_datum(compiled_obj, member, expr.span, diagnostics)
-                }
-                Type::Geometry | Type::Selector(_) | Type::AnySelector => {
-                    member_access_on_feature(compiled_obj, member, expr.span, diagnostics)
-                }
-                // The remaining 28 variants carry no special MemberAccess
-                // receiver-type semantics: collection-aggregation members
-                // (count/sum/keys/values) resolve here, and every other
-                // member is the generic unsupported-member poison.
-                // `Type::Error` is included here (not a fifth special arm) —
-                // see the module note above for why that is behavior-neutral.
-                Type::Bool
-                | Type::Int
-                | Type::String
-                | Type::Scalar { .. }
-                | Type::Enum(_)
-                | Type::List(_)
-                | Type::Set(_)
-                | Type::Map(_, _)
-                | Type::Keyed(_)
-                | Type::Option(_)
-                | Type::Function { .. }
-                | Type::Field { .. }
-                | Type::Feature
-                | Type::Vector { .. }
-                | Type::Tensor { .. }
-                | Type::Complex(_)
-                | Type::Orientation(_)
-                | Type::Transform(_)
-                | Type::AffineMap(_)
-                | Type::Range(_)
-                | Type::BoundingBox
-                | Type::ScalarParam(_)
-                | Type::Matrix { .. }
-                | Type::Error
-                | Type::Union(_)
-                | Type::Relation
-                | Type::Applied { .. }
-                | Type::Projection { .. } => {
-                    member_access_aggregation_or_unsupported(compiled_obj, member, expr.span, diagnostics)
-                }
-            }
+            member_access_by_receiver_type(compiled_obj, member, scope, expr.span, diagnostics)
         }
         reify_ast::ExprKind::ListLiteral(elements) => {
             // Classify engagement once: derive child_expected (pushed into each child)
@@ -5219,13 +5451,23 @@ fn compile_expr_guarded_with_expected_inner(
             CompiledExpr::map_literal(compiled_entries, result_type)
         }
         reify_ast::ExprKind::IndexAccess { object, index } => {
+            // The source-unit mode resolves a path, and never mints the
+            // keyed pre-pass's absolute id; anything else is the generic index.
+            let unit = scope.source_unit();
+            if let Some(unit) = unit
+                && let Ok(compiled) =
+                    source_unit_paths::compile_member_path(expr, scope, unit, diagnostics)
+            {
+                return compiled;
+            }
             // Keyed sub bare access: `keyed_sub["key"]` → scoped StructureRef
             // ValueRef at the key-addressed StructureInstance cell (task 3931 γ).
             // Must precede the generic object compilation: the bare `keyed_sub`
             // ident does not resolve as a value on its own. The cell path is
             // `keyed_member_cell(entity, sub, key)` — byte-identical to the SIR-α
             // StructureInstance the eval pass emits.
-            if let reify_ast::ExprKind::Ident(sub_name) = &object.kind
+            if unit.is_none()
+                && let reify_ast::ExprKind::Ident(sub_name) = &object.kind
                 && let Some(keys) = scope.keyed_sub_keys.get(sub_name.as_str())
             {
                 let structure_ref = scope
@@ -5314,31 +5556,7 @@ fn compile_expr_guarded_with_expected_inner(
             CompiledExpr::index_access(compiled_obj, compiled_idx, result_type)
         }
         reify_ast::ExprKind::EnumAccess { type_name, variant } => {
-            // Look up the enum type in the registry
-            if let Some(enum_def) = enum_defs.iter().find(|e| e.name == *type_name) {
-                if enum_def.contains_variant(variant) {
-                    CompiledExpr::literal(
-                        Value::enum_unit(type_name.clone(), variant.clone()),
-                        Type::Enum(type_name.clone()),
-                    )
-                } else {
-                    diagnostics.push(
-                        Diagnostic::error(format!(
-                            "unknown variant '{}' on enum '{}'",
-                            variant, type_name
-                        ))
-                        .with_label(DiagnosticLabel::new(expr.span, "unknown variant")),
-                    );
-                    CompiledExpr::literal(Value::Undef, Type::Enum(type_name.clone()))
-                }
-            } else {
-                // Anti-cascade (task-448/task-1912/task-1921): poison to prevent follow-on cascade.
-                make_poison_literal(
-                    diagnostics,
-                    Diagnostic::error(format!("unknown enum type '{}'", type_name))
-                        .with_label(DiagnosticLabel::new(expr.span, "unknown enum")),
-                )
-            }
+            compile_enum_access(type_name, variant, expr.span, enum_defs, diagnostics)
         }
         reify_ast::ExprKind::Match { discriminant, arms } => {
             let compiled_discriminant = compile_expr_guarded(
@@ -5414,7 +5632,7 @@ fn compile_expr_guarded_with_expected_inner(
                     if has_bind {
                         // Mint a fresh per-arm entity for binder cell allocation.
                         let arm_entity =
-                            format!("$matcharm{}.{}", lambda_counter, scope.entity_name);
+                            format!("$matcharm{}.{}", lambda_counter, scope.binder_stamp());
                         *lambda_counter += 1;
 
                         let mut arm_scope = scope.clone();
@@ -5625,9 +5843,11 @@ fn compile_expr_guarded_with_expected_inner(
             }
         }
         reify_ast::ExprKind::Auto { .. } => {
-            // Auto expressions should not appear inside compile_expr — they are
-            // handled at the param compilation level. If we reach here, emit an
-            // Undef literal as a safe fallback.
+            // Every binding site reads `auto` via `extract_auto_free` before it
+            // compiles any expression, so reaching this arm means `auto` appeared
+            // outside a binding site. The Undef literal is the anti-cascade
+            // fallback for that case; E_AUTO_NOT_AT_BINDING_SITE covers the
+            // reachable operand positions before they get here.
             CompiledExpr::literal(Value::Undef, Type::dimensionless_scalar())
         }
         reify_ast::ExprKind::Conditional {
@@ -5680,7 +5900,7 @@ fn compile_expr_guarded_with_expected_inner(
             }
         }
         reify_ast::ExprKind::Lambda { params, body } => {
-            let lambda_entity = format!("$lambda{}.{}", lambda_counter, scope.entity_name);
+            let lambda_entity = format!("$lambda{}.{}", lambda_counter, scope.binder_stamp());
             *lambda_counter += 1;
 
             let mut lambda_scope = scope.clone();
@@ -5791,7 +6011,7 @@ fn compile_expr_guarded_with_expected_inner(
             predicate,
             ..
         } => {
-            let quant_entity = format!("$quant{}.{}", lambda_counter, scope.entity_name);
+            let quant_entity = format!("$quant{}.{}", lambda_counter, scope.binder_stamp());
             *lambda_counter += 1;
 
             // Compile collection in the outer scope
@@ -6081,6 +6301,12 @@ fn compile_expr_guarded_with_expected_inner(
                 );
             }
 
+            if let Some(unit) = scope.source_unit()
+                && let Some(read) = source_unit_paths::compile_trait_qualified(member, scope, unit)
+            {
+                return read;
+            }
+
             // Resolve the member in the current scope (the structure should have it
             // because it conforms to the trait).
             match scope.resolve(member) {
@@ -6154,6 +6380,18 @@ fn compile_expr_guarded_with_expected_inner(
                     );
                 }
             };
+
+            if let Some(unit) = scope.source_unit() {
+                return source_unit_paths::compile_qualified_member(
+                    &sub_name,
+                    &trait_name,
+                    &member,
+                    scope,
+                    unit,
+                    expr.span,
+                    diagnostics,
+                );
+            }
 
             // Look up the sub-component's structure type.
             let structure_name = match scope.sub_component_types.get(&sub_name) {
@@ -6241,7 +6479,7 @@ fn compile_expr_guarded_with_expected_inner(
         // receiver and requires a structure type `S`; (ii) prepends the compiled
         // object as the bound `self` argument; (iii) validates (trait, method)
         // and types the call from the trait contract threaded into
-        // `scope.trait_assoc_fn_return_types` — the per-conformer CompiledFunction
+        // `scope.trait_assoc_fn_overloads` — the per-conformer CompiledFunction
         // is registered into the module function table only by the post-entity
         // pass, so it is not yet resolvable via overload here. Override-beats-
         // default falls out of the per-conformer symbol routing over δ's table.
@@ -6339,17 +6577,12 @@ fn compile_expr_guarded_with_expected_inner(
             //         (`reify_core::overload::slot_matches_wildcard_tier`) plus the
             //         exact-match tie-break; no head tier, NO Int→Real. (ε #3943)
             //
-            //         `is_generic` is held OPEN (#6505): `CompiledAssocFnSig` records
-            //         no type-param list, and a sig's type-param scope is fn-level ∪
-            //         trait-level (entity.rs's default-fn re-resolution when filling
-            //         `trait_assoc_fn_overloads`), so the free-fn
-            //         `!f.type_params.is_empty()` notion would misclassify a
-            //         trait-generic method as non-generic. Holding it open cannot widen
-            //         a non-generic sig: TypeParam/ScalarParam leaves only resolve from
-            //         a non-empty type-param scope. Pinned by
+            //         `is_generic` is the candidate's own (a non-empty fn ∪ trait
+            //         type-param scope, `AssocFnDispatchCandidate`). Pinned by
             //         `dispatch_trait_generic_{type,dim}_param_slot_is_a_wildcard` and
             //         `dispatch_concrete_param_slot_rejects_mismatched_arg` in
             //         tests/harness_traits/trait_assoc_fn_overload_tests.rs.
+            let symbol = instance_assoc_fn_symbol(&conformer, trait_name, method);
             let overloads = scope
                 .trait_assoc_fn_overloads
                 .get(trait_name.as_str())
@@ -6393,7 +6626,7 @@ fn compile_expr_guarded_with_expected_inner(
                             )),
                     );
                 }
-                Some(sigs) => {
+                Some(candidates) => {
                     // Overload resolution: match compiled arg types against non-self
                     // params. `compiled_args` holds only the non-self args (the self
                     // receiver is compiled separately and prepended in step (6)).
@@ -6407,30 +6640,28 @@ fn compile_expr_guarded_with_expected_inner(
                     if arg_types.contains(&Type::Error) {
                         return propagate_poison();
                     }
-                    let genericity_unrecorded_so_held_open = true;
-                    let matches: Vec<&CompiledAssocFnSig> = sigs
+                    let matches: Vec<&AssocFnDispatchCandidate> = candidates
                         .iter()
-                        .filter(|sig| {
-                            sig.params.len() == arg_types.len()
-                                && sig.params.iter().zip(arg_types.iter()).all(
-                                    |(param_ty, arg_ty)| {
-                                        slot_matches_wildcard_tier(
-                                            param_ty,
-                                            arg_ty,
-                                            genericity_unrecorded_so_held_open,
-                                        )
-                                    },
-                                )
+                        .filter(|c| {
+                            let params = &c.sig().params;
+                            params.len() == arg_types.len()
+                                && params
+                                    .iter()
+                                    .zip(arg_types.iter())
+                                    .all(|(param_ty, arg_ty)| {
+                                        slot_matches_wildcard_tier(param_ty, arg_ty, c.is_generic())
+                                    })
                         })
                         .collect();
                     // Tiebreak: prefer candidates with ALL exact matches (no
                     // wildcard relaxation), mirroring `resolve_function_overload`'s
                     // exact-match tiebreak.
-                    let exact: Vec<&CompiledAssocFnSig> = matches
+                    let exact: Vec<&AssocFnDispatchCandidate> = matches
                         .iter()
                         .copied()
-                        .filter(|sig| {
-                            sig.params
+                        .filter(|c| {
+                            c.sig()
+                                .params
                                 .iter()
                                 .zip(arg_types.iter())
                                 .all(|(param_ty, arg_ty)| param_ty == arg_ty)
@@ -6438,15 +6669,32 @@ fn compile_expr_guarded_with_expected_inner(
                         .collect();
                     let resolved = if exact.is_empty() { matches } else { exact };
                     match resolved.len() {
-                        // Exactly one match — type from the resolved overload.
-                        1 => resolved[0].return_type.clone(),
+                        // Exactly one match — type from the resolved overload's
+                        // return type, instantiated against the arg types.
+                        1 => {
+                            let candidate = resolved[0];
+                            match instantiate_return_type(
+                                candidate.is_generic(),
+                                &candidate.sig().params,
+                                &candidate.sig().return_type,
+                                &symbol,
+                                &arg_types,
+                                expr.span,
+                            ) {
+                                Ok(ty) => ty,
+                                Err(diagnostic) => {
+                                    return make_poison_literal(diagnostics, diagnostic);
+                                }
+                            }
+                        }
                         // Ambiguous: ≥2 overloads match — emit AmbiguousCall + poison
                         // (anti-cascade). Mirrors the free-fn OverloadResolution::Ambiguous
                         // arm at ~expr.rs:2516 in message shape and DiagnosticLabel.
                         _ if resolved.len() > 1 => {
                             let candidate_sigs: Vec<String> = resolved
                                 .iter()
-                                .map(|sig| {
+                                .map(|c| {
+                                    let sig = c.sig();
                                     format!(
                                         "fn {}(self{}) -> {}",
                                         method,
@@ -6557,7 +6805,6 @@ fn compile_expr_guarded_with_expected_inner(
             //     symbol is the sole source of truth shared with the registration
             //     pass; eval resolves it via find_matching_compiled_function
             //     (exact self-type match).
-            let symbol = instance_assoc_fn_symbol(&conformer, trait_name, method);
             let mut call_args = Vec::with_capacity(compiled_args.len() + 1);
             call_args.push(compiled_object);
             call_args.extend(compiled_args);
@@ -6623,7 +6870,12 @@ fn compile_expr_guarded_with_expected_inner(
                             diagnostics,
                         );
                     }
-                    let result_type = matched_fn.return_type.clone();
+                    let result_type = match instantiate_call_return_type(
+                        matched_fn, &symbol, &arg_types, expr.span,
+                    ) {
+                        Ok(result_type) => result_type,
+                        Err(diagnostic) => return make_poison_literal(diagnostics, diagnostic),
+                    };
                     build_user_function_call_expr(&symbol, compiled_args, result_type)
                 }
                 OverloadResolution::Ambiguous(candidates) => {
@@ -6921,7 +7173,194 @@ fn member_access_aggregation_or_unsupported(
         )
     }
 }
+/// The fn-body declaration-order rule (task #5494, PRD stdlib-namespace D-8).
+///
+/// A free fn's body and param defaults compile in source order, interleaved
+/// with structure templates, so they may use a module-local `structure def`'s
+/// template — by constructor or by member access — only if it is declared
+/// ABOVE the fn. `Some` names the violation when `name` is in the scope's
+/// [`CompilationScope::unavailable_local_template_names`]; `None` for every
+/// other name, and always for scopes that do not set that field (entity,
+/// trait-static, assoc-fn).
+///
+/// Whether the message is true depends on the writer; see
+/// [`CompilationScope::unavailable_local_template_names`].
+fn later_declared_structure_error(
+    scope: &CompilationScope,
+    name: &str,
+    span: reify_core::SourceSpan,
+) -> Option<Diagnostic> {
+    let unavailable = scope
+        .unavailable_local_template_names
+        .is_some_and(|names| names.contains(name));
+    unavailable.then(|| {
+        Diagnostic::error(format!(
+            "structure '{name}' is declared after this function; \
+             move `structure def {name}` above it"
+        ))
+        .with_code(DiagnosticCode::StructureDeclaredAfterFunction)
+        .with_label(DiagnosticLabel::new(
+            span,
+            "structure declared later in the file",
+        ))
+    })
+}
+
+/// `FnDefaultNotYetAvailable` for a call to `name` that would pad (by the
+/// shared [`crate::type_compat::provided_prefix_admits_padding`]) if only a
+/// candidate's pending defaults were compiled: the candidate IS a pending
+/// overload's stub ([`CompilationScope::fns_with_pending_defaults`]), and every
+/// param the call omits is one of that overload's pending defaulted params.
+/// `None` otherwise — in particular when an omitted param declares no default
+/// at all, so `NoMatchingOverload` stands.
+fn pending_default_error(
+    scope: &CompilationScope,
+    name: &str,
+    named_candidates: &[&CompiledFunction],
+    arg_types: &[Type],
+    span: reify_core::SourceSpan,
+) -> Option<Diagnostic> {
+    let pending = scope.fns_with_pending_defaults?;
+    let provided = arg_types.len();
+    let param = named_candidates
+        .iter()
+        .filter(|cand| cand.params.len() == cand.param_defaults.len())
+        .filter(|cand| crate::type_compat::provided_prefix_admits_padding(cand, arg_types))
+        .find_map(|cand| {
+            let pending_params = pending.defaulted_params_of(cand)?;
+            let omitted: Vec<&String> = cand.params[provided..]
+                .iter()
+                .zip(&cand.param_defaults[provided..])
+                .filter(|(_, default)| default.is_none())
+                .map(|((param, _), _)| param)
+                .collect();
+            omitted
+                .iter()
+                .all(|param| pending_params.contains(*param))
+                .then(|| omitted.first().copied())
+                .flatten()
+        })?;
+    Some(
+        Diagnostic::error(format!(
+            "function '{name}' param '{param}' default is not available here: it uses a \
+             same-module structure, so only free fns and structures declared below \
+             `fn {name}` may omit it; fields, trait-static fns and ambient defaults must \
+             pass it explicitly"
+        ))
+        .with_code(DiagnosticCode::FnDefaultNotYetAvailable)
+        .with_label(DiagnosticLabel::new(
+            span,
+            "omitted default not available here",
+        )),
+    )
+}
+
 // ── compiler-type-hygiene ε1 step-4: named per-kind handlers ───────────────
+
+/// The member read `compiled_obj.member`, typed by the receiver's type.
+///
+/// Called by the `MemberAccess` arm of `compile_expr_guarded_with_expected_inner`
+/// after its name-directed pre-pass, and by the source-unit mode for a receiver
+/// that is not a path.
+fn member_access_by_receiver_type(
+    compiled_obj: CompiledExpr,
+    member: &str,
+    scope: &CompilationScope,
+    span: reify_core::SourceSpan,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CompiledExpr {
+    // ── compiler-type-hygiene ε1 step-6: exhaustive receiver-type match ─
+    //
+    // THE RESHAPE (PRD docs/prds/v0_6/compiler-type-hygiene.md §7.4 /
+    // decision 8, INV-COMP-1). ONE exhaustive `match &compiled_obj
+    // .result_type` over all 39 `Type` variants, deliberately with NO
+    // `_` arm: a future 40th variant makes this fail to compile,
+    // forcing its author to make an explicit MemberAccess decision
+    // instead of silently inheriting the poison tail.
+    //
+    // The four special-receiver arms below partition a set of 11
+    // variants that is DISJOINT from the 28-variant tail arm (and from
+    // each other) — every `Type` variant appears in EXACTLY one arm —
+    // so, unlike the pre-step-6 if-chain, arm order cannot change
+    // which handler fires. That disjointness is also why the former
+    // `!compiled_obj.result_type.is_error()` guards ahead of the
+    // StructureRef/TraitObject and TypeParam checks are dropped here:
+    // they are subsumed by exhaustiveness — `Type::Error` is its own
+    // discriminant, grouped into the tail arm below, so an
+    // already-poisoned receiver can no longer reach a special handler
+    // at all. It always lands on `member_access_aggregation_or_
+    // unsupported`, whose own `is_error()` short-circuit (unchanged
+    // since step-2) propagates the poison exactly as before.
+    //
+    // Each handler's OWN doc comment (below) documents the
+    // intra-handler precedence it preserves verbatim from the
+    // pre-extraction if-chain (e.g. purpose-subject reflection running
+    // before StructureInstance projection inside
+    // `member_access_on_structure_like`).
+    //
+    // Collection-aggregation (`count`/`sum`/`keys`/`values`) is
+    // deliberately NOT its own arm and NOT hoisted ahead of this
+    // match: it is name-directed but NOT order-independent across
+    // receiver KINDS — `structRef.count` / `traitObj.count` / a
+    // non-ValueRef `typeParam.count` must keep resolving via their own
+    // handler (StructureMemberNotFound / projection / poison), not
+    // the receiver-agnostic `Type::Int` arm inside the tail. So it
+    // stays the shared residual: the 28 plain variants below map to
+    // it directly, and the 3 fall-through handlers (TypeParam
+    // non-ValueRef, datum non-projection-member, feature
+    // aggregation-member) delegate to it internally as their own
+    // residual.
+    match &compiled_obj.result_type {
+        Type::StructureRef(_) | Type::TraitObject(_) => {
+            member_access_on_structure_like(compiled_obj, member, scope, span, diagnostics)
+        }
+        Type::TypeParam(_) => {
+            member_access_on_type_param(compiled_obj, member, scope, span, diagnostics)
+        }
+        Type::Axis | Type::Plane | Type::Frame(_) | Type::Direction | Type::Point { .. } => {
+            member_access_on_datum(compiled_obj, member, span, diagnostics)
+        }
+        Type::Geometry | Type::Selector(_) | Type::AnySelector => {
+            member_access_on_feature(compiled_obj, member, span, diagnostics)
+        }
+        // The remaining 28 variants carry no special MemberAccess
+        // receiver-type semantics: collection-aggregation members
+        // (count/sum/keys/values) resolve here, and every other
+        // member is the generic unsupported-member poison.
+        // `Type::Error` is included here (not a fifth special arm) —
+        // see the module note above for why that is behavior-neutral.
+        Type::Bool
+        | Type::Int
+        | Type::String
+        | Type::Scalar { .. }
+        | Type::Enum(_)
+        | Type::List(_)
+        | Type::Set(_)
+        | Type::Map(_, _)
+        | Type::Keyed(_)
+        | Type::Option(_)
+        | Type::Function { .. }
+        | Type::Field { .. }
+        | Type::Feature
+        | Type::Vector { .. }
+        | Type::Tensor { .. }
+        | Type::Complex(_)
+        | Type::Orientation(_)
+        | Type::Transform(_)
+        | Type::AffineMap(_)
+        | Type::Range(_)
+        | Type::BoundingBox
+        | Type::ScalarParam(_)
+        | Type::Matrix { .. }
+        | Type::Error
+        | Type::Union(_)
+        | Type::Relation
+        | Type::Applied { .. }
+        | Type::Projection { .. } => {
+            member_access_aggregation_or_unsupported(compiled_obj, member, span, diagnostics)
+        }
+    }
+}
 
 /// `<receiver>.<member>` where the receiver's static type is
 /// `Type::StructureRef` or `Type::TraitObject`.
@@ -7151,6 +7590,15 @@ fn member_access_on_structure_like(
         && let Type::StructureRef(struct_name) | Type::TraitObject(struct_name) =
             &compiled_obj.result_type
     {
+        // task 5494: a fn-body receiver typed as a same-module structure declared
+        // BELOW the fn has no template yet. Checked BEFORE the permissive
+        // registry-miss fallback and the datum/priv branches below, so a `priv`
+        // member of a later-declared structure is never silently readable.
+        if matches!(&compiled_obj.result_type, Type::StructureRef(_))
+            && let Some(diagnostic) = later_declared_structure_error(scope, struct_name, span)
+        {
+            return make_poison_literal(diagnostics, diagnostic);
+        }
         // Split the lookup so we can distinguish "member present", "struct unknown",
         // and "struct known but member absent" (ds-sentinel L4, task #4649).
         let template = scope
@@ -10373,6 +10821,90 @@ structure S {
             get_let_expr(&m, "y").result_type
         );
     }
+
+    /// The GENERAL `OverloadResolution::NoMatch` poison Error carries
+    /// `DiagnosticCode::NoMatchingOverload` (`E_NO_MATCHING_OVERLOAD`), and its
+    /// rendered message is byte-identical to the pre-#5476 text.
+    ///
+    /// A nominal (structure-typed) param called with a bare dimensioned literal
+    /// is the plainest general no-match: it is not a `Selector`→`Selector` kind
+    /// mismatch, so it must take the `else` branch of the NoMatch arm's code
+    /// conditional. The verbatim message assertion is the mechanical form of the
+    /// task's "message text unchanged" contract — a future edit that improves the
+    /// wording has to come here and say so, rather than silently breaking every
+    /// consumer that greps the string.
+    ///
+    /// PRD `docs/prds/v0_6/placeholder-type-eradication-ratchet.md` §3.3 /
+    /// INV-SF-6 (task #5476).
+    #[test]
+    fn no_matching_overload_error_carries_no_matching_overload_code() {
+        use reify_test_support::compile_source;
+
+        let source = r#"
+structure def Marker { }
+pub fn takes_marker(m: Marker) -> Real { 1.0 }
+structure def Probe { let x = takes_marker(5mm) }
+"#;
+        let compiled = compile_source(source);
+        let err = the_one_error(&compiled.diagnostics);
+
+        assert_eq!(
+            err.code,
+            Some(DiagnosticCode::NoMatchingOverload),
+            "the general no-match poison Error must carry NoMatchingOverload, got: {:?}",
+            err
+        );
+        assert_eq!(
+            err.message,
+            "no matching overload for takes_marker(Scalar[m]), \
+             candidates: takes_marker(Marker) -> Real",
+            "the NoMatch message text must be unchanged by the code tagging"
+        );
+    }
+
+    /// Non-clobber guard for the code added above: when the no-match is
+    /// specifically a wrong-kind `Selector`→`Selector` param mismatch,
+    /// `coerce::is_selector_kind_mismatch_nomatch` holds and the diagnostic keeps
+    /// `DiagnosticCode::SelectorKindMismatch` — it must NOT be overwritten with
+    /// `NoMatchingOverload`.
+    ///
+    /// `edges(b)` is `Selector(Edge)`; `f`'s param is `FaceSelector` =
+    /// `Selector(Face)`. Same arity, non-generic, every other param equal — the
+    /// exact shape `is_selector_kind_mismatch_nomatch` looks for. This pins the
+    /// task 4581 / esc-4120-17 BT1↔BT6 code-uniformity contract, which is what
+    /// makes the composition path (`units.rs`) and this param-binding path report
+    /// one code. GREEN before #5476 and must stay GREEN after.
+    #[test]
+    fn selector_kind_mismatch_nomatch_keeps_its_own_code() {
+        use reify_test_support::compile_source_with_stdlib;
+
+        let source = r#"module test.selector_kind_nomatch
+pub fn takes_face(f: FaceSelector) -> Real { 1.0 }
+structure def Probe {
+    let b = box(10mm, 10mm, 10mm)
+    let x = takes_face(edges(b))
+}
+"#;
+        let compiled = compile_source_with_stdlib(source);
+        let nomatch: Vec<_> = compiled
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.starts_with("no matching overload for takes_face"))
+            .collect();
+        assert_eq!(
+            nomatch.len(),
+            1,
+            "expected exactly one no-match diagnostic for takes_face, got: {:?}",
+            compiled.diagnostics
+        );
+        assert_eq!(
+            nomatch[0].code,
+            Some(DiagnosticCode::SelectorKindMismatch),
+            "a wrong-kind Selector→Selector no-match must KEEP SelectorKindMismatch \
+             and must not be clobbered with NoMatchingOverload, got: {:?}",
+            nomatch[0]
+        );
+    }
 }
 
 /// compiler-type-hygiene ε2: `Type`-variant MemberAccess completeness canary
@@ -10533,5 +11065,152 @@ mod member_access_completeness_canary {
             TypeDiscriminants::COUNT,
             "the special classes + named poison tail must partition every Type discriminant",
         );
+    }
+}
+
+#[cfg(test)]
+mod source_order_helper_tests {
+    //! task 5494: the fn-body declaration-order and pending-default helpers.
+    use super::*;
+
+    fn sig_stub(name: &str, params: &[(&str, Type)]) -> CompiledFunction {
+        let params: Vec<(String, Type)> = params
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.clone()))
+            .collect();
+        CompiledFunction {
+            name: name.to_string(),
+            doc: None,
+            is_pub: false,
+            param_defaults: CompiledFunction::no_defaults_for(&params),
+            params,
+            return_type: Type::dimensionless_scalar(),
+            body: reify_ir::CompiledFnBody {
+                let_bindings: Vec::new(),
+                result_expr: CompiledExpr::literal(Value::Real(0.0), Type::dimensionless_scalar()),
+            },
+            content_hash: ContentHash::of_str(name),
+            annotations: Vec::new(),
+            optimized_target: None,
+            type_params: Vec::new(),
+        }
+    }
+
+    fn solve_real_opts() -> CompiledFunction {
+        sig_stub(
+            "solve",
+            &[
+                ("x", Type::dimensionless_scalar()),
+                ("o", Type::StructureRef("Opts".to_string())),
+            ],
+        )
+    }
+
+    fn pending_solve() -> crate::call_table::PendingDefaults {
+        let mut pending = crate::call_table::PendingDefaults::default();
+        pending.insert(
+            "solve",
+            &solve_real_opts().params,
+            HashSet::from(["o".to_string()]),
+        );
+        pending
+    }
+
+    fn span() -> reify_core::SourceSpan {
+        reify_core::SourceSpan::new(0, 1)
+    }
+
+    #[test]
+    fn pending_default_error_names_the_omitted_pending_param() {
+        let pending = pending_solve();
+        let mut scope = CompilationScope::new("S");
+        scope.fns_with_pending_defaults = Some(&pending);
+        let solve = solve_real_opts();
+        let diag = pending_default_error(
+            &scope,
+            "solve",
+            &[&solve],
+            &[Type::dimensionless_scalar()],
+            span(),
+        )
+        .expect("omitting only `o`, which is pending, is FnDefaultNotYetAvailable");
+        assert_eq!(diag.code, Some(DiagnosticCode::FnDefaultNotYetAvailable));
+        assert!(
+            diag.message.contains("'solve'") && diag.message.contains("'o'"),
+            "{}",
+            diag.message
+        );
+    }
+
+    #[test]
+    fn pending_default_error_is_none_when_an_omitted_param_has_no_default() {
+        let pending = pending_solve();
+        let mut scope = CompilationScope::new("S");
+        scope.fns_with_pending_defaults = Some(&pending);
+        let solve = solve_real_opts();
+        assert!(pending_default_error(&scope, "solve", &[&solve], &[], span()).is_none());
+    }
+
+    #[test]
+    fn pending_default_error_ignores_a_same_name_overload_that_is_not_pending() {
+        let pending = pending_solve();
+        let mut scope = CompilationScope::new("S");
+        scope.fns_with_pending_defaults = Some(&pending);
+        let solve = solve_real_opts();
+        let string_overload = sig_stub(
+            "solve",
+            &[("x", Type::String), ("o", Type::dimensionless_scalar())],
+        );
+        assert!(
+            pending_default_error(
+                &scope,
+                "solve",
+                &[&solve, &string_overload],
+                &[Type::String],
+                span()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn pending_default_error_is_none_without_a_pending_set() {
+        let scope = CompilationScope::new("S");
+        let solve = solve_real_opts();
+        assert!(
+            pending_default_error(
+                &scope,
+                "solve",
+                &[&solve],
+                &[Type::dimensionless_scalar()],
+                span()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn later_declared_structure_error_fires_only_for_names_declared_later() {
+        let later = HashSet::from(["Later".to_string()]);
+        let mut scope = CompilationScope::new("f");
+        scope.set_unavailable_local_template_names(&later);
+        let diag = later_declared_structure_error(&scope, "Later", span())
+            .expect("a structure declared below the fn is a declaration-order error");
+        assert_eq!(
+            diag.code,
+            Some(DiagnosticCode::StructureDeclaredAfterFunction)
+        );
+        assert!(
+            diag.message.contains("structure def Later"),
+            "{}",
+            diag.message
+        );
+        assert!(later_declared_structure_error(&scope, "Above", span()).is_none());
+    }
+
+    #[test]
+    fn later_declared_structure_error_is_none_for_scopes_without_the_rule() {
+        let scope = CompilationScope::new("S");
+        assert!(later_declared_structure_error(&scope, "Later", span()).is_none());
     }
 }

@@ -1,3 +1,6 @@
+import std.si_units
+import std.trajectory
+
 // ZVD-shaped ramp robustness example  (task ζ — 3867)
 //
 // Demonstrates ZVDShaper + input_shape(profile, shaper) construction
@@ -27,7 +30,7 @@
 // carries NO numeric robustness assertion.
 //
 // Verification: the reify-compiler examples_smoke gate
-// (`all_examples_parse_and_compile_with_stdlib`) auto-discovers this file and
+// (`all_examples_parse_and_compile_strict`) auto-discovers this file and
 // requires it to compile with ZERO Error-severity diagnostics.  The dedicated
 // regression test at
 //   crates/reify-compiler/tests/harness_diagnostics_robustness/robustness_examples_tests.rs
@@ -37,7 +40,7 @@
 structure def ZvdRobustness {
     // ZVD impulse shaper: suppress 10 Hz resonance with 5 % critical damping.
     // ZVD's robustness guarantee depends explicitly on ζ, so damping_ratio is a
-    // required param. target_frequency > 0Hz (ctor constraint, trajectory.ri:688).
+    // required param. target_frequency > 0Hz (ctor constraint, `ZVDShaper`, trajectory.ri).
     let shaper = ZVDShaper(target_frequency: 10Hz, damping_ratio: 0.05)
 
     // Two-waypoint linear ramp over [0 s, 1 s], one joint (scalar Real).

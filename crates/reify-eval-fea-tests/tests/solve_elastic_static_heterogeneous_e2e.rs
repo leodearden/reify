@@ -49,9 +49,17 @@ fn make_length_scalar(metres: f64) -> Value {
     Value::Scalar { si_value: metres, dimension: DimensionVector::LENGTH }
 }
 
+/// One `PointLoad` of `force_n` along −Z.
 fn make_point_load_list(force_n: f64) -> Value {
-    let fields: PersistentMap<String, Value> =
-        [("force".to_string(), Value::Real(force_n))].into_iter().collect();
+    let fields: PersistentMap<String, Value> = [
+        ("force".to_string(), Value::Real(force_n)),
+        (
+            "direction".to_string(),
+            reify_test_support::values::direction_val(0.0, 0.0, -1.0),
+        ),
+    ]
+    .into_iter()
+    .collect();
     Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: StructureTypeId(u32::MAX),
         type_name: "PointLoad".to_string(),
@@ -60,22 +68,23 @@ fn make_point_load_list(force_n: f64) -> Value {
     }))])
 }
 
+/// One `FixedSupport(target: face(body, "root"))`, the clamped cantilever root.
 fn make_support_list() -> Value {
+    let target = reify_test_support::selector_fixtures::named_leaf_selector(
+        reify_core::ty::SelectorKind::Face,
+        "root",
+    );
     Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: StructureTypeId(u32::MAX),
         type_name: "FixedSupport".to_string(),
         version: 1,
-        fields: [].into_iter().collect(),
+        fields: [("target".to_string(), target)].into_iter().collect(),
     }))])
 }
 
+/// The ctor-built `ElasticOptions()`: every option at its declared default.
 fn make_elastic_options() -> Value {
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "ElasticOptions".to_string(),
-        version: 1,
-        fields: [].into_iter().collect(),
-    }))
+    reify_test_support::stdlib_defaults::stdlib_default_instance("ElasticOptions")
 }
 
 /// Extract the displacement data from a `Value::Field { source: Sampled }` lambda.
@@ -199,8 +208,8 @@ fn heterogeneous_trampoline_e2e_deflection_differs_from_homogeneous() {
     let data_hetero = extract_displacement_data(&disp_hetero);
     let data_homo   = extract_displacement_data(&disp_homo);
 
-    let defl_hetero = reify_eval::persistent_cache::max_deflection_magnitude(&data_hetero);
-    let defl_homo   = reify_eval::persistent_cache::max_deflection_magnitude(&data_homo);
+    let defl_hetero = reify_compute_contract::max_deflection_magnitude(&data_hetero);
+    let defl_homo   = reify_compute_contract::max_deflection_magnitude(&data_homo);
 
     assert!(
         defl_hetero.is_finite() && defl_hetero > 0.0,
@@ -230,17 +239,17 @@ fn heterogeneous_trampoline_e2e_deflection_differs_from_homogeneous() {
 }
 
 /// Six-element `value_inputs` — no `options` argument — exercises the
-/// `value_inputs.get(6).unwrap_or(&Value::Undef)` fallback added in task ε/#4757.
+/// options-free path of the 6-param Field overload (task ε/#4757).
 ///
 /// The 6-param `.ri` overload `solve_elastic_static(material: Field<…>, …)` omits
-/// `options: ElasticOptions`, so the trampoline receives only 6 elements.  Both
-/// `extract_shell_route_params` and `extract_execution_params` must return stdlib
-/// defaults for `Value::Undef`; the solve must complete without panic.
+/// `options: ElasticOptions`, so the trampoline receives only 6 elements and
+/// applies no `ElasticOptions` knob (#8307 gives that overload an options
+/// param); the solve must complete without panic.
 ///
 /// This is a **regression guard**: a revert to `value_inputs[6]` (index OOB → panic)
 /// would be caught here before any field-path test in CI notices.
 #[test]
-fn six_element_value_inputs_field_overload_routes_to_defaults_and_completes() {
+fn six_element_value_inputs_field_overload_completes_with_no_options() {
     const L: f64 = 0.8;
     const W: f64 = 0.1;
     const H: f64 = 0.1;
@@ -282,12 +291,12 @@ fn six_element_value_inputs_field_overload_routes_to_defaults_and_completes() {
 /// `Severity::Warning` diagnostic (per-zone density not yet supported → body
 /// force silently zero).  The same field with a `PointLoad` only must emit
 /// FEWER warnings (zero, given the test geometry avoids other advisory triggers),
-/// confirming the branch condition (`d.type_name == "Gravity"`) is correct.
+/// confirming the branch condition (a decoded `Gravity` load) is correct.
 ///
 /// Does NOT pin the warning prose — only `Severity::Warning` presence/absence.
 ///
-/// Regression guard: wrong index (`value_inputs[3]` vs `[4]`), wrong type_name
-/// (`"GravityLoad"` vs `"Gravity"`), or inverted logic would all fail here.
+/// Regression guard: wrong index (`value_inputs[3]` vs `[4]`), the wrong load
+/// kind, or inverted logic would all fail here.
 #[test]
 fn heterogeneous_field_with_gravity_load_emits_warning_absent_for_point_load() {
     const L: f64 = 0.8;
@@ -314,11 +323,11 @@ fn heterogeneous_field_with_gravity_load_emits_warning_absent_for_point_load() {
             version: 1,
             fields: [
                 ("magnitude".to_string(), Value::Real(9.80665)),
-                // Value::Vector mirrors the declared
-                // `Gravity.direction : Vector3<Dimensionless>` (task 5905).
-                ("direction".to_string(), Value::Vector(vec![
-                    Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0),
-                ])),
+                // A Direction, as the declared `Gravity.direction : Direction`.
+                (
+                    "direction".to_string(),
+                    reify_test_support::values::direction_val(0.0, 0.0, -1.0),
+                ),
             ].into_iter().collect(),
         },
     ))]);

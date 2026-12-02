@@ -57,8 +57,6 @@
 
 use reify_constraints::SimpleConstraintChecker;
 use reify_core::ValueCellId;
-use reify_core::ty::SelectorKind;
-use reify_ir::value::{LeafQuery, SelectorNode};
 use reify_ir::{ExportFormat, Value};
 use reify_test_support::{compile_source_with_stdlib, errors_only};
 
@@ -113,7 +111,7 @@ fn build_compiled_with_occt(
     let checker = SimpleConstraintChecker;
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)));
     Some(engine.build(compiled, ExportFormat::Step))
 }
 
@@ -131,11 +129,14 @@ fn build_compiled_with_occt(
 /// `what` is the repo-relative fixture label used in failure messages, so an
 /// offender is reported portably rather than as an absolute build-machine path.
 #[track_caller]
-pub(crate) fn read_and_compile_fixture(path: &str, what: &str) -> reify_compiler::CompiledModule {
+pub(crate) fn read_and_compile_fixture(
+    path: &std::path::Path,
+    what: &str,
+) -> reify_compiler::CompiledModule {
     // Read the fixture unconditionally so a missing file is caught even on
     // OCCT-less runners — fixture presence is a CI contract independent of OCCT.
     let source = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("{what} should exist at {path}: {e}"));
+        .unwrap_or_else(|e| panic!("{what} should exist at {}: {e}", path.display()));
 
     compile_source_fixture(&source, what)
 }
@@ -149,7 +150,7 @@ pub(crate) fn read_and_compile_fixture(path: &str, what: &str) -> reify_compiler
 /// silently under copy-paste.
 #[track_caller]
 pub(crate) fn compile_and_build_with_occt(
-    path: &str,
+    path: &std::path::Path,
     what: &str,
 ) -> Option<reify_eval::BuildResult> {
     let compiled = read_and_compile_fixture(path, what);
@@ -179,6 +180,23 @@ pub(crate) fn compile_and_build_with_occt(
 pub(crate) fn build_source_with_occt(source: &str, what: &str) -> Option<reify_eval::BuildResult> {
     let compiled = compile_source_fixture(source, what);
     build_compiled_with_occt(&compiled, what)
+}
+
+/// Asserts that `entity.member` in `result` holds a handle the kernel
+/// produced: a `Value::GeometryHandle` whose `kernel_handle` is `Some`.
+#[track_caller]
+pub(crate) fn assert_realized(result: &reify_eval::BuildResult, entity: &str, member: &str) {
+    let value = result.values.get(&ValueCellId::new(entity, member));
+    assert!(
+        matches!(
+            value,
+            Some(Value::GeometryHandle {
+                kernel_handle: Some(_),
+                ..
+            })
+        ),
+        "{entity}.{member} must hold a realized handle, got {value:?}"
+    );
 }
 
 /// Asserts that `struct_name.cell_name` in `result` is `Value::Bool(expected)`.
@@ -257,40 +275,5 @@ pub(crate) fn assert_length_cell(
             "{struct_name}.{cell_name} should be Value::Scalar{{LENGTH, {expected}}}, \
              got: {other:?}"
         ),
-    }
-}
-
-/// Asserts that `cell_value` holds a kernel-free `Value::Selector` whose node is
-/// a single `Leaf` of the expected `kind`, then runs `check_query` against the
-/// leaf's `LeafQuery` (task 4118 γ).
-///
-/// Takes the already-read `Option<&Value>` rather than a `(&BuildResult,
-/// struct_name, cell_name)` triple like its two siblings, because what varies
-/// per call site here is the leaf predicate, not the read: the caller's
-/// `check_query` closure owns every numeric expectation and epsilon, so the
-/// helper pins the SHAPE (kernel-free `Selector` / expected `kind` / single
-/// `Leaf`) and nothing else. That keeps a tolerance out of this file, where it
-/// could only be a shared default that silently retunes a pin.
-///
-/// `#[track_caller]` is load-bearing because the fn lives in a different file
-/// from its callers: without it a failure would report `fixture_scaffolding.rs`
-/// and lose WHICH pin broke.
-#[track_caller]
-pub(crate) fn assert_selector_leaf(
-    cell_value: Option<&Value>,
-    label: &str,
-    kind: SelectorKind,
-    check_query: impl FnOnce(&LeafQuery),
-) {
-    let sv = match cell_value {
-        Some(Value::Selector(sv)) => sv,
-        other => panic!(
-            "{label} must be a kernel-free Value::Selector (task 4118 γ; BT7), got: {other:?}"
-        ),
-    };
-    assert_eq!(sv.kind, kind, "{label}: selector kind");
-    match &sv.node {
-        SelectorNode::Leaf { query, .. } => check_query(query),
-        other => panic!("{label} must be a Leaf selector node, got: {other:?}"),
     }
 }

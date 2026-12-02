@@ -1,5 +1,8 @@
 module dcr_load_ctor_dimension_silent
 
+import std.fea.multi_case
+import std.si_units
+
 // D3 decompose-phase RED before-image for PRD `docs/prds/v0_6/dimension-checked-readers.md`
 // leaves γ1 / γ2 / γ3 (boundary rows B1, B2, B3).
 //
@@ -36,15 +39,33 @@ module dcr_load_ctor_dimension_silent
 //   The bare spellings raise nothing. CHOKEPOINT: compile-time struct-ctor field
 //   conformance, so eval stops at compile. Machine pin: the gate-resident
 //   `ctor_conformance_corpus_residual_entries_are_all_live` (reify-compiler,
-//   harness_compilation_surface/ctor_conformance_corpus_survey.rs).
+//   harness_ctor_conformance_survey/disposition.rs).
 //   How γ1 (#6922), γ2 (#6941) and γ3 (#5802) read their signals instead, and
 //   this file's predicted post-γ2 diagnostic set:
 //   docs/notes/ctor-conformance-flip-leaf-signals.md.
+//
+// POST-γ2 RE-MEASUREMENT (2026-10-21, task #6941; fea_multi_case.ri now declares
+// PointLoad.force : Force, PressureLoad.magnitude : Pressure,
+// TractionLoad.traction : Pressure, BodyForce.force_density : ForceDensity):
+//   `reify check` EXIT 1 / `reify eval` EXIT 1, three Errors, on the OPPOSITE
+//   bindings from POST-δ:
+//   * ArgTypeMismatch, PointLoad.force on `bare_point`: Real at a Force field;
+//   * ArgTypeMismatch, PressureLoad.magnitude on `bare_pressure`: Real at a
+//     Pressure field;
+//   * ArgTypeMismatch, BodyForce.force_density on `body_force`: Real at a
+//     ForceDensity field.
+//   `dimensioned_point` and `traction` now conform. The exit code is still not
+//   γ2's signal; the per-binding set is, pinned by
+//   crates/reify-compiler/tests/harness_ctor_conformance_survey/fea_load_retype.rs.
+//   The three bare spellings stay on purpose: CTOR_CONFORMANCE_CORPUS_RESIDUAL
+//   defers them to #8008, and the corpus guard
+//   `corpus_has_no_bare_fea_load_magnitude` excepts exactly them.
 
 structure def DcrLoadCtorDimensionSilent {
-    let dimensioned_point = PointLoad(point: "tip", force: 5000N)
-    let bare_point        = PointLoad(point: "tip", force: 5000.0)
+    let body              = box(1m, 0.1m, 0.1m)
+    let dimensioned_point = PointLoad(point: vertex(body, "tip"), force: 5000N)
+    let bare_point        = PointLoad(point: vertex(body, "tip"), force: 5000.0)
     let bare_pressure     = PressureLoad(magnitude: 1000000.0)
-    let traction          = TractionLoad(face: "top", traction: 5000000Pa)
-    let body_force        = BodyForce(body: "all", force_density: -77000.0)
+    let traction          = TractionLoad(face: face(body, "top"), traction: 5000000Pa)
+    let body_force        = BodyForce(body: solid_body(body, "all"), force_density: -77000.0)
 }

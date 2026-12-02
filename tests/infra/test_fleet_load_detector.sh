@@ -422,8 +422,8 @@ assert "K6: check --help advertises neither --avg10-threshold nor --psi-path" \
 # NOT enlarge tests/infra/test_cpu_governance_config.sh): mirrors that test's
 # (A2) PyYAML-guarded value-drift check + (B) always-run plain-grep knob-name
 # check, scoped to the cpu_governance.fleet_load_detector sub-block.
-# `enabled` is DF-consumed (not grep-checked against a reify script, exactly
-# like DF_AGENT_CPU_GOVERN) — only its presence/truthiness is asserted here.
+# `enabled` is DF-consumed (not grep-checked against a reify script) — only
+# its presence/truthiness is asserted here.
 #
 # Since task 5985 the sub-block declares exactly ONE grep-checked knob
 # (ratio_threshold); the avg10_threshold assertions were inverted into NEGATIVE
@@ -488,8 +488,9 @@ if ! python3 -c 'import yaml' 2>/dev/null; then
 else
     echo "--- (I-A) structural + value-drift assertions via PyYAML ---"
 
-    _FLD_PARSE_PY="$(mktemp /tmp/fleet_load_detector_config_parse_XXXXXX.py)"
-    _TMPDIRS+=("$_FLD_PARSE_PY")
+    _FLD_PARSE_DIR="$(mktemp -d /tmp/fleet_load_detector_config_parse_XXXXXX)"
+    _TMPDIRS+=("$_FLD_PARSE_DIR")
+    _FLD_PARSE_PY="$_FLD_PARSE_DIR/fleet_load_detector_config_parse.py"
 
     cat > "$_FLD_PARSE_PY" << 'PYEOF'
 """Validate dark-factory-orchestrator.yaml cpu_governance.fleet_load_detector block (task 5135).

@@ -32,8 +32,8 @@
 //! would otherwise make every downstream corpus test in this suite
 //! vacuously green.
 
-/// The corpus walker and the ONE engine constructor this file's sweeps share
-/// with `harness_corpus_gates`'s unified corpus sweep. `#[path]` (not `mod
+/// The ONE engine constructor this file's sweeps share with
+/// `harness_corpus_gates`'s unified corpus sweep. `#[path]` (not `mod
 /// common;`) follows the `common/differential.rs` precedent — see that file's
 /// header for why the 312-line `common/mod.rs` is deliberately not pulled in.
 #[path = "common/eval_gate_support.rs"]
@@ -46,6 +46,9 @@ use reify_eval::cache::NodeId;
 use reify_eval::deps::DependencyTrace;
 use reify_eval::graph::{EvaluationGraph, ValueCellNode};
 use reify_ir::{CompiledExpr, DeterminacyState, PersistentMap, Value};
+use reify_test_support::examples_corpus::{
+    discover_ri_files, examples_dir, relative_to_examples_dir,
+};
 
 /// Seeded state: `producer` is resolved (non-Undef); `consumer`'s
 /// `default_expr` is a `ValueRef(producer)` — NOT an undef literal — and its
@@ -592,10 +595,10 @@ fn seeded_composition_over_unresolved_cross_cell_operand_is_exempted_by_dependen
 fn seeded_kind_mismatch_composition_undef_is_unexempted_without_caller_discipline() {
     use reify_core::diagnostics::DiagnosticCode;
 
-    let source = std::fs::read_to_string(format!(
-        "{}/tests/fixtures/selectors/bt1_wrong_kind_union.ri",
-        env!("CARGO_MANIFEST_DIR")
-    ))
+    let source = std::fs::read_to_string(
+        reify_test_support::test_package::manifest_dir()
+            .join("tests/fixtures/selectors/bt1_wrong_kind_union.ri"),
+    )
     .expect("fixture bt1_wrong_kind_union.ri must exist");
     let compiled = reify_test_support::compile_source_with_stdlib(&source);
 
@@ -617,6 +620,7 @@ fn seeded_kind_mismatch_composition_undef_is_unexempted_without_caller_disciplin
     // discipline every real caller follows — to empirically settle whether
     // the checker itself would exempt the resulting cell.
     let mut engine = reify_eval::Engine::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(reify_constraints::SimpleConstraintChecker),
         None,
     );
@@ -662,12 +666,10 @@ const DELIBERATELY_UNDEF_FIXTURES: &[&str] = &[
 #[test]
 fn deliberately_undef_fixtures_report_zero_violations() {
     for name in DELIBERATELY_UNDEF_FIXTURES {
-        let path = format!(
-            "{}/tests/fixtures/{name}.ri",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let path = reify_test_support::test_package::manifest_dir()
+            .join(format!("tests/fixtures/{name}.ri"));
         let source = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("reading fixture {name}.ri at {path}: {e}"));
+            .unwrap_or_else(|e| panic!("reading fixture {name}.ri at {}: {e}", path.display()));
 
         let compiled = reify_test_support::compile_source_with_stdlib(&source);
         let errors = reify_test_support::collect_errors(&compiled.diagnostics);
@@ -1090,19 +1092,20 @@ const BUCKLING_MULTI_CASE_PROBE_SRC: &str = r#"structure BucklingMultiCaseProbe 
 
     let lc1 = LoadCase(
         name:     "operating",
-        loads:    [PointLoad(point: "top", force: 1000.0)],
-        supports: [FixedSupport(target: "base")],
+        loads:    [PointLoad(point: vertex(body, "top"), force: 1000.0N)],
+        supports: [FixedSupport(target: face(body, "base"))],
     )
     let lc2 = LoadCase(
         name:     "overload",
-        loads:    [PointLoad(point: "top", force: 2000.0)],
-        supports: [FixedSupport(target: "base")],
+        loads:    [PointLoad(point: vertex(body, "top"), force: 2000.0N)],
+        supports: [FixedSupport(target: face(body, "base"))],
     )
 
     let mcbr = solve_buckling_load_cases(
         material, length, width, height, [lc1, lc2], BucklingOptions(n_modes: 1)
     )
     let worst = worst_buckling_case(mcbr)
+    let body = box(length, width, height)
 }"#;
 
 /// The single covering-set member heavy enough to warrant its own `#[test]`.
@@ -1147,16 +1150,16 @@ const TRAJECTORY_SIMULATE_PROBE_SRC: &str = r#"structure TrajectorySimulateProbe
 
     let material = Steel_AISI_1045()
     let mi = FEAMaterialInput(material: material)
-    let root = FixedSupport(target: "x_min")
+    let root = FixedSupport(target: face(beam, "x_min"))
 
     let modal_opts = ModalOptions(
         n_modes: 1,
         boundary_conditions: [root],
         damping: NoDamping(),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P1
     )
     let modal = modal_analysis(mi.material, length, width, height, modal_opts)
@@ -1172,6 +1175,7 @@ const TRAJECTORY_SIMULATE_PROBE_SRC: &str = r#"structure TrajectorySimulateProbe
 
     let track = simulate_trajectory(profile, 1.0, modal)
     let samples = track.t_samples
+    let beam = box(length, width, height)
 }"#;
 
 /// The second heavy covering-set member, in its own `#[test]` for the same
@@ -1486,13 +1490,11 @@ fn source_calls_fn(source: &str, fn_name: &str) -> bool {
 /// prose the way "that yields 18 candidate files" did.
 struct OptimizedCallerSurvey {
     /// How many `.ri` files were walked under `examples/` — recursively, via
-    /// `eval_gate_support::collect_ri_files`. That is the SAME walker the unified
-    /// eval sweep uses, so this surface and that one cannot disagree about which
-    /// files exist. Task #7431 changed what enforces that and not whether it
-    /// holds: the walker used to be a private fn the two sweeps shared by living
-    /// in one file, and is now a single `pub fn` in `tests/common/eval_gate_support.rs`
-    /// that both compile units declare by `#[path]` — shared deliberately rather
-    /// than by co-residence, which is the stronger guarantee.
+    /// `reify_test_support::examples_corpus::discover_ri_files` over
+    /// `examples_dir()`. The unified eval sweep
+    /// (`harness_corpus_gates::eval_invariant_corpus_sweep::corpus_files`) routes
+    /// through the SAME shared walker, so this surface and that one cannot
+    /// disagree about which files exist.
     files_scanned: usize,
     /// `(examples/-relative extension-stripped name, targets it calls)` for every
     /// caller file, sorted by name. The name shape matches `BuildSurfaceCase::name`
@@ -1505,8 +1507,6 @@ struct OptimizedCallerSurvey {
 /// Runs the survey. Cheap enough to call from more than one `#[test]`: one
 /// stdlib compile plus a 260-file read.
 fn survey_optimized_callers() -> OptimizedCallerSurvey {
-    let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-
     let stdlib_fns = stdlib_optimized_fns();
     assert!(
         !stdlib_fns.is_empty(),
@@ -1519,9 +1519,7 @@ fn survey_optimized_callers() -> OptimizedCallerSurvey {
     stdlib_targets.sort();
     stdlib_targets.dedup();
 
-    let mut files: Vec<std::path::PathBuf> = Vec::new();
-    eval_gate_support::collect_ri_files(&examples_dir, &mut files);
-    files.sort();
+    let files = discover_ri_files(examples_dir());
 
     let mut callers: Vec<(String, Vec<String>)> = Vec::new();
     for path in &files {
@@ -1538,11 +1536,11 @@ fn survey_optimized_callers() -> OptimizedCallerSurvey {
         if targets.is_empty() {
             continue;
         }
-        let rel = path
-            .strip_prefix(&examples_dir)
-            .unwrap_or(path)
-            .with_extension("");
-        callers.push((rel.to_string_lossy().into_owned(), targets));
+        let rel = std::path::Path::new(&relative_to_examples_dir(path))
+            .with_extension("")
+            .to_string_lossy()
+            .into_owned();
+        callers.push((rel, targets));
     }
 
     OptimizedCallerSurvey {
@@ -1815,7 +1813,7 @@ fn build_surface_survey_is_exhaustive() {
 /// solver call would stay green while the covering set kept crediting it with a
 /// target it no longer reaches.
 fn run_build_surface_sweep(label: &str, cases: &[BuildSurfaceCase]) {
-    let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let examples_dir = reify_test_support::examples_corpus::examples_dir();
 
     eprintln!(
         "{label}: building {} case(s) — see \

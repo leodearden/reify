@@ -26,12 +26,14 @@ fn from_slice_borrows_same_addresses_and_matches_new() {
         variants: vec!["X1".into()],
         doc: None,
         type_params: vec![],
+        is_pub: true,
     };
     let enum_y = EnumDef {
         name: "EnumY".to_string(),
         variants: vec!["Y1".into(), "Y2".into()],
         doc: None,
         type_params: vec![],
+        is_pub: true,
     };
 
     let m1 = CompiledModuleBuilder::new(ModulePath::single("from_slice_m1"))
@@ -100,18 +102,21 @@ fn new_two_module_prelude_preserves_enum_order() {
         variants: vec!["A1".into(), "A2".into()],
         doc: None,
         type_params: vec![],
+        is_pub: true,
     };
     let enum_b = EnumDef {
         name: "EnumB".to_string(),
         variants: vec!["B1".into()],
         doc: None,
         type_params: vec![],
+        is_pub: true,
     };
     let enum_c = EnumDef {
         name: "EnumC".to_string(),
         variants: vec!["C1".into(), "C2".into(), "C3".into()],
         doc: None,
         type_params: vec![],
+        is_pub: true,
     };
 
     let m1 = CompiledModuleBuilder::new(ModulePath::single("prelude_m1"))
@@ -241,12 +246,14 @@ fn compile_with_prelude_context_parity_two_module_prelude_with_enum() {
         variants: vec!["Active".into(), "Inactive".into()],
         doc: None,
         type_params: vec![],
+        is_pub: true,
     };
     let enum_mode = EnumDef {
         name: "Mode".to_string(),
         variants: vec!["Fast".into(), "Slow".into()],
         doc: None,
         type_params: vec![],
+        is_pub: true,
     };
 
     // Build two synthetic prelude modules with enums.
@@ -347,12 +354,14 @@ fn compile_with_prelude_context_parity_no_prelude_pragma() {
         variants: vec!["Active".into(), "Inactive".into()],
         doc: None,
         type_params: vec![],
+        is_pub: true,
     };
     let enum_mode = EnumDef {
         name: "Mode".to_string(),
         variants: vec!["Fast".into(), "Slow".into()],
         doc: None,
         type_params: vec![],
+        is_pub: true,
     };
 
     let pm1 = CompiledModuleBuilder::new(ModulePath::single("no_prelude_pm1"))
@@ -414,6 +423,7 @@ fn make_alias(name: &str, resolved_type: Option<Type>, is_pub: bool) -> Compiled
         resolved_type,
         type_params: vec![],
         type_expr: None,
+        body_scope: None,
         is_pub,
         span: SourceSpan::new(0, 0),
         content_hash: ContentHash::of_str(name),
@@ -509,6 +519,7 @@ fn compile_with_prelude_context_parity_two_module_prelude_with_alias() {
         }),
         type_params: vec![],
         type_expr: None,
+        body_scope: None,
         is_pub: true,
         span: SourceSpan::new(0, 0),
         content_hash: ContentHash::of_str("Foo=Length"),
@@ -533,4 +544,73 @@ fn compile_with_prelude_context_parity_two_module_prelude_with_alias() {
     let actual = compile_with_prelude_context(&parsed, &ctx);
 
     assert_compiled_module_parity(&actual, &expected, "two-module-prelude-with-alias");
+}
+
+// ─── task 5516 step-15: NS-P1 tier precedence across the prelude slice ────
+
+fn scalar(dimension: DimensionVector) -> Option<Type> {
+    Some(Type::Scalar { dimension })
+}
+
+fn tier_enum(variant: &str) -> EnumDef {
+    EnumDef {
+        name: "ETier".to_string(),
+        variants: vec![variant.into()],
+        doc: None,
+        type_params: vec![],
+        is_pub: true,
+    }
+}
+
+type AliasShape = (String, Option<Type>, bool);
+
+fn alias_shapes(ctx: &PreludeContext<'_>) -> Vec<AliasShape> {
+    ctx.pub_aliases()
+        .iter()
+        .map(|a| (a.name.clone(), a.resolved_type.clone(), a.is_pub))
+        .collect()
+}
+
+/// A prelude slice keeps NS-P1's tier order: a user-import module's alias and
+/// enum outrank a same-named std one, whichever comes first in the slice.
+/// Across tiers, slice order does not decide.
+#[test]
+fn a_prelude_binds_user_import_tier_before_std_tier() {
+    let std_path = ModulePath::from_dotted("std.ext_tier").expect("valid dotted path");
+    let std_mod = CompiledModuleBuilder::new(std_path)
+        .type_alias(make_alias(
+            "Shared",
+            scalar(DimensionVector::PRESSURE),
+            true,
+        ))
+        .enum_def(tier_enum("StdOnly"))
+        .build();
+    let imp = CompiledModuleBuilder::new(ModulePath::single("ext_import"))
+        .type_alias(make_alias("Shared", scalar(DimensionVector::LENGTH), true))
+        .enum_def(tier_enum("ImportOnly"))
+        .build();
+
+    let std_first = PreludeContext::new(&[&std_mod, &imp]);
+    let import_first = PreludeContext::new(&[&imp, &std_mod]);
+
+    assert_eq!(
+        alias_shapes(&std_first),
+        vec![("Shared".to_string(), scalar(DimensionVector::LENGTH), true)],
+        "exactly one `Shared`, the user import's"
+    );
+    assert_eq!(
+        std_first.resolution_enums(),
+        [tier_enum("ImportOnly")].as_slice(),
+        "exactly one `ETier`, the user import's"
+    );
+    assert_eq!(
+        alias_shapes(&std_first),
+        alias_shapes(&import_first),
+        "aliases do not depend on slice order across tiers"
+    );
+    assert_eq!(
+        std_first.resolution_enums(),
+        import_first.resolution_enums(),
+        "enums do not depend on slice order across tiers"
+    );
 }

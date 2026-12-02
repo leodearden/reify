@@ -32,6 +32,11 @@
 // Scenario driving this fixture (scenarios.ts): l_shaped_error_indicator
 //   — selects the errorIndicator channel via the set_fea_channel debug tool.
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
 structure LShapedErrorIndicator {
     // Geometry: 200 mm × 200 mm footprint, 40 mm thick — an L-bracket scale.
     param length : Length = 200mm
@@ -43,13 +48,13 @@ structure LShapedErrorIndicator {
     let material = Steel_AISI_1045()
 
     // Loads: 500 N point load applied at the box-grid "tip".
-    let tip_load = PointLoad(point: "tip", force: 500.0)
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 500.0N)
 
     // Supports: fully clamped (fixed) at the box-grid "root".
     // NOTE: "tip"/"root" are canonical box-grid keywords resolved independently
     // of the `body` geometry below (the solve never reads `body` — see the
     // header note), so they carry over unchanged from the cantilever fixture.
-    let mount = FixedSupport(target: "root")
+    let mount = FixedSupport(target: face(body, "root"))
 
     // FEA solve via the @optimized dispatcher (solver::elastic_static trampoline).
     // adaptive:true is REQUIRED for error_indicator to populate (see header).

@@ -1,3 +1,10 @@
+import std.fea.multi_case
+import std.materials.fea
+import std.modal.analysis
+import std.si_units
+import std.solver.elastic
+import std.trajectory
+
 // Printer print-envelope dogfood fixture  (task ρ — 3878)
 //
 // PRD reference: docs/prds/v0_3/trajectory-input-shaping.md §1, §10.2, §11 Phase 6.
@@ -57,7 +64,7 @@
 //   (FEAMaterialInput for modal_analysis is a separate FEA shim, retained here.)
 //
 // Verification:
-//   crates/reify-compiler/tests/printer_print_envelope_example_tests.rs —
+//   crates/reify-compiler/tests/harness_physical_modeling/printer_print_envelope_example_tests.rs —
 //     parse + compile-clean + PrinterPrintEnvelope template presence.
 //   crates/reify-eval/tests/printer_print_envelope_e2e.rs —
 //     register_compute_fns + engine.eval + ValueCellId reads + ComputeNode presence.
@@ -79,33 +86,34 @@ structure def PrinterPrintEnvelope {
     // The asymmetric 60 × 40 mm cross-section keeps vertical/lateral bending
     // families non-degenerate so modes are strictly distinct.
     //
-    // Argument binding is BY NAME (task-4522's by-name ctor binder resolves each
-    // `name:` label against ModalOptions' declared params; only UNLABELLED args
-    // fill the remaining slots in declaration order: n_modes,
-    // boundary_conditions, damping, sigma, tol, max_iters, reference_direction,
-    // element_order). All params are still spelled out because a MISSPELLED
-    // label is STILL bound leniently — appended as `__arg{i}`, leaving the
-    // intended param (here element_order) at its P1 default — under only an
-    // `E_CTOR_UNKNOWN_FIELD` Warning today (Error at δ).
+    // Ctor args bind BY NAME (task 4522), so a MISSPELLED label is the hazard
+    // here: the typo'd arg never claims `element_order`, which then falls back
+    // to its `ElementOrder.P1` default and reinstates the P1 bending lock the
+    // gantry modal setup runs at P2 to avoid. Every param is written out purely
+    // so a typo stays visible under review. What the compiler does with the
+    // typo'd arg, and how loudly it says so, are deliberately NOT restated
+    // here; both are pinned in
+    // `crates/reify-compiler/tests/harness_structure_declarations/struct_ctor_field_conformance_tests.rs::misspelled_ctor_label_is_diagnosed_but_still_leniently_appended`.
 
     let gantry_length = 500mm
     let gantry_width  = 60mm
     let gantry_height = 40mm
+    let gantry        = box(gantry_length, gantry_width, gantry_height)
 
     let material = Aluminium_6061_T6()
     let mi = FEAMaterialInput(material: material)
 
-    let mount_left  = PinnedSupport(target: "x_min")
-    let mount_right = PinnedSupport(target: "x_max")
+    let mount_left  = PinnedSupport(target: face(gantry, "x_min"))
+    let mount_right = PinnedSupport(target: face(gantry, "x_max"))
 
     let modal_opts = ModalOptions(
         n_modes: 7,
         boundary_conditions: [mount_left, mount_right],
         damping: RayleighDamping(alpha: 0.0Hz, beta: 0.0001s),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
 
@@ -168,8 +176,10 @@ structure def PrinterPrintEnvelope {
     // ConstraintInfeasible: input_shape returns Undef, track_tots comes back
     // empty, and peak_tots becomes exactly 0 — with exit 0 and ZERO diagnostics.
     // The cause is that this file's Waypoint.values are dimensionless JointValue
-    // (trajectory.ri:77, kinematic.ri:306) running 0 -> 50 -> 200 -> 0 at
-    // :115-118 below, which demands ~200 units/s; against a 0.3 m/s limit that is
+    // (`pub type JointValue = Real` in trajectory.ri; `SweepDim.range`'s note
+    // "JointValue = Real = dimensionless" in kinematic.ri) running
+    // 0 -> 50 -> 200 -> 0 in the `wp0`..`wp3` Waypoint lets above, which
+    // demands ~200 units/s; against a 0.3 m/s limit that is
     // infeasible. The limits and the waypoints have to be corrected TOGETHER.
     //
     // Task #5847 (dep-gated on #5412) owns that. The split state is pinned in
@@ -208,11 +218,11 @@ structure def PrinterPrintEnvelope {
     //   symbolic box + faces_by_normal selector that resolves to the sole
     //   end-effector monitoring index at the reify-stdlib trampoline layer.
     //   loc_box is a standalone addressing handle — never realized, geometry-free,
-    //   independent of the modal mesh; loc_dir/loc_tol let-bound so vec3/deg
+    //   independent of the modal mesh; loc_dir/loc_tol let-bound so dir/deg
     //   constants resolve as let-cells (not inlined literals).
 
     let loc_box = box(100mm, 100mm, 100mm)
-    let loc_dir = vec3(0.0, 0.0, 1.0)
+    let loc_dir = dir(0, 0, 1)
     let loc_tol = 1deg
     let loc     = faces_by_normal(loc_box, loc_dir, loc_tol)
 

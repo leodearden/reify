@@ -548,6 +548,7 @@ fn all_spans_valid() {
             MemberDecl::Chain(c) => c.span,
             MemberDecl::MetaBlock(m) => m.span,
             MemberDecl::ConstraintInst(ci) => ci.span,
+            MemberDecl::PurposeApplication(pa) => pa.span,
             MemberDecl::ForallConnect(d) => d.span,
             MemberDecl::ForallConstraint(d) => d.span,
             // Not produced by the tree-sitter parser yet (task 2372).

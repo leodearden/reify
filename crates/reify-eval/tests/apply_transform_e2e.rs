@@ -45,7 +45,7 @@ fn parse_centroid_x(val: &Value) -> f64 {
     }
 }
 
-/// `apply_transform(box(10mm,10mm,10mm), transform3(orient_axis_angle(vec3(0,0,1),90deg), vec3(5mm,0,0)))`
+/// `apply_transform(box(10mm,10mm,10mm), transform3(orient_axis_angle(dir(0,0,1),90deg), vec3(5mm,0,0)))`
 /// must emit exactly two kernel ops: Box then ApplyTransform, with the correct rotation/translation.
 ///
 /// RED: "apply_transform" not yet in GEOMETRY_FUNCTION_NAMES → call unrecognized → Undef →
@@ -55,7 +55,7 @@ fn apply_transform_happy_path_mock() {
     let source = r#"structure S {
     let g = apply_transform(
         box(10mm, 10mm, 10mm),
-        transform3(orient_axis_angle(vec3(0.0, 0.0, 1.0), 90deg), vec3(5mm, 0mm, 0mm))
+        transform3(orient_axis_angle(dir(0, 0, 1), 90deg), vec3(5mm, 0mm, 0mm))
     )
 }"#;
     let compiled = compile_source_with_stdlib(source);
@@ -73,7 +73,7 @@ fn apply_transform_happy_path_mock() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let errors: Vec<_> = result
@@ -171,7 +171,7 @@ fn apply_transform_malformed_arg_mock() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();
@@ -246,7 +246,7 @@ fn apply_transform_occt_acceptance() {
     let source = r#"structure S {
     let g = apply_transform(
         box(10mm, 10mm, 10mm),
-        transform3(orient_axis_angle(vec3(0.0, 0.0, 1.0), 90deg), vec3(5mm, 0mm, 0mm))
+        transform3(orient_axis_angle(dir(0, 0, 1), 90deg), vec3(5mm, 0mm, 0mm))
     )
 }"#;
     let compiled = compile_source_with_stdlib(source);
@@ -264,7 +264,7 @@ fn apply_transform_occt_acceptance() {
     let checker = reify_constraints::SimpleConstraintChecker;
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let build_errors: Vec<_> = result
@@ -295,15 +295,15 @@ fn apply_transform_occt_acceptance() {
 
     let box_handle = kernel
         .execute(&GeometryOp::Box {
-            width: Value::Scalar {
+            size_x: Value::Scalar {
                 si_value: 0.01,
                 dimension: reify_core::DimensionVector::LENGTH,
             },
-            height: Value::Scalar {
+            size_y: Value::Scalar {
                 si_value: 0.01,
                 dimension: reify_core::DimensionVector::LENGTH,
             },
-            depth: Value::Scalar {
+            size_z: Value::Scalar {
                 si_value: 0.01,
                 dimension: reify_core::DimensionVector::LENGTH,
             },
@@ -380,7 +380,7 @@ fn apply_transform_occt_strict_dispatch() {
     let source = r#"structure S {
     let g = apply_transform(
         box(10mm, 10mm, 10mm),
-        transform3(orient_axis_angle(vec3(0.0, 0.0, 1.0), 90deg), vec3(5mm, 0mm, 0mm))
+        transform3(orient_axis_angle(dir(0, 0, 1), 90deg), vec3(5mm, 0mm, 0mm))
     )
 }"#;
     let compiled = compile_source_with_stdlib(source);
@@ -395,7 +395,7 @@ fn apply_transform_occt_strict_dispatch() {
         compile_errors
     );
 
-    let mut engine = reify_eval::Engine::with_registered_kernels(Box::new(
+    let mut engine = reify_eval::Engine::with_registered_kernels(reify_eval::SolverPosture::SolverFree, Box::new(
         reify_constraints::SimpleConstraintChecker,
     ));
     let result = engine.build(&compiled, ExportFormat::Step);

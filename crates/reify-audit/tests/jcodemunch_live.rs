@@ -45,23 +45,28 @@
 //! 1. exit 0;
 //! 2. no `E_JC_INDEX_` refusal marker (the §4.3 gate admitted the run);
 //! 3. no CONSTRUCTION fail-soft — `reify-audit: jcodemunch unreachable at
-//!    '<url>': …`, `main`'s client-construction `Err` arm in
+//!    '<url>': …` or `reify-audit: jcodemunch handshake refused at '<url>': …`
+//!    (`breadcrumbs::CONSTRUCTION`), the bin's seam-binding breadcrumb in
 //!    `src/bin/reify-audit.rs`, emitted when `JcodemunchClient::initialize`
 //!    fails and the ENTIRE run degrades to `NoopJCodemunchOps`;
 //! 4. no PER-CALL fail-soft — `jcodemunch <tool>: …`, the `Err` arms of
 //!    `RealJCodemunchOps::{get_changed_symbols, find_references,
 //!    get_dead_code}`, emitted when ONE `tools/call` errors after a SUCCESSFUL
-//!    handshake and that single op returns `Vec::new()`;
+//!    handshake. That single op then returns an `Err`, which its detector
+//!    records as a Low unexamined finding: `P1TaskUnexamined` for the P1 pair,
+//!    `PDeadCodeUnexamined` for `get_dead_code`;
 //! 5. `count_symbols(index_dir, repo_id) > 0`.
 //!
 //! Links 3 and 4 are the load-bearing ones, and they are INDEPENDENT layers —
 //! 4 is NOT implied by 3, which is why omitting it left a hole. A per-call
 //! failure happens AFTER the handshake, so link 3 is silent, link 2 has
-//! already admitted the run, link 1 sees exit 0, and the findings array is a
-//! perfectly well-formed `[]`. Link 5 does not close it either: it reads the
-//! index DB directly and says nothing about whether the serve ANSWERED. Both
-//! degraded paths therefore look exactly like a genuine zero-finding success
-//! — which is precisely how §2.3 survived ten weeks.
+//! already admitted the run, and link 1 sees exit 0. The findings array does
+//! carry the failure, as that Low unexamined record, but no link of the chain
+//! reads finding patterns, so the breadcrumb remains the chain's per-call
+//! link. Link 5 does not close it either: it reads the index DB directly and
+//! says nothing about whether the serve ANSWERED. Without links 3 and 4, both
+//! degraded paths pass the chain exactly as a genuine success does — which is
+//! precisely how §2.3 survived ten weeks.
 //!
 //! One caveat, carried from the constants rather than papered over: within P1,
 //! `find_references` is only reachable per symbol returned by
@@ -80,20 +85,20 @@
 //! The per-call layer is pinned at TWO levels, neither of which needs a serve:
 //!
 //! * BEHAVIOURALLY, against the REAL binary on the ordinary merge gate —
-//!   `tests/cli.rs`'s
-//!   `freshness_gate::per_call_fail_soft_is_a_vacuous_pass_the_capstone_must_catch`
-//!   and `::per_call_fail_soft_on_the_p1_pair`, which stand a mock MCP
-//!   endpoint that completes `initialize` and then errors the `tools/call`,
-//!   and assert the breadcrumb is PRESENT. That is what stops the literals
-//!   below from rotting if the `eprintln!` is reworded.
+//!   `tests/cli.rs`'s `freshness_gate::per_call_fail_soft_on_pdead`,
+//!   `::per_call_fail_soft_on_the_p1_pair` and
+//!   `::per_call_fail_soft_on_p1s_second_call`, which stand a mock MCP
+//!   endpoint that completes `initialize` and then errors the `tools/call`
+//!   (the last answers `get_changed_symbols` and errors only
+//!   `find_references`, dispatching on the call's arguments), and assert the
+//!   breadcrumb is PRESENT. That is what stops the literals below from
+//!   rotting if the `eprintln!` is reworded.
 //! * AT THE SEAM, against synthetic stderr — `live_leg_seam` below, which
 //!   asserts `assert_live_leg` FIRES on each literal, and includes a POSITIVE
 //!   CONTROL proving the check is not unconditional.
 //!
 //! Neither level subsumes the other: the first proves the string is real, the
-//! second proves the capstone reacts to it. The one gap, recorded rather than
-//! papered over: `find_references` is unreachable under the mock (its caller
-//! errored), so its literal has only the seam-level lock.
+//! second proves the capstone reacts to it.
 //!
 //! ## What the capstone does NOT assert
 //!
@@ -138,7 +143,7 @@
 //! jcodemunch infra tests confirm the boundary: `test_jcodemunch_index_reify.sh`
 //! and `test_with_jcodemunch_serve.sh` are both `pool` and both deliberately
 //! hermetic. Two further reasons: the capstone must invoke the `reify-audit`
-//! BINARY, which `env!("CARGO_BIN_EXE_reify-audit")` hands a cargo test for
+//! BINARY, which `CARGO_BIN_EXE_reify-audit` hands a cargo test for
 //! free and a shell test would have to build itself; and
 //! `jcodemunch_session_live.rs` (#6106) already established the
 //! `#[ignore]` + hard-fail live-test pattern in this same crate.
@@ -232,8 +237,8 @@ mod task_json;
 ///
 /// An exit code of `None` means the binary was killed by a signal.
 fn run_reify_audit(args: &[&str]) -> (Option<i32>, Vec<serde_json::Value>, String) {
-    let bin = env!("CARGO_BIN_EXE_reify-audit");
-    let out = std::process::Command::new(bin)
+    let bin = reify_test_support::test_package::bin_exe("reify-audit");
+    let out = std::process::Command::new(&bin)
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("failed to invoke reify-audit: {e}"));
@@ -334,15 +339,13 @@ fn write_synthetic_done_task(
 /// β, the SINGLE `watch --once` index primitive
 /// (`scripts/jcodemunch-index-reify.sh`, task 6107).
 ///
-/// Resolved from `CARGO_MANIFEST_DIR` (`crates/reify-audit` → two parents →
-/// repo root) so the capstone finds β from whatever checkout it was compiled
-/// in. `the_index_script_this_capstone_names_actually_exists` asserts this
-/// path resolves — the antidote to `L-SMOKE` naming a script that never
-/// existed (PRD §2.4).
-const JC_INDEX_SCRIPT: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../scripts/jcodemunch-index-reify.sh"
-);
+/// Resolved under the running checkout's workspace root.
+/// `the_index_script_this_capstone_names_actually_exists` asserts this path
+/// resolves — the antidote to `L-SMOKE` naming a script that never existed
+/// (PRD §2.4).
+fn jc_index_script() -> std::path::PathBuf {
+    reify_test_support::workspace_root::workspace_root().join("scripts/jcodemunch-index-reify.sh")
+}
 
 /// Folder-file cap handed to β for the throwaway corpus.
 ///
@@ -383,7 +386,7 @@ fn index_pass_command(
     index_dir: &std::path::Path,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new("bash");
-    cmd.arg(JC_INDEX_SCRIPT)
+    cmd.arg(jc_index_script())
         .arg("--project-root")
         .arg(corpus)
         .env("CODE_INDEX_PATH", index_dir)
@@ -405,7 +408,7 @@ fn index_pass_command(
 fn run_index_pass(corpus: &std::path::Path, index_dir: &std::path::Path) -> String {
     let out = index_pass_command(corpus, index_dir)
         .output()
-        .unwrap_or_else(|e| panic!("failed to invoke {JC_INDEX_SCRIPT}: {e}"));
+        .unwrap_or_else(|e| panic!("failed to invoke {}: {e}", jc_index_script().display()));
 
     let combined = format!(
         "--- stdout ---\n{}--- stderr ---\n{}",
@@ -756,7 +759,7 @@ fn serve_identity_probe(url: &str) -> Result<(), String> {
         .into_string()
         .map_err(|e| format!("could not read {url}'s `initialize` reply: {e}"))?;
 
-    let parsed = parse_mcp_body(&ctype, &body)
+    let parsed = reify_audit::mcp_wire::decode_body(&ctype, &body)
         .map_err(|e| format!("{url} did not answer `initialize` with MCP JSON: {e}"))?;
 
     let name = parsed["result"]["serverInfo"]["name"].as_str();
@@ -791,28 +794,6 @@ fn status_conjunct_failure(url: &str, code: u16) -> String {
          flag doc in src/bin/reify-audit.rs and in \
          scripts/with-jcodemunch-serve.sh)"
     )
-}
-
-/// Decode an MCP reply body, which may arrive as bare JSON or as SSE.
-///
-/// The streamable-HTTP transport answers `Accept: text/event-stream` with an
-/// `event:`/`data:` frame rather than a bare object, so a plain
-/// `serde_json::from_str` on the body would reject a perfectly good serve.
-/// Mirrors `jcodemunch_session_live.rs`'s `parse_mcp_body`, but returns
-/// `Result` instead of panicking: here a malformed body is a legitimate
-/// *verdict* about the endpoint (it is not a jcodemunch serve), not a harness
-/// fault.
-fn parse_mcp_body(content_type: &str, body: &str) -> Result<serde_json::Value, String> {
-    if content_type.contains("text/event-stream") {
-        for line in body.lines() {
-            if let Some(rest) = line.strip_prefix("data:") {
-                return serde_json::from_str(rest.trim())
-                    .map_err(|e| format!("parse SSE data line: {e}; body={body}"));
-            }
-        }
-        return Err(format!("no SSE data line in response body: {body}"));
-    }
-    serde_json::from_str(body).map_err(|e| format!("parse JSON body: {e}; body={body}"))
 }
 
 /// [`serve_identity_probe`], but a failure is FATAL.
@@ -880,8 +861,8 @@ fn require_reachable_serve(url: &str) {
 /// # What is asserted, per leg
 ///
 /// The five-part chain, applied by `assert_live_leg`: exit 0; no
-/// `E_JC_INDEX_` refusal marker; no `jcodemunch unreachable at` CONSTRUCTION
-/// breadcrumb; no `jcodemunch <tool>:` PER-CALL breadcrumb; a well-formed
+/// `E_JC_INDEX_` refusal marker; no CONSTRUCTION breadcrumb
+/// (`breadcrumbs::CONSTRUCTION`); no `jcodemunch <tool>:` PER-CALL breadcrumb; a well-formed
 /// findings array.
 ///
 /// Why each link is there, why 3 and 4 are INDEPENDENT layers rather than one
@@ -1048,7 +1029,7 @@ const RUN_COMMAND: &str = "  CODE_INDEX_PATH=$(mktemp -d) bash scripts/with-jcod
 /// 1. the exit code, because a non-zero exit subsumes everything below;
 /// 2. the `E_JC_INDEX_` marker, so a §4.3 REFUSAL is never misread as a seam
 ///    failure;
-/// 3. the CONSTRUCTION fail-soft (`jcodemunch unreachable at`);
+/// 3. the CONSTRUCTION fail-soft (`breadcrumbs::CONSTRUCTION`);
 /// 4. the PER-CALL fail-soft (`jcodemunch <tool>:`);
 /// 5. only then, the payload's shape.
 ///
@@ -1084,15 +1065,17 @@ fn assert_live_leg(
          admitting it, so no detector ever executed. β had just reported \
          INDEX-OK for this corpus, so the gate and β disagree.\nstderr:\n{stderr}"
     );
-    assert!(
-        !stderr.contains("jcodemunch unreachable at"),
-        "{leg} leg: the binary FAILED to open a jcodemunch session and \
-         fail-softed to NoopJCodemunchOps. It still exited 0 and still emitted \
-         a well-formed empty findings array — which is exactly how PRD §2.3's \
-         broken handshake survived ten weeks. The preflight said the endpoint \
-         is a real jcodemunch-mcp serve, so the client is the broken half.\
-         \nstderr:\n{stderr}"
-    );
+    for label in breadcrumbs::CONSTRUCTION {
+        assert!(
+            !stderr.contains(label),
+            "{leg} leg: the binary FAILED to open a jcodemunch session \
+             (`{label}`) and fail-softed to NoopJCodemunchOps. It still exited \
+             0 and still emitted a well-formed findings array — which is \
+             exactly how PRD §2.3's broken handshake survived ten weeks. The \
+             preflight said the endpoint is a real jcodemunch-mcp serve, so \
+             the client is the broken half.\nstderr:\n{stderr}"
+        );
+    }
     for breadcrumb in call_breadcrumbs {
         assert!(
             !stderr.contains(breadcrumb),
@@ -1101,7 +1084,7 @@ fn assert_live_leg(
              EMPTY-BY-FAILURE, not empty-by-fact.\n\n\
              This is the SECOND, independent fail-soft layer, and every other \
              assertion here is silent on it: the session DID open (so no \
-             `jcodemunch unreachable at`), the §4.3 gate DID admit the run (so \
+             CONSTRUCTION label), the §4.3 gate DID admit the run (so \
              no `E_JC_INDEX_` marker), the binary DID exit 0, and the array IS \
              well-formed. `count_symbols(...) > 0` does not close it either — \
              that reads the index DB directly and says nothing about whether \
@@ -1235,14 +1218,33 @@ mod live_leg_seam {
     ///
     /// Pinned by the same mechanism as the per-call layer so neither can rot
     /// into a check that can never fire. The fixture quotes the real
-    /// message from `main`'s client-construction `Err` arm verbatim.
+    /// breadcrumb the bin's seam binding prints for a refused connection.
     #[test]
     #[should_panic(expected = "FAILED to open a jcodemunch session")]
     fn live_leg_rejects_the_construction_fail_soft() {
         let stderr = vacuous_pass_stderr(
             "reify-audit: jcodemunch unreachable at 'http://127.0.0.1:8917/mcp': \
-             transport error: connection refused — P1 degraded to zero findings; \
-             P2/P5 still run (pass --no-jcodemunch to silence)",
+             jcodemunch HTTP error: POST http://127.0.0.1:8917/mcp: \
+             http://127.0.0.1:8917/mcp: Connection Failed: Connect error: \
+             Connection refused (os error 111) — PDEAD ran without jcodemunch; \
+             every other selected detector still runs (pass --no-jcodemunch to \
+             skip them deliberately)",
+        );
+        assert_live_leg("PDEAD", Some(0), &[], &stderr, breadcrumbs::PDEAD_CALL);
+    }
+
+    /// The CONSTRUCTION layer's second label: an endpoint that answered but
+    /// refused the handshake. Without it in link 3, a live leg whose
+    /// handshake was refused would pass.
+    #[test]
+    #[should_panic(expected = "FAILED to open a jcodemunch session")]
+    fn live_leg_rejects_the_handshake_refused_construction_fail_soft() {
+        let stderr = vacuous_pass_stderr(
+            "reify-audit: jcodemunch handshake refused at 'http://127.0.0.1:8917/mcp': \
+             jcodemunch HTTP status error: POST http://127.0.0.1:8917/mcp: \
+             http://127.0.0.1:8917/mcp: status code 404 — PDEAD ran without \
+             jcodemunch; every other selected detector still runs (pass \
+             --no-jcodemunch to skip them deliberately)",
         );
         assert_live_leg("PDEAD", Some(0), &[], &stderr, breadcrumbs::PDEAD_CALL);
     }
@@ -1475,12 +1477,13 @@ mod index_invocation {
     /// capstone.
     #[test]
     fn the_index_script_this_capstone_names_actually_exists() {
-        let script = std::path::Path::new(JC_INDEX_SCRIPT);
+        let script = jc_index_script();
         assert!(
             script.is_file(),
-            "{JC_INDEX_SCRIPT} does not exist. This capstone consumes β's index \
+            "{} does not exist. This capstone consumes β's index \
              primitive and its INDEX-OK / E_JC_INDEX_* verdict; if β moved, \
-             repoint JC_INDEX_SCRIPT — do not re-derive the verdict here."
+             repoint jc_index_script() — do not re-derive the verdict here.",
+            script.display()
         );
     }
 

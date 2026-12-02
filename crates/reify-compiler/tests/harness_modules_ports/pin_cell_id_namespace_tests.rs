@@ -32,6 +32,7 @@
 //! not just this file.
 
 use reify_compiler::{CompiledConstraint, CompiledModule, TopologyTemplate};
+use reify_test_support::design_files::{PRINTER_RI, read_design_file};
 
 // The CONSTRAINT namespace (`build_constraints`'s `parameter_ids`) for the
 // two pins the task names — `Printer.<sub_name>.<member>` instance paths
@@ -99,9 +100,9 @@ fn values_namespace_spelling_hint(printer: &TopologyTemplate, scoped_id: &str) -
     }
 }
 
-/// Path to the GUI-side gate that first caught esc-5098-6 (see module doc).
-const RAIL_LENGTHENING_GATE_MJS: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../../gui/test/visual/railLengtheningGate.mjs");
+/// Repo-relative path to the GUI-side gate that first caught esc-5098-6 (see
+/// module doc).
+const RAIL_LENGTHENING_GATE_MJS: &str = "gui/test/visual/railLengtheningGate.mjs";
 
 /// The string literal assigned to `export const {name} = "...";` in `source`
 /// — a minimal parse of exactly the shape `railLengtheningGate.mjs` uses for
@@ -119,7 +120,9 @@ fn extract_js_string_const(source: &str, name: &str) -> Option<String> {
 /// link that keeps the two from silently diverging (see module doc).
 #[test]
 fn scoped_ids_match_the_gui_gates_pin_constants() {
-    let source = std::fs::read_to_string(RAIL_LENGTHENING_GATE_MJS)
+    let source = std::fs::read_to_string(
+        reify_test_support::workspace_root::workspace_root().join(RAIL_LENGTHENING_GATE_MJS),
+    )
         .unwrap_or_else(|e| panic!("cannot read {RAIL_LENGTHENING_GATE_MJS}: {e}"));
 
     for (rust_name, rust_value, js_name) in [
@@ -143,15 +146,6 @@ fn scoped_ids_match_the_gui_gates_pin_constants() {
 
 // ── Derivation machinery (S2) ────────────────────────────────────────────────
 
-/// The real `prj/printer_v01/printer.ri`, resolved from this crate's manifest
-/// dir. Hand-copied from `harness_constructor_typing/orientation_constructor_typing_tests.rs`'s
-/// `PRINTER_RI` constant rather than shared — neither file has a common home
-/// for it yet (`reify-test-support`, which both dev-depend on, would be the
-/// natural one; see task #7450's follow-up). Being two copies, these CAN
-/// disagree about which file they gate until hoisted; keep both in sync by
-/// hand in the meantime.
-const PRINTER_RI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../prj/printer_v01/printer.ri");
-
 /// Compiles `PRINTER_RI` with the stdlib prelude once per test binary
 /// (`OnceLock`). COMPILE ONLY — see module doc, #7383. Asserts nothing about
 /// `.diagnostics` (that belongs to the orientation gate); every positive
@@ -160,9 +154,7 @@ const PRINTER_RI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../prj/printer
 fn compiled_printer() -> &'static CompiledModule {
     static MODULE: std::sync::OnceLock<CompiledModule> = std::sync::OnceLock::new();
     MODULE.get_or_init(|| {
-        let source = std::fs::read_to_string(PRINTER_RI)
-            .unwrap_or_else(|e| panic!("cannot read {PRINTER_RI}: {e}"));
-        reify_test_support::compile_source_with_stdlib(&source)
+        reify_test_support::compile_source_with_stdlib(&read_design_file(PRINTER_RI))
     })
 }
 

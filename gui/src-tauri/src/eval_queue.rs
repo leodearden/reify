@@ -28,7 +28,6 @@ use std::task::{Context, Poll};
 use serde::{Deserialize, Serialize};
 
 use crate::diff::{StateDelta, advance_baseline};
-use crate::large_stack::panic_payload_message;
 use crate::types::GuiState;
 
 /// Where the frontend stamped an edit: `seq` increases with every edit of one
@@ -155,6 +154,18 @@ impl EditLedger {
         }
         !late
     }
+}
+
+/// How far the queue has got, read without running anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalProgress {
+    /// The newest generation the queue has issued: per GUI process, starting at
+    /// 0 and never reset. Settling does not lower it.
+    pub generation: u64,
+    /// Accepted edits and evaluations not yet finished, queued or running.
+    /// Engine calls are not counted, and neither is engine work that bypasses
+    /// the queue, such as the debug server's `run_on_engine` (#7854).
+    pub outstanding: usize,
 }
 
 /// Whether the queue has edits or evaluations in hand.
@@ -370,8 +381,12 @@ fn deliver<T>(sender: ReplySender<T>, reply: Result<T, String>) {
 
 /// Run `job`, turning its panic into the `Err` message its reply carries.
 fn run_catching_panic<R>(job: impl FnOnce() -> R) -> Result<R, String> {
-    std::panic::catch_unwind(AssertUnwindSafe(job))
-        .map_err(|payload| format!("panic in evaluation: {}", panic_payload_message(&*payload)))
+    std::panic::catch_unwind(AssertUnwindSafe(job)).map_err(|payload| {
+        format!(
+            "panic in evaluation: {}",
+            reify_core::panic_payload_to_string(&*payload)
+        )
+    })
 }
 
 /// A request's job and its ticket's sender, with the reply type erased so one
@@ -617,6 +632,17 @@ impl EvalQueue {
         request.ticket
     }
 
+    /// The generation issued so far and the work in hand. Takes only the
+    /// queue's own short-lived lock, never the engine's, so it answers while an
+    /// evaluation runs.
+    pub fn progress(&self) -> EvalProgress {
+        let state = self.lock_state();
+        EvalProgress {
+            generation: state.last_generation,
+            outstanding: state.outstanding,
+        }
+    }
+
     fn accept(self: &Arc<Self>, work: Work) {
         let mut state = self.lock_state();
         let work = match work {
@@ -708,7 +734,7 @@ impl EvalQueue {
         if let Err(payload) = ran {
             tracing::warn!(
                 "publishing an evaluation panicked: {}",
-                panic_payload_message(&*payload)
+                reify_core::panic_payload_to_string(&*payload)
             );
         }
         if generation.is_some() {
@@ -737,7 +763,10 @@ impl EvalQueue {
     fn notify(&self, what: &str, call: impl FnOnce(&dyn EvalObserver)) {
         let notified = std::panic::catch_unwind(AssertUnwindSafe(|| call(&*self.observer)));
         if let Err(payload) = notified {
-            tracing::warn!("{what} panicked: {}", panic_payload_message(&*payload));
+            tracing::warn!(
+                "{what} panicked: {}",
+                reify_core::panic_payload_to_string(&*payload)
+            );
         }
     }
 

@@ -13,9 +13,12 @@
 //! 3. Every fence tagged EXACTLY ```` ```reify-invalid ```` genuinely FAILS to
 //!    compile. The inverse of 1, over the one exempt tag that makes a
 //!    falsifiable claim.
-//! 4. Every `chunks/*.md` file on disk is reachable through the
-//!    `reify_language_reference` MCP tool — i.e. both `include_str!`-ed AND
-//!    listed in `TOPICS`.
+//! 4. Every `chunks/<stem>.md` file on disk is reachable through the
+//!    `reify_language_reference` MCP tool — i.e. `available_topics()`
+//!    enumerates `<stem>` and `get_chunk("<stem>")` serves exactly the file's
+//!    content. The gate reads that through
+//!    `reify_mcp::tools::language_chunks`'s public registry, never by parsing
+//!    `language_chunks.rs`.
 //!
 //! # Tag vocabulary
 //!
@@ -49,30 +52,25 @@
 //! because retagging a fence away from `reify` is a one-line diff a reviewer
 //! sees and can challenge.
 //!
-//! # Cross-harness contract (read before retagging anything)
+//! # One fence parser (read before retagging anything)
 //!
-//! Two sibling modules in this same compile unit already scrape these chunks,
-//! and they disagreed about what ```` ```reify ```` means:
+//! Every harness module that reads chunk fences reads them through
+//! `chunk_markdown::parse_fences`, so no two can disagree about where a fence
+//! starts or ends, or about what its tag is:
 //!
-//! - `geometry_chunk_smoke::reify_tagged_fences` matches
-//!   ```` line.trim_end() == format!("```{tag}") ```` — BYTE-EXACT on
-//!   the whole info string, so `reify-fragment`/`reify-schematic` can never
-//!   false-match it — and `reify_tagged_fences_in_geometry_chunk_compile`
-//!   compiles each hit VERBATIM behind its own anti-vacuity floor of
-//!   `>= 4`, the EXACT live count of geometry.md's four bare
-//!   ```` ```reify ```` fences. Retagging one therefore fails that suite
-//!   LOUDLY, not silently.
-//!   `geometry_chunk_retains_bare_reify_fences_for_the_sibling_smoke_suite`
-//!   below pins the coupling anyway, so the retag is named as the cause in its
-//!   own diff instead of being diagnosed from a count in another module.
-//! - `enums_chunk_option_smoke.rs:106` selects fences TAG-AGNOSTICALLY via
-//!   `strip_prefix("```")` and WRAPS each body in `structure def OptionDemo
-//!   {{ … }}` (:132). Its comment at :96 explicitly defers tag discipline to
-//!   this module by name.
+//! - `geometry_chunk_smoke` and `units_chunk_smoke` select fences by EXACT info
+//!   string through `chunk_markdown::tagged_fence_bodies`, so
+//!   `reify-fragment` / `reify-schematic` can never false-match `reify`.
+//! - `enums_chunk_option_smoke` reads its `## Option Type` section through
+//!   `chunk_markdown::section_body`, takes every fence there TAG-AGNOSTICALLY,
+//!   and WRAPS each body in `structure def OptionDemo { … }`. Tag discipline is
+//!   this gate's, not that module's.
 //!
-//! This gate settles the disagreement in favour of the standalone reading, so
-//! `enums.md`'s `## Option Type` fence — which passes today only because of
-//! that injected wrapper — is `reify-fragment`, not `reify`.
+//! This gate reads ```` ```reify ```` in the standalone sense, so `enums.md`'s
+//! `## Option Type` fence — which compiles only inside that injected wrapper —
+//! is `reify-fragment`, not `reify`. Check 1 is the one place a bare
+//! ```` ```reify ```` fence is compiled, and `REIFY_FENCE_FLOORS` is the one
+//! floor on how many each chunk carries.
 //!
 //! # What this gate structurally CANNOT reach (do not read green as "verified")
 //!
@@ -91,17 +89,18 @@
 //! prose scanning would be asserting a coverage claim it cannot keep.
 //!
 //! `functions.md`'s `## Overloading` listing used to overstate v1 the same way,
-//! with a 3-arg `rotate(geometry, axis, angle)` overload — the very phantom
-//! `a_reify_fence_whose_body_calls_the_phantom_three_arg_rotate_is_reported`
-//! plants below. It is `reify-schematic` (a signature listing, not compilable
+//! with a 3-arg `rotate(geometry, axis, angle)` overload — a phantom then, as
+//! `rotate` accepted only 2 or 5 arguments until direction-typing ι-a (task
+//! 9646). It is `reify-schematic` (a signature listing, not compilable
 //! source), so this gate exempts it by design and could not have caught it.
 //! What closed it instead was renaming the example to `align`, a name no
 //! builtin arity-gates, so copying the CALL form alone now fails as an
 //! undefined function rather than as a misleading arity error on a real
-//! builtin. The arity of every signature the chunk declares is now pinned
-//! directly by `functions_chunk_overloading_smoke.rs` — a scan over chunk
-//! text, not a fence gate, which is why that guard lives beside this one
-//! rather than inside it.
+//! builtin. The arity of every call form the chunk writes is now pinned by
+//! `call_arity_gate.rs`, which checks every call form in every chunk's prose
+//! and copyable fences — ```` ```reify-schematic ```` listings included — a
+//! scan over chunk text, not a fence gate, which is why that guard lives
+//! beside this one rather than inside it.
 //!
 //! The third gap is `reify-fragment`, and it is WIDER than the tag's wording
 //! admits. "Member-level or otherwise context-dependent" asserts that SOME
@@ -121,7 +120,7 @@
 //! NAME is frequently not an error: a body types such a call from its first
 //! argument's `result_type`, the same tolerance `geometry_chunk_smoke.rs`'s
 //! scope statement warns about and the reason this module's phantom demo pins
-//! an ARITY failure on the KNOWN name `rotate` rather than an invented
+//! an ARITY failure on the KNOWN name `translate` rather than an invented
 //! identifier. So for a `reify` fence, green means "the compiler accepted
 //! this", NOT "every name in it resolves"; a reader can still pay a probe cycle
 //! at eval time. The limitation is pinned executably by
@@ -147,220 +146,14 @@
 //! pinning test is a synthetic fixture rather than a reference to a chunk that
 //! can be fixed out from under it.
 
-use std::path::{Path, PathBuf};
+use reify_mcp::tools::language_chunks::{available_topics, get_chunk};
 
-use reify_test_support::{compile_source_with_stdlib_allow_parse_errors, errors_only};
-
-use crate::geometry_chunk_smoke::reify_tagged_fences;
-
-// ---------------------------------------------------------------------------
-// Fence parser
-// ---------------------------------------------------------------------------
-
-/// One fenced code block, as this gate sees it.
-#[derive(Debug, Clone)]
-pub(crate) struct Fence {
-    /// 1-based position in document order across the whole file. This, not the
-    /// line number, is what a violation message leads with: a reader counting
-    /// fences down a rendered chunk can find "fence #4" without a line-numbered
-    /// view of the source.
-    ordinal: usize,
-    /// 1-based line number of the OPENING delimiter.
-    pub(crate) open_line: usize,
-    /// 1-based line number of the CLOSING delimiter.
-    pub(crate) close_line: usize,
-    /// The info string with surrounding whitespace trimmed; `None` for a bare
-    /// opening delimiter.
-    tag: Option<String>,
-    /// Fence content, excluding BOTH delimiter lines.
-    body: String,
-}
-
-/// Parse every fenced code block in `content`, in document order.
-///
-/// A hand-rolled line-level state machine rather than a markdown crate: the
-/// gate needs the OPENING line number and the raw info string of each block,
-/// and it must apply a stricter delimiter rule than CommonMark (below). Pulling
-/// in a markdown dependency for a test-only scan of 17 files would buy neither.
-///
-/// A delimiter is a run of THREE OR MORE of a single FENCE CHARACTER —
-/// backtick or tilde, CommonMark allows both — starting at column 0. The run is
-/// COUNTED, not assumed to be exactly three, and the raw line is deliberately
-/// NOT `trim_start`-ed, so anything indented is body content. That is stricter
-/// than `enums_chunk_option_smoke.rs:106`'s `trim_start().strip_prefix("```")`
-/// on the indentation axis and faithful to CommonMark on the run-length and
-/// fence-character axes — and all three matter for one reason: a misread
-/// delimiter inverts the open/close state for the entire rest of the file,
-/// silently mislabelling every subsequent fence.
-///
-/// # Why the fence CHARACTER is tracked, not just backticks
-///
-/// No chunk uses `~~~` today, so this is latent rather than live — but the ban
-/// this module enforces is advertised over EVERY fence, and a backtick-only
-/// scan is blind to a tilde one on both axes. An untagged `~~~` would escape
-/// `no_chunk_fence_is_untagged` silently, which is the ban quietly not
-/// applying. Worse, a `~~~text` block whose body contains a column-0
-/// ```` ```reify ```` line — the natural way to write a chunk that DOCUMENTS
-/// this gate's vocabulary — would be read as a genuine open `reify` fence,
-/// desyncing the scan for the rest of the file in exactly the way the run-length
-/// counting below exists to prevent. A closer must therefore match BOTH the
-/// opener's character and at least its length; a run of the other character is
-/// ordinary body content, whatever its length.
-///
-/// # Why the run length is counted rather than assumed
-///
-/// CommonMark requires a CLOSING delimiter to be a run of the OPENER'S OWN
-/// character, at least as long as the opening one. That rule is what lets a
-/// markdown file NEST a fence — and the obvious future chunk to do so is one
-/// documenting this gate's own tag vocabulary, which needs a four-backtick
-/// block wrapping a three-backtick ```` ```reify ```` sample. Under a plain
-/// `strip_prefix("```")` scan that opener parses with a BACKTICK captured into
-/// its info string (tag `` `text `` rather than `text`) and the first INNER
-/// three-backtick line closes the block, after which every fence in the file
-/// is off by one and `no_chunk_fence_is_untagged` reports a bare fence at a
-/// line the author never wrote one on. Counting the run makes the shorter
-/// inner lines ordinary body content, which is what they are.
-///
-/// # A delimiter carrying an info string while a fence is OPEN is an `Err`
-///
-/// CommonMark says a closing fence carries no info string, so a tagged
-/// delimiter appearing inside an already-open fence of the same run length is,
-/// strictly, body content. In a hand-maintained doc corpus it is almost always
-/// a MISSING closer instead. Both readings silently mislabel the rest of the
-/// file, and this gate exists to catch exactly that class of drift, so the
-/// parser refuses to guess: it returns `Err` naming both lines and lets a
-/// human decide which one they meant.
-///
-/// Open/close state is what makes the bare-fence ban possible at all. In
-/// markdown a CLOSING delimiter is bare by syntax, so a stateless scan for a
-/// column-0 bare ``` would flag every well-formed fence in the corpus.
-///
-/// Returns `Err` if a fence is still open at EOF, naming its opening line.
-/// Silently dropping it would be the worst outcome for an omission-drift gate:
-/// the offending block would vanish from the scan and the corpus test would go
-/// green *because* the file is malformed.
-pub(crate) fn parse_fences(content: &str) -> Result<Vec<Fence>, String> {
-    /// The leading run of a single CommonMark fence character at column 0:
-    /// `(character, length)`, or `None` for a line that starts with neither.
-    ///
-    /// Both characters are ASCII, so the returned length is a valid byte AND
-    /// char boundary and the caller can slice the info string off with it.
-    fn delimiter_run(line: &str) -> Option<(u8, usize)> {
-        let first = line.as_bytes().first().copied()?;
-        if first != b'`' && first != b'~' {
-            return None;
-        }
-        let run = line.bytes().take_while(|byte| *byte == first).count();
-        Some((first, run))
-    }
-
-    /// The fence currently open, if any.
-    ///
-    /// A named struct rather than a tuple: five positional fields read as
-    /// noise at every destructuring site, and the two `usize`s (a LINE and a
-    /// RUN LENGTH) are trivially swappable by accident.
-    struct Open<'a> {
-        line: usize,
-        /// The opener's fence character. A closer must match it — this is what
-        /// keeps a ```` ``` ```` line inside a `~~~` block from closing it.
-        fence_char: u8,
-        /// The opener's run length. A closer must be at least this long — this
-        /// is what lets a longer outer fence nest a shorter inner one.
-        run: usize,
-        tag: Option<String>,
-        body: Vec<&'a str>,
-    }
-
-    fn name_of(fence_char: u8) -> &'static str {
-        if fence_char == b'~' { "tilde" } else { "backtick" }
-    }
-
-    let mut fences: Vec<Fence> = Vec::new();
-    let mut open: Option<Open<'_>> = None;
-
-    for (index, line) in content.lines().enumerate() {
-        let line_no = index + 1;
-        let delimiter = delimiter_run(line);
-
-        // Does this line close the fence currently open? Only a run of the
-        // OPENER'S OWN character, at least as long as the opener's. A shorter
-        // run — or a run of the other character, at any length — is body
-        // content, which is what makes a nested fence parse correctly and what
-        // keeps a ```` ```reify ```` line inside a `~~~` block from being read
-        // as a genuine open `reify` fence.
-        let closes = match (&open, delimiter) {
-            (Some(state), Some((char_here, run))) => {
-                char_here == state.fence_char && run >= state.run
-            }
-            _ => false,
-        };
-
-        if closes {
-            let (_, run) = delimiter.expect("closes implies a delimiter");
-            let rest = &line[run..];
-            let state = open.as_ref().expect("closes implies open");
-            if !rest.trim().is_empty() {
-                return Err(format!(
-                    "code fence delimiter at line {line_no} carries an info string \
-                     ({info}) while the fence opened at line {open_line} (run of \
-                     {open_run} {kind}s) is still OPEN. A closing delimiter must be \
-                     bare, so this is either a MISSING closer above or a nested fence \
-                     that needs a longer outer run; either way, guessing would \
-                     mislabel every fence after it",
-                    info = rest.trim(),
-                    open_line = state.line,
-                    open_run = state.run,
-                    kind = name_of(state.fence_char)
-                ));
-            }
-            let state = open.take().expect("closes implies open");
-            fences.push(Fence {
-                ordinal: fences.len() + 1,
-                open_line: state.line,
-                close_line: line_no,
-                tag: state.tag,
-                body: state.body.join("\n"),
-            });
-            continue;
-        }
-
-        match open.as_mut() {
-            // Anything that did not close the open fence is its body — including
-            // a run SHORTER than the opener's, and a run of the OTHER fence
-            // character at any length.
-            Some(state) => state.body.push(line),
-            // Outside any fence, a run of >= 3 opens one; an empty info string
-            // is the untagged case the bare-fence ban reports.
-            None => {
-                if let Some((fence_char, run)) = delimiter.filter(|(_, run)| *run >= 3) {
-                    let info = line[run..].trim();
-                    open = Some(Open {
-                        line: line_no,
-                        fence_char,
-                        run,
-                        tag: (!info.is_empty()).then(|| info.to_string()),
-                        body: Vec::new(),
-                    });
-                }
-            }
-        }
-    }
-
-    if let Some(state) = open {
-        return Err(format!(
-            "unterminated code fence: the delimiter opened at line {open_line} \
-             (run of {open_run} {kind}s, info string {}) is never closed, so \
-             every fence after it would be mislabelled — the scan cannot be \
-             trusted",
-            state.tag.as_deref().unwrap_or("<none>"),
-            open_line = state.line,
-            open_run = state.run,
-            kind = name_of(state.fence_char)
-        ));
-    }
-
-    Ok(fences)
-}
+use crate::chunk_io::{
+    CHUNK_FILE_COUNT, CHUNKS_DIR, all_chunks, chunk_label, discover_chunk_stems, read_chunk_file,
+    report,
+};
+use crate::chunk_markdown::{Fence, parse_fences};
+use crate::module_compile::{ModuleCompile, compile_module};
 
 // ---------------------------------------------------------------------------
 // Check 2 — the bare-fence ban
@@ -399,85 +192,6 @@ fn untagged_fence_violations(path: &str, fences: &[Fence]) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Compiling a fence body — ONE owner, for checks 1 and 3
-// ---------------------------------------------------------------------------
-
-/// What the compiler made of a fence body, split by the LAYER that rejected it.
-///
-/// `errors_only` alone cannot make this distinction: parse errors are folded
-/// into the same `.diagnostics` list as compile-layer ones, so "did not parse"
-/// and "parsed and then failed type checking" arrive indistinguishable. Check 3
-/// needs them apart — see [`FenceCompile::ParseRejected`].
-enum FenceCompile {
-    /// Parsed, compiled, zero `Severity::Error` diagnostics.
-    Clean,
-    /// The PARSER rejected the body, so it is not reify source at all. Any
-    /// compile-layer diagnostics downstream of a broken AST describe the
-    /// wreckage rather than the body, which is why this arm carries only the
-    /// parse messages.
-    ParseRejected(Vec<String>),
-    /// Parsed cleanly, then produced at least one `Severity::Error`.
-    SemanticErrors(Vec<String>),
-}
-
-impl FenceCompile {
-    /// The rendered diagnostics, one indented bullet per line.
-    fn rendered(messages: &[String]) -> String {
-        messages
-            .iter()
-            .map(|message| format!("    - {message}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
-/// Compile one fence body VERBATIM — no wrapper — and report which layer, if
-/// any, rejected it.
-///
-/// # Why `_allow_parse_errors`
-///
-/// `compile_source_with_stdlib` (`helpers.rs:236`) PANICS on parse errors. One
-/// malformed fence would then abort the whole gate with a backtrace naming no
-/// file and no fence — defeating the "names file + fence ordinal +
-/// diagnostics" contract at exactly the moment it matters most. The
-/// `_allow_parse_errors` variant (`helpers.rs:354`) folds parse errors into
-/// `.diagnostics` at Error severity via `parse_errors_as_diagnostics`, so a
-/// malformed fence is reported as a normal, fully-attributed violation. Same
-/// accumulate-rather-than-panic reasoning `examples_smoke.rs` applies in its
-/// parse phase.
-///
-/// The extra `parse_with_stdlib` call is what separates the two layers. It is
-/// the SAME parse the helper performs internally, repeated rather than
-/// threaded out, because the helper's signature returns only a
-/// `CompiledModule`; a string match on the diagnostic text would be the
-/// alternative, and an ad-hoc parser over a message is what heuristic 12 exists
-/// to forbid.
-///
-/// The body is compiled VERBATIM — no wrapper. That is what makes bare
-/// ```` ```reify ```` mean "compiles standalone" rather than "compiles under
-/// whatever scaffolding some harness happens to inject".
-fn compile_fence_body(body: &str) -> FenceCompile {
-    let parsed = reify_compiler::parse_with_stdlib(body, reify_core::ModulePath::single("fence"));
-    if !parsed.errors.is_empty() {
-        return FenceCompile::ParseRejected(
-            parsed.errors.iter().map(|e| e.message.clone()).collect(),
-        );
-    }
-    let compiled = compile_source_with_stdlib_allow_parse_errors(body);
-    let errors = errors_only(&compiled);
-    if errors.is_empty() {
-        FenceCompile::Clean
-    } else {
-        FenceCompile::SemanticErrors(
-            errors
-                .iter()
-                .map(|diagnostic| diagnostic.message.clone())
-                .collect(),
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Check 1 — a bare ```reify fence must compile standalone
 // ---------------------------------------------------------------------------
 
@@ -491,8 +205,11 @@ fn compile_fence_body(body: &str) -> FenceCompile {
 /// trial-compile the entire exempt half of the corpus, which is precisely what
 /// those tags exist to prevent.
 ///
-/// Both rejection layers are violations here — see [`compile_fence_body`],
-/// which owns the compile and the layer split.
+/// Both rejection layers are violations here — see
+/// `module_compile::compile_module`, which owns the compile and the layer
+/// split. The body is handed to it VERBATIM — no wrapper. That is what makes
+/// bare ```` ```reify ```` mean "compiles standalone" rather than "compiles
+/// under whatever scaffolding some harness happens to inject".
 ///
 /// Takes ALREADY-PARSED fences, for the reason given on
 /// `untagged_fence_violations`: `check_parse_outcome` is the one place a parse
@@ -502,12 +219,7 @@ fn reify_fence_violations(path: &str, fences: &[Fence]) -> Vec<String> {
         .iter()
         .filter(|fence| fence.tag.as_deref() == Some("reify"))
         .filter_map(|fence| {
-            let messages = match compile_fence_body(&fence.body) {
-                FenceCompile::Clean => return None,
-                FenceCompile::ParseRejected(messages) | FenceCompile::SemanticErrors(messages) => {
-                    messages
-                }
-            };
+            let messages = compile_module(&fence.body).rejection()?;
             Some(format!(
                 "{path}:{} — fence #{} is tagged ```reify but does NOT compile \
                  standalone; {} Error diagnostic(s):\n{}\n  --- fence \
@@ -518,7 +230,7 @@ fn reify_fence_violations(path: &str, fences: &[Fence]) -> Vec<String> {
                 fence.open_line,
                 fence.ordinal,
                 messages.len(),
-                FenceCompile::rendered(&messages),
+                ModuleCompile::rendered(&messages),
                 fence.body
             ))
         })
@@ -551,16 +263,16 @@ fn reify_invalid_fence_violations(path: &str, fences: &[Fence]) -> Vec<String> {
         .iter()
         .filter(|fence| fence.tag.as_deref() == Some("reify-invalid"))
         .filter_map(|fence| {
-            let failure = match compile_fence_body(&fence.body) {
-                FenceCompile::SemanticErrors(_) => return None,
-                FenceCompile::Clean => "compiles CLEAN: zero Error diagnostics. \
+            let failure = match compile_module(&fence.body) {
+                ModuleCompile::SemanticErrors(_) => return None,
+                ModuleCompile::Clean => "compiles CLEAN: zero Error diagnostics. \
                      That tag asserts the error IS the lesson, so either the \
                      teaching sample no longer demonstrates what it claims (the \
                      compiler changed, or the body drifted), or the tag is being \
                      used to silence a fence that should be fixed and retagged \
                      `reify`."
                     .to_string(),
-                FenceCompile::ParseRejected(messages) => format!(
+                ModuleCompile::ParseRejected(messages) => format!(
                     "does not PARSE, so the compiler never reached the phase \
                      whose verdict this sample teaches; its {} diagnostic(s) \
                      are the parser's, and an unparseable body would satisfy \
@@ -571,7 +283,7 @@ fn reify_invalid_fence_violations(path: &str, fences: &[Fence]) -> Vec<String> {
                      lesson, it belongs under `reify-schematic` with the \
                      rejection spelled out in prose.",
                     messages.len(),
-                    FenceCompile::rendered(&messages)
+                    ModuleCompile::rendered(&messages)
                 ),
             };
             Some(format!(
@@ -618,344 +330,60 @@ fn check_markdown(path: &str, content: &str, check: FenceCheck) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Corpus discovery
-//
-// reify-mcp does NOT depend on reify-compiler, so these files cannot be
-// `include_str!`-ed from here — they are read by path via the
-// `CARGO_MANIFEST_DIR` idiom that
-// `harness_compilation_surface/examples_smoke.rs`'s `EXAMPLES_DIR` (:15) and
-// `geometry_chunk_smoke.rs`'s `CHUNK_PATH` (:351) already use. A wrong path
-// fails loudly at read time rather than silently scanning nothing.
-// ---------------------------------------------------------------------------
-
-const CHUNKS_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../reify-mcp/src/tools/chunks"
-);
-
-const LANGUAGE_CHUNKS_RS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../reify-mcp/src/tools/language_chunks.rs"
-);
-
-/// Every `*.md` stem in the chunk dir, PATH-SORTED.
-///
-/// Sorted because `read_dir` order is filesystem-dependent: without this a
-/// failure list would shuffle between machines and a diff of two runs would be
-/// unreadable. Mirrors `pdoccover`'s sorted-corpus discipline.
-pub(crate) fn discover_chunk_stems() -> Vec<String> {
-    let entries = std::fs::read_dir(CHUNKS_DIR).unwrap_or_else(|e| {
-        panic!("{CHUNKS_DIR} must be readable ({e}) — update CHUNKS_DIR if the chunk dir moved")
-    });
-
-    let mut stems: Vec<String> = entries
-        .map(|entry| {
-            entry
-                .unwrap_or_else(|e| panic!("{CHUNKS_DIR}: unreadable dir entry ({e})"))
-                .path()
-        })
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("md"))
-        .filter_map(|path| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string())
-        })
-        .collect();
-    stems.sort();
-    stems
-}
-
-/// The text of one chunk file.
-pub(crate) fn read_chunk_file(stem: &str) -> String {
-    let path = format!("{CHUNKS_DIR}/{stem}.md");
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{path} must be readable ({e})"))
-}
-
-/// The repo-relative label used in violation messages, so a failure reads as a
-/// path a developer can open rather than an absolute build-machine path.
-pub(crate) fn chunk_label(stem: &str) -> String {
-    format!("crates/reify-mcp/src/tools/chunks/{stem}.md")
-}
-
-/// Every chunk as `(stem, markdown)`, in stem order, for the corpus-wide check
-/// `gate` names — after asserting the scan found the whole corpus, so a check
-/// over a vacuous scan fails rather than passes.
-pub(crate) fn all_chunks(gate: &str) -> Vec<(String, String)> {
-    let stems = discover_chunk_stems();
-    assert!(
-        stems.len() >= CHUNK_FILE_COUNT,
-        "the chunk-dir scan found only {} chunk(s), expected {CHUNK_FILE_COUNT} — {gate} would \
-         be vacuous",
-        stems.len()
-    );
-    stems
-        .into_iter()
-        .map(|stem| {
-            let markdown = read_chunk_file(&stem);
-            (stem, markdown)
-        })
-        .collect()
-}
-
-/// Repo root, derived from this crate's manifest dir
-/// (`<repo>/crates/reify-compiler`) — what every repo-relative path in this
-/// binary resolves against.
-pub(crate) fn repo_root() -> PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| {
-            panic!("CARGO_MANIFEST_DIR ({manifest:?}) must sit two levels under the repo root")
-        })
-        .to_path_buf()
-}
-
-// ---------------------------------------------------------------------------
 // Check 4 — every chunk is reachable through the MCP tool
 // ---------------------------------------------------------------------------
 
-/// The exact prefix of the `TOPICS` slice literal in `language_chunks.rs`.
-const TOPICS_ANCHOR: &str = "pub const TOPICS: &[&str] = &[";
-
-/// The body of the `TOPICS` slice literal, or `None` if it cannot be located.
-fn topics_literal(src: &str) -> Option<&str> {
-    let start = src.find(TOPICS_ANCHOR)? + TOPICS_ANCHOR.len();
-    let rest = &src[start..];
-    let end = rest.find("];")?;
-    Some(&rest[..end])
-}
-
-/// Every chunk stem on disk that is not reachable through the
-/// `reify_language_reference` MCP tool.
+/// Every on-disk chunk that is not served, under the topic named after its
+/// stem, with exactly its content — one message each naming the file.
 ///
-/// Reachability needs BOTH halves and they fail differently:
-///
-/// - no `include_str!("chunks/<stem>.md")` — the file is not compiled into the
-///   binary at all. Whole-file omission drift: it ships in the repo and is
-///   served to nobody.
-/// - not in the `TOPICS` slice literal — subtler, and the reason the TOPICS
-///   half is scoped to that literal rather than scanned file-wide. Such a
-///   chunk compiles in and even answers `get_chunk`, but `TOPICS` is what the
-///   MCP tool ENUMERATES, so no caller can discover it. A whole-file scan
-///   would be satisfied by the `"<stem>" => Some(CONST)` match arm and miss
-///   this entirely.
-///
-/// Both scans are ANCHORED — `include_str!("chunks/<stem>.md")` in full, and
-/// the QUOTED `"<stem>"` for the topic entry — so a stem can never be satisfied
-/// by a coincidental substring of a longer one (`types` inside `prototypes`).
-/// An unanchored scan would report the corpus clean while a chunk was served to
-/// nobody, which is the exact silent failure this check exists to prevent.
-fn reachability_violations(stems: &[String], src: &str) -> Vec<String> {
-    let Some(topics) = topics_literal(src) else {
-        return vec![format!(
-            "could not locate the `{TOPICS_ANCHOR}` slice literal in \
-             language_chunks.rs — the reachability scan is anchored on it, so a \
-             move or rename must fail LOUDLY here rather than silently \
-             reporting the whole corpus clean (or the whole corpus broken)"
-        )];
-    };
-
-    stems
+/// `served` is `(topic, chunk)` pairs read through the same public registry
+/// calls the `reify_language_reference` tool makes, so `<stem>.md` is reachable
+/// exactly when asking the tool for topic `<stem>` hands back its bytes. Keying
+/// on the stem as well as the content means a byte-identical copy of a served
+/// chunk under another name is still reported. Equality is exact: a served
+/// chunk that merely contains the file, or a stale copy of it, is not the file.
+/// Each file is checked against the registry rather than the other way round,
+/// so an empty registry reports the whole corpus instead of nothing.
+fn reachability_violations(on_disk: &[(String, String)], served: &[(&str, &str)]) -> Vec<String> {
+    on_disk
         .iter()
-        .filter_map(|stem| {
-            let include = format!("include_str!(\"chunks/{stem}.md\")");
-            let topic_entry = format!("\"{stem}\"");
-
-            let mut missing: Vec<String> = Vec::new();
-            if !src.contains(&include) {
-                missing.push(format!(
-                    "no `{include}` in language_chunks.rs, so the file is not \
-                     compiled into the binary at all"
-                ));
-            }
-            if !topics.contains(&topic_entry) {
-                missing.push(format!(
-                    "no `{topic_entry}` entry in the `TOPICS` slice literal, so \
-                     the `reify_language_reference` MCP tool cannot enumerate it \
-                     even if it compiles in"
-                ));
-            }
-            if missing.is_empty() {
-                return None;
-            }
-
-            Some(format!(
-                "{} is on disk but UNREACHABLE: {}",
-                chunk_label(stem),
-                missing.join("; and ")
-            ))
+        .filter(|(stem, content)| !served.contains(&(stem.as_str(), content.as_str())))
+        .map(|(stem, _)| {
+            let row = format!("(\"{stem}\", include_str!(\"chunks/{stem}.md\"))");
+            let remedy = if served.iter().any(|(topic, _)| *topic == stem.as_str()) {
+                format!(
+                    "topic `{stem}` serves different bytes — its \
+                     `reify_mcp::tools::language_chunks::CHUNKS` row must be `{row}`"
+                )
+            } else {
+                format!(
+                    "no `{stem}` topic in `available_topics()` — add a `{row}` row \
+                     to `reify_mcp::tools::language_chunks::CHUNKS`"
+                )
+            };
+            format!(
+                "{} is on disk but UNREACHABLE, so `reify_language_reference` hands \
+                 it to nobody: {remedy}",
+                chunk_label(stem)
+            )
         })
         .collect()
 }
 
+/// Every `(topic, chunk)` pair the `reify_language_reference` tool can serve:
+/// each topic `available_topics()` enumerates, with what `get_chunk` returns
+/// for it.
+fn served_chunks() -> Vec<(&'static str, &'static str)> {
+    available_topics()
+        .iter()
+        .filter_map(|topic| get_chunk(topic).map(|chunk| (*topic, chunk)))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
-// Hermetic parser tests
-//
-// Every case below runs on SYNTHETIC in-memory markdown. No chunk file on disk
-// is read or mutated, so the parser's own contract is pinned independently of
-// whatever the real corpus happens to contain today.
+// Check 2 — the bare-fence ban
 // ---------------------------------------------------------------------------
 
-/// A bare ``` opening delimiter yields `tag == None`, and its bare closing
-/// delimiter is consumed as a delimiter rather than mistaken for a second
-/// untagged opening.
-///
-/// This open/close state discrimination is the whole reason the gate cannot be
-/// a `grep`: in markdown a CLOSING delimiter is bare by syntax, so a stateless
-/// scan for `^```$` would flag every well-tagged fence in the corpus.
-#[test]
-fn bare_opening_fence_parses_untagged_and_its_closer_is_not_a_second_block() {
-    let md = "intro prose\n\
-              ```\n\
-              bare body\n\
-              ```\n\
-              trailing prose\n";
-
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-
-    assert_eq!(
-        fences.len(),
-        1,
-        "the closing ``` must be consumed as a delimiter, not parsed as a \
-         second untagged block; got {fences:#?}"
-    );
-    assert_eq!(fences[0].ordinal, 1, "ordinals are 1-based");
-    assert_eq!(fences[0].open_line, 2, "open_line is 1-based");
-    assert_eq!(fences[0].tag, None, "a bare opening delimiter carries no tag");
-    assert_eq!(
-        fences[0].body, "bare body",
-        "body excludes BOTH delimiter lines"
-    );
-}
-
-/// The bare closing delimiter of a TAGGED fence never surfaces as an untagged
-/// block. Stated separately from the case above because this is the shape the
-/// bare-fence ban must not false-positive on: every compliant fence in the
-/// corpus ends with a bare ```.
-#[test]
-fn the_bare_closer_of_a_tagged_fence_is_not_reported_as_untagged() {
-    let md = "```reify\n\
-              structure def S { let n = 1 }\n\
-              ```\n";
-
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-
-    assert_eq!(fences.len(), 1, "got {fences:#?}");
-    assert_eq!(fences[0].tag.as_deref(), Some("reify"));
-    assert!(
-        fences.iter().all(|f| f.tag.is_some()),
-        "the closing delimiter must not appear as an untagged fence"
-    );
-}
-
-/// EXACT tag semantics: `reify-fragment` is its own tag and must never be read
-/// as a bare `reify` by prefix matching.
-///
-/// This is the single most load-bearing parser property. `reify_fence_violations`
-/// selects on `tag.as_deref() == Some("reify")`; if the tag were captured (or
-/// compared) by prefix, every `reify-fragment` / `reify-schematic` fence in the
-/// corpus would be trial-compiled, and the whole exempt-tag vocabulary would
-/// collapse.
-#[test]
-fn hyphenated_tags_are_exact_and_never_collapse_to_bare_reify() {
-    for tag in ["reify-fragment", "reify-schematic", "reify-invalid"] {
-        let md = format!("```{tag}\nlet x = 1mm\n```\n");
-        let fences = parse_fences(&md).expect("well-formed markdown must parse");
-
-        assert_eq!(fences.len(), 1, "tag `{tag}`: got {fences:#?}");
-        assert_eq!(
-            fences[0].tag.as_deref(),
-            Some(tag),
-            "tag `{tag}` must be captured verbatim"
-        );
-        assert_ne!(
-            fences[0].tag.as_deref(),
-            Some("reify"),
-            "tag `{tag}` must NOT be readable as bare `reify` — prefix matching \
-             here would trial-compile every exempt fence in the corpus"
-        );
-    }
-}
-
-/// Trailing whitespace after an info string is trimmed, so a fence tagged
-/// `` ```reify `` with a stray trailing space is still exactly `reify`.
-#[test]
-fn trailing_whitespace_after_a_tag_is_trimmed() {
-    let md = "```reify   \nstructure def S { let n = 1 }\n```\n";
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-
-    assert_eq!(fences[0].tag.as_deref(), Some("reify"));
-}
-
-/// A delimiter-looking line that is INDENTED is body content, not a delimiter.
-///
-/// The gate's rule is "fences at line start" — deliberately stricter than
-/// `enums_chunk_option_smoke.rs`'s `line.trim_start().strip_prefix("```")`, so
-/// an indented ``` inside a body cannot silently close the block and desync the
-/// parser for the whole rest of the file.
-#[test]
-fn an_indented_delimiter_is_body_content_not_a_delimiter() {
-    let md = "```text\n\
-              outer\n\
-              \x20   ```\n\
-              still outer\n\
-              ```\n\
-              after\n";
-
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-
-    assert_eq!(
-        fences.len(),
-        1,
-        "the indented ``` must not open or close a block; got {fences:#?}"
-    );
-    assert_eq!(fences[0].tag.as_deref(), Some("text"));
-    assert_eq!(fences[0].body, "outer\n    ```\nstill outer");
-}
-
-/// A FOUR-backtick fence nests a three-backtick sample as body content.
-///
-/// This is the CommonMark way to show a fenced block inside a fenced block —
-/// exactly what a future chunk documenting this gate's own tag vocabulary
-/// would need. A naive `strip_prefix("```")` scan mis-parses it twice over:
-/// the opener's tag becomes `` `text `` (a backtick swallowed into the info
-/// string) and the first INNER delimiter closes the block, leaving every
-/// later fence in the file off by one and the bare-fence ban reporting a
-/// violation at a line the author never wrote a bare fence on.
-#[test]
-fn a_four_backtick_fence_nests_a_three_backtick_sample_as_body() {
-    let md = "````text\n\
-              ```reify\n\
-              structure def S { let n = 1 }\n\
-              ```\n\
-              ````\n\
-              after\n";
-
-    let fences = parse_fences(md).expect("a nested fence is well-formed markdown");
-
-    assert_eq!(
-        fences.len(),
-        1,
-        "the inner three-backtick lines are BODY of the four-backtick block, not \
-         delimiters of their own; got {fences:#?}"
-    );
-    assert_eq!(
-        fences[0].tag.as_deref(),
-        Some("text"),
-        "the info string is what follows the COUNTED run; a `strip_prefix(\"```\")` \
-         scan would report the tag as `` `text `` and no exact-match check would \
-         ever recognise it again"
-    );
-    assert_eq!(
-        fences[0].body, "```reify\nstructure def S { let n = 1 }\n```",
-        "both inner delimiter lines belong to the body verbatim"
-    );
-}
-
-/// A closing run LONGER than the opening one still closes it (CommonMark: the
-/// closer must be *at least* as long, not exactly as long).
 /// A `~~~` fence is a delimiter too, so an untagged one does not escape the ban.
 ///
 /// CommonMark allows tilde fences everywhere backtick fences are allowed, and
@@ -986,226 +414,6 @@ fn an_untagged_tilde_fence_is_a_delimiter_and_is_reported() {
         "an untagged tilde fence must be reported like any other, got {violations:#?}"
     );
 }
-
-/// A tagged `~~~` fence carries its info string, and its bare closer is not a
-/// second block — the tilde mirror of the backtick contract above.
-#[test]
-fn a_tagged_tilde_fence_carries_its_info_string() {
-    let md = "~~~text\n\
-              plain prose sample\n\
-              ~~~\n";
-
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-    assert_eq!(fences.len(), 1, "got {fences:#?}");
-    assert_eq!(fences[0].tag.as_deref(), Some("text"));
-}
-
-/// THE DESYNC CASE. A column-0 ```` ```reify ```` line inside a `~~~` block is
-/// BODY, never a fence.
-///
-/// This is the failure mode a backtick-only parser cannot see and the reason
-/// the fence CHARACTER is tracked rather than assumed. Under a backtick-only
-/// scan the inner line opens a `reify` fence the author never wrote, the outer
-/// `~~~` closer is not a backtick run so the block never closes, and the parse
-/// either errors at EOF or mislabels every fence after it — while
-/// `every_reify_tagged_fence_compiles_clean` tries to compile a body that is
-/// really a chunk of prose. The one shape most likely to hit this is a chunk
-/// documenting THIS gate's tag vocabulary, which needs to show a ```` ```reify ````
-/// line without it being one.
-#[test]
-fn a_backtick_fence_line_inside_a_tilde_block_is_body_not_a_fence() {
-    let md = "~~~text\n\
-              ```reify\n\
-              structure def NotReallyAFence { let n = 1 }\n\
-              ```\n\
-              ~~~\n\
-              ```reify\n\
-              structure def GenuinelyAFence { let n = 1 }\n\
-              ```\n";
-
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-
-    assert_eq!(
-        fences.len(),
-        2,
-        "the tilde block is ONE fence and the trailing backtick block is the \
-         other — the inner ```reify line is body. Got {fences:#?}"
-    );
-    assert_eq!(fences[0].tag.as_deref(), Some("text"));
-    assert!(
-        fences[0].body.contains("```reify"),
-        "the inner delimiter line must survive INTO the body verbatim, got: {}",
-        fences[0].body
-    );
-    assert_eq!(
-        fences[1].tag.as_deref(),
-        Some("reify"),
-        "the scan must still be in sync after the tilde block — a desync here \
-         mislabels every fence in the rest of the file"
-    );
-    assert_eq!(
-        fences[1].open_line, 6,
-        "and the open line of the genuine fence must be exact, got {fences:#?}"
-    );
-}
-
-/// A `~~~` run never closes a backtick fence, whatever its length.
-///
-/// The converse of the case above, and the property that makes the closer rule
-/// symmetric: mismatching characters are body content in both directions.
-#[test]
-fn a_tilde_run_does_not_close_a_backtick_fence() {
-    let md = "```text\n\
-              ~~~~~~\n\
-              still inside the backtick fence\n\
-              ```\n";
-
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-    assert_eq!(fences.len(), 1, "got {fences:#?}");
-    assert!(
-        fences[0].body.contains("~~~~~~"),
-        "the long tilde run is body content, got: {}",
-        fences[0].body
-    );
-}
-
-#[test]
-fn a_closing_run_longer_than_the_opening_one_still_closes_it() {
-    let md = "```reify\n\
-              structure def S { let n = 1 }\n\
-              ````\n";
-
-    let fences = parse_fences(md).expect("a longer closing run is well-formed");
-
-    assert_eq!(fences.len(), 1, "got {fences:#?}");
-    assert_eq!(fences[0].tag.as_deref(), Some("reify"));
-    assert_eq!(fences[0].body, "structure def S { let n = 1 }");
-}
-
-/// A TAGGED delimiter appearing while a fence of the same run length is still
-/// open is a named `Err`, not a silent guess.
-///
-/// CommonMark would read it as body; a hand-maintained corpus almost always
-/// means a missing closer on the line above. Both readings mislabel every
-/// fence after it, which is the precise drift this gate exists to catch, so
-/// the parser refuses and names BOTH lines.
-#[test]
-fn a_tagged_delimiter_inside_an_open_fence_is_a_named_error() {
-    let md = "```reify\n\
-              structure def S { let n = 1 }\n\
-              ```reify-fragment\n\
-              let n = 1\n\
-              ```\n";
-
-    let err = parse_fences(md).expect_err("an info string on a closer must not parse clean");
-
-    assert!(
-        err.contains('1') && err.contains('3'),
-        "the error must name BOTH the open line (1) and the offending delimiter \
-         line (3), got: {err}"
-    );
-    assert!(
-        err.contains("reify-fragment"),
-        "the error must quote the info string that made the line ambiguous, got: {err}"
-    );
-}
-
-/// Ordinals are assigned in document order across the whole file, and each
-/// fence records its own 1-based opening line.
-#[test]
-fn ordinals_and_open_lines_follow_document_order() {
-    let md = "# Title\n\
-              ```reify\n\
-              a\n\
-              ```\n\
-              prose\n\
-              ```\n\
-              b\n\
-              ```\n\
-              ```reify-fragment\n\
-              c\n\
-              ```\n";
-
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-
-    let seen: Vec<(usize, usize, Option<&str>)> = fences
-        .iter()
-        .map(|f| (f.ordinal, f.open_line, f.tag.as_deref()))
-        .collect();
-    assert_eq!(
-        seen,
-        vec![
-            (1, 2, Some("reify")),
-            (2, 6, None),
-            (3, 9, Some("reify-fragment")),
-        ],
-        "ordinals must be 1-based and in document order, open_line 1-based"
-    );
-}
-
-/// An unterminated final fence is an `Err` naming the opening line — never a
-/// silently dropped block.
-///
-/// Dropping it would be the worst possible failure mode for an omission-drift
-/// gate: the offending fence would vanish from the scan and the corpus test
-/// would go green precisely because the file is malformed.
-#[test]
-fn an_unterminated_final_fence_is_an_error_naming_its_opening_line() {
-    let md = "prose\n\
-              ```reify\n\
-              structure def S { let n = 1 }\n";
-
-    let err = parse_fences(md).expect_err("an unterminated fence must not parse clean");
-
-    assert!(
-        err.contains('2'),
-        "the error must name the OPENING line (2) of the unterminated fence, got: {err}"
-    );
-    assert!(
-        err.to_lowercase().contains("unterminated"),
-        "the error must say what went wrong, got: {err}"
-    );
-}
-
-/// An empty fence body is `""`, not a parse failure.
-#[test]
-fn an_empty_fence_body_parses_as_the_empty_string() {
-    let md = "```reify-schematic\n```\n";
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-
-    assert_eq!(fences.len(), 1, "got {fences:#?}");
-    assert_eq!(fences[0].body, "");
-}
-
-/// `close_line` is the 1-based line of the CLOSING delimiter — the one line a
-/// fence's extent cannot be derived from its body without.
-#[test]
-fn close_line_is_the_one_based_line_of_the_closing_delimiter() {
-    let md = "prose\n\
-              ```reify-schematic\n\
-              ```\n\
-              between\n\
-              ```reify\n\
-              structure def S { let n = 1 }\n\
-              ````\n";
-
-    let fences = parse_fences(md).expect("well-formed markdown must parse");
-
-    let extents: Vec<(usize, usize)> = fences
-        .iter()
-        .map(|fence| (fence.open_line, fence.close_line))
-        .collect();
-    assert_eq!(
-        extents,
-        vec![(2, 3), (5, 7)],
-        "an empty-bodied fence closes on the line after it opens; a longer closing run \
-         still closes its fence"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Check 2 — the bare-fence ban
-// ---------------------------------------------------------------------------
 
 /// An untagged OPENING fence is one violation, and the message carries both the
 /// file path and `:<line>` of the opening delimiter.
@@ -1407,7 +615,7 @@ fn several_malformed_files_are_all_reported_by_a_single_run() {
 // that rots.
 // ---------------------------------------------------------------------------
 
-/// A ```` ```reify ````-tagged fence containing the PHANTOM 3-arg `rotate` is
+/// A ```` ```reify ````-tagged fence containing the PHANTOM 3-arg `translate` is
 /// reported, with the compiler's own words.
 ///
 /// # Why THIS phantom
@@ -1417,22 +625,22 @@ fn several_malformed_files_are_all_reported_by_a_single_run() {
 /// unknown call NAME is frequently NOT an error — a `structure def` body types
 /// an unresolved call from its first argument's `result_type` — so a made-up
 /// name would compile clean and this demo would silently prove nothing, leaving
-/// a vacuous gate behind. `rotate` instead dispatches purely on arity at
-/// `geometry_transform.rs:37` (2 or 5 args only); a 3-arg call reaches the
-/// `n =>` arm and calls `push_labeled_arg_count_error` (`arg_check.rs:67`),
-/// which builds a genuine `Severity::Error` `Diagnostic`.
+/// a vacuous gate behind. `translate` instead dispatches on arity in
+/// `geometry_transform.rs` (4 args only); a 3-arg call fails
+/// `check_arg_count_exact` (`arg_check.rs`), which builds a genuine
+/// `Severity::Error` `Diagnostic`.
 ///
-/// This is not a hypothetical shape either: `functions.md`'s overloading
-/// example shipped exactly this 3-arg `rotate` form until #6890 renamed it to
-/// `align`. Finding it cost a printer_v01 probe cycle; this gate is what makes
-/// the compiler say it first.
+/// The shape is not hypothetical: `functions.md`'s overloading example shipped
+/// a 3-arg `rotate` form while `rotate` still rejected arity 3, until #6890
+/// renamed it to `align`. Finding it cost a printer_v01 probe cycle; this gate
+/// is what makes the compiler say it first.
 #[test]
-fn a_reify_fence_whose_body_calls_the_phantom_three_arg_rotate_is_reported() {
+fn a_reify_fence_whose_body_calls_the_phantom_three_arg_translate_is_reported() {
     let md = "prose\n\
               ```reify\n\
-              structure def PhantomRotate {\n\
+              structure def PhantomTranslate {\n\
               \x20   let blank = box(20mm, 20mm, 20mm)\n\
-              \x20   let turned = rotate(blank, vec3(0.0, 0.0, 1.0), 45deg)\n\
+              \x20   let moved = translate(blank, 1mm, 2mm)\n\
               }\n\
               ```\n";
 
@@ -1455,7 +663,7 @@ fn a_reify_fence_whose_body_calls_the_phantom_three_arg_rotate_is_reported() {
         "the violation must name the fence's OPENING line (`:2`), got: {message}"
     );
     assert!(
-        message.contains("rotate() expects 2 or 5 arguments, got 3"),
+        message.contains("translate() expects 4 arguments, got 3"),
         "the violation must carry the COMPILER'S OWN diagnostic text — that is \
          the whole point: the gate replaces a printer_v01 probe cycle with the \
          compiler saying it directly. Got: {message}"
@@ -1531,9 +739,9 @@ fn an_unresolved_call_name_compiles_clean_so_a_green_reify_tag_is_weaker() {
 /// falsify, and are exempt outright.
 #[test]
 fn the_same_phantom_body_under_an_exempt_tag_is_never_compiled() {
-    let phantom = "structure def PhantomRotate {\n\
+    let phantom = "structure def PhantomTranslate {\n\
                    \x20   let blank = box(20mm, 20mm, 20mm)\n\
-                   \x20   let turned = rotate(blank, vec3(0.0, 0.0, 1.0), 45deg)\n\
+                   \x20   let moved = translate(blank, 1mm, 2mm)\n\
                    }";
 
     // Control: bare `reify` DOES catch it (same body, one tag apart).
@@ -1561,8 +769,8 @@ fn the_same_phantom_body_under_an_exempt_tag_is_never_compiled() {
 /// A fence with a genuine PARSE error is a NAMED violation, not an
 /// unattributed panic.
 ///
-/// `compile_source_with_stdlib` (helpers.rs:236) panics on parse errors, which
-/// would abort the whole gate with a backtrace naming no file and no fence —
+/// `compile_source_with_stdlib` panics on parse errors, which would abort the
+/// whole gate with a backtrace naming no file and no fence —
 /// defeating the "names file + fence ordinal + diagnostics" contract at exactly
 /// the moment it matters most. The `_allow_parse_errors` variant folds parse
 /// errors into `.diagnostics` at Error severity instead, so a malformed fence
@@ -1598,18 +806,18 @@ fn a_reify_fence_with_a_parse_error_is_a_named_violation_not_a_panic() {
 
 /// The violation echoes the fence body, so a failure is fixable without
 /// re-opening the chunk — the same courtesy
-/// `geometry_chunk_smoke::assert_module_compiles` already extends.
+/// `units_chunk_smoke.rs`'s `assert_module_compiles` also extends.
 #[test]
 fn the_violation_echoes_the_offending_fence_body() {
     let md = "```reify\n\
-              structure def PhantomRotate {\n\
-              \x20   let turned = rotate(box(1mm, 1mm, 1mm), vec3(0.0, 0.0, 1.0), 45deg)\n\
+              structure def PhantomTranslate {\n\
+              \x20   let moved = translate(box(1mm, 1mm, 1mm), 1mm, 2mm)\n\
               }\n\
               ```\n";
 
     let violations = check_markdown("chunks/x.md", md, reify_fence_violations);
     assert!(
-        violations[0].contains("structure def PhantomRotate"),
+        violations[0].contains("structure def PhantomTranslate"),
         "the fence body must be echoed in the violation, got: {}",
         violations[0]
     );
@@ -1710,15 +918,15 @@ fn prose_under_reify_invalid_does_not_satisfy_the_tag() {
 
 /// A `reify-invalid` fence that genuinely errors is NOT reported.
 ///
-/// The control. Reusing the phantom 3-arg `rotate` makes the pairing exact:
+/// The control. Reusing the phantom 3-arg `translate` makes the pairing exact:
 /// the SAME body is a violation under `reify` (check 1) and clean under
 /// `reify-invalid` (check 3), which is precisely what the two tags mean.
 #[test]
 fn a_reify_invalid_fence_that_genuinely_errors_is_not_reported() {
     let md = "```reify-invalid\n\
-              structure def PhantomRotate {\n\
+              structure def PhantomTranslate {\n\
               \x20   let blank = box(20mm, 20mm, 20mm)\n\
-              \x20   let turned = rotate(blank, vec3(0.0, 0.0, 1.0), 45deg)\n\
+              \x20   let moved = translate(blank, 1mm, 2mm)\n\
               }\n\
               ```\n";
 
@@ -1766,149 +974,133 @@ fn check_three_never_reports_a_fence_under_any_other_tag() {
 // ---------------------------------------------------------------------------
 // Check 4 — every chunk is reachable through the MCP tool
 //
-// Hermetic: the fixtures below are a synthetic stem list plus synthetic
-// `language_chunks.rs` source text. Nothing on disk is read.
+// Hermetic: the fixtures below are a synthetic on-disk corpus of
+// (stem, content) pairs plus synthetic served (topic, chunk) pairs. Nothing on
+// disk is read.
 // ---------------------------------------------------------------------------
 
-/// A synthetic `language_chunks.rs` wired for exactly `stems`, in the same
-/// shape as the real file: `include_str!` consts, a `TOPICS` slice literal, and
-/// a `get_chunk` match — including the match, because a scan that is not scoped
-/// to the TOPICS literal would be satisfied by the match arm instead.
-fn synthetic_language_chunks_rs(include_str_stems: &[&str], topics: &[&str]) -> String {
-    let consts = include_str_stems
+/// A synthetic on-disk corpus, in the `(stem, markdown)` shape
+/// `chunk_io::all_chunks` returns.
+fn on_disk(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+    entries
         .iter()
-        .map(|s| format!("const {}: &str = include_str!(\"chunks/{s}.md\");", s.to_uppercase()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let topic_entries = topics
-        .iter()
-        .map(|s| format!("    \"{s}\","))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let arms = include_str_stems
-        .iter()
-        .map(|s| format!("        \"{s}\" => Some({}),", s.to_uppercase()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "// Language reference chunks\n\n{consts}\n\n\
-         pub const TOPICS: &[&str] = &[\n{topic_entries}\n];\n\n\
-         pub fn get_chunk(topic: &str) -> Option<&'static str> {{\n\
-         \x20   match topic {{\n{arms}\n        _ => None,\n    }}\n}}\n"
-    )
+        .map(|(stem, content)| (stem.to_string(), content.to_string()))
+        .collect()
 }
 
-/// A chunk file that is never `include_str!`-ed is whole-file omission drift:
-/// it ships in the repo, is served to nobody, and rots unread.
+/// A chunk file whose content no topic serves ships in the repo and is handed
+/// to nobody. The violation names the file by its repo-relative path and says
+/// where the missing row goes.
 #[test]
-fn a_stem_that_is_never_include_str_ed_is_reported() {
-    let src = synthetic_language_chunks_rs(&["syntax", "units"], &["syntax", "units"]);
-    let stems = vec!["syntax".to_string(), "units".to_string(), "ghost".to_string()];
+fn a_chunk_file_whose_content_no_topic_serves_is_reported_naming_the_file() {
+    let disk = on_disk(&[("syntax", "S"), ("units", "U"), ("ghost", "G")]);
 
-    let violations = reachability_violations(&stems, &src);
+    let violations = reachability_violations(&disk, &[("syntax", "S"), ("units", "U")]);
 
     assert_eq!(violations.len(), 1, "got {violations:#?}");
     assert!(
-        violations[0].contains("ghost"),
-        "the violation must name the stem, got: {}",
+        violations[0].contains(&chunk_label("ghost")),
+        "the violation must name the file by its repo-relative path, got: {}",
         violations[0]
     );
     assert!(
-        violations[0].contains("include_str!"),
-        "the violation must say WHICH of the two references is missing, got: {}",
+        violations[0].contains("CHUNKS"),
+        "the violation must name CHUNKS as where the missing row goes, got: {}",
         violations[0]
     );
 }
 
-/// The subtler half: a stem that IS `include_str!`-ed and IS reachable through
-/// `get_chunk`, but is absent from `TOPICS`.
-///
-/// Such a chunk compiles into the binary and even answers a direct lookup, yet
-/// it is invisible through the `reify_language_reference` MCP tool, because
-/// `TOPICS` is what the tool enumerates. Catching it REQUIRES scoping the scan
-/// to the `TOPICS` slice literal — the fixture deliberately carries a
-/// `"ghost" => Some(GHOST)` match arm, which a whole-file quoted-stem scan
-/// would happily accept.
+/// A corpus whose every file is served is clean, whatever order the registry
+/// serves them in.
 #[test]
-fn a_stem_include_str_ed_but_absent_from_the_topics_literal_is_reported() {
-    let src = synthetic_language_chunks_rs(&["syntax", "ghost"], &["syntax"]);
-    let stems = vec!["syntax".to_string(), "ghost".to_string()];
+fn a_corpus_whose_every_file_is_served_is_clean() {
+    let disk = on_disk(&[("syntax", "S"), ("units", "U")]);
 
-    let violations = reachability_violations(&stems, &src);
+    let violations = reachability_violations(&disk, &[("units", "U"), ("syntax", "S")]);
+
+    assert!(
+        violations.is_empty(),
+        "a fully served corpus must be clean, got {violations:#?}"
+    );
+}
+
+/// A file is reachable only under the topic named after it. A byte-identical
+/// copy of a served chunk (a copy-then-edit in progress, a duplicate stub) has
+/// no topic of its own, so the tool hands it to nobody even though its bytes
+/// are served under another name.
+#[test]
+fn a_byte_identical_copy_of_a_served_chunk_is_unreachable_under_its_own_name() {
+    let disk = on_disk(&[("syntax", "S"), ("ghost", "S")]);
+
+    let violations = reachability_violations(&disk, &[("syntax", "S")]);
 
     assert_eq!(violations.len(), 1, "got {violations:#?}");
     assert!(
-        violations[0].contains("ghost") && violations[0].contains("TOPICS"),
-        "the violation must name the stem and say TOPICS is the missing half, \
-         got: {}",
+        violations[0].contains(&chunk_label("ghost")),
+        "the unserved copy must be the one reported, got: {}",
         violations[0]
     );
 }
 
-/// A stem wired in BOTH places is clean.
+/// A topic named after the file that serves OTHER bytes — a row whose
+/// `include_str!` points at the wrong file — leaves the file unreachable, and
+/// the remedy names the row it should be rather than asking for a new one.
 #[test]
-fn a_stem_wired_in_both_places_is_not_reported() {
-    let stems: Vec<String> = ["syntax", "units", "traits"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let src = synthetic_language_chunks_rs(&["syntax", "units", "traits"], &["syntax", "units", "traits"]);
+fn a_topic_named_after_the_file_serving_other_bytes_is_reported() {
+    let disk = on_disk(&[("syntax", "S"), ("units", "U")]);
 
+    let violations = reachability_violations(&disk, &[("syntax", "S"), ("units", "S")]);
+
+    assert_eq!(violations.len(), 1, "got {violations:#?}");
     assert!(
-        reachability_violations(&stems, &src).is_empty(),
-        "a fully wired corpus must be clean"
+        violations[0].contains(&chunk_label("units"))
+            && violations[0].contains("serves different bytes")
+            && violations[0].contains(r#"include_str!("chunks/units.md")"#),
+        "the violation must name the file and the row it needs, got: {}",
+        violations[0]
     );
 }
 
-/// Matching is ANCHORED: a stem is never satisfied by a coincidental substring
-/// of a longer stem.
-///
-/// `types` inside `prototypes`, and `purposes` sharing letters with it, is the
-/// adversarial pair. An unanchored `src.contains("types")` would report the
-/// corpus clean while `types.md` was served to nobody — the exact silent
-/// failure this check exists to prevent.
+/// Reachability is EXACT equality: a served chunk that merely contains the
+/// file's text, or a copy differing only by a trailing newline, is not the
+/// file. A `contains` / `starts_with` / trimming comparison would report the
+/// corpus clean while the file itself was served to nobody.
 #[test]
-fn a_stem_is_never_satisfied_by_a_longer_stem_that_contains_it() {
-    let src = synthetic_language_chunks_rs(&["prototypes", "purposes"], &["prototypes", "purposes"]);
-    let stems = vec!["types".to_string()];
+fn reachability_is_exact_equality_not_containment() {
+    let contained = reachability_violations(
+        &on_disk(&[("types", "types")]),
+        &[("types", "prototypes and types")],
+    );
+    assert_eq!(
+        contained.len(),
+        1,
+        "`types` must NOT be satisfied by a served chunk containing it; got {contained:#?}"
+    );
 
-    let violations = reachability_violations(&stems, &src);
+    let trimmed = reachability_violations(&on_disk(&[("units", "U\n")]), &[("units", "U")]);
+    assert_eq!(
+        trimmed.len(),
+        1,
+        "a served chunk differing by a trailing newline is not the file; got {trimmed:#?}"
+    );
+}
+
+/// An empty registry reports EVERY file, never none. An implementation that
+/// iterated the served side would find nothing to check and pass vacuously.
+#[test]
+fn an_empty_registry_reports_every_file_rather_than_none() {
+    let disk = on_disk(&[("a", "A"), ("b", "B")]);
+
+    let violations = reachability_violations(&disk, &[]);
 
     assert_eq!(
         violations.len(),
-        1,
-        "`types` must NOT be satisfied by `prototypes`/`purposes`; got {violations:#?}"
+        2,
+        "one violation per unserved file; got {violations:#?}"
     );
     assert!(
-        violations[0].contains("types"),
-        "got: {}",
-        violations[0]
-    );
-}
-
-/// If the `TOPICS` slice literal cannot be located at all, that is itself a
-/// violation — never a silent pass.
-///
-/// The check's whole TOPICS half is a text scan anchored on that literal. If a
-/// refactor moved or renamed it, an unanchored implementation would find zero
-/// entries, conclude nothing is wired, or (worse) fall back to a whole-file
-/// scan and conclude everything is. Failing loudly is the only safe answer.
-#[test]
-fn a_missing_topics_literal_is_itself_a_violation() {
-    let src = "const SYNTAX: &str = include_str!(\"chunks/syntax.md\");\n";
-    let stems = vec!["syntax".to_string()];
-
-    let violations = reachability_violations(&stems, src);
-
-    assert!(
-        !violations.is_empty(),
-        "a language_chunks.rs with no TOPICS literal must fail loudly, not pass \
-         vacuously"
-    );
-    assert!(
-        violations.iter().any(|v| v.contains("TOPICS")),
-        "the violation must say the TOPICS literal is what could not be found, \
-         got {violations:#?}"
+        violations[0].contains(&chunk_label("a")) && violations[1].contains(&chunk_label("b")),
+        "each violation must name its own file, got {violations:#?}"
     );
 }
 
@@ -2015,11 +1207,31 @@ fn corpus() -> Vec<ChunkDoc> {
 /// the aggregate check unable to mask a loss.
 const REIFY_FENCE_FLOORS: &[(&str, usize)] = &[
     ("enums", 2),
-    ("geometry", 4),
+    ("functions", 1),
+    ("geometry", 6),
+    ("measurement", 1),
     ("purposes", 1),
+    ("solving", 3),
     ("traits", 3),
+    ("types", 1),
     ("units", 1),
 ];
+
+/// The EXACT number of fences across the whole chunk corpus.
+///
+/// A live count, held to the same standard as `REIFY_FENCE_FLOORS` and for the
+/// same reason: slack is not a safety margin. At `>= 60` against 76 fences,
+/// sixteen could vanish. That is the hollowing the per-file table exists to
+/// close, reappearing one level up. The chunk-file count is `chunk_io`'s
+/// `CHUNK_FILE_COUNT`, held to the same rule.
+///
+/// Compared with `>=` in `assert_corpus_is_not_vacuous`, whose job is to fail
+/// FAST and specifically — a vacuous scan must not be reported as four
+/// unrelated check failures. The EXACTNESS obligation is a separate,
+/// separately-named test, `total_fence_count_is_exact_not_slack`, so a diff that
+/// legitimately adds a fence gets a message telling it to re-measure rather
+/// than a vacuity warning describing a bug that did not happen.
+const TOTAL_FENCE_COUNT: usize = 86;
 
 /// The corpus-wide floor on ```` ```reify-invalid ```` fences.
 ///
@@ -2029,35 +1241,15 @@ const REIFY_FENCE_FLOORS: &[(&str, usize)] = &[
 /// dimension-crossing sample). Not a per-file table like the `reify` one: the
 /// tag is rare enough that a corpus total still attributes a loss unambiguously,
 /// and a per-file entry would freeze WHICH chunk gets to teach by counterexample.
-/// The EXACT number of `.md` files in the chunks dir, and the EXACT number of
-/// fences across them.
-///
-/// Both are live counts, held to the same standard as `REIFY_FENCE_FLOORS` and
-/// for the same reason: slack is not a safety margin. At `>= 16` against 17
-/// files a whole chunk could be deleted with nothing going red and no constant
-/// to lower; at `>= 60` against 76 fences, sixteen could vanish. That is the
-/// hollowing the per-file table exists to close, reappearing one level up.
-///
-/// They are compared with `>=` HERE because this function's job is to fail FAST
-/// and specifically — a vacuous scan must not be reported as four unrelated
-/// check failures. The EXACTNESS obligation is a separate, separately-named
-/// test, `corpus_counts_are_exact_not_slack`, so a diff that legitimately adds
-/// a chunk or a fence gets a message telling it to re-measure rather than a
-/// vacuity warning describing a bug that did not happen.
-pub(crate) const CHUNK_FILE_COUNT: usize = 17;
-const TOTAL_FENCE_COUNT: usize = 76;
-
 const REIFY_INVALID_FENCE_FLOOR: usize = 1;
 
 /// ANTI-VACUITY. Asserted BEFORE every corpus check.
 ///
 /// A gate whose entire purpose is catching omission drift can itself drift into
 /// silence: a parser regression that discovers nothing would leave every loop
-/// below iterating zero times and every check GREEN, protecting nothing. This
-/// is the same defence `reify_tagged_fences_in_geometry_chunk_compile` already
-/// carries for its own scrape, applied
-/// to all three axes the checks depend on — files discovered, fences parsed,
-/// and bare ```` ```reify ```` fences actually reached.
+/// below iterating zero times and every check GREEN, protecting nothing. So
+/// all three axes the checks depend on are floored — files discovered, fences
+/// parsed, and bare ```` ```reify ```` fences actually reached.
 fn assert_corpus_is_not_vacuous(corpus: &[ChunkDoc]) {
     // A file that failed to PARSE contributes zero fences, which would drag the
     // counts below toward a misleading "the parser has regressed" verdict. Name
@@ -2172,16 +1364,6 @@ fn assert_corpus_is_not_vacuous(corpus: &[ChunkDoc]) {
     );
 }
 
-/// Render an accumulated violation list as one panic message.
-pub(crate) fn report(check: &str, violations: &[String]) {
-    assert!(
-        violations.is_empty(),
-        "{check}: {} violation(s)\n\n{}\n",
-        violations.len(),
-        violations.join("\n\n")
-    );
-}
-
 /// CHECK 2 — no fence anywhere in the corpus is untagged.
 #[test]
 fn no_chunk_fence_is_untagged() {
@@ -2246,24 +1428,13 @@ fn every_reify_invalid_fence_actually_errors() {
 /// CHECK 4 — every chunk on disk is reachable through the MCP tool.
 #[test]
 fn every_chunk_is_reachable_through_the_mcp_tool() {
-    let stems = discover_chunk_stems();
-    assert!(
-        stems.len() >= 16,
-        "the chunk-dir scan found only {} `.md` file(s) — the reachability \
-         check is vacuous",
-        stems.len()
-    );
-
-    let src = std::fs::read_to_string(LANGUAGE_CHUNKS_RS).unwrap_or_else(|e| {
-        panic!("{LANGUAGE_CHUNKS_RS} must be readable ({e}) — update LANGUAGE_CHUNKS_RS if it moved")
-    });
+    let on_disk = all_chunks("the reachability check");
 
     report(
         "chunk files that are unreachable through `reify_language_reference`. A \
-         chunk wired in neither place ships to nobody; one missing only from \
-         TOPICS compiles in and answers `get_chunk` yet cannot be enumerated, \
-         which is the drift a reader never sees",
-        &reachability_violations(&stems, &src),
+         chunk that no enumerated topic of its own name serves byte-for-byte \
+         ships in the repo to nobody, which is the drift a reader never sees",
+        &reachability_violations(&on_disk, &served_chunks()),
     );
 }
 
@@ -2273,13 +1444,9 @@ fn every_chunk_is_reachable_through_the_mcp_tool() {
 /// `assert_corpus_is_not_vacuous` only ever asserts `live >= floor` and that an
 /// entry EXISTS; neither looks at its VALUE, so nothing there stops an entry
 /// going slack. Why slack is not a safety margin is argued on
-/// `REIFY_FENCE_FLOORS` and restated in this test's own failure message.
-///
-/// The EXACT-count rule is imported, not invented:
-/// `reify_tagged_fences_in_geometry_chunk_compile` already sets its own floor
-/// "to the EXACT live count per the re-measurement protocol ... a floor under
-/// live is the measured incident that protocol exists to prevent, not a safety
-/// margin".
+/// `REIFY_FENCE_FLOORS` and restated in this test's own failure message: a
+/// floor under live is the incident this test exists to report, not a safety
+/// margin.
 #[test]
 fn reify_fence_floors_are_exact_not_slack() {
     let corpus = corpus();
@@ -2312,32 +1479,22 @@ fn reify_fence_floors_are_exact_not_slack() {
     }
 }
 
-/// `CHUNK_FILE_COUNT` and `TOTAL_FENCE_COUNT` must EQUAL the live corpus.
+/// `TOTAL_FENCE_COUNT` must EQUAL the live corpus.
 ///
 /// The corpus-level twin of `reify_fence_floors_are_exact_not_slack`, and it
 /// exists because that test's own argument — slack is not a safety margin —
 /// applies just as well one level up. `assert_corpus_is_not_vacuous` compares
 /// with `>=` so a vacuous scan fails fast; without this test that `>=` would be
 /// the only comparison, and the gap between floor and live would be exactly the
-/// number of chunks or fences that could disappear unremarked.
+/// number of fences that could disappear unremarked.
 ///
 /// Growing the corpus is expected and makes this go red on purpose: raise the
-/// constant in the diff that adds the file or fence. What must not happen
-/// silently is the other direction.
+/// constant in the diff that adds the fence. What must not happen silently is
+/// the other direction.
 #[test]
-fn corpus_counts_are_exact_not_slack() {
+fn total_fence_count_is_exact_not_slack() {
     let corpus = corpus();
     assert_corpus_is_not_vacuous(&corpus);
-
-    assert_eq!(
-        corpus.len(),
-        CHUNK_FILE_COUNT,
-        "{CHUNKS_DIR} holds {} `.md` file(s) while CHUNK_FILE_COUNT records \
-         {CHUNK_FILE_COUNT}. Re-measure and record the live count in the SAME \
-         diff that adds or removes a chunk — otherwise the difference is the \
-         number of chunks that can later vanish with every test still green.",
-        corpus.len()
-    );
 
     let total_fences: usize = corpus.iter().map(|doc| doc.parsed().len()).sum();
     assert_eq!(
@@ -2348,188 +1505,3 @@ fn corpus_counts_are_exact_not_slack() {
          number of fences that can later vanish unremarked."
     );
 }
-
-// ---------------------------------------------------------------------------
-// CROSS-HARNESS PIN
-//
-// A retag sweep's damaging move is never a failing test — it is a PASSING one
-// that quietly stopped protecting anything. The sibling geometry suite defends
-// itself against that with a floor at its EXACT live count, so a retag fails it
-// loudly. This pin adds the three things that floor cannot: attribution inside
-// the retag's own diff, a second literal that has to be lowered deliberately
-// alongside the sibling's, and an agreement check between the two harnesses'
-// idea of what a ```reify fence is.
-// ---------------------------------------------------------------------------
-
-/// The sibling suite's OWN scanner, with this pin's arguments bound once.
-///
-/// A call, not a copy. What this replaced claimed to reproduce
-/// `reify_tagged_fences` verbatim so the two could be seen to drift apart, but
-/// never did: the real one has been tag-parameterized since task 5759 and
-/// carries an unterminated-fence assert the copy lacked, so the
-/// drift-detection rationale did not hold. Calling it makes this pin exercise
-/// the ACTUAL coupling and turns a rename or signature change over there into
-/// a compile error here rather than silent rot.
-fn sibling_reify_fence_count(markdown: &str) -> usize {
-    reify_tagged_fences(markdown, "reify", &chunk_label("geometry")).len()
-}
-
-/// The stem whose bare-```` ```reify ```` fences the sibling suite compiles.
-const SIBLING_GEOMETRY_STEM: &str = "geometry";
-
-/// The sibling suite's own anti-vacuity floor on `geometry.md`'s bare
-/// ```` ```reify ```` fences, so a retag sweep has to lower TWO deliberate
-/// literals rather than walk under one.
-///
-/// READ OUT of `REIFY_FENCE_FLOORS` rather than restated. Both this pin and
-/// that table describe the same quantity — how many bare ```` ```reify ````
-/// fences `geometry.md` carries — and a second literal spelling it could drift
-/// from the first while every test stayed green, leaving the pin to fail for a
-/// reason its own message misdescribes. One literal, in the table that already
-/// owns per-file counts and that `reify_fence_floors_are_exact_not_slack`
-/// already holds to the EXACT live value.
-///
-/// The sibling's own inline `fences.len() >= 4` remains a genuinely
-/// independent literal over in `reify_tagged_fences_in_geometry_chunk_compile`,
-/// which is what makes this a mirror of something rather than a restatement of
-/// itself. Nothing here can enforce equality with it — it is a local in another
-/// module — so the pin's failure message names it explicitly as the second
-/// place to look.
-fn sibling_geometry_reify_fence_floor() -> usize {
-    REIFY_FENCE_FLOORS
-        .iter()
-        .find(|(stem, _)| *stem == SIBLING_GEOMETRY_STEM)
-        .map(|(_, floor)| *floor)
-        .unwrap_or_else(|| {
-            panic!(
-                "REIFY_FENCE_FLOORS has no `{SIBLING_GEOMETRY_STEM}` entry, but a \
-                 sibling suite compiles that file's bare ```reify fences and this \
-                 pin mirrors its floor. Removing the entry does not retire the \
-                 coupling — it hides it. Restore the entry at the file's exact \
-                 live count, or retire the sibling's subject and this pin together."
-            )
-        })
-}
-
-/// Does `markdown` still carry enough bare ```` ```reify ```` fences to keep the
-/// sibling suite's compile subjects?
-///
-/// A named predicate rather than an inline comparison, so the pin below and the
-/// hermetic controls that falsify it share ONE floor. A control that re-spelled
-/// the comparison could drift away from the assertion it claims to exercise,
-/// which is the same class of defect this whole pin exists to catch.
-fn meets_sibling_geometry_reify_floor(markdown: &str) -> bool {
-    sibling_reify_fence_count(markdown) >= sibling_geometry_reify_fence_floor()
-}
-
-/// `geometry.md` must keep ALL FOUR of its bare ```` ```reify ```` fences,
-/// because a sibling suite in this same compile unit selects them by that exact
-/// string and compiles what it finds — the coupling the module header sets out.
-///
-/// A retag over there therefore fails LOUDLY already. This pin is NOT a
-/// backstop against a silent loss; read it as adding three things the sibling's
-/// floor cannot:
-///
-/// - ATTRIBUTION IN THE RETAG'S OWN DIFF. The sibling reports a count from a
-///   file whose subject is geometry queries; this test names the retag as the
-///   cause, in the module whose subject is fence tags.
-/// - A SECOND DELIBERATE LITERAL. `geometry`'s `REIFY_FENCE_FLOORS` entry has
-///   to be lowered alongside the sibling's own inline floor, so retiring a
-///   compile subject is a decision taken twice rather than a number walked down
-///   once. See `sibling_geometry_reify_fence_floor` for why this side reads
-///   that entry instead of spelling a third copy of the same count.
-/// - THE AGREEMENT CHECK, which nothing else performs: the sibling's real
-///   scanner and this module's parser must find the SAME fences. Either side
-///   alone can be green while the two harnesses have already drifted apart on
-///   what ```` ```reify ```` means.
-#[test]
-fn geometry_chunk_retains_bare_reify_fences_for_the_sibling_smoke_suite() {
-    let content = read_chunk_file("geometry");
-    let label = chunk_label("geometry");
-
-    assert!(
-        meets_sibling_geometry_reify_floor(&content),
-        "{label} carries only {} fence(s) tagged EXACTLY `reify`, expected {} — \
-         the floor \
-         `reify_tagged_fences_in_geometry_chunk_compile` asserts for itself over this same \
-         file. That suite compiles each of these fences \
-         VERBATIM, so the retag that produced this failure is failing it too: expect two \
-         red tests, and do not read this one as the whole consequence. If a fence genuinely \
-         stopped compiling standalone, fix the fence — or retire the sibling's subject \
-         deliberately and lower BOTH floors in the same diff. Do NOT quietly retag it to \
-         `reify-fragment`.",
-        sibling_reify_fence_count(&content),
-        sibling_geometry_reify_fence_floor()
-    );
-
-    let parsed_bare_reify = parse_fences(&content)
-        .unwrap_or_else(|e| panic!("{label}: {e}"))
-        .into_iter()
-        .filter(|f| f.tag.as_deref() == Some("reify"))
-        .collect::<Vec<_>>();
-
-    let scraped = sibling_reify_fence_count(&content);
-    assert_eq!(
-        scraped,
-        parsed_bare_reify.len(),
-        "the sibling's exact-string scrape finds {scraped} bare ```reify opening line(s) in \
-         {label} but this module's parser finds {}. The two harnesses have DRIFTED: whatever \
-         one of them now believes is a `reify` fence, the other does not. Reconcile them \
-         before touching any tag.",
-        parsed_bare_reify.len()
-    );
-
-    // NEGATIVE CONTROL, hermetic — proves the assertions above can actually go
-    // RED. Retag geometry.md's own opening delimiters in memory (the real file
-    // is never written) and confirm BOTH sides stop counting them, i.e. that
-    // `reify-fragment` is not swept in by a prefix match on either side.
-    let retagged = content.replace("\n```reify\n", "\n```reify-fragment\n");
-    assert_ne!(
-        retagged, content,
-        "the negative control rewrote nothing — its `\\n```reify\\n` pattern no longer matches \
-         {label}, so it is proving nothing and must be updated with the file"
-    );
-    assert_eq!(
-        sibling_reify_fence_count(&retagged),
-        0,
-        "the sibling scrape still counted bare `reify` fences after every one was retagged to \
-         `reify-fragment` — its exact match has become a prefix match, and `reify-fragment` / \
-         `reify-schematic` bodies are now being compiled as if they were standalone modules"
-    );
-    assert_eq!(
-        parse_fences(&retagged)
-            .unwrap_or_else(|e| panic!("{label} (retagged): {e}"))
-            .into_iter()
-            .filter(|f| f.tag.as_deref() == Some("reify"))
-            .count(),
-        0,
-        "this module's parser still reported fences tagged `reify` after every one was retagged \
-         to `reify-fragment` — the EXACT-match tag contract has regressed to a prefix match"
-    );
-
-    // NEGATIVE CONTROL, PARTIAL — the case the control above cannot reach. A
-    // sweep that empties the file is caught by any floor at all; the damaging
-    // one retags SOME fences and leaves the rest, and a floor set under the live
-    // count accepts exactly that. Same hermetic shape: the real file is never
-    // written.
-    let live = sibling_reify_fence_count(&content);
-    let partly_retagged = content.replacen("\n```reify\n", "\n```reify-fragment\n", 2);
-    assert_eq!(
-        sibling_reify_fence_count(&partly_retagged) + 2,
-        live,
-        "the partial control did not retag exactly two opening delimiters in {label} — its \
-         `\\n```reify\\n` pattern no longer matches the file the way it assumes, so it is not \
-         exercising the case it names and must be updated with the file"
-    );
-    assert!(
-        !meets_sibling_geometry_reify_floor(&partly_retagged),
-        "retagging two of {label}'s {live} bare ```reify fences to `reify-fragment` still \
-         satisfies the mirrored floor ({}). \
-         A floor under the live count pins nothing above itself: those two fences could be \
-         retagged in any future sweep and this pin — the one test whose whole purpose is \
-         naming that retag as the cause — would stay green. Raise the floor to the sibling \
-         suite's own live count.",
-        sibling_geometry_reify_fence_floor()
-    );
-}
-

@@ -28,7 +28,7 @@
 //! PRD §5.1 spec.
 //!
 //! All tests use the production-path `load_stdlib_module()` helper that
-//! exercises the same embedded + sequential-prelude compilation path as
+//! exercises the same embedded + strict (declared-imports) compilation path as
 //! production. This mirrors the helper trio in `buckling_stdlib_compile.rs`.
 
 use reify_compiler::*;
@@ -43,7 +43,8 @@ use reify_test_support::{
 
 /// Return the `std/modal/analysis` CompiledModule from the production stdlib
 /// loader. Exercises the exact same code path as production: embedded source,
-/// sequential compilation with growing prelude, OnceLock caching.
+/// each stdlib module compiled against its declared imports (strict build),
+/// OnceLock caching.
 ///
 /// Panics if the module is not found — which is the expected failure mode
 /// until step-2 lands the .ri file and loader registration.
@@ -71,8 +72,8 @@ fn load_stdlib_module() -> &'static CompiledModule {
 ///
 /// This lookup doubles as the `std.modal.analysis` EXPORT-SURFACE pin for every
 /// name it is called with: `load_stdlib_module()` is the production embedded +
-/// sequential-prelude path, so a structure that failed to reach the module's
-/// export surface panics here rather than being silently unobservable.
+/// strict (declared-imports) path, so a structure that failed to reach the
+/// module's export surface panics here rather than being silently unobservable.
 #[allow(dead_code)]
 fn find_structure(name: &str) -> &'static TopologyTemplate {
     let module = load_stdlib_module();
@@ -135,6 +136,13 @@ fn judges_rayleigh_ctor_arg(d: &Diagnostic) -> bool {
         && RAYLEIGH_PARAMS
             .iter()
             .any(|p| ctor_diagnostic_names_arg(&d.message, p))
+}
+
+/// True when `d` is a ctor-conformance diagnostic naming `ModalOptions`'
+/// `shift_frequency` slot — the [`judges_rayleigh_ctor_arg`] narrowing, for the
+/// same reasons.
+fn judges_shift_frequency_ctor_arg(d: &Diagnostic) -> bool {
+    is_ctor_conformance_code(d.code) && ctor_diagnostic_names_arg(&d.message, "shift_frequency")
 }
 
 // ─── step-1: module loads with zero error diagnostics ────────────────────────
@@ -263,10 +271,9 @@ fn no_damping_marker_structure() {
 ///   (a) exactly 2 params, (b) the declared (name, dimension) PAIRS are
 ///       (alpha, Frequency) and (beta, Time). Declaration ORDER is not part
 ///       of the claim — it appears only because the assertion loop below
-///       walks `params` positionally. That ctor args bind by NAME, and that
-///       the mislabel path still binds leniently to `__arg{i}` (so a renamed
-///       param falls back to its default, under a Warning pre-δ), are pinned
-///       executably in the binder's own contract home,
+///       walks `params` positionally. That ctor args bind by NAME, and what
+///       an unknown (mislabelled) arg does, are pinned executably in the
+///       binder's own contract home,
 ///       `harness_structure_declarations/struct_ctor_field_conformance_tests.rs`,
 ///       by `structure_ctor_args_bind_by_name_not_positionally` and
 ///       `misspelled_ctor_label_is_diagnosed_but_still_leniently_appended`,
@@ -782,21 +789,25 @@ fn mode_struct_has_no_constraints_or_defaults() {
 ///                                                        → `Type::StructureRef`)
 ///   - `boundary_conditions    : List<Support>`           (`Support` is the
 ///                                                        marker trait from
-///                                                        `std.fea.multi_case`,
-///                                                        in the growing prelude
+///                                                        `std.fea.types`,
+///                                                        reached via `import
+///                                                        std.fea.types`
 ///                                                        → `Type::TraitObject`,
-///                                                        same as trajectory's
-///                                                        `List<BoundaryCondition>`)
+///                                                        same shape as
+///                                                        trajectory's
+///                                                        `CascadedShaper.shapers
+///                                                        : List<Shaper>`)
 ///   - `damping               : DampingDescriptor`       (trait-typed
 ///                                                        → `Type::TraitObject`)
 ///   - `mass_matrix_norm       : Real`                    (‖M‖ diagnostic)
 ///   - `stiffness_matrix_norm  : Real`                    (‖K‖ diagnostic)
 ///
-/// Type representations confirmed against the trajectory precedent
-/// (`trajectory_stdlib_compile.rs:628-639`): a module-local structure name
-/// resolves to `Type::StructureRef`, a prelude marker trait resolves to
-/// `Type::TraitObject`, and `List<Trait>` wraps the trait object in
-/// `Type::List`.
+/// Type representations confirmed against the trajectory precedents
+/// (`trajectory_stdlib_compile.rs::piecewise_polynomial_profile_has_correct_param_shape`
+/// and `trajectory_stdlib_compile.rs::cascaded_shaper_struct_has_correct_param_shape`):
+/// a module-local structure name resolves to `Type::StructureRef`, an
+/// imported marker trait resolves to `Type::TraitObject`, and `List<Trait>`
+/// wraps the trait object in `Type::List`.
 ///
 /// `ModalResult` is solver-populated only: every field is determined by the
 /// modal solve, so no caller-supplied defaults are meaningful and no scalar
@@ -900,17 +911,15 @@ fn modal_result_struct_has_correct_param_shape() {
 ///                                                        → `List<TraitObject>`)
 ///   - `damping             : DampingDescriptor`         (trait-typed
 ///                                                        → `Type::TraitObject`)
-///   - `sigma               : Real`                       (spectral shift origin)
+///   - `shift_frequency     : Frequency`                  (Hz; the trampoline
+///                                                        shifts to λ = (2π·f)²)
 ///   - `tol                 : Real`                       (convergence tolerance)
 ///   - `max_iters           : Int`                        (Lanczos iteration cap)
-///   - `reference_direction  : Vector3<Dimensionless>`     (unit excitation
-///                                                        direction — a unit
-///                                                        vector is
-///                                                        dimensionless, so
-///                                                        `Dimensionless` is
-///                                                        mathematically
-///                                                        accurate, NOT a
-///                                                        placeholder)
+///   - `reference_direction  : Direction`                  (unit excitation
+///                                                        direction — a
+///                                                        `Direction` datum,
+///                                                        unit by
+///                                                        construction)
 ///   - `element_order        : ElementOrder`               (P1/P2 finite-element
 ///                                                        order for the (K, M)
 ///                                                        assembly; task 4066 —
@@ -918,13 +927,9 @@ fn modal_result_struct_has_correct_param_shape() {
 ///                                                        same as
 ///                                                        `ElasticOptions.element_order`)
 ///
-/// `reference_direction` uses `Vector3<Dimensionless>` — identical to the
-/// `Mode.shape : List<Vector3<Dimensionless>>` encoding. `Vector3<Real>` is
-/// NOT valid .ri syntax: the `Vector3<Q>` resolver requires `Q` to resolve
-/// to a `DimensionVector`, and `Real` is a primitive scalar, not a dimension
-/// name. `Vector3<Dimensionless>` resolves to
-/// `Type::vec3(Type::dimensionless_scalar())` (same representation pinned by
-/// `mode_struct_has_correct_param_shape`).
+/// `reference_direction` is a `Direction` (direction-typing ζ-c), resolving
+/// to `Type::Direction`: a direction is a datum, not the dimensionless vector
+/// `Mode.shape : List<Vector3<Dimensionless>>` encodes.
 ///
 /// This test pins ONLY the param count, names, declaration order, and types.
 /// Defaults are pinned separately by step-15
@@ -942,7 +947,7 @@ fn modal_options_struct_has_correct_param_shape() {
         params.len(),
         8,
         "ModalOptions should have exactly 8 param cells (n_modes, \
-         boundary_conditions, damping, sigma, tol, max_iters, \
+         boundary_conditions, damping, shift_frequency, tol, max_iters, \
          reference_direction, element_order), got: {:?}",
         names
     );
@@ -958,13 +963,15 @@ fn modal_options_struct_has_correct_param_shape() {
             "damping",
             Type::TraitObject("DampingDescriptor".to_string()),
         ),
-        ("sigma", Type::dimensionless_scalar()),
+        (
+            "shift_frequency",
+            Type::Scalar {
+                dimension: DimensionVector::FREQUENCY,
+            },
+        ),
         ("tol", Type::dimensionless_scalar()),
         ("max_iters", Type::Int),
-        (
-            "reference_direction",
-            Type::vec3(Type::dimensionless_scalar()),
-        ),
+        ("reference_direction", Type::Direction),
         // task 4066 — P1/P2 finite-element-order selector for the (K, M)
         // assembly; `Type::Enum("ElementOrder")`, exactly like
         // `ElasticOptions.element_order` (solver_elastic_tests.rs:204).
@@ -975,8 +982,8 @@ fn modal_options_struct_has_correct_param_shape() {
     assert_eq!(
         names, expected_names,
         "ModalOptions params must be declared in canonical order \
-         (n_modes, boundary_conditions, damping, sigma, tol, max_iters, \
-         reference_direction, element_order); got: {:?}",
+         (n_modes, boundary_conditions, damping, shift_frequency, tol, \
+         max_iters, reference_direction, element_order); got: {:?}",
         names
     );
 
@@ -1000,7 +1007,9 @@ fn modal_options_struct_has_correct_param_shape() {
 ///
 ///   - `n_modes   = 10`           (mirrors `BucklingOptions.n_modes`; the
 ///                                "first few modes" inspection workflow)
-///   - `sigma     = 0.0`          (smallest-|λ| / lowest-frequency cluster)
+///   - `shift_frequency = 0Hz`    (σ = 0: smallest-|λ| / lowest-frequency
+///                                cluster; a dimensioned FREQUENCY literal,
+///                                never a bare `Real`)
 ///   - `tol       = 0.000000001`  (= 1e-9; decimal literal because Reify's
 ///                                number grammar has no scientific notation —
 ///                                strict-equality discipline per
@@ -1030,14 +1039,25 @@ fn modal_options_param_defaults_match_spec() {
         ),
     }
 
-    // sigma = 0.0 (strict equality; IEEE-754 round-to-nearest deterministic)
-    let sigma_default = require_default(template, "sigma");
-    match &sigma_default.kind {
-        CompiledExprKind::Literal(Value::Real(v)) => {
-            assert_eq!(*v, 0.0, "sigma default should be exactly 0.0, got: {}", v)
-        }
+    // shift_frequency = 0Hz (strict equality on the SI magnitude AND dimension)
+    let shift_default = require_default(template, "shift_frequency");
+    match &shift_default.kind {
+        CompiledExprKind::Literal(Value::Scalar {
+            si_value,
+            dimension,
+        }) => assert_eq!(
+            (*si_value, *dimension),
+            (0.0, DimensionVector::FREQUENCY),
+            "shift_frequency default should be exactly 0Hz"
+        ),
+        CompiledExprKind::Literal(Value::Real(r)) => panic!(
+            "shift_frequency default is a BARE Real({}) — it must be the \
+             dimensioned FREQUENCY literal `0Hz`",
+            r
+        ),
         other => panic!(
-            "sigma default should be Literal(Value::Real(0.0)), got: {:?}",
+            "shift_frequency default should be Literal(Value::Scalar {{ 0.0, \
+             FREQUENCY }}), got: {:?}",
             other
         ),
     }
@@ -1114,16 +1134,12 @@ fn modal_options_param_defaults_match_spec() {
 /// eval test would duplicate that generic coverage without adding signal.
 ///
 /// Explicitly NOT constrained (regression-gated by the tight count==3):
-///   - `sigma`               : any spectral shift is physically valid (the
-///                              negative side of the spectrum is meaningful);
-///                              `sigma >= 0` would wrongly forbid it. Mirrors
-///                              the `BucklingOptions.sigma` discipline.
-///   - `reference_direction` : the `norm() > 0` invariant is a method-call on
-///                              Vector3, NOT a scalar predicate, so it is not
-///                              expressible in Reify's `constraint` grammar.
-///                              Deferred to the runtime trampoline (future
-///                              task ζ) per plan design-decision-4, mirroring
-///                              `BucklingOptions.mode` allowlist-deferral.
+///   - `shift_frequency`     : the trampoline squares it (λ = (2π·f)²), so a
+///                              negative value selects the same λ as its
+///                              magnitude; a `>= 0Hz` constraint would add a
+///                              failure mode with no physical content.
+///   - `reference_direction` : a `Direction`, unit by construction, so it
+///                              needs no `norm() > 0` constraint.
 ///   - `damping`             : trait-typed; not scalar-predicable.
 ///   - `boundary_conditions` : collection of trait objects; not scalar-
 ///                              predicable.
@@ -1137,14 +1153,15 @@ fn modal_options_constrains_positivity_invariants() {
     let template = find_structure("ModalOptions");
 
     // Tight count: exactly 3 constraints. A weaker `>= 3` would let a bogus
-    // 4th constraint (e.g., an accidental `constraint sigma >= 0` that would
-    // silently exclude negative-side-of-spectrum shifts) pass. The .ri file's
-    // "explicitly NOT constrained" note is enforced here as a regression gate.
+    // 4th constraint (e.g., an accidental `constraint shift_frequency >= 0Hz`,
+    // a failure mode with no physical content since the conversion squares the
+    // value) pass. The .ri file's "explicitly NOT constrained" note is enforced
+    // here as a regression gate.
     assert_eq!(
         template.constraints.len(),
         3,
         "ModalOptions should declare exactly 3 constraints \
-         (n_modes > 0, tol > 0, max_iters > 0); sigma / damping / \
+         (n_modes > 0, tol > 0, max_iters > 0); shift_frequency / damping / \
          boundary_conditions / reference_direction are explicitly NOT \
          constrained per the .ri file. Got {} constraints: {:?}",
         template.constraints.len(),
@@ -1192,6 +1209,92 @@ fn modal_options_constrains_positivity_invariants() {
     }
 }
 
+// ─── task-6097: shift_frequency is a dimension-checked Frequency slot ────────
+
+/// Compile one structure holding a FULL `ModalOptions` ctor whose shift arg is
+/// `shift_arg` (label and value, e.g. `"shift_frequency: 100Hz"`).
+fn compile_modal_options_with_shift(shift_arg: &str) -> CompiledModule {
+    compile_source_with_stdlib(&format!(
+        r#"
+structure ShiftFrequencyCtorProbe {{
+    let beam = box(1000mm, 100mm, 100mm)
+    let opts = ModalOptions(
+        n_modes: 2,
+        boundary_conditions: [FixedSupport(target: face(beam, "x_min"))],
+        damping: NoDamping(),
+        {shift_arg},
+        tol: 0.000000001,
+        max_iters: 200,
+        reference_direction: dir(0.0, 0.0, 1.0),
+        element_order: ElementOrder.P1
+    )
+}}
+"#
+    ))
+}
+
+/// Task #6097 retyped `ModalOptions.sigma : Real` (λ-space) to
+/// `shift_frequency : Frequency` (Hz). Mirrors the task-6093 RayleighDamping
+/// pin [`bare_real_rayleigh_ctor_arg_emits_arg_type_mismatch`], plus the
+/// migration safety net for callers still spelling the old label:
+///
+///   (i)   a bare `100.0` is not a frequency → exactly one ArgTypeMismatch;
+///   (ii)  `100Hz` is accepted → no ctor-conformance diagnostic at ANY severity
+///         (`examples_smoke` gates the migrated corpus at any severity);
+///   (iii) the legacy `sigma:` label is diagnosed as CtorUnknownField, named
+///         QUOTED (see `misspelled_ctor_label_is_diagnosed_but_still_leniently_appended`
+///         for why a bare `contains("sigma")` is the wrong narrowing).
+#[test]
+fn shift_frequency_ctor_arg_is_dimension_checked() {
+    let bare = compile_modal_options_with_shift("shift_frequency: 100.0");
+    let mismatches: Vec<&str> = bare
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.code == Some(DiagnosticCode::ArgTypeMismatch) && judges_shift_frequency_ctor_arg(d)
+        })
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        mismatches.len(),
+        1,
+        "a bare dimensionless literal at the Frequency slot must raise exactly \
+         one ArgTypeMismatch naming `shift_frequency`; got {:?} out of module \
+         diagnostics {:#?}",
+        mismatches,
+        bare.diagnostics
+    );
+
+    let migrated = compile_modal_options_with_shift("shift_frequency: 100Hz");
+    let migrated_judged: Vec<&Diagnostic> = migrated
+        .diagnostics
+        .iter()
+        .filter(|d| judges_shift_frequency_ctor_arg(d))
+        .collect();
+    assert!(
+        migrated_judged.is_empty(),
+        "the unit-literal form must be accepted — no ctor-conformance diagnostic \
+         at ANY severity may name `shift_frequency`; got: {:#?}",
+        migrated_judged
+    );
+
+    let legacy = compile_modal_options_with_shift("sigma: 0.0");
+    let names_legacy_label = |m: &str| m.contains("'sigma'") || m.contains("`sigma`");
+    let unknown_field: Vec<&Diagnostic> = legacy
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.code == Some(DiagnosticCode::CtorUnknownField) && names_legacy_label(&d.message)
+        })
+        .collect();
+    assert!(
+        !unknown_field.is_empty(),
+        "a caller still spelling the pre-#6097 `sigma:` label must be told so \
+         with a CtorUnknownField naming it; got module diagnostics {:#?}",
+        legacy.diagnostics
+    );
+}
+
 // ─── η additions: ForcingFunction family ─────────────────────────────────────
 
 /// Recursively walk an expression tree collecting `(method_name, member_name)`
@@ -1230,7 +1333,7 @@ fn collect_method_call_chain(expr: &CompiledExpr) -> Vec<(&str, &str)> {
 /// declare exactly 4 params in declaration order:
 ///
 ///   - `at        : Selector`                 (topology selector for force location; task 4577)
-///   - `direction : Vector3<Dimensionless>`   (unit excitation vector)
+///   - `direction : Direction`                (unit excitation direction)
 ///   - `magnitude : Force`                    (positive scalar size)
 ///   - `start_time : Time`                    (step onset time)
 ///
@@ -1257,7 +1360,7 @@ fn step_force_struct_has_correct_param_shape() {
     // (b) param names + types in declaration order
     let expected: &[(&str, Type)] = &[
         ("at", Type::AnySelector), // RED until step-6 changes at:String->at:Selector
-        ("direction", Type::vec3(Type::dimensionless_scalar())),
+        ("direction", Type::Direction),
         (
             "magnitude",
             Type::Scalar {
@@ -1310,7 +1413,7 @@ fn step_force_struct_has_correct_param_shape() {
 /// Must declare exactly 4 params in declaration order:
 ///
 ///   - `at        : Selector`                 (topology selector for force location; task 4577)
-///   - `direction : Vector3<Dimensionless>`   (unit excitation vector)
+///   - `direction : Direction`                (unit excitation direction)
 ///   - `impulse   : Impulse`                  (N·s = momentum = kg·m·s⁻¹)
 ///   - `time      : Time`                     (delta-application time)
 ///
@@ -1340,7 +1443,7 @@ fn impulse_force_struct_has_correct_param_shape() {
     // (b) param names + types in declaration order
     let expected: &[(&str, Type)] = &[
         ("at", Type::AnySelector), // RED until step-6 changes at:String->at:Selector
-        ("direction", Type::vec3(Type::dimensionless_scalar())),
+        ("direction", Type::Direction),
         (
             "impulse",
             // Tightened from the `Real` PLACEHOLDER to the registered Impulse
@@ -1395,7 +1498,7 @@ fn impulse_force_struct_has_correct_param_shape() {
 /// Must declare exactly 5 params in declaration order:
 ///
 ///   - `at        : Selector`                 (topology selector for force location; task 4577)
-///   - `direction : Vector3<Dimensionless>`   (unit excitation vector)
+///   - `direction : Direction`                (unit excitation direction)
 ///   - `amplitude : Force`                    (positive peak force)
 ///   - `frequency : Frequency`                (positive cycles/second)
 ///   - `phase     : Angle`                    (phase offset; default 0deg)
@@ -1424,7 +1527,7 @@ fn harmonic_force_struct_has_correct_param_shape() {
     // (b) param names + types in declaration order
     let expected: &[(&str, Type)] = &[
         ("at", Type::AnySelector), // RED until step-6 changes at:String->at:Selector
-        ("direction", Type::vec3(Type::dimensionless_scalar())),
+        ("direction", Type::Direction),
         (
             "amplitude",
             Type::Scalar {
@@ -1502,7 +1605,7 @@ fn harmonic_force_struct_has_correct_param_shape() {
 /// (Duhamel/Newmark-β fallback). Must declare exactly 4 params in order:
 ///
 ///   - `at           : Selector`       (topology selector for force location; task 4577)
-///   - `direction    : Vector3<Dimensionless>` (unit excitation vector)
+///   - `direction    : Direction`      (unit excitation direction)
 ///   - `time_samples : List<Time>`     (non-uniform time stamps)
 ///   - `force_samples: List<Force>`    (force magnitudes at each sample)
 ///
@@ -1530,7 +1633,7 @@ fn sampled_force_struct_has_correct_param_shape() {
     // (b) param names + types in declaration order
     let expected: &[(&str, Type)] = &[
         ("at", Type::AnySelector), // RED until step-6 changes at:String->at:Selector
-        ("direction", Type::vec3(Type::dimensionless_scalar())),
+        ("direction", Type::Direction),
         (
             "time_samples",
             Type::List(Box::new(Type::Scalar {
@@ -1800,8 +1903,8 @@ fn impulse_force_constrains_impulse_positive() {
 
 /// `StepForce` must declare exactly 1 constraint: `magnitude > 0N`.
 ///
-/// Convention: `direction : Vector3<Dimensionless>` carries the sign (unit
-/// vector); `magnitude : Force` carries the positive scalar size. A negative
+/// Convention: `direction : Direction` carries the sign (a unit
+/// direction); `magnitude : Force` carries the positive scalar size. A negative
 /// magnitude is meaningless when direction is the sign-carrying unit vector.
 /// PRD §5.1 user-observable signal; task-2544 explicit-contract convention.
 ///
@@ -1983,7 +2086,7 @@ fn forcing_time_history_struct_has_correct_param_shape() {
 /// construction (via SIR-α's `check_constraints_against_templates`) rather than
 /// waiting for the transient_response trampoline (task θ) to flag it. Follows
 /// the task-2544 explicit-contract convention mirrored by
-/// `PiecewisePolynomialProfile.constraint waypoints.count > 0` (trajectory.ri:230).
+/// `PiecewisePolynomialProfile.constraint waypoints.count > 0` (`trajectory.ri :: PiecewisePolynomialProfile`).
 #[test]
 fn forcing_time_history_constrains_sources_nonempty() {
     let template = find_structure("ForcingTimeHistory");
@@ -2197,12 +2300,12 @@ fn part_value_accepted_where_part_param_declared() {
     let source = r#"
 structure PartBoundarySmoke {
     let b   = box(10mm, 10mm, 10mm)
-    let dir = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
     let tol = 1deg
-    let face_sel = faces_by_normal(b, dir, tol)
+    let face_sel = faces_by_normal(b, up, tol)
     let step = StepForce(
         at: face_sel,
-        direction: vec3(0.0, 0.0, 1.0),
+        direction: dir(0.0, 0.0, 1.0),
         magnitude: 10N,
         start_time: 0s
     )
@@ -2316,12 +2419,12 @@ fn string_arg_to_part_param_rejected() {
     let source = r#"
 structure PartLeniencySmoke {
     let b   = box(10mm, 10mm, 10mm)
-    let dir = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
     let tol = 1deg
-    let face_sel = faces_by_normal(b, dir, tol)
+    let face_sel = faces_by_normal(b, up, tol)
     let step = StepForce(
         at: face_sel,
-        direction: vec3(0.0, 0.0, 1.0),
+        direction: dir(0.0, 0.0, 1.0),
         magnitude: 10N,
         start_time: 0s
     )
@@ -2461,7 +2564,7 @@ structure ScalarParamDefaults {
 /// diagnostics — the task's stated boundary "a StepForce.at selecting a face
 /// type-checks" (PRD §6/§8.4).
 ///
-/// Uses the bt7 kernel-free idiom: `faces_by_normal(b, dir, tol)` with
+/// Uses the bt7 kernel-free idiom: `faces_by_normal(b, up, tol)` with
 /// let-bound arguments so the selector stays kernel-free (never realized
 /// against a mesh). The force-location value is type-only at compile time;
 /// runtime Selector→mesh-node resolution is task 4122.
@@ -2478,12 +2581,12 @@ fn step_force_at_selector_compiles_with_zero_errors() {
     let source = r#"
 structure StepForceSelectorSmoke {
     let b   = box(10mm, 10mm, 10mm)
-    let dir = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
     let tol = 1deg
-    let face_sel = faces_by_normal(b, dir, tol)
+    let face_sel = faces_by_normal(b, up, tol)
     let step = StepForce(
         at: face_sel,
-        direction: vec3(0.0, 0.0, 1.0),
+        direction: dir(0.0, 0.0, 1.0),
         magnitude: 10N,
         start_time: 0s
     )
@@ -2520,7 +2623,7 @@ fn step_force_real_at_arg_rejected() {
 structure StepForceRealAtSmoke {
     let step = StepForce(
         at: 0.0,
-        direction: vec3(0.0, 0.0, 1.0),
+        direction: dir(0.0, 0.0, 1.0),
         magnitude: 10N,
         start_time: 0s
     )
@@ -2562,7 +2665,7 @@ fn step_force_string_at_arg_rejected() {
 structure StepForceStringAtSmoke {
     let step = StepForce(
         at: "tip",
-        direction: vec3(0.0, 0.0, 1.0),
+        direction: dir(0.0, 0.0, 1.0),
         magnitude: 10N,
         start_time: 0s
     )
@@ -2604,7 +2707,7 @@ fn step_force_int_at_arg_rejected() {
 structure StepForceIntAtSmoke {
     let step = StepForce(
         at: 5,
-        direction: vec3(0.0, 0.0, 1.0),
+        direction: dir(0.0, 0.0, 1.0),
         magnitude: 10N,
         start_time: 0s
     )
@@ -2647,7 +2750,7 @@ structure StepForceValueRefAtSmoke {
     let x = 0.0
     let step = StepForce(
         at: x,
-        direction: vec3(0.0, 0.0, 1.0),
+        direction: dir(0.0, 0.0, 1.0),
         magnitude: 10N,
         start_time: 0s
     )

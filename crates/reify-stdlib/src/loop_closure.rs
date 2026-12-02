@@ -51,7 +51,11 @@
 //! design rationale and convergence-tolerance defaults (1 µm position, 1 µrad
 //! rotation — surfaced as `NewtonConfig` knobs in `reify_constraints::loop_closure`).
 
+use reify_core::Diagnostic;
 use reify_ir::Value;
+use reify_ir::arg_acceptance::{
+    ArgRejection, angle_spec, length_spec, read_arg, read_arg_or_bare,
+};
 
 use crate::eval_builtin;
 use crate::loop_closure_value::{JointKind, JointValue};
@@ -203,10 +207,7 @@ pub fn joint_range_midpoint(joint: &Value) -> Option<JointValue> {
             let mid = range_midpoint(map, "range")?;
             Some(JointValue::Scalar(mid))
         }
-        JointKind::Coupling => {
-            let parent = map.get(&Value::String("parent".to_string()))?;
-            joint_range_midpoint(parent)
-        }
+        JointKind::Coupling => joint_range_midpoint(coupling_parent(joint)?),
         // 0-DOF — empty free-variable space; no midpoint to seed.
         JointKind::Fixed => None,
         JointKind::Planar => {
@@ -285,7 +286,9 @@ pub fn per_joint_jacobian_local(joint: &Value) -> Option<[f64; 6]> {
 /// `transform_log(transform_inverse(T_minus) ⋅ T_plus) / (2*eps)` to recover
 /// the central-difference column.  This is symmetric-error O(ε²) and works
 /// for every joint kind `value_for_joint` handles (all seven JOINT_KINDS post
-/// KCC-γ widening).
+/// KCC-γ widening).  Each column is the derivative w.r.t. free joint `i`'s
+/// motion variable, so every coupling of `chain[i]` in the chain moves with it
+/// (`propagate_to_couplings`).
 ///
 /// Returns `None` if `eps <= 0`, any free index is out of range, the
 /// `chain.len() != values.len()`, or any `chain_transform` along the way
@@ -324,6 +327,8 @@ pub fn chain_jacobian_fd(
             let mut minus = values.to_vec();
             perturb_storage_component(&mut plus[i], c, eps);
             perturb_storage_component(&mut minus[i], c, -eps);
+            propagate_to_couplings(chain, &mut plus, i);
+            propagate_to_couplings(chain, &mut minus, i);
             let t_plus = chain_transform(chain, &plus)?;
             let t_minus = chain_transform(chain, &minus)?;
             let t_minus_inv = eval_builtin("transform_inverse", &[t_minus]);
@@ -505,17 +510,23 @@ pub type LoopClosureSolverInputs = (
 ///   * `vals_b_initial`  — initial-guess SI values for `chain_b`. Joints with
 ///     a direct binding entry use the bound value; otherwise they resolve
 ///     through the same `resolve_joint_value` ladder as `chain_a`
-///     (coupling → parent, `fixed` → `0.0` sentinel, else range midpoint).
-///   * `free_b`          — positions in `chain_b` whose joints are free
-///     (no direct binding entry AND not the 0-DOF `fixed` kind); the solver
-///     iterates these.
+///     (coupling → its parent's value, `fixed` → `0.0` sentinel, else range
+///     midpoint).
+///   * `free_b`          — positions in `chain_b` with no direct binding
+///     whose joint is a driving joint (`joints::is_driving_joint`): `fixed`
+///     and `coupling` contribute no free variable.  The solver iterates
+///     these.
 ///
 /// Returns `None` on:
 ///   * non-Map record,
 ///   * missing/non-List `path_a` or `path_b`,
 ///   * either path empty or missing the leading world sentinel,
 ///   * any chain joint that has no resolvable SI value (no binding, not
-///     0-DOF, no midpoint — e.g. malformed Maps, unbounded ranges).
+///     0-DOF, no midpoint — e.g. malformed Maps, unbounded ranges),
+///   * any chain joint whose binding is present but refused (a value of the
+///     wrong dimension or shape for its kind) — the author's bind is never
+///     silently replaced by the range midpoint; [`binding_rejections`] names
+///     the dimension refusals.
 ///
 /// The world sentinel at chain head is identified by `kind = "world"`
 /// (matching `mechanism::is_world`) and dropped before composition — the
@@ -579,24 +590,17 @@ pub fn extract_loop_closure_chains(
     // `append_body` produces: it means a hand-built chain_a carrying such a
     // link would still resolve.
     //
-    // **Caveat — an unbound `coupling` in chain_b is UNDER-CONSTRAINED.**
-    // `is_zero_dof_joint` answers for `JointKind::Fixed` alone, so an unbound
-    // coupling lands in `free_b` and Newton iterates it as an INDEPENDENT
-    // variable: its ratio/offset relative to its parent is ignored, and the
-    // parent-tracked value `resolve_joint_value` returns serves only as the
-    // initial seed.  `bind` / `dim` / `sweep` reject that same joint outright
-    // via `make_nondriving_joint_error` ("nondriving_joint", joints.rs); the
-    // closure path does not reject it, it merely fails to enforce the
-    // coupling relation.  Honouring the ratio needs the coupled value
-    // re-derived INSIDE each Newton step, which this resolver — which
-    // computes `vals_b_initial` once, before the solve — cannot express.
-    // Tracked as #7497; the behaviour above is PINNED by
-    // `extract_loop_closure_chains_iterates_an_unbound_coupling_in_path_b`,
-    // so closing that gap reds a named test rather than drifting silently.
+    // Free-variable membership is `is_driving_kind`, so `fixed` and
+    // `coupling` never get a free variable.  A coupling's slot carries its
+    // parent's value; when that parent is free, the solver keeps chain_b's
+    // coupled slots in step with it (`propagate_to_couplings`).  chain_a is
+    // held fixed for the solve, so a chain_a coupling of a free chain_b joint
+    // keeps its parent's seed: making both chains' unbound joints unknowns is
+    // #8837 (R8).
     let mut vals_b_initial = Vec::with_capacity(chain_b.len());
     let mut free_b: Vec<usize> = Vec::new();
     for (i, joint) in chain_b.iter().enumerate() {
-        if let Some(v_jv) = direct_binding_value(joint, bindings) {
+        if let Some(v_jv) = direct_binding_value(joint, bindings).ok()? {
             vals_b_initial.push(v_jv);
         } else {
             // KCC-γ step-10: multi-DOF kinds (planar / spherical /
@@ -616,7 +620,7 @@ pub fn extract_loop_closure_chains(
             // KIND, not by the resolved value: a genuinely free prismatic
             // whose range midpoint happens to be 0.0 must stay free, so
             // matching on `JointValue::Scalar(0.0)` would be wrong.
-            if !is_zero_dof_joint(joint) {
+            if joint_kind(joint).is_some_and(is_driving_kind) {
                 free_b.push(i);
             }
         }
@@ -627,10 +631,11 @@ pub fn extract_loop_closure_chains(
 
 /// Read a joint Map's declared `kind` as the typed [`JointKind`].
 ///
-/// SPOT for this module's kind DISCRIMINATION — [`is_zero_dof_joint`] and
-/// [`joint_range_midpoint`] both dispatch through it, so the fixed/coupling
-/// split lives in one place rather than in scattered `== "fixed"` literals, and
-/// an added kind is a compile error in `joint_range_midpoint`'s typed match.
+/// SPOT for loop-closure kind DISCRIMINATION — [`joint_range_midpoint`],
+/// [`resolve_joint_value`], free-variable membership and the solver's input
+/// validation all dispatch through it, so the fixed/coupling split lives in one
+/// place rather than in scattered `== "fixed"` literals, and an added kind is a
+/// compile error in `joint_range_midpoint`'s typed match.
 ///
 /// It is NOT the SPOT for the per-kind VALUE encodings ([`value_for_joint`],
 /// [`jointvalue_from_bound_value`]): those match the kind string jointly with a
@@ -640,7 +645,7 @@ pub fn extract_loop_closure_chains(
 /// string [`JointKind::from_str`] does not recognise. All three collapse to the
 /// same "no typed kind" answer because every caller here handles an
 /// unrecognised joint exactly as it handles a recognised one it has no arm for.
-fn joint_kind(joint: &Value) -> Option<JointKind> {
+pub(crate) fn joint_kind(joint: &Value) -> Option<JointKind> {
     match joint {
         Value::Map(m) => match m.get(&Value::String("kind".to_string())) {
             Some(Value::String(s)) => JointKind::from_str(s),
@@ -650,21 +655,23 @@ fn joint_kind(joint: &Value) -> Option<JointKind> {
     }
 }
 
-/// Returns `true` when `joint` is the 0-DOF [`JointKind::Fixed`] kind — a rigid
-/// link that contributes a transform to a chain but no free variable to the
-/// solver.
+/// Whether a joint of `kind` has a motion variable of its own, and so may be a
+/// loop-closure free variable: a `coupling` takes its parent's motion and a
+/// `fixed` link has none.
 ///
-/// Read from the joint Map's declared `kind` rather than inferred from a
-/// resolved `JointValue::Scalar(0.0)`: the fixed sentinel and a genuinely
-/// free prismatic seeded at a 0.0 midpoint are indistinguishable by value.
-///
-/// `JointKind::Coupling` is deliberately NOT included, even though its DOF is
-/// derived rather than independent: excluding it from `free_b` would freeze it
-/// at its seed instead of tracking its parent, which is a different wrong
-/// answer, not a fix. See the coupling caveat in
-/// [`extract_loop_closure_chains`].
-fn is_zero_dof_joint(joint: &Value) -> bool {
-    matches!(joint_kind(joint), Some(JointKind::Fixed))
+/// The typed twin of `joints::is_driving_joint`, which gates `bind` / `dim` /
+/// `sweep`. It is not called from here because `joints` sits in a module cycle
+/// this module stays out of (`scripts/assert-module-scc.py`);
+/// `is_driving_kind_agrees_with_is_driving_joint` pins the two together.
+pub(crate) fn is_driving_kind(kind: JointKind) -> bool {
+    match kind {
+        JointKind::Prismatic
+        | JointKind::Revolute
+        | JointKind::Cylindrical
+        | JointKind::Planar
+        | JointKind::Spherical => true,
+        JointKind::Coupling | JointKind::Fixed => false,
+    }
 }
 
 /// Strip the leading world sentinel from a path (`[world, j_1, ..., j_k]` →
@@ -692,123 +699,181 @@ fn strip_world_sentinel(path: &[Value]) -> Option<Vec<Value>> {
     Some(path[1..].to_vec())
 }
 
+/// A present binding whose value does not read as its joint's motion
+/// variable: the wrong dimension (see [`BindRejection`]) or the wrong shape.
+struct RefusedBinding;
+
 /// Look up a joint's motion value via a *direct* binding entry (no coupling
-/// recursion, no midpoint fallback), wrapped as a typed [`JointValue`].
+/// recursion, no midpoint fallback), read per the joint's kind by
+/// [`jointvalue_from_bound_value`].
 ///
-/// Linear scan — same shape as snapshot.rs's `value_for` direct-binding
-/// arm, but returns the bound value as a per-DOF surface keyed on joint
-/// kind:
-///
-///   * `prismatic` / `revolute`              → `JointValue::Scalar(s)`
-///   * `coupling`                            → delegates to parent kind
-///   * `fixed`                               → `JointValue::Scalar(0.0)`
-///     (sentinel; `transform_at("fixed", _)` ignores the value)
-///   * `planar`     ← `Value::List([len, len, ang])` → `JointValue::Planar`
-///   * `spherical`  ← `Value::Orientation { w, x, y, z }` → `JointValue::Sphere`
-///   * `cylindrical` ← `Value::List([len, ang])`    → `JointValue::Cyl`
-///
-/// Returns None when no binding entry's `joint` field is structurally equal
-/// to `joint`, when the joint kind is unknown, or when the bound `value`
-/// shape doesn't match the expected per-kind surface (e.g. a Scalar bound
-/// to a planar joint, or a Vector bound to a revolute).
+/// `Ok(None)` when no binding entry's `joint` field is structurally equal to
+/// `joint`; `Err` when one is but its `value` is refused — so a caller never
+/// mistakes a refused bind for an unbound joint and seeds it from the range
+/// midpoint instead.
 ///
 /// Used in the closing-side `chain_b` walk to distinguish "user-pinned
 /// joint with explicit binding" (fixed initial value) from "free joint
 /// the solver should iterate" (no direct binding, falls through to
 /// midpoint seed + free_b membership).
-///
-/// **Dimension validation is deferred.**  `Value::as_f64()` returns the
-/// bare `si_value` regardless of the carried `Dimension`, so a user who
-/// binds a length-dimensioned scalar to a revolute joint (or vice versa)
-/// will silently feed a wrong-magnitude SI numeric value into the
-/// solver's `vals_a` / `vals_b_initial`.  The closed-chain path here is
-/// upstream of snapshot.rs's `transform_at` validation site, which
-/// catches the dimension mismatch when the solver-converged value is
-/// rehydrated for the FK re-walk via `wrap_jointvalue_for_joint` →
-/// `transform_at`.  In practice the residual-evaluation path inside
-/// `solve_loop_closure` invokes `chain_transform`, which itself routes
-/// through dimension-checked Transform composition; a wrong-dimension
-/// value will surface as a non-converging residual rather than as a
-/// silent acceptance of an inconsistent configuration.  Callers that
-/// want eager validation should compose this with the joint-kind
-/// predicate at the snapshot boundary.
-fn direct_binding_value(joint: &Value, bindings: &[Value]) -> Option<JointValue> {
-    for entry in bindings {
-        let map = match entry {
-            Value::Map(m) => m,
-            _ => continue,
-        };
-        if map.get(&Value::String("joint".to_string())) == Some(joint)
-            && let Some(v) = map.get(&Value::String("value".to_string()))
-        {
-            return jointvalue_from_bound_value(joint, v);
-        }
+fn direct_binding_value(
+    joint: &Value,
+    bindings: &[Value],
+) -> Result<Option<JointValue>, RefusedBinding> {
+    let Some(bound) = bound_value(joint, bindings) else {
+        return Ok(None);
+    };
+    match jointvalue_from_bound_value(joint, bound) {
+        Ok(Some(jv)) => Ok(Some(jv)),
+        Ok(None) | Err(_) => Err(RefusedBinding),
     }
-    None
+}
+
+/// The `value` of the first binding entry whose `joint` is structurally equal
+/// to `joint` — the same left-to-right first match as snapshot.rs's
+/// `value_for`. Malformed entries are skipped.
+fn bound_value<'a>(joint: &Value, bindings: &'a [Value]) -> Option<&'a Value> {
+    bindings.iter().find_map(|entry| match entry {
+        Value::Map(map) if map.get(&Value::String("joint".to_string())) == Some(joint) => {
+            map.get(&Value::String("value".to_string()))
+        }
+        _ => None,
+    })
+}
+
+/// A bound value refused by dimension: the rejection, and for a multi-DOF
+/// joint the index of the refused component.
+struct BindRejection {
+    component: Option<usize>,
+    rejection: ArgRejection,
+}
+
+/// A LENGTH motion component in metres: a finite LENGTH Scalar. A bare number
+/// is refused — it would otherwise read as metres, the 10-vs-10mm hazard.
+pub(crate) fn length_component(v: &Value) -> Result<Option<f64>, ArgRejection> {
+    Ok(read_arg(v, &length_spec())?.filter(|m| m.is_finite()))
+}
+
+/// An ANGLE motion component in radians: a finite ANGLE Scalar, or a bare
+/// number read as radians (the legacy spelling `transform_at`'s `trig_input`
+/// also accepts; retiring it is PRD 3's).
+fn angle_component(v: &Value) -> Result<Option<f64>, ArgRejection> {
+    Ok(read_arg_or_bare(v, &angle_spec())?.filter(|r| r.is_finite()))
 }
 
 /// Convert a bound `Value` (the `value` field of a `bind(joint, value)`
 /// binding Map) into the typed `JointValue` shape that matches the joint's
-/// kind.  Inverse of `value_for_joint` — `direct_binding_value` calls this
-/// after locating a matching binding entry.
+/// kind, reading each component at its own dimension.  Inverse of
+/// [`value_for_joint`] — `direct_binding_value` calls this after locating a
+/// matching binding entry.
 ///
-/// Per-kind surface contract (mirrors `value_for_joint` at loop_closure.rs:399):
-///   * `prismatic` / `revolute`              → `Scalar(v.as_f64()?)`
+/// Per-kind surface contract (mirrors [`value_for_joint`]):
+///   * `prismatic` ← LENGTH                  → `Scalar(m)`
+///   * `revolute`  ← ANGLE (or bare radians) → `Scalar(rad)`
 ///   * `coupling`                            → recurses through `parent` kind
 ///   * `fixed`                               → `Scalar(0.0)` (value ignored)
 ///   * `planar`     ← `Value::List([len, len, ang])` → `Planar([x, y, θ])`
 ///   * `spherical`  ← `Value::Orientation`           → `Sphere([w, x, y, z])`
 ///   * `cylindrical` ← `Value::List([len, ang])`     → `Cyl([d, θ])`
-fn jointvalue_from_bound_value(joint: &Value, bound: &Value) -> Option<JointValue> {
+///
+/// `Err` names the component refused by dimension; `Ok(None)` is any other
+/// unreadable value (wrong shape, unresolved, non-finite, unknown kind).
+fn jointvalue_from_bound_value(
+    joint: &Value,
+    bound: &Value,
+) -> Result<Option<JointValue>, BindRejection> {
     let map = match joint {
         Value::Map(m) => m,
-        _ => return None,
+        _ => return Ok(None),
     };
     let kind = match map.get(&Value::String("kind".to_string())) {
         Some(Value::String(s)) => s.as_str(),
-        _ => return None,
+        _ => return Ok(None),
+    };
+    let whole = |rejection| BindRejection {
+        component: None,
+        rejection,
+    };
+    let component = |reader: fn(&Value) -> Result<Option<f64>, ArgRejection>,
+                     items: &[Value],
+                     index: usize| {
+        reader(&items[index]).map_err(|rejection| BindRejection {
+            component: Some(index),
+            rejection,
+        })
     };
     match kind {
-        "prismatic" | "revolute" => Some(JointValue::Scalar(bound.as_f64()?)),
-        "coupling" => {
-            let parent = map.get(&Value::String("parent".to_string()))?;
-            jointvalue_from_bound_value(parent, bound)
-        }
+        "prismatic" => Ok(length_component(bound).map_err(whole)?.map(JointValue::Scalar)),
+        "revolute" => Ok(angle_component(bound).map_err(whole)?.map(JointValue::Scalar)),
+        "coupling" => match map.get(&Value::String("parent".to_string())) {
+            Some(parent) => jointvalue_from_bound_value(parent, bound),
+            None => Ok(None),
+        },
         // 0-DOF: `transform_at("fixed", _)` ignores the value; downstream
         // chain machinery ignores the Scalar payload via the kind dispatch.
-        "fixed" => Some(JointValue::Scalar(0.0)),
+        "fixed" => Ok(Some(JointValue::Scalar(0.0))),
         "planar" => {
             let items = match bound {
                 Value::List(items) if items.len() == 3 => items,
-                _ => return None,
+                _ => return Ok(None),
             };
-            let x = items[0].as_f64()?;
-            let y = items[1].as_f64()?;
-            let theta = items[2].as_f64()?;
-            Some(JointValue::Planar([x, y, theta]))
+            let x = component(length_component, items, 0)?;
+            let y = component(length_component, items, 1)?;
+            let theta = component(angle_component, items, 2)?;
+            Ok(x.zip(y)
+                .zip(theta)
+                .map(|((x, y), theta)| JointValue::Planar([x, y, theta])))
         }
         "spherical" => match bound {
-            Value::Orientation { w, x, y, z } => Some(JointValue::Sphere([*w, *x, *y, *z])),
-            _ => None,
+            Value::Orientation { w, x, y, z } => Ok(Some(JointValue::Sphere([*w, *x, *y, *z]))),
+            _ => Ok(None),
         },
         "cylindrical" => {
             let items = match bound {
                 Value::List(items) if items.len() == 2 => items,
-                _ => return None,
+                _ => return Ok(None),
             };
-            let d = items[0].as_f64()?;
-            let theta = items[1].as_f64()?;
-            Some(JointValue::Cyl([d, theta]))
+            let d = component(length_component, items, 0)?;
+            let theta = component(angle_component, items, 1)?;
+            Ok(d.zip(theta).map(|(d, theta)| JointValue::Cyl([d, theta])))
         }
-        _ => None,
+        _ => Ok(None),
     }
+}
+
+/// The diagnostics `builtin` (`snapshot`) owes for `bindings`: one
+/// `DimensionedArgRejected` Error per binding whose value its joint refuses
+/// by dimension, named `bindings[i].value` (`bindings[i].value[c]` for a
+/// multi-DOF component), worded by the shared reader.
+pub(crate) fn binding_rejections(builtin: &str, bindings: &[Value]) -> Vec<Diagnostic> {
+    bindings
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| {
+            let Value::Map(map) = entry else {
+                return None;
+            };
+            let joint = map.get(&Value::String("joint".to_string()))?;
+            let value = map.get(&Value::String("value".to_string()))?;
+            let BindRejection {
+                component,
+                rejection,
+            } = jointvalue_from_bound_value(joint, value).err()?;
+            let path = match component {
+                Some(c) => format!("bindings[{i}].value[{c}]"),
+                None => format!("bindings[{i}].value"),
+            };
+            Some(rejection.to_error(builtin, &path))
+        })
+        .collect()
 }
 
 /// Resolve a joint's motion value to a typed [`JointValue`] via the same
 /// fallback chain `snapshot::value_for` uses.
 ///
 /// Resolution order:
-/// 1. Direct binding by structural `Value::Eq` on the joint Map.
+/// 1. Direct binding by structural `Value::Eq` on the joint Map; a refused
+///    binding resolves to None rather than falling through.
 /// 2. Coupling-tracks-parent: when `joint` is a coupling and isn't directly
 ///    bound, recurse on the coupling's `parent` joint.
 /// 3. Fixed joint sentinel: `JointValue::Scalar(0.0)` (snapshot.rs's
@@ -821,22 +886,49 @@ fn jointvalue_from_bound_value(joint: &Value, bound: &Value) -> Option<JointValu
 /// no range_x).  KCC-γ step-10: multi-DOF kinds now resolve to the typed
 /// per-DOF surface rather than collapsing to None at the f64-shim.
 fn resolve_joint_value(joint: &Value, bindings: &[Value]) -> Option<JointValue> {
-    if let Some(v) = direct_binding_value(joint, bindings) {
+    if let Some(v) = direct_binding_value(joint, bindings).ok()? {
         return Some(v);
     }
-    match joint_kind(joint) {
-        Some(JointKind::Coupling) => {
-            if let Value::Map(map) = joint
-                && let Some(parent) = map.get(&Value::String("parent".to_string()))
-            {
-                return resolve_joint_value(parent, bindings);
-            }
-        }
-        Some(JointKind::Fixed) => return Some(JointValue::Scalar(0.0)),
-        _ => {}
+    if let Some(parent) = coupling_parent(joint) {
+        return resolve_joint_value(parent, bindings);
+    }
+    if joint_kind(joint) == Some(JointKind::Fixed) {
+        return Some(JointValue::Scalar(0.0));
     }
     joint_range_midpoint(joint)
 }
+
+/// The `parent` joint of a coupling; `None` for every other kind.
+fn coupling_parent(joint: &Value) -> Option<&Value> {
+    match (joint_kind(joint)?, joint) {
+        (JointKind::Coupling, Value::Map(m)) => m.get(&Value::String("parent".to_string())),
+        _ => None,
+    }
+}
+
+/// A coupling has no motion variable of its own: its slot carries its parent's
+/// (as in [`resolve_joint_value`] and snapshot's `value_for`), so when slot
+/// `driver` moves, every slot of `chain` coupled to `chain[driver]` moves with
+/// it (#7497).  Slots of any other chain are untouched.
+pub(crate) fn propagate_to_couplings(chain: &[Value], values: &mut [JointValue], driver: usize) {
+    let (Some(parent), Some(driven)) = (chain.get(driver), values.get(driver).cloned()) else {
+        return;
+    };
+    for (joint, slot) in chain.iter().zip(values.iter_mut()) {
+        if coupling_parent(joint) == Some(parent) {
+            *slot = driven.clone();
+        }
+    }
+}
+
+/// Whether `joint`'s slot moves with `target`'s motion variable: it is `target`
+/// itself, or a coupling of it, whose slot carries its parent's value.
+fn moves_with(joint: &Value, target: &Value) -> bool {
+    joint == target || coupling_parent(joint) == Some(target)
+}
+
+/// Default central-difference step for [`loop_residual_jacobian_by_joint`].
+pub const DEFAULT_LOOP_JACOBIAN_FD_STEP: f64 = 1e-7;
 
 /// Compute the loop-closure residual Jacobian with respect to caller-supplied
 /// tree-joint targets by central-difference of the full two-chain residual.
@@ -850,7 +942,15 @@ fn resolve_joint_value(joint: &Value, bindings: &[Value]) -> Option<JointValue> 
 /// is applied **everywhere that joint appears in either chain** (located by
 /// structural `Value::Eq`) so that a joint shared between chain_a and chain_b
 /// (a world-rooted prefix joint) is perturbed consistently in both chains,
-/// yielding the correct total derivative.
+/// yielding the correct total derivative.  Every slot coupled to the target
+/// is perturbed with it, in either chain, because a coupling's slot carries
+/// its parent's value: as in [`chain_jacobian_fd`], a column is the derivative
+/// w.r.t. the target's motion variable.
+///
+/// A target is expected to be a driving joint.  A coupling target is perturbed
+/// as given, as though it were independent.  `closed_chain_inverse_dynamics`
+/// never passes one: a coupling body has no motion subspace, so that solve is
+/// undef before it gets here, and #8847 makes that a coded refusal.
 ///
 /// The closing joint is **not** excluded from `target_joints`. In the
 /// parent-conflict shape it IS a spanning-tree `at` joint — its
@@ -865,9 +965,9 @@ fn resolve_joint_value(joint: &Value, bindings: &[Value]) -> Option<JointValue> 
 /// It now occurs exactly once, at the tail of `chain_a`, so its column is the
 /// derivative through `chain_a` alone.  Before 7186 it was appended to
 /// `chain_b` as well, and the perturb-every-occurrence rule above
-/// differentiated both copies together.  Its absorbed directions are still
-/// removed downstream by
-/// [`reduce_constraint_rank`](crate::dynamics::closed_chain::reduce_constraint_rank).
+/// differentiated both copies together.  Its column is a genuine constraint
+/// column, and nothing downstream removes the closing joint's directions (see
+/// [`reduce_constraint_rank`](crate::dynamics::closed_chain::reduce_constraint_rank)).
 ///
 /// # Parameters
 /// - `chain_a`, `vals_a`: spanning-tree side of the loop; `vals_a.len()` must
@@ -877,9 +977,9 @@ fn resolve_joint_value(joint: &Value, bindings: &[Value]) -> Option<JointValue> 
 /// - `target_joints`: the ordered list of tree `at` joints to differentiate
 ///   w.r.t.  Each single-DOF joint contributes one `[f64; 6]` column;
 ///   multi-DOF joints contribute `JointValue::as_f64_slice().len()` columns.
-///   A joint **absent from both chains** contributes a zero column (it has no
-///   perturbation site — the resulting constraint Jacobian column is genuinely
-///   zero for that coordinate).
+///   A joint that **neither chain carries**, itself or through a coupling,
+///   contributes a zero column (it has no perturbation site — the resulting
+///   constraint Jacobian column is genuinely zero for that coordinate).
 /// - `eps`: central-difference step size.  Must be positive and finite.
 ///
 /// # Returns
@@ -910,18 +1010,18 @@ pub fn loop_residual_jacobian_by_joint(
 
     for target in target_joints {
         // Determine the storage width for this target by scanning either chain
-        // for a matching joint (same structural value).  If absent from both,
-        // the width defaults to 1 (scalar single-DOF fallback); the resulting
+        // for a slot that moves with it.  If neither chain carries it, the
+        // width defaults to 1 (scalar single-DOF fallback); the resulting
         // zero perturbation produces a zero column regardless.
         let width: usize = chain_a
             .iter()
             .zip(vals_a.iter())
-            .find_map(|(j, v)| if j == target { Some(v.as_f64_slice().len()) } else { None })
+            .find_map(|(j, v)| moves_with(j, target).then(|| v.as_f64_slice().len()))
             .or_else(|| {
                 chain_b
                     .iter()
                     .zip(vals_b.iter())
-                    .find_map(|(j, v)| if j == target { Some(v.as_f64_slice().len()) } else { None })
+                    .find_map(|(j, v)| moves_with(j, target).then(|| v.as_f64_slice().len()))
             })
             .unwrap_or(1);
 
@@ -931,16 +1031,16 @@ pub fn loop_residual_jacobian_by_joint(
             let mut vb_plus = vals_b.to_vec();
             let mut vb_minus = vals_b.to_vec();
 
-            // Perturb every occurrence of `target` in chain_a.
+            // Perturb every slot of chain_a that moves with `target`.
             for (i, j) in chain_a.iter().enumerate() {
-                if j == target {
+                if moves_with(j, target) {
                     perturb_storage_component(&mut va_plus[i], c, eps);
                     perturb_storage_component(&mut va_minus[i], c, -eps);
                 }
             }
-            // Perturb every occurrence of `target` in chain_b.
+            // Perturb every slot of chain_b that moves with `target`.
             for (i, j) in chain_b.iter().enumerate() {
-                if j == target {
+                if moves_with(j, target) {
                     perturb_storage_component(&mut vb_plus[i], c, eps);
                     perturb_storage_component(&mut vb_minus[i], c, -eps);
                 }
@@ -1305,7 +1405,7 @@ mod tests {
     #[test]
     fn per_joint_jacobian_local_prismatic_unnormalized_axis() {
         // axis [3, 4, 0] has magnitude 5; normalized → [0.6, 0.8, 0]
-        let axis = Value::Vector(vec![Value::Real(3.0), Value::Real(4.0), Value::Real(0.0)]);
+        let axis = reify_test_support::direction_val(3.0, 4.0, 0.0);
         let j = eval_builtin("prismatic", &[axis, length_range_0_to_1m()]);
         let col = super::per_joint_jacobian_local(&j).expect("col");
         assert!(col[0].abs() < 1e-12);
@@ -2261,60 +2361,25 @@ mod tests {
         );
     }
 
-    /// **Pins the coupling caveat (#7497), not an endorsement of it.** An
-    /// unbound `coupling` in `path_b` is UNDER-CONSTRAINED: `is_zero_dof_joint`
-    /// answers only for `JointKind::Fixed`, so the coupling lands in `free_b`
-    /// and Newton iterates it as an INDEPENDENT variable — its ratio and offset
-    /// relative to its parent are never enforced, and the parent-tracked value
-    /// `resolve_joint_value` returns serves only as the seed.
-    ///
-    /// Both halves are asserted so that closing #7497 reds this test
-    /// deliberately rather than changing the answer silently:
-    ///   * the seed TRACKS the bound parent (0.4 m), unscaled by the 2.0 ratio
-    ///     — `resolve_joint_value`'s coupling arm returns the parent's value
-    ///     verbatim, and it is a seed, not a constraint;
-    ///   * `free_b` CONTAINS the coupling's index.
-    ///
-    /// Excluding couplings from `free_b` instead would freeze one at its seed
-    /// rather than tracking its parent — a different wrong answer, not a fix —
-    /// so the real remedy re-derives the coupled value inside each Newton step.
+    /// The loop-closure solve and `bind` / `dim` / `sweep` agree on which
+    /// joint kinds drive, kind by kind.
     #[test]
-    fn extract_loop_closure_chains_iterates_an_unbound_coupling_in_path_b() {
-        let j_a = eval_builtin("prismatic", &[axis_x_unit(), length_range_0_to_1m()]);
-        // The coupling's parent, bound — so the seed is demonstrably
-        // parent-derived rather than the coupling's own range midpoint.
-        let j_p = eval_builtin("prismatic", &[axis_y_unit(), length_range_0_to_1m()]);
-        let j_c = eval_builtin("couple", &[j_p.clone(), Value::Real(2.0)]);
-        let bindings = vec![
-            eval_builtin("bind", &[j_a.clone(), Value::length(0.5)]),
-            eval_builtin("bind", &[j_p.clone(), Value::length(0.4)]),
-        ];
-
-        let record = loop_closure_record(
-            vec![world_sentinel(), j_a.clone()],
-            vec![world_sentinel(), j_c.clone()],
-            j_a.clone(),
-        );
-
-        let (_chain_a, _vals_a, chain_b, vals_b_initial, free_b) =
-            super::extract_loop_closure_chains(&record, &bindings)
-                .expect("an unbound coupling in path_b must resolve through its parent");
-
-        assert_eq!(chain_b, vec![j_c.clone()]);
-        match &vals_b_initial[0] {
-            JointValue::Scalar(s) => assert!(
-                (s - 0.4).abs() < 1e-12,
-                "the coupling seeds from its BOUND parent (0.4), with the 2.0 \
-                 ratio not applied, got Scalar({s})"
-            ),
-            other => panic!("expected JointValue::Scalar(0.4), got {other:?}"),
+    fn is_driving_kind_agrees_with_is_driving_joint() {
+        for &tag in crate::joints::JOINT_KINDS {
+            let kind = super::JointKind::from_str(tag)
+                .unwrap_or_else(|| panic!("JOINT_KINDS tag {tag:?} has no JointKind"));
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert(
+                Value::String("kind".to_string()),
+                Value::String(tag.to_string()),
+            );
+            let joint = Value::Map(fields);
+            assert_eq!(
+                super::is_driving_kind(kind),
+                crate::joints::is_driving_joint(&joint),
+                "kind {tag:?}"
+            );
         }
-        assert_eq!(
-            free_b,
-            vec![0],
-            "under-constrained today (#7497): the coupling is iterated \
-             as an independent free variable, got {free_b:?}"
-        );
     }
 
     /// A synthetic 0-DOF link evaluates to exactly its `origin` pose under

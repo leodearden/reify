@@ -138,6 +138,15 @@ use reify_ir::geometry::{
     debug_assert_query_many_invariant as debug_assert_query_many_invariant_mod,
 };
 
+// ── indeterminate (flat form) ────────────────────────────────────────────────
+use reify_ir::{IndeterminateReason, RefusedOperation, StructuralReason, TransientReason};
+
+// ── indeterminate (module-path form) ─────────────────────────────────────────
+use reify_ir::indeterminate::{
+    IndeterminateReason as IndeterminateReasonMod, RefusedOperation as RefusedOperationMod,
+    StructuralReason as StructuralReasonMod, TransientReason as TransientReasonMod,
+};
+
 // ── kernel_validation (flat form) ────────────────────────────────────────────
 use reify_ir::{
     BOX_DIMENSIONS_MUST_BE_FINITE_POSITIVE, SPHERE_RADIUS_MUST_BE_FINITE_POSITIVE,
@@ -184,8 +193,10 @@ use reify_ir::{StructureMeta, StructureRegistry, StructureTypeId};
 // ── structure_registry (module-path form) ────────────────────────────────────
 use reify_ir::structure_registry::{
     StructureMeta as StructureMetaMod, StructureRegistry as StructureRegistryMod,
-    StructureTypeId as StructureTypeIdMod,
 };
+
+// ── structure_type_id (module-path form) ─────────────────────────────────────
+use reify_ir::structure_type_id::StructureTypeId as StructureTypeIdMod;
 
 // ── traits (flat form) ───────────────────────────────────────────────────────
 use reify_ir::{EnumDef, EnumVariantDef, VariantPayload, TraitBound, TraitDef, TraitMember, TraitRef, TypeParam};
@@ -198,16 +209,11 @@ use reify_ir::traits::{
 };
 
 // ── ri_literal (flat form) ───────────────────────────────────────────────────
-use reify_ir::{
-    RiLiteralError, UnitScope, value_to_ri_literal, value_to_ri_literal_in_scope,
-    value_to_ri_literal_with_unit,
-};
+use reify_ir::{RiLiteralError, value_to_ri_literal, value_to_ri_literal_with_unit};
 
 // ── ri_literal (module-path form) ────────────────────────────────────────────
 use reify_ir::ri_literal::{
-    RiLiteralError as RiLiteralErrorMod, UnitScope as UnitScopeMod,
-    value_to_ri_literal as value_to_ri_literal_mod,
-    value_to_ri_literal_in_scope as value_to_ri_literal_in_scope_mod,
+    RiLiteralError as RiLiteralErrorMod, value_to_ri_literal as value_to_ri_literal_mod,
     value_to_ri_literal_with_unit as value_to_ri_literal_with_unit_mod,
 };
 
@@ -257,6 +263,15 @@ use reify_ir::ranked::{
     OptimalityStatus as OptimalityStatusMod,
     RankedCandidate as RankedCandidateMod,
     RankedSolveResult as RankedSolveResultMod,
+};
+
+// ── completeness (flat form) ─────────────────────────────────────────────────
+use reify_ir::{Completeness, PartialReason};
+
+// ── completeness (module-path form) ──────────────────────────────────────────
+use reify_ir::completeness::{
+    Completeness as CompletenessMod,
+    PartialReason as PartialReasonMod,
 };
 
 // ── cross-crate deps ─────────────────────────────────────────────────────────
@@ -566,6 +581,18 @@ fn geometry_types_in_scope() {
 }
 
 #[test]
+fn indeterminate_types_in_scope() {
+    let _: fn() -> Option<IndeterminateReason> = || None;
+    let _: fn() -> Option<TransientReason> = || None;
+    let _: fn() -> Option<StructuralReason> = || None;
+    let _: fn() -> Option<RefusedOperation> = || None;
+    let _: fn() -> Option<IndeterminateReasonMod> = || None;
+    let _: fn() -> Option<TransientReasonMod> = || None;
+    let _: fn() -> Option<StructuralReasonMod> = || None;
+    let _: fn() -> Option<RefusedOperationMod> = || None;
+}
+
+#[test]
 fn kernel_validation_constants() {
     assert!(!BOX_DIMENSIONS_MUST_BE_FINITE_POSITIVE.is_empty());
     assert!(!SPHERE_RADIUS_MUST_BE_FINITE_POSITIVE.is_empty());
@@ -625,6 +652,12 @@ fn structure_registry_types_in_scope() {
     let _: fn() -> Option<StructureMetaMod> = || None;
     let _: fn() -> Option<StructureRegistryMod> = || None;
     let _: fn() -> Option<StructureTypeIdMod> = || None;
+
+    const _: StructureTypeId = StructureTypeId::REGISTRY_FREE;
+    let _: fn(&'static str, PersistentMap<String, Value>) -> StructureInstanceData =
+        StructureInstanceData::registry_free;
+    let _: for<'r> fn(&'r StructureRegistry, &StructureInstanceData) -> Option<&'r StructureMeta> =
+        StructureRegistry::meta_for;
 }
 
 #[test]
@@ -731,6 +764,18 @@ fn ranked_types_in_scope() {
     let _: fn() -> Option<RankedSolveResultMod> = || None;
 }
 
+/// `Completeness` / `PartialReason` are CONTRACT: the completeness verdict is the
+/// vocabulary every producer and every consumer of a ranked solve speaks
+/// (solution-set-completeness §3.1), and `RankedSolveResult::Ranked` already
+/// carries one, so the shape is load-bearing cross-crate from task α onward.
+#[test]
+fn completeness_types_in_scope() {
+    let _: fn() -> Option<Completeness> = || None;
+    let _: fn() -> Option<PartialReason> = || None;
+    let _: fn() -> Option<CompletenessMod> = || None;
+    let _: fn() -> Option<PartialReasonMod> = || None;
+}
+
 /// S1 RED — §7.1 IR contract: widened EnumVariantDef / VariantPayload /
 /// CompiledPattern types (task γ #3940).
 ///
@@ -768,6 +813,7 @@ fn ir_gamma_widened_types_in_scope() {
         doc: None,
         // β: type_params reuses the IDENTICAL TypeParam struct as TraitDef (INV-1).
         type_params: vec![TypeParam { name: "T".into(), bounds: vec![], default: None }],
+        is_pub: true,
     };
     assert!(edef.contains_variant("Circle"));
     assert!(!edef.contains_variant("Triangle"));
@@ -848,32 +894,6 @@ fn ri_literal_flat_and_module_path() {
         e,
         RiLiteralError::UnsupportedValueKind { kind: "Undef" }
     );
-
-    // The opt-in COMPOUND regime (task #6400), in both spellings. The
-    // `UnitScope` argument is what a caller must consciously supply to assert
-    // the target module's registry seeds the SI base symbols, so its
-    // reachability is part of the contract, not incidental.
-    //
-    // The annotation below is load-bearing: it fails to compile if the scope
-    // parameter is dropped, reordered, or widened to a non-`Copy` handle.
-    let in_scope: fn(&Value, Option<&str>, UnitScope) -> Result<String, RiLiteralError> =
-        value_to_ri_literal_in_scope;
-    let area = Value::Scalar {
-        si_value: 2.5,
-        dimension: reify_core::DimensionVector::AREA,
-    };
-    let seeded = in_scope(&area, None, UnitScope::SiBaseUnitsSeeded);
-    assert!(seeded.is_ok(), "AREA must be emittable under SiBaseUnitsSeeded");
-    assert_eq!(
-        value_to_ri_literal_in_scope_mod(&area, None, UnitScopeMod::SiBaseUnitsSeeded),
-        seeded
-    );
-    // …and the shipped scope is unchanged.
-    assert_eq!(
-        in_scope(&area, None, UnitScope::BareBuiltinsOnly),
-        value_to_ri_literal(&area)
-    );
-    assert_eq!(UnitScope::BareBuiltinsOnly, UnitScopeMod::BareBuiltinsOnly);
 }
 
 
@@ -931,4 +951,30 @@ fn dimension_unit_label_reachable_cross_crate_with_ascii_labels() {
         dimension_unit_label(&DimensionVector::AREA),
         dimension_unit_label_mod(&DimensionVector::AREA)
     );
+}
+
+use reify_ir::SolutionSet;
+use reify_ir::completeness::SolutionSet as SolutionSetMod;
+
+/// PROVISIONAL (see the banner above). `SolutionSet` lands with the
+/// solution-set-completeness carrier at task α (#6706), but **nothing consumes it
+/// yet**: `RankedSolveResult::Ranked` carries a bare `completeness` field, not a
+/// `SolutionSet`, and the first real consumers are ζ #6711 → #6902 (box-based basin
+/// identity, which supplies the deduplicated `solutions` this struct's
+/// `proven_count`/`unique` presuppose) and PRD 2 θ #5474 (rendering the composed
+/// verdict).
+///
+/// It is recorded here rather than in the contract precisely because of that gap:
+/// the widening should be VISIBLE — this file exists to make an
+/// exported-ahead-of-its-consumer surface legible — without being frozen before a
+/// call site has exercised it. If ζ finds the pairing wants a different shape,
+/// narrowing it back is a normal edit: delete these two `use` lines and this test.
+///
+/// Both spellings are recorded because lib.rs exports the module as `pub mod` AND
+/// re-exports the symbol at the crate root; recording only one would let the other
+/// rot silently.
+#[test]
+fn solution_set_provisional_surface() {
+    let _: fn() -> Option<SolutionSet> = || None;
+    let _: fn() -> Option<SolutionSetMod> = || None;
 }

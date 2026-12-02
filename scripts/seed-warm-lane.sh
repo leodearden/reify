@@ -2,17 +2,16 @@
 # scripts/seed-warm-lane.sh — CoW clone + warmth-transfer helper for warm-lane pool.
 #
 # D10 always-re-seed-at-acquire contract (PRD §9.3, 2026-06-18 amendment):
-#   The seed primitive itself is UNCHANGED.  The TASK-lane acquire path (pool
-#   consumer, DF ζ `_acquire_warm_lane_impl`) MUST always pass --fresh-checkout so a
+#   The seed primitive itself is UNCHANGED.  Both production pool acquires -- task
+#   lanes (DF ζ `_acquire_warm_lane_impl`) and the merge-spec `_spec-` pool (DF
+#   `acquire_spec_lane`) -- MUST always pass --fresh-checkout, and both do, so a
 #   staled lane is rescued to warm rather than rebuilt near-cold via --reset-in-place.
-#   The merge-spec `_spec-` acquire (DF `acquire_spec_lane`) always passes
-#   --reset-in-place instead, so --reset-in-place is NOT "B13 control arm only":
-#   it is the control arm AND a production acquire mode.
-#   TWO homes, do not restate the split anywhere else in this file: the MODE SPLIT
-#   note near the tail is the in-file home for what the split MEANS HERE (the
-#   consequence rule for anything gated on one mode); PRD §9.5's 2026-09-11 ledger
-#   entry is the normative home for the measurement and the spec/implementation
-#   divergence it records.
+#   No production pool acquire passes --reset-in-place (dark_factory:5380 moved the
+#   merge-spec acquire off it).
+#   TWO homes, do not restate this anywhere else in this file: the ACQUIRE MODES
+#   note near the tail is the in-file home for what it MEANS HERE (which acquires
+#   an effect gated on $FRESH_CHECKOUT reaches); PRD §9.5's 2026-10-11 ledger entry is
+#   the normative home for the merge-spec seed mode and its history.
 #
 #   Resolve convention (D8 seam): the caller MUST resolve <base>/target (a symlink
 #   to a .gen.N dir) to its CONCRETE .gen.N path before passing it to this script.
@@ -48,11 +47,10 @@
 #     which is BOTH production pool acquires, task and merge-spec alike.  So on
 #     the production pool path seed never takes the lane lock for EITHER role,
 #     and inv.11 is held for both by DF's own OUTER
-#     `flock -x -w 30 -E 124 <lane_dir>.lock` on this same sibling path.  The
-#     mode split changes seed's DEFAULT only; do not read it as a live
-#     task-vs-merge-spec difference in who locks.  Seed does still self-acquire
-#     for a caller that omits the opt-out: tests/infra, and DF's ephemeral
-#     warm-seed path (`take_lane_lock=False`), which is not a pool lane.
+#     `flock -x -w 30 -E 124 <lane_dir>.lock` on this same sibling path.  Seed
+#     does still self-acquire for a caller that omits the opt-out: tests/infra,
+#     and DF's ephemeral warm-seed path (`take_lane_lock=False`), which is not a
+#     pool lane.
 #     REIFY_WARM_LANE_LANE_LOCK_WAIT (env, whenever the lock is acquired): 0
 #     (default) = non-blocking refuse; N>0 = queue up to N seconds (flock -w N)
 #     before refusing; "unlimited" = block until acquired, never refuses. The
@@ -183,14 +181,30 @@
 #   file's mtime across its `sed -i`, and `_assert_delta_newer_than_build_outputs`
 #   enforces the ordering fail-closed at the end of --fresh-checkout (violation →
 #   abort → empty stdout → the caller falls back to a cold rebuild).
+#
+# Recorded-input relocation (task 10167 — full statement: §9.5 inv.15; rule:
+#   relocate-depinfo-paths.py header).
+#
+# Canonical-build-path stamp (task 10230 — dark-factory
+#   plans/canonical-build-path-shared-cache-prd.md C12): a clone stamped
+#   .reify-build-root is kept byte-for-byte when this lane's tree holds
+#   scripts/canon_run.py, because the lane then builds at the same CANON.
+#   Without the primitive the stamp is removed and the target is adapted from
+#   the stamped root to the lane's real path. Stamped or not, in either mode,
+#   no clone carries canonical-build-path invocation files: the base build's
+#   journal and private-server session files are dropped from it (task 10442,
+#   §9.5 inv.17).
 
 set -euo pipefail
 
 # Resolved once so sibling scripts/ helpers can be invoked by absolute path
 # regardless of the caller's CWD (this script is run from dark-factory, from
-# tests/infra fixtures, and by hand). Used by the rerere-disarm delegation at
-# the tail of this file.
+# tests/infra fixtures, and by hand). Used by every sibling-helper delegation
+# below.
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Seed start, for the lane seed stamp written at the successful end of seed mode.
+_SEED_STARTED_AT="${EPOCHREALTIME/,/.}"
 
 # ── log helpers (all write to stderr) ────────────────────────────────────────
 info()  { printf '\033[1;34m[info]\033[0m  %s\n' "$*" >&2; }
@@ -274,9 +288,9 @@ Seed mode: CoW-clone a warm base target/ into a pool lane.
   --fresh-checkout    Replace non-empty <lane_dir>/target (mv to trash, reflink-clone,
                       rm trash); then bulk-stamp sources to 2020-01-01 and touch
                       changed files to now (D5).
-  --reset-in-place    Refuse a non-empty <lane_dir>/target.  No bulk stamp.  Serves BOTH
-                      the B13 warmth-delta control arm and the merge-spec `_spec-`
-                      acquire mode; task-lane acquires use --fresh-checkout.
+  --reset-in-place    Refuse a non-empty <lane_dir>/target.  No bulk stamp.  No
+                      production pool acquire uses it: task and merge-spec acquires
+                      both pass --fresh-checkout.
   --base-commit sha   Git commit the base was built from; drives git diff --name-only.
   --touch path        Additional path to touch to now after bulk stamp (repeatable).
                       A path that does not exist (a dangling symlink included) is
@@ -814,6 +828,305 @@ _touch_explicit_delta() {
     info "Touched $count of $# explicit --touch path(s)"
 }
 
+# ── non-relocatable build-script output-dir invalidation ──────────────────
+# tauri (links = "Tauri") bakes absolute paths into `links` metadata via
+# cargo:...PERMISSION_FILES_PATH=<abs>/out/tauri-core-*-permission-files.
+# Cargo turns these into DEP_TAURI_*_PERMISSION_FILES_PATH env vars that
+# reify-gui's tauri-build ACL codegen opens as files.  After a CoW clone
+# from _merge-verify, those paths still point at _merge-verify (which gets
+# refreshed/cleaned) → ENOENT in the lane, even though the .toml files
+# exist at the correct _lane-K path.
+#
+# Fix: delete only the build-script output dirs whose scripts bake such
+# non-relocatable absolute paths consumed by DEPENDENT build scripts.
+# This forces cargo to re-RUN their build scripts (cheap, seconds), re-
+# baking correct lane paths, while the expensive rlib compiles stay Fresh
+# (path-independent fingerprint, PRD spike §4/§6.1).
+_invalidate_nonrelocatable_build_dirs() {
+    # Allow-list globs (tauri-* covers tauri core + tauri-plugin-* + tauri-runtime*).
+    # MUST be single-quoted to defer pathname expansion to the glob site below;
+    # without quotes, bash expands tauri-* / reify-gui-* against the CWD at
+    # assignment time — silently replacing the literal patterns with any CWD
+    # matches and invalidating 0 dirs (re-introducing the ENOENT bug, no error).
+    #
+    # MAINTENANCE: when a workspace crate gains `links = "..."` in Cargo.toml AND
+    # its build script emits absolute paths into cargo metadata consumed by dependent
+    # build scripts (e.g. `cargo:MY_KEY=/abs/path/to/out/file`), add its package-
+    # name prefix glob here.  Omitting it lets the stale cross-lane absolute path
+    # survive verbatim in the CoW-cloned `output` file; cargo treats the build
+    # script as Fresh (path-independent fingerprint, PRD spike §4/§6.1) → ENOENT
+    # in the lane once the base is refreshed/cleaned.
+    local -a _NONRELOCATABLE_BUILD_GLOBS=('tauri-*' 'reify-gui-*')
+    local invalidated_count=0 build_dir glob d
+    # -maxdepth 3: covers depth-2 profile build dirs (debug/build, release/build)
+    # and depth-3 cross-compile dirs (<triple>/debug/build, <triple>/release/build).
+    # Depths 4+ are nested build/ dirs inside build-script out/ subdirs — not
+    # cargo profile build dirs — intentionally excluded (false-invalidation risk).
+    while IFS= read -r -d '' build_dir; do
+        for glob in "${_NONRELOCATABLE_BUILD_GLOBS[@]}"; do
+            for d in "$build_dir"/$glob; do
+                # [ -e ] guard: if the glob matches nothing, the shell expands it
+                # to the literal pattern string; skip instead of rm-ing a literal.
+                [ -e "$d" ] || continue
+                rm -rf "$d"
+                invalidated_count=$((invalidated_count + 1))
+            done
+        done
+    done < <(find "$LANE_TARGET" -maxdepth 3 -type d -name build -print0)
+    info "Invalidated $invalidated_count non-relocatable build-script output dir(s) so cargo re-bakes lane-correct paths"
+}
+
+# ── non-relocatable links-metadata/OUT_DIR path relocation (task 5126) ────
+# cxx/reify-kernel-occt/reify-kernel-openvdb/libsqlite3-sys/zstd-sys/etc. sit
+# outside the _NONRELOCATABLE_BUILD_GLOBS allow-list above, so the foreign
+# buildroot baked into two build-script replay files survives the CoW seed
+# verbatim -> ENOENT once the base's own worktree is refreshed or cleaned:
+#   `output`      — links-metadata cargo emits, e.g. cxx's
+#                   cargo:CXXBRIDGE_DIR0=<foreign>/target/.../out/cxxbridge/include
+#   `root-output` — the build script's OUT_DIR, replayed so
+#                   include!(concat!(env!("OUT_DIR"), ...)) opens the right dir
+# Rewrite the foreign prefix to this lane's root in place rather than
+# deleting the build dir: the CoW copy already placed identical out/
+# content at the lane-relative path, so relocating keeps the compiled
+# rlib/.o/.a Fresh (path-independent fingerprint) instead of forcing a
+# multi-minute native/C++ rebuild.
+# Gate (distinct from the env!()-relink gate below): an ABSENT stamp means
+# the foreign prefix is UNKNOWN, so this skips with a warn rather than
+# relinking-on-uncertainty like the env!() case — an empty search prefix
+# would match every byte of every candidate file and corrupt it, whereas
+# the env!() relink's fail-safe action (a bare `touch`) has no such risk.
+#
+# SCOPE BOUNDARY (deliberate, not exhaustive): only files NAMED `output` or
+# `root-output` are candidates — a filename filter, not a content scan — so
+# a sibling `.d` depfile or a compiled `.o`/`.a`/`.rlib` that happens to
+# also contain the foreign prefix is NEVER touched, even though it exists
+# in the same build dir. `.d` depfiles are advisory (a stale entry forces
+# at most a localized recompile, never ENOENT); binaries are already
+# compiled and path-independent, and rewriting their bytes is a corruption
+# risk with no upside. This mirrors the _NONRELOCATABLE_BUILD_GLOBS
+# allow-list's philosophy of a narrow, explicit surface rather than a
+# broad one. MAINTENANCE: if cargo ever bakes a foreign-path-carrying
+# replay file under a NEW name (beyond `output`/`root-output`), add it to
+# the `-name` clause below rather than widening this into a content scan.
+_relocate_baked_build_root() {
+    local from_root="$1" lane_rp="$2"
+    local search_esc replace_esc candidate_count relocated_count rl_file rl_ts
+    if [ -z "$from_root" ]; then
+        warn "buildroot stamp absent (${BASE_TARGET_DIR}.buildroot not found) — cannot relocate baked links-metadata/OUT_DIR path(s); an empty search prefix would match every byte and corrupt files, so skipping rather than guessing. Re-run scripts/refresh-warm-base.sh to (re)write the stamp."
+    else
+        if [ "$from_root" != "$lane_rp" ]; then
+            search_esc="$(_sed_escape "$from_root")"
+            replace_esc="$(_sed_escape "$lane_rp")"
+            candidate_count=0
+            relocated_count=0
+            # -maxdepth 5: output/root-output live at target/<profile>/build/<pkg>-<hash>/{output,root-output}
+            # (depth 4) or, for cross-compiled targets, target/<triple>/<profile>/build/<pkg>-<hash>/{output,root-output}
+            # (depth 5) — mirrors the -maxdepth 3 bound on the tauri/reify-gui deletion sweep's directory
+            # walk above, applied one filename-match level deeper here since this find locates leaf files
+            # rather than `build` dirs. Bounding this avoids a full unbounded descent into every out/
+            # subdir and incremental-fingerprint dir under the (potentially huge) warm target tree.
+            while IFS= read -r -d '' rl_file; do
+                candidate_count=$((candidate_count + 1))
+                if grep -qF "$from_root" "$rl_file" 2>/dev/null; then
+                    # MTIME PRESERVATION (§9.5 inv.12) — load-bearing, not
+                    # cosmetic: rewriting a baked path is a CONTENT correction,
+                    # not evidence the build script ran, and `sed -i` replaces
+                    # via temp+rename so the file would otherwise land at SEED
+                    # time, above the sources delta-touched two find-walks
+                    # earlier. Pinned by Block S/S1c.
+                    # `stat -c '%y'` + GNU `touch -d` round-trip full sub-second
+                    # precision: required, since cargo compares at nanosecond
+                    # resolution. Deliberately NOT `|| true`-guarded — under
+                    # `set -euo pipefail` a stat/touch failure aborts the seed
+                    # (empty stdout → cold rebuild), the correct fail-closed
+                    # posture for a freshness invariant.
+                    rl_ts="$(stat -c '%y' "$rl_file")"
+                    sed -E -i "s/${search_esc}/${replace_esc}/g" "$rl_file"
+                    touch -d "$rl_ts" "$rl_file"
+                    relocated_count=$((relocated_count + 1))
+                fi
+            done < <(find "$LANE_TARGET" -maxdepth 5 -type f \( -name output -o -name root-output \) -print0)
+            if [ "$relocated_count" -eq 0 ] && [ "$candidate_count" -gt 0 ]; then
+                # Candidates exist (cargo DID write output/root-output files) yet NONE carried the
+                # recorded foreign prefix, even though the buildroot gate says foreign != lane. That
+                # combination is only expected if the .buildroot stamp and the bytes actually baked into
+                # these files were canonicalized inconsistently (e.g. the base was built through a
+                # symlinked worktree path while the stamp records the realpath, or vice-versa) — grep -qF
+                # would then silently match nothing on every candidate, nothing gets rewritten, and the
+                # foreign path(s) survive verbatim, reproducing the exact ENOENT this fix targets. Warn
+                # instead of a bare "Relocated 0" so canonicalization drift surfaces instead of reading
+                # as success.
+                warn "Relocated 0 of $candidate_count links-metadata/OUT_DIR candidate file(s) even though recorded buildroot ($from_root) differs from this lane ($lane_rp) — none contained the expected foreign prefix. This may mean the .buildroot stamp and the baked paths were canonicalized inconsistently (e.g. symlinked vs realpath worktree root); if so, the foreign path(s) will survive uncorrected and the lane may hit ENOENT. Re-check the stamp written by refresh-warm-base.sh."
+            else
+                info "Relocated $relocated_count of $candidate_count links-metadata/OUT_DIR candidate file(s): foreign buildroot ($from_root) -> this lane ($lane_rp)"
+            fi
+        else
+            info "Skipping links-metadata/OUT_DIR relocation: recorded buildroot matches this lane ($lane_rp)"
+        fi
+    fi
+}
+
+# ── recorded-input relocation (task 10167) ────────────────────────────────
+# §9.5 inv.15 — rule: relocate-depinfo-paths.py header. Same stamp gate as
+# the 5126 sweep above; a missing or failing helper aborts the seed.
+_relocate_depinfo_inputs() {
+    local from_root="$1" lane_rp="$2"
+    local depinfo_helper depinfo_rc
+    if [ -z "$from_root" ]; then
+        warn "buildroot stamp absent (${BASE_TARGET_DIR}.buildroot not found) — cannot relocate cargo dep-info input paths, so units recording inputs outside their package stay judged against the base's build root (§9.5 inv.15). Re-run scripts/refresh-warm-base.sh to (re)write the stamp."
+    elif [ "$from_root" = "$lane_rp" ]; then
+        info "Skipping dep-info input-path relocation: recorded buildroot matches this lane ($lane_rp)"
+    else
+        depinfo_helper="$_SCRIPT_DIR/relocate-depinfo-paths.py"
+        if [ ! -f "$depinfo_helper" ]; then
+            err "relocate-depinfo-paths.py not found at $depinfo_helper — cargo dep-info input paths stay under the base's build root, so lane edits to inputs outside a unit's package would be invisible (§9.5 inv.15); seed aborted (cold rebuild forced)"
+            exit 1
+        fi
+        depinfo_rc=0
+        python3 "$depinfo_helper" --from-root "$from_root" \
+            --to-root "$lane_rp" "$LANE_TARGET" >&2 || depinfo_rc=$?
+        if [ "$depinfo_rc" -ne 0 ]; then
+            err "relocate-depinfo-paths.py exited $depinfo_rc — cargo dep-info input paths may still name the base's build root (§9.5 inv.15); seed aborted (cold rebuild forced)"
+            exit 1
+        fi
+    fi
+}
+
+# ── non-relocatable env!()-baked-path test/bench relink (task 4983) ───────
+# A TEST or BENCH source can bake an absolute worktree path at compile time
+# via a cargo-internal env!() macro (CARGO_MANIFEST_DIR, OUT_DIR,
+# CARGO_TARGET_TMPDIR, CARGO_BIN_EXE_*).  These macros are NOT part of
+# cargo's fingerprint, so after a CoW clone from a base built under a
+# DIFFERENT worktree, the frozen 2020-01-01 source mtime makes cargo treat
+# the test/bench binary as Fresh and it keeps serving the BASE's baked
+# path — a deterministic runtime NotFound (Cargo.toml missing) once that
+# worktree is deleted or holds different content (esc-4906-57; confirmed
+# manual fix: touching the offending sources forces cargo to recompile and
+# relink).
+#
+# Fix: touch (to now) only the seeded tests/ and benches/ .rs sources that
+# contain one of these macros, forcing cargo to recompile+relink ONLY those
+# integration/bench test binaries (each is its own compilation-unit root —
+# no lib rlib cascade).  The regex ignores a line whose first non-blank
+# characters are `//`: a line comment, or the inside of a multi-line
+# string, can never bake a path.  Every other line still matches (a block
+# comment, a trailing comment, string contents), so a miss is impossible
+# and the worst case is a spare relink.  Tests resolve paths at run time
+# through reify_test_support::test_package / workspace_root, so a converted
+# source is no longer touched.  src/ env!() usage, lib or unit-test, is
+# deliberately NOT relinked: touching a src/ file forces a lib recompile
+# that cascades to every dependent.  The gap is real (task #8927: a Fresh
+# reify-test-support rlib kept _merge-verify's path), so src/ code that
+# needs a workspace path must resolve it at run time too, never via env!().
+#
+# MAINTENANCE: extend this regex if a new cargo-internal path-baking env!()
+# macro is identified (mirrors the _NONRELOCATABLE_BUILD_GLOBS allow-list
+# convention above).  Currently covers the CARGO_* macros known to bake
+# absolute build-time paths into compiled test/bench binaries.  The
+# test-path-baked-at-compile-time* rows of tests/infra/adoption-ratchet.manifest
+# restate this ERE (with ' ' for its [:space:] class) to count what it relinks;
+# update them in the same change (tests/infra/test_seed_warm_lane.sh N13
+# reds on drift).  Keep it ONE single-quoted line:
+# docs/notes/workspace-feature-union.md and N13 sed-extract it.
+_ENV_PATH_MACRO_RE='^[[:space:]]*([^/[:space:]].*|/([^/].*)?)?env!\("(CARGO_MANIFEST_DIR|OUT_DIR|CARGO_TARGET_TMPDIR|CARGO_BIN_EXE_[A-Za-z0-9_-]+)"\)'
+
+_relink_env_path_tests() {
+    local from_root="$1" lane_rp="$2"
+    local relinked_count rs_file
+    # ── buildroot-match gate ───────────────────────────────────────────────
+    # Compare the base's recorded build-worktree (refresh-warm-base.sh Step 4b
+    # .buildroot stamp) against THIS consuming lane.  In production the base
+    # is always built under _merge-verify while the consuming lane is
+    # _lane-K, so these roots always DIFFER and the relink below fires on
+    # every acquire — correctly, because the baked path is never the lane's
+    # own, and trusting that the base's original build worktree still exists
+    # with identical content is exactly the esc-4906-57 failure mode (that
+    # worktree gets refreshed or deleted out from under the stale baked
+    # path). ABSENT (no stamp — pre-fix base, or refresh has not yet run the
+    # Step 4b write) fails safe and relinks too, since the baked path's
+    # provenance is unknown. Only an EXACT match (the base was built under
+    # this lane's own path) skips the relink as a genuine no-op.
+    if [ -z "$from_root" ] || [ "$from_root" != "$lane_rp" ]; then
+        relinked_count=0
+        while IFS= read -r -d '' rs_file; do
+            # grep -q exits 1 on no-match; under set -euo pipefail a bare/&&-
+            # chained call would abort the seed on the (common) no-match
+            # case, so guard it in an `if` instead.
+            if grep -qE "$_ENV_PATH_MACRO_RE" "$rs_file" 2>/dev/null; then
+                touch "$rs_file"
+                relinked_count=$((relinked_count + 1))
+            fi
+        done < <(find "$LANE_DIR" -type f -name '*.rs' \
+                      \( -path '*/tests/*' -o -path '*/benches/*' \) \
+                      -not -path "$LANE_DIR/target/*" -print0)
+        info "Relinked $relinked_count env!()-baked-path test/bench source(s) so cargo re-bakes the lane's own env!() paths (recorded buildroot=${from_root:-<absent>}, lane=$lane_rp)"
+    else
+        info "Skipping env!()-baked-path relink: recorded buildroot matches this lane ($lane_rp)"
+    fi
+}
+
+# Make a target cloned from a base built at <from_root> usable at this lane's
+# real path <lane_rp>: the four fix-ups above, in order. <from_root> is the
+# literal prefix baked into the clone's files: the realpath'd .buildroot stamp
+# for an unstamped base, the canonical-build-path stamp's bytes VERBATIM for a
+# stamped one. The fix-ups match it as a literal prefix (grep -F, sed,
+# relocate-depinfo-paths.py), so resolving a CANON behind a symlink would make
+# every match miss (pinned: test_seed_warm_lane_canon_stamp.py
+# StampedWithoutPrimitive). An empty <from_root> means the base's build root is
+# unknown; each fix-up owns its policy for that.
+_adapt_cloned_target_to_lane() {
+    _invalidate_nonrelocatable_build_dirs
+    _relocate_baked_build_root "$1" "$2"
+    _relocate_depinfo_inputs "$1" "$2"
+    _relink_env_path_tests "$1" "$2"
+}
+
+# Canonical-build-path stamp name: dark-factory
+# plans/canonical-build-path-shared-cache-prd.md C1/C12. Its home is
+# scripts/canon_run.py STAMP_NAME. The journal and session-file names live only
+# in scripts/canon_cache.py, applied to the clone by _drop_canon_invocation_files.
+_CANON_STAMP_NAME=".reify-build-root"
+
+# Print the CANON root <target_dir> is stamped for (one trailing newline
+# stripped, as canon_run.py's read_stamp does), or nothing when it is unstamped.
+# The root must be what relocate-depinfo-paths.py requires of one: absolute, no
+# trailing slash, one line. Any other stamp returns 1: the caller's set -e then
+# aborts the seed with empty stdout (cold rebuild forced).
+_read_canon_stamp() {
+    local stamp="$1/$_CANON_STAMP_NAME" content defect
+    [ -f "$stamp" ] || return 0
+    if ! content="$(cat -- "$stamp" && printf x)"; then
+        err "cannot read canonical-build-path stamp $stamp; seed aborted (cold rebuild forced)"
+        return 1
+    fi
+    content="${content%x}"
+    content="${content%$'\n'}"
+    case "$content" in
+        *$'\n'*) defect="spans more than one line" ;;
+        / | /*/) defect="ends in a slash" ;;
+        /*) printf '%s' "$content"; return 0 ;;
+        *) defect="is not an absolute path" ;;
+    esac
+    err "canonical-build-path stamp $stamp holds ${content@Q}, which $defect (a build root must be absolute, with no trailing slash, on one line); seed aborted (cold rebuild forced)"
+    return 1
+}
+
+# ── canonical-build-path invocation-file drop (task 10442) ─────────────────
+# §9.5 inv.17 — rule: drop-canon-invocation-files.py header. A missing or
+# failing helper aborts the seed.
+_drop_canon_invocation_files() {
+    local helper="$_SCRIPT_DIR/drop-canon-invocation-files.py" rc=0
+    if [ ! -f "$helper" ]; then
+        err "drop-canon-invocation-files.py not found at $helper — the clone may carry another tree's canonical-build-path journal or session files (§9.5 inv.17); seed aborted (cold rebuild forced)"
+        exit 1
+    fi
+    python3 "$helper" "$LANE_TARGET" >&2 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        err "drop-canon-invocation-files.py exited $rc — the clone may still carry another tree's canonical-build-path journal or session files (§9.5 inv.17); seed aborted (cold rebuild forced)"
+        exit 1
+    fi
+}
+
 # ── main: record-base mode ────────────────────────────────────────────────────
 if [ "$MODE" = "record-base" ]; then
     SIDECAR="$(_sidecar_path "$RECORD_BASE_DIR")"
@@ -947,8 +1260,8 @@ if [ -n "$_should_acquire_lane_lock" ]; then
     # flock (block until acquired, never refuses).
     # Attribute NO wait policy to the singleton _merge-verify lane: it does not
     # call this script at all, and the prescription that used to stand here was
-    # WITHDRAWN as advice addressed to a non-caller (MODE SPLIT note near the
-    # tail). Validation mirrors lib_lane_x_flock.sh's
+    # WITHDRAWN as advice addressed to a non-caller (PRD §9.3 NAMING
+    # paragraph). Validation mirrors lib_lane_x_flock.sh's
     # REIFY_LANE_X_FLOCK_WAIT gate (non-negative integer or "unlimited",
     # else exit 64/usage) and runs BEFORE the lock FD is even opened, so a
     # bad knob can never touch the target.
@@ -964,18 +1277,18 @@ if [ -n "$_should_acquire_lane_lock" ]; then
     # flock -n immediate refusal and the flock -w queue timeout share ONE code):
     #   75 (EX_TEMPFAIL) by DEFAULT -- unchanged from before #5568.
     #   77 (EX_NOPERM)   under --distinct-lock-refusal-rc.
-    # (Tests: Block Q H11a/H11b, H12a/H12b.)
+    # (Tests: Block Q Q11a/Q11b, Q12a/Q12b.)
     LANE_LOCK_REFUSAL_RC=75
     if [ -n "$DISTINCT_LOCK_REFUSAL_RC" ]; then
         LANE_LOCK_REFUSAL_RC=77
     fi
     # The flag is ACCEPTED-BUT-INERT, never a usage error, wherever no refusal
     # is reachable (--assume-lane-lock-held, --record-base, WAIT=unlimited), so
-    # a caller may pass it unconditionally. (H11d/H11e/H11f pin the inert
+    # a caller may pass it unconditionally. (Q11d/Q11e/Q11f pin the inert
     # paths; contrast --assume-lane-lock-held + --lane-lock, which IS a usage
     # error because those two contradict each other.) The `LANE_LOCK_CONTENDED:`
     # stderr prefix both arms emit is INDEPENDENT of this flag -- always on.
-    # (Tests: Block Q H13.)
+    # (Tests: Block Q Q13.)
     # ═════════════════════════════════════════════════════════════════════════
 
     LANE_LOCK_WAIT="${REIFY_WARM_LANE_LANE_LOCK_WAIT:-0}"
@@ -1068,7 +1381,7 @@ if [ -n "$_should_acquire_lane_lock" ]; then
     # abort in the mid-run find walks / the _assert_delta_newer_than_build_
     # outputs post-condition are all DOWNSTREAM of the orphan sweep that has
     # already forked a detached child, so they carry the identical race.
-    # (test_seed_warm_lane.sh H4e pins that failure-path coverage.)
+    # (test_seed_warm_lane.sh Q4e pins that failure-path coverage.)
     #
     # SIGNAL COVERAGE -- what "every exit path" does and does not include:
     # an EXIT trap covers signal death too, for TERM/INT/HUP. That is not an
@@ -1103,7 +1416,7 @@ if [ -n "$_should_acquire_lane_lock" ]; then
     # `flock -u 9` would release the CALLER's lock, strictly worse than the bug
     # being fixed. Installing inside this branch makes that structurally
     # impossible rather than conditionally avoided: on the inheritance path the
-    # trap does not exist at all. (H7b pins it.)
+    # trap does not exist at all. (Q7b pins it.)
     #
     # Ordering note: the $LANE_LOCK_REFUSAL_RC refusal paths above do their own `exec 9>&-`
     # and error out BEFORE this line, so they never reach the trap and there is
@@ -1125,11 +1438,11 @@ if [ -n "$_should_acquire_lane_lock" ]; then
         exec 9>&- || true
         # STRUCTURAL RELEASE MARKER (technique S, docs/prds/
         # infra-test-wallclock-deflake.md §2): proves this path ran without a
-        # timing assertion. test_seed_warm_lane.sh's H4b/H4e grep the literal
+        # timing assertion. test_seed_warm_lane.sh's Q4b/Q4e grep the literal
         # phrase "explicit flock -u before exit" -- keep it verbatim. STDERR
         # only, via info(): STDOUT is seed's machine-readable contract with
-        # acquire_lane (exactly "<lane_dir>/target", pinned by H7; asserted
-        # EMPTY on the fail-closed path by H3), so nothing may be added to it.
+        # acquire_lane (exactly "<lane_dir>/target", pinned by Q7; asserted
+        # EMPTY on the fail-closed path by Q3), so nothing may be added to it.
         info "Lane lock released (explicit flock -u before exit): $LANE_LOCK" || true
         return $_rc
     }
@@ -1267,14 +1580,13 @@ if [ -n "$FRESH_CHECKOUT" ]; then
         mv "$LANE_TARGET" "$RESEED_TRASH"
     fi
 else
-    # --reset-in-place: keep existing clobber-refusal.  This mode seeds a cold/empty
-    # lane only.  It is NOT test-only (it is also the merge-spec acquire mode — MODE
-    # SPLIT note near the tail), and the refusal below is not merely a contract a
-    # PRODUCTION caller COULD hit: DF retains `target/` across a `_spec-` release and
-    # excludes it from the pre-seed clean, so the refusal IS reached on every acquire
-    # after a lane's create-once one, degrading that verify to cold.  Composition,
-    # evidence and the DF-side fix: PRD §9.5's 2026-09-11 ledger entry and task #7410.
-    # Do not "fix" it by relaxing the guard here — that is the open question 7410 owns.
+    # --reset-in-place: keep existing clobber-refusal.  The refusal is the deliberate
+    # contract: this mode seeds a cold/empty lane only.  The merge-spec acquire that
+    # used to reach it on every re-acquire (DF retains `target/` across a `_spec-`
+    # release) moved to --fresh-checkout in dark_factory:5380.  A replace-existing
+    # opt-in for THIS mode was considered and NOT adopted: this mode does no mtime
+    # normalisation, so a reused lane could reuse stale outputs.  Record: PRD §9.5's
+    # 2026-10-11 ledger entry.
     if [ -d "$LANE_TARGET" ] && [ -n "$(ls -A "$LANE_TARGET" 2>/dev/null)" ]; then
         err "Clobber guard: <lane_dir>/target already exists and is non-empty: $LANE_TARGET"
         err "seed-warm-lane.sh --reset-in-place only seeds cold/empty lanes. Remove the lane first."
@@ -1406,201 +1718,26 @@ if [ -n "$FRESH_CHECKOUT" ]; then
         _assert_delta_touch_base_substantiated
     fi
 
-    # ── non-relocatable build-script output-dir invalidation ──────────────────
-    # tauri (links = "Tauri") bakes absolute paths into `links` metadata via
-    # cargo:...PERMISSION_FILES_PATH=<abs>/out/tauri-core-*-permission-files.
-    # Cargo turns these into DEP_TAURI_*_PERMISSION_FILES_PATH env vars that
-    # reify-gui's tauri-build ACL codegen opens as files.  After a CoW clone
-    # from _merge-verify, those paths still point at _merge-verify (which gets
-    # refreshed/cleaned) → ENOENT in the lane, even though the .toml files
-    # exist at the correct _lane-K path.
-    #
-    # Fix: delete only the build-script output dirs whose scripts bake such
-    # non-relocatable absolute paths consumed by DEPENDENT build scripts.
-    # This forces cargo to re-RUN their build scripts (cheap, seconds), re-
-    # baking correct lane paths, while the expensive rlib compiles stay Fresh
-    # (path-independent fingerprint, PRD spike §4/§6.1).
-    #
-    # Allow-list globs (tauri-* covers tauri core + tauri-plugin-* + tauri-runtime*).
-    # MUST be single-quoted to defer pathname expansion to the glob site below;
-    # without quotes, bash expands tauri-* / reify-gui-* against the CWD at
-    # assignment time — silently replacing the literal patterns with any CWD
-    # matches and invalidating 0 dirs (re-introducing the ENOENT bug, no error).
-    #
-    # MAINTENANCE: when a workspace crate gains `links = "..."` in Cargo.toml AND
-    # its build script emits absolute paths into cargo metadata consumed by dependent
-    # build scripts (e.g. `cargo:MY_KEY=/abs/path/to/out/file`), add its package-
-    # name prefix glob here.  Omitting it lets the stale cross-lane absolute path
-    # survive verbatim in the CoW-cloned `output` file; cargo treats the build
-    # script as Fresh (path-independent fingerprint, PRD spike §4/§6.1) → ENOENT
-    # in the lane once the base is refreshed/cleaned.
-    _NONRELOCATABLE_BUILD_GLOBS=('tauri-*' 'reify-gui-*')
-    _invalidated_count=0
-    # -maxdepth 3: covers depth-2 profile build dirs (debug/build, release/build)
-    # and depth-3 cross-compile dirs (<triple>/debug/build, <triple>/release/build).
-    # Depths 4+ are nested build/ dirs inside build-script out/ subdirs — not
-    # cargo profile build dirs — intentionally excluded (false-invalidation risk).
-    while IFS= read -r -d '' _build_dir; do
-        for _glob in "${_NONRELOCATABLE_BUILD_GLOBS[@]}"; do
-            for _d in "$_build_dir"/$_glob; do
-                # [ -e ] guard: if the glob matches nothing, the shell expands it
-                # to the literal pattern string; skip instead of rm-ing a literal.
-                [ -e "$_d" ] || continue
-                rm -rf "$_d"
-                _invalidated_count=$((_invalidated_count + 1))
-            done
-        done
-    done < <(find "$LANE_TARGET" -maxdepth 3 -type d -name build -print0)
-    info "Invalidated $_invalidated_count non-relocatable build-script output dir(s) so cargo re-bakes lane-correct paths"
-
-    # Base build-worktree stamp (refresh-warm-base.sh Step 4b), shared by the
-    # relocation sweep below and the env!()-relink gate further down.
+    # Base build-worktree stamp (refresh-warm-base.sh Step 4b). The gated
+    # fix-ups in _adapt_cloned_target_to_lane decide absent / equal / differs
+    # from their from-root against _lane_rp: _foreign_rp (this stamp's
+    # realpath, empty when absent) for an unstamped target, _canon_root
+    # verbatim for a stamped one.
     _recorded_buildroot="$(_read_buildroot_stamp "$BASE_TARGET_DIR")"
     _lane_rp="$(realpath -m "$LANE_DIR")"
-
-    # ── non-relocatable links-metadata/OUT_DIR path relocation (task 5126) ────
-    # cxx/reify-kernel-occt/reify-kernel-openvdb/libsqlite3-sys/zstd-sys/etc. sit
-    # outside the _NONRELOCATABLE_BUILD_GLOBS allow-list above, so the foreign
-    # buildroot baked into two build-script replay files survives the CoW seed
-    # verbatim -> ENOENT once the base's own worktree is refreshed or cleaned:
-    #   `output`      — links-metadata cargo emits, e.g. cxx's
-    #                   cargo:CXXBRIDGE_DIR0=<foreign>/target/.../out/cxxbridge/include
-    #   `root-output` — the build script's OUT_DIR, replayed so
-    #                   include!(concat!(env!("OUT_DIR"), ...)) opens the right dir
-    # Rewrite the foreign prefix to this lane's root in place rather than
-    # deleting the build dir: the CoW copy already placed identical out/
-    # content at the lane-relative path, so relocating keeps the compiled
-    # rlib/.o/.a Fresh (path-independent fingerprint) instead of forcing a
-    # multi-minute native/C++ rebuild.
-    # Gate (distinct from the env!()-relink gate below): an ABSENT stamp means
-    # the foreign prefix is UNKNOWN, so this skips with a warn rather than
-    # relinking-on-uncertainty like the env!() case — an empty search prefix
-    # would match every byte of every candidate file and corrupt it, whereas
-    # the env!() relink's fail-safe action (a bare `touch`) has no such risk.
-    #
-    # SCOPE BOUNDARY (deliberate, not exhaustive): only files NAMED `output` or
-    # `root-output` are candidates — a filename filter, not a content scan — so
-    # a sibling `.d` depfile or a compiled `.o`/`.a`/`.rlib` that happens to
-    # also contain the foreign prefix is NEVER touched, even though it exists
-    # in the same build dir. `.d` depfiles are advisory (a stale entry forces
-    # at most a localized recompile, never ENOENT); binaries are already
-    # compiled and path-independent, and rewriting their bytes is a corruption
-    # risk with no upside. This mirrors the _NONRELOCATABLE_BUILD_GLOBS
-    # allow-list's philosophy of a narrow, explicit surface rather than a
-    # broad one. MAINTENANCE: if cargo ever bakes a foreign-path-carrying
-    # replay file under a NEW name (beyond `output`/`root-output`), add it to
-    # the `-name` clause below rather than widening this into a content scan.
-    if [ -z "$_recorded_buildroot" ]; then
-        warn "buildroot stamp absent (${BASE_TARGET_DIR}.buildroot not found) — cannot relocate baked links-metadata/OUT_DIR path(s); an empty search prefix would match every byte and corrupt files, so skipping rather than guessing. Re-run scripts/refresh-warm-base.sh to (re)write the stamp."
-    else
+    _foreign_rp=""
+    if [ -n "$_recorded_buildroot" ]; then
         _foreign_rp="$(realpath -m "$_recorded_buildroot")"
-        if [ "$_foreign_rp" != "$_lane_rp" ]; then
-            _relocate_search_esc="$(_sed_escape "$_foreign_rp")"
-            _relocate_replace_esc="$(_sed_escape "$_lane_rp")"
-            _relocate_candidate_count=0
-            _relocated_count=0
-            # -maxdepth 5: output/root-output live at target/<profile>/build/<pkg>-<hash>/{output,root-output}
-            # (depth 4) or, for cross-compiled targets, target/<triple>/<profile>/build/<pkg>-<hash>/{output,root-output}
-            # (depth 5) — mirrors the -maxdepth 3 bound on the tauri/reify-gui deletion sweep's directory
-            # walk above, applied one filename-match level deeper here since this find locates leaf files
-            # rather than `build` dirs. Bounding this avoids a full unbounded descent into every out/
-            # subdir and incremental-fingerprint dir under the (potentially huge) warm target tree.
-            while IFS= read -r -d '' _rl_file; do
-                _relocate_candidate_count=$((_relocate_candidate_count + 1))
-                if grep -qF "$_foreign_rp" "$_rl_file" 2>/dev/null; then
-                    # MTIME PRESERVATION (§9.5 inv.12) — load-bearing, not
-                    # cosmetic: rewriting a baked path is a CONTENT correction,
-                    # not evidence the build script ran, and `sed -i` replaces
-                    # via temp+rename so the file would otherwise land at SEED
-                    # time, above the sources delta-touched two find-walks
-                    # earlier. Pinned by Block S/S1c.
-                    # `stat -c '%y'` + GNU `touch -d` round-trip full sub-second
-                    # precision: required, since cargo compares at nanosecond
-                    # resolution. Deliberately NOT `|| true`-guarded — under
-                    # `set -euo pipefail` a stat/touch failure aborts the seed
-                    # (empty stdout → cold rebuild), the correct fail-closed
-                    # posture for a freshness invariant.
-                    _rl_ts="$(stat -c '%y' "$_rl_file")"
-                    sed -E -i "s/${_relocate_search_esc}/${_relocate_replace_esc}/g" "$_rl_file"
-                    touch -d "$_rl_ts" "$_rl_file"
-                    _relocated_count=$((_relocated_count + 1))
-                fi
-            done < <(find "$LANE_TARGET" -maxdepth 5 -type f \( -name output -o -name root-output \) -print0)
-            if [ "$_relocated_count" -eq 0 ] && [ "$_relocate_candidate_count" -gt 0 ]; then
-                # Candidates exist (cargo DID write output/root-output files) yet NONE carried the
-                # recorded foreign prefix, even though the buildroot gate says foreign != lane. That
-                # combination is only expected if the .buildroot stamp and the bytes actually baked into
-                # these files were canonicalized inconsistently (e.g. the base was built through a
-                # symlinked worktree path while the stamp records the realpath, or vice-versa) — grep -qF
-                # would then silently match nothing on every candidate, nothing gets rewritten, and the
-                # foreign path(s) survive verbatim, reproducing the exact ENOENT this fix targets. Warn
-                # instead of a bare "Relocated 0" so canonicalization drift surfaces instead of reading
-                # as success.
-                warn "Relocated 0 of $_relocate_candidate_count links-metadata/OUT_DIR candidate file(s) even though recorded buildroot ($_foreign_rp) differs from this lane ($_lane_rp) — none contained the expected foreign prefix. This may mean the .buildroot stamp and the baked paths were canonicalized inconsistently (e.g. symlinked vs realpath worktree root); if so, the foreign path(s) will survive uncorrected and the lane may hit ENOENT. Re-check the stamp written by refresh-warm-base.sh."
-            else
-                info "Relocated $_relocated_count of $_relocate_candidate_count links-metadata/OUT_DIR candidate file(s): foreign buildroot ($_foreign_rp) -> this lane ($_lane_rp)"
-            fi
-        else
-            info "Skipping links-metadata/OUT_DIR relocation: recorded buildroot matches this lane ($_lane_rp)"
-        fi
     fi
-
-    # ── non-relocatable env!()-baked-path test/bench relink (task 4983) ───────
-    # A TEST or BENCH source can bake an absolute worktree path at compile time
-    # via a cargo-internal env!() macro (CARGO_MANIFEST_DIR, OUT_DIR,
-    # CARGO_TARGET_TMPDIR, CARGO_BIN_EXE_*).  These macros are NOT part of
-    # cargo's fingerprint, so after a CoW clone from a base built under a
-    # DIFFERENT worktree, the frozen 2020-01-01 source mtime makes cargo treat
-    # the test/bench binary as Fresh and it keeps serving the BASE's baked
-    # path — a deterministic runtime NotFound (Cargo.toml missing) once that
-    # worktree is deleted or holds different content (esc-4906-57; confirmed
-    # manual fix: touching the offending sources forces cargo to recompile and
-    # relink).
-    #
-    # Fix: touch (to now) only the seeded tests/ and benches/ .rs sources that
-    # contain one of these macros, forcing cargo to recompile+relink ONLY those
-    # integration/bench test binaries (each is its own compilation-unit root —
-    # no lib rlib cascade).  src/ unit-test env!() usage is an accepted,
-    # documented limitation (touching a src/ file would force a lib recompile
-    # and cascade to every downstream dependent — expensive and unobserved).
-    #
-    # MAINTENANCE: extend this regex if a new cargo-internal path-baking env!()
-    # macro is identified (mirrors the _NONRELOCATABLE_BUILD_GLOBS allow-list
-    # convention above).  Currently covers the CARGO_* macros known to bake
-    # absolute build-time paths into compiled test/bench binaries.
-    _ENV_PATH_MACRO_RE='env!\("(CARGO_MANIFEST_DIR|OUT_DIR|CARGO_TARGET_TMPDIR|CARGO_BIN_EXE_[A-Za-z0-9_]+)"\)'
-
-    # ── buildroot-match gate ───────────────────────────────────────────────
-    # Compare the base's recorded build-worktree (refresh-warm-base.sh Step 4b
-    # .buildroot stamp) against THIS consuming lane.  In production the base
-    # is always built under _merge-verify while the consuming lane is
-    # _lane-K, so these realpaths always DIFFER and the relink below fires on
-    # every acquire — correctly, because the baked path is never the lane's
-    # own, and trusting that the base's original build worktree still exists
-    # with identical content is exactly the esc-4906-57 failure mode (that
-    # worktree gets refreshed or deleted out from under the stale baked
-    # path). ABSENT (no stamp — pre-fix base, or refresh has not yet run the
-    # Step 4b write) fails safe and relinks too, since the baked path's
-    # provenance is unknown. Only an EXACT match (the base was built under
-    # this lane's own path) skips the relink as a genuine no-op.
-    # (_recorded_buildroot/_lane_rp already computed above, shared with the
-    # links-metadata/OUT_DIR relocation sweep.)
-    if [ -z "$_recorded_buildroot" ] || [ "$(realpath -m "$_recorded_buildroot")" != "$_lane_rp" ]; then
-        _relinked_count=0
-        while IFS= read -r -d '' _rs_file; do
-            # grep -q exits 1 on no-match; under set -euo pipefail a bare/&&-
-            # chained call would abort the seed on the (common) no-match
-            # case, so guard it in an `if` instead.
-            if grep -qE "$_ENV_PATH_MACRO_RE" "$_rs_file" 2>/dev/null; then
-                touch "$_rs_file"
-                _relinked_count=$((_relinked_count + 1))
-            fi
-        done < <(find "$LANE_DIR" -type f -name '*.rs' \
-                      \( -path '*/tests/*' -o -path '*/benches/*' \) \
-                      -not -path "$LANE_DIR/target/*" -print0)
-        info "Relinked $_relinked_count env!()-baked-path test/bench source(s) so cargo re-bakes the lane's own CARGO_MANIFEST_DIR (recorded buildroot=${_recorded_buildroot:-<absent>}, lane=$_lane_rp)"
+    _canon_root="$(_read_canon_stamp "$LANE_TARGET")"
+    if [ -n "$_canon_root" ] && [ -f "$LANE_DIR/scripts/canon_run.py" ]; then
+        info "Target stamped for CANON $_canon_root and this lane's tree holds scripts/canon_run.py: the lane builds at CANON too, so the clone is kept (minus canon invocation files, dropped below)"
+    elif [ -n "$_canon_root" ]; then
+        rm -f -- "$LANE_TARGET/$_CANON_STAMP_NAME"
+        info "Target stamped for CANON $_canon_root, but this lane's tree has no scripts/canon_run.py: removed the stamp, so the lane builds at its real path"
+        _adapt_cloned_target_to_lane "$_canon_root" "$_lane_rp"
     else
-        info "Skipping env!()-baked-path relink: recorded buildroot matches this lane ($_lane_rp)"
+        _adapt_cloned_target_to_lane "$_foreign_rp" "$_lane_rp"
     fi
 
     # Seed-time post-condition (§9.5 inv.12). Called HERE — last of the
@@ -1657,37 +1794,36 @@ fi
 # --reset-in-place: no bulk stamp AND no build-dir invalidation.
 #   A --reset-in-place lane was built at its own path, so its build dirs already
 #   hold correct lane-K paths; invalidating them would waste build-script re-runs
-#   for no benefit.  That reasoning holds for BOTH of this mode's callers (below),
-#   which is why the skip needs no caller-dependent condition.
+#   for no benefit.  This mode's callers are tests/infra fixtures and hand use (the
+#   warmth-delta control arm); it has no production pool caller (ACQUIRE MODES
+#   note below), so the skip needs no caller-dependent condition.
 #
-# MODE SPLIT — the single in-file home for what the mode split means HERE; every
-# other mention in this script points at it rather than restating it (G7/SPOT).
-# The MEASUREMENT behind it, its liveness, and the spec/implementation divergence it
-# records are normative in PRD §9.5's 2026-09-11 ledger entry (task 7045) — read that
-# before amending this, and amend it THERE, not here.
-#   task lanes  → --fresh-checkout   DF `_acquire_warm_lane_impl`
-#   merge-spec  → --reset-in-place   DF `acquire_spec_lane`, ALWAYS (the call sits at
-#                                    an indent common to both its branches)
+# ACQUIRE MODES — the single in-file home for which acquires a $FRESH_CHECKOUT
+# gate reaches; every other mention in this script points at it rather than
+# restating it (G7/SPOT).  Every production pool acquire, task and merge-spec
+# alike, passes --fresh-checkout:
+#   task lanes  → DF `_acquire_warm_lane_impl`
+#   merge-spec  → DF `acquire_spec_lane` (the `_spec-` pool)
+# So an effect gated on $FRESH_CHECKOUT — lane-scoped or shared-store scoped —
+# reaches every production pool acquire, and --reset-in-place has no production
+# pool caller.  The history (the merge-spec pool seeded --reset-in-place until
+# dark_factory:5380) is normative in PRD §9.5's 2026-09-11 and 2026-10-11 ledger
+# entries — amend it THERE, not here.
 # Resolve both by SYMBOL, never by line number: the cross-repo coordinates this note
 # used to carry drifted 26 lines in twelve days, which is why they are gone.
-#
-#   Do NOT read the split as "the merge-spec lane skips re-seeding" — D10's
-#   always-re-seed PROPERTY holds for BOTH classes (`acquire_spec_lane`'s own docstring
-#   asserts inv.8); only the mode differs.  And the split is LIVE in this deployment,
-#   not latent: `git.merge_spec_warm_lane_pool: true` in `dark-factory-orchestrator.yaml`
-#   (cited by KEY, and that file is tracked in THIS repo, so one grep re-checks it —
-#   deployment state can flip, so re-read the key rather than trusting a date).
-#
-# CONSEQUENCE RULE for anything gated on $FRESH_CHECKOUT (e.g. the rerere pin below):
-#   the gate reaches every acquire only for a SHARED-STORE scoped effect.  Any
-#   LANE-SCOPED effect — a per-lane config write, marker, or sweep — silently excludes
-#   the merge-spec slot, PRESENT TENSE, not hypothetically.  ONE live instance, and
-#   it is benign for its own reason rather than by luck of the gate: the build-dir
-#   invalidation above (lane-scoped, task lanes only — correct here for the first
-#   paragraph's reason).  The lane lock is NOT a second instance, though it reads
-#   like one: seed's own acquire is default-on under $FRESH_CHECKOUT, but DF's
-#   `--assume-lane-lock-held` clears it on BOTH production pool acquires, so that
-#   gate decides nothing for either role — see the --lane-lock note in the header.
+# Whether the `_spec-` pool runs at all is deployment state that can flip: re-read
+# `git.merge_spec_warm_lane_pool` in `dark-factory-orchestrator.yaml` (cited by KEY;
+# that file is tracked in THIS repo, so one grep re-checks it), never trust a date.
+#   The lane lock is the one gate that reads like a counterexample: seed's own
+#   acquire is default-on under $FRESH_CHECKOUT, but DF's `--assume-lane-lock-held`
+#   clears it on BOTH production pool acquires — see the --lane-lock note in the
+#   header.
+
+# Both modes reach this drop. It follows the fresh-checkout block so that a seed
+# the inv.13 probe refuses pays no walk of the clone. Its walk covers
+# $LANE_TARGET alone, which never holds the reseed trash, so the trash rm above
+# may already be running: that rm's ordering note is about walks that reach it.
+_drop_canon_invocation_files
 
 # ── git rerere disarm at LANE cadence (task 6889, open item (c)) ─────────────
 #
@@ -1745,19 +1881,7 @@ fi
 #
 # MODE GATE — $FRESH_CHECKOUT, not a new flag. It reuses the discriminator this
 # script already switches on at the three sites above rather than inventing a
-# mode flag, and it covers every TASK-lane acquire: dark-factory drives the pooled
-# task-lane acquire through _seed_warm_lane(lane, '--fresh-checkout') in
-# `_acquire_warm_lane_impl`.
-#
-# It does NOT cover the merge-spec lane: that acquire is always --reset-in-place,
-# so it never reaches this block (it still re-seeds — MODE SPLIT note above, the
-# single in-file home for the split and its consequence rule).
-#
-# That gap is harmless for THIS defence, which is why the gate stays as it is:
-# the pin is a property of the ONE shared .git/config, not of a lane, so any
-# acquire that pins it pins it for every lane including the spec lane — and
-# task-lane acquires dominate by volume. It would matter for a lane-scoped
-# write; it does not for a shared-store one.
+# mode flag; which acquires that reaches: ACQUIRE MODES note above.
 if [ -n "$FRESH_CHECKOUT" ] && [ "${REIFY_WARM_LANE_RERERE_ARM:-1}" != "0" ] \
         && [ -x "$_SCRIPT_DIR/git-rerere-guard.sh" ]; then
     _rerere_arm_rc=0
@@ -1776,6 +1900,42 @@ if [ -n "$FRESH_CHECKOUT" ] && [ "${REIFY_WARM_LANE_RERERE_ARM:-1}" != "0" ] \
     unset _rerere_arm_rc
 elif [ -n "$FRESH_CHECKOUT" ] && [ "${REIFY_WARM_LANE_RERERE_ARM:-1}" != "0" ]; then
     warn "scripts/git-rerere-guard.sh not executable — skipping the shared-store rerere disarm"
+fi
+
+# ── stash-guard liveness at LANE cadence (task 6059) ─────────────────────────
+# DELEGATION: what "armed" means, the repair and the `0 | 2 | *` exit contract are
+# normative in scripts/hooks-armed-guard.sh's header.  FAIL-OPEN, like the block
+# above: an acquire never fails on this advisory defence.  >/dev/null keeps this
+# script's single-use stdout.  Gated on $FRESH_CHECKOUT, which every production
+# pool acquire passes (ACQUIRE MODES note above).
+if [ -n "$FRESH_CHECKOUT" ] && [ -x "$_SCRIPT_DIR/hooks-armed-guard.sh" ]; then
+    _hooks_arm_rc=0
+    "$_SCRIPT_DIR/hooks-armed-guard.sh" arm "$LANE_DIR" >/dev/null || _hooks_arm_rc=$?
+    if [ "$_hooks_arm_rc" -eq 0 ]; then
+        info "stash-guard hooks armed in this lane"
+    elif [ "$_hooks_arm_rc" -eq 2 ]; then
+        warn "this lane's own hooks/reference-transaction cannot be armed by the pin;"
+        warn "  run 'scripts/hooks-armed-guard.sh check $LANE_DIR'"
+    else
+        warn "hooks-armed-guard.sh arm failed (exit $_hooks_arm_rc) — seed continues"
+    fi
+    unset _hooks_arm_rc
+elif [ -n "$FRESH_CHECKOUT" ]; then
+    warn "scripts/hooks-armed-guard.sh not executable — skipping the stash-guard liveness arm"
+fi
+
+# ── lane seed stamp (task 7424) ──────────────────────────────────────────────
+# Writes ${LANE_DIR}.seed-stamp.json, which the verify instrumentation ledger
+# reads to time seed → first build (docs/notes/verify-instrumentation-ledger.md).
+# Reached only by a seed that succeeded; a refused or failed seed leaves any
+# older stamp untouched. FAIL-OPEN like the two blocks above: telemetry never
+# fails an acquire. >/dev/null keeps this script's single-use stdout.
+if command -v python3 >/dev/null 2>&1 && [ -f "$_SCRIPT_DIR/verify-ledger.py" ]; then
+    if [ -n "$FRESH_CHECKOUT" ]; then _seed_mode="fresh-checkout"; else _seed_mode="reset-in-place"; fi
+    python3 "$_SCRIPT_DIR/verify-ledger.py" seed-stamp --lane-dir "$LANE_DIR" \
+        --mode "$_seed_mode" --started-at "$_SEED_STARTED_AT" >/dev/null \
+        || warn "lane seed stamp not written — seed continues"
+    unset _seed_mode
 fi
 
 ok "Warm lane seeded at $LANE_TARGET"

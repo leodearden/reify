@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use reify_core::diagnostics::Diagnostic;
 use crate::expr::{CompiledExpr, CompiledFunction};
+use crate::indeterminate::{ComputeFailureKind, IndeterminateReason};
 use reify_core::dimension::DimensionVector;
 use reify_core::identity::{ConstraintNodeId, ValueCellId};
 use crate::persistent::PersistentMap;
@@ -42,6 +43,9 @@ pub struct ConstraintResult {
     pub id: ConstraintNodeId,
     pub satisfaction: Satisfaction,
     pub diagnostics: ConstraintDiagnostics,
+    /// Why `satisfaction` is `Indeterminate`, as recorded by the producer
+    /// that decided it. `None` for a definite verdict.
+    pub indeterminate_reason: Option<IndeterminateReason>,
 }
 
 /// Diagnostic information from constraint checking.
@@ -161,13 +165,10 @@ impl ObjectiveSet {
 /// Extracts the `DimensionVector` from a `Type`, defaulting to `DIMENSIONLESS`
 /// for any non-`Scalar` type. STATIC (no eval) — reads only `Type::Scalar { dimension }`.
 ///
-/// Canonical shared home (PRD `docs/prds/v0_6/multi-aspect-objective-units-coherence.md`
-/// task α, #5018) for this extraction, reachable from reify-compiler (compile-time gate),
-/// reify-constraints / reify-eval (fold-site backstops), and any future solve-time
-/// consumer (e.g. #4785's merged cross-scope objective builder). The pre-existing
-/// private copy in `reify-constraints/src/solver.rs` (`dimension_of`, serving the hot
-/// `AutoParam.param_type` extraction path in `build_trial_values`) is intentionally left
-/// in place — de-duplicating that copy is out of scope for this task (see design notes).
+/// The single home (PRD `docs/prds/v0_6/multi-aspect-objective-units-coherence.md`
+/// task α, #5018) for this extraction: [`objective_terms_coherent`] below and
+/// reify-constraints' `solver` (e.g. the `AutoParam.param_type` path in
+/// `build_trial_values`) and `solvespace` all call it rather than restating the match.
 pub fn dimension_of(ty: &Type) -> DimensionVector {
     match ty {
         Type::Scalar { dimension } => *dimension,
@@ -331,9 +332,13 @@ pub enum SolveResult {
         /// `false` for auto(free) parameters where uniqueness is skipped.
         unique: bool,
     },
-    /// The constraints are infeasible — no solution exists.
+    /// The solve failed with coded diagnostics. This is the coded-failure
+    /// carrier: the diagnostics' codes name the cause, which is not always an
+    /// infeasibility proof (e.g. `ConstraintNonUnique`, `SolverBudgetExhausted`),
+    /// because [`Self::NoProgress`] carries no code (PRD
+    /// `docs/prds/v0_6/geometry-algebra-solver-unification.md` §7.5).
     Infeasible {
-        /// Diagnostics explaining why the constraints are infeasible.
+        /// Diagnostics explaining why the solve failed.
         diagnostics: Vec<Diagnostic>,
     },
     /// The solver made no progress (e.g., iteration limit reached).
@@ -430,7 +435,32 @@ pub trait ConstraintChecker: Send + Sync {
     /// use domain-specific text can safely ignore it — the debug level is off
     /// by default and will not appear in production logs unless explicitly
     /// enabled (e.g. `RUST_LOG=reify_eval=debug`).
+    ///
+    /// # Indeterminate reasons
+    ///
+    /// Implementations **SHOULD** set [`ConstraintResult::indeterminate_reason`]
+    /// on every `Indeterminate` result (R1: the reported outcome renders it in
+    /// place of any guess) and **MUST NOT** set it on a definite one.
     fn check(&self, input: &ConstraintInput) -> Vec<ConstraintResult>;
+
+    /// `check`, but with a compute-dispatch hook available to the evaluator for
+    /// `@optimized` function calls reached inside a checked constraint (task 10033).
+    ///
+    /// # Default implementation
+    ///
+    /// Checkers that do not override this method ignore `dispatch` entirely and
+    /// delegate unchanged to [`Self::check`] — back-compat for every existing
+    /// `ConstraintChecker` implementation and mock (`MockConstraintChecker`,
+    /// `CompileTimeIndeterminateChecker`, test checkers). Only an overriding checker
+    /// (e.g. `SimpleConstraintChecker`) threads `dispatch` down into its evaluator.
+    fn check_with_dispatch(
+        &self,
+        input: &ConstraintInput,
+        dispatch: Option<&dyn ComputeDispatch>,
+    ) -> Vec<ConstraintResult> {
+        let _ = dispatch;
+        self.check(input)
+    }
 
     /// Returns `true` if this checker is the compile-time indeterminate stub
     /// (`CompileTimeIndeterminateChecker` in `reify-compiler`), `false` for all
@@ -515,7 +545,8 @@ pub trait OptimizedImpl: Send + Sync {
 
 /// Callback for dispatching an `@optimized`-annotated function call to its
 /// registered ComputeNode implementation from *inside* the constraint solver's
-/// cost/constraint/objective evaluator (task #4880).
+/// cost/constraint/objective evaluator (task #4880) or the constraint checker's
+/// evaluator (task 10033).
 ///
 /// Lives in reify-ir (alongside [`ConstraintSolver`]) for the same dependency-inversion
 /// reason as [`OptimizedImpl`]: reify-constraints' `DimensionalSolver` threads an
@@ -529,14 +560,63 @@ pub trait OptimizedImpl: Send + Sync {
 /// Distinct from [`OptimizedImpl`], which dispatches *checker*-path `constraint def`
 /// constraints. `ComputeDispatch` dispatches *function-call* expressions (i.e.
 /// `CompiledFunction::optimized_target`) reached while evaluating a constraint,
-/// objective, or bound expression inside the solver's per-candidate cost loop.
+/// objective, or bound expression inside the solver's per-candidate cost loop, or
+/// a constraint expression inside the checker's post-solve verdict
+/// ([`ConstraintChecker::check_with_dispatch`]).
 pub trait ComputeDispatch: Send + Sync {
     /// Attempt to resolve `target` (a `CompiledFunction::optimized_target` string,
     /// e.g. `"solver::elastic_static"`) against `args` (the function's already-evaluated,
-    /// determined arguments). Returns `None` when `target` has no registered
-    /// implementation, or when the underlying dispatch failed/was cancelled — callers
-    /// fall back to ordinary body evaluation in either case.
-    fn dispatch(&self, target: &str, args: &[Value]) -> Option<Value>;
+    /// determined arguments).
+    ///
+    /// Callers that only need a value use [`ComputeDispatchOutcome::resolved_value`]
+    /// and fall back to ordinary body evaluation otherwise. A caller that reports
+    /// WHY a verdict is indeterminate (the constraint checker) reads the
+    /// [`ComputeDispatchOutcome::Failed`] arm.
+    fn dispatch(&self, target: &str, args: &[Value]) -> ComputeDispatchOutcome;
+
+    /// Told by the evaluator that the `failure` this dispatcher returned for
+    /// `target` was recovered by evaluating the function's own body, which
+    /// produced `fallback`. A `fallback` that is itself `Undef` means the
+    /// failure left an undefined value in the evaluation. The default ignores
+    /// the report.
+    fn fell_back_after_failure(
+        &self,
+        _target: &str,
+        _failure: ComputeDispatchFailure,
+        _fallback: &Value,
+    ) {
+    }
+}
+
+/// What one [`ComputeDispatch::dispatch`] call produced.
+#[derive(Debug, Clone)]
+pub enum ComputeDispatchOutcome {
+    /// The registered implementation completed with this value.
+    Resolved(Value),
+    /// No implementation is registered for `target`; the caller evaluates the
+    /// function body.
+    Unregistered,
+    /// The registered implementation ran and produced no value.
+    Failed(ComputeDispatchFailure),
+}
+
+/// Why a registered `@optimized` implementation produced no value, with the
+/// diagnostics it emitted (a caught panic's diagnostic included).
+#[derive(Debug, Clone)]
+pub struct ComputeDispatchFailure {
+    pub kind: ComputeFailureKind,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl ComputeDispatchOutcome {
+    /// The value of a [`Resolved`](Self::Resolved) outcome; `None` for every
+    /// other arm.
+    pub fn resolved_value(self) -> Option<Value> {
+        match self {
+            ComputeDispatchOutcome::Resolved(value) => Some(value),
+            ComputeDispatchOutcome::Unregistered | ComputeDispatchOutcome::Failed(_) => None,
+        }
+    }
 }
 
 /// Trait for constraint solving. Lives in reify-types for dependency inversion —
@@ -556,6 +636,10 @@ pub trait ConstraintSolver: Send + Sync {
     ///   `Ranked { candidates: [RankedCandidate { values, objective_score: None, unique }],
     ///             optimality: BestFound { "solver does not report optimality" } }`
     ///   when `problem.objective.is_some()`, or `FeasibilityOnly` when `objective` is `None`.
+    ///   The `completeness` field is always
+    ///   [`crate::Completeness::not_attempted`] (`Partial { NotAttempted }`) in the
+    ///   default lift: a solver that only implements `solve` did not reason about
+    ///   the solution set, so it may claim nothing about its size (BT13).
     /// - `Infeasible { diagnostics }` → `RankedSolveResult::Infeasible { diagnostics }`
     /// - `NoProgress { reason }` → `RankedSolveResult::NoProgress { reason }`
     ///
@@ -586,6 +670,10 @@ pub trait ConstraintSolver: Send + Sync {
                         unique,
                     }],
                     optimality,
+                    // A solver that only implements `solve` has established nothing
+                    // about the solution set, so `NotAttempted` is the honest
+                    // verdict here rather than a placeholder — see its doc.
+                    completeness: crate::completeness::Completeness::not_attempted(),
                 }
             }
             // Infeasible and NoProgress are structurally identical in both the
@@ -1042,7 +1130,7 @@ mod tests {
 
         let ranked = solver.solve_ranked(&problem);
         match &ranked {
-            RankedSolveResult::Ranked { candidates, optimality } => {
+            RankedSolveResult::Ranked { candidates, optimality, .. } => {
                 assert_eq!(candidates.len(), 1, "expected exactly 1 candidate");
                 let c = &candidates[0];
                 assert!(c.objective_score.is_none(), "FeasibilityOnly → score must be None");
@@ -1078,7 +1166,7 @@ mod tests {
 
         let ranked = solver.solve_ranked(&problem);
         match &ranked {
-            RankedSolveResult::Ranked { candidates, optimality } => {
+            RankedSolveResult::Ranked { candidates, optimality, .. } => {
                 assert_eq!(candidates.len(), 1, "expected exactly 1 candidate");
                 let c = &candidates[0];
                 assert!(c.objective_score.is_none(), "default lift → objective_score always None");
@@ -1096,6 +1184,91 @@ mod tests {
                 }
             }
             _ => panic!("expected Ranked, got {:?}", ranked),
+        }
+    }
+
+    /// BT13 (solution-set-completeness, #6706): the default `solve_ranked` lift
+    /// reports `Partial { NotAttempted }` — a solver that only implements `solve`
+    /// has, by construction, established nothing about the solution set — and
+    /// changes nothing else about the result it already produced.
+    ///
+    /// The optimality field is bound with `..` and asserted about NOWHERE: this
+    /// task does not touch the optimality axis, and pinning a `BestFoundReason`
+    /// variant here would couple this test to P2 μ #6680's landing.
+    #[test]
+    fn solve_ranked_default_lift_reports_not_attempted() {
+        use crate::completeness::{Completeness, PartialReason};
+        use crate::ranked::RankedSolveResult;
+
+        let mut solved_values = HashMap::new();
+        solved_values.insert(ValueCellId::new("Part", "x"), Value::length(0.01));
+
+        // Both problem shapes the two lift tests above cover: objective None and
+        // objective Some. Completeness is orthogonal to that split (D6), so both
+        // must report the same verdict.
+        let problems = [
+            (
+                "objective: None",
+                ResolutionProblem {
+                    dependent_cells: Vec::new(),
+                    auto_params: vec![],
+                    constraints: vec![],
+                    current_values: ValueMap::new(),
+                    objective: None,
+                    functions: vec![].into(),
+                },
+            ),
+            (
+                "objective: Some",
+                ResolutionProblem {
+                    dependent_cells: Vec::new(),
+                    auto_params: vec![],
+                    constraints: vec![],
+                    current_values: ValueMap::new(),
+                    objective: Some(ObjectiveSet::single(
+                        ObjectiveSense::Minimize,
+                        make_literal_expr(),
+                    )),
+                    functions: vec![].into(),
+                },
+            ),
+        ];
+
+        for (label, problem) in &problems {
+            let solver = MockSolvedSolver { values: solved_values.clone(), unique: true };
+
+            // BT13, half 1: `solve()` is byte-identical to what it returned before.
+            match solver.solve(problem) {
+                SolveResult::Solved { values, unique } => {
+                    assert_eq!(values, solved_values, "{label}: solve() values unchanged");
+                    assert!(unique, "{label}: solve() unique unchanged");
+                }
+                other => panic!("{label}: expected Solved, got {other:?}"),
+            }
+
+            // BT13, half 2: the lift adds the completeness verdict and nothing else.
+            let ranked = solver.solve_ranked(problem);
+            match &ranked {
+                RankedSolveResult::Ranked { candidates, completeness, .. } => {
+                    assert_eq!(
+                        *completeness,
+                        Completeness::Partial { reason: PartialReason::NotAttempted },
+                        "{label}: a solver that only implements solve() establishes nothing"
+                    );
+                    assert!(!completeness.derived_unique(candidates.len()), "{label}: C1");
+                    assert!(!completeness.permits_proven_optimal(), "{label}: C2");
+
+                    assert_eq!(candidates.len(), 1, "{label}: candidate count unchanged");
+                    let c = &candidates[0];
+                    assert_eq!(c.values, solved_values, "{label}: candidate values unchanged");
+                    assert!(
+                        c.objective_score.is_none(),
+                        "{label}: default lift objective_score stays None"
+                    );
+                    assert!(c.unique, "{label}: candidate unique forwarded unchanged");
+                }
+                other => panic!("{label}: expected Ranked, got {other:?}"),
+            }
         }
     }
 
@@ -1162,9 +1335,27 @@ mod tests {
     struct NoopDispatch;
 
     impl ComputeDispatch for NoopDispatch {
-        fn dispatch(&self, _target: &str, _args: &[Value]) -> Option<Value> {
-            None
+        fn dispatch(&self, _target: &str, _args: &[Value]) -> ComputeDispatchOutcome {
+            ComputeDispatchOutcome::Unregistered
         }
+    }
+
+    #[test]
+    fn only_a_resolved_outcome_yields_a_value() {
+        let failure = ComputeDispatchFailure {
+            kind: ComputeFailureKind::Failed,
+            diagnostics: vec![Diagnostic::error("singular")],
+        };
+
+        assert_eq!(
+            ComputeDispatchOutcome::Resolved(Value::Int(7)).resolved_value(),
+            Some(Value::Int(7))
+        );
+        assert_eq!(ComputeDispatchOutcome::Unregistered.resolved_value(), None);
+        assert_eq!(
+            ComputeDispatchOutcome::Failed(failure).resolved_value(),
+            None
+        );
     }
 
     /// I1-style back-compat invariant (task #4880): adding the dispatch hook must not

@@ -18,7 +18,7 @@ impl Rational {
 
     pub const fn new(num: i16, den: i16) -> Self {
         assert!(den != 0, "denominator must not be zero");
-        let g = gcd(num.unsigned_abs(), den.unsigned_abs()) as i16;
+        let g = gcd(num.unsigned_abs() as u32, den.unsigned_abs() as u32) as i16;
         let sign = if den < 0 { -1 } else { 1 };
         Rational {
             num: sign * num / g,
@@ -42,35 +42,60 @@ impl Rational {
         self.den() == 1 || self.num() % self.den() == 0
     }
 
-    pub fn as_i8(self) -> Option<i8> {
-        let val = if self.den() == 1 {
-            self.num()
-        } else if self.num() % self.den() == 0 {
-            self.num() / self.den()
-        } else {
-            return None;
-        };
-        i8::try_from(val).ok()
+    /// `self + rhs`, or `None` when the reduced sum does not fit `i16/i16`.
+    pub fn checked_add(self, rhs: Rational) -> Option<Rational> {
+        let (a, b, c, d) = self.widened_with(rhs);
+        Rational::narrowed(a * d + c * b, b * d)
+    }
+
+    /// `self - rhs`, or `None` when the reduced difference does not fit `i16/i16`.
+    pub fn checked_sub(self, rhs: Rational) -> Option<Rational> {
+        let (a, b, c, d) = self.widened_with(rhs);
+        Rational::narrowed(a * d - c * b, b * d)
+    }
+
+    /// `self * rhs`, or `None` when the reduced product does not fit `i16/i16`.
+    pub fn checked_mul(self, rhs: Rational) -> Option<Rational> {
+        let (a, b, c, d) = self.widened_with(rhs);
+        Rational::narrowed(a * c, b * d)
+    }
+
+    /// Both operands' numerators and denominators as `i32`: products of two
+    /// `i16`s, and sums of two such products, cannot overflow it.
+    fn widened_with(self, rhs: Rational) -> (i32, i32, i32, i32) {
+        (
+            i32::from(self.num),
+            i32::from(self.den),
+            i32::from(rhs.num),
+            i32::from(rhs.den),
+        )
+    }
+
+    /// `num/den` (with `den > 0`) in lowest terms, if that fits `i16/i16`.
+    fn narrowed(num: i32, den: i32) -> Option<Rational> {
+        let g = gcd(num.unsigned_abs(), den.unsigned_abs()) as i32;
+        Some(Rational {
+            num: i16::try_from(num / g).ok()?,
+            den: i16::try_from(den / g).ok()?,
+        })
     }
 }
 
+/// Panics when the sum does not fit; see [`Rational::checked_add`].
 impl Add for Rational {
     type Output = Rational;
     fn add(self, rhs: Rational) -> Rational {
-        Rational::new(
-            self.num() * rhs.den() + rhs.num() * self.den(),
-            self.den() * rhs.den(),
-        )
+        self.checked_add(rhs)
+            .unwrap_or_else(|| panic!("dimension exponent overflow: {self} + {rhs}"))
     }
 }
 
+/// Panics when the difference does not fit; see [`Rational::checked_sub`].
 impl Sub for Rational {
     type Output = Rational;
     fn sub(self, rhs: Rational) -> Rational {
-        Rational::new(
-            self.num() * rhs.den() - rhs.num() * self.den(),
-            self.den() * rhs.den(),
-        )
+        self.checked_sub(rhs)
+            .unwrap_or_else(|| panic!("dimension exponent overflow: {self} - {rhs}"))
     }
 }
 
@@ -91,7 +116,7 @@ impl fmt::Display for Rational {
     }
 }
 
-const fn gcd(mut a: u16, mut b: u16) -> u16 {
+const fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         let t = b;
         b = a % b;
@@ -245,18 +270,22 @@ impl DimensionVector {
     pub const STIFFNESS: DimensionVector = DimensionVector::from_exps(&[(1, 1), (2, -2)]);
     /// Absorption coefficient: 1/m
     pub const ABSORPTION_COEFF: DimensionVector = DimensionVector::from_exps(&[(0, -1)]);
-    /// Curvature: 1/m — dimensionally identical to `ABSORPTION_COEFF`.
+    /// Curvature: rad/m = rad·m⁻¹.
     ///
-    /// Both are `1/Length`. There is no physically honest way to make them
-    /// distinct DimensionVectors; the alias is justified because the
-    /// source-syntax name `Curvature` carries different engineering intent
-    /// (reciprocal-length-of-arc) than `AbsorptionCoeff` (per-distance decay).
-    /// Per task 3603 / GHR-α design decision: `canonical_name()` continues to
-    /// return `"AbsorptionCoeff"` for the shared dim because the `Curvature`
-    /// entry is placed AFTER `AbsorptionCoeff` in `NAMED_DIMENSIONS` (first-
-    /// match wins). The `Curvature` alias resolves correctly in the name→dim
-    /// direction via `resolve_dimension_type` (used by `param k : Curvature`).
-    pub const CURVATURE: DimensionVector = DimensionVector::from_exps(&[(0, -1)]);
+    /// κ = dθ/ds with θ primitive, so the geometry `curvature` query is an
+    /// arc-measure primitive (the #6080 `orient_log` shape). η = 1, so values
+    /// are byte-identical to the old m⁻¹ tagging.
+    ///
+    /// Supersedes the task-3603 / GHR-α alias rationale, which held there was
+    /// "no physically honest way" to separate this from
+    /// [`ABSORPTION_COEFF`](Self::ABSORPTION_COEFF). Under angle-as-dimension
+    /// there is one: absorption stays m⁻¹. CURVATURE is now the SOLE holder of
+    /// rad·m⁻¹, so `canonical_name()` returns `"Curvature"` wherever its
+    /// `NAMED_DIMENSIONS` row sits — the same resolution as
+    /// [`TORQUE`](Self::TORQUE) (#5799), whose docs carry the argument against
+    /// alias rows. Ruling: docs/prds/v0_6/angle-dimension-completion.md D1,
+    /// task #6179.
+    pub const CURVATURE: DimensionVector = DimensionVector::from_exps(&[(0, -1), (7, 1)]);
     /// Fracture toughness: Pa·√m = kg·m^(-1/2)·s⁻²
     ///
     /// The only fractional-exponent named alias — Length slot is Rational(-1, 2).
@@ -297,8 +326,8 @@ impl DimensionVector {
     /// Spring coefficient for prismatic joints (spring_force = -k·Δx gives N force).
     /// Name alias: `canonical_name()` returns `"Stiffness"` (first-match scan order;
     /// see `STIFFNESS` above). The `"TranslationalStiffness"` name resolves in the
-    /// name→dim direction via `resolve_dimension_type`. Mirrors the Curvature/AbsorptionCoeff
-    /// alias precedent (task 3603 / GHR-α).
+    /// name→dim direction via `resolve_dimension_type`. Follows the alias-row
+    /// convention of task 3603 / GHR-α (as Momentum/Impulse does).
     pub const TRANSLATIONAL_STIFFNESS: DimensionVector = DimensionVector::STIFFNESS;
     /// Translational damping: N·s/m = kg·s⁻¹
     ///
@@ -421,47 +450,103 @@ impl DimensionVector {
         self.0.iter().all(|r| r.is_zero())
     }
 
-    /// Multiply dimensions (add exponents).
-    pub fn mul(&self, other: &DimensionVector) -> DimensionVector {
-        let mut result = [Rational::ZERO; 10];
-        for (i, slot) in result.iter_mut().enumerate() {
-            *slot = self.0[i] + other.0[i];
-        }
-        DimensionVector(result)
-    }
-
-    /// Divide dimensions (subtract exponents).
-    pub fn div(&self, other: &DimensionVector) -> DimensionVector {
-        let mut result = [Rational::ZERO; 10];
-        for (i, slot) in result.iter_mut().enumerate() {
-            *slot = self.0[i] - other.0[i];
-        }
-        DimensionVector(result)
-    }
-
-    /// Take the nth root (divide all exponents by n).
+    /// Names this DIMENSION for a diagnostic that has already named the value
+    /// (`"… must be Vector3<Length>; got {label}"`): `"dimensionless"`, else
+    /// the canonical name, else the `Display` exponents.
     ///
-    /// E.g., `AREA.root(2)` produces LENGTH (halves exponent from 2 to 1).
-    /// Fractional exponents are representable via `Rational`.
-    pub fn root(&self, n: i8) -> DimensionVector {
-        assert!(n != 0, "root degree must not be zero");
-        let n = n as i16;
-        let mut result = [Rational::ZERO; 10];
-        for (i, slot) in result.iter_mut().enumerate() {
-            *slot = Rational::new(self.0[i].num(), self.0[i].den() * n);
+    /// Intentionally separate from [`Self::diagnostic_scalar_label`] — do not
+    /// merge; `diagnostic_dimension_label_names_the_dimension` pins the difference.
+    pub fn diagnostic_dimension_label(&self) -> String {
+        if self.is_dimensionless() {
+            return "dimensionless".to_string();
         }
-        DimensionVector(result)
+        self.canonical_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| self.to_string())
     }
 
-    /// Raise to an integer power (multiply all exponents).
-    pub fn pow(&self, n: i8) -> DimensionVector {
+    /// Names a `Value::Scalar` carrying this dimension, for an argument
+    /// rejection's `got` slot: `"{qualifier} Scalar"`, where an unnamed
+    /// dimension is the generic `"dimensioned"`.
+    ///
+    /// Intentionally separate from [`Self::diagnostic_dimension_label`] — do not
+    /// merge; `diagnostic_scalar_label_names_a_scalar_value_of_the_dimension`
+    /// pins the difference.
+    pub fn diagnostic_scalar_label(&self) -> String {
+        let qualifier = if self.is_dimensionless() {
+            "dimensionless"
+        } else {
+            self.canonical_name().unwrap_or("dimensioned")
+        };
+        format!("{qualifier} Scalar")
+    }
+
+    /// Multiply dimensions (add exponents). Panics when an exponent overflows;
+    /// see [`checked_mul`](Self::checked_mul).
+    pub fn mul(&self, other: &DimensionVector) -> DimensionVector {
+        self.checked_mul(other)
+            .unwrap_or_else(|| panic!("dimension exponent overflow: ({self})*({other})"))
+    }
+
+    /// Multiply dimensions, or `None` when an exponent overflows `Rational`.
+    pub fn checked_mul(&self, other: &DimensionVector) -> Option<DimensionVector> {
+        self.zip_checked(other, Rational::checked_add)
+    }
+
+    /// Divide dimensions (subtract exponents). Panics when an exponent
+    /// overflows; see [`checked_div`](Self::checked_div).
+    pub fn div(&self, other: &DimensionVector) -> DimensionVector {
+        self.checked_div(other)
+            .unwrap_or_else(|| panic!("dimension exponent overflow: ({self})/({other})"))
+    }
+
+    /// Divide dimensions, or `None` when an exponent overflows `Rational`.
+    pub fn checked_div(&self, other: &DimensionVector) -> Option<DimensionVector> {
+        self.zip_checked(other, Rational::checked_sub)
+    }
+
+    /// Combine slot by slot with `op`, or `None` when any slot overflows.
+    fn zip_checked(
+        &self,
+        other: &DimensionVector,
+        op: fn(Rational, Rational) -> Option<Rational>,
+    ) -> Option<DimensionVector> {
         let mut result = [Rational::ZERO; 10];
-        let n = n as i16;
-        let nr = Rational::new(n, 1);
         for (i, slot) in result.iter_mut().enumerate() {
-            *slot = Rational::new(self.0[i].num() * nr.num(), self.0[i].den() * nr.den());
+            *slot = op(self.0[i], other.0[i])?;
         }
-        DimensionVector(result)
+        Some(DimensionVector(result))
+    }
+
+    /// Take the nth root (divide all exponents by n). Panics when an exponent
+    /// overflows; see [`checked_root`](Self::checked_root).
+    pub fn root(&self, n: i8) -> DimensionVector {
+        self.checked_root(n)
+            .unwrap_or_else(|| panic!("dimension exponent overflow: ({self}) root {n}"))
+    }
+
+    /// Take the nth root, the power `1/n`, or `None` when an exponent
+    /// overflows `Rational`: `AREA.checked_root(2)` is `Some(LENGTH)`.
+    pub fn checked_root(&self, n: i8) -> Option<DimensionVector> {
+        assert!(n != 0, "root degree must not be zero");
+        self.checked_pow_rational(Rational::new(1, i16::from(n)))
+    }
+
+    /// Raise to an integer power (multiply all exponents). Panics when an
+    /// exponent overflows; see [`checked_pow_rational`](Self::checked_pow_rational).
+    pub fn pow(&self, n: i8) -> DimensionVector {
+        self.checked_pow_rational(Rational::new(i16::from(n), 1))
+            .unwrap_or_else(|| panic!("dimension exponent overflow: ({self})^{n}"))
+    }
+
+    /// Raise to a rational power (multiply all exponents), or `None` when an
+    /// exponent overflows `Rational`: `LENGTH` to the `1/2` is `LENGTH.root(2)`.
+    pub fn checked_pow_rational(&self, exponent: Rational) -> Option<DimensionVector> {
+        let mut result = [Rational::ZERO; 10];
+        for (i, slot) in result.iter_mut().enumerate() {
+            *slot = self.0[i].checked_mul(exponent)?;
+        }
+        Some(DimensionVector(result))
     }
 
     /// Scale a raw SI value the same way [`to_display_units`](Self::to_display_units)
@@ -552,12 +637,13 @@ pub const FORCE: DimensionVector = {
 ///   direction (linear scan forward).
 ///
 /// Both directions are FIRST-MATCH, which is why ENTRY ORDER IS LOAD-BEARING: an
-/// alias row (`TranslationalStiffness`, `Curvature`, `Momentum`) is placed
+/// alias row (`TranslationalStiffness`, `Momentum`) is placed
 /// AFTER the canonical row it shares a vector with, so `canonical_name()` keeps
 /// returning the canonical name while the alias name still resolves in the
 /// name→dim direction. Inserting one BEFORE its canonical row would silently
 /// change every reverse-lookup consumer's output. (`Torque` is no longer an
-/// alias — see the `DimensionVector::TORQUE` docs.)
+/// alias — see the `DimensionVector::TORQUE` docs. `Curvature` is no longer an
+/// alias — see `DimensionVector::CURVATURE`.)
 ///
 /// **`DIMENSIONLESS` is intentionally excluded.** `canonical_name` returns `None` for
 /// `DIMENSIONLESS` via the search-miss path (the existing contract), while `resolve_dimension_type`
@@ -629,8 +715,8 @@ pub static NAMED_DIMENSIONS: &[(DimensionVector, &str)] = &[
     // canonical_name() continues to return "Stiffness" for the shared dim
     // (preserves materials golden behaviour). The name→dim direction
     // (resolve_dimension_type / resolve_type_name) finds this entry when source
-    // syntax says `TranslationalStiffness`. Mirrors the Curvature/AbsorptionCoeff
-    // alias precedent (task 3603 / GHR-α).
+    // syntax says `TranslationalStiffness`. Follows the alias-row convention of
+    // task 3603 / GHR-α (as the Impulse/Momentum pair below does).
     (DimensionVector::TRANSLATIONAL_STIFFNESS, "TranslationalStiffness"),
     (DimensionVector::ROTATIONAL_STIFFNESS, "RotationalStiffness"),
     // Added as an alias row by task η, when Torque shared a vector with
@@ -642,13 +728,11 @@ pub static NAMED_DIMENSIONS: &[(DimensionVector, &str)] = &[
     (DimensionVector::ROTATIONAL_DAMPING, "RotationalDamping"),
     (DimensionVector::TRANSLATIONAL_DAMPING, "TranslationalDamping"),
     (DimensionVector::ABSORPTION_COEFF, "AbsorptionCoeff"),
-    // Task 3603 / GHR-α: `Curvature` is dimensionally identical to
-    // `AbsorptionCoeff` (both `1/Length`). The entry is placed AFTER
-    // `AbsorptionCoeff` so the first-match linear scan in `canonical_name`
-    // continues to return `"AbsorptionCoeff"` for the shared dim (preserves
-    // existing `materials_optical` golden behavior). The name→dim direction
-    // (`resolve_dimension_type`) finds this entry directly when source syntax
-    // says `Curvature`.
+    // Added by task 3603 / GHR-α as an alias row, when Curvature shared 1/Length
+    // with AbsorptionCoeff and this row's position decided which name
+    // canonical_name() reported. Task #6179 re-dimensioned curvature to rad·m⁻¹,
+    // so Curvature is now the sole holder of that vector and the position is no
+    // longer load-bearing. See the `DimensionVector::CURVATURE` docs.
     (DimensionVector::CURVATURE, "Curvature"),
     (DimensionVector::FRACTURE_TOUGHNESS, "FractureToughness"),
     // Task 4548 / stdlib placeholder registry B: `Impulse` (N·s = momentum =
@@ -657,8 +741,8 @@ pub static NAMED_DIMENSIONS: &[(DimensionVector, &str)] = &[
     // first-match scan in `canonical_name` returns "Impulse" for the shared
     // dim (Impulse is the only current consumer). The name→dim direction
     // (resolve_dimension_type / resolve_type_name) finds the "Momentum" entry
-    // when source syntax says `Momentum`. Mirrors the Curvature/AbsorptionCoeff
-    // and TranslationalStiffness/Stiffness alias precedent.
+    // when source syntax says `Momentum`. Mirrors the TranslationalStiffness/
+    // Stiffness alias precedent (task 3603 / GHR-α convention).
     (DimensionVector::IMPULSE, "Impulse"),
     (DimensionVector::IMPULSE, "Momentum"),
 ];
@@ -962,6 +1046,155 @@ mod tests {
         assert_eq!(rooted, DimensionVector::LENGTH);
     }
 
+    /// `LENGTH` to the rational power `num/den`, which must not overflow.
+    fn length_pow(num: i16, den: i16) -> DimensionVector {
+        DimensionVector::LENGTH
+            .checked_pow_rational(Rational::new(num, den))
+            .expect("a small power of LENGTH does not overflow")
+    }
+
+    #[test]
+    fn pow_rational_half_is_the_square_root() {
+        assert_eq!(length_pow(1, 2), DimensionVector::LENGTH.root(2));
+    }
+
+    #[test]
+    fn pressure_times_root_length_is_fracture_toughness() {
+        assert_eq!(
+            DimensionVector::PRESSURE.mul(&length_pow(1, 2)),
+            DimensionVector::FRACTURE_TOUGHNESS
+        );
+    }
+
+    #[test]
+    fn pow_rational_inverse_halves_cancel() {
+        assert!(length_pow(-1, 2).mul(&length_pow(1, 2)).is_dimensionless());
+    }
+
+    #[test]
+    fn pow_rational_agrees_with_integer_pow() {
+        let dims = [
+            DimensionVector::LENGTH,
+            DimensionVector::PRESSURE,
+            DimensionVector::MASS_DENSITY,
+        ];
+        for d in dims {
+            for n in -10i16..=10 {
+                assert_eq!(
+                    d.checked_pow_rational(Rational::new(n, 1)),
+                    Some(d.pow(n as i8)),
+                    "{d}^{n}: the rational and integer power paths disagree"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rational_checked_mul_refuses_a_product_outside_i16() {
+        let big = Rational::new(16129, 1);
+        assert_eq!(
+            big.checked_mul(Rational::new(2, 1)),
+            Some(Rational::new(32258, 1))
+        );
+        assert_eq!(big.checked_mul(Rational::new(127, 1)), None);
+        assert_eq!(
+            Rational::new(1, 16129).checked_mul(Rational::new(1, 127)),
+            None
+        );
+    }
+
+    /// The checked arithmetic reduces before narrowing to i16, so a result that
+    /// fits is never refused for an intermediate that does not.
+    #[test]
+    fn rational_checked_arithmetic_reduces_before_narrowing() {
+        let tiny = Rational::new(1, 16129);
+        assert_eq!(tiny.checked_add(tiny), Some(Rational::new(2, 16129)));
+        assert_eq!(tiny.checked_sub(tiny), Some(Rational::ZERO));
+        assert_eq!(
+            Rational::new(16129, 2).checked_mul(Rational::new(2, 16129)),
+            Some(Rational::ONE)
+        );
+    }
+
+    #[test]
+    fn rational_checked_add_refuses_a_sum_outside_i16() {
+        let near_max = Rational::new(i16::MAX, 1);
+        assert_eq!(near_max.checked_add(Rational::ONE), None);
+        assert_eq!(Rational::new(i16::MIN, 1).checked_sub(Rational::ONE), None);
+        // Pairwise-coprime denominators: the sum's denominator is their product.
+        let r127_126 = Rational::new(1, 127).checked_add(Rational::new(1, 126));
+        assert_eq!(r127_126, Some(Rational::new(253, 16002)));
+        assert_eq!(r127_126.unwrap().checked_add(Rational::new(1, 125)), None);
+    }
+
+    #[test]
+    fn checked_pow_rational_refuses_an_overflowing_slot() {
+        let m_16129 = length_pow(127, 1)
+            .checked_pow_rational(Rational::new(127, 1))
+            .expect("127 * 127 fits i16");
+        assert_eq!(m_16129.0[0], Rational::new(16129, 1));
+        assert_eq!(m_16129.checked_pow_rational(Rational::new(127, 1)), None);
+        assert_eq!(
+            length_pow(1, 127).checked_pow_rational(Rational::new(1, 127)),
+            Some(DimensionVector::LENGTH.root(127).root(127))
+        );
+        assert_eq!(
+            length_pow(1, 16129).checked_pow_rational(Rational::new(1, 127)),
+            None
+        );
+    }
+
+    #[test]
+    fn checked_mul_and_div_refuse_an_overflowing_slot() {
+        let m_127_126 = length_pow(1, 127).checked_mul(&length_pow(1, 126));
+        assert_eq!(m_127_126.map(|d| d.0[0]), Some(Rational::new(253, 16002)));
+        let m_127_126 = m_127_126.unwrap();
+        assert_eq!(m_127_126.checked_mul(&length_pow(1, 125)), None);
+        assert_eq!(m_127_126.checked_div(&length_pow(1, 125)), None);
+        assert_eq!(
+            m_127_126.checked_div(&m_127_126),
+            Some(DimensionVector::DIMENSIONLESS)
+        );
+    }
+
+    #[test]
+    fn checked_root_agrees_with_rational_power() {
+        let dims = [
+            DimensionVector::LENGTH,
+            DimensionVector::AREA,
+            DimensionVector::PRESSURE,
+            DimensionVector::FRACTURE_TOUGHNESS,
+        ];
+        for d in dims {
+            for n in [-4i8, -3, -2, -1, 1, 2, 3, 4] {
+                let rooted = d.checked_root(n);
+                assert_eq!(
+                    rooted,
+                    d.checked_pow_rational(Rational::new(1, i16::from(n))),
+                    "{d} root {n}: the root and rational power paths disagree"
+                );
+                assert_eq!(rooted, Some(d.root(n)), "{d} root {n}");
+            }
+        }
+        assert_eq!(
+            DimensionVector::AREA.checked_root(2),
+            Some(DimensionVector::LENGTH)
+        );
+    }
+
+    #[test]
+    fn checked_root_refuses_an_overflowing_slot() {
+        let halved = length_pow(253, 16002).checked_root(2);
+        assert_eq!(halved, Some(length_pow(253, 32004)));
+        assert_eq!(halved.unwrap().checked_root(2), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "dimension exponent overflow")]
+    fn root_panics_uniformly_on_overflow() {
+        length_pow(253, 32004).root(2);
+    }
+
     #[test]
     fn content_hash_determinism_with_wide_values() {
         // DimensionVector with exponents > 127 must hash deterministically.
@@ -1158,12 +1391,12 @@ mod tests {
     /// updating `NAMED_DIMENSIONS`; this test and both consuming functions automatically stay in
     /// sync.
     ///
-    /// Refactored for task 3603 / GHR-α to admit dim aliases (e.g. `Curvature`
-    /// and `AbsorptionCoeff` both map to `1/Length`). The strict per-row
+    /// Refactored for task 3603 / GHR-α to admit dim aliases (e.g. `Stiffness`
+    /// and `TranslationalStiffness` both map to N/m). The strict per-row
     /// `canonical_name == Some(expected_name)` assertion is replaced by
     /// "canonical_name returns some name registered for that dim"; the
     /// first-match scan-order property is verified separately by the
-    /// `materials_optical` golden tests.
+    /// per-alias-pair tests (e.g. `impulse_and_momentum_are_registered_as_dimension_aliases`).
     #[test]
     fn canonical_name_covers_all_named_singletons() {
         for &(dim, _) in super::NAMED_DIMENSIONS {
@@ -1186,6 +1419,54 @@ mod tests {
         }
         // DIMENSIONLESS is intentionally not named (self-explanatory to users).
         assert_eq!(DimensionVector::DIMENSIONLESS.canonical_name(), None);
+    }
+
+    // --- diagnostic label tests ---
+
+    /// Dimension form: no " Scalar" suffix; an unnamed dimension prints its
+    /// `Display` exponents. Deliberately different from the scalar form below.
+    #[test]
+    fn diagnostic_dimension_label_names_the_dimension() {
+        let cases = [
+            (
+                "DIMENSIONLESS",
+                DimensionVector::DIMENSIONLESS,
+                "dimensionless",
+            ),
+            ("LENGTH", DimensionVector::LENGTH, "Length"),
+            ("MASS", DimensionVector::MASS, "Mass"),
+            (
+                "MONEY/MASS",
+                DimensionVector::MONEY.div(&DimensionVector::MASS),
+                "USD\u{00B7}kg^-1",
+            ),
+        ];
+        for (label, dim, expected) in cases {
+            assert_eq!(dim.diagnostic_dimension_label(), expected, "{label}");
+        }
+    }
+
+    /// Scalar form: " Scalar" suffix; an unnamed dimension is the generic
+    /// "dimensioned". Deliberately different from the dimension form above.
+    #[test]
+    fn diagnostic_scalar_label_names_a_scalar_value_of_the_dimension() {
+        let cases = [
+            (
+                "DIMENSIONLESS",
+                DimensionVector::DIMENSIONLESS,
+                "dimensionless Scalar",
+            ),
+            ("LENGTH", DimensionVector::LENGTH, "Length Scalar"),
+            ("MASS", DimensionVector::MASS, "Mass Scalar"),
+            (
+                "MONEY/MASS",
+                DimensionVector::MONEY.div(&DimensionVector::MASS),
+                "dimensioned Scalar",
+            ),
+        ];
+        for (label, dim, expected) in cases {
+            assert_eq!(dim.diagnostic_scalar_label(), expected, "{label}");
+        }
     }
 
     #[test]
@@ -1324,8 +1605,7 @@ mod tests {
         // map to IMPULSE in NAMED_DIMENSIONS. "Impulse" is canonical (placed
         // first); "Momentum" is the dimension-alias (placed after), so the
         // first-match scan in canonical_name() returns "Impulse". Mirrors the
-        // Curvature/AbsorptionCoeff and TranslationalStiffness/Stiffness
-        // alias precedent.
+        // TranslationalStiffness/Stiffness alias precedent.
         let impulse_registered = NAMED_DIMENSIONS
             .iter()
             .any(|(dim, name)| *name == "Impulse" && *dim == DimensionVector::IMPULSE);
@@ -1368,8 +1648,8 @@ mod tests {
     ///     table by name finds the row's own dim.
     /// (c) For every entry, `dim.canonical_name()` returns SOME name that is
     ///     itself a registered entry's name for that dim. When multiple entries
-    ///     share the same dim (e.g. `ABSORPTION_COEFF` and `CURVATURE` are both
-    ///     `1/Length`), `canonical_name` returns the first one in scan order —
+    ///     share the same dim (e.g. `STIFFNESS` and `TRANSLATIONAL_STIFFNESS` are
+    ///     both N/m), `canonical_name` returns the first one in scan order —
     ///     this test accepts ANY registered name for the dim, not the row's own
     ///     name, so dim-aliasing is permitted.
     /// (d) All entry names are unique (no two rows register the same name).
@@ -1377,7 +1657,7 @@ mod tests {
     ///
     /// Refactored for task 3603 / GHR-α: the original per-row
     /// `assert_eq!(dim.canonical_name(), Some(expected_name))` could not admit
-    /// dimension aliases (Curvature and AbsorptionCoeff share `1/Length`). The
+    /// dimension aliases (Stiffness and TranslationalStiffness share N/m). The
     /// new three-part check preserves the consistency contract while allowing
     /// aliases.
     #[test]
@@ -1916,33 +2196,39 @@ mod tests {
         );
     }
 
-    /// CURVATURE is 1/Length — dimensionally identical to ABSORPTION_COEFF.
-    /// Pin the Length-slot exponent to Rational(-1, 1) and confirm all other
-    /// slots are Rational::ZERO. Added for task 3603 / GHR-α (PRD §8 Phase 1)
-    /// so the stdlib geometry-query registration `curvature → Scalar<Curvature>`
-    /// has a well-defined dimensional alias.
+    /// CURVATURE is rad·m⁻¹ (κ = dθ/ds), the sole holder of its vector.
+    /// See docs/prds/v0_6/angle-dimension-completion.md D1.
     #[test]
-    fn curvature_constant_is_length_inverse() {
-        // 1/m = reciprocal of LENGTH — matches ABSORPTION_COEFF by construction.
+    fn curvature_constant_is_angle_per_length() {
+        let curvature = DimensionVector::CURVATURE;
         assert_eq!(
-            DimensionVector::CURVATURE,
-            DimensionVector::from_exps(&[(0, -1)])
+            curvature,
+            DimensionVector::ANGLE.div(&DimensionVector::LENGTH)
         );
-        // Length slot is exactly Rational(-1, 1).
+        assert_eq!(curvature, DimensionVector::from_exps(&[(0, -1), (7, 1)]));
         assert_eq!(
-            DimensionVector::CURVATURE.0[0],
+            curvature.0[0],
             Rational::new(-1, 1),
-            "Curvature Length slot should be Rational(-1, 1)"
+            "Curvature Length slot 0 should be Rational(-1, 1)"
         );
-        // All other slots are Rational::ZERO.
-        for i in 1..10 {
+        assert_eq!(
+            curvature.0[7],
+            Rational::ONE,
+            "Curvature Angle slot 7 should be Rational::ONE"
+        );
+        for i in (1..=6).chain(8..=9) {
             assert_eq!(
-                DimensionVector::CURVATURE.0[i],
+                curvature.0[i],
                 Rational::ZERO,
                 "Curvature slot {} should be Rational::ZERO",
                 i
             );
         }
+        assert_ne!(curvature, DimensionVector::ABSORPTION_COEFF);
+        assert_eq!(curvature.canonical_name(), Some("Curvature"));
+        let (value, label) = curvature.to_display_units(200.0);
+        assert_eq!(value.to_bits(), 200.0f64.to_bits());
+        assert_eq!(label, "rad·m^-1");
     }
 
     // ─── Step-1 (task 3849): flexure dimensioned-type const existence + exponents ──

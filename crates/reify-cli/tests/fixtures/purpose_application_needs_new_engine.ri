@@ -1,0 +1,13 @@
+module purpose_application_needs_new_engine
+
+// Applies a purpose. The existing compile does not check an applied purpose,
+// so `reify check` must refuse the file (task #10637, PRD decision D5).
+
+purpose robust(subject : Structure) {
+    constraint subject.t >= 3mm
+}
+
+structure def Bracket {
+    param t : Length = 5mm
+    purpose robust(self)
+}

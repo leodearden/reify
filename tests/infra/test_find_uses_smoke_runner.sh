@@ -56,6 +56,19 @@
 # only ever checked BEFORE the driver ran, so a launcher that crashed mid-run
 # behind a green driver produced a false PASS.
 #
+# ── ARM D (task 7274): the launcher is handed its own vite port ──────────────
+# reify-gui retargets its devUrl to REIFY_VITE_PORT at startup, so the
+# lifecycle resolves a vite port per run — a caller's valid value, else a
+# freshly allocated free port — and hands it to the launcher. Without that,
+# every lane's smoke shares :1420 and concurrent smokes contend for it.
+#   D1 (no caller value): the launcher sees a valid port that is NOT the shared
+#       1420 default, and the runner announces it.
+#   D2 (caller-pinned): the launcher sees exactly the caller's value.
+#
+# ── ARM E (task 9730): exactly one of --fixture / --no-fixture ────────────────
+# Lifecycle-level, not per-runner: --no-fixture hands the launcher no file (the
+# Start view), --fixture exactly one, and both or neither is a usage error.
+#
 # Auto-discovered by tests/infra/run_all.sh (matches test_*.sh pattern).
 
 set -euo pipefail
@@ -70,7 +83,7 @@ source "$SCRIPT_DIR/test_helpers.sh"
 # tests the SAME token and the positive/negative pair can never drift apart.
 DEATH_MARKER="E2E_SMOKE_LAUNCHER_DEATH"
 
-# All six runners that delegate to the shared lifecycle.  Every one is put
+# The runners that delegate to the shared lifecycle.  Every one is put
 # through every arm — that behavioral sweep IS the proof of delegation.
 RUNNERS=(
     run_find_uses_smoke.sh
@@ -79,6 +92,8 @@ RUNNERS=(
     run_multi_pane_e2e_smoke.sh
     run_surface_finish_viewport_e2e_smoke.sh
     run_mesh_count_parity_e2e_smoke.sh
+    run_launcher_e2e_smoke.sh
+    run_launcher_new_file_e2e_smoke.sh
 )
 
 echo "=== test_find_uses_smoke_runner: shared e2e smoke lifecycle contract ==="
@@ -149,6 +164,8 @@ _write_stub() {
 #   REIFY_SMOKE_LAUNCHER=<bindir>/stub_launcher.sh
 #   REIFY_SMOKE_WAIT_MS=<wait_ms>      (readiness budget)
 #   REIFY_DEBUG_PORT=<port>            (valid port, so resolve_port doesn't allocate)
+#   REIFY_VITE_PORT scrubbed           (no ambient value leaks in; an arm that
+#                                       wants one passes REIFY_VITE_PORT=<p>)
 #   DISPLAY=:99                        (dummy display, must not open a window)
 #   PATH=<bindir>:$PATH                (PATH-stub injection for curl/node)
 #
@@ -159,7 +176,7 @@ _smoke_arm_run() {
     local _arm_start=$SECONDS
     _ARM_RC=0
     _ARM_OUT=$(
-        env \
+        env -u REIFY_VITE_PORT \
             REIFY_SMOKE_SKIP_PREBUILD=1 \
             REIFY_SMOKE_LAUNCHER="$bindir/stub_launcher.sh" \
             REIFY_SMOKE_WAIT_MS="$wait_ms" \
@@ -327,6 +344,55 @@ _arm_c() {
 }
 
 # ===========================================================================
+# ARM D — the launcher is handed a vite port of its own.
+#
+# The curl stub reports ready only once the launcher has written its env dump,
+# closing the same launcher-first-line race ARM C's pidfile wait closes: the
+# runner must not tear the launcher down before it has recorded what it saw.
+# ===========================================================================
+_arm_d() {
+    local label="$1" runner="$2" bin
+    _new_bindir; bin="$_BINDIR"
+    local dump="$bin/vite-port"
+
+    _write_stub "$bin/stub_launcher.sh" \
+        'printf "%s" "${REIFY_VITE_PORT:-}" > "$_VITE_DUMP"' \
+        'exec sleep 20'
+    _write_stub "$bin/curl" \
+        '[ -e "$_VITE_DUMP" ] && exit 0' \
+        'exit 7'
+    _write_stub "$bin/node" 'exit 0'
+
+    # --- D1: no caller value, so the lifecycle allocates one ---
+    _alloc_port
+    _smoke_arm_run "$bin" "$runner" "$_PORT" 30000 _VITE_DUMP="$dump"
+    local rc="$_ARM_RC" out="$_ARM_OUT" seen
+    seen=$(cat "$dump" 2>/dev/null || true)
+
+    assert "$label ARM D1: exits 0 on the happy path" \
+        bash -c '[ "$1" -eq 0 ]' _ "$rc"
+
+    assert "$label ARM D1: launcher is handed a REIFY_VITE_PORT in 1..65535" \
+        bash -c '[[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]' _ "$seen"
+
+    assert "$label ARM D1: the allocated vite port is not the shared 1420 default" \
+        bash -c '[ "$1" != 1420 ]' _ "$seen"
+
+    assert "$label ARM D1: runner announces the vite port it handed the launcher" \
+        bash -c 'printf "%s\n" "$1" | grep -qF "using vite port $2"' _ "$out" "$seen"
+
+    # --- D2: a caller-pinned value is honoured verbatim (every process is
+    # stubbed, so nothing ever binds it) ---
+    rm -f "$dump"
+    _alloc_port
+    _smoke_arm_run "$bin" "$runner" "$_PORT" 30000 _VITE_DUMP="$dump" REIFY_VITE_PORT=59990
+    seen=$(cat "$dump" 2>/dev/null || true)
+
+    assert "$label ARM D2: launcher is handed the caller's REIFY_VITE_PORT verbatim" \
+        bash -c '[ "$1" = 59990 ]' _ "$seen"
+}
+
+# ===========================================================================
 # Sweep every runner through every arm.
 #
 # Assertion descriptions are prefixed with the runner basename so a failure
@@ -349,6 +415,104 @@ for _runner_base in "${RUNNERS[@]}"; do
     _arm_a "$_runner_base" "$_runner_path"
     _arm_b "$_runner_base" "$_runner_path"
     _arm_c "$_runner_base" "$_runner_path"
+    _arm_d "$_runner_base" "$_runner_path"
 done
+
+# ===========================================================================
+# ARM E (task 9730) — exactly one of --fixture / --no-fixture.
+#
+# A launcher smoke starts reify-gui on the Start view, so e2e_smoke_run takes
+# --no-fixture as the explicit alternative to --fixture and then hands the
+# launcher NO file argument. Driven through a throwaway runner that sources
+# the real lib, since no committed runner passes every argument shape.
+# The curl stub reports ready only once the launcher has recorded its argc
+# (ARM D's race closure).
+# ===========================================================================
+echo ""
+echo "--- e2e_smoke_run: --fixture / --no-fixture ---"
+
+# _mk_lifecycle_runner <path> <e2e_smoke_run args...> — a runner whose single
+# statement is e2e_smoke_run with exactly those (shell-quoted) arguments.
+_mk_lifecycle_runner() {
+    local path="$1"
+    shift
+    {
+        echo '#!/usr/bin/env bash'
+        echo 'set -euo pipefail'
+        printf 'source %q\n' "$REPO_ROOT/gui/test/visual/lib_e2e_smoke.sh"
+        printf 'e2e_smoke_run'
+        printf ' %q' "$@"
+        echo
+    } > "$path"
+}
+
+_arm_e() {
+    local bin dump
+    _new_bindir; bin="$_BINDIR"
+    dump="$bin/launcher-argc"
+
+    _write_stub "$bin/stub_launcher.sh" \
+        'printf "%s" "$#" > "$_ARGC_DUMP"' \
+        'exec sleep 20'
+    _write_stub "$bin/curl" \
+        '[ -e "$_ARGC_DUMP" ] && exit 0' \
+        'exit 7'
+    _write_stub "$bin/node" 'exit 0'
+
+    local name=(--name arm_e_lifecycle)
+    local driver=(--driver gui/test/visual/smoke_find_uses.mjs)
+    local fixture=(--fixture gui/test/fixtures/find_uses_smoke.ri)
+
+    # --- E1: --no-fixture → the launcher gets no arguments ---
+    _mk_lifecycle_runner "$bin/runner_no_fixture.sh" "${name[@]}" --no-fixture "${driver[@]}"
+    _alloc_port
+    _smoke_arm_run "$bin" "$bin/runner_no_fixture.sh" "$_PORT" 30000 _ARGC_DUMP="$dump"
+    local e1_rc="$_ARM_RC" e1_argc
+    e1_argc=$(cat "$dump" 2>/dev/null || true)
+
+    assert "ARM E1: --no-fixture exits 0 on the happy path" \
+        bash -c '[ "$1" -eq 0 ]' _ "$e1_rc"
+
+    assert "ARM E1: --no-fixture hands the launcher zero arguments" \
+        bash -c '[ "$1" = 0 ]' _ "$e1_argc"
+
+    # --- E2: --fixture <f> → the launcher gets exactly one ---
+    rm -f "$dump"
+    _mk_lifecycle_runner "$bin/runner_fixture.sh" "${name[@]}" "${fixture[@]}" "${driver[@]}"
+    _alloc_port
+    _smoke_arm_run "$bin" "$bin/runner_fixture.sh" "$_PORT" 30000 _ARGC_DUMP="$dump"
+    local e2_rc="$_ARM_RC" e2_argc
+    e2_argc=$(cat "$dump" 2>/dev/null || true)
+
+    assert "ARM E2: --fixture exits 0 on the happy path" \
+        bash -c '[ "$1" -eq 0 ]' _ "$e2_rc"
+
+    assert "ARM E2: --fixture hands the launcher exactly one argument" \
+        bash -c '[ "$1" = 1 ]' _ "$e2_argc"
+
+    # --- E3 / E4: both, or neither → usage error, launcher never started ---
+    local shape
+    for shape in both neither; do
+        rm -f "$dump"
+        if [ "$shape" = both ]; then
+            _mk_lifecycle_runner "$bin/runner_$shape.sh" "${name[@]}" "${fixture[@]}" --no-fixture "${driver[@]}"
+        else
+            _mk_lifecycle_runner "$bin/runner_$shape.sh" "${name[@]}" "${driver[@]}"
+        fi
+        _alloc_port
+        _smoke_arm_run "$bin" "$bin/runner_$shape.sh" "$_PORT" 30000 _ARGC_DUMP="$dump"
+
+        assert "ARM E ($shape of --fixture/--no-fixture): exits 2" \
+            bash -c '[ "$1" -eq 2 ]' _ "$_ARM_RC"
+
+        assert "ARM E ($shape of --fixture/--no-fixture): prints the usage line" \
+            bash -c 'printf "%s\n" "$1" | grep -qF "usage: e2e_smoke_run"' _ "$_ARM_OUT"
+
+        assert "ARM E ($shape of --fixture/--no-fixture): the launcher is never started" \
+            bash -c '! [ -e "$1" ]' _ "$dump"
+    done
+}
+
+_arm_e
 
 test_summary

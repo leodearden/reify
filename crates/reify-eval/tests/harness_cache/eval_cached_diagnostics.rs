@@ -50,7 +50,7 @@ fn eval_cached_emits_circular_let_binding_diagnostic() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     let result = engine.eval_cached(&module, VersionId(1));
 
     assert!(
@@ -87,7 +87,7 @@ fn eval_cached_emits_param_override_type_kind_mismatch_warning() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     // Push a Bool override into a Length param — type-kind mismatch
     engine.set_param_and_invalidate(&x_id, Value::Bool(true));
 
@@ -123,7 +123,7 @@ fn eval_cached_emits_param_override_dimension_mismatch_warning() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     // Push a Mass-dimensioned scalar into a Length param — dimension mismatch
     engine.set_param_and_invalidate(
         &x_id,
@@ -161,7 +161,7 @@ fn eval_cached_emits_sub_component_unknown_structure_diagnostic() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     let result = engine.eval_cached(&module, VersionId(1));
 
     assert!(
@@ -195,7 +195,7 @@ fn eval_cached_emits_solver_infeasible_diagnostic() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[])
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(MockConstraintChecker::new()), None, &[])
         .with_solver(Box::new(solver));
 
     let result = engine.eval_cached(&module, VersionId(1));
@@ -226,7 +226,7 @@ fn eval_cached_emits_solver_no_progress_warning() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[])
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(MockConstraintChecker::new()), None, &[])
         .with_solver(Box::new(solver));
 
     let result = engine.eval_cached(&module, VersionId(1));
@@ -272,7 +272,7 @@ fn eval_cached_solver_solved_arm_is_intentional_noop() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[])
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(MockConstraintChecker::new()), None, &[])
         .with_solver(Box::new(solver));
 
     let result = engine.eval_cached(&module, VersionId(1));
@@ -298,9 +298,11 @@ fn eval_cached_solver_solved_arm_is_intentional_noop() {
 /// eval_cached must emit "sub-component references unknown structure" for collection
 /// sub-components (is_collection=true), not just scalar sub-components.
 ///
-/// The eval_cached sub-component validation pass (added in step-6) iterates
-/// template.sub_components unconditionally. This test pins that both collection and
-/// non-collection subs are covered — preventing a regression where someone adds an
+/// eval_cached takes its unknown-structure report from the evaluation graph
+/// (`EvaluationGraph::unresolved_sub_diagnostics`, surfaced by
+/// `report_unresolved_subs`), whose build walks every template's
+/// `sub_components`. This test pins that both collection and non-collection subs
+/// are covered — preventing a regression where someone adds an
 /// `if !sub.is_collection` guard and silently drops the collection case.
 #[test]
 fn eval_cached_emits_sub_component_unknown_structure_collection_diagnostic() {
@@ -322,7 +324,7 @@ fn eval_cached_emits_sub_component_unknown_structure_collection_diagnostic() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     let result = engine.eval_cached(&module, VersionId(1));
 
     assert!(
@@ -367,7 +369,7 @@ fn eval_cached_repeat_call_re_emits_param_override_type_kind_mismatch_warning() 
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     // Push a Bool override into a Length param — type-kind mismatch
     engine.set_param_and_invalidate(&x_id, Value::Bool(true));
     let matches = |d: &Diagnostic| {
@@ -467,7 +469,7 @@ fn eval_cached_repeat_call_re_emits_param_override_dimension_mismatch_warning() 
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     // Push a Mass-dimensioned scalar into a Length param — dimension mismatch
     engine.set_param_and_invalidate(
         &x_id,
@@ -572,7 +574,7 @@ fn eval_cached_applies_valid_param_override_on_repeat_call() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     // Push a valid Length override: mm(12.0) = 0.012 m (SI), matching the Length cell type.
     engine.set_param_and_invalidate(&x_id, mm(12.0));
 
@@ -647,7 +649,7 @@ fn eval_cached_rejected_param_override_no_default_caches_undef_undetermined() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     // Push a Bool override into a Length param — triggers Err(TypeKindMismatch).
     engine.set_param_and_invalidate(&x_id, Value::Bool(true));
 
@@ -719,7 +721,7 @@ fn eval_cached_no_override_no_default_param_caches_undef_determined() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     // Deliberately no call to set_param_and_invalidate — None arm is exercised.
 
     let result = engine.eval_cached(&module, VersionId(1));
@@ -783,7 +785,7 @@ fn eval_cached_repeat_call_re_emits_solver_infeasible_diagnostic() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[])
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(MockConstraintChecker::new()), None, &[])
         .with_solver(Box::new(solver));
 
     // First call — cold start (any_auto_miss = true, solver runs, diagnostic surfaces)
@@ -828,7 +830,7 @@ fn eval_cached_repeat_call_re_emits_solver_no_progress_warning() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[])
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(MockConstraintChecker::new()), None, &[])
         .with_solver(Box::new(solver));
 
     // First call — cold start
@@ -889,7 +891,7 @@ fn eval_cached_repeat_call_with_unchanged_module_re_emits_circular_diagnostic() 
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
 
     // First call — cold start
     let result1 = engine.eval_cached(&module, VersionId(1));
@@ -924,15 +926,15 @@ fn eval_cached_repeat_call_with_unchanged_module_re_emits_circular_diagnostic() 
 /// fast-path hit, and bumped-version repeat (1, 1, 2 cadence mirrors the
 /// param_override repeat-call tests).
 ///
-/// This locks the LSP requirement that sub-component validation surfaces on every
-/// keystroke. Without this lock, a future change that gates the validation pass at
-/// `engine_eval.rs:1696-1703` on `any_auto_miss` or similar cache-coherence flag
-/// would silently drop the diagnostic on the second call (same-version fast-path hit),
-/// breaking the LSP's real-time error reporting. The same-version call is the
-/// canonical scenario that an `any_auto_miss`-style gate would break.
+/// This locks the LSP requirement that the unknown-structure report surfaces on
+/// every keystroke. Without this lock, a future change that gates eval_cached's
+/// `report_unresolved_subs` call on `any_auto_miss` or a similar cache-coherence
+/// flag would silently drop the diagnostic on the second call (same-version
+/// fast-path hit), breaking the LSP's real-time error reporting. The same-version
+/// call is the canonical scenario that an `any_auto_miss`-style gate would break.
 ///
-/// Should pass immediately because the sub-component validation pass already
-/// iterates `template.sub_components` unconditionally inside the per-template loop.
+/// Passes because eval_cached builds the evaluation graph, and reports its
+/// `unresolved_sub_diagnostics`, on every call.
 #[test]
 fn eval_cached_repeat_call_re_emits_sub_component_unknown_structure_diagnostic() {
     let template = TopologyTemplateBuilder::new("Parent")
@@ -944,14 +946,14 @@ fn eval_cached_repeat_call_re_emits_sub_component_unknown_structure_diagnostic()
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     let matches = |d: &Diagnostic| {
         d.message.contains("sub-component")
             && d.message.contains("references unknown structure")
             && d.message.contains("DoesNotExist")
     };
 
-    // First call — cold start (cache-miss path, validation runs, diagnostic surfaces)
+    // First call — cold start (cache-miss path, the graph reports the unknown structure)
     let result1 = engine.eval_cached(&module, VersionId(1));
     assert_eq!(
         result1
@@ -983,8 +985,8 @@ fn eval_cached_repeat_call_re_emits_sub_component_unknown_structure_diagnostic()
     );
 
     // Third call — bumped version (models LSP keystroke: each keypress increments
-    // the version). The sub-component validation pass must run unconditionally and
-    // must NOT be gated on cache state or any_auto_miss.
+    // the version). The graph's unknown-structure report must surface unconditionally
+    // and must NOT be gated on cache state or any_auto_miss.
     let result3 = engine.eval_cached(&module, VersionId(2));
     assert_eq!(
         result3
@@ -1054,11 +1056,11 @@ fn eval_cached_does_not_cache_cyclic_let_cells() {
     let node_b = NodeId::Value(cell_b.clone());
 
     // Engine A: eval() path (the reference / known-good side)
-    let mut engine_a = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine_a = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     let result_a = engine_a.eval(&module);
 
     // Engine B: eval_cached() path (the side under fix)
-    let mut engine_b = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine_b = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
 
     // Helper: asserts the three engine_b-side invariants (cache parity, value-map parity,
     // diagnostic count) for a single eval_cached call.  `eng` is passed explicitly rather
@@ -1224,11 +1226,11 @@ fn eval_and_eval_cached_emit_byte_identical_param_override_rejection_warnings() 
             .template(template)
             .build();
 
-        let mut engine_a = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+        let mut engine_a = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
         engine_a.set_param_and_invalidate(&x_id, Value::Bool(true));
         let result_a = engine_a.eval(&module);
 
-        let mut engine_b = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+        let mut engine_b = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
         engine_b.set_param_and_invalidate(&x_id, Value::Bool(true));
         let result_b = engine_b.eval_cached(&module, VersionId(1));
 
@@ -1264,11 +1266,11 @@ fn eval_and_eval_cached_emit_byte_identical_param_override_rejection_warnings() 
             dimension: DimensionVector::MASS,
         };
 
-        let mut engine_a = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+        let mut engine_a = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
         engine_a.set_param_and_invalidate(&x_id, mass_val.clone());
         let result_a = engine_a.eval(&module);
 
-        let mut engine_b = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+        let mut engine_b = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
         engine_b.set_param_and_invalidate(&x_id, mass_val);
         let result_b = engine_b.eval_cached(&module, VersionId(1));
 
@@ -1315,10 +1317,10 @@ fn eval_and_eval_cached_emit_byte_identical_circular_let_diagnostic() {
         .template(template)
         .build();
 
-    let mut engine_a = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine_a = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     let result_a = engine_a.eval(&module);
 
-    let mut engine_b = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine_b = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     let result_b = engine_b.eval_cached(&module, VersionId(1));
 
     assert_diag_parity(
@@ -1356,11 +1358,11 @@ fn eval_and_eval_cached_emit_byte_identical_solver_no_progress_warning() {
         .template(template)
         .build();
 
-    let mut engine_a = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[])
+    let mut engine_a = Engine::with_prelude(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(MockConstraintChecker::new()), None, &[])
         .with_solver(Box::new(solver_a));
     let result_a = engine_a.eval(&module);
 
-    let mut engine_b = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[])
+    let mut engine_b = Engine::with_prelude(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(MockConstraintChecker::new()), None, &[])
         .with_solver(Box::new(solver_b));
     let result_b = engine_b.eval_cached(&module, VersionId(1));
 
@@ -1388,8 +1390,8 @@ fn eval_and_eval_cached_emit_byte_identical_solver_no_progress_warning() {
 fn eval_cached_emits_mechanism_duplicate_solid_error_diagnostic() {
     const DUPLICATE_SOLID_SOURCE: &str = r#"
 structure def DuplicateSolid {
-    let j_a = prismatic(vec3(1, 0, 0), 0mm .. 1000mm)
-    let j_b = prismatic(vec3(0, 1, 0), 0mm .. 1000mm)
+    let j_a = prismatic(dir(1, 0, 0), 0mm .. 1000mm)
+    let j_b = prismatic(dir(0, 1, 0), 0mm .. 1000mm)
 
     let m0 = mechanism()
     let m1 = body(m0, "a", j_a)
@@ -1460,7 +1462,7 @@ fn eval_cached_caches_non_cyclic_let_cell_with_param_dependency_trace() {
         .template(template)
         .build();
 
-    let mut engine = Engine::with_prelude(Box::new(MockConstraintChecker::new()), None, &[]);
+    let mut engine = Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None, &[]);
     let result = engine.eval_cached(&module, VersionId(1));
 
     let y_node = NodeId::Value(y_id.clone());

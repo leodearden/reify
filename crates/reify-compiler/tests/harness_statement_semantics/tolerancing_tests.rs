@@ -2903,7 +2903,7 @@ mod mirror_gate {
     //! Five example files used to carry eval-time copies of stdlib tolerancing
     //! types. Task #5582 stripped them: every one of those types reaches eval
     //! through the prelude (Regime B — docs/prds/v0_6/resolution-unification.md §1,
-    //! `find_template_with_prelude`), so a local copy is not a harmless duplicate.
+    //! `reify_eval::DefEnv::resolve_template`), so a local copy is not a harmless duplicate.
     //! It shadows the stdlib type's trait bounds (dropping `nominal_zone` /
     //! `zone_shape`), becomes a standalone module root of its own, and is free to
     //! drift — io_export.ri's `Flatness` mirror still declared
@@ -2939,15 +2939,11 @@ mod mirror_gate {
 
     use reify_compiler::{compile_with_stdlib, parse_with_stdlib};
     use reify_core::ModulePath;
+    use reify_test_support::examples_corpus::examples_dir;
     use std::collections::BTreeSet;
 
     /// The stdlib module whose declared names the lineage files must not shadow.
-    const STDLIB_TOLERANCING: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/stdlib/tolerancing.ri"
-    ));
-
-    const EXAMPLES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+    const STDLIB_TOLERANCING: &str = include_str!("../../stdlib/tolerancing.ri");
 
     /// Every template + enum name declared by `source`, compiled as a module named
     /// `module_name`.
@@ -2987,9 +2983,9 @@ mod mirror_gate {
 
     /// Names declared by `examples/<rel_path>`.
     fn example_declared_names(rel_path: &str) -> BTreeSet<String> {
-        let path = format!("{EXAMPLES_DIR}/{rel_path}");
+        let path = examples_dir().join(rel_path);
         let source = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{path} should exist and be readable: {e}"));
+            .unwrap_or_else(|e| panic!("{} should exist and be readable: {e}", path.display()));
         let stem = rel_path
             .rsplit('/')
             .next()

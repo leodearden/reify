@@ -3,7 +3,7 @@
 
 use crate::common::stdlib_param_si_value;
 use reify_compiler::{CompiledUnit, compile, si_units};
-use reify_core::{DimensionVector, ModulePath};
+use reify_core::{DiagnosticCode, DimensionVector, ModulePath};
 use reify_test_support::{compile_source, compile_source_with_stdlib, errors_only};
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -519,7 +519,7 @@ fn all_derived_units_have_correct_dimension_vectors() {
 fn unknown_unit_still_produces_parse_error() {
     // Regression: expanding the SI-unit surface must not silently accept
     // arbitrary identifiers. An unknown unit after a number literal should
-    // yield an Error-severity diagnostic mentioning the unit name.
+    // yield an Error coded `UnknownUnit` whose message names the unit.
     let source = "structure def S { param x : Length = 5xyz123 }";
     let module = compile_source_with_stdlib(source);
     let errs = errors_only(&module);
@@ -527,12 +527,12 @@ fn unknown_unit_still_produces_parse_error() {
         !errs.is_empty(),
         "expected at least one Error diagnostic for unknown unit `xyz123`, got none"
     );
-    let has_unknown_unit_msg = errs
+    let has_coded_unknown_unit = errs
         .iter()
-        .any(|d| d.message.contains("unknown unit") && d.message.contains("xyz123"));
+        .any(|d| d.code == Some(DiagnosticCode::UnknownUnit) && d.message.contains("xyz123"));
     assert!(
-        has_unknown_unit_msg,
-        "expected error mentioning `unknown unit` and `xyz123`, got diagnostics: {:?}",
+        has_coded_unknown_unit,
+        "expected an UnknownUnit-coded Error naming `xyz123`, got diagnostics: {:?}",
         errs
     );
 }

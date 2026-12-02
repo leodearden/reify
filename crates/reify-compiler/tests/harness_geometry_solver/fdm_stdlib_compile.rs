@@ -14,7 +14,7 @@
 //! `materials_fea.ri` is faithfully reproduced.
 //!
 //! All tests use the production-path `load_stdlib_module()` helper that
-//! exercises the same embedded + sequential-prelude compilation path as
+//! exercises the same embedded + strict (declared-imports) compilation path as
 //! production. This mirrors the helper trio in `trajectory_stdlib_compile.rs`.
 
 use reify_compiler::*;
@@ -26,7 +26,8 @@ use reify_test_support::compile_source_with_stdlib;
 
 /// Return the `std/fdm` CompiledModule from the production stdlib loader.
 /// Exercises the exact same code path as production: embedded source,
-/// sequential compilation with growing prelude, OnceLock caching.
+/// each stdlib module compiled against its declared imports (strict build),
+/// OnceLock caching.
 ///
 /// Panics if the module is not found — which is the expected failure mode
 /// until step-2 lands the .ri file and loader registration.
@@ -184,17 +185,8 @@ fn fdm_process_structure_has_seven_params_plus_seven_provenance_slots() {
 
     let provenance_ty = Type::StructureRef("MaterialPropertyProvenance".to_string());
     let expected: &[(&str, Type)] = &[
-        (
-            // A DIRECTION, so the quantity slot is DIMENSIONLESS (task 5848) —
-            // not Length. The contrast with `layer_height` below (a genuine
-            // distance, still Length) is the point: this table is where the
-            // direction/position split is visible side by side.
-            "build_direction",
-            Type::Vector {
-                n: 3,
-                quantity: Box::new(Type::dimensionless_scalar()),
-            },
-        ),
+        // A Direction, unit by construction (direction-typing C3).
+        ("build_direction", Type::Direction),
         (
             "layer_height",
             Type::Scalar {
@@ -250,7 +242,7 @@ fn fdm_process_structure_has_seven_params_plus_seven_provenance_slots() {
 /// magnitude of each default expression, guarding against unit-prefix typos
 /// (e.g. `0.2m` vs `0.2mm`).
 ///
-/// For the `build_direction = vec3(0, 0, 1)` default, the test checks
+/// For the `build_direction = dir(0, 0, 1)` default, the test checks
 /// the presence and type of the FunctionCall node rather than attempting to
 /// numerically reduce a runtime builtin call at compile time.
 ///
@@ -334,70 +326,39 @@ fn fdm_process_defaults_have_expected_si_values_and_provenance_constructors() {
         }
     }
 
-    // build_direction = vec3(0, 0, 1) → FunctionCall { function.name: "vec3" }
-    // A build direction is a DIRECTION, so its quantity slot is dimensionless
-    // (task 5848); the declared cell_type is what pins that, and here we also
-    // verify the FunctionCall structure and the component values.
+    // build_direction = dir(0, 0, 1) → FunctionCall { function.name: "dir" }
     {
         let cell = template
             .value_cells
             .iter()
             .find(|vc| vc.id.member == "build_direction")
             .expect("FDMProcess missing 'build_direction' cell");
-        // The declared cell type must be a DIMENSIONLESS 3-vector (task 5848).
         assert_eq!(
             cell.cell_type,
-            Type::Vector {
-                n: 3,
-                quantity: Box::new(Type::Scalar {
-                    dimension: DimensionVector::DIMENSIONLESS,
-                }),
-            },
-            "FDMProcess.build_direction denotes a DIRECTION, so its cell_type \
-             should be a dimensionless 3-vector"
+            Type::Direction,
+            "FDMProcess.build_direction should be a Direction"
         );
         let expr = cell
             .default_expr
             .as_ref()
             .expect("FDMProcess.build_direction missing default_expr");
-        // The expression must be a FunctionCall to "vec3"
         match &expr.kind {
             CompiledExprKind::FunctionCall { function, args } => {
                 assert_eq!(
-                    function.name, "vec3",
-                    "FDMProcess.build_direction default should call 'vec3', \
+                    function.name, "dir",
+                    "FDMProcess.build_direction default should call 'dir', \
                      got function.name: {}",
                     function.name
                 );
+                let components: Vec<f64> = args.iter().map(extract_numeric_literal).collect();
                 assert_eq!(
-                    args.len(),
-                    3,
-                    "vec3 call in build_direction default should have 3 args, got {}",
-                    args.len()
-                );
-                // The default is the unit +Z direction: vec3(0, 0, 1).
-                let tol = 1e-9_f64;
-                let z = extract_numeric_literal(&args[2]);
-                assert!(
-                    (z - 1.0).abs() <= tol,
-                    "build_direction z-component (vec3 arg[2]) should be 1, got {}",
-                    z
-                );
-                let x = extract_numeric_literal(&args[0]);
-                let y = extract_numeric_literal(&args[1]);
-                assert!(
-                    x.abs() <= tol,
-                    "build_direction x-component should be 0, got {}",
-                    x
-                );
-                assert!(
-                    y.abs() <= tol,
-                    "build_direction y-component should be 0, got {}",
-                    y
+                    components,
+                    [0.0, 0.0, 1.0],
+                    "the build_direction default is the unit +Z direction dir(0, 0, 1)"
                 );
             }
             other => panic!(
-                "FDMProcess.build_direction default should be FunctionCall {{ name: \"vec3\", .. }}, \
+                "FDMProcess.build_direction default should be FunctionCall {{ name: \"dir\", .. }}, \
                  got: {:?}",
                 other
             ),
@@ -491,14 +452,8 @@ fn compute_si_value(expr: &CompiledExpr) -> f64 {
     }
 }
 
-/// Read a bare numeric literal, tolerating the three spellings a component of
-/// a DIMENSIONLESS vector literal can compile to. `vec3(0, 0, 1)` bakes
-/// `Value::Int`, not `Value::Scalar`, so a reader that accepted only
-/// `Value::Scalar` — the right strictness for a *dimensioned* literal — is
-/// wrong for a dimensionless one (task 5848; mirrors the same split on the
-/// eval side's component readers). Dimensionality is not erased by this
-/// looseness: it is pinned separately, on the cell's `result_type`, by
-/// [`assert_scalar_default`] and by the param type table.
+/// Read a bare numeric literal, tolerating the three spellings a `dir(..)`
+/// component can compile to: `dir(0, 0, 1)` bakes `Value::Int`.
 fn extract_numeric_literal(expr: &CompiledExpr) -> f64 {
     match &expr.kind {
         CompiledExprKind::Literal(Value::Int(n)) => *n as f64,
@@ -639,7 +594,7 @@ fn prd_motivating_example_named_arg_ctor_compiles_cleanly() {
     let source = r#"
 structure def TestFDM {
     let proc = FDMProcess(
-        build_direction: vec3(0, 0, 1),
+        build_direction: dir(0, 0, 1),
         layer_height: 0.2mm,
         walls: 3,
         top_bottom_layers: 4,
@@ -662,6 +617,80 @@ structure def TestFDM {
          got: {:?}",
         errors
     );
+}
+
+// ─── build_direction is a Direction slot (direction-typing ζ-d) ───────────────
+
+/// The user-visible fix hint, hard-coded on purpose: this file is a DRIFT
+/// PIN, so reading `DIRECTION_MIGRATION_HINT` here would make it a tautology.
+const DIRECTION_HINT: &str = "write dir(x, y, z)";
+
+/// The Error diagnostics of `FDMProcess(<args>)` bound inside a structure.
+fn fdm_ctor_errors(args: &str) -> Vec<Diagnostic> {
+    let source = format!("structure def TestFDM {{\n    let proc = FDMProcess({args})\n}}\n");
+    compile_source_with_stdlib(&source)
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect()
+}
+
+/// The one Error of `FDMProcess(build_direction: <arg>)`: an
+/// `ArgTypeMismatch` naming the field and `Direction`.
+fn one_build_direction_mismatch(arg: &str) -> Diagnostic {
+    let args = format!("build_direction: {arg}");
+    let errors = fdm_ctor_errors(&args);
+    let [diagnostic] = errors.as_slice() else {
+        panic!("{args}: expected exactly one Error, got {errors:?}");
+    };
+    assert_eq!(
+        diagnostic.code,
+        Some(DiagnosticCode::ArgTypeMismatch),
+        "{args}: {diagnostic:?}"
+    );
+    for named in ["'build_direction'", "Direction"] {
+        assert!(
+            diagnostic.message.contains(named),
+            "{args}: the mismatch must name {named}: {diagnostic:?}"
+        );
+    }
+    diagnostic.clone()
+}
+
+/// C3 / B6: a vector build direction is a static mismatch, whatever its
+/// length (the old +Z default spelling and a zero vector alike), carrying the
+/// `dir(...)` hint.
+#[test]
+fn a_vector_build_direction_is_one_direction_mismatch_with_the_dir_hint() {
+    for arg in ["vec3(0, 0, 1)", "vec3(0, 0, 0)"] {
+        let diagnostic = one_build_direction_mismatch(arg);
+        assert!(
+            diagnostic.message.ends_with(DIRECTION_HINT),
+            "{arg}: a Vector3 build direction must carry the dir(...) fix hint: {:?}",
+            diagnostic.message
+        );
+    }
+}
+
+#[test]
+fn a_string_build_direction_is_one_direction_mismatch_without_the_dir_hint() {
+    let diagnostic = one_build_direction_mismatch("\"up\"");
+    assert!(
+        !diagnostic.message.contains("write dir"),
+        "only a Vector3 earns the dir(...) hint: {:?}",
+        diagnostic.message
+    );
+}
+
+#[test]
+fn a_dir_or_defaulted_build_direction_checks_clean() {
+    for args in ["", "build_direction: dir(0, 0, 1)"] {
+        let errors = fdm_ctor_errors(args);
+        assert!(
+            errors.is_empty(),
+            "FDMProcess({args}) must check clean, got {errors:?}"
+        );
+    }
 }
 
 // ─── step-9b: module summary cardinality lock ─────────────────────────────────

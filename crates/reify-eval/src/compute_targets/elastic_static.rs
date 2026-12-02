@@ -17,8 +17,8 @@
 //!
 //! # Determinism contract (PRD task #18)
 //!
-//! The `ElasticOptions.deterministic : Bool = false` field (read here via
-//! `extract_execution_params`, alongside the runtime `threads` knob) selects the
+//! The `ElasticOptions.deterministic : Bool = false` field (decoded here as
+//! [`ExecutionParams`], alongside the runtime `threads` knob) selects the
 //! assembly + solve execution modes inside `solve_cantilever_fea` through the
 //! pure policy fn `reify_solver_elastic::resolve_execution_modes`:
 //!
@@ -196,20 +196,21 @@ use std::sync::atomic::AtomicBool;
 
 use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, SourceSpan};
 use reify_ir::{
-    ElementOrderTag, FieldSourceKind, InterpolationKind, OpaqueState, PersistentMap, SampledField,
-    SampledGridKind, StructureInstanceData, StructureTypeId, Value, VolumeMesh,
+    ElementOrderTag, FieldSourceKind, GeometryHandleId, InterpolationKind, OpaqueState,
+    PersistentMap, SampledField, SampledGridKind, StructureInstanceData, StructureTypeId, Value,
+    VolumeMesh,
 };
 
-use crate::persistent_cache::{AposterioriEstimate, ElasticResult, ShellChannels};
+use reify_compute_contract::{AposterioriEstimate, ElasticResult, ShellChannels};
 use reify_solver_elastic::{
     AdaptiveEstimate, AdaptiveProblem, AnisotropicMaterial, AssemblyElement, BudgetReason,
     CgIterationControl, CgSolverOptions, CgWarmState, ConstantField, ConvergenceStatus,
     DORFLER_THETA, DirichletBc, DiscreteCellField, ElementOrder, FaceOrder, GradientElement,
     GridSpec, IsotropicElastic, OrthotropicMaterial, RefinementBudget, ScalarElement,
     StressElement, TransverseIsotropicMaterial, apply_body_force, apply_dirichlet_row_elimination,
-    apply_point_load, apply_traction_load, assemble_global_stiffness, compute_zz_indicator,
+    apply_patch_resultant, apply_traction_load, assemble_global_stiffness, compute_zz_indicator,
     curl_from_gradient, element_gradient_p1, element_stiffness, element_stiffness_p1_with_field,
-    element_stress_p1, recover_nodal_gradient_p1, recover_nodal_scalar_p1,
+    element_stress_p1, free_faces_within, recover_nodal_gradient_p1, recover_nodal_scalar_p1,
     recover_nodal_stress_p1, resample_multi_nodal_to_grid, resample_nodal_to_grid,
     resolve_execution_modes, run_adaptive_refinement, solve_cg_with_warm_state,
     solve_cg_with_warm_state_progress, tet_volume_p1,
@@ -228,8 +229,17 @@ use super::shell_solve::{
 
 // Task 2929: FEA diagnostic mapping glue.
 use super::fea_diagnostics::fea_diagnostic_to_core;
+use super::fea_loads::material_density;
+use super::stdlib_inputs::{
+    AdaptiveParams, ComponentRead, DecodeFailure, DecodeStdlibInput, ElasticOptions,
+    ExecutionParams, GravitySpec, InputDecodeError, LoadSpec, PointLoadSpec, PressureDirection,
+    PressureLoadSpec, ShellRouteParams, SupportSpec, Target, decode_loads, decode_supports,
+    read_component, read_positional, required_field, support_structure_name,
+};
+use crate::arg_acceptance::{dimensionless_spec, length_spec, pressure_spec};
 use reify_solver_elastic::{
-    FeaFailure, classify_convergence, classify_degenerate, thin_body_advisory,
+    DegenerateTet, FeaFailure, SupportKind, classify_convergence, find_degenerate_tet,
+    thin_body_advisory,
 };
 // Task 4802 (R3b-1): structured FEA diagnostic channel.
 use crate::StructuredComputeDetail;
@@ -277,7 +287,8 @@ pub(crate) struct CantileverFeaSolve {
     pub u: Arc<Vec<f64>>,
     /// Node coordinates (length n_nodes).
     pub coords: Vec<[f64; 3]>,
-    /// Indices of tip-face nodes (ix == nx) — for tip-deflection queries.
+    /// The loaded node set: the x_max face (synthetic `ix == nx`; realized by
+    /// coordinate) or a selector-resolved load set (task 4092).
     pub tip_nodes: Vec<usize>,
     /// Maximum von Mises stress across all elements (Pa).
     pub max_von_mises: f64,
@@ -354,22 +365,43 @@ fn first_instance_source_span(list: &Value) -> Option<SourceSpan> {
 /// supplied (see `fea_no_loads.ri` / `examples/fea_cantilever_smoke.ri`).
 const SYNTHETIC_CLAMP_FACE: &str = "root";
 
-/// `true` if any `Value::StructureInstance` in `supports` carries a `target`
-/// field equal to `Value::String(face)`.
+/// `true` if any decoded support's target is a selector whose single `Named`
+/// leaf is `face`, whatever its kind (`face(body, "root")`,
+/// `edge(body, "root")`, …).
 ///
-/// A lightweight `.ri`-source-level check, NOT real topology selector
-/// resolution (deferred to P2 / task #4092): reads each support's raw
-/// `target` field as authored. The kernel-less trampoline (no BUILD-time
-/// `bc_resolve::resolve_selector_faces` pass) observes `target` as the
-/// original `Value::String`, never a resolved handle list.
-fn any_support_targets(supports: &[Value], face: &str) -> bool {
-    supports.iter().any(|s| {
-        matches!(
-            s,
-            Value::StructureInstance(data)
-                if data.fields.get("target") == Some(&Value::String(face.to_string()))
-        )
-    })
+/// A name read, NOT topology selector resolution. Interim name read;
+/// Bmig2-consume (#5313, PRD D9) replaces it with node-set resolution.
+fn any_support_targets(supports: &[SupportSpec], face: &str) -> bool {
+    supports
+        .iter()
+        .any(|support| matches!(&support.target, Target::Named(name) if name == face))
+}
+
+/// One `FeaShellSupportDropped` Warning per declared support the shell route
+/// does not honour. The shell solve clamps its own synthesized root edge and
+/// reads no user support, so only a `FixedSupport` naming
+/// [`SYNTHETIC_CLAMP_FACE`] coincides with what it applies; a `PinnedSupport`
+/// there is dropped too, since the clamp also fixes the rotations it leaves
+/// free.
+fn shell_dropped_support_warnings(
+    supports: &[SupportSpec],
+) -> impl Iterator<Item = Diagnostic> + '_ {
+    supports
+        .iter()
+        .filter(|support| {
+            !(support.kind == SupportKind::Fixed
+                && matches!(&support.target, Target::Named(face) if face == SYNTHETIC_CLAMP_FACE))
+        })
+        .map(|support| {
+            Diagnostic::warning(format!(
+                "{} targeting {} is not applied on the shell route: the shell solve \
+                 clamps its own root edge ({SYNTHETIC_CLAMP_FACE:?}) and reads no declared \
+                 support",
+                support_structure_name(support.kind),
+                support.target,
+            ))
+            .with_code(DiagnosticCode::FeaShellSupportDropped)
+        })
 }
 
 /// Trampoline for `solver::elastic_static`.
@@ -505,34 +537,23 @@ pub fn solve_elastic_static_trampoline(
     // arg) into a single definition so the arg label can never drift from a
     // copy-paste mistake.
     //
-    // Scope (review amendment, suggestion 1): this gates exactly the 5 arms
-    // below (value_inputs[0..=4]) — the extractors D2/D7/D8 made `Result`-
-    // returning. `supports` ([5]) and `options` ([6]) are deliberately NOT
-    // run through `gate_or_fail!`: every reader of those two args further
-    // down (`extract_shell_route_params`, `extract_execution_params`,
-    // `extract_adaptive_params`, plus `any_support_targets` and
-    // `target_node_set`) reads each field via `if let Some(Value::X(_)) =
-    // data.fields.get(name)` / `match` / equality — never `.unwrap()` — so a
-    // malformed field VALUE (e.g. a non-`Real` `shell_threshold`) simply
-    // fails to match and falls back to its stdlib default. That is a
-    // structural, pattern-matching guarantee rather than a best-effort
-    // convention, so `supports`/`options` degrade gracefully BY
-    // CONSTRUCTION and correctly sit outside the Result-ified gate; pinned by
-    // `validate_all_inputs_gate_does_not_panic_on_malformed_options_field`
-    // and `..._malformed_supports_field` in the test module below.
+    // Scope: this gates value_inputs[0..=5] — material, the three lengths,
+    // loads (`decode_loads`: a missing or malformed field, or a TractionLoad /
+    // BodyForce, is a coded Failed) and supports (`decode_supports`: an unknown support kind, a
+    // missing or malformed target is a coded Failed, PRD
+    // `trampoline-decode-and-result-build.md` D1; an Undef target is a
+    // support the cantilever does not realize, reported by the
+    // UnderConstrained advisory below, esc-8683-2), then `options` ([6], the
+    // §(3b) `ElasticOptions::decode`: a missing or malformed field is a coded
+    // Failed, an Undef one a quiet Failed, never a stdlib default, S15 β).
+    //
+    // Each error names the input it was decoded from, so the arm takes no arg
+    // label.
     macro_rules! gate_or_fail {
-        ($result:expr, $arg:literal) => {
+        ($result:expr) => {
             match $result {
                 Ok(v) => v,
-                Err(e) => {
-                    return ComputeOutcome::Failed {
-                        diagnostics: vec![Diagnostic::error(format!(
-                            "solve_elastic_static_trampoline: {}: {e}",
-                            $arg
-                        ))],
-                        structured_detail: vec![],
-                    };
-                }
+                Err(e) => return e.into_failed("solve_elastic_static_trampoline"),
             }
         };
     }
@@ -543,33 +564,40 @@ pub fn solve_elastic_static_trampoline(
     // (OrthotropicMaterial, TransverseIsotropicMaterial) are produced by γ/3779
     // (stdlib/constitutive.ri); the isotropic fallback reads youngs_modulus+
     // poisson_ratio (unchanged from the pre-δ trampoline).
-    let model = gate_or_fail!(classify_material(&value_inputs[0]), "material");
+    let model = gate_or_fail!(classify_material(&value_inputs[0]));
 
     // ── (2) Extract geometry scalars (SI: metres) ─────────────────────────────
-    let length = gate_or_fail!(extract_scalar_si(&value_inputs[1]), "length");
-    let width = gate_or_fail!(extract_scalar_si(&value_inputs[2]), "width");
-    let height = gate_or_fail!(extract_scalar_si(&value_inputs[3]), "height");
+    let length = gate_or_fail!(read_positional(&value_inputs[1], "length", &length_spec()));
+    let width = gate_or_fail!(read_positional(&value_inputs[2], "width", &length_spec()));
+    let height = gate_or_fail!(read_positional(&value_inputs[3], "height", &length_spec()));
 
-    // ── (3) Extract loads from value_inputs[4] (List of StructureInstances) ──
+    // ── (3) Decode loads from value_inputs[4] and collect what the box applies ──
     //
-    // Two load kinds are bridged here (task 4264), read in a single pass by
-    // `extract_loads`:
+    // `decode_loads` types every load (a malformed one fails coded; one with
+    // an unresolved position is omitted, quietly), then `collect_loads`
+    // sums, in one pass:
     //
-    //   PointLoad   — `force: Real` → scalar tip_force (distributed as -Z point
-    //                 loads across the tip-face nodes via apply_point_load).
+    //   PointLoad    — force · direction → tip_force (a resultant spread as a
+    //                  uniform traction over the tip face).
+    //   PressureLoad — magnitude on a box face (x_min … z_max) → a
+    //                  PressureSpec, assembled via apply_traction_load into
+    //                  the same f vector. A face the box lacks is not applied
+    //                  and carries a FeaPressureFaceUnresolved Warning.
+    //   Gravity      — ρ · magnitude · direction → body_force.
     //
-    //   PressureLoad — `magnitude: Real, face: String, direction: String` →
-    //                 face-traction assembled via apply_traction_load(f,
-    //                 FaceOrder::P1Tri, …) into the same f vector.
-    //                 Supported face selectors: x_min, x_max, y_min, y_max,
-    //                 z_min, z_max. Unknown/empty face → silent no-op (v1).
-    //
-    // Both accumulate into disjoint targets and compose: a scene may mix
-    // PointLoad and PressureLoad in the same LoadCase.
-    let (tip_force, pressures, body_force) = gate_or_fail!(
-        extract_loads(&value_inputs[4], extract_density(&value_inputs[0])),
-        "loads"
+    // All three compose: a scene may mix them in the same LoadCase.
+    let density = gate_or_fail!(
+        material_density(&value_inputs[0])
+            .map_err(|r| InputDecodeError::refused("ElasticMaterial", r))
     );
+    let loads: &[LoadSpec] = &gate_or_fail!(decode_loads(&value_inputs[4]));
+    let ExtractedLoads {
+        tip_force,
+        pressures,
+        body_force,
+        diagnostics: load_diagnostics,
+    } = collect_loads(loads, density);
+    let supports: &[SupportSpec] = &gate_or_fail!(decode_supports(&value_inputs[5]));
 
     // ── (3b) Shell-route dispatch (task 3594/δ) ──────────────────────────────
     //
@@ -587,23 +615,26 @@ pub fn solve_elastic_static_trampoline(
     // `shell-extract::extract` graph dependency is wired by the engine_eval
     // lowering (step-12), not here (PRD §11 OQ-2).
     //
-    // When called through the 6-param Field overload (task ε/#4757, no options
-    // parameter), value_inputs has only 6 elements.  Both extract_* functions
-    // return stdlib defaults for any non-StructureInstance value, so Value::Undef
-    // is the correct no-options signal (mirrors the i-3 "honest absence"
-    // discipline used elsewhere in this file, e.g. the Undef shell_channels at
-    // L567).
-    let options_undef_default = Value::Undef;
-    let options_vi = value_inputs.get(6).unwrap_or(&options_undef_default);
-    let (shell_force, shell_threshold) = extract_shell_route_params(options_vi);
+    // The 6-param Field overload (task ε/#4757) declares no options, so
+    // value_inputs has only 6 elements and `options` is `None`: no
+    // `ElasticOptions` knob applies, so no shell classification, the solver's
+    // no-request execution state and no adaptive loop (#8307 gives that
+    // overload an options param).
+    let options = match value_inputs.get(6) {
+        Some(options) => Some(gate_or_fail!(ElasticOptions::decode(options))),
+        None => None,
+    };
+    let shell_params = options.map(|options| options.shell_route);
     // Body overload (task 4870): force the tet/solid route. Shells on arbitrary
     // geometry are out of scope (loads/supports/BCs stay placeholders per task
     // scope), and classify_shell would otherwise read the placeholder dims. On
     // the dims path this is byte-identical to the pre-4870 `classify_shell` call.
-    let shell_route = if body_path {
-        ShellRoute::Tet
-    } else {
-        classify_shell(shell_force, length, width, height, shell_threshold)
+    let shell_route = match shell_params {
+        Some(ShellRouteParams {
+            shell_force,
+            shell_threshold,
+        }) if !body_path => classify_shell(shell_force, length, width, height, shell_threshold),
+        _ => ShellRoute::Tet,
     };
 
     // Diagnostics accrued by the shell-route material-compatibility policy
@@ -614,7 +645,7 @@ pub fn solve_elastic_static_trampoline(
     // error intent), apply the `resolve_extraction_failure` policy: `On` aborts
     // (the user demanded a shell solve — no silent fallback), `Auto`/`Off` fall
     // back to tet with a VISIBLE warning carried to the final ComputeOutcome.
-    let mut route_diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut route_diagnostics: Vec<Diagnostic> = load_diagnostics;
     // R3b-1/#4802: parallel structured-detail accumulator threaded into both
     // ComputeOutcome::Completed returns (shell and tet paths).
     let mut structured_detail: Vec<StructuredComputeDetail> = Vec::new();
@@ -652,8 +683,8 @@ pub fn solve_elastic_static_trampoline(
     // proceed. Unlike the empty-supports branch, a PRESENT support exists to
     // reference, so the diagnostic carries the first support's `.ri`
     // construction-site span. Selector RESOLUTION against real topology
-    // stays deferred to P2 (#4092) — this is a lightweight string check
-    // (`any_support_targets`).
+    // stays deferred to Bmig2-consume (#5313) — this reads only the typed
+    // target's Named-leaf name (`any_support_targets`).
     //
     // No `structured_detail` push here (unlike the empty-supports branch):
     // `FeaFailure::structured_detail()` asserts `support_count == 0` — the
@@ -662,31 +693,27 @@ pub fn solve_elastic_static_trampoline(
     // for support_count>0 is out of scope (task #4090); mirrors the
     // NoLoads/ThinBody advisories above, which likewise emit no
     // structured_detail.
-    if let Value::List(supports) = &value_inputs[5] {
-        if supports.is_empty() {
-            let failure = FeaFailure::UnderConstrained { support_count: 0 };
-            route_diagnostics.push(fea_diagnostic_to_core(&failure, None));
-            if let Some(detail) = failure.structured_detail() {
-                structured_detail.push(StructuredComputeDetail::Fea(detail));
-            }
-        } else if !any_support_targets(supports, SYNTHETIC_CLAMP_FACE) {
-            let failure = FeaFailure::UnderConstrained { support_count: supports.len() };
-            let span = first_instance_source_span(&value_inputs[5]);
-            route_diagnostics.push(fea_diagnostic_to_core(&failure, span));
+    if supports.is_empty() {
+        let failure = FeaFailure::UnderConstrained { support_count: 0 };
+        route_diagnostics.push(fea_diagnostic_to_core(&failure, None));
+        if let Some(detail) = failure.structured_detail() {
+            structured_detail.push(StructuredComputeDetail::Fea(detail));
         }
+    } else if !any_support_targets(supports, SYNTHETIC_CLAMP_FACE) {
+        let failure = FeaFailure::UnderConstrained { support_count: supports.len() };
+        let span = first_instance_source_span(&value_inputs[5]);
+        route_diagnostics.push(fea_diagnostic_to_core(&failure, span));
     }
 
     // Heterogeneous-material + Gravity advisory (task ε/#4757).
     //
-    // `extract_density` returns 0.0 for any non-StructureInstance material value,
+    // `material_density` returns 0.0 for any non-StructureInstance material value,
     // so a Gravity load combined with an AsPrintedZones field silently produces
     // zero body-force (ρ=0 ⟹ ρ·g·V=0 for every element).  Emit a visible Warning
     // so the caller is not surprised by the zero body-force.
     // Per-zone density averaging is a natural extension deferred to a future task.
     if matches!(&value_inputs[0], Value::Field { source: FieldSourceKind::AsPrintedZones, .. }) {
-        let has_gravity = matches!(&value_inputs[4], Value::List(loads)
-            if loads.iter().any(|l| matches!(l, Value::StructureInstance(d)
-                if d.type_name == "Gravity")));
+        let has_gravity = loads.iter().any(|load| matches!(load, LoadSpec::Gravity(_)));
         if has_gravity {
             route_diagnostics.push(Diagnostic::warning(
                 "Gravity load with heterogeneous AsPrintedZones material: per-zone \
@@ -712,7 +739,10 @@ pub fn solve_elastic_static_trampoline(
         route_diagnostics.push(fea_diagnostic_to_core(&advisory, None));
     }
 
-    if shell_route == ShellRoute::Shell && !matches!(model, MaterialModel::Isotropic(_)) {
+    if shell_route == ShellRoute::Shell
+        && !matches!(model, MaterialModel::Isotropic(_))
+        && let Some(ShellRouteParams { shell_force, .. }) = shell_params
+    {
         let policy = resolve_extraction_failure(shell_force);
         let msg = format!(
             "shell solve requested (shell_force={shell_force:?}) but the material is \
@@ -757,6 +787,10 @@ pub fn solve_elastic_static_trampoline(
     // and its placeholder dims would spuriously trip the too-thick metric under
     // default options; the dims path is unchanged.
     if !body_path
+        && let Some(ShellRouteParams {
+            shell_force,
+            shell_threshold,
+        }) = shell_params
         && let Some(ratio) = is_too_thick_for_shell(length, width, height, shell_threshold)
     {
         let policy = resolve_extraction_failure(shell_force);
@@ -825,6 +859,8 @@ pub fn solve_elastic_static_trampoline(
                 tip_force[0], tip_force[1], tip_force[2],
             )));
         }
+        // Retired by #9119, which refuses these supports before routing.
+        route_diagnostics.extend(shell_dropped_support_warnings(supports));
         let shell_tip_force = -tip_force[2];
         let (channels, mid_field, max_von_mises, converged, iterations) =
             super::shell_solve::solve_shell_static(length, width, height, iso, shell_tip_force);
@@ -883,7 +919,8 @@ pub fn solve_elastic_static_trampoline(
 
         // One-shot shell solve: the shell kernel runs its own cold CG, so no
         // `CgWarmState` is donated back (warm-state caching is tet-only in v0.4).
-        // `route_diagnostics` carries any XY-force-on-shell warning emitted above.
+        // `route_diagnostics` carries any XY-force-on-shell or dropped-support
+        // warning emitted above.
         return ComputeOutcome::Completed {
             result,
             new_warm_state: None,
@@ -945,11 +982,12 @@ pub fn solve_elastic_static_trampoline(
     // Execution-mode knobs (task 2926): `ElasticOptions.deterministic` + `threads`
     // (value_inputs[6]) select the assembly/CG SolverMode inside the helper via
     // `resolve_execution_modes`. The flag is intentionally excluded from the FEA
-    // cache key (the trampoline does not hash ElasticOptions).
-    // `options_vi` is the options value defined in §(3b) above; it is
-    // `value_inputs[6]` when present, or `Value::Undef` for the 6-param Field
-    // overload path (extract_execution_params returns stdlib defaults for Undef).
-    let (deterministic, threads_opt) = extract_execution_params(options_vi);
+    // cache key (the trampoline does not hash ElasticOptions). The 6-param
+    // Field overload requests nothing: the solver's own no-request state.
+    let ExecutionParams {
+        deterministic,
+        threads: threads_opt,
+    } = options.map_or(ExecutionParams::NO_REQUEST, |options| options.execution);
 
     // ── (6a) Realized-mesh consumption (task 4091) ────────────────────────────
     //
@@ -982,8 +1020,7 @@ pub fn solve_elastic_static_trampoline(
     // (production today — the dormant activation seam), `bc_override` is `None`
     // and the coordinate path runs unchanged (byte-identical, backward compatible).
     let bc_override = if let Some(h) = realized_handle {
-        let (clamp, load, bc_diags) =
-            loads_supports_to_bc_node_sets(h, &value_inputs[4], &value_inputs[5]);
+        let (clamp, load, bc_diags) = loads_supports_to_bc_node_sets(h, loads, supports);
         // A present target that matched no boundary node is a genuinely
         // unsatisfiable BC (FeaFailure::SelectorNoMatch, Error severity). Surface
         // it and Fail — never silently apply an empty boundary condition (task
@@ -1006,7 +1043,7 @@ pub fn solve_elastic_static_trampoline(
         None
     };
 
-    let (fea, fresh_warm) = solve_cantilever_fea(
+    let (fea, fresh_warm) = match solve_cantilever_fea(
         &model,
         length,
         width,
@@ -1024,7 +1061,10 @@ pub fn solve_elastic_static_trampoline(
         // BC selection this single-shot solve used.
         bc_override.clone(),
         None,
-    );
+    ) {
+        Ok(solve) => solve,
+        Err(degenerate) => return degenerate_mesh_outcome(degenerate),
+    };
 
     // ── (6b) Cancel check ─────────────────────────────────────────────────────
     //
@@ -1033,65 +1073,6 @@ pub fn solve_elastic_static_trampoline(
     // (per compute-node-contract §2 — no bogus partial result cached).
     if ctx_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return ComputeOutcome::Cancelled;
-    }
-
-    // ── (6c) Post-solve FEA diagnostics (task 2929) ───────────────────────────
-    //
-    // Near-degenerate element guard: scan tet volumes and emit a FeaSingularStiffness
-    // Error for the element with the smallest volume when it falls below `eps`.
-    //
-    // IMPORTANT SCOPE NOTE: this guard fires only in the narrow window where an
-    // element is near-degenerate yet the CG solver still completed without panicking.
-    // A *genuinely* singular stiffness matrix panics inside `solve_cantilever_fea`
-    // at the `p·Kp > 0` assertion in the CG loop (see the solver contract comment at
-    // ~line 1244 below); such a mesh never reaches this post-solve block.  This guard
-    // therefore does NOT convert all singular-stiffness failures into a clean Failed
-    // outcome — it handles only the marginal near-degenerate case.
-    //
-    // Full coverage (surface min-tet-vol from `CantileverFeaSolve` to avoid the
-    // redundant O(n_tets) scan) is deferred; the per-solve overhead is negligible
-    // for the coarse cantilever mesh used today.
-    {
-        let mut min_tet_vol = f64::INFINITY;
-        let mut min_tet_elem = 0usize;
-        for (elem_id, conn) in fea.tet_connectivity.iter().enumerate() {
-            let phys = [
-                fea.coords[conn[0]],
-                fea.coords[conn[1]],
-                fea.coords[conn[2]],
-                fea.coords[conn[3]],
-            ];
-            let vol = tet_volume_p1(&phys);
-            if vol < min_tet_vol {
-                min_tet_vol = vol;
-                min_tet_elem = elem_id;
-            }
-        }
-        if let Some(failure) = classify_degenerate(min_tet_vol, 1e-12, min_tet_elem) {
-            let sd = failure
-                .structured_detail()
-                .map(|d| vec![StructuredComputeDetail::Fea(d)])
-                .unwrap_or_default();
-            return ComputeOutcome::Failed {
-                diagnostics: vec![fea_diagnostic_to_core(&failure, None)],
-                structured_detail: sd,
-            };
-        }
-    }
-
-    // Non-convergence advisory: CG did not converge within max_iter iterations.
-    // `SOLVER_MAX_ITER` is the shared const used by `solve_cantilever_fea`'s
-    // `CgSolverOptions`; referencing the same const here guarantees the diagnostic
-    // message ("did not converge after N/M iterations") is always consistent with
-    // the actual solver limit.  The residual is not surfaced by `CantileverFeaSolve`
-    // so `None` is passed.
-    // Advisory (Warning on Completed) — a partially-converged result is still
-    // returned; non-convergence is never .ri-triggerable for the well-conditioned
-    // fixed cantilever, so the classifier is covered by unit tests (step-1).
-    if let Some(non_conv) =
-        classify_convergence(fea.converged, fea.iterations, SOLVER_MAX_ITER, None)
-    {
-        route_diagnostics.push(fea_diagnostic_to_core(&non_conv, None));
     }
 
     // ── (7) Build ElasticResult StructureInstance ────────────────────────────
@@ -1105,9 +1086,6 @@ pub fn solve_elastic_static_trampoline(
     //                    path emits a real ShellStress here instead, via the §3b
     //                    early return above (task 3594/δ).
     // `cost_per_byte` is derived as 1/(warm-state size in bytes).
-    let n_iters = fea.iterations as i64;
-    let converged = fea.converged;
-    let warm_started = fea.warm_started;
     let size_bytes = fresh_warm.estimated_size_bytes();
     // cost_per_byte: reciprocal of warm-state size — a bigger state is pricier
     // to keep. Tuners should replace this with a profiling-derived estimate.
@@ -1118,7 +1096,10 @@ pub fn solve_elastic_static_trampoline(
     };
     let new_warm_state = Some(fresh_warm.into_opaque_state());
 
-    // ── (7a) Resample displacement + stress onto a Regular3D grid ────────────
+    // ── (7a) The Regular3D result grid, built from the SEED solve ────────────
+    //
+    // Every Sampled channel is resampled onto this grid, including an
+    // adaptive run's refined iterate and its error_indicator.
     //
     // Grid counts = solve-mesh element counts (nx × ny × nz); grid nodes =
     // counts + 1 per axis. Bounds = the per-axis AABB of the SOLVE mesh
@@ -1144,81 +1125,11 @@ pub fn solve_elastic_static_trampoline(
         counts: [fea.nx, fea.ny, fea.nz],
     };
 
-    // Flatten nodal stress [[f64;3];3] → stride-9 row-major.
-    // Layout: σ_xx,σ_xy,σ_xz, σ_yx,σ_yy,σ_yz, σ_zx,σ_zy,σ_zz per node.
-    let nodal_stress_flat = super::flatten_nodal_stress(&fea.nodal_stress);
-
-    // Project nodal_gradient → divergence = trace(∇u) = ∇u[0][0]+∇u[1][1]+∇u[2][2].
-    // Stored as stride-1 scalar per node; the full 3×3 tensor rides on
-    // fea.nodal_gradient for PRD task β (gradient/curl channels).
-    let nodal_divergence: Vec<f64> = fea
-        .nodal_gradient
-        .iter()
-        .map(|g| g[0][0] + g[1][1] + g[2][2])
-        .collect();
-
-    // task 4565/β: stride-9 gradient = row-major flatten of ∇u (same operation
-    // as stress flatten — reuse flatten_nodal_stress which is a pure 3×3 flatten).
-    let nodal_gradient_flat = super::flatten_nodal_stress(&fea.nodal_gradient);
-
-    // task 4565/β: stride-3 curl = antisymmetric part of ∇u per node.
-    let nodal_curl_flat: Vec<f64> = fea
-        .nodal_gradient
-        .iter()
-        .flat_map(curl_from_gradient)
-        .collect();
-
-    // Single geometry pass: locate the containing tet once per grid point,
-    // then interpolate displacement (stride 3), stress (stride 9), divergence
-    // (stride 1), gradient (stride 9), and curl (stride 3).
-    // One BVH query per grid node covers all five fields.
-    let mut sampled = resample_multi_nodal_to_grid(
-        &fea.coords,
-        &fea.tet_connectivity,
-        &[
-            (&fea.u, 3, "displacement"), // Arc<Vec<f64>> → &[f64] via Deref
-            (&nodal_stress_flat, 9, "stress"),
-            (&nodal_divergence, 1, "divergence"),
-            (&nodal_gradient_flat, 9, "gradient"),
-            (&nodal_curl_flat, 3, "curl"),
-        ],
-        &grid,
-        1e-9,
-    );
-    debug_assert_eq!(
-        sampled.len(),
-        5,
-        "expected 5 sampled fields (displacement + stress + divergence + gradient + curl)"
-    );
-    let curl_sf = sampled.pop().unwrap(); // index 4
-    let grad_sf = sampled.pop().unwrap(); // index 3
-    let div_sf = sampled.pop().unwrap(); // index 2
-    let stress_sf = sampled.pop().unwrap(); // index 1
-    let disp_sf = sampled.pop().unwrap(); // index 0
-
-    let disp_field = super::sampled_disp_field(disp_sf);
-    let stress_field = super::sampled_stress_field(stress_sf);
-    let div_field = super::sampled_divergence_field(div_sf);
-    // task #6183: `shear_angles` is DERIVED from the gradient SampledField, like
-    // `rotation` from curl below (see `shear_angles_sf_from_gradient`).
-    let shear_angles_field = super::sampled_shear_angles_field(
-        super::shear_angles_sf_from_gradient(&grad_sf)
-            .expect("live tet gradient is stride-9 by construction (resampled as 3×3 per node)"),
-    );
-    let grad_field = super::sampled_gradient_field(grad_sf);
-    // ruling #6164: `rotation` = ∇×u / 2 is DERIVED from the curl SampledField
-    // here rather than resampled independently — note there is deliberately NO
-    // 6th entry in the `resample_multi_nodal_to_grid` call above, so the channel
-    // costs no extra BVH pass and shares curl's grid bit-identically. Derived
-    // BEFORE `curl_sf` is moved into `sampled_curl_field` below.
-    let rotation_field = super::sampled_rotation_field(super::rotation_sf_from_curl(&curl_sf));
-    let curl_field = super::sampled_curl_field(curl_sf);
-
     // ── A-posteriori adaptive refinement (task 4902; v1 mesh-free UNIFORM
     // refinement — see `CantileverAdaptiveProblem`'s module docs + the plan
     // design decisions) ────────────────────────────────────────────────────
     //
-    // Three-way branch on `(adaptive_params.adaptive, model)`:
+    // Three-way branch on `(adaptive, model)`:
     //   - `adaptive && Isotropic`  → run the real refinement loop.
     //   - `adaptive && !Isotropic` → `compute_zz_indicator` is P1-isotropic-
     //     only, so the request cannot be honoured; warn and fall back to the
@@ -1227,11 +1138,10 @@ pub fn solve_elastic_static_trampoline(
     //     knob was set to a non-default value with no effect (step-17/18's
     //     silent-no-op guard).
     //
-    // The adaptive loop runs SEPARATELY from the single-shot `fea` solve
-    // above: `displacement`/`stress`/`max_von_mises`/etc. still reflect the
-    // INITIAL coarse solve (re-deriving them from the adaptively-refined mesh
-    // is out of v1 scope). Only the three a-posteriori fields below are
-    // threaded from the adaptive loop's outcome.
+    // Once the loop has refined, every solve-derived field reports its FINAL
+    // iterate, resampled onto the seed grid above (contract:
+    // docs/prds/v0_4/fea-result-model.md §4.1); a zero-refine run reports the
+    // seed `fea` solve.
     //
     // PERF NOTE (reviewer_comprehensive/performance, task 4902 amendment):
     // `CantileverAdaptiveProblem::new` below seeds `grid` to the exact same
@@ -1294,19 +1204,12 @@ pub fn solve_elastic_static_trampoline(
     // check below returns `ComputeOutcome::Cancelled`, so a long adaptive body
     // solve is interruptible at CG granularity (the gmsh remesh itself is an
     // FFI call and is not).
-    let adaptive_params = extract_adaptive_params(options_vi);
-    let aposteriori_fields: [(String, Value); 3] =
-        if adaptive_params.adaptive && let MaterialModel::Isotropic(iso) = &model {
-            // api_design note (reviewer_comprehensive, task 4902 amendment):
-            // surface the v1 result-bundle inconsistency (primary fields are
-            // coarse-mesh, a-posteriori fields are refined-loop) as an Info
-            // diagnostic rather than leaving it discoverable only via docs.
-            route_diagnostics.push(Diagnostic::info(
-                "adaptive refinement ran: displacement/stress/max_von_mises and the other \
-                 primary result fields reflect the INITIAL seed-resolution mesh, not the \
-                 adaptively-refined mesh; only convergence_status/global_relative_energy_error \
-                 reflect the refinement loop's outcome (v1 scope)",
-            ));
+    let adaptive_request = options.map(|options| options.adaptive);
+    let (aposteriori_fields, refined_solve): ([(String, Value); 3], Option<CantileverFeaSolve>) =
+        if let Some(adaptive_params) = adaptive_request
+            && adaptive_params.adaptive
+            && let MaterialModel::Isotropic(iso) = &model
+        {
             let budget = RefinementBudget {
                 target_accuracy: adaptive_params.target_accuracy,
                 max_refinement_iterations: adaptive_params.max_refinement_iterations,
@@ -1404,8 +1307,14 @@ pub fn solve_elastic_static_trampoline(
             // The UNIFORM lane, verbatim 4902. Reached both when the localized
             // lane was never entered and when it failed at runtime, so both
             // paths land on identical, already-tested behaviour rather than
-            // two hand-copied bodies.
-            let run_uniform_lane = || {
+            // two hand-copied bodies. Its only failure is a refined synthetic
+            // grid failing the shared solve's degenerate-tet gate.
+            //
+            // It refines the dims box. On a REALIZED seed that box is not the
+            // body (#8248 removes this fallback), so its iterate is never
+            // reported in place of the realized seed's fields.
+            let uniform_lane_solves_the_seed_geometry = realized_handle.is_none();
+            let run_uniform_lane = || -> Result<AdaptiveLaneOutcome, DegenerateTet> {
                 let mut problem = CantileverAdaptiveProblem::new(
                     *iso,
                     length,
@@ -1416,8 +1325,7 @@ pub fn solve_elastic_static_trampoline(
                     body_force,
                     bc_override.clone(),
                 );
-                let status = run_adaptive_refinement(&mut problem, &budget, DORFLER_THETA)
-                    .expect("CantileverAdaptiveProblem's AdaptiveProblem seam is Infallible");
+                let status = run_adaptive_refinement(&mut problem, &budget, DORFLER_THETA)?;
                 // Perf-cost visibility (reviewer_comprehensive/performance,
                 // task 4902 amendment): `refine` uniformly doubles all three
                 // grid axes per iteration (~8x DOF growth), so an
@@ -1425,14 +1333,24 @@ pub fn solve_elastic_static_trampoline(
                 // the single-shot solve above with no caller-visible signal
                 // beyond this diagnostic.
                 let (nx, ny, nz) = problem.grid;
-                let diag = Diagnostic::info(format!(
+                let iterates = problem.iterates;
+                let diagnostic = Diagnostic::info(format!(
                     "adaptive refinement finished at {} DOFs on a {nx}×{ny}×{nz} grid",
-                    problem.last_n_dofs
+                    iterates.last_n_dofs
                 ));
-                (status, problem.last_global_indicator, diag)
+                Ok(AdaptiveLaneOutcome {
+                    status,
+                    global_relative_energy_error: iterates.last_global_indicator,
+                    refined_iterate: if uniform_lane_solves_the_seed_geometry {
+                        iterates.into_refined_iterate()
+                    } else {
+                        None
+                    },
+                    diagnostic,
+                })
             };
 
-            let (status, last_global_indicator, lane_diagnostic) = match realized_lane_seed {
+            let lane_outcome = match realized_lane_seed {
                 Some(mut problem) => {
                     let n_elements_before = problem.element_count();
                     match run_adaptive_refinement(&mut problem, &budget, DORFLER_THETA) {
@@ -1461,14 +1379,15 @@ pub fn solve_elastic_static_trampoline(
                             // refine ran. Both wordings keep the same
                             // `elements N -> M` tail so the parse contract holds
                             // either way.
-                            let diag = Diagnostic::info(if problem.refine_count == 0 {
+                            let iterates = problem.iterates;
+                            let diagnostic = Diagnostic::info(if iterates.refine_count == 0 {
                                 format!(
                                     "adaptive refinement finished at {} DOFs; the gmsh-realized \
                                      LOCALIZED lane was selected but the budget terminated \
                                      before any mark-driven remesh ran (0 refinement \
                                      iterations): elements {n_elements_before} -> \
                                      {n_elements_after}",
-                                    problem.last_n_dofs
+                                    iterates.last_n_dofs
                                 )
                             } else {
                                 format!(
@@ -1479,10 +1398,15 @@ pub fn solve_elastic_static_trampoline(
                                      {n_elements_after}. Cost note: each refinement iteration \
                                      is a FULL remesh from the extracted boundary surface, not \
                                      an incremental subdivision",
-                                    problem.last_n_dofs, problem.refine_count
+                                    iterates.last_n_dofs, iterates.refine_count
                                 )
                             });
-                            (status, problem.last_global_indicator, diag)
+                            Ok(AdaptiveLaneOutcome {
+                                status,
+                                global_relative_energy_error: iterates.last_global_indicator,
+                                refined_iterate: iterates.into_refined_iterate(),
+                                diagnostic,
+                            })
                         }
                         Err(e) => {
                             // libgmsh IS linked but this remesh failed (an open
@@ -1502,54 +1426,49 @@ pub fn solve_elastic_static_trampoline(
                 }
                 None => run_uniform_lane(),
             };
+            let AdaptiveLaneOutcome {
+                status,
+                global_relative_energy_error,
+                refined_iterate,
+                diagnostic,
+            } = match lane_outcome {
+                Ok(lane) => lane,
+                Err(degenerate) => return degenerate_mesh_outcome(degenerate),
+            };
             // Post-loop cancel check (reviewer_comprehensive amendment), the
             // exact shape of §6b above and for the same compute-node-contract
             // §2 reason: a cancel raised DURING the refinement loop makes every
             // CG solve from that point on bail early (BOTH lanes'
             // `solve_and_estimate` pass `ambient_cg_cancel_poll()` as their CG
-            // progress callback), so the a-posteriori triple below would be
+            // progress callback), so the reported fields below would be
             // computed from partial displacements. §6b fires before this branch and cannot see a
             // cancel raised after it. Returning `Cancelled` leaves the output VC
             // `Freshness::Pending` rather than caching a bogus partial result.
             if ctx_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 return ComputeOutcome::Cancelled;
             }
-            route_diagnostics.push(lane_diagnostic);
-            // task 4910: build the Pa-valued error_indicator Field from the
-            // COARSE seed solve (`fea` above — the SAME mesh that produced
-            // displacement/stress), resampled onto the SAME `grid`, so the
-            // result bundle stays grid-consistent (grids_equal invariant).
-            // Distinct from `global_relative_energy_error`, which reflects
-            // the REFINED loop's final iteration.
-            let coarse_elements =
-                isotropic_stress_elements(&fea.coords, &fea.tet_connectivity, &fea.u, iso);
-            let coarse_vmesh = volume_mesh_from_solver_mesh(&fea.coords, &fea.tet_connectivity);
-            let coarse_zz = compute_zz_indicator(&coarse_elements, &coarse_vmesh, iso);
-            let scalar_elements: Vec<ScalarElement<'_>> = coarse_elements
-                .iter()
-                .zip(coarse_zz.per_element_stress_error.iter())
-                .map(|(el, &value)| ScalarElement {
-                    connectivity: el.connectivity,
-                    value,
-                    volume: el.volume,
-                })
-                .collect();
-            let nodal_error_indicator =
-                recover_nodal_scalar_p1(fea.coords.len(), &scalar_elements);
-            let error_indicator_sf = resample_nodal_to_grid(
-                &fea.coords,
-                &fea.tet_connectivity,
-                &nodal_error_indicator,
-                1,
-                &grid,
-                "error_indicator",
-                1e-9,
-            );
-            let error_indicator_value = Value::Option(Some(Box::new(
-                super::sampled_error_indicator_field(error_indicator_sf),
-            )));
-            aposteriori_adaptive_fields(&status, last_global_indicator, error_indicator_value)
-        } else if adaptive_params.adaptive {
+            route_diagnostics.push(diagnostic);
+            // The error indicator describes the reported solve: the loop's
+            // refined iterate reuses the stress error its estimate already
+            // computed; only the seed's is computed here.
+            let (refined_solve, error_indicator) = match refined_iterate {
+                Some(EstimatedSolve {
+                    solve,
+                    per_element_stress_error,
+                }) => {
+                    let field = error_indicator_field(&solve, &per_element_stress_error, &grid);
+                    (Some(solve), field)
+                }
+                None => {
+                    let seed_stress_error = zz_indicator(&fea, iso).per_element_stress_error;
+                    (None, error_indicator_field(&fea, &seed_stress_error, &grid))
+                }
+            };
+            (
+                aposteriori_adaptive_fields(&status, global_relative_energy_error, error_indicator),
+                refined_solve,
+            )
+        } else if adaptive_request.is_some_and(|params| params.adaptive) {
             // step-19/20: `adaptive: true` on a non-isotropic material
             // (anisotropic or heterogeneous) — `compute_zz_indicator` is
             // P1-isotropic-only, so the request cannot be honoured. Rather
@@ -1567,35 +1486,51 @@ pub fn solve_elastic_static_trampoline(
                 "a-posteriori adaptive refinement is supported for isotropic materials only in \
                  v0.4; falling back to a single-shot non-adaptive solve",
             );
-            if adaptive_params.knobs_are_nondefault {
+            if adaptive_request.as_ref().is_some_and(knobs_are_nondefault) {
                 material_warning.push_str(
                     "; the adaptive refinement knobs (target_accuracy / \
                      max_refinement_iterations / max_dofs) were also ignored",
                 );
             }
             route_diagnostics.push(Diagnostic::warning(material_warning));
-            aposteriori_nonadaptive_default_fields()
+            (aposteriori_nonadaptive_default_fields(), None)
         } else {
             // Silent-no-op guard (step-17/18, RATIFIED requirement): a
             // budget knob set to a non-default value without `adaptive:
             // true` has NO effect on a non-adaptive solve — warn so the
             // caller is not silently surprised. This arm only runs when
-            // `!adaptive_params.adaptive` (the `adaptive && !isotropic` case
-            // is handled by the sibling arm above), so the no-op wording
-            // ("adaptive is false") is always accurate here.
-            if adaptive_params.knobs_are_nondefault {
+            // `!adaptive` (the `adaptive && !isotropic` case is handled by the
+            // sibling arm above), so the no-op wording ("adaptive is false") is
+            // always accurate here.
+            if adaptive_request.as_ref().is_some_and(knobs_are_nondefault) {
                 route_diagnostics.push(Diagnostic::warning(
                     "adaptive refinement knobs (target_accuracy / max_refinement_iterations / \
                      max_dofs) were set but adaptive is false; they have no effect — set \
                      adaptive: true to enable the a-posteriori refinement loop",
                 ));
             }
-            aposteriori_nonadaptive_default_fields()
+            (aposteriori_nonadaptive_default_fields(), None)
         };
 
+    // ── (7b) Resample the REPORTED solve onto the seed grid ──────────────────
+    //
+    // `reported` is the adaptive loop's final iterate when it refined, else
+    // the seed `fea`.
+    let (reported, convergence_advisory) = reported_solve(&fea, refined_solve.as_ref());
+    route_diagnostics.extend(convergence_advisory);
+    let SampledResultChannels {
+        displacement,
+        stress,
+        divergence,
+        gradient,
+        curl,
+        rotation,
+        shear_angles,
+    } = sampled_result_channels(reported, &grid);
+
     let fields: PersistentMap<String, Value> = [
-        ("displacement".to_string(), disp_field),
-        ("stress".to_string(), stress_field),
+        ("displacement".to_string(), displacement),
+        ("stress".to_string(), stress),
         ("frame".to_string(), Value::Undef),
         // task #4067 (PRD S1 / DR-3 / I-3): tet/solid results always emit
         // shell_channels=Undef (through-thickness data is undefined for solid
@@ -1604,28 +1539,34 @@ pub fn solve_elastic_static_trampoline(
         ("shell_channels".to_string(), Value::Undef),
         // task 4564/α: divergence = tr(ε) = volumetric strain, Sampled Field.
         // Shell path emits Undef (PRD §7: derivative channels out of scope for shells).
-        ("divergence".to_string(), div_field),
+        ("divergence".to_string(), divergence),
         // task 4565/β: displacement-gradient ∇u and curl ∇×u, both dimensionless.
         // Shell path emits Undef (PRD §7).
-        ("gradient".to_string(), grad_field),
-        ("curl".to_string(), curl_field),
+        ("gradient".to_string(), gradient),
+        ("curl".to_string(), curl),
         // ruling #6164: rotation = ∇×u / 2, the designated crossing where the
         // radian enters (Vector3<Angle>). Derived from the curl SampledField at
         // wrap time and stored nowhere. Shell path emits Undef (PRD §7).
-        ("rotation".to_string(), rotation_field),
+        ("rotation".to_string(), rotation),
         // task #6183: Voigt engineering shears (Vector3<Angle>), derived from
         // the gradient SampledField the same way. Shell path emits Undef.
-        ("shear_angles".to_string(), shear_angles_field),
+        ("shear_angles".to_string(), shear_angles),
         (
             "max_von_mises".to_string(),
             Value::Scalar {
-                si_value: fea.max_von_mises,
+                si_value: reported.max_von_mises,
                 dimension: DimensionVector::PRESSURE,
             },
         ),
-        ("converged".to_string(), Value::Bool(converged)),
-        ("iterations".to_string(), Value::Int(n_iters)),
-        ("warm_started".to_string(), Value::Bool(warm_started)),
+        ("converged".to_string(), Value::Bool(reported.converged)),
+        (
+            "iterations".to_string(),
+            Value::Int(reported.iterations as i64),
+        ),
+        (
+            "warm_started".to_string(),
+            Value::Bool(reported.warm_started),
+        ),
     ]
     .into_iter()
     // task 2998/4902: trivial non-adaptive defaults OR the real adaptive-loop
@@ -1665,6 +1606,159 @@ pub fn solve_elastic_static_trampoline(
     }
 }
 
+/// The solve an `ElasticResult` reports (`refined` when the adaptive loop
+/// produced one, else `seed`) with THAT solve's CG non-convergence advisory,
+/// so the Warning and the `converged` channel always describe one solve.
+///
+/// The advisory is a Warning on a still-Completed result (task 2929).
+/// `SOLVER_MAX_ITER` is the limit `solve_cantilever_fea` gives CG, so the
+/// "did not converge after N/M iterations" message matches the solver; the
+/// residual is not surfaced by `CantileverFeaSolve`.
+fn reported_solve<'a>(
+    seed: &'a CantileverFeaSolve,
+    refined: Option<&'a CantileverFeaSolve>,
+) -> (&'a CantileverFeaSolve, Option<Diagnostic>) {
+    let reported = refined.unwrap_or(seed);
+    let advisory = classify_convergence(
+        reported.converged,
+        reported.iterations,
+        SOLVER_MAX_ITER,
+        None,
+    )
+    .map(|non_conv| fea_diagnostic_to_core(&non_conv, None));
+    (reported, advisory)
+}
+
+/// The tet path's Sampled `ElasticResult` channels, all on one grid.
+struct SampledResultChannels {
+    displacement: Value,
+    stress: Value,
+    divergence: Value,
+    gradient: Value,
+    curl: Value,
+    rotation: Value,
+    shear_angles: Value,
+}
+
+/// Resample `solve`'s nodal fields onto `grid` as the result's Sampled
+/// channels.
+fn sampled_result_channels(solve: &CantileverFeaSolve, grid: &GridSpec) -> SampledResultChannels {
+    // Flatten nodal stress [[f64;3];3] → stride-9 row-major.
+    // Layout: σ_xx,σ_xy,σ_xz, σ_yx,σ_yy,σ_yz, σ_zx,σ_zy,σ_zz per node.
+    let nodal_stress_flat = super::flatten_nodal_stress(&solve.nodal_stress);
+
+    // Project nodal_gradient → divergence = trace(∇u) = ∇u[0][0]+∇u[1][1]+∇u[2][2].
+    // Stored as stride-1 scalar per node; the full 3×3 tensor rides on
+    // solve.nodal_gradient for PRD task β (gradient/curl channels).
+    let nodal_divergence: Vec<f64> = solve
+        .nodal_gradient
+        .iter()
+        .map(|g| g[0][0] + g[1][1] + g[2][2])
+        .collect();
+
+    // task 4565/β: stride-9 gradient = row-major flatten of ∇u (same operation
+    // as stress flatten — reuse flatten_nodal_stress which is a pure 3×3 flatten).
+    let nodal_gradient_flat = super::flatten_nodal_stress(&solve.nodal_gradient);
+
+    // task 4565/β: stride-3 curl = antisymmetric part of ∇u per node.
+    let nodal_curl_flat: Vec<f64> = solve
+        .nodal_gradient
+        .iter()
+        .flat_map(curl_from_gradient)
+        .collect();
+
+    // Single geometry pass: locate the containing tet once per grid point,
+    // then interpolate displacement (stride 3), stress (stride 9), divergence
+    // (stride 1), gradient (stride 9), and curl (stride 3).
+    // One BVH query per grid node covers all five fields.
+    let mut sampled = resample_multi_nodal_to_grid(
+        &solve.coords,
+        &solve.tet_connectivity,
+        &[
+            (&solve.u, 3, "displacement"), // Arc<Vec<f64>> → &[f64] via Deref
+            (&nodal_stress_flat, 9, "stress"),
+            (&nodal_divergence, 1, "divergence"),
+            (&nodal_gradient_flat, 9, "gradient"),
+            (&nodal_curl_flat, 3, "curl"),
+        ],
+        grid,
+        1e-9,
+    );
+    debug_assert_eq!(
+        sampled.len(),
+        5,
+        "expected 5 sampled fields (displacement + stress + divergence + gradient + curl)"
+    );
+    let curl_sf = sampled.pop().unwrap(); // index 4
+    let grad_sf = sampled.pop().unwrap(); // index 3
+    let div_sf = sampled.pop().unwrap(); // index 2
+    let stress_sf = sampled.pop().unwrap(); // index 1
+    let disp_sf = sampled.pop().unwrap(); // index 0
+
+    // task #6183: `shear_angles` is DERIVED from the gradient SampledField, like
+    // `rotation` from curl below (see `shear_angles_sf_from_gradient`).
+    let shear_angles = super::sampled_shear_angles_field(
+        super::shear_angles_sf_from_gradient(&grad_sf)
+            .expect("live tet gradient is stride-9 by construction (resampled as 3×3 per node)"),
+    );
+    // ruling #6164: `rotation` = ∇×u / 2 is DERIVED from the curl SampledField
+    // here rather than resampled independently — note there is deliberately NO
+    // 6th entry in the `resample_multi_nodal_to_grid` call above, so the channel
+    // costs no extra BVH pass and shares curl's grid bit-identically. Derived
+    // BEFORE `curl_sf` is moved into `sampled_curl_field` below.
+    let rotation = super::sampled_rotation_field(super::rotation_sf_from_curl(&curl_sf));
+    SampledResultChannels {
+        displacement: super::sampled_disp_field(disp_sf),
+        stress: super::sampled_stress_field(stress_sf),
+        divergence: super::sampled_divergence_field(div_sf),
+        gradient: super::sampled_gradient_field(grad_sf),
+        curl: super::sampled_curl_field(curl_sf),
+        rotation,
+        shear_angles,
+    }
+}
+
+/// task 4910: `solve`'s Pa-valued Z-Z stress error (one entry per tet, in
+/// `tet_connectivity` order), resampled onto `grid` and wrapped as the
+/// `Option<Field>` the `error_indicator` channel carries. Resampled onto the
+/// SAME grid as the other channels, so the result bundle stays
+/// grid-consistent (grids_equal invariant).
+fn error_indicator_field(
+    solve: &CantileverFeaSolve,
+    per_element_stress_error: &[f64],
+    grid: &GridSpec,
+) -> Value {
+    let coords = &solve.coords;
+    let scalar_elements: Vec<ScalarElement<'_>> = solve
+        .tet_connectivity
+        .iter()
+        .zip(per_element_stress_error)
+        .map(|(conn, &value)| ScalarElement {
+            connectivity: conn.as_slice(),
+            value,
+            volume: tet_volume_p1(&[
+                coords[conn[0]],
+                coords[conn[1]],
+                coords[conn[2]],
+                coords[conn[3]],
+            ]),
+        })
+        .collect();
+    let nodal_error_indicator = recover_nodal_scalar_p1(solve.coords.len(), &scalar_elements);
+    let error_indicator_sf = resample_nodal_to_grid(
+        &solve.coords,
+        &solve.tet_connectivity,
+        &nodal_error_indicator,
+        1,
+        grid,
+        "error_indicator",
+        1e-9,
+    );
+    Value::Option(Some(Box::new(super::sampled_error_indicator_field(
+        error_indicator_sf,
+    ))))
+}
+
 // ── Realized-VolumeMesh consumption (task 4091) ───────────────────────────────
 
 /// Solver mesh: node coordinates + P1 tetrahedral connectivity — produced by
@@ -1681,9 +1775,10 @@ type SolverMesh = (Vec<[f64; 3]>, Vec<[usize; 4]>);
 type BcNodeSetOverride = Option<(Option<Vec<usize>>, Option<Vec<usize>>)>;
 
 /// Minimum x-extent (mesh units) for which the cantilever BC model is well-posed
-/// on a realized mesh. At or below this, the x_min (clamp) and x_max (tip) face
-/// sets selected by `solve_cantilever_fea` collapse into one — every DOF both
-/// Dirichlet-clamped AND tip-loaded, a physically meaningless over-constraint —
+/// on a realized mesh. At or below this, the x_min (clamp) and x_max (tip)
+/// face sets selected by `realized_cantilever_bc_node_sets` collapse into one —
+/// every DOF both Dirichlet-clamped AND tip-loaded, a physically meaningless
+/// over-constraint —
 /// so `realized_solver_mesh` rejects the mesh and the trampoline falls back to
 /// the synthetic box (task 4091 review #2; honest degradation,
 /// realization-read-api §3.2-5). 1e-9 sits orders of magnitude above the
@@ -1728,6 +1823,10 @@ fn aabb(coords: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
 ///
 /// `coords` widens all `vertices` (stride 3, f32→f64 via `vertex_f64`);
 /// `tet_connectivity` reshapes `tet_indices.chunks_exact(4)` into `[usize; 4]`.
+///
+/// Node ordering is passed through, not normalised. The producer must emit
+/// consistently oriented tets: the solve's degenerate-tet gate
+/// ([`find_degenerate_tet`]) rejects a tet ordered against the rest of the mesh.
 ///
 /// **Orphan compaction (task 5008 GAP B).** After the checks above, any
 /// vertex NOT referenced by at least one tet is DROPPED from `coords` and
@@ -1893,15 +1992,13 @@ pub(crate) fn has_usable_realized_solver_mesh(
 
 // ── Selector-resolved BC node sets (task 4092) ────────────────────────────────
 
-/// Map each Load/Support `StructureInstance`'s optional `target` field to a BC
+/// Map each decoded point load's and support's resolved `target` to a BC
 /// node set on the realized mesh's per-node [`reify_ir::BoundaryAssociation`]
 /// (task 4092 — PURE, kernel-less).
 ///
-/// `loads`/`supports` are the trampoline's `value_inputs[4]`/`value_inputs[5]`
-/// (a `Value::List` of `PointLoad`/`FixedSupport`-class StructureInstances). For
-/// each list, the optional `target` field of every item is read as a
-/// `Value::List` of `Value::GeometryHandle`; the resolved `kernel_handle` face
-/// ids are unioned and mapped to node indices via
+/// `loads`/`supports` are the trampoline's decoded `value_inputs[4]` /
+/// `value_inputs[5]`. For each side, every [`Target::Resolved`] target's
+/// kernel face handles are unioned and mapped to node indices via
 /// [`super::bc_resolve::boundary_node_set`] against `realized.boundary()`.
 ///
 /// # Multi-support UNION invariant (normative; task 6663)
@@ -1942,72 +2039,81 @@ pub(crate) fn has_usable_realized_solver_mesh(
 /// and only maps already-resolved handles → node indices (design_decision[3]).
 pub(crate) fn loads_supports_to_bc_node_sets(
     realized: &RealizationReadHandle,
-    loads: &Value,
-    supports: &Value,
+    loads: &[LoadSpec],
+    supports: &[SupportSpec],
 ) -> (Option<Vec<u32>>, Option<Vec<u32>>, Vec<Diagnostic>) {
     let boundary = realized.boundary();
     let mut diagnostics = Vec::new();
-    let clamp = target_node_set(supports, boundary, &mut diagnostics);
-    let load = target_node_set(loads, boundary, &mut diagnostics);
+    let clamp = target_node_set(
+        &resolved_support_targets(supports),
+        boundary,
+        &mut diagnostics,
+    );
+    let load = target_node_set(&resolved_load_targets(loads), boundary, &mut diagnostics);
     (clamp, load, diagnostics)
 }
 
-/// Read the optional `target` field of every `StructureInstance` in a
-/// `Value::List`, union their resolved `kernel_handle` face ids, and map them to
-/// the sorted boundary node set.
+/// The resolved face handles of every support whose target the build
+/// resolved, each labelled by the structure that declared it.
+fn resolved_support_targets(
+    supports: &[SupportSpec],
+) -> Vec<(&'static str, Vec<GeometryHandleId>)> {
+    supports
+        .iter()
+        .filter_map(|support| match &support.target {
+            Target::Resolved(handles) => {
+                Some((support_structure_name(support.kind), handles.clone()))
+            }
+            Target::Named(_) | Target::Unreadable(_) | Target::Unresolved => None,
+        })
+        .collect()
+}
+
+/// The resolved face handles of every point load whose build-time `target`
+/// the build resolved, each labelled `PointLoad`.
+fn resolved_load_targets(loads: &[LoadSpec]) -> Vec<(&'static str, Vec<GeometryHandleId>)> {
+    loads
+        .iter()
+        .filter_map(|load| match load {
+            LoadSpec::Point(PointLoadSpec {
+                target: Some(Target::Resolved(handles)),
+                ..
+            }) => Some(("PointLoad", handles.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Union the resolved face handles of `targets` and map them to the sorted
+/// boundary node set.
 ///
-/// Returns `None` when NO item carried a `target` field (the "no override — keep
-/// the coordinate BC" signal). When ≥1 item carried one, returns `Some(node
-/// set)`; if that set is empty (absent realized boundary, empty handle list, or
-/// no resolved handle matched a boundary face) a `FeaFailure::SelectorNoMatch`
+/// Returns `None` when NO item carried a resolved target (the "no override —
+/// keep the coordinate BC" signal). Otherwise returns `Some(node set)`; if
+/// that set is empty (absent realized boundary, empty handle list, or no
+/// resolved handle matched a boundary face) a `FeaFailure::SelectorNoMatch`
 /// Error is pushed into `diagnostics` — the trampoline turns it into `Failed`
 /// rather than silently applying an empty BC (step-16).
 ///
-/// The diagnostic names the offending item(s) by their own
-/// `StructureInstance.type_name`, so a `PinnedSupport` is reported as a
-/// `PinnedSupport` (task 6663 — it used to be reported as a `FixedSupport`,
-/// hard-coded by the caller). That leaves the message byte-identical for
-/// `FixedSupport` / `PointLoad` inputs, which is why no caller-supplied fallback
-/// label is needed: `any_target` and the `target_bearing_types` push happen on
-/// the SAME iteration, and the `!any_target` early return above means the label
-/// is only ever read when at least one type name was collected. The old
-/// `kind: &str` parameter existed solely to fill an unreachable
-/// `target_bearing_types.is_empty()` arm and was dropped as dead code.
+/// The diagnostic names the offending items by their own labels, so a
+/// `PinnedSupport` is reported as a `PinnedSupport` (task 6663).
 fn target_node_set(
-    list: &Value,
+    targets: &[(&str, Vec<GeometryHandleId>)],
     boundary: Option<&reify_ir::BoundaryAssociation>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Vec<u32>> {
-    let items = match list {
-        Value::List(items) => items,
-        _ => return None,
-    };
-    let mut faces: Vec<reify_ir::GeometryHandleId> = Vec::new();
-    let mut any_target = false;
-    // Distinct type names of the items that actually carried a target — the
-    // label the SelectorNoMatch diagnostic names below (task 6663).
-    let mut target_bearing_types: Vec<&str> = Vec::new();
-    for item in items {
-        let Value::StructureInstance(data) = item else {
-            continue;
-        };
-        let Some(Value::List(handles)) = data.fields.get("target") else {
-            continue;
-        };
-        any_target = true;
-        if !target_bearing_types.contains(&data.type_name.as_str()) {
-            target_bearing_types.push(data.type_name.as_str());
-        }
-        for hv in handles {
-            if let Some(ghr) = reify_ir::value::GeometryHandleRef::from_geometry_handle(hv)
-                && let Some(id) = ghr.kernel_handle
-            {
-                faces.push(id);
-            }
-        }
-    }
-    if !any_target {
+    if targets.is_empty() {
         return None;
+    }
+    let faces: Vec<GeometryHandleId> = targets
+        .iter()
+        .flat_map(|(_, handles)| handles.iter().copied())
+        .collect();
+    // Distinct labels of the items that carried a target, in order.
+    let mut target_bearing_types: Vec<&str> = Vec::new();
+    for (label, _) in targets {
+        if !target_bearing_types.contains(label) {
+            target_bearing_types.push(label);
+        }
     }
     let nodes = match boundary {
         Some(b) => super::bc_resolve::boundary_node_set(b, &faces),
@@ -2021,17 +2127,8 @@ fn target_node_set(
         // `selector` string names the side and the resolved face handles for
         // debuggability; `nearest` stays None (no nearest-match heuristic here).
         //
-        // The label comes from the offending item's OWN `type_name` so a
+        // The label comes from the offending item's OWN structure name so a
         // `PinnedSupport` is not reported as a `FixedSupport` (task 6663).
-        //
-        // Non-empty by construction: `any_target` is set on the SAME iteration
-        // that pushes into `target_bearing_types`, and `!any_target` returned
-        // above — so there is no fallback branch to take here, only an invariant
-        // to state.
-        debug_assert!(
-            !target_bearing_types.is_empty(),
-            "any_target implies at least one collected type_name",
-        );
         let label = target_bearing_types.join("/");
         let selector = format!(
             "{label} target resolved to {} face handle(s) {:?} but matched no boundary node \
@@ -2220,14 +2317,9 @@ fn build_channel_field(template: &Value, data: Vec<f64>, name: &str) -> Value {
 /// | solve_time_ms     | (not stored in Value)                          | `0`             |
 /// | aposteriori       | see below (task #4942)                         | `None`          |
 ///
-/// `rotation` is intentionally ABSENT from this table: it is not extracted and
-/// not persisted. Ruling #6164 derives it from the `curl` slab at wrap time
-/// (`value_from_elastic_result`), because it is a pure ×½ of a slab already on
-/// the wire and the binary header is frozen (`curl_len` at a fixed byte offset,
-/// byte-exact golden test). So this direction needs no `rotation` arm, and
-/// existing persisted entries gain a correct `.rotation` for free. The same
-/// holds for `shear_angles` (task #6183), derived from the persisted `gradient`
-/// slab: no extract arm, no wire change.
+/// `rotation` and `shear_angles` have no row: they are derived from the `curl`
+/// and `gradient` slabs at wrap time, so this direction needs no arm for them
+/// (see `rotation_sf_from_curl`).
 ///
 /// `frame` (always `Value::Undef` in production) is intentionally ignored.
 /// `shell_channels.frame` is not stored in the `ShellStress` `Value`, so it
@@ -2503,18 +2595,8 @@ pub(crate) fn value_from_elastic_result(er: &ElasticResult) -> Value {
         }
         None => (Value::Undef, Value::Undef),
     };
-    // ruling #6164: rotation is DERIVED from the SAME reconstructed curl slab,
-    // never persisted — the compute-contract wire header is frozen (`curl_len`
-    // at a fixed byte offset, byte-exact golden test), and rotation is a pure
-    // ×½ of a slab already on the wire. Deriving here means every EXISTING
-    // persisted cache entry gains a correct `.rotation` for free, with no
-    // format version bump and no new `elastic_result_from_value` extract arm.
-    //
-    // ONE `build_sf` feeds BOTH channels, mirroring the live tet path's single
-    // `curl_sf`. Splitting them into two independent `match` arms would both
-    // rebuild the slab twice on the cache-HIT path (the cheap one) and let a
-    // future edit to curl's reconstruction land on one arm only, silently
-    // desynchronising the two channels.
+    // Rotation is derived from the same reconstructed curl slab (see
+    // `rotation_sf_from_curl`); one `build_sf` feeds both channels.
     let (curl_field, rotation_field) = match build_sf(er.curl.clone(), "curl") {
         Some(sf) => {
             let rotation = super::sampled_rotation_field(super::rotation_sf_from_curl(&sf));
@@ -2585,7 +2667,7 @@ pub(crate) fn value_from_elastic_result(er: &ElasticResult) -> Value {
         ),
         ("converged".to_string(), Value::Bool(er.converged)),
         ("iterations".to_string(), Value::Int(er.iterations as i64)),
-        // warm_started is NOT stored in persistent_cache::ElasticResult (by design — it is
+        // warm_started is NOT stored in reify_compute_contract::ElasticResult (by design — it is
         // ephemeral metadata about the prior solve's warm-start decision, not part of the
         // result content). When reconstructing from cache, emit Bool(false): the cache
         // consumer has no warm-state to donate, so the distinction is moot. This preserves
@@ -2622,7 +2704,7 @@ pub(crate) fn value_from_elastic_result(er: &ElasticResult) -> Value {
 /// an adaptive loop — tet and shell one-shot. Cache reconstruction
 /// (`value_from_elastic_result`) merges this same trivial triple ONLY when
 /// `ElasticResult::aposteriori` is `None`; when adaptive refinement did run,
-/// `persistent_cache::ElasticResult::aposteriori` carries the real
+/// `reify_compute_contract::ElasticResult::aposteriori` carries the real
 /// `AposterioriEstimate` (task #4942) and `value_from_elastic_result`
 /// reconstructs the real triple from it instead. Either way the field set
 /// stays consistent across paths and round-trips hash-identically.
@@ -2739,6 +2821,57 @@ fn synthetic_grid_counts(length: f64, height: f64) -> (usize, usize, usize) {
     (nx, ny, nz)
 }
 
+/// The realized cantilever's `(root, tip)` node sets: the nodes on the x_min
+/// face (clamped) and the x_max face (loaded) of `coords`' bounding box,
+/// selected by coordinate (task 4091 design_dec[2]).
+///
+/// The tolerance is relative to the x-extent, with a small absolute floor.
+/// `realized_solver_mesh` guarantees an x-extent of at least
+/// [`MIN_SOLVE_X_EXTENT`], so the two sets cannot overlap into one
+/// over-constrained set (task 4091 review #2).
+fn realized_cantilever_bc_node_sets(coords: &[[f64; 3]]) -> (Vec<usize>, Vec<usize>) {
+    let (aabb_min, aabb_max) = aabb(coords);
+    let x_tol = (aabb_max[0] - aabb_min[0]).max(1e-12) * 1e-6 + 1e-12;
+    let nodes_where = |on_face: &dyn Fn(f64) -> bool| -> Vec<usize> {
+        (0..coords.len())
+            .filter(|&n| on_face(coords[n][0]))
+            .collect()
+    };
+    (
+        nodes_where(&|x| x <= aabb_min[0] + x_tol),
+        nodes_where(&|x| x >= aabb_max[0] - x_tol),
+    )
+}
+
+/// The cantilever tip resultant `tip_force` as the uniform traction over the
+/// free faces spanned by `tip_nodes`, returned as a fresh `3 * coords.len()`
+/// load vector (task 7448). Its total and line of action (the tip-face
+/// centroid) do not depend on the mesh; a zero-area tip set (a vertex or edge
+/// selector target) keeps the equal nodal split.
+fn cantilever_tip_load(
+    coords: &[[f64; 3]],
+    tets: &[[usize; 4]],
+    tip_nodes: &[usize],
+    tip_force: [f64; 3],
+) -> Vec<f64> {
+    let mut f = vec![0.0; 3 * coords.len()];
+    apply_patch_resultant(&mut f, coords, tets, tip_nodes, tip_force);
+    f
+}
+
+/// The `Failed` outcome for a mesh that [`solve_cantilever_fea`]'s degenerate-tet
+/// gate rejected: one FeaSingularStiffness Error plus the element to highlight.
+fn degenerate_mesh_outcome(degenerate: DegenerateTet) -> ComputeOutcome {
+    let failure = FeaFailure::SingularStiffness(degenerate);
+    ComputeOutcome::Failed {
+        diagnostics: vec![fea_diagnostic_to_core(&failure, None)],
+        structured_detail: failure
+            .structured_detail()
+            .map(|d| vec![StructuredComputeDetail::Fea(d)])
+            .unwrap_or_default(),
+    }
+}
+
 /// Core FEA solve for the cantilever fixture used by `solve_elastic_static_trampoline`
 /// and the unit tests.
 ///
@@ -2756,7 +2889,12 @@ fn synthetic_grid_counts(length: f64, height: f64) -> (usize, usize, usize) {
 ///   `element_stiffness_p1_with_field(&field)` (field samples centroid internally);
 ///   stress via `element_stress_anisotropic` at the SAME centroid for D-consistency.
 ///
-/// Returns `(CantileverFeaSolve, CgWarmState)`.
+/// # Returns
+///
+/// `Ok((CantileverFeaSolve, CgWarmState))`, or `Err` with the worst tet when the
+/// mesh (synthetic or realized) fails [`find_degenerate_tet`]'s shape-quality gate.
+/// The gate runs before assembly, so a degenerate mesh never reaches the
+/// element-stiffness Jacobian assert or the CG solve.
 // 10 args: the helper threads mesh geometry, tip load, pressures, gravity body
 // force, CG warm-state, and the task-2926 execution-mode knobs (`deterministic`,
 // `threads`) into a single cohesive solve; splitting them into a struct would not
@@ -2795,7 +2933,7 @@ pub(crate) fn solve_cantilever_fea(
     // `CantileverAdaptiveProblem::refine` (step-14) grow the mesh each adaptive
     // iteration without touching the realized-mesh path.
     grid_override: Option<(usize, usize, usize)>,
-) -> (CantileverFeaSolve, CgWarmState) {
+) -> Result<(CantileverFeaSolve, CgWarmState), DegenerateTet> {
     // ── Mesh ──────────────────────────────────────────────────────────────────
     //
     // Layout: X-axis = beam length, Y-axis = width, Z-axis = height.
@@ -2851,24 +2989,7 @@ pub(crate) fn solve_cantilever_fea(
             let dz = ext[2].max(1e-9);
             let nx = ((ext[0] / dz * nz as f64).round() as usize).max(1);
             let ny = ((ext[1] / dz * nz as f64).round() as usize).max(1);
-            // Node sets by coordinate: x ≈ x_min → clamp, x ≈ x_max → tip.
-            // Relative tol on the x-extent plus a small absolute floor. The
-            // x-extent is guaranteed non-degenerate (≥ MIN_SOLVE_X_EXTENT) by
-            // `realized_solver_mesh`, so the two face sets cannot overlap into a
-            // single over-constrained set here (task 4091 review #2).
-            let x_tol = ext[0].max(1e-12) * 1e-6 + 1e-12;
-            let root_nodes: Vec<usize> = coords
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c[0] <= aabb_min[0] + x_tol)
-                .map(|(i, _)| i)
-                .collect();
-            let tip_nodes: Vec<usize> = coords
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c[0] >= aabb_max[0] - x_tol)
-                .map(|(i, _)| i)
-                .collect();
+            let (root_nodes, tip_nodes) = realized_cantilever_bc_node_sets(&coords);
             (coords, tet_connectivity, nx, ny, nz, tip_nodes, root_nodes)
         }
         // ── Synthetic path (byte-identical to the pre-4091 solver) ─────────────
@@ -2966,6 +3087,10 @@ pub(crate) fn solve_cantilever_fea(
         }
     }
 
+    if let Some(degenerate) = find_degenerate_tet(&coords, &tet_connectivity) {
+        return Err(degenerate);
+    }
+
     let n_nodes = coords.len();
 
     // ── Per-element stiffness matrices ────────────────────────────────────────
@@ -3053,30 +3178,19 @@ pub(crate) fn solve_cantilever_fea(
 
     let mut k = assemble_global_stiffness(n_nodes, &assembly_elements, assembly_mode);
 
-    // ── Build load vector; distribute tip load over the tip-face nodes ────────
+    // ── Build load vector; spread the tip resultant over the tip face ─────────
     //
-    // `tip_nodes` was selected during mesh acquisition above (the x_max face on
-    // both the synthetic and realized paths). Force is distributed equally across
-    // them — the bending (-Z) direction for the canonical cantilever tip load.
-    let mut f = vec![0.0f64; 3 * n_nodes];
-    let n_tip = tip_nodes.len().max(1) as f64;
-    let force_per_tip = [
-        tip_force[0] / n_tip,
-        tip_force[1] / n_tip,
-        tip_force[2] / n_tip,
-    ];
-    for &tn in &tip_nodes {
-        apply_point_load(&mut f, tn, force_per_tip);
-    }
+    // Mesh-independent because the adaptive lanes re-derive `tip_nodes` on
+    // every remesh (task 7448).
+    let mut f = cantilever_tip_load(&coords, &tet_connectivity, &tip_nodes, tip_force);
 
     // ── Face pressure loads (task 4264; box-only — task 4091) ──────────────────
     //
     // PressureLoad face tractions are accumulated into the same `f` vector.
     // An empty `pressures` slice is a no-op, preserving the existing tip-only
     // path. Box-face pressures resolve face selectors against the synthetic box's
-    // [0,L]×[0,W]×[0,H] extents, so they are SKIPPED on the realized path —
-    // general face-selector BC assembly is owned downstream (P2 = #4092; task
-    // 4091 design_dec[2]).
+    // [0,L]×[0,W]×[0,H] extents, so they are SKIPPED on the realized path
+    // (task 4091 design_dec[2]); realized-path pressure assembly is #5313's.
     if !realized {
         assemble_box_face_pressures(
             &mut f,
@@ -3100,6 +3214,10 @@ pub(crate) fn solve_cantilever_fea(
     //
     // `root_nodes` was selected during mesh acquisition above (the x_min face on
     // both the synthetic and realized paths).
+    //
+    // The fully fixed root face is a deliberate modelling choice. Its perimeter
+    // is a re-entrant clamp singularity (stress unbounded at the clamp edges), so
+    // the Z-Z indicator and Dörfler marks concentrate there under refinement.
     let mut bcs: Vec<DirichletBc> = Vec::new();
     for &rn in &root_nodes {
         for axis in 0..3usize {
@@ -3155,8 +3273,8 @@ pub(crate) fn solve_cantilever_fea(
     //
     // Detection predicate: `!converged && iterations < max_iter`
     //
-    // The cg_loop exit-condition contract (solver.rs:994-1045) maps to this
-    // predicate as follows:
+    // `reify_solver_elastic::solver::cg_loop`'s exit-condition contract maps to
+    // this predicate as follows:
     //   - Convergence                          → converged = true       (predicate false)
     //   - max_iter exhaustion                  → iterations == max_iter  (predicate false)
     //   - Degenerate system                    → panics on p·Kp > 0     (never reaches here)
@@ -3168,8 +3286,8 @@ pub(crate) fn solve_cantilever_fea(
     // The predicate is true for the overwhelmingly common cancel case.  A cancel
     // firing on the exact final iteration (iter + 1 == max_iter) makes
     // iterations == max_iter so the predicate is false — stress recovery runs
-    // on partial displacements, but the §6b post-solve cancel check
-    // (elastic_static.rs:~580) still returns ComputeOutcome::Cancelled so
+    // on partial displacements, but the §6b post-solve cancel check in
+    // `solve_elastic_static_trampoline` still returns ComputeOutcome::Cancelled so
     // correctness is preserved.  The wasted stress-recovery work is accepted for
     // this rare edge case; it does not affect the common-case latency improvement.
     //
@@ -3177,13 +3295,13 @@ pub(crate) fn solve_cantilever_fea(
     // so it only reaches non-converged at iterations == max_iter — predicate
     // stays false there too, leaving the existing callers completely unaffected.
     //
-    // On the cancelled path the trampoline's §6b post-solve cancel check
-    // (elastic_static.rs:~580) returns ComputeOutcome::Cancelled and never reads
-    // stress fields, so a stress-less struct is correct.
+    // On the cancelled path the §6b post-solve cancel check in
+    // `solve_elastic_static_trampoline` returns ComputeOutcome::Cancelled and
+    // never reads stress fields, so a stress-less struct is correct.
     let converged = cg_result.converged;
     let iterations = cg_result.iterations;
     if !converged && iterations < max_iter {
-        return (
+        return Ok((
             CantileverFeaSolve {
                 u: cg_result.into_shared_u(),
                 coords,
@@ -3200,7 +3318,7 @@ pub(crate) fn solve_cantilever_fea(
                 nz,
             },
             fresh_warm,
-        );
+        ));
     }
 
     // ── Stress recovery: max von Mises across all elements ────────────────────
@@ -3365,7 +3483,7 @@ pub(crate) fn solve_cantilever_fea(
         ny,
         nz,
     };
-    (fea, fresh_warm)
+    Ok((fea, fresh_warm))
 }
 
 // ── CantileverAdaptiveProblem (task 4902) ────────────────────────────────────
@@ -3408,21 +3526,15 @@ fn volume_mesh_from_solver_mesh(coords: &[[f64; 3]], tets: &[[usize; 4]]) -> Vol
 /// [`element_stress_p1`], and compute the element volume via
 /// [`tet_volume_p1`]. Feeds `compute_zz_indicator`'s `&[StressElement]` input.
 ///
-/// Extracted (task 4902 amendment, reviewer_comprehensive/code_reuse) from
-/// what was a hand-duplicated copy of this same gather/recover/volume loop
-/// inside [`CantileverAdaptiveProblem::solve_and_estimate`] — now its ONLY
-/// call site. The single-shot tet path's own per-element loop (§ "Stress
-/// recovery" above, ~line 2516) is intentionally NOT converted to call this
-/// helper: that loop computes `stress_elements` / `gradient_elements` /
-/// `max_von_mises` together in a SINGLE pass across three material models
-/// (isotropic / anisotropic / heterogeneous), sharing one `tet_volume_p1`
-/// call per element with the gradient recovery. Splitting out just its
-/// isotropic branch would mean a second `tet_volume_p1` pass rather than a
-/// pure de-duplication, for a loop this helper cannot fully replace anyway
-/// (it has no anisotropic/heterogeneous or gradient/vM bookkeeping).
-/// `CantileverAdaptiveProblem` has none of that — it always solves an
-/// isotropic material and only ever needs the `StressElement` slice — so
-/// this helper cleanly captures its ENTIRE per-element recovery step.
+/// The single-shot tet path's own per-element loop (§ "Stress recovery"
+/// above) is intentionally NOT converted to call this helper: that loop
+/// computes `stress_elements` / `gradient_elements` / `max_von_mises`
+/// together in a SINGLE pass across three material models (isotropic /
+/// anisotropic / heterogeneous), sharing one `tet_volume_p1` call per element
+/// with the gradient recovery. Splitting out just its isotropic branch would
+/// mean a second `tet_volume_p1` pass rather than a pure de-duplication, for
+/// a loop this helper cannot fully replace anyway (it has no
+/// anisotropic/heterogeneous or gradient/vM bookkeeping).
 fn isotropic_stress_elements<'a>(
     coords: &[[f64; 3]],
     tet_connectivity: &'a [[usize; 4]],
@@ -3455,6 +3567,85 @@ fn isotropic_stress_elements<'a>(
         .collect()
 }
 
+/// `solve`'s Z-Z error indicator for an isotropic material.
+fn zz_indicator(
+    solve: &CantileverFeaSolve,
+    material: &IsotropicElastic,
+) -> reify_solver_elastic::ZzIndicator {
+    let elements =
+        isotropic_stress_elements(&solve.coords, &solve.tet_connectivity, &solve.u, material);
+    let vmesh = volume_mesh_from_solver_mesh(&solve.coords, &solve.tet_connectivity);
+    compute_zz_indicator(&elements, &vmesh, material)
+}
+
+/// A solved adaptive iterate with its per-element Z-Z stress error, so the
+/// `error_indicator` channel reuses the estimate the loop already computed.
+struct EstimatedSolve {
+    solve: CantileverFeaSolve,
+    per_element_stress_error: Vec<f64>,
+}
+
+/// What an adaptive problem remembers of its iterates. Both problems embed
+/// one, so "a refined iterate is reported only after at least one refine"
+/// has a single home.
+#[derive(Default)]
+struct IterateRecord {
+    /// The latest estimate's `global_relative_energy_error`. Set on every
+    /// solve, whatever the terminal `ConvergenceStatus`, because
+    /// `run_adaptive_refinement` always solves before any budget check.
+    last_global_indicator: f64,
+    /// The latest estimate's DOF count, surfaced in the lanes' post-loop
+    /// diagnostics as the achieved mesh cost.
+    last_n_dofs: usize,
+    /// How many times `refine` has run to completion. `run_adaptive_refinement`
+    /// can return without ever refining (`max_refinement_iterations: 0`, or a
+    /// first estimate already within `target_accuracy`).
+    refine_count: usize,
+    /// The latest SUCCESSFUL solve; neither a failed solve nor a failed
+    /// refine clears it.
+    last_iterate: Option<EstimatedSolve>,
+}
+
+impl IterateRecord {
+    /// Estimate `solve`'s Z-Z error, keep it as the latest iterate, and
+    /// return the estimate the refinement loop marks from.
+    fn record(
+        &mut self,
+        solve: CantileverFeaSolve,
+        material: &IsotropicElastic,
+    ) -> AdaptiveEstimate {
+        let zz = zz_indicator(&solve, material);
+        let n_dofs = 3 * solve.coords.len();
+        self.last_global_indicator = zz.global_relative_energy_error;
+        self.last_n_dofs = n_dofs;
+        self.last_iterate = Some(EstimatedSolve {
+            solve,
+            per_element_stress_error: zz.per_element_stress_error,
+        });
+        AdaptiveEstimate {
+            relative_error: zz.global_relative_energy_error,
+            per_element: zz.per_element,
+            n_dofs,
+            qoi: None,
+        }
+    }
+
+    fn note_refine(&mut self) {
+        self.refine_count += 1;
+    }
+
+    /// The loop's final iterate, or `None` when no refine ran (the seed
+    /// solve stands). After `run_adaptive_refinement` returns `Ok`, the last
+    /// call was always a solve of the current mesh.
+    fn into_refined_iterate(self) -> Option<EstimatedSolve> {
+        if self.refine_count > 0 {
+            self.last_iterate
+        } else {
+            None
+        }
+    }
+}
+
 /// Drives the v1 mesh-free UNIFORM a-posteriori adaptive refinement loop over
 /// the coarse isotropic cantilever fixture (task 4902).
 ///
@@ -3462,7 +3653,9 @@ fn isotropic_stress_elements<'a>(
 /// bumped `(nx, ny, nz)` grid resolution each [`refine`](AdaptiveProblem::refine)
 /// call (via the step-10 `grid_override` seam) and recomputing the Z-Z
 /// energy-norm indicator via [`compute_zz_indicator`] on every
-/// [`solve_and_estimate`](AdaptiveProblem::solve_and_estimate).
+/// [`solve_and_estimate`](AdaptiveProblem::solve_and_estimate). Its
+/// [`IterateRecord`] surfaces the final iterate, so the trampoline reports
+/// the refined answer (task 8246).
 ///
 /// # v1 scope (RATIFIED esc-4902-83 option D)
 ///
@@ -3492,25 +3685,10 @@ pub(crate) struct CantileverAdaptiveProblem {
     /// single-shot (non-adaptive) tet-path solve uses — and doubled per axis
     /// on each `refine` call (step-14).
     grid: (usize, usize, usize),
-    /// The most recent `solve_and_estimate()`'s `global_relative_energy_error`
-    /// — populated on EVERY call (both `Converged` and budget-capped
-    /// `NotConverged` outcomes alike, since `run_adaptive_refinement` always
-    /// solves at least once before any budget check), so
-    /// `aposteriori_adaptive_fields` can thread a populated
-    /// `global_relative_energy_error` regardless of the terminal
-    /// `ConvergenceStatus`.
-    pub(crate) last_global_indicator: f64,
-    /// The most recent `solve_and_estimate()`'s DOF count (`3 *
-    /// fea.coords.len()`, mirroring `AdaptiveEstimate.n_dofs`) — populated
-    /// alongside `last_global_indicator` on every call. Surfaced in a
-    /// post-loop diagnostic (reviewer_comprehensive/performance, task 4902
-    /// amendment) so a caller can see the achieved mesh cost of an
-    /// `adaptive: true` request without instrumenting the solve themselves —
-    /// each `refine` (uniform per-axis doubling) grows this roughly 8×, and
-    /// the default budget (`max_refinement_iterations: 5`) can reach several
-    /// million DOFs; `max_dofs` bounds it but was otherwise invisible to the
-    /// caller beyond the Info diagnostic already emitted before the loop ran.
-    pub(crate) last_n_dofs: usize,
+    /// Each `refine` (uniform per-axis doubling) grows the DOF count roughly
+    /// 8×, so the default budget can reach several million DOFs; the
+    /// post-loop diagnostic surfaces `last_n_dofs` for that reason.
+    iterates: IterateRecord,
 }
 
 impl CantileverAdaptiveProblem {
@@ -3539,17 +3717,16 @@ impl CantileverAdaptiveProblem {
             body_force,
             bc_override,
             grid,
-            last_global_indicator: 0.0,
-            last_n_dofs: 0,
+            iterates: IterateRecord::default(),
         }
     }
 }
 
 impl AdaptiveProblem for CantileverAdaptiveProblem {
-    /// The v1 uniform-refinement `refine` step cannot fail — mirrors the
-    /// task's stub-driver convention (`crate::adaptive`'s test suite uses the
-    /// same `Infallible` for its synthetic stubs).
-    type Error = std::convert::Infallible;
+    /// The v1 uniform-refinement `refine` step cannot fail; a solve fails only
+    /// when the synthetic grid fails `solve_cantilever_fea`'s degenerate-tet
+    /// gate (an absurdly thin forced-tet slab).
+    type Error = DegenerateTet;
 
     fn solve_and_estimate(&mut self) -> Result<AdaptiveEstimate, Self::Error> {
         // The refinement loop is interruptible at CG granularity: a cancel
@@ -3583,33 +3760,9 @@ impl AdaptiveProblem for CantileverAdaptiveProblem {
             progress_opt,
             self.bc_override.clone(),
             Some(self.grid),
-        );
+        )?;
 
-        // Recompute per-element Cauchy stress + volume to feed compute_zz_indicator,
-        // via the shared `isotropic_stress_elements` helper (task 4902 amendment,
-        // reviewer_comprehensive/code_reuse — see its doc comment for why the
-        // single-shot tet path's own stress-recovery loop is not converted to
-        // share this same helper).
-        let elements = isotropic_stress_elements(
-            &fea.coords,
-            &fea.tet_connectivity,
-            &fea.u,
-            &self.material,
-        );
-
-        let vmesh = volume_mesh_from_solver_mesh(&fea.coords, &fea.tet_connectivity);
-        let zz = compute_zz_indicator(&elements, &vmesh, &self.material);
-
-        let n_dofs = 3 * fea.coords.len();
-        self.last_global_indicator = zz.global_relative_energy_error;
-        self.last_n_dofs = n_dofs;
-
-        Ok(AdaptiveEstimate {
-            relative_error: zz.global_relative_energy_error,
-            per_element: zz.per_element,
-            n_dofs,
-            qoi: None,
-        })
+        Ok(self.iterates.record(fea, &self.material))
     }
 
     fn refine(&mut self, _marked: &[usize]) -> Result<(), Self::Error> {
@@ -3626,9 +3779,22 @@ impl AdaptiveProblem for CantileverAdaptiveProblem {
         // deferred to follow-up task 4909.
         let (nx, ny, nz) = self.grid;
         self.grid = (nx * 2, ny * 2, nz * 2);
+        self.iterates.note_refine();
         Ok(())
     }
 }
+
+/// What one adaptive lane hands back to the trampoline.
+struct AdaptiveLaneOutcome {
+    status: ConvergenceStatus,
+    global_relative_energy_error: f64,
+    /// The loop's final iterate when at least one refine ran and that
+    /// iterate solved the seed's geometry; `None` reports the seed solve.
+    refined_iterate: Option<EstimatedSolve>,
+    /// The lane's post-loop Info diagnostic.
+    diagnostic: Diagnostic,
+}
+
 /// A CG per-iteration callback that ONLY polls the ambient cancel handle.
 ///
 /// `None` when no cancel handle is installed in the current dispatch context,
@@ -3638,7 +3804,7 @@ impl AdaptiveProblem for CantileverAdaptiveProblem {
 /// Why both adaptive lanes need one (reviewer_comprehensive/performance
 /// amendment): the trampoline's §6b cancel check fires ONCE, before the
 /// adaptive branch, so without this a single `adaptive: true` request runs its
-/// whole refinement budget — up to `DEFAULT_MAX_REFINEMENT_ITERATIONS`
+/// whole refinement budget — up to `max_refinement_iterations`
 /// refinements plus that many + 1 full CG solves, each on a strictly larger
 /// mesh — with no way to interrupt it. Cancellation rides the ambient
 /// `solver_progress` dispatch context rather than the trampoline's
@@ -3700,14 +3866,16 @@ fn characteristic_sizes_from_solver_mesh(coords: &[[f64; 3]], tets: &[[usize; 4]
 
 /// The **gmsh-realized** [`AdaptiveProblem`]: a-posteriori refinement that
 /// genuinely CONSUMES the Dörfler-marked element set, by remeshing the
-/// realized volume under a mark-driven size field.
+/// realized volume under a mark-driven size field. Its [`IterateRecord`]
+/// surfaces the final iterate, so the trampoline reports the remeshed answer
+/// (task 8246).
 ///
 /// # Sibling of, not replacement for, [`CantileverAdaptiveProblem`]
 ///
 /// Task 4902's uniform lane stays exactly as it is and remains the fallback.
 /// The two differ in every axis that matters — mesh source (realized
 /// `VolumeMesh` vs synthetic grid), refine mechanism (gmsh size-field remesh
-/// vs per-axis grid doubling), error type ([`RefineError`] vs `Infallible`),
+/// vs per-axis grid doubling), error type ([`RealizedLaneError`] vs [`DegenerateTet`]),
 /// and BC model (coordinate re-derivation per remesh vs stable node indices)
 /// — so folding them behind one struct would mean a runtime enum in every
 /// method and would put 4902's already-tested fallback behaviour at risk on a
@@ -3761,23 +3929,10 @@ pub(crate) struct RealizedAdaptiveProblem {
     tip_force: [f64; 3],
     pressures: Vec<PressureSpec>,
     body_force: [f64; 3],
-    /// The most recent `solve_and_estimate()`'s `global_relative_energy_error`
-    /// — populated on EVERY call, so `aposteriori_adaptive_fields` can thread
-    /// a populated value regardless of the terminal `ConvergenceStatus`.
-    /// Mirrors [`CantileverAdaptiveProblem`]'s field of the same name.
-    pub(crate) last_global_indicator: f64,
-    /// The most recent `solve_and_estimate()`'s DOF count. Surfaced in the
-    /// post-loop diagnostic so a caller can see the achieved mesh cost.
-    pub(crate) last_n_dofs: usize,
-    /// How many times `refine` has run to completion.
-    ///
-    /// `run_adaptive_refinement` can return WITHOUT ever calling `refine` — a
-    /// `max_refinement_iterations: 0` budget (documented as legitimate: "one
-    /// solve, zero refinements"), or a first estimate already at or under
-    /// `target_accuracy`. The post-loop diagnostic reads this so it never
-    /// claims a mark-driven remesh that did not happen
-    /// (reviewer_comprehensive amendment).
-    pub(crate) refine_count: usize,
+    /// The post-loop diagnostic reads `refine_count` so it never claims a
+    /// mark-driven remesh that did not happen (reviewer_comprehensive
+    /// amendment).
+    iterates: IterateRecord,
 }
 
 impl RealizedAdaptiveProblem {
@@ -3840,9 +3995,7 @@ impl RealizedAdaptiveProblem {
             tip_force,
             pressures,
             body_force,
-            last_global_indicator: 0.0,
-            last_n_dofs: 0,
-            refine_count: 0,
+            iterates: IterateRecord::default(),
         })
     }
 
@@ -3860,13 +4013,42 @@ impl RealizedAdaptiveProblem {
     }
 }
 
+/// Why a [`RealizedAdaptiveProblem`] seam call failed. The wiring site treats
+/// both variants alike: it warns, naming this error, and re-runs on the
+/// uniform lane.
+#[derive(Debug)]
+pub(crate) enum RealizedLaneError {
+    /// The gmsh remesh failed, or produced a mesh this crate cannot widen.
+    Remesh(reify_solver_elastic::RefineError),
+    /// The current realized mesh failed the shared solve's degenerate-tet gate.
+    DegenerateMesh(DegenerateTet),
+}
+
+impl From<reify_solver_elastic::RefineError> for RealizedLaneError {
+    fn from(error: reify_solver_elastic::RefineError) -> Self {
+        Self::Remesh(error)
+    }
+}
+
+impl std::fmt::Display for RealizedLaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Remesh(error) => error.fmt(f),
+            Self::DegenerateMesh(degenerate) => write!(
+                f,
+                "the realized mesh failed the solve's degenerate-tet gate: {degenerate}"
+            ),
+        }
+    }
+}
+
 impl AdaptiveProblem for RealizedAdaptiveProblem {
     /// A gmsh remesh CAN fail at runtime (an open or non-manifold surface,
-    /// a gmsh FFI error, or libgmsh absent from this build —
-    /// `RefineError::GmshUnavailable` and `RefineError::Gmsh(..)` are
-    /// distinct, already-modelled variants). The wiring site catches this and
-    /// re-runs on the uniform lane rather than failing the solve.
-    type Error = reify_solver_elastic::RefineError;
+    /// a gmsh FFI error, or libgmsh absent from this build), and the realized
+    /// mesh can fail the shared solve's degenerate-tet gate. The wiring site
+    /// catches either and re-runs on the uniform lane rather than failing the
+    /// solve.
+    type Error = RealizedLaneError;
 
     /// Solve on the CURRENT realized mesh and estimate the Z-Z error.
     ///
@@ -3929,27 +4111,10 @@ impl AdaptiveProblem for RealizedAdaptiveProblem {
             None,
             // Synthetic-grid override is meaningless on the realized path.
             None,
-        );
+        )
+        .map_err(RealizedLaneError::DegenerateMesh)?;
 
-        let elements = isotropic_stress_elements(
-            &fea.coords,
-            &fea.tet_connectivity,
-            &fea.u,
-            &self.material,
-        );
-        let vmesh = volume_mesh_from_solver_mesh(&fea.coords, &fea.tet_connectivity);
-        let zz = compute_zz_indicator(&elements, &vmesh, &self.material);
-
-        let n_dofs = 3 * fea.coords.len();
-        self.last_global_indicator = zz.global_relative_energy_error;
-        self.last_n_dofs = n_dofs;
-
-        Ok(AdaptiveEstimate {
-            relative_error: zz.global_relative_energy_error,
-            per_element: zz.per_element,
-            n_dofs,
-            qoi: None,
-        })
+        Ok(self.iterates.record(fea, &self.material))
     }
 
     /// Consume the Dörfler-marked set by remeshing the volume under a
@@ -4004,7 +4169,7 @@ impl AdaptiveProblem for RealizedAdaptiveProblem {
 
         self.current_sizes = characteristic_sizes_from_solver_mesh(&coords, &tets);
         self.volume_mesh = refined;
-        self.refine_count += 1;
+        self.iterates.note_refine();
         Ok(())
     }
 }
@@ -4135,23 +4300,23 @@ fn element_stress_anisotropic(
 /// - `"OrthotropicMaterial"` → read 9 constants (e1..e3, g12..g23, nu12..nu23)
 ///   → `Rust OrthotropicMaterial` → `AnisotropicMaterial::from_law(&law, I₃)` → Anisotropic.
 /// - `"TransverseIsotropicMaterial"` → read 5 constants → same.
-/// - else → `extract_material` (reads `youngs_modulus` + `poisson_ratio`) → Isotropic.
+/// - else → the `ElasticMaterial` decoder (`youngs_modulus` + `poisson_ratio`) → Isotropic.
 ///
 /// Identity material frame `I₃` is used for the homogeneous `ConstitutiveLaw`
 /// surface (axis-aligned cantilever, beam axis = material 1-axis → E1 governs
-/// bending). The heterogeneous arm honours the per-zone `MaterialFrame`
+/// bending). The heterogeneous arm honours the per-zone material `frame`
 /// (build-Z = weak axis) via `anisotropic_material_from_value`.
 ///
 /// Task D7 (compute-fea-hardening PRD): Result-ified — returns
-/// `Err(FeaValueShapeError)` instead of panicking on a malformed `Value`,
+/// `Err(InputDecodeError)` instead of panicking on a malformed `Value`,
 /// propagating every dependency-extractor call (`classify_material_as_printed_zones`,
-/// `scalar_si_field`, `real_field`, `extract_material`) via `?`, and its own
-/// non-StructureInstance guard now returns `Err(ExpectedStructureInstance)`
-/// directly instead of panicking. The sole production call site
+/// `modulus_field`, `ratio_field`, the `ElasticMaterial` decoder) via `?`, and its own
+/// non-StructureInstance guard returns `NotAStructure` at the `material`
+/// input directly instead of panicking. The sole production call site
 /// (`solve_elastic_static_trampoline`'s validate-all-inputs gate, D9/task
 /// 5087) propagates this `Result` via a `match` with an early
 /// `ComputeOutcome::Failed` return, naming the offending arg.
-fn classify_material(val: &Value) -> Result<MaterialModel, FeaValueShapeError> {
+fn classify_material(val: &Value) -> Result<MaterialModel, InputDecodeError> {
     // ── AsPrintedZones field: heterogeneous per-element dispatch (task #4757) ─
     if let Value::Field { source: FieldSourceKind::AsPrintedZones, lambda, .. } = val {
         return classify_material_as_printed_zones(lambda);
@@ -4159,12 +4324,10 @@ fn classify_material(val: &Value) -> Result<MaterialModel, FeaValueShapeError> {
 
     let data = match val {
         Value::StructureInstance(d) => d,
-        other => {
-            return Err(FeaValueShapeError::ExpectedStructureInstance {
-                context: "classify_material",
-                got: format!("{other:?}"),
-            })
+        Value::Undef => {
+            return Err(InputDecodeError::new("material", None, DecodeFailure::Unresolved))
         }
+        other => return Err(InputDecodeError::not_a_structure("material", None, other)),
     };
     // Identity material frame: global axes = material principal axes.
     const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -4172,20 +4335,16 @@ fn classify_material(val: &Value) -> Result<MaterialModel, FeaValueShapeError> {
     if is_named_anisotropic_law(&data.type_name) {
         Ok(MaterialModel::Anisotropic(law_from_value(data, IDENTITY)?))
     } else {
-        // Isotropic fallback: reads youngs_modulus + poisson_ratio (unchanged
-        // from the pre-δ trampoline). `val` is already known to be
-        // Value::StructureInstance here — the `data` match above returns
-        // Err on any other variant before control reaches this arm — so
-        // extract_material's own ExpectedStructureInstance check is
-        // defensive/unreachable from this call site; it exists so the leaf
-        // is directly unit-testable on a non-StructureInstance input (see
-        // extract_material_rejects_non_structure_instance).
+        // Isotropic fallback: the ElasticMaterial decoder reads
+        // youngs_modulus + poisson_ratio off the already-destructured data
+        // (`val` is a StructureInstance here; the `data` match above returns
+        // Err on any other variant).
         //
         // Deliberately NOT routed through `law_from_value`/`from_law`:
         // this arm returns the bare `IsotropicElastic` as
         // `MaterialModel::Isotropic`, not an `AnisotropicMaterial`, so a
         // homogeneous isotropic field keeps its own compute path.
-        Ok(MaterialModel::Isotropic(extract_material(val)?))
+        Ok(MaterialModel::Isotropic(IsotropicElastic::decode_fields(data)?))
     }
 }
 
@@ -4197,7 +4356,8 @@ fn classify_material(val: &Value) -> Result<MaterialModel, FeaValueShapeError> {
 ///
 /// - `aabb_min` / `aabb_max` — `Point3<Length>` (3 Scalar<Length> SI metres)
 /// - `params`        — `[walls, top_bottom_layers, layer_height, line_width, bx, by, bz]`
-///   (all `Value::Real`; bx/by/bz are the normalised build-direction components)
+///   (layer_height / line_width are `Scalar<Length>` SI metres like the AABB
+///   corners; the rest are `Value::Real`, bx/by/bz the normalised build direction)
 /// - `cos_threshold` — `Value::Real` top/bottom-vs-side face cosine cutoff
 /// - `mat_wall`, `mat_skin`, `mat_infill` — `AnisotropicMaterial` StructureInstances
 ///
@@ -4206,43 +4366,49 @@ fn classify_material(val: &Value) -> Result<MaterialModel, FeaValueShapeError> {
 /// Mirrors the `sample_as_printed_zones` reconstruction in `reify-expr` exactly.
 ///
 /// Task D6 (compute-fea-hardening PRD): Result-ified — returns
-/// `Err(FeaValueShapeError)` instead of panicking on a malformed `Value`,
+/// `Err(InputDecodeError)` instead of panicking on a malformed `Value`,
 /// propagating each of its 6 dependency-extractor calls (`extract_point3_si`
 /// x2, `extract_zone_process_params`, `anisotropic_material_from_value` x3)
 /// via `?`. The sole call site (`classify_material`, D7) now propagates this
 /// `Result` directly via `?`; `classify_material`'s own sole production call
 /// site is the validate-all-inputs gate (D9/task 5087) in
 /// `solve_elastic_static_trampoline`.
-fn classify_material_as_printed_zones(lambda: &Value) -> Result<MaterialModel, FeaValueShapeError> {
+fn classify_material_as_printed_zones(lambda: &Value) -> Result<MaterialModel, InputDecodeError> {
     let list = match lambda {
         Value::List(v) => v,
         other => {
-            return Err(FeaValueShapeError::ExpectedList {
-                context: "classify_material_as_printed_zones (AsPrintedZones lambda)",
-                got: format!("{other:?}"),
-            })
+            return Err(InputDecodeError::wrong_shape(
+                AS_PRINTED_ZONES,
+                None,
+                "a 7-element List lambda",
+                format!("{other:?}"),
+            ))
         }
     };
     if list.len() < 7 {
-        return Err(FeaValueShapeError::ExpectedList {
-            context: "classify_material_as_printed_zones",
-            got: format!(
+        return Err(InputDecodeError::wrong_shape(
+            AS_PRINTED_ZONES,
+            None,
+            "a 7-element List lambda",
+            format!(
                 "List with wrong arity: {} elements (expected at least 7)",
                 list.len()
             ),
-        });
+        ));
     }
 
-    let aabb_min = extract_point3_si(&list[0])?;
-    let aabb_max = extract_point3_si(&list[1])?;
+    let aabb_min = extract_point3_si(&list[0], "aabb_min")?;
+    let aabb_max = extract_point3_si(&list[1], "aabb_max")?;
     let params   = extract_zone_process_params(&list[2])?;
     let cos_threshold = match &list[3] {
         Value::Real(r) => *r,
         other => {
-            return Err(FeaValueShapeError::ExpectedReal {
-                context: "classify_material_as_printed_zones cos_threshold",
-                got: format!("{other:?}"),
-            })
+            return Err(InputDecodeError::wrong_shape(
+                AS_PRINTED_ZONES,
+                Some("cos_threshold"),
+                "Real",
+                format!("{other:?}"),
+            ))
         }
     };
     let mat_wall   = anisotropic_material_from_value(&list[4])?;
@@ -4264,399 +4430,181 @@ fn classify_material_as_printed_zones(lambda: &Value) -> Result<MaterialModel, F
     Ok(MaterialModel::Heterogeneous(field))
 }
 
-/// Errors produced by the FEA `Value`-shape leaf extractors/classifiers when
-/// the input does not match the expected shape (PRD compute-fea-hardening
-/// §C3).
-///
-/// This module's extract/classify helpers were migrated (tasks D2-D9) from
-/// "panic on malformed `Value`" to `Result<_, FeaValueShapeError>`. D9 (task
-/// 5087) completed the migration: every production call site in
-/// `solve_elastic_static_trampoline` now runs through that fn's
-/// validate-all-inputs gate, which `match`es each `Result` and returns
-/// `ComputeOutcome::Failed` with a diagnostic naming the offending arg on the
-/// first `Err`, instead of panicking. The transitional `FeaShimExt::fea_shim`
-/// bridging shim (D2-D8) has been removed.
-#[allow(dead_code)] // ExpectedStructureInstance is constructed by D3/D5/D7, not D2
-#[derive(Debug, Clone, PartialEq)]
-enum FeaValueShapeError {
-    /// Expected a `Value::StructureInstance`, got something else.
-    ExpectedStructureInstance { context: &'static str, got: String },
-    /// Expected a `Value::Scalar { .. }`, got something else.
-    ExpectedScalar { context: &'static str, got: String },
-    /// Expected a `Value::Real`, got something else.
-    ExpectedReal { context: &'static str, got: String },
-    /// Expected an ordered component sequence (`Value::List`/`Point`/`Vector`),
-    /// got something else, or the wrong arity.
-    ExpectedList { context: &'static str, got: String },
-    /// A required `StructureInstance` field was absent.
-    MissingField { context: &'static str, field: &'static str },
-    /// A present, defined `Value::Scalar` whose dimension is not the one this
-    /// reader position expects (task #7019). Distinct from `ExpectedScalar`,
-    /// which fires when the value is not a `Value::Scalar` at all: this
-    /// variant is for the wrong dimension on the RIGHT shape — e.g. a
-    /// LENGTH-dimensioned Scalar at a position that expects DIMENSIONLESS,
-    /// or vice versa. `expected` names the position's `ArgSpec::type_name`.
-    WrongDimension {
-        context: &'static str,
-        expected: &'static str,
-        got: String,
-    },
-}
-
-impl std::fmt::Display for FeaValueShapeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FeaValueShapeError::ExpectedStructureInstance { context, got } => write!(
-                f,
-                "expected Value::StructureInstance for {context}, got {got}"
-            ),
-            FeaValueShapeError::ExpectedScalar { context, got } => {
-                write!(f, "expected Value::Scalar for {context}, got {got}")
-            }
-            FeaValueShapeError::ExpectedReal { context, got } => {
-                write!(f, "expected Value::Real for {context}, got {got}")
-            }
-            FeaValueShapeError::ExpectedList { context, got } => write!(
-                f,
-                "expected a list-shaped Value (List/Point/Vector) for {context}, got {got}"
-            ),
-            FeaValueShapeError::MissingField { context, field } => {
-                write!(f, "missing field {field:?} for {context}")
-            }
-            FeaValueShapeError::WrongDimension {
-                context,
-                expected,
-                got,
-            } => {
-                write!(f, "expected {expected} for {context}, got {got}")
-            }
-        }
-    }
-}
-
-/// Shared arity + per-component extraction for
-/// `extract_point3_si`/`extract_vec3_si`, once the caller has matched `val`
-/// against `Value::Point`/`Value::Vector` and obtained the ordered component
-/// slice.
-///
-/// `shape_context` labels a `< 3`-components arity error; `component_context`
-/// labels a per-component read failure, and is threaded into `component` so
-/// the reader itself owns its rejection wording instead of this caller
-/// inventing one; `noun` names the shape (`"Point"`/`"Vector"`) for the
-/// arity error's message.
-///
-/// `component` is what SPLITS the two callers (task 5848; task #7019 gives it
-/// its final shape). They differ in DIMENSION, so they differ in which
-/// `Value` spellings are legitimate: `extract_point3_si` reads a genuinely
-/// dimensioned `Point3<Length>` via [`dimensioned_component`];
-/// `extract_vec3_si` reads the dimensionless `MaterialFrame` axes via
-/// [`dimensionless_component`]. Both are thin adapters over the same
-/// [`spec_component`]/`accept_arg` rule, so this parameter carries the one
-/// axis of variability between the two positions rather than a bespoke
-/// per-caller predicate.
-///
-/// `comp` (below) is the ONE place this function's `Value::Undef` policy is
-/// expressed (task #7019 review [reviewer_comprehensive]): it maps
-/// `ComponentRead::Undefined` to `Err(ExpectedScalar)`, preserving BOTH
-/// triple extractors' pre-existing behaviour unchanged — a deliberate hold,
-/// not an oversight; see [`ComponentRead`]'s doc for why the policy is
-/// decided here rather than inside `component`, and
-/// `extract_vec3_si_treats_an_undef_component_as_a_shape_error` for the
-/// characterization lock. Follow-up #7793 is filed to decide, deliberately
-/// and with its own test coverage, whether this position should widen to
-/// quiet degradation too.
-fn extract_scalar_triple(
-    comps: &[Value],
-    shape_context: &'static str,
-    component_context: &'static str,
-    noun: &'static str,
-    component: fn(&Value, &'static str) -> ComponentRead,
-) -> Result<[f64; 3], FeaValueShapeError> {
-    if comps.len() < 3 {
-        return Err(FeaValueShapeError::ExpectedList {
-            context: shape_context,
-            got: format!("{noun} with {} components", comps.len()),
-        });
-    }
-    let comp = |v: &Value| match component(v, component_context) {
-        ComponentRead::Accepted(x) => Ok(x),
-        ComponentRead::Undefined => Err(FeaValueShapeError::ExpectedScalar {
-            context: component_context,
-            got: format!("{v:?}"),
-        }),
-        ComponentRead::Rejected(e) => Err(e),
-    };
-    Ok([comp(&comps[0])?, comp(&comps[1])?, comp(&comps[2])?])
-}
-
-/// The outcome of reading ONE component of a triple. Mirrors
-/// `reify_ir::arg_acceptance::Acceptance` 1:1, carrying this module's
-/// [`FeaValueShapeError`] in place of `ArgRejection`.
-///
-/// `Undefined` is surfaced rather than folded into `Rejected` because the
-/// right response to an unresolved value is the CALLER's to choose, not
-/// [`spec_component`]'s (task #7019 review [reviewer_comprehensive], fixing a
-/// regression where folding the two together made `read_direction_or_neg_z`
-/// hard-fail the whole solve on transient solver state instead of degrading
-/// quietly). `extract_scalar_triple`'s `comp` closure treats `Undefined` as a
-/// shape error — today's pre-existing behaviour, preserved out of this
-/// task's charter (follow-up #7793 is filed to decide, deliberately and with
-/// its own test coverage, whether to widen it) — while
-/// `read_direction_or_neg_z` degrades it quietly to `0.0`, per PRD
-/// `dimension-checked-readers.md` decision 2 ("`Undef` in => `Undef` out,
-/// quietly"). Dimension EXPECTATION (what `spec_component` classifies) and
-/// undef POLICY (what the caller decides) are orthogonal axes; this enum is
-/// what keeps a catch-all arm from fusing them back together.
-enum ComponentRead {
-    /// The value has the expected dimension; carries the SI f64.
-    Accepted(f64),
-    /// The value is `Value::Undef` — an unresolved cell, not a mistake. The
-    /// caller decides what that means at this position.
-    Undefined,
-    /// The value is defined but the wrong shape/dimension.
-    Rejected(FeaValueShapeError),
-}
-
-/// Shared spec-driven per-component classifier (task #7019): classifies `v`
-/// against `spec` via the canonical `reify_ir::arg_acceptance::accept_arg`,
-/// so [`dimensioned_component`]/[`dimensionless_component`] differ only in
-/// which `ArgSpec` they pass, not in a hand-written `match` over `Value`.
-///
-/// Returns [`ComponentRead`], not a `Result`: this function's job is to
-/// CLASSIFY `v` against `spec`, not to decide what an `Acceptance::Undefined`
-/// result means to its caller — see `ComponentRead`'s doc. The match below
-/// names all three `Acceptance` variants explicitly, with no catch-all, so a
-/// future fourth variant is a compile error here rather than a silent
-/// miscategorisation.
-///
-/// The `matches!(v, Value::Scalar { .. })` discriminator applies to the
-/// `Rejected` arms ONLY, and distinguishes two genuinely different faults: a
-/// `Value::Scalar` whose `dimension` is wrong
-/// ([`FeaValueShapeError::WrongDimension`]) vs. a value that is not a
-/// `Value::Scalar` at all (`ExpectedScalar`) — which is what keeps every
-/// non-Scalar, DEFINED value on today's exact `ExpectedScalar` path. Both
-/// arms reuse the `ArgRejection` that `accept_arg` already built (task #7019
-/// review [reviewer_comprehensive]) instead of re-deriving a second wording
-/// from `format!("{v:?}")`: `rej.got` is `value_short_label`'s rendering
-/// (e.g. `"Length Scalar"`) and `rej.expected` is `spec.type_name`, so a
-/// `WrongDimension` at a `dimensionless_spec` position reads "expected Real
-/// … got Length Scalar" instead of a raw `Value::Scalar { .. }` `Debug` dump
-/// that names the dimension but not in the same words the `expected` side
-/// uses.
-fn spec_component(
-    v: &Value,
-    spec: &crate::arg_acceptance::ArgSpec,
-    context: &'static str,
-) -> ComponentRead {
-    use crate::arg_acceptance::{Acceptance, accept_arg};
-
-    match accept_arg(v, spec) {
-        Acceptance::Accepted(x) => ComponentRead::Accepted(x),
-        Acceptance::Undefined => ComponentRead::Undefined,
-        Acceptance::Rejected(rej) if matches!(v, Value::Scalar { .. }) => {
-            ComponentRead::Rejected(FeaValueShapeError::WrongDimension {
-                context,
-                expected: rej.expected,
-                got: rej.got,
-            })
-        }
-        Acceptance::Rejected(rej) => ComponentRead::Rejected(FeaValueShapeError::ExpectedScalar {
-            context,
-            got: rej.got,
-        }),
-    }
-}
-
 /// Per-component reader for a DIMENSIONED triple — `aabb_min`/`aabb_max`'s
 /// `Point3<Length>`. A bare `Value::Real`/`Value::Int` component there is a
 /// genuinely missing dimension, so it must fail (task #5080's contract, pinned
-/// by `extract_point3_si_rejects_non_scalar_component`).
+/// by `extract_point3_si_rejects_non_scalar_component`): a bare or
+/// non-numeric component is `Rejected` at its path, not a `WrongShape`.
 ///
 /// Task #7019: a thin adapter over `reify_ir::arg_acceptance::length_spec`,
 /// the single definition of this acceptance set (`Scalar{LENGTH}` only —
-/// unlike [`dimensionless_component`]'s position, a bare `Real`/`Int` here
+/// unlike a load direction's dimensionless position, a bare `Real`/`Int` here
 /// stays rejected, per PRD `dimension-checked-readers.md` invariant I3,
 /// "strict equality"). A `Value::Scalar` carrying any dimension OTHER than
 /// LENGTH (e.g. a MASS-dimensioned corner) is now rejected too, instead of
 /// having its SI magnitude reinterpreted as metres.
 ///
-/// This reader and [`dimensionless_component`] stay distinct functions: they
-/// differ only in which `ArgSpec` they pass to [`spec_component`] — the
-/// acceptance RULE is shared, the expectation is per-position, which is the
-/// orthogonal axis of variability `extract_scalar_triple`'s `component`
-/// parameter already isolates.
-///
 /// Returns the three-way [`ComponentRead`], not a `Result`: this reader has
-/// no Undef policy of its own — its caller (`extract_scalar_triple`'s `comp`
-/// closure) does.
-fn dimensioned_component(v: &Value, context: &'static str) -> ComponentRead {
-    use crate::arg_acceptance::length_spec;
-
-    spec_component(v, &length_spec(), context)
-}
-
-/// Per-component reader for a DIMENSIONLESS triple — `MaterialFrame`'s three
-/// `Vector3<Dimensionless>` axes (task 5848). A dimensionless `.ri` literal
-/// compiles to `Value::Int`/`Value::Real` and reaches this reader verbatim, so
-/// all three numeric spellings must read; `Int` is not redundant with `Real`,
-/// since an integer `.ri` literal (e.g. `vec3(0, 1, 0)`) compiles to
-/// `Value::Int` specifically.
-///
-/// Task #7019: a thin adapter over `reify_ir::arg_acceptance::dimensionless_spec`,
-/// the canonical definition of this acceptance set (`Real | Int |
-/// Scalar{DIMENSIONLESS}`, PRD `dimension-checked-readers.md` Leg B,
-/// invariant I3) — this reader CONSUMES that spec rather than mirroring a
-/// sibling copy of it. A `Value::Scalar` carrying any OTHER dimension (e.g. a
-/// LENGTH-spelled axis) is now REJECTED instead of having its SI magnitude
-/// reinterpreted as the bare component; a genuinely non-numeric component
-/// still fails. `tensegrity_crack::crack_dimensionless_scalar` is the sibling
-/// reader at the same Leg B position, consuming the same spec.
-///
-/// Returns the three-way [`ComponentRead`], not a `Result`: this reader has
-/// no Undef policy of its own — each of its two callers
-/// (`extract_scalar_triple`'s `comp` closure for `extract_vec3_si`, and
-/// `read_direction_or_neg_z` directly) decides its own.
-fn dimensionless_component(v: &Value, context: &'static str) -> ComponentRead {
-    use crate::arg_acceptance::dimensionless_spec;
-
-    spec_component(v, &dimensionless_spec(), context)
+/// no Undef policy of its own — its caller, [`extract_point3_si`], decides it.
+fn dimensioned_component(v: &Value, input: &'static str, field: &'static str) -> ComponentRead {
+    read_component(v, input, Some(field), &length_spec())
 }
 
 /// Extract `[f64; 3]` SI values from a `Value::Point([Scalar<Length>, ...])`.
 ///
 /// Used to parse `aabb_min` and `aabb_max` from the AsPrintedZones lambda.
-/// Those corners are `Point3<Length>`: a bare `Value::Real`/`Value::Int`
-/// component is a genuinely missing dimension and is rejected (task #5080),
-/// and (task #7019) a `Value::Scalar` carrying any dimension OTHER than
-/// LENGTH is now rejected too, instead of having its SI magnitude
+/// Those corners are `Point3<Length>`: a bare `Value::Real`/`Value::Int` or
+/// non-numeric component is a genuinely missing dimension and is `Rejected`,
+/// not a `WrongShape` (task #5080), and (task #7019) a `Value::Scalar`
+/// carrying any dimension OTHER than LENGTH is now rejected too, instead of
+/// having its SI magnitude
 /// reinterpreted as metres — see [`dimensioned_component`], a thin adapter
 /// over the canonical `reify_ir::arg_acceptance::length_spec` (PRD
 /// `dimension-checked-readers.md` invariant I3, "strict equality").
-fn extract_point3_si(val: &Value) -> Result<[f64; 3], FeaValueShapeError> {
+///
+/// A `Value::Undef` component is a `WrongShape`, deliberately: unlike a
+/// load's `direction`, this position does not degrade quietly, because
+/// the lambda is a Rust-minted payload and an `Undef` in it is a producer
+/// defect (see [`ComponentRead`] for why the caller, not the component
+/// reader, decides).
+fn extract_point3_si(val: &Value, field: &'static str) -> Result<[f64; 3], InputDecodeError> {
+    const EXPECTED: &str = "Point3<Length>";
     let comps = match val {
         Value::Point(v) => v,
         other => {
-            return Err(FeaValueShapeError::ExpectedList {
-                context: "extract_point3_si (Point3<Length>)",
-                got: format!("{other:?}"),
-            })
+            return Err(InputDecodeError::wrong_shape(
+                AS_PRINTED_ZONES,
+                Some(field),
+                EXPECTED,
+                format!("{other:?}"),
+            ))
         }
     };
-    extract_scalar_triple(
-        comps,
-        "extract_point3_si",
-        "extract_point3_si component",
-        "Point",
-        dimensioned_component,
-    )
-}
-
-/// Extract `[f64; 3]` values from a `Value::Vector` of three numeric
-/// components.
-///
-/// Used to parse MaterialFrame axis vectors from the AsPrintedZones lambda.
-/// Those axes are `Vector3<Dimensionless>` (task 5848): a `Scalar{DIMENSIONLESS}`,
-/// `Real`, or `Int` component all read alike, but (task #7019) a
-/// `Value::Scalar` carrying any OTHER dimension is rejected instead of
-/// having its SI magnitude reinterpreted as the bare component — see
-/// [`dimensionless_component`], a thin adapter over the canonical
-/// `reify_ir::arg_acceptance::dimensionless_spec` (PRD
-/// `dimension-checked-readers.md` Leg B, invariant I3). Its sibling at the
-/// same Leg B position is `tensegrity_crack::crack_dimensionless_scalar`.
-fn extract_vec3_si(val: &Value) -> Result<[f64; 3], FeaValueShapeError> {
-    let comps = match val {
-        Value::Vector(v) => v,
-        other => {
-            return Err(FeaValueShapeError::ExpectedList {
-                context: "extract_vec3_si (Vector3<Dimensionless>)",
-                got: format!("{other:?}"),
-            })
-        }
+    if comps.len() < 3 {
+        return Err(InputDecodeError::wrong_shape(
+            AS_PRINTED_ZONES,
+            Some(field),
+            EXPECTED,
+            format!("Point with {} components", comps.len()),
+        ));
+    }
+    let comp = |v: &Value| match dimensioned_component(v, AS_PRINTED_ZONES, field) {
+        ComponentRead::Accepted(x) => Ok(x),
+        ComponentRead::Undefined => Err(InputDecodeError::wrong_shape(
+            AS_PRINTED_ZONES,
+            Some(field),
+            "Length",
+            format!("{v:?}"),
+        )),
+        ComponentRead::Rejected(e) => Err(e),
     };
-    extract_scalar_triple(
-        comps,
-        "extract_vec3_si",
-        "extract_vec3_si component",
-        "Vector",
-        dimensionless_component,
-    )
+    Ok([comp(&comps[0])?, comp(&comps[1])?, comp(&comps[2])?])
 }
 
 /// Extract `ZoneProcessParams` from the 7-element `params` list in the
 /// AsPrintedZones lambda:
 /// `[walls, top_bottom_layers, layer_height, line_width, bx, by, bz]`
 ///
-/// All elements are `Value::Real`.
+/// `layer_height` and `line_width` (idx 2, 3) are `Scalar<Length>` read through
+/// [`dimensioned_component`], the same rule as the `Point3<Length>` AABB
+/// corners (an `Undef` one included); the counts and the build direction are
+/// `Value::Real`. A non-finite band width or direction is refused as a
+/// `WrongShape`, so `classify_material` fails loudly instead of solving with
+/// arbitrary zones.
 ///
 /// Task D4 (compute-fea-hardening PRD): Result-ified leaf extractor — returns
-/// `Err(FeaValueShapeError)` on a malformed `Value` instead of panicking. Its
+/// `Err(InputDecodeError)` on a malformed `Value` instead of panicking. Its
 /// sole call site (`classify_material_as_printed_zones`) threads the error
 /// via `?` (task D6).
-fn extract_zone_process_params(val: &Value) -> Result<ZoneProcessParams, FeaValueShapeError> {
+fn extract_zone_process_params(val: &Value) -> Result<ZoneProcessParams, InputDecodeError> {
+    const FIELD: &str = "params";
+    const EXPECTED: &str = "a 7-element params List";
     let list = match val {
         Value::List(v) => v,
         other => {
-            return Err(FeaValueShapeError::ExpectedList {
-                context: "extract_zone_process_params (params list)",
-                got: format!("{other:?}"),
-            })
+            return Err(InputDecodeError::wrong_shape(
+                AS_PRINTED_ZONES,
+                Some(FIELD),
+                EXPECTED,
+                format!("{other:?}"),
+            ))
         }
     };
     if list.len() < 7 {
-        // Amendment (task #5082 review, suggestion 2): prefix the message
-        // with "wrong arity" so this reads distinctly from the non-List
-        // shape mismatch above when both surface through the same
-        // `ExpectedList` variant (shared taxonomy — see the variant's doc
-        // comment; not redefined here per this task's D2 reuse decision).
-        return Err(FeaValueShapeError::ExpectedList {
-            context: "extract_zone_process_params",
-            got: format!(
+        // Amendment (task #5082 review, suggestion 2): "wrong arity" reads
+        // distinctly from the non-List shape mismatch above.
+        return Err(InputDecodeError::wrong_shape(
+            AS_PRINTED_ZONES,
+            Some(FIELD),
+            EXPECTED,
+            format!(
                 "List with wrong arity: {} elements (expected at least 7)",
                 list.len()
             ),
-        });
+        ));
     }
     let real = |idx: usize| match &list[idx] {
         Value::Real(r) => Ok(*r),
         // Amendment (task #5082 review, suggestion 1): fold the failing
-        // index into `got` so the error (and the eventual validate-all-inputs
-        // gate diagnostic, D9/task 5087) still identifies which of the 7
-        // positions was malformed, matching the diagnosability of the
-        // pre-refactor panic message.
-        other => Err(FeaValueShapeError::ExpectedReal {
-            context: "extract_zone_process_params element",
-            got: format!("params[{idx}] = {other:?}"),
-        }),
+        // index into `got` so the error still identifies which of the 7
+        // positions was malformed.
+        other => Err(InputDecodeError::wrong_shape(
+            AS_PRINTED_ZONES,
+            Some(FIELD),
+            "Real",
+            format!("params[{idx}] = {other:?}"),
+        )),
     };
-    Ok(ZoneProcessParams {
+    let length = |idx: usize| match dimensioned_component(&list[idx], AS_PRINTED_ZONES, FIELD) {
+        ComponentRead::Accepted(x) => Ok(x),
+        ComponentRead::Undefined => Err(InputDecodeError::wrong_shape(
+            AS_PRINTED_ZONES,
+            Some(FIELD),
+            "Length",
+            format!("params[{idx}] = Undef"),
+        )),
+        ComponentRead::Rejected(e) => Err(e),
+    };
+    let params = ZoneProcessParams {
         walls:             real(0)? as u32,
         top_bottom_layers: real(1)? as u32,
-        layer_height:      real(2)?,
-        line_width:        real(3)?,
+        layer_height:      length(2)?,
+        line_width:        length(3)?,
         build_direction:   [real(4)?, real(5)?, real(6)?],
-    })
+    };
+    if !params.is_finite() {
+        return Err(InputDecodeError::wrong_shape(
+            AS_PRINTED_ZONES,
+            Some(FIELD),
+            "finite zone process params",
+            format!("{params:?}"),
+        ));
+    }
+    Ok(params)
 }
 
-/// Convert an `AnisotropicMaterial { law: ConstitutiveLaw, frame: MaterialFrame }`
+/// Convert an `AnisotropicMaterial { law: ConstitutiveLaw, frame: Frame }`
 /// Value to a Rust `AnisotropicMaterial`, honouring the frame's x/y/z axes as
-/// the local → global rotation (columns = local basis in global).
+/// the local → global rotation (columns = local basis in global). A `frame`
+/// that `reify_ir::frame_basis` refuses is a `DatumRefused` carrying that
+/// decoder's own error.
 ///
 /// PRD compute-fea-hardening D5: Result-ified leaf extractor. Returns
-/// `Err(FeaValueShapeError)` instead of panicking on a malformed `Value`:
+/// `Err(InputDecodeError)` instead of panicking on a malformed `Value`:
 /// `law`'s `type_name` dispatches three ways (the shared `law_from_value`) —
 /// `OrthotropicMaterial`, `TransverseIsotropicMaterial`, or (task #7210) an
 /// isotropic-structural fallback that reads `youngs_modulus`/`poisson_ratio`
-/// via `isotropic_from_data`. The prior "unsupported law type" panic (task
+/// through the `ElasticMaterial` decoder. The prior "unsupported law type" panic (task
 /// #5084) rested on the premise that the DSL only ever emits the two named
 /// laws here; that premise was false — `AnisotropicMaterial.law` is declared
 /// `ConstitutiveLaw` in `constitutive.ri`, and every isotropic preset in
 /// `materials_fea.ri` is a `DampedMaterial : ElasticMaterial + Damped`,
 /// hence a legal `law` — so the panic was live, not merely prospective. A
-/// law that fits none of the three SHAPES now surfaces
-/// `Err(FeaValueShapeError::ExpectedScalar)` naming both the unrecognised
-/// `type_name` and the underlying missing/malformed field (task #7210
-/// review round 2 — see `annotate_law_type`), still within the existing
-/// fixed C3 taxonomy. This is the ONE place this history is
+/// law that fits none of the three SHAPES now surfaces a `WrongShape` at
+/// `AnisotropicMaterial.law` naming both the unrecognised `type_name` and the
+/// underlying missing or mis-shaped field (task #7210 review round 2 — see
+/// `annotate_law_type`); a field the spec refuses stays `Rejected` at its own
+/// `ElasticMaterial.<field>` path. This is the ONE place this history is
 /// recorded — the isotropic-law tests below reference it rather than
 /// restate it.
 ///
@@ -4672,66 +4620,32 @@ fn extract_zone_process_params(val: &Value) -> Result<ZoneProcessParams, FeaValu
 ///
 /// Used by `classify_material_as_printed_zones` to parse the three zone-material
 /// Values packed in the AsPrintedZones lambda.
-fn anisotropic_material_from_value(val: &Value) -> Result<AnisotropicMaterial, FeaValueShapeError> {
+fn anisotropic_material_from_value(val: &Value) -> Result<AnisotropicMaterial, InputDecodeError> {
     let data = match val {
         Value::StructureInstance(d) => d,
-        other => {
-            return Err(FeaValueShapeError::ExpectedStructureInstance {
-                context: "anisotropic_material_from_value",
-                got: format!("{other:?}"),
-            })
-        }
+        other => return Err(InputDecodeError::not_a_structure(ANISOTROPIC_MATERIAL, None, other)),
     };
 
-    let law_val = data.fields.get("law").ok_or(FeaValueShapeError::MissingField {
-        context: "anisotropic_material_from_value",
-        field: "law",
-    })?;
-    let frame_val = data.fields.get("frame").ok_or(FeaValueShapeError::MissingField {
-        context: "anisotropic_material_from_value",
-        field: "frame",
-    })?;
+    let law_val = data
+        .fields
+        .get("law")
+        .ok_or(InputDecodeError::missing(ANISOTROPIC_MATERIAL, "law"))?;
+    let frame_val = data
+        .fields
+        .get("frame")
+        .ok_or(InputDecodeError::missing(ANISOTROPIC_MATERIAL, "frame"))?;
 
-    // Parse the MaterialFrame: extract x/y/z axes, build the local→global matrix
-    // (columns = local basis vectors in global coordinates, i.e. frame[row][col]).
-    let frame = {
-        let frame_data = match frame_val {
-            Value::StructureInstance(d) => d,
-            other => {
-                return Err(FeaValueShapeError::ExpectedStructureInstance {
-                    context: "anisotropic_material_from_value (frame)",
-                    got: format!("{other:?}"),
-                })
-            }
-        };
-        let x_axis = frame_data.fields.get("x_axis").ok_or(FeaValueShapeError::MissingField {
-            context: "anisotropic_material_from_value (frame)",
-            field: "x_axis",
-        })?;
-        let y_axis = frame_data.fields.get("y_axis").ok_or(FeaValueShapeError::MissingField {
-            context: "anisotropic_material_from_value (frame)",
-            field: "y_axis",
-        })?;
-        let z_axis = frame_data.fields.get("z_axis").ok_or(FeaValueShapeError::MissingField {
-            context: "anisotropic_material_from_value (frame)",
-            field: "z_axis",
-        })?;
-        let x = extract_vec3_si(x_axis)?;
-        let y = extract_vec3_si(y_axis)?;
-        let z = extract_vec3_si(z_axis)?;
-        // Columns = local basis vectors in global: frame[row][col] = global-row-component
-        // of local-col-axis.  rotate_voigt reads rows as direction cosines of global
-        // axes in local coords (R[i] = global-i in local), which is the TRANSPOSE of
-        // R_local_to_global.  We pass the local→global matrix (columns = local axes):
-        //   frame[0] = [x[0], y[0], z[0]]   (global-x components of local x, y, z)
-        //   frame[1] = [x[1], y[1], z[1]]   (global-y components)
-        //   frame[2] = [x[2], y[2], z[2]]   (global-z components)
-        [
-            [x[0], y[0], z[0]],
-            [x[1], y[1], z[1]],
-            [x[2], y[2], z[2]],
-        ]
-    };
+    // `frame_basis` gives rows = the frame's axes; `rotate_voigt` takes the
+    // local→global matrix whose COLUMNS are those axes, i.e. the transpose:
+    // frame[row][col] = global-row component of local-col axis.
+    let rows = reify_ir::frame_basis(frame_val).map_err(|error| {
+        InputDecodeError::new(
+            ANISOTROPIC_MATERIAL,
+            Some("frame"),
+            DecodeFailure::DatumRefused(error),
+        )
+    })?;
+    let frame: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| rows[c][r]));
 
     // Parse the law: destructure to a StructureInstance, then dispatch on
     // type_name via the shared `law_from_value` (OrthotropicMaterial,
@@ -4739,10 +4653,7 @@ fn anisotropic_material_from_value(val: &Value) -> Result<AnisotropicMaterial, F
     let law_data = match law_val {
         Value::StructureInstance(d) => d,
         other => {
-            return Err(FeaValueShapeError::ExpectedStructureInstance {
-                context: "anisotropic_material_from_value (law)",
-                got: format!("{other:?}"),
-            })
+            return Err(InputDecodeError::not_a_structure(ANISOTROPIC_MATERIAL, Some("law"), other))
         }
     };
 
@@ -4754,7 +4665,7 @@ fn anisotropic_material_from_value(val: &Value) -> Result<AnisotropicMaterial, F
 /// dispatch — `OrthotropicMaterial`, `TransverseIsotropicMaterial`, or
 /// (structural, NOT name-based) an isotropic fallback — used by both
 /// `classify_material`'s two named-law arms (`frame = IDENTITY`) and
-/// `anisotropic_material_from_value` (the parsed `MaterialFrame`).
+/// `anisotropic_material_from_value` (the parsed `frame`).
 /// `classify_material`'s own guard gates on `is_named_anisotropic_law`
 /// instead of repeating this `match`'s name list, so the two dispatches
 /// can't drift.
@@ -4765,29 +4676,33 @@ fn anisotropic_material_from_value(val: &Value) -> Result<AnisotropicMaterial, F
 fn law_from_value(
     law_data: &StructureInstanceData,
     frame: [[f64; 3]; 3],
-) -> Result<AnisotropicMaterial, FeaValueShapeError> {
+) -> Result<AnisotropicMaterial, InputDecodeError> {
     match law_data.type_name.as_str() {
-        "OrthotropicMaterial" => {
+        ORTHOTROPIC => {
+            let modulus = |key| modulus_field(law_data, ORTHOTROPIC, key);
+            let ratio = |key| ratio_field(law_data, ORTHOTROPIC, key);
             let law = OrthotropicMaterial {
-                e1:   scalar_si_field(law_data, "e1")?,
-                e2:   scalar_si_field(law_data, "e2")?,
-                e3:   scalar_si_field(law_data, "e3")?,
-                g12:  scalar_si_field(law_data, "g12")?,
-                g13:  scalar_si_field(law_data, "g13")?,
-                g23:  scalar_si_field(law_data, "g23")?,
-                nu12: real_field(law_data, "nu12")?,
-                nu13: real_field(law_data, "nu13")?,
-                nu23: real_field(law_data, "nu23")?,
+                e1:   modulus("e1")?,
+                e2:   modulus("e2")?,
+                e3:   modulus("e3")?,
+                g12:  modulus("g12")?,
+                g13:  modulus("g13")?,
+                g23:  modulus("g23")?,
+                nu12: ratio("nu12")?,
+                nu13: ratio("nu13")?,
+                nu23: ratio("nu23")?,
             };
             Ok(AnisotropicMaterial::from_law(&law, frame))
         }
-        "TransverseIsotropicMaterial" => {
+        TRANSVERSE_ISOTROPIC => {
+            let modulus = |key| modulus_field(law_data, TRANSVERSE_ISOTROPIC, key);
+            let ratio = |key| ratio_field(law_data, TRANSVERSE_ISOTROPIC, key);
             let law = TransverseIsotropicMaterial {
-                e_in_plane:  scalar_si_field(law_data, "e_in_plane")?,
-                e_axial:     scalar_si_field(law_data, "e_axial")?,
-                nu_in_plane: real_field(law_data, "nu_in_plane")?,
-                nu_axial:    real_field(law_data, "nu_axial")?,
-                g_axial:     scalar_si_field(law_data, "g_axial")?,
+                e_in_plane:  modulus("e_in_plane")?,
+                e_axial:     modulus("e_axial")?,
+                nu_in_plane: ratio("nu_in_plane")?,
+                nu_axial:    ratio("nu_axial")?,
+                g_axial:     modulus("g_axial")?,
             };
             Ok(AnisotropicMaterial::from_law(&law, frame))
         }
@@ -4797,14 +4712,14 @@ fn law_from_value(
         // MySteel : DampedMaterial`, so presence of the
         // youngs_modulus/poisson_ratio pair — not a name list — is the only
         // sound discriminator (mirrors `classify_material`'s own isotropic
-        // `_` arm, which calls `extract_material` directly rather than
-        // through this function — see its comment for why). Reads straight
-        // off `law_data` via `isotropic_from_data`, so there is no second
-        // `&Value` that could describe a different StructureInstance.
+        // `_` arm, which calls the decoder directly rather than through this
+        // function — see its comment for why). Reads straight off `law_data`
+        // via `decode_fields`, so there is no second `&Value` that could
+        // describe a different StructureInstance.
         //
-        // A failure here means `type_name` matched neither named arm above
-        // NOR the isotropic shape, so `annotate_law_type` folds the
-        // `type_name` into the diagnostic — otherwise the error would name
+        // A missing or mis-shaped field here means `type_name` matched
+        // neither named arm above NOR the isotropic shape, so
+        // `annotate_law_type` folds the `type_name` into the diagnostic — otherwise the error would name
         // only a missing/malformed field (e.g. "youngs_modulus") with no
         // hint that the real defect is an unrecognised law type.
         //
@@ -4813,7 +4728,7 @@ fn law_from_value(
         // an isotropic DampedMaterial preset is exactly where a non-zero eta
         // matters for #6883 (eta, MSE).
         _ => {
-            let law = isotropic_from_data(law_data)
+            let law = IsotropicElastic::decode_fields(law_data)
                 .map_err(|e| annotate_law_type(e, &law_data.type_name))?;
             Ok(AnisotropicMaterial::from_law(&law, frame))
         }
@@ -4827,7 +4742,34 @@ fn law_from_value(
 /// round 2 suggestion 2) — adding a third named law only touches that
 /// `match` and this predicate, side by side.
 fn is_named_anisotropic_law(type_name: &str) -> bool {
-    matches!(type_name, "OrthotropicMaterial" | "TransverseIsotropicMaterial")
+    matches!(type_name, ORTHOTROPIC | TRANSVERSE_ISOTROPIC)
+}
+
+const ORTHOTROPIC: &str = "OrthotropicMaterial";
+const TRANSVERSE_ISOTROPIC: &str = "TransverseIsotropicMaterial";
+/// The Rust-minted `AnisotropicMaterial` payload of an `AsPrintedZones` lambda.
+const ANISOTROPIC_MATERIAL: &str = "AnisotropicMaterial";
+/// The `AsPrintedZones` field lambda, a Rust-minted payload.
+const AS_PRINTED_ZONES: &str = "AsPrintedZones";
+
+/// A law's required modulus field `key` (`e1`, `g_axial`, ...), in pascals:
+/// a Pressure `Scalar` only.
+fn modulus_field(
+    data: &StructureInstanceData,
+    law: &'static str,
+    key: &'static str,
+) -> Result<f64, InputDecodeError> {
+    required_field(data, law, key, &pressure_spec())
+}
+
+/// A law's required Poisson ratio field `key` (`nu12`, ...): a bare
+/// `Real`/`Int` or a dimensionless `Scalar`.
+fn ratio_field(
+    data: &StructureInstanceData,
+    law: &'static str,
+    key: &'static str,
+) -> Result<f64, InputDecodeError> {
+    required_field(data, law, key, &dimensionless_spec())
 }
 
 /// Fold a law's `type_name` into an isotropic-field-read failure from
@@ -4835,439 +4777,140 @@ fn is_named_anisotropic_law(type_name: &str) -> bool {
 /// defect — a `type_name` that matched neither named anisotropic law nor
 /// the isotropic shape — instead of just the field that happened to be
 /// missing or malformed, which alone gives no hint the `type_name` went
-/// unrecognised at all (task #7210 review round 2 suggestion 3). Stays
-/// inside the (six-variant as of task #7019) `FeaValueShapeError` taxonomy:
-/// `MissingField` and `WrongDimension` each get their own `reason` arm below
-/// (`WrongDimension`'s folds in `expected` alongside `got`, since it has no
-/// `field` to report); the rest have no `got: String` distinct enough to
-/// need one and re-emit as `ExpectedScalar`, whose `got` is already a
-/// free-form diagnostic string elsewhere in this module (see
-/// `scalar_si_field`'s comment).
-fn annotate_law_type(err: FeaValueShapeError, type_name: &str) -> FeaValueShapeError {
-    let reason = match err {
-        FeaValueShapeError::MissingField { field, .. } => format!("missing field {field:?}"),
-        FeaValueShapeError::WrongDimension { expected, got, .. } => {
-            format!("expected {expected}, got {got}")
-        }
-        FeaValueShapeError::ExpectedScalar { got, .. }
-        | FeaValueShapeError::ExpectedReal { got, .. }
-        | FeaValueShapeError::ExpectedStructureInstance { got, .. }
-        | FeaValueShapeError::ExpectedList { got, .. } => got,
-    };
-    FeaValueShapeError::ExpectedScalar {
-        context: "law_from_value (isotropic fallback)",
-        got: format!(
+/// unrecognised at all (task #7210 review round 2 suggestion 3). The fault
+/// becomes a `WrongShape` at `AnisotropicMaterial.law` whose reason is the
+/// inner error's own rendering. An unresolved field is not a fault, and a
+/// refused field already names its path under the one refusal rule, so both
+/// pass through unchanged.
+fn annotate_law_type(err: InputDecodeError, type_name: &str) -> InputDecodeError {
+    if err.is_unresolved() || matches!(err.failure, DecodeFailure::Rejected(_)) {
+        return err;
+    }
+    InputDecodeError::wrong_shape(
+        ANISOTROPIC_MATERIAL,
+        Some("law"),
+        "a ConstitutiveLaw",
+        format!(
             "law type_name {type_name:?} is neither OrthotropicMaterial nor \
-             TransverseIsotropicMaterial, and is not isotropic-shaped ({reason})"
+             TransverseIsotropicMaterial, and is not isotropic-shaped ({err})"
         ),
-    }
+    )
 }
 
-/// Read a `Value::Scalar { si_value, .. }` field from a StructureInstance.
-fn scalar_si_field(
-    data: &StructureInstanceData,
-    key: &'static str,
-) -> Result<f64, FeaValueShapeError> {
-    match data.fields.get(key) {
-        Some(Value::Scalar { si_value, .. }) => Ok(*si_value),
-        // `context` stays the fixed function-name label per the PRD §C3
-        // contract (`ExpectedScalar { context: &'static str, got: String }`,
-        // shared with D3/D5/D7/D8/D9); `got`'s wording is unpinned (open
-        // question 2), so the offending field key rides along in `got`
-        // instead so a `panic!("{e}")`/eventual D9 diagnostic can name it.
-        Some(other) => Err(FeaValueShapeError::ExpectedScalar {
-            context: "scalar_si_field",
-            got: format!("{other:?} (field {key:?})"),
-        }),
-        None => Err(FeaValueShapeError::MissingField {
-            context: "scalar_si_field",
-            field: key,
-        }),
-    }
+/// What the synthetic-box solve applies from the decoded loads.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractedLoads {
+    /// `Σ force · direction` over the point loads (N), spread over the tip
+    /// face.
+    pub(crate) tip_force: [f64; 3],
+    /// One per pressure load on a box face.
+    pub(crate) pressures: Vec<PressureSpec>,
+    /// `Σ ρ · magnitude · direction` over the gravity loads (N·m⁻³), `ρ` the
+    /// material density.
+    pub(crate) body_force: [f64; 3],
+    /// One `FeaPressureFaceUnresolved` Warning per pressure load whose face
+    /// the box does not have.
+    pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
-/// Read a `Value::Real` field from a StructureInstance.
-fn real_field(
-    data: &StructureInstanceData,
-    key: &'static str,
-) -> Result<f64, FeaValueShapeError> {
-    match data.fields.get(key) {
-        Some(Value::Real(r)) => Ok(*r),
-        // See `scalar_si_field`'s comment above: `context` stays the fixed
-        // function-name label; the field key rides in `got` instead so it
-        // isn't lost for the eventual D9 diagnostic.
-        Some(other) => Err(FeaValueShapeError::ExpectedReal {
-            context: "real_field",
-            got: format!("{other:?} (field {key:?})"),
-        }),
-        None => Err(FeaValueShapeError::MissingField {
-            context: "real_field",
-            field: key,
-        }),
-    }
-}
-
-/// Read `youngs_modulus`/`poisson_ratio` off an already-destructured
-/// `StructureInstanceData` into `IsotropicElastic`. The data-taking core
-/// behind `extract_material` (below), and behind `law_from_value`'s
-/// isotropic fallback arm, which already holds the law's destructured
-/// `&StructureInstanceData` and calls straight in here — taking a second,
-/// independently-matched `&Value` there instead (as the pre-amendment
-/// `extract_material(law_val)` call did) would let a future caller pass a
-/// `law_data`/`val` pair describing two DIFFERENT `StructureInstance`s with
-/// no error, silently reading the wrong one's fields (task #7210 review
-/// round 2 suggestion 1).
-///
-/// Note (task #5081 review round 3, suggestion 2): `scalar_si_field` accepts
-/// any `Value::Scalar` for `youngs_modulus` regardless of its `dimension`
-/// (e.g. a length or dimensionless scalar would be silently accepted as a
-/// pressure). This is pre-existing behavior, not a D3 regression — dimension
-/// checking is deferred to a later D-step, if/when the `FeaValueShapeError`
-/// taxonomy grows a variant for it.
-fn isotropic_from_data(
-    data: &StructureInstanceData,
-) -> Result<IsotropicElastic, FeaValueShapeError> {
-    let youngs_modulus = scalar_si_field(data, "youngs_modulus")?;
-    let poisson_ratio = real_field(data, "poisson_ratio")?;
-    Ok(IsotropicElastic {
-        youngs_modulus,
-        poisson_ratio,
-    })
-}
-
-/// Extract `IsotropicElastic` from a `Value::StructureInstance` carrying
-/// `youngs_modulus: Scalar<Pressure>` and `poisson_ratio: Real`. Thin
-/// `&Value`-destructuring wrapper around `isotropic_from_data`.
-///
-/// PRD compute-fea-hardening D3: Result-ified leaf extractor. Returns
-/// `Err(FeaValueShapeError)` instead of panicking on a malformed `Value`;
-/// the sole call site (`classify_material`'s isotropic fallback, D7) now
-/// propagates this `Result` directly via `?`; `classify_material`'s own sole
-/// production call site is the validate-all-inputs gate (D9/task 5087) in
-/// `solve_elastic_static_trampoline`.
-fn extract_material(val: &Value) -> Result<IsotropicElastic, FeaValueShapeError> {
-    let data = match val {
-        Value::StructureInstance(d) => d,
-        other => {
-            return Err(FeaValueShapeError::ExpectedStructureInstance {
-                context: "extract_material",
-                got: format!("{other:?}"),
-            })
-        }
+/// Collect `loads` into what the synthetic-box solve applies, in one pass.
+fn collect_loads(loads: &[LoadSpec], density: f64) -> ExtractedLoads {
+    let mut extracted = ExtractedLoads {
+        tip_force: [0.0; 3],
+        pressures: Vec::new(),
+        body_force: [0.0; 3],
+        diagnostics: Vec::new(),
     };
-    isotropic_from_data(data)
-}
-
-/// Extract SI scalar value from `Value::Scalar { si_value, .. }`.
-fn extract_scalar_si(val: &Value) -> Result<f64, FeaValueShapeError> {
-    match val {
-        Value::Scalar { si_value, .. } => Ok(*si_value),
-        other => Err(FeaValueShapeError::ExpectedScalar {
-            context: "extract_scalar_si",
-            got: format!("{other:?}"),
-        }),
-    }
-}
-
-/// Extract the `density` SI value (kg·m⁻³) from a material `Value::StructureInstance`.
-///
-/// Returns `0.0` when the material value is not a `StructureInstance`, or when
-/// the `density` field is absent or not a `Value::Scalar`.  This is intentionally
-/// non-panicking — every `ElasticMaterial` conformer declares `density`, so any
-/// missing/malformed density is a defensive fallback (matching `extract_loads`'
-/// silent-skip convention for unrecognised load items).
-fn extract_density(val: &Value) -> f64 {
-    let data = match val {
-        Value::StructureInstance(d) => d,
-        _ => return 0.0,
-    };
-    match data.fields.get("density") {
-        Some(Value::Scalar { si_value, .. }) => *si_value,
-        _ => 0.0,
-    }
-}
-
-/// Read a load's `direction` field into `[f64; 3]`, falling back to `[0, 0, -1]`
-/// (−Z) when the field is absent or mis-shaped.
-///
-/// Shared by the `PointLoad` and `Gravity` arms of [`extract_loads`], whose
-/// `direction` params are both declared `Vector3<Dimensionless>` in
-/// `fea_multi_case.ri` (task 5905, under trajectory.ri's direction-field rule).
-///
-/// **Both** `Value::Vector` and `Value::List` are accepted, deliberately —
-/// mirroring `modal_ops::read_vec3`, the landed analogue serving the modal
-/// `Vector3<Dimensionless>` direction fields:
-///
-/// - `Value::Vector` is what a `.ri` `vec3(...)` materialises as, i.e. every
-///   call site once the param is declared `Vector3<Dimensionless>`.
-/// - `Value::List` is retained because compile-time conformance only guards
-///   `.ri` call sites. Rust-constructed `StructureInstance` fixtures bypass it
-///   entirely and legitimately build a `Value::List` direction; a Vector-only
-///   reader would send every one of those silently down the −Z fallback, which
-///   is the exact silent-corruption failure this reader exists to close.
-///
-/// Per-component reads delegate to [`dimensionless_component`], so a component
-/// spelled `Value::Scalar{DIMENSIONLESS}`, `Value::Real` or `Value::Int` all
-/// read alike. Task #7019 (PRD `dimension-checked-readers.md` invariant I2 —
-/// no coercion for a *present* value): a DEFINED, genuinely non-numeric OR
-/// wrong-dimension component now returns `Err` instead of silently
-/// contributing `0.0` — for a direction like `[0, 1, 0]`, coercing an
-/// unreadable middle component to `0.0` would silently delete the load's
-/// entire direction, which is strictly worse than the unit-strip it replaces.
-///
-/// This reader draws THREE failure classes, each with its own outcome: an
-/// absent or mis-SHAPED `direction` (not 3 elements, not a Vector/List at
-/// all) keeps the `_ => [0.0, 0.0, -1.0]` fallback below — a separate,
-/// intentional forward-compatibility contract pinned by
-/// `extract_loads_malformed_direction_defaults_to_neg_z` (decision 3,
-/// "Absent != wrong"); a PRESENT, DEFINED component that fails to read is
-/// the `Err` above (invariant I2); a PRESENT but `Value::Undef` component —
-/// a THIRD class, distinct from both — degrades quietly to `0.0`
-/// per-component instead (decision 2). See [`ComponentRead`]'s doc for why
-/// that Undef policy belongs to this reader rather than to
-/// `dimensionless_component`/`spec_component`.
-fn read_direction_or_neg_z(direction: Option<&Value>) -> Result<[f64; 3], FeaValueShapeError> {
-    match direction {
-        Some(Value::Vector(elems) | Value::List(elems)) if elems.len() == 3 => {
-            let mut d = [0.0f64; 3];
-            for (slot, component) in d.iter_mut().zip(elems.iter()) {
-                *slot =
-                    match dimensionless_component(component, "read_direction_or_neg_z component") {
-                        ComponentRead::Accepted(x) => x,
-                        ComponentRead::Undefined => 0.0,
-                        ComponentRead::Rejected(err) => return Err(err),
-                    };
-            }
-            Ok(d)
-        }
-        _ => Ok([0.0, 0.0, -1.0]),
-    }
-}
-
-/// `(tip_force, pressures, body_force)` — see [`extract_loads`].
-type ExtractedLoads = ([f64; 3], Vec<PressureSpec>, [f64; 3]);
-
-/// Extract all load contributions from a `Value::List` of load `StructureInstance`s
-/// in a **single pass**, returning `(tip_force, pressures, body_force)`.
-///
-/// - `tip_force` — per-axis `[f64; 3]` sum of `force * direction` over all
-///   `PointLoad` items.  Direction magnitude is significant: supplying a
-///   non-unit direction (e.g. `[0, 0, -2]`) silently scales the applied force
-///   by `|direction|`; callers are expected to pass unit vectors.  A missing
-///   or malformed `direction` defaults to `[0.0, 0.0, -1.0]` (-Z).
-///   Passed as-is to `solve_cantilever_fea`.
-/// - `pressures` — one `PressureSpec` per `PressureLoad` item; items of any
-///   other type (e.g. `FixedSupport`) are silently skipped.
-/// - `body_force` — per-axis `[f64; 3]` accumulated gravity body-force vector
-///   `Σ ρ·magnitude·direction` (N·m⁻³) over all `Gravity` items, where `ρ`
-///   is the material density passed as `density`.  The caller obtains `density`
-///   from `extract_density(&value_inputs[0])`.
-///
-/// Returns `Err(FeaValueShapeError::ExpectedList)` if `val` is not a
-/// `Value::List`.
-/// A scene may mix `PointLoad`, `PressureLoad`, and `Gravity`; all accumulate
-/// into their respective targets in a single pass.
-fn extract_loads(val: &Value, density: f64) -> Result<ExtractedLoads, FeaValueShapeError> {
-    let items = match val {
-        Value::List(v) => v,
-        other => {
-            return Err(FeaValueShapeError::ExpectedList {
-                context: "extract_loads",
-                got: format!("{other:?}"),
-            });
-        }
-    };
-    let mut tip_force_vec = [0.0f64; 3];
-    let mut pressures = Vec::new();
-    let mut body_force = [0.0f64; 3];
-    for item in items {
-        if let Value::StructureInstance(data) = item {
-            if data.type_name == "PointLoad" {
-                if let Some(Value::Real(f)) = data.fields.get("force") {
-                    let dir = read_direction_or_neg_z(data.fields.get("direction"))?;
-                    for axis in 0..3 {
-                        tip_force_vec[axis] += f * dir[axis];
-                    }
-                }
-            } else if data.type_name == "PressureLoad" {
-                if let Some(spec) = parse_pressure_spec(data) {
-                    pressures.push(spec);
-                }
-            } else if data.type_name == "Gravity" {
-                // body_force_axis = ρ · magnitude · direction[axis]  (N·m⁻³)
-                let magnitude = match data.fields.get("magnitude") {
-                    Some(Value::Real(m)) => *m,
-                    Some(Value::Scalar { si_value, .. }) => *si_value,
-                    _ => continue,
-                };
-                let dir = read_direction_or_neg_z(data.fields.get("direction"))?;
-                for axis in 0..3 {
-                    body_force[axis] += density * magnitude * dir[axis];
-                }
-            }
+    for load in loads {
+        match load {
+            LoadSpec::Point(PointLoadSpec {
+                force, direction, ..
+            }) => add_along(&mut extracted.tip_force, *force, direction),
+            LoadSpec::Pressure(pressure) => match box_face_pressure(pressure) {
+                Ok(Some(spec)) => extracted.pressures.push(spec),
+                Ok(None) => {}
+                Err(warning) => extracted.diagnostics.push(warning),
+            },
+            LoadSpec::Gravity(GravitySpec {
+                magnitude,
+                direction,
+            }) => add_along(&mut extracted.body_force, density * magnitude, direction),
         }
     }
-    Ok((tip_force_vec, pressures, body_force))
+    extracted
 }
 
-/// A single pressure load parsed from a `PressureLoad` StructureInstance.
-///
-/// Fields mirror `PressureLoad` in `solver_elastic.ri`:
-/// - `magnitude` — surface pressure magnitude in Pa (SI)
-/// - `face`      — face identifier: "x_min", "x_max", "y_min", "y_max", "z_min", "z_max"
-/// - `direction` — "normal" (only supported value in v0.4)
+/// `sum += scale · direction`, per axis.
+fn add_along(sum: &mut [f64; 3], scale: f64, direction: &reify_ir::UnitVec3) {
+    for (total, component) in sum.iter_mut().zip(direction.components()) {
+        *total += scale * component;
+    }
+}
+
+/// The solver-facing spec of `pressure`: `None` for a face-less pressure,
+/// which applies nothing by design, and the coded Warning for a face the
+/// synthetic box does not have (a selector no kernel-less read can name, a
+/// resolved handle list, or a `Named` leaf outside [`BOX_FACES`]).
+fn box_face_pressure(pressure: &PressureLoadSpec) -> Result<Option<PressureSpec>, Diagnostic> {
+    match &pressure.face {
+        None => Ok(None),
+        Some(Target::Named(face)) if is_box_face(face) => Ok(Some(PressureSpec {
+            magnitude: pressure.magnitude,
+            face: face.clone(),
+            direction: pressure.direction,
+        })),
+        Some(target) => Err(Diagnostic::warning(format!(
+            "PressureLoad.face {target} is not one of the synthetic box's faces ({}); \
+             the pressure load is not applied",
+            BOX_FACES.map(|(name, ..)| name).join(", "),
+        ))
+        .with_code(DiagnosticCode::FeaPressureFaceUnresolved)),
+    }
+}
+
+/// A pressure load on one of the synthetic box's faces.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PressureSpec {
+    /// Surface pressure, Pa.
     pub(crate) magnitude: f64,
+    /// One of the [`BOX_FACES`] names.
     pub(crate) face: String,
-    pub(crate) direction: String,
+    pub(crate) direction: PressureDirection,
 }
 
-/// Read a `PressureLoad.face` field into its face-name string, accepting every
-/// runtime shape the field can take across the String→typed-Selector migration
-/// (task 4370):
-///
-/// - `Value::String(s)` — the pre-migration literal form. Kept for transition
-///   safety so any un-migrated call site (and the `solver_elastic.ri` fixtures)
-///   keeps working.
-/// - `Value::Selector(sv)` — the migrated typed form, e.g. a `face(b, "x_max")`
-///   named-leaf selector. Walks `sv.node` to a `Leaf` and returns its
-///   `LeafQuery::Named(name)`. Non-`Named` leaf queries (predicate/extremal) and
-///   composed nodes (Union/Intersect/Difference) carry no single face name and
-///   yield `None` — the box-face pressure path (`box_face_plane`) supports only
-///   the six named faces.
-/// - `Value::Option(Some(inner))` — the `Option[FaceSelector]` field wrapper;
-///   recurse into the payload. `Value::Option(None)` (the `= none` default)
-///   yields `None`.
-///
-/// Returns `None` for every other shape, signalling the caller to skip the load.
-fn extract_pressure_face_name(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Selector(sv) => match &sv.node {
-            reify_ir::value::SelectorNode::Leaf {
-                query: reify_ir::value::LeafQuery::Named(name),
-                ..
-            } => Some(name.clone()),
-            _ => None,
-        },
-        Value::Option(Some(inner)) => extract_pressure_face_name(inner),
-        _ => None,
-    }
+/// The synthetic box's six named faces, `(name, axis, at_max, inward_normal)`,
+/// for coordinates running `[0, length] × [0, width] × [0, height]`. The
+/// names mirror the `modal_ops.rs` x_min/x_max/… convention.
+const BOX_FACES: [(&str, usize, bool, [f64; 3]); 6] = [
+    ("x_min", 0, false, [1.0, 0.0, 0.0]),
+    ("x_max", 0, true, [-1.0, 0.0, 0.0]),
+    ("y_min", 1, false, [0.0, 1.0, 0.0]),
+    ("y_max", 1, true, [0.0, -1.0, 0.0]),
+    ("z_min", 2, false, [0.0, 0.0, 1.0]),
+    ("z_max", 2, true, [0.0, 0.0, -1.0]),
+];
+
+fn is_box_face(face: &str) -> bool {
+    BOX_FACES.iter().any(|(name, ..)| *name == face)
 }
 
-/// Parse a single `PressureLoad` `StructureInstance` into a [`PressureSpec`], or
-/// `None` when the load should be skipped.
-///
-/// Factored out of the production [`extract_loads`] pass and the test-only
-/// [`extract_pressure_loads`] so the two extractors share one copy of the
-/// per-field (magnitude/face/direction) shape logic and cannot drift.
-///
-/// Returns `None` (skips the load) when:
-/// - `magnitude` is absent or is neither `Value::Real` nor `Value::Scalar`;
-/// - `face` is absent, or is the `= none` default (`Value::Option(None)`): a
-///   `PressureLoad` with no face applies no traction, and this is skipped
-///   *quietly* — it is the field's post-migration default, not an error;
-/// - `face` carries a value that [`extract_pressure_face_name`] cannot map to one
-///   of the six named box faces — a non-`Named` selector leaf (e.g. `faces(b)`)
-///   or a composed Union/Intersect/Difference. Because the field is now typed
-///   `Option<FaceSelector>` a user can readily write such a selector, so rather
-///   than dropping the load silently a `tracing::warn!` is emitted naming the
-///   offending shape.
-///
-/// `direction` defaults to `"normal"` when absent or non-`String` (the only
-/// supported value in v1).
-fn parse_pressure_spec(data: &StructureInstanceData) -> Option<PressureSpec> {
-    let magnitude = match data.fields.get("magnitude") {
-        Some(Value::Real(m)) => *m,
-        Some(Value::Scalar { si_value, .. }) => *si_value,
-        _ => return None,
-    };
-    let face = match data.fields.get("face") {
-        Some(face_val) => match extract_pressure_face_name(face_val) {
-            Some(name) => name,
-            None => {
-                // The `= none` default materialises as `Value::Option(None)` and
-                // means "no face specified" → skip quietly. Any *other*
-                // unresolvable shape is a face the author did specify but which
-                // `box_face_plane` cannot map to a named box face → surface it
-                // instead of dropping traction with no trace.
-                if !matches!(face_val, Value::Option(None)) {
-                    tracing::warn!(
-                        magnitude,
-                        face = ?face_val,
-                        "PressureLoad.face does not resolve to one of the six named \
-                         box faces (x_min/x_max/y_min/y_max/z_min/z_max); dropping \
-                         this pressure load",
-                    );
-                }
-                return None;
-            }
-        },
-        None => return None,
-    };
-    let direction = match data.fields.get("direction") {
-        Some(Value::String(s)) => s.clone(),
-        _ => "normal".to_string(),
-    };
-    Some(PressureSpec {
-        magnitude,
-        face,
-        direction,
-    })
-}
-
-/// Extract all `PressureLoad` StructureInstances from a `Value::List`.
-///
-/// Items that are not `PressureLoad` (e.g. `PointLoad`, `FixedSupport`) are
-/// silently skipped — the caller is responsible for handling them separately.
-///
-/// Returns an empty Vec if the list contains no `PressureLoad` items.
-///
-/// Production code uses the combined [`extract_loads`] (single pass over both
-/// `PointLoad` and `PressureLoad`).  This function is kept for targeted unit
-/// testing of the pressure-extraction path in isolation.
-#[cfg(test)]
-pub(crate) fn extract_pressure_loads(val: &Value) -> Vec<PressureSpec> {
-    let items = match val {
-        Value::List(v) => v,
-        _ => return vec![],
-    };
-    let mut result = Vec::new();
-    for item in items.iter() {
-        if let Value::StructureInstance(data) = item
-            && data.type_name == "PressureLoad"
-            && let Some(spec) = parse_pressure_spec(data)
-        {
-            result.push(spec);
-        }
-    }
-    result
-}
-
-/// Map a face-name string to `(axis, at_max, extent, inward_normal)`.
-///
-/// Coordinates are assumed to run `[0, length] × [0, width] × [0, height]`.
-/// The inward normal is the negative of the outward surface normal (pressure
-/// pushes inward).  Supported names mirror the `modal_ops.rs` x_min/x_max/…
-/// convention (eps=1e-9 plane predicate).  Any unrecognized or empty face name
-/// returns `None` (silent no-op in v1 — validation is owned by task 4092).
+/// Map one of the [`BOX_FACES`] names to `(axis, at_max, extent,
+/// inward_normal)`: `extent` is the plane's coordinate on `axis`, and the
+/// inward normal is the negative of the outward surface normal (pressure
+/// pushes inward). `None` for any other name.
 fn box_face_plane(
     face: &str,
     length: f64,
     width: f64,
     height: f64,
 ) -> Option<(usize, bool, f64, [f64; 3])> {
-    // (axis, at_max, extent, inward_normal)
-    match face {
-        "x_min" => Some((0, false, 0.0, [1.0, 0.0, 0.0])),
-        "x_max" => Some((0, true, length, [-1.0, 0.0, 0.0])),
-        "y_min" => Some((1, false, 0.0, [0.0, 1.0, 0.0])),
-        "y_max" => Some((1, true, width, [0.0, -1.0, 0.0])),
-        "z_min" => Some((2, false, 0.0, [0.0, 0.0, 1.0])),
-        "z_max" => Some((2, true, height, [0.0, 0.0, -1.0])),
-        _ => None,
-    }
+    let &(_, axis, at_max, inward_normal) = BOX_FACES.iter().find(|(name, ..)| *name == face)?;
+    let extent = if at_max {
+        [length, width, height][axis]
+    } else {
+        0.0
+    };
+    Some((axis, at_max, extent, inward_normal))
 }
 
 /// Collect boundary face triangles from a tetrahedral mesh on a given plane.
@@ -5278,10 +4921,10 @@ fn box_face_plane(
 /// - `extent` — physical coordinate of the plane.
 /// - `eps`    — point-on-plane tolerance (1e-9 recommended).
 ///
-/// For each tet's 4 triangular faces, a face is included if all 3 of its nodes
-/// satisfy the plane predicate (`coord[axis] >= extent - eps` for at_max,
-/// `coord[axis] <= eps` for lower).  A boundary face belongs to exactly one tet
-/// so there is no double-counting.
+/// Returns the free (boundary) tet faces whose 3 nodes all satisfy the plane
+/// predicate (`coord[axis] >= extent - eps` for at_max, `coord[axis] <= eps`
+/// for lower), via `free_faces_within`, so a face shared by two tets is never
+/// included.
 fn collect_box_face_triangles(
     coords: &[[f64; 3]],
     tets: &[[usize; 4]],
@@ -5290,9 +4933,6 @@ fn collect_box_face_triangles(
     extent: f64,
     eps: f64,
 ) -> Vec<[usize; 3]> {
-    // Four triangular faces of a tet [a, b, c, d]:
-    const FACE_IDX: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
-
     // NOTE: `eps` is an **absolute** tolerance. For the current fixtures
     // (SI-metre beams, node spacing >> 1e-9 m) this is safe. If sub-millimetre
     // or sub-micron FEA geometries are ever supported, consider scaling eps
@@ -5306,31 +4946,20 @@ fn collect_box_face_triangles(
             coord <= eps
         }
     };
-
-    let mut result = Vec::new();
-    for tet in tets {
-        for fi in &FACE_IDX {
-            let n0 = tet[fi[0]];
-            let n1 = tet[fi[1]];
-            let n2 = tet[fi[2]];
-            if on_plane(n0) && on_plane(n1) && on_plane(n2) {
-                result.push([n0, n1, n2]);
-            }
-        }
-    }
-    result
+    free_faces_within(tets, on_plane)
 }
 
 /// Apply face-pressure tractions from `pressures` into the global force vector `f`.
 ///
 /// For each `PressureSpec`:
-/// 1. Resolve the face name via `box_face_plane` (unrecognized face → skip).
+/// 1. Resolve the face name via `box_face_plane`.
 /// 2. Collect boundary triangles on that plane via `collect_box_face_triangles`.
 /// 3. For each triangle, call `apply_traction_load(f, FaceOrder::P1Tri, …)`.
 ///
-/// The traction vector is `magnitude · inward_normal`.  Only `"normal"` direction
-/// is supported in v1; other direction strings are treated as `"normal"`.
-/// Accumulates additively into `f` — composable with the existing tip point loads.
+/// The traction vector is `magnitude` along the spec's [`PressureDirection`]
+/// (`Normal`: the face's inward normal; `Fixed { dir }`: `dir` in global
+/// coordinates). Accumulates additively into `f` —
+/// composable with the tip load.
 ///
 /// **Performance note:** the full tet mesh is scanned once per `PressureSpec`
 /// (O(|pressures| × n_tets)).  For the current fixtures (≤ 2 specs, small meshes)
@@ -5350,13 +4979,13 @@ fn assemble_box_face_pressures(
         let Some((axis, at_max, extent, inward_normal)) =
             box_face_plane(&spec.face, length, width, height)
         else {
-            continue; // unrecognized/empty face → silent no-op
+            continue;
         };
-        let traction = [
-            spec.magnitude * inward_normal[0],
-            spec.magnitude * inward_normal[1],
-            spec.magnitude * inward_normal[2],
-        ];
+        let traction_direction = match spec.direction {
+            PressureDirection::Normal => inward_normal,
+            PressureDirection::Fixed { dir } => dir.components(),
+        };
+        let traction = traction_direction.map(|component| spec.magnitude * component);
         let tris = collect_box_face_triangles(coords, tets, axis, at_max, extent, 1e-9);
         for tri in &tris {
             let tri_phys = [coords[tri[0]], coords[tri[1]], coords[tri[2]]];
@@ -5396,162 +5025,34 @@ fn assemble_body_force(
     }
 }
 
-/// Extract `(ShellForce, shell_threshold)` from the `ElasticOptions`
-/// `Value::StructureInstance` at `value_inputs[6]` for shell-route classification
-/// (task 3594/δ).
-///
-/// - `shell_force` is a `Value::Enum { type_name: "ShellForce", variant }`
-///   (`Off` / `Auto` / `On`); any unknown variant is treated as `Auto`.
-/// - `shell_threshold` is a dimensionless ratio, which per Invariant V always
-///   arrives as `Value::Real`. Any `Value::Scalar` is therefore dimensioned —
-///   e.g. PRESSURE — and is treated as an upstream type error: it is ignored,
-///   falling back to the `0.2` default (per esc-3594 suggestion 2).
-///
-/// A missing options instance or missing/garbled fields fall back to the stdlib
-/// defaults (`ShellForce::Auto`, `0.2`), so a bare `ElasticOptions()` classifies
-/// exactly as `solver_elastic.ri` declares.
+/// The shell-route pair `(shell_force, shell_threshold)` of an
+/// `ElasticOptions` value (task 3594/δ), decoded by [`ShellRouteParams`].
 ///
 /// `pub(crate)` so the `@optimized`→ComputeNode lowering in `engine_eval.rs`
-/// (task 3594/δ step-12) reuses the *exact* same options-parse + classification
-/// helpers this trampoline uses — the graph wiring (upstream shell-extract node)
-/// and the trampoline's own Shell/Tet routing must always agree.
-pub(crate) fn extract_shell_route_params(options: &Value) -> (ShellForce, f64) {
-    // stdlib defaults (solver_elastic.ri:173,176).
-    let mut shell_force = ShellForce::Auto;
-    let mut shell_threshold = 0.2_f64;
-    if let Value::StructureInstance(data) = options {
-        if let Some(Value::Enum { variant, .. }) = data.fields.get("shell_force") {
-            shell_force = match variant.as_str() {
-                "Off" => ShellForce::Off,
-                "On" => ShellForce::On,
-                _ => ShellForce::Auto, // "Auto" or any unknown variant
-            };
-        }
-        // `shell_threshold` is a dimensionless ratio, which per Invariant V
-        // always arrives as `Value::Real`. Any `Value::Scalar` is therefore
-        // dimensioned (e.g. PRESSURE) — an upstream type error — and is
-        // ignored, keeping the default rather than silently consuming a
-        // mis-dimensioned magnitude as the ratio (esc-3594 suggestion 2).
-        if let Some(Value::Real(r)) = data.fields.get("shell_threshold") {
-            shell_threshold = *r;
-        }
-    }
-    (shell_force, shell_threshold)
+/// (task 3594/δ step-12) routes through the same decoder as this trampoline:
+/// the graph wiring (upstream shell-extract node) and the trampoline's own
+/// Shell/Tet routing must always agree.
+pub(crate) fn extract_shell_route_params(
+    options: &Value,
+) -> Result<(ShellForce, f64), InputDecodeError> {
+    let route = ShellRouteParams::decode(options)?;
+    Ok((route.shell_force, route.shell_threshold))
 }
 
-/// Read the execution-mode knobs from an `ElasticOptions`-shaped `Value`
-/// (`value_inputs[6]`), mirroring [`extract_shell_route_params`]' missing-field
-/// fallback discipline (task 2926).
-///
-/// Returns `(deterministic, threads)`:
-/// - `deterministic` — `ElasticOptions.deterministic` (`Value::Bool`). When
-///   `true`, the FEA assembly + CG solve are forced single-threaded with
-///   fixed-order pairwise-tree reductions for bit-stable, cross-machine results
-///   (PRD task #18). Defaults to `false` (stdlib `solver_elastic.ri:193`).
-/// - `threads` — `ElasticOptions.threads : Option<Int>`. `none` (the default)
-///   materialises at runtime as `Value::Option(None)` → `None`, and the caller
-///   then resolves it to the host CPU count; an explicit value arrives as
-///   `Value::Option(Some(Value::Int))`, while a bare `Value::Int` is also
-///   accepted defensively. Only a positive count is honoured — `0`, negative,
-///   or a mis-typed cell falls back to the `none`/auto default.
-///
-/// A non-`StructureInstance` (or one missing both fields) yields the stdlib
-/// defaults `(false, None)`.
-pub(crate) fn extract_execution_params(options: &Value) -> (bool, Option<usize>) {
-    let mut deterministic = false;
-    let mut threads: Option<usize> = None;
-    if let Value::StructureInstance(data) = options {
-        if let Some(Value::Bool(b)) = data.fields.get("deterministic") {
-            deterministic = *b;
-        }
-        // Unwrap the runtime `Option<Int>` representation, tolerating a bare Int.
-        let threads_value = match data.fields.get("threads") {
-            Some(Value::Option(inner)) => inner.as_deref(),
-            other => other,
-        };
-        if let Some(Value::Int(n)) = threads_value {
-            // `usize::try_from` rejects negatives; `filter` rejects 0 → auto.
-            threads = usize::try_from(*n).ok().filter(|&n| n > 0);
-        }
-    }
-    (deterministic, threads)
-}
-
-/// The a-posteriori adaptive-refinement opt-in gate + budget knobs read from
-/// an `ElasticOptions`-shaped `Value` (task 4902).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct AdaptiveParams {
-    /// `ElasticOptions.adaptive` — opts into the a-posteriori refinement loop.
-    /// Default `false` (stdlib `solver_elastic.ri:325`).
-    pub(crate) adaptive: bool,
-    /// `ElasticOptions.target_accuracy` — relative energy-norm error target.
-    /// Default `0.05` (`solver_elastic.ri:301`).
-    pub(crate) target_accuracy: f64,
-    /// `ElasticOptions.max_refinement_iterations`. Default `5`
-    /// (`solver_elastic.ri:302`).
-    pub(crate) max_refinement_iterations: usize,
-    /// `ElasticOptions.max_dofs`. Default `5_000_000` (`solver_elastic.ri:303`).
-    pub(crate) max_dofs: usize,
-    /// `true` iff any of the three budget knobs above differs from its
-    /// stdlib default — the sole available signal that the caller explicitly
-    /// assigned a knob (an omitted field and a user-typed default value are
-    /// byte-identical once materialised; see the silent-no-op warning at the
-    /// step-16 wiring site, task 4902).
-    pub(crate) knobs_are_nondefault: bool,
-}
-
-/// Stdlib default for `ElasticOptions.target_accuracy` (`solver_elastic.ri:301`).
+// The declared defaults of the three adaptive budget knobs, restated as the
+// comparands of the silent-no-op advisory only, never as a fallback: #7079 C3
+// replaces them with the ctor-evaluated declared defaults.
 const DEFAULT_TARGET_ACCURACY: f64 = 0.05;
-/// Stdlib default for `ElasticOptions.max_refinement_iterations` (`solver_elastic.ri:302`).
 const DEFAULT_MAX_REFINEMENT_ITERATIONS: usize = 5;
-/// Stdlib default for `ElasticOptions.max_dofs` (`solver_elastic.ri:303`).
 const DEFAULT_MAX_DOFS: usize = 5_000_000;
 
-/// Read the a-posteriori adaptive-refinement gate + budget knobs from an
-/// `ElasticOptions`-shaped `Value` (`value_inputs[6]`), mirroring
-/// [`extract_execution_params`]'s missing-field fallback discipline (task
-/// 4902).
-///
-/// A non-`StructureInstance` (or one missing some/all of the four fields)
-/// falls back to the stdlib defaults for the missing fields:
-/// `adaptive = false`, `target_accuracy = 0.05`,
-/// `max_refinement_iterations = 5`, `max_dofs = 5_000_000`
-/// (`solver_elastic.ri:301-303,325`). `max_refinement_iterations` and
-/// `max_dofs` reject a negative/non-`Int` value via `usize::try_from` and
-/// keep the default rather than panicking or wrapping.
-pub(crate) fn extract_adaptive_params(options: &Value) -> AdaptiveParams {
-    let mut adaptive = false;
-    let mut target_accuracy = DEFAULT_TARGET_ACCURACY;
-    let mut max_refinement_iterations = DEFAULT_MAX_REFINEMENT_ITERATIONS;
-    let mut max_dofs = DEFAULT_MAX_DOFS;
-    if let Value::StructureInstance(data) = options {
-        if let Some(Value::Bool(b)) = data.fields.get("adaptive") {
-            adaptive = *b;
-        }
-        if let Some(Value::Real(r)) = data.fields.get("target_accuracy") {
-            target_accuracy = *r;
-        }
-        if let Some(Value::Int(n)) = data.fields.get("max_refinement_iterations")
-            && let Ok(u) = usize::try_from(*n)
-        {
-            max_refinement_iterations = u;
-        }
-        if let Some(Value::Int(n)) = data.fields.get("max_dofs")
-            && let Ok(u) = usize::try_from(*n)
-        {
-            max_dofs = u;
-        }
-    }
-    let knobs_are_nondefault = target_accuracy != DEFAULT_TARGET_ACCURACY
-        || max_refinement_iterations != DEFAULT_MAX_REFINEMENT_ITERATIONS
-        || max_dofs != DEFAULT_MAX_DOFS;
-    AdaptiveParams {
-        adaptive,
-        target_accuracy,
-        max_refinement_iterations,
-        max_dofs,
-        knobs_are_nondefault,
-    }
+/// Whether any adaptive budget knob differs from its declared default: the
+/// one signal that the author set it, since an omitted field and a spelled
+/// default are identical once materialised (task 4902).
+fn knobs_are_nondefault(params: &AdaptiveParams) -> bool {
+    params.target_accuracy != DEFAULT_TARGET_ACCURACY
+        || params.max_refinement_iterations != DEFAULT_MAX_REFINEMENT_ITERATIONS
+        || params.max_dofs != DEFAULT_MAX_DOFS
 }
 
 /// Map a Rust [`BudgetReason`] to the DSL `enum BudgetReason` bare (empty-
@@ -5605,8 +5106,8 @@ fn convergence_status_to_value(status: &ConvergenceStatus) -> Value {
 /// an opaque caller-supplied `Value` (this function does not construct it) —
 /// the caller passes `Value::Option(None)` when no field is available, or
 /// `Value::Option(Some(Box::new(Value::Field{..})))` (built via
-/// [`super::sampled_error_indicator_field`] from the coarse-mesh ZZ
-/// stress-error resample) on the isotropic adaptive path.
+/// [`error_indicator_field`] from the REPORTED solve's ZZ stress-error
+/// resample) on the isotropic adaptive path.
 fn aposteriori_adaptive_fields(
     status: &ConvergenceStatus,
     global_error: f64,
@@ -5672,8 +5173,8 @@ fn value_to_convergence_status(v: &Value) -> Option<ConvergenceStatus> {
 mod tests {
     use super::*;
     use reify_solver_elastic::{
-        AnisotropicMaterial, DORFLER_THETA, MaterialField, OrthotropicMaterial, RefinementBudget,
-        run_adaptive_refinement,
+        AnisotropicMaterial, DORFLER_THETA, MIN_TET_SHAPE_QUALITY, MaterialField,
+        OrthotropicMaterial, RefinementBudget, run_adaptive_refinement,
     };
 
     // Shared AsPrintedZones Value-fixture builders.  We cannot use
@@ -5692,6 +5193,46 @@ mod tests {
         include!("../../tests/as_printed_zones_test_fixtures.rs");
     }
     use as_printed_zones_test_fixtures::het_as_printed_field;
+
+    fn is_wrong_shape<T>(res: &Result<T, InputDecodeError>) -> bool {
+        matches!(
+            res,
+            Err(InputDecodeError {
+                failure: DecodeFailure::WrongShape { .. },
+                ..
+            })
+        )
+    }
+
+    fn is_rejected_expecting<T>(res: &Result<T, InputDecodeError>, expected: &str) -> bool {
+        matches!(
+            res,
+            Err(InputDecodeError {
+                failure: DecodeFailure::Rejected(rejection),
+                ..
+            }) if rejection.rejection.expected == expected
+        )
+    }
+
+    /// `supports`, decoded as the trampoline decodes `value_inputs[5]`.
+    fn decoded_supports(
+        supports: &Value,
+    ) -> Vec<crate::compute_targets::stdlib_inputs::SupportSpec> {
+        crate::compute_targets::stdlib_inputs::decode_supports(supports)
+            .expect("these supports decode")
+    }
+
+    fn decoded_loads(loads: &Value) -> Vec<LoadSpec> {
+        decode_loads(loads).expect("these loads decode")
+    }
+
+    /// The trampoline's load step on a raw `loads` input: the decode gate,
+    /// then the collection pass. What the decode accepts or refuses is
+    /// `stdlib_inputs::loads`' contract, pinned there; the tests here pin what
+    /// the collection does with the decoded loads.
+    fn decode_and_collect_loads(loads: &Value, density: f64) -> Result<ExtractedLoads, InputDecodeError> {
+        Ok(collect_loads(&decode_loads(loads)?, density))
+    }
 
     // ── task 4091: realized-VolumeMesh consumption test scaffolding ───────────
     //
@@ -6023,7 +5564,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         // (a) the solve ran on the realized mesh — counts == provided, NOT the
         // synthetic nx×1×6 box's counts for the same dims.
@@ -6070,7 +5612,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
         let nz = 6usize;
         let nx = ((dims[0] / dims[2] * nz as f64).round() as usize).max(1);
         let syn_nodes = (nx + 1) * 2 * (nz + 1);
@@ -6101,14 +5644,14 @@ mod tests {
     /// A gmsh-realized tet mesh can carry a surface vertex with no incident
     /// tet. On the realized solve path, node sets are chosen by COORDINATE
     /// (the x_min face → clamp, x_max face → tip —
-    /// `solve_cantilever_fea`'s realized arm, ~L2420-2431), so an orphan
+    /// `solve_cantilever_fea`'s realized arm), so an orphan
     /// sitting on the x_min face gets coordinate-selected into the Dirichlet
     /// clamp set even though it belongs to no element. `assemble_global_stiffness`
     /// sizes K at `3 * coords.len()`, so an orphan's row/column are entirely
     /// zero. The CG solver's Jacobi preconditioner
     /// (`reify_solver_elastic::solver::extract_diag_jacobi`) unconditionally
     /// asserts a stored, non-zero diagonal at EVERY K row and panics
-    /// otherwise (documented panic, `solver.rs:303-304`) — so restricting
+    /// otherwise (documented in `solve_cg`'s `# Panics` section) — so restricting
     /// only BC *selection* to tet-referenced nodes is not enough; the orphan
     /// must never reach the solve mesh at all.
     ///
@@ -6191,7 +5734,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
         assert!(
             fea.converged,
             "realized-mesh solve over the compacted (orphan-dropped) mesh must converge"
@@ -6360,7 +5904,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
         assert_eq!(
             fea_default.coords.len(),
             default_nodes,
@@ -6388,7 +5933,8 @@ mod tests {
             None,
             None,
             Some((nx_default * 2, 1, nz_default * 2)),
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
         assert!(
             fea_refined.coords.len() > fea_default.coords.len(),
             "Some(finer) override must produce strictly more nodes than the default: \
@@ -6443,7 +5989,7 @@ mod tests {
 
         let est = problem
             .solve_and_estimate()
-            .expect("this problem's AdaptiveProblem seam cannot fail");
+            .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         assert!(
             est.relative_error.is_finite() && (0.0..1.0).contains(&est.relative_error),
@@ -6467,7 +6013,7 @@ mod tests {
         );
 
         assert_eq!(
-            problem.last_global_indicator, est.relative_error,
+            problem.iterates.last_global_indicator, est.relative_error,
             "the problem must record the returned relative_error"
         );
     }
@@ -6513,7 +6059,7 @@ mod tests {
         };
 
         let status = run_adaptive_refinement(&mut problem, &budget, DORFLER_THETA)
-            .expect("CantileverAdaptiveProblem::Error is Infallible");
+            .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         match status {
             ConvergenceStatus::NotConverged { reason } => {
@@ -6533,10 +6079,10 @@ mod tests {
             }
         }
 
+        let last_global_indicator = problem.iterates.last_global_indicator;
         assert!(
-            problem.last_global_indicator.is_finite() && problem.last_global_indicator >= 0.0,
-            "last_global_indicator must be finite and non-negative, got {}",
-            problem.last_global_indicator
+            last_global_indicator.is_finite() && last_global_indicator >= 0.0,
+            "last_global_indicator must be finite and non-negative, got {last_global_indicator}",
         );
 
         // `refine` ran at least once: a fresh solve_and_estimate at the
@@ -6544,7 +6090,7 @@ mod tests {
         // strictly more dofs than the initial resolution.
         let final_est = problem
             .solve_and_estimate()
-            .expect("this problem's AdaptiveProblem seam cannot fail");
+            .expect("well-shaped test mesh passes the degenerate-tet gate");
         assert!(
             final_est.n_dofs > initial_dofs,
             "expected refine() to have grown the mesh past the initial {} dofs, got {}",
@@ -6668,7 +6214,7 @@ mod tests {
     /// the resampled §7a bounds_max reveal which mesh drove the solve:
     ///   - body path (correct)  → `bounds_max ≈ [2.0, 0.5, 0.5]`
     ///   - misread-as-dims path → the GeometryHandle read as `length` via
-    ///     `extract_scalar_si` and the loads/supports `List`s read as
+    ///     `read_positional` and the loads/supports `List`s read as
     ///     width/height, which never reaches a well-formed solve on this mesh.
     ///
     /// RED today: the trampoline reads `value_inputs[1]` (the GeometryHandle) as
@@ -6757,6 +6303,229 @@ mod tests {
             }
             other => panic!("max_von_mises must be a Scalar[PRESSURE], got {other:?}"),
         }
+    }
+
+    // ── task 8254: scale-aware oriented degenerate-tet gate ───────────────────
+
+    /// Body-overload `value_inputs` (`[material, body, loads, supports, options]`,
+    /// as in `trampoline_body_overload_consumes_realized_volume_mesh`) with one
+    /// tip `PointLoad` of `force_n`.
+    fn body_overload_value_inputs(force_n: f64) -> [Value; 5] {
+        [
+            shell9_make_isotropic_material(200e9, 0.3),
+            Value::GeometryHandle {
+                realization_ref: reify_core::RealizationNodeId::new("TestBody", 0),
+                upstream_values_hash: [0u8; 32],
+                kernel_handle: None,
+            },
+            shell9_make_point_loads(force_n),
+            shell9_make_supports(),
+            shell9_make_options("Off"),
+        ]
+    }
+
+    fn tet_indices_mut(vm: &mut VolumeMesh) -> &mut Vec<u32> {
+        match &mut vm.connectivity {
+            reify_ir::VolumeConnectivity::Tet { indices, .. } => indices,
+            other => panic!("expected tet connectivity, got {other:?}"),
+        }
+    }
+
+    fn solve_body_overload_on(vm: VolumeMesh) -> ComputeOutcome {
+        solve_elastic_static_trampoline(
+            &body_overload_value_inputs(1.0),
+            &[vm_read_handle(vm)],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    /// Asserts `outcome` is the degenerate-mesh `Failed` naming `element_id`, and
+    /// returns its one Error diagnostic's message.
+    fn expect_singular_stiffness_failure(outcome: ComputeOutcome, element_id: usize) -> String {
+        let (diagnostics, structured_detail) = match outcome {
+            ComputeOutcome::Failed {
+                diagnostics,
+                structured_detail,
+            } => (diagnostics, structured_detail),
+            other => panic!("a degenerate mesh must yield ComputeOutcome::Failed, got {other:?}"),
+        };
+        let errors: Vec<&Diagnostic> = diagnostics
+            .iter()
+            .filter(|d| d.severity == reify_core::Severity::Error)
+            .collect();
+        assert_eq!(
+            errors.len(),
+            1,
+            "exactly one Error diagnostic, got {diagnostics:?}"
+        );
+        assert_eq!(errors[0].code, Some(DiagnosticCode::FeaSingularStiffness));
+        assert_eq!(
+            structured_detail,
+            vec![StructuredComputeDetail::Fea(
+                reify_solver_elastic::FeaDiagnosticDetail::ProblemElements {
+                    ids: vec![reify_solver_elastic::ElementId(element_id)],
+                }
+            )],
+        );
+        errors[0].message.clone()
+    }
+
+    /// Acceptance (a): a well-shaped body meshed at 0.1 mm (every tet volume
+    /// ≈ 1.7e-13 m³) must solve. The retired absolute 1e-12 m³ volume check
+    /// rejected it as degenerate.
+    #[test]
+    fn trampoline_body_solve_on_sub_mm_well_shaped_mesh_completes() {
+        let vm = make_box_tet_volume_mesh([2e-3, 4e-4, 4e-4], [20, 4, 4]);
+        let (coords, tets) = volume_mesh_to_solver_mesh(&vm).expect("usable P1 mesh");
+        assert_eq!((coords.len(), tets.len()), (525, 1920));
+        for tet in &tets {
+            let volume = tet_volume_p1(&tet.map(|n| coords[n]));
+            assert!(
+                volume < 1e-12,
+                "premise: every tet volume < 1e-12 m³, got {volume}"
+            );
+        }
+
+        let fields = shell9_result_fields(solve_body_overload_on(vm));
+
+        let realized_max = [2e-3_f64, 4e-4, 4e-4];
+        let bounds_max = match fields.get("displacement") {
+            Some(Value::Field { source, lambda, .. }) => {
+                assert!(matches!(source, FieldSourceKind::Sampled));
+                match lambda.as_ref() {
+                    Value::SampledField(sf) => sf.bounds_max.clone(),
+                    other => panic!("displacement lambda must be a SampledField, got {other:?}"),
+                }
+            }
+            other => panic!("displacement must be a Value::Field, got {other:?}"),
+        };
+        for axis in 0..3 {
+            assert!(
+                ((bounds_max[axis] - realized_max[axis]) / realized_max[axis]).abs() < 1e-5,
+                "displacement bounds_max[{axis}] = {} must match the realized AABB {}",
+                bounds_max[axis],
+                realized_max[axis],
+            );
+        }
+        match fields.get("max_von_mises") {
+            Some(Value::Scalar { si_value, .. }) => assert!(
+                si_value.is_finite() && *si_value > 0.0,
+                "max_von_mises must be finite and > 0, got {si_value}"
+            ),
+            other => panic!("max_von_mises must be a Scalar, got {other:?}"),
+        }
+    }
+
+    /// Acceptance (c): a tet oriented against the rest of the mesh fails the
+    /// solve with a FeaSingularStiffness diagnostic that says it is inverted.
+    /// Assembly takes `|det J|`, so without the gate the solve completes.
+    #[test]
+    fn trampoline_rejects_inverted_tet_with_fea_singular_stiffness() {
+        let mut vm = make_box_tet_volume_mesh([2.0, 0.5, 0.5], [2, 1, 1]);
+        // Tet 5 occupies buffer positions 20..24; swapping its first two nodes
+        // inverts it.
+        tet_indices_mut(&mut vm).swap(20, 21);
+
+        let message = expect_singular_stiffness_failure(solve_body_overload_on(vm), 5);
+        assert!(
+            message.contains("inverted"),
+            "the diagnostic must say the tet is inverted, got: {message}"
+        );
+    }
+
+    /// The 12-tet `[2.0, 0.5, 0.5]` box (`reps = [2, 1, 1]`, so 3×2×2 nodes) with
+    /// a FLAT element 12 appended over hex (0,0,0)'s z = 0 bottom face, nodes
+    /// `[0, 1, 4, 3]`: det J = 0, and every node is already referenced.
+    fn box_mesh_with_flat_sliver() -> VolumeMesh {
+        let mut vm = make_box_tet_volume_mesh([2.0, 0.5, 0.5], [2, 1, 1]);
+        tet_indices_mut(&mut vm).extend([0, 1, 4, 3]);
+        vm
+    }
+
+    /// Acceptance (b): the gate runs BEFORE assembly. A zero-volume element
+    /// trips assembly's Jacobian assert, so only a pre-assembly gate turns it
+    /// into a clean `Failed`.
+    #[test]
+    fn trampoline_injected_flat_sliver_fails_fast_with_fea_singular_stiffness() {
+        let message = expect_singular_stiffness_failure(
+            solve_body_overload_on(box_mesh_with_flat_sliver()),
+            12,
+        );
+        assert!(
+            message.contains(&format!("{MIN_TET_SHAPE_QUALITY:e}")),
+            "the diagnostic must name the threshold, got: {message}"
+        );
+    }
+
+    /// Acceptance (d), realized lane: the shared solve rejects a degenerate
+    /// mesh with an error the wiring site turns into a warning plus
+    /// uniform-lane fallback.
+    #[test]
+    fn realized_adaptive_problem_rejects_degenerate_mesh_before_solving() {
+        let iso = IsotropicElastic {
+            youngs_modulus: 200e9,
+            poisson_ratio: 0.3,
+        };
+        // `solve_and_estimate` never reads the surface; take it from the clean box.
+        let surface = reify_solver_elastic::boundary_surface_mesh(&make_box_tet_volume_mesh(
+            [2.0, 0.5, 0.5],
+            [2, 1, 1],
+        ))
+        .expect("a P1 tet box has an extractable boundary");
+        let mut problem = RealizedAdaptiveProblem::new(
+            iso,
+            box_mesh_with_flat_sliver(),
+            surface,
+            reify_solver_elastic::MeshingOptions {
+                mesh_size: Some(0.25),
+                deterministic: true,
+                ..Default::default()
+            },
+            [0.0, 0.0, -1000.0],
+            vec![],
+            [0.0; 3],
+        )
+        .expect("a widenable P1 tet mesh seeds a RealizedAdaptiveProblem");
+
+        match problem.solve_and_estimate() {
+            Err(RealizedLaneError::DegenerateMesh(degenerate)) => assert!(
+                degenerate.quality < MIN_TET_SHAPE_QUALITY,
+                "reported quality {} must fail the gate",
+                degenerate.quality
+            ),
+            other => panic!("expected the degenerate-tet gate's error, got {other:?}"),
+        }
+    }
+
+    /// Acceptance (d), uniform lane: an absurd forced-tet slab (1 m × 1 km ×
+    /// 1 mm, so the clamped synthetic grid has tets with q ≈ 3.6e-12) is
+    /// rejected by the shared solve.
+    #[test]
+    fn cantilever_adaptive_problem_rejects_degenerate_synthetic_grid_before_solving() {
+        let iso = IsotropicElastic {
+            youngs_modulus: 200e9,
+            poisson_ratio: 0.3,
+        };
+        let mut problem = CantileverAdaptiveProblem::new(
+            iso,
+            1.0,
+            1e3,
+            1e-3,
+            [0.0, 0.0, -1000.0],
+            vec![],
+            [0.0; 3],
+            None,
+        );
+        let degenerate = problem
+            .solve_and_estimate()
+            .expect_err("a q ≈ 3.6e-12 synthetic grid must fail the degenerate-tet gate");
+        assert!(
+            degenerate.quality < MIN_TET_SHAPE_QUALITY,
+            "reported quality {} must fail the gate",
+            degenerate.quality
+        );
     }
 
     // ── task 4091: honest fallback to the synthetic box (step-9) ──────────────
@@ -6914,6 +6683,10 @@ mod tests {
         let load_with_target = |face: GeometryHandleId| -> Value {
             let fields: PersistentMap<String, Value> = [
                 ("force".to_string(), Value::Real(1000.0)),
+                (
+                    "direction".to_string(),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
+                ),
                 ("target".to_string(), Value::List(vec![geom_handle(face)])),
             ]
             .into_iter()
@@ -6932,7 +6705,8 @@ mod tests {
         // ── (1) Pure mapping: targets → clamp / load node sets ────────────────
         // Returns (clamp_nodes, load_nodes, diagnostics); a present target maps to
         // Some(sorted node set), an absent target to None.
-        let (clamp, load, diags) = loads_supports_to_bc_node_sets(&handle, &loads, &supports);
+        let (clamp, load, diags) =
+            loads_supports_to_bc_node_sets(&handle, &decoded_loads(&loads), &decoded_supports(&supports));
         assert_eq!(
             clamp,
             Some(x_max_face.clone()),
@@ -6945,12 +6719,18 @@ mod tests {
         );
         assert!(diags.is_empty(), "a fully-matched target set emits no diagnostics, got {diags:?}");
 
-        // ── (2) No `target` → (None, None): trampoline keeps the coordinate BC ─
+        // ── (2) No resolved `target` → (None, None): trampoline keeps the coordinate BC ─
         let supports_no_target = shell9_make_supports();
         let loads_no_target = shell9_make_point_loads(1000.0);
-        let (c0, l0, d0) =
-            loads_supports_to_bc_node_sets(&handle, &loads_no_target, &supports_no_target);
-        assert_eq!(c0, None, "a support with no target must yield None (coordinate fallback)");
+        let (c0, l0, d0) = loads_supports_to_bc_node_sets(
+            &handle,
+            &decoded_loads(&loads_no_target),
+            &decoded_supports(&supports_no_target),
+        );
+        assert_eq!(
+            c0, None,
+            "a support with no resolved target must yield None (coordinate fallback)"
+        );
         assert_eq!(l0, None, "a load with no target must yield None (coordinate fallback)");
         assert!(d0.is_empty(), "no-target loads/supports emit no diagnostics, got {d0:?}");
 
@@ -6977,7 +6757,8 @@ mod tests {
             None,
             Some((Some(clamp_usize), Some(load_usize))),
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
         assert!(fea.converged, "the selector-driven cantilever solve must converge");
         // The OVERRIDE moved the load to the x_min face → fea.tip_nodes == x_min face.
         let mut tip = fea.tip_nodes.clone();
@@ -7019,7 +6800,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
         let mut tip_coord = fea_coord.tip_nodes.clone();
         tip_coord.sort_unstable();
         assert_eq!(
@@ -7127,7 +6909,8 @@ mod tests {
         let supports = supports_with_targets(&[("FixedSupport", 201), ("FixedSupport", 202)]);
         let loads = shell9_make_point_loads(1000.0); // no target → None
 
-        let (clamp, load, diags) = loads_supports_to_bc_node_sets(&handle, &loads, &supports);
+        let (clamp, load, diags) =
+            loads_supports_to_bc_node_sets(&handle, &decoded_loads(&loads), &decoded_supports(&supports));
 
         let mut expected: Vec<u32> = x_min_face.iter().chain(x_max_face.iter()).copied().collect();
         expected.sort_unstable();
@@ -7148,7 +6931,8 @@ mod tests {
             ("FixedSupport", 202),
             ("FixedSupport", 201),
         ]);
-        let (clamp3, _, diags3) = loads_supports_to_bc_node_sets(&handle, &loads, &supports3);
+        let (clamp3, _, diags3) =
+            loads_supports_to_bc_node_sets(&handle, &decoded_loads(&loads), &decoded_supports(&supports3));
         assert_eq!(
             clamp3, clamp,
             "a third support must ADD a face (or be a no-op on an already-covered \
@@ -7176,7 +6960,8 @@ mod tests {
         let supports = supports_with_targets(&[("PinnedSupport", 999)]);
         let loads = shell9_make_point_loads(1000.0); // no target → no diagnostic
 
-        let (clamp, _, diags) = loads_supports_to_bc_node_sets(&handle, &loads, &supports);
+        let (clamp, _, diags) =
+            loads_supports_to_bc_node_sets(&handle, &decoded_loads(&loads), &decoded_supports(&supports));
 
         assert_eq!(
             clamp,
@@ -7204,6 +6989,26 @@ mod tests {
             "the SelectorNoMatch diagnostic must not mislabel a PinnedSupport as a \
              FixedSupport, got: {message}",
         );
+    }
+
+    /// S15 γ T8 (task 8683), the tet half: a solid tet body clamps every DOF
+    /// of a pinned face, exactly as of a fixed one (the documented
+    /// `PinnedOnTetEquivalentToFixed`), now read through decoded supports.
+    #[test]
+    fn pinned_and_fixed_supports_clamp_the_same_resolved_nodes() {
+        let (handle, x_min_face, _) = task6663_two_face_handle();
+        let loads = shell9_make_point_loads(1000.0);
+        let clamp_of = |kind: &str| {
+            let supports = supports_with_targets(&[(kind, 201)]);
+            loads_supports_to_bc_node_sets(
+                &handle,
+                &decoded_loads(&loads),
+                &decoded_supports(&supports),
+            )
+            .0
+        };
+        assert_eq!(clamp_of("FixedSupport"), Some(x_min_face));
+        assert_eq!(clamp_of("PinnedSupport"), clamp_of("FixedSupport"));
     }
 
     // ── task 4092: present-but-empty target → SelectorNoMatch (step-15 RED) ────
@@ -7253,6 +7058,10 @@ mod tests {
         let load_with_target = |handles: Vec<Value>| -> Value {
             let fields: PersistentMap<String, Value> = [
                 ("force".to_string(), Value::Real(1000.0)),
+                (
+                    "direction".to_string(),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
+                ),
                 ("target".to_string(), Value::List(handles)),
             ]
             .into_iter()
@@ -7311,23 +7120,24 @@ mod tests {
 
     // ── task 4264: PressureLoad bridge ────────────────────────────────────────
 
-    /// step-1 RED (task 4264): extract_pressure_loads reads PressureLoad items
-    /// and ignores PointLoad items in the same list.
+    /// task 4264: the load collection turns a PressureLoad item into a
+    /// PressureSpec, and a PointLoad in the same list contributes none.
     ///
     /// Fixture: a Value::List containing one PressureLoad and one PointLoad.
-    /// Expected: extract_pressure_loads returns exactly one PressureSpec whose
-    /// fields match the PressureLoad input; the PointLoad is silently ignored.
-    ///
-    /// RED: PressureSpec and extract_pressure_loads don't exist yet.
+    /// Expected: exactly one PressureSpec whose fields match the PressureLoad
+    /// input.
     #[test]
-    fn extract_pressure_loads_reads_pressure_and_ignores_point_load() {
+    fn collect_loads_reads_a_pressure_beside_a_point_load() {
         use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
 
         // Build a PressureLoad StructureInstance
         let pressure_fields: PersistentMap<String, Value> = [
             ("magnitude".to_string(), Value::Real(1.0e6)),
-            ("face".to_string(), Value::String("x_max".to_string())),
-            ("direction".to_string(), Value::String("normal".to_string())),
+            ("face".to_string(), named_face("x_max")),
+            (
+                "direction".to_string(),
+                crate::compute_targets::stdlib_inputs::test_support::normal_pressure_direction(),
+            ),
         ]
         .into_iter()
         .collect();
@@ -7339,10 +7149,15 @@ mod tests {
         }));
 
         // Build a PointLoad StructureInstance (should be ignored)
-        let point_fields: PersistentMap<String, Value> =
-            [("force".to_string(), Value::Real(500.0))]
-                .into_iter()
-                .collect();
+        let point_fields: PersistentMap<String, Value> = [
+            ("force".to_string(), Value::Real(500.0)),
+            (
+                "direction".to_string(),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
+            ),
+        ]
+        .into_iter()
+        .collect();
         let point_load = Value::StructureInstance(Box::new(StructureInstanceData {
             type_name: "PointLoad".to_string(),
             type_id: StructureTypeId(u32::MAX),
@@ -7352,7 +7167,9 @@ mod tests {
 
         let loads = Value::List(vec![pressure_load, point_load]);
 
-        let specs = extract_pressure_loads(&loads);
+        let specs = decode_and_collect_loads(&loads, 0.0)
+            .map(|loads| loads.pressures)
+            .expect("a bare magnitude reads");
 
         assert_eq!(
             specs.len(),
@@ -7362,334 +7179,227 @@ mod tests {
         );
         assert_eq!(specs[0].magnitude, 1.0e6);
         assert_eq!(specs[0].face, "x_max");
-        assert_eq!(specs[0].direction, "normal");
+        assert_eq!(specs[0].direction, PressureDirection::Normal);
 
         // Also assert that a bare empty list → empty Vec.
-        let empty_specs = extract_pressure_loads(&Value::List(vec![]));
+        let empty_specs =
+            decode_and_collect_loads(&Value::List(vec![]), 0.0).map(|loads| loads.pressures).expect("an empty list reads");
         assert!(empty_specs.is_empty(), "empty list should return empty Vec");
     }
 
-    /// step-7 RED (task 4370): `extract_loads` and `extract_pressure_loads` read a
-    /// `PressureLoad.face` carried as a symbolic `Value::Selector` — the runtime
-    /// shape produced once `PressureLoad.face` migrates String→typed-Selector and
-    /// the nested `face(b, "x_max")` ctor is hoisted (step-6) and minted to a
-    /// named-leaf selector by the symbolic stand-in (step-2).
-    ///
-    /// Fixture: a `PressureLoad` StructureInstance whose `face` field is
-    /// `Value::Selector(Leaf { query: Named("x_max"), target.kernel_handle: None })`.
-    /// Expected: both extractors yield exactly one `PressureSpec` whose `face`
-    /// equals the `LeafQuery::Named` name `"x_max"`, preserving `magnitude`.
-    ///
-    /// RED on main: both extractors match the `face` field only against
-    /// `Value::String`; a `Value::Selector` falls through the `_ => continue` arm
-    /// and the pressure load is silently dropped (0 specs). GREENed by step-8.
-    #[test]
-    fn extract_loads_reads_selector_face_named_leaf() {
-        use reify_core::identity::RealizationNodeId;
-        use reify_core::ty::SelectorKind;
-        use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
+    // ── S15 γ (task 8683): the elastic consumer of the decoded loads ──────────
 
-        // A symbolic (kernel_handle=None) Face selector naming "x_max" — exactly
-        // the shape the named-leaf stand-in mints for `face(b, "x_max")` (step-2).
-        let target = GeometryHandleRef {
-            realization_ref: RealizationNodeId::new("TestBody", 0),
-            upstream_values_hash: [0u8; 32],
-            kernel_handle: None,
-        };
-        let sel = SelectorValue::leaf(
-            SelectorKind::Face,
-            target,
-            LeafQuery::Named("x_max".to_string()),
-        )
-        .expect("LeafQuery::Named accepts any SelectorKind");
-        let face_val = Value::Selector(sel);
-
-        let pressure_fields: PersistentMap<String, Value> = [
-            ("magnitude".to_string(), Value::Real(1.0e6)),
-            ("face".to_string(), face_val),
-            ("direction".to_string(), Value::String("normal".to_string())),
-        ]
-        .into_iter()
-        .collect();
-        let pressure_load = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "PressureLoad".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields: pressure_fields,
-        }));
-        let loads = Value::List(vec![pressure_load]);
-
-        // (a) extract_pressure_loads — the isolated pressure path.
-        let specs = extract_pressure_loads(&loads);
-        assert_eq!(
-            specs.len(),
-            1,
-            "selector-typed face must yield exactly 1 PressureSpec, got {}",
-            specs.len()
-        );
-        assert_eq!(specs[0].magnitude, 1.0e6);
-        assert_eq!(
-            specs[0].face, "x_max",
-            "LeafQuery::Named name must be read into PressureSpec.face"
-        );
-
-        // (b) extract_loads — the combined production path (density unused here).
-        let (_tip_force, pressures, _body_force) = extract_loads(&loads, 0.0).unwrap();
-        assert_eq!(
-            pressures.len(),
-            1,
-            "extract_loads must also read the selector-typed face, got {}",
-            pressures.len()
-        );
-        assert_eq!(pressures[0].magnitude, 1.0e6);
-        assert_eq!(pressures[0].face, "x_max");
+    fn pascals(p: f64) -> Value {
+        crate::compute_targets::scalar(p, DimensionVector::PRESSURE)
     }
 
-    /// amend (task 4370): directly pin the two `Value::Option` arms that the
-    /// `PressureLoad.face : String → Option<FaceSelector>` migration added to
-    /// `extract_pressure_face_name`. The bare-`Value::Selector` test above
-    /// exercises the leaf arm but not these, and after migration the *production*
-    /// runtime shape is `Value::Option(Some(Value::Selector(..)))` (the field is
-    /// `Option`-typed), with `Value::Option(None)` the `= none` default.
-    ///
-    /// - `Value::Option(Some(Value::Selector(Named)))` → recurse+unwrap → 1 spec.
-    /// - `Value::Option(None)` (the `= none` default) → skipped → 0 specs (never a
-    ///   spurious empty-face load).
-    #[test]
-    fn extract_pressure_face_name_handles_option_arms() {
-        use reify_core::identity::RealizationNodeId;
-        use reify_core::ty::SelectorKind;
-        use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
+    /// One PressureLoad of 1 MPa on `face`, inward normal.
+    fn one_pressure_on(face: Value) -> Value {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            normal_pressure_direction, pressure_load,
+        };
+        Value::List(vec![pressure_load(
+            pascals(1.0e6),
+            face,
+            normal_pressure_direction(),
+        )])
+    }
 
-        let named_face_selector = |name: &str| {
-            let target = GeometryHandleRef {
-                realization_ref: RealizationNodeId::new("TestBody", 0),
-                upstream_values_hash: [0u8; 32],
-                kernel_handle: None,
+    /// T7: a pressure face that is not one of the synthetic box's six faces
+    /// (a predicate selector, a resolved handle list, or a Named leaf the box
+    /// does not have) is not applied, and says so with one coded Warning
+    /// naming `PressureLoad.face`. It does not fail the solve.
+    #[test]
+    fn collect_loads_warns_once_for_each_pressure_face_the_box_lacks() {
+        use reify_test_support::selector_fixtures::leaf_selector;
+        let faces = [
+            leaf_selector(reify_core::ty::SelectorKind::Face, reify_ir::value::LeafQuery::All),
+            Value::List(vec![]),
+            named_face("nonexistent"),
+        ];
+        for face in faces {
+            let extracted = decode_and_collect_loads(&one_pressure_on(face.clone()), 0.0)
+                .unwrap_or_else(|err| panic!("{face:?} must not fail the solve, got {err:?}"));
+            assert!(
+                extracted.pressures.is_empty(),
+                "{face:?} must not be applied, got {:?}",
+                extracted.pressures
+            );
+            let [warning] = extracted.diagnostics.as_slice() else {
+                panic!("{face:?} must warn exactly once, got {:?}", extracted.diagnostics);
             };
-            Value::Selector(
-                SelectorValue::leaf(SelectorKind::Face, target, LeafQuery::Named(name.to_string()))
-                    .expect("LeafQuery::Named accepts any SelectorKind"),
+            assert_eq!(warning.severity, reify_core::Severity::Warning, "{warning:?}");
+            assert_eq!(
+                warning.code,
+                Some(DiagnosticCode::FeaPressureFaceUnresolved),
+                "{warning:?}"
+            );
+            assert!(
+                warning.message.contains("PressureLoad.face"),
+                "the Warning must name PressureLoad.face: {:?}",
+                warning.message
+            );
+        }
+    }
+
+    /// The `= none` default is a pressure with no face by design: it applies
+    /// nothing and says nothing. A box face applies, and says nothing too.
+    #[test]
+    fn collect_loads_is_silent_for_a_faceless_pressure_and_applies_a_box_face() {
+        let faceless = decode_and_collect_loads(&one_pressure_on(Value::Option(None)), 0.0).unwrap();
+        assert!(faceless.pressures.is_empty(), "{:?}", faceless.pressures);
+        assert!(faceless.diagnostics.is_empty(), "{:?}", faceless.diagnostics);
+
+        let on_box = decode_and_collect_loads(&one_pressure_on(named_face("x_max")), 0.0).unwrap();
+        assert!(on_box.diagnostics.is_empty(), "{:?}", on_box.diagnostics);
+        assert_eq!(
+            on_box.pressures,
+            vec![PressureSpec {
+                magnitude: 1.0e6,
+                face: "x_max".to_string(),
+                direction: PressureDirection::Normal,
+            }]
+        );
+    }
+
+    /// D9′: a `Fixed` pressure reaches the box assembler with its global
+    /// direction, not the face's normal.
+    #[test]
+    fn collect_loads_carries_a_fixed_direction_to_the_pressure_spec() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            fixed_pressure_direction, pressure_load,
+        };
+        let loads = Value::List(vec![pressure_load(
+            pascals(1.0e6),
+            named_face("x_max"),
+            fixed_pressure_direction(reify_test_support::values::direction_val(0.0, 0.0, -1.0)),
+        )]);
+        let extracted = decode_and_collect_loads(&loads, 0.0).expect("a Fixed pressure reads");
+        assert!(
+            extracted.diagnostics.is_empty(),
+            "{:?}",
+            extracted.diagnostics
+        );
+        assert_eq!(
+            extracted.pressures,
+            vec![PressureSpec {
+                magnitude: 1.0e6,
+                face: "x_max".to_string(),
+                direction: PressureDirection::Fixed {
+                    dir: reify_ir::UnitVec3::from_vector([0.0, 0.0, -1.0])
+                        .expect("a unit fixture direction"),
+                },
+            }]
+        );
+    }
+
+    /// The heterogeneous-material Gravity advisory keys on a decoded Gravity
+    /// load: with an AsPrintedZones material, a Gravity beside a PointLoad
+    /// adds exactly one Warning the PointLoad alone does not carry. (The
+    /// PointLoad keeps the NoLoads advisory out of the comparison: the field
+    /// material has no scalar density, so the Gravity alone loads nothing.)
+    #[test]
+    fn as_printed_zones_gravity_advisory_fires_off_the_decoded_gravity() {
+        use crate::compute_targets::stdlib_inputs::test_support::{down, gravity_load, point_load};
+        let (l, w, h) = (0.8, 0.1, 0.1);
+        let material = het_as_printed_field(
+            [0.0, 0.0, 0.0],
+            [l, w, h],
+            [1.0, 0.0, 0.0],
+            1.0,
+            0.04,
+            1.0,
+            0.08,
+            200e9,
+            40e9,
+        );
+        let warnings = |loads: Vec<Value>| {
+            let value_inputs = [
+                material.clone(),
+                shell9_make_len(l),
+                shell9_make_len(w),
+                shell9_make_len(h),
+                Value::List(loads),
+                shell9_make_supports(),
+                shell9_make_options("Off"),
+            ];
+            match solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            ) {
+                ComputeOutcome::Completed { diagnostics, .. } => diagnostics
+                    .into_iter()
+                    .filter(|d| d.severity == reify_core::Severity::Warning)
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>(),
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        };
+        let tip = || {
+            point_load(
+                crate::compute_targets::scalar(1000.0, DimensionVector::FORCE),
+                down(),
             )
         };
-        let make_pressure_list = |face_val: Value| {
-            let fields: PersistentMap<String, Value> = [
-                ("magnitude".to_string(), Value::Real(1.0e6)),
-                ("face".to_string(), face_val),
-                ("direction".to_string(), Value::String("normal".to_string())),
-            ]
-            .into_iter()
+        let gravity = gravity_load(
+            crate::compute_targets::scalar(9.80665, DimensionVector::ACCELERATION),
+            down(),
+        );
+        let with_point = warnings(vec![tip()]);
+        let with_gravity = warnings(vec![tip(), gravity]);
+        let advisory: Vec<&String> = with_gravity
+            .iter()
+            .filter(|message| !with_point.contains(message))
             .collect();
-            Value::List(vec![Value::StructureInstance(Box::new(
-                StructureInstanceData {
-                    type_name: "PressureLoad".to_string(),
-                    type_id: StructureTypeId(u32::MAX),
-                    version: 0,
-                    fields,
-                },
-            ))])
-        };
-
-        // (a) Value::Option(Some(Value::Selector(Named))) — the wrapped, migrated
-        // production shape — must unwrap to exactly one spec naming the leaf.
-        let wrapped = Value::Option(Some(Box::new(named_face_selector("x_max"))));
         assert_eq!(
-            extract_pressure_face_name(&wrapped).as_deref(),
-            Some("x_max"),
-            "Option(Some(Selector(Named))) must recurse+unwrap to the face name"
-        );
-        let specs = extract_pressure_loads(&make_pressure_list(wrapped));
-        assert_eq!(
-            specs.len(),
+            advisory.len(),
             1,
-            "Option(Some(Selector(Named))) face must yield exactly 1 PressureSpec, got {}",
-            specs.len()
-        );
-        assert_eq!(specs[0].face, "x_max");
-        assert_eq!(specs[0].magnitude, 1.0e6);
-
-        // (b) Value::Option(None) — the `= none` default — must be skipped, both at
-        // the pure-helper level (None) and end-to-end (0 specs, no empty-face load).
-        assert_eq!(
-            extract_pressure_face_name(&Value::Option(None)),
-            None,
-            "Option(None) is the `= none` default → no face name"
-        );
-        let none_specs = extract_pressure_loads(&make_pressure_list(Value::Option(None)));
-        assert!(
-            none_specs.is_empty(),
-            "Option(None) face (the `= none` default) must skip the load, got {} spec(s)",
-            none_specs.len()
+            "Gravity must add exactly one advisory; gravity: {with_gravity:?}, point: {with_point:?}"
         );
     }
 
-    /// step-9 RED (task 2926): extract_execution_params reads `deterministic`
-    /// (Value::Bool, default false) and `threads` (Option<Int>, default None)
-    /// from an ElasticOptions-shaped StructureInstance, mirroring
-    /// `extract_shell_route_params`' missing-field fallback discipline.
-    ///
-    /// `threads : Option<Int>` materialises at runtime as a `Value::Option`, so
-    /// the helper must unwrap `Value::Option(Some(Value::Int))` in addition to
-    /// accepting a bare `Value::Int`. Missing fields (or a non-StructureInstance)
-    /// fall back to the stdlib defaults `(deterministic = false, threads = none)`.
-    ///
-    /// RED: `extract_execution_params` does not exist yet → compile-fail.
+    /// No solver supports a TractionLoad, so the elastic solve refuses it
+    /// coded rather than ignoring it beside a PointLoad it does honour.
     #[test]
-    fn extract_execution_params_reads_deterministic_and_threads() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        // Wrap a field map as an ElasticOptions-shaped StructureInstance.
-        let make_options = |fields: PersistentMap<String, Value>| {
-            Value::StructureInstance(Box::new(StructureInstanceData {
-                type_name: "ElasticOptions".to_string(),
-                type_id: StructureTypeId(u32::MAX),
-                version: 0,
-                fields,
-            }))
+    fn elastic_fails_a_traction_load_as_an_unsupported_kind() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, named_target, point_load,
         };
-
-        // (a) deterministic = true, threads = 4 (bare Int) → (true, Some(4)).
-        let opts_a = make_options(
-            [
-                ("deterministic".to_string(), Value::Bool(true)),
-                ("threads".to_string(), Value::Int(4)),
-            ]
-            .into_iter()
-            .collect(),
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[4] = Value::List(vec![
+            point_load(
+                crate::compute_targets::scalar(1000.0, DimensionVector::FORCE),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
+            ),
+            crate::compute_targets::structure(
+                "TractionLoad",
+                vec![
+                    ("face", named_target("x_max")),
+                    (
+                        "traction",
+                        Value::Vector(vec![
+                            pascals(0.0),
+                            pascals(0.0),
+                            pascals(-1.0e6),
+                        ]),
+                    ),
+                ],
+            ),
+        ]);
+        assert_one_coded_error(
+            &solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            ),
+            DiagnosticCode::FeaLoadKindUnsupported,
+            "TractionLoad",
         );
-        assert_eq!(extract_execution_params(&opts_a), (true, Some(4)));
-
-        // (b) deterministic = false, threads stored in the real runtime
-        //     Option<Int> representation `Value::Option(Some(Int(8)))` → (false, Some(8)).
-        let opts_b = make_options(
-            [
-                ("deterministic".to_string(), Value::Bool(false)),
-                (
-                    "threads".to_string(),
-                    Value::Option(Some(Box::new(Value::Int(8)))),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        assert_eq!(extract_execution_params(&opts_b), (false, Some(8)));
-
-        // (c) threads = none (`Value::Option(None)`), `deterministic` field absent
-        //     → both fall back to defaults (false, None).
-        let opts_c = make_options(
-            [("threads".to_string(), Value::Option(None))]
-                .into_iter()
-                .collect(),
-        );
-        assert_eq!(extract_execution_params(&opts_c), (false, None));
-
-        // (d) instance carrying only an unrelated field (neither `deterministic`
-        //     nor `threads` present) → defaults (false, None).
-        let opts_d = make_options(
-            [("require_hex_wedge".to_string(), Value::Bool(false))]
-                .into_iter()
-                .collect(),
-        );
-        assert_eq!(extract_execution_params(&opts_d), (false, None));
-
-        // (e) non-StructureInstance → defaults (false, None).
-        assert_eq!(extract_execution_params(&Value::Real(1.0)), (false, None));
-    }
-
-    /// step-1 RED (task 4902): `extract_adaptive_params` reads the adaptive
-    /// opt-in gate + the three budget knobs from an `ElasticOptions`-shaped
-    /// `Value`, mirroring `extract_execution_params`'s missing-field fallback
-    /// discipline. Also derives `knobs_are_nondefault` (true iff any knob
-    /// differs from its stdlib default), which the silent-no-op warning
-    /// (step-17/18) keys on.
-    ///
-    /// Stdlib defaults (`solver_elastic.ri:301-303,325`): `adaptive = false`,
-    /// `target_accuracy = 0.05`, `max_refinement_iterations = 5`,
-    /// `max_dofs = 5000000`.
-    ///
-    /// RED: `extract_adaptive_params` / `AdaptiveParams` do not exist yet →
-    /// compile-fail.
-    #[test]
-    fn extract_adaptive_params_reads_gate_and_knobs() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let make_options = |fields: PersistentMap<String, Value>| {
-            Value::StructureInstance(Box::new(StructureInstanceData {
-                type_name: "ElasticOptions".to_string(),
-                type_id: StructureTypeId(u32::MAX),
-                version: 0,
-                fields,
-            }))
-        };
-
-        // (a) all knobs explicit and non-default, adaptive = true.
-        let opts_a = make_options(
-            [
-                ("adaptive".to_string(), Value::Bool(true)),
-                ("target_accuracy".to_string(), Value::Real(0.01)),
-                ("max_refinement_iterations".to_string(), Value::Int(3)),
-                ("max_dofs".to_string(), Value::Int(1_000)),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        let params_a = extract_adaptive_params(&opts_a);
-        assert!(params_a.adaptive, "adaptive must read true");
-        assert_eq!(params_a.target_accuracy, 0.01);
-        assert_eq!(params_a.max_refinement_iterations, 3);
-        assert_eq!(params_a.max_dofs, 1_000);
-        assert!(
-            params_a.knobs_are_nondefault,
-            "all three knobs differ from default → nondefault"
-        );
-
-        // (b) missing fields (non-StructureInstance) → stdlib defaults, and
-        //     the defaults themselves must NOT count as nondefault.
-        let params_b = extract_adaptive_params(&Value::Real(1.0));
-        assert!(!params_b.adaptive);
-        assert_eq!(params_b.target_accuracy, 0.05);
-        assert_eq!(params_b.max_refinement_iterations, 5);
-        assert_eq!(params_b.max_dofs, 5_000_000);
-        assert!(
-            !params_b.knobs_are_nondefault,
-            "stdlib defaults must not be flagged nondefault"
-        );
-
-        // (c) a bare ElasticOptions()-shaped instance (no fields set at all)
-        //     must resolve identically to (b) — an empty field map is the
-        //     runtime shape when every ctor arg took its default.
-        let opts_c = make_options([].into_iter().collect());
-        let params_c = extract_adaptive_params(&opts_c);
-        assert!(!params_c.adaptive);
-        assert_eq!(params_c.target_accuracy, 0.05);
-        assert_eq!(params_c.max_refinement_iterations, 5);
-        assert_eq!(params_c.max_dofs, 5_000_000);
-        assert!(!params_c.knobs_are_nondefault);
-
-        // (d) adaptive=false but ONE knob nondefault → knobs_are_nondefault.
-        let opts_d = make_options(
-            [("max_dofs".to_string(), Value::Int(42))]
-                .into_iter()
-                .collect(),
-        );
-        let params_d = extract_adaptive_params(&opts_d);
-        assert!(!params_d.adaptive);
-        assert_eq!(params_d.max_dofs, 42);
-        assert!(
-            params_d.knobs_are_nondefault,
-            "a single nondefault knob must still flag knobs_are_nondefault"
-        );
-
-        // (e) negative/absent max_refinement_iterations → falls back to the
-        //     default (5), not a panic or a wrapped/truncated value.
-        let opts_e = make_options(
-            [("max_refinement_iterations".to_string(), Value::Int(-1))]
-                .into_iter()
-                .collect(),
-        );
-        assert_eq!(extract_adaptive_params(&opts_e).max_refinement_iterations, 5);
     }
 
     /// step-3 RED (task 4902): `budget_reason_to_value` maps each
@@ -7884,27 +7594,11 @@ mod tests {
         );
     }
 
-    /// step-3 RED (task 4264): box_face_pressure_conserves_resultant.
-    ///
-    /// Build a unit-cube [0,1]^3 mesh with 8 corner nodes and the standard
-    /// 6-tet Freudenthal connectivity (same hex split as solve_cantilever_fea).
-    /// Verify:
-    ///   (a) collect_box_face_triangles for x_max returns triangles whose
-    ///       total area equals 1.0 (±1e-9).
-    ///   (b) assemble_box_face_pressures with magnitude=1.0 on x_max yields
-    ///       global resultant Σf = (-1, 0, 0) within abs 1e-9 (pressure is
-    ///       inward on x_max → -x; Σf = -p·A·x̂).
-    ///
-    /// Achievability basis: kernel apply_traction_load already proves
-    /// Σf = face_area·traction (neumann.rs conservation tests + Lamé test 4113);
-    /// a tiling of the face sums to total area exactly.
-    ///
-    /// RED: collect_box_face_triangles / assemble_box_face_pressures / box_face_plane
-    ///      do not exist yet.
-    #[test]
-    fn box_face_pressure_conserves_resultant() {
-        // Unit-cube mesh: 8 corner nodes of [0,1]^3.
-        let coords: Vec<[f64; 3]> = vec![
+    /// The unit cube [0,1]^3: its 8 corner nodes and the standard 6-tet
+    /// Freudenthal split (the single-hex case of solve_cantilever_fea,
+    /// c[0..7] = nodes 0..7 for hx=hy=hz=0).
+    fn unit_cube_mesh() -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
+        let coords = vec![
             [0.0, 0.0, 0.0], // 0
             [1.0, 0.0, 0.0], // 1
             [1.0, 1.0, 0.0], // 2
@@ -7914,9 +7608,7 @@ mod tests {
             [1.0, 1.0, 1.0], // 6
             [0.0, 1.0, 1.0], // 7
         ];
-        // Freudenthal 6-tet split — identical to the single-hex case in
-        // solve_cantilever_fea (c[0..7] = nodes 0..7 for hx=hy=hz=0).
-        let tets: Vec<[usize; 4]> = vec![
+        let tets = vec![
             [0, 1, 2, 6], // T0
             [0, 2, 3, 6], // T1
             [0, 5, 1, 6], // T2
@@ -7924,6 +7616,42 @@ mod tests {
             [0, 4, 5, 6], // T4
             [0, 7, 4, 6], // T5
         ];
+        (coords, tets)
+    }
+
+    /// The force vector one pressure of `magnitude` 1 on the unit cube's
+    /// x_max face assembles to, pushing along `direction`.
+    fn unit_cube_x_max_pressure(direction: PressureDirection) -> Vec<f64> {
+        let (coords, tets) = unit_cube_mesh();
+        let mut f = vec![0.0_f64; 3 * coords.len()];
+        let specs = [PressureSpec {
+            magnitude: 1.0,
+            face: "x_max".to_string(),
+            direction,
+        }];
+        assemble_box_face_pressures(&mut f, &coords, &tets, &specs, 1.0, 1.0, 1.0);
+        f
+    }
+
+    fn resultant(f: &[f64]) -> [f64; 3] {
+        f.chunks_exact(3).fold([0.0; 3], |sum, dof| {
+            [sum[0] + dof[0], sum[1] + dof[1], sum[2] + dof[2]]
+        })
+    }
+
+    /// On the unit cube's x_max face (task 4264):
+    ///   (a) collect_box_face_triangles returns triangles whose total area
+    ///       equals 1.0 (±1e-9).
+    ///   (b) assemble_box_face_pressures with magnitude=1.0 yields global
+    ///       resultant Σf = (-1, 0, 0) within abs 1e-9 (pressure is inward on
+    ///       x_max → -x; Σf = -p·A·x̂).
+    ///
+    /// Achievability basis: kernel apply_traction_load already proves
+    /// Σf = face_area·traction (neumann.rs conservation tests + Lamé test 4113);
+    /// a tiling of the face sums to total area exactly.
+    #[test]
+    fn box_face_pressure_conserves_resultant() {
+        let (coords, tets) = unit_cube_mesh();
 
         // (a) Collect triangles on the x_max face (axis=0, at_max=true, extent=1.0).
         let tris = collect_box_face_triangles(&coords, &tets, 0, true, 1.0, 1e-9);
@@ -7952,19 +7680,7 @@ mod tests {
         );
 
         // (b) Assemble pressure loads; check global resultant Σf = (-1, 0, 0).
-        let mut f = vec![0.0_f64; 3 * coords.len()];
-        let specs = [PressureSpec {
-            magnitude: 1.0,
-            face: "x_max".to_string(),
-            direction: "normal".to_string(),
-        }];
-        assemble_box_face_pressures(&mut f, &coords, &tets, &specs, 1.0, 1.0, 1.0);
-
-        let (sum_x, sum_y, sum_z) = f
-            .chunks_exact(3)
-            .fold((0.0_f64, 0.0_f64, 0.0_f64), |(sx, sy, sz), dof| {
-                (sx + dof[0], sy + dof[1], sz + dof[2])
-            });
+        let [sum_x, sum_y, sum_z] = resultant(&unit_cube_x_max_pressure(PressureDirection::Normal));
         assert!(
             (sum_x - (-1.0)).abs() < 1e-9,
             "Σfx should be -1.0 (inward on x_max), got {sum_x}"
@@ -7973,11 +7689,39 @@ mod tests {
         assert!(sum_z.abs() < 1e-9, "Σfz should be 0.0, got {sum_z}");
     }
 
+    /// D9′: `Fixed { dir }` applies traction `magnitude * dir` in global
+    /// coordinates, neither face-relative nor projected onto the face.
+    #[test]
+    fn box_face_fixed_pressure_applies_magnitude_along_dir() {
+        let fixed = |dir: [f64; 3]| PressureDirection::Fixed {
+            dir: reify_ir::UnitVec3::from_vector(dir).expect("a unit fixture direction"),
+        };
+        let bits = |f: &[f64]| f.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+
+        // (a) The inward normal is Normal, bit for bit.
+        assert_eq!(
+            bits(&unit_cube_x_max_pressure(fixed([-1.0, 0.0, 0.0]))),
+            bits(&unit_cube_x_max_pressure(PressureDirection::Normal)),
+        );
+
+        // (b) A dir orthogonal to the face shears it; (c) an outward dir pulls.
+        for (dir, expected) in [
+            ([0.0, 0.0, -1.0], [0.0, 0.0, -1.0]),
+            ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ] {
+            let sum = resultant(&unit_cube_x_max_pressure(fixed(dir)));
+            assert!(
+                (0..3).all(|i| (sum[i] - expected[i]).abs() < 1e-9),
+                "dir {dir:?}: Σf should be {expected:?}, got {sum:?}"
+            );
+        }
+    }
+
     /// step-5 RED (task 4264): solve_cantilever_fea_with_x_max_pressure_compresses_inward.
     ///
     /// Geometry: length=1.0 m, width=0.1 m, height=0.1 m, isotropic steel
     /// (E=200 GPa, ν=0.3). tip_force=0.0, pressures=[PressureSpec{magnitude:1e6,
-    /// face:"x_max", direction:"normal"}] — root face x=0 is auto-clamped.
+    /// face:"x_max", direction:Normal}] — root face x=0 is auto-clamped.
     ///
     /// Expected (sign-only, no tight magnitude band):
     /// - result.converged == true
@@ -7998,7 +7742,7 @@ mod tests {
         let pressures = [PressureSpec {
             magnitude: 1.0e6,
             face: "x_max".to_string(),
-            direction: "normal".to_string(),
+            direction: PressureDirection::Normal,
         }];
 
         let (result, _warm) = solve_cantilever_fea(
@@ -8016,7 +7760,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         assert!(result.converged, "FEA must converge under x_max pressure");
 
@@ -8036,6 +7781,111 @@ mod tests {
             result.max_von_mises.is_finite() && result.max_von_mises > 0.0,
             "max_von_mises must be finite > 0, got {}",
             result.max_von_mises
+        );
+    }
+
+    /// `[length, width, height]` (m) of the synthetic box the traction tests load.
+    const TRACTION_TEST_BOX: [f64; 3] = [1.0, 0.1, 0.1];
+    const TRACTION_TEST_PRESSURE: f64 = 1.0e6;
+
+    /// Solves `TRACTION_TEST_BOX` once under `TRACTION_TEST_PRESSURE` on `face`
+    /// and once under `tip_force` on the tip set `load_set` picks from the mesh
+    /// (`None`: the solve's own x_max face), and asserts the two displacement
+    /// fields agree to CG stopping noise: the tip force assembles as that
+    /// pressure.
+    fn assert_tip_force_loads_like_face_pressure(
+        case: &str,
+        grid_override: Option<(usize, usize, usize)>,
+        face: &str,
+        tip_force: [f64; 3],
+        load_set: impl Fn(&[[f64; 3]]) -> Option<Vec<usize>>,
+    ) {
+        let model = MaterialModel::Isotropic(IsotropicElastic {
+            youngs_modulus: 200e9,
+            poisson_ratio: 0.3,
+        });
+        let [length, width, height] = TRACTION_TEST_BOX;
+        let solve = |tip_force, pressures: &[PressureSpec], bc_override| {
+            let (result, _warm) = solve_cantilever_fea(
+                &model,
+                length,
+                width,
+                height,
+                None,
+                tip_force,
+                None,
+                pressures,
+                [0.0; 3],
+                true,
+                None,
+                None,
+                bc_override,
+                grid_override,
+            )
+            .expect("well-shaped test mesh passes the degenerate-tet gate");
+            assert!(result.converged, "{case}: solve did not converge");
+            result
+        };
+        let pressure = [PressureSpec {
+            magnitude: TRACTION_TEST_PRESSURE,
+            face: face.to_string(),
+            direction: PressureDirection::Normal,
+        }];
+        let by_pressure = solve([0.0; 3], &pressure, None);
+        let bc_override = load_set(&by_pressure.coords).map(|load| (None, Some(load)));
+        let by_tip_force = solve(tip_force, &[], bc_override);
+
+        let scale = by_pressure.u.iter().fold(0.0_f64, |m, u| m.max(u.abs()));
+        let gap = by_tip_force
+            .u
+            .iter()
+            .zip(by_pressure.u.iter())
+            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        // Empirical: CG's tolerance bounds the residual, not this gap.
+        assert!(
+            gap <= 1e-6 * scale,
+            "{case}: tip-force and {face}-pressure solves differ by {gap:e} \
+             (max |u| = {scale:e})",
+        );
+    }
+
+    /// Task 7448: the tip force loads the synthetic x_max face as the uniform
+    /// traction of its resultant, on the default grid and on a grid the
+    /// uniform adaptive lane produces.
+    #[test]
+    fn tip_force_is_the_uniform_traction_of_its_resultant_on_the_synthetic_tip_face() {
+        let [_, width, height] = TRACTION_TEST_BOX;
+        let x_max_resultant = [-TRACTION_TEST_PRESSURE * width * height, 0.0, 0.0];
+        for grid_override in [None, Some((8, 2, 4))] {
+            assert_tip_force_loads_like_face_pressure(
+                &format!("grid {grid_override:?}"),
+                grid_override,
+                "x_max",
+                x_max_resultant,
+                |_| None,
+            );
+        }
+    }
+
+    /// Task 7448: a selector-resolved (task 4092) load set on a face other
+    /// than x_max also gets the uniform traction of the tip resultant.
+    #[test]
+    fn selector_resolved_load_set_gets_the_uniform_traction_of_its_resultant() {
+        let [length, width, height] = TRACTION_TEST_BOX;
+        let z_max_resultant = [0.0, 0.0, -TRACTION_TEST_PRESSURE * length * width];
+        let z_max_face_nodes = |coords: &[[f64; 3]]| {
+            Some(
+                (0..coords.len())
+                    .filter(|&n| coords[n][2] >= height - 1e-9)
+                    .collect(),
+            )
+        };
+        assert_tip_force_loads_like_face_pressure(
+            "z_max load set",
+            None,
+            "z_max",
+            z_max_resultant,
+            z_max_face_nodes,
         );
     }
 
@@ -8091,7 +7941,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         // Tip deflection = max |u_z| over tip-face nodes.
         let tip_deflection = result
@@ -8176,7 +8027,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
         // Solve with the anisotropic identity-frame lift path.
         let (aniso_result, _) = solve_cantilever_fea(
             &MaterialModel::Anisotropic(aniso),
@@ -8193,7 +8045,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         // Both must converge.
         assert!(iso_result.converged, "isotropic solve must converge");
@@ -8310,7 +8163,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         // Analytic σ_max = 6·P·L / (b·h²) — independent of material stiffness.
         let sigma_analytic = 6.0 * tip_force * length / (width * height * height);
@@ -8475,7 +8329,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         // Expected mesh counts: nz=6, nx=round(0.8/0.1*6)=48, ny=1
         let nz_exp = 6usize;
@@ -8562,53 +8417,34 @@ mod tests {
 
     /// `Value::List` with one `PointLoad { force: Real }` (trampoline sums force).
     fn shell9_make_point_loads(force_n: f64) -> Value {
-        let fields: PersistentMap<String, Value> = [("force".to_string(), Value::Real(force_n))]
-            .into_iter()
-            .collect();
-        Value::List(vec![Value::StructureInstance(Box::new(
-            StructureInstanceData {
-                type_id: StructureTypeId(u32::MAX),
-                type_name: "PointLoad".to_string(),
-                version: 1,
-                fields,
-            },
-        ))])
-    }
-
-    /// `Value::List` with one `FixedSupport` (fields not inspected; presence clamps).
-    fn shell9_make_supports() -> Value {
-        Value::List(vec![Value::StructureInstance(Box::new(
-            StructureInstanceData {
-                type_id: StructureTypeId(u32::MAX),
-                type_name: "FixedSupport".to_string(),
-                version: 1,
-                fields: [].into_iter().collect(),
-            },
-        ))])
-    }
-
-    /// `ElasticOptions` with the given `ShellForce` variant + default
-    /// `shell_threshold = 0.2`. `shell_force` is a `Value::Enum`.
-    fn shell9_make_options(shell_force_variant: &str) -> Value {
-        let fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: shell_force_variant.to_string(),
-                    payload: vec![],
-                },
+        Value::List(vec![
+            crate::compute_targets::stdlib_inputs::test_support::point_load(
+                Value::Real(force_n),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
-            ("shell_threshold".to_string(), Value::Real(0.2)),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields,
-        }))
+        ])
+    }
+
+    /// `Value::List` with one `FixedSupport(target: face(body, "root"))`, the
+    /// face the synthetic cantilever clamps.
+    fn shell9_make_supports() -> Value {
+        use crate::compute_targets::stdlib_inputs::test_support::{fixed_support, named_target};
+        Value::List(vec![fixed_support(named_target(SYNTHETIC_CLAMP_FACE))])
+    }
+
+    /// The ctor-built `ElasticOptions(shell_force: <variant>)`: every other
+    /// knob at its declared default.
+    fn shell9_make_options(shell_force_variant: &str) -> Value {
+        elastic_options_with(&[(
+            "shell_force",
+            Value::enum_unit("ShellForce", shell_force_variant),
+        )])
+    }
+
+    /// The ctor-built `ElasticOptions()` with `overrides` spelled.
+    fn elastic_options_with(overrides: &[(&str, Value)]) -> Value {
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        with_fields(stdlib_default_instance("ElasticOptions"), overrides)
     }
 
     /// Extract the `SampledField.data` vec from a `Value::Field { Sampled }`.
@@ -8657,39 +8493,35 @@ mod tests {
     /// no-op footgun — the knob has no effect on a non-adaptive solve.
     /// Assert the trampoline still returns the trivial non-adaptive
     /// a-posteriori fields AND emits a Warning diagnostic naming the no-op.
-    /// A bare `ElasticOptions()` (every knob at its stdlib default, adaptive
-    /// false) must emit NO such warning — the RATIFIED silent-no-op guard
-    /// fires only on an explicit non-default assignment (see
-    /// `extract_adaptive_params`'s `knobs_are_nondefault` detector,
-    /// step-1/2).
+    /// An `ElasticOptions()` with every knob at its declared default
+    /// (adaptive false) must emit NO such warning — the RATIFIED silent-no-op
+    /// guard fires only on a non-default value (`knobs_are_nondefault`).
     ///
     /// RED: the step-16 wiring does not push this warning yet → fails until
     /// step-18.
     #[test]
     fn knobs_set_without_adaptive_emits_warning() {
-        // (a) isotropic material, a load present, target_accuracy set to a
-        // NON-DEFAULT value (0.01 != the stdlib default 0.05), `adaptive`
-        // absent (defaults false), shell_force explicitly Off (force the tet
-        // path regardless of the body's aspect ratio) → must warn.
-        let options_nondefault_fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("target_accuracy".to_string(), Value::Real(0.01)),
-        ]
-        .into_iter()
-        .collect();
-        let options_nondefault = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields: options_nondefault_fields,
-        }));
+        // (a) isotropic material, a load present, target_accuracy spelled
+        // away from its declared default (half of it, read off the ctor-built
+        // instance), `adaptive` at its default false, shell_force explicitly
+        // Off (force the tet path regardless of the body's aspect ratio) →
+        // must warn.
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        let solid = with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[("shell_force", Value::enum_unit("ShellForce", "Off"))],
+        );
+        let declared_accuracy = match &solid {
+            Value::StructureInstance(data) => match data.fields.get("target_accuracy") {
+                Some(Value::Real(r)) => *r,
+                other => panic!("ElasticOptions().target_accuracy must be a Real, got {other:?}"),
+            },
+            other => panic!("ElasticOptions() must be a structure, got {other:?}"),
+        };
+        let options_nondefault = with_fields(
+            solid.clone(),
+            &[("target_accuracy", Value::Real(declared_accuracy / 2.0))],
+        );
 
         let value_inputs = [
             shell9_make_isotropic_material(205e9, 0.29),
@@ -8731,23 +8563,9 @@ mod tests {
              adaptive is false, got: {diagnostics:?}"
         );
 
-        // (b) bare ElasticOptions() (every knob default, adaptive false) →
-        // NO such warning.
-        let options_default = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields: [(
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            )]
-            .into_iter()
-            .collect(),
-        }));
+        // (b) ElasticOptions(shell_force: Off), every other knob at its
+        // declared default and adaptive false → NO such warning.
+        let options_default = solid;
         let value_inputs_default = [
             shell9_make_isotropic_material(205e9, 0.29),
             shell9_make_len(1.0),
@@ -8823,25 +8641,10 @@ mod tests {
             fields: aniso_material_fields,
         }));
 
-        let options_adaptive_fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("adaptive".to_string(), Value::Bool(true)),
-        ]
-        .into_iter()
-        .collect();
-        let options_adaptive = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields: options_adaptive_fields,
-        }));
+        let options_adaptive = elastic_options_with(&[
+            ("shell_force", Value::enum_unit("ShellForce", "Off")),
+            ("adaptive", Value::Bool(true)),
+        ]);
 
         let value_inputs = [
             aniso_material,
@@ -9042,18 +8845,14 @@ mod tests {
 
     // ── task 4245 — directional PointLoad ──────────────────────────────────────
 
-    /// step-3 RED (task 4245): `extract_loads` must return a per-axis [f64;3]
-    /// force vector instead of a scalar f64.
+    /// task 4245: the collection sums each PointLoad's `force · direction`
+    /// into a per-axis tip force.
     ///
     /// Cases:
     ///   (a) PointLoad{force:1000, direction:[0,-1,0]}  → [0,-1000,0]
-    ///   (b) PointLoad{force:500}  (no direction field) → [0,0,-500] (default -Z)
     ///   (c) two orthogonal loads: [0,0,-1]*1000 + [0,-1,0]*500 → [0,-500,-1000]
-    ///
-    /// RED: `extract_loads` currently returns `(f64, Vec<PressureSpec>)`;
-    /// destructuring as `([fx,fy,fz], _)` is a compile-fail until step-4.
     #[test]
-    fn extract_loads_accumulates_per_axis_force_vector() {
+    fn collect_loads_accumulates_per_axis_force_vector() {
         use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
 
         fn make_point_load_with_dir(force: f64, dir: [f64; 3]) -> Value {
@@ -9061,11 +8860,7 @@ mod tests {
                 ("force".to_string(), Value::Real(force)),
                 (
                     "direction".to_string(),
-                    Value::List(vec![
-                        Value::Real(dir[0]),
-                        Value::Real(dir[1]),
-                        Value::Real(dir[2]),
-                    ]),
+                    reify_test_support::values::direction_val(dir[0], dir[1], dir[2]),
                 ),
             ]
             .into_iter()
@@ -9078,36 +8873,17 @@ mod tests {
             }))
         }
 
-        fn make_point_load_no_dir(force: f64) -> Value {
-            let fields: PersistentMap<String, Value> = [("force".to_string(), Value::Real(force))]
-                .into_iter()
-                .collect();
-            Value::StructureInstance(Box::new(StructureInstanceData {
-                type_name: "PointLoad".to_string(),
-                type_id: StructureTypeId(u32::MAX),
-                version: 0,
-                fields,
-            }))
-        }
+        // PRD direction-typing B9 row 1: a basis Direction normalises by
+        // exactly 1.0, so the summed force is bit-exact.
+        let bits = |v: [f64; 3]| v.map(f64::to_bits);
 
         // (a) explicit direction [0,-1,0] with force 1000 → [0,-1000,0]
         let loads_a = Value::List(vec![make_point_load_with_dir(1000.0, [0.0, -1.0, 0.0])]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads_a, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(a) expected fx≈0, got {fx}");
-        assert!(
-            (fy - (-1000.0)).abs() < 1e-9,
-            "(a) expected fy=-1000, got {fy}"
-        );
-        assert!((fz).abs() < 1e-9, "(a) expected fz≈0, got {fz}");
-
-        // (b) no direction field → default [0,0,-1]; force 500 → [0,0,-500]
-        let loads_b = Value::List(vec![make_point_load_no_dir(500.0)]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads_b, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(b) expected fx≈0, got {fx}");
-        assert!((fy).abs() < 1e-9, "(b) expected fy≈0, got {fy}");
-        assert!(
-            (fz - (-500.0)).abs() < 1e-9,
-            "(b) expected fz=-500, got {fz}"
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_a, 0.0).unwrap();
+        assert_eq!(
+            bits(tip_force),
+            bits([0.0, -1000.0, 0.0]),
+            "(a) {tip_force:?}"
         );
 
         // (c) two orthogonal loads: [0,0,-1]*1000 + [0,-1,0]*500 → [0,-500,-1000]
@@ -9115,425 +8891,17 @@ mod tests {
             make_point_load_with_dir(1000.0, [0.0, 0.0, -1.0]),
             make_point_load_with_dir(500.0, [0.0, -1.0, 0.0]),
         ]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads_c, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(c) expected fx≈0, got {fx}");
-        assert!(
-            (fy - (-500.0)).abs() < 1e-9,
-            "(c) expected fy=-500, got {fy}"
-        );
-        assert!(
-            (fz - (-1000.0)).abs() < 1e-9,
-            "(c) expected fz=-1000, got {fz}"
-        );
-    }
-
-    /// amendment (task 4245 esc): `extract_loads` direction elements carried as
-    /// `Value::Scalar` (e.g. structure-def defaults materialising as dimensionless
-    /// scalars) are handled by the `Value::Scalar { si_value, .. }` branch.
-    ///
-    /// This test covers suggestion-3 from the code-review: the Scalar branch was
-    /// claimed as the path for structure-def defaults, but had no dedicated
-    /// regression test.  A PointLoad whose direction list contains `Value::Scalar`
-    /// elements must behave identically to one with `Value::Real` elements.
-    #[test]
-    fn extract_loads_direction_scalar_elements_handled() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        // Build a PointLoad where direction elements are Value::Scalar
-        // (dimensionless), mirroring structure-def default materialisation.
-        let dir_scalars: Vec<Value> = [-0.0_f64, -1.0_f64, 0.0_f64]
-            .iter()
-            .map(|&v| Value::Scalar {
-                si_value: v,
-                dimension: DimensionVector::DIMENSIONLESS,
-            })
-            .collect();
-        let fields: PersistentMap<String, Value> = [
-            ("force".to_string(), Value::Real(800.0)),
-            ("direction".to_string(), Value::List(dir_scalars)),
-        ]
-        .into_iter()
-        .collect();
-        let point_load = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "PointLoad".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields,
-        }));
-
-        let loads = Value::List(vec![point_load]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads, 0.0).unwrap();
-        // force=800, direction=[0,-1,0] → tip_force_vec=[0,-800,0]
-        assert!((fx).abs() < 1e-9, "expected fx≈0, got {fx}");
-        assert!((fy - (-800.0)).abs() < 1e-9, "expected fy=-800, got {fy}");
-        assert!((fz).abs() < 1e-9, "expected fz≈0, got {fz}");
-    }
-
-    /// PRD invariant I2 ("no coercion: a reader never substitutes a
-    /// default, a `0.0` floor, or a `1.0` sentinel for a *present* value",
-    /// `dimension-checked-readers.md`) applied to a PRESENT,
-    /// correctly-SHAPED `direction` component that carries a unit: it must
-    /// be rejected, not silently coerced.
-    ///
-    /// Why the MaterialFrame axis gate and this fix had to land in one
-    /// commit: gating `dimensionless_component` alone, without also
-    /// Result-ifying `read_direction_or_neg_z`'s old `.unwrap_or(0.0)`,
-    /// would have turned a unit-strip (this component's SI magnitude read
-    /// as the bare component, `fy == -800.0`) into something strictly
-    /// worse — the stale `.unwrap_or` would have coerced the now-rejected
-    /// component to `0.0`, silently deleting the whole load direction
-    /// instead of just stripping a unit from one axis.
-    #[test]
-    fn extract_loads_rejects_a_dimensioned_direction_component() {
-        let dir = Value::Vector(vec![
-            Value::Real(0.0),
-            Value::Scalar {
-                si_value: -1.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Value::Real(0.0),
-        ]);
-        let point_load = point_load_with_direction_value(800.0, dir);
-
-        let res = extract_loads(&Value::List(vec![point_load]), 0.0);
-        assert!(
-            matches!(
-                res,
-                Err(FeaValueShapeError::WrongDimension {
-                    expected: "Real",
-                    ..
-                })
-            ),
-            "expected Err(WrongDimension {{ expected: \"Real\", .. }}) for a \
-             PRESENT, correctly-shaped direction component carrying a unit — \
-             without the gate the unit is silently stripped and this reads \
-             as fy=-800.0; without also Result-ifying read_direction_or_neg_z \
-             the same input would instead give fy=0.0, silently deleting the \
-             whole load direction. Asserting the variant (not just is_err) \
-             pins that this is a real dimension check, not a fluke \
-             ExpectedScalar; got: {:?}",
-            res
-        );
-    }
-
-    /// [reviewer_comprehensive] test-coverage (task #7019): the sibling
-    /// REJECT case to the dimensioned-Scalar test above — a DEFINED,
-    /// non-numeric direction component inside an otherwise correctly-shaped
-    /// 3-element direction must also be rejected, not just a wrong-dimension
-    /// Scalar. This pins the OTHER side of the boundary
-    /// `read_direction_or_neg_z` draws between a present-but-unreadable
-    /// component (`Err`) and a mis-SHAPED whole `direction` field (the
-    /// documented `-Z` fallback, pinned by
-    /// `extract_loads_malformed_direction_defaults_to_neg_z`'s own
-    /// `Value::String` leg) — that leg's `Value::String` replaces the WHOLE
-    /// `direction` field, while this one plants it as one of three elements.
-    #[test]
-    fn extract_loads_rejects_a_non_numeric_direction_component() {
-        let dir = Value::Vector(vec![
-            Value::Real(0.0),
-            Value::String("up".to_string()),
-            Value::Real(0.0),
-        ]);
-        let loads = Value::List(vec![point_load_with_direction_value(800.0, dir)]);
-        let res = extract_loads(&loads, 0.0);
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "expected Err(ExpectedScalar) for a non-numeric direction \
-             component inside an otherwise correctly-shaped 3-element \
-             direction — distinct from a mis-shaped WHOLE direction field, \
-             which keeps the documented -Z fallback instead; got: {:?}",
-            res
-        );
-    }
-
-    /// Regression guard (task #7019 review [reviewer_comprehensive]) for a
-    /// bug in an earlier version of `read_direction_or_neg_z`: folding
-    /// `Acceptance::Undefined` into the `Rejected` handling turned a
-    /// `Value::Undef` direction component into `Err(ExpectedScalar)`,
-    /// hard-failing the whole solve via `extract_loads` → `gate_or_fail!`
-    /// instead of degrading quietly. PRD `dimension-checked-readers.md`
-    /// decision 2 — "`Undef` in => `Undef` out, quietly" — and acceptance
-    /// row B6 forbid that: an unresolved component is expected transient
-    /// solver state, not a mistake, and only a *defined-but-wrong* value is
-    /// a fault. See [`ComponentRead`]'s doc for the fix (Undef surfaced to
-    /// the caller rather than folded away) and
-    /// `extract_vec3_si_treats_an_undef_component_as_a_shape_error` for the
-    /// sibling characterization lock on the OTHER reader's (deliberately
-    /// different) policy.
-    ///
-    /// Four legs, covering both `PointLoad` and `Gravity` and both the
-    /// `Value::Vector` and `Value::List` direction spellings.
-    #[test]
-    fn extract_loads_undef_direction_component_degrades_quietly() {
-        // (a) PointLoad, all-Undef-bearing direction: the pre-diff outcome
-        // exactly — the Undef component reads 0.0, the direction collapses to
-        // zero, and the load contributes nothing.
-        let dir_a = Value::Vector(vec![Value::Real(0.0), Value::Undef, Value::Real(0.0)]);
-        let loads_a = Value::List(vec![point_load_with_direction_value(800.0, dir_a)]);
-        let res_a = extract_loads(&loads_a, 0.0);
-        assert!(
-            res_a.is_ok(),
-            "an Undef direction component is transient unresolved solver \
-             state (PRD decision 2), not a defined-but-wrong value — it must \
-             degrade quietly to 0.0 per-component, not hard-fail the whole \
-             solve; got: {:?}",
-            res_a
-        );
-        let ([fx, fy, fz], _, _) = res_a.unwrap();
-        assert!(
-            fx.abs() < 1e-9 && fy.abs() < 1e-9 && fz.abs() < 1e-9,
-            "all-Undef-bearing direction [0, Undef, 0] must collapse to a \
-             zero direction and contribute nothing, got [{fx}, {fy}, {fz}]"
-        );
-
-        // (b) PointLoad, MIXED direction — the case where "restore pre-diff"
-        // and "skip the load" diverge, so it is pinned deliberately rather
-        // than left to fall out. This is a deliberate exact-preservation of
-        // pre-diff semantics under decision 2's operative clause ("keeps its
-        // EXISTING quiet degradation"); whether a partially-Undef direction
-        // should instead suppress the whole load is a genuinely open
-        // question this task does not answer (follow-up filed).
-        let dir_b = Value::Vector(vec![Value::Real(1.0), Value::Undef, Value::Real(0.0)]);
-        let loads_b = Value::List(vec![point_load_with_direction_value(800.0, dir_b)]);
-        let res_b = extract_loads(&loads_b, 0.0);
-        assert!(
-            res_b.is_ok(),
-            "a MIXED direction with one Undef component must still degrade \
-             quietly per-component rather than fail the whole load, got: {:?}",
-            res_b
-        );
-        let ([fx, fy, fz], _, _) = res_b.unwrap();
-        assert!(
-            (fx - 800.0).abs() < 1e-9 && fy.abs() < 1e-9 && fz.abs() < 1e-9,
-            "mixed direction [1, Undef, 0] with force 800 must give \
-             tip_force=[800, 0, 0] — the Undef component alone reads 0.0 — \
-             got [{fx}, {fy}, {fz}]"
-        );
-
-        // (c) Gravity: both consumers must be covered, because
-        // read_direction_or_neg_z is ?-threaded at both the PointLoad arm and
-        // the Gravity arm of extract_loads.
-        let dir_c = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Undef]);
-        let gravity = gravity_with_direction_value(9.81, dir_c);
-        let res_c = extract_loads(&Value::List(vec![gravity]), 7850.0);
-        assert!(
-            res_c.is_ok(),
-            "a Gravity direction with an Undef component must also degrade \
-             quietly — read_direction_or_neg_z is ?-threaded at both the \
-             PointLoad and Gravity arms of extract_loads, got: {:?}",
-            res_c
-        );
-        let (_, _, [bx, by, bz]) = res_c.unwrap();
-        assert!(
-            bx.abs() < 1e-9 && by.abs() < 1e-9 && bz.abs() < 1e-9,
-            "all-Undef-bearing Gravity direction [0, 0, Undef] must give \
-             body_force=[0, 0, 0], got [{bx}, {by}, {bz}]"
-        );
-
-        // (d) Value::List spelling — repeats leg (a) with Value::List instead
-        // of Value::Vector, since the reader accepts both deliberately and
-        // Rust-constructed fixtures legitimately build a List.
-        let dir_d = Value::List(vec![Value::Real(0.0), Value::Undef, Value::Real(0.0)]);
-        let loads_d = Value::List(vec![point_load_with_direction_value(800.0, dir_d)]);
-        let res_d = extract_loads(&loads_d, 0.0);
-        assert!(
-            res_d.is_ok(),
-            "the Value::List spelling of an all-Undef-bearing direction must \
-             degrade quietly exactly like the Value::Vector spelling, got: {:?}",
-            res_d
-        );
-        let ([fx, fy, fz], _, _) = res_d.unwrap();
-        assert!(
-            fx.abs() < 1e-9 && fy.abs() < 1e-9 && fz.abs() < 1e-9,
-            "List-spelled all-Undef-bearing direction [0, Undef, 0] must \
-             collapse to a zero direction, got [{fx}, {fy}, {fz}]"
-        );
-    }
-
-    // ── task 5905: `direction` retyped to Vector3<Dimensionless> ─────────────
-
-    /// Build a `PointLoad` whose `direction` field is the supplied `Value`
-    /// verbatim, so a test can vary the outer Value variant (List vs Vector).
-    fn point_load_with_direction_value(force: f64, direction: Value) -> Value {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-        let fields: PersistentMap<String, Value> = [
-            ("force".to_string(), Value::Real(force)),
-            ("direction".to_string(), direction),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "PointLoad".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields,
-        }))
-    }
-
-    /// Build a `Gravity` whose `direction` field is the supplied `Value`
-    /// verbatim (`magnitude` is a dimensioned `Value::Scalar`, as always).
-    fn gravity_with_direction_value(magnitude_si: f64, direction: Value) -> Value {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-        let fields: PersistentMap<String, Value> = [
-            (
-                "magnitude".to_string(),
-                Value::Scalar {
-                    si_value: magnitude_si,
-                    dimension: DimensionVector::ACCELERATION,
-                },
-            ),
-            ("direction".to_string(), direction),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "Gravity".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields,
-        }))
-    }
-
-    /// task 5905: `PointLoad.direction` is declared `Vector3<Dimensionless>`, so
-    /// a `.ri`-authored `vec3(...)` materialises as `Value::Vector`, NOT
-    /// `Value::List`.  The reader must accept it.
-    ///
-    /// This is the one failure mode no other gate catches: a `Value::Vector`
-    /// that falls through to the `_ => [0.0, 0.0, -1.0]` arm produces a
-    /// perfectly plausible -Z load with NO diagnostic anywhere, silently
-    /// discarding the author's direction.
-    ///
-    /// RED before the reader learns `Value::Vector`: a +X direction is read as
-    /// the -Z fallback, so `fz` is -1000 instead of `fx`.
-    #[test]
-    fn extract_loads_accepts_vector_direction_for_point_load() {
-        let dir = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
-        let loads = Value::List(vec![point_load_with_direction_value(1000.0, dir)]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads, 0.0).unwrap();
-        assert!(
-            (fx - 1000.0).abs() < 1e-9,
-            "Value::Vector direction [1,0,0] with force 1000 should give \
-             fx=1000, got {fx} (fell through to the -Z fallback?)"
-        );
-        assert!((fy).abs() < 1e-9, "expected fy≈0, got {fy}");
-        assert!(
-            (fz).abs() < 1e-9,
-            "expected fz≈0, got {fz} — a non-zero fz means the +X direction \
-             was silently replaced by the -Z fallback"
-        );
-    }
-
-    /// task 5905, Gravity arm: same contract as the PointLoad arm above — a
-    /// `Value::Vector` direction must reach `body_force`, not the -Z fallback.
-    ///
-    /// ρ=2000, magnitude=10, direction=[1,0,0] → body_force=[20000, 0, 0].
-    #[test]
-    fn extract_loads_accepts_vector_direction_for_gravity() {
-        let dir = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
-        let loads = Value::List(vec![gravity_with_direction_value(10.0, dir)]);
-        let (_, _, [bx, by, bz]) = extract_loads(&loads, 2000.0).unwrap();
-        assert!(
-            (bx - 20000.0).abs() < 1e-6,
-            "Value::Vector direction [1,0,0] with ρ=2000, m=10 should give \
-             body_force x=20000, got {bx} (fell through to the -Z fallback?)"
-        );
-        assert!((by).abs() < 1e-9, "expected body_force y≈0, got {by}");
-        assert!(
-            (bz).abs() < 1e-9,
-            "expected body_force z≈0, got {bz} — a non-zero z means the +X \
-             direction was silently replaced by the -Z fallback"
-        );
-    }
-
-    /// task 5905, component spelling: a `Vector3<Dimensionless>` default
-    /// declared in `.ri` can materialise with dimensionless `Value::Scalar`
-    /// components rather than bare `Value::Real` (the same split
-    /// `extract_loads_direction_scalar_elements_handled` covers for the List
-    /// encoding).  Both spellings must read identically inside a
-    /// `Value::Vector`.
-    #[test]
-    fn extract_loads_accepts_vector_direction_with_scalar_components() {
-        let dir = Value::Vector(
-            [0.0_f64, 1.0_f64, 0.0_f64]
-                .iter()
-                .map(|&v| Value::Scalar {
-                    si_value: v,
-                    dimension: DimensionVector::DIMENSIONLESS,
-                })
-                .collect(),
-        );
-        let loads = Value::List(vec![point_load_with_direction_value(750.0, dir)]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "expected fx≈0, got {fx}");
-        assert!(
-            (fy - 750.0).abs() < 1e-9,
-            "Value::Vector of dimensionless Value::Scalar components [0,1,0] \
-             with force 750 should give fy=750, got {fy}"
-        );
-        assert!(
-            (fz).abs() < 1e-9,
-            "expected fz≈0, got {fz} — a non-zero fz means the +Y direction \
-             was silently replaced by the -Z fallback"
-        );
-    }
-
-    /// amendment (task 4245 esc): malformed `direction` values silently fall back
-    /// to `[0, 0, -1]` — this is the intentional forward-compatibility contract
-    /// (design_decision[4] in plan.json).  This test pins the contract so the
-    /// silent-default behaviour is a deliberate, regression-tested choice rather
-    /// than dead code.
-    ///
-    /// Cases:
-    ///   (a) direction list has only 2 elements (length ≠ 3) → fallback to -Z.
-    ///   (b) direction field is a `Value::String` (entirely wrong type, e.g. typo
-    ///       in a Rust-constructed test fixture) → fallback to -Z.
-    #[test]
-    fn extract_loads_malformed_direction_defaults_to_neg_z() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        fn make_point_load(force: f64, direction: Value) -> Value {
-            let fields: PersistentMap<String, Value> = [
-                ("force".to_string(), Value::Real(force)),
-                ("direction".to_string(), direction),
-            ]
-            .into_iter()
-            .collect();
-            Value::StructureInstance(Box::new(StructureInstanceData {
-                type_name: "PointLoad".to_string(),
-                type_id: StructureTypeId(u32::MAX),
-                version: 0,
-                fields,
-            }))
-        }
-
-        // (a) too-short list [0.0, -1.0] → fallback to [0,0,-1]; force=300
-        let short_dir = Value::List(vec![Value::Real(0.0), Value::Real(-1.0)]);
-        let loads_a = Value::List(vec![make_point_load(300.0, short_dir)]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads_a, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(a) fx: expected 0, got {fx}");
-        assert!((fy).abs() < 1e-9, "(a) fy: expected 0, got {fy}");
-        assert!(
-            (fz - (-300.0)).abs() < 1e-9,
-            "(a) fz: expected -300 (default -Z fallback), got {fz}"
-        );
-
-        // (b) direction is a String (entirely wrong type) → fallback to [0,0,-1]
-        let str_dir = Value::String("neg_z".to_string());
-        let loads_b = Value::List(vec![make_point_load(400.0, str_dir)]);
-        let ([fx, fy, fz], _, _) = extract_loads(&loads_b, 0.0).unwrap();
-        assert!((fx).abs() < 1e-9, "(b) fx: expected 0, got {fx}");
-        assert!((fy).abs() < 1e-9, "(b) fy: expected 0, got {fy}");
-        assert!(
-            (fz - (-400.0)).abs() < 1e-9,
-            "(b) fz: expected -400 (default -Z fallback), got {fz}"
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_c, 0.0).unwrap();
+        assert_eq!(
+            bits(tip_force),
+            bits([0.0, -500.0, -1000.0]),
+            "(c) {tip_force:?}"
         );
     }
 
     // ── task 4440 β: Gravity arm → body_force ────────────────────────────────
 
-    /// step-1 RED (task 4440 β): `extract_loads` must accept a `density: f64`
-    /// second argument and return a 3-tuple `([f64;3], Vec<PressureSpec>, [f64;3])`
-    /// where the third element is the accumulated gravity body-force vector
+    /// task 4440 β: the collection accumulates the gravity body-force vector
     /// `Σ ρ·magnitude·direction` over all `Gravity` items.
     ///
     /// Cases:
@@ -9543,12 +8911,8 @@ mod tests {
     ///   (d) mixed [Gravity, PointLoad] → Gravity→body_force AND PointLoad→tip_force
     ///       (both accumulate, disjoint)
     ///   (e) two Gravity items accumulate (sum)
-    ///
-    /// RED: `extract_loads` currently has signature `(val: &Value) ->
-    /// ([f64;3], Vec<PressureSpec>)` (1 arg, 2-tuple); calling it with a
-    /// density argument and destructuring as a 3-tuple is a compile-fail.
     #[test]
-    fn extract_loads_gravity_arm_computes_body_force() {
+    fn collect_loads_gravity_arm_computes_body_force() {
         use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
 
         fn make_gravity(magnitude_si: f64, direction: [f64; 3]) -> Value {
@@ -9562,11 +8926,11 @@ mod tests {
                 ),
                 (
                     "direction".to_string(),
-                    Value::List(vec![
-                        Value::Real(direction[0]),
-                        Value::Real(direction[1]),
-                        Value::Real(direction[2]),
-                    ]),
+                    reify_test_support::values::direction_val(
+                        direction[0],
+                        direction[1],
+                        direction[2],
+                    ),
                 ),
             ]
             .into_iter()
@@ -9580,9 +8944,15 @@ mod tests {
         }
 
         fn make_point_load(force: f64) -> Value {
-            let fields: PersistentMap<String, Value> = [("force".to_string(), Value::Real(force))]
-                .into_iter()
-                .collect();
+            let fields: PersistentMap<String, Value> = [
+                ("force".to_string(), Value::Real(force)),
+                (
+                    "direction".to_string(),
+                    crate::compute_targets::stdlib_inputs::test_support::down(),
+                ),
+            ]
+            .into_iter()
+            .collect();
             Value::StructureInstance(Box::new(StructureInstanceData {
                 type_name: "PointLoad".to_string(),
                 type_id: StructureTypeId(u32::MAX),
@@ -9599,7 +8969,12 @@ mod tests {
 
         // (a) Standard gravity, direction [0,0,-1] → body_force≈[0,0,-76982.2]
         let loads_a = Value::List(vec![make_gravity(GRAV, [0.0, 0.0, -1.0])]);
-        let ([tfx, tfy, tfz], pressures_a, [bfx, bfy, bfz]) = extract_loads(&loads_a, DENSITY).unwrap();
+        let ExtractedLoads {
+            tip_force: [tfx, tfy, tfz],
+            pressures: pressures_a,
+            body_force: [bfx, bfy, bfz],
+            ..
+        } = decode_and_collect_loads(&loads_a, DENSITY).unwrap();
         assert!(pressures_a.is_empty(), "(a) no pressures expected");
         assert!((tfx).abs() < 1e-9, "(a) tip_force x must be 0, got {tfx}");
         assert!((tfy).abs() < 1e-9, "(a) tip_force y must be 0, got {tfy}");
@@ -9613,14 +8988,20 @@ mod tests {
 
         // (b) magnitude=0 → body_force=[0,0,0]
         let loads_b = Value::List(vec![make_gravity(0.0, [0.0, 0.0, -1.0])]);
-        let (_, _, [bfx, bfy, bfz]) = extract_loads(&loads_b, DENSITY).unwrap();
+        let ExtractedLoads {
+            body_force: [bfx, bfy, bfz],
+            ..
+        } = decode_and_collect_loads(&loads_b, DENSITY).unwrap();
         assert!((bfx).abs() < 1e-9, "(b) body_force x must be 0, got {bfx}");
         assert!((bfy).abs() < 1e-9, "(b) body_force y must be 0, got {bfy}");
         assert!((bfz).abs() < 1e-9, "(b) body_force z must be 0, got {bfz}");
 
         // (c) direction [1,0,0] → body_force along +X only
         let loads_c = Value::List(vec![make_gravity(GRAV, [1.0, 0.0, 0.0])]);
-        let (_, _, [bfx, bfy, bfz]) = extract_loads(&loads_c, DENSITY).unwrap();
+        let ExtractedLoads {
+            body_force: [bfx, bfy, bfz],
+            ..
+        } = decode_and_collect_loads(&loads_c, DENSITY).unwrap();
         assert!(
             (bfx - (DENSITY * GRAV)).abs() < TOL,
             "(c) body_force x must be ≈{:.1}, got {bfx}",
@@ -9634,8 +9015,12 @@ mod tests {
             make_gravity(GRAV, [0.0, 0.0, -1.0]),
             make_point_load(500.0),
         ]);
-        let ([tfx, tfy, tfz], _, [bfx, bfy, bfz]) = extract_loads(&loads_d, DENSITY).unwrap();
-        // PointLoad (no direction) → default -Z → tip_force = [0, 0, -500]
+        let ExtractedLoads {
+            tip_force: [tfx, tfy, tfz],
+            body_force: [bfx, bfy, bfz],
+            ..
+        } = decode_and_collect_loads(&loads_d, DENSITY).unwrap();
+        // PointLoad along -Z → tip_force = [0, 0, -500]
         assert!((tfx).abs() < 1e-9, "(d) tip_force x must be 0, got {tfx}");
         assert!((tfy).abs() < 1e-9, "(d) tip_force y must be 0, got {tfy}");
         assert!(
@@ -9655,7 +9040,10 @@ mod tests {
             make_gravity(GRAV, [0.0, 0.0, -1.0]),
             make_gravity(GRAV, [0.0, 0.0, -1.0]),
         ]);
-        let (_, _, [_, _, bfz]) = extract_loads(&loads_e, DENSITY).unwrap();
+        let ExtractedLoads {
+            body_force: [_, _, bfz],
+            ..
+        } = decode_and_collect_loads(&loads_e, DENSITY).unwrap();
         let expected_double = 2.0 * expected_bfz;
         assert!(
             (bfz - expected_double).abs() < TOL,
@@ -9663,74 +9051,16 @@ mod tests {
         );
     }
 
-    /// Pins the non-panicking fallback of `extract_density`:
-    ///
-    /// - A `StructureInstance` with a well-formed `Scalar density` field returns
-    ///   the SI value.
-    /// - A `StructureInstance` missing the `density` field returns `0.0`.
-    /// - A non-`StructureInstance` value (e.g. `Value::Real`) returns `0.0`.
-    ///
-    /// This test makes the defensive fallback explicit so it is distinguishable
-    /// from a latent bug.  Every `ElasticMaterial` conformer declares `density`,
-    /// so the fallback paths arise only from malformed or absent material values.
-    #[test]
-    fn extract_density_fallback_returns_zero_when_field_absent() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        // (a) Well-formed material → correct SI density
-        let fields_a: PersistentMap<String, Value> = [(
-            "density".to_string(),
-            Value::Scalar {
-                si_value: 7850.0,
-                dimension: DimensionVector::MASS_DENSITY,
-            },
-        )]
-        .into_iter()
-        .collect();
-        let material_a = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "Steel_AISI_1045".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields: fields_a,
-        }));
-        assert!(
-            (extract_density(&material_a) - 7850.0).abs() < 1e-9,
-            "(a) well-formed material → density 7850.0"
-        );
-
-        // (b) StructureInstance with no density field → 0.0 (intentional silent fallback)
-        let fields_b: PersistentMap<String, Value> = [].into_iter().collect();
-        let material_b = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "NoFieldMaterial".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields: fields_b,
-        }));
-        assert_eq!(
-            extract_density(&material_b),
-            0.0,
-            "(b) absent density field → 0.0"
-        );
-
-        // (c) Non-StructureInstance value → 0.0
-        assert_eq!(
-            extract_density(&Value::Real(42.0)),
-            0.0,
-            "(c) non-StructureInstance → 0.0"
-        );
-    }
-
     /// Pins the density=0 + Gravity-present fallback: when `density` resolves to
-    /// `0.0`, `extract_loads` silently returns a zero body-force vector.
+    /// `0.0`, the collection silently returns a zero body-force vector.
     ///
     /// Combined with the all-zero guard in `assemble_body_force`, a scene with a
     /// `Gravity` load whose material density is missing/malformed produces
     /// zero gravitational displacement — indistinguishable from a gravity-free
-    /// solve.  This behavior is intentional and matches `extract_loads`' silent-
-    /// skip convention; it is covered here so the fallback is documented rather
-    /// than a hidden side-effect.
+    /// solve.  This behavior is intentional; it is covered here so the
+    /// fallback is documented rather than a hidden side-effect.
     #[test]
-    fn extract_loads_gravity_zero_density_produces_zero_body_force() {
+    fn collect_loads_gravity_zero_density_produces_zero_body_force() {
         use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
 
         let fields: PersistentMap<String, Value> = [
@@ -9743,7 +9073,7 @@ mod tests {
             ),
             (
                 "direction".to_string(),
-                Value::List(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]),
+                crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ]
         .into_iter()
@@ -9757,36 +9087,12 @@ mod tests {
         let loads = Value::List(vec![gravity]);
 
         // density=0.0 → body_force = ρ·magnitude·direction = 0·anything = [0,0,0]
-        let (_, _, body_force) = extract_loads(&loads, 0.0).unwrap();
+        let ExtractedLoads { body_force, .. } = decode_and_collect_loads(&loads, 0.0).unwrap();
         assert_eq!(
             body_force,
             [0.0, 0.0, 0.0],
             "density=0 + Gravity → body_force must be [0,0,0] (intentional silent fallback)"
         );
-    }
-
-    /// Guard (task 5083, PRD compute-fea-hardening D8): `extract_loads`
-    /// rejects a non-`Value::List` argument with
-    /// `Err(FeaValueShapeError::ExpectedList { .. })` instead of panicking.
-    #[test]
-    fn extract_loads_non_list_value_returns_err() {
-        let res = extract_loads(&Value::Real(1.0), 0.0);
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedList { .. })),
-            "non-List load value must yield Err(ExpectedList), got {res:?}"
-        );
-    }
-
-    /// Guard (task 5083, PRD compute-fea-hardening D8): a non-`StructureInstance`
-    /// list element is silently skipped, not treated as a shape error (see PRD
-    /// for the D8/D9 boundary rationale).
-    #[test]
-    fn extract_loads_non_structure_item_is_silently_skipped() {
-        let (tip, pressures, body) =
-            extract_loads(&Value::List(vec![Value::Real(1.0)]), 0.0).unwrap();
-        assert_eq!(tip, [0.0, 0.0, 0.0]);
-        assert!(pressures.is_empty());
-        assert_eq!(body, [0.0, 0.0, 0.0]);
     }
 
     /// Guard (task 5083, PRD compute-fea-hardening D8): an unrecognized
@@ -9806,7 +9112,12 @@ mod tests {
             fields,
         }));
 
-        let (tip, pressures, body) = extract_loads(&Value::List(vec![unrecognized]), 0.0).unwrap();
+        let ExtractedLoads {
+            tip_force: tip,
+            pressures,
+            body_force: body,
+            ..
+        } = decode_and_collect_loads(&Value::List(vec![unrecognized]), 0.0).unwrap();
         assert_eq!(
             tip,
             [0.0, 0.0, 0.0],
@@ -9820,6 +9131,135 @@ mod tests {
             body,
             [0.0, 0.0, 0.0],
             "unrecognized type_name must not contribute to body_force"
+        );
+    }
+
+    // ── task 6922 γ1: a wrong-dimension input fails the trampoline, coded ─────
+
+    use crate::arg_acceptance::{
+        Acceptance, FieldRejection, accept_arg, density_spec, force_spec, read_field_or_bare,
+    };
+    use crate::compute_targets::{scalar, structure};
+
+    #[test]
+    fn trampoline_fails_a_wrong_dimension_force_with_the_dimensioned_arg_code() {
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[4] = Value::List(vec![structure(
+            "PointLoad",
+            vec![("force", scalar(2.0, DimensionVector::LENGTH))],
+        )]);
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
+            unreachable!("a LENGTH force must fail the input gate, got {outcome:?}");
+        };
+        let Value::StructureInstance(load) = structure(
+            "PointLoad",
+            vec![("force", scalar(2.0, DimensionVector::LENGTH))],
+        ) else {
+            unreachable!("`structure` builds a StructureInstance");
+        };
+        let expected = read_field_or_bare(&load, "force", &force_spec())
+            .unwrap_err()
+            .to_error("solve_elastic_static_trampoline")
+            .message;
+        assert!(
+            diagnostics.iter().any(|d| {
+                d.severity == reify_core::Severity::Error
+                    && d.code == Some(DiagnosticCode::DimensionedArgRejected)
+                    && d.message == expected
+            }),
+            "expected a DimensionedArgRejected Error {expected:?}, got {diagnostics:?}"
+        );
+    }
+
+    /// A box size of another dimension is refused, never read as metres.
+    #[test]
+    fn trampoline_fails_a_wrong_dimension_box_size_with_the_dimensioned_arg_code() {
+        for (index, arg) in [(1, "length"), (2, "width"), (3, "height")] {
+            let mut value_inputs = shell9_valid_inputs();
+            value_inputs[index] = scalar(0.1, DimensionVector::MASS);
+            let outcome = solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
+                unreachable!("a MASS {arg} must fail the input gate, got {outcome:?}");
+            };
+            let prefix =
+                format!("solve_elastic_static_trampoline: {arg} argument expects Length");
+            assert!(
+                diagnostics.iter().any(|d| {
+                    d.severity == reify_core::Severity::Error
+                        && d.code == Some(DiagnosticCode::DimensionedArgRejected)
+                        && d.message.starts_with(&prefix)
+                }),
+                "a MASS {arg} must yield a DimensionedArgRejected Error starting \
+                 {prefix:?} and expecting a Length, got {diagnostics:?}"
+            );
+        }
+    }
+
+    /// A refused `density` fails the solve even when no `Gravity` load would
+    /// read it: a present value the reader refuses is never read as absent.
+    #[test]
+    fn trampoline_fails_a_wrong_dimension_density_without_a_gravity_load() {
+        let mut value_inputs = shell9_valid_inputs();
+        let Value::StructureInstance(material) = &mut value_inputs[0] else {
+            unreachable!("shell9_valid_inputs builds a StructureInstance material");
+        };
+        material.fields.insert(
+            "density".to_string(),
+            scalar(7850.0, DimensionVector::PRESSURE),
+        );
+        let Value::List(loads) = &value_inputs[4] else {
+            unreachable!("shell9_valid_inputs builds a load list");
+        };
+        assert!(
+            loads.iter().all(|load| !matches!(
+                load,
+                Value::StructureInstance(d) if d.type_name == "Gravity"
+            )),
+            "anti-vacuity: the load list must carry no Gravity load"
+        );
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
+            unreachable!("a PRESSURE density must fail the input gate, got {outcome:?}");
+        };
+        let Acceptance::Rejected(rejection) =
+            accept_arg(&scalar(7850.0, DimensionVector::PRESSURE), &density_spec())
+        else {
+            unreachable!("the strict density spec refuses a PRESSURE Scalar");
+        };
+        let expected = rejection.message(
+            "solve_elastic_static_trampoline",
+            "IsotropicElastic.density",
+        );
+        assert!(
+            expected.contains(reify_core::units::DENSITY_MIGRATION_HINT),
+            "anti-vacuity: the shared wording carries the density migration hint"
+        );
+        assert!(
+            diagnostics.iter().any(|d| {
+                d.severity == reify_core::Severity::Error
+                    && d.code == Some(DiagnosticCode::DimensionedArgRejected)
+                    && d.message == expected
+            }),
+            "expected a DimensionedArgRejected Error {expected:?}, got {diagnostics:?}"
         );
     }
 
@@ -9867,7 +9307,8 @@ mod tests {
             }),
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         assert!(
             cancelled,
@@ -9909,7 +9350,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         assert!(fea_full.converged, "uncancelled solve must converge");
         assert!(
@@ -9956,7 +9398,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         assert!(result.converged, "directional Y-load solve must converge");
 
@@ -10154,7 +9597,7 @@ mod tests {
     /// input's until step-4 threads the three fields through both directions.
     #[test]
     fn elastic_result_value_bridge_adaptive_path_round_trips_hash_identically() {
-        use crate::persistent_cache::PersistentlyCacheable;
+        use reify_core::persistent_cache::PersistentlyCacheable;
         use reify_ir::sampled::linspace_inclusive;
 
         // Shared Regular3D grid for every channel: 1 division per axis -> 2
@@ -10233,11 +9676,10 @@ mod tests {
             //
             // NOTE this makes the round trip a second, stronger guard on the
             // derive: `elastic_result_from_value` deliberately does NOT extract
-            // rotation (no rotation slab is persisted — the wire header is
-            // frozen), so hash identity holds ONLY IF `value_from_elastic_result`
-            // re-derives byte-for-byte the same field from the curl slab. If the
-            // derive ever drifted between the live and cache paths, this test
-            // would red.
+            // rotation (rotation is never persisted), so hash identity holds
+            // ONLY IF `value_from_elastic_result` re-derives byte-for-byte the
+            // same field from the curl slab. If the derive ever drifted between
+            // the live and cache paths, this test would red.
             (
                 "rotation".to_string(),
                 super::super::sampled_rotation_field(super::super::rotation_sf_from_curl(
@@ -10401,12 +9843,11 @@ mod tests {
     }
 
     /// D7 (compute-fea-hardening PRD): `classify_material` returns
-    /// `Result<MaterialModel, FeaValueShapeError>` instead of panicking on a
+    /// `Result<MaterialModel, InputDecodeError>` instead of panicking on a
     /// malformed material `Value`. A `Value` that is neither
     /// `Value::StructureInstance` nor a `Value::Field { source:
     /// AsPrintedZones, .. }` (e.g. a bare `Value::Real`) must yield
-    /// `Err(FeaValueShapeError::ExpectedStructureInstance { context:
-    /// "classify_material", .. })` rather than panicking.
+    /// `NotAStructure` at the `material` input rather than panicking.
     ///
     /// Note: unlike the leaf-extractor sibling tests, `res` cannot be
     /// interpolated with `{:?}` here — `MaterialModel` (the `Ok` side) does
@@ -10416,19 +9857,21 @@ mod tests {
     ///
     /// RED: `classify_material` currently returns a bare `MaterialModel`, so
     /// matching `Err(..)` fails to type-check until step-2 converts it to
-    /// `Result<MaterialModel, FeaValueShapeError>`.
+    /// a `Result`.
     #[test]
     fn classify_material_rejects_non_structure_instance() {
         let res = classify_material(&Value::Real(1.0));
         assert!(
             matches!(
                 res,
-                Err(FeaValueShapeError::ExpectedStructureInstance { context, .. })
-                    if context == "classify_material"
+                Err(InputDecodeError {
+                    input: "material",
+                    failure: DecodeFailure::NotAStructure { .. },
+                    ..
+                })
             ),
-            "classify_material should return Err(ExpectedStructureInstance) with \
-             context \"classify_material\", not panic, for a non-StructureInstance, \
-             non-AsPrintedZones material Value"
+            "classify_material should return NotAStructure at the material input, \
+             not panic, for a non-StructureInstance, non-AsPrintedZones material Value"
         );
     }
 
@@ -10436,9 +9879,9 @@ mod tests {
     /// must propagate a leaf extractor's `Err` through its `?`-threaded
     /// `"OrthotropicMaterial"` arm instead of panicking. A `StructureInstance`
     /// with `type_name: "OrthotropicMaterial"` and an empty `fields` map is
-    /// missing `e1` — the arm's first `scalar_si_field` read — so
-    /// `classify_material` must surface `Err(FeaValueShapeError::MissingField
-    /// { field: "e1", .. })` rather than panicking, proving the arm's 9
+    /// missing `e1` — the arm's first `modulus_field` read — so
+    /// `classify_material` must surface a `Missing` at
+    /// `OrthotropicMaterial.e1` rather than panicking, proving the arm's 9
     /// field reads genuinely propagate `Err` via `?` and are not left as
     /// disguised `.unwrap()`s.
     ///
@@ -10462,8 +9905,12 @@ mod tests {
 
         let res = classify_material(&val);
         match res {
-            Err(FeaValueShapeError::MissingField { field, .. }) => {
-                assert_eq!(field, "e1");
+            Err(InputDecodeError {
+                input,
+                field,
+                failure: DecodeFailure::Missing,
+            }) => {
+                assert_eq!((input, field), ("OrthotropicMaterial", Some("e1")));
             }
             Err(other) => panic!(
                 "expected Err(MissingField {{ field: \"e1\" }}) for an \
@@ -10537,7 +9984,8 @@ mod tests {
             let (sol, _) = solve_cantilever_fea(
                 model, L, W, H, None, tip_force, None, &[], [0.0; 3], true, None, None, None,
                 None,
-            );
+            )
+            .expect("well-shaped test mesh passes the degenerate-tet gate");
             assert!(sol.converged, "solve_cantilever_fea did not converge");
             // Max |u_z| over tip nodes (same metric as the orthotropic band test).
             sol.tip_nodes.iter()
@@ -10585,7 +10033,7 @@ mod tests {
 
     /// Proves a leaf `Err` (`extract_point3_si`) propagates via `?` instead
     /// of panicking, for a malformed lambda (non-Point aabb_min). Pins
-    /// `context` because the arity guard below also yields `ExpectedList`
+    /// the field because the arity guard below also yields a `WrongShape`
     /// on this well-arity 7-element list — see the coverage-boundary
     /// comment above.
     #[test]
@@ -10598,10 +10046,13 @@ mod tests {
         assert!(
             matches!(
                 res,
-                Err(FeaValueShapeError::ExpectedList { context, .. })
-                    if context.starts_with("extract_point3_si")
+                Err(InputDecodeError {
+                    field: Some("aabb_min"),
+                    failure: DecodeFailure::WrongShape { .. },
+                    ..
+                })
             ),
-            "expected Err(ExpectedList) from extract_point3_si (leaf \
+            "expected a WrongShape at AsPrintedZones.aabb_min from extract_point3_si (leaf \
              propagation via `?`), not from a local arity/shape guard, for \
              a malformed AsPrintedZones lambda (non-Point aabb_min element)"
         );
@@ -10619,8 +10070,15 @@ mod tests {
         // does not derive `Debug` (its `Heterogeneous` variant holds a
         // boxed closure), so the assert message stays descriptive-only.
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedList { .. })),
-            "expected Err(ExpectedList) for a List with < 7 elements"
+            matches!(
+                res,
+                Err(InputDecodeError {
+                    input: "AsPrintedZones",
+                    field: None,
+                    failure: DecodeFailure::WrongShape { .. },
+                })
+            ),
+            "expected a WrongShape at AsPrintedZones for a List with < 7 elements"
         );
     }
 
@@ -10640,8 +10098,8 @@ mod tests {
         let params = Value::List(vec![
             Value::Real(2.0),
             Value::Real(3.0),
-            Value::Real(0.25),
-            Value::Real(0.5),
+            scalar(0.25),
+            scalar(0.5),
             Value::Real(0.0),
             Value::Real(0.0),
             Value::Real(1.0),
@@ -10659,8 +10117,15 @@ mod tests {
         // Note: `res` cannot be interpolated with `{:?}` here — see the
         // arity test above for why (`MaterialModel` isn't `Debug`).
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedReal { .. })),
-            "expected Err(ExpectedReal) for a non-Real cos_threshold element"
+            matches!(
+                res,
+                Err(InputDecodeError {
+                    field: Some("cos_threshold"),
+                    failure: DecodeFailure::WrongShape { .. },
+                    ..
+                })
+            ),
+            "expected a WrongShape at AsPrintedZones.cos_threshold for a non-Real element"
         );
     }
 
@@ -10912,11 +10377,9 @@ mod tests {
     // offending support's `.ri` construction-site span to
     // `fea_diagnostic_to_core`. Fails to COMPILE until step-8 adds the helper.
 
-    fn fixed_support_with_span(target: &str, span: Option<SourceSpan>) -> Value {
+    fn fixed_support_with_span(target: Value, span: Option<SourceSpan>) -> Value {
         let fields: PersistentMap<String, Value> =
-            [("target".to_string(), Value::String(target.to_string()))]
-                .into_iter()
-                .collect();
+            [("target".to_string(), target)].into_iter().collect();
         Value::StructureInstance(Box::new(
             StructureInstanceData {
                 type_name: "FixedSupport".to_string(),
@@ -10928,10 +10391,54 @@ mod tests {
         ))
     }
 
+    fn named_face(name: &str) -> Value {
+        reify_test_support::selector_fixtures::named_leaf_selector(
+            reify_core::ty::SelectorKind::Face,
+            name,
+        )
+    }
+
+    // ── task 5312 (Bmig2): the synthetic-clamp advisory reads the typed target
+
+    #[test]
+    fn any_support_targets_reads_a_typed_named_target() {
+        use reify_test_support::selector_fixtures::named_leaf_selector;
+        use reify_core::ty::SelectorKind;
+        let naming = |kind, name| {
+            decoded_supports(&Value::List(vec![fixed_support_with_span(
+                named_leaf_selector(kind, name),
+                None,
+            )]))
+        };
+
+        for kind in [SelectorKind::Face, SelectorKind::Edge, SelectorKind::Vertex] {
+            assert!(
+                any_support_targets(&naming(kind, "root"), "root"),
+                "a {kind:?} Named(\"root\") target must count as targeting the clamp face"
+            );
+        }
+        assert!(
+            !any_support_targets(&naming(SelectorKind::Face, "tip"), "root"),
+            "a Named(\"tip\") target does not target the root clamp face"
+        );
+    }
+
+    /// A bare String target is the retired form (D8): never read as a face,
+    /// it is a malformed target.
+    #[test]
+    fn a_bare_string_support_target_is_a_wrong_shape() {
+        let supports = Value::List(vec![fixed_support_with_span(
+            Value::String("root".into()),
+            None,
+        )]);
+        let decoded = crate::compute_targets::stdlib_inputs::decode_supports(&supports);
+        assert!(is_wrong_shape(&decoded), "{decoded:?}");
+    }
+
     #[test]
     fn first_instance_source_span_returns_first_elements_span() {
         let span = SourceSpan::new(40, 68);
-        let list = Value::List(vec![fixed_support_with_span("tip", Some(span))]);
+        let list = Value::List(vec![fixed_support_with_span(named_face("tip"), Some(span))]);
         assert_eq!(
             first_instance_source_span(&list),
             Some(span),
@@ -10959,7 +10466,7 @@ mod tests {
 
     #[test]
     fn first_instance_source_span_none_when_first_instance_has_no_span() {
-        let list = Value::List(vec![fixed_support_with_span("tip", None)]);
+        let list = Value::List(vec![fixed_support_with_span(named_face("tip"), None)]);
         assert_eq!(
             first_instance_source_span(&list),
             None,
@@ -10972,7 +10479,7 @@ mod tests {
         let span = SourceSpan::new(5, 9);
         let list = Value::List(vec![
             Value::Int(7),
-            fixed_support_with_span("tip", Some(span)),
+            fixed_support_with_span(named_face("tip"), Some(span)),
         ]);
         assert_eq!(
             first_instance_source_span(&list),
@@ -10985,7 +10492,7 @@ mod tests {
     #[test]
     fn first_instance_source_span_threads_into_fea_diagnostic_label() {
         let span = SourceSpan::new(12, 40);
-        let list = Value::List(vec![fixed_support_with_span("tip", Some(span))]);
+        let list = Value::List(vec![fixed_support_with_span(named_face("tip"), Some(span))]);
 
         let failure = FeaFailure::UnderConstrained { support_count: 1 };
         let diag = fea_diagnostic_to_core(&failure, first_instance_source_span(&list));
@@ -11012,226 +10519,40 @@ mod tests {
     // 5087) later replaced every production call site with the
     // validate-all-inputs gate and removed the shim. ───────────────────────
 
-    /// step-1 RED: `extract_scalar_si` must reject a non-Scalar `Value` with
-    /// `Err(FeaValueShapeError::ExpectedScalar { .. })` instead of panicking.
-    ///
-    /// RED: `extract_scalar_si` currently returns a bare `f64`, so matching
-    /// `Err(..)` fails to type-check until step-2 converts it to
-    /// `Result<f64, FeaValueShapeError>`.
-    #[test]
-    fn extract_scalar_si_rejects_non_scalar() {
-        let res = extract_scalar_si(&Value::Real(3.0));
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "expected Err(ExpectedScalar) for a non-Scalar Value, got: {:?}",
-            res
-        );
-    }
-
-    /// Amendment (task #5080 review round 2, suggestion 1): `extract_scalar_si`
-    /// must return `Ok` with the SI value for a well-formed `Value::Scalar`,
-    /// locking the success path alongside the error path above.
-    #[test]
-    fn extract_scalar_si_accepts_scalar() {
-        let val = Value::Scalar {
-            si_value: 2.5,
-            dimension: DimensionVector::DIMENSIONLESS,
-        };
-        assert_eq!(extract_scalar_si(&val), Ok(2.5));
-    }
-
-    /// step-3 RED: `scalar_si_field` must reject a present-but-wrong-type
-    /// field with `Err(FeaValueShapeError::ExpectedScalar { .. })` instead of
-    /// panicking.
-    ///
-    /// RED: `scalar_si_field` currently returns a bare `f64`, so matching
-    /// `Err(..)` fails to type-check until step-4 converts it to
-    /// `Result<f64, FeaValueShapeError>`.
-    #[test]
-    fn scalar_si_field_rejects_non_scalar_field() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let fields: PersistentMap<String, Value> = [("e1".to_string(), Value::Real(1.0))]
-            .into_iter()
-            .collect();
-        let data = StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "OrthotropicMaterial".to_string(),
-            version: 1,
-            fields,
-        };
-
-        let res = scalar_si_field(&data, "e1");
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "expected Err(ExpectedScalar) for a present-but-wrong-type field, got: {:?}",
-            res
-        );
-    }
-
-    /// Amendment (task #5080 review, suggestion 1): `scalar_si_field` must
-    /// distinguish an absent key from a present-but-wrong-type field, reporting
-    /// `Err(FeaValueShapeError::MissingField { .. })` rather than
-    /// `ExpectedScalar` when the key itself is not in `fields`.
-    #[test]
-    fn scalar_si_field_rejects_missing_field() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let data = StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "OrthotropicMaterial".to_string(),
-            version: 1,
-            fields: PersistentMap::<String, Value>::new(),
-        };
-
-        let res = scalar_si_field(&data, "e1");
-        assert!(
-            matches!(res, Err(FeaValueShapeError::MissingField { .. })),
-            "expected Err(MissingField) for an absent field key, got: {:?}",
-            res
-        );
-    }
-
-    /// Amendment (task #5080 review round 2, suggestion 1): `scalar_si_field`
-    /// must return `Ok` with the SI value for a present, correctly-typed
-    /// field, locking the success path alongside the error/missing paths
-    /// above.
-    #[test]
-    fn scalar_si_field_returns_value_for_scalar_field() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let fields: PersistentMap<String, Value> = [(
-            "e1".to_string(),
-            Value::Scalar {
-                si_value: 4.2,
-                dimension: DimensionVector::DIMENSIONLESS,
-            },
-        )]
-        .into_iter()
-        .collect();
-        let data = StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "OrthotropicMaterial".to_string(),
-            version: 1,
-            fields,
-        };
-
-        assert_eq!(scalar_si_field(&data, "e1"), Ok(4.2));
-    }
-
-    /// step-5 RED: `real_field` must reject a present-but-wrong-type field
-    /// with `Err(FeaValueShapeError::ExpectedReal { .. })` instead of
-    /// panicking.
-    ///
-    /// RED: `real_field` currently returns a bare `f64`, so matching
-    /// `Err(..)` fails to type-check until step-6 converts it to
-    /// `Result<f64, FeaValueShapeError>`.
-    #[test]
-    fn real_field_rejects_non_real_field() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let fields: PersistentMap<String, Value> = [(
-            "nu12".to_string(),
-            Value::Scalar { si_value: 0.3, dimension: DimensionVector::DIMENSIONLESS },
-        )]
-        .into_iter()
-        .collect();
-        let data = StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "OrthotropicMaterial".to_string(),
-            version: 1,
-            fields,
-        };
-
-        let res = real_field(&data, "nu12");
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedReal { .. })),
-            "expected Err(ExpectedReal) for a present-but-wrong-type field, got: {:?}",
-            res
-        );
-    }
-
-    /// Amendment (task #5080 review, suggestion 1): `real_field` must
-    /// distinguish an absent key from a present-but-wrong-type field, reporting
-    /// `Err(FeaValueShapeError::MissingField { .. })` rather than
-    /// `ExpectedReal` when the key itself is not in `fields`.
-    #[test]
-    fn real_field_rejects_missing_field() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let data = StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "OrthotropicMaterial".to_string(),
-            version: 1,
-            fields: PersistentMap::<String, Value>::new(),
-        };
-
-        let res = real_field(&data, "nu12");
-        assert!(
-            matches!(res, Err(FeaValueShapeError::MissingField { .. })),
-            "expected Err(MissingField) for an absent field key, got: {:?}",
-            res
-        );
-    }
-
-    /// Amendment (task #5080 review round 2, suggestion 1): `real_field`
-    /// must return `Ok` with the value for a present, correctly-typed field,
-    /// locking the success path alongside the error/missing paths above.
-    #[test]
-    fn real_field_returns_value_for_real_field() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let fields: PersistentMap<String, Value> = [("nu12".to_string(), Value::Real(0.3))]
-            .into_iter()
-            .collect();
-        let data = StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "OrthotropicMaterial".to_string(),
-            version: 1,
-            fields,
-        };
-
-        assert_eq!(real_field(&data, "nu12"), Ok(0.3));
-    }
-
     /// step-7 RED: `extract_point3_si` must reject a non-Point `Value` with
-    /// `Err(FeaValueShapeError::ExpectedList { .. })` instead of panicking.
-    ///
-    /// RED: `extract_point3_si` currently returns a bare `[f64; 3]`, so
-    /// matching `Err(..)` fails to type-check until step-8 converts it to
-    /// `Result<[f64; 3], FeaValueShapeError>`.
+    /// a `WrongShape` instead of panicking.
     #[test]
     fn extract_point3_si_rejects_non_point() {
-        let res = extract_point3_si(&Value::Real(1.0));
+        let res = extract_point3_si(&Value::Real(1.0), "aabb_min");
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedList { .. })),
-            "expected Err(ExpectedList) for a non-Point Value, got: {:?}",
+            is_wrong_shape(&res),
+            "expected a WrongShape for a non-Point Value, got: {:?}",
             res
         );
     }
 
     /// Amendment (task #5080 review, suggestion 1): a `Value::Point` with
     /// fewer than 3 components is the right shape but the wrong arity — must
-    /// still report `Err(FeaValueShapeError::ExpectedList { .. })` (the arity
-    /// guard lives inside the same variant as the non-Point case above).
+    /// still report a `WrongShape` (the arity guard lives inside the same
+    /// variant as the non-Point case above).
     #[test]
     fn extract_point3_si_rejects_wrong_arity() {
         let one_component = Value::Point(vec![Value::Scalar {
             si_value: 1.0,
             dimension: DimensionVector::LENGTH,
         }]);
-        let res = extract_point3_si(&one_component);
+        let res = extract_point3_si(&one_component, "aabb_min");
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedList { .. })),
-            "expected Err(ExpectedList) for a Point with < 3 components, got: {:?}",
+            is_wrong_shape(&res),
+            "expected a WrongShape for a Point with < 3 components, got: {:?}",
             res
         );
     }
 
     /// Amendment (task #5080 review, suggestion 1): a `Value::Point` with 3
-    /// components where one is not a `Value::Scalar` must report
-    /// `Err(FeaValueShapeError::ExpectedScalar { .. })` from the
-    /// per-component check, not `ExpectedList`.
+    /// components where one is not a `Value::Scalar` is refused by the
+    /// corner's `Length` spec, and one refusal rule makes that a `Rejected`
+    /// at `AsPrintedZones.aabb_min`, as a wrong-dimension component is.
     #[test]
     fn extract_point3_si_rejects_non_scalar_component() {
         let scalar = |v: f64| Value::Scalar {
@@ -11239,10 +10560,17 @@ mod tests {
             dimension: DimensionVector::LENGTH,
         };
         let mixed = Value::Point(vec![scalar(1.0), Value::Real(2.0), scalar(3.0)]);
-        let res = extract_point3_si(&mixed);
+        let res = extract_point3_si(&mixed, "aabb_min");
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "expected Err(ExpectedScalar) for a Point with a non-Scalar component, got: {:?}",
+            matches!(
+                &res,
+                Err(InputDecodeError {
+                    failure: DecodeFailure::Rejected(FieldRejection { path, rejection }),
+                    ..
+                }) if path == "AsPrintedZones.aabb_min" && rejection.expected == "Length"
+            ),
+            "expected a Rejected AsPrintedZones.aabb_min expecting Length for a \
+             Point with a non-Scalar component, got: {:?}",
             res
         );
     }
@@ -11258,7 +10586,7 @@ mod tests {
             dimension: DimensionVector::LENGTH,
         };
         let point = Value::Point(vec![scalar(1.0), scalar(2.0), scalar(3.0)]);
-        assert_eq!(extract_point3_si(&point), Ok([1.0, 2.0, 3.0]));
+        assert_eq!(extract_point3_si(&point, "aabb_min"), Ok([1.0, 2.0, 3.0]));
     }
 
     /// `extract_point3_si` reads `aabb_min`/`aabb_max` at a `Point3<Length>`
@@ -11268,8 +10596,8 @@ mod tests {
     /// `reify_fdm::AxisAlignedBox` and drive `classify_point`'s
     /// wall/skin/infill zone assignment, so a wrong-dimension corner would
     /// otherwise silently mis-zone the whole part. The assertion below pins
-    /// `WrongDimension` specifically, which is what makes this a real
-    /// dimension check rather than a fluke `ExpectedScalar` ("not a Scalar
+    /// a `Rejected` expecting `Length` specifically, which is what makes this
+    /// a real dimension check rather than a fluke `WrongShape` ("not a Scalar
     /// at all").
     #[test]
     fn extract_point3_si_rejects_a_wrong_dimension_component() {
@@ -11285,99 +10613,203 @@ mod tests {
             },
             len(3.0),
         ]);
-        let res = extract_point3_si(&wrong_dimension);
+        let res = extract_point3_si(&wrong_dimension, "aabb_min");
         assert!(
-            matches!(
-                res,
-                Err(FeaValueShapeError::WrongDimension {
-                    expected: "Length",
-                    ..
-                })
-            ),
-            "expected Err(WrongDimension {{ expected: \"Length\", .. }}) for a \
+            is_rejected_expecting(&res, "Length"),
+            "expected a Rejected expecting \"Length\" for a \
              Point3<Length> corner with a MASS-dimensioned component, got: \
              {:?} — aabb_min/aabb_max corners feed reify_fdm::AxisAlignedBox \
              and drive classify_point's wall/skin/infill zone assignment, so \
              a wrong-dimension corner silently mis-zones the whole part. \
              Asserting the variant (not just is_err) is what distinguishes a \
-             real dimension check from a fluke ExpectedScalar — the existing \
-             ExpectedScalar-side tests already pin the non-Scalar half of \
+             real dimension check from a fluke WrongShape — the existing \
+             WrongShape-side tests already pin the non-Scalar half of \
              that discriminator",
             res
         );
     }
 
     /// step-1 RED (task #5082, D4): `extract_zone_process_params` must
-    /// reject a non-List `Value` with `Err(FeaValueShapeError::ExpectedList
-    /// { .. })` instead of panicking.
-    ///
-    /// RED: `extract_zone_process_params` currently returns a bare
-    /// `ZoneProcessParams`, so matching `Err(..)` fails to type-check until
-    /// step-2 converts it to `Result<ZoneProcessParams, FeaValueShapeError>`.
+    /// reject a non-List `Value` with a `WrongShape` instead of panicking.
     #[test]
     fn extract_zone_process_params_rejects_non_list() {
         let res = extract_zone_process_params(&Value::Real(1.0));
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedList { .. })),
-            "expected Err(ExpectedList) for a non-List Value, got: {:?}",
+            is_wrong_shape(&res),
+            "expected a WrongShape for a non-List Value, got: {:?}",
             res
         );
     }
 
     /// step-1 RED (task #5082, D4): a `Value::List` with fewer than 7
     /// elements is the right shape but the wrong arity — must still report
-    /// `Err(FeaValueShapeError::ExpectedList { .. })` (the arity guard
-    /// shares the same variant as the non-List case above, mirroring
-    /// `extract_point3_si_rejects_wrong_arity`).
+    /// a `WrongShape` (the arity guard shares the same variant as the
+    /// non-List case above, mirroring `extract_point3_si_rejects_wrong_arity`).
     #[test]
     fn extract_zone_process_params_rejects_wrong_arity() {
         let short_list = Value::List(vec![Value::Real(1.0)]);
         let res = extract_zone_process_params(&short_list);
         // Amendment (task #5082 review round 3, suggestion 1): deliberately
         // NOT pinning `got`'s wording here. The arity guard and the non-List
-        // shape mismatch above both surface through the shared
-        // `ExpectedList` variant — a taxonomy reused verbatim across
-        // concurrent sibling D-tasks in this file per this task's D2 reuse
-        // decision, not redefined — so a substring assertion would carry no
-        // compiler/behavioral contract and could break on a harmless
-        // `format!` reword with no underlying regression. Structural
-        // (variant) matching is the stable contract; see
+        // shape mismatch above both surface through the shared `WrongShape`
+        // variant, so a substring assertion would carry no behavioral
+        // contract and could break on a harmless `format!` reword.
+        // Structural (variant) matching is the stable contract; see
         // `extract_zone_process_params_rejects_non_real_element` below,
         // which follows the same policy for symmetry.
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedList { .. })),
-            "expected Err(ExpectedList) for a List with < 7 elements, got: {:?}",
+            is_wrong_shape(&res),
+            "expected a WrongShape for a List with < 7 elements, got: {:?}",
             res
         );
     }
 
     /// step-1 RED (task #5082, D4): a 7-element `Value::List` with a
-    /// non-`Real` element must report `Err(FeaValueShapeError::ExpectedReal
-    /// { .. })` from the per-index check, not `ExpectedList`.
+    /// non-`Real` element must report a `WrongShape` naming `Real` from the
+    /// per-index check.
     ///
     /// Amendment (task #5082 review round 3, suggestion 2): deliberately
     /// does NOT assert that `got` contains the failing index (e.g.
-    /// `"params[2]"`), matching `extract_zone_process_params_rejects_wrong_arity`'s
+    /// `"params[0]"`), matching `extract_zone_process_params_rejects_wrong_arity`'s
     /// policy of relying on structural (variant) matching only rather than
     /// pinning runtime-message prose. The index-folding in the `real`
     /// closure remains for panic-message diagnosability (see its doc
     /// comment) — it is just not part of this test's asserted contract.
     #[test]
     fn extract_zone_process_params_rejects_non_real_element() {
+        // The `Value::Point` sits in a dimensionless count slot (idx 0); the
+        // two band widths (idx 2, 3) are `Length` scalars (task 6940).
         let mixed = Value::List(vec![
-            Value::Real(1.0),
-            Value::Real(2.0),
             Value::Point(vec![]),
-            Value::Real(4.0),
+            Value::Real(2.0),
+            scalar(3.0, DimensionVector::LENGTH),
+            scalar(4.0, DimensionVector::LENGTH),
             Value::Real(5.0),
             Value::Real(6.0),
             Value::Real(7.0),
         ]);
         let res = extract_zone_process_params(&mixed);
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedReal { .. })),
-            "expected Err(ExpectedReal) for a List with a non-Real element, got: {:?}",
+            matches!(
+                res,
+                Err(InputDecodeError {
+                    failure: DecodeFailure::WrongShape {
+                        expected: "Real",
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "expected a WrongShape naming Real for a List with a non-Real element, got: {:?}",
             res
+        );
+    }
+
+    /// task 6940: `layer_height` / `line_width` (idx 2, 3) are typed
+    /// `Length`, so a bare `Value::Real` there is a missing dimension. One
+    /// refusal rule makes it a `Rejected` at `AsPrintedZones.params`
+    /// expecting `Length`, as a wrong-dimension band width is, not a silent
+    /// read as metres.
+    #[test]
+    fn extract_zone_process_params_rejects_a_bare_length() {
+        let list = Value::List(vec![
+            Value::Real(2.0),
+            Value::Real(3.0),
+            scalar(0.25, DimensionVector::LENGTH),
+            Value::Real(0.5),
+            Value::Real(0.0),
+            Value::Real(0.0),
+            Value::Real(1.0),
+        ]);
+        let res = extract_zone_process_params(&list);
+        assert!(
+            matches!(
+                &res,
+                Err(InputDecodeError {
+                    failure: DecodeFailure::Rejected(FieldRejection { path, rejection }),
+                    ..
+                }) if path == "AsPrintedZones.params" && rejection.expected == "Length"
+            ),
+            "expected a Rejected AsPrintedZones.params expecting Length for a \
+             bare line_width, got: {res:?}"
+        );
+    }
+
+    /// task 6940: a band width of another dimension is `Rejected` rather than
+    /// having its SI magnitude read as metres.
+    #[test]
+    fn extract_zone_process_params_rejects_a_wrong_dimension_length() {
+        let list = Value::List(vec![
+            Value::Real(2.0),
+            Value::Real(3.0),
+            scalar(0.25, DimensionVector::MASS),
+            scalar(0.5, DimensionVector::LENGTH),
+            Value::Real(0.0),
+            Value::Real(0.0),
+            Value::Real(1.0),
+        ]);
+        let res = extract_zone_process_params(&list);
+        assert!(
+            is_rejected_expecting(&res, "Length"),
+            "expected a Rejected expecting Length for a MASS layer_height, got: {res:?}"
+        );
+    }
+
+    /// task 6940: a NaN band width is a present, correctly typed `Length`
+    /// whose zone bands are meaningless, so the reader refuses it as a
+    /// non-finite `WrongShape` instead of classifying with arbitrary zones.
+    #[test]
+    fn extract_zone_process_params_rejects_a_non_finite_length() {
+        let list = Value::List(vec![
+            Value::Real(2.0),
+            Value::Real(3.0),
+            scalar(0.25, DimensionVector::LENGTH),
+            scalar(f64::NAN, DimensionVector::LENGTH),
+            Value::Real(0.0),
+            Value::Real(0.0),
+            Value::Real(1.0),
+        ]);
+        let res = extract_zone_process_params(&list);
+        assert!(
+            matches!(
+                res,
+                Err(InputDecodeError {
+                    failure: DecodeFailure::WrongShape {
+                        expected: "finite zone process params",
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "expected a non-finite WrongShape for a NaN line_width, got: {res:?}"
+        );
+    }
+
+    /// task 6940: likewise for a non-finite build-direction component.
+    #[test]
+    fn extract_zone_process_params_rejects_a_non_finite_build_direction() {
+        let list = Value::List(vec![
+            Value::Real(2.0),
+            Value::Real(3.0),
+            scalar(0.25, DimensionVector::LENGTH),
+            scalar(0.5, DimensionVector::LENGTH),
+            Value::Real(0.0),
+            Value::Real(f64::INFINITY),
+            Value::Real(1.0),
+        ]);
+        let res = extract_zone_process_params(&list);
+        assert!(
+            matches!(
+                res,
+                Err(InputDecodeError {
+                    failure: DecodeFailure::WrongShape {
+                        expected: "finite zone process params",
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "expected a non-finite WrongShape for an infinite build direction, got: {res:?}"
         );
     }
 
@@ -11390,8 +10822,8 @@ mod tests {
         let list = Value::List(vec![
             Value::Real(2.0),
             Value::Real(3.0),
-            Value::Real(0.25),
-            Value::Real(0.5),
+            scalar(0.25, DimensionVector::LENGTH),
+            scalar(0.5, DimensionVector::LENGTH),
             Value::Real(0.0),
             Value::Real(0.0),
             Value::Real(1.0),
@@ -11421,8 +10853,8 @@ mod tests {
         let list = Value::List(vec![
             Value::Real(2.0),
             Value::Real(3.0),
-            Value::Real(0.25),
-            Value::Real(0.5),
+            scalar(0.25, DimensionVector::LENGTH),
+            scalar(0.5, DimensionVector::LENGTH),
             Value::Real(0.0),
             Value::Real(0.0),
             Value::Real(1.0),
@@ -11441,7 +10873,7 @@ mod tests {
     }
 
     /// Amendment (task #5080 review round 3, suggestion 2): `extract_point3_si`
-    /// (via `extract_scalar_triple`'s `comps.len() < 3` arity guard) only
+    /// (via its `comps.len() < 3` arity guard) only
     /// requires AT LEAST 3 components, so a `Value::Point` with MORE than 3
     /// silently uses just the first three — this pins that lenient over-arity
     /// behavior as an intentional, documented contract rather than an
@@ -11454,352 +10886,7 @@ mod tests {
             dimension: DimensionVector::LENGTH,
         };
         let point = Value::Point(vec![scalar(1.0), scalar(2.0), scalar(3.0), scalar(4.0)]);
-        assert_eq!(extract_point3_si(&point), Ok([1.0, 2.0, 3.0]));
-    }
-
-    /// step-9 RED: `extract_vec3_si` must reject a non-Vector `Value` with
-    /// `Err(FeaValueShapeError::ExpectedList { .. })` instead of panicking.
-    ///
-    /// RED: `extract_vec3_si` currently returns a bare `[f64; 3]`, so
-    /// matching `Err(..)` fails to type-check until step-10 converts it to
-    /// `Result<[f64; 3], FeaValueShapeError>`.
-    #[test]
-    fn extract_vec3_si_rejects_non_vector() {
-        let res = extract_vec3_si(&Value::Real(1.0));
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedList { .. })),
-            "expected Err(ExpectedList) for a non-Vector Value, got: {:?}",
-            res
-        );
-    }
-
-    /// Amendment (task #5080 review, suggestion 1): a `Value::Vector` with
-    /// fewer than 3 components is the right shape but the wrong arity — must
-    /// still report `Err(FeaValueShapeError::ExpectedList { .. })` (the arity
-    /// guard lives inside the same variant as the non-Vector case above).
-    #[test]
-    fn extract_vec3_si_rejects_wrong_arity() {
-        let one_component = Value::Vector(vec![Value::Scalar {
-            si_value: 1.0,
-            dimension: DimensionVector::DIMENSIONLESS,
-        }]);
-        let res = extract_vec3_si(&one_component);
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedList { .. })),
-            "expected Err(ExpectedList) for a Vector with < 3 components, got: {:?}",
-            res
-        );
-    }
-
-    /// Task 5848 RETARGET of the task-#5080 review amendment (suggestion 1),
-    /// which pinned that a `Value::Vector` component that is not a
-    /// `Value::Scalar` must report `Err(ExpectedScalar)`.
-    ///
-    /// That contract was written when `MaterialFrame`'s axes were
-    /// `Vector3<Length>`, where a bare `Real`/`Int` component genuinely IS a
-    /// missing dimension. The axes are now `Vector3<Dimensionless>`, where
-    /// `Real`/`Int` is the CORRECT spelling — so the Vector path reads all
-    /// three numeric spellings and returns their f64s.
-    ///
-    /// #5080 is preserved where it is still true rather than overturned: its
-    /// Point-path twin `extract_point3_si_rejects_non_scalar_component` above
-    /// still pins the strict reading for the genuinely dimensioned
-    /// `Point3<Length>` (`aabb_min`/`aabb_max`), and is deliberately untouched.
-    ///
-    /// The rejection half survives here too: a genuinely NON-NUMERIC component
-    /// must still report `Err(ExpectedScalar)`.
-    #[test]
-    fn extract_vec3_si_reads_numeric_components_and_rejects_non_numeric() {
-        let scalar = |v: f64| Value::Scalar { si_value: v, dimension: DimensionVector::DIMENSIONLESS };
-        let mixed = Value::Vector(vec![scalar(1.0), Value::Real(2.0), Value::Int(3)]);
-        assert_eq!(
-            extract_vec3_si(&mixed),
-            Ok([1.0, 2.0, 3.0]),
-            "Scalar/Real/Int axis components must all read as their f64 value"
-        );
-
-        let non_numeric =
-            Value::Vector(vec![scalar(1.0), scalar(2.0), Value::String("z".to_string())]);
-        let res = extract_vec3_si(&non_numeric);
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "expected Err(ExpectedScalar) for a Vector with a non-numeric component, got: {:?}",
-            res
-        );
-    }
-
-    /// Amendment (task #5080 review round 2, suggestion 1): `extract_vec3_si`
-    /// must return `Ok` with the 3 SI components for a well-formed
-    /// 3-component `Value::Vector`, locking the success path alongside the
-    /// error paths above.
-    #[test]
-    fn extract_vec3_si_accepts_vector() {
-        let scalar = |v: f64| Value::Scalar { si_value: v, dimension: DimensionVector::DIMENSIONLESS };
-        let vector = Value::Vector(vec![scalar(1.0), scalar(2.0), scalar(3.0)]);
-        assert_eq!(extract_vec3_si(&vector), Ok([1.0, 2.0, 3.0]));
-    }
-
-    /// PRD `dimension-checked-readers.md` Leg B: `extract_vec3_si` rejects a
-    /// MaterialFrame axis component that carries a dimension other than
-    /// DIMENSIONLESS, instead of silently reinterpreting its SI magnitude as
-    /// the bare axis component. Asserts BOTH sides of the two-sided contract
-    /// in one test, the way `tensegrity_crack::crack_dimensionless_scalar`'s
-    /// rustdoc states it.
-    ///
-    /// REJECT half: without the gate this would return `Ok([1.0, 0.0,
-    /// 0.0])`, silently reading 1 metre as the bare component 1.0. Nothing
-    /// on the `extract_vec3_si` → `AnisotropicMaterial::from_law` →
-    /// `rotate_voigt` path normalises the frame (see the FENCE test
-    /// `material_frame_is_not_normalised_so_a_non_unit_axis_moves_d_global`
-    /// below) and `D_global` is homogeneous of degree 4 in the frame's
-    /// entries, so a 1mm-spelled "unit" axis would silently rescale the
-    /// stiffness by 1e-12 with no diagnostic.
-    ///
-    /// ACCEPT half (characterization lock): a `Value::Vector` of
-    /// `Scalar{DIMENSIONLESS}`/`Real`/`Int` components still reads
-    /// `Ok([1.0, 2.0, 3.0])` — a future over-tightening to "bare Real only"
-    /// would be a regression, not a hardening (PRD Leg B side 1).
-    #[test]
-    fn extract_vec3_si_rejects_a_dimensioned_axis_component() {
-        let dimensioned = Value::Vector(vec![
-            Value::Scalar {
-                si_value: 1.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Value::Real(0.0),
-            Value::Real(0.0),
-        ]);
-        let res = extract_vec3_si(&dimensioned);
-        assert!(
-            matches!(
-                res,
-                Err(FeaValueShapeError::WrongDimension {
-                    expected: "Real",
-                    ..
-                })
-            ),
-            "expected Err(WrongDimension {{ expected: \"Real\", .. }}) for a \
-             LENGTH-dimensioned axis component instead of silently \
-             reinterpreting its SI magnitude as the bare component — nothing \
-             normalises the frame afterward and D_global is homogeneous of \
-             degree 4 in its entries, so a 1mm-spelled axis would silently \
-             rescale the stiffness by 1e-12. Asserting the variant (not just \
-             is_err) is what distinguishes a real dimension check from a \
-             fluke ExpectedScalar; got: {:?}",
-            res
-        );
-
-        let scalar = |v: f64| Value::Scalar {
-            si_value: v,
-            dimension: DimensionVector::DIMENSIONLESS,
-        };
-        let legit = Value::Vector(vec![scalar(1.0), Value::Real(2.0), Value::Int(3)]);
-        assert_eq!(
-            extract_vec3_si(&legit),
-            Ok([1.0, 2.0, 3.0]),
-            "Scalar{{DIMENSIONLESS}}/Real/Int axis components must still read — \
-             a future over-tightening to bare Real only would be a regression"
-        );
-    }
-
-    /// step-7 characterization lock (task #7019 review [reviewer_comprehensive]):
-    /// `extract_vec3_si` must keep TODAY's treatment of an Undef component —
-    /// `Err(ExpectedScalar)` — even though step-8 gives `read_direction_or_neg_z`
-    /// a different, quiet-degradation policy for the identical `Value::Undef`
-    /// input. This PASSES today and must keep passing.
-    ///
-    /// Why this is a deliberate ASYMMETRY rather than an inconsistency: PRD
-    /// decision 2 would arguably want quiet degradation here too, but that is
-    /// PRE-EXISTING behaviour (not a regression #7019 introduced), has no test
-    /// coverage to justify a change, and no charter in this task — and on the
-    /// MaterialFrame path an `Err` already becomes an Undef cell downstream
-    /// (`engine_build.rs:10328`/`:10530` match `Err(_)` and discard), so the
-    /// observable end state is already "Undef in, Undef out". Without this
-    /// lock, step-8's three-way `ComponentRead` refactor could silently widen
-    /// quiet degradation into the MaterialFrame/aabb readers too — a behaviour
-    /// change this task has no charter for. A follow-up is filed to consider
-    /// widening it deliberately, with its own test coverage.
-    #[test]
-    fn extract_vec3_si_treats_an_undef_component_as_a_shape_error() {
-        let with_undef = Value::Vector(vec![Value::Undef, Value::Real(0.0), Value::Real(0.0)]);
-        let res = extract_vec3_si(&with_undef);
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "an Undef axis component must still report Err(ExpectedScalar), \
-             unchanged from today — read_direction_or_neg_z is the only \
-             reader in this file that gains quiet Undef degradation, got: {:?}",
-            res
-        );
-    }
-
-    // ── task 5081 (PRD compute-fea-hardening D3): Result-ify extract_material
-    // (isotropic material scalar/real field extraction) — mirrors D2's
-    // RED-plus-characterization-lock pattern. ─────────────────────────────
-
-    /// step-1 RED: `extract_material` must reject a non-StructureInstance
-    /// `Value` with `Err(FeaValueShapeError::ExpectedStructureInstance { .. })`
-    /// instead of panicking.
-    ///
-    /// RED: `extract_material` currently returns a bare `IsotropicElastic`, so
-    /// matching `Err(..)` fails to type-check until step-2 converts it to
-    /// `Result<IsotropicElastic, FeaValueShapeError>`.
-    ///
-    /// Amendment (task #5081 review, suggestion 1): also assert `context ==
-    /// "extract_material"`. This is the leaf's own shape check (unlike the
-    /// wrong-typed/missing-field tests below, which exercise `context`s
-    /// delegated from `scalar_si_field`/`real_field`), so it's the one place
-    /// where pinning `context` locks `extract_material`'s own error
-    /// provenance rather than a helper's.
-    #[test]
-    fn extract_material_rejects_non_structure_instance() {
-        let res = extract_material(&Value::Real(1.0));
-        match res {
-            Err(FeaValueShapeError::ExpectedStructureInstance { context, .. }) => {
-                assert_eq!(context, "extract_material");
-            }
-            other => panic!(
-                "expected Err(ExpectedStructureInstance) for a non-StructureInstance Value, got: {:?}",
-                other
-            ),
-        }
-    }
-
-    /// Amendment (task #5081 review round 3, suggestion 1): shared
-    /// `Value::StructureInstance` builder for the `extract_material_*` tests
-    /// below, replacing the repeated ~8-line struct-literal boilerplate.
-    /// `PersistentMap`/`StructureInstanceData`/`StructureTypeId` are already
-    /// in scope via the `use super::*` at the top of this test module, so
-    /// the per-test `use reify_ir::{..}` imports these tests used to repeat
-    /// are no longer needed either.
-    fn isotropic_material(fields: PersistentMap<String, Value>) -> Value {
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "IsotropicMaterial".to_string(),
-            type_id: StructureTypeId(u32::MAX),
-            version: 1,
-            fields,
-        }))
-    }
-
-    /// A well-formed `youngs_modulus` field pair (`Value::Scalar<Pressure>`),
-    /// shared by the `poisson_ratio`-focused tests below where
-    /// `youngs_modulus` must already be valid for control to reach the
-    /// `poisson_ratio` read.
-    fn valid_youngs_modulus_field() -> (String, Value) {
-        (
-            "youngs_modulus".to_string(),
-            Value::Scalar {
-                si_value: 2.0e9,
-                dimension: DimensionVector::PRESSURE,
-            },
-        )
-    }
-
-    /// step-3: `extract_material` must reject a present-but-wrong-typed
-    /// `youngs_modulus` field with `Err(FeaValueShapeError::ExpectedScalar {
-    /// .. })`, routed through the reused `scalar_si_field` helper.
-    #[test]
-    fn extract_material_rejects_wrong_typed_youngs_modulus() {
-        let fields: PersistentMap<String, Value> =
-            [("youngs_modulus".to_string(), Value::Real(1.0))]
-                .into_iter()
-                .collect();
-
-        let res = extract_material(&isotropic_material(fields));
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "expected Err(ExpectedScalar) for a present-but-wrong-type \
-             youngs_modulus field, got: {:?}",
-            res
-        );
-    }
-
-    /// Amendment (task #5081 review, suggestion 2): `extract_material` must
-    /// route an absent `youngs_modulus` field to
-    /// `Err(FeaValueShapeError::MissingField { .. })` via the reused
-    /// `scalar_si_field` helper, rather than silently falling through.
-    /// `scalar_si_field`/`real_field` already have their own missing-field
-    /// tests; this pins that `extract_material` propagates the delegation
-    /// unchanged, directly locking the case noted by the review as only
-    /// transitively covered.
-    #[test]
-    fn extract_material_rejects_missing_youngs_modulus() {
-        let res = extract_material(&isotropic_material(PersistentMap::new()));
-        assert!(
-            matches!(res, Err(FeaValueShapeError::MissingField { .. })),
-            "expected Err(MissingField) for an absent youngs_modulus field, got: {:?}",
-            res
-        );
-    }
-
-    /// step-4: `extract_material` must reject a present-but-wrong-typed
-    /// `poisson_ratio` field with `Err(FeaValueShapeError::ExpectedReal {
-    /// .. })`, routed through the reused `real_field` helper. `youngs_modulus`
-    /// is well-formed so control reaches the `poisson_ratio` read.
-    #[test]
-    fn extract_material_rejects_wrong_typed_poisson_ratio() {
-        let fields: PersistentMap<String, Value> = [
-            valid_youngs_modulus_field(),
-            (
-                "poisson_ratio".to_string(),
-                Value::Scalar {
-                    si_value: 0.3,
-                    dimension: DimensionVector::DIMENSIONLESS,
-                },
-            ),
-        ]
-        .into_iter()
-        .collect();
-
-        let res = extract_material(&isotropic_material(fields));
-        assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedReal { .. })),
-            "expected Err(ExpectedReal) for a present-but-wrong-type \
-             poisson_ratio field, got: {:?}",
-            res
-        );
-    }
-
-    /// Amendment (task #5081 review, amendment round 2): `extract_material`
-    /// must route an absent `poisson_ratio` field to
-    /// `Err(FeaValueShapeError::MissingField { .. })` via the reused
-    /// `real_field` helper, rather than silently falling through.
-    /// Mirrors `extract_material_rejects_missing_youngs_modulus`, restoring
-    /// the symmetry the review noted was missing: `youngs_modulus` already
-    /// had direct wrong-typed AND absent coverage, while `poisson_ratio` only
-    /// had a wrong-typed test (the absent case was only transitively covered
-    /// by `real_field`'s own test).
-    #[test]
-    fn extract_material_rejects_missing_poisson_ratio() {
-        let fields: PersistentMap<String, Value> =
-            [valid_youngs_modulus_field()].into_iter().collect();
-
-        let res = extract_material(&isotropic_material(fields));
-        assert!(
-            matches!(res, Err(FeaValueShapeError::MissingField { .. })),
-            "expected Err(MissingField) for an absent poisson_ratio field, got: {:?}",
-            res
-        );
-    }
-
-    /// step-5: `extract_material` must return `Ok` with the exact
-    /// `IsotropicElastic` values for a well-formed material StructureInstance,
-    /// locking the success path alongside the error paths above.
-    #[test]
-    fn extract_material_accepts_well_formed_material() {
-        let fields: PersistentMap<String, Value> = [
-            valid_youngs_modulus_field(),
-            ("poisson_ratio".to_string(), Value::Real(0.3)),
-        ]
-        .into_iter()
-        .collect();
-
-        assert_eq!(
-            extract_material(&isotropic_material(fields)),
-            Ok(IsotropicElastic {
-                youngs_modulus: 2.0e9,
-                poisson_ratio: 0.3,
-            })
-        );
+        assert_eq!(extract_point3_si(&point, "aabb_min"), Ok([1.0, 2.0, 3.0]));
     }
 
     // ── task #5084 (PRD compute-fea-hardening D5): anisotropic_material_from_value
@@ -11808,12 +10895,13 @@ mod tests {
     // RED: `anisotropic_material_from_value` currently returns a bare
     // `AnisotropicMaterial`, so matching `Err(..)` below fails to type-check
     // until step-2 converts its signature to
-    // `Result<AnisotropicMaterial, FeaValueShapeError>`, mirroring D2's
+    // a `Result`, mirroring D2's
     // compile-RED convention.
 
-    /// `anisotropic_material_from_value` must reject a present-but-wrong-typed
-    /// `e1` field on an `OrthotropicMaterial` law with
-    /// `Err(FeaValueShapeError::ExpectedScalar { .. })` instead of panicking.
+    /// `anisotropic_material_from_value` must reject a LENGTH `e1` on an
+    /// `OrthotropicMaterial` law with a `Rejected`
+    /// naming `OrthotropicMaterial.e1`, instead of reading it as pascals —
+    /// the same refusal an isotropic `youngs_modulus` gets.
     ///
     /// The wrapping `frame` field is a well-formed `het_material_frame`
     /// because the frame is parsed before the law inside
@@ -11822,7 +10910,7 @@ mod tests {
     /// this test targets. Only `e1` is wrong-typed; every other law field
     /// (`e2`/`e3`/`g12`/`g13`/`g23`/`nu12`/`nu13`/`nu23`) is set to a
     /// well-formed value (amendment, task #5084 review round 2, suggestion
-    /// 2), so the `Err(ExpectedScalar)` assertion isolates the `e1`
+    /// 2), so the `Err(Rejected)` assertion isolates the `e1`
     /// rejection and cannot be satisfied by an incidental `MissingField` on
     /// a later field — it no longer depends on the `OrthotropicMaterial
     /// { .. }` construction's struct-literal field evaluation order.
@@ -11835,7 +10923,7 @@ mod tests {
         let pressure_scalar =
             |si_value: f64| Value::Scalar { si_value, dimension: DimensionVector::PRESSURE };
         let law_fields: PersistentMap<String, Value> = [
-            ("e1".to_string(), Value::Real(1.0)), // wrong-typed: the field under test
+            ("e1".to_string(), scalar(1.0e9, DimensionVector::LENGTH)), // the field under test
             ("e2".to_string(), pressure_scalar(1.0e9)),
             ("e3".to_string(), pressure_scalar(1.0e9)),
             ("g12".to_string(), pressure_scalar(1.0e9)),
@@ -11869,15 +10957,22 @@ mod tests {
         // `AnisotropicMaterial` StructureInstance inline.
         let res = anisotropic_material_from_value(&anisotropic_material(aniso_fields));
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "expected Err(ExpectedScalar) for a present-but-wrong-type e1 field, got: {:?}",
+            matches!(
+                &res,
+                Err(InputDecodeError {
+                    failure: DecodeFailure::Rejected(FieldRejection { path, rejection }),
+                    ..
+                }) if path == "OrthotropicMaterial.e1" && rejection.expected == "Pressure"
+            ),
+            "expected Err(Rejected) naming OrthotropicMaterial.e1 for a LENGTH e1, got: {:?}",
             res
         );
     }
 
-    /// `anisotropic_material_from_value` must reject a present-but-wrong-typed
-    /// `e_in_plane` field on a `TransverseIsotropicMaterial` law with
-    /// `Err(FeaValueShapeError::ExpectedScalar { .. })` instead of panicking.
+    /// `anisotropic_material_from_value` must reject a bare `Real`
+    /// `e_in_plane` on a `TransverseIsotropicMaterial` law with
+    /// a `Rejected` naming the field, instead of
+    /// panicking.
     ///
     /// Mirrors `anisotropic_material_from_value_rejects_malformed_orthotropic_law`
     /// for the sibling law arm — an independent code path in the same
@@ -11915,8 +11010,16 @@ mod tests {
         // `AnisotropicMaterial` StructureInstance inline.
         let res = anisotropic_material_from_value(&anisotropic_material(aniso_fields));
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "expected Err(ExpectedScalar) for a present-but-wrong-type e_in_plane field, got: {:?}",
+            matches!(
+                &res,
+                Err(InputDecodeError {
+                    failure: DecodeFailure::Rejected(FieldRejection { path, rejection }),
+                    ..
+                }) if path == "TransverseIsotropicMaterial.e_in_plane"
+                    && rejection.expected == "Pressure"
+            ),
+            "expected Err(Rejected) naming TransverseIsotropicMaterial.e_in_plane for a \
+             bare Real, got: {:?}",
             res
         );
     }
@@ -11924,13 +11027,13 @@ mod tests {
     // ── task #5084 amendment (reviewer_comprehensive, suggestion 2) ───────────
     //
     // The two tests above only exercise `anisotropic_material_from_value`'s
-    // delegation to `scalar_si_field` (the `ExpectedScalar` path). The
+    // delegation to `modulus_field` (the `Rejected` path). The
     // structural `Err` branches this function constructs directly — a
-    // non-`StructureInstance` `val`/`frame`/`law`, a missing `law`/`frame`
-    // field, and a missing frame-axis field — were previously only covered
+    // non-`StructureInstance` `val`/`law`, a `frame` that is not the Frame
+    // datum, and a missing `law`/`frame` field — were previously only covered
     // transitively (via the leaf helpers' own tests), so a partial or
-    // transposed error-construction here (wrong `context`/`field` label, or
-    // a swapped axis `MissingField`) would have gone uncaught. The tests
+    // transposed error-construction here (wrong `context`/`field` label)
+    // would have gone uncaught. The tests
     // below assert on the exact `context`/`field` label (not just the
     // variant), mirroring `extract_material_rejects_non_structure_instance`'s
     // precedent, to directly guard against that.
@@ -11952,15 +11055,18 @@ mod tests {
     }
 
     /// `anisotropic_material_from_value` must reject a non-`StructureInstance`
-    /// top-level `Value` with `Err(FeaValueShapeError::ExpectedStructureInstance
-    /// { context: "anisotropic_material_from_value", .. })` rather than
-    /// panicking.
+    /// top-level `Value` with `NotAStructure` at `AnisotropicMaterial` rather
+    /// than panicking.
     #[test]
     fn anisotropic_material_from_value_rejects_non_structure_instance_val() {
         let res = anisotropic_material_from_value(&Value::Real(1.0));
         match res {
-            Err(FeaValueShapeError::ExpectedStructureInstance { context, .. }) => {
-                assert_eq!(context, "anisotropic_material_from_value");
+            Err(InputDecodeError {
+                input,
+                field: None,
+                failure: DecodeFailure::NotAStructure { .. },
+            }) => {
+                assert_eq!(input, "AnisotropicMaterial");
             }
             other => panic!(
                 "expected Err(ExpectedStructureInstance) for a non-StructureInstance \
@@ -11971,15 +11077,19 @@ mod tests {
     }
 
     /// `anisotropic_material_from_value` must reject a `val` whose `law`
-    /// field is absent with `Err(FeaValueShapeError::MissingField { field:
-    /// "law", .. })`. `law` is read before `frame`, so an empty fields map
-    /// surfaces this error first.
+    /// field is absent with a `Missing` at `AnisotropicMaterial.law`. `law`
+    /// is read before `frame`, so an empty fields map surfaces this error
+    /// first.
     #[test]
     fn anisotropic_material_from_value_rejects_missing_law_field() {
         let res = anisotropic_material_from_value(&anisotropic_material(PersistentMap::new()));
         match res {
-            Err(FeaValueShapeError::MissingField { field, .. }) => {
-                assert_eq!(field, "law");
+            Err(InputDecodeError {
+                field,
+                failure: DecodeFailure::Missing,
+                ..
+            }) => {
+                assert_eq!(field, Some("law"));
             }
             other => panic!(
                 "expected Err(MissingField {{ field: \"law\" }}) for an absent law \
@@ -11990,8 +11100,8 @@ mod tests {
     }
 
     /// `anisotropic_material_from_value` must reject a `val` whose `frame`
-    /// field is absent with `Err(FeaValueShapeError::MissingField { field:
-    /// "frame", .. })`. `law` is present (its value is irrelevant here — the
+    /// field is absent with a `Missing` at `AnisotropicMaterial.frame`. `law`
+    /// is present (its value is irrelevant here — the
     /// `law` field is only presence-checked, not parsed, before `frame` is
     /// read) so control reaches the `frame` check.
     #[test]
@@ -12002,8 +11112,12 @@ mod tests {
 
         let res = anisotropic_material_from_value(&anisotropic_material(fields));
         match res {
-            Err(FeaValueShapeError::MissingField { field, .. }) => {
-                assert_eq!(field, "frame");
+            Err(InputDecodeError {
+                field,
+                failure: DecodeFailure::Missing,
+                ..
+            }) => {
+                assert_eq!(field, Some("frame"));
             }
             other => panic!(
                 "expected Err(MissingField {{ field: \"frame\" }}) for an absent frame \
@@ -12014,36 +11128,60 @@ mod tests {
     }
 
     /// `anisotropic_material_from_value` must reject a `frame` field that is
-    /// not a `Value::StructureInstance` with `Err(FeaValueShapeError::
-    /// ExpectedStructureInstance { context: "anisotropic_material_from_value
-    /// (frame)", .. })` — a distinct `context` label from the top-level
-    /// `val`/`law` shape checks.
+    /// not the Frame datum — a legacy `MaterialFrame` StructureInstance
+    /// included — with a `DatumRefused` at `AnisotropicMaterial.frame` carrying
+    /// `frame_basis`'s own `NotAFrame` error naming the kind received, and
+    /// rendered in that decoder's own wording after the path.
     #[test]
-    fn anisotropic_material_from_value_rejects_non_structure_instance_frame() {
-        let fields: PersistentMap<String, Value> = [
-            ("law".to_string(), Value::Real(1.0)),
-            ("frame".to_string(), Value::Real(1.0)),
-        ]
-        .into_iter()
-        .collect();
-
-        let res = anisotropic_material_from_value(&anisotropic_material(fields));
-        match res {
-            Err(FeaValueShapeError::ExpectedStructureInstance { context, .. }) => {
-                assert_eq!(context, "anisotropic_material_from_value (frame)");
-            }
-            other => panic!(
-                "expected Err(ExpectedStructureInstance) for a non-StructureInstance \
-                 frame, got: {:?}",
-                other
-            ),
+    fn anisotropic_material_from_value_rejects_a_frame_that_is_not_the_frame_datum() {
+        let axis = |v: [f64; 3]| Value::Vector(v.map(Value::Real).to_vec());
+        let legacy_material_frame = Value::StructureInstance(Box::new(StructureInstanceData {
+            type_id: StructureTypeId(u32::MAX),
+            type_name: "MaterialFrame".to_string(),
+            version: 1,
+            fields: [
+                ("x_axis".to_string(), axis([1.0, 0.0, 0.0])),
+                ("y_axis".to_string(), axis([0.0, 1.0, 0.0])),
+                ("z_axis".to_string(), axis([0.0, 0.0, 1.0])),
+            ]
+            .into_iter()
+            .collect(),
+        }));
+        for (frame, got) in [
+            (legacy_material_frame, "StructureInstance"),
+            (Value::Real(1.0), "Real"),
+        ] {
+            let fields: PersistentMap<String, Value> = [
+                ("law".to_string(), Value::Real(1.0)),
+                ("frame".to_string(), frame),
+            ]
+            .into_iter()
+            .collect();
+            let err = anisotropic_material_from_value(&anisotropic_material(fields))
+                .expect_err("a frame that is not the Frame datum must be refused");
+            assert_eq!(
+                err,
+                InputDecodeError::new(
+                    "AnisotropicMaterial",
+                    Some("frame"),
+                    DecodeFailure::DatumRefused(reify_ir::DecodeDirectionError::NotAFrame { got }),
+                )
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("AnisotropicMaterial.frame: expected a Frame, got {got}")
+            );
+            crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error(
+                &err.into_failed("solve_elastic_static_trampoline"),
+                DiagnosticCode::ComputeInputMalformed,
+                "AnisotropicMaterial.frame",
+            );
         }
     }
 
     /// `anisotropic_material_from_value` must reject a `law` field that is
-    /// not a `Value::StructureInstance` with `Err(FeaValueShapeError::
-    /// ExpectedStructureInstance { context: "anisotropic_material_from_value
-    /// (law)", .. })`. The `frame` field is a well-formed `het_material_frame`
+    /// not a `Value::StructureInstance` with `NotAStructure` at
+    /// `AnisotropicMaterial.law`. The `frame` field is a well-formed `het_material_frame`
     /// so control reaches the law-shape check (mirrors the two malformed-law
     /// tests above, which exercise the law arms' leaf fields once law_data is
     /// already known to be a StructureInstance).
@@ -12061,46 +11199,16 @@ mod tests {
 
         let res = anisotropic_material_from_value(&anisotropic_material(fields));
         match res {
-            Err(FeaValueShapeError::ExpectedStructureInstance { context, .. }) => {
-                assert_eq!(context, "anisotropic_material_from_value (law)");
+            Err(InputDecodeError {
+                field,
+                failure: DecodeFailure::NotAStructure { .. },
+                ..
+            }) => {
+                assert_eq!(field, Some("law"));
             }
             other => panic!(
                 "expected Err(ExpectedStructureInstance) for a non-StructureInstance \
                  law, got: {:?}",
-                other
-            ),
-        }
-    }
-
-    /// `anisotropic_material_from_value` must reject a `frame` StructureInstance
-    /// whose `x_axis` field is absent with `Err(FeaValueShapeError::
-    /// MissingField { field: "x_axis", .. })`. `x_axis` is read before
-    /// `y_axis`/`z_axis`, so an empty frame fields map deterministically
-    /// surfaces this specific axis label — guarding against a swapped axis
-    /// label, the review's stated concern.
-    #[test]
-    fn anisotropic_material_from_value_rejects_missing_frame_axis_field() {
-        let frame = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "MaterialFrame".to_string(),
-            version: 1,
-            fields: PersistentMap::new(),
-        }));
-        let fields: PersistentMap<String, Value> = [
-            ("law".to_string(), Value::Real(1.0)),
-            ("frame".to_string(), frame),
-        ]
-        .into_iter()
-        .collect();
-
-        let res = anisotropic_material_from_value(&anisotropic_material(fields));
-        match res {
-            Err(FeaValueShapeError::MissingField { field, .. }) => {
-                assert_eq!(field, "x_axis");
-            }
-            other => panic!(
-                "expected Err(MissingField {{ field: \"x_axis\" }}) for an absent \
-                 x_axis field, got: {:?}",
                 other
             ),
         }
@@ -12162,7 +11270,7 @@ mod tests {
     /// task #7210: `anisotropic_material_from_value` must accept an
     /// ISOTROPIC `ConstitutiveLaw` as `AnisotropicMaterial.law` — not just
     /// the two named anisotropic laws — and lift it through
-    /// `AnisotropicMaterial::from_law`, honouring the PARSED `MaterialFrame`
+    /// `AnisotropicMaterial::from_law`, honouring the PARSED `frame`
     /// (not `IDENTITY`). See `anisotropic_material_from_value`'s doc comment
     /// for why an isotropic law is legal input here; this test exercises the
     /// surface #6880 δ's
@@ -12173,41 +11281,39 @@ mod tests {
     /// invariant, so a lazy implementation that copies `classify_material`'s
     /// homogeneous arms and passes `IDENTITY` would still produce a
     /// plausible-looking `d_matrix_global()`, but `AnisotropicMaterial.frame`
-    /// itself would silently diverge from the input `MaterialFrame`. The
-    /// `assert_eq!` below catches that directly on `.frame`, before any
+    /// itself would silently diverge from the input `frame`. The
+    /// assertion below catches that directly on `.frame`, before any
     /// rotation happens.
     ///
-    /// Exactness: `from_law` is `Self { d_local: law.d_matrix_local(), frame
-    /// }` — the same construction run on the same inputs in the same
-    /// binary — so the comparison is bitwise, not approximate. The expected
-    /// 3×3 is independently re-derived from the chosen axes (not copied from
-    /// prose): columns = local basis vectors in global coordinates, i.e.
-    /// `frame[row] = [x[row], y[row], z[row]]`.
-    ///
-    /// RED: see module-section comment above; `_ => panic!(..)` currently
-    /// fires for this `type_name` before either law field is read.
+    /// `d_local` is compared bitwise: `from_law` is `Self { d_local:
+    /// law.d_matrix_local(), frame }`, the same construction on the same law.
+    /// `.frame` is compared within 1e-12, because this ±90° basis round-trips
+    /// through a quaternion. The expected 3×3 is independently re-derived
+    /// from the axes `frame_at(o, dir(0,1,0), dir(0,0,1))` builds (x =
+    /// (0,1,0), y = z × x = (-1,0,0), z = (0,0,1)): columns = local basis
+    /// vectors in global coordinates, i.e. `frame[row] = [x[row], y[row],
+    /// z[row]]`.
     #[test]
     fn anisotropic_material_from_value_accepts_isotropic_law_and_honours_frame() {
-        let (x, y, z) = ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         let aniso_fields: PersistentMap<String, Value> = [
             ("law".to_string(), isotropic_steel_law()),
-            ("frame".to_string(), frame_with_axes(x, y, z, Value::Real)),
+            ("frame".to_string(), frame_at_value([0.0, 1.0, 0.0], [0.0, 0.0, 1.0])),
         ]
         .into_iter()
         .collect();
 
-        // frame[row] = [x[row], y[row], z[row]] (columns = local axes in global).
         let expected_frame = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
-        assert_eq!(
-            anisotropic_material_from_value(&anisotropic_material(aniso_fields)),
-            Ok(AnisotropicMaterial::from_law(
-                &IsotropicElastic {
-                    youngs_modulus: 2.0e11,
-                    poisson_ratio: 0.29
-                },
-                expected_frame,
-            ))
+        let expected = AnisotropicMaterial::from_law(
+            &IsotropicElastic {
+                youngs_modulus: 2.0e11,
+                poisson_ratio: 0.29,
+            },
+            expected_frame,
         );
+        let got = anisotropic_material_from_value(&anisotropic_material(aniso_fields))
+            .expect("an isotropic law under a Frame datum must read");
+        assert_eq!(d_bits(got.d_local), d_bits(expected.d_local));
+        assert_frame_close(got.frame, expected_frame);
     }
 
     /// task #7210: supersedes `anisotropic_material_from_value_panics_on_
@@ -12218,7 +11324,7 @@ mod tests {
     /// `AnisotropicMaterial.law` input). A law that is neither of the two
     /// named anisotropic laws now falls through to the isotropic extractor;
     /// a law that ALSO fails to read as isotropic (as here — no fields at
-    /// all) surfaces as `Err(FeaValueShapeError)`, not a panic. Fixture kept
+    /// all) surfaces as an `Err`, not a panic. Fixture kept
     /// verbatim from the superseded test.
     ///
     /// Review round 2 suggestion 3: the diagnostic must name the
@@ -12233,7 +11339,11 @@ mod tests {
 
         let res = anisotropic_material_from_value(&aniso_with_law(law));
         match res {
-            Err(FeaValueShapeError::ExpectedScalar { got, .. }) => {
+            Err(InputDecodeError {
+                input: "AnisotropicMaterial",
+                field: Some("law"),
+                failure: DecodeFailure::WrongShape { got, .. },
+            }) => {
                 assert!(
                     got.contains("BogusMaterial"),
                     "diagnostic must name the unrecognised type_name, got: {got:?}"
@@ -12244,22 +11354,21 @@ mod tests {
                 );
             }
             other => panic!(
-                "expected Err(ExpectedScalar) naming both the unrecognised type_name \
+                "expected a WrongShape at AnisotropicMaterial.law naming both the unrecognised type_name \
                  \"BogusMaterial\" and the missing \"youngs_modulus\" field, got: {:?}",
                 other
             ),
         }
     }
 
-    /// `anisotropic_material_from_value` must reject a present-but-wrong-typed
-    /// `youngs_modulus` field on an isotropic-shaped law (a `type_name` that
-    /// is neither of the two named anisotropic laws, read through the
-    /// isotropic fallback arm) with `Err(FeaValueShapeError::ExpectedScalar
-    /// { .. })` instead of panicking. Mirrors
-    /// `anisotropic_material_from_value_rejects_malformed_{orthotropic,
-    /// transverse_isotropic}_law` above for the third law arm. `poisson_ratio`
-    /// is well-formed so the assertion isolates the `youngs_modulus`
-    /// rejection.
+    /// `anisotropic_material_from_value` must reject a bare `Real`
+    /// `youngs_modulus` on an isotropic-shaped law (a `type_name` that is
+    /// neither of the two named anisotropic laws, read through the isotropic
+    /// fallback arm) with a `Rejected` naming `ElasticMaterial.youngs_modulus`,
+    /// the same code the same value gets inside an `OrthotropicMaterial` law
+    /// (`anisotropic_material_from_value_rejects_malformed_orthotropic_law`).
+    /// `poisson_ratio` is well-formed so the assertion isolates the
+    /// `youngs_modulus` rejection.
     #[test]
     fn anisotropic_material_from_value_rejects_malformed_isotropic_law() {
         let law_fields: PersistentMap<String, Value> = [
@@ -12272,9 +11381,15 @@ mod tests {
 
         let res = anisotropic_material_from_value(&aniso_with_law(law));
         assert!(
-            matches!(res, Err(FeaValueShapeError::ExpectedScalar { .. })),
-            "expected Err(ExpectedScalar) for a present-but-wrong-type youngs_modulus \
-             field on an isotropic-shaped law, got: {:?}",
+            matches!(
+                &res,
+                Err(InputDecodeError {
+                    failure: DecodeFailure::Rejected(FieldRejection { path, rejection }),
+                    ..
+                }) if path == "ElasticMaterial.youngs_modulus" && rejection.expected == "Pressure"
+            ),
+            "expected Err(Rejected) naming ElasticMaterial.youngs_modulus for a bare-Real \
+             youngs_modulus on an isotropic-shaped law, got: {:?}",
             res
         );
     }
@@ -12283,9 +11398,9 @@ mod tests {
     /// missing `poisson_ratio` with a diagnostic naming both the law's
     /// `type_name` and the missing field (review round 2 suggestion 3 — see
     /// `annotate_law_type`; the same annotation applies uniformly to every
-    /// isotropic-fallback failure, not only the wholly-unrecognised-type_name
-    /// case, since the two are structurally indistinguishable at this call
-    /// site). `youngs_modulus` is well-formed, proving control reaches the
+    /// isotropic-fallback `Missing` or `WrongShape`, not only the
+    /// wholly-unrecognised-type_name case, since the two are structurally
+    /// indistinguishable at this call site). `youngs_modulus` is well-formed, proving control reaches the
     /// SECOND field read of the isotropic fallback rather than bailing out
     /// at the first (mirrors `extract_material_rejects_missing_poisson_ratio`'s
     /// precedent for the leaf this arm delegates to).
@@ -12304,7 +11419,11 @@ mod tests {
 
         let res = anisotropic_material_from_value(&aniso_with_law(law));
         match res {
-            Err(FeaValueShapeError::ExpectedScalar { got, .. }) => {
+            Err(InputDecodeError {
+                input: "AnisotropicMaterial",
+                field: Some("law"),
+                failure: DecodeFailure::WrongShape { got, .. },
+            }) => {
                 assert!(
                     got.contains("Titanium_Ti6Al4V"),
                     "diagnostic must name the law's type_name, got: {got:?}"
@@ -12315,7 +11434,7 @@ mod tests {
                 );
             }
             other => panic!(
-                "expected Err(ExpectedScalar) naming both type_name \"Titanium_Ti6Al4V\" \
+                "expected a WrongShape naming both type_name \"Titanium_Ti6Al4V\" \
                  and the missing \"poisson_ratio\" field, got: {:?}",
                 other
             ),
@@ -12393,8 +11512,8 @@ mod tests {
         let params = Value::List(vec![
             Value::Real(2.0),    // walls
             Value::Real(3.0),    // top_bottom_layers
-            Value::Real(0.0002), // layer_height
-            Value::Real(0.0004), // line_width
+            len(0.0002),         // layer_height
+            len(0.0004),         // line_width
             Value::Real(0.0),    // bx
             Value::Real(0.0),    // by
             Value::Real(1.0),    // bz
@@ -12421,9 +11540,10 @@ mod tests {
         match classify_material_as_printed_zones(&lambda) {
             Ok(MaterialModel::Heterogeneous(f)) => {
                 assert_eq!(f.cells.len(), 3);
-                assert_eq!(f.cells[0], expected_cell);
-                assert_eq!(f.cells[1], expected_cell);
-                assert_eq!(f.cells[2], expected_cell);
+                for cell in &f.cells {
+                    assert_eq!(d_bits(cell.d_local), d_bits(expected_cell.d_local));
+                    assert_frame_close(cell.frame, expected_frame);
+                }
             }
             Ok(MaterialModel::Isotropic(_)) => {
                 panic!("expected Ok(Heterogeneous) for an AsPrintedZones lambda, got Isotropic")
@@ -12439,62 +11559,110 @@ mod tests {
         }
     }
 
-    // ── task 5848: MaterialFrame's axes are DIMENSIONLESS, and nothing on the
-    // path to `rotate_voigt` normalises them ─────────────────────────────────
+    // ── AnisotropicMaterial.frame is the Frame datum (direction-typing η) ────
+    //
+    // `anisotropic_material_from_value` reads the frame through
+    // `reify_ir::frame_basis` (rows = the frame's axes) and hands
+    // `rotate_voigt` the transpose (columns = the local axes).
 
-    /// Build a `MaterialFrame` Value with explicit axes, spelling every axis
-    /// component with `component` — the `Value` variant a `.ri` literal of
-    /// that kind compiles to. `origin` stays `Point3<Length>` either way.
-    fn frame_with_axes(
-        x: [f64; 3],
-        y: [f64; 3],
-        z: [f64; 3],
-        component: fn(f64) -> Value,
-    ) -> Value {
+    fn zero_length_origin() -> Value {
         let len = |v: f64| Value::Scalar {
             si_value: v,
             dimension: DimensionVector::LENGTH,
         };
-        let axis =
-            |v: [f64; 3]| Value::Vector(vec![component(v[0]), component(v[1]), component(v[2])]);
-        let fields: PersistentMap<String, Value> = [
-            (
-                "origin".to_string(),
-                Value::Point(vec![len(0.0), len(0.0), len(0.0)]),
-            ),
-            ("x_axis".to_string(), axis(x)),
-            ("y_axis".to_string(), axis(y)),
-            ("z_axis".to_string(), axis(z)),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "MaterialFrame".to_string(),
-            version: 1,
-            fields,
-        }))
+        Value::Point(vec![len(0.0), len(0.0), len(0.0)])
+    }
+
+    /// A `Value::Frame` at the origin whose basis is the (possibly non-unit)
+    /// `[w, x, y, z]` quaternion `q`.
+    fn frame_value(q: [f64; 4]) -> Value {
+        Value::Frame {
+            origin: Box::new(zero_length_origin()),
+            basis: Box::new(Value::Orientation {
+                w: q[0],
+                x: q[1],
+                y: q[2],
+                z: q[3],
+            }),
+        }
+    }
+
+    /// The Frame `.ri`'s `frame_at(point3(0m, 0m, 0m), dir(x), dir(z))` mints,
+    /// built by the real stdlib producer.
+    fn frame_at_value(x: [f64; 3], z: [f64; 3]) -> Value {
+        let dir = |v: [f64; 3]| {
+            Value::Direction(reify_ir::UnitVec3::from_vector(v).expect("a unit test axis"))
+        };
+        let frame = reify_stdlib::eval_builtin("frame_at", &[zero_length_origin(), dir(x), dir(z)]);
+        assert!(matches!(frame, Value::Frame { .. }), "frame_at gave {frame:?}");
+        frame
+    }
+
+    fn d_bits(d: [[f64; 6]; 6]) -> [[u64; 6]; 6] {
+        d.map(|row| row.map(f64::to_bits))
+    }
+
+    fn assert_frame_close(got: [[f64; 3]; 3], want: [[f64; 3]; 3]) {
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!(
+                    (got[r][c] - want[r][c]).abs() <= 1e-12,
+                    "frame[{r}][{c}]: got {got:?}, want {want:?}"
+                );
+            }
+        }
+    }
+
+    fn assert_d_close(got: [[f64; 6]; 6], want: [[f64; 6]; 6], rel: f64) {
+        let scale = want.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+        for r in 0..6 {
+            for c in 0..6 {
+                assert!(
+                    (got[r][c] - want[r][c]).abs() <= rel * scale,
+                    "D[{r}][{c}]: got {}, want {}",
+                    got[r][c],
+                    want[r][c]
+                );
+            }
+        }
     }
 
     /// A genuinely ANISOTROPIC orthotropic law (distinct `e1`/`e2`/`e3`), so
     /// the frame actually moves `D_global`. `het_ortho_law`'s isotropic alias
-    /// would make any orthonormal rotation a no-op and the invariance
-    /// assertion below vacuous.
+    /// would make any orthonormal rotation a no-op and the assertions below
+    /// vacuous.
+    fn anisotropic_ortho() -> OrthotropicMaterial {
+        OrthotropicMaterial {
+            e1: 205e9,
+            e2: 120e9,
+            e3: 68e9,
+            g12: 50e9,
+            g13: 40e9,
+            g23: 28e9,
+            nu12: 0.29,
+            nu13: 0.25,
+            nu23: 0.20,
+        }
+    }
+
+    /// [`anisotropic_ortho`] spelled as the `OrthotropicMaterial` Value the
+    /// DSL produces.
     fn anisotropic_ortho_law() -> Value {
+        let law = anisotropic_ortho();
         let pa = |v: f64| Value::Scalar {
             si_value: v,
             dimension: DimensionVector::PRESSURE,
         };
         let fields: PersistentMap<String, Value> = [
-            ("e1".to_string(), pa(205e9)),
-            ("e2".to_string(), pa(120e9)),
-            ("e3".to_string(), pa(68e9)),
-            ("g12".to_string(), pa(50e9)),
-            ("g13".to_string(), pa(40e9)),
-            ("g23".to_string(), pa(28e9)),
-            ("nu12".to_string(), Value::Real(0.29)),
-            ("nu13".to_string(), Value::Real(0.25)),
-            ("nu23".to_string(), Value::Real(0.20)),
+            ("e1".to_string(), pa(law.e1)),
+            ("e2".to_string(), pa(law.e2)),
+            ("e3".to_string(), pa(law.e3)),
+            ("g12".to_string(), pa(law.g12)),
+            ("g13".to_string(), pa(law.g13)),
+            ("g23".to_string(), pa(law.g23)),
+            ("nu12".to_string(), Value::Real(law.nu12)),
+            ("nu13".to_string(), Value::Real(law.nu13)),
+            ("nu23".to_string(), Value::Real(law.nu23)),
         ]
         .into_iter()
         .collect();
@@ -12506,139 +11674,88 @@ mod tests {
         }))
     }
 
-    /// `d_matrix_global()` for [`anisotropic_ortho_law`] under the given frame
-    /// axes and axis-component spelling, read through the production
+    /// [`anisotropic_ortho_law`] under `frame`, read through the production
     /// `anisotropic_material_from_value` seam.
-    fn d_global_under_frame(
-        x: [f64; 3],
-        y: [f64; 3],
-        z: [f64; 3],
-        component: fn(f64) -> Value,
-    ) -> [[f64; 6]; 6] {
+    fn ortho_material_under(frame: Value) -> AnisotropicMaterial {
         let fields: PersistentMap<String, Value> = [
             ("law".to_string(), anisotropic_ortho_law()),
-            ("frame".to_string(), frame_with_axes(x, y, z, component)),
+            ("frame".to_string(), frame),
         ]
         .into_iter()
         .collect();
         anisotropic_material_from_value(&anisotropic_material(fields))
             .expect("a well-formed AnisotropicMaterial must read")
-            .d_matrix_global()
     }
 
-    /// Task 5848 retypes `MaterialFrame`'s three axes from `Vector3<Length>`
-    /// to `Vector3<Dimensionless>`, so the DSL spelling moves from
-    /// `vec3(0m, 1m, 0m)` to `vec3(0, 1, 0)`. Every LEGITIMATE numeric
-    /// `Value` spelling a component can arrive as must therefore yield a
-    /// BITWISE identical `D_global` — the retype moves the declaration, not
-    /// the solve.
-    ///
-    /// The basis for exactness is NOT normalisation (there is none — see the
-    /// fence below). It is that `dimensionless_component` (task #7019) now
-    /// accepts exactly `reify_ir::arg_acceptance::dimensionless_spec`'s
-    /// `Real | Int | Scalar{DIMENSIONLESS}` acceptance set, and reads the
-    /// same f64 out of `Scalar { si_value: 1.0, dimension: DIMENSIONLESS }`,
-    /// `Real(1.0)` and `Int(1)`, so the identical numbers reach
-    /// `rotate_voigt`'s `T`. A `Scalar` carrying any OTHER dimension — e.g.
-    /// the LENGTH spelling this test used as its baseline before #7019 — is
-    /// no longer among the legitimate spellings and is rejected instead
-    /// (`extract_vec3_si_rejects_a_dimensioned_axis_component` above pins
-    /// the rejection; `material_frame_axes_reject_a_length_spelled_component`
-    /// below pins it through this test's own `d_global_under_frame` seam).
-    ///
-    /// The `Int` leg is the load-bearing one: an integer `.ri` literal
-    /// compiles to `Value::Int`, so `vec3(0, 1, 0)` — the natural dimensionless
-    /// spelling, and the one `examples/anisotropic_bar.ri` now uses — reaches
-    /// this reader as `Int`, not `Real`.
-    #[test]
-    fn material_frame_axes_read_identically_across_numeric_spellings() {
-        let (x, y, z) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-        let as_dimensionless: fn(f64) -> Value = |v| Value::Scalar {
-            si_value: v,
-            dimension: DimensionVector::DIMENSIONLESS,
-        };
-        let as_real: fn(f64) -> Value = Value::Real;
-        let as_int: fn(f64) -> Value = |v| Value::Int(v as i64);
+    /// `d_matrix_global()` for [`anisotropic_ortho_law`] under the frame whose
+    /// basis is the quaternion `q`.
+    fn d_global_under_frame(q: [f64; 4]) -> [[f64; 6]; 6] {
+        ortho_material_under(frame_value(q)).d_matrix_global()
+    }
 
-        let baseline = d_global_under_frame(x, y, z, as_dimensionless);
+    /// B11: the identity `frame_at(o, dir(1,0,0), dir(0,0,1))` mints the
+    /// quaternion [1,0,0,0], whose basis is exactly I, so `rotate_voigt`'s
+    /// identity no-op leaves `D_global` bitwise equal to `D_local`.
+    #[test]
+    fn identity_frame_at_material_d_global_is_bitwise_d_local() {
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let material = ortho_material_under(frame_at_value([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
         assert_eq!(
-            d_global_under_frame(x, y, z, as_real),
-            baseline,
-            "Real-spelled axis components must give a bitwise-identical D_global \
-             to the Scalar{{DIMENSIONLESS}} spelling"
+            material.frame.map(|row| row.map(f64::to_bits)),
+            identity.map(|row: [f64; 3]| row.map(f64::to_bits))
         );
-        assert_eq!(
-            d_global_under_frame(x, y, z, as_int),
-            baseline,
-            "Int-spelled axis components (what `vec3(0, 1, 0)` compiles to) must \
-             give a bitwise-identical D_global to the Scalar{{DIMENSIONLESS}} spelling"
+        assert_eq!(d_bits(material.d_matrix_global()), d_bits(material.d_local));
+    }
+
+    /// `frame_basis` returns rows = axes; `rotate_voigt` takes columns = axes.
+    /// The cyclic anisotropic_bar frame `frame_at(o, dir(0,1,0), dir(1,0,0))`
+    /// has x = (0,1,0), y = z × x = (0,0,1), z = (1,0,0), so the reader must
+    /// hand on `frame[row] = [x[row], y[row], z[row]]` =
+    /// [[0,0,1],[1,0,0],[0,1,0]]; the untransposed rows would be
+    /// [[0,1,0],[0,0,1],[1,0,0]].
+    #[test]
+    fn material_reader_transposes_frame_basis_rows_into_rotate_voigt_columns() {
+        let columns = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let material = ortho_material_under(frame_at_value([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]));
+        assert_frame_close(material.frame, columns);
+        assert_d_close(
+            material.d_matrix_global(),
+            AnisotropicMaterial::from_law(&anisotropic_ortho(), columns).d_matrix_global(),
+            1e-9,
         );
     }
 
-    /// step-1(c) RED companion to the retarget above (task #7019): a
-    /// LENGTH-spelled axis component — the baseline this test group used
-    /// before #7019 — must now FAIL to read. `d_global_under_frame`
-    /// `.expect()`s the read (see its own doc comment), so this asserts
-    /// through `anisotropic_material_from_value` directly — the same seam
-    /// `d_global_under_frame` calls — so the `Err` is observable instead of
-    /// panicking the test.
+    /// Whatever quaternion a Frame carries, the matrix reaching `rotate_voigt`
+    /// is orthonormal: `frame_basis` normalises the quaternion, so a scaled
+    /// quaternion names the same frame and gives the same `D_global`. (The
+    /// retired `MaterialFrame` path read raw axes and rescaled `D_global` by
+    /// the fourth power of a non-unit axis.)
     #[test]
-    fn material_frame_axes_reject_a_length_spelled_component() {
-        let as_length: fn(f64) -> Value = |v| Value::Scalar {
-            si_value: v,
-            dimension: DimensionVector::LENGTH,
-        };
-        let fields: PersistentMap<String, Value> = [
-            ("law".to_string(), anisotropic_ortho_law()),
-            (
-                "frame".to_string(),
-                frame_with_axes([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], as_length),
-            ),
-        ]
-        .into_iter()
-        .collect();
-        let res = anisotropic_material_from_value(&anisotropic_material(fields));
-        assert!(
-            matches!(
-                res,
-                Err(FeaValueShapeError::WrongDimension {
-                    expected: "Real",
-                    ..
-                })
-            ),
-            "a LENGTH-dimensioned axis component must be rejected with \
-             WrongDimension {{ expected: \"Real\", .. }}, not silently \
-             reinterpreted as a bare dimensionless component and not a fluke \
-             ExpectedScalar, got: {:?}",
-            res
-        );
-    }
+    fn a_frame_reaching_rotate_voigt_is_orthonormal_through_frame_basis() {
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        for q in [
+            [1.0, 0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5, 0.5],
+            [0.3, -0.4, 0.5, 0.6],
+        ] {
+            let frame = ortho_material_under(frame_value(q)).frame;
+            let column = |c: usize| [frame[0][c], frame[1][c], frame[2][c]];
+            for i in 0..3 {
+                assert!((dot(column(i), column(i)) - 1.0).abs() <= 1e-12, "{q:?}: {frame:?}");
+                for j in (i + 1)..3 {
+                    assert!(dot(column(i), column(j)).abs() <= 1e-12, "{q:?}: {frame:?}");
+                }
+            }
+        }
 
-    /// FENCE: nothing on the path `extract_vec3_si` →
-    /// `AnisotropicMaterial::from_law` → `rotate_voigt` normalises the frame —
-    /// no `normalize`, no `.norm()`, no `debug_assert!`. `rotate_voigt`
-    /// consumes the rows raw as direction cosines and `D_global` is homogeneous
-    /// of DEGREE 4 in them, so a frame supplied non-unit silently rescales the
-    /// stiffness (a 1mm-spelled "unit" axis would have scaled it by 1e-12).
-    ///
-    /// This is the executable replacement for constitutive.ri's former claims
-    /// that `rotate_voigt` "normalises each axis to unit magnitude", that
-    /// `vec3(1mm, 0mm, 0mm)` and `vec3(2m, 0m, 0m)` "produce the same
-    /// D_global", and that it "debug-asserts the basis is orthonormal". All
-    /// three were false. Orthonormality is a real but UNENFORCED precondition,
-    /// and this test is what makes a future non-unit producer fail loudly
-    /// instead of quietly rescaling.
-    #[test]
-    fn material_frame_is_not_normalised_so_a_non_unit_axis_moves_d_global() {
-        let as_real: fn(f64) -> Value = Value::Real;
-        let unit = d_global_under_frame([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], as_real);
-        let doubled_x =
-            d_global_under_frame([0.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], as_real);
-        assert_ne!(
-            unit, doubled_x,
-            "doubling x_axis must move D_global — if this ever passes, something \
-             started normalising the frame and constitutive.ri's precondition \
-             comment needs revisiting"
+        let q = [0.3, -0.4, 0.5, 0.6];
+        let n = q.iter().map(|c| c * c).sum::<f64>().sqrt();
+        assert_d_close(
+            d_global_under_frame(q.map(|c| 3.0 * c)),
+            d_global_under_frame(q.map(|c| c / n)),
+            1e-12,
         );
     }
 
@@ -12676,10 +11793,8 @@ mod tests {
     ///
     /// D9 review amendment (task #5087, suggestion 1): this checks the exact
     /// prefix rather than a loose `contains(expected_label)` — the latter
-    /// would pass for a mislabeled arm too, since `FeaValueShapeError`'s
-    /// `Display` embeds the extractor's function name (e.g.
-    /// `"...for extract_loads, got..."`) as part of the message, independent
-    /// of the arm's label literal. Hardens all five per-arg tests below at
+    /// would pass for a mislabeled arm too, if the message happened to name
+    /// the input anywhere else. Hardens all five per-arg tests below at
     /// once.
     fn assert_gate_rejects(value_inputs: [Value; 7], expected_label: &str) {
         let cancellation = CancellationHandle::new();
@@ -12702,43 +11817,6 @@ mod tests {
                 "a malformed {expected_label} arg must yield ComputeOutcome::Failed (not \
                  a panic), got {other:?}"
             ),
-        }
-    }
-
-    /// Shared assertion for the two "outside the gate's scope" tests below:
-    /// `options` and `supports` are read AFTER the gate by extractors that
-    /// fall back to stdlib defaults on a shape mismatch instead of erroring
-    /// (see the "Scope" comment above `gate_or_fail!`). Asserts the
-    /// trampoline does not panic and, specifically, that it is not the GATE
-    /// that rejected the input — a `Failed` outcome is only acceptable if
-    /// none of its diagnostics carry the gate's own
-    /// `"solve_elastic_static_trampoline: {label}:"` prefix for any of the
-    /// five gated args.
-    ///
-    /// D9 review amendment (task #5087, follow-up round, suggestion 2): this
-    /// previously required `ComputeOutcome::Completed`, which additionally
-    /// coupled the test to the FEA solver actually converging on the
-    /// baseline geometry — an unrelated solver regression would then fail
-    /// these tests with a misleading "malformed field caused a panic/
-    /// Failed" message. This narrower check pins only the contract these
-    /// tests are actually named for (the malformed field does not panic and
-    /// is not rejected by the gate) and stays agnostic to solver
-    /// convergence.
-    fn assert_gate_does_not_reject(value_inputs: [Value; 7]) {
-        const GATE_LABELS: [&str; 5] = ["material", "length", "width", "height", "loads"];
-        let cancellation = CancellationHandle::new();
-        let outcome =
-            solve_elastic_static_trampoline(&value_inputs, &[], &Value::Undef, None, &cancellation);
-        if let ComputeOutcome::Failed { diagnostics, .. } = outcome {
-            for label in GATE_LABELS {
-                let gate_prefix = format!("solve_elastic_static_trampoline: {label}:");
-                assert!(
-                    !diagnostics.iter().any(|d| d.message.starts_with(&gate_prefix)),
-                    "a malformed-but-structurally-valid field outside the gate's scope \
-                     must not be rejected BY THE GATE, got a diagnostic with prefix \
-                     {gate_prefix:?}: {diagnostics:?}"
-                );
-            }
         }
     }
 
@@ -12765,7 +11843,7 @@ mod tests {
         assert_gate_rejects(value_inputs, "length");
     }
 
-    /// `width` and `height` share `length`'s `extract_scalar_si` call (only
+    /// `width` and `height` share `length`'s `read_positional` call (only
     /// the index/label literal differ), so a copy-pasted label swap between
     /// the two arms would go uncaught without a dedicated pin. [1] and [3]
     /// stay well-formed scalars (from `shell9_valid_inputs()`) so only the
@@ -12830,49 +11908,211 @@ mod tests {
         assert_gate_rejects(value_inputs, "width");
     }
 
-    /// D9 review amendment (task #5087, suggestion 1): the gate above only
-    /// covers material/length/width/height/loads — `options` ([6]) is read
-    /// later by `extract_shell_route_params`/`extract_execution_params`/
-    /// `extract_adaptive_params`, which fall back to stdlib defaults for any
-    /// field that fails to match its expected `Value` variant. Pin that a
-    /// *structurally valid* `ElasticOptions` instance with malformed field
-    /// VALUES (a non-`Enum` `shell_force`, a non-`Real` `shell_threshold` —
-    /// the review's own example) does not panic and is not rejected by the
-    /// validate-all-inputs gate (see `assert_gate_does_not_reject`): the
-    /// residual hole the original review flagged is not actually reachable,
-    /// because these extractors read every field via
-    /// `if let Some(Value::X(_)) = ...`, never `.unwrap()`.
+    /// S15 α T1/T2 (task 8674): a hand-built concrete conformer is decoded as
+    /// an `ElasticMaterial`, so a missing or wrong-dimension field fails with
+    /// ONE coded Error naming the trait path, never the conformer's own
+    /// type_name.
     #[test]
-    fn validate_all_inputs_gate_does_not_panic_on_malformed_options_field() {
-        let malformed_options_fields: PersistentMap<String, Value> = [
-            ("shell_force".to_string(), Value::Real(1.0)), // malformed: must be Value::Enum
-            ("shell_threshold".to_string(), Value::Bool(true)), // malformed: must be Value::Real
-        ]
-        .into_iter()
-        .collect();
-        let malformed_options = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields: malformed_options_fields,
-        }));
-        let mut value_inputs = shell9_valid_inputs();
-        value_inputs[6] = malformed_options;
-        assert_gate_does_not_reject(value_inputs);
+    fn trampoline_fails_a_malformed_elastic_material_naming_the_trait_path() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, material_missing_poisson_ratio,
+            material_with_length_youngs_modulus,
+        };
+        for (material, code, path) in [
+            (
+                material_missing_poisson_ratio(),
+                DiagnosticCode::ComputeInputMalformed,
+                "ElasticMaterial.poisson_ratio",
+            ),
+            (
+                material_with_length_youngs_modulus(),
+                DiagnosticCode::DimensionedArgRejected,
+                "ElasticMaterial.youngs_modulus",
+            ),
+        ] {
+            let mut value_inputs = shell9_valid_inputs();
+            value_inputs[0] = material;
+            let outcome = solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            assert_one_coded_error(&outcome, code, path);
+        }
     }
 
-    /// Sibling to `..._malformed_options_field`: `supports` ([5]) is also
-    /// outside the gate (see the "Scope" comment above `gate_or_fail!`). A
-    /// `FixedSupport` with a malformed `target` field (`Value::Real`, not
-    /// the `Value::String`/`Value::List` that `any_support_targets` /
-    /// `target_node_set` each pattern-match on) fails both matches and
-    /// falls through to the same untargeted-support path already exercised
-    /// by every other test's no-target `shell9_make_supports()` baseline —
-    /// not a panic, and not a gate rejection.
+    // ── S15 β (task 8679): `ElasticOptions` is decoded, never defaulted ──────
+
+    /// The trampoline on `shell9_valid_inputs()` with `options` at [6].
+    fn shell9_solve_with_options(options: Value) -> ComputeOutcome {
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[6] = options;
+        solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    /// T4, the ctor half: an instance that spells a field's declared default
+    /// as an argument IS the ctor-built `ElasticOptions()`, so the two solve
+    /// identically by construction. Each spelled value is read off the default
+    /// instance, never restated here.
     #[test]
-    fn validate_all_inputs_gate_does_not_panic_on_malformed_supports_field() {
+    fn spelling_a_declared_default_builds_the_default_instance() {
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, stdlib_instance};
+        let defaults = stdlib_default_instance("ElasticOptions");
+        let Value::StructureInstance(data) = &defaults else {
+            panic!("ElasticOptions() must evaluate to a structure, got {defaults:?}");
+        };
+        for field in ["max_iter", "shell_threshold"] {
+            let spelling = match data.fields.get(field) {
+                Some(Value::Int(n)) => n.to_string(),
+                Some(Value::Real(r)) => r.to_string(),
+                other => panic!("ElasticOptions().{field} must be a number, got {other:?}"),
+            };
+            let spelled = stdlib_instance(&format!("ElasticOptions({field}: {spelling})"));
+            assert_eq!(spelled, defaults, "{field}");
+        }
+    }
+
+    /// T4, the decode half: `Auto` routes by the DECODED `shell_threshold`. A
+    /// body whose thickness ratio is half the declared default takes the shell
+    /// route under `ElasticOptions()`, and the tet route once the threshold is
+    /// spelled at a quarter of that default. A restated Rust threshold would
+    /// route both solves the same way.
+    #[test]
+    fn the_decoded_shell_threshold_picks_the_route() {
+        use reify_test_support::stdlib_defaults::with_fields;
+        let options =
+            elastic_options_with(&[("shell_force", Value::enum_unit("ShellForce", "Auto"))]);
+        let declared = ShellRouteParams::decode(&options)
+            .expect("ElasticOptions() decodes")
+            .shell_threshold;
+        let in_plane = 0.01;
+        let route_shell_channels = |options: Value| {
+            let value_inputs = [
+                shell9_make_isotropic_material(205e9, 0.29),
+                shell9_make_len(5.0 * in_plane),
+                shell9_make_len(in_plane),
+                shell9_make_len(in_plane * declared / 2.0),
+                shell9_make_point_loads(10.0),
+                shell9_make_supports(),
+                options,
+            ];
+            let outcome = solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            shell9_result_fields(outcome)
+                .get("shell_channels")
+                .cloned()
+                .expect("ElasticResult must carry a shell_channels field")
+        };
+
+        match route_shell_channels(options.clone()) {
+            Value::StructureInstance(channels) => {
+                assert_eq!(channels.type_name.as_str(), "ShellStress");
+            }
+            other => panic!("the declared threshold must route Shell, got {other:?}"),
+        }
+        let tightened = with_fields(options, &[("shell_threshold", Value::Real(declared / 4.0))]);
+        assert_eq!(
+            route_shell_channels(tightened),
+            Value::Undef,
+            "a quarter of the declared threshold must route Tet"
+        );
+    }
+
+    /// `options` ([6]) runs through the gate: a malformed field fails as ONE
+    /// coded Error naming `ElasticOptions.<field>`, the first in decode
+    /// order, where it used to fall back to the stdlib default.
+    #[test]
+    fn validate_all_inputs_gate_fails_a_malformed_options_field() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        let malformed = with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[
+                ("shell_force", Value::Real(1.0)), // must be a ShellForce variant
+                ("shell_threshold", Value::Bool(true)), // must be a ratio
+            ],
+        );
+        assert_one_coded_error(
+            &shell9_solve_with_options(malformed),
+            DiagnosticCode::ComputeInputMalformed,
+            "ElasticOptions.shell_force",
+        );
+    }
+
+    /// A non-number `shell_threshold` alone is the shared rejection, naming
+    /// the field.
+    #[test]
+    fn validate_all_inputs_gate_rejects_a_non_number_shell_threshold() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        let malformed = with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[("shell_threshold", Value::Bool(true))],
+        );
+        assert_one_coded_error(
+            &shell9_solve_with_options(malformed),
+            DiagnosticCode::DimensionedArgRejected,
+            "ElasticOptions.shell_threshold",
+        );
+    }
+
+    /// Unresolved options fail quietly: no diagnostic, no solve on
+    /// substituted defaults.
+    #[test]
+    fn undef_options_fail_quietly() {
+        crate::compute_targets::stdlib_inputs::test_support::assert_quiet_failure(
+            &shell9_solve_with_options(Value::Undef),
+        );
+    }
+
+    /// The 6-param `solve_elastic_static(Field<…>, …)` overload declares no
+    /// options, so no `ElasticOptions` knob applies: a thick body takes the
+    /// tet route with no shell classification, hence no `ShellTooThick`
+    /// advisory, which would tell the author to pass an `ElasticOptions` this
+    /// overload cannot take (#8307 gives it one).
+    #[test]
+    fn the_options_free_overload_applies_no_shell_classification() {
+        let value_inputs = shell9_valid_inputs();
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs[..6],
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let ComputeOutcome::Completed { diagnostics, .. } = outcome else {
+            panic!("the options-free overload must solve, got {outcome:?}");
+        };
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::ShellTooThick)),
+            "no shell classification without options, got {diagnostics:?}"
+        );
+    }
+
+    /// `supports` ([5]) runs through the gate (PRD
+    /// `trampoline-decode-and-result-build.md` D1): a `FixedSupport` whose
+    /// `target` is a `Value::Real`, neither a selector nor a resolved handle
+    /// list, fails as one coded Error naming that field, never falling
+    /// through to an untargeted support.
+    #[test]
+    fn validate_all_inputs_gate_fails_a_malformed_supports_field() {
         let malformed_support_fields: PersistentMap<String, Value> =
-            [("target".to_string(), Value::Real(1.0))] // malformed: must be Value::String/List
+            [("target".to_string(), Value::Real(1.0))] // malformed: must be Value::Selector/List
                 .into_iter()
                 .collect();
         let malformed_supports = Value::List(vec![Value::StructureInstance(Box::new(
@@ -12885,7 +12125,181 @@ mod tests {
         ))]);
         let mut value_inputs = shell9_valid_inputs();
         value_inputs[5] = malformed_supports;
-        assert_gate_does_not_reject(value_inputs);
+        crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error(
+            &solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            ),
+            DiagnosticCode::ComputeInputMalformed,
+            "FixedSupport.target",
+        );
+    }
+
+    /// Direction-typing ζ-b (#9641), the solve-level form of the retired −Z
+    /// default: a load whose `direction` is a raw vector, not a `Direction`,
+    /// fails the solve as one coded Error naming that field and ending in the
+    /// fix hint.
+    #[test]
+    fn elastic_fails_a_load_whose_direction_is_not_a_direction_naming_the_field() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, gravity_load, point_load,
+        };
+        let vector = || Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(-1.0)]);
+        let gravity = crate::compute_targets::scalar(9.80665, DimensionVector::ACCELERATION);
+        for (load, path) in [
+            (
+                point_load(Value::Real(1000.0), vector()),
+                "PointLoad.direction",
+            ),
+            (gravity_load(gravity, vector()), "Gravity.direction"),
+        ] {
+            let mut value_inputs = shell9_valid_inputs();
+            value_inputs[4] = Value::List(vec![load]);
+            let outcome = solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            let diagnostic =
+                assert_one_coded_error(&outcome, DiagnosticCode::ComputeInputMalformed, path);
+            assert!(
+                diagnostic
+                    .message
+                    .ends_with(reify_core::direction::DIRECTION_MIGRATION_HINT),
+                "{path}: the message ends in the fix hint: {:?}",
+                diagnostic.message
+            );
+        }
+    }
+
+    /// S15 γ T8 (task 8683): a support kind the solver does not know is
+    /// refused naming it and the trait, never clamped as a `FixedSupport`.
+    #[test]
+    fn elastic_fails_an_unknown_support_type_name_as_unknown_variant() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, named_target,
+        };
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[5] = Value::List(vec![crate::compute_targets::structure(
+            "RollerSupport",
+            vec![("target", named_target("root"))],
+        )]);
+        assert_one_coded_error(
+            &solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            ),
+            DiagnosticCode::ComputeInputMalformed,
+            "Support: unknown variant \"RollerSupport\"",
+        );
+    }
+
+    /// esc-8683-2: a support whose target is Undef is a support the
+    /// cantilever does not realize, as a predicate target is. The solve runs
+    /// on the synthetic root clamp and says so through the UnderConstrained
+    /// advisory; it does not fail.
+    #[test]
+    fn elastic_solves_a_support_with_an_unresolved_target_under_the_under_constrained_advisory() {
+        use crate::compute_targets::stdlib_inputs::test_support::fixed_support;
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[5] = Value::List(vec![fixed_support(Value::Undef)]);
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let ComputeOutcome::Completed { diagnostics, .. } = &outcome else {
+            panic!("an Undef support target must not fail the solve, got {outcome:?}");
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == reify_core::Severity::Warning
+                    && d.code == Some(DiagnosticCode::FeaUnderConstrained)),
+            "the unrealized support must raise the UnderConstrained advisory, got {diagnostics:?}"
+        );
+    }
+
+    /// The shell-routed thin steel flexure of
+    /// `shell_route_trampoline_populates_shell_channels`, carrying `supports`.
+    fn shell_routed_inputs(supports: Vec<Value>) -> [Value; 7] {
+        [
+            shell9_make_isotropic_material(205e9, 0.29),
+            shell9_make_len(0.05),
+            shell9_make_len(0.01),
+            shell9_make_len(0.001),
+            shell9_make_point_loads(10.0),
+            Value::List(supports),
+            shell9_make_options("On"),
+        ]
+    }
+
+    /// The `FeaShellSupportDropped` diagnostics of a Completed outcome.
+    fn shell_support_drops(outcome: &ComputeOutcome) -> Vec<&Diagnostic> {
+        let ComputeOutcome::Completed { diagnostics, .. } = outcome else {
+            panic!("the shell route must complete, got {outcome:?}");
+        };
+        diagnostics
+            .iter()
+            .filter(|d| d.code == Some(DiagnosticCode::FeaShellSupportDropped))
+            .collect()
+    }
+
+    /// S15 γ T8 shell half (task 8683): the shell kernel clamps its own
+    /// synthesized root edge and reads no user support, so each support it
+    /// cannot honour is named in a Warning rather than dropped silently.
+    #[test]
+    fn shell_route_warns_for_each_user_support_it_drops() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            fixed_support, named_target, pinned_support,
+        };
+        let outcome = solve_elastic_static_trampoline(
+            &shell_routed_inputs(vec![
+                pinned_support(named_target("root")),
+                fixed_support(named_target("x_max")),
+            ]),
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let drops = shell_support_drops(&outcome);
+        assert_eq!(drops.len(), 2, "{drops:?}");
+        for d in &drops {
+            assert_eq!(d.severity, reify_core::Severity::Warning, "{d:?}");
+        }
+        for (structure, face) in [("PinnedSupport", "root"), ("FixedSupport", "x_max")] {
+            assert!(
+                drops
+                    .iter()
+                    .any(|d| d.message.contains(structure) && d.message.contains(face)),
+                "a drop Warning must name {structure} and {face}, got {drops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_route_honours_a_fixed_root_support_without_warning() {
+        use crate::compute_targets::stdlib_inputs::test_support::{fixed_support, named_target};
+        let outcome = solve_elastic_static_trampoline(
+            &shell_routed_inputs(vec![fixed_support(named_target(SYNTHETIC_CLAMP_FACE))]),
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let drops = shell_support_drops(&outcome);
+        assert!(drops.is_empty(), "{drops:?}");
     }
 
     // ── task 4909: RealizedAdaptiveProblem ───────────────────────────────────
@@ -12945,7 +12359,7 @@ mod tests {
 
         let est = problem
             .solve_and_estimate()
-            .expect("this problem's AdaptiveProblem seam cannot fail");
+            .expect("well-shaped test mesh passes the degenerate-tet gate");
 
         assert_eq!(
             est.per_element.len(),
@@ -12962,11 +12376,11 @@ mod tests {
             est.relative_error,
         );
         assert_eq!(
-            problem.last_global_indicator, est.relative_error,
+            problem.iterates.last_global_indicator, est.relative_error,
             "the problem must record the returned relative_error",
         );
         assert_eq!(
-            problem.last_n_dofs, est.n_dofs,
+            problem.iterates.last_n_dofs, est.n_dofs,
             "the problem must record the returned n_dofs",
         );
     }
@@ -13006,32 +12420,43 @@ mod tests {
         sizes[best]
     }
 
-    /// Build a `RealizedAdaptiveProblem` whose `volume_mesh` is REAL GMSH
-    /// OUTPUT (remeshed from a hand-built box's extracted boundary) and whose
-    /// `surface` is that gmsh mesh's own extracted boundary.
+    /// The bit-stable gmsh options every realized-mesh test meshes with.
+    fn deterministic_meshing_options(mesh_size: f64) -> reify_solver_elastic::MeshingOptions {
+        reify_solver_elastic::MeshingOptions {
+            mesh_size: Some(mesh_size),
+            deterministic: true,
+            ..Default::default()
+        }
+    }
+
+    /// REAL GMSH OUTPUT for the fea_body_cantilever_adaptive.ri box
+    /// (1.0 × 0.1 × 0.1 m): a hand-built box's extracted boundary remeshed at
+    /// the uniform size `seed_size`.
     ///
     /// Reaches gmsh only through `reify_solver_elastic` re-exports — naming
     /// `reify_kernel_gmsh::*` from a reify-eval test binary would pull gmsh's
     /// `inventory::submit!` in and break OCCT-only registry assertions
     /// (reify-eval/Cargo.toml's dead-strip invariant).
-    fn gmsh_realized_problem(seed_size: f64) -> RealizedAdaptiveProblem {
-        let opts = reify_solver_elastic::MeshingOptions {
-            mesh_size: Some(seed_size),
-            deterministic: true,
-            ..Default::default()
-        };
+    fn gmsh_box_volume_mesh(seed_size: f64) -> reify_ir::VolumeMesh {
         let seed = make_box_tet_volume_mesh([1.0, 0.1, 0.1], [8, 1, 1]);
         let seed_surface = reify_solver_elastic::boundary_surface_mesh(&seed)
             .expect("a P1 tet box has an extractable boundary");
         let (_, seed_tets) =
             volume_mesh_to_solver_mesh(&seed).expect("the hand-built seed is widenable");
-        let volume_mesh = reify_solver_elastic::refine_with_size_field(
+        reify_solver_elastic::refine_with_size_field(
             &seed_surface,
             &seed,
             &vec![seed_size; seed_tets.len()],
-            &opts,
+            &deterministic_meshing_options(seed_size),
         )
-        .expect("seeding a real gmsh volume from the box boundary must succeed");
+        .expect("seeding a real gmsh volume from the box boundary must succeed")
+    }
+
+    /// Build a `RealizedAdaptiveProblem` whose `volume_mesh` is
+    /// [`gmsh_box_volume_mesh`] and whose `surface` is that gmsh mesh's own
+    /// extracted boundary.
+    fn gmsh_realized_problem(seed_size: f64) -> RealizedAdaptiveProblem {
+        let volume_mesh = gmsh_box_volume_mesh(seed_size);
         let surface = reify_solver_elastic::boundary_surface_mesh(&volume_mesh)
             .expect("a gmsh-produced P1 tet mesh has an extractable boundary");
 
@@ -13042,7 +12467,7 @@ mod tests {
             },
             volume_mesh,
             surface,
-            opts,
+            deterministic_meshing_options(seed_size),
             [0.0, 0.0, -1000.0],
             vec![],
             [0.0; 3],
@@ -13085,7 +12510,7 @@ mod tests {
 
         let est = problem
             .solve_and_estimate()
-            .expect("this problem's AdaptiveProblem seam cannot fail");
+            .expect("well-shaped test mesh passes the degenerate-tet gate");
         let marked = reify_solver_elastic::mark_dorfler(&est.per_element, DORFLER_THETA);
         assert!(
             !marked.is_empty(),
@@ -13149,7 +12574,7 @@ mod tests {
         let mut unmarked = gmsh_realized_problem(0.05);
         unmarked
             .solve_and_estimate()
-            .expect("this problem's AdaptiveProblem seam cannot fail");
+            .expect("well-shaped test mesh passes the degenerate-tet gate");
         unmarked
             .refine(&[])
             .expect("an empty marked set must still remesh cleanly");
@@ -13164,34 +12589,149 @@ mod tests {
         );
     }
 
+    /// Task 7448: on the realized arm's tip set, the tip load keeps its
+    /// resultant and line of action (the tip-face centroid) across gmsh
+    /// remeshes that grade the tip face one-sidedly, so adaptive iterations
+    /// solve one boundary-value problem.
+    #[test]
+    fn realized_tip_load_keeps_its_resultant_and_line_of_action_across_remeshes() {
+        if !reify_solver_elastic::GMSH_AVAILABLE {
+            eprintln!("skipping: libgmsh not available in this build");
+            return;
+        }
+        const TIP_FORCE: [f64; 3] = [0.0, 0.0, -1000.0];
+        const SEED_SIZE: f64 = 0.05;
+        const REFINE_PASSES: usize = 2;
+        // Absorbs gmsh's f32 vertex rounding (~1e-7 m at x ≈ 1.0) should a
+        // tip-face vertex sit off the plane.
+        const CENTROID_TOL_M: f64 = 1e-6;
+        // Far above CENTROID_TOL_M, so the graded fixture tells an equal split
+        // from the traction.
+        const MIN_EQUAL_SPLIT_OFFSET_M: f64 = 1e-3;
+        let in_graded_region = |c: [f64; 3]| c[0] > 0.9 && c[1] < 0.05;
+
+        let seed = gmsh_box_volume_mesh(SEED_SIZE);
+        let surface = reify_solver_elastic::boundary_surface_mesh(&seed)
+            .expect("a gmsh-produced P1 tet mesh has an extractable boundary");
+        let mut meshes = vec![seed];
+        for _ in 0..REFINE_PASSES {
+            let current = meshes.last().expect("the seed is pushed first");
+            let (coords, tets) =
+                volume_mesh_to_solver_mesh(current).expect("gmsh output is widenable");
+            let marked: Vec<usize> = (0..tets.len())
+                .filter(|&e| in_graded_region(tet_centroid_of(&coords, &tets[e])))
+                .collect();
+            let refined = reify_solver_elastic::refine_marked_elements(
+                &surface,
+                current,
+                &marked,
+                &characteristic_sizes_from_solver_mesh(&coords, &tets),
+                &deterministic_meshing_options(SEED_SIZE),
+            )
+            .expect("a mark-driven gmsh remesh of the box must succeed");
+            meshes.push(refined);
+        }
+
+        struct TipLoadReading {
+            n_tip: usize,
+            resultant: [f64; 3],
+            line_of_action: [f64; 3],
+            face_centroid: [f64; 3],
+            equal_split_line_of_action: [f64; 3],
+        }
+        let f_norm_sq: f64 = TIP_FORCE.iter().map(|c| c * c).sum();
+        let read_tip_load = |mesh: &reify_ir::VolumeMesh| {
+            let (coords, tets) =
+                volume_mesh_to_solver_mesh(mesh).expect("gmsh output is widenable");
+            let (_root_nodes, tip_nodes) = realized_cantilever_bc_node_sets(&coords);
+            let f = cantilever_tip_load(&coords, &tets, &tip_nodes, TIP_FORCE);
+            let mut resultant = [0.0; 3];
+            let mut line_of_action = [0.0; 3];
+            for (n, x) in coords.iter().enumerate() {
+                let f_n = [f[3 * n], f[3 * n + 1], f[3 * n + 2]];
+                let share = (0..3).map(|a| f_n[a] * TIP_FORCE[a]).sum::<f64>() / f_norm_sq;
+                for a in 0..3 {
+                    resultant[a] += f_n[a];
+                    line_of_action[a] += share * x[a];
+                }
+            }
+            let (lo, hi) = aabb(&coords);
+            let n_tip = tip_nodes.len();
+            TipLoadReading {
+                n_tip,
+                resultant,
+                line_of_action,
+                face_centroid: [hi[0], 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])],
+                equal_split_line_of_action: std::array::from_fn(|a| {
+                    tip_nodes.iter().map(|&n| coords[n][a]).sum::<f64>() / n_tip as f64
+                }),
+            }
+        };
+        let readings: Vec<TipLoadReading> = meshes.iter().map(read_tip_load).collect();
+
+        let seed_reading = &readings[0];
+        let last_reading = readings.last().expect("at least the seed was read");
+        for (pass, r) in readings.iter().enumerate() {
+            for (a, &force_a) in TIP_FORCE.iter().enumerate() {
+                assert!(
+                    (r.resultant[a] - force_a).abs() <= 1e-12 * f_norm_sq.sqrt(),
+                    "pass {pass}: tip-load resultant {:?} != {TIP_FORCE:?}",
+                    r.resultant,
+                );
+                assert!(
+                    (r.line_of_action[a] - r.face_centroid[a]).abs() <= CENTROID_TOL_M,
+                    "pass {pass}: tip-load line of action {:?} is off the tip-face \
+                     centroid {:?}",
+                    r.line_of_action,
+                    r.face_centroid,
+                );
+                assert!(
+                    (r.line_of_action[a] - seed_reading.line_of_action[a]).abs() <= CENTROID_TOL_M,
+                    "pass {pass}: tip-load line of action {:?} moved from the seed's {:?}",
+                    r.line_of_action,
+                    seed_reading.line_of_action,
+                );
+            }
+        }
+
+        assert!(
+            last_reading.n_tip > seed_reading.n_tip,
+            "fixture: the refine passes must re-triangulate the tip face: tip nodes \
+             {} -> {}",
+            seed_reading.n_tip,
+            last_reading.n_tip,
+        );
+        let equal_split_offset_y =
+            (last_reading.equal_split_line_of_action[1] - last_reading.face_centroid[1]).abs();
+        assert!(
+            equal_split_offset_y >= MIN_EQUAL_SPLIT_OFFSET_M,
+            "fixture: the graded tip face must move an equal split's line of action \
+             off the centroid in y, but it is only {equal_split_offset_y:e} m off",
+        );
+    }
+
     /// `ElasticOptions` with `adaptive: true`, `shell_force: Off` (forces the
     /// tet/solid path deterministically) and a budget that performs EXACTLY
     /// one refine: `target_accuracy` is deliberately unreachable and the
     /// iteration cap is 1, so the loop does one mark-driven refine and two
     /// solves. That bounds wallclock while still proving the refine ran.
     fn adaptive_options() -> Value {
-        let fields: PersistentMap<String, Value> = [
+        adaptive_options_with_iterations(1)
+    }
+
+    /// [`adaptive_options`] with the iteration cap set to
+    /// `max_refinement_iterations`; `0` means one solve and no refine.
+    fn adaptive_options_with_iterations(max_refinement_iterations: i64) -> Value {
+        elastic_options_with(&[
+            ("shell_force", Value::enum_unit("ShellForce", "Off")),
+            ("adaptive", Value::Bool(true)),
+            ("target_accuracy", Value::Real(1.0e-6)),
             (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
+                "max_refinement_iterations",
+                Value::Int(max_refinement_iterations),
             ),
-            ("adaptive".to_string(), Value::Bool(true)),
-            ("target_accuracy".to_string(), Value::Real(1.0e-6)),
-            ("max_refinement_iterations".to_string(), Value::Int(1)),
-            ("max_dofs".to_string(), Value::Int(2_000_000)),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields,
-        }))
+            ("max_dofs", Value::Int(2_000_000)),
+        ])
     }
 
     /// Drive the trampoline on the dims layout with `adaptive: true` and the
@@ -13199,27 +12739,57 @@ mod tests {
     fn run_adaptive_trampoline(
         realization_inputs: &[RealizationReadHandle],
     ) -> (PersistentMap<String, Value>, Vec<reify_core::Diagnostic>) {
+        run_adaptive_trampoline_on([1.0, 0.1, 0.1], realization_inputs, adaptive_options())
+    }
+
+    /// The steel cantilever's isotropic material, as
+    /// [`run_adaptive_trampoline_outcome_on`] hands it to the trampoline.
+    const ADAPTIVE_STEEL: IsotropicElastic = IsotropicElastic {
+        youngs_modulus: 200e9,
+        poisson_ratio: 0.3,
+    };
+
+    /// Drive the trampoline on a `dims` cantilever (1000 N tip load, fixed
+    /// root) with the given realization inputs and `ElasticOptions` value,
+    /// returning the raw outcome.
+    fn run_adaptive_trampoline_outcome_on(
+        dims: [f64; 3],
+        realization_inputs: &[RealizationReadHandle],
+        options: Value,
+    ) -> ComputeOutcome {
         let value_inputs = [
-            shell9_make_isotropic_material(200e9, 0.3),
-            shell9_make_len(1.0),
-            shell9_make_len(0.1),
-            shell9_make_len(0.1),
+            shell9_make_isotropic_material(
+                ADAPTIVE_STEEL.youngs_modulus,
+                ADAPTIVE_STEEL.poisson_ratio,
+            ),
+            shell9_make_len(dims[0]),
+            shell9_make_len(dims[1]),
+            shell9_make_len(dims[2]),
             // No `target` on any Load/Support, so `bc_override` stays `None`
             // and BC selection is coordinate-based - the only model that
             // survives a remesh.
             shell9_make_point_loads(1000.0),
             shell9_make_supports(),
-            adaptive_options(),
+            options,
         ];
         let cancellation = CancellationHandle::new();
-        let outcome = solve_elastic_static_trampoline(
+        solve_elastic_static_trampoline(
             &value_inputs,
             realization_inputs,
             &Value::Undef,
             None,
             &cancellation,
-        );
-        match outcome {
+        )
+    }
+
+    /// [`run_adaptive_trampoline_outcome_on`], unwrapped into
+    /// `(fields, diagnostics)`; panics unless the outcome is `Completed`.
+    fn run_adaptive_trampoline_on(
+        dims: [f64; 3],
+        realization_inputs: &[RealizationReadHandle],
+        options: Value,
+    ) -> (PersistentMap<String, Value>, Vec<reify_core::Diagnostic>) {
+        match run_adaptive_trampoline_outcome_on(dims, realization_inputs, options) {
             ComputeOutcome::Completed {
                 result,
                 diagnostics,
@@ -13351,7 +12921,9 @@ mod tests {
     /// the reachable trigger: it widens cleanly (P1, stride-4, in-range
     /// indices) so a handle IS selected, and only then does boundary
     /// extraction fail — which is the arm under test. x-extent is 1.0, well
-    /// above `MIN_SOLVE_X_EXTENT`.
+    /// above `MIN_SOLVE_X_EXTENT`. All three tets are positively oriented, so
+    /// the solve's degenerate-tet gate (which rejects a tet inverted against
+    /// the rest of the mesh) passes it.
     fn non_manifold_tet_mesh() -> reify_ir::VolumeMesh {
         reify_ir::VolumeMesh {
             #[rustfmt::skip]
@@ -13364,7 +12936,7 @@ mod tests {
                 1.0, 1.0,  1.0, // 5 third apex
             ],
             connectivity: reify_ir::VolumeConnectivity::Tet {
-                indices: vec![0, 1, 2, 3, 0, 1, 2, 4, 0, 1, 2, 5],
+                indices: vec![0, 1, 2, 3, 1, 0, 2, 4, 0, 1, 2, 5],
                 order: ElementOrderTag::P1,
             },
             normals: None,
@@ -13637,23 +13209,7 @@ mod tests {
     fn run_adaptive_trampoline_outcome(
         realization_inputs: &[RealizationReadHandle],
     ) -> ComputeOutcome {
-        let value_inputs = [
-            shell9_make_isotropic_material(200e9, 0.3),
-            shell9_make_len(1.0),
-            shell9_make_len(0.1),
-            shell9_make_len(0.1),
-            shell9_make_point_loads(1000.0),
-            shell9_make_supports(),
-            adaptive_options(),
-        ];
-        let cancellation = CancellationHandle::new();
-        solve_elastic_static_trampoline(
-            &value_inputs,
-            realization_inputs,
-            &Value::Undef,
-            None,
-            &cancellation,
-        )
+        run_adaptive_trampoline_outcome_on([1.0, 0.1, 0.1], realization_inputs, adaptive_options())
     }
 
     /// The Warning marker a fallback case must carry IN THIS BUILD.
@@ -13772,20 +13328,513 @@ mod tests {
         assert!(
             matches!(
                 err,
-                reify_solver_elastic::RefineError::SizeHintsLengthMismatch { .. }
+                RealizedLaneError::Remesh(
+                    reify_solver_elastic::RefineError::SizeHintsLengthMismatch { .. }
+                )
             ),
             "expected SizeHintsLengthMismatch, got: {err:?}",
         );
     }
+
+    // ── task 8246: an adaptive solve reports its FINAL iterate on the seed grid ──
+
+    /// The `(tip_force, pressures, body_force)` the trampoline extracts from
+    /// [`run_adaptive_trampoline_outcome_on`]'s load and material inputs.
+    fn adaptive_test_loads() -> ExtractedLoads {
+        let material = shell9_make_isotropic_material(
+            ADAPTIVE_STEEL.youngs_modulus,
+            ADAPTIVE_STEEL.poisson_ratio,
+        );
+        let density = material_density(&material).expect("the steel density is dimensioned");
+        decode_and_collect_loads(&shell9_make_point_loads(1000.0), density)
+            .expect("a PointLoad list is a well-formed load list")
+    }
+
+    /// The result grid the trampoline builds from a seed solve: the solve
+    /// mesh's AABB at the solve's element counts.
+    fn seed_grid_of(seed: &CantileverFeaSolve) -> GridSpec {
+        let (bounds_min, bounds_max) = aabb(&seed.coords);
+        GridSpec {
+            bounds_min,
+            bounds_max,
+            counts: [seed.nx, seed.ny, seed.nz],
+        }
+    }
+
+    /// The `SampledField` behind a result channel, unwrapping the `Option`
+    /// that carries `error_indicator`.
+    fn result_sampled_field(fields: &PersistentMap<String, Value>, name: &str) -> SampledField {
+        match fields.get(name) {
+            Some(Value::Option(Some(inner))) => expect_sampled_field(inner, name),
+            Some(Value::Option(None)) => panic!("{name} must be populated, got none"),
+            Some(other) => expect_sampled_field(other, name),
+            None => panic!("ElasticResult must carry {name}"),
+        }
+    }
+
+    fn result_max_von_mises(fields: &PersistentMap<String, Value>) -> f64 {
+        match fields.get("max_von_mises") {
+            Some(Value::Scalar { si_value, .. }) => *si_value,
+            other => panic!("max_von_mises must be a Scalar, got {other:?}"),
+        }
+    }
+
+    fn result_global_error(fields: &PersistentMap<String, Value>) -> f64 {
+        match fields.get("global_relative_energy_error") {
+            Some(Value::Option(Some(inner))) => match inner.as_ref() {
+                Value::Real(r) => *r,
+                other => panic!("global_relative_energy_error must wrap a Real, got {other:?}"),
+            },
+            other => panic!("global_relative_energy_error must be Some, got {other:?}"),
+        }
+    }
+
+    fn data_bits(sf: &SampledField) -> Vec<u64> {
+        sf.data.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// `actual` equals `expected` up to evaluation order: NaN (the
+    /// out-of-solid sentinel) at exactly the same indices, and every finite
+    /// value within `1e-12` of the channel's largest magnitude.
+    fn assert_nan_aware_close(actual: &[f64], expected: &[f64], what: &str) {
+        assert_eq!(actual.len(), expected.len(), "{what}: data length");
+        let scale = expected
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        let tol = 1e-12 * scale;
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                a.is_nan(),
+                e.is_nan(),
+                "{what}[{i}]: NaN pattern differs ({a} vs {e})"
+            );
+            assert!(
+                e.is_nan() || (a - e).abs() <= tol,
+                "{what}[{i}]: {a:e} vs expected {e:e} (tol {tol:e})",
+            );
+        }
+    }
+
+    /// The result's displacement and stress are `solve`'s nodal fields
+    /// resampled onto `grid`.
+    fn assert_reports_solve_on_grid(
+        fields: &PersistentMap<String, Value>,
+        solve: &CantileverFeaSolve,
+        grid: &GridSpec,
+    ) {
+        let nodal_stress = super::super::flatten_nodal_stress(&solve.nodal_stress);
+        let expected = resample_multi_nodal_to_grid(
+            &solve.coords,
+            &solve.tet_connectivity,
+            &[(&solve.u, 3, "displacement"), (&nodal_stress, 9, "stress")],
+            grid,
+            1e-9,
+        );
+        for (name, expected) in ["displacement", "stress"].into_iter().zip(&expected) {
+            assert_nan_aware_close(
+                &result_sampled_field(fields, name).data,
+                &expected.data,
+                name,
+            );
+        }
+    }
+
+    /// The result's error_indicator is `solve`'s Z-Z stress error resampled
+    /// onto `grid`, bit for bit.
+    fn assert_error_indicator_describes_solve(
+        fields: &PersistentMap<String, Value>,
+        solve: &CantileverFeaSolve,
+        grid: &GridSpec,
+    ) {
+        let stress_error = zz_indicator(solve, &ADAPTIVE_STEEL).per_element_stress_error;
+        let expected = match error_indicator_field(solve, &stress_error, grid) {
+            Value::Option(Some(inner)) => expect_sampled_field(&inner, "error_indicator"),
+            other => panic!("error_indicator_field must wrap a Field, got {other:?}"),
+        };
+        assert_eq!(
+            data_bits(&result_sampled_field(fields, "error_indicator")),
+            data_bits(&expected),
+            "error_indicator must be the reported solve's Z-Z stress error",
+        );
+    }
+
+    /// Each named channel samples one grid in `a` and `b`, and it is `grid`.
+    fn assert_channels_share_grid(
+        a: &PersistentMap<String, Value>,
+        b: &PersistentMap<String, Value>,
+        grid: &GridSpec,
+        names: &[&str],
+    ) {
+        let node_counts: Vec<usize> = grid.counts.iter().map(|c| c + 1).collect();
+        for &name in names {
+            let (sa, sb) = (result_sampled_field(a, name), result_sampled_field(b, name));
+            assert!(
+                sa.grid_metadata_eq(&sb),
+                "{name}: the two results sample different grids"
+            );
+            assert_eq!(
+                sa.bounds_min, grid.bounds_min,
+                "{name}: bounds_min is not the seed grid's"
+            );
+            assert_eq!(
+                sa.bounds_max, grid.bounds_max,
+                "{name}: bounds_max is not the seed grid's"
+            );
+            let axis_lens: Vec<usize> = sa.axis_grids.iter().map(Vec::len).collect();
+            assert_eq!(
+                axis_lens, node_counts,
+                "{name}: axis node counts are not the seed grid's"
+            );
+        }
+    }
+
+    /// task 8246: once the uniform lane has refined, the result reports the
+    /// loop's FINAL iterate, resampled onto the SEED solve's grid.
+    ///
+    /// The final iterate is reproduced independently: the same problem run
+    /// through the same budget, then the lane's exact solve call at the grid
+    /// the loop ended on. A stubby 0.2 m beam keeps the doubled grids cheap
+    /// in a debug build; whether the loop stops after one refine (Stalled) or
+    /// two (MaxIterations) is read from the problem, never hard-coded.
+    #[test]
+    fn adaptive_uniform_lane_reports_the_final_refined_mesh_on_the_seed_grid() {
+        const DIMS: [f64; 3] = [0.2, 0.1, 0.1];
+        let (refined, _) =
+            run_adaptive_trampoline_on(DIMS, &[], adaptive_options_with_iterations(2));
+        let (seed_only, _) =
+            run_adaptive_trampoline_on(DIMS, &[], adaptive_options_with_iterations(0));
+
+        let ExtractedLoads {
+            tip_force,
+            pressures,
+            body_force,
+            ..
+        } = adaptive_test_loads();
+        let mut problem = CantileverAdaptiveProblem::new(
+            ADAPTIVE_STEEL,
+            DIMS[0],
+            DIMS[1],
+            DIMS[2],
+            tip_force,
+            pressures.clone(),
+            body_force,
+            None,
+        );
+        let budget = RefinementBudget {
+            target_accuracy: 1e-6,
+            max_refinement_iterations: 2,
+            max_dofs: 2_000_000,
+        };
+        run_adaptive_refinement(&mut problem, &budget, DORFLER_THETA)
+            .expect("the stubby synthetic box solves at every grid");
+        let seed_counts = synthetic_grid_counts(DIMS[0], DIMS[2]);
+        assert_eq!(
+            seed_counts,
+            (12, 1, 6),
+            "fixture: the stubby beam's seed grid"
+        );
+        assert_ne!(
+            problem.grid, seed_counts,
+            "fixture: an unreachable target must buy at least one refine",
+        );
+
+        let solve_at = |grid_override| {
+            solve_cantilever_fea(
+                &MaterialModel::Isotropic(ADAPTIVE_STEEL),
+                DIMS[0],
+                DIMS[1],
+                DIMS[2],
+                None,
+                tip_force,
+                None,
+                &pressures,
+                body_force,
+                true,
+                None,
+                None,
+                None,
+                grid_override,
+            )
+            .expect("the stubby synthetic box is not degenerate")
+            .0
+        };
+        let final_solve = solve_at(Some(problem.grid));
+        let seed_grid = seed_grid_of(&solve_at(None));
+
+        let refined_max_von_mises = result_max_von_mises(&refined);
+        assert_eq!(
+            refined_max_von_mises.to_bits(),
+            final_solve.max_von_mises.to_bits(),
+            "(a) max_von_mises must be the FINAL iterate's: reported {refined_max_von_mises:e}, \
+             final mesh {:e}",
+            final_solve.max_von_mises,
+        );
+        assert_ne!(
+            refined_max_von_mises,
+            result_max_von_mises(&seed_only),
+            "(b) a refined run must not report the seed solve's max_von_mises",
+        );
+        assert_channels_share_grid(
+            &refined,
+            &seed_only,
+            &seed_grid,
+            &["displacement", "stress", "error_indicator"],
+        );
+        assert_reports_solve_on_grid(&refined, &final_solve, &seed_grid);
+        assert_eq!(
+            result_global_error(&refined).to_bits(),
+            problem.iterates.last_global_indicator.to_bits(),
+            "(e) global_relative_energy_error must describe the same final iterate",
+        );
+        assert_ne!(
+            data_bits(&result_sampled_field(&refined, "error_indicator")),
+            data_bits(&result_sampled_field(&seed_only, "error_indicator")),
+            "(f) error_indicator must describe the final iterate, not the seed solve",
+        );
+        assert_error_indicator_describes_solve(&refined, &final_solve, &seed_grid);
+    }
+
+    /// task 8246 guard: on a REALIZED seed the uniform fallback solves the
+    /// placeholder box (#8248), so its refined iterate must never replace the
+    /// realized seed's fields.
+    #[test]
+    fn adaptive_uniform_fallback_on_a_realized_seed_keeps_the_realized_seed_fields() {
+        const DIMS: [f64; 3] = [1.0, 0.1, 0.1];
+        let run = |iterations| {
+            run_adaptive_trampoline_on(
+                DIMS,
+                &[vm_read_handle(non_manifold_tet_mesh())],
+                adaptive_options_with_iterations(iterations),
+            )
+        };
+        let (one_refine, diags) = run(1);
+        let (zero_refine, _) = run(0);
+
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("adaptive refinement finished")
+                    && d.message.contains(UNIFORM_LANE_MARKER)
+                    && d.message.contains("120×2×12")),
+            "fixture: the uniform fallback must have run and refined the 60×1×6 box once, \
+             got: {diags:?}",
+        );
+        for name in [
+            "displacement",
+            "stress",
+            "max_von_mises",
+            "converged",
+            "iterations",
+        ] {
+            assert_eq!(
+                one_refine.get(name),
+                zero_refine.get(name),
+                "{name} must stay the realized seed's",
+            );
+        }
+    }
+
+    /// task 8246: once the gmsh-realized lane has remeshed, the result reports
+    /// the loop's FINAL iterate, resampled onto the SEED solve's grid.
+    ///
+    /// The final iterate is reproduced independently: the same problem re-run
+    /// through the same budget, then the lane's exact solve call on its final
+    /// mesh. Exact equality rests on determinism: the marks come from a serial
+    /// deterministic solve, and the remesher is pinned to one thread, which was
+    /// measured bit-identical across runs and processes (task 7411,
+    /// docs/notes/adaptive-e2e-seed-mesh-drift-measurement.md). The re-run's
+    /// global error is therefore checked FIRST, so a reproduction that drifted
+    /// fails as such rather than as a wrong report.
+    #[test]
+    fn adaptive_realized_lane_reports_the_final_remeshed_iterate_on_the_seed_grid() {
+        if !reify_solver_elastic::GMSH_AVAILABLE {
+            eprintln!("skipping: libgmsh not available in this build");
+            return;
+        }
+        const DIMS: [f64; 3] = [1.0, 0.1, 0.1];
+        let vm = make_box_tet_volume_mesh(DIMS, [6, 1, 1]);
+        let run = |iterations| {
+            run_adaptive_trampoline_on(
+                DIMS,
+                &[vm_read_handle(vm.clone())],
+                adaptive_options_with_iterations(iterations),
+            )
+        };
+        let (refined, refined_diags) = run(2);
+        let (seed_only, _) = run(0);
+
+        let ExtractedLoads {
+            tip_force,
+            pressures,
+            body_force,
+            ..
+        } = adaptive_test_loads();
+        let surface = reify_solver_elastic::boundary_surface_mesh(&vm)
+            .expect("a P1 tet box has an extractable boundary");
+        let mut problem = RealizedAdaptiveProblem::new(
+            ADAPTIVE_STEEL,
+            vm.clone(),
+            surface,
+            reify_solver_elastic::MeshingOptions::default(),
+            tip_force,
+            pressures.clone(),
+            body_force,
+        )
+        .expect("a widenable P1 tet mesh seeds a RealizedAdaptiveProblem");
+        let budget = RefinementBudget {
+            target_accuracy: 1e-6,
+            max_refinement_iterations: 2,
+            max_dofs: 2_000_000,
+        };
+        run_adaptive_refinement(&mut problem, &budget, DORFLER_THETA)
+            .expect("the box remeshes and solves at every iteration");
+        let refine_count = problem.iterates.refine_count;
+        assert!(
+            refine_count >= 1,
+            "fixture: an unreachable target must buy at least one remesh",
+        );
+        let refines = format!(", {refine_count} refinement iteration(s)");
+        assert!(
+            refined_diags
+                .iter()
+                .any(|d| d.message.contains(LOCALIZED_LANE_MARKER) && d.message.contains(&refines)),
+            "the trampoline must have run the localized lane with the same {refine_count} \
+             remesh(es), got: {refined_diags:?}",
+        );
+
+        let solve_on = |mesh| {
+            solve_cantilever_fea(
+                &MaterialModel::Isotropic(ADAPTIVE_STEEL),
+                1.0,
+                1.0,
+                1.0,
+                Some(mesh),
+                tip_force,
+                None,
+                &pressures,
+                body_force,
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("the box meshes are not degenerate")
+            .0
+        };
+        let final_solve = solve_on(
+            volume_mesh_to_solver_mesh(&problem.volume_mesh)
+                .expect("the remesh is a widenable P1 tet mesh"),
+        );
+        let seed_grid = seed_grid_of(&solve_on(
+            volume_mesh_to_solver_mesh(&vm).expect("the seed box is a widenable P1 tet mesh"),
+        ));
+
+        assert_eq!(
+            result_global_error(&refined).to_bits(),
+            problem.iterates.last_global_indicator.to_bits(),
+            "the independent re-run must reproduce the trampoline's loop bit-for-bit",
+        );
+        let refined_max_von_mises = result_max_von_mises(&refined);
+        assert_eq!(
+            refined_max_von_mises.to_bits(),
+            final_solve.max_von_mises.to_bits(),
+            "max_von_mises must be the FINAL iterate's: reported {refined_max_von_mises:e}, \
+             final mesh {:e}",
+            final_solve.max_von_mises,
+        );
+        assert_ne!(
+            refined_max_von_mises,
+            result_max_von_mises(&seed_only),
+            "a remeshed run must not report the seed solve's max_von_mises",
+        );
+        assert_channels_share_grid(
+            &refined,
+            &seed_only,
+            &seed_grid,
+            &["displacement", "stress", "error_indicator"],
+        );
+        assert_reports_solve_on_grid(&refined, &final_solve, &seed_grid);
+        assert_error_indicator_describes_solve(&refined, &final_solve, &seed_grid);
+    }
+
+    /// A stand-in solve whose only meaningful fields are its CG outcome;
+    /// [`reported_solve`] reads nothing else.
+    fn solve_with_cg_outcome(converged: bool, iterations: usize) -> CantileverFeaSolve {
+        CantileverFeaSolve {
+            u: Arc::new(Vec::new()),
+            coords: Vec::new(),
+            tip_nodes: Vec::new(),
+            max_von_mises: 0.0,
+            converged,
+            iterations,
+            warm_started: false,
+            tet_connectivity: Vec::new(),
+            nodal_stress: Vec::new(),
+            nodal_gradient: Vec::new(),
+            nx: 0,
+            ny: 0,
+            nz: 0,
+        }
+    }
+
+    /// task 8246: the non-convergence Warning describes the solve the result
+    /// reports, never a seed solve the refined iterate replaced. CG
+    /// non-convergence cannot be provoked through the well-conditioned
+    /// cantilever, so the reported-solve choice is driven directly.
+    #[test]
+    fn reported_solve_carries_the_convergence_advisory_of_the_solve_it_reports() {
+        let stalled_seed = solve_with_cg_outcome(false, SOLVER_MAX_ITER);
+        let converged_refined = solve_with_cg_outcome(true, 17);
+        let (reported, advisory) = reported_solve(&stalled_seed, Some(&converged_refined));
+        assert!(
+            std::ptr::eq(reported, &converged_refined),
+            "a refined iterate is reported"
+        );
+        assert!(
+            advisory.is_none(),
+            "a converged refined iterate must not carry the replaced seed's Warning, got \
+             {advisory:?}",
+        );
+
+        let converged_seed = solve_with_cg_outcome(true, 17);
+        let stalled_refined = solve_with_cg_outcome(false, SOLVER_MAX_ITER);
+        let (reported, advisory) = reported_solve(&converged_seed, Some(&stalled_refined));
+        assert!(
+            std::ptr::eq(reported, &stalled_refined),
+            "a refined iterate is reported"
+        );
+        let advisory = advisory.expect("a non-converged refined iterate carries the Warning");
+        assert_eq!(advisory.severity, reify_core::Severity::Warning);
+        assert!(
+            advisory.message.contains(&format!(
+                "after {SOLVER_MAX_ITER}/{SOLVER_MAX_ITER} iterations"
+            )),
+            "the Warning must name the reported solve's iterations, got {:?}",
+            advisory.message,
+        );
+
+        let (reported, advisory) = reported_solve(&stalled_seed, None);
+        assert!(
+            std::ptr::eq(reported, &stalled_seed),
+            "with no refined iterate the seed stands"
+        );
+        assert!(
+            advisory.is_some(),
+            "a non-converged seed it reports carries the Warning"
+        );
+    }
+
     // ── ruling #6164: the `rotation` derivative channel ───────────────────────
     //
-    // step-5 RED. `rotation` = ∇×u / 2 is the DESIGNATED CROSSING where the
-    // radian enters the elastic-result algebra. It is DERIVED from the `curl`
-    // SampledField at wrap time in every production path and STORED IN NONE —
-    // see `rotation_sf_from_curl`'s doc comment for the wire-format reason.
+    // `rotation` = ∇×u / 2 is the DESIGNATED CROSSING where the radian enters
+    // the elastic-result algebra. It is DERIVED from the `curl` SampledField at
+    // wrap time in every production path and STORED IN NONE — see
+    // `rotation_sf_from_curl`.
     //
-    // These three tests pin all three production paths, plus the negative
-    // no-wire-change guarantee.
+    // These three tests pin all three production paths; the cache test also
+    // pins that a record carrying only a curl slab still reconstructs rotation.
 
     /// Shared helper: pull the `SampledField` out of a `Value::Field { Sampled }`,
     /// asserting the source kind on the way through.
@@ -13824,8 +13873,6 @@ mod tests {
     /// path is live here. Bumping `resample_multi_nodal_to_grid` to a 6th entry
     /// to resample rotation independently would trip that assert and red this
     /// test — which is exactly the intent (rotation costs no extra BVH pass).
-    ///
-    /// RED: nothing writes a `"rotation"` key yet.
     #[test]
     fn rotation_channel_tet_path_is_curl_halved() {
         let value_inputs = [
@@ -13883,9 +13930,6 @@ mod tests {
     /// (b) SHELL path — derivative channels are out of scope for the shell
     /// solver (PRD §7), so `rotation` joins divergence/gradient/curl in the
     /// honest-absence `Value::Undef` convention.
-    ///
-    /// RED: the shell fields map has no `"rotation"` key at all, so the
-    /// `.expect` fires.
     #[test]
     fn rotation_channel_shell_path_is_undef() {
         // Same 50mm × 10mm × 1mm steel-flexure fixture as
@@ -13934,15 +13978,13 @@ mod tests {
     ///
     /// `value_from_elastic_result` rebuilds an `ElasticResult` `Value` from the
     /// persisted compute-contract record. That record carries a `curl` slab and
-    /// NO rotation slab — and it never will, because the binary wire header is
-    /// frozen (`curl_len` at a fixed byte offset, byte-exact golden test).
+    /// no rotation slab (rotation is never persisted; see
+    /// `rotation_sf_from_curl`).
     ///
     /// This test proves that deriving rotation at wrap time means EXISTING
     /// persisted cache entries gain a correct `.rotation` for free: an `er` with
     /// only a curl slab must reconstruct to a rotation field bit-identical to
     /// what the live tet path produces from the same data.
-    ///
-    /// RED: the cache fields map has no `"rotation"` key yet.
     #[test]
     fn rotation_channel_cache_reconstruction_derives_from_curl_slab() {
         use reify_compute_contract::ElasticResult as ContractElasticResult;

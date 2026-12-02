@@ -23,14 +23,19 @@
 
 use std::sync::Arc;
 
-use crate::common::as_printed::{as_printed_options, box_mesh, fdm_process, r0_toolpath_gcode, structure};
-use reify_core::{ContentHash, RealizationNodeId, Type};
+use crate::common::as_printed::{
+    as_printed_options, assert_coded_failure, assert_quiet_failure, box_mesh, fdm_process, length,
+    packed_build_axis_bits, r0_toolpath_gcode, structure, vec3_dimensionless, with_field,
+    zone_params,
+};
+use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId, Severity, Type};
 use reify_eval::compute_targets::as_printed_material::as_printed_material_r_fast_trampoline;
 use reify_eval::compute_targets::as_printed_material_r0::as_printed_material_r0_trampoline;
 use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle, RealizedContent};
 use reify_fdm::parse_prusaslicer_gcode;
 use reify_ir::{FieldSourceKind, Value};
 use reify_test_support::make_simple_engine;
+use reify_test_support::stdlib_defaults::stdlib_instance;
 
 /// mm → SI metres (mirrors the trampoline's own conversion).
 const MM_TO_M: f64 = 1.0e-3;
@@ -45,22 +50,18 @@ fn body_handle() -> RealizationReadHandle {
 
 /// Run the R0 trampoline on arbitrary `value_inputs` (no realization handles —
 /// the R0 rung derives its field domain from the toolpath, not a body mesh).
-fn run_r0_inputs(value_inputs: &[Value]) -> Value {
-    let outcome = as_printed_material_r0_trampoline(
+fn run_r0_inputs(value_inputs: &[Value]) -> ComputeOutcome {
+    as_printed_material_r0_trampoline(
         value_inputs,
         &[],
         &Value::Undef,
         None,
         &CancellationHandle::new(),
-    );
-    match outcome {
-        ComputeOutcome::Completed { result, .. } => result,
-        other => panic!("expected ComputeOutcome::Completed, got {other:?}"),
-    }
+    )
 }
 
-/// Run the R0 trampoline on the multi-role gcode + default process/options.
-fn run_r0(gcode: &str) -> Value {
+/// Run the R0 trampoline on `gcode` + default process/options.
+fn run_r0_outcome(gcode: &str) -> ComputeOutcome {
     run_r0_inputs(&[
         Value::String(gcode.to_string()),
         fdm_process(),
@@ -68,34 +69,22 @@ fn run_r0(gcode: &str) -> Value {
     ])
 }
 
-/// Assert `result` is a well-typed, honestly-degraded `AsPrintedZones` field:
-/// codomain `AnisotropicMaterial`, source `AsPrintedZones`, and an `Undef`
-/// lambda (so every `sample_field_at` falls through to `Undef`) — never a panic
-/// and never a malformed field.
-fn assert_degraded_field(result: &Value) {
-    match result {
-        Value::Field {
-            codomain_type,
-            source,
-            lambda,
-            ..
-        } => {
-            assert!(
-                matches!(source, FieldSourceKind::AsPrintedZones),
-                "degraded field is still well-typed AsPrintedZones, got {source:?}"
-            );
-            assert_eq!(
-                *codomain_type,
-                Type::StructureRef("AnisotropicMaterial".to_string()),
-                "degraded field codomain must be AnisotropicMaterial"
-            );
-            assert!(
-                matches!(lambda.as_ref(), Value::Undef),
-                "degrade must yield an Undef lambda, got {lambda:?}"
-            );
-        }
-        other => panic!("expected Value::Field even on degrade, got {other:?}"),
+/// The result of a `Completed` R0 run on `gcode` + default process/options.
+fn run_r0(gcode: &str) -> Value {
+    match run_r0_outcome(gcode) {
+        ComputeOutcome::Completed { result, .. } => result,
+        other => panic!("expected ComputeOutcome::Completed, got {other:?}"),
     }
+}
+
+/// The R0 run on the multi-role gcode with `process` in place of the
+/// default.
+fn run_r0_process(process: Value) -> ComputeOutcome {
+    run_r0_inputs(&[
+        Value::String(r0_toolpath_gcode().to_string()),
+        process,
+        as_printed_options(),
+    ])
 }
 
 /// Destructure a `Value::Field`, returning `(codomain, source, lambda items)`.
@@ -146,18 +135,15 @@ fn law_constant(aniso: &Value, key: &str) -> f64 {
     }
 }
 
-/// Read the material frame's `x_axis` (the dominant bead direction for R0, an
+/// Read the material frame's x axis (the dominant bead direction for R0, an
 /// arbitrary build-Z complement for R-fast).
 fn frame_x_axis(aniso: &Value) -> [f64; 3] {
     let Value::StructureInstance(data) = aniso else {
         panic!("expected AnisotropicMaterial StructureInstance, got {aniso:?}");
     };
     let frame = data.fields.get("frame").expect("AnisotropicMaterial.frame");
-    let Value::StructureInstance(frame) = frame else {
-        panic!("expected frame StructureInstance, got {frame:?}");
-    };
-    let x = frame.fields.get("x_axis").expect("MaterialFrame.x_axis");
-    point_components(x)
+    reify_ir::frame_basis(frame)
+        .unwrap_or_else(|e| panic!("AnisotropicMaterial.frame must be a Frame: {e}"))[0]
 }
 
 fn point_components(v: &Value) -> [f64; 3] {
@@ -308,40 +294,200 @@ fn r0_field_differs_structurally_from_r_fast() {
     );
 }
 
+/// task 6940: the R0 zone-params slot (lambda items[2]) types its two band
+/// widths as `Length` exactly as R-fast does; `line_width` is the mean wall bead
+/// width (0.45 mm → SI). The counts and the unit build direction stay
+/// dimensionless `Value::Real`.
 #[test]
-fn r0_trampoline_degrades_to_undef_lambda_on_malformed_gcode() {
-    // A `;WIDTH:` directive with a non-numeric value is a hard toolpath parse
-    // error → the trampoline must degrade honestly to an Undef-lambda field
-    // (every sample falls through to Undef), never panic.
-    assert_degraded_field(&run_r0(";WIDTH:notanumber\n"));
+fn r0_trampoline_types_the_zone_param_lengths() {
+    let field = run_r0(r0_toolpath_gcode());
+    let p = zone_params(&field);
+    assert_eq!(p.len(), 7, "params must be a 7-element list");
+    assert_eq!(p[2], length(0.0002), "layer_height");
+    match &p[3] {
+        Value::Scalar {
+            si_value,
+            dimension,
+        } => {
+            assert_eq!(*dimension, DimensionVector::LENGTH, "line_width dimension");
+            assert!(
+                (si_value - 0.45 * MM_TO_M).abs() < 1e-12,
+                "line_width {si_value} != mean bead width 0.45 mm"
+            );
+        }
+        other => panic!("line_width must be a Length Scalar, got {other:?}"),
+    }
+    for idx in [0, 1, 4, 5, 6] {
+        assert!(
+            matches!(p[idx], Value::Real(_)),
+            "params[{idx}] must stay a dimensionless Value::Real, got {:?}",
+            p[idx]
+        );
+    }
 }
 
-/// The trampoline marshals an arbitrary value graph, so the second input may not
-/// be an `FDMProcess` `StructureInstance` at all. A non-struct second input must
-/// degrade honestly (the `struct_data(..)?` bail in `build_r0_field`), never
-/// panic — even though the gcode itself parses cleanly.
+/// υ #9293: a `;WIDTH:` directive with a non-numeric value is a hard toolpath
+/// parse error, a coded `Failed` naming the `gcode` input; never a panic and no
+/// longer a degraded field.
 #[test]
-fn r0_trampoline_degrades_when_fdm_process_not_a_struct() {
-    assert_degraded_field(&run_r0_inputs(&[
-        Value::String(r0_toolpath_gcode().to_string()),
-        Value::Undef, // not an FDMProcess StructureInstance
+fn r0_trampoline_fails_naming_gcode_on_malformed_gcode() {
+    assert_coded_failure(
+        &run_r0_outcome(";WIDTH:notanumber\n"),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// task 6940 → υ #9293: every bead width parses to +inf, so no zone's mean
+/// bead width, the `line_width` included, is finite and no zone
+/// classification is meaningful: a coded `Failed` naming `gcode`. Spelled
+/// `inf`, not `NaN`: the parser's width-change test `(new - w).abs() > POS_EPS`
+/// is false for NaN, so a `;WIDTH:NaN` directive is silently dropped and the
+/// width never becomes non-finite.
+#[test]
+fn r0_trampoline_fails_naming_gcode_on_a_non_finite_bead_width() {
+    let gcode = r0_toolpath_gcode().replace(";WIDTH:0.45", ";WIDTH:inf");
+    assert_coded_failure(
+        &run_r0_outcome(&gcode),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// υ #9293: finite bead widths whose total overflows leave the wall zone's
+/// mean bead width, the `line_width`, non-finite: a coded `Failed` naming
+/// `gcode`.
+#[test]
+fn r0_trampoline_fails_naming_gcode_on_bead_widths_with_no_finite_total() {
+    let gcode = r0_toolpath_gcode().replace(";WIDTH:0.45", ";WIDTH:1e308");
+    assert_coded_failure(
+        &run_r0_outcome(&gcode),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// υ #9293: a defined `gcode` that is not a `String` is a coded `Failed`
+/// naming `gcode`.
+#[test]
+fn r0_trampoline_fails_naming_gcode_on_a_non_string_gcode() {
+    assert_coded_failure(
+        &run_r0_inputs(&[Value::Int(1), fdm_process(), as_printed_options()]),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// υ #9293: a toolpath that lays no bead defines no field domain: a coded
+/// `Failed` naming `gcode`.
+#[test]
+fn r0_trampoline_fails_naming_gcode_on_a_beadless_toolpath() {
+    assert_coded_failure(
+        &run_r0_outcome("M83\n"),
+        DiagnosticCode::ComputeInputMalformed,
+        "gcode",
+    );
+}
+
+/// υ #9293: an unresolved `gcode` fails quietly.
+#[test]
+fn r0_trampoline_fails_quietly_on_an_undef_gcode() {
+    assert_quiet_failure(&run_r0_inputs(&[
+        Value::Undef,
+        fdm_process(),
         as_printed_options(),
     ]));
 }
 
-/// A second input that IS an `FDMProcess` struct but is missing its required
-/// fields (here every field — no `walls` / `layer_height` / `build_direction` /
-/// `infill_density` / `material`) must also degrade honestly: the per-field `?`
-/// reads in `build_r0_field` bail to the Undef-lambda field rather than
-/// panicking or emitting a malformed field.
+/// task 6940 → υ #9293: a non-finite `layer_height` has no meaningful skin
+/// band: a coded `Failed` naming the field.
 #[test]
-fn r0_trampoline_degrades_when_fdm_process_missing_fields() {
-    let empty_process = structure("FDMProcess", vec![]);
-    assert_degraded_field(&run_r0_inputs(&[
-        Value::String(r0_toolpath_gcode().to_string()),
-        empty_process,
-        as_printed_options(),
-    ]));
+fn r0_trampoline_fails_on_a_non_finite_layer_height() {
+    assert_coded_failure(
+        &run_r0_process(with_field(fdm_process(), "layer_height", length(f64::NAN))),
+        DiagnosticCode::ComputeInputMalformed,
+        "FDMProcess.layer_height",
+    );
+}
+
+/// direction-typing ζ-d: `build_direction` is a `Direction`, so a vector is
+/// a coded `Failed` naming the field, the old +Z spelling `vec3(0, 0, 1)`
+/// included: it is never read as +Z.
+#[test]
+fn r0_trampoline_fails_on_a_vector_build_direction() {
+    assert_coded_failure(
+        &run_r0_process(with_field(
+            fdm_process(),
+            "build_direction",
+            vec3_dimensionless([0.0, 0.0, 1.0]),
+        )),
+        DiagnosticCode::ComputeInputMalformed,
+        "FDMProcess.build_direction",
+    );
+}
+
+/// direction-typing ζ-d: on R0 too, the stdlib `FDMProcess()` default and an
+/// explicit `dir(0, 0, 1)` pack the same zones, the params slot's build axis
+/// (lambda items[2][4..7]) bit for bit [0, 0, 1].
+#[test]
+fn r0_an_explicit_dir_build_direction_packs_the_default_zones_bit_for_bit() {
+    let from_default = run_r0_process(stdlib_instance("FDMProcess()"));
+    let from_explicit =
+        run_r0_process(stdlib_instance("FDMProcess(build_direction: dir(0, 0, 1))"));
+    let (
+        ComputeOutcome::Completed {
+            result: default_field,
+            ..
+        },
+        ComputeOutcome::Completed {
+            result: explicit_field,
+            ..
+        },
+    ) = (&from_default, &from_explicit)
+    else {
+        panic!("both runs must complete: {from_default:?} / {from_explicit:?}");
+    };
+    assert_eq!(default_field, explicit_field);
+    assert_eq!(
+        packed_build_axis_bits(default_field),
+        [0.0f64, 0.0, 1.0].map(f64::to_bits)
+    );
+}
+
+/// υ #9293: `infill_density` is a volume fraction in (0, 1]. A value outside
+/// it is a coded `Failed` naming the field; a NaN one never reaches the R0
+/// laws' domain assertion.
+#[test]
+fn r0_trampoline_fails_on_an_infill_density_outside_zero_to_one() {
+    for outside in [f64::NAN, 0.0, 1.5] {
+        assert_coded_failure(
+            &run_r0_process(with_field(
+                fdm_process(),
+                "infill_density",
+                Value::Real(outside),
+            )),
+            DiagnosticCode::ComputeInputMalformed,
+            "FDMProcess.infill_density",
+        );
+    }
+}
+
+/// The trampoline marshals an arbitrary value graph, so the second input may
+/// not be resolved yet: an `Undef` process fails quietly, never panics.
+#[test]
+fn r0_trampoline_fails_quietly_on_an_undef_process() {
+    assert_quiet_failure(&run_r0_process(Value::Undef));
+}
+
+/// An `FDMProcess` struct missing every field fails on the first one the
+/// decoder reads, as a coded `Failed` naming an `FDMProcess.` path.
+#[test]
+fn r0_trampoline_fails_on_an_fdm_process_missing_its_fields() {
+    assert_coded_failure(
+        &run_r0_process(structure("FDMProcess", vec![])),
+        DiagnosticCode::ComputeInputMalformed,
+        "FDMProcess.",
+    );
 }
 
 /// step-11: `register_compute_fns` installs the R0 rung under
@@ -368,5 +514,41 @@ fn register_compute_fns_installs_fdm_as_printed_material_r0() {
             .compute_dispatch("fdm::as_printed_material_r_fast")
             .is_some(),
         "the R-fast rung must remain registered alongside the R0 rung"
+    );
+}
+
+/// task 6922 η: the R0 rung reads `FDMProcess.layer_height` through the same
+/// dimension-checked reader as R-fast, so a bare number is a coded `Failed`.
+#[test]
+fn r0_trampoline_rejects_a_bare_layer_height() {
+    let process = with_field(fdm_process(), "layer_height", Value::Real(0.0002));
+    let outcome = as_printed_material_r0_trampoline(
+        &[
+            Value::String(r0_toolpath_gcode().to_string()),
+            process,
+            as_printed_options(),
+        ],
+        &[],
+        &Value::Undef,
+        None,
+        &CancellationHandle::new(),
+    );
+    let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
+        panic!("a bare layer_height must yield Failed, got {outcome:?}");
+    };
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "exactly one diagnostic, got {diagnostics:?}"
+    );
+    assert_eq!(diagnostics[0].severity, Severity::Error);
+    assert_eq!(
+        diagnostics[0].code,
+        Some(DiagnosticCode::DimensionedArgRejected)
+    );
+    assert!(
+        diagnostics[0].message.contains("FDMProcess.layer_height"),
+        "got {:?}",
+        diagnostics[0].message
     );
 }

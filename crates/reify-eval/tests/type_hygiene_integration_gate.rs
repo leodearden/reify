@@ -41,20 +41,18 @@ use reify_core::{DiagnosticCode, DimensionVector, Severity, ValueCellId};
 use reify_ir::{ExportFormat, Satisfaction, Value};
 use reify_test_support::{
     MockGeometryKernel, check_source, check_source_with_stdlib, compile_source_with_stdlib,
-    eval_source, parse_and_compile_with_stdlib,
+    eval_source, parse_and_compile_with_stdlib, read_f64,
 };
 
 // ── Path constants ────────────────────────────────────────────────────────────
 
-const EXAMPLE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/type_hygiene/type_hygiene_surface.ri"
-);
+fn example_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("type_hygiene/type_hygiene_surface.ri")
+}
 
-const PENDULUM_IDYN_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/dynamics/pendulum_idyn.ri"
-);
+fn pendulum_idyn_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("dynamics/pendulum_idyn.ri")
+}
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -172,7 +170,7 @@ fn assert_moi_box_analytic_tensor(actual: Option<&Value>, label: &str) {
 #[test]
 fn ci_example_compiles_clean_and_evaluates_green() {
     // Read unconditionally: fixture presence is a CI contract independent of OCCT.
-    let source = std::fs::read_to_string(EXAMPLE_PATH).expect(
+    let source = std::fs::read_to_string(example_path()).expect(
         "examples/type_hygiene/type_hygiene_surface.ri must exist \
              (task #4495 step-2 creates it)",
     );
@@ -191,7 +189,7 @@ fn ci_example_compiles_clean_and_evaluates_green() {
     let checker = SimpleConstraintChecker;
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // §10 row 6: `let d = material.density; let i = moment_of_inertia(b, d)` →
@@ -320,7 +318,7 @@ structure def MoiRejection {
     // Build with MockGeometryKernel so density-arg resolution runs (OCCT-independent).
     let checker = SimpleConstraintChecker;
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // The runtime Warning must contain "expects Density" AND the "7850kg/m^3" hint.
@@ -362,7 +360,7 @@ structure def BmpPressure {
     let compiled = compile_source_with_stdlib(SRC);
     let checker = SimpleConstraintChecker;
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let pressure_warn = result
@@ -415,7 +413,7 @@ structure def BmpNoMaterial {
 
     let checker = SimpleConstraintChecker;
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // §10 row 9 invariant (post-task-4498 flip): EXACTLY ONE DynamicsNoDensity error.
@@ -466,13 +464,14 @@ structure def BmpNoMaterial {
 ///   expression resolved to `Value::Undef` (e.g. a param with no default).
 ///   The message names the specific Undef cells.
 ///
-/// - **"operator undefined for these operand kinds"** — all leaf cells are
-///   DEFINED but the operator itself cannot produce a result for those value
-///   kinds (e.g. a dimension mismatch or operator-not-applicable combination).
+/// - **"`/` is undefined for these operands:"** — all leaf cells are DEFINED
+///   but a pure operation refused those plain-data operands (here a division
+///   by zero). The message names the refusing operation and its operands.
 ///
 /// Both branches produce `Satisfaction::Indeterminate` with a
-/// `DiagnosticCode::ConstraintIndeterminate` Warning; only the message text
-/// differs.
+/// `DiagnosticCode::ConstraintIndeterminate` diagnostic. The undefined-inputs
+/// one is a Warning; the refusal is an Error, because the same inputs refuse
+/// on every run (task 10027).
 ///
 /// Characterises the `classify_undef` discriminant in `reify-constraints`.
 #[test]
@@ -526,7 +525,7 @@ structure def UndefinedInput {
     // `param x : Scalar<Length> = 1m` and `param k : Int = 0` are DEFINED.
     // `x / k` → Undef at runtime (division by zero); `x > Undef` → Undef so
     // the constraint is Undef but with DEFINED leaves.
-    // classify_undef sees defined leaves → "operator undefined for these operand kinds".
+    // classify_undef traces the Undef to the refusing `/` over Scalar<m>, Int.
     //
     // NOTE: We use division-by-zero rather than a cross-dimension comparison
     // because α (task 4490) now fires DimensionMismatch at compile time even
@@ -557,14 +556,13 @@ structure def OperatorUndef {
             "§10 row 13 (operator-undefined branch): must be Indeterminate"
         );
 
-        let msg = result
+        let diagnostic = result
             .diagnostics
             .iter()
             .find(|d| {
                 d.code == Some(DiagnosticCode::ConstraintIndeterminate)
                     && d.message.contains("OperatorUndef")
             })
-            .map(|d| d.message.as_str())
             .unwrap_or_else(|| {
                 panic!(
                     "§10 row 13: expected ConstraintIndeterminate diagnostic for OperatorUndef; \
@@ -572,10 +570,16 @@ structure def OperatorUndef {
                     result.diagnostics
                 )
             });
+        let msg = diagnostic.message.as_str();
         assert!(
-            msg.contains("operator undefined"),
-            "§10 row 13 (branch 2): message must contain 'operator undefined for these operand \
-             kinds'; got: {msg}"
+            msg.contains("`/` is undefined for these operands: Scalar<m>, Int"),
+            "§10 row 13 (branch 2): message must name the refusing `/` and its operands; \
+             got: {msg}"
+        );
+        assert_eq!(
+            diagnostic.severity,
+            Severity::Error,
+            "§10 row 13 (branch 2): a pure refusal fails on every run, so it is an error"
         );
         assert!(
             !msg.contains("undefined inputs"),
@@ -603,7 +607,7 @@ structure def OperatorUndef {
 /// and end-to-end by `rigid_body_dynamics_e2e.rs::pendulum_idyn_static_gravity_torque_is_0_4905`.
 #[test]
 fn row_14_rnea_numerically_identical_post_kappa() {
-    let source = std::fs::read_to_string(PENDULUM_IDYN_PATH)
+    let source = std::fs::read_to_string(pendulum_idyn_path())
         .expect("examples/dynamics/pendulum_idyn.ri must exist (authored prior to task #4495)");
 
     // parse_and_compile_with_stdlib panics on any Error-severity diagnostic
@@ -613,7 +617,7 @@ fn row_14_rnea_numerically_identical_post_kappa() {
     // Kernel-independent: inverse_dynamics reads mass from MassProperties solid.
     let checker = SimpleConstraintChecker;
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // Extract PendulumIdyn.forces.
@@ -634,7 +638,10 @@ fn row_14_rnea_numerically_identical_post_kappa() {
 
     // Extract ScalarTorque.magnitude.
     let value = field(&forces[0], "JointForce", "value");
-    let torque = num(field(value, "ScalarTorque", "magnitude"));
+    let torque = read_f64(
+        field(value, "ScalarTorque", "magnitude"),
+        "§10 row 14: ScalarTorque.magnitude",
+    );
 
     let expected = 0.4905_f64; // m·g·L·sin(30°) = 1·9.81·0.1·0.5
     let tol = 1e-6_f64; // 1 µN·m
@@ -646,15 +653,6 @@ fn row_14_rnea_numerically_identical_post_kappa() {
 }
 
 // ── Field-extraction helpers (row 14) ────────────────────────────────────────
-
-fn num(v: &Value) -> f64 {
-    match v {
-        Value::Real(r) => *r,
-        Value::Int(n) => *n as f64,
-        Value::Scalar { si_value, .. } => *si_value,
-        other => panic!("§10 row 14: expected a numeric Value, got {other:?}"),
-    }
-}
 
 fn field<'a>(v: &'a Value, type_name: &str, member: &str) -> &'a Value {
     match v {

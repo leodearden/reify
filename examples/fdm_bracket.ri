@@ -25,9 +25,16 @@
 // print-structure knockdown as the sole driver of the deflection Δ.
 //
 // This file is auto-covered by:
-//   - crates/reify-compiler/tests/examples_smoke.rs  (compile-clean bulk walk)
+//   - crates/reify-compiler/tests/harness_compilation_surface/examples_smoke.rs  (compile-clean bulk walk)
 //   - crates/reify-eval/tests/harness_fea_solver_e2e/as_printed_body_realization_e2e.rs (material field gate)
 //   - crates/reify-eval/tests/harness_fea_solver_e2e/fdm_bracket_e2e.rs (as-printed vs homogeneous solve gate)
+
+import std.fdm
+import std.fdm.as_printed
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
 
 structure FdmBracket {
     param length    : Length = 40mm
@@ -57,8 +64,8 @@ structure FdmBracket {
     let infill_query_pt = point3(20mm,  20mm, 5mm)   // deep centre          → infill zone
 
     // FEA loads and supports: cantilever with tip load.
-    let load    = PointLoad(point: "tip", force: 1000.0)
-    let support = FixedSupport(target: "root")
+    let load    = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+    let support = FixedSupport(target: face(body, "root"))
 
     // As-printed heterogeneous solve — 6-arg Field overload (no options arg).
     // `material` is Field<Point3<Length>, AnisotropicMaterial> → per-element

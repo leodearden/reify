@@ -1,5 +1,12 @@
 module dcr_reader_ctor_dimension_silent
 
+import std.dynamics
+import std.fdm.as_printed
+import std.fdm.correlations
+import std.si_units
+import std.trajectory
+import std.units
+
 // D3 decompose-phase RED before-image for PRD `docs/prds/v0_6/dimension-checked-readers.md`
 // leaves ε (dynamics `cell_f64`), ζ (trajectory `read_scalar_si`/`field_f64`)
 // and η (FDM / as-printed readers).
@@ -41,7 +48,7 @@ module dcr_reader_ctor_dimension_silent
 //   `shaper_correct` raises nothing. CHOKEPOINT: compile-time struct-ctor field
 //   conformance. Machine pin: the gate-resident
 //   `ctor_conformance_corpus_residual_entries_are_all_live` (reify-compiler,
-//   harness_compilation_surface/ctor_conformance_corpus_survey.rs).
+//   harness_ctor_conformance_survey/disposition.rs).
 //   How ε and η (#6922) and ζ (#6941) read their signals instead:
 //   docs/notes/ctor-conformance-flip-leaf-signals.md.
 

@@ -64,10 +64,9 @@ use reify_eval::Engine;
 use reify_ir::{ExportFormat, GeometryOp, Value};
 use reify_test_support::{compile_source_with_stdlib, errors_only};
 
-const FIXTURE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/selectors/relational_selectors_v2.ri"
-);
+fn fixture_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("selectors/relational_selectors_v2.ri")
+}
 
 /// End-to-end pin for `siblings_of_face` (5 sibling faces per box face) and
 /// `ancestor_faces_of_edge` (2 ancestor faces per box edge) on a 10×10×10 mm box.
@@ -83,7 +82,7 @@ const FIXTURE_PATH: &str = concat!(
 fn relational_selectors_v2_compile_and_return_correct_semantics() {
     // ── assertion 1: fixture compiles cleanly (unconditional) ─────────────────
 
-    let source = std::fs::read_to_string(FIXTURE_PATH)
+    let source = std::fs::read_to_string(fixture_path())
         .expect("examples/selectors/relational_selectors_v2.ri should exist (task #4759 pre-1)");
     // Use the non-asserting `compile_source_with_stdlib` so the explicit
     // `errors_only` assert below is the active gate (with a descriptive message),
@@ -107,9 +106,9 @@ fn relational_selectors_v2_compile_and_return_correct_semantics() {
     // Build the same 10×10×10 mm box that relational_selectors_v2.ri models.
     let box_id = kernel
         .execute(&GeometryOp::Box {
-            width: Value::Real(10.0e-3),
-            height: Value::Real(10.0e-3),
-            depth: Value::Real(10.0e-3),
+            size_x: Value::Real(10.0e-3),
+            size_y: Value::Real(10.0e-3),
+            size_z: Value::Real(10.0e-3),
         })
         .expect("10×10×10 mm box should build via OCCT")
         .id;
@@ -198,7 +197,7 @@ fn relational_selectors_v2_face_chain_resolves_end_to_end() {
         return;
     }
 
-    let source = std::fs::read_to_string(FIXTURE_PATH)
+    let source = std::fs::read_to_string(fixture_path())
         .expect("examples/selectors/relational_selectors_v2.ri should exist");
     let compiled = compile_source_with_stdlib(&source);
     assert!(
@@ -214,7 +213,7 @@ fn relational_selectors_v2_face_chain_resolves_end_to_end() {
     let checker = SimpleConstraintChecker;
     let kernel: Box<dyn reify_ir::GeometryKernel> =
         Box::new(reify_kernel_occt::OcctKernelHandle::spawn());
-    let mut engine = Engine::new(Box::new(checker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(kernel));
     let result = engine.build(&compiled, ExportFormat::Stl);
 
     let sides_id = ValueCellId::new("RelationalSelectorsV2", "sides");
@@ -269,7 +268,7 @@ fn relational_selectors_v2_edge_chain_resolves_end_to_end() {
         return;
     }
 
-    let source = std::fs::read_to_string(FIXTURE_PATH)
+    let source = std::fs::read_to_string(fixture_path())
         .expect("examples/selectors/relational_selectors_v2.ri should exist");
     let compiled = compile_source_with_stdlib(&source);
     assert!(
@@ -281,7 +280,7 @@ fn relational_selectors_v2_edge_chain_resolves_end_to_end() {
     let checker = SimpleConstraintChecker;
     let kernel: Box<dyn reify_ir::GeometryKernel> =
         Box::new(reify_kernel_occt::OcctKernelHandle::spawn());
-    let mut engine = Engine::new(Box::new(checker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(kernel));
     let result = engine.build(&compiled, ExportFormat::Stl);
 
     // ── an_edge must be a single hydrated GeometryHandle ──────────────────────

@@ -281,7 +281,7 @@ const BOLTFLANGE_MIRROR_SOURCE: &str = r#"
 
             let body = cylinder(outer_radius, height)
             let hole = translate(cylinder(hole_radius, height), bolt_circle_radius, 0mm, 0mm)
-            let holes = circular_pattern(hole, 0mm, 0mm, 0mm, 0, 0, 1, hole_count, 360deg)
+            let holes = circular_pattern(hole, axis_z(point3(0mm, 0mm, 0mm)), hole_count, 360deg)
             param geometry : Solid = difference(body, holes)
         }
     "#;
@@ -302,11 +302,9 @@ const BOLTFLANGE_MIRROR_SOURCE: &str = r#"
 /// trait-bound changes, etc.).
 #[test]
 fn boltflange_mirror_source_matches_example_file() {
-    const EXAMPLE_PATH: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/m5_geometry_flange.ri"
-    );
-    let example_src = std::fs::read_to_string(EXAMPLE_PATH).expect(
+    let example_path =
+        reify_test_support::examples_corpus::examples_dir().join("m5_geometry_flange.ri");
+    let example_src = std::fs::read_to_string(&example_path).expect(
         "failed to read examples/m5_geometry_flange.ri — check CARGO_MANIFEST_DIR resolution",
     );
 

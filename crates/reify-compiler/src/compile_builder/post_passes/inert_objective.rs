@@ -15,8 +15,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use reify_core::{Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan, ValueCellId};
-use reify_ir::{CompiledExpr, CompiledExprKind, ObjectiveSense, ObjectiveSet, Value};
+use reify_ir::{CompiledExpr, CompiledExprKind, ObjectiveSense, ObjectiveSet};
 
+use super::template_graph::{
+    SubTarget, Visit, imported_template_names, names_same_structure, search_sub_components,
+};
 use crate::compile_builder::ctx::CompilationCtx;
 use crate::types::{TopologyTemplate, ValueCellDecl, ValueCellKind, Visibility};
 
@@ -126,80 +129,9 @@ fn declared_cells(template: &TopologyTemplate) -> impl Iterator<Item = &ValueCel
     )
 }
 
-/// Does this declaration carry the shape `guards.rs` produces for a
-/// `where`-guarded `let m = auto`?
-///
-/// That arm of `compile_guarded_members` does **not** call `extract_auto_free`
-/// — unlike its own `MemberDecl::Param` arm, and unlike the top-level auto-let
-/// path in `entity.rs` — so the cell is pushed with `ValueCellKind::Let` and
-/// the bare `auto` node falls through to the expression fallback, yielding a
-/// `Literal(Value::Undef)` default. The author's `auto` is gone by the time
-/// this pass runs, and obligation (5) (`decl.kind.is_auto()`) walks past it.
-/// Both reachable spellings (`= auto`, `= auto(free)`) lower to that same
-/// residue, and the default's `result_type` is a dimensionless `Scalar` rather
-/// than `Type::Error`, so the `Literal(Undef)` payload is the only
-/// discriminator available.
-///
-/// Deliberately the NARROW test: refusing to conclude on any template with a
-/// non-empty `guarded_groups` would silence the rule for every guarded
-/// template, including the ones it judges correctly.
-///
-/// **This bail is removable**, and that is the point of naming its cause here:
-/// it exists only because the `MemberDecl::Let` arm skips `extract_auto_free`.
-/// Fixing that lowering makes the cell a real `ValueCellKind::Auto`, obligation
-/// (5) catches it on its own, and this obligation becomes dead. That lowering
-/// fix is task #6888, spawned from #5417 — so an /audit sweep can find this
-/// compensating check from the defect it compensates for.
-fn is_auto_shaped_guarded_let(decl: &ValueCellDecl) -> bool {
-    matches!(decl.kind, ValueCellKind::Let)
-        && matches!(
-            decl.default_expr.as_ref().map(|e| &e.kind),
-            Some(CompiledExprKind::Literal(Value::Undef))
-        )
-}
-
-/// Every cell id the lowering parked in a guarded group, as opposed to in
-/// `value_cells`.
-///
-/// [`declared_cells`] deliberately erases that distinction — cell *resolution*
-/// must span both — but obligation (5′) needs it back, because
-/// [`is_auto_shaped_guarded_let`] is only meaningful for a cell that came
-/// through `compile_guarded_members`.
-fn guarded_cell_ids(template: &TopologyTemplate) -> HashSet<&ValueCellId> {
-    template
-        .guarded_groups
-        .iter()
-        .flat_map(|g| g.members.iter().chain(g.else_members.iter()))
-        .map(|d| &d.id)
-        .collect()
-}
-
-/// Does `template_name` denote the structure `structure_name`, allowing for
-/// monomorphisation?
-///
-/// A generic structure is compiled once per instantiation under the mangled
-/// name `Generic$Arg` (`types::mangle_monomorph_name`), while the sub
-/// declaration that instantiated it still records the *unmangled*
-/// `structure_name`. Comparing the two by equality alone would miss the link
-/// and let a genuine `auto` override on a generic child slip through as a
-/// false Inert.
-fn names_same_structure(template_name: &str, structure_name: &str) -> bool {
-    template_name == structure_name
-        || template_name
-            .strip_prefix(structure_name)
-            .is_some_and(|rest| rest.starts_with('$'))
-}
-
 /// Does this template declare an `auto` cell anywhere — top-level or guarded?
-///
-/// Counts the guarded-`let` shape the lowering erases
-/// ([`is_auto_shaped_guarded_let`]) as well as a real [`ValueCellKind::Auto`],
-/// because the question this answers is "did the author write an auto here",
-/// and answering it too generously only ever produces more silence.
 fn declares_any_auto(template: &TopologyTemplate) -> bool {
-    let guarded = guarded_cell_ids(template);
-    declared_cells(template)
-        .any(|d| d.kind.is_auto() || (guarded.contains(&d.id) && is_auto_shaped_guarded_let(d)))
+    declared_cells(template).any(|d| d.kind.is_auto())
 }
 
 /// Could this template's objective be INHERITED by some descendant, and govern
@@ -219,25 +151,17 @@ fn declares_any_auto(template: &TopologyTemplate) -> bool {
 /// precision would buy nothing anyway — the only thing this caller does with a
 /// `true` is stay quiet.
 ///
-/// The walk:
-/// - descends `sub_components`, resolving each `structure_name` through
-///   [`names_same_structure`] so a monomorphised child still matches — and
-///   visits EVERY match, not just the first. A locally-monomorphised generic
-///   puts both `G` and `G$Arg` in the module and both satisfy the predicate;
-///   stopping at whichever the vector happened to hold first would let an
-///   objective-less sibling monomorph with an auto of its own go unseen, and
-///   answering `false` there is a FALSE `E_OBJECTIVE_INERT` — the one direction
-///   this rule may never take;
+/// The walk is [`search_sub_components`], which visits every monomorph a sub
+/// may name (missing a sibling `G$Arg` with an auto of its own would be a
+/// FALSE `E_OBJECTIVE_INERT`, the one direction this rule may never take) and
+/// terminates on a recursive structure. At each target it:
 /// - **prunes at an objective-bearing descendant** — the nearest
 ///   objective-bearing ancestor is the one that governs, so that subtree
 ///   inherits from the descendant, not from `template`;
 /// - answers `true` the moment an objective-less descendant declares an auto;
 /// - answers `true` for a sub whose structure does not resolve in
 ///   `all_templates`, matching the "cannot be ruled out ⇒ assume the worst"
-///   convention [`auto_override_possible`] documents;
-/// - carries a `seen` set keyed on template name, so a recursive structure
-///   terminates. Recursion is detected elsewhere ([`phase_recursion_detection`])
-///   but this walk must not assume that ran, or that it ran first.
+///   convention [`auto_override_possible`] documents.
 ///
 /// Preferred over the coarse alternative — "never conclude about a template
 /// that has any `sub_components`" — which would silence the rule for every
@@ -249,37 +173,12 @@ fn objective_inheritance_possible(
     template: &TopologyTemplate,
     all_templates: &[TopologyTemplate],
 ) -> bool {
-    let mut seen: HashSet<&str> = HashSet::new();
-    seen.insert(template.name.as_str());
-    let mut frontier: Vec<&TopologyTemplate> = vec![template];
-
-    while let Some(current) = frontier.pop() {
-        for sub in &current.sub_components {
-            let mut matches = all_templates
-                .iter()
-                .filter(|t| names_same_structure(&t.name, &sub.structure_name))
-                .peekable();
-            if matches.peek().is_none() {
-                // A sub we cannot resolve may contain anything at all.
-                return true;
-            }
-            for child in matches {
-                if !seen.insert(child.name.as_str()) {
-                    continue;
-                }
-                if child.objective.is_some() {
-                    // `child` and everything under it inherit from `child`.
-                    continue;
-                }
-                if declares_any_auto(child) {
-                    return true;
-                }
-                frontier.push(child);
-            }
-        }
-    }
-
-    false
+    search_sub_components(template, all_templates, |target| match target {
+        SubTarget::Unresolved(_) => Visit::Found,
+        SubTarget::Local(child) if child.objective.is_some() => Visit::Prune,
+        SubTarget::Local(child) if declares_any_auto(child) => Visit::Found,
+        SubTarget::Local(_) => Visit::Descend,
+    })
 }
 
 /// Does any template in the module install an `auto` override on an instance of
@@ -375,10 +274,6 @@ fn auto_override_possible(
 /// - **4.** every named cell resolves to a declaration of *this* template;
 /// - **5.** the transitive closure of those cells through their `default_expr`s
 ///   reaches no `auto` — a `let` may not launder one;
-/// - **5′.** no cell in that closure is an `auto` the guarded-`let` lowering
-///   erased ([`is_auto_shaped_guarded_let`]). Obligation 5 asks what the cell
-///   *is*; this one asks what the author *wrote*, and the two diverge for
-///   exactly one shape;
 /// - **6.** no other template in the module installs an `auto` override onto an
 ///   instance of this one that lands in that closure
 ///   ([`auto_override_possible`]);
@@ -396,8 +291,7 @@ fn auto_override_possible(
 ///
 /// **`all_templates` is the module currently being compiled and nothing else.**
 /// It is `ctx.templates`, initialised empty; imported templates live in
-/// borrow-only prelude registries during compilation and are appended to the
-/// finished `CompiledModule` afterwards by `merge_imported_pub_templates`.
+/// borrow-only prelude registries during compilation and never enter it.
 /// Obligations 0 and 0′ are what that boundary costs.
 ///
 /// Obligation 6 ([`auto_override_possible`]) is the only thing that can rescue
@@ -426,10 +320,10 @@ fn auto_override_possible(
 /// some template outside `all_templates` declares a `sub` of `template`. For a
 /// template that survives obligations 0 and 0′ there are exactly three places
 /// such a `sub` could live: this module (that IS `all_templates`); a downstream
-/// module (which cannot name it — `merge_imported_pub_templates` exports only
-/// `Visibility::Public` templates); or an upstream prelude module (which would
-/// have to import this one, and `ModuleDag`'s `in_progress` DFS rejects the
-/// resulting cycle). The set is closed.
+/// module (which cannot name it — an import exposes only `Visibility::Public`
+/// templates, resolution-unification D-5); or an upstream prelude module
+/// (which would have to import this one, and `ModuleDag`'s `in_progress` DFS
+/// rejects the resulting cycle). The set is closed.
 pub(crate) fn inert_objective_finding(
     template: &TopologyTemplate,
     all_templates: &[TopologyTemplate],
@@ -480,10 +374,8 @@ pub(crate) fn inert_objective_finding(
         return None;
     }
 
-    // (4) + (5) + (5′) — close over `default_expr` inside this template,
-    // refusing to conclude anything the moment a cell is unknown, opaque,
-    // `auto`, or an `auto` the guarded-let lowering erased.
-    let guarded_ids = guarded_cell_ids(template);
+    // (4) + (5) — close over `default_expr` inside this template, refusing to
+    // conclude anything the moment a cell is unknown, opaque, or `auto`.
     let mut closure: BTreeSet<ValueCellId> = BTreeSet::new();
     let mut pending: Vec<ValueCellId> = named.clone();
     while let Some(id) = pending.pop() {
@@ -492,14 +384,6 @@ pub(crate) fn inert_objective_finding(
         }
         let decl = cells.get(&id)?;
         if decl.kind.is_auto() {
-            return None;
-        }
-        // (5′) the author wrote `auto`, but a `where`-guarded `let` lost it in
-        // lowering. Judging the residue would print "`m` … is never `auto`"
-        // over a source line that says `let m = auto`. See
-        // `is_auto_shaped_guarded_let` for the shape and for the condition
-        // under which this bail can be deleted.
-        if guarded_ids.contains(&id) && is_auto_shaped_guarded_let(decl) {
             return None;
         }
         if let Some(default_expr) = &decl.default_expr {
@@ -584,16 +468,7 @@ pub(crate) fn phase_inert_objective_check(
     ctx: &mut CompilationCtx,
     prelude: &[&crate::CompiledModule],
 ) {
-    // Every name the prelude declares, flattened once for the whole walk.
-    // Deliberately UNFILTERED by visibility, mirroring the registry
-    // `phase_auto_type_param_resolution` monomorphises from: a private imported
-    // generic reaches `ctx.templates` as a clone too (measured — see
-    // `inert_objective_finding`'s obligation 0′), so filtering here would
-    // reopen exactly the route this closes.
-    let imported_template_names: Vec<&str> = prelude
-        .iter()
-        .flat_map(|m| m.templates.iter().map(|t| t.name.as_str()))
-        .collect();
+    let imported_names = imported_template_names(prelude);
 
     // Collect first, extend after: the predicate borrows `ctx.templates`
     // immutably for the whole walk (the NLL idiom `phase_sub_override_autos`
@@ -604,8 +479,7 @@ pub(crate) fn phase_inert_objective_check(
         let Some(objective) = template.objective.as_ref() else {
             continue;
         };
-        let Some(finding) =
-            inert_objective_finding(template, &ctx.templates, &imported_template_names)
+        let Some(finding) = inert_objective_finding(template, &ctx.templates, &imported_names)
         else {
             continue;
         };
@@ -1374,57 +1248,6 @@ mod inert_objective_tests {
             "an auto scoped to an entity this module cannot attribute is \
              unaccounted for, so assume the worst"
         );
-    }
-
-    // ── OBLIGATION 5′: the auto the guarded-`let` lowering erased ───────────
-
-    /// The erased shape itself: `ValueCellKind::Let` with a `Literal(Undef)`
-    /// default, inside a guarded group. That is what `guards.rs` produces for a
-    /// `where`-guarded `let m = auto`, and obligation 5 (`kind.is_auto()`)
-    /// walks straight past it.
-    ///
-    /// The two neighbouring guarded cases use a real `ValueCellKind::Auto`, so
-    /// this is the only place the erased shape is pinned — without it,
-    /// `is_auto_shaped_guarded_let` could be deleted and only the source-level
-    /// probes in `objective_conflict.rs` would notice.
-    #[test]
-    fn an_erased_guarded_auto_let_is_not_inert() {
-        let mut t = tmpl("Erased");
-        let mut group = guarded_group("Erased");
-        group.members = vec![cell(
-            "Erased",
-            "m",
-            ValueCellKind::Let,
-            Some(raw(CompiledExprKind::Literal(Value::Undef))),
-        )];
-        t.guarded_groups = vec![group];
-        t.objective = Some(minimize(vref("Erased", "m")));
-
-        assert!(
-            inert_objective_finding(&t, std::slice::from_ref(&t), NO_IMPORTS).is_none(),
-            "the author wrote `let m = auto`; the lowering ate it, and judging \
-             the residue would print \"`m` is never `auto`\" over that very line"
-        );
-    }
-
-    /// The control: the same `Literal(Undef)` `let` OUTSIDE a guarded group is
-    /// not the erased shape — `entity.rs`'s top-level auto-let path mints a
-    /// real `Auto` there, so an unguarded `Let` with an `Undef` default is
-    /// something else entirely and must not silence the rule.
-    #[test]
-    fn an_undef_let_outside_a_guarded_group_is_still_judged() {
-        let mut t = tmpl("Unguarded");
-        t.value_cells = vec![cell(
-            "Unguarded",
-            "m",
-            ValueCellKind::Let,
-            Some(raw(CompiledExprKind::Literal(Value::Undef))),
-        )];
-        t.objective = Some(minimize(vref("Unguarded", "m")));
-
-        let finding = inert_objective_finding(&t, std::slice::from_ref(&t), NO_IMPORTS)
-            .expect("an unguarded `Undef` let is not the erased guarded shape");
-        assert_eq!(finding.never_auto_cells, vec![ValueCellId::new("Unguarded", "m")]);
     }
 
     // ── OBLIGATION 7: the containment walk's own arms ────────────────────────

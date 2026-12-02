@@ -19,27 +19,14 @@
 //! established by `sub_placement_surfacing.rs` (T5/T7).
 
 use reify_core::Severity;
-use reify_test_support::{
-    MockConstraintChecker, MockGeometryKernel, compile_source_with_stdlib, mesh_aabb,
-};
+use reify_test_support::{compile_source_with_stdlib, make_engine_with_mock_kernel, mesh_aabb};
 
-/// Path to the committed example, relative to this crate's manifest.
-///
-/// The crate lives at `<root>/crates/reify-eval`; the examples directory is
-/// two levels up.  The path is evaluated at compile time via `env!`.
-const EXAMPLE_SRC: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/sub_placement_assembly.ri"
-);
+/// Absolute path to the committed example under the workspace `examples/` dir.
+fn example_src() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("sub_placement_assembly.ri")
+}
 
 // ── Engine builder helpers (copied from sub_placement_surfacing.rs) ───────────
-
-/// Build a Mock-kernel engine for structural surfacing assertions.
-fn mock_engine() -> reify_eval::Engine {
-    let checker = MockConstraintChecker::new();
-    let kernel = MockGeometryKernel::new();
-    reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)))
-}
 
 /// Build a real-OCCT engine via the production `SingleKernelHolder` planner.
 ///
@@ -48,7 +35,7 @@ fn occt_engine_via_holder() -> reify_eval::Engine {
     let checker = reify_constraints::SimpleConstraintChecker;
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)))
+    reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)))
 }
 
 /// Build a real-OCCT engine using `OcctKernelHandle` directly (no holder).
@@ -58,6 +45,7 @@ fn occt_engine_via_holder() -> reify_eval::Engine {
 fn occt_engine_direct() -> reify_eval::Engine {
     let checker = reify_constraints::SimpleConstraintChecker;
     reify_eval::Engine::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(checker),
         Some(Box::new(reify_kernel_occt::OcctKernelHandle::spawn())),
     )
@@ -99,7 +87,7 @@ fn composed_path(template: &reify_compiler::TopologyTemplate, prefix: &str, name
 /// Compile the committed example and assert zero Error-severity diagnostics.
 #[test]
 fn example_compiles_clean() {
-    let source = std::fs::read_to_string(EXAMPLE_SRC)
+    let source = std::fs::read_to_string(example_src())
         .expect("examples/sub_placement_assembly.ri must exist (create it in step-2)");
     let compiled = compile_source_with_stdlib(&source);
     let errors: Vec<_> = compiled
@@ -134,7 +122,7 @@ fn example_compiles_clean() {
 /// ACTIVE (no `#[ignore]`): Mock-kernel runs without OCCT.
 #[test]
 fn visible_chain_surfaces_at_composed_paths() {
-    let source = std::fs::read_to_string(EXAMPLE_SRC)
+    let source = std::fs::read_to_string(example_src())
         .expect("examples/sub_placement_assembly.ri must exist (create it in step-2)");
     let compiled = compile_source_with_stdlib(&source);
 
@@ -158,7 +146,7 @@ fn visible_chain_surfaces_at_composed_paths() {
     let motor_path = composed_path(motor, "Arm.motor", "body");
     let shaft_path = composed_path(shaft, "Arm.motor.shaft", "body");
 
-    let mut engine = mock_engine();
+    let mut engine = make_engine_with_mock_kernel();
     let result = engine.tessellate_realizations(&compiled);
     let tess_errors: Vec<_> = result
         .diagnostics
@@ -243,7 +231,7 @@ fn visible_chain_surfaces_at_composed_paths() {
 #[test]
 #[ignore = "requires OCCT"]
 fn product_bodies_surface_at_composed_world_aabb() {
-    let source = std::fs::read_to_string(EXAMPLE_SRC)
+    let source = std::fs::read_to_string(example_src())
         .expect("examples/sub_placement_assembly.ri must exist");
     let compiled = compile_source_with_stdlib(&source);
 
@@ -355,7 +343,7 @@ fn product_bodies_surface_at_composed_world_aabb() {
 /// ACTIVE (no `#[ignore]`): Mock-kernel runs without OCCT.
 #[test]
 fn assembly_has_four_surfaces_with_aux_hidden() {
-    let source = std::fs::read_to_string(EXAMPLE_SRC)
+    let source = std::fs::read_to_string(example_src())
         .expect("examples/sub_placement_assembly.ri must exist");
     let compiled = compile_source_with_stdlib(&source);
 
@@ -385,7 +373,7 @@ fn assembly_has_four_surfaces_with_aux_hidden() {
     let shaft_path = composed_path(shaft, "Arm.motor.shaft", "body");
     let fixture_path = composed_path(fixture, "Arm.fixture", "body");
 
-    let mut engine = mock_engine();
+    let mut engine = make_engine_with_mock_kernel();
     let result = engine.tessellate_realizations(&compiled);
     let tess_errors: Vec<_> = result
         .diagnostics
@@ -479,7 +467,7 @@ fn assembly_has_four_surfaces_with_aux_hidden() {
 #[test]
 #[ignore = "requires OCCT"]
 fn aux_fixture_surfaces_at_composed_world_aabb() {
-    let source = std::fs::read_to_string(EXAMPLE_SRC)
+    let source = std::fs::read_to_string(example_src())
         .expect("examples/sub_placement_assembly.ri must exist");
     let compiled = compile_source_with_stdlib(&source);
 
@@ -579,7 +567,7 @@ fn aux_fixture_surfaces_at_composed_world_aabb() {
 #[test]
 #[ignore = "requires OCCT"]
 fn placed_distances_match_composed_world_gaps() {
-    let source = std::fs::read_to_string(EXAMPLE_SRC)
+    let source = std::fs::read_to_string(example_src())
         .expect("examples/sub_placement_assembly.ri must exist");
     let compiled = compile_source_with_stdlib(&source);
 

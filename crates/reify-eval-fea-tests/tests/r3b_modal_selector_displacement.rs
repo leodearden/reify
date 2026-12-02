@@ -29,6 +29,7 @@
 //! `Value::Selector` and resolves it against the carried topology — this suite
 //! guards that flip rather than expecting it to fail.
 
+use reify_core::DimensionVector;
 use reify_core::identity::RealizationNodeId;
 use reify_core::ty::SelectorKind;
 use reify_ir::boundary_attachment::{BoundaryAssociation, NodeAttachment};
@@ -43,6 +44,14 @@ use reify_test_support::{
 };
 
 // ── Fixture constants ─────────────────────────────────────────────────────────
+
+/// A dimensioned value, as the compiler lowers `1Hz` / `10N` / `0s`.
+fn scalar(si_value: f64, dimension: DimensionVector) -> Value {
+    Value::Scalar {
+        si_value,
+        dimension,
+    }
+}
 
 /// Per-node mode-0 displacement shape Φ₀ (one `[x,y,z]` per node). Node 0 has the
 /// largest norm → it is the GLOBAL antinode A (what `dominant_antinode_index`
@@ -142,7 +151,10 @@ fn make_modal_result_with_topology(topology: Value) -> Value {
         ("shape".to_string(), mode0_shape_value()),
         // Dynamics for the transient forcing solve (step-08). Harmless to
         // displacement_at, which reads only `shape`: a 1 Hz lightly-damped mode.
-        ("frequency".to_string(), Value::Real(1.0)),
+        (
+            "frequency".to_string(),
+            scalar(1.0, DimensionVector::FREQUENCY),
+        ),
         ("damping_ratio".to_string(), Value::Real(0.05)),
     ]
     .into_iter()
@@ -211,7 +223,7 @@ fn plus_z_selector(carried: &CarriedTopology) -> Value {
 
 /// The query direction +X — the displacement axis along which Φ is projected.
 fn direction_x() -> Value {
-    Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)])
+    reify_test_support::values::direction_val(1.0, 0.0, 0.0)
 }
 
 /// Drive `displacement_at_trampoline([history, location, direction])` and read the
@@ -245,8 +257,8 @@ fn run_displacement_at(history: &Value, location: Value, direction: Value) -> Ve
 ///   - RUNTIME — `displacement_at_series_entries_are_length_dimensioned`
 ///     (in-module in `reify-eval/src/modal_ops.rs`) drives the trampoline and
 ///     asserts every entry is a `Value::Scalar` of `DimensionVector::LENGTH`;
-///   - DECLARED — `displacement_at_overloads_return_list_of_length`
-///     (`reify-compiler/tests/harness_mechanics/modal_mechanism_compile.rs`)
+///   - DECLARED — `displacement_at_overloads_take_a_direction_and_return_list_of_length`
+///     (`reify-compiler/tests/harness_mechanics/modal_analysis_stdlib_compile.rs`)
 ///     asserts both stdlib overloads declare `-> List<Length>`.
 ///
 /// Those are tests. `displacement_series_outcome` — which wraps the series in
@@ -355,8 +367,8 @@ fn string_location_preserves_antinode_3823() {
 /// direction (magnitude 1 N from t=0).
 fn make_step_force(at: Value) -> Value {
     let fields: PersistentMap<String, Value> = [
-        ("magnitude".to_string(), Value::Real(1.0)),
-        ("start_time".to_string(), Value::Real(0.0)),
+        ("magnitude".to_string(), scalar(1.0, DimensionVector::FORCE)),
+        ("start_time".to_string(), scalar(0.0, DimensionVector::TIME)),
         ("at".to_string(), at),
         ("direction".to_string(), direction_x()),
     ]
@@ -384,15 +396,15 @@ fn make_forcing(at: Value) -> Value {
     }))
 }
 
-/// Drive `solve_transient_response_trampoline([modal_result, forcing, 0, 1, 0.1])`
+/// Drive `solve_transient_response_trampoline([modal_result, forcing, 0s, 1s, 0.1s])`
 /// and return the resulting `DisplacementTimeHistory`.
 fn run_transient(modal_result: &Value, forcing: Value) -> Value {
     let value_inputs = vec![
         modal_result.clone(),
         forcing,
-        Value::Real(0.0), // t_start
-        Value::Real(1.0), // t_end
-        Value::Real(0.1), // dt → 11-point uniform grid
+        scalar(0.0, DimensionVector::TIME), // t_start
+        scalar(1.0, DimensionVector::TIME), // t_end
+        scalar(0.1, DimensionVector::TIME), // dt → 11-point uniform grid
     ];
     let no_realization: &[RealizationReadHandle] = &[];
     let no_warm_state: Option<&OpaqueState> = None;
@@ -510,26 +522,26 @@ structure R3bSelectorOverloadProbe {{
 
     let material = Steel_AISI_1045()
     let mi = FEAMaterialInput(material: material)
-    let root = FixedSupport(target: "x_min")
+    let root = FixedSupport(target: face(beam, "x_min"))
     let opts = ModalOptions(
         n_modes: 3,
         boundary_conditions: [root],
         damping: RayleighDamping(alpha: 0.0Hz, beta: 0.0003s),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P1
     )
     let result = modal_analysis(mi.material, length, width, height, opts)
 
     let beam = box(length, width, height)
-    let tip_dir = vec3(1.0, 0.0, 0.0)
+    let tip_dir = dir(1, 0, 0)
     let tip_tol = 1deg
     let tip_face = faces_by_normal(beam, tip_dir, tip_tol)
     let tip_push = StepForce(
         at: tip_face,
-        direction: vec3(0.0, 0.0, 1.0),
+        direction: dir(0.0, 0.0, 1.0),
         magnitude: 10N,
         start_time: 0s
     )
@@ -571,7 +583,7 @@ fn displacement_at_overload_errors(module: &reify_compiler::CompiledModule) -> V
 /// `Selector` / `AnySelector`: `resolve_function_overload` (type_compat.rs)
 /// matches params by EXACT equality, so an `AnySelector` param would reject the
 /// `FaceSelector` argument this test passes and reinstate the very
-/// no-matching-overload failure guarded here — `stdlib/modal_analysis_fns.ri`
+/// no-matching-overload failure guarded here — `stdlib/modal_analysis.ri`
 /// carries the same warning above the declaration. The kind-agnostic shape
 /// belongs one layer down, at runtime, where the shared trampoline branches on
 /// `value_inputs[1]`'s `Value::Selector`.
@@ -641,7 +653,7 @@ fn rayleigh_ctor_arg_diagnostics(module: &reify_compiler::CompiledModule) -> Vec
 ///     measurement above — ctor CONFORMANCE by diagnostic-CODE identity
 ///     (`CTOR_CONFORMANCE_PINNED_CLEAN`, asserted gate-resident by
 ///     `pinned_clean_files_emit_no_ctor_conformance_diagnostic` in
-///     `ctor_conformance_corpus_survey.rs`).
+///     `harness_ctor_conformance_survey/disposition.rs`).
 ///
 /// That code-keyed pin and this prose-keyed one overlap on the fixture
 /// DELIBERATELY — the survey's own doc says so and leaves this one alone —
@@ -716,11 +728,10 @@ structure R3bUnmigratedRayleighCtorControl {
         probe_hits
     );
 
-    let fixture_path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/prd-gate/fixtures/r3b_displacement_at_selector_grammar.ri"
-    );
-    let fixture_source = std::fs::read_to_string(fixture_path)
+    let fixture_file = reify_test_support::workspace_root::workspace_root()
+        .join("tests/prd-gate/fixtures/r3b_displacement_at_selector_grammar.ri");
+    let fixture_path = fixture_file.display();
+    let fixture_source = std::fs::read_to_string(&fixture_file)
         .unwrap_or_else(|e| panic!("fixture {fixture_path} must be readable: {e}"));
     // Guard the guard: with no RayleighDamping ctor in the fixture the
     // assertion below would pass vacuously, which is exactly the silent-hole

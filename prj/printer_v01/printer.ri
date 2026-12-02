@@ -1,5 +1,13 @@
 module printer
 
+import std.fea.multi_case
+import std.materials.appearance
+import std.materials.fea
+import std.modal.analysis
+import std.si_units
+import std.solver.elastic
+import std.units
+
 // printer_v01 — single-file integration.
 //
 // Multi-material CoreXY toolchanger build. See docs/projects/printer_v01.md
@@ -14,7 +22,7 @@ module printer
 // site, via `at transform3(orient, translation)`; placed child geometry
 // auto-surfaces, composed into the parent's frame, all the way up the tree.
 // Rotate a leaf's local +Z onto a world axis with
-// `orient_axis_angle(vec3(1m,0,0), 90deg)` (→Y) / `(vec3(0,1m,0), 90deg)` (→X).
+// `orient_axis_angle(dir(1,0,0), 90deg)` (→Y) / `(dir(0,1,0), 90deg)` (→X).
 //
 // PER-INSTANCE SIZING (task 4147 — landed; #6592 CAVEAT, 2026-08-25):
 // constructor-arg overrides flow into a child's OWN geometry (LEAF overrides:
@@ -259,34 +267,42 @@ pub structure IdlerPulley {
 /// surface when this was copied (it works under kernel-backed `reify eval`,
 /// post-#4145, and since 2026-09-03's binary `check` computes it too —
 /// kernel-exact, probe probe_vol_check.ri) and the machining metric belongs
-/// to the sketch). Helically-grooved
+/// to the sketch). dev_capstan.ri is
+/// the ORIGINAL: this copy is held to it member by member by
+/// crates/reify-eval/tests/harness_sweep/capstan_copies_lockstep.rs, so a code
+/// edit to either copy must land in both. Helically-grooved
 /// dual-anchor winch drum, axis = local +Z, centred. Both ends of each belt
 /// loop anchor to it; rotation reels one end in / pays the other out. Carries
 /// BOTH windings of the belt's ±z moment pair (axially adjacent on one drum).
 ///
 /// The rope seat is modelled (#5454): a circular section of radius `groove_r`
-/// swept along `helix(pitch_r, lead, groove_len)` and subtracted from the land
+/// swept along `helix(seat_c, lead, groove_len)` and subtracted from the land
 /// cylinder at `land_r`, between two retaining flanges and over an axial bore.
 ///
-/// The seat is a HALF-ROUND open seat (#5580): `land_r = pitch_r` puts the
-/// swept section's arc centre ON the land surface, so exactly half the section
-/// is cut away and the mouth it opens is the section's full width, 2*groove_r
-/// == rope_dia. The rope is laid in RADIALLY, not wound thread-style — the
-/// departure tangent migrates axially across the band every revolution, so
-/// the rope must leave the seat radially at arbitrary mid-band positions; a
-/// half-round is also the ONLY depth that admits the rope at all (the mouth
-/// chord peaks exactly at land_r == pitch_r). The wrap stays positive and
-/// zero-slip because both rope ends are ANCHORED to the drum.
+/// The seat arc is DIN 15061 OVERSIZE (#5683): `groove_r = 0.53·rope_dia`, not
+/// the `rope_dia/2` slip fit, so the rope has clearance at the mouth and a
+/// load-ovalised braid cannot pinch against the seat walls. The land is pinned
+/// at the arc centre, `land_r = seat_c`: that maximises the mouth at
+/// 2*groove_r == 1.06*rope_dia, so the rope is laid in RADIALLY (the departure
+/// tangent migrates axially across the band every revolution), and it leaves
+/// exactly half the swept section seated. The pin is a design choice, not a
+/// necessity: an oversize arc admits the rope across a range of land radii. The
+/// full argument is in dev_capstan.ri's Capstan doc. The wrap stays positive
+/// and zero-slip because both rope ends are ANCHORED to the drum.
 ///
-/// PITCH-RADIUS CONSEQUENCE for every composing site: the rope CENTRELINE
-/// rides AT pitch_r == drum_d/2 (half-seated in the land), NOT at
-/// drum_r + rope_r as the retired smooth-core model had it — the drive's
-/// tangent planes sit 3mm (rope_dia/2) closer to the drum axis (2026-08-23
-/// re-sync; DriveTendons' hand-kept mirrors updated in step).
+/// PITCH-RADIUS CONSEQUENCE for every composing site: it is the SEATED rope's
+/// centreline that rides AT pitch_r == drum_d/2 — under tension the rope
+/// bottoms out in its seat — NOT at drum_r + rope_r as the retired smooth-core
+/// model had it (the 2026-08-23 re-sync moved the drive's tangent planes 3mm
+/// closer to the drum axis and DriveTendons' hand-kept mirrors with them). The
+/// arc centre and the land sit groove_r - rope_dia/2 (0.18mm at the defaults)
+/// OUTBOARD of that centreline, at seat_c, so the oversize arc leaves the
+/// drive's tangent planes and every hand-kept mirror of pitch_r unchanged.
 ///
 /// Sizing (D/d = 8): drum Ø = d_ratio·rope_dia = 48mm; pitch circ ≈ 151mm;
-/// max per-belt feed = X+Y travel = 500+800 = 1.3m → ≈ 8.6 → 9 active turns;
-/// groove band = lead·(active + dead turns) ≈ 88mm; helix angle ≈ 2.7°.
+/// max per-belt feed = X+Y travel = 500+800 = 1.3m → `active_turns` ≈ 8.62;
+/// helix angle ≈ 2.7°. The two axial figures, `band` and `groove_len`, are
+/// cells, defined at their declarations below.
 pub structure Capstan {
     param rope_dia    : Length = 6mm
     /// D/d ratio
@@ -308,23 +324,39 @@ pub structure Capstan {
     param windings    : Int    = 2
     param bore_dia    : Length = 19mm     // motor shaft
 
+    /// Seat arc radius as a fraction of rope diameter. DIN 15061 rope-drum
+    /// practice is r = 0.53·d: an OVERSIZE seat, so the rope has genuine
+    /// clearance at the mouth and a load-ovalised braid cannot pinch at the
+    /// seat bottom. 0.5 would be a zero-clearance slip fit.
+    param seat_arc_ratio : Real = 0.53
+
     let pitch_r    = drum_d / 2                   // rope centreline (the D/d circle)
-    let groove_r   = rope_dia / 2                 // rope seat = swept-cutter section radius
-    // Outer land/crest cylinder. Cut back to the rope CENTRELINE, so the seat is a
-    // true half-round: its arc centre sits ON the land surface and its mouth is the
-    // seat's full width, 2*groove_r == rope_dia (see doc above).
-    let land_r     = pitch_r
+    let groove_r   = rope_dia * seat_arc_ratio    // rope seat = swept-cutter section radius
+    // Seat arc CENTRE radius: the seated rope bottoms out (groove_r - rope_dia/2)
+    // inboard of it, so putting it that far OUTBOARD of pitch_r lands the seated
+    // rope's centreline exactly on the D/d circle.
+    let seat_c     = pitch_r + groove_r - rope_dia / 2
+    // Outer land/crest cylinder, cut back to the seat's ARC CENTRE: its mouth is
+    // the seat's full width, 2*groove_r == 1.06*rope_dia, and exactly half the
+    // swept section stays seated (see doc above).
+    let land_r     = seat_c
     let flange_r   = pitch_r + rope_dia * 1.5     // stands proud of the rope crest
     let flange_w   = 6mm
-    let groove_len : Length = lead * (active_turns + dead_total)   // axial wrap-band extent
+    let groove_len : Length = lead * (active_turns + dead_total)   // total grooved extent = band + dead anchor wraps
+    /// Axial migration of the departure tangent over the full `feed`, one `lead`
+    /// per active turn: what the fairlead collar tracks. NOT `groove_len`, which
+    /// is this band PLUS the `dead_total` anchor wraps.
+    let band       : Length = lead * active_turns
     let bore_r     = bore_dia / 2
 
     // The rope channel: a circular section of radius groove_r, posed normal to the
     // helix start tangent (rotate -90° about +X takes the profile's +Z normal onto
-    // +Y) and stood off onto the helix start point at +pitch_r, swept along the
-    // helical spine and re-centred on the band.
-    aux let groove_profile = translate(rotate(circle(groove_r), 1.0, 0.0, 0.0, 0deg - 90deg), pitch_r, 0mm, 0mm)
-    aux let groove_path    = helix(pitch_r, lead, groove_len)
+    // +Y) and stood off onto the helix start point at +seat_c, swept along the
+    // helical spine and re-centred on the drum mid-plane. The spine runs at the
+    // seat's ARC CENTRE — not at pitch_r, which is where the seated rope's
+    // centreline ends up.
+    aux let groove_profile = translate(rotate(circle(groove_r), dir(1.0, 0.0, 0.0), 0deg - 90deg), seat_c, 0mm, 0mm)
+    aux let groove_path    = helix(seat_c, lead, groove_len)
     aux let groove_cutter  = translate(sweep(groove_profile, groove_path), 0mm, 0mm, 0mm - groove_len / 2)
 
     // Stock: land + two flanges, bored through — the drum before the groove is cut.
@@ -342,18 +374,24 @@ pub structure Capstan {
     let body = difference(drum_blank, groove_cutter)
 
     constraint flange_r > land_r
-    // The seat must be a TRUE HALF-ROUND — arc centre ON the land surface, i.e.
-    // land_r == pitch_r; the two bounds are the one-sided halves of that equality
-    // (the mouth chord 2*sqrt(groove_r^2 - (land_r - pitch_r)^2) peaks at the
-    // equality, so ANY offset drops it below rope_dia — a high land buries the
-    // seat, a low land closes the mouth over an unseated rope). The ±1e-6 width
-    // is fp slack around a bit-exact assignment, matching the Rust acceptance
-    // gate's window (crates/reify-eval/tests/harness_sweep/capstan_groove_e2e.rs).
-    constraint land_r < pitch_r + groove_r * 0.000001
-    constraint land_r > pitch_r - groove_r * 0.000001
-    // Wall between the groove BOTTOM (pitch_r - groove_r, the deepest stock the
-    // seat removes) and the shaft bore.
-    constraint pitch_r - groove_r > bore_r
+    // The seat arc must be OVERSIZE, never a slip fit. This one inequality is both
+    // the mouth clearance (2*groove_r > rope_dia) and the anti-pinch margin at the
+    // rope's widest section — derivation in dev_capstan.ri.
+    constraint groove_r > rope_dia / 2
+    // The land sits ON the seat's arc centre, land_r == seat_c; the two bounds are
+    // the one-sided halves of that equality (a high land closes the mouth back
+    // under the rope, a low one drops the seated fraction below half). The
+    // ±1e-6-of-groove_r width is fp slack around a bit-exact assignment — the same
+    // window the Rust acceptance gate
+    // (crates/reify-eval/tests/harness_sweep/capstan_groove_e2e.rs) uses to guard
+    // its volume premise on dev_capstan.ri's copy, which this copy inherits
+    // through the lockstep gate named in the doc above.
+    constraint land_r < seat_c + groove_r * 0.000001
+    constraint land_r > seat_c - groove_r * 0.000001
+    // Wall between the groove BOTTOM (seat_c - groove_r, the deepest stock the
+    // seat removes — the seated rope's own underside, pitch_r - rope_dia/2) and
+    // the shaft bore.
+    constraint seat_c - groove_r > bore_r
     // Clearance lead: each wrap opens a 2*groove_r wide mouth in the land, so the
     // lead must exceed the mouth width or adjacent seats merge and the land ridge
     // between wraps vanishes (wedging would drift the effective Ø).
@@ -364,10 +402,11 @@ pub structure Capstan {
 /// Fairlead carrier frame — a light rectangular COLLAR around the drum: two
 /// XZ side plates outboard of the pulley planes, joined by two YZ end webs
 /// outboard of the vertical tendon runs; open top/bottom so the drum and all
-/// four verticals pass straight through. The collar translates along Z with
-/// the wrap band (stroke ≈ the Capstan band extent). Pulley axles/bosses
-/// span the plate-to-pulley gap (not modelled — same idealization as the
-/// IdlerPulley axle bolts); the light guide rail that takes the ΔT-scale
+/// four verticals pass straight through. The collar translates along Z over
+/// the Capstan's `band`, not its `groove_len`, relayed by CapstanUnit as
+/// `band_stroke`. Pulley axles/bosses span the plate-to-pulley gap (not
+/// modelled — same idealization as the IdlerPulley axle bolts); the light
+/// guide rail that takes the ΔT-scale
 /// dynamic residuals is not modelled yet.
 pub structure FairleadFrame {
     param half_x  : Length = 84mm   // collar half-width across X (80 → 84 with
@@ -433,8 +472,8 @@ pub structure FairleadPair {
     /// This winding's tangent plane (local y; the C2 placement negates it).
     param tangent_y : Length = 0mm - 24mm
 
-    let rot_spin_y = orient_axis_angle(vec3(1m, 0mm, 0mm), 90deg)  // leaf +Z (spin) → Y
-    let rot_to_x   = orient_axis_angle(vec3(0mm, 1m, 0mm), 90deg)  // leads run along X
+    let rot_spin_y = orient_axis_angle(dir(1, 0, 0), 90deg)  // leaf +Z (spin) → Y
+    let rot_to_x   = orient_axis_angle(dir(0, 1, 0), 90deg)  // leads run along X
     let in_x   = 0mm - pulley_x * side
     let out_x  = pulley_x * side
     // Drum-side horizontals are EXACT: pulley tangent → drum tangent line
@@ -467,8 +506,8 @@ pub structure FairleadPairMirrored {
     param w_out     : Length = 0mm - 6.956719mm
     param tangent_y : Length = 0mm - 24mm
 
-    let rot_spin_y = orient_axis_angle(vec3(1m, 0mm, 0mm), 90deg)
-    let rot_to_x   = orient_axis_angle(vec3(0mm, 1m, 0mm), 90deg)
+    let rot_spin_y = orient_axis_angle(dir(1, 0, 0), 90deg)
+    let rot_to_x   = orient_axis_angle(dir(0, 1, 0), 90deg)
     let in_x   = 0mm - pulley_x * side
     let out_x  = pulley_x * side
     let in_hx  = 0mm - pulley_x * side / 2
@@ -520,14 +559,16 @@ pub structure CapstanUnit {
     /// 2026-08-23 pitch-radius re-sync: at cap_pitch_r 24 the old stand-off
     /// left the pulley rims 0.06mm off the drum flanges (analytic sweep
     /// 2026-08-25); +5mm restores a ~5mm rim-to-rim margin.
-    /// TODO(#6583): replace the L376-style 2D bound with a real posed
-    /// distance() constraint once cross-sub geometry reads carry placement.
+    /// TODO(#5436): replace the analytic 2D flange-crossing bound below
+    /// (`pulley_x - r_pitch > sqrt(...)`) with a real posed distance()
+    /// constraint once member geometry reads compose through the sub's
+    /// placement.
     param pulley_x : Length = 50mm
-    /// #6586 pin: == self.capstan.groove_len (constraints below). The pair
-    /// heights derive from THIS so they can feed FairleadPair constructor
-    /// args — a self.<sub>.<member> read flowing into a constructor arg
-    /// makes the child's geometry silently never realize.
-    param band_len : Length = 88.346249mm
+    /// #6586 pin: == self.capstan.groove_len, not the Capstan's `band`
+    /// (constraints below). The pair heights derive from THIS so they can feed
+    /// FairleadPair constructor args — a self.<sub>.<member> read flowing into
+    /// a constructor arg makes the child's geometry silently never realize.
+    param groove_len_m : Length = 88.346249mm
     // NOTE: this unit is the side +1 (IN pulleys on local −x) balanced
     // arrangement. The mirror twin lives in CapstanUnitMirrored below — a
     // forced DUPLICATE, because a per-instance `side` override would not
@@ -538,21 +579,22 @@ pub structure CapstanUnit {
     // Drum-coupled dimensions DERIVE from the capstan sub's own cells where
     // they feed placements and constraints (parent-reads-child-let, verified
     // 2026-07-23); values feeding CONSTRUCTOR ARGS come from the pinned
-    // band_len / cap_pitch_r_m mirrors instead (#6586, pins below). The rope
-    // centreline rides AT the capstan's pitch_r (half-round seat, 2026-08-23
-    // re-sync).
+    // groove_len_m / cap_pitch_r_m mirrors instead (#6586, pins below). The
+    // SEATED rope's centreline rides AT the capstan's pitch_r under its DIN 15061
+    // seat arc; the arc centre sits outboard at seat_c, which nothing here reads.
     let cap_pitch_r = self.capstan.pitch_r
     let flange_r    = self.capstan.flange_r
     /// #6586 pin: == cap_pitch_r (constraints below); the pairs' tangent_y
     /// constructor arg reads this, never the sub-derived cell.
     let cap_pitch_r_m = 24mm
     let unit_pin_slack = 0.002mm
-    /// Upper/lower winding-band centres: the two windings split the groove
-    /// band in half, so their centres sit at ± a quarter of it.
-    let winding_z   = band_len / 4
-    /// Nominal Z split of a winding's two rope-end exits (an eighth of the
-    /// band = half the winding: mid-migration positions of the two ends).
-    let lead_split  = band_len / 8
+    /// Upper/lower winding centres: the two windings split the Capstan's
+    /// `groove_len` in half, so their centres sit at ± a quarter of it.
+    let winding_z   = groove_len_m / 4
+    /// Nominal Z split of a winding's two rope-end exits: ± an eighth of
+    /// groove_len, so the two exits sit half a winding's axial extent apart
+    /// (the mid-migration positions of the two ends).
+    let lead_split  = groove_len_m / 8
 
     let y_rear    = 0mm - cap_pitch_r_m  // outboard tangent plane (w1's)
 
@@ -589,7 +631,7 @@ pub structure CapstanUnit {
     // 180° about the drum-centre X axis, so the balance symmetry is enforced
     // by placement — it cannot be broken by editing one height. (w2_in/w2_out
     // above are kept as the same image for relays and constraints.)
-    let rot_c2 = orient_axis_angle(vec3(1m, 0mm, 0mm), 180deg)
+    let rot_c2 = orient_axis_angle(dir(1, 0, 0), 180deg)
     // NO constructor args (#6592): a ctor arg never reaches the pair's sub
     // placements, so the pairs realize from their own DEFAULTS; the pins in
     // the constraint block compare those defaults against this unit's
@@ -604,8 +646,9 @@ pub structure CapstanUnit {
     /// hand-keeping mirrors).
     /// Axial migration of the active wrap point = the stroke this whole unit
     /// (collar + all four fairlead pulleys) translates along Z as the drum
-    /// reels. Every fairlead-vs-fixed clearance must hold across it.
-    let band_stroke    = self.capstan.lead * self.capstan.active_turns
+    /// reels: the Capstan's `band`, not its `groove_len`. Every
+    /// fairlead-vs-fixed clearance must hold across it.
+    let band_stroke    = self.capstan.band
     let frame_web_half = self.frame.web_half_z
     let frame_half_x   = self.frame.half_x
     let frame_half_z   = self.frame.half_z
@@ -626,8 +669,8 @@ pub structure CapstanUnit {
     constraint flange_r > cap_pitch_r
     // #6586 pins: the mirrors this unit derives from equal the capstan's own
     // cells — a Capstan resize fails HERE instead of silently drifting.
-    constraint band_len < self.capstan.groove_len + unit_pin_slack
-    constraint band_len > self.capstan.groove_len - unit_pin_slack
+    constraint groove_len_m < self.capstan.groove_len + unit_pin_slack
+    constraint groove_len_m > self.capstan.groove_len - unit_pin_slack
     constraint cap_pitch_r_m < cap_pitch_r + unit_pin_slack
     constraint cap_pitch_r_m > cap_pitch_r - unit_pin_slack
     // #6592 pins: the pair realizes from its own DEFAULTS (ctor args never
@@ -667,7 +710,7 @@ pub structure CapstanUnit {
 pub structure CapstanUnitMirrored {
     param r_pitch  : Length = 18mm
     param pulley_x : Length = 50mm
-    param band_len : Length = 88.346249mm
+    param groove_len_m : Length = 88.346249mm
 
     sub capstan = Capstan() at transform3(orient_identity(), vec3(0mm, 0mm, 0mm))
 
@@ -675,8 +718,8 @@ pub structure CapstanUnitMirrored {
     let flange_r    = self.capstan.flange_r
     let cap_pitch_r_m = 24mm
     let unit_pin_slack = 0.002mm
-    let winding_z   = band_len / 4
-    let lead_split  = band_len / 8
+    let winding_z   = groove_len_m / 4
+    let lead_split  = groove_len_m / 8
     let y_rear    = 0mm - cap_pitch_r_m
 
     let w1_in  = winding_z + lead_split + r_pitch
@@ -684,14 +727,14 @@ pub structure CapstanUnitMirrored {
     let w2_in  = 0mm - w1_out
     let w2_out = 0mm - w1_in
 
-    let rot_c2 = orient_axis_angle(vec3(1m, 0mm, 0mm), 180deg)
+    let rot_c2 = orient_axis_angle(dir(1, 0, 0), 180deg)
     // The mirrored PAIR variant, no ctor args (#6592: args never reach sub
     // placements — the side −1 must live in the pair's own DEFAULT).
     sub pair_w1 = FairleadPairMirrored() at transform3(orient_identity(), vec3(0mm, 0mm, 0mm))
     sub pair_w2 = FairleadPairMirrored() at transform3(rot_c2, vec3(0mm, 0mm, 0mm))
 
     sub frame = FairleadFrame() at transform3(orient_identity(), vec3(0mm, 0mm, 0mm))
-    let band_stroke    = self.capstan.lead * self.capstan.active_turns
+    let band_stroke    = self.capstan.band
     let frame_web_half = self.frame.web_half_z
     let frame_half_x   = self.frame.half_x
     let frame_half_z   = self.frame.half_z
@@ -702,8 +745,8 @@ pub structure CapstanUnitMirrored {
     constraint winding_z > lead_split
     constraint cap_pitch_r > 0mm
     constraint flange_r > cap_pitch_r
-    constraint band_len < self.capstan.groove_len + unit_pin_slack
-    constraint band_len > self.capstan.groove_len - unit_pin_slack
+    constraint groove_len_m < self.capstan.groove_len + unit_pin_slack
+    constraint groove_len_m > self.capstan.groove_len - unit_pin_slack
     constraint cap_pitch_r_m < cap_pitch_r + unit_pin_slack
     constraint cap_pitch_r_m > cap_pitch_r - unit_pin_slack
     constraint self.pair_w1.w_in  < w1_in + unit_pin_slack
@@ -789,7 +832,7 @@ pub structure TendonQuad {
     /// Inner (belt B) half-separation (still clears the air-bearing OD).
     param z_b : Length = 55mm
 
-    let rot_to_y = orient_axis_angle(vec3(1m, 0mm, 0mm), 90deg)  // span runs along local +Y
+    let rot_to_y = orient_axis_angle(dir(1, 0, 0), 90deg)  // span runs along local +Y
     let neg_z_a  = 0mm - z_a
     let neg_z_b  = 0mm - z_b
 
@@ -825,7 +868,7 @@ pub structure RailTendons {
     param span_bu : Length = 400mm
     param span_bl : Length = 400mm
 
-    let rot_to_y = orient_axis_angle(vec3(1m, 0mm, 0mm), 90deg)  // span runs along local +Y
+    let rot_to_y = orient_axis_angle(dir(1, 0, 0), 90deg)  // span runs along local +Y
     // Each rail belt run is a HALF span (carriage → rail end): a LinearTendon
     // overridden to its span. Centre offset = span / 2, so a +half span is
     // y∈[0,+span] (front) and a −half span is y∈[−span,0] (back) — both anchored
@@ -915,8 +958,8 @@ pub structure DriveTendons {
     param z_a : Length = 80mm
     param z_b : Length = 55mm
 
-    let rot_to_cross = orient_axis_angle(vec3(0mm, 0mm, 1m), 90deg)  // Y runs → gantry X-cross
-    let flip_ab      = orient_axis_angle(vec3(0mm, 0mm, 1m), 180deg) // swap A↔B fore/aft (rails + idlers)
+    let rot_to_cross = orient_axis_angle(dir(0, 0, 1), 90deg)  // Y runs → gantry X-cross
+    let flip_ab      = orient_axis_angle(dir(0, 0, 1), 180deg) // swap A↔B fore/aft (rails + idlers)
     let neg_rail_x   = 0mm - rail_x
 
     // Y rails: HALF spans (RailTendons), A-front/B-back on the right; the left
@@ -971,8 +1014,8 @@ pub structure DriveTendons {
     // belt land at the back. The REAR ends of the rails/returns feed the
     // rear-routing section below (which owns all the back pulleys since the
     // back-crosses were retired — the capstans close the loops now).
-    let rot_to_y    = orient_axis_angle(vec3(1m, 0mm, 0mm), 90deg)  // return runs along +Y
-    let rot_to_x    = orient_axis_angle(vec3(0mm, 1m, 0mm), 90deg)  // X-runs / X-axis pulleys
+    let rot_to_y    = orient_axis_angle(dir(1, 0, 0), 90deg)  // return runs along +Y
+    let rot_to_x    = orient_axis_angle(dir(0, 1, 0), 90deg)  // X-runs / X-axis pulleys
     let neg_z_a     = 0mm - z_a
     let neg_z_b     = 0mm - z_b
     let rail_half   = 400mm   // == BearingRod.length / 2 — rail runs end at ±rail_half
@@ -1016,8 +1059,9 @@ pub structure DriveTendons {
     // (the capstans close the loops now).
     // DERIVED, not hand-kept (#5360 landed 2026-07-31): RearDrive relays each
     // CapstanUnit cell up one level, so the whole rear web now tracks a Capstan
-    // resize automatically. cap_pitch_r == Capstan pitch_r (24mm) — the
-    // half-round seat carries the rope centreline AT the land.
+    // resize automatically. cap_pitch_r == Capstan pitch_r (24mm) — the DIN 15061
+    // seat keeps the SEATED rope's centreline there, with the land 0.18mm
+    // outboard at seat_c.
     let cap_pitch_r = self.rear_drive.unit_pitch_r
     let fl_pulley_x = self.rear_drive.unit_pulley_x
     let fl_web_half = self.rear_drive.unit_web_half
@@ -1225,7 +1269,7 @@ pub structure DriveTendons {
     /// the w2 rises were 31mm against a 42mm requirement.)
     let rise_min   = r_pitch * 2 + clear_min
     /// HALF the fairlead's axial migration. The whole drive unit translates
-    /// along Z as the drum reels (stroke = the active wrap band, ~60mm), so
+    /// along Z as the drum reels (stroke = the Capstan's `band`), so
     /// every below-entry pulley drops this far toward the fixed up-turn discs
     /// at the bottom of travel. Checking the rise rule only at the NOMINAL
     /// band position is what let unit B's w2_out pulley end up 20.7mm from
@@ -1349,16 +1393,16 @@ pub structure DriveTendons {
     // rot_to_x / rot_to_y are the axis-aligned specials of the same
     // construction; axis sign only flips disc normal / tendon direction,
     // both symmetric.
-    let rot_disc_b2 = orient_axis_angle(vec3(sl_b2_dx, cap_pitch_m, 0mm), 90deg)
-    let rot_run_b2  = orient_axis_angle(vec3(0mm - cap_pitch_m, sl_b2_dx, 0mm), 90deg)
+    let rot_disc_b2 = orient_axis_angle(dir(sl_b2_ux, sl_b2_uy, 0), 90deg)
+    let rot_run_b2  = orient_axis_angle(dir(0 - sl_b2_uy, sl_b2_ux, 0), 90deg)
     // v3.2 orientations via orient_look_at (leaf +Z → forward; roll is
     // irrelevant for tendons and discs, up just breaks the parallel case):
     // diagonal tendon +Z → ê; dnturn disc axis ŷ×ê ∝ (−dz, 0, dx) (leaves
     // the horizontal — compound-angle bracket); up-turn disc axis ê×ẑ ∝
     // (−dy, dx, 0) (horizontal, vertical wrap plane).
-    let rot_diag_a1 = orient_look_at(vec3(0mm - fa1_dx, 0mm - fa1_dy, 0mm - fa1_dz), vec3(0mm, 1m, 0mm))
-    let rot_dnt_a1  = orient_look_at(vec3(0mm - fa1_dz, 0mm, fa1_dx), vec3(0mm, 1m, 0mm))
-    let rot_up_a1   = orient_look_at(vec3(0mm - fa1_dy, fa1_dx, 0mm), vec3(0mm, 0mm, 1m))
+    let rot_diag_a1 = orient_look_at(dir(0 - fa1_ux, 0 - fa1_uy, 0 - fa1_uz), dir(0, 1, 0))
+    let rot_dnt_a1  = orient_look_at(dir(0 - fa1_uz, 0, fa1_ux), dir(0, 1, 0))
+    let rot_up_a1   = orient_look_at(dir(0 - fa1_uy, fa1_ux, 0), dir(0, 0, 1))
     // Low corner + up-turn stations, named ONCE so the placements below and
     // the wrap-sense constraints at the end read the SAME cells (a constraint
     // that re-states the offset instead of reading it cannot catch a flipped
@@ -1553,7 +1597,7 @@ pub structure DriveTendons {
     // separation in mm between derived stations, so an edit that re-breaks
     // one fails `reify check` instead of needing another analytic sweep.
     // (Cross-sub geometry queries would be the richer form, but a sub's `at`
-    // placement is silently dropped before the kernel today — #6583 — so
+    // placement is silently dropped before the kernel today — #5436 — so
     // these compare the parent-frame coordinates that place the geometry.)
     //
     // 1. (v3) Every OUT descent hangs outboard of the fairlead hardware in
@@ -1760,8 +1804,8 @@ pub structure CoreXY {
     ///     built with a -65mm Y extent.
     param y_rail_len : Length = 800mm
 
-    let rot_to_y   = orient_axis_angle(vec3(1m, 0mm, 0mm), 90deg)   // leaf +Z → +Y
-    let rot_to_x   = orient_axis_angle(vec3(0mm, 1m, 0mm), 90deg)   // leaf +Z → +X
+    let rot_to_y   = orient_axis_angle(dir(1, 0, 0), 90deg)   // leaf +Z → +Y
+    let rot_to_x   = orient_axis_angle(dir(0, 1, 0), 90deg)   // leaf +Z → +X
     let neg_y_rail = 0mm - y_rail_offset
     let neg_x_rail = 0mm - x_rail_offset
 
@@ -1932,8 +1976,6 @@ pub structure Envelope {
 //    (synthetic box, meshed internally) — the gantry tube is therefore an
 //    EQUIVALENT-EI box (same E, same I ⇒ same bending k; density retuned so
 //    modal masses match).
-//  - Passing the SAME cell to two dims args panics compute_cache_key
-//    (duplicate ValueCellId) — hence the `* 1.0` clone cells.
 //  - result_for/envelope_* multi-case accessors have no compile-time
 //    signature (eval-dispatch only), so per-case algebra reads come from
 //    separate typed solve_elastic_static calls; solve_load_cases exists in
@@ -1995,7 +2037,7 @@ pub structure GantryFea {
     param wall      : Length = 5mm
     param span      : Length = 800mm
     param rho_cfrp  : Density = 1600kg/m^3
-    param test_load : Real = 1000.0   // N (PointLoad.force is Real today)
+    param test_load : Force = 1000N
     // Drive-side chain inputs, PINNED LITERALS (Printer pins them against
     // the O6 derived cells): @optimized dispatch does NOT fire for cells
     // re-evaluated in sub-INSTANCE scope (found 2026-08-26 — the instance
@@ -2012,8 +2054,10 @@ pub structure GantryFea {
         - tube_id * tube_id * tube_id * tube_id)
     /// Equivalent-EI square box: h⁴ = 12·I (same E ⇒ same bending k).
     let h_eq  = sqrt(sqrt(12 * ixx))
-    let h_eq2 = h_eq * 1.0   // duplicate-ValueCellId panic workaround
-    let a_eq  = h_eq * h_eq2
+    let a_eq  = h_eq * h_eq
+    /// The equivalent box itself — the geometry the supports' face
+    /// selectors address.
+    let beam = box(span, h_eq, h_eq)
     let m_tube : Mass = pi / 4 * (tube_od * tube_od - tube_id * tube_id) * span * rho_cfrp
     /// Density retuned so the equivalent box carries the tube's real mass
     /// (statics don't care; the modal solves do).
@@ -2025,17 +2069,17 @@ pub structure GantryFea {
 
     // Static: half-span cantilever, lateral end shear.
     let half_span = span / 2
-    let mount = FixedSupport(target: "root")
-    let tip   = PointLoad(point: "tip", force: test_load)
+    let mount = FixedSupport(target: face(beam, "root"))
+    let tip   = PointLoad(point: vertex(beam, "tip"), force: test_load)
     // ShellForce.Off: the equivalent-EI section is SQUARE (thickness/extent
     // 1.00), so the shell classifier's fallback warning fires on a cold
     // compute cache; forcing the tet path is what the hint asks for and is
     // the path the solve was already taking (values byte-identical, O5 round).
     let r_static = solve_elastic_static(
-        material_static, half_span, h_eq, h_eq2, [tip], [mount],
+        material_static, half_span, h_eq, h_eq, [tip], [mount],
         ElasticOptions(element_order: ElementOrder.P2, shell_force: ShellForce.Off))
     let defl_cant = max(r_static.displacement)
-    let k_cant    : Stiffness = test_load * 1N / defl_cant
+    let k_cant    : Stiffness = test_load / defl_cant
     let k_pair_ss : Stiffness = k_cant * 4        // SS bound, both tubes, mid-load
     let k_pair_ff : Stiffness = k_pair_ss * 4     // clamped-clamped analytic bound
     // Euler-Bernoulli cross-check: FEA/beam-theory ratio, constrained to a
@@ -2046,20 +2090,19 @@ pub structure GantryFea {
 
     // Modal: bare-tube pair bounds + solver validation. SS from FEA (pinned
     // both ends); cantilever validates the solver against Euler-Bernoulli.
-    let fix_a = FixedSupport(target: "x_min")
-    let pin_a = PinnedSupport(target: "x_min")
-    let pin_b = PinnedSupport(target: "x_max")
+    let fix_a = FixedSupport(target: face(beam, "x_min"))
+    let pin_a = PinnedSupport(target: face(beam, "x_min"))
+    let pin_b = PinnedSupport(target: face(beam, "x_max"))
     let opts_cant = ModalOptions(
         n_modes: 2, boundary_conditions: [fix_a], damping: NoDamping(),
-        sigma: 0.0, tol: 0.000000001, max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0), element_order: ElementOrder.P2)
+        shift_frequency: 0Hz, tol: 0.000000001, max_iters: 200,
+        reference_direction: dir(0.0, 0.0, 1.0), element_order: ElementOrder.P2)
     let opts_ss = ModalOptions(
         n_modes: 2, boundary_conditions: [pin_a, pin_b], damping: NoDamping(),
-        sigma: 0.0, tol: 0.000000001, max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0), element_order: ElementOrder.P2)
-    let span_b = span * 1.0
-    let r_modal_cant = modal_analysis(mi.material, span,   h_eq, h_eq2, opts_cant)
-    let r_modal_ss   = modal_analysis(mi.material, span_b, h_eq, h_eq2, opts_ss)
+        shift_frequency: 0Hz, tol: 0.000000001, max_iters: 200,
+        reference_direction: dir(0.0, 0.0, 1.0), element_order: ElementOrder.P2)
+    let r_modal_cant = modal_analysis(mi.material, span, h_eq, h_eq, opts_cant)
+    let r_modal_ss   = modal_analysis(mi.material, span, h_eq, h_eq, opts_ss)
     let f1_tube_cant : Frequency = first_frequency(r_modal_cant)
     let f1_tube_ss   : Frequency = first_frequency(r_modal_ss)
     /// Euler-Bernoulli cantilever f1 = (λ₁²/2π)·√(EI/μL⁴), λ₁² = 3.5160.
@@ -2179,9 +2222,9 @@ pub structure AFrame {
     param steel_e   : Pressure = 210GPa
     param rho_steel : Density = 7850kg/m^3
     param rho_core  : Density = 2300kg/m^3   // epoxy granite / mineral cast
-    param test_load : Real = 1000.0    // N — receptance probes
-    param rail_load_peak    : Real = 750.0
-    param rail_load_stretch : Real = 7500.0
+    param test_load : Force = 1000N    // receptance probes
+    param rail_load_peak    : Force = 750N
+    param rail_load_stretch : Force = 7500N
     param f1_floor : Frequency = 40Hz  // == Envelope drive_f1_min
 
     // ── Y-chain inputs, PINNED LITERALS (== O6/O1 derived truth; #6662) ─────
@@ -2298,7 +2341,7 @@ pub structure AFrame {
                 // Rail bore: one Y-axis cylinder cuts both sockets' C-grips
                 // (R_x(−90°) maps the cylinder's +Z axis onto +Y; base at y0).
                 translate(
-                    rotate(cylinder(rail_d_m / 2 + 0.5mm, rail_span_m), 1.0, 0.0, 0.0, 0deg - 90deg),
+                    rotate(cylinder(rail_d_m / 2 + 0.5mm, rail_span_m), dir(1.0, 0.0, 0.0), 0deg - 90deg),
                     rail_x_w, centre_y - rail_span_m / 2, rail_z_m),
                 // Rear-pillar tendon-routing window (open outboard + rear).
                 translate(box(50mm, pil_wy + 10mm, win_z1 - win_z0), win_x0 + 25mm, pil_r_cy - 5mm, win_cz)
@@ -2307,7 +2350,7 @@ pub structure AFrame {
             // member (first in-anger linear_pattern in this project).
             linear_pattern(
                 translate(box(side_t * 3, slot_w, slot_h), wall_cx, centre_y - slot_pitch * 4, slab_top + mem_w / 2),
-                0, 1, 0, slot_n, slot_pitch)
+                dir(0, 1, 0), slot_n, slot_pitch)
         )
     )
 
@@ -2353,13 +2396,13 @@ pub structure AFrame {
         // outside per spec) — linear_pattern as a boolean cutter.
         linear_pattern(
             translate(
-                rotate(cylinder(grom_d / 2, side_t * 3), 1.0, 0.0, 0.0, 90deg),
+                rotate(cylinder(grom_d / 2, side_t * 3), dir(1.0, 0.0, 0.0), 90deg),
                 centre_x - 150mm, y0 + side_t * 1.5, 0mm - 50mm),
-            1, 0, 0, 2, 300mm)
+            dir(1, 0, 0), 2, 300mm)
     )
 
     let body = union(
-        union(side_r, mirror(side_r, centre_x, 0mm, 0mm, 1.0, 0.0, 0.0)),
+        union(side_r, mirror(side_r, point3(centre_x, 0mm, 0mm), dir(1.0, 0.0, 0.0))),
         centre_faces
     )
 
@@ -2429,12 +2472,12 @@ pub structure AFrame {
     // 2026-08-26): [Fixed, Pinned] returns pinned-pinned. PP is the honest
     // FEA bound for a member-framed field; the clamped-pinned estimate is
     // the analytic ×(15.418/9.870) on it.
-    let pin_a = PinnedSupport(target: "x_min")
-    let pin_b = PinnedSupport(target: "x_max")
+    let pin_a = PinnedSupport(target: face(body, "x_min"))
+    let pin_b = PinnedSupport(target: face(body, "x_max"))
     let opts_field = ModalOptions(
         n_modes: 2, boundary_conditions: [pin_a, pin_b], damping: NoDamping(),
-        sigma: 0.0, tol: 0.000000001, max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0), element_order: ElementOrder.P2)
+        shift_frequency: 0Hz, tol: 0.000000001, max_iters: 200,
+        reference_direction: dir(0.0, 0.0, 1.0), element_order: ElementOrder.P2)
     let fld_lz2 = fld_lz * 1.0
     let r_modal_field = modal_analysis(mi.material, fld_lz2, fld_ly, side_t, opts_field)
     let f1_field_pp : Frequency = first_frequency(r_modal_field)
@@ -2445,13 +2488,13 @@ pub structure AFrame {
     // overstates the shear path (see header) — carry the analytic-EI value
     // and a wide band, and use the SOFTER of the two in the chain.
     let stub_l = rail_z_m - field_top
-    let mount = FixedSupport(target: "root")
+    let mount = FixedSupport(target: face(body, "root"))
     let r_pil = solve_elastic_static(
         mat_pil, stub_l, pil_wx, pil_wy,
-        [PointLoad(point: "tip", force: test_load)], [mount],
+        [PointLoad(point: vertex(body, "tip"), force: test_load)], [mount],
         ElasticOptions(element_order: ElementOrder.P2, shell_force: ShellForce.Off))
     let defl_pil = max(r_pil.displacement)
-    let k_pil_fea : Stiffness = test_load * 1N / defl_pil
+    let k_pil_fea : Stiffness = test_load / defl_pil
     let k_pil_eb  : Stiffness = 3 * steel_e * pil_i_steel / (stub_l * stub_l * stub_l)
     let pil_fea_vs_eb = k_pil_fea / k_pil_eb
 
@@ -2473,9 +2516,9 @@ pub structure AFrame {
     // ── GUI FEA case view: pillar under the rail-reaction cases ─────────────
     let stub_l2 = stub_l * 1.0
     let case_peak = LoadCase(name: "rail_x_peak",
-        loads: [PointLoad(point: "tip", force: rail_load_peak)], supports: [mount])
+        loads: [PointLoad(point: vertex(body, "tip"), force: rail_load_peak)], supports: [mount])
     let case_stretch = LoadCase(name: "rail_x_stretch",
-        loads: [PointLoad(point: "tip", force: rail_load_stretch)], supports: [mount])
+        loads: [PointLoad(point: vertex(body, "tip"), force: rail_load_stretch)], supports: [mount])
     let mc = solve_load_cases(
         mat_pil, stub_l2, pil_wx, pil_wy, [case_peak, case_stretch],
         ElasticOptions(element_order: ElementOrder.P2, shell_force: ShellForce.Off))
@@ -2740,7 +2783,7 @@ pub structure DToolhead {
 ///    sampled union is the ceiling.
 ///  Bodies are all TOP-LEVEL lets (#5439: sub bodies never reach snapshots);
 ///  the tool solid is read from a ToolBody sub in its LOCAL frame and
-///  translated here (#6583-safe by construction). Pose lets are `aux`
+///  translated here (#5436-safe by construction). Pose lets are `aux`
 ///  (realised hidden) so the viewport shows the dock, not 20 ghost heads.
 /// REACH (live cells, no constraint — frame-round posture): the dock is at
 /// its FUTURE-correct position and is unreachable TODAY by reach_short_today
@@ -2845,7 +2888,7 @@ pub structure ToolDock {
 
     // ── Geometry (world) ─────────────────────────────────────────────────
     /// Tool prototype: NOT placed — its body is read in the leaf's local
-    /// frame and translated here per station (single source, #6583-safe).
+    /// frame and translated here per station (single source, #5436-safe).
     sub tool_proto = ToolBody(
         width: tool_w, depth: tool_d, height: tool_h, mass: m_tool,
         ball_protrude: ball_protrude, r_maxwell: r_maxwell, cpl_z: cpl_z,
@@ -2863,7 +2906,7 @@ pub structure ToolDock {
     /// The rear lintel with 4 × 2 forward-opening pockets.
     let lintel = difference(
         translate(box(dock_len, dock_d, dock_h), dock_cx, dock_cy, dock_cz),
-        linear_pattern(pocket_pair, 1, 0, 0, 4, pitch)
+        linear_pattern(pocket_pair, dir(1, 0, 0), 4, pitch)
     )
     /// Parked tools at stations 0, 2, 3 (station 1 is being picked up).
     let parked = union_all(
@@ -2907,7 +2950,7 @@ pub structure ToolDock {
     )
 
     // ── mech_y: the plunge/extract segment (+y from engaged) ─────────────
-    let j_y = prismatic(vec3(0, 1, 0), 0mm .. 94mm)
+    let j_y = prismatic(dir(0, 1, 0), 0mm .. 94mm)
     let my1 = body(mechanism(), "carrier_y", j_y)
     let my2 = body(my1, "lintel", fixed())
     let my3 = body(my2, "parked", fixed())
@@ -2961,7 +3004,7 @@ pub structure ToolDock {
     let clr_y8 = min_clearance(sy8, id_car, id_park)
 
     // ── mech_x: the traverse at y_safe over the full X travel ────────────
-    let j_x = prismatic(vec3(1, 0, 0), 0mm .. 500mm)
+    let j_x = prismatic(dir(1, 0, 0), 0mm .. 500mm)
     let mx1 = body(mechanism(), "head_x", j_x)
     let mx2 = body(mx1, "lintel", fixed())
     let mx3 = body(mx2, "parked", fixed())
@@ -3244,11 +3287,11 @@ pub structure EZBed {
     // Joint value = carriage height above the park datum. NOTE the geometry
     // cell below is named bed_solid, not body — `body(...)` is also the
     // mechanism-builder builtin and a let of that name would shadow it.
-    let j_a = prismatic(vec3(0, 0, 1), 0mm .. 700mm,
+    let j_a = prismatic(dir(0, 0, 1), 0mm .. 700mm,
         point3(col_pair_x_l, sup_y_pair, slab_top_m))
-    let j_b = prismatic(vec3(0, 0, 1), 0mm .. 700mm,
+    let j_b = prismatic(dir(0, 0, 1), 0mm .. 700mm,
         point3(col_pair_x_r, sup_y_pair, slab_top_m))
-    let j_s = prismatic(vec3(0, 0, 1), 0mm .. 700mm,
+    let j_s = prismatic(dir(0, 0, 1), 0mm .. 700mm,
         point3(col_single_x, col_single_y, slab_top_m))
     let mech = body(body(body(mechanism(), "car_a", j_a), "car_b", j_b), "car_s", j_s)
     let lift_now = travel - drop              // carriage height above park datum

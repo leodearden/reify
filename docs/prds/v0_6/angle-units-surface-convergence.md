@@ -80,9 +80,10 @@ not replicate.
 
 ### 3.2 `arg_acceptance` is dimension-generic and FROZEN; there is no `angle_spec`
 
-`crates/reify-eval/src/arg_acceptance.rs` (219 lines): `ArgSpec` :28, `Acceptance` :40,
-`ArgRejection` :52, `ArgRejection::message` :69, `density_spec` :86, `length_spec` :103,
-`accept_arg` :117. Wording template:
+`crates/reify-eval/src/arg_acceptance.rs` (219 lines) *(pre-relocation; #5791 moved the module to
+`crates/reify-ir/src/arg_acceptance.rs`)*: `ArgSpec` :28, `Acceptance` :40, `ArgRejection` :52,
+`ArgRejection::message` :69, `density_spec` :86, `length_spec` :103, `accept_arg` :117.
+Wording template:
 
 ```
 {builtin}: {arg_name} argument expects {type_name}, got {got}[; {migration_hint}]
@@ -271,8 +272,8 @@ pointer beats a second copy to keep in sync.
 committed source, and the `@display` label validator (`annotations/schema.rs:334` + the
 dimension-phase rung check from task 5233) simply starts matching ASCII rungs.
 
-**`RayleighDamping.alpha`:** `param alpha : Frequency`, declared at
-`crates/reify-compiler/stdlib/modal_analysis.ri:161`. `crates/reify-eval/src/modal_ops.rs:1126`
+**`RayleighDamping.alpha`:** `param alpha : Frequency`, declared on `structure def RayleighDamping` in
+`crates/reify-compiler/stdlib/modal_analysis.ri`. `crates/reify-eval/src/modal_ops.rs:1126`
 builds `ω = 2π·f` and feeds it to `rayleigh_damping_ratio(alpha, beta, omega)` at `:1127`
 — the declared `Frequency` is consumed on the rad/s scale, so a caller writing `alpha: 1.0Hz`
 — reading Hz as cycles/s, which is what Hz means — gets it consumed as `1 rad/s`: a `2π`
@@ -287,7 +288,7 @@ five *migrated* corpus ctor sites —
 `crates/reify-eval-fea-tests/tests/r3b_modal_selector_displacement.rs:633` — so no wrong answer
 is reachable today. The reasoning —
 including why `alpha` is typed `Frequency` rather than `AngularVelocity` — lives in
-`modal_analysis.ri`'s ANGULAR-RATE TRAP comment (:131-150), which already names this PRD as the
+`modal_analysis.ri`'s ANGULAR-RATE TRAP comment, which already names this PRD as the
 surface's owner — not restated here. Pinned test-side by
 `modal_ops::tests::trampoline_shapes_modal_result_with_rayleigh_damping` (`modal_ops.rs:4617`),
 which recomputes `ω = 2π·f` from the emitted `Mode.frequency` and compares `damping_ratio`
@@ -340,7 +341,7 @@ four docs-truth leaves.
 ### C1 — Angle acceptance
 
 ```rust
-// crates/reify-eval/src/arg_acceptance.rs  (additive; core semantics FROZEN)
+// crates/reify-ir/src/arg_acceptance.rs  (additive; core semantics FROZEN)
 pub fn angle_spec() -> ArgSpec {
     ArgSpec {
         type_name: "Angle",
@@ -513,7 +514,7 @@ flexures/joints/dynamics semantic change owned by PRD 5's territory, recorded in
 > #5799, not defended. Sequencing: **η lands first**; #5799 depends on it.
 > *Why the ruling went that way:* a `NAMED_DIMENSIONS` alias row cannot separate two
 > quantities for a dimension-checked reader — `accept_arg` keys on
-> `*dimension == spec.dimension` (`reify-eval/src/arg_acceptance.rs:123`) and
+> `*dimension == spec.dimension` (`reify-ir/src/arg_acceptance.rs`) and
 > `ArgSpec.type_name` is display-only — so PRD 5's `rotational_stiffness_spec()` would
 > otherwise have accepted a torque, permanently. Probe-measured at `d57cb55bc9`: with
 > `rad⁻¹`, `k·θ` evaluates to `m^2·kg·s^-2` (Energy) and `½kθ²` to `m^2·kg·rad·s^-2` (matches
@@ -669,7 +670,9 @@ Facing both sides of each seam. These are μ's and ρ's observable signals.
    asserted structurally rather than by parsing. Decide during λ/μ.
 3. **Where μ lives.** It needs `reify-core` (S1/S2/S4) + `reify-ir` (S3) + the parser. Only
    `reify-compiler` depends on all of `reify-ast`/`reify-core`/`reify-ir`/`reify-syntax`, so
-   `crates/reify-compiler/tests/unit_label_round_trip.rs` is the natural home. Confirm at
+   `crates/reify-compiler/tests/harness_units/unit_label_round_trip.rs` (behind the
+   `harness_units.rs` compile-unit root — a standalone `tests/<file>.rs` trips the
+   harness-layout ratchet; see the manifest's M1) is the natural home. Confirm at
    decompose that resolving a literal from a test there needs no `reify-eval`.
 4. **Draft's arity forms.** `draft()` accepts 3 or 4 args (probe-verified); δ must gate the
    angle in both `modify_draft` arms (`geometry_ops.rs:1991`, `:2049`). Mechanical.
@@ -704,7 +707,7 @@ Every leaf that adds or changes a diagnostic must give it a `DiagnosticCode` (IN
 ### Phase 1 — foundation
 
 - **β — `angle_spec()` in `arg_acceptance`; retire the hint-less inline ANGLE spec.**
-  *Modules:* `crates/reify-eval/src/arg_acceptance.rs`, `crates/reify-eval/src/geometry_ops.rs`
+  *Modules:* `crates/reify-ir/src/arg_acceptance.rs`, `crates/reify-eval/src/geometry_ops.rs`
   (`:8767-8771`).
   *Change:* closes the spec §14.5 breaking-change-obligation gap PRD 1's §7/D9(i) assigns here.
   Reuses PRD 1 task β's `DiagnosticCode`; mints none.
@@ -801,7 +804,7 @@ Every leaf that adds or changes a diagnostic must give it a `DiagnosticCode` (IN
   *Prereqs:* none (label alphabet is already in-grammar, §3.8).
 
 - **μ — Round-trip property test (Invariant R). Integration gate for cluster C.**
-  *Modules:* `crates/reify-compiler/tests/unit_label_round_trip.rs` (new; §11 Q3).
+  *Modules:* `crates/reify-compiler/tests/harness_units/unit_label_round_trip.rs` (new; §11 Q3).
   *Change:* for every dimension in NAMED_DIMENSIONS (`crates/reify-core/src/dimension.rs`,
   superseding the earlier `:514-595` **[drift]** note) and every label from S1–S4, assert
   Invariant R. **Iterate the slice — do not hardcode a row count.** Every count written down
@@ -819,6 +822,9 @@ Every leaf that adds or changes a diagnostic must give it a `DiagnosticCode` (IN
   row it shares a vector with, so the first-match scan in `canonical_name()` returns the
   canonical name: `"TranslationalStiffness"`, `"Curvature"`, and `"Momentum"` come back as
   `"Stiffness"`, `"AbsorptionCoeff"`, and `"Impulse"`.
+  [amended by #6179: `Curvature` now has its own vector (rad·m⁻¹) and canonicalises to
+  itself, so only `"TranslationalStiffness"` → `"Stiffness"` and `"Momentum"` → `"Impulse"`
+  remain.]
   Seed one anti-vacuity self-test: a deliberately non-ASCII label injected into the harness's
   input makes it fail.
   *Signal:* the test is red on pre-κ/pre-λ main (for `·` and for `L`) and green after; a new

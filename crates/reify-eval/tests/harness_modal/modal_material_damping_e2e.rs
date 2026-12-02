@@ -57,7 +57,7 @@
 //! ## Fixture and source-inlining
 //!
 //! One shared geometry across all four arms (a 100 × 20 × 5 mm `Steel_AISI_1045`
-//! cantilever, `FixedSupport(target: "x_min")`, `n_modes: 2`, P2 elements),
+//! cantilever, `FixedSupport(target: face(beam, "x_min"))`, `n_modes: 2`, P2 elements),
 //! measured on this branch at f₁ = 418.0101090358127 Hz and
 //! f₂ = 1616.206557442738 Hz — both comfortably inside the physical band the
 //! guards below assert. Using ONE source for every arm is what makes the
@@ -99,7 +99,7 @@ structure def MaterialDampingProbe {
 
     let steel = Steel_AISI_1045()
     let mi = FEAMaterialInput(material: steel)
-    let root = FixedSupport(target: "x_min")
+    let root = FixedSupport(target: face(beam, "x_min"))
 
     // η read from the MODEL, never transcribed into the assertions.
     let eta : Real = steel.loss_factor
@@ -109,10 +109,10 @@ structure def MaterialDampingProbe {
         n_modes: 2,
         boundary_conditions: [root],
         damping: NoDamping(),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r_none = modal_analysis(mi.material, length, width, height, o_none)
@@ -126,10 +126,10 @@ structure def MaterialDampingProbe {
         n_modes: 2,
         boundary_conditions: [root],
         damping: RayleighDamping(alpha: 0.0Hz, beta: 0.0001s),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r_rayl = modal_analysis(mi.material, length, width, height, o_rayl)
@@ -143,10 +143,10 @@ structure def MaterialDampingProbe {
         n_modes: 2,
         boundary_conditions: [root],
         damping: MaterialDamping(),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r_mat = modal_analysis(mi.material, length, width, height, o_mat)
@@ -160,10 +160,10 @@ structure def MaterialDampingProbe {
         n_modes: 2,
         boundary_conditions: [root],
         damping: MaterialDamping(extra: RayleighDamping(alpha: 0.0Hz, beta: 0.0001s)),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r_both = modal_analysis(mi.material, length, width, height, o_both)
@@ -171,6 +171,7 @@ structure def MaterialDampingProbe {
     let f_both_2 : Frequency = r_both.modes[1].frequency
     let z_both_1 : Real = r_both.modes[0].damping_ratio
     let z_both_2 : Real = r_both.modes[1].damping_ratio
+    let beam = box(length, width, height)
 }
 "#;
 
@@ -513,7 +514,7 @@ const NOT_DAMPED_CODE: &str = "E_ModalDampingMaterialNotDamped";
 /// NOT conform to `Damped`, and asking for `MaterialDamping` over it.
 ///
 /// This is reachable ONLY because `modal_analysis(material : ElasticMaterial, …)`
-/// (`crates/reify-compiler/stdlib/modal_analysis_fns.ri`) does not require
+/// (`crates/reify-compiler/stdlib/modal_analysis.ri`) does not require
 /// `Damped` — verified on this branch: this exact source compiles and evaluates
 /// CLEAN today, exit 0, f₁ = 418.01 Hz, ζ = 0. That is the silent-zero defect B8
 /// converts, and it is why the rejection has to be eval-time.
@@ -535,20 +536,21 @@ structure def NotDampedProbe {
 
     let plain = PlainSteel()
     let mi = FEAMaterialInput(material: plain)
-    let root = FixedSupport(target: "x_min")
+    let root = FixedSupport(target: face(beam, "x_min"))
 
     let opts = ModalOptions(
         n_modes: 2,
         boundary_conditions: [root],
         damping: {damping},
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r = modal_analysis(mi.material, length, width, height, opts)
     let n_modes_returned : Int = r.modes.count
+    let beam = box(length, width, height)
 }
 "#;
 
@@ -563,20 +565,21 @@ structure def DampedProbe {
 
     let steel = Steel_AISI_1045()
     let mi = FEAMaterialInput(material: steel)
-    let root = FixedSupport(target: "x_min")
+    let root = FixedSupport(target: face(beam, "x_min"))
 
     let opts = ModalOptions(
         n_modes: 2,
         boundary_conditions: [root],
         damping: MaterialDamping(),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let r = modal_analysis(mi.material, length, width, height, opts)
     let n_modes_returned : Int = r.modes.count
+    let beam = box(length, width, height)
 }
 "#;
 

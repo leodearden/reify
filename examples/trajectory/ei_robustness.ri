@@ -1,3 +1,6 @@
+import std.si_units
+import std.trajectory
+
 // EI-shaped robustness example  (task ζ — 3867)
 //
 // Demonstrates EIShaper + input_shape(profile, shaper) construction
@@ -28,7 +31,7 @@
 // carries NO numeric robustness assertion.
 //
 // Verification: the reify-compiler examples_smoke gate
-// (`all_examples_parse_and_compile_with_stdlib`) auto-discovers this file and
+// (`all_examples_parse_and_compile_strict`) auto-discovers this file and
 // requires it to compile with ZERO Error-severity diagnostics.  The dedicated
 // regression test at
 //   crates/reify-compiler/tests/harness_diagnostics_robustness/robustness_examples_tests.rs
@@ -38,7 +41,7 @@
 structure def EiRobustness {
     // EI impulse shaper: 10 Hz target, 5 % critical damping, 5 % residual
     // tolerance at the band edges.  ctor constraints: target_frequency > 0Hz and
-    // 0 < vibration_tolerance <= 1 (trajectory.ri:723-725).
+    // 0 < vibration_tolerance <= 1 (`EIShaper`'s constraints, trajectory.ri).
     let shaper = EIShaper(
         target_frequency: 10Hz,
         damping_ratio: 0.05,

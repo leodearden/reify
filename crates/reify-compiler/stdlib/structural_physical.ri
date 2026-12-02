@@ -14,6 +14,11 @@
 // ElectricResistivity) by task #3115.
 // UNCHANGED (D5): max_elastic_strain, plastic_strain (genuine dimensionless, stay Real).
 
+module std.structural.physical
+
+import std.materials.mechanical
+import std.si_units
+
 // ── Physical body trait ─────────────────────────────────────────────────────
 
 // Physical is the spec-shape body trait (PRD `geometry-handle-runtime.md` §1
@@ -24,7 +29,7 @@
 //     slot (Material is a struct now; the prior `MaterialSpec` trait edge has
 //     been removed — see materials_mechanical.ri §Trait Resolution Policy
 //     and SIR-α / task 3540 for the migration to struct-slot composition).
-//   - `let mass = volume(geometry) * material.density` — computed via the
+//   - `pub let mass = volume(geometry) * material.density` — computed via the
 //     PRD §1 frozen geometry-query family (Phase 1 typecheck-only; eval-time
 //     dispatch arrives in Phase 6 / GHR-ζ, currently produces `Value::Undef`).
 //   - `let centroid = centroid(geometry)` — same status as `mass`.
@@ -50,7 +55,7 @@
 trait Physical {
     param geometry : Solid
     param material : Material
-    let mass = volume(geometry) * material.density
+    pub let mass = volume(geometry) * material.density
     let centroid = centroid(geometry)
     constraint material.density > 0kg/m^3
 }

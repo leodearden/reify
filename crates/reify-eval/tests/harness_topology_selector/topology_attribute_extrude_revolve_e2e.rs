@@ -173,17 +173,6 @@ impl GeometryKernel for HistoryMockKernel {
 
 // ─── shared helpers ───────────────────────────────────────────────────────────
 
-fn mm_literal(v: f64) -> CompiledExpr {
-    CompiledExpr::literal(mm(v), Type::length())
-}
-
-fn real_literal(v: f64) -> CompiledExpr {
-    CompiledExpr::literal(Value::Real(v), Type::dimensionless_scalar())
-}
-
-#[path = "../common/angle_expr.rs"]
-mod angle_expr;
-use angle_expr::angle_literal;
 
 /// Build a synthesised `CompiledModule` with two ops:
 /// (0) a LineSegment curve (a non-primitive whose primitive-seeding step
@@ -235,12 +224,14 @@ fn revolve_module() -> reify_compiler::CompiledModule {
         "TestRevolve",
         SweepKind::Revolve,
         vec![
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            ("ax".into(), real_literal(0.0)),
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(1.0)),
+            (
+                "origin".into(),
+                CompiledExpr::literal(point3(0.0, 0.0, 0.0), Type::point3(Type::length())),
+            ),
+            (
+                "direction".into(),
+                CompiledExpr::literal(direction_val(0.0, 0.0, 1.0), Type::direction()),
+            ),
             ("angle".into(), angle_literal(std::f64::consts::PI)),
         ],
     )
@@ -306,6 +297,7 @@ fn engine_build_extrude_with_mock_history_populates_table_with_cap_and_side_entr
         )
         .with_extrude_history(history.clone());
         let mut engine = reify_eval::Engine::new(
+            reify_eval::SolverPosture::SolverFree,
             Box::new(MockConstraintChecker::new()),
             Some(Box::new(kernel)),
         );
@@ -425,6 +417,7 @@ fn engine_build_partial_revolve_populates_cap_start_end_and_revolved_face() {
         )
         .with_revolve_history(history.clone());
         let mut engine = reify_eval::Engine::new(
+            reify_eval::SolverPosture::SolverFree,
             Box::new(MockConstraintChecker::new()),
             Some(Box::new(kernel)),
         );
@@ -522,6 +515,7 @@ fn engine_build_full_revolve_populates_only_revolved_face_no_caps() {
         )
         .with_revolve_history(history.clone());
         let mut engine = reify_eval::Engine::new(
+            reify_eval::SolverPosture::SolverFree,
             Box::new(MockConstraintChecker::new()),
             Some(Box::new(kernel)),
         );

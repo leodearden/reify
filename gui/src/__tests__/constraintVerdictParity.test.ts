@@ -21,32 +21,10 @@ import { createRoot } from 'solid-js';
 import { render, fireEvent } from '@solidjs/testing-library';
 
 // Mock the bridge wholesale — engineStore subscribes to every channel on
-// creation. Copied from ./engineStore.test.ts:21-43, the established harness.
-vi.mock('../bridge', () => ({
-  onMeshUpdate: vi.fn(),
-  onValueUpdate: vi.fn(),
-  onConstraintUpdate: vi.fn(),
-  onEvaluationStatus: vi.fn(),
-  onMeshRemoved: vi.fn(),
-  onValueRemoved: vi.fn(),
-  onConstraintRemoved: vi.fn(),
-  onTessellationDiagnostics: vi.fn(),
-  onCompileDiagnostics: vi.fn(),
-  onKernelStatus: vi.fn(),
-  onAutoResolveStart: vi.fn(),
-  onAutoResolveIteration: vi.fn(),
-  onAutoResolveComplete: vi.fn(),
-  onSolverProgress: vi.fn(() => Promise.resolve(() => {})),
-  cancelSolve: vi.fn(() => Promise.resolve()),
-  onFeaDiagnosticsChanged: vi.fn(() => Promise.resolve(() => {})),
-  onFeaConvergenceChanged: vi.fn(() => Promise.resolve(() => {})),
-  onTensegrityWiresUpdate: vi.fn(() => Promise.resolve(() => {})),
-  onTensegritySurfacesUpdate: vi.fn(() => Promise.resolve(() => {})),
-  onDisplayPanesUpdate: vi.fn(() => Promise.resolve(() => {})),
-  onDisplayAppearanceUpdate: vi.fn(() => Promise.resolve(() => {})),
-}));
+// creation.
+vi.mock('../bridge', async () => (await import('./engineStoreBridgeMockFactory')).engineStoreBridgeMock());
 
-import { convertRawGuiState } from '../types';
+import { convertRawGuiState, CONSTRAINT_STATUSES } from '../types';
 import type { ConstraintData, RawGuiState } from '../types';
 import { createEngineStore } from '../stores/engineStore';
 import { ConstraintPanel } from '../panels/ConstraintPanel';
@@ -136,6 +114,16 @@ function badgeFor(container: HTMLElement, nodeId: string): HTMLElement {
   return badge;
 }
 
+describe('constraint verdict wire contract — the frontend’s closed set is exactly the engine’s', () => {
+  it('CONSTRAINT_STATUSES equals the set of tokens engine.rs emits, in both directions', () => {
+    // The cases below prove every engine token is accepted and rendered; this
+    // closes the other direction: the union carries no token the producer
+    // never emits (e.g. one left stale by a Rust rename).
+    const emitted = new Set(extractVerdictTokens(readEngineSource()).values());
+    expect(emitted).toStrictEqual(new Set(CONSTRAINT_STATUSES));
+  });
+});
+
 describe('constraint verdict wire contract — ConstraintPanel renders the engine’s own tokens', () => {
   it('the Satisfied verdict renders ✓ and data-status="satisfied"', () => {
     const badge = badgeFor(renderPanel(), SATISFIED_ID);
@@ -164,8 +152,9 @@ describe('constraint verdict wire contract — StatusBar counts the engine’s o
     const count = (status: string): string | null =>
       container.querySelector(`[data-status="${status}"]`)?.textContent ?? null;
 
-    // `constraintSummary` buckets anything it does not recognise as
-    // indeterminate, so a casing desync shows up here as 0 / 0 / 3.
+    // A casing or vocabulary desync never reaches this count: it throws at
+    // convertRawGuiState in this file's beforeAll, naming the token, which
+    // fails every case here.
     expect(count('satisfied')).toBe('1');
     expect(count('violated')).toBe('1');
     expect(count('indeterminate')).toBe('1');
@@ -181,9 +170,9 @@ describe('constraint verdict wire contract — the violated-first sort', () => {
     // cases above anchor on `data-testid="constraint-row-<node_id>"` instead of
     // asserting DOM order.
     //
-    // It doubles as a desync detector: STATUS_PRIORITY is keyed lower-case and
-    // falls back to `?? 1`, so under a PascalCase payload every row scores 1,
-    // the sort is a no-op, and this reads back in payload order instead.
+    // A casing or vocabulary desync never reaches this sort: it throws at
+    // convertRawGuiState in this file's beforeAll, naming the token, which
+    // fails every case here.
     const ids = [...renderPanel().querySelectorAll('[data-testid^="constraint-row-"]')].map((e) =>
       e.getAttribute('data-testid')?.replace('constraint-row-', ''),
     );

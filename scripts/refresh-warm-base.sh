@@ -5,6 +5,7 @@
 # Usage:
 #   scripts/refresh-warm-base.sh <advancing_target_dir> <base_dir> [OPTIONS]
 #   scripts/refresh-warm-base.sh --check-frag <base_dir> [--frag-threshold N]
+#   scripts/refresh-warm-base.sh --check-build-tree TREE --landed-commit SHA <advancing_target_dir>
 #
 # Positional (normal mode):
 #   <advancing_target_dir>   Source dir to reflink-copy from (e.g. Cargo target/).
@@ -12,10 +13,18 @@
 #
 # Options:
 #   --landed-commit SHA      (Required for normal refresh) Assert that the
-#                            advancing target's git worktree HEAD == SHA.
+#                            advancing target's git worktree HEAD == SHA AND
+#                            that SHA is an ancestor of refs/heads/main.
 #                            Provenance guard (inv.9): refuses WIP lanes
-#                            (uncommitted tracked changes) and mismatched HEADs.
-#                            Not used by --check-frag.
+#                            (uncommitted tracked changes), mismatched HEADs
+#                            and unlanded commits, and a target with no
+#                            reify-verify-attempt.json or whose tree_oid is
+#                            not the built-at commit's tree. The built-at
+#                            commit is the one
+#                            refs/dark-factory/warm-base/merge-verify-built-at
+#                            names when it resolves to a commit, else SHA;
+#                            the gen is stamped with it. Not used by
+#                            --check-frag.
 #   --check-frag             Read-only defrag check: print verdict token (ok |
 #                            reseed-due) + max per-file extent count to stdout;
 #                            performs NO refresh. Stdout token contract: "ok N" or
@@ -23,6 +32,14 @@
 #                            exit 0 on a successful check; non-zero on hard errors
 #                            (xfs_bmap missing, base_dir missing).
 #   --frag-threshold N       Extent threshold for --check-frag (default: 64).
+#   --check-build-tree TREE  Read-only: exit 0 when a target built from TREE (a
+#                            full tree OID) would pass item 1's built-tree check
+#                            at --landed-commit SHA, i.e. TREE is the built-at
+#                            commit's tree; else exit 1 with the refusal and its
+#                            remedy. Runs no anti-WIP check, performs NO
+#                            refresh, and <advancing_target_dir> need not exist
+#                            (only its parent worktree is read). For a caller
+#                            about to build TREE, e.g. a cold seed.
 #   --rustflags VALUE        RUSTFLAGS stamp to write after swap (default: ${RUSTFLAGS:-}).
 #   --invocation FP          Invocation fingerprint stamp to write after swap (default: '').
 #   -h, --help               Print this message and exit.
@@ -33,47 +50,62 @@
 #
 # Refresh mechanics:
 #   1. Provenance guard (inv.9): refuse if advancing worktree is dirty (uncommitted
-#      tracked changes) or --landed-commit <sha> is absent / mismatched vs HEAD.
-#      Fail-closed: no swap on refusal.
+#      tracked changes), --landed-commit <sha> is absent / mismatched vs HEAD,
+#      or <sha> is not an ancestor of refs/heads/main, or the advancing target's
+#      reify-verify-attempt.json is missing or records a built tree other than
+#      the built-at commit's tree (compared by tree, not commit). The built-at
+#      commit X is the commit refs/dark-factory/warm-base/merge-verify-built-at
+#      names when it resolves to one (dark-factory writes it once _merge-verify's
+#      own verify passed; on a rebased landing X is the pre-rebase candidate, not
+#      on main), else <sha>. The anti-WIP checks bind <sha> alone. A pin that
+#      exists but names no commit is not used, and is reported as such.
+#      Fail-closed: no swap on refusal. A refusal against a pin names deleting
+#      the pin as its remedy, since a rebuild stamps <sha>'s tree, not X's.
 #   2. Symlink-gen staging: build <base_dir>.gen.<N>.partial via
 #      cp -a --reflink=always (fail-closed — P2), rename to <base_dir>.gen.<N>.
-#   2b.Prune superseded hash-generations: within <base_dir>.gen.<N>.partial's
-#      debug/deps, group depth-1 regular files by cargo's hashed-artefact
-#      STEM (stripping a trailing `-<16 hex>` extra-filename suffix) and
-#      rank each stem's HASHES — never its (stem, ext) files independently —
-#      newest-first by the max mtime over every extension that hash has;
-#      keep the newest _PRUNE_KEEP_GENERATIONS (=2) hashes per stem and
-#      delete every file of a losing hash, on every extension it has.
-#      Ranking by hash (not per-extension) keeps a kept "fallback
-#      generation" COMPLETE: rustc writes a hash's .rmeta (pipelining) and
-#      .rlib (end of codegen) at different times, so per-extension ranking
-#      could keep one extension of a hash while pruning another — a
-#      fallback that is only partially present is not a fallback. N=2, not
-#      N=1: N=1 reclaims more but leaves no fallback generation, so a lane
-#      whose fingerprint misses the single survivor rebuilds cold — the
-#      exact cost the warm base exists to avoid. mtime, not .fingerprint:
-#      .fingerprint is a strict superset of deps (cargo GCs neither tree),
-#      so a fingerprint-keyed filter cannot remove anything BY CONSTRUCTION
-#      — do not reinstate that rule. LOAD-BEARING PRECONDITION: mtime is
-#      only a valid ordering signal because nothing stamps artefact mtimes
-#      today (seed-warm-lane.sh's bulk stamp targets sources, not target/;
-#      this script stamps no artefacts either) — if that ever changes,
-#      re-measure the live base's mtime spread before trusting this rule
-#      again. debug/.fingerprint is NOT pruned in lockstep (116 MB against
-#      204 GiB; pruning it restores no liveness signal). Sited BEFORE the
-#      partial→gen rename below, so a failed prune costs only the
-#      .partial, which the EXIT trap already sweeps. Scope: base only
-#      (never a task lane, never _merge-verify); debug/deps only —
-#      release/ and debug/build are untouched. The logged `victim_bytes=`
-#      figure is the victims' APPARENT size, not disk actually reclaimed:
-#      this staging copy is a reflink, so the same extents stay referenced
-#      by the advancing source (and, refreshing over an existing base, by
-#      the retired gen until Step 6's reader-refcount GC) — real reclaim
-#      lags by at least one more refresh-and-reseed cycle plus that GC.
+#   2a.Drop canonical-build-path invocation files from the staging copy, never
+#      from the advancing target: the invocation journal of any build
+#      directory and the private sccache server's pid-named session files,
+#      sockets included. One call to the sibling
+#      scripts/drop-canon-invocation-files.py on <base_dir>.gen.<N>.partial. A
+#      failure, or a missing sibling, aborts the refresh before the
+#      partial→gen rename. Rule: that script's header and PRD §9.5 inv.17.
+#      Executable spec: tests/infra/test_drop_canon_invocation_files.py RefreshStep.
+#   2b.Prune unconsulted units from the staging copy: one call to the sibling
+#      scripts/prune-unconsulted-target.sh --prune-dead-unit-records on
+#      <base_dir>.gen.<N>.partial/debug (debug only, 7-day window, atime probed
+#      on the advancing dir). A dead compile unit loses its deps files, its
+#      depth-1 .dwo shards and its .fingerprint record; a unit with a build/
+#      dir keeps its record and shards. A failure at any stage, or a missing
+#      sibling, aborts the refresh before the partial→gen rename. Rule, skips
+#      and exit codes: that script's header. Its victim_bytes is apparent
+#      here: reflinked extents stay shared with the advancing source until
+#      that drops them too.
+#      Executable spec: tests/infra/test_refresh_warm_base.sh Block LIVE.
+#   2c.Evict build-script runs the advancing worktree's cargo would rerun: one
+#      call to the sibling scripts/evict-dirty-target-units.py --build-root
+#      <advancing worktree> on <base_dir>.gen.<N>.partial, which deletes each
+#      such run's `output` freshness reference from the staging copy only. A
+#      failure, or a missing sibling, aborts the refresh before the
+#      partial→gen rename. Rule: that script's header and PRD §9.5 inv.14.
+#      Executable spec: tests/infra/test_evict_dirty_target_units.py RefreshStep.
+#   2d.Evict tree-sitter-reify runs a seeded lane's verify preflight would force
+#      on: one call to the sibling scripts/tree-sitter-freshness.sh evict-stale
+#      --build-root <advancing worktree> on <base_dir>.gen.<N>.partial, which
+#      deletes from the staging copy only each tree-sitter-reify build-script RUN
+#      dir whose out/tree_sitter_inputs.stamp does not match the promoted tree's
+#      --print-fingerprint, with its .fingerprint record. Kept, such a dormant
+#      dir makes every seeded lane's `ensure` force a rebuild, since the seed
+#      rewinds the ledger's mtime witness. A failure, or a missing sibling,
+#      aborts the refresh before the partial→gen rename. Rule: that script's
+#      header and PRD §9.5 inv.16.
+#      Executable spec: tests/infra/test_tree_sitter_stale_run_eviction.py RefreshStep.
 #   3. Bootstrap (first refresh): if <base_dir> is a pre-existing real dir,
 #      rename it to a retired gen dir first (never rename-over-populated).
-#   4. Write per-gen authoritative landed-commit stamp: <base_dir>.gen.<N>.basecommit
-#      = the verified --landed-commit SHA (== $_prov_head).  Written AFTER the
+#   4. Write per-gen authoritative built-at stamp: <base_dir>.gen.<N>.basecommit
+#      = the built-at commit X of item 1 (--landed-commit when no pin resolves),
+#      whose tree the guard matched against the sidecar.  X need not be on main:
+#      the seed only diffs it against a lane's working tree.  Written AFTER the
 #      partial→gen rename and BEFORE the atomic symlink swap so the stamp is present
 #      the instant the symlink flips.  PER-GEN (sibling of the gen dir, NOT a single
 #      shared file) so any clone pinning gen.N via `flock -s` reads gen.N's OWN
@@ -87,6 +119,13 @@
 #      base's test binaries baked a CARGO_MANIFEST_DIR (or other env!() path macro)
 #      pointing at a build worktree that differs from the consuming lane, so it can
 #      relink the affected test binaries (task 4983, esc-4906-57).
+#   4c.Pin the built-at stamp: the ref refs/reify/warm-base/<base-key>/<N> names
+#      the .basecommit commit, so the object outlives the _merge-verify reflog and
+#      dark-factory's own pin, both of which a reset drops (a seed's delta-touch
+#      diff against a vanished stamp fails closed).  <base-key> is the git
+#      hash-object of the canonical base path (realpath of <base_dir>'s parent,
+#      plus its basename), so two bases in one repository never share a pin.
+#      Written with .basecommit, before the swap; a failed write aborts the refresh.
 #   5. Atomic whole-tree swap: ln -sfn <base_dir>.gen.<N> <base_dir>
 #      (ln -sfn is atomic on Linux: symlink + rename under the hood).
 #   6. Reader-refcount GC: sweep retired <base_dir>.gen.* dirs; rm each whose
@@ -95,8 +134,9 @@
 #      MUST hold flock -s <base_dir>.gen.<N>.lock for the duration of its cp -a
 #      walk of that gen — the flock defers the rm until the clone finishes.
 #      (Separates dir-entry refcount from XFS extent-refcount, which are orthogonal.)
-#      The .basecommit and .buildroot siblings are also removed when their gen is
-#      reaped (no orphans).
+#      The .basecommit and .buildroot siblings and the gen's pin ref (item 4c) are
+#      also removed when their gen is reaped (no orphans); a gen kept for a reader
+#      keeps its pin.
 #   7. Write self-description stamps: <base_dir>.rustflags, <base_dir>.invocation
 #
 # In-flight clone independence (B6 + D10): the atomic symlink swap means readers
@@ -113,9 +153,12 @@
 
 set -euo pipefail
 
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # ── log helpers (all write to stderr) ─────────────────────────────────────────
 info()  { printf '\033[1;34m[info]\033[0m  %s\n' "$*" >&2; }
 ok()    { printf '\033[1;32m[ok]\033[0m    %s\n' "$*" >&2; }
+warn()  { printf '\033[1;33m[warn]\033[0m  %s\n' "$*" >&2; }
 err()   { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; }
 
 # ── usage ──────────────────────────────────────────────────────────────────────
@@ -123,6 +166,7 @@ _usage() {
     cat >&2 <<EOF
 Usage: $(basename "$0") <advancing_target_dir> <base_dir> [OPTIONS]
        $(basename "$0") --check-frag <base_dir> [--frag-threshold N]
+       $(basename "$0") --check-build-tree TREE --landed-commit SHA <advancing_target_dir>
 
   Atomically refresh the warm-lane CoW pool base from an advancing target
   directory using XFS reflinks (cp --reflink=always, never auto).
@@ -133,10 +177,20 @@ Usage: $(basename "$0") <advancing_target_dir> <base_dir> [OPTIONS]
 
   Options:
     --landed-commit SHA      (Required for refresh) Assert advancing worktree
-                             HEAD == SHA; refuses WIP lanes (uncommitted tracked
-                             changes) and head mismatches. Not used by --check-frag.
+                             HEAD == SHA and that SHA has landed (is an ancestor
+                             of ${LANDED_REF}); refuses WIP lanes (uncommitted
+                             tracked changes), head mismatches, unlanded
+                             commits, and a target with no
+                             reify-verify-attempt.json or whose tree_oid is
+                             not the built-at commit's tree (that of
+                             ${BUILT_AT_PIN_REF}
+                             when it names a commit, else SHA). Not used by
+                             --check-frag.
     --check-frag             Read-only: print "ok N" or "reseed-due N" (extent count).
     --frag-threshold N       Extent threshold for --check-frag (default: 64).
+    --check-build-tree TREE  Read-only: exit 0 when a target built from TREE would
+                             pass the built-tree check at --landed-commit SHA, else
+                             1 with the refusal. No anti-WIP check, no refresh.
     --rustflags VALUE        RUSTFLAGS stamp written after swap (default: \${RUSTFLAGS:-}).
     --invocation FP          Invocation fingerprint stamp written after swap (default: '').
     -h, --help               Print this message and exit.
@@ -150,10 +204,15 @@ EOF
 ADVANCING_DIR=""
 BASE_DIR=""
 CHECK_FRAG=0
+CHECK_BUILD_TREE=""
 FRAG_THRESHOLD=64
 RUSTFLAGS_VAL="${RUSTFLAGS:-}"
 INVOCATION_VAL=""
 LANDED_COMMIT=""
+readonly LANDED_REF="refs/heads/main"
+# dark_factory 6696's contract: the commit _merge-verify's target was built and
+# verified at, which on a rebased landing is not --landed-commit.
+readonly BUILT_AT_PIN_REF="refs/dark-factory/warm-base/merge-verify-built-at"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -164,6 +223,9 @@ while [ $# -gt 0 ]; do
         --frag-threshold)
             [ $# -ge 2 ] || { err "--frag-threshold requires a value"; exit 2; }
             FRAG_THRESHOLD="$2"; shift 2 ;;
+        --check-build-tree)
+            [ $# -ge 2 ] || { err "--check-build-tree requires a value"; exit 2; }
+            CHECK_BUILD_TREE="$2"; shift 2 ;;
         --rustflags)
             [ $# -ge 2 ] || { err "--rustflags requires a value"; exit 2; }
             RUSTFLAGS_VAL="$2"; shift 2 ;;
@@ -232,6 +294,118 @@ if [ "$CHECK_FRAG" = "1" ]; then
     exit 0
 fi
 
+# ── The built-at commit and the built-tree check (header item 1) ──────────────
+# The sidecar's writer and schema home is scripts/verify.sh (add_test_passes'
+# attempt-0 stamp); the extractor in _assert_built_tree_is_built_at_tree is that
+# file's own reader. seed-warm-base-initial.sh also writes it, for a cold build
+# it made itself.
+readonly MERGE_GATE_RESTAMP_CMD="DF_VERIFY_ROLE=merge scripts/verify.sh all --profile both --scope all"
+
+# _resolve_built_at <worktree> <landed>: sets the readonly BUILT_AT (the pin's
+# commit when the pin names one, else <landed>), BUILT_AT_PIN (the pin's state:
+# commit, absent, or not-a-commit) and BUILT_AT_TREE; refuses when BUILT_AT
+# names no tree. The unpeeled lookup tells a broken pin from a missing one.
+_resolve_built_at() {
+    local wt="$1" landed="$2" pinned
+    pinned="$(git -C "$wt" rev-parse --verify --quiet "${BUILT_AT_PIN_REF}^{commit}" 2>/dev/null || true)"
+    if [ -n "$pinned" ]; then
+        readonly BUILT_AT="$pinned" BUILT_AT_PIN="commit"
+    elif git -C "$wt" rev-parse --verify --quiet "$BUILT_AT_PIN_REF" >/dev/null 2>&1; then
+        readonly BUILT_AT="$landed" BUILT_AT_PIN="not-a-commit"
+    else
+        readonly BUILT_AT="$landed" BUILT_AT_PIN="absent"
+    fi
+    BUILT_AT_TREE="$(git -C "$wt" rev-parse --verify --quiet "${BUILT_AT}^{tree}" 2>/dev/null || true)"
+    readonly BUILT_AT_TREE
+    if [ -z "$BUILT_AT_TREE" ]; then
+        err "Provenance guard: the built-at commit does not resolve to a tree: $BUILT_AT ($(_built_at_label))"
+        err "  Worktree: $wt"
+        err "The tree the advancing target was built from cannot be checked. Refusing (fail-closed)."
+        exit 1
+    fi
+}
+
+_built_at_label() {
+    case "$BUILT_AT_PIN" in
+        commit)       printf 'from %s' "$BUILT_AT_PIN_REF" ;;
+        not-a-commit) printf '= --landed-commit: %s exists but names no commit' "$BUILT_AT_PIN_REF" ;;
+        absent)       printf '= --landed-commit: no %s' "$BUILT_AT_PIN_REF" ;;
+    esac
+}
+
+# _err_built_tree_remedy <worktree>: the cure for a built-tree refusal. A rebuild
+# stamps the sidecar with --landed-commit's tree, so while the pin names another
+# commit a rebuild is refused again; the pin has to go first.
+_err_built_tree_remedy() {
+    local wt="$1"
+    if [ "$BUILT_AT_PIN" = "commit" ]; then
+        err "dark-factory keeps $BUILT_AT_PIN_REF only while target/ holds that commit's own"
+        err "verified build, so this pin is stale. A rebuild cannot cure this refusal while the pin"
+        err "names $BUILT_AT: it stamps the landed commit's tree, which is refused again."
+        err "Delete the stale pin, after which the check is made against --landed-commit:"
+        err "    git -C \"$wt\" update-ref -d $BUILT_AT_PIN_REF"
+        err "then re-run, or leave it to the next merge verify in $wt, which deletes the pin"
+        err "when it resets the worktree."
+        return 0
+    fi
+    err "Rebuild the target at the landed commit with the merge gate, which re-stamps the sidecar:"
+    err "    $MERGE_GATE_RESTAMP_CMD"
+    err "then re-run this refresh."
+}
+
+# _err_built_tree_mismatch <worktree> <built_tree>: the facts and remedy of a
+# refusal of a build from a tree other than the built-at commit's.
+_err_built_tree_mismatch() {
+    local wt="$1" built="$2"
+    err "  built tree:      ${built:-<none recorded>}"
+    err "  built-at tree:   $BUILT_AT_TREE"
+    err "  built-at commit: $BUILT_AT ($(_built_at_label))"
+    err "  --landed-commit: $LANDED_COMMIT"
+    err "  Worktree:        $wt"
+    _err_paths_between_trees "$wt" "$built" "$BUILT_AT_TREE"
+    _err_built_tree_remedy "$wt"
+}
+
+_err_paths_between_trees() {
+    local wt="$1" built="$2" built_at_tree="$3" limit=20 path
+    local -a paths=()
+    if [ -z "$built" ] || ! git -C "$wt" cat-file -e "${built}^{tree}" 2>/dev/null; then
+        err "  The built tree is not in this repository, so the differing paths cannot be listed."
+        return 0
+    fi
+    mapfile -t paths < <(git -C "$wt" diff --name-only --no-renames "$built" "$built_at_tree" 2>/dev/null || true)
+    err "  Paths that differ between the built and built-at trees (a seed's delta-touch would miss them):"
+    for path in "${paths[@]:0:limit}"; do
+        err "    $path"
+    done
+    if [ "${#paths[@]}" -gt "$limit" ]; then
+        err "    ... and $(( ${#paths[@]} - limit )) more"
+    fi
+}
+
+# ── --check-build-tree mode: needs <advancing_target_dir> and --landed-commit ─
+if [ -n "$CHECK_BUILD_TREE" ]; then
+    if [ -z "$ADVANCING_DIR" ] || [ -z "$LANDED_COMMIT" ]; then
+        err "--check-build-tree needs <advancing_target_dir> and --landed-commit <sha>"
+        err "Run '$(basename "$0") --help' for usage."
+        exit 2
+    fi
+    _check_wt="$(dirname "$ADVANCING_DIR")"
+    if ! git -C "$_check_wt" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        err "--check-build-tree: <advancing_target_dir> is not inside a git worktree: $ADVANCING_DIR"
+        exit 1
+    fi
+    _resolve_built_at "$_check_wt" "$LANDED_COMMIT"
+    if [ "$CHECK_BUILD_TREE" = "$BUILT_AT_TREE" ]; then
+        info "Built-tree check: OK (tree $CHECK_BUILD_TREE is that of the built-at commit $BUILT_AT, $(_built_at_label))"
+        exit 0
+    fi
+    err "Provenance guard: a target built from tree $CHECK_BUILD_TREE would be refused (inv.9):"
+    err "  it is not the built-at commit's tree."
+    _err_built_tree_mismatch "$_check_wt" "$CHECK_BUILD_TREE"
+    exit 1
+fi
+
 # ── Normal refresh mode: validate positional args ─────────────────────────────
 if [ -z "$ADVANCING_DIR" ]; then
     err "Missing required positional argument: <advancing_target_dir>"
@@ -262,6 +436,16 @@ fi
 # NB: the parent dir was just verified to exist, so 'cd <parent> && pwd' is safe.
 BASE_DIR="$(cd "$(dirname "$BASE_DIR")" && pwd)/$(basename "$BASE_DIR")"
 
+# Header item 4c: the per-gen pin refs of this base live under one key, the hash
+# of its canonical path. Not realpath of BASE_DIR itself, which is the gen symlink.
+readonly GEN_PIN_REF_ROOT="refs/reify/warm-base"
+BASE_KEY="$(printf '%s' "$(realpath -m "$(dirname "$BASE_DIR")")/$(basename "$BASE_DIR")" \
+    | git hash-object --stdin)"
+readonly BASE_KEY
+_gen_pin_ref() {
+    printf '%s/%s/%s\n' "$GEN_PIN_REF_ROOT" "$BASE_KEY" "$1"
+}
+
 # ── PROVENANCE GUARD (inv.9) ──────────────────────────────────────────────────
 # Required for the normal refresh path (not --check-frag).
 # Guard sequence (fail-closed — each refusal: actionable stderr, non-zero exit,
@@ -273,6 +457,13 @@ BASE_DIR="$(cd "$(dirname "$BASE_DIR")" && pwd)/$(basename "$BASE_DIR")"
 #      orchestrator dirty-start semantics from CLAUDE.md)
 #   4. Refuse if --landed-commit is absent
 #   5. Refuse if git rev-parse HEAD != the asserted sha (head mismatch)
+#   6. Refuse if $LANDED_REF does not resolve, or the asserted sha is not an
+#      ancestor of it (committed-but-unlanded work)
+#   7. Refuse if <advancing>/reify-verify-attempt.json does not exist (nothing
+#      records the tree the target was built from), or its tree_oid is not
+#      byte-equal to X^{tree}, X being the built-at commit: $BUILT_AT_PIN_REF when
+#      it resolves to a commit, else the asserted sha (target built from another
+#      tree)
 _prov_wt="$(dirname "$ADVANCING_DIR")"
 if ! git -C "$_prov_wt" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     err "Provenance guard: <advancing_target_dir> is not inside a git worktree: $ADVANCING_DIR"
@@ -303,10 +494,10 @@ if [ -n "$_prov_status" ]; then
 fi
 if [ -z "$LANDED_COMMIT" ]; then
     err "Provenance guard: --landed-commit <sha> is required (provenance assertion missing)."
-    err "  Pass the confirmed landed HEAD sha:"
-    err "    --landed-commit \$(git -C <lane_worktree> rev-parse HEAD)"
+    err "  Pass the sha of a commit already on $LANDED_REF that is also the advancing worktree's HEAD:"
+    err "    --landed-commit <sha>    (check: git merge-base --is-ancestor <sha> $LANDED_REF)"
     err "This assertion prevents task-lane WIP and ensures the advancing HEAD is known."
-    err "Only the merge lane (at confirmed landed HEAD) may advance the base."
+    err "Only a clean worktree at a commit already landed on $LANDED_REF may advance the base."
     exit 1
 fi
 _prov_head="$(git -C "$_prov_wt" rev-parse HEAD 2>/dev/null)"
@@ -318,18 +509,77 @@ if [ "$_prov_head" != "$LANDED_COMMIT" ]; then
     err "HEAD mismatch: pass the correct landed commit sha via --landed-commit."
     exit 1
 fi
-info "Provenance guard: OK (worktree clean, HEAD=$_prov_head)"
+_prov_main="$(git -C "$_prov_wt" rev-parse --verify --quiet "${LANDED_REF}^{commit}" 2>/dev/null || true)"
+if [ -z "$_prov_main" ]; then
+    err "Provenance guard: $LANDED_REF does not resolve in the advancing worktree's repository."
+    err "  Worktree: $_prov_wt"
+    err "Landed-ness of --landed-commit cannot be verified. Refusing to swap (fail-closed)."
+    exit 1
+fi
+_prov_ancestry_rc=0
+git -C "$_prov_wt" merge-base --is-ancestor "$LANDED_COMMIT" "$_prov_main" || _prov_ancestry_rc=$?
+if [ "$_prov_ancestry_rc" -gt 1 ]; then
+    err "Provenance guard: could not evaluate whether --landed-commit is an ancestor of $LANDED_REF (git rc=$_prov_ancestry_rc)."
+    err "  --landed-commit: $LANDED_COMMIT"
+    err "  $LANDED_REF: $_prov_main"
+    err "  Worktree: $_prov_wt"
+    err "Landed-ness of --landed-commit cannot be verified. Refusing to swap (fail-closed)."
+    exit 1
+fi
+if [ "$_prov_ancestry_rc" -eq 1 ]; then
+    err "Provenance guard: --landed-commit has not landed: it is not an ancestor of $LANDED_REF (inv.9)."
+    err "  --landed-commit: $LANDED_COMMIT"
+    err "  $LANDED_REF: $_prov_main"
+    err "  Worktree: $_prov_wt"
+    err "Only a commit already landed on $LANDED_REF may advance the base;"
+    err "committed-but-unlanded lane work must not. Refusing to swap."
+    exit 1
+fi
+
+# Guard step 7 (header item 1): the sidecar's recorded tree against the built-at
+# commit's tree, BUILT_AT_TREE.
+_assert_built_tree_is_built_at_tree() {
+    local wt="$1" advancing="$2"
+    local sidecar="$advancing/reify-verify-attempt.json" built
+    if [ ! -e "$sidecar" ]; then
+        err "Provenance guard: the advancing target has no build-provenance sidecar (inv.9)."
+        err "  Missing sidecar: $sidecar"
+        err "  built-at commit: $BUILT_AT ($(_built_at_label))"
+        err "  --landed-commit: $LANDED_COMMIT"
+        err "  Worktree:        $wt"
+        err "Nothing records the tree this target was built from."
+        _err_built_tree_remedy "$wt"
+        if [ "$BUILT_AT_PIN" != "commit" ]; then
+            err "or, for a genuinely cold base, run scripts/seed-warm-base-initial.sh, which"
+            err "stamps its own cold build."
+        fi
+        err "Refusing to swap."
+        exit 1
+    fi
+    built="$(sed -n 's/.*"tree_oid"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$sidecar" 2>/dev/null || true)"
+    built="${built%%$'\n'*}"
+    [ "$built" = "$BUILT_AT_TREE" ] && return 0
+    err "Provenance guard: the advancing target was built from a different tree than the built-at commit (inv.9)."
+    err "  Sidecar:         $sidecar"
+    _err_built_tree_mismatch "$wt" "$built"
+    err "Refusing to swap."
+    exit 1
+}
+
+# The anti-WIP arm above binds --landed-commit alone; the built-at commit only
+# labels the build.
+_resolve_built_at "$_prov_wt" "$LANDED_COMMIT"
+_assert_built_tree_is_built_at_tree "$_prov_wt" "$ADVANCING_DIR"
+info "Provenance guard: OK (worktree clean, HEAD=$_prov_head, landed on $LANDED_REF; built at $BUILT_AT, $(_built_at_label))"
 
 # ── EXIT trap: clean up .gen.*.partial + restore prior base on failure ────────
 # State variables set during the swap; used by the trap for targeted recovery.
 _SWAP_PRIOR_LINK=""     # prior symlink target (if base was a symlink pre-swap)
 _SWAP_BOOTSTRAP_DIR=""  # if bootstrap renamed a real base dir to a gen dir
-_PRUNE_SUMMARY_FILE=""  # Step 3b's summary temp file, if one was created
 
 _cleanup_on_exit() {
     local exit_code=$?
     [ $exit_code -eq 0 ] && return
-    [ -n "${_PRUNE_SUMMARY_FILE:-}" ] && rm -f "$_PRUNE_SUMMARY_FILE" 2>/dev/null || true
     if [ -n "${BASE_DIR:-}" ]; then
         # Restore prior base state on failure:
         if [ -n "${_SWAP_BOOTSTRAP_DIR:-}" ] \
@@ -403,165 +653,33 @@ if ! cp -a --reflink=always "$ADVANCING_DIR" "$_new_gen_partial"; then
 fi
 ok "Reflink copy complete (gen ${_next_gen})."
 
-# Step 3b: prune superseded cargo hash-generations from the staging copy.
-#
-# Groups depth-1 files under debug/deps by cargo's hashed-artefact STEM
-# (stripping a trailing `-<16 lowercase hex>` extra-filename suffix) and
-# ranks each stem's HASHES — never its (stem, ext) files independently —
-# newest-first by the max mtime over every extension that hash has; keeps
-# the newest _PRUNE_KEEP_GENERATIONS and deletes every file of a losing
-# hash, on every extension it has. Ranking per-hash (not per-extension) is
-# what keeps a kept generation COMPLETE: rustc writes a hash's .rmeta
-# (pipelining) and .rlib (end of codegen) at different times, so ranking
-# each extension independently could keep hash B's .rlib while pruning
-# hash B's .rmeta — a "fallback generation" only partially present, which
-# defeats the point of keeping one. libfoo-<hash>.rlib and
-# libfoo-<hash>.rmeta therefore rise and fall together; a split-debuginfo
-# shard like axum-<hash>.axum.<hash>-cgu.09.rcgu.dwo never matches at all
-# (its stem-before-last-dot does not end in `-<16hex>`) so it is never a
-# candidate. Reclaims the bulk of the warm base's bytes (mostly
-# extensionless test/bench binaries); N=2 rather than N=1 is a deliberate
-# ruling that keeps a fallback generation so a lane whose fingerprint misses
-# the single newest survivor does not rebuild cold — not a tunable, so no CLI
-# flag or env override.
-#
-# Sited on the .partial STAGING dir (never the live base, never the final gen
-# dir) — a failure here is covered for free by the existing EXIT trap's
-# `.gen.*.partial` sweep above, with no new cleanup code needed.
-#
-# The `victim_bytes=` figure logged below is the victims' APPARENT size, not
-# disk actually reclaimed: the staging copy is a reflink of the advancing
-# source, so the same extents stay referenced by the advancing target (and,
-# refreshing over an existing base, by the retired gen until Step 6's
-# reader-refcount GC reaps it) — real reclaim lags by at least one more
-# refresh-and-reseed cycle plus that GC. A still-uplifted cargo hardlink
-# (debug/<bin>, debug/build/<pkg>-<hash>/build-script-build) overstates it
-# further: cp -a preserves hardlinks, so unlinking the deps copy of a file
-# still linked elsewhere frees nothing at all.
-readonly _PRUNE_KEEP_GENERATIONS=2
-# _prune_deps is the ONE place the prune's reach is written (SPOT) — every
-# find/cd/rm below reads only this local, never a second path expression, so
-# the scope of the sweep is a single line to audit.
-_prune_deps="${_new_gen_partial}/debug/deps"
-if [ -d "$_prune_deps" ]; then
-    info "Pruning superseded hash-generations under $_prune_deps (keep newest ${_PRUNE_KEEP_GENERATIONS}) ..."
-    # -maxdepth 1 -type f confines the sweep to regular files directly in
-    # deps/, excluding the nested dir (e.g. deps/rustc*/), its contents, and
-    # any symlink — never descended into, never followed.
-    #
-    # The victim-count/victim-bytes summary crosses from awk back into this
-    # shell via a temp file (never stdout, which xargs below consumes as the
-    # NUL-delimited deletion list) so it can be logged through the real
-    # info() helper — reusing it rather than re-implementing its formatting
-    # a second time inside the awk program (SPOT).
-    _prune_summary_file="$(mktemp)"
-    _PRUNE_SUMMARY_FILE="$_prune_summary_file"  # let the EXIT trap reclaim it on a mid-prune failure
-    # The total order (mtime desc, then hash string desc as an explicit
-    # tiebreak) is expressed ONCE, in the hash_newer() comparator below, and
-    # is applied per HASH rather than per file — the one normative ranking
-    # for the whole stage (SPOT). No shell `sort` stage feeds this: ranking
-    # is keyed on hash, not on incoming line order, so pre-sorting the raw
-    # `find` stream would establish an order this program never reads.
-    find "$_prune_deps" -maxdepth 1 -type f -printf '%T@\t%s\t%f\n' \
-        | awk -F'\t' -v keep="$_PRUNE_KEEP_GENERATIONS" -v summary_file="$_prune_summary_file" '
-            function hash_newer(mt_a, h_a, mt_b, h_b) {
-                # True when (mt_a, h_a) ranks strictly ahead of (mt_b, h_b):
-                # mtime desc, then hash string desc as an explicit tiebreak.
-                # Numeric mtime compare (never lexical: %T@ carries
-                # sub-second precision, so "...9" must not sort before
-                # "...10"). The hash alphabet is fixed to [0-9a-f] by the
-                # grammar match below, so the string tiebreak is stable
-                # across locales without needing LC_ALL here.
-                if (mt_a != mt_b) return mt_a > mt_b
-                return h_a > h_b
-            }
-            BEGIN { ORS = "\0" }
-            {
-                fmtime = $1 + 0
-                fsize  = $2
-                fname  = $3
-                # Split on the FINAL dot only (last dot, never the first,
-                # never a greedy multi-dot extension): ext = ".<suffix>"
-                # when fname contains a dot, else "". This is the one
-                # normative copy of the hashed-artefact grammar (SPOT) —
-                # the stem must match ^(.+)-<16 lowercase hex>$ exactly,
-                # anchored both ends, so a short/long/uppercase pseudo-hash
-                # never matches. The hash is spelled out as 16 repeated
-                # [0-9a-f] classes rather than a {16} interval expression:
-                # interval expressions are unsupported by mawk < 1.3.4 and
-                # busybox awk, under which {16} is literal text, no
-                # filename would ever match, and this whole stage would
-                # silently become a no-op (files=0) — no error, no failing
-                # assertion, just a quietly disabled mechanism.
-                base_no_ext = fname
-                sub(/\.[^.]*$/, "", base_no_ext)
-                ext = substr(fname, length(base_no_ext) + 1)
-                if (base_no_ext !~ /^.+-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/) next
-                stem = substr(base_no_ext, 1, length(base_no_ext) - 17)
-                hash = substr(base_no_ext, length(base_no_ext) - 15)
+# Step 3a: drop canonical-build-path invocation files from the staging copy
+# (header item 2a). Called plainly, like Steps 3b-3d, so set -e aborts on failure.
+"$_SCRIPT_DIR/drop-canon-invocation-files.py" "$_new_gen_partial" >&2
 
-                n++
-                rec_stem[n] = stem
-                rec_hash[n] = hash
-                rec_name[n] = fname
-                rec_size[n] = fsize
+# Step 3b: prune unconsulted units from the staging copy (header item 2b).
+# Called plainly, with no `if` or `||`, so set -e aborts on any failure (a
+# missing sibling included) before the rename below; the EXIT trap then drops
+# the partial.
+"$_SCRIPT_DIR/prune-unconsulted-target.sh" --window-days 7 --prune-dead-unit-records \
+    --atime-probe "$ADVANCING_DIR" "${_new_gen_partial}/debug"
 
-                # Rank by HASH, not by (stem, ext) independently — see the
-                # comment above this pipeline for why. The rank key for a
-                # hash is the MAX mtime over every file of that hash,
-                # regardless of extension, so a losing hash loses on every
-                # extension it has, together.
-                hkey = stem SUBSEP hash
-                if (!(hkey in hash_mtime) || fmtime > hash_mtime[hkey]) hash_mtime[hkey] = fmtime
-                if (!((stem, hash) in stem_hash_seen)) {
-                    stem_hash_seen[stem, hash] = 1
-                    stem_hash_count[stem]++
-                    stem_hash_list[stem, stem_hash_count[stem]] = hash
-                }
-            }
-            END {
-                # Per stem, rank its distinct hashes with hash_newer() and
-                # keep the newest `keep`. cargo hash-generation counts per
-                # unit are small (mean ~1.9, max ~30 measured on the live
-                # warm base), so a plain insertion sort is plenty — no
-                # gawk-only asort()/asorti() needed.
-                for (stem in stem_hash_count) {
-                    cnt = stem_hash_count[stem]
-                    for (i = 1; i <= cnt; i++) order[i] = stem_hash_list[stem, i]
-                    for (i = 2; i <= cnt; i++) {
-                        v = order[i]
-                        j = i - 1
-                        while (j >= 1 && hash_newer(hash_mtime[stem, v], v, hash_mtime[stem, order[j]], order[j])) {
-                            order[j + 1] = order[j]
-                            j--
-                        }
-                        order[j + 1] = v
-                    }
-                    for (i = 1; i <= cnt && i <= keep; i++) kept[stem, order[i]] = 1
-                }
-                total_files = 0
-                total_bytes = 0
-                for (i = 1; i <= n; i++) {
-                    if ((rec_stem[i], rec_hash[i]) in kept) continue
-                    print rec_name[i]
-                    total_files++
-                    total_bytes += rec_size[i]
-                }
-                printf "files=%d victim_bytes=%d\n", total_files, total_bytes > summary_file
-            }
-        ' \
-        | (cd "$_prune_deps" && xargs -r -0 rm -f --)
-    info "prune deps=$_prune_deps $(cat "$_prune_summary_file") (apparent victim size — real reclaim lags until the advancing source is reseeded and Step 6 reaps the retired gen)"
-    rm -f "$_prune_summary_file"
-else
-    info "No debug/deps under staging copy — skipping hash-generation prune (files=0)."
-fi
+# Step 3c: evict build-script runs the advancing worktree's cargo would rerun
+# (header item 2c). Called plainly, like Step 3b, so set -e aborts on any
+# failure (a missing sibling included) before the rename below.
+"$_SCRIPT_DIR/evict-dirty-target-units.py" --build-root "$_prov_wt" "$_new_gen_partial"
+
+# Step 3d: evict tree-sitter-reify build-script runs whose input stamp disagrees
+# with the promoted tree (header item 2d). Called plainly, like Steps 3b/3c, so
+# set -e aborts on any failure (a missing sibling included) before the rename.
+"$_SCRIPT_DIR/tree-sitter-freshness.sh" evict-stale --build-root "$_prov_wt" "$_new_gen_partial" >&2
 
 # Step 4: rename staging dir to the final gen dir (dir→new-name rename, safe).
 info "Finalizing: $_new_gen_partial -> $_new_gen_dir"
 mv "$_new_gen_partial" "$_new_gen_dir"
 
-# Step 4b: write the authoritative per-gen landed-commit stamp.
+# Step 4b: write the authoritative per-gen built-at stamp: the commit whose tree
+# the provenance guard matched against the sidecar (header item 4).
 # Written AFTER the partial→gen rename (gen dir is final) and BEFORE the symlink
 # swap (Step 5), so the stamp is present the instant the symlink flips — no
 # concurrent reader can observe the gen without its .basecommit sibling.
@@ -574,7 +692,7 @@ mv "$_new_gen_partial" "$_new_gen_dir"
 # Consumed by seed-warm-lane.sh as the authoritative delta-touch base (priority
 # over the legacy .warm-base-meta BASE_COMMIT, which is drift-prone).
 # See design decision in .task/plan.json and esc-3468-75.
-printf '%s' "$LANDED_COMMIT" > "${_new_gen_dir}.basecommit"
+printf '%s' "$BUILT_AT" > "${_new_gen_dir}.basecommit"
 
 # Step 4b (cont.): write the per-gen build-worktree stamp alongside .basecommit.
 # Value = realpath of _prov_wt (the advancing worktree ROOT, already resolved by
@@ -587,6 +705,11 @@ printf '%s' "$LANDED_COMMIT" > "${_new_gen_dir}.basecommit"
 # differs from the consuming lane, so it can relink the affected env!()-baked-path
 # test/bench binaries (task 4983, esc-4906-57).
 printf '%s' "$(realpath -m "$_prov_wt")" > "${_new_gen_dir}.buildroot"
+
+# Step 4c: pin the built-at stamp (header item 4c). Called plainly, so set -e
+# aborts the refresh, and the EXIT trap restores the prior base, if it fails.
+git -C "$_prov_wt" update-ref -m "refresh-warm-base: pin gen.${_next_gen} built-at" \
+    "$(_gen_pin_ref "$_next_gen")" "$BUILT_AT"
 
 # Step 5: atomic whole-tree symlink swap.
 # ln -sfn is atomic on Linux: symlink(2) to temp + rename(2) replaces the link.
@@ -632,6 +755,8 @@ for _gc_gen in "${BASE_DIR}.gen."*; do
         rm -f "${_gc_gen}.basecommit" 2>/dev/null || true
         # Also reap the .buildroot sibling for the same reason (no orphans).
         rm -f "${_gc_gen}.buildroot" 2>/dev/null || true
+        # And its pin ref (header item 4c), so the stamp can be collected with it.
+        git -C "$_prov_wt" update-ref -d "$(_gen_pin_ref "$_gc_n")" 2>/dev/null || true
         info "GC: reaping retired gen (no active reader): $_gc_gen"
     else
         info "GC: skipping retired gen (reader in-flight): $_gc_gen"

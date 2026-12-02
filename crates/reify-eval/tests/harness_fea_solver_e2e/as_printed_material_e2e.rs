@@ -30,8 +30,10 @@
 
 use std::sync::Arc;
 
-use crate::common::as_printed::{as_printed_options, box_mesh, fdm_process, length};
-use reify_core::{ContentHash, RealizationNodeId, Type};
+use crate::common::as_printed::{
+    as_printed_options, assert_coded_failure, assert_quiet_failure, box_mesh, fdm_process, length,
+};
+use reify_core::{ContentHash, DiagnosticCode, RealizationNodeId, Type};
 use reify_eval::compute_targets::as_printed_material::as_printed_material_r_fast_trampoline;
 use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle, RealizedContent};
 use reify_expr::{EvalContext, eval_expr};
@@ -201,12 +203,12 @@ fn assert_degraded(outcome: ComputeOutcome) {
 }
 
 #[test]
-fn degraded_inputs_yield_undef_lambda_field_without_panicking() {
+fn only_an_unrealized_body_degrades_and_faulty_inputs_fail_without_panicking() {
     let cancel = CancellationHandle::new();
 
     // (1) Realization unavailable: well-formed value_inputs but NO realization
-    //     handle ⇒ body_aabb() returns None ⇒ bail at the `?` after the
-    //     FDMProcess / AsPrintedOptions parse both succeed.
+    //     handle ⇒ both inputs decode, then body_aabb() returns None ⇒ the
+    //     body-not-yet-realized transient, the one degraded path.
     assert_degraded(as_printed_material_r_fast_trampoline(
         &[Value::Undef, fdm_process(), as_printed_options()],
         &[],
@@ -215,18 +217,16 @@ fn degraded_inputs_yield_undef_lambda_field_without_panicking() {
         &cancel,
     ));
 
-    // (2) Empty value_inputs ⇒ `value_inputs.get(1)?` is None ⇒ immediate bail,
-    //     even with a valid body mesh handle present.
-    assert_degraded(as_printed_material_r_fast_trampoline(
-        &[],
-        &[body_handle()],
-        &Value::Undef,
-        None,
-        &cancel,
-    ));
+    // (2) Empty value_inputs ⇒ the `process` positional is missing ⇒ a coded
+    //     Failed, even with a valid body mesh handle present.
+    assert_coded_failure(
+        &as_printed_material_r_fast_trampoline(&[], &[body_handle()], &Value::Undef, None, &cancel),
+        DiagnosticCode::ComputeInputMalformed,
+        "process",
+    );
 
-    // (3) Non-StructureInstance process ⇒ `struct_data(process)?` is None.
-    assert_degraded(as_printed_material_r_fast_trampoline(
+    // (3) An unresolved process ⇒ a quiet Failed.
+    assert_quiet_failure(&as_printed_material_r_fast_trampoline(
         &[Value::Undef, Value::Undef, as_printed_options()],
         &[body_handle()],
         &Value::Undef,

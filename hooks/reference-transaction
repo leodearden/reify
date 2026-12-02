@@ -4,6 +4,11 @@
 #   refs/stash       — `git stash push` in a shared checkout (task 5981).
 # Both are lightweight tripwires over the same staged warn → enforce →
 # break-glass rollout, with INDEPENDENT switches; neither is a verify-runner.
+# A third, 'committed'-state arm launches scripts/reify-audit-reinstall.sh after a
+# genuine main move (task 7192; docs/architecture-audit/f-infra-design.md §11.1.6).
+#
+# Whether git actually runs this hook in a given worktree (the core.hooksPath
+# clobber): scripts/hooks-armed-guard.sh.
 #
 # This is the ONLY git hook that fires on a *local* `git reset` / `git update-ref`
 # / fast-forward of a branch ref — the exact operations that pre-commit and
@@ -15,10 +20,10 @@
 # return fast for everything that is not a refs/heads/main move in the 'prepared'
 # state.
 #
-# Sanctioned vs unsanctioned is decided by a file sentinel (hooks/main-gate-lib.sh):
-# the sanctioned paths (pre-commit after project-checks pass, pre-merge-commit
-# after verify passes, scripts/land.sh) mark it; this hook consumes it. A main
-# move WITH the sentinel is sanctioned; WITHOUT it is unsanctioned.
+# Sanctioned vs unsanctioned is decided by a file sentinel (hooks/main-gate-lib.sh)
+# that carries the main tip it sanctions: a move is sanctioned only when that tip
+# equals the move's old oid. Token table:
+# docs/prds/v0_6/warm-lane-scripts-one-lock-one-env-one-oracle.md D9.
 #
 # Rollout is staged (warn now, enforce later). ENFORCE and BYPASS are each
 # resolved by main_gate_{enforce,bypass}_on (hooks/main-gate-lib.sh) from a
@@ -36,9 +41,78 @@
 
 STATE="${1:-}"
 
-# Only the 'prepared' state can abort the transaction; 'committed' and 'aborted'
-# are post-facto notifications whose exit codes git ignores. Bail fast otherwise
-# (this also covers the common case: most ref updates are not on main).
+# is_genuine_main_move <old> <new> <ref> — only a GENUINE move of an existing
+# main to a DIFFERENT existing commit is a landing. Housekeeping transactions
+# are NOT landings and carry no code change to verify:
+#   old == new      no-op self-update (fetch / read / defensive re-assert)
+#   old all-zero    ref CREATION   (pack-refs / gc / worktree ref churn)
+#   new all-zero    ref DELETION   (pack-refs / gc ref churn)
+# Gating these adds zero safety, and under REIFY_MAIN_GATE_ENFORCE=1 it would
+# abort `git gc` / `git pack-refs` / `git fetch` and wedge the repo. (Measured:
+# a 4-day warn-only window logged ~48 such housekeeping events against
+# refs/heads/main alongside the genuine task landings.) Skipped silently — the
+# audit log records only genuine landings, sanctioned or not. ${v//0/} strips
+# every '0'; empty result means an all-zero oid, so this is hash-agnostic
+# (SHA-1 and SHA-256 zero oids both match).
+is_genuine_main_move() {
+    [ "$3" = "refs/heads/main" ] && [ "$1" != "$2" ] && [ -n "${1//0/}" ] && [ -n "${2//0/}" ]
+}
+
+# load_gate_lib — source hooks/main-gate-lib.sh from beside this hook (robust
+# across the main repo, linked worktrees, and throwaway test repos — the lib
+# always sits beside us); returns 1 when it is missing.
+load_gate_lib() {
+    local self_dir
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null)" || return 1
+    [ -f "$self_dir/main-gate-lib.sh" ] || return 1
+    # shellcheck source=hooks/main-gate-lib.sh
+    . "$self_dir/main-gate-lib.sh"
+}
+
+# ── 'committed': launch the reify-audit reinstall (task 7192) ─────────────────
+# A post-facto notification: git ignores the exit code, and this arm always
+# exits 0. One grep reads every line (which also drains stdin, see below) and
+# keeps the refs/heads/main lines; the arm returns before sourcing anything
+# unless one of those is a genuine main move. The installer
+# is that of the MAIN WORKTREE OF THE REPOSITORY GIT IS UPDATING, taken from the
+# hook's own git context — not scripts/lib_main_checkout.sh, which deliberately
+# strips GIT_DIR. A fixture without an executable installer is therefore inert.
+# The unit is a fixed-name single instance: a launch while a run is active
+# collides by design, and that run re-checks main before it exits.
+if [ "$STATE" = "committed" ]; then
+    _main_lines="$(grep ' refs/heads/main$')"
+    [ -n "$_main_lines" ] || exit 0
+    _main_new=""
+    while read -r _old _new _ref; do
+        if is_genuine_main_move "$_old" "$_new" "$_ref"; then
+            _main_new="$_new"
+        fi
+    done <<<"$_main_lines"
+    [ -n "$_main_new" ] || exit 0
+    load_gate_lib || exit 0
+    audit_reinstall_disabled && exit 0
+    _common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || exit 0
+    _installer="$(dirname "$_common_dir")/scripts/reify-audit-reinstall.sh"
+    [ -x "$_installer" ] || exit 0
+    if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+        export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    fi
+    _launch_out="$(timeout 10 systemd-run --user --no-block --collect --quiet \
+        --unit=reify-audit-reinstall --description="Reinstall reify-audit after main moved" \
+        -p RuntimeMaxSec=7200 -- "$_installer" 2>&1)"
+    _launch_rc=$?
+    if [ "$_launch_rc" -eq 0 ]; then
+        main_gate_log "audit-reinstall: started reify-audit-reinstall.service for main ${_main_new}"
+    else
+        main_gate_log "audit-reinstall: launch failed (rc ${_launch_rc}): ${_launch_out%%$'\n'*}; an active run re-checks main when it finishes"
+    fi
+    exit 0
+fi
+
+# Only the 'prepared' state can abort the transaction; 'aborted' (like
+# 'committed', handled above) is a post-facto notification whose exit code git
+# ignores. Bail fast otherwise (this also covers the common case: most ref
+# updates are not on main).
 if [ "$STATE" != "prepared" ]; then
     # Drain stdin before exiting. git always passes the transaction's ref lines on
     # stdin (for every state, including these post-facto notifications); if we exit
@@ -51,16 +125,8 @@ if [ "$STATE" != "prepared" ]; then
     exit 0
 fi
 
-# Resolve the shared lib relative to this script (robust across the main repo,
-# linked worktrees, and throwaway test repos — the lib always sits beside us).
-_self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null)" || exit 0
-if [ -f "$_self_dir/main-gate-lib.sh" ]; then
-    # shellcheck source=hooks/main-gate-lib.sh
-    . "$_self_dir/main-gate-lib.sh"
-else
-    # Missing helper — fail open: never block a ref update on our own absence.
-    exit 0
-fi
+# Missing helper — fail open: never block a ref update on our own absence.
+load_gate_lib || exit 0
 
 # stdin: one "<old-oid> <new-oid> <ref-name>" line per ref in this transaction.
 while read -r _old _new _ref; do
@@ -140,24 +206,7 @@ STASH_REFUSAL
         continue
     fi
 
-    [ "$_ref" = "refs/heads/main" ] || continue
-
-    # Only a GENUINE move of an existing main to a DIFFERENT existing commit is a
-    # landing worth gating. Skip housekeeping transactions, which are NOT landings
-    # and carry no code change to verify:
-    #   old == new      no-op self-update (fetch / read / defensive re-assert)
-    #   old all-zero    ref CREATION   (pack-refs / gc / worktree ref churn)
-    #   new all-zero    ref DELETION   (pack-refs / gc ref churn)
-    # Gating these adds zero safety, and under REIFY_MAIN_GATE_ENFORCE=1 it would
-    # abort `git gc` / `git pack-refs` / `git fetch` and wedge the repo. (Measured:
-    # a 4-day warn-only window logged ~48 such housekeeping events against
-    # refs/heads/main alongside the genuine task landings.) Skipped silently — the
-    # audit log records only genuine landings, sanctioned or not. ${v//0/} strips
-    # every '0'; empty result means an all-zero oid, so this is hash-agnostic
-    # (SHA-1 and SHA-256 zero oids both match).
-    [ "$_old" = "$_new" ] && continue
-    [ -z "${_old//0/}" ] && continue
-    [ -z "${_new//0/}" ] && continue
+    is_genuine_main_move "$_old" "$_new" "$_ref" || continue
 
     if main_gate_bypass_on; then
         main_gate_log "bypass main move ${_old} -> ${_new}"
@@ -197,9 +246,17 @@ STASH_REFUSAL
 
     sentinel="$(main_gate_sentinel)"
     if [ -e "$sentinel" ]; then
+        _token="$(main_gate_token)"
         rm -f "$sentinel" 2>/dev/null
-        main_gate_log "sanctioned main move ${_old} -> ${_new}"
-        continue
+        if [ "$_token" = "$_old" ]; then
+            main_gate_log "sanctioned main move ${_old} -> ${_new}"
+            continue
+        fi
+        if [ -n "$_token" ]; then
+            main_gate_log "stale sentinel ${_token} discarded"
+        else
+            main_gate_log "unbound (empty) sentinel discarded"
+        fi
     fi
 
     main_gate_log "UNSANCTIONED main move ${_old} -> ${_new}"

@@ -22,8 +22,9 @@
 //! TRAIT-BODY shapes ARE reachable from this file, provided a CONFORMER is
 //! declared. The vacuity condition is narrower than "trait body": a trait
 //! compiled with NO conformer is not dimension-checked at all (measured — see
-//! `trait_body_without_conformer_is_not_dimension_checked`), so only a
-//! conformer-less probe is vacuous. Add a conformer and the same body emits
+//! `trait_body_without_conformer_is_not_dimension_checked` in
+//! `crates/reify-compiler/tests/harness_traits/trait_body_deferred_check_tests.rs`),
+//! so only a conformer-less probe is vacuous. Add a conformer and the same body emits
 //! `DiagnosticCode::DimensionMismatch` on a mismatch, so the trait-body pins
 //! below carry real compile signal. `polymorphic_zero_trait_eval.rs` in
 //! reify-eval complements them with the RUNTIME satisfaction signal
@@ -33,25 +34,18 @@
 //! file: the additive tests confirm the coercion fires before the Add/Sub dimension
 //! guard, so `dimensioned ± 0` compiles without error.
 //!
+//! The TypeParam-sibling pins (task 10398) EVALUATE the compiled constraint
+//! instead: a `Type::TypeParam` operand is never dimension-checked at compile
+//! time (the comparison guard's gradualism), so a clean compile would prove
+//! nothing there.
+//!
 //! Mechanism digest (what these tests are pinning):
 //! `docs/notes/dimensioned-zero-coercion.md`.
 
 use reify_core::DiagnosticCode;
-use reify_test_support::{assert_no_error_diagnostics, collect_errors, compile_source_with_stdlib};
-
-/// Assert at least one error carries `code`, quoting `context` on failure.
-///
-/// Asserting the CODE, not merely "some error", matters: an unrelated future
-/// diagnostic on an unrelated line would keep a bare non-empty check green
-/// while the dimension guard rotted away. Mirrors the `assert_has_code` idiom
-/// in `comparison_operand_guard_tests.rs` (promoting the shared copy into
-/// `reify-test-support` is out of this task's file scope).
-fn assert_has_code(errors: &[&reify_core::Diagnostic], code: DiagnosticCode, context: &str) {
-    assert!(
-        errors.iter().any(|d| d.code == Some(code)),
-        "{context}: expected DiagnosticCode::{code:?}; got errors: {errors:#?}"
-    );
-}
+use reify_test_support::{
+    assert_error_code_present, assert_no_error_diagnostics, compile_source_with_stdlib,
+};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Step-3 (b): comparison-position breadth
@@ -378,9 +372,8 @@ structure S {{
 }}
 "#
         ));
-        let errors = collect_errors(&compiled.diagnostics);
-        assert_has_code(
-            &errors,
+        assert_error_code_present(
+            &compiled.diagnostics,
             DiagnosticCode::DimensionMismatch,
             &format!("`mass {op} 1m` (Mass vs Length)"),
         );
@@ -438,9 +431,8 @@ structure S {
 }
 "#,
     );
-    let errors = collect_errors(&compiled.diagnostics);
-    assert_has_code(
-        &errors,
+    assert_error_code_present(
+        &compiled.diagnostics,
         DiagnosticCode::DimensionMismatch,
         "`resistivity < 0.0001` (ElectricResistivity vs dimensionless Real). If \
          this now passes cleanly, the `trait Conductive` note in \
@@ -467,7 +459,8 @@ structure S {
 /// Written as a `structure`; the `trait Physical` shape it mirrors is pinned
 /// separately by `trait_body_with_conformer_member_access_gt_zero_no_error`
 /// below (a trait body needs a CONFORMER to be dimension-checked at all — see
-/// `trait_body_without_conformer_is_not_dimension_checked`).
+/// `trait_body_without_conformer_is_not_dimension_checked` in
+/// `crates/reify-compiler/tests/harness_traits/trait_body_deferred_check_tests.rs`).
 #[test]
 fn member_access_lhs_gt_zero_no_error() {
     let compiled = compile_source_with_stdlib(
@@ -492,7 +485,8 @@ structure S {
 ///
 /// This guard is not ceremonial: the same probe written against a CONFORMER-LESS
 /// `trait` body goes silent — see
-/// `trait_body_without_conformer_is_not_dimension_checked` below.
+/// `trait_body_without_conformer_is_not_dimension_checked` in
+/// `crates/reify-compiler/tests/harness_traits/trait_body_deferred_check_tests.rs`.
 #[test]
 fn member_access_mismatched_non_zero_still_errors() {
     let compiled = compile_source_with_stdlib(
@@ -503,9 +497,8 @@ structure S {
 }
 "#,
     );
-    let errors = collect_errors(&compiled.diagnostics);
-    assert_has_code(
-        &errors,
+    assert_error_code_present(
+        &compiled.diagnostics,
         DiagnosticCode::DimensionMismatch,
         "`material.density > 1m` (Density vs Length) — the member-access \
          dimension guard is not firing, which would make \
@@ -531,9 +524,10 @@ structure S {
 /// there is a CALL-SITE preference, not a compiler limit.
 ///
 /// Written as a `structure`, not a bare `trait`: per
-/// `trait_body_without_conformer_is_not_dimension_checked` a conformer-less
-/// trait body is not dimension-checked at all, so both halves of this pair
-/// would pass vacuously.
+/// `trait_body_without_conformer_is_not_dimension_checked` (in
+/// `crates/reify-compiler/tests/harness_traits/trait_body_deferred_check_tests.rs`)
+/// a conformer-less trait body is not dimension-checked at all, so both halves
+/// of this pair would pass vacuously.
 #[test]
 fn index_access_subscript_gt_zero_no_error() {
     let compiled = compile_source_with_stdlib(
@@ -571,9 +565,8 @@ structure S {
 }
 "#,
     );
-    let errors = collect_errors(&compiled.diagnostics);
-    assert_has_code(
-        &errors,
+    assert_error_code_present(
+        &compiled.diagnostics,
         DiagnosticCode::DimensionMismatch,
         "`eig[0] > 1m` (MomentOfInertia vs Length) — the subscript-IndexAccess \
          dimension guard is not firing, which would make \
@@ -585,35 +578,6 @@ structure S {
 // TRAIT-BODY shapes (task 6038 amendment): the two swept stdlib sites whose
 // constraints live in a trait body rather than a structure body.
 // ────────────────────────────────────────────────────────────────────────────
-
-/// SCOPE OF THE VACUITY CARVE-OUT — a trait body compiled with NO conformer is
-/// not dimension-checked at all.
-///
-/// Measured, not assumed: `constraint material.density > 1m` in a conformer-less
-/// trait produces ZERO diagnostics, even though the same body in a structure
-/// (`member_access_mismatched_non_zero_still_errors` above) errors with
-/// `DimensionMismatch`. This is why every trait-body pin below declares a
-/// conformer — and it bounds the carve-out to exactly that case, rather than to
-/// "trait bodies" generally.
-#[test]
-fn trait_body_without_conformer_is_not_dimension_checked() {
-    let compiled = compile_source_with_stdlib(
-        r#"
-trait HasBody {
-    param material : Material
-    constraint material.density > 1m
-}
-"#,
-    );
-    let errors = collect_errors(&compiled.diagnostics);
-    assert!(
-        errors.is_empty(),
-        "a conformer-less trait body is expected to go unchecked (that is the \
-         documented vacuity condition). If this now errors, the carve-out in \
-         this file's module doc and in docs/notes/dimensioned-zero-coercion.md \
-         is stale and should be deleted. Diagnostics: {errors:#?}"
-    );
-}
 
 /// TRAIT BODY + MEMBER ACCESS, WITH CONFORMER — the `structural_physical.ri`
 /// `trait Physical` / `constraint material.density > 0kg/m^3` shape, compiled
@@ -660,9 +624,8 @@ structure Widget : HasBody {
 }
 "#,
     );
-    let errors = collect_errors(&compiled.diagnostics);
-    assert_has_code(
-        &errors,
+    assert_error_code_present(
+        &compiled.diagnostics,
         DiagnosticCode::DimensionMismatch,
         "conformed trait-body `material.density > 1m` (Density vs Length) — \
          without this, trait_body_with_conformer_member_access_gt_zero_no_error \
@@ -720,9 +683,8 @@ structure Insulator : NonDegenerate {
 }
 "#,
     );
-    let errors = collect_errors(&compiled.diagnostics);
-    assert_has_code(
-        &errors,
+    assert_error_code_present(
+        &compiled.diagnostics,
         DiagnosticCode::DimensionMismatch,
         "conformed refining-trait `dielectric_strength > 1.0` \
          (DielectricStrength vs dimensionless Real)",
@@ -732,15 +694,13 @@ structure Insulator : NonDegenerate {
 /// CONTRAST CASE — a param DEFAULT is not rewritten the way a binop operand is.
 ///
 /// `coerce_zero_operand`'s sole call site is inside `compile_binop`, so the
-/// polymorphic-zero rewrite never reaches a param default. The param-default
-/// literal guard in `check_param_default_type` merely early-`return`s to
-/// SUPPRESS `ParamDefaultTypeMismatch`; it performs no rewrite. Consequence,
-/// measured here: `param x : Angle = 0` stores a DIMENSIONLESS default while
-/// `= 0deg` stores `Scalar[rad]`.
+/// polymorphic-zero rewrite never reaches a param default. The declaration-site
+/// check rejects `param x : Angle = 0` (`ParamDefaultTypeMismatch`) but performs
+/// no rewrite. Consequence, measured here: `= 0` stores a DIMENSIONLESS default
+/// while `= 0deg` stores `Scalar[rad]`.
 ///
-/// This is what the `HarmonicForce.phase : Angle = 0deg` note in
-/// modal_analysis.ri records — `0deg` is preferred because it dimensions the
-/// stored default, not merely because it reads better.
+/// This is why the `HarmonicForce.phase : Angle = 0deg` note in
+/// modal_analysis.ri requires `0deg`: only it dimensions the stored default.
 #[test]
 fn param_default_bare_zero_stays_dimensionless() {
     let compiled = compile_source_with_stdlib(
@@ -751,12 +711,12 @@ structure S {
 }
 "#,
     );
-    // δ (#5306) flipped CTOR_FIELD_CONFORMANCE_SEVERITY to Error, and a bare `0` at a
-    // dimensioned param default is PRD §7 row 10 (D8) — so this fixture now
-    // legitimately produces exactly one Error, for `phase_bare`. That is orthogonal
-    // to what this test pins, which is what the compiler STORES for the bare
-    // default; the diagnostic does not rewrite the value. Asserted rather than
-    // filtered away, so a SECOND Error here would still fail the test.
+    // The declaration-site check rejects the bare `0` at a dimensioned param
+    // default, so this fixture legitimately produces exactly one Error, for
+    // `phase_bare`. That is orthogonal to what this test pins, which is what the
+    // compiler STORES for the bare default; the diagnostic does not rewrite the
+    // value. Asserted rather than filtered away, so a SECOND Error here would
+    // still fail the test.
     let errors: Vec<_> = compiled
         .diagnostics
         .iter()
@@ -765,8 +725,14 @@ structure S {
     assert_eq!(
         errors.len(),
         1,
-        "expected exactly one Error — the D8 param-default conformance rejection of \
+        "expected exactly one Error — the declaration-site rejection of \
          `phase_bare : Angle = 0` — got: {errors:#?}"
+    );
+    assert_eq!(
+        errors[0].code,
+        Some(DiagnosticCode::ParamDefaultTypeMismatch),
+        "the one Error must be the declaration-site rejection, got: {:?}",
+        errors[0]
     );
     assert!(
         errors[0].message.contains("phase_bare"),
@@ -806,4 +772,154 @@ structure S {
          Got {bare:?}; if this now fails, the `phase : Angle = 0deg` note in \
          modal_analysis.ri needs revisiting."
     );
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// TypeParam siblings (task 10398): a generic purpose subject's member has a
+// dimension known only at run time, so the zero must take it at run time.
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Compile `source`, take constraint `index` of purpose `purpose`, and evaluate
+/// it with every value cell it reads bound to `member_value`.
+fn eval_purpose_constraint(
+    source: &str,
+    purpose: &str,
+    index: usize,
+    member_value: reify_ir::Value,
+) -> reify_ir::Value {
+    let compiled = compile_source_with_stdlib(source);
+    assert_no_error_diagnostics(&compiled.diagnostics, purpose);
+    let compiled_purpose = compiled
+        .compiled_purposes
+        .iter()
+        .find(|p| p.name == purpose)
+        .unwrap_or_else(|| panic!("purpose {purpose} must compile"));
+    let expr = &compiled_purpose.constraints[index].expr;
+    let mut values = reify_ir::ValueMap::new();
+    for id in expr.collect_value_refs() {
+        values.insert(id, member_value.clone());
+    }
+    reify_expr::eval_expr(expr, &reify_expr::EvalContext::simple(&values))
+}
+
+fn length(si_value: f64) -> reify_ir::Value {
+    reify_ir::Value::Scalar {
+        si_value,
+        dimension: reify_core::DimensionVector::LENGTH,
+    }
+}
+
+#[test]
+fn type_param_member_compared_with_bare_zero_takes_the_members_dimension() {
+    let source = r#"
+purpose positive_width(subject : Structure) {
+    constraint subject.width > 0
+    constraint 0 < subject.width
+    constraint subject.width == 0
+}
+"#;
+    let cases = [
+        (0, length(0.005), true),
+        (1, length(0.005), true),
+        (0, length(-0.005), false),
+        (1, length(-0.005), false),
+        (2, length(0.0), true),
+        (2, length(0.005), false),
+    ];
+    for (index, member_value, expected) in cases {
+        let verdict =
+            eval_purpose_constraint(source, "positive_width", index, member_value.clone());
+        assert_eq!(
+            verdict,
+            reify_ir::Value::Bool(expected),
+            "constraint[{index}] with subject.width = {member_value:?}"
+        );
+    }
+}
+
+#[test]
+fn type_param_member_plus_bare_zero_keeps_the_members_dimension() {
+    let source = r#"
+purpose wide(subject : Structure) {
+    constraint subject.width + 0 > 1mm
+}
+"#;
+    assert_eq!(
+        eval_purpose_constraint(source, "wide", 0, length(0.005)),
+        reify_ir::Value::Bool(true),
+    );
+}
+
+/// GUARD: a sibling with no numeric zero gets no manufactured verdict.
+#[test]
+fn type_param_member_with_no_numeric_zero_still_has_no_verdict() {
+    let source = r#"
+purpose labelled(subject : Structure) {
+    constraint subject.label > 0
+}
+"#;
+    assert_eq!(
+        eval_purpose_constraint(source, "labelled", 0, reify_ir::Value::String("a".into())),
+        reify_ir::Value::Undef,
+    );
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Chained comparisons: `a < b < c` desugars to `a < b && b < c`, and each pair
+// takes the zero coercion exactly as a single comparison does.
+// ────────────────────────────────────────────────────────────────────────────
+
+/// `0 < member < 10mm` — the range idiom with a concrete Length sibling.
+#[test]
+fn chained_zero_lt_length_lt_bound_no_error() {
+    let compiled = compile_source_with_stdlib(
+        r#"
+structure S {
+    param len : Length = 5mm
+    constraint 0 < len < 10mm
+}
+"#,
+    );
+    assert_no_error_diagnostics(&compiled.diagnostics, "chained `0 < len < 10mm`");
+}
+
+/// NON-VACUITY GUARD for `chained_zero_lt_length_lt_bound_no_error`: the
+/// chained pair is operand-checked, so a NON-ZERO Int in the same position
+/// errors and the clean compile above is the coercion.
+#[test]
+fn chained_nonzero_int_lt_length_still_errors() {
+    let compiled = compile_source_with_stdlib(
+        r#"
+structure S {
+    param len : Length = 5mm
+    constraint 1 < len < 10mm
+}
+"#,
+    );
+    reify_test_support::assert_has_diagnostic(
+        &compiled.diagnostics,
+        reify_core::Severity::Error,
+        "incompatible types in comparison",
+    );
+}
+
+/// `0 < subject.width < 10mm` — the range idiom with a TypeParam sibling.
+#[test]
+fn chained_type_param_member_with_bare_zero_takes_the_members_dimension() {
+    let source = r#"
+purpose in_range(subject : Structure) {
+    constraint 0 < subject.width < 10mm
+}
+"#;
+    for (member_value, expected) in [
+        (length(0.005), true),
+        (length(-0.005), false),
+        (length(0.02), false),
+    ] {
+        assert_eq!(
+            eval_purpose_constraint(source, "in_range", 0, member_value.clone()),
+            reify_ir::Value::Bool(expected),
+            "`0 < subject.width < 10mm` with subject.width = {member_value:?}"
+        );
+    }
 }

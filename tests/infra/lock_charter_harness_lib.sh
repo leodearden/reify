@@ -99,6 +99,7 @@ rs
 scss
 service
 sh
+stderr
 step
 stl
 svg
@@ -107,6 +108,7 @@ timer
 tombstones
 toml
 ts
+tsv
 tsx
 txt
 typed
@@ -134,6 +136,7 @@ pre-commit
 pre-merge-commit
 project-checks
 reference-transaction
+sccache
 EXTLESS_EOF
 }
 

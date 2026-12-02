@@ -83,6 +83,7 @@
 //! | `multi_case_non_prismatic_body_caches_one_realization_for_both_cases` | 1 |
 //! | `scalar_dims_solve_still_yields_synthetic_854_grid` | 0 — kernel-less `eval` |
 //! | `body_adaptive_solve_runs_the_gmsh_realized_localized_lane` | 1 |
+//! | `body_adaptive_solve_reports_the_refined_mesh_not_the_seed` | 1 |
 //! | `realized_cylinder_mesh_covers_its_own_aabb` | 1, but `#[ignore]` — costs the gate nothing |
 //!
 //! EXACTLY ONE test does two full builds, not the three the profiling task was
@@ -166,7 +167,7 @@ const REALIZED_CYLINDER_GRID_NODES: usize = REALIZED_CYLINDER_GRID_AXES[0]
 fn make_occt_engine() -> reify_eval::Engine {
     let checker = reify_constraints::SimpleConstraintChecker;
     let kernel = reify_kernel_occt::OcctKernelHandle::spawn();
-    reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)))
+    reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)))
 }
 
 /// Extract a named field from an ElasticResult `Value` (StructureInstance or the
@@ -180,11 +181,16 @@ fn extract_field(result: &reify_ir::Value, field: &str) -> Option<reify_ir::Valu
 }
 
 /// Extract the `SampledField` behind a named `Value::Field { Sampled }` in a
-/// result. Panics with a descriptive message if the field is absent or not a
-/// Sampled field (the body/scalar solve always emits Sampled displacement).
+/// result, unwrapping the `Option` that carries `error_indicator`. Panics with
+/// a descriptive message if the field is absent or not a Sampled field (the
+/// body/scalar solve always emits Sampled displacement).
 fn sampled_field(result: &reify_ir::Value, field: &str) -> reify_ir::SampledField {
     let field_val =
         extract_field(result, field).unwrap_or_else(|| panic!("field '{field}' not found in result"));
+    let field_val = match field_val {
+        reify_ir::Value::Option(Some(inner)) => *inner,
+        other => other,
+    };
     match &field_val {
         reify_ir::Value::Field { source, lambda, .. } => {
             assert!(
@@ -323,6 +329,13 @@ fn build_realized(
         errors.is_empty(),
         "expected no Error diagnostics from the {label} build — a tessellation or \
          mesher failure on this fixture's geometry would surface here. got: {errors:?}"
+    );
+    assert!(
+        build_result
+            .geometry_output
+            .as_ref()
+            .is_some_and(|bytes| !bytes.is_empty()),
+        "the {label} build must export the body's STEP geometry"
     );
 
     (engine, build_result)
@@ -484,13 +497,13 @@ structure FeaBodyMultiCase {
     let body     = box(1000mm, 100mm, 100mm)
     let lc1 = LoadCase(
         name:     "operating",
-        loads:    [PointLoad(point: "tip", force: 1000.0)],
-        supports: [FixedSupport(target: "root")],
+        loads:    [PointLoad(point: vertex(body, "tip"), force: 1000.0N)],
+        supports: [FixedSupport(target: face(body, "root"))],
     )
     let lc2 = LoadCase(
         name:     "overload",
-        loads:    [PointLoad(point: "tip", force: 2000.0)],
-        supports: [FixedSupport(target: "root")],
+        loads:    [PointLoad(point: vertex(body, "tip"), force: 2000.0N)],
+        supports: [FixedSupport(target: face(body, "root"))],
     )
     let result = solve_load_cases(material, body, [lc1, lc2], ElasticOptions())
 }
@@ -652,13 +665,13 @@ structure FeaBodyMultiCase {
     let body     = box(1000mm, 100mm, 100mm)
     let lc1 = LoadCase(
         name:     "operating",
-        loads:    [PointLoad(point: "tip", force: 1000.0)],
-        supports: [FixedSupport(target: "root")],
+        loads:    [PointLoad(point: vertex(body, "tip"), force: 1000.0N)],
+        supports: [FixedSupport(target: face(body, "root"))],
     )
     let lc2 = LoadCase(
         name:     "overload",
-        loads:    [PointLoad(point: "tip", force: 2000.0)],
-        supports: [FixedSupport(target: "root")],
+        loads:    [PointLoad(point: vertex(body, "tip"), force: 2000.0N)],
+        supports: [FixedSupport(target: face(body, "root"))],
     )
     let result = solve_load_cases(material, body, [lc1, lc2], ElasticOptions())
 }
@@ -706,10 +719,12 @@ structure FeaBodyMultiCase {
 /// i.e. the 3165 sentinel components are gone — that was the coverage defect
 /// #6200 fixed, not anything this test owns. The reproducible claim is the
 /// helper's `missed_interior == 0`, which is keyed on COVERAGE rather than on a
-/// count and so survives the drift the total is subject to; the exact-count form
-/// stays where #6154 put it. Both this test and the green no-leading-template
-/// sibling [`multi_case_body_solve_shares_one_realization_across_cases`] now
-/// state that same contract through the same helper, on the byte-identical body.
+/// count and so holds across gmsh builds, where the total (run-to-run
+/// reproducible since task 9858's single-thread gmsh pin) is no contract; the
+/// exact-count form stays where #6154 put it. Both this test and the green
+/// no-leading-template sibling
+/// [`multi_case_body_solve_shares_one_realization_across_cases`] now state that
+/// same contract through the same helper, on the byte-identical body.
 #[cfg(has_gmsh)]
 #[test]
 fn multi_case_body_solve_survives_a_preceding_template() {
@@ -878,14 +893,27 @@ fn multi_case_body_solve_survives_a_preceding_template() {
 /// `GmshKernel::mesh_surface_to_volume` → `assert_valid_volume_mesh` and PASSES
 /// (not `#[ignore]`d) — so a real OCCT cylinder is already proven to mesh
 /// through the exact PLAIN producer this test uses.
+///
+/// ## Why `ElasticOptions(deterministic: true)` — shared by all three cylinder fixtures
+///
+/// The fixtures pin the `Deterministic` execution mode: a single-threaded CG
+/// and assembly, and a cold start. They do so because at the realized
+/// cylinder's DOF count the default `Parallel` mode is amplified by host load
+/// and was half the root cause of this file's 1800s B9 timeouts.
+/// `docs/prds/v0_6/elastic-static-solver-performance.md` makes every linear
+/// solve single-threaded (`threads` still sets assembly parallelism) and
+/// deletes the `Parallel` mode, but keeps warm start under the default
+/// `deterministic: false`. The cold start is incidental: no test here
+/// exercises warm start.
+/// Measurements: `docs/notes/elastic-body-e2e-solver-threading-measurement.md`.
 #[cfg(has_gmsh)]
 const NON_PRISMATIC_BODY_SOURCE: &str = r#"
 structure FeaBodyNonPrismatic {
     let material = Steel_AISI_1045()
     let body     = cylinder(50mm, 200mm)
-    let tip_load = PointLoad(point: "tip", force: 1000.0)
-    let mount    = FixedSupport(target: "root")
-    let result = solve_elastic_static(material, body, [tip_load], [mount], ElasticOptions())
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+    let mount    = FixedSupport(target: face(body, "root"))
+    let result = solve_elastic_static(material, body, [tip_load], [mount], ElasticOptions(deterministic: true))
 }
 "#;
 
@@ -896,11 +924,12 @@ structure FeaBodyNonPrismatic {
 /// `(body, material, element_order, mesh_size)` is shared by construction and the
 /// single realized tet VolumeMesh must serve BOTH cases.
 ///
-/// Mirrors `MULTI_CASE_BODY_SOURCE`'s verified syntax exactly, including the
-/// INLINE `ElasticOptions()` argument (not a shared `let opts` binding): sharing
-/// is already guaranteed by the single `body`/`material` args, and the inline
-/// form is the shape proven to compile here. See `NON_PRISMATIC_BODY_SOURCE`
-/// above for the cylinder-vs-CSG rationale.
+/// Mirrors `MULTI_CASE_BODY_SOURCE`'s verified syntax, including its INLINE
+/// options argument (not a shared `let opts` binding), here
+/// `ElasticOptions(deterministic: true)`: sharing is already guaranteed by the
+/// single `body`/`material` args, and the inline form is the shape proven to
+/// compile here. See `NON_PRISMATIC_BODY_SOURCE` above for the cylinder-vs-CSG
+/// rationale and for why the solve is pinned deterministic.
 ///
 /// ## Why this fixture declares a `RepresentationWithin` bound — PRECONDITION
 ///
@@ -970,15 +999,15 @@ structure FeaBodyNonPrismaticMultiCase {
     let body     = cylinder(50mm, 200mm)
     let lc1 = LoadCase(
         name:     "operating",
-        loads:    [PointLoad(point: "tip", force: 1000.0)],
-        supports: [FixedSupport(target: "root")],
+        loads:    [PointLoad(point: vertex(body, "tip"), force: 1000.0N)],
+        supports: [FixedSupport(target: face(body, "root"))],
     )
     let lc2 = LoadCase(
         name:     "overload",
-        loads:    [PointLoad(point: "tip", force: 2000.0)],
-        supports: [FixedSupport(target: "root")],
+        loads:    [PointLoad(point: vertex(body, "tip"), force: 2000.0N)],
+        supports: [FixedSupport(target: face(body, "root"))],
     )
-    let result = solve_load_cases(material, body, [lc1, lc2], ElasticOptions())
+    let result = solve_load_cases(material, body, [lc1, lc2], ElasticOptions(deterministic: true))
 }
 "#;
 
@@ -1005,10 +1034,10 @@ structure FeaBodyNonPrismaticMultiCase {
     let body     = cylinder(50mm, 200mm)
     let lc1 = LoadCase(
         name:     "operating",
-        loads:    [PointLoad(point: "tip", force: 1000.0)],
-        supports: [FixedSupport(target: "root")],
+        loads:    [PointLoad(point: vertex(body, "tip"), force: 1000.0N)],
+        supports: [FixedSupport(target: face(body, "root"))],
     )
-    let result = solve_load_cases(material, body, [lc1], ElasticOptions())
+    let result = solve_load_cases(material, body, [lc1], ElasticOptions(deterministic: true))
 }
 "#;
 
@@ -1278,8 +1307,9 @@ fn non_prismatic_two_case_build_realizes_body_exactly_once() {
 ///
 /// Two load cases sharing `(body, material, element_order, mesh_size)` — they
 /// share the single `body`/`material` args and the one inline
-/// `ElasticOptions()`, and differ ONLY in tip force (1000 N vs 2000 N) — must
-/// each come back with their own populated result off the ONE shared mesh.
+/// `ElasticOptions(deterministic: true)`, and differ ONLY in tip force (1000 N
+/// vs 2000 N) — must each come back with their own populated result off the
+/// ONE shared mesh.
 ///
 /// **The re-mesh-avoidance assertions of B9 are NOT here.** They live in the
 /// sibling [`non_prismatic_two_case_build_realizes_body_exactly_once`] above:
@@ -1353,9 +1383,10 @@ fn non_prismatic_two_case_build_realizes_body_exactly_once() {
 /// `data.iter().any(is_finite)`. It is not redundant. The helper asserts only
 /// that predicted-outside nodes DO miss; the opposite direction is logged, not
 /// asserted, because an EXCESS miss is #6200's mesh-coverage territory and the
-/// gmsh/HXT tetrahedralization is not bit-reproducible. An ALL-sentinel field
-/// therefore passes the helper — and an all-sentinel field is precisely #5951's
-/// silent failure mode. `any(is_finite)` is the weakest live statement of "the
+/// gmsh/HXT tetrahedralization, though run-to-run reproducible since the plain
+/// producer was pinned to one thread (task 9858), is no contract across gmsh
+/// builds. An ALL-sentinel field therefore passes the helper — and an
+/// all-sentinel field is precisely #5951's silent failure mode. `any(is_finite)` is the weakest live statement of "the
 /// solve actually ran" that no mesh drift can redden.
 ///
 /// # History — this was `#[ignore]`d on a false attribution
@@ -1480,12 +1511,12 @@ fn multi_case_non_prismatic_body_caches_one_realization_for_both_cases() {
         // of anything. The helper asserts only that predicted-outside nodes DO
         // carry the sentinel; the opposite direction (a node the geometry puts
         // INSIDE coming back NaN) it deliberately logs rather than asserts,
-        // that being #6200's non-bit-reproducible mesh-coverage territory. An
-        // ALL-sentinel field therefore walks straight through it — and an
-        // all-sentinel field is exactly #5951's silent failure mode. This is
-        // the weakest live statement of "the solve actually ran" that no mesh
-        // drift can redden: not that any particular node is finite, only that
-        // not every one of them missed.
+        // that being #6200's mesh-coverage territory. An ALL-sentinel field
+        // therefore walks straight through it — and an all-sentinel field is
+        // exactly #5951's silent failure mode. This is the weakest live
+        // statement of "the solve actually ran" that no mesh drift can redden:
+        // not that any particular node is finite, only that not every one of
+        // them missed.
         assert!(
             disp.data.iter().any(|v| v.is_finite()),
             "case \"{case_name}\": displacement must carry at least one finite \
@@ -1872,7 +1903,9 @@ fn assert_stress_miss_set_matches_displacement(
 ///     `--test-threads=1` and at the default). *Hypothesis:* gmsh/HXT's parallel
 ///     tetrahedralization is not bit-reproducible under varying host load —
 ///     project memory carries an independent measurement of the same effect at
-///     ~1–6% tet-count drift;
+///     ~1–6% tet-count drift (task 9858 since measured that drift on this
+///     file's plain producer and pinned it to one thread; the first ground
+///     above stands regardless);
 ///   - the bucket-sum identity — `classify_grid_misses` satisfies it by
 ///     construction, so it says nothing about this field (it is pinned in that
 ///     function's own crate-local fixtures instead).
@@ -1896,8 +1929,9 @@ fn assert_stress_miss_set_matches_displacement(
 /// It stays `== 0` on `missed_interior` rather than tightening to `n_missed ==
 /// 0`, even though the box currently measures zero misses in total. The
 /// AABB-shell buckets (face/edge/corner) remain legitimately exposed to boundary
-/// round-off, and the total drifts run to run. Tightening would trade a stable
-/// invariant for a flake.
+/// round-off, and the total, though run-to-run reproducible since task 9858's
+/// single-thread gmsh pin, is no contract across gmsh builds. Tightening would
+/// trade a stable invariant for a flake.
 ///
 /// ### `missed_interior` counts GRID points, NOT mesh nodes
 ///
@@ -2039,7 +2073,8 @@ const CYLINDER_PREDICTED_MISSES: usize = 84;
 /// an EXCESS miss, i.e. a node the geometry puts inside that the realized mesh
 /// failed to cover — would be a regression of the upstream mesh-coverage defect
 /// that #6200 fixed, which this test explicitly disclaims ownership of; and the
-/// realized mesh is not bit-reproducible across runs, so pinning it live would
+/// realized mesh is run-to-run reproducible only since task 9858's single-thread
+/// gmsh pin, and no contract across gmsh builds, so pinning it live would
 /// let upstream drift red the merge gate for something that "must not be fixed
 /// here". The excess is logged loudly instead, and the exact-count/bucket form
 /// of the claim is kept in [`realized_cylinder_mesh_covers_its_own_aabb`].
@@ -2129,8 +2164,9 @@ fn assert_cylinder_grid_miss_measurement(
 ///
 /// Measured green on this base, and `#[ignore]`d anyway — the gate is about
 /// DRIFT and EXPENSE, not about waiting on anyone. What it pins is an EXACT node
-/// count over a gmsh/HXT tetrahedralization that is not bit-reproducible run to
-/// run (the box's pre-fix split drifted on this very host, 1055 vs 1060 across
+/// count over a gmsh/HXT tetrahedralization that is run-to-run reproducible only
+/// since task 9858's single-thread gmsh pin, and no contract across gmsh builds
+/// (the box's pre-fix split drifted on this very host, 1055 vs 1060 across
 /// five runs; this fixture has only ever been observed on one host and one gmsh
 /// build). Live, one drifted node would red the merge queue for a mesh property
 /// this crate does not own and this file explicitly says "must not be fixed
@@ -2147,7 +2183,7 @@ fn assert_cylinder_grid_miss_measurement(
 /// coverage defect fixed under #6200, not an instance of it.
 #[cfg(has_gmsh)]
 #[test]
-#[ignore = "expensive: re-measures the realized cylinder's exact coverage; gmsh/HXT tetrahedralization is not bit-reproducible, so the exact count is run-explicit only"]
+#[ignore = "expensive: re-measures the realized cylinder's exact coverage; the exact count is no contract across gmsh builds, so it is run-explicit only"]
 fn realized_cylinder_mesh_covers_its_own_aabb() {
     let Some((disp, stress)) =
         realized_cylinder_fields("realized_cylinder_mesh_covers_its_own_aabb")
@@ -2211,15 +2247,11 @@ fn realized_cylinder_mesh_covers_its_own_aabb() {
 ///   (1) no `Severity::Error` diagnostics — a clean realize + adaptive solve;
 ///   (2) the LOCALIZED-lane Info diagnostic is present and the 4902 uniform-grid
 ///       one is NOT — i.e. the lane selector chose the realized lane;
-///   (3) `convergence_status` is `NotConverged`, the dof ceiling provably did
-///       not bind (the reason is `MaxIterations` or `Stalled`, never `MaxDofs`),
-///       and the full refinement budget was consumed — exactly one mark-driven
-///       refine. WHICH of those two reasons reports the stop is deliberately NOT
-///       claimed here: the loop's termination precedence puts the stall gate
-///       above the iteration cap, so that discrimination is a ~1% numeric band
-///       over two real gmsh remeshes rather than a categorical fact. It is
-///       pinned deterministically instead by `stall_pre_empts_the_iteration_cap`
-///       in `reify-solver-elastic`'s `adaptive_refinement_tests.rs` (task 7414);
+///   (3) `convergence_status` is `NotConverged { reason: MaxIterations }` and
+///       the full refinement budget was consumed — exactly one mark-driven
+///       refine. `max_refinement_iterations: 1` makes the iteration cap bind at
+///       the second solve; why that fixes the reason: the "Termination
+///       precedence" section of `reify_solver_elastic::adaptive::run_adaptive_refinement`;
 ///   (4) `global_relative_energy_error` is finite, > 0 and <= 1.0;
 ///   (5) the localized diagnostic's reported POST-refine element count is
 ///       strictly greater than its PRE-refine count.
@@ -2240,15 +2272,6 @@ fn realized_cylinder_mesh_covers_its_own_aabb() {
 /// target and the non-binding dof ceiling carry measured margins of three orders
 /// of magnitude or more; and (4) is a finiteness-and-range sanity check rather
 /// than a tolerance.
-///
-/// Why the discrimination moved rather than being retuned: pre-fix this test
-/// reddened 4 of 20 consecutive idle runs, always with `Stalled`, because the
-/// gate turns on a `g1/g0` ratio measured at 0.8147-0.9013 against a 0.90
-/// threshold — a ~1% band. The run log, its provenance, and the (untested)
-/// hypothesis that the unpinned SEED mesh is the source live in
-/// `docs/notes/adaptive-e2e-seed-mesh-drift-measurement.md`; the seed-pinning
-/// work itself is ticket `tkt_0RTGVY62JW40ZMJDEQWEJRYCSE` and is deliberately
-/// not done here.
 #[cfg(has_gmsh)]
 #[test]
 fn body_adaptive_solve_runs_the_gmsh_realized_localized_lane() {
@@ -2353,18 +2376,14 @@ fn body_adaptive_solve_runs_the_gmsh_realized_localized_lane() {
                 .find(|(k, _)| k == "reason")
                 .map(|(_, v)| v.clone())
                 .expect("NotConverged must carry a `reason` payload field");
-            assert!(
-                matches!(&reason, Value::Enum { variant, .. }
-                    if variant == "MaxIterations" || variant == "Stalled"),
-                "the refinement budget — and not the accuracy target — must be what \
-                 terminated the loop. `MaxDofs` is deliberately EXCLUDED: this fixture \
-                 peaks at 1002 dofs against a 2_000_000 cap (~2000x), so the dof \
-                 ceiling provably did not bind, and `TargetMissed` is never emitted by \
-                 `run_adaptive_refinement` (see its `BudgetReason` docs). So \
-                 {{MaxIterations, Stalled}} is exactly 'budget exhausted, dof ceiling \
-                 did not bind'. WHICH of those two reports the stop is NOT claimed \
-                 here — see this test's doc comment. got reason: {reason:?}"
-            );
+            match &reason {
+                Value::Enum { variant, .. } => assert_eq!(
+                    variant, "MaxIterations",
+                    "the binding iteration cap must report the stop (see \
+                     `run_adaptive_refinement`'s \"Termination precedence\"), got {reason:?}"
+                ),
+                other => panic!("the NotConverged reason must be a Value::Enum, got {other:?}"),
+            }
         }
         other => panic!("convergence_status must be a Value::Enum, got {other:?}"),
     }
@@ -2416,6 +2435,114 @@ fn body_adaptive_solve_runs_the_gmsh_realized_localized_lane() {
         report.elements_after,
         localized.message
     );
+}
+
+/// `cfg(has_gmsh)`: once the gmsh-realized lane has remeshed, the result
+/// reports the REFINED mesh's answer on the SEED grid (task 8246).
+///
+/// One body, two solves: `refined` (up to two remeshes) and `seed` (none).
+/// Both consume one realization, so they share the seed mesh and therefore the
+/// result grid. That is why this is one two-cell fixture and not two builds:
+/// the plain gmsh seed producer is not bit-stable across separate
+/// realizations (task 7414).
+#[cfg(has_gmsh)]
+#[test]
+fn body_adaptive_solve_reports_the_refined_mesh_not_the_seed() {
+    use reify_core::ValueCellId;
+    use reify_ir::Value;
+
+    if !reify_kernel_occt::OCCT_AVAILABLE {
+        eprintln!(
+            "skipping body_adaptive_solve_reports_the_refined_mesh_not_the_seed: \
+             OCCT not available (no BRep kernel to build the box body)"
+        );
+        return;
+    }
+
+    const STRUCTURE: &str = "FeaBodyCantileverAdaptiveRefinedVsSeed";
+    let (_engine, build_result) = build_realized(
+        include_str!("fixtures/fea_body_cantilever_adaptive_refined_vs_seed.ri"),
+        "adaptive refined-vs-seed body",
+        register_elastic_static_body_trampoline,
+    );
+    let cell = |name: &str| {
+        let value: &Value = build_result
+            .values
+            .get(&ValueCellId::new(STRUCTURE, name))
+            .unwrap_or_else(|| panic!("cell {STRUCTURE}.{name} not found in build values"));
+        assert!(
+            matches!(value, Value::StructureInstance(_) | Value::Map(_)),
+            "{name} must be a populated ElasticResult, got: {value:?} — a pre-hydration \
+             Failed/Undef here means the redispatch did not deliver the realized mesh"
+        );
+        value
+    };
+    let (refined, seed) = (cell("refined"), cell("seed"));
+
+    // Each cell emits a localized Info; only a run that remeshed carries the
+    // refinement-count marker.
+    let localized = build_result
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains(LocalizedReport::REFINES_MARKER))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected the `refined` cell's localized Info reporting its remeshes. \
+                 diagnostics: {:?}",
+                build_result.diagnostics
+            )
+        });
+    assert!(
+        LocalizedReport::parse(&localized.message).refines >= 1,
+        "an unreachable target must buy at least one remesh (diagnostic: {})",
+        localized.message
+    );
+
+    assert_ne!(
+        extract_field(refined, "max_von_mises"),
+        extract_field(seed, "max_von_mises"),
+        "a remeshed adaptive solve must report the refined mesh's max_von_mises, not the seed's"
+    );
+    for name in ["displacement", "stress", "error_indicator"] {
+        assert!(
+            sampled_field(refined, name).grid_metadata_eq(&sampled_field(seed, name)),
+            "{name}: both cells must sample the one seed grid. If not, check first that \
+             both consumed ONE realization (task 7414)"
+        );
+    }
+    let data_bits =
+        |sf: &reify_ir::SampledField| -> Vec<u64> { sf.data.iter().map(|v| v.to_bits()).collect() };
+    assert_ne!(
+        data_bits(&sampled_field(refined, "displacement")),
+        data_bits(&sampled_field(seed, "displacement")),
+        "a remeshed adaptive solve must report the refined mesh's displacement, not the seed's"
+    );
+
+    let (error_indicator, stress) = (
+        sampled_field(refined, "error_indicator"),
+        sampled_field(refined, "stress"),
+    );
+    assert_eq!(
+        error_indicator.data.len() * 9,
+        stress.data.len(),
+        "error_indicator (stride 1) must sample stress's (stride 9) grid"
+    );
+    for (i, (stress_at, &indicator)) in stress
+        .data
+        .chunks_exact(9)
+        .zip(&error_indicator.data)
+        .enumerate()
+    {
+        assert_eq!(
+            indicator.is_nan(),
+            stress_at.iter().any(|v| !v.is_finite()),
+            "error_indicator[{i}] must be NaN exactly where stress is (out of solid)"
+        );
+        assert!(
+            indicator.is_nan() || indicator >= 0.0,
+            "error_indicator[{i}] = {indicator} must be a non-negative norm"
+        );
+    }
 }
 
 /// The three counts the localized lane's Info diagnostic reports about the

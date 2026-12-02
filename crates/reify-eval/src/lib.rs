@@ -7,8 +7,8 @@
 pub mod cache;
 pub mod cache_divergence;
 pub use cache_divergence::{SnapshotCacheDivergence, check_snapshot_cache_divergence};
-// Task α (#5038): commit_cell_result primitive + DeterminacyRule/TraceSource/
-// CacheLeg (PRD eval-cell-commit-substrate.md §2.1–2.4). pub(crate) — no
+// Task α (#5038): commit_cell_result primitive + DeterminacyRule/CacheLeg
+// (PRD eval-cell-commit-substrate.md §2.1–2.4). pub(crate) — no
 // external callers yet; migration leaves γ/δ/ε/ι wire it in from within the crate.
 pub(crate) mod cell_commit;
 // Task λ (#5043): shared post-pass detector registry (PRD
@@ -25,6 +25,8 @@ pub mod compute_targets;
 /// (mirrors the `shell_extract_compute` re-export below).
 pub use compute_targets::MorphRegistration;
 pub use compute_cache_key::compute_cache_key;
+pub mod def_env;
+pub use def_env::{DefEnv, EnvScope, LoadedProgram, evaluation_module};
 pub mod demand;
 pub mod observed_demand;
 pub use observed_demand::{DemandPruneMeasurement, WouldPruneByKind};
@@ -40,8 +42,6 @@ mod engine_admin;
 pub use engine_admin::{ShellGuiMeshData, sweep_persistent_cache_at_startup};
 mod engine_build;
 mod engine_compute;
-pub(crate) mod measure_min_feature;
-pub(crate) mod measure_min_wall;
 // task #3428 step-5/6: persistent-cache write/lookup hooks at dispatch boundary.
 mod compute_persist;
 pub(crate) mod realization_content;
@@ -70,6 +70,8 @@ pub use graph::CancellationHandle;
 pub use graph::RealizationKernelProvenance;
 pub mod solver_progress;
 pub use solver_progress::{SolverProgressSink, SolverProgressUpdate};
+mod solver_posture;
+pub use solver_posture::SolverPosture;
 pub mod appearance;
 pub mod dynamics_ops;
 mod dynamics_psd;
@@ -82,6 +84,7 @@ pub use engine_constraints::{
 mod cell_eval_ctx;
 mod engine_demand;
 mod engine_edit;
+mod realization_staleness;
 mod engine_eval;
 mod engine_helpers;
 mod resolve_order;
@@ -109,7 +112,14 @@ pub(crate) use reify_ir::arg_acceptance;
 mod engine_purposes;
 pub(crate) mod structural_query;
 mod engine_tolerance;
+mod engine_viewport_attribution;
+mod unmeasured_attribution;
 mod geometry_ops;
+mod op_env;
+mod realized_world;
+mod sub_instance_scope;
+pub(crate) mod kernel_owner;
+pub(crate) mod volume_mesh_sources;
 #[cfg(test)]
 mod registry_drift_tests;
 // Task 6013 (registry ψ): the executed static-vs-runtime parity harness for the
@@ -137,6 +147,8 @@ pub mod trajectory_ops;
 pub use source_location::resolve_entity_at_source_position;
 pub use source_location::resolve_entity_source_location;
 pub(crate) mod engine_hash_algo;
+#[cfg(test)]
+mod engine_hash_tests;
 pub mod field_import_provenance;
 pub mod modal_ops;
 pub mod morph_producer;
@@ -202,7 +214,7 @@ pub use kernel_registry::{
 pub use primitive_attribute_seed::{
     seed_primitive_attributes, seed_primitive_attributes_for_handle,
 };
-pub use realization_cache::{NO_OPTIONS, RealizationCache};
+pub use realization_cache::{NO_OPTIONS, RealizationCache, RealizationCacheEntry};
 pub use test_runner::{TestResult, TestStatus, run_tests};
 pub use topology_attribute_propagation::{
     LOCAL_INDEX_REASSIGNMENT_TOLERANCE_M, detect_local_index_reassignment_diagnostics,
@@ -220,7 +232,7 @@ use std::sync::Arc;
 use reify_compiler::{CompiledModule, CompiledPurpose};
 use reify_core::{ConstraintNodeId, ContentHash, Diagnostic, ValueCellId};
 use reify_ir::{
-    CompiledFunction, ConstraintChecker, ConstraintSolver, GeometryKernel, KernelHandle, Mesh,
+    CompiledFunction, ConstraintChecker, ConstraintSolver, GeometryKernel, Mesh,
     ObjectiveProvenance, ObjectiveSet, OptimizedImpl, Satisfaction, TopologyAttributeTable,
     ValueMap,
 };
@@ -337,7 +349,14 @@ fn value_type_kind_matches(
         Value::Real(_) => matches!(ty, Type::Scalar { .. } | Type::Int),
         Value::String(_) => matches!(ty, Type::String),
         Value::Scalar { .. } => matches!(ty, Type::Scalar { .. }),
-        Value::Enum { .. } => matches!(ty, Type::Enum(_)),
+        Value::Enum { type_name, .. } => match ty {
+            Type::Enum(_) => true,
+            // Annotated generic enum (`param r : Result<Length, String>`): type
+            // args are compile-time only (PRD generic-enum-type-arg-retention
+            // C-5), so the runtime match is name-only, as for StructureInstance.
+            Type::Applied { name, .. } => name == type_name,
+            _ => false,
+        },
         Value::List(_) => matches!(ty, Type::List(_)),
         Value::Set(_) => matches!(ty, Type::Set(_)),
         Value::Map(_) => matches!(ty, Type::Map(_, _)),
@@ -359,7 +378,7 @@ fn value_type_kind_matches(
         Value::Transform { .. } => matches!(ty, Type::Transform(_)),
         Value::Plane { .. } => matches!(ty, Type::Plane),
         Value::Axis { .. } => matches!(ty, Type::Axis),
-        Value::Direction { .. } => matches!(ty, Type::Direction),
+        Value::Direction(_) => matches!(ty, Type::Direction),
         Value::BoundingBox { .. } => matches!(ty, Type::BoundingBox),
         Value::Range { .. } => matches!(ty, Type::Range(_)),
         // SampledField is a runtime payload stored under Value::Field.lambda;
@@ -371,8 +390,10 @@ fn value_type_kind_matches(
         // a `Value::StructureInstance` satisfies a `Type::StructureRef(n)` of
         // its own canonical name, or a `Type::TraitObject(b)` for any trait
         // bound it declares conformance to. Declared bounds live in the
-        // per-Engine `StructureRegistry` side-table, keyed by the opaque
-        // `type_id`. Without a registry the trait-bound lookup is unprovable
+        // per-Engine `StructureRegistry` side-table and are resolved by
+        // `type_name` via `StructureRegistry::meta_for`, because `type_id` is
+        // a placeholder (esc-3540-177 RULING 2). Bounds are the declared ones
+        // only. Without a registry the trait-bound lookup is unprovable
         // and conservatively returns `false` (the conformance is still proven
         // at compile time by the trait-typed-param machinery; this runtime
         // check is the defence-in-depth arm). Any non-structure target type
@@ -386,7 +407,7 @@ fn value_type_kind_matches(
             // compile-time only and carry no runtime payload.
             Type::Applied { name, .. } => name == &data.type_name,
             Type::TraitObject(bound) => registry
-                .and_then(|r| r.meta(data.type_id))
+                .and_then(|r| r.meta_for(data))
                 .map(|m| m.declared_trait_bounds.iter().any(|b| b == bound))
                 .unwrap_or(false),
             _ => false,
@@ -473,19 +494,17 @@ pub struct Engine {
     /// `None` matches the v0.2 `geometry_kernel: None` semantics (no kernel
     /// configured: `geometry_output` is `None` and tessellation skips).
     default_kernel_name: Option<String>,
-    solver: Option<Box<dyn ConstraintSolver>>,
+    /// The constructor's [`SolverPosture`]: `Some` iff it was `Solve(..)`, so
+    /// the engine holds a solver iff it holds a resolution profile.
+    solve_stage: Option<solver_posture::SolveStage>,
     cache: CacheStore,
-    /// Compiled stdlib prelude modules (cached via OnceLock; zero-cost borrow).
+    /// Compiled stdlib prelude modules (cached via OnceLock; zero-cost borrow):
+    /// the ambient tier of every environment [`Engine::env_of`] builds.
     prelude: &'static [CompiledModule],
-    /// Pre-flattened cache of all functions from every prelude module, computed
-    /// once at Engine construction time. Avoids iterating over the nested
-    /// `prelude: &'static [CompiledModule]` structure on every `eval()` call;
-    /// the per-eval clone cost (one `CompiledFunction` clone per entry) is
-    /// unchanged — only the outer module-level iteration is eliminated.
-    ///
-    /// Note: this duplicates data already held in the static `prelude` slice,
-    /// adding per-Engine memory proportional to the number of prelude functions.
-    prelude_functions: Vec<CompiledFunction>,
+    /// The program installed by [`Engine::load`], with the module `load`
+    /// returned: the one module [`Engine::env_of`] resolves in the program's
+    /// environment (PRD resolution-unification §3.2). `None` until a load.
+    loaded_program: Option<Arc<def_env::LoadedProgram>>,
     /// Per-Engine structure-definition side-table (task 3540 / SIR-α).
     ///
     /// Maps interned `StructureTypeId`s to `StructureMeta` (declared trait
@@ -616,13 +635,14 @@ pub struct Engine {
     /// (third assertion) and
     /// `rejected_edit_param_does_not_wipe_the_changed_realization_record`.
     ///
-    /// Produced by `engine_edit::compute_changed_realizations` (which
+    /// Produced by `realization_staleness::compute_changed_realizations` (which
     /// recomputes the GHR-β input-cone fold against the post-edit context
     /// and compares it to α's stored `RealizationNodeData.input_cone_hash`),
     /// and consumed by the SUBSEQUENT build — which is why
     /// `reset_per_build_state` classifies it MUST-SURVIVE rather than
-    /// resetting it. Task γ (#4730) reads it to replace the two wholesale
-    /// `clear_realization_cache()` flushes with keyed eviction.
+    /// resetting it. γ (#4730) also reads it at both compare sites as the
+    /// seed of the edit's keyed eviction
+    /// (`realization_staleness::stale_realization_entities`).
     ///
     /// Always present and module-private with no cfg gate — the same shape
     /// as `last_dispatch_count` — so the `engine_edit.rs` write sites need
@@ -652,8 +672,8 @@ pub struct Engine {
     last_param_override_dimension_rejections: usize,
     /// Count of sub-component elaboration errors due to an unknown structure
     /// reference during the most recent `eval()` or `eval_cached()` call.
-    /// Reset to 0 at the start of each call. Incremented directly at both
-    /// writer sites in `engine_eval.rs` (eval path and eval_cached path).
+    /// Reset to 0 at the start of each call, then set from the evaluation
+    /// graph's unresolved subs by `report_unresolved_subs` in `engine_eval.rs`.
     ///
     /// Exposed to callers only under `#[cfg(any(test, feature = "test-instrumentation"))]`
     /// via `Engine::last_sub_component_unknown_structure_errors()` in `engine_admin.rs`.
@@ -872,10 +892,10 @@ pub struct Engine {
     compute_registry: engine_compute::ComputeDispatchRegistry,
     /// Registry of named constraint solvers selectable via the `#solver(<name>)`
     /// module pragma (Task 2300). Populated at runtime startup via
-    /// `register_solver`; the default fallback solver remains `self.solver`
-    /// (set via `with_solver`). At solve time, `Engine::resolve_solver_for_module`
+    /// `register_solver`; the default fallback solver remains `solve_stage`'s
+    /// (replaceable via `with_solver`). At solve time, `Engine::resolve_solver_for_module`
     /// looks up `module.solver_pragma.name` here; on miss it falls back to
-    /// `self.solver` and emits a "named solver not registered" warning.
+    /// that default and emits a "named solver not registered" warning.
     solvers: HashMap<String, Box<dyn ConstraintSolver>>,
     /// Memory-budgeted pool that holds warm-start state donated by removed
     /// nodes between topology edits. Populated by `edit_source` when value
@@ -935,46 +955,40 @@ pub struct Engine {
     /// / `build_snapshot()` / `tessellate_realizations()` calls within a single
     /// `Engine` *as long as the inputs are value-stable*.
     ///
-    /// **Auto-invalidation hook points (task 2874, steps 17-20)**: `edit_param`
-    /// and `edit_source` delegate to [`Engine::clear_realization_cache`](Engine::clear_realization_cache)
-    /// near function entry, mirroring the `topology_attribute_table`
-    /// reset-at-hook-point pattern (`TopologyAttributeTable::default()`
-    /// reset in `Engine::reset_per_build_state`, engine_build.rs). That
-    /// mutator flushes the existing cache in place via
-    /// [`RealizationCache::clear`] (task 4152) rather than
-    /// reseating it to a fresh `RealizationCache::new()` (see that method's
-    /// doc for why an in-place clear rather than a reseat). After an edit,
-    /// the next `build()` / `build_snapshot()` cold-misses on every
-    /// realization and re-populates the cache from kernel execution. The
-    /// reset is conservative — the engine cannot prove which cached entries
-    /// survive a given edit without per-cell input-cone analysis we do not
-    /// currently maintain — so the entire cache is flushed on every edit
-    /// regardless of whether the edited cell participates in any
-    /// realization's input cone.
+    /// **Edit-time keyed eviction (task 2874's invariant, γ #4730's
+    /// expression of it)**: `edit_param` and `edit_source` evict, at their
+    /// post-value-cone compare sites, the whole family
+    /// ([`RealizationCache::evict_family`]) of every entity
+    /// `realization_staleness::stale_realization_entities` names: the
+    /// realizations whose input cone moved, their transitive dirty cone, the
+    /// realizations a recompile dropped, and the cross-entity `Sub`
+    /// consumers. Every other body keeps its cached geometry, so the next
+    /// `build()` / `build_snapshot()` re-executes only what the edit
+    /// affected (selective-realization-eviction PRD D4/D5).
     ///
     /// **Public escape hatch (task 2874, step-22)**: production callers can
-    /// also flush the cache explicitly via
+    /// flush the whole cache explicitly via
     /// [`Engine::clear_realization_cache`](Engine::clear_realization_cache)
-    /// (engine_admin.rs) for scenarios where the auto-invalidation hook
-    /// points (`edit_param`, `edit_source`) do not fire — for example,
-    /// kernel swaps via test seams or upstream module reloads that bypass
-    /// `edit_source`. Both auto-invalidation hooks delegate to that public
-    /// mutator so the reset semantics are single-sourced.
+    /// (engine_admin.rs) for scenarios outside those two edits — for
+    /// example, kernel swaps via test seams or upstream module reloads that
+    /// bypass `edit_source`. It flushes in place via
+    /// [`RealizationCache::clear`] (task 4152) rather than reseating the
+    /// cache (see that method's doc for why).
     ///
-    /// Pinned end-to-end by:
-    /// - `edit_param_clears_realization_cache_to_prevent_stale_handle_on_subsequent_build_snapshot`
-    ///   in `tests/tolerance_wiring_e2e.rs` (covers `edit_param`).
-    /// - `edit_source_clears_realization_cache_to_prevent_stale_handle_on_subsequent_build`
-    ///   in `tests/tolerance_wiring_e2e.rs` (covers `edit_source`).
+    /// Pinned end-to-end in `tests/harness_tolerance/tolerance_wiring_e2e.rs` by:
+    /// - `edit_param_evicts_only_the_edited_bodys_family_and_the_unaffected_body_still_hits`
+    ///   (covers `edit_param`).
+    /// - `edit_source_evicts_the_recompiled_body_and_keeps_the_byte_identical_one`
+    ///   (covers `edit_source`).
     /// - `clear_realization_cache_public_api_resets_cache_for_production_callers`
-    ///   in `tests/tolerance_wiring_e2e.rs` (covers the public mutator).
+    ///   (covers the public mutator).
     ///
     /// **Scope of the partial-order rule (amendment correction)**: the
     /// `cached_tol ≤ requested_tol` ordering ONLY mitigates *tolerance-driven*
     /// staleness — a tighter demand misses a looser cached entry. It does
     /// NOT cover parameter / source / purpose-binding edits that change the
     /// underlying geometry while keeping `(entity_id, BRep, demanded_tol)`
-    /// constant. The auto-invalidation hooks above close that gap for
+    /// constant. The edit-time keyed eviction above closes that gap for
     /// `edit_param` / `edit_source`. Purpose-binding edits via
     /// `activate_purpose` / `deactivate_purpose` are covered by the
     /// partial-order rule itself when they tighten the demanded tolerance
@@ -1016,7 +1030,10 @@ pub struct Engine {
     /// code. Pinned by
     /// `anonymous_realization_does_not_populate_realization_cache_when_lookup_gate_requires_name`
     /// in `tests/tolerance_wiring_e2e.rs`.
-    realization_cache: crate::realization_cache::RealizationCache<KernelHandle>,
+    realization_cache: crate::realization_cache::RealizationCache<RealizationCacheEntry>,
+    /// The body each VolumeMesh was meshed from, for Phase-B egress; see
+    /// [`crate::volume_mesh_sources`].
+    volume_mesh_sources: crate::volume_mesh_sources::VolumeMeshSources,
     /// Running totals of the per-call eval-cache counters, folded in at the end
     /// of every [`Engine::eval_cached`] call (task 4152).
     ///
@@ -1326,11 +1343,65 @@ pub struct CheckResult {
 }
 
 /// A single constraint's check result.
+///
+/// # Verdict invariant
+///
+/// A definite verdict never carries a reason: a MUST NOT of
+/// [`reify_ir::ConstraintChecker::check`], asserted wherever a checker result
+/// becomes an entry. The converse, that every Indeterminate carries one, is
+/// only a SHOULD for a checker, so it is asserted on the engine's own verdicts
+/// alone: [`Self::new`] and [`Self::set_verdict`] assert both directions.
 #[derive(Debug, Clone)]
 pub struct ConstraintCheckEntry {
     pub id: reify_core::ConstraintNodeId,
     pub label: Option<String>,
     pub satisfaction: Satisfaction,
+    /// Why `satisfaction` is `Indeterminate`, as recorded by the producer that
+    /// decided it. Reports render it verbatim and never substitute a guess.
+    pub indeterminate_reason: Option<reify_ir::IndeterminateReason>,
+}
+
+impl ConstraintCheckEntry {
+    /// An entry for a verdict the engine itself decided.
+    pub fn new(
+        id: reify_core::ConstraintNodeId,
+        label: Option<String>,
+        satisfaction: Satisfaction,
+        indeterminate_reason: Option<reify_ir::IndeterminateReason>,
+    ) -> Self {
+        debug_assert_reason_matches_verdict(&id, satisfaction, indeterminate_reason.as_ref());
+        Self {
+            id,
+            label,
+            satisfaction,
+            indeterminate_reason,
+        }
+    }
+
+    /// The only sanctioned way to overwrite a verdict after construction: the
+    /// reason moves with the satisfaction, so a re-check can never leave a
+    /// stale reason on a definite verdict or a reasonless Indeterminate.
+    pub fn set_verdict(
+        &mut self,
+        satisfaction: Satisfaction,
+        indeterminate_reason: Option<reify_ir::IndeterminateReason>,
+    ) {
+        debug_assert_reason_matches_verdict(&self.id, satisfaction, indeterminate_reason.as_ref());
+        self.satisfaction = satisfaction;
+        self.indeterminate_reason = indeterminate_reason;
+    }
+}
+
+fn debug_assert_reason_matches_verdict(
+    id: &reify_core::ConstraintNodeId,
+    satisfaction: Satisfaction,
+    indeterminate_reason: Option<&reify_ir::IndeterminateReason>,
+) {
+    debug_assert_eq!(
+        indeterminate_reason.is_some(),
+        satisfaction == Satisfaction::Indeterminate,
+        "constraint {id}: a reason accompanies exactly an Indeterminate verdict",
+    );
 }
 
 /// Result of a full build (eval + geometry).
@@ -1543,7 +1614,7 @@ fn guard_state_fingerprint(
 ///
 /// Both `&mut self` methods (which previously had to inline the construction to avoid
 /// conflicting borrows) and free-function helpers (e.g. `evaluate_let_bindings`,
-/// `compile_geometry_op`) call this function to produce a consistently-wired context.
+/// `OpEnv::eval`) call this function to produce a consistently-wired context.
 ///
 /// # Arguments
 /// * `values`    — current cell values for the evaluation pass
@@ -1586,45 +1657,6 @@ pub(crate) fn build_meta_map(
             .map(|t| (t.name.clone(), t.meta.clone()))
             .collect(),
     )
-}
-
-/// Merge a module's user functions with the prelude function table into a new
-/// `Arc<[CompiledFunction]>`.
-///
-/// # SHADOWING INVARIANT
-/// Module (user) functions are stored **first**, then prelude functions are
-/// appended after. `reify_expr::eval_user_function_call` resolves calls via a
-/// first-match-wins linear scan on `(name, arity, param_types)`. Therefore,
-/// any user function whose signature matches a prelude function takes precedence
-/// and shadows the prelude implementation. The compiler's duplicate-function
-/// check only compares user functions against each other (not the prelude), so
-/// user code may freely redefine prelude signatures without diagnostics.
-///
-/// # COEXISTENCE COROLLARY
-/// A user function whose `(name, arity, param_types)` triple differs from all
-/// prelude functions does NOT shadow those prelude functions — both remain
-/// independently callable.
-///
-/// # Unfiltered append
-/// All prelude entries are appended unconditionally; entries whose signature
-/// collides with a user function are permanently unreachable at dispatch time
-/// (shadowed by the earlier match), so filtering is unnecessary. This diverges
-/// from `reify_compiler::merge_prelude_functions`, which applies an explicit
-/// filter to avoid ambiguous-overload errors at compile time; the eval dispatch
-/// table is safe without it because first-match-wins is unambiguous by
-/// construction.
-///
-/// # Performance
-/// The merged table is built once per `eval()`/`edit_source()` call into a
-/// local `Vec`, then sealed by `.into()`. Subsequent clones (e.g. in
-/// `edit_param`) are O(1) refcount bumps.
-pub(crate) fn merge_functions(
-    module: &CompiledModule,
-    prelude: &[CompiledFunction],
-) -> Arc<[CompiledFunction]> {
-    let mut v = module.functions.clone();
-    v.extend(prelude.iter().cloned());
-    v.into()
 }
 
 #[cfg(test)]
@@ -2283,6 +2315,61 @@ mod tests {
         );
     }
 
+    // ── value_type_kind_matches: Enum arm vs Applied (task 8017 / θ) ────────────
+    // An annotated generic-enum param (`param r : Result<Length, String>`) keeps
+    // `Type::Applied`, while its runtime `Value::Enum` carries only the bare
+    // `type_name`: type args are compile-time only, so the match is name-only.
+
+    /// A real `Result::Ok` construction: bare enum name, non-empty named payload.
+    fn result_ok_enum_value() -> reify_ir::Value {
+        reify_ir::Value::Enum {
+            type_name: "Result".to_string(),
+            variant: "Ok".to_string(),
+            payload: vec![("value".to_string(), reify_ir::Value::length(0.005))],
+        }
+    }
+
+    /// θ: Applied type with the SAME name as the enum value → true (phantom
+    /// args are ignored; runtime match is name-only).
+    #[test]
+    fn value_type_kind_matches_enum_value_into_applied_same_name_returns_true() {
+        use reify_core::Type;
+        let t = Type::Applied {
+            name: "Result".to_string(),
+            args: vec![Type::length(), Type::String],
+        };
+        assert!(
+            value_type_kind_matches(&result_ok_enum_value(), &t, None),
+            "Value::Enum must match Applied with the same name (phantom args ignored)"
+        );
+    }
+
+    /// θ: Applied type with a DIFFERENT name — a generic-STRUCTURE head such as
+    /// `Holder<Length>`, which `Type::Applied` also carries — → false.
+    #[test]
+    fn value_type_kind_matches_enum_value_into_applied_different_name_returns_false() {
+        use reify_core::Type;
+        let t = Type::Applied {
+            name: "Holder".to_string(),
+            args: vec![Type::length()],
+        };
+        assert!(
+            !value_type_kind_matches(&result_ok_enum_value(), &t, None),
+            "Value::Enum must NOT match Applied with a different name"
+        );
+    }
+
+    /// θ regression guard: the bare `Type::Enum` arm keeps its kind-level match.
+    #[test]
+    fn value_type_kind_matches_enum_value_into_bare_enum_type_returns_true() {
+        use reify_core::Type;
+        let t = Type::Enum("Result".to_string());
+        assert!(
+            value_type_kind_matches(&result_ok_enum_value(), &t, None),
+            "Value::Enum must match a bare Type::Enum"
+        );
+    }
+
     // ── value_type_kind_matches: GeometryHandle arm (task 3604 / GHR-β) ────────
 
     /// GeometryHandle against Type::Geometry → true.
@@ -2339,7 +2426,7 @@ mod tests {
     #[test]
     fn engine_new_populates_structure_registry_from_prelude() {
         use reify_test_support::mocks::MockConstraintChecker;
-        let engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         let reg = engine.structure_registry();
 
         let id = reg
@@ -2418,7 +2505,7 @@ structure S {
         let compiled = reify_compiler::compile_with_prelude(&parsed, prelude);
 
         let checker = MockConstraintChecker::new();
-        let mut engine = Engine::new(Box::new(checker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(checker), None);
 
         // First eval
         engine.eval(&compiled);
@@ -2559,7 +2646,7 @@ structure S {
             .build();
 
         let mut engine =
-            Engine::new(Box::new(MockConstraintChecker::new()), None).with_solver(Box::new(spy));
+            Engine::new(crate::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(MockConstraintChecker::new()), None).with_solver(Box::new(spy));
 
         // Initial eval — solver fires once; captured holds the eval-path problem.
         engine.eval(&module);
@@ -2682,7 +2769,7 @@ structure S {
         // test independent of ambient REIFY_WARM_STATE_BUDGET_BYTES too.
         use reify_test_support::mocks::MockConstraintChecker;
 
-        let engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         // budget_bytes() returns Option<usize>; the call alone proves wiring.
         let _ = engine.warm_pool().budget_bytes();
         assert_eq!(
@@ -2724,7 +2811,7 @@ structure S {
         // Snapshot the env var before engine construction so both sides share a
         // single read — avoids TOCTOU with concurrent env-mutating tests.
         let snapshot = std::env::var(BUDGET_ENV_VAR).ok();
-        let engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         let expected = WarmStatePool::from_env_value(snapshot.as_deref());
 
         assert_eq!(
@@ -2753,7 +2840,7 @@ structure S {
         use reify_ir::OpaqueState;
         use reify_test_support::mocks::MockConstraintChecker;
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
 
         // Pre-populate the pool with two donations using a tiny budget so
         // the second donate triggers an eviction (budget = 1 byte).

@@ -19,9 +19,8 @@
 
 use reify_compiler::geometry_traits_inference::{
     EmptyLetEnv, GeomDim, GeometryTrait, InferredTraits, LetBindingEnv, combine_difference,
-    combine_intersection, combine_modify, combine_pattern, combine_sweep, combine_transform,
-    combine_union, infer_primitive, infer_traits_for_expr, infer_traits_for_expr_in_env,
-    infer_traits_for_op,
+    combine_intersection, combine_modify, combine_pattern, combine_transform, combine_union,
+    infer_primitive, infer_traits_for_expr, infer_traits_for_expr_in_env, infer_traits_for_op,
 };
 use reify_compiler::{
     BooleanOp, CompiledGeometryOp, CurveKind, GeomRef, InstanceMemberRef, ModifyKind, PatternKind,
@@ -565,34 +564,6 @@ fn combine_pattern_drops_connected_and_convex() {
     );
     assert_eq!(
         combine_pattern(InferredTraits::none()),
-        InferredTraits::none()
-    );
-}
-
-// ─── combine_sweep — Bounded+Connected from profile, Convex always dropped ──
-
-/// Sweep ops inherit Bounded and Connected from the profile (a bounded,
-/// connected profile swept along a finite path stays bounded and
-/// connected). Convex is always false: even a convex profile swept along
-/// a curved path produces a non-convex solid in general.
-#[test]
-fn combine_sweep_preserves_bounded_and_connected_drops_convex() {
-    assert_eq!(
-        combine_sweep(InferredTraits::all()),
-        InferredTraits::bounded_connected()
-    );
-    assert_eq!(
-        combine_sweep(InferredTraits::bounded_connected()),
-        InferredTraits::bounded_connected()
-    );
-}
-
-/// Sweep with an Unbounded profile yields an Unbounded sweep
-/// (extruding/lofting cannot bound an originally-unbounded profile).
-#[test]
-fn combine_sweep_with_unbounded_profile_is_none() {
-    assert_eq!(
-        combine_sweep(InferredTraits::none()),
         InferredTraits::none()
     );
 }
@@ -1754,7 +1725,7 @@ fn half_space_at_bounded_param_emits_geometry_unbounded_diagnostic() {
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: half_space(0mm, 0mm, 0mm, 0, 0, 1))
+            sub x = Foo(g: half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -1770,6 +1741,133 @@ fn half_space_at_bounded_param_emits_geometry_unbounded_diagnostic() {
         "expected at least one GeometryUnbounded diagnostic for half_space(...) at a \
          Bounded slot, but got no such diagnostic. All diagnostics: {:?}",
         compiled.diagnostics
+    );
+}
+
+/// A transform of an unbounded producer stays unbounded at a `Bounded` slot
+/// (task #6188): the transform must see its direct-call operand rather than
+/// falling back to the all-traits default.
+#[test]
+fn translate_of_half_space_at_bounded_param_emits_geometry_unbounded() {
+    let source = r#"
+        structure def Foo {
+            param g : Bounded
+        }
+        structure def Top {
+            sub x = Foo(g: translate(half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)), 0mm, 0mm, 1mm))
+        }
+    "#;
+    let compiled = compile_source_with_stdlib(source);
+
+    let geometry_unbounded: Vec<_> = compiled
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(DiagnosticCode::GeometryUnbounded))
+        .collect();
+
+    assert!(
+        !geometry_unbounded.is_empty(),
+        "expected at least one GeometryUnbounded diagnostic for translate(half_space(...)) \
+         at a Bounded slot, but got no such diagnostic. All diagnostics: {:?}",
+        compiled.diagnostics
+    );
+}
+
+/// POSITIVE CONTROL for the test above: a transform of a bounded producer at a
+/// `Bounded` slot emits no `GeometryUnbounded`.
+#[test]
+fn translate_of_box_at_bounded_param_emits_no_geometry_unbounded() {
+    let source = r#"
+        structure def Foo {
+            param g : Bounded
+        }
+        structure def Top {
+            sub x = Foo(g: translate(box(1mm, 1mm, 1mm), 0mm, 0mm, 1mm))
+        }
+    "#;
+    let compiled = compile_source_with_stdlib(source);
+
+    let geometry_unbounded: Vec<_> = compiled
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(DiagnosticCode::GeometryUnbounded))
+        .collect();
+
+    assert!(
+        geometry_unbounded.is_empty(),
+        "expected no GeometryUnbounded diagnostic for translate(box(...)) at a Bounded \
+         slot, but got: {:?}",
+        geometry_unbounded
+    );
+}
+
+// ─── binary booleans see their direct-call operands (task #6188 / #8191) ─────
+
+const HALF_SPACE: &str = "half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1))";
+const UNIT_BOX: &str = "box(1mm, 1mm, 1mm)";
+
+/// How many `GeometryUnbounded` diagnostics compiling `geometry` at a
+/// `param g : Bounded` slot produces.
+fn geometry_unbounded_count_at_bounded_param(geometry: &str) -> usize {
+    let source = format!(
+        r#"
+        structure def Foo {{
+            param g : Bounded
+        }}
+        structure def Top {{
+            sub x = Foo(g: {geometry})
+        }}
+    "#
+    );
+    compile_source_with_stdlib(&source)
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(DiagnosticCode::GeometryUnbounded))
+        .count()
+}
+
+/// A union with an unbounded operand is unbounded.
+#[test]
+fn union_of_half_space_and_box_at_bounded_param_emits_geometry_unbounded() {
+    let geometry = format!("union({HALF_SPACE}, {UNIT_BOX})");
+    assert_eq!(
+        geometry_unbounded_count_at_bounded_param(&geometry),
+        1,
+        "{geometry}"
+    );
+}
+
+/// A difference inherits boundedness from its cuttee.
+#[test]
+fn difference_from_half_space_at_bounded_param_emits_geometry_unbounded() {
+    let geometry = format!("difference({HALF_SPACE}, {UNIT_BOX})");
+    assert_eq!(
+        geometry_unbounded_count_at_bounded_param(&geometry),
+        1,
+        "{geometry}"
+    );
+}
+
+/// POSITIVE CONTROL: a bounded operand bounds an intersection.
+#[test]
+fn intersection_of_half_space_and_box_at_bounded_param_emits_no_geometry_unbounded() {
+    let geometry = format!("intersection({HALF_SPACE}, {UNIT_BOX})");
+    assert_eq!(
+        geometry_unbounded_count_at_bounded_param(&geometry),
+        0,
+        "{geometry}"
+    );
+}
+
+/// POSITIVE CONTROL: cutting an unbounded cutter from a bounded cuttee stays
+/// bounded.
+#[test]
+fn difference_of_half_space_from_box_at_bounded_param_emits_no_geometry_unbounded() {
+    let geometry = format!("difference({UNIT_BOX}, {HALF_SPACE})");
+    assert_eq!(
+        geometry_unbounded_count_at_bounded_param(&geometry),
+        0,
+        "{geometry}"
     );
 }
 
@@ -1789,7 +1887,7 @@ fn extrude_infinite_at_bounded_slot_emits_geometry_unbounded() {
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: extrude_infinite(circle(5mm), 0, 0, 1, "positive"))
+            sub x = Foo(g: extrude_infinite(circle(5mm), dir(0, 0, 1)))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -1821,7 +1919,7 @@ fn intersection_of_extrude_infinite_with_box_at_bounded_slot_emits_no_geometry_u
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: intersection(extrude_infinite(circle(5mm), 0, 0, 1, "positive"), box(20mm, 20mm, 10mm)))
+            sub x = Foo(g: intersection(extrude_infinite(circle(5mm), dir(0, 0, 1)), box(20mm, 20mm, 10mm)))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -1860,7 +1958,7 @@ fn union_all_over_a_geometry_list_literal_at_bounded_param_emits_geometry_unboun
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: union_all([box(1mm, 1mm, 1mm), half_space(0mm, 0mm, 0mm, 0, 0, 1)]))
+            sub x = Foo(g: union_all([box(1mm, 1mm, 1mm), half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1))]))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -1920,7 +2018,7 @@ fn union_all_multi_arg_with_half_space_at_bounded_param_emits_geometry_unbounded
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: union_all(box(1mm, 1mm, 1mm), half_space(0mm, 0mm, 0mm, 0, 0, 1)))
+            sub x = Foo(g: union_all(box(1mm, 1mm, 1mm), half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1))))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -1958,7 +2056,7 @@ fn union_all_over_an_inline_generate_of_half_space_at_bounded_param_emits_geomet
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: union_all(generate(2, |i| half_space(0mm, 0mm, 0mm, 0, 0, 1))))
+            sub x = Foo(g: union_all(generate(2, |i| half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)))))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);

@@ -23,6 +23,8 @@
 
 pub mod ast;
 pub mod decl;
+pub mod import_kind;
+pub mod type_param_syntax;
 
 // ── flat root re-exports ─────────────────────────────────────────────────────
 // Flat re-export so code using `reify_ast::Expr` (etc.) resolves alongside the
@@ -40,12 +42,13 @@ pub use decl::{
     Annotation, AssociatedTypeDecl, ChainDecl, ConnectDecl, ConnectOp, ConstraintDecl,
     ConstraintDef, ConstraintInstDecl, Declaration, DefaultDecl, EnumDecl, EnumVariantDecl,
     FieldDef, FieldSource, FnBody, FnDef, FnParam, ForallConnectBody, ForallConnectDecl,
-    ForallConstraintBody, ForallConstraintDecl, GuardedGroupDecl, ImportDecl, ImportKind,
+    ForallConstraintBody, ForallConstraintDecl, GuardedGroupDecl, ImportDecl,
     JointDef, JointDofField,
     LetDecl, MAX_MEMBER_NESTING_DEPTH, MatchArmDeclArmDecl, MatchArmDeclGroupDecl, MaximizeDecl,
     MemberDecl, MemberSpanInfo, MetaBlockDecl, MinimizeDecl, ModuleDecl, NumberClass,
     OccurrenceDef, ParamDecl, ParseError, ParsedModule, PortDecl, PortRef, Pragma, PragmaArg,
-    PragmaValue, KeyedSubMemberEntry, PurposeDef, PurposeParam, RelateDecl, SketchDecl,
+    PragmaValue, KeyedSubMemberEntry, PurposeApplicationDecl, PurposeDef, PurposeParam, RelateDecl,
+    SketchDecl,
     StructureDef, SubDecl, SubDerivation, SubDerivationKind, SubDisposition, SubDispositionKind,
     SubParamOverride,
     TraitBoundRef, TraitDecl, TypeAliasDecl, TypeParamDecl, UnitDecl, VariantPayload, WhereClause,
@@ -53,3 +56,7 @@ pub use decl::{
     find_param_default_span, has_test_annotation,
     walk_all_member_bodies, walk_specialization_scope_members,
 };
+
+pub use import_kind::{EntityBinding, ImportBinding, ImportKind};
+
+pub use type_param_syntax::render_type_param;

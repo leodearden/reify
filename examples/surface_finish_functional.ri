@@ -1,5 +1,10 @@
 module surface_finish_functional
 
+import std.materials.appearance
+import std.si_units
+import std.surface_finish
+import std.units
+
 // Functional surface-finish vocabulary usage example (task α, #4888).
 //
 // Demonstrates the std.surface_finish stdlib module (Coating, CoatingProcess,
@@ -10,7 +15,7 @@ module surface_finish_functional
 // which was registry-free).
 //
 // Auto-discovered and verified by
-// crates/reify-compiler/tests/examples_smoke.rs::all_examples_parse_and_compile_with_stdlib.
+// crates/reify-compiler/tests/harness_compilation_surface/examples_smoke.rs::all_examples_parse_and_compile_strict.
 //
 // PRD reference: docs/prds/v0_6/surface-finish-functional.md §1.1 / boundary B1.
 

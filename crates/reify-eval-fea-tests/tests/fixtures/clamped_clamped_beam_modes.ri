@@ -5,8 +5,8 @@
 // Why this fixture exists (the defect it pins):
 //   `modal_ops::build_dirichlet_bcs` used to discriminate its BC realization on
 //   the support TARGET FACE NAMES ONLY and never read the support KIND, so
-//   `[FixedSupport("x_min"), FixedSupport("x_max")]` and
-//   `[PinnedSupport("x_min"), PinnedSupport("x_max")]` produced a BIT-IDENTICAL
+//   `[FixedSupport on x_min, FixedSupport on x_max]` and
+//   `[PinnedSupport on x_min, PinnedSupport on x_max]` produced a BIT-IDENTICAL
 //   Dirichlet set — both the pinned-pinned one. Measured in the dogfood round:
 //   both returned 391.049 Hz, against the clamped-clamped analytic 900.7 Hz.
 //
@@ -19,7 +19,7 @@
 //   clamped-pinned βL = 3.926602 → f₁ ≈ 620.70 Hz
 //   clamped-clamped βL = 4.730041 → f₁ ≈ 900.70 Hz     (ratio 2.267)
 //
-// The MIXED pair `[FixedSupport("x_min"), PinnedSupport("x_max")]` is the third
+// The MIXED pair `[FixedSupport on x_min, PinnedSupport on x_max]` is the third
 // solve here (task 6663's scope extension): honoring the kind PER FACE must make
 // it a genuine propped cantilever landing on its OWN analytic (λ² = 15.4182),
 // strictly between the pinned-pinned (9.8696) and clamped-clamped (22.3733)
@@ -48,14 +48,20 @@
 // 1953.26]) instead of exactly one. The cost is nil, because the shift-invert
 // Krylov window is `max(2·n_modes, 32).max(64)` = 64 either way.
 //
-// AUTHORING TRAP — `ModalOptions` argument binding is POSITIONAL: the `name:`
-// labels are cosmetic and the parser binds by DECLARATION order (n_modes,
-// boundary_conditions, damping, sigma, tol, max_iters, reference_direction,
-// element_order). `element_order` is LAST, so every preceding param must be
-// spelled out or `ElementOrder.P2` lands in an earlier slot and the P1 bending
-// lock never lifts. Likewise `modal_analysis` declares
+// AUTHORING TRAP — ctor args bind BY NAME (task 4522), so a MISSPELLED label is
+// the hazard: a typo'd `element_order:` falls back to `ElementOrder.P1` and the
+// P1 bending lock never lifts (see the binding note in
+// examples/modal/cantilever_beam_modes.ri). Likewise `modal_analysis` declares
 // `material : ElasticMaterial`, so the material is wrapped as
 // `FEAMaterialInput(material: mat)` and passed as `mi.material`.
+
+import std.fea.multi_case
+import std.materials.appearance
+import std.materials.fea
+import std.modal.analysis
+import std.si_units
+import std.solver.elastic
+import std.units
 
 structure def CFRP_Rolled_Tube : ElasticMaterial + Visual {
     param youngs_modulus : Pressure = 110GPa
@@ -83,30 +89,30 @@ structure ClampedClampedBeamModes {
     let mi = FEAMaterialInput(material: material)
 
     // The two support KINDS under test, on the SAME two end faces.
-    let fix_min = FixedSupport(target: "x_min")
-    let fix_max = FixedSupport(target: "x_max")
-    let pin_min = PinnedSupport(target: "x_min")
-    let pin_max = PinnedSupport(target: "x_max")
+    let fix_min = FixedSupport(target: face(beam, "x_min"))
+    let fix_max = FixedSupport(target: face(beam, "x_max"))
+    let pin_min = PinnedSupport(target: face(beam, "x_min"))
+    let pin_max = PinnedSupport(target: face(beam, "x_max"))
 
     // Three otherwise-identical ModalOptions differing ONLY in support kind.
     let opts_fixed = ModalOptions(
         n_modes: 4,
         boundary_conditions: [fix_min, fix_max],
         damping: NoDamping(),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     let opts_pinned = ModalOptions(
         n_modes: 4,
         boundary_conditions: [pin_min, pin_max],
         damping: NoDamping(),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
     // The MIXED pair: clamp x_min, prop x_max. Reuses the ALREADY-DECLARED
@@ -116,10 +122,10 @@ structure ClampedClampedBeamModes {
         n_modes: 4,
         boundary_conditions: [fix_min, pin_max],
         damping: NoDamping(),
-        sigma: 0.0,
+        shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
 
@@ -137,4 +143,5 @@ structure ClampedClampedBeamModes {
     let f1_fixed   = first_frequency(result_fixed)
     let f1_pinned  = first_frequency(result_pinned)
     let f1_propped = first_frequency(result_propped)
+    let beam = box(span, h, h2)
 }

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Single-command dev-mode launcher for reify-gui (task 2228).
 #
-# Usage: scripts/run-gui-dev.sh <file.ri>
+# Usage: scripts/run-gui-dev.sh [file.ri]
+#
+# With no file, reify-gui opens on the launcher Start view (Open/New/Recent).
 #
 # Performs every build step needed to launch reify-gui in dev mode:
 #   1. Validate args, then PREFLIGHT: refuse a launch that is already known to
@@ -12,17 +14,19 @@
 #   4. Install gui/ npm deps (vite needs them).
 #   5. Start the vite dev server in its own PROCESS GROUP, with stdin detached
 #      from the terminal, and wait for :${REIFY_VITE_PORT:-1420}.
-#   6. Build the reify-gui cargo binary in DEBUG profile (with feature `gui`).
-#   7. Export REIFY_DEBUG=1, the OCCT/tbb LD_LIBRARY_PATH and the WebKit
-#      renderer default.
-#   8. Run target/debug/reify-gui <file.ri> as a backgrounded child and
-#      `wait`, so SIGTERM/SIGINT to this script reach the trap which reaps
-#      both the vite process GROUP and reify-gui.
+#   6. Build the reify-gui cargo binary in DEBUG profile (with feature `gui`;
+#      no `embedded-frontend`, so the window loads devUrl), through
+#      scripts/canon_run.py (CLAUDE.md "Canonical build path").
+#   7. Export REIFY_DEBUG=1 and compute the OCCT/tbb LD_LIBRARY_PATH.
+#   8. Run target/debug/reify-gui [file.ri] through scripts/canon_run.py
+#      (gui_launch_exec) as a backgrounded child and `wait`, so SIGTERM/SIGINT
+#      to this script reach the trap which reaps both the vite process GROUP
+#      and reify-gui (canon_run forwards the trap's TERM to it).
 #
 # ---------------------------------------------------------------------------
 # Environment contract
 # ---------------------------------------------------------------------------
-# The display preflight and the two env defaults below are IMPLEMENTED in
+# The display preflight and the LD_LIBRARY_PATH pin below are IMPLEMENTED in
 # scripts/lib_gui_launch.sh, sourced by this script and by run-gui.sh so the
 # two launchers cannot drift apart on them. This block is the contract; that
 # lib is the mechanism.
@@ -36,11 +40,16 @@
 #                  mechanism A''. A one-line notice is emitted only when a
 #                  non-empty value was actually inherited.
 #
-# WEBKIT_DISABLE_DMABUF_RENDERER
-#                  Defaults to 1 (mirrors gui/test/visual/lib_e2e_smoke.sh
-#                  §2b). Without it, WebKitGTK aborts on an NVIDIA host with
-#                  "Could not create GBM EGL display: EGL_NOT_INITIALIZED".
-#                  Export 0 to restore the DMABUF path where it works.
+# WebKit renderer defaults: reify-gui's own, gui/src-tauri/src/webkit_env.rs.
+#
+# REIFY_VITE_PORT  Defaults to 1420. The port vite serves on AND the page
+#                  reify-gui loads: the launched binary retargets
+#                  tauri.conf.json's devUrl to it at startup
+#                  (gui/src-tauri/src/dev_url.rs). Set it to run a second dev
+#                  session or an e2e smoke while :1420 is taken. vite.config.ts
+#                  `strictPort: true` keeps vite from drifting off it. Must be
+#                  1..65535; anything else is refused before any build, even
+#                  under REIFY_GUI_SKIP_PREFLIGHT.
 #
 # vite stdin       The dev server is spawned with stdin redirected from
 #                  /dev/null, so vite's interactive CLI shortcuts (r/u/o/q) are
@@ -73,48 +82,39 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib_gui_launch.sh"
 
 # -- 1. Validate args ---------------------------------------------------------
-if [ "$#" -lt 1 ]; then
-    echo "Usage: scripts/run-gui-dev.sh <file>" >&2
+if [ "$#" -gt 1 ]; then
+    echo "Usage: scripts/run-gui-dev.sh [file.ri]" >&2
     echo "" >&2
-    echo "  <file>  path to a .ri source file" >&2
+    echo "  file.ri  path to a .ri source file; omit it to open the launcher Start view" >&2
     echo "" >&2
-    echo "Launches reify-gui in dev mode (vite dev server on :1420 by default, devtools," >&2
+    echo "Launches reify-gui in dev mode (vite dev server on :\${REIFY_VITE_PORT:-1420}, devtools," >&2
     echo "MCP debug listener on :\${REIFY_DEBUG_PORT:-3939} via REIFY_DEBUG=1)." >&2
     echo "For release mode, use scripts/run-gui.sh." >&2
     exit 1
 fi
 
-FILE="$1"
-
-case "$FILE" in
-    *.ri) ;;
-    *)
-        echo "Error: file must have .ri extension: $FILE" >&2
-        exit 1
-        ;;
-esac
-
-[ -f "$FILE" ] || { echo "Error: file not found: $FILE" >&2; exit 1; }
+# FILE is the absolute path of the .ri reify-gui opens, or empty for the Start
+# view (policy: scripts/lib_gui_launch.sh). Resolved here, before the cd below,
+# so a relative path means the caller's cwd.
+FILE=$(gui_launch_resolve_file "${1:-}") || exit 1
 
 # Resolve repo root from this script's path so the script works from any cwd.
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Vite dev server port: default 1420, overridable via REIFY_VITE_PORT.
-# Used by tests/infra/test_run_gui_scripts.sh Test 25 to avoid collisions
-# with another worktree's vite already bound to :1420. See task 2308.
-#
-# TEST-ONLY KNOB — do NOT advertise it as a remedy for an occupied port.
-# It is honoured by the vite spawn (§4) and the readiness poll (§5) ONLY.
-# The launched binary does not read it: gui/src-tauri/tauri.conf.json pins
-# `"devUrl": "http://localhost:1420"`, which tauri bakes into reify-gui at
-# COMPILE time, and nothing under gui/src-tauri/src/ reads REIFY_VITE_PORT.
-# So overriding it for a real launch moves OUR vite off :1420 while reify-gui
-# still loads :1420 — i.e. the foreign listener that prompted the override,
-# or a connection-refused window — and the launcher reports success anyway.
-# Making it user-facing requires the GUI-side half first (a build-time devUrl
-# override via TAURI_CONFIG, or reading the env var in the Rust shell).
+# Vite dev server port. Validated here unconditionally — it is user input, not
+# an environment preflight, so REIFY_GUI_SKIP_PREFLIGHT does not skip it. The
+# length cap keeps the arithmetic test below clear of bash integer overflow.
 REIFY_VITE_PORT="${REIFY_VITE_PORT:-1420}"
+if ! [[ "$REIFY_VITE_PORT" =~ ^[0-9]+$ ]] || [ "${#REIFY_VITE_PORT}" -gt 5 ] \
+    || [ "$REIFY_VITE_PORT" -lt 1 ] || [ "$REIFY_VITE_PORT" -gt 65535 ]; then
+    echo "Error: REIFY_VITE_PORT='$REIFY_VITE_PORT' is not a TCP port (expected 1..65535)" >&2
+    exit 1
+fi
+# Exported so this one variable drives the vite spawn (§4), the readiness probe
+# (§5) AND the page reify-gui loads (it retargets tauri.conf.json's devUrl at
+# startup, gui/src-tauri/src/dev_url.rs).
+export REIFY_VITE_PORT
 
 # Debug server port: default 3939, overridable via REIFY_DEBUG_PORT.
 # Set per worktree to avoid collisions when running concurrent GUI smokes.
@@ -160,15 +160,18 @@ if [ "${REIFY_GUI_SKIP_PREFLIGHT:-}" != "1" ]; then
             _preflight_listener="$(ss -ltnpH "sport = :$REIFY_VITE_PORT" 2>/dev/null \
                 | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2 || true)"
         fi
+        # Two remedies: free the listener, or relocate this launch — reify-gui
+        # follows REIFY_VITE_PORT, so a relocated launch loads its own vite.
+        # The launcher never relocates on its own: silently moving an
+        # interactive session would hide which vite the window shows.
         if [ -n "$_preflight_listener" ]; then
-            # Freeing the port is the ONLY remedy offered on purpose: see the
-            # REIFY_VITE_PORT comment at §1 — reify-gui's devUrl is baked to
-            # :1420 at compile time, so relocating vite would leave the GUI
-            # pointed at this very listener.
             echo "  Listener pid $_preflight_listener (\`ls -l /proc/$_preflight_listener/cwd\` shows which worktree it serves); free it with \`kill $_preflight_listener\`." >&2
         else
             echo "  Free the port before retrying." >&2
         fi
+        _preflight_file_arg=""
+        [ -z "$FILE" ] || printf -v _preflight_file_arg ' %q' "$FILE"
+        echo "  Or relocate this launch: REIFY_VITE_PORT=<free port> scripts/run-gui-dev.sh$_preflight_file_arg" >&2
         exit 1
     fi
 fi
@@ -334,31 +337,19 @@ if [ "$VITE_READY" -ne 1 ]; then
 fi
 
 # -- 6. Build reify-gui in DEBUG profile -------------------------------------
-# Debug profile is required so Tauri's runtime selects `devUrl` (vite) instead
-# of `frontendDist` — see tauri.conf.json. cfg!(debug_assertions) drives this.
+# Only `gui`, not `embedded-frontend` (see gui/src-tauri/Cargo.toml), so the
+# window loads devUrl, retargeted by gui/src-tauri/src/dev_url.rs; the debug
+# profile is for build time.
 echo "==> Building reify-gui (debug)..."
-cargo build -p reify-gui --bin reify-gui --features gui
+"$GUI_LAUNCH_CANON_RUN" cargo build -p reify-gui --bin reify-gui --features gui
 
-# -- 7. Set debug-mode env vars ----------------------------------------------
+# -- 7. Debug mode + launch environment --------------------------------------
 # REIFY_DEBUG=1 enables the MCP debug listener on 127.0.0.1:$REIFY_DEBUG_PORT
-# (see gui/src-tauri/src/main.rs). LD_LIBRARY_PATH is required for direct
-# binary invocation since the cargo runner only fires for `cargo run`.
+# (see gui/src-tauri/src/main.rs).
 export REIFY_DEBUG=1
-# Only prepend the snap path if it exists — the PPA install (default in
-# scripts/setup-dev.sh) puts OCCT in /usr/lib where the loader finds it
-# without help.
-SNAP_OCCT_LIB="/snap/freecad/current/usr/lib"
-if [ -d "$SNAP_OCCT_LIB" ]; then
-    export LD_LIBRARY_PATH="$SNAP_OCCT_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
 
-# The oneTBB LD_LIBRARY_PATH pin + the WebKit renderer default, shared with
-# scripts/run-gui.sh — see scripts/lib_gui_launch.sh for both rationales.
-#
-# MUST come after the snap prepend above: gui_launch_env_pin PREPENDS the pin
-# dir, so anything that edits LD_LIBRARY_PATH afterwards would land ahead of it
-# and defeat #5192's pin. It is deliberately not nested in the snap conditional
-# either — the snap dir does not exist on a PPA host.
+# The whole launch loader path, shared with scripts/run-gui.sh:
+# scripts/lib_gui_launch.sh.
 gui_launch_env_pin
 
 # -- 8. Run reify-gui as a backgrounded CHILD (not exec) ---------------------
@@ -370,8 +361,10 @@ gui_launch_env_pin
 #     children block bash's signal delivery until they exit).
 #   - The cleanup trap can kill GUI_PID explicitly when the script is
 #     killed externally, instead of orphaning the GUI window.
-echo "==> Launching target/debug/reify-gui $FILE (REIFY_DEBUG=1, port=$REIFY_DEBUG_PORT)"
-target/debug/reify-gui "$FILE" &
+echo "==> Launching target/debug/reify-gui ${FILE:-(no file: Start view)} (REIFY_DEBUG=1, port=$REIFY_DEBUG_PORT)"
+# gui_launch_exec execs only the backgrounded subshell, so GUI_PID is
+# canon_run's pid and the trap above still runs here.
+gui_launch_exec target/debug/reify-gui "$FILE" &
 GUI_PID=$!
 RC=0
 wait "$GUI_PID" || RC=$?

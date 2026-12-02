@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use reify_compiler::{CompiledForallBody, CompiledForallTemplate, TopologyTemplate};
 use reify_core::*;
+use reify_eval::DefEnv;
 use reify_eval::cache::NodeId;
 use reify_eval::graph::EvaluationGraph;
 use reify_eval::{Engine, EvalResult};
@@ -14,7 +15,7 @@ use reify_ir::*;
 use reify_test_support::builders::value_ref_typed;
 use reify_test_support::mocks::MockConstraintChecker;
 use reify_test_support::{
-    CompiledModuleBuilder, MultiCallSpyConstraintSolver, TopologyTemplateBuilder, lt,
+    CompiledModuleBuilder, MultiCallSpyConstraintSolver, TopologyTemplateBuilder, lt, module_of,
 };
 
 /// Build the canonical Bolt + Parent (collection sub) templates and return
@@ -28,7 +29,7 @@ use reify_test_support::{
 /// - `n_default = Some(n)` gives `n` an Int default; `None` leaves it Undef.
 ///
 /// The return order `(parent, bolt)` matches the argument order expected by
-/// `EvaluationGraph::from_templates(&[parent, bolt])` and
+/// `EvaluationGraph::from_env(DefEnv::of_module(&module_of([parent, bolt]), &[]))` and
 /// `CompiledModuleBuilder::template(parent).template(bolt)`.
 fn make_bolt_parent_templates(n_default: Option<i64>) -> (TopologyTemplate, TopologyTemplate) {
     let bolt = TopologyTemplateBuilder::new("Bolt")
@@ -64,7 +65,7 @@ fn make_bolt_parent_engine(n_default: Option<i64>) -> (reify_compiler::CompiledM
         .build();
 
     let checker = MockConstraintChecker::new();
-    let engine = Engine::new(Box::new(checker), None);
+    let engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     (module, engine)
 }
 
@@ -80,12 +81,12 @@ fn count_bolt_diameter_instances(values: &ValueMap) -> usize {
         .count()
 }
 
-// ─── step-7: collection sub elaboration in from_templates ───
+// ─── step-7: collection sub elaboration in from_env ───
 
 #[test]
 fn from_templates_creates_collection_instances() {
     let (parent, bolt) = make_bolt_parent_templates(Some(4));
-    let graph = EvaluationGraph::from_templates(&[parent, bolt]);
+    let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([parent, bolt]), &[]));
 
     // Verify 4 scoped instances exist: Parent.bolts[0].diameter through Parent.bolts[3].diameter
     for i in 0..4 {
@@ -339,7 +340,7 @@ fn eval_collection_list_aggregation() {
         .build();
 
     let checker = MockConstraintChecker::new();
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&module);
 
     // The per-member synthetic __list_bolts__grade cell should exist as a List of instance grade values.
@@ -408,7 +409,7 @@ fn eval_dynamic_index_collection_member_access_from_source() {
     assert!(errors.is_empty(), "compile errors: {:?}", errors);
 
     let checker = MockConstraintChecker::new();
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     // d = bolts[0].diameter should be 10mm = 0.01m, NOT Undef
@@ -458,7 +459,7 @@ fn eval_collection_aggregate_from_source() {
     assert!(errors.is_empty(), "compile errors: {:?}", errors);
 
     let checker = MockConstraintChecker::new();
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     // grades should be a List of 3 values (the bolt grades), not Undef
@@ -846,6 +847,36 @@ fn edit_param_phase4_invalidates_cache_for_shrunk_and_regrown_collection_instanc
     );
 }
 
+/// A cell planted at `Parent.bolts[3]` around the sub-instance registry (the
+/// hazard of a stamping site writing `graph.value_cells` directly) becomes
+/// the first unregistered slot once `edit_param` grows the collection to 3,
+/// and the post-resize check must refuse it.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "sub-instance registry disagrees with value_cells")]
+fn edit_param_resize_asserts_a_slot_stamped_around_the_registry() {
+    let (module, mut engine) = make_bolt_parent_engine(Some(2));
+    engine.eval(&module);
+    let stray_id = ValueCellId::new("Parent.bolts[3]", "diameter");
+    engine
+        .snapshot_mut()
+        .expect("snapshot after eval")
+        .graph
+        .value_cells
+        .insert(
+            stray_id.clone(),
+            reify_eval::graph::ValueCellNode {
+                id: stray_id,
+                kind: reify_compiler::ValueCellKind::Param,
+                cell_type: Type::length(),
+                default_expr: None,
+                content_hash: ContentHash::of_str("stray"),
+            },
+        );
+
+    let _ = engine.edit_param(ValueCellId::new("Parent", "n"), Value::Int(3));
+}
+
 // ─── Task 4530 step-1: grown instances track upstream param edits ───────────
 
 /// Task 4530 (step-1): Pins that collection instances grown by an `edit_param`
@@ -907,7 +938,7 @@ fn grown_collection_instances_track_upstream_param_edits() {
         .template(bolt)
         .build();
 
-    let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
     let n_id = ValueCellId::new("Parent", "n");
     let bolt_d_id = ValueCellId::new("Parent", "bolt_d");
 
@@ -1027,7 +1058,7 @@ fn grown_forall_constraints_trigger_solver_on_later_upstream_edit() {
     let captured = spy.captured_problems();
 
     let mut engine =
-        Engine::new(Box::new(MockConstraintChecker::new()), None).with_solver(Box::new(spy));
+        Engine::new(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(MockConstraintChecker::new()), None).with_solver(Box::new(spy));
 
     let n_id = ValueCellId::new("Parent", "n");
     let bolt_d_id = ValueCellId::new("Parent", "bolt_d");
