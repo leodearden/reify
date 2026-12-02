@@ -5,7 +5,8 @@
 # The library under test is PURE — every input arrives as an explicit
 # parameter, it invokes no git, reads no caller global, and parses no argv —
 # so this suite sources it directly and calls the three functions. There is no
-# repo fixture and no temp state to clean up.
+# repo fixture; the only temp state is the grep-stub directory Blocks I and J
+# put first on PATH, removed on EXIT.
 #
 # Blocks (added incrementally across task #7244's TDD steps):
 #   step-1 — the three functions' behaviour (escape, predicate, id harvest)
@@ -15,6 +16,8 @@
 #            harvest/arbiter AGREEMENT invariant, asserted as set EQUALITY
 #   esc-7244-16 — Block H: the conventional-commit subject arm, the form
 #            reify's own task commits use and the one the grammar lacked
+#   task #7614 — Block I: a grep error is never a verdict; the arbiter
+#            answers "unknown" (2) and names the failing grep on stderr
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -30,6 +33,12 @@ LIB="$REPO_ROOT/scripts/lib_task_citation.sh"
 }
 # shellcheck source=tests/infra/test_helpers.sh
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/grep_stub_fixture_lib.sh" ] || {
+    echo "ERROR: grep_stub_fixture_lib.sh not found at $SCRIPT_DIR/grep_stub_fixture_lib.sh"
+    exit 1
+}
+# shellcheck source=tests/infra/grep_stub_fixture_lib.sh
+source "$SCRIPT_DIR/grep_stub_fixture_lib.sh"
 
 echo "=== scripts/lib_task_citation.sh hermetic tests (task 7244) ==="
 
@@ -44,6 +53,10 @@ if [ ! -f "$LIB" ]; then
 fi
 # shellcheck source=scripts/lib_task_citation.sh
 source "$LIB"
+
+GREP_STUB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/reify-citation-grep-stub.XXXXXX")"
+trap 'rm -rf "$GREP_STUB_DIR"' EXIT
+grep_stub_install "$GREP_STUB_DIR"
 
 # ── negation wrapper ──────────────────────────────────────────────────────────
 # `assert` reports PASS on exit 0, so a "must NOT cite" case needs its verdict
@@ -580,6 +593,110 @@ assert "H11b: empty prefix — 'impl(2): …' still cites 2" \
 # H12 — the arm's boundary is locale-independent.
 assert "H12: 'fix: task/48é' cites 48 under a UTF-8 locale too (the arm runs under LC_ALL=C)" \
     bash -c 'source "$1"; LC_ALL=en_US.UTF-8 task_citation_message_cites "fix: task/48é" 48 "$2"' _ "$LIB" "$PFX"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Block I (task #7614) — a grep error is never a verdict
+#
+# Each arm of task_citation_message_cites asks grep. grep's exit 1 means "no
+# match"; anything above 1 (2 for an error, 126/127 for a failed spawn, 128+n
+# for a signal) means grep never answered. Reading that as "does not cite" is a
+# fail-open: warm-lane-degenerate-ref-check.sh turns it into `degenerate` on a
+# landed tip, and the contamination sweep into a benign peer census. So the
+# arbiter must answer exactly 2, "verdict unknown", and say which grep failed.
+#
+# The grep stub fails only the call whose arguments contain the needle, so the
+# earlier arms answer truthfully and the stub is reached at the chosen arm.
+# The needles are Block E's fragments, the strings each arm's ERE contains.
+# I0 runs first: the stub must fire when asked and pass through otherwise, or
+# I1-I5 could pass vacuously.
+# ─────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block I: a grep error is never a verdict (arbiter) ---"
+
+# _run_cites_stubbed <needle> <rc> <msg> <id> — run the arbiter with the stub
+# first on PATH, failing the grep whose arguments contain <needle> with <rc>.
+# Sets STUB_ST (the arbiter's status) and STUB_ERR (its stderr). The subshell
+# keeps the PATH change out of this shell, where assert's counters live.
+_run_cites_stubbed() {
+    local needle="$1" rc="$2" msg="$3" id="$4" errf
+    errf="$(mktemp "${TMPDIR:-/tmp}/reify-citation-stderr.XXXXXX")" || return 1
+    STUB_ST=0
+    (
+        PATH="$GREP_STUB_DIR:$PATH"
+        export GREP_STUB_FAIL_ON="$needle" GREP_STUB_RC="$rc"
+        task_citation_message_cites "$msg" "$id" "$PFX"
+    ) 2>"$errf" || STUB_ST=$?
+    STUB_ERR="$(<"$errf")"
+    rm -f "$errf"
+}
+
+# _has_lib_diagnostic <stderr> — true iff <stderr> carries a line other than
+# the stub's own `grep-stub:` line, i.e. the library spoke for itself.
+_has_lib_diagnostic() {
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            '' | 'grep-stub: '*) ;;
+            *) return 0 ;;
+        esac
+    done <<<"$1"
+    return 1
+}
+
+# _cites_errors <needle> <rc> <msg> <id> — true iff the arbiter answers EXACTLY
+# 2 and stderr carries the library's diagnostic. On failure it prints what it
+# saw, which assert dumps.
+_cites_errors() {
+    _run_cites_stubbed "$@" || return 1
+    [ "$STUB_ST" -eq 2 ] && _has_lib_diagnostic "$STUB_ERR" && return 0
+    printf 'status=%s\nstderr:\n%s\n' "$STUB_ST" "$STUB_ERR"
+    return 1
+}
+
+# _cites_status_is <expected> <needle> <msg> <id> — the arbiter's status under
+# the stub is exactly <expected>.
+_cites_status_is() {
+    local expected="$1"
+    shift
+    _run_cites_stubbed "$1" 2 "$2" "$3" || return 1
+    [ "$STUB_ST" -eq "$expected" ] && return 0
+    printf 'status=%s (want %s)\nstderr:\n%s\n' "$STUB_ST" "$expected" "$STUB_ERR"
+    return 1
+}
+
+# _stub_fires — the stub, called directly with its needle as an argument,
+# exits 2 without running the real grep.
+_stub_fires() {
+    local st=0
+    GREP_STUB_FAIL_ON='zz' "$GREP_STUB_DIR/grep" zz </dev/null 2>/dev/null || st=$?
+    [ "$st" -eq 2 ]
+}
+
+I_ABSENT_NEEDLE='NO-SUCH-NEEDLE'
+I_TIDY='chore: tidy up the readme'
+
+assert "I0a: control — the stub exits 2 when an argument carries its needle" \
+    _stub_fires
+assert "I0b: control — a needle no argument carries passes through: 'impl(77): s' cites 77" \
+    _cites_status_is 0 "$I_ABSENT_NEEDLE" 'impl(77): s' 77
+assert "I0c: control — a needle no argument carries passes through: '$I_TIDY' answers exactly 1" \
+    _cites_status_is 1 "$I_ABSENT_NEEDLE" "$I_TIDY" 77
+
+assert "I1: merge arm — a grep error on 'Merge task/77 into main' is status 2 plus a diagnostic" \
+    _cites_errors "$E_MERGE_FRAGMENT" 2 'Merge task/77 into main' 77
+assert "I2: conventional-commit arm — a grep error on 'impl(77): subject' is status 2 plus a diagnostic" \
+    _cites_errors "$E_KINDS_FRAGMENT" 2 'impl(77): subject' 77
+assert "I3: '#<id>' arm — a grep error on a body '#77' is status 2 plus a diagnostic" \
+    _cites_errors "$E_HASH_FRAGMENT" 2 "chore: tidy
+
+follows up on #77" 77
+for _needle in "$E_MERGE_FRAGMENT" "$E_KINDS_FRAGMENT" "$E_HASH_FRAGMENT"; do
+    assert "I4[$_needle]: an error is not a 'no' — '$I_TIDY' is status 2, not 1" \
+        _cites_errors "$_needle" 2 "$I_TIDY" 77
+done
+assert "I5: any status above 1 counts — a could-not-spawn 127 on the merge arm is status 2" \
+    _cites_errors "$E_MERGE_FRAGMENT" 127 'Merge task/77 into main' 77
 
 
 test_summary
