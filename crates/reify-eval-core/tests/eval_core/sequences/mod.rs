@@ -4,6 +4,7 @@
 
 mod case;
 mod charge;
+mod dependence;
 mod design;
 mod expected;
 mod faulty;
