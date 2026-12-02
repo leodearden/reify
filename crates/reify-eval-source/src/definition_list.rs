@@ -2,8 +2,11 @@
 //! program, each with its member table, its units of source and the
 //! definitions it uses, keyed by its qualified name.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use reify_ast::{Annotation, Declaration, MemberDecl, TraitBoundRef, TypeParamDecl};
-use reify_core::{DefinitionName, Diagnostic};
+use reify_core::{DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan};
 
 use crate::member_table::{self, DefinitionBody, LoweredTable, MemberTable};
 use crate::module_context::{ModuleContext, ModuleSet};
@@ -85,6 +88,7 @@ impl<'l> IntoIterator for &'l DefinitionList {
 /// are written alike and lowered alike.
 struct DefinitionSource<'a> {
     name: &'a str,
+    span: SourceSpan,
     bounds: &'a [TraitBoundRef],
     members: &'a [MemberDecl],
     marks: Marks,
@@ -95,12 +99,14 @@ impl<'a> DefinitionSource<'a> {
         match declaration {
             Declaration::Structure(def) => Some(Self {
                 name: &def.name,
+                span: def.span,
                 bounds: &def.trait_bounds,
                 members: &def.members,
                 marks: Marks::of(&def.annotations, &def.type_params),
             }),
             Declaration::Occurrence(def) => Some(Self {
                 name: &def.name,
+                span: def.span,
                 bounds: &def.trait_bounds,
                 members: &def.members,
                 marks: Marks::of(&def.annotations, &def.type_params),
@@ -118,18 +124,15 @@ pub(crate) struct LoweredDefinition {
     pub(crate) marks: Marks,
 }
 
-/// The definitions `module` declares, in source order; the traits they
-/// conform to may be declared in any of `modules`.
+/// The definitions `module` declares, in source order, the first of each
+/// name only; the traits they conform to may be declared in any of `modules`.
 pub(crate) fn lower_module<'p, 'm>(
     module: &'p ModuleContext<'m>,
     modules: &ModuleSet<'p, 'm>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Vec<LoweredDefinition>, SourceRefusal> {
-    module
-        .parsed()
-        .declarations
-        .iter()
-        .filter_map(DefinitionSource::of)
+    first_declarations(module, diagnostics)
+        .into_iter()
         .map(|source| {
             let name = module.own_definition(source.name);
             let Some(template) = module.own_template(source.name) else {
@@ -149,4 +152,40 @@ pub(crate) fn lower_module<'p, 'm>(
             })
         })
         .collect()
+}
+
+/// The structure and occurrence definitions `module` declares, in source
+/// order, keeping the first of each name. Each later one is reported and left
+/// out, so it is never lowered against the first's template, the only one the
+/// existing compile keeps for the name.
+fn first_declarations<'m>(
+    module: &ModuleContext<'m>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<DefinitionSource<'m>> {
+    let mut first_spans: HashMap<&str, SourceSpan> = HashMap::new();
+    let mut first = Vec::new();
+    for source in module
+        .parsed()
+        .declarations
+        .iter()
+        .filter_map(DefinitionSource::of)
+    {
+        match first_spans.entry(source.name) {
+            Entry::Occupied(earlier) => {
+                diagnostics.push(defined_again(source.name, source.span, *earlier.get()));
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(source.span);
+                first.push(source);
+            }
+        }
+    }
+    first
+}
+
+fn defined_again(name: &str, repeat: SourceSpan, first: SourceSpan) -> Diagnostic {
+    Diagnostic::error(format!("`{name}` is defined more than once in this module"))
+        .with_code(DiagnosticCode::DuplicateDefinition)
+        .with_label(DiagnosticLabel::new(repeat, "defined again here"))
+        .with_label(DiagnosticLabel::new(first, "first defined here"))
 }
