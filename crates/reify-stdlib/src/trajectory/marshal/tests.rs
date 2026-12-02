@@ -595,8 +595,6 @@ fn single_real(v: &Value, ctx: &str) -> f64 {
 /// `SPLINE_TOL`. A clamped cubic whose endpoint slopes equal the exact
 /// cubic first-derivative reproduces p' exactly
 /// (`spline.rs::cubic_clamped_spline_reproduces_general_cubic_exactly`).
-/// RED because `eval_trajectory` still returns `Some(Value::Undef)` for
-/// `"evaluate_profile_dot"`.
 #[test]
 fn evaluate_profile_dot_eval_boundary() {
     let profile = clamped_cubic_profile();
@@ -637,8 +635,6 @@ fn evaluate_profile_ddot_eval_boundary() {
 
 /// `profile_duration(profile)` returns a `Value::Scalar{TIME}` whose
 /// `si_value` equals the knot span of `clamped_cubic_profile()` (0..4 = 4s).
-/// RED because `eval_trajectory` still returns `Some(Value::Undef)` for
-/// `"profile_duration"`.
 #[test]
 fn profile_duration_eval_boundary() {
     let profile = clamped_cubic_profile();

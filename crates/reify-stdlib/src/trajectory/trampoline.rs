@@ -24,9 +24,6 @@
 //!
 //! The `Value`↔core marshalling these composers and accessors call lives in
 //! `super::marshal`.
-//!
-//! Populated incrementally across task π's TDD steps (cache keys → marshalling
-//! → composers → accessors).
 
 use std::ops::RangeInclusive;
 
