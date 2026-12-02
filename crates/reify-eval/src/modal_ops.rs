@@ -12113,19 +12113,11 @@ mod tests {
             &CancellationHandle::new(),
         );
 
-        let ComputeOutcome::Completed { diagnostics, .. } = outcome else {
-            panic!("expected Completed outcome");
-        };
-
-        // Must emit at least one Error diagnostic.
+        let diagnostics = assert_failed_with_error(outcome, "E_MechanismModalNoMass");
         let error_diags: Vec<_> = diagnostics
             .iter()
             .filter(|d| d.severity == reify_core::Severity::Error)
             .collect();
-        assert!(
-            !error_diags.is_empty(),
-            "must emit ≥1 Error diagnostic; got {diagnostics:?}",
-        );
 
         // The error message must contain the body list index (0) and the id (42).
         let combined: String = error_diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join(" ");
@@ -12139,15 +12131,15 @@ mod tests {
         );
     }
 
-    /// Degenerate path: `solve_mechanism_modal_trampoline` returns a Completed
-    /// outcome with an empty modes list and at least one Error-severity diagnostic
-    /// when the mechanism has no spanning-tree bodies.
+    /// `solve_mechanism_modal_trampoline` fails with the generic
+    /// `E_MechanismModalNoMass` Error when the mechanism has no spanning-tree
+    /// bodies.
     ///
     /// This pins the `E_MechanismModalNoMass` error path added in step-6 so that
-    /// a regression that, e.g., stops emitting the Error diagnostic or returns a
-    /// non-empty modes list on an empty-body mechanism is caught immediately.
+    /// a regression that, e.g., stops emitting the Error diagnostic or completes
+    /// an empty-body mechanism is caught immediately.
     #[test]
-    fn mechanism_modal_degenerate_empty_bodies_returns_error_diagnostic() {
+    fn mechanism_modal_with_no_bodies_fails_with_an_error() {
         use std::collections::BTreeMap;
 
         // Mechanism with an empty bodies list → assemble_mechanism_km returns None.
@@ -12181,41 +12173,12 @@ mod tests {
             &CancellationHandle::new(),
         );
 
-        let ComputeOutcome::Completed { result, diagnostics, .. } = outcome else {
-            panic!("degenerate path must return Completed; got non-Completed outcome");
-        };
-
-        // Must emit at least one Error diagnostic.
-        assert!(
-            diagnostics.iter().any(|d| d.severity == reify_core::Severity::Error),
-            "degenerate path must emit ≥1 Error diagnostic; got {diagnostics:?}",
-        );
-
-        // Result must be a ModalResult StructureInstance with an empty modes list.
-        let data = match &result {
-            Value::StructureInstance(d) => d,
-            other => panic!(
-                "degenerate result must be a ModalResult StructureInstance; got {other:?}"
-            ),
-        };
-        assert_eq!(
-            data.type_name, "ModalResult",
-            "degenerate result type_name must be ModalResult; got {:?}",
-            data.type_name
-        );
-        let modes = match data.fields.get("modes") {
-            Some(Value::List(m)) => m,
-            other => panic!("modes field must be a List; got {other:?}"),
-        };
-        assert!(
-            modes.is_empty(),
-            "degenerate path must return an empty modes list; got {modes:?}",
-        );
+        assert_failed_with_error(outcome, "E_MechanismModalNoMass");
     }
 
-    /// Degenerate path: `solve_mechanism_modal_trampoline` returns a Completed
-    /// outcome with an empty modes list and a distinct `E_MechanismModalClosedChain`
-    /// Error diagnostic when the mechanism has non-empty `loop_closures`.
+    /// `solve_mechanism_modal_trampoline` fails with a distinct
+    /// `E_MechanismModalClosedChain` Error when the mechanism has non-empty
+    /// `loop_closures`.
     ///
     /// Pins the amendment from the code review (suggestion 2): the closed-chain
     /// error must be distinguishable from the "no spanning-tree bodies / no mass"
@@ -12252,39 +12215,13 @@ mod tests {
             &CancellationHandle::new(),
         );
 
-        let ComputeOutcome::Completed { result, diagnostics, .. } = outcome else {
-            panic!("closed-chain path must return Completed; got non-Completed outcome");
-        };
-
         // Must emit exactly the closed-chain error, not the no-mass error.
-        assert!(
-            diagnostics.iter().any(|d| {
-                d.severity == reify_core::Severity::Error
-                    && d.message.contains("E_MechanismModalClosedChain")
-            }),
-            "closed-chain must emit E_MechanismModalClosedChain Error diagnostic; \
-             got {diagnostics:?}",
-        );
+        let diagnostics = assert_failed_with_error(outcome, "E_MechanismModalClosedChain");
         assert!(
             !diagnostics.iter().any(|d| d.message.contains("E_MechanismModalNoMass")),
             "closed-chain must NOT emit E_MechanismModalNoMass (wrong attribution); \
              got {diagnostics:?}",
         );
-
-        // Result must still be a degenerate ModalResult with an empty modes list.
-        let data = match &result {
-            Value::StructureInstance(d) => d,
-            other => panic!(
-                "closed-chain degenerate result must be ModalResult StructureInstance; \
-                 got {other:?}"
-            ),
-        };
-        assert_eq!(data.type_name, "ModalResult");
-        let modes = match data.fields.get("modes") {
-            Some(Value::List(m)) => m,
-            other => panic!("modes field must be a List; got {other:?}"),
-        };
-        assert!(modes.is_empty(), "degenerate result must have empty modes; got {modes:?}");
     }
 
     // ── Mechanism-modal first-mode frequency tests (task 4271 steps 5–6) ────
