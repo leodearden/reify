@@ -52,12 +52,14 @@ impl<'a> InequalityLeaf<'a> {
 /// down and hand `f` each non-`And` node, in left-to-right order. A non-`And`
 /// expression is its own single leaf.
 ///
-/// THE ONLY `And`-splitting recursion in the crate. The slack and floor
-/// collectors (through [`for_each_inequality_leaf`]), the bound derivation and
-/// the pre-solve refutation all drive it, so they cannot disagree about what a
-/// leaf is. If a future change teaches them another STRUCTURAL connective —
-/// splitting `Or`, the blind spot the abstention docs repeatedly name — it
-/// belongs here, once, and every caller inherits it.
+/// The one leaf walk shared by the slack and floor collectors (through
+/// [`for_each_inequality_leaf`]), the bound derivation and the pre-solve
+/// refutation, so those four cannot disagree about what a leaf is. If a future
+/// change teaches them another STRUCTURAL connective — splitting `Or`, the
+/// blind spot the abstention docs repeatedly name — it belongs here, once, and
+/// those four inherit it. The solver's `constraint_residual` and
+/// `constraint_violation` compose `And` and `Or` residuals by their own
+/// recursion and do not use this walk.
 pub(crate) fn for_each_leaf_conjunct(expr: &CompiledExpr, f: &mut impl FnMut(&CompiledExpr)) {
     if let CompiledExprKind::BinOp {
         op: BinOp::And,

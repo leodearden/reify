@@ -1034,8 +1034,11 @@ fn synthesise_floor_constraints(
     );
 
     // Use the first original constraint's ID as a stable anchor for all floor
-    // constraints (avoids panics; the ID is not diagnostic-significant here).
-    let anchor_id = constraints[0].0.clone();
+    // constraints (the ID is not diagnostic-significant here). No constraint
+    // means no floor term, so there is nothing to append.
+    let Some((anchor_id, _)) = constraints.first() else {
+        return;
+    };
 
     for (slack_expr, bound_expr, slack_type) in floor_terms {
         let margin = robustness_margin_for(&bound_expr, values, functions, dispatch);
@@ -1504,8 +1507,8 @@ enum StrictBound {
     /// That guarantee is exact for the DIRECT shape only. A rearranged shape
     /// (`p − k OP c`, `2·p OP c`, …) is directed-rounded by HC4, so an exact
     /// rearrangement stays exact; an inexact one is settled onto the leaf's own
-    /// non-strict verdict ([`LeafProbe::edge`]), but one step inside it is not
-    /// guaranteed to satisfy the STRICT leaf (task #7959).
+    /// non-strict verdict ([`LeafProbe::settled_edge`]), but one step inside it
+    /// is not guaranteed to satisfy the STRICT leaf (task #7959).
     SteppedInside,
 }
 
@@ -1761,7 +1764,7 @@ fn derive_from_leaf(leaf: &CompiledExpr, ctx: &DerivationCtx<'_>, out: &mut [Der
     let mut probe = LeafProbe::of(leaf, &relation, ctx);
     for (auto, (side, derived)) in bx.iter().zip(out.iter_mut()).enumerate() {
         let mut edge = |value: f64, inward: fn(f64) -> f64| match probe.as_mut() {
-            Some(probe) if probe.auto == auto => probe.edge(value, inward),
+            Some(probe) if probe.auto == auto => probe.settled_edge(value, inward),
             _ => (value, relation.is_strict()),
         };
         if side.lo().is_finite() {
@@ -1823,7 +1826,7 @@ fn refuted_before_solve(
     })
 }
 
-/// How many ulps [`LeafProbe::edge`] may move a derived side.
+/// How many ulps [`LeafProbe::settled_edge`] may move a derived side.
 const SETTLE_MAX_STEPS: usize = 4;
 
 /// A fully compiled order leaf over ONE Scalar auto and no other moving
@@ -1893,7 +1896,7 @@ impl<'p> LeafProbe<'p> {
     /// [`SETTLE_MAX_STEPS`], until the leaf's NON-STRICT closure holds there;
     /// one that never settles is kept as derived. It is strict when the leaf is
     /// and the strict leaf does not hold at the settled value.
-    fn edge(&mut self, derived: f64, inward: fn(f64) -> f64) -> (f64, bool) {
+    fn settled_edge(&mut self, derived: f64, inward: fn(f64) -> f64) -> (f64, bool) {
         let closure = match self.op {
             BinOp::Gt => BinOp::Ge,
             BinOp::Lt => BinOp::Le,
@@ -9440,9 +9443,8 @@ mod tests {
     /// [step-3 GREEN immediately] Scalar auto param with equality-only constraints:
     /// `build_centrality_objective` must return `None` (no inequality slacks → first-feasible).
     ///
-    /// `collect_slack_terms` skips BinOp::Eq entirely, so slacks is empty → None is
-    /// returned already by the step-2 implementation (no inequality slacks guard).
-    /// This test documents and locks in that existing correct behaviour.
+    /// `centrality_gate` declines a scope with no inequality slack, and an `==`
+    /// leaf has none.
     #[test]
     fn centrality_objective_none_without_inequalities() {
         use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};

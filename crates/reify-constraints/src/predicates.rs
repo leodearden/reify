@@ -1,6 +1,8 @@
-//! The solver's predicate home (solver-crates-layering D15): the questions the
-//! solver, the registry and reify-eval ask about a constraint set or an
-//! objective, answered once here rather than re-derived at each caller.
+//! The solver's regime predicates and its objective-fold primitive
+//! (solver-crates-layering D15): the questions the solver, the registry and
+//! reify-eval ask about a constraint set or an objective, and the signed
+//! weight × value term every weighted-sum fold adds, each answered once here
+//! rather than re-derived at each caller.
 
 use reify_core::{DimensionVector, Type};
 use reify_ir::{CompiledExpr, ObjectiveSense, ObjectiveSet, ObjectiveTerm};
