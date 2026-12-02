@@ -2,11 +2,13 @@
 //! program, each with its member table, its units of source and the
 //! definitions it uses, keyed by its qualified name.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use reify_ast::{Annotation, Declaration, MemberDecl, TraitBoundRef, TypeParamDecl};
-use reify_core::{DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan};
+use reify_core::{
+    DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, InstancePath, SourceSpan,
+};
 
 use crate::member_table::{self, DefinitionBody, LoweredTable, MemberTable};
 use crate::module_context::{ModuleContext, ModuleSet};
@@ -46,15 +48,25 @@ impl Marks {
     }
 }
 
-/// The program's definitions: the entry module's, then the user modules',
-/// then the standard library's, each module's in source order.
+/// The program's definitions, each once, by its qualified name: the entry
+/// module's, then the user modules', then the standard library's, each
+/// module's in source order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DefinitionList {
     definitions: Vec<Definition>,
 }
 
 impl DefinitionList {
+    /// Panics if `definitions` names a definition twice: `lower_module`
+    /// reports a repeated name instead of listing it.
     pub(crate) fn new(definitions: Vec<Definition>) -> Self {
+        if let Some(repeat) = first_repeat(&definitions) {
+            panic!(
+                "`{}` is listed twice: a definition list names each definition once, by its \
+                 qualified name, and lower_module reports a repeat instead of listing it",
+                InstancePath::new(repeat.clone())
+            );
+        }
         Self { definitions }
     }
 
@@ -73,6 +85,14 @@ impl DefinitionList {
     pub fn is_empty(&self) -> bool {
         self.definitions.is_empty()
     }
+}
+
+fn first_repeat(definitions: &[Definition]) -> Option<&DefinitionName> {
+    let mut listed = HashSet::new();
+    definitions
+        .iter()
+        .map(|definition| &definition.name)
+        .find(|name| !listed.insert(*name))
 }
 
 impl<'l> IntoIterator for &'l DefinitionList {
