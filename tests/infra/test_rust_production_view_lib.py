@@ -189,7 +189,8 @@ mod tests {
 }
 pub fn after() {}
 """
-PROD_MOD_BODY = "    fn prod_marker() { x.partial_cmp(&y).unwrap() }\n}\nfn after() {}\n"
+EVERY_HOSTILE_SHAPE_VISIBLE = [1, 2, 3, EVERY_HOSTILE_SHAPE_IN_ONE_MOD.count("\n")]
+PROD_MOD_BODY ="    fn prod_marker() { x.partial_cmp(&y).unwrap() }\n}\nfn after() {}\n"
 SELF_TERMINATING_MOD_CASES = [
     ("#[cfg(test)]\nmod tests;\nmod production_mod {\n" + PROD_MOD_BODY, [1, 2, 3, 4, 5, 6]),
     ("#[cfg(test)]\nmod tests;\n\nmod production_mod {\n" + PROD_MOD_BODY, [1, 2, 3, 4, 5, 6, 7]),
@@ -201,6 +202,15 @@ SELF_TERMINATING_MOD_CASES = [
 ARMING_MATRIX = (
     [(attr, ARMED_VISIBLE) for attr in ARMING_ATTRS]
     + [(attr, UNARMED_VISIBLE) for attr in NON_ARMING_ATTRS]
+)
+SKIPPER_DECISION_CASES = (
+    [(text, INTERPOSED_LINE_VISIBLE) for text in INTERPOSED_LINE_MODS]
+    + [
+        (template.format(attr=attr), expected)
+        for template, expected in BARE_ITEM_TEMPLATES
+        for attr in BARE_ITEM_TEST_GATES
+    ]
+    + [(EVERY_HOSTILE_SHAPE_IN_ONE_MOD, EVERY_HOSTILE_SHAPE_VISIBLE)]
 )
 
 
@@ -282,7 +292,7 @@ class TestCrossLineState(unittest.TestCase):
             ["0|x ", "1|", "1| y", '0|let s = "', "1|", '1|";'],
         )
 
-    def test_a_multi_line_raw_string_carries_its_open_brace_across_lines(self):
+    def test_a_multi_line_raw_string_state_carries_across_lines(self):
         text = 'let source = r#"pub structure Bolt {\n    diameter: 5mm\n"#;\nx {\n'
         result = run_lexer('{ code = _strip_line($0); print carried_in "|" code }', text)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -413,9 +423,8 @@ class TestTestModuleArming(TempDirCase):
                 self.assertEqual(self.visible_lines(text), INTERPOSED_LINE_VISIBLE)
 
     def test_every_hostile_shape_inside_one_armed_mod_stays_skipped(self):
-        last = EVERY_HOSTILE_SHAPE_IN_ONE_MOD.count("\n")
         self.assertEqual(
-            self.visible_lines(EVERY_HOSTILE_SHAPE_IN_ONE_MOD), [1, 2, 3, last]
+            self.visible_lines(EVERY_HOSTILE_SHAPE_IN_ONE_MOD), EVERY_HOSTILE_SHAPE_VISIBLE
         )
 
 
@@ -463,15 +472,25 @@ class TestPortability(TempDirCase):
         self.assertEqual(mawk.stdout, default.stdout)
         self.assertEqual([int(n) for n in lines_of(mawk)], PRODUCTION_VIEW_VISIBLE)
 
+    def assert_view_agrees_under_mawk(self, text, expected):
+        path = self.write("portability.rs", text)
+        default = run_view("{ print FNR }", path)
+        mawk = run_view("{ print FNR }", path, env=self.mawk_env)
+        self.assertEqual(mawk.returncode, 0, mawk.stderr)
+        self.assertEqual(mawk.stdout, default.stdout)
+        self.assertEqual([int(n) for n in lines_of(mawk)], expected)
+
     def test_arming_matrix_agrees_under_mawk(self):
         for attr, expected in ARMING_MATRIX:
             with self.subTest(attr=attr):
-                path = self.write("arming.rs", GATED_MOD_TEMPLATE.format(attr=attr))
-                default = run_view("{ print FNR }", path)
-                mawk = run_view("{ print FNR }", path, env=self.mawk_env)
-                self.assertEqual(mawk.returncode, 0, mawk.stderr)
-                self.assertEqual(mawk.stdout, default.stdout)
-                self.assertEqual([int(n) for n in lines_of(mawk)], expected)
+                self.assert_view_agrees_under_mawk(
+                    GATED_MOD_TEMPLATE.format(attr=attr), expected
+                )
+
+    def test_keep_armed_and_disarm_decisions_agree_under_mawk(self):
+        for text, expected in SKIPPER_DECISION_CASES:
+            with self.subTest(text=text):
+                self.assert_view_agrees_under_mawk(text, expected)
 
     def test_the_shim_really_selects_mawk(self):
         result = subprocess.run(
