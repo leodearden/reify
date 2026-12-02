@@ -1,6 +1,9 @@
-//! The located message each Tensegrity-consuming trampoline returns for a
-//! malformed `Tensegrity`, pinned whole through the trampolines themselves, and
-//! the viewport's `Undef` for the same structure.
+//! What only the trampolines themselves prove: each threads its own consumer
+//! name and code into the one decoder's messages and range-checks its anchors
+//! or supports through it, `form_find_free` keeps `form_find`'s wording, the
+//! first faulty field wins, and the viewport's `Undef` comes from the same
+//! decoder. The full located-message matrix is pinned once, beside its
+//! formatter, in `super::tests`.
 
 use crate::compute_targets::form_find::{
     solve_form_find_free_trampoline, solve_form_find_trampoline,
@@ -23,8 +26,9 @@ type Trampoline = fn(
     &CancellationHandle,
 ) -> ComputeOutcome;
 
-/// Builds a load trampoline's inputs from a structure and its supports.
-type LoadInputs = fn(Value, &[i64]) -> Vec<Value>;
+/// Builds a trampoline's inputs from a structure and its node indices (the
+/// anchors of `form_find`, the supports of the load trampolines).
+type Inputs = fn(Value, &[i64]) -> Vec<Value>;
 
 const FF: &str = "E_FormFindInfeasible";
 const TL: &str = "E_TensegrityLoadInfeasible";
@@ -111,157 +115,27 @@ fn well_formed() -> Value {
     tensegrity(three_points(), &[[0, 1]], &[[1, 2]], None)
 }
 
-fn with_field(t: Value, key: &str, value: Option<Value>) -> Value {
+fn with_field(t: Value, key: &str, value: Value) -> Value {
     let Value::StructureInstance(mut data) = t else {
         panic!("fixture must be a StructureInstance, got {t:?}");
     };
-    match value {
-        Some(v) => data.fields.insert(key.to_string(), v),
-        None => data.fields.remove(&key.to_string()),
-    }
+    data.fields.insert(key.to_string(), value);
     Value::StructureInstance(data)
-}
-
-fn assert_form_find_failures(cases: Vec<(Value, String)>) {
-    for (structure, expected) in cases {
-        assert_eq!(
-            failure(
-                solve_form_find_trampoline,
-                &form_find_inputs(structure, &[0])
-            ),
-            expected
-        );
-    }
-}
-
-#[test]
-fn form_find_reports_structure_and_node_faults() {
-    let flat = Value::Point(vec![Value::length(0.0), Value::length(0.0)]);
-    let string_coordinate = Value::Point(vec![
-        Value::length(0.0),
-        Value::String("x".to_string()),
-        Value::length(0.0),
-    ]);
-    assert_form_find_failures(vec![
-        (
-            Value::Real(1.0),
-            format!("{FF}: form_find expected a Tensegrity structure, got Real(1.0)"),
-        ),
-        (
-            with_field(well_formed(), "nodes", None),
-            format!("{FF}: Tensegrity.nodes must be a list of points, got None"),
-        ),
-        (
-            tensegrity(
-                vec![point3(0.0, 0.0, 0.0), flat.clone()],
-                &[[0, 1]],
-                &[],
-                None,
-            ),
-            format!("{FF}: Tensegrity.nodes[1] must be a 3-component point, got {flat:?}"),
-        ),
-        (
-            tensegrity(
-                vec![string_coordinate, point3(1.0, 0.0, 0.0)],
-                &[[0, 1]],
-                &[],
-                None,
-            ),
-            format!("{FF}: Tensegrity.nodes[0] has a non-numeric coordinate"),
-        ),
-    ]);
-}
-
-#[test]
-fn form_find_reports_member_faults() {
-    assert_form_find_failures(vec![
-        (
-            with_field(well_formed(), "struts", None),
-            format!("{FF}: Tensegrity.struts must be a list of index pairs, got None"),
-        ),
-        (
-            with_field(
-                well_formed(),
-                "struts",
-                Some(rows(vec![int_list(&[0, 1, 2])])),
-            ),
-            format!("{FF}: Tensegrity.struts[0] must be a 2-element index list"),
-        ),
-        (
-            with_field(
-                well_formed(),
-                "cables",
-                Some(rows(vec![Value::List(vec![
-                    Value::Real(0.0),
-                    Value::Int(1),
-                ])])),
-            ),
-            format!("{FF}: Tensegrity.cables[0] must be two integer indices"),
-        ),
-        (
-            tensegrity(three_points(), &[[0, 1]], &[[-1, 1]], None),
-            format!("{FF}: Tensegrity.cables[0] start index -1 is out of range 0..3"),
-        ),
-        (
-            tensegrity(
-                vec![point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0)],
-                &[[0, 5]],
-                &[],
-                None,
-            ),
-            format!("{FF}: Tensegrity.struts[0] end index 5 is out of range 0..2"),
-        ),
-    ]);
-}
-
-#[test]
-fn form_find_reports_surface_faults() {
-    let with_surfaces = |value: Value| with_field(well_formed(), "surfaces", Some(value));
-    assert_form_find_failures(vec![
-        (
-            with_surfaces(Value::Int(5)),
-            format!("{FF}: Tensegrity.surfaces must be a list of index triples, got Some(Int(5))"),
-        ),
-        (
-            with_surfaces(rows(vec![int_list(&[0, 1])])),
-            format!("{FF}: Tensegrity.surfaces[0] must be a 3-element index list"),
-        ),
-        (
-            with_surfaces(rows(vec![Value::List(vec![
-                Value::Real(0.0),
-                Value::Int(1),
-                Value::Int(2),
-            ])])),
-            format!("{FF}: Tensegrity.surfaces[0] must be three integer indices"),
-        ),
-        (
-            with_surfaces(rows(vec![int_list(&[7, 1, 2])])),
-            format!("{FF}: Tensegrity.surfaces[0].0 index 7 is out of range 0..3"),
-        ),
-    ]);
 }
 
 #[test]
 fn form_find_reports_the_first_field_in_field_order() {
     let struts_and_surfaces = with_field(
-        with_field(well_formed(), "struts", Some(rows(vec![int_list(&[0, 9])]))),
+        with_field(well_formed(), "struts", rows(vec![int_list(&[0, 9])])),
         "surfaces",
-        Some(Value::Int(5)),
+        Value::Int(5),
     );
-    assert_form_find_failures(vec![(
-        struts_and_surfaces,
-        format!("{FF}: Tensegrity.struts[0] end index 9 is out of range 0..3"),
-    )]);
-}
-
-#[test]
-fn form_find_reports_an_out_of_range_anchor() {
     assert_eq!(
         failure(
             solve_form_find_trampoline,
-            &form_find_inputs(well_formed(), &[9])
+            &form_find_inputs(struts_and_surfaces, &[0])
         ),
-        format!("{FF}: anchors[0] index 9 is out of range 0..3")
+        format!("{FF}: Tensegrity.struts[0] end index 9 is out of range 0..3")
     );
 }
 
@@ -277,23 +151,32 @@ fn form_find_free_reports_a_non_tensegrity_in_form_find_wording() {
 }
 
 #[test]
-fn load_trampolines_report_structure_member_and_support_faults() {
+fn each_trampoline_locates_faults_under_its_own_consumer_and_code() {
     let out_of_range_strut = tensegrity(three_points(), &[[0, 5]], &[], None);
-    let cases: [(Trampoline, LoadInputs, &str, &str); 2] = [
+    let cases: [(Trampoline, Inputs, &str, &str, &str); 3] = [
+        (
+            solve_form_find_trampoline,
+            form_find_inputs,
+            FF,
+            "form_find",
+            "anchors",
+        ),
         (
             solve_tensegrity_load_trampoline,
             tensegrity_load_inputs,
             TL,
             "tensegrity_load",
+            "supports",
         ),
         (
             solve_membrane_load_trampoline,
             membrane_load_inputs,
             ML,
             "membrane_load",
+            "supports",
         ),
     ];
-    for (trampoline, inputs, code, consumer) in cases {
+    for (trampoline, inputs, code, consumer, node_indices) in cases {
         assert_eq!(
             failure(trampoline, &inputs(Value::Real(1.0), &[0])),
             format!("{code}: {consumer} expected a Tensegrity structure, got Real(1.0)")
@@ -304,7 +187,7 @@ fn load_trampolines_report_structure_member_and_support_faults() {
         );
         assert_eq!(
             failure(trampoline, &inputs(well_formed(), &[9])),
-            format!("{code}: supports[0] index 9 is out of range 0..3")
+            format!("{code}: {node_indices}[0] index 9 is out of range 0..3")
         );
     }
 }
