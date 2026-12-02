@@ -23,7 +23,7 @@ use reify_compiler::{
     CompiledGeometryOp, GEOMETRY_QUERY_NAMES, PrimitiveKind, WHOLE_HANDLE_GEOMETRY_QUERY_NAMES,
     compile,
 };
-use reify_core::{ConstraintNodeId, Severity, ValueCellId};
+use reify_core::{ConstraintNodeId, Diagnostic, DiagnosticCode, Severity, ValueCellId};
 use reify_ir::CompiledExprKind;
 
 /// `let v = volume(torus(20mm,5mm))` — the inline whole-handle-query form. The
@@ -276,9 +276,46 @@ fn whole_handle_geometry_query_oracle_parity() {
 // otherwise avoid exponent/compound unit literals where practical.
 // ---------------------------------------------------------------------------
 
-/// Parse + compile `source`, returning (every Error-severity diagnostic message,
-/// the names of all `__geoq_`-prefixed realizations across all templates).
-fn compile_probe(source: &str) -> (Vec<String>, Vec<String>) {
+/// The Error diagnostics carrying `InlineGeometryQueryNotHoisted`: an inline
+/// geometry query in a position the hoist cannot reach (task 10037).
+fn not_hoisted_errors(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
+    diagnostics
+        .iter()
+        .filter(|d| {
+            d.severity == Severity::Error
+                && d.code == Some(DiagnosticCode::InlineGeometryQueryNotHoisted)
+        })
+        .collect()
+}
+
+/// What compiling one hoist-scope fixture produced.
+struct HoistProbe {
+    /// Every Error-severity diagnostic message.
+    errors: Vec<String>,
+    /// How many Errors carry `InlineGeometryQueryNotHoisted`.
+    not_hoisted: usize,
+    /// The names of all `__geoq_`-prefixed realizations across all templates.
+    hoisted: Vec<String>,
+    /// How many Warnings contain [`UNGUARDED_REF_WARNING`]. That lint (the
+    /// reference-safety block of `compile_entity`) carries no `DiagnosticCode`,
+    /// so this message fragment is its only handle.
+    unguarded_refs: usize,
+}
+
+/// The message fragment of the warning for an unconditional read of a cell a
+/// guarded group declares.
+const UNGUARDED_REF_WARNING: &str = "unguarded reference to guarded cell";
+
+/// How many Warnings in `diagnostics` contain [`UNGUARDED_REF_WARNING`].
+fn unguarded_ref_warnings(diagnostics: &[Diagnostic]) -> usize {
+    diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning && d.message.contains(UNGUARDED_REF_WARNING))
+        .count()
+}
+
+/// Parse + compile `source` into a [`HoistProbe`].
+fn compile_probe(source: &str) -> HoistProbe {
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_geoq_binder"));
     assert!(
         parsed.errors.is_empty(),
@@ -299,13 +336,32 @@ fn compile_probe(source: &str) -> (Vec<String>, Vec<String>) {
         .filter_map(|r| r.name.clone())
         .filter(|n| n.starts_with("__geoq_"))
         .collect();
-    (errors, hoisted)
+    HoistProbe {
+        errors,
+        not_hoisted: not_hoisted_errors(&compiled.diagnostics).len(),
+        hoisted,
+        unguarded_refs: unguarded_ref_warnings(&compiled.diagnostics),
+    }
 }
 
-/// Assert the two hoist-specific invariants: exactly `expected_hoists`
-/// `__geoq_` realizations, and zero `unresolved name` Error diagnostics.
-fn assert_hoist_scope(what: &str, source: &str, expected_hoists: usize) {
-    let (errors, hoisted) = compile_probe(source);
+/// Assert the hoist-specific invariants: exactly `expected_hoists` `__geoq_`
+/// realizations, zero `unresolved name` Error diagnostics, and exactly
+/// `expected_not_hoisted` `InlineGeometryQueryNotHoisted` Errors — one per
+/// inline query left in a position the hoist cannot reach. Returns the probe
+/// for any further assertion.
+fn assert_hoist_scope(
+    what: &str,
+    source: &str,
+    expected_hoists: usize,
+    expected_not_hoisted: usize,
+) -> HoistProbe {
+    let probe = compile_probe(source);
+    let HoistProbe {
+        errors,
+        not_hoisted,
+        hoisted,
+        ..
+    } = &probe;
     let unresolved: Vec<&String> = errors
         .iter()
         .filter(|m| m.contains("unresolved name"))
@@ -323,12 +379,18 @@ fn assert_hoist_scope(what: &str, source: &str, expected_hoists: usize) {
          got {}: {hoisted:?}",
         hoisted.len()
     );
+    assert_eq!(
+        *not_hoisted, expected_not_hoisted,
+        "{what}: expected exactly {expected_not_hoisted} InlineGeometryQueryNotHoisted \
+         Error(s) (all errors: {errors:?})"
+    );
+    probe
 }
 
 /// `ExprKind::Quantifier` binder: `forall s in sizes: volume(box(s, s, s))`. The
 /// quantifier variable `s` is bound only inside the predicate, so hoisting
 /// `box(s, s, s)` to the member list makes `s` unbound there. The query under the
-/// binder must simply retain the pre-existing base behaviour (`Value::Undef`).
+/// binder is the coded compile Error instead (task 10037).
 #[test]
 fn quantifier_bound_var_is_not_hoisted() {
     let source = r#"structure def G {
@@ -337,7 +399,7 @@ fn quantifier_bound_var_is_not_hoisted() {
     let vmax = volume(gref)
     let ok = forall s in sizes: volume(box(s, s, s)) < vmax
 }"#;
-    assert_hoist_scope("quantifier-bound `s`", source, 0);
+    assert_hoist_scope("quantifier-bound `s`", source, 0, 1);
 }
 
 /// `ExprKind::Lambda` binder: `flat_map(sizes, |s| [volume(box(s, s, s))])`. The
@@ -350,7 +412,7 @@ fn lambda_param_is_not_hoisted() {
     param sizes: List<Length> = [1mm, 2mm]
     let vs = flat_map(sizes, |s| [volume(box(s, s, s))])
 }"#;
-    assert_hoist_scope("lambda-param `s`", source, 0);
+    assert_hoist_scope("lambda-param `s`", source, 0, 1);
 }
 
 /// `MatchPattern::VariantBind` binder: a match arm's destructured field binding
@@ -366,12 +428,13 @@ structure def M {
         Flat => 0mm^3
     }
 }"#;
-    assert_hoist_scope("match-pattern binder `r`", source, 0);
+    assert_hoist_scope("match-pattern binder `r`", source, 0, 1);
 }
 
 /// Over-scoping guard: binder opacity must suppress ONLY the binder-scoped
 /// hoist. A member-level inline query in the SAME structure as a binder-scoped
-/// one still hoists, so exactly one `__geoq_` realization survives here.
+/// one still hoists, so exactly one `__geoq_` realization survives here, and
+/// only the binder-scoped query is the coded Error.
 #[test]
 fn binder_opacity_does_not_suppress_top_level_hoist() {
     let source = r#"structure def J {
@@ -379,7 +442,7 @@ fn binder_opacity_does_not_suppress_top_level_hoist() {
     let outer = volume(box(1mm, 1mm, 1mm))
     let vs = flat_map(sizes, |s| [volume(box(s, s, s))])
 }"#;
-    assert_hoist_scope("mixed member-level + lambda-scoped", source, 1);
+    assert_hoist_scope("mixed member-level + lambda-scoped", source, 1, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -423,17 +486,22 @@ fn realization_names(template: &reify_compiler::TopologyTemplate) -> Vec<(Option
         .collect()
 }
 
-/// Whether `expr` is `volume(<ValueRef>) <op> ..` — a whole-handle query that
+/// Whether `expr` is `<query>(<ValueRef>) <op> ..` — a whole-handle query that
 /// reads a hoisted let rather than an inline geometry call.
-fn is_volume_of_value_ref(expr: &reify_ir::CompiledExpr) -> bool {
+fn is_query_of_value_ref(expr: &reify_ir::CompiledExpr, query: &str) -> bool {
     let CompiledExprKind::BinOp { left, .. } = &expr.kind else {
         return false;
     };
     let CompiledExprKind::FunctionCall { function, args } = &left.kind else {
         return false;
     };
-    function.name == "volume"
+    function.name == query
         && matches!(args.as_slice(), [arg] if matches!(arg.kind, CompiledExprKind::ValueRef(_)))
+}
+
+/// [`is_query_of_value_ref`] for `volume`.
+fn is_volume_of_value_ref(expr: &reify_ir::CompiledExpr) -> bool {
+    is_query_of_value_ref(expr, "volume")
 }
 
 /// The inline `box(..)` in a constraint hoists into one query-only realization,
@@ -528,7 +596,7 @@ fn known_gap_constraint_where_guard_does_not_gate_its_hoisted_realization() {
 
 /// Binder opacity holds inside a constraint: the quantifier-scoped `box(s, s, s)`
 /// stays put (hoisting it would leak an unbound `s`), while the binder-free
-/// conjunct beside it hoists.
+/// conjunct beside it hoists. Only the binder-scoped query is the coded Error.
 #[test]
 fn constraint_binder_scoped_query_is_not_hoisted_but_its_sibling_is() {
     let source = r#"structure def CQ {
@@ -536,5 +604,603 @@ fn constraint_binder_scoped_query_is_not_hoisted_but_its_sibling_is() {
     param sizes: List<Length> = [1mm, 2mm]
     constraint volume(box(w, w, w)) > w * w * w * 0.5 and (forall s in sizes: volume(box(s, s, s)) > s * s * s * 0.5)
 }"#;
-    assert_hoist_scope("constraint with a quantifier-scoped conjunct", source, 1);
+    assert_hoist_scope("constraint with a quantifier-scoped conjunct", source, 1, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Guarded groups (task 10037)
+//
+// A constraint inside a `where <guard> { … } else { … }` block hoists like a
+// top-level one. The synthetic `__geoq_<N>` lets are minted at the TOP LEVEL,
+// immediately before the outermost group, because a geometry let inside a
+// guarded arm emits no realization. A top-level let is unconditional, so only
+// an arm query over unconditionally declared names is lifted; a query over a
+// conditionally declared name is refused (section "Conditionally declared
+// names are never lifted" below).
+// ---------------------------------------------------------------------------
+
+/// Constraints in a where arm, a nested where arm and an else arm, each
+/// querying the unconditional `w`, all hoist, numbered in source+post order
+/// from one counter, into top-level query-only realizations. No lifted let
+/// reads a guarded cell, and the unguarded constraint keeps its source index.
+#[test]
+fn guarded_group_inline_query_args_hoist_into_top_level_query_only_realizations() {
+    let compiled = compile_clean(
+        r#"structure def GG {
+    param w : Length = 10mm
+    param on : Bool = true
+    constraint w > 1mm
+    where on {
+        constraint volume(box(w, w, w)) > w * w * w * 0.5
+        where on {
+            constraint volume(box(w, w, w)) > w * w * w * 0.5
+        }
+    } else {
+        constraint area(box(w, w, w)) > w * w
+    }
+}"#,
+    );
+    let template = &compiled.templates[0];
+    assert_eq!(
+        realization_names(template),
+        [
+            (Some("__geoq_0"), true),
+            (Some("__geoq_1"), true),
+            (Some("__geoq_2"), true),
+        ],
+        "expected three top-level query-only realizations in source+post order"
+    );
+
+    let where_arms: Vec<bool> = template
+        .guarded_groups
+        .iter()
+        .flat_map(|g| &g.constraints)
+        .map(|c| is_query_of_value_ref(&c.expr, "volume"))
+        .collect();
+    assert_eq!(
+        where_arms,
+        [true, true],
+        "both where-arm constraints (outer and nested) read `volume(<ValueRef>)`"
+    );
+    let else_arms: Vec<bool> = template
+        .guarded_groups
+        .iter()
+        .flat_map(|g| &g.else_constraints)
+        .map(|c| is_query_of_value_ref(&c.expr, "area"))
+        .collect();
+    assert_eq!(
+        else_arms,
+        [true],
+        "the else-arm constraint reads `area(<ValueRef>)`"
+    );
+
+    let unguarded: Vec<&ConstraintNodeId> = template.constraints.iter().map(|c| &c.id).collect();
+    assert_eq!(
+        unguarded,
+        [&ConstraintNodeId::new("GG", 0)],
+        "only the unguarded `w > 1mm` is unconditional, at its source index"
+    );
+    assert_eq!(
+        unguarded_ref_warnings(&compiled.diagnostics),
+        0,
+        "no lifted let reads a guarded cell: {:?}",
+        compiled.diagnostics
+    );
+}
+
+/// KNOWN-GAP characterization pin, not a design contract, sibling to
+/// `known_gap_constraint_where_guard_does_not_gate_its_hoisted_realization`.
+/// A constraint inside a guarded group stays in that group, while the
+/// `__geoq_0` its query hoists is a TOP-LEVEL, unguarded realization.
+///
+/// Known gap until #8450 lands guard-gated realization and carries the
+/// group's guard onto `__geoq_0`, inverting this pin.
+#[test]
+fn known_gap_guarded_group_does_not_gate_its_hoisted_realization() {
+    let compiled = compile_clean(
+        r#"structure def GuardedBlock {
+    param w : Length = 10mm
+    param h : Length = 0mm
+    where h > 0mm {
+        constraint volume(box(w, w, h)) > w * w * h * 0.5
+    }
+}"#,
+    );
+    let template = &compiled.templates[0];
+    assert_eq!(
+        realization_names(template),
+        [(Some("__geoq_0"), true)],
+        "known gap: the hoisted realization is currently top-level, unguarded"
+    );
+    assert!(
+        template.constraints.is_empty(),
+        "the guarded constraint must not be unconditional: {:?}",
+        template.constraints
+    );
+    let guarded: Vec<bool> = template
+        .guarded_groups
+        .iter()
+        .flat_map(|g| &g.constraints)
+        .map(|c| is_volume_of_value_ref(&c.expr))
+        .collect();
+    assert_eq!(
+        guarded,
+        [true],
+        "the guarded group holds the constraint, reading the hoisted let"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Constraint-def instantiations (task 10037)
+//
+// The inline ctor lives in the def body, so it hoists per instantiation: each
+// `constraint MinVol(w: <arg>)` mints its own `__geoq_<N>` from the predicate
+// instantiated with its own arguments.
+// ---------------------------------------------------------------------------
+
+/// The `ValueCellId` a `<query>(<ValueRef>) <op> ..` predicate reads, if any.
+fn query_value_ref(expr: &reify_ir::CompiledExpr) -> Option<&ValueCellId> {
+    let CompiledExprKind::BinOp { left, .. } = &expr.kind else {
+        return None;
+    };
+    let CompiledExprKind::FunctionCall { args, .. } = &left.kind else {
+        return None;
+    };
+    match args.as_slice() {
+        [arg] => match &arg.kind {
+            CompiledExprKind::ValueRef(id) => Some(id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The `ValueCellId`s the args of `realization`'s `Primitive(Box)` op read,
+/// in arg order.
+fn primitive_box_reads(realization: &reify_compiler::RealizationDecl) -> Vec<&ValueCellId> {
+    realization
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            CompiledGeometryOp::Primitive {
+                kind: PrimitiveKind::Box,
+                args,
+            } => Some(args),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|(_, arg)| match &arg.kind {
+            CompiledExprKind::ValueRef(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two instantiations of one def each hoist their own box into their own
+/// query-only realization, built from their own argument and read by their
+/// own predicate; labels and `arg_bindings` are unchanged.
+#[test]
+fn constraint_def_instantiation_inline_query_arg_hoists_per_instantiation() {
+    let compiled = compile_clean(
+        r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def Two {
+    param a : Length = 10mm
+    param b : Length = 20mm
+    constraint MinVol(w: a)
+    constraint MinVol(w: b)
+}"#,
+    );
+    let template = compiled
+        .templates
+        .iter()
+        .find(|t| t.name == "Two")
+        .expect("template Two");
+    assert_eq!(
+        realization_names(template),
+        [(Some("__geoq_0"), true), (Some("__geoq_1"), true)],
+        "expected one query-only realization per instantiation"
+    );
+    for realization in &template.realizations {
+        assert!(
+            realization.operations.iter().any(|op| matches!(
+                op,
+                CompiledGeometryOp::Primitive {
+                    kind: PrimitiveKind::Box,
+                    ..
+                }
+            )),
+            "expected a Primitive(Box) op, got {:?}",
+            realization.operations
+        );
+    }
+
+    let labels: Vec<Option<&str>> = template
+        .constraints
+        .iter()
+        .map(|c| c.label.as_deref())
+        .collect();
+    assert_eq!(labels, [Some("MinVol#0[0]"), Some("MinVol#1[0]")]);
+    let reads: Vec<Option<&ValueCellId>> = template
+        .constraints
+        .iter()
+        .map(|c| query_value_ref(&c.expr).filter(|_| is_volume_of_value_ref(&c.expr)))
+        .collect();
+    assert!(
+        reads.iter().all(Option::is_some),
+        "each instantiated predicate reads `volume(<ValueRef>)`: {:?}",
+        template.constraints
+    );
+    assert_eq!(
+        reads,
+        [
+            Some(&ValueCellId::new("Two", "__geoq_0")),
+            Some(&ValueCellId::new("Two", "__geoq_1")),
+        ],
+        "each instantiation reads the synthetic cell minted for it, in order"
+    );
+    let box_reads: Vec<Vec<&ValueCellId>> = template
+        .realizations
+        .iter()
+        .map(primitive_box_reads)
+        .collect();
+    assert_eq!(
+        box_reads,
+        [
+            vec![&ValueCellId::new("Two", "a"); 3],
+            vec![&ValueCellId::new("Two", "b"); 3],
+        ],
+        "`__geoq_0` is built from MinVol#0's `a` and `__geoq_1` from MinVol#1's `b`"
+    );
+    for constraint in &template.constraints {
+        let bound: Vec<&str> = constraint
+            .arg_bindings
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(bound, ["w"], "arg_bindings still record `w`");
+    }
+}
+
+/// KNOWN-GAP characterization pin, sibling to the guarded-group pin: a
+/// where-guarded instantiation lands in a guarded group, while the
+/// `__geoq_0` its instantiated predicate hoists is a top-level, unguarded
+/// realization.
+///
+/// Known gap until #8450 lands guard-gated realization and carries the
+/// instantiation's guard onto `__geoq_0`, inverting this pin.
+#[test]
+fn known_gap_where_guarded_constraint_def_instantiation_does_not_gate_its_hoisted_realization() {
+    let compiled = compile_clean(
+        r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def GuardedInst {
+    param a : Length = 10mm
+    constraint MinVol(w: a) where a > 0mm
+}"#,
+    );
+    let template = compiled
+        .templates
+        .iter()
+        .find(|t| t.name == "GuardedInst")
+        .expect("template GuardedInst");
+    assert_eq!(
+        realization_names(template),
+        [(Some("__geoq_0"), true)],
+        "known gap: the hoisted realization is currently top-level, unguarded"
+    );
+    assert!(
+        template.constraints.is_empty(),
+        "the guarded instantiation must not be unconditional: {:?}",
+        template.constraints
+    );
+    let guarded: Vec<bool> = template
+        .guarded_groups
+        .iter()
+        .flat_map(|g| &g.constraints)
+        .map(|c| is_volume_of_value_ref(&c.expr))
+        .collect();
+    assert_eq!(
+        guarded,
+        [true],
+        "the guarded group holds the instantiation, reading the hoisted let"
+    );
+}
+
+/// Binder opacity holds inside a def body: a quantifier-scoped query in the
+/// instantiated predicate is not hoisted (its `s` would be unbound at member
+/// scope), so it is the coded Error.
+#[test]
+fn constraint_def_binder_scoped_query_is_not_hoisted() {
+    let source = r#"constraint def AllVol {
+    param sizes : List<Length>
+    forall s in sizes: volume(box(s, s, s)) > s * s * s * 0.5
+}
+
+structure def DefQ {
+    constraint AllVol(sizes: [1mm, 2mm])
+}"#;
+    assert_hoist_scope("def-body quantifier-scoped query", source, 0, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Unreachable positions are compile errors (task 10037)
+//
+// An inline geometry-CONSTRUCTING whole-handle query the hoist cannot reach is
+// never realized, so it could only ever evaluate Indeterminate. It is a coded
+// compile Error instead (INV-SF-4). Assertions key on the code, never on the
+// message text.
+// ---------------------------------------------------------------------------
+
+/// A `forall` body is binder-scoped, so even a binder-FREE inline query there
+/// is not hoisted. The sink dedups the per-element diagnostics to one Error.
+#[test]
+fn forall_body_binder_free_inline_query_is_a_compile_error() {
+    let source = r#"structure def FB {
+    param w : Length = 10mm
+    forall s in [1mm, 2mm]: constraint volume(box(w, w, w)) > s * s * s
+}"#;
+    assert_hoist_scope("forall body, binder-free arg", source, 0, 1);
+}
+
+#[test]
+fn forall_body_binder_dependent_inline_query_is_a_compile_error() {
+    let source = r#"structure def FD {
+    forall s in [1mm, 2mm]: constraint volume(box(s, s, s)) > s * s * s * 0.5
+}"#;
+    assert_hoist_scope("forall body, binder-dependent arg", source, 0, 1);
+}
+
+#[test]
+fn forall_constraint_def_instantiation_inline_query_is_a_compile_error() {
+    let source = r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def FI {
+    forall s in [1mm, 2mm]: constraint MinVol(w: s)
+}"#;
+    assert_hoist_scope("forall constraint-def instantiation", source, 0, 1);
+}
+
+/// The structure the purpose fixtures review.
+const PURPOSE_SUBJECT: &str = r#"structure def P {
+    param w : Length = 10mm
+    let b = box(w, w, w)
+}"#;
+
+/// A purpose body has no realization surface to hoist into, in a constraint,
+/// inside a purpose `where` block, or in a purpose `let`.
+#[test]
+fn purpose_inline_query_is_a_compile_error() {
+    for (what, body) in [
+        (
+            "purpose constraint",
+            "constraint volume(box(subject.w, subject.w, subject.w)) > \
+             subject.w * subject.w * subject.w * 0.5",
+        ),
+        (
+            "purpose where block",
+            "where subject.w > 0mm {\n        \
+             constraint volume(box(subject.w, subject.w, subject.w)) > \
+             subject.w * subject.w * subject.w * 0.5\n    }",
+        ),
+        (
+            "purpose let",
+            "let v = volume(box(subject.w, subject.w, subject.w))",
+        ),
+    ] {
+        let source = format!("{PURPOSE_SUBJECT}\n\npurpose review(subject : P) {{\n    {body}\n}}");
+        assert_hoist_scope(what, &source, 0, 1);
+    }
+}
+
+/// Negative control (task amendment from #10368): a purpose query over a
+/// subject geometry path or over an alias let constructs no geometry, so it
+/// is never refused.
+#[test]
+fn purpose_query_over_subject_geometry_or_alias_let_compiles_clean() {
+    compile_clean(&format!(
+        "{PURPOSE_SUBJECT}
+
+purpose review(subject : P) {{
+    constraint volume(subject.b) > 1mm * 1mm * 1mm * 0.5
+    let g = subject.b
+    constraint volume(g) > 1mm * 1mm * 1mm * 0.5
+}}"
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Conditionally declared names are never lifted (task 10037 review)
+//
+// A lifted `__geoq_<N>` let is unconditional. A conditionally declared name
+// (the hoist's `conditionally_declared_names` defines the set) is a guarded
+// cell: when its guard is false it does not exist, and an unconditional let
+// reading it fails to realize. So an inline query whose
+// argument reads such a name is never lifted; it is the coded compile Error,
+// whose remedy is to declare those names unconditionally.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn where_arm_query_over_an_arm_declared_name_is_not_lifted() {
+    let source = r#"structure def C1 {
+    param on : Bool = true
+    where on {
+        param g : Length = 5mm
+        constraint volume(box(g, g, g)) > g * g * g * 0.5
+    }
+}"#;
+    assert_hoist_scope("where arm, arm-declared `g`", source, 0, 1);
+}
+
+#[test]
+fn else_arm_query_over_an_arm_declared_name_is_not_lifted() {
+    let source = r#"structure def C2 {
+    param on : Bool = true
+    where on {
+        constraint on
+    } else {
+        param g : Length = 5mm
+        constraint volume(box(g, g, g)) > g * g * g * 0.5
+    }
+}"#;
+    assert_hoist_scope("else arm, arm-declared `g`", source, 0, 1);
+}
+
+#[test]
+fn nested_arm_query_over_an_outer_arm_declared_name_is_not_lifted() {
+    let source = r#"structure def C3 {
+    param on : Bool = true
+    where on {
+        param g : Length = 5mm
+        where on {
+            constraint volume(box(g, g, g)) > g * g * g * 0.5
+        }
+    }
+}"#;
+    assert_hoist_scope("nested arm, outer-arm-declared `g`", source, 0, 1);
+}
+
+/// The conditional set is entity-wide: a query in one group over a name
+/// another group declares is refused too.
+#[test]
+fn query_over_a_name_another_group_declares_is_not_lifted() {
+    let source = r#"structure def C4 {
+    param on : Bool = false
+    param w : Length = 10mm
+    where on {
+        param g : Length = 5mm
+    }
+    where w > 1mm {
+        constraint volume(box(g, g, g)) > g * g * g * 0.5
+    }
+}"#;
+    assert_hoist_scope("cross-group `g`", source, 0, 1);
+}
+
+#[test]
+fn self_path_query_over_an_arm_declared_name_is_not_lifted() {
+    let source = r#"structure def C5 {
+    param on : Bool = true
+    where on {
+        param g : Length = 5mm
+        constraint volume(box(self.g, self.g, self.g)) > g * g * g * 0.5
+    }
+}"#;
+    assert_hoist_scope("where arm, `self.g`", source, 0, 1);
+}
+
+#[test]
+fn query_over_a_member_level_where_declared_name_is_not_lifted() {
+    let source = r#"structure def C6 {
+    param on : Bool = false
+    param g : Length = 5mm where on
+    constraint volume(box(g, g, g)) > g * g * g * 0.5 where on
+}"#;
+    assert_hoist_scope("member-level `where` on `g`", source, 0, 1);
+}
+
+/// A `sub` with its own `where` clause is a conditionally declared name too:
+/// reading its member through `s.w` is never lifted.
+#[test]
+fn query_over_a_where_guarded_sub_is_not_lifted() {
+    let source = r#"structure def Inner {
+    param w : Length = 5mm
+}
+
+structure def C9 {
+    param on : Bool = false
+    sub s = Inner(w: 5mm) where on
+    where on {
+        constraint volume(box(s.w, s.w, s.w)) > 1mm^3
+    }
+}"#;
+    assert_hoist_scope("where-guarded `sub s`", source, 0, 1);
+}
+
+#[test]
+fn constraint_def_instantiation_over_a_conditionally_declared_name_is_not_lifted() {
+    let source = r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def C7 {
+    param on : Bool = true
+    param g : Length = 5mm where on
+    constraint MinVol(w: g)
+}"#;
+    assert_hoist_scope("instantiation over a `where`-declared `g`", source, 0, 1);
+}
+
+/// The refused query sits in the def body every instantiation shares, so the
+/// error also points at the instantiation whose argument caused it: here
+/// `MinVol(w: g)`, not `MinVol(w: a)`, which lifts.
+#[test]
+fn refused_instantiation_query_is_labelled_at_its_instantiation() {
+    let source = r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def C10 {
+    param a : Length = 10mm
+    param on : Bool = true
+    param g : Length = 5mm where on
+    constraint MinVol(w: a)
+    constraint MinVol(w: g)
+}"#;
+    assert_hoist_scope("instantiation-site label", source, 1, 1);
+    let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_geoq_inst"));
+    let compiled = compile(&parsed);
+    let labelled: Vec<Vec<&str>> = not_hoisted_errors(&compiled.diagnostics)
+        .iter()
+        .map(|d| {
+            d.labels
+                .iter()
+                .map(|l| &source[l.span.start as usize..l.span.end as usize])
+                .collect()
+        })
+        .collect();
+    assert_eq!(labelled.len(), 1, "one refusal: {labelled:?}");
+    assert!(
+        labelled[0][0].starts_with("box(w, w, w)"),
+        "the primary label stays on the def body's geometry: {labelled:?}"
+    );
+    assert!(
+        labelled[0][1..]
+            .iter()
+            .any(|text| text.contains("MinVol(w: g)")),
+        "a label points at the refused instantiation: {labelled:?}"
+    );
+}
+
+/// In one arm, the query over the unconditional `w` is lifted and the query
+/// over the arm-declared `g` is refused, and the compiler never synthesizes an
+/// unguarded reference.
+#[test]
+fn arm_lifts_its_unconditional_query_and_refuses_its_conditional_one() {
+    let source = r#"structure def C8 {
+    param w : Length = 10mm
+    param on : Bool = true
+    where on {
+        param g : Length = 5mm
+        constraint volume(box(w, w, w)) > w * w * w * 0.5
+        constraint volume(box(g, g, g)) > g * g * g * 0.5
+    }
+}"#;
+    let probe = assert_hoist_scope("mixed arm", source, 1, 1);
+    assert_eq!(
+        probe.unguarded_refs, 0,
+        "the compiler never synthesizes an unguarded reference (errors: {:?})",
+        probe.errors
+    );
 }

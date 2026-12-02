@@ -5749,6 +5749,36 @@ pub enum DiagnosticCode {
     ///
     /// Severity: Error.
     UntypedAutoLet,
+    /// Origin: `crates/reify-compiler/src/expr.rs`, `compile_expr`'s
+    /// geometry-query arm, through
+    /// `crates/reify-compiler/src/geometry_query_hoist.rs::unhoisted_query_error`.
+    ///
+    /// Emitted, in the existing compile mode only, for a whole-handle geometry
+    /// query (`volume`/`area`/`centroid`/`bounding_box`) whose argument is an
+    /// inline geometry-constructing call the entity's hoist could not lift
+    /// into a realized `let`. The hoist lifts only from the `let` values,
+    /// `param` defaults and `constraint` predicates of a structure's body and
+    /// of its guarded groups, and from its top-level constraint-def
+    /// instantiations, outside binder scopes
+    /// (`crates/reify-compiler/src/geometry_query_hoist.rs::hoist_scan_expr`).
+    /// Every other position is refused: a binder-scoped position, a `forall`
+    /// body, a purpose body, and any other expression of a structure's body,
+    /// such as a `minimize`/`maximize` objective, a `sub` argument, a group
+    /// guard or a member's `where` condition. Within the lifted slots too, an
+    /// inline argument that reads a conditionally declared name, as
+    /// `crates/reify-compiler/src/geometry_query_hoist.rs::conditionally_declared_names`
+    /// defines one, is never lifted, because the lifted `let` is
+    /// unconditional. Such a query could only ever evaluate Indeterminate. A
+    /// query over a named geometry (a `let`, a subject path) is never refused.
+    ///
+    /// Canonical message: ``"the inline geometry argument of `<query>` is
+    /// never realized in this position, so `<query>` can never be evaluated
+    /// here …; declare the geometry as a `let` of the structure, outside any
+    /// guarded group or `where` clause and reading only unconditionally
+    /// declared names, and query that name"``.
+    ///
+    /// Severity: Error.
+    InlineGeometryQueryNotHoisted,
 }
 
 /// A diagnostic message with location and optional labels.

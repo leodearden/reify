@@ -30,7 +30,8 @@ ROWS = (
                 r"(?<!fn )\b(?:is_geometry_let|classify_geometry_list_let|is_selector_expr)\("),
             view=rcr.View.CODE,
             paths=("crates/reify-compiler/src/entity.rs",
-                   "crates/reify-compiler/src/guards.rs"),
+                   "crates/reify-compiler/src/guards.rs",
+                   "crates/reify-compiler/src/geometry_query_hoist.rs"),
             baseline=13, target=1, lowered_by="β #8731"),
     # D12 R2: "__connector_ string literals in production code.
     rcr.Row(row_id="R2",

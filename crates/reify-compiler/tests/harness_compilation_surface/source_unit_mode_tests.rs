@@ -1635,3 +1635,26 @@ fn braces_names_resolve_against_two_scopes() {
         "{tree:?}"
     );
 }
+
+/// Task 10037: the existing mode refuses an inline geometry-constructing
+/// whole-handle query, because reaching `compile_expr` un-hoisted there means
+/// the entity's hoist could not lift it. The source-unit mode runs no hoist,
+/// and whether such a query is legal there is #10611's question, so it stays
+/// silent. A query over a named geometry is refused by neither.
+#[test]
+fn an_inline_geometry_query_is_refused_only_by_the_existing_mode() {
+    let module =
+        compile_clean("structure def Holder { param w : Length = 10mm  let b = box(w, w, w) }");
+    let registry = template_registry(&module);
+    let scope = definition_scope(&module, &registry, "Holder");
+    let refused = DiagnosticCode::InlineGeometryQueryNotHoisted;
+
+    let (_, existing) = compile_existing("volume(box(w, w, w))", &scope, &module);
+    assert!(has_error_code(&existing, refused), "{existing:?}");
+
+    let (_, unit) = compile_unit("volume(box(w, w, w))", &scope, &module);
+    assert!(!has_error_code(&unit, refused), "{unit:?}");
+
+    let (_, named) = compile_existing("volume(b)", &scope, &module);
+    assert!(!has_error_code(&named, refused), "{named:?}");
+}

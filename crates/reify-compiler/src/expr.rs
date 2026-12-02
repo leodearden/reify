@@ -3793,6 +3793,21 @@ fn compile_expr_guarded_with_expected_inner(
                         // (with `RELATION_FN_NAMES`), resolved by the arity gate.
                         t
                     } else if is_geometry_query(name) {
+                        // task 10037: an inline geometry query the entity's hoist
+                        // left in place sits where no hoist reaches, or reads a
+                        // conditionally declared name, so it would be
+                        // Indeterminate in every run: refuse it. Only in the
+                        // existing mode, the one whose entities run the hoist;
+                        // the source-unit mode runs none, and #10611 owns what an
+                        // inline geometry ctor means there. The result type is
+                        // unchanged, so nothing cascades from the refusal.
+                        if scope.source_unit().is_none()
+                            && let Some(error) = crate::geometry_query_hoist::unhoisted_query_error(
+                                name, args, functions,
+                            )
+                        {
+                            diagnostics.push(error);
+                        }
                         // volume / area / length / perimeter / centroid /
                         // bounding_box / distance / contains / intersects /
                         // geo_equiv / angle / curvature / normal: the GHR-α /

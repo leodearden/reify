@@ -336,7 +336,7 @@ fn the_undef_trap_example_is_a_query_the_hoist_does_not_cover() {
 /// counts, never round numbers under them — why exact, and how to re-measure
 /// one, is stated once next to `geometry_chunk_smoke.rs`'s `MINIMUM_FN_CITES`.
 /// Raise them WITH the chunk; never lower one to go green.
-const MINIMUM_FN_CITES: usize = 8;
+const MINIMUM_FN_CITES: usize = 10;
 const MINIMUM_RS_FILES: usize = 5;
 const MINIMUM_RI_FILES: usize = 1;
 
