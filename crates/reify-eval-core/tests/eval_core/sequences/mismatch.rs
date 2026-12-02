@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use reify_eval_core::{Answer, Path, Rederived, RequestError};
+use reify_eval_core::{Answer, Path, Rederived, RequestError, Step};
 
 use super::design::ModelPath;
 use super::expected::Invalid;
@@ -11,12 +11,14 @@ use super::seen::Seen;
 
 /// What the debug mode found re-deriving a final answer, in a form that
 /// compares: another outcome, a stored chain reading a path the index has
-/// not answered, or a chain reaching a key where nothing is filed.
+/// not answered, a chain reaching a key where nothing is filed, or a chain
+/// declaring a child at a step otherwise than it did before.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SeenRederived {
     Outcome(Box<Seen>),
     Unanswered(Path),
     NothingFiled,
+    ChildConflict(Step),
 }
 
 impl SeenRederived {
@@ -27,6 +29,7 @@ impl SeenRederived {
             }
             Rederived::Unanswered(path) => SeenRederived::Unanswered(path),
             Rederived::NothingFiled => SeenRederived::NothingFiled,
+            Rederived::ChildConflict { step } => SeenRederived::ChildConflict(step),
         }
     }
 }

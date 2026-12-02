@@ -9,6 +9,7 @@ use crate::core_id::CoreId;
 use crate::outcome::{Erased, Outcome};
 use crate::path::Path;
 use crate::snapshot::SnapshotId;
+use crate::step::Step;
 
 /// Which request: the core that opened it, and its place among that
 /// core's requests.
@@ -64,6 +65,11 @@ pub enum Rederived {
     Unanswered(Path),
     /// The stored chain reaches a key where nothing is filed.
     NothingFiled,
+    /// A request stored on the chain declares the child at `step`
+    /// otherwise than the chain before it, or that request itself, already
+    /// declared it there: the chain is in conflict with itself and cannot
+    /// be followed.
+    ChildConflict { step: Step },
 }
 
 /// Why the core ended a request. The core ends a request only when its

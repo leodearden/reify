@@ -132,8 +132,12 @@ fn follow(
             paths,
             index,
         );
-        let Ok(reading) = served else {
-            return Verdict::Disagrees(Rederived::NothingFiled);
+        let reading = match served {
+            Ok(reading) => reading,
+            Err(conflict) => {
+                let step = conflict.step;
+                return Verdict::Disagrees(Rederived::ChildConflict { step });
+            }
         };
         if let Some(node) = reading.awaited().first() {
             return Verdict::Disagrees(Rederived::Unanswered(paths.path(*node)));
