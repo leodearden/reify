@@ -143,7 +143,7 @@
 //!
 //! ## Finding categories
 //!
-//! All ride at [`Severity::High`] under the single [`Pattern::PDocCover`]
+//! All ride at [`Severity::High`] under the single [`Pattern::PDocCover`](crate::Pattern::PDocCover)
 //! variant, carried as a stable summary prefix (PTODO's `kind`-as-prefix
 //! convention, `lib.rs` §PTodo):
 //!

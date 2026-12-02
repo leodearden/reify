@@ -30,8 +30,6 @@
 //! filtering) without a real git repo, a real runs.db, or a real jcodemunch
 //! MCP server.
 
-/// The finding taxonomy: each detector's [`Pattern`] and the [`kind::Kind`]s
-/// it emits under it.
 pub mod kind;
 pub mod p5_phantom_done;
 pub mod p2_consumer_stub;

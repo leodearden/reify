@@ -1528,10 +1528,10 @@ pub fn open_tasks_db(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
 ///
 /// - `Some(commit)` **and** that commit renamed the path (per
 ///   [`crate::GitOps::rename_target_for_path`]) → emit a Medium
-///   [`Pattern::PTodo`] `task-cites-renamed-path` finding carrying the task id,
+///   [`Pattern::PTodo`](crate::Pattern::PTodo) `task-cites-renamed-path` finding carrying the task id,
 ///   BOTH paths, and the renaming commit — the cite is stale but repointable.
 /// - `Some(commit)` otherwise → the path was deleted → emit a Medium
-///   [`Pattern::PTodo`] `task-cites-deleted-path` finding carrying the task id,
+///   [`Pattern::PTodo`](crate::Pattern::PTodo) `task-cites-deleted-path` finding carrying the task id,
 ///   the path, and the last-touching commit.
 /// - `None` → path never existed → presumed to-be-created → pass (no finding).
 ///
@@ -1719,7 +1719,7 @@ fn metadata_do_not_complete(metadata_opt: Option<&str>) -> bool {
 ///   (Medium; task ι, #4644): permanently-parked anchor, "parked not promised"
 /// - absent → `unknown-id` (Medium; DB-sync race must not hard-fail verify)
 ///
-/// All findings are [`Pattern::PTodo`] findings located at the marker's line
+/// All findings are [`Pattern::PTodo`](crate::Pattern::PTodo) findings located at the marker's line
 /// (see [`Finding::at_line`]).
 ///
 /// A statement-prepare error (missing `tasks` table / corrupt DB) is propagated

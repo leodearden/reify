@@ -183,8 +183,9 @@ enum_with_all! {
         P5LivePathUnexamined,
         /// PTODO — TODO-tracking-invariant: a TODO-family marker that is not backed
         /// by a *live* canonical `#NNNN` task citation. The §8.3 finding `kind` is
-        /// carried as a stable summary prefix rather than a per-kind variant. Three
-        /// lanes emit under this one variant, all Medium severity:
+        /// a [`PtodoKind`] under [`Kind::PTodo`], rendered as the summary's stable
+        /// prefix, rather than a per-kind variant here. Three lanes emit under
+        /// this one variant, all Medium severity:
         /// - **Structural lane (task α)** — a marker with no canonical cite at all:
         ///   `untracked` / `malformed-cite` / `phantom-tracking` / `bare-ignore`.
         /// - **Liveness lane (task β)** — a canonical cite resolved against
@@ -1211,8 +1212,14 @@ mod tests {
 
     #[test]
     fn the_g_allow_kinds_are_the_two_owner_cite_kinds() {
-        let g_allow: Vec<PtodoKind> =
-            PtodoKind::ALL.iter().copied().filter(|kind| kind.is_g_allow()).collect();
-        assert_eq!(g_allow, [PtodoKind::GAllowOrphaned, PtodoKind::GAllowUnknownId]);
+        let g_allow: Vec<PtodoKind> = PtodoKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| kind.is_g_allow())
+            .collect();
+        assert_eq!(
+            g_allow,
+            [PtodoKind::GAllowOrphaned, PtodoKind::GAllowUnknownId]
+        );
     }
 }
