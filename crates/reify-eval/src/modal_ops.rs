@@ -10197,18 +10197,9 @@ mod tests {
     /// (bypassing the `.ri` ctor's `sources.count > 0` constraint, which would
     /// otherwise reject it at construction). Even with a well-formed 2-mode
     /// ModalResult and a valid (non-empty) time grid, an empty forcing carries no
-    /// load to project, so the trampoline must short-circuit to a *flagged*
-    /// degenerate result rather than silently integrate a zero forcing.
-    ///
-    /// Assert the returned `Completed` outcome carries:
-    ///   - an `Error`-severity diagnostic whose message contains
-    ///     `"E_TransientForcingMissing"`, and
-    ///   - a degenerate `DisplacementTimeHistory` with empty `t_samples` and
-    ///     empty `mode_coords` (no transient was integrated).
-    ///
-    /// RED: step-12 integrates the zero forcing over the valid grid and returns a
-    /// non-empty, un-flagged history (n_times `t_samples`, n_modes `mode_coords`),
-    /// so both the diagnostic and the emptiness assertions fail.
+    /// load to project, so the trampoline must FAIL with an `Error`-severity
+    /// `E_TransientForcingMissing` diagnostic rather than silently integrate a
+    /// zero forcing.
     #[test]
     fn transient_response_empty_forcing_emits_forcing_missing() {
         // A well-formed 2-mode ModalResult — only the forcing is degenerate, so the
@@ -10244,47 +10235,7 @@ mod tests {
             None,
             &CancellationHandle::new(),
         );
-        let ComputeOutcome::Completed {
-            result,
-            diagnostics,
-            ..
-        } = outcome
-        else {
-            panic!("expected a Completed outcome");
-        };
-
-        // (a) an Error diagnostic identifies the missing-forcing condition.
-        let has_err = diagnostics.iter().any(|d| {
-            d.severity == Severity::Error && d.message.contains("E_TransientForcingMissing")
-        });
-        assert!(
-            has_err,
-            "expected an Error containing \"E_TransientForcingMissing\"; got {diagnostics:?}",
-        );
-
-        // (b) the result is a degenerate DisplacementTimeHistory: empty t_samples
-        //     and empty mode_coords (no transient was integrated).
-        let data = match &result {
-            Value::StructureInstance(d) => d,
-            other => panic!("expected a DisplacementTimeHistory StructureInstance; got {other:?}"),
-        };
-        assert_eq!(data.type_name, "DisplacementTimeHistory");
-        match data.fields.get("t_samples") {
-            Some(Value::List(ts)) => assert!(
-                ts.is_empty(),
-                "degenerate t_samples must be empty; got {} samples",
-                ts.len(),
-            ),
-            other => panic!("t_samples must be a Value::List; got {other:?}"),
-        }
-        match data.fields.get("mode_coords") {
-            Some(Value::List(mc)) => assert!(
-                mc.is_empty(),
-                "degenerate mode_coords must be empty; got {} modes",
-                mc.len(),
-            ),
-            other => panic!("mode_coords must be a Value::List; got {other:?}"),
-        }
+        assert_failed_with_error(outcome, "E_TransientForcingMissing");
     }
 
     /// Amendment (reviewer suggestion 3): a degenerate transient time grid
@@ -10292,10 +10243,9 @@ mod tests {
     ///
     /// With a well-formed 2-mode ModalResult and a non-empty forcing (so the
     /// empty-forcing guard does not fire first), a malformed `(t_start, t_end,
-    /// dt)` must short-circuit to a *flagged* degenerate history: an `Error`
-    /// diagnostic containing `"E_TransientTimeGridDegenerate"` plus an empty
-    /// `DisplacementTimeHistory` — so swapped endpoints / `dt = 0` are observable
-    /// rather than silently masked as an empty result.
+    /// dt)` must FAIL the solve with an `Error` diagnostic starting
+    /// `"E_TransientTimeGridDegenerate"` — so swapped endpoints / `dt = 0` are
+    /// observable rather than silently masked as an empty result.
     #[test]
     fn transient_response_degenerate_grid_is_flagged() {
         let mode0 = mode_struct(40.0, 0.01, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0]);
@@ -10325,87 +10275,68 @@ mod tests {
                 None,
                 &CancellationHandle::new(),
             );
-            let ComputeOutcome::Completed {
-                result,
-                diagnostics,
-                ..
-            } = outcome
-            else {
-                panic!("expected a Completed outcome");
-            };
-            assert!(
-                diagnostics.iter().any(|d| {
-                    d.severity == Severity::Error
-                        && d.message.contains("E_TransientTimeGridDegenerate")
-                }),
-                "degenerate grid ({t_start}, {t_end}, {dt}) must emit an Error \
-                 containing \"E_TransientTimeGridDegenerate\"; got {diagnostics:?}",
-            );
-            let data = match &result {
-                Value::StructureInstance(d) => d,
-                other => panic!("expected a DisplacementTimeHistory; got {other:?}"),
-            };
-            match data.fields.get("t_samples") {
-                Some(Value::List(ts)) => {
-                    assert!(ts.is_empty(), "degenerate grid must yield empty t_samples")
-                }
-                other => panic!("t_samples must be a Value::List; got {other:?}"),
-            }
+            assert_failed_with_error(outcome, "E_TransientTimeGridDegenerate");
         }
     }
 
-    /// Task 4131: a missing / degenerate `modal_result` input — either `Value::Undef`
-    /// (upstream modal analysis failed) or a well-formed `ModalResult` struct with an
-    /// empty `modes` list — is FLAGGED, not silent.
+    /// Task 4131: an Undef `modal_result` input is FLAGGED, not silent.
     ///
-    /// With a valid non-empty forcing and a valid non-empty time grid (so neither the
-    /// empty-forcing nor the degenerate-grid guard can fire), a degenerate
-    /// `modal_result` must short-circuit to a *flagged* degenerate history: an `Error`
-    /// diagnostic containing `"E_TransientModalResultMissing"` plus an empty
-    /// `DisplacementTimeHistory` — so a silently zero-displacement result is never
-    /// fabricated by summing over zero modes.
-    ///
-    /// Both degenerate shapes route through the same
-    /// `modal_result_modes(&modal_result).is_empty()` branch.
-    ///
-    /// RED: the current trampoline loops over zero modes and returns an un-flagged
-    /// empty history with NO diagnostic, so assertion (a) fails.
+    /// With a valid non-empty forcing and a valid non-empty time grid (so neither
+    /// the empty-forcing nor the degenerate-grid guard can fire), an Undef
+    /// `modal_result` must FAIL the solve with an `E_TransientModalResultMissing`
+    /// Error — so a silently zero-displacement result is never fabricated by
+    /// summing over zero modes.
     #[test]
     fn transient_response_missing_modal_result_emits_modal_result_missing() {
-        // Non-empty forcing — the empty-forcing guard must NOT fire.
+        let value_inputs = vec![
+            Value::Undef,
+            forcing_history(vec![step_force("tip", [0.0, 0.0, 1.0], 10.0, 0.0)]),
+            time_scalar(0.0),
+            time_scalar(0.1),
+            time_scalar(0.005),
+        ];
+        let outcome = solve_transient_response_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        assert_failed_with_error(outcome, "E_TransientModalResultMissing");
+    }
+
+    /// A defined `modal_result` with no modes to superpose is malformed input,
+    /// never an empty or all-zero history: an empty `modes` list, an absent
+    /// `modes` field, a structure of another type carrying `modes: []`, and a
+    /// non-structure value each fail with exactly one `ComputeInputMalformed`
+    /// Error naming the path. The forcing and grid are valid, so no other guard
+    /// fires.
+    #[test]
+    fn transient_response_refuses_a_modal_result_without_modes_as_malformed() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
         let forcing = forcing_history(vec![step_force("tip", [0.0, 0.0, 1.0], 10.0, 0.0)]);
-        // Valid non-empty grid — the degenerate-grid guard must NOT fire.
         let (t_start, t_end, dt) = (0.0_f64, 0.1_f64, 0.005_f64);
         assert!(
             uniform_time_grid(t_start, t_end, dt).len() > 1,
-            "fixture grid must be non-empty so neither the empty-forcing nor the \
-             degenerate-grid guard masks the missing-modal-result guard",
+            "fixture grid must be non-empty so the degenerate-grid guard cannot fire",
         );
-
-        // Four degenerate modal_result shapes: Undef (upstream node errored),
-        // a well-formed ModalResult with an empty `modes` list, a ModalResult
-        // whose `modes` field is absent, and a non-ModalResult struct. All four
-        // route through the same `modal_result_modes(&modal_result).is_empty()`
-        // branch and must emit the same E_TransientModalResultMissing diagnostic.
-        let modal_result_no_modes_field = struct_instance(
-            "ModalResult",
-            vec![("part".to_string(), Value::String(String::new()))],
-        );
-        let non_modal_result_struct = struct_instance(
-            "SomeOtherStruct",
-            vec![("modes".to_string(), Value::List(vec![]))],
-        );
-        for (label, modal_result) in [
-            ("Value::Undef", Value::Undef),
+        for (modal_result, path) in [
+            (modal_result_with_modes(vec![]), "ModalResult.modes"),
             (
-                "modal_result_with_modes(vec![])",
-                modal_result_with_modes(vec![]),
+                struct_instance(
+                    "ModalResult",
+                    vec![("part".to_string(), Value::String(String::new()))],
+                ),
+                "ModalResult.modes",
             ),
             (
-                "ModalResult without modes field",
-                modal_result_no_modes_field,
+                struct_instance(
+                    "SomeOtherStruct",
+                    vec![("modes".to_string(), Value::List(vec![]))],
+                ),
+                "ModalResult.modes",
             ),
-            ("non-ModalResult struct", non_modal_result_struct),
+            (Value::Real(1.0), "ModalResult"),
         ] {
             let value_inputs = vec![
                 modal_result,
@@ -10421,53 +10352,11 @@ mod tests {
                 None,
                 &CancellationHandle::new(),
             );
-            let ComputeOutcome::Completed {
-                result,
-                diagnostics,
-                ..
-            } = outcome
-            else {
-                panic!("[{label}] expected a Completed outcome");
-            };
-
-            // (a) an Error diagnostic identifies the missing-modal-result condition.
-            let has_err = diagnostics.iter().any(|d| {
-                d.severity == Severity::Error && d.message.contains("E_TransientModalResultMissing")
-            });
-            assert!(
-                has_err,
-                "[{label}] expected an Error containing \"E_TransientModalResultMissing\"; \
-                 got {diagnostics:?}",
+            assert_one_coded_error(
+                &outcome,
+                reify_core::DiagnosticCode::ComputeInputMalformed,
+                path,
             );
-
-            // (b) the result is a degenerate DisplacementTimeHistory: empty t_samples
-            //     and empty mode_coords (no transient was integrated).
-            let data = match &result {
-                Value::StructureInstance(d) => d,
-                other => panic!(
-                    "[{label}] expected a DisplacementTimeHistory StructureInstance; \
-                     got {other:?}"
-                ),
-            };
-            assert_eq!(data.type_name, "DisplacementTimeHistory");
-            match data.fields.get("t_samples") {
-                Some(Value::List(ts)) => assert!(
-                    ts.is_empty(),
-                    "[{label}] degenerate t_samples must be empty; got {} samples",
-                    ts.len(),
-                ),
-                other => panic!("[{label}] t_samples must be a Value::List; got {other:?}"),
-            }
-            match data.fields.get("mode_coords") {
-                Some(Value::List(mc)) => assert!(
-                    mc.is_empty(),
-                    "[{label}] degenerate mode_coords must be empty; got {} modes",
-                    mc.len(),
-                ),
-                other => {
-                    panic!("[{label}] mode_coords must be a Value::List; got {other:?}")
-                }
-            }
         }
     }
 

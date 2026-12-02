@@ -32,7 +32,9 @@ use reify_test_support::{errors_only, make_simple_engine, parse_and_compile_with
 const NO_MASS_CODE: &str = "E_ModalNoMassMatrix";
 
 /// A zero-density `ElasticMaterial` conformer solved by `modal_analysis`.
-const NO_MASS_SOURCE: &str = r#"
+/// `{downstream}` is substituted per test: empty for the modal solve alone, or
+/// [`TRANSIENT_DOWNSTREAM`] to feed its result into a transient.
+const NO_MASS_SOURCE_TEMPLATE: &str = r#"
 structure def MasslessSteel : ElasticMaterial {
     param youngs_modulus : Pressure = 205GPa
     param poisson_ratio : Real = 0.29
@@ -61,8 +63,26 @@ structure def NoMassProbe {
     )
     let r = modal_analysis(mi.material, length, width, height, opts)
     let beam = box(length, width, height)
+{downstream}
 }
 "#;
+
+/// A transient over the failed modal solve's `r`, with a valid one-source
+/// forcing and window, in the call shape of
+/// `examples/modal/transient_step_response.ri`.
+const TRANSIENT_DOWNSTREAM: &str = r#"
+    let tip_push = StepForce(
+        at: faces_by_normal(beam, dir(1, 0, 0), 1deg),
+        direction: dir(0.0, 0.0, 1.0),
+        magnitude: 10N,
+        start_time: 0s
+    )
+    let forcing = ForcingTimeHistory(part: Part(), sources: [tip_push])
+    let response = transient_response(r, forcing, 0s, 0.01s, 0.001s)
+"#;
+
+/// The message-prefix code of the transient's Undef-`modal_result` guard.
+const MODAL_RESULT_MISSING_CODE: &str = "E_TransientModalResultMissing";
 
 /// What one evaluation left in a `NoMassProbe` cell.
 struct CellEval {
@@ -118,7 +138,7 @@ fn assert_failed_cell(cell: &str, eval: &CellEval) {
 /// eval reports exactly one Error, the density guard's.
 #[test]
 fn a_modal_solve_with_no_mass_density_fails_its_cell() {
-    let r = eval_cell(NO_MASS_SOURCE, "r");
+    let r = eval_cell(&NO_MASS_SOURCE_TEMPLATE.replace("{downstream}", ""), "r");
     assert_failed_cell("r", &r);
     let diagnostics = &r.diagnostics;
 
@@ -137,4 +157,29 @@ fn a_modal_solve_with_no_mass_density_fails_its_cell() {
         "the Error must start with `{NO_MASS_CODE}`; got: {}",
         errors[0].message
     );
+}
+
+/// A transient downstream of the failed modal solve fails its cell too, never a
+/// `DisplacementTimeHistory` integrated over zero modes.
+///
+/// The engine dispatches the transient on the failed `r`, which reads as Undef,
+/// so its trampoline's Undef guard reports `E_TransientModalResultMissing`
+/// beside the density guard's Error.
+#[test]
+fn a_transient_over_a_failed_modal_solve_fails_its_cell() {
+    let response = eval_cell(
+        &NO_MASS_SOURCE_TEMPLATE.replace("{downstream}", TRANSIENT_DOWNSTREAM),
+        "response",
+    );
+    assert_failed_cell("response", &response);
+    for code in [NO_MASS_CODE, MODAL_RESULT_MISSING_CODE] {
+        assert!(
+            response
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.message.starts_with(code)),
+            "expected an Error starting `{code}`; got {:#?}",
+            response.diagnostics
+        );
+    }
 }
