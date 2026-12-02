@@ -146,7 +146,9 @@ impl Debouncer {
 /// worker down and joins it so no thread outlives the watcher.
 pub struct FileWatcher {
     _watcher: RecommendedWatcher,
+    #[cfg(test)]
     dir: PathBuf,
+    #[cfg(test)]
     target_file: Option<PathBuf>,
     worker: Option<JoinHandle<()>>,
     shared: Arc<(Mutex<Debouncer>, Condvar)>,
@@ -193,6 +195,7 @@ impl FileWatcher {
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let notify_shared = shared.clone();
+        #[cfg(test)]
         let reported_target = target_file.clone();
 
         let mut watcher = RecommendedWatcher::new(
@@ -334,7 +337,9 @@ impl FileWatcher {
 
         Ok(FileWatcher {
             _watcher: watcher,
+            #[cfg(test)]
             dir: dir.to_path_buf(),
+            #[cfg(test)]
             target_file: reported_target,
             worker: Some(worker),
             shared,
@@ -342,8 +347,10 @@ impl FileWatcher {
         })
     }
 
-    /// The file whose changes this watcher reports, or `None` when it reports every `.ri` file in its directory.
-    pub fn watched_file(&self) -> Option<PathBuf> {
+    /// Test-only observability hook: the file whose changes this watcher
+    /// reports, or `None` when it reports every `.ri` file in its directory.
+    #[cfg(test)]
+    pub(crate) fn watched_file(&self) -> Option<PathBuf> {
         let name = self.target_file.as_ref()?.file_name()?;
         Some(self.dir.join(name))
     }
