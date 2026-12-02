@@ -92,75 +92,6 @@ pub(crate) fn parse_purpose_flag(value: &str) -> Result<PurposeActivation, Strin
     })
 }
 
-/// One parsed `--cfg <value>` argument.
-///
-/// - `Flag(name)` — a bare boolean flag (`--cfg debug`).
-/// - `KeyValue { key, value }` — a `key=value` entry (`--cfg target=wasm`,
-///   `--cfg feature=x`). An empty `value` is permitted (`--cfg target=`),
-///   matching `CfgSet`'s kv empty-string semantics.
-#[derive(Debug, PartialEq)]
-enum CfgArg {
-    Flag(String),
-    KeyValue { key: String, value: String },
-}
-
-/// Parse a single `--cfg <value>` flag value into a [`CfgArg`].
-///
-/// Grammar:
-/// - no `=` → bare flag; the value must be non-empty (`""` is an error).
-/// - `key=value` → key/value entry; the key must be non-empty (`=v` is an
-///   error). The value may be empty (`target=` yields an empty-string value).
-///
-/// Mirrors [`parse_purpose_flag`]'s error-message style.
-fn parse_cfg_flag(value: &str) -> Result<CfgArg, String> {
-    match value.split_once('=') {
-        None => {
-            if value.is_empty() {
-                return Err("--cfg value is empty".to_string());
-            }
-            Ok(CfgArg::Flag(value.to_string()))
-        }
-        Some((key, val)) => {
-            if key.is_empty() {
-                return Err(format!("--cfg value '{}' has an empty key", value));
-            }
-            Ok(CfgArg::KeyValue {
-                key: key.to_string(),
-                value: val.to_string(),
-            })
-        }
-    }
-}
-
-/// Build the active [`CfgSet`] from the repeated `--cfg <value>` arguments.
-///
-/// Starts from [`CfgSet::host_default`] (target = the compiling host's platform)
-/// and folds each parsed [`CfgArg`] in order:
-/// - `target=<v>` overrides the target;
-/// - any other `key=value` is inserted into `kv`;
-/// - a bare flag is inserted into `flags`.
-///
-/// Per PRD §4 D-2, `target` is host-defaulted and overridable ONLY by an explicit
-/// `--cfg target=<v>`; bare flags and non-`target` key/values never clear it, so
-/// passing a feature flag cannot silently disable platform gating.
-fn build_cfg_set(values: &[String]) -> Result<CfgSet, String> {
-    let mut cfg = CfgSet::host_default();
-    for value in values {
-        match parse_cfg_flag(value)? {
-            CfgArg::KeyValue { key, value } if key == "target" => {
-                cfg.target = Some(value);
-            }
-            CfgArg::KeyValue { key, value } => {
-                cfg.kv.insert(key, value);
-            }
-            CfgArg::Flag(flag) => {
-                cfg.flags.insert(flag);
-            }
-        }
-    }
-    Ok(cfg)
-}
-
 /// The `--cfg` argv grammar: `--cfg` is repeatable, position-free, and always
 /// consumes the next token as its value. The inline `--cfg=<v>` spelling is
 /// refused rather than passed through, so no command can mistake it for an
@@ -181,7 +112,7 @@ fn split_cfg_args(args: &[String]) -> Result<(CfgSet, Vec<String>), String> {
             rest.push(token.clone());
         }
     }
-    let cfg = build_cfg_set(&values)?;
+    let cfg = CfgSet::from_args(&values).map_err(|e| format!("--cfg {e}"))?;
     Ok((cfg, rest))
 }
 
@@ -286,104 +217,6 @@ mod tests {
         assert!(parse_purpose_flag("mfg_ready=").is_err());
         // Trailing empty segment after a comma (`p=a,`).
         assert!(parse_purpose_flag("p=a,").is_err());
-    }
-
-    #[test]
-    fn parse_cfg_flag_parses_target_key_value() {
-        // `target=wasm` is the key=value form: an explicit platform override.
-        assert_eq!(
-            parse_cfg_flag("target=wasm"),
-            Ok(CfgArg::KeyValue {
-                key: "target".to_string(),
-                value: "wasm".to_string(),
-            }),
-        );
-    }
-
-    #[test]
-    fn parse_cfg_flag_parses_bare_flag() {
-        // A value with no `=` is a bare boolean flag.
-        assert_eq!(
-            parse_cfg_flag("linux"),
-            Ok(CfgArg::Flag("linux".to_string())),
-        );
-    }
-
-    #[test]
-    fn parse_cfg_flag_parses_non_target_key_value() {
-        // Any `key=value` (not just `target=`) is a key/value cfg entry.
-        assert_eq!(
-            parse_cfg_flag("feature=x"),
-            Ok(CfgArg::KeyValue {
-                key: "feature".to_string(),
-                value: "x".to_string(),
-            }),
-        );
-    }
-
-    #[test]
-    fn parse_cfg_flag_allows_empty_value() {
-        // `target=` is the explicit empty-value form: the key is present and the
-        // value is the empty string, matching cfg.rs's kv empty-string semantics.
-        assert_eq!(
-            parse_cfg_flag("target="),
-            Ok(CfgArg::KeyValue {
-                key: "target".to_string(),
-                value: String::new(),
-            }),
-        );
-    }
-
-    #[test]
-    fn parse_cfg_flag_rejects_empty_key() {
-        // `=v` has an empty key — there is no cfg name to set.
-        assert!(parse_cfg_flag("=v").is_err());
-    }
-
-    #[test]
-    fn parse_cfg_flag_rejects_empty_input() {
-        // An empty value is neither a flag nor a `key=value` — rejected.
-        assert!(parse_cfg_flag("").is_err());
-    }
-
-    #[test]
-    fn build_cfg_set_empty_is_host_default() {
-        // No `--cfg` args ⇒ the host-default active cfg (target = host platform,
-        // empty flags/kv), identical to CfgSet::host_default (PRD §4 D-2).
-        assert_eq!(
-            build_cfg_set(&[]),
-            Ok(reify_compiler::cfg::CfgSet::host_default()),
-        );
-    }
-
-    #[test]
-    fn build_cfg_set_target_override_replaces_host() {
-        // `--cfg target=wasm` overrides the host-default target.
-        let cfg = build_cfg_set(&["target=wasm".to_string()]).expect("valid cfg");
-        assert_eq!(cfg.target.as_deref(), Some("wasm"));
-    }
-
-    #[test]
-    fn build_cfg_set_flag_keeps_host_target() {
-        // A bare flag must NOT clear the host-default target (D-2 robustness): a
-        // feature flag should never silently disable platform gating.
-        let cfg = build_cfg_set(&["feat".to_string()]).expect("valid cfg");
-        assert_eq!(cfg.target.as_deref(), Some(std::env::consts::OS));
-        assert!(cfg.flags.contains("feat"));
-    }
-
-    #[test]
-    fn build_cfg_set_non_target_kv_keeps_host_target() {
-        // A non-`target` key=value lands in `kv` and leaves the host target intact.
-        let cfg = build_cfg_set(&["k=v".to_string()]).expect("valid cfg");
-        assert_eq!(cfg.kv.get("k").map(String::as_str), Some("v"));
-        assert_eq!(cfg.target.as_deref(), Some(std::env::consts::OS));
-    }
-
-    #[test]
-    fn build_cfg_set_rejects_malformed_value() {
-        // A malformed `--cfg` value (empty key) propagates parse_cfg_flag's error.
-        assert!(build_cfg_set(&["=bad".to_string()]).is_err());
     }
 
     fn strings(tokens: &[&str]) -> Vec<String> {
