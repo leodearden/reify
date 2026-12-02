@@ -204,3 +204,26 @@ fn the_debug_mode_gives_no_verdict_on_answers_that_are_facts_about_paths() {
     assert_eq!(seen.answers_rederived, 0, "none is re-derived");
     core.end(request);
 }
+
+/// R's member call, whose run declares a cell child at a call site and
+/// awaits it: the child is answered, and told, while the call's run still
+/// goes on, so its declaration is re-derived from that run's, not from an
+/// answer of its parent's.
+#[test]
+fn the_debug_mode_rederives_a_child_a_running_body_declared() {
+    let mut core = toy::with_every_kind().debug_mode().build();
+    let calls = toy::Calls(vec![toy::site(&[1], false, 0, toy::cell(&["a"]))]);
+    let mut inputs = vec![toy::named("a", 1_i64), toy::named("calls", calls)];
+    inputs.extend(toy::root_scope(
+        "R",
+        toy::members([("call", toy::call([toy::input("a")], toy::input("calls")))]),
+    ));
+    let snapshot = core.snapshot(inputs);
+    let call = toy::below("R", &["call"]);
+    let paths = [call.child(toy::call_step(&[1], None)), call];
+    let (request, events) = toy::evaluate_to_idle(&mut core, &snapshot, &[&paths[0], &paths[1]]);
+    let seen = Seen::of(&core, &events, &[&request]);
+    assert_eq!(seen.disagreed, Vec::<String>::new());
+    assert_eq!((seen.finals, seen.answers_rederived), (2, 2));
+    core.end(request);
+}

@@ -66,9 +66,10 @@ pub(crate) fn rederive(
 }
 
 /// What the node at `key` is declared as: a root by its snapshot input; a
-/// child its parent's run declared as `entry`'s own declaration, which
-/// only that run gives; any other child by its parent's answer at its step.
-/// None for a child a run declared whose answer has no declaration.
+/// child its parent's run declared, which may be answered while that run
+/// still goes on, as `entry`'s own declaration, which only that run gives;
+/// any other child by its parent's answer at its step. None for a child a
+/// run declared whose answer has no declaration.
 fn declared(
     key: NodeKey,
     entry: &Entry,
@@ -82,13 +83,12 @@ fn declared(
             .expect("a path with no parent is a root");
         return Some(root_declaration(root, index));
     };
-    let parent = index
-        .entry(parent)
-        .expect("a node is answered after its parent");
-    if parent.children_declared.contains(step) {
-        return entry.declaration.clone().map(Outcome::Value);
+    match index.entry(parent) {
+        Some(parent) if !parent.children_declared.contains(step) => {
+            Some(declaration_of(step, parent, kinds))
+        }
+        _ => entry.declaration.clone().map(Outcome::Value),
     }
-    Some(declaration_of(step, parent, kinds))
 }
 
 /// Follows `store` from the recipe of the node at `key`, declared
