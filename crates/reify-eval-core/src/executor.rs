@@ -41,6 +41,7 @@ use crate::produced::Produced;
 use crate::ready::ReadyQueue;
 use crate::record::{Answers, Reading};
 use crate::recorder;
+use crate::rederive::{self, Verdict};
 use crate::requests::{Request, Requests};
 use crate::resolve::{Target, declaration_of, declared_content, root_declaration};
 use crate::resource::Resources;
@@ -92,6 +93,8 @@ pub(crate) struct Executor {
     /// How many records of what a view-opener's trials rested on the store
     /// keeps for the same earlier reads; unset, every one.
     rested_on_alternatives: Option<usize>,
+    /// Whether each final answer told is re-derived (`Builder::debug_mode`).
+    debug_mode: bool,
     /// The nodes following the store for a result filed for them.
     lookups: BTreeMap<NodeKey, Lookup>,
     /// The inherited entries being re-checked (contract 4.4).
@@ -123,7 +126,12 @@ pub(crate) struct Executor {
 }
 
 impl Executor {
-    pub fn new(kinds: Kinds, store: Store, rested_on_alternatives: Option<usize>) -> Self {
+    pub fn new(
+        kinds: Kinds,
+        store: Store,
+        rested_on_alternatives: Option<usize>,
+        debug_mode: bool,
+    ) -> Self {
         let core = CoreId::fresh();
         Self {
             core,
@@ -133,6 +141,7 @@ impl Executor {
             indexes: Indexes::default(),
             store,
             rested_on_alternatives,
+            debug_mode,
             lookups: BTreeMap::new(),
             confirmers: BTreeMap::new(),
             walks: BTreeMap::new(),
@@ -1709,13 +1718,43 @@ impl Executor {
         }
     }
 
+    /// Tells `request` the answer at `key`. In the debug mode a final
+    /// answer is re-derived from its snapshot's index (contract 4.4), and a
+    /// disagreement is told after it.
     fn tell(&mut self, request: RequestId, key: NodeKey, answer: Answer<Erased>) {
+        let verdict = match answer {
+            Answer::Final(_) if self.debug_mode => self.rederive(key),
+            _ => Verdict::NoVerdict,
+        };
+        let (snapshot, path) = (key.state.snapshot, self.paths.path(key.path));
         self.events.push(Event::Answered {
             request,
-            snapshot: key.state.snapshot,
-            path: self.paths.path(key.path),
+            snapshot,
+            path: path.clone(),
             answer,
         });
+        match verdict {
+            Verdict::NoVerdict => {}
+            Verdict::Agrees => self.counters.count_answer_rederived(),
+            Verdict::Disagrees(rederived) => {
+                self.counters.count_answer_rederived();
+                self.events.push(Event::Disagreed {
+                    request,
+                    snapshot,
+                    path,
+                    rederived,
+                });
+            }
+        }
+    }
+
+    /// Re-derives the final answer filed at `key` from its index.
+    fn rederive(&mut self, key: NodeKey) -> Verdict {
+        let index = self.indexes.of(key.state);
+        let Some(entry) = index.entry(key.path) else {
+            return Verdict::NoVerdict;
+        };
+        rederive::rederive(key, entry, &self.kinds, &self.store, index, &mut self.paths)
     }
 
     /// Delivers the earliest finished section, blocking until one has

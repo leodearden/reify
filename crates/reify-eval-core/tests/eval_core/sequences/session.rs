@@ -457,7 +457,7 @@ impl Session {
                     ..
                 } => self.answered(at, request, path, answer)?,
                 Event::Ended { request, error, .. } => self.ended(at, request, error)?,
-                Event::Progress { .. } => {}
+                Event::Progress { .. } | Event::Disagreed { .. } => {}
             }
         }
         Ok(())

@@ -11,6 +11,7 @@ pub struct Counters {
     paths_resolved: u64,
     store_lookups: u64,
     index_entries_touched: u64,
+    answers_rederived: u64,
 }
 
 impl Counters {
@@ -50,6 +51,14 @@ impl Counters {
         self.index_entries_touched
     }
 
+    /// How many final answers the debug mode re-derived and gave a verdict
+    /// on (`Builder::debug_mode`); none with it off. The re-derivation
+    /// moves no other counter: it probes the store without counting a
+    /// lookup.
+    pub fn answers_rederived(&self) -> u64 {
+        self.answers_rederived
+    }
+
     pub(crate) fn count_body_run(&mut self, kind: KindId) {
         *self.body_runs.entry(kind).or_default() += 1;
     }
@@ -68,5 +77,9 @@ impl Counters {
 
     pub(crate) fn count_index_entry_touched(&mut self) {
         self.index_entries_touched += 1;
+    }
+
+    pub(crate) fn count_answer_rederived(&mut self) {
+        self.answers_rederived += 1;
     }
 }
