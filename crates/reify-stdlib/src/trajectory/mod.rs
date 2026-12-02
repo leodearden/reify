@@ -14,9 +14,12 @@ pub mod impulse_shaper;
 // `pub use trajectory::input_shape::build_train_for_shaper;` in `lib.rs` can
 // name the `input_shape` path segment (task ζ, prereq-1).
 pub(crate) mod input_shape;
+mod marshal;
 mod sampling;
 mod simulate;
 mod spline;
+#[cfg(test)]
+mod test_support;
 mod tots;
 // `pub(crate)` so the crate-root re-exports in `lib.rs` can name the
 // `trampoline` path segment for the cache keys + `*_value` composers that
@@ -62,12 +65,12 @@ pub(crate) mod trampoline;
 ///
 /// `evaluate_profile` / `evaluate_profile_dot` / `evaluate_profile_ddot` /
 /// `profile_duration` (task 4539, β residue) are fully wired to the spline
-/// evaluator via [`trampoline::value_to_multijoint_spline`] +
+/// evaluator via [`marshal::value_to_multijoint_spline`] +
 /// [`spline::MultiJointSpline`]. Each uses the same delegate-to-undeclared
 /// `*_at` name pattern as `gcode_import` / `input_shape`: the `.ri` declaration
 /// delegates to `evaluate_profile_at` / `_dot_at` / `_ddot_at` /
 /// `profile_duration_at`, all of which route here and to the thin composers in
-/// `trampoline`. Returns `Value::Undef` on unmarshalable / degenerate input —
+/// `marshal`. Returns `Value::Undef` on unmarshalable / degenerate input —
 /// a loud not-computed signal, not a numeric placeholder.
 pub(crate) fn eval_trajectory(name: &str, args: &[Value]) -> Option<Value> {
     match name {
@@ -90,19 +93,19 @@ pub(crate) fn eval_trajectory(name: &str, args: &[Value]) -> Option<Value> {
             _ => Value::Undef,
         }),
         "evaluate_profile" | "evaluate_profile_at" => Some(match args {
-            [profile, t] => trampoline::evaluate_profile_value(profile, t),
+            [profile, t] => marshal::evaluate_profile_value(profile, t),
             _ => Value::Undef,
         }),
         "evaluate_profile_dot" | "evaluate_profile_dot_at" => Some(match args {
-            [profile, t] => trampoline::evaluate_profile_dot_value(profile, t),
+            [profile, t] => marshal::evaluate_profile_dot_value(profile, t),
             _ => Value::Undef,
         }),
         "evaluate_profile_ddot" | "evaluate_profile_ddot_at" => Some(match args {
-            [profile, t] => trampoline::evaluate_profile_ddot_value(profile, t),
+            [profile, t] => marshal::evaluate_profile_ddot_value(profile, t),
             _ => Value::Undef,
         }),
         "profile_duration" | "profile_duration_at" => Some(match args {
-            [profile] => trampoline::profile_duration_value(profile),
+            [profile] => marshal::profile_duration_value(profile),
             _ => Value::Undef,
         }),
         "piecewise_polynomial" => Some(Value::Undef),
