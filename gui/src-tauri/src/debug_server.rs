@@ -1354,7 +1354,10 @@ impl JsonRpcResponse {
 // --- Server state ---
 
 /// Points the GUI's file watcher at a file; main.rs hands in its `watch_file`.
-pub type WatchFile = Arc<dyn Fn(&std::path::Path) + Send + Sync>;
+pub type WatchFileFn<'a> = dyn Fn(&std::path::Path) + Send + Sync + 'a;
+
+/// The shared handle to [`WatchFileFn`] the debug server holds.
+pub type WatchFile = Arc<WatchFileFn<'static>>;
 
 #[derive(Clone)]
 struct DebugServerState {
@@ -1836,7 +1839,7 @@ async fn open_path_into_engine(
 pub async fn open_source_into_engine_and_refresh_baseline(
     engine: &Arc<Mutex<EngineSession>>,
     last_state: &std::sync::Mutex<Option<crate::types::GuiState>>,
-    watch_file: &(dyn Fn(&std::path::Path) + Send + Sync),
+    watch_file: &WatchFileFn<'_>,
     path: &str,
 ) -> Result<crate::types::GuiState, String> {
     let path = path.to_owned();
