@@ -666,8 +666,8 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
     },
     BuiltinFunctionInfo {
         name: "mod",
-        signature: "mod(a, b) -> Real",
-        doc: "Remainder of `a` divided by `b`.",
+        signature: "mod(a: Int, b: Int) -> Int",
+        doc: "Integer remainder of `a` divided by `b`; undef for non-Int arguments or `b` = 0.",
         sort_group: "02-numeric",
     },
     BuiltinFunctionInfo {
@@ -812,8 +812,8 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
     },
     BuiltinFunctionInfo {
         name: "eigenvalues",
-        signature: "eigenvalues(m: Matrix) -> Vector",
-        doc: "Eigenvalues of symmetric matrix `m`.",
+        signature: "eigenvalues(m: Matrix) -> List<Real>",
+        doc: "Real eigenvalues of square matrix `m`, as a list; undef if any eigenvalue is complex.",
         sort_group: "04-linalg",
     },
     // --- 05-complex: complex number operations ---
