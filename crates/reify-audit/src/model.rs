@@ -168,7 +168,6 @@ impl Finding {
     }
 
     /// A finding about the whole run, with no evidence yet.
-    // G-allow: the run-level constructor the unexamined findings migrate onto
     pub fn run_level(kind: Kind, severity: Severity, detail: impl Into<String>) -> Finding {
         assert_locus(kind, Locus::Run);
         Finding::unlocated(kind, severity, Subject::Run, detail.into())
@@ -268,29 +267,25 @@ fn render(kind: Kind, line: Option<usize>, detail: &str) -> String {
 // -----------------------------------------------------------------------
 
 /// The finding for a run in which a corpus-level detector's single
-/// jcodemunch query failed, so it examined nothing: `pattern` is that
-/// detector's `*Unexamined` variant, `flag` its `--pattern` token, and `noun`
-/// what its findings report. Low (exit-neutral), repo-wide (empty
-/// `task_id`), and without evidence, since the failed query returned nothing
-/// to cite. Worded so that the run's zero `noun` findings cannot be read as a
-/// clean result.
+/// jcodemunch query failed, so it examined nothing: `kind` is that
+/// detector's `*Unexamined` kind, `flag` its `--pattern` token, and `noun`
+/// what its findings report. Low (exit-neutral), about the whole run, and
+/// without evidence, since the failed query returned nothing to cite. Worded
+/// so that the run's zero `noun` findings cannot be read as a clean result.
 pub(crate) fn corpus_unexamined(
-    pattern: Pattern,
+    kind: Kind,
     flag: &str,
     noun: &str,
     failure: &crate::JCodemunchCallFailed,
 ) -> Finding {
-    Finding {
-        pattern,
-        severity: Severity::Low,
-        task_id: String::new(),
-        summary: format!(
-            "{noun}-unexamined: {flag} examined nothing this run ({failure}); \
-             zero {noun} findings are not a clean result — re-run once \
-             jcodemunch answers"
+    Finding::run_level(
+        kind,
+        Severity::Low,
+        format!(
+            "{flag} examined nothing this run ({failure}); zero {noun} findings \
+             are not a clean result — re-run once jcodemunch answers"
         ),
-        evidence: vec![],
-    }
+    )
 }
 
 /// Subset of Taskmaster's `tasks.json` schema needed by P5.

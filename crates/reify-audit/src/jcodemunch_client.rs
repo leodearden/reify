@@ -676,8 +676,11 @@ fn dead_symbols_from_wire(decoded: &Value) -> Vec<DeadSymbol> {
 
 /// Adapter: MUNCH-decoded value → `Vec<UntestedSymbol>`.
 ///
-/// Reads the `symbols` table; maps `symbol_id/name/file/confidence` by column
-/// name; derives `reached = (wire reason != "unreached")`.
+/// Reads the `symbols` table; maps `symbol_id/name/file/line/confidence` by
+/// column name; derives `reached = (wire reason != "unreached")`.
+///
+/// `line` is OPTIONAL and defaults to the `0` "not reported" sentinel, by the
+/// same rule and for the same reason as [`dead_symbols_from_wire`].
 fn untested_symbols_from_wire(decoded: &Value) -> Vec<UntestedSymbol> {
     let rows = match decoded.get("symbols").and_then(|v| v.as_array()) {
         Some(a) => a,
@@ -688,6 +691,7 @@ fn untested_symbols_from_wire(decoded: &Value) -> Vec<UntestedSymbol> {
             let symbol_id = row.get("symbol_id")?.as_str()?.to_string();
             let name = row.get("name")?.as_str()?.to_string();
             let file = row.get("file")?.as_str()?.to_string();
+            let line = row_u64(row, "line").unwrap_or(0) as usize;
             let confidence = row_f64(row, "confidence")?;
             let reason = row.get("reason").and_then(|r| r.as_str()).unwrap_or("");
             let reached = reason != "unreached";
@@ -695,6 +699,7 @@ fn untested_symbols_from_wire(decoded: &Value) -> Vec<UntestedSymbol> {
                 symbol_id,
                 name,
                 file,
+                line,
                 reached,
                 confidence,
             })

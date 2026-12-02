@@ -244,15 +244,15 @@ mod tests {
             "a failed query must yield exactly one finding; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PDeadCodeUnexamined, "got {f:?}");
-        assert_eq!(f.severity, Severity::Low, "Low keeps the exit code neutral");
+        assert_eq!(f.pattern(), Pattern::PDeadCodeUnexamined, "got {f:?}");
+        assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
         assert_eq!(f.subject_key(), "", "the failed query is about the whole run; got {f:?}");
         for needle in ["get_dead_code_v2", TIMEOUT] {
             assert!(
-                f.summary.contains(needle),
+                f.summary().contains(needle),
                 "the summary must carry {needle:?} (the failed tool and the \
                  failure); got {:?}",
-                f.summary
+                f.summary()
             );
         }
     }

@@ -80,19 +80,19 @@ mod tests {
         );
 
         assert!(
-            f.summary.contains("crates/reify-ast/src/parser.rs"),
+            f.summary().contains("crates/reify-ast/src/parser.rs"),
             "summary must contain from_file; got: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("crates/reify-eval/src/engine.rs"),
+            f.summary().contains("crates/reify-eval/src/engine.rs"),
             "summary must contain to_file; got: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("rule[0]: reify_ast::parser → reify_eval::engine"),
+            f.summary().contains("rule[0]: reify_ast::parser → reify_eval::engine"),
             "summary must contain rule; got: {}",
-            f.summary
+            f.summary()
         );
 
         assert_eq!(
@@ -177,20 +177,20 @@ mod tests {
                 "finding[{i}] must be about from_file"
             );
             assert!(
-                findings[i].summary.contains(&v.from_file),
+                findings[i].summary().contains(&v.from_file),
                 "finding[{}] summary must contain from_file '{}'; got: {}",
                 i,
                 v.from_file,
-                findings[i].summary
+                findings[i].summary()
             );
             assert!(
-                findings[i].evidence.iter().any(|e| {
+                findings[i].evidence().iter().any(|e| {
                     matches!(e, EvidenceRef::File { path } if path == &v.from_file)
                 }),
                 "finding[{}] evidence must cite from_file '{}'; got {:?}",
                 i,
                 v.from_file,
-                findings[i].evidence
+                findings[i].evidence()
             );
         }
     }
@@ -216,15 +216,15 @@ mod tests {
             "a failed query must yield exactly one finding; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PLayerViolationUnexamined, "got {f:?}");
-        assert_eq!(f.severity, Severity::Low, "Low keeps the exit code neutral");
+        assert_eq!(f.pattern(), Pattern::PLayerViolationUnexamined, "got {f:?}");
+        assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
         assert_eq!(f.subject_key(), "", "the failed query is about the whole run; got {f:?}");
         for needle in ["get_layer_violations", TIMEOUT] {
             assert!(
-                f.summary.contains(needle),
+                f.summary().contains(needle),
                 "the summary must carry {needle:?} (the failed tool and the \
                  failure); got {:?}",
-                f.summary
+                f.summary()
             );
         }
     }

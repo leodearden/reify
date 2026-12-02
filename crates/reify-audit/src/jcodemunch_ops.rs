@@ -170,6 +170,9 @@ pub struct UntestedSymbol {
     pub name: String,
     /// Workspace-relative path of the file declaring the symbol.
     pub file: String,
+    /// 1-based line of the declaration WHEN the wire reports one; `0` is the
+    /// "not reported" sentinel, as in [`DeadSymbol::line`].
+    pub line: usize,
     /// `false` when no test path reaches the symbol.
     pub reached: bool,
     /// Confidence score (0.0–1.0) that the symbol is genuinely untested.

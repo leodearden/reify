@@ -100,24 +100,24 @@ mod tests {
         );
 
         assert!(
-            f.summary.contains("legacy_relax"),
+            f.summary().contains("legacy_relax"),
             "summary must contain symbol name; got: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("crates/reify-core/src/solver.rs"),
+            f.summary().contains("crates/reify-core/src/solver.rs"),
             "summary must contain file path; got: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("0.75"),
+            f.summary().contains("0.75"),
             "summary must contain confidence '0.75'; got: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("not reached"),
+            f.summary().contains("not reached"),
             "summary must contain 'not reached'; got: {}",
-            f.summary
+            f.summary()
         );
 
         assert_eq!(
@@ -209,9 +209,9 @@ mod tests {
             findings
         );
         assert!(
-            findings[0].summary.contains("above_fn"),
+            findings[0].summary().contains("above_fn"),
             "surviving finding must name the above-floor symbol; got: {}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
 
@@ -277,15 +277,15 @@ mod tests {
             "a failed query must yield exactly one finding; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PUntestedUnexamined, "got {f:?}");
-        assert_eq!(f.severity, Severity::Low, "Low keeps the exit code neutral");
+        assert_eq!(f.pattern(), Pattern::PUntestedUnexamined, "got {f:?}");
+        assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
         assert_eq!(f.subject_key(), "", "the failed query is about the whole run; got {f:?}");
         for needle in ["get_untested_symbols", TIMEOUT] {
             assert!(
-                f.summary.contains(needle),
+                f.summary().contains(needle),
                 "the summary must carry {needle:?} (the failed tool and the \
                  failure); got {:?}",
-                f.summary
+                f.summary()
             );
         }
     }

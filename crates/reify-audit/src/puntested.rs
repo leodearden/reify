@@ -36,8 +36,11 @@
 //! A FAILED `get_untested_symbols` query is not a fully tested repo: it
 //! replaces the run's result with one Low [`Pattern::PUntestedUnexamined`]
 //! ([`crate::model::corpus_unexamined`]).
+//!
+//! [`Pattern::PUntestedUnexamined`]: crate::Pattern::PUntestedUnexamined
 
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity, pattern_flag};
+use crate::kind::Kind;
+use crate::{AuditContext, Finding, Severity, pattern_flag};
 
 const DEFAULT_MIN_CONFIDENCE: f64 = 0.5;
 
@@ -46,7 +49,7 @@ pub fn check(ctx: &AuditContext) -> Vec<Finding> {
         Ok(symbols) => symbols,
         Err(failure) => {
             return vec![crate::model::corpus_unexamined(
-                Pattern::PUntestedUnexamined,
+                Kind::PUntestedUnexamined,
                 pattern_flag::PUNTESTED,
                 "untested",
                 &failure,
@@ -74,14 +77,14 @@ pub fn check(ctx: &AuditContext) -> Vec<Finding> {
             sym.name, sym.file, sym.confidence,
         );
 
-        findings.push(Finding {
-            pattern: Pattern::PUntested,
-            severity: Severity::Low,
-            // Empty task_id is intentional: PUNTESTED is repo-wide, not task-scoped.
-            task_id: String::new(),
+        findings.push(Finding::at_line(
+            Kind::PUntested,
+            Severity::Low,
+            sym.file,
+            sym.line,
+            Some(sym.name),
             summary,
-            evidence: vec![EvidenceRef::File { path: sym.file.clone() }],
-        });
+        ));
     }
 
     findings
