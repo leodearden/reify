@@ -1724,7 +1724,7 @@ impl Executor {
     fn tell(&mut self, request: RequestId, key: NodeKey, answer: Answer<Erased>) {
         let verdict = match answer {
             Answer::Final(_) if self.debug_mode => self.rederive(key),
-            _ => Verdict::NoVerdict,
+            _ => Verdict::Unchecked,
         };
         let (snapshot, path) = (key.state.snapshot, self.paths.path(key.path));
         self.events.push(Event::Answered {
@@ -1734,7 +1734,7 @@ impl Executor {
             answer,
         });
         match verdict {
-            Verdict::NoVerdict => {}
+            Verdict::Unchecked => {}
             Verdict::Agrees => self.counters.count_answer_rederived(),
             Verdict::Disagrees(rederived) => {
                 self.counters.count_answer_rederived();
@@ -1752,7 +1752,7 @@ impl Executor {
     fn rederive(&mut self, key: NodeKey) -> Verdict {
         let index = self.indexes.of(key.state);
         let Some(entry) = index.entry(key.path) else {
-            return Verdict::NoVerdict;
+            return Verdict::Unchecked;
         };
         rederive::rederive(key, entry, &self.kinds, &self.store, index, &mut self.paths)
     }

@@ -31,7 +31,7 @@ pub(crate) enum Verdict {
     /// The answer is not one re-derivation can check: a fact about paths,
     /// never stored (a ring's "cycle", a failure of the depth setting), or
     /// an answer a view-opener's run or records give.
-    NoVerdict,
+    Unchecked,
 }
 
 /// Re-derives `entry`, the final answer told at `key`, from `index`, its
@@ -46,10 +46,10 @@ pub(crate) fn rederive(
 ) -> Verdict {
     let too_deep = matches!(entry.outcome, Outcome::Failure(Failure::TooDeep { .. }));
     if entry.reads.is_empty() || entry.opened_view || too_deep {
-        return Verdict::NoVerdict;
+        return Verdict::Unchecked;
     }
     let Some(declared) = declared(key, entry, kinds, index, paths) else {
-        return Verdict::NoVerdict;
+        return Verdict::Unchecked;
     };
     let declaration = match declared {
         Outcome::Value(declaration) => declaration,
@@ -60,7 +60,7 @@ pub(crate) fn rederive(
         Outcome::Absent => return compare(entry, Outcome::Absent, Content::absent()),
     };
     if limit_check::depth(paths.depth(key.path), index.limits()).is_some() {
-        return Verdict::NoVerdict;
+        return Verdict::Unchecked;
     }
     follow(key, entry, declaration, kinds, store, index, paths)
 }
@@ -104,14 +104,14 @@ fn follow(
     paths: &mut PathTable,
 ) -> Verdict {
     let Some(kind) = kinds.get(declaration.kind()) else {
-        return Verdict::NoVerdict;
+        return Verdict::Unchecked;
     };
     let mut at = Key::of_recipe(kind.recipe());
     let mut children = DeclaredChildren::default();
     loop {
         let wanted = match store.probe(at) {
             None => return Verdict::Disagrees(Rederived::NothingFiled),
-            Some(Stored::RestedOn(_)) => return Verdict::NoVerdict,
+            Some(Stored::RestedOn(_)) => return Verdict::Unchecked,
             Some(Stored::Result(result)) => {
                 let found = Entry {
                     declaration: Some(declaration),
