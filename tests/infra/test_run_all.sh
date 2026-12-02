@@ -2604,6 +2604,103 @@ else
     assert "T25 (legacy serial) control: the hang member held until the test released it (outcome: ${t25l_hang_outcome:-none}), not until its own backstop" false
 fi
 
+# -- Test 25 (continued): a pool worker still queued for its slot is not in
+# flight (task 9414) ---------------------------------------------------------
+# Two claims about the IN-FLIGHT/HUNG line that every sub-case above leaves
+# open, because each of them has a member running when the TERM lands:
+#   - the line is printed only when some member is in flight (an empty one
+#     would read `=== IN-FLIGHT/HUNG:  ===`, a line naming nothing);
+#   - a pool worker still waiting in slot_acquire has not started, so it is
+#     not named.
+# The pool bound is 1 and the test itself holds the only slot, so the sole
+# worker is queued behind it. Its first failed acquire emits the live
+# clock-stop marker on run_all's stderr, which is the observable fact that the
+# worker is queued; the TERM is sent only after that. The holder is released
+# only after run_all is dead and its stdout has been read, so the worker can
+# never be admitted ahead of the TERM.
+echo ""
+echo "--- Test 25 (continued): SIGTERM while the only pool worker is queued for its slot names no member ---"
+
+# _t25_wait_for_text <file> <text> -- returns 0 once <file> contains the fixed
+# string <text>. The load-scaled budget is a broken-infra backstop, not a timing
+# assertion: reaching it means the text never came.
+_t25_wait_for_text() {
+    local _file="$1" _text="$2" _polls=0 _budget
+    _budget="$(load_tolerant_attempts 100)"
+    while [ "$_polls" -lt "$_budget" ]; do
+        if grep -qF -- "$_text" "$_file" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.2
+        _polls=$((_polls + 1))
+    done
+    return 1
+}
+
+TMPDIR_T25Q="$(mktemp -d)"
+_TMPDIRS+=("$TMPDIR_T25Q")
+
+MANIFEST_T25Q="$TMPDIR_T25Q/classification.manifest"
+printf 'test_queued.sh pool\n' > "$MANIFEST_T25Q"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPDIR_T25Q/test_queued.sh"
+chmod +x "$TMPDIR_T25Q/test_queued.sh"
+
+LOCK_T25Q="$TMPDIR_T25Q/pool.lock"
+T25Q_OUT="$TMPDIR_T25Q/stdout.txt"
+T25Q_ERR="$TMPDIR_T25Q/stderr.txt"
+t25q_rc=0
+
+t25q_holder_pid="$(holder_spawn_gated "${LOCK_T25Q}.slot-1" "$TMPDIR_T25Q/holder.ready" "$TMPDIR_T25Q/holder.release")"
+if holder_wait_until_held "${LOCK_T25Q}.slot-1"; then t25q_slot_held=1; else t25q_slot_held=0; fi
+
+env -u REIFY_RUN_ALL_EXCLUDE_HOST_INFRA -u REIFY_RUN_ALL_MEMBER_SUBSET -u REIFY_RUN_ALL_SUBSET_COUNT_ONLY \
+    -u REIFY_RUN_ALL_CONTENT_SKIP -u REIFY_RUN_ALL_SKIP_STATE -u REIFY_RUN_ALL_POOL_DISABLE \
+    RUN_ALL_CLASSIFICATION_MANIFEST="$MANIFEST_T25Q" \
+    REIFY_RUN_ALL_POOL_LOCK="$LOCK_T25Q" \
+    REIFY_RUN_ALL_POOL_CONCURRENCY=1 \
+    REIFY_RUN_ALL_POOL_PSI_DISABLE=1 \
+    bash "$RUN_ALL" "$TMPDIR_T25Q" >"$T25Q_OUT" 2>"$T25Q_ERR" &
+t25q_pid=$!
+
+if _t25_wait_for_text "$T25Q_ERR" '@@REIFY_CLOCK_STOP@@ reason=test_slot_starvation'; then t25q_queued=1; else t25q_queued=0; fi
+
+# run_all's main shell is blocked in the Phase-1 `wait`, so the trap runs at once.
+kill -TERM "$t25q_pid" 2>/dev/null || true
+t25q_budget="$(load_tolerant_attempts 25)"
+t25q_polls=0
+while kill -0 "$t25q_pid" 2>/dev/null && [ "$t25q_polls" -lt "$t25q_budget" ]; do
+    sleep 0.2
+    t25q_polls=$((t25q_polls + 1))
+done
+if kill -0 "$t25q_pid" 2>/dev/null; then kill -KILL "$t25q_pid" 2>/dev/null || true; fi
+wait "$t25q_pid" 2>/dev/null || t25q_rc=$?
+
+# Read run_all's stdout before the holder lets the orphaned worker through.
+t25q_stdout="$(cat "$T25Q_OUT" 2>&1)" || true
+t25q_dump="stdout: $(sed 's/^/  | /' <<<"$t25q_stdout") stderr: $(sed 's/^/  | /' "$T25Q_ERR" 2>&1)" || true
+holder_release "$TMPDIR_T25Q/holder.release" "$t25q_holder_pid" || true
+
+if [[ "$t25q_stdout" == *'IN-FLIGHT/HUNG'* ]]; then
+    assert "T25x: SIGTERM while the only pool worker is queued for its slot prints no IN-FLIGHT/HUNG line (got: $t25q_dump)" false
+else
+    assert "T25x: SIGTERM while the only pool worker is queued for its slot prints no IN-FLIGHT/HUNG line" true
+fi
+
+if grep -qxF 'FAILED (partial)' <<<"$t25q_stdout"; then
+    assert "T25y: SIGTERM while the only pool worker is queued for its slot still prints the 'FAILED (partial)' classifier line" true
+else
+    assert "T25y: SIGTERM while the only pool worker is queued for its slot still prints the 'FAILED (partial)' classifier line (got: $t25q_dump)" false
+fi
+
+assert "T25z: run_all.sh exits 143 (the handler re-raises SIGTERM) after a SIGTERM while the only pool worker is queued for its slot (got rc $t25q_rc)" \
+    test "$t25q_rc" -eq 143
+
+assert "T25 (queued worker) control: the test held the only pool slot before run_all.sh started" \
+    test "$t25q_slot_held" -eq 1
+
+assert "T25 (queued worker) control: the worker's live clock-stop marker was observed before SIGTERM fired -- the signal landed on a worker queued in slot_acquire" \
+    test "$t25q_queued" -eq 1
+
 # -- Test 26: INTERRUPTED-worktree marker (task #5261, PRD merge-gate-health.md W4e) --
 # Proves run_all.sh detects its OWN worktree (INFRA_DIR) being removed out
 # from under it mid-run -- e.g. the _merge-verify worktree gutted by a
