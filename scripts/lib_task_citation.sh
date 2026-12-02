@@ -69,9 +69,9 @@
 # then promotes into the pipeline's status, turning a MATCH into a non-match.
 # The arbiter therefore feeds grep by REDIRECTION (`<<<`), so grep's own
 # match/no-match is the verdict and no second process can overrule it. The
-# harvest's pipes are exempt for a checkable reason, not a size guess: their
-# readers (the candidate loop, `sort`) consume to EOF, so no reader ever
-# departs early and there is no SIGPIPE window to lose a citation through.
+# harvest's one pipe is exempt for a checkable reason, not a size guess: its
+# reader, `sort`, consumes to EOF, and its writer is a builtin printf of the
+# finished set, so there is no SIGPIPE window to lose a citation through.
 # Block G of tests/infra/test_lib_task_citation.sh pins this.
 #
 # Exports exactly three functions:
@@ -161,9 +161,13 @@ task_citation_message_cites() {
 }
 
 # task_citation_peer_ids <message> <escaped_prefix>
-# Prints every task id <message> cites, one per line, numerically sorted and
-# de-duplicated; prints nothing when it cites none. No id-width restriction —
-# the grammar is digit-boundary-delimited, not width-delimited.
+# Exit 0: stdout is the COMPLETE set of task ids <message> cites, one per line,
+# numerically sorted and de-duplicated, and empty when it cites none. Any
+# non-zero: the set is unknown, stdout is empty, and stderr says why. The set
+# is collected first and printed only after every candidate has a verdict, so
+# an error part-way through cannot let a prefix of the set pass for all of it.
+# No id-width restriction — the grammar is digit-boundary-delimited, not
+# width-delimited.
 #
 # Two stages, deliberately: enumerate CANDIDATES, then let
 # task_citation_message_cites adjudicate each one. The candidates are every
@@ -176,18 +180,28 @@ task_citation_message_cites() {
 # yielded nothing), and before that it fused a digit-bearing prefix onto the
 # id. The enumeration cannot do either.
 task_citation_peer_ids() {
-    local msg="$1" prefix_re="$2" run i id
+    local msg="$1" prefix_re="$2" runs run i id rc=0
+    local -a cited=()
     local -A seen=()
-    {
-        while IFS= read -r run; do
-            for ((i = 0; i < ${#run}; i++)); do
-                id="${run:i}"
-                [ -z "${seen[$id]:-}" ] || continue
-                seen[$id]=1
-                if task_citation_message_cites "$msg" "$id" "$prefix_re"; then
-                    printf '%s\n' "$id"
-                fi
-            done
-        done < <(grep -oE '[0-9]+' <<<"$msg" || true)
-    } | sort -nu
+    runs="$(_task_citation_grep 'the candidate scan' "$msg" -oE '[0-9]+')" || rc=$?
+    case "$rc" in
+        0) ;;
+        1) return 0 ;;
+        *) return "$rc" ;;
+    esac
+    while IFS= read -r run; do
+        for ((i = 0; i < ${#run}; i++)); do
+            id="${run:i}"
+            [ -z "${seen[$id]:-}" ] || continue
+            seen[$id]=1
+            rc=0
+            task_citation_message_cites "$msg" "$id" "$prefix_re" || rc=$?
+            case "$rc" in
+                0) cited+=("$id") ;;
+                1) ;;
+                *) return "$rc" ;;
+            esac
+        done
+    done <<<"$runs"
+    [ "${#cited[@]}" -eq 0 ] || printf '%s\n' "${cited[@]}" | sort -nu
 }
