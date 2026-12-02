@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::tests::test_helpers::{
     UNPARSEABLE_SRC, assert_rigid_mass_props_determined, assert_rigid_mass_props_final,
     assert_rigid_mass_props_not_final, bounded_bracket_source, cwd_lock,
-    find_moi_principal_constraint, rigid_mass_props_fixture_path, rigid_mass_props_session,
-    rigid_mass_props_session_seeded_then_failing, visible_realization_keys,
+    find_moi_principal_constraint, loaded_helper_session, rigid_mass_props_fixture_path,
+    rigid_mass_props_session, rigid_mass_props_session_seeded_then_failing,
+    visible_realization_keys,
 };
 
 use reify_constraints::SimpleConstraintChecker;
@@ -1762,6 +1763,117 @@ fn update_source_impl_recovers_from_poisoned_mutex() {
     assert!(
         !state.values.is_empty(),
         "update_source should have reloaded the bracket module after poison recovery"
+    );
+}
+
+// ── Task 10939: an edit for a file that is not the session's entry is refused ──
+//
+// `EngineSession::update_source` compiles whatever text it is handed as the
+// session's entry, whatever path names it. So an edit for an imported module's
+// tab, typed or reloaded from disk, must be refused at the command door rather
+// than compiled as the entry.
+
+/// A new revision of the import, `helper.ri`, that the refused edits carry.
+const HELPER_V2: &str = "pub structure Helper { param x: Length = 99mm }\n";
+
+/// A new revision of the entry, `main.ri`, that the accepted edits carry.
+const MAIN_V2: &str =
+    "import helper\nstructure Top { sub h = Helper()\nparam top_size: Length = 20mm }\n";
+
+/// The two-file project of [`loaded_helper_session`] behind the engine mutex.
+struct EntryAndImport {
+    _dir: tempfile::TempDir,
+    engine: Arc<Mutex<EngineSession>>,
+    entry: std::path::PathBuf,
+    entry_content: String,
+    import: std::path::PathBuf,
+}
+
+fn entry_and_import() -> EntryAndImport {
+    let (dir, session, entry, entry_content) = loaded_helper_session();
+    let import = dir.path().join("helper.ri");
+    EntryAndImport {
+        _dir: dir,
+        engine: Arc::new(Mutex::new(session)),
+        entry,
+        entry_content,
+        import,
+    }
+}
+
+fn assert_refusal_names_both_files(refusal: &str, project: &EntryAndImport) {
+    for file in [&project.import, &project.entry] {
+        let file = file.to_string_lossy();
+        assert!(
+            refusal.contains(file.as_ref()),
+            "the refusal must name {file}, got: {refusal}"
+        );
+    }
+}
+
+/// A refusal is not a failed reload: nothing is recorded against the session.
+fn assert_not_stale(engine: &Mutex<EngineSession>) {
+    let (stale, reload_error) = crate::engine_lock::with_engine_lock(engine, |s| {
+        (s.is_stale(), s.reload_error().map(str::to_owned))
+    })
+    .expect("the engine lock");
+    assert!(!stale, "a refused edit must not leave the session stale");
+    assert_eq!(reload_error, None, "a refused edit must not record a reload error");
+}
+
+/// `Helper.x` as `(value, unit)` in the engine's current state.
+fn helper_x(engine: &Mutex<EngineSession>) -> Option<(String, String)> {
+    crate::commands::get_initial_state_impl(engine)
+        .expect("the current state")
+        .values
+        .into_iter()
+        .find(|v| v.entity_path == "Helper" && v.name == "x")
+        .map(|v| (v.value, v.unit))
+}
+
+#[test]
+fn update_source_impl_refuses_an_edit_for_an_imported_file_and_accepts_the_entry() {
+    use crate::commands::{get_initial_state_impl, update_source_impl};
+
+    let project = entry_and_import();
+    let engine = &project.engine;
+
+    let refusal = update_source_impl(engine, &project.import.to_string_lossy(), HELPER_V2)
+        .expect_err("an edit for the import must be refused");
+    assert_refusal_names_both_files(&refusal, &project);
+    assert_not_stale(engine);
+
+    let state = get_initial_state_impl(engine).expect("the current state");
+    assert_eq!(
+        helper_x(engine),
+        Some(("10".to_string(), "mm".to_string())),
+        "the import's text must not have been compiled"
+    );
+    assert!(
+        !state.values.iter().any(|v| v.value == "99"),
+        "no value may come from the refused text, got: {:?}",
+        state.values
+    );
+    let entry_file = state
+        .files
+        .iter()
+        .find(|f| f.path == "main.ri")
+        .expect("the entry's file");
+    assert_eq!(entry_file.content, project.entry_content);
+    assert!(
+        !state.compile_diagnostics.iter().any(|d| d.severity == "Error"),
+        "a refusal publishes no error diagnostic, got: {:?}",
+        state.compile_diagnostics
+    );
+
+    let accepted = update_source_impl(engine, &project.entry.to_string_lossy(), MAIN_V2)
+        .expect("an edit for the entry must be evaluated");
+    assert!(accepted.values.iter().any(|v| v.name == "top_size"));
+    assert!(
+        accepted
+            .values
+            .iter()
+            .any(|v| v.entity_path == "Helper" && v.name == "x")
     );
 }
 
@@ -4187,7 +4299,10 @@ mod queued_requests {
     use reify_constraints::SimpleConstraintChecker;
     use reify_test_support::{MockGeometryKernel, bracket_source};
 
-    use super::{make_test_engine_for_commands, make_test_engine_on_disk};
+    use super::{
+        EntryAndImport, HELPER_V2, MAIN_V2, assert_not_stale, assert_refusal_names_both_files,
+        entry_and_import, helper_x, make_test_engine_for_commands, make_test_engine_on_disk,
+    };
     use crate::commands::{
         InitialFileLoadFailure, InitialFileLoadFailureSlot, active_fea_case_evaluation,
         commit_parameter_edit, disk_reload_edit, editor_source_edit, initial_file_evaluation,
@@ -4348,6 +4463,68 @@ mod queued_requests {
             diagnostics.iter().any(|d| d.severity == "Error"),
             "got: {diagnostics:?}"
         );
+    }
+
+    /// The `(value, unit)` the newest published delta gave `Top.top_size`.
+    fn published_top_size(observer: &RecordingObserver) -> Option<(String, String)> {
+        observer
+            .published_value("Top.top_size")
+            .map(|top_size| (top_size.value, top_size.unit))
+    }
+
+    #[test]
+    fn a_queued_editor_sync_of_an_imported_file_is_refused_and_publishes_nothing() {
+        let project = entry_and_import();
+        let EntryAndImport { engine, entry, import, .. } = &project;
+        let rig = ManualQueue::new();
+
+        let refused = rig.queue.submit(editor_source_edit(
+            Arc::clone(engine),
+            import.to_string_lossy().into_owned(),
+            HELPER_V2.into(),
+            order(1),
+        ));
+        rig.executor.run_pending();
+
+        let refusal = settled(refused).expect_err("an edit for the import must be refused");
+        assert_refusal_names_both_files(&refusal, &project);
+        assert!(rig.observer.deltas().is_empty(), "a refusal publishes nothing");
+        assert_not_stale(engine);
+
+        let accepted = rig.queue.submit(editor_source_edit(
+            Arc::clone(engine),
+            entry.to_string_lossy().into_owned(),
+            MAIN_V2.into(),
+            order(2),
+        ));
+        rig.executor.run_pending();
+
+        assert_eq!(settled(accepted), Ok(()));
+        assert_eq!(published_top_size(&rig.observer), mm("20"));
+    }
+
+    #[test]
+    fn a_queued_disk_reload_of_an_imported_file_is_refused_and_publishes_nothing() {
+        let project = entry_and_import();
+        let EntryAndImport { engine, entry, import, .. } = &project;
+        let rig = ManualQueue::new();
+
+        std::fs::write(import, HELPER_V2).expect("rewrite helper.ri");
+        let refused = rig.queue.submit(disk_reload_edit(Arc::clone(engine), import.clone()));
+        rig.executor.run_pending();
+
+        let refusal = settled(refused).expect_err("a reload of the import must be refused");
+        assert_refusal_names_both_files(&refusal, &project);
+        assert!(rig.observer.deltas().is_empty(), "a refusal publishes nothing");
+        assert_not_stale(engine);
+        assert_eq!(helper_x(engine), mm("10"));
+
+        std::fs::write(entry, MAIN_V2).expect("rewrite main.ri");
+        let accepted = rig.queue.submit(disk_reload_edit(Arc::clone(engine), entry.clone()));
+        rig.executor.run_pending();
+
+        assert_eq!(settled(accepted), Ok(()));
+        assert_eq!(published_top_size(&rig.observer), mm("20"));
     }
 
     /// The reload reads the file when it RUNS, so a reload queued behind a long
