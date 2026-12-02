@@ -1,0 +1,705 @@
+//! Inheriting a node whose body declared children (contract 7.1, 4.4):
+//! what a new snapshot answers at and under such a node is what a fresh
+//! evaluation answers, and a kept declarer and its children cost no work
+//! where nothing they read changed. The kinds here are this module's own
+//! (PRD 5.4), each counted apart.
+
+use reify_eval_core::{
+    Answer, Binding, Builder, Core, Cx, Declaration, Hash128, Input, InputKey, Kind, KindId, Link,
+    Outcome, Path, Produced, Ref, Request, Snapshot, Space, Step,
+};
+
+use crate::toy::{
+    self, Call, Calls, Cell, Contented, Members, Scope, edited, fresh_i64, live_i64, told_i64,
+};
+
+/// The space of the child a peak check declares.
+const CHECK_SPACE: Space = Space::Named("inherited_children.check");
+
+/// The step of the child X a peak check declares.
+fn x_step() -> Step {
+    Step::chain(CHECK_SPACE, [Link::Site(1)])
+}
+
+/// Answers the i64 it reads at "peak".
+struct Peak;
+
+impl Kind for Peak {
+    type Out = i64;
+    const ID: KindId = KindId("inherited_children.peak");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        Produced::Outcome(cx.read::<i64>(&Ref::binding("peak")).await)
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// `ok = if flag then X.peak < 400 else true`: reads the bool at "flag";
+/// true declares X, a peak of 300, at `x_step`, reads it and answers
+/// whether it is under 400; false answers true. Its content is the same
+/// either way.
+struct PeakCheck;
+
+impl Kind for PeakCheck {
+    type Out = bool;
+    const ID: KindId = KindId("inherited_children.peak_check");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<bool> {
+        Produced::Outcome(match cx.read::<bool>(&Ref::binding("flag")).await {
+            Outcome::Value(flag) if *flag => {
+                let x = Declaration::new(Peak::ID).bind("peak", toy::constant(300));
+                match cx.child::<i64>(x_step(), x).await {
+                    Outcome::Value(peak) => Outcome::of(*peak < 400),
+                    Outcome::Absent => Outcome::Absent,
+                    Outcome::Failure(failure) => Outcome::Failure(failure),
+                }
+            }
+            Outcome::Value(_) => Outcome::of(true),
+            other => other,
+        })
+    }
+
+    fn content(out: &bool) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// `if then else false`: reads the bool at "if"; true answers the bool at
+/// "then", false answers false without reading it.
+struct Either;
+
+impl Kind for Either {
+    type Out = bool;
+    const ID: KindId = KindId("inherited_children.either");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<bool> {
+        Produced::Outcome(match cx.read::<bool>(&Ref::binding("if")).await {
+            Outcome::Value(holds) if *holds => cx.read::<bool>(&Ref::binding("then")).await,
+            Outcome::Value(_) => Outcome::of(false),
+            other => other,
+        })
+    }
+
+    fn content(out: &bool) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// Answers whether the i64 at "load" is over 100.
+struct Detailed;
+
+impl Kind for Detailed {
+    type Out = bool;
+    const ID: KindId = KindId("inherited_children.detailed");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<bool> {
+        Produced::Outcome(match cx.read::<i64>(&Ref::binding("load")).await {
+            Outcome::Value(load) => Outcome::of(*load > 100),
+            Outcome::Absent => Outcome::Absent,
+            Outcome::Failure(failure) => Outcome::Failure(failure),
+        })
+    }
+
+    fn content(out: &bool) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// Answers the i64 at "load" times 7: an expensive analysis.
+struct Fea;
+
+impl Kind for Fea {
+    type Out = i64;
+    const ID: KindId = KindId("inherited_children.fea");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        Produced::Outcome(match cx.read::<i64>(&Ref::binding("load")).await {
+            Outcome::Value(load) => Outcome::of(*load * 7),
+            other => other,
+        })
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// A fea over the input "load".
+fn fea() -> Declaration {
+    Declaration::new(Fea::ID).bind("load", toy::input("load"))
+}
+
+/// `r = if detailed then fea else load / 2`: reads the bool at "detailed";
+/// true declares a fea over the input "load" at the step "fea" and answers
+/// it; false answers the i64 at "load" halved.
+struct Analysis;
+
+impl Kind for Analysis {
+    type Out = i64;
+    const ID: KindId = KindId("inherited_children.analysis");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        Produced::Outcome(match cx.read::<bool>(&Ref::binding("detailed")).await {
+            Outcome::Value(detailed) if *detailed => {
+                cx.child::<i64>(Step::named("fea"), fea()).await
+            }
+            Outcome::Value(_) => match cx.read::<i64>(&Ref::binding("load")).await {
+                Outcome::Value(load) => Outcome::of(*load / 2),
+                other => other,
+            },
+            Outcome::Absent => Outcome::Absent,
+            Outcome::Failure(failure) => Outcome::Failure(failure),
+        })
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// The space of the scope a maker declares.
+const MADE_SPACE: Space = Space::Named("inherited_children.made");
+
+/// The step of the scope a maker declares.
+fn made_step() -> Step {
+    Step::chain(MADE_SPACE, [Link::Site(1)])
+}
+
+/// Declares, at `made_step`, a scope whose members are the input
+/// "made.members" and whose binding b is the maker's own b, passed along;
+/// answers how many members it has.
+struct Maker;
+
+impl Kind for Maker {
+    type Out = i64;
+    const ID: KindId = KindId("inherited_children.maker");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let made = toy::scope("made.members").bind("b", Binding::Passed(Ref::binding("b")));
+        Produced::Outcome(match cx.child::<Members>(made_step(), made).await {
+            Outcome::Value(members) => {
+                Outcome::of(i64::try_from(members.0.len()).expect("few members"))
+            }
+            Outcome::Absent => Outcome::Absent,
+            Outcome::Failure(failure) => Outcome::Failure(failure),
+        })
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// A builder with the toy cells, scopes and calls and every kind of this
+/// module.
+fn builder() -> Builder {
+    toy::with_calls()
+        .kind::<Peak>()
+        .and_then(|builder| builder.kind::<PeakCheck>())
+        .and_then(|builder| builder.kind::<Either>())
+        .and_then(|builder| builder.kind::<Detailed>())
+        .and_then(|builder| builder.kind::<Fea>())
+        .and_then(|builder| builder.kind::<Analysis>())
+        .and_then(|builder| builder.kind::<Maker>())
+        .expect("this module's kind ids are its own")
+}
+
+fn value<T: Send + Sync + 'static>(value: T) -> Answer<T> {
+    Answer::Final(Outcome::of(value))
+}
+
+fn absent<T>() -> Answer<T> {
+    Answer::Final(Outcome::Absent)
+}
+
+/// A peak check over the input "flag".
+fn peak_check() -> Declaration {
+    Declaration::new(PeakCheck::ID).bind("flag", toy::input("flag"))
+}
+
+/// The path of ok's child X.
+fn x() -> Path {
+    toy::member("ok").child(x_step())
+}
+
+/// Root scope "root" whose member ok is a peak check over the input flag,
+/// set to `flag`.
+fn ok_design(flag: bool) -> Vec<(InputKey, Input)> {
+    let mut inputs = vec![toy::named("flag", flag)];
+    inputs.extend(toy::root_scope(
+        "root",
+        toy::members([("ok", peak_check())]),
+    ));
+    inputs
+}
+
+/// What a request for ok and X was told.
+#[derive(Debug, PartialEq)]
+struct OkAndX {
+    ok: Answer<bool>,
+    x: Answer<i64>,
+}
+
+/// A request for ok and X on `snapshot`, run to idle and left live for
+/// the caller to end, with what it was told.
+fn ok_and_x(core: &mut Core, snapshot: &Snapshot) -> (Request, OkAndX) {
+    let (ok, x) = (toy::member("ok"), x());
+    let (request, events) = toy::evaluate_to_idle(core, snapshot, &[&ok, &x]);
+    let told = OkAndX {
+        ok: toy::answer_at(&events, &request, &ok).downcast(),
+        x: toy::answer_at(&events, &request, &x).downcast(),
+    };
+    (request, told)
+}
+
+/// What a fresh core tells a request for ok and X on a snapshot of
+/// `inputs`.
+fn fresh_ok_and_x(inputs: Vec<(InputKey, Input)>) -> OkAndX {
+    let mut fresh = builder().build();
+    let snapshot = fresh.snapshot(inputs);
+    ok_and_x(&mut fresh, &snapshot).1
+}
+
+/// The catalogue entry: S1 (flag true) declares X; S2 flips flag, so ok's
+/// run declares no X and answers true, as before. X is absent in S2.
+#[test]
+fn child_a_rerun_body_stops_declaring_becomes_absent() {
+    let mut core = builder().build();
+    let s1 = core.snapshot(ok_design(true));
+    let (first, told) = ok_and_x(&mut core, &s1);
+    let declared = OkAndX {
+        ok: value(true),
+        x: value(300),
+    };
+    assert_eq!(told, declared, "S1's ok declares X");
+
+    let s2 = edited(&s1, [toy::named("flag", false)]);
+    let (second, told) = ok_and_x(&mut core, &s2);
+    let undeclared = OkAndX {
+        ok: value(true),
+        x: absent(),
+    };
+    assert_eq!(told, undeclared, "S2's ok declares no X");
+    assert_eq!(told, fresh_ok_and_x(ok_design(false)));
+    core.end(first);
+    core.end(second);
+}
+
+/// The catalogue entry: as `child_a_rerun_body_stops_declaring_becomes_absent`,
+/// but S0 (flag false) put ok's answer without X in the store, so S2 finds
+/// ok there rather than running its body. X is still absent in S2.
+#[test]
+fn child_of_a_parent_answered_from_the_store_is_absent_when_not_declared() {
+    let mut core = builder().build();
+    let ok = toy::member("ok");
+    let s0 = core.snapshot(ok_design(false));
+    let (zeroth, _) = toy::evaluate_to_idle(&mut core, &s0, &[&ok]);
+    let s1 = edited(&s0, [toy::named("flag", true)]);
+    let (first, told) = ok_and_x(&mut core, &s1);
+    assert_eq!(told.x, value(300), "S1's ok declares X");
+    core.end(zeroth);
+
+    let runs = core.counters().body_runs(PeakCheck::ID);
+    let s2 = edited(&s1, [toy::named("flag", false)]);
+    let (second, told) = ok_and_x(&mut core, &s2);
+    assert_eq!(
+        core.counters().body_runs(PeakCheck::ID),
+        runs,
+        "S2 finds ok in the store"
+    );
+    let undeclared = OkAndX {
+        ok: value(true),
+        x: absent(),
+    };
+    assert_eq!(told, undeclared, "the stored ok declares no X");
+    assert_eq!(told, fresh_ok_and_x(ok_design(false)));
+    core.end(first);
+    core.end(second);
+}
+
+/// The catalogue entry: S1 (flag false) answers X absent; S2 flips flag,
+/// so ok's run declares X and answers true, as before. X is found in S2.
+#[test]
+fn child_appearing_at_a_path_already_answered_absent_is_found() {
+    let mut core = builder().build();
+    let s1 = core.snapshot(ok_design(false));
+    let (first, told) = ok_and_x(&mut core, &s1);
+    let undeclared = OkAndX {
+        ok: value(true),
+        x: absent(),
+    };
+    assert_eq!(told, undeclared, "S1's ok declares no X");
+
+    let s2 = edited(&s1, [toy::named("flag", true)]);
+    let (second, told) = ok_and_x(&mut core, &s2);
+    let declared = OkAndX {
+        ok: value(true),
+        x: value(300),
+    };
+    assert_eq!(told, declared, "X is the peak, and ok is unchanged");
+    assert_eq!(told, fresh_ok_and_x(ok_design(true)));
+    core.end(first);
+    core.end(second);
+}
+
+/// Root scope "root" with detailed, over the input load set to `load`,
+/// and r, an analysis reading detailed.
+fn analysis_design(load: i64) -> Vec<(InputKey, Input)> {
+    let detailed = Declaration::new(Detailed::ID).bind("load", toy::input("load"));
+    let r = Declaration::new(Analysis::ID)
+        .bind("detailed", toy::sibling(&["detailed"]))
+        .bind("load", toy::input("load"));
+    let mut inputs = vec![toy::named("load", load)];
+    inputs.extend(toy::root_scope(
+        "root",
+        toy::members([("detailed", detailed), ("r", r)]),
+    ));
+    inputs
+}
+
+/// The catalogue entry (PRD 13.1 point 1 for a declared child): S1 (load
+/// 150) runs r's fea child; S2 (load 50) flips detailed and changes what
+/// fea read. r is re-checked before fea and leaves fea's branch, so fea's
+/// body does not run for S2, and fea's path, passed over, is absent in S2.
+#[test]
+fn branch_left_by_an_edit_is_not_evaluated_before_its_reader_is_rechecked() {
+    let mut core = builder().build();
+    let r = toy::member("r");
+    let s1 = core.snapshot(analysis_design(150));
+    let (first, answer) = live_i64(&mut core, &s1, &r);
+    assert_eq!(answer, value(1050), "r is its fea child");
+    let fea_runs = core.counters().body_runs(Fea::ID);
+
+    let s2 = edited(&s1, [toy::named("load", 50_i64)]);
+    let (second, answer) = live_i64(&mut core, &s2, &r);
+    assert_eq!(answer, value(25), "r is load / 2");
+    assert_eq!(
+        core.counters().body_runs(Fea::ID),
+        fea_runs,
+        "fea's body does not run for S2"
+    );
+    let fresh = fresh_i64(builder(), analysis_design(50), std::slice::from_ref(&r));
+    assert_eq!(fresh, [25], "a fresh core's answer");
+
+    let fea = r.child(Step::named("fea"));
+    let (later, answer) = live_i64(&mut core, &s2, &fea);
+    assert_eq!(answer, absent(), "S2's r declares no fea");
+    assert_eq!(core.counters().body_runs(Fea::ID), fea_runs);
+    core.end(first);
+    core.end(second);
+    core.end(later);
+}
+
+/// A child kept without its declarer: S1 (flag true) demands X alone, and
+/// S2 flips flag. X is absent in S2, as a fresh core answers.
+#[test]
+fn a_child_demanded_without_its_declarer_answers_as_the_declarer_now_declares() {
+    let mut core = builder().build();
+    let x = x();
+    let s1 = core.snapshot(ok_design(true));
+    let (first, answer) = live_i64(&mut core, &s1, &x);
+    assert_eq!(answer, value(300), "S1's ok declares X");
+
+    let s2 = edited(&s1, [toy::named("flag", false)]);
+    let (second, answer) = live_i64(&mut core, &s2, &x);
+    assert_eq!(answer, absent(), "S2's ok declares no X");
+    assert_eq!(answer, fresh_ok_and_x(ok_design(false)).x);
+    core.end(first);
+    core.end(second);
+}
+
+/// Root scope "root" with ok over the input flag, set to `flag`; either =
+/// if flag then ok else false; and w, a cell over ok's child X.
+fn ok_read_by_a_branch(flag: bool) -> Vec<(InputKey, Input)> {
+    let either = Declaration::new(Either::ID)
+        .bind("if", toy::input("flag"))
+        .bind("then", toy::sibling(&["ok"]));
+    let w = toy::cell_over([Binding::Declarer(vec![Step::named("ok"), x_step()])]);
+    let mut inputs = vec![toy::named("flag", flag)];
+    inputs.extend(toy::root_scope(
+        "root",
+        toy::members([("ok", peak_check()), ("either", either), ("w", w)]),
+    ));
+    inputs
+}
+
+/// What a request for either, w and X was told.
+#[derive(Debug, PartialEq)]
+struct BranchAndChild {
+    either: Answer<bool>,
+    w: Answer<i64>,
+    x: Answer<i64>,
+}
+
+/// A request for either, w and X on `snapshot`, run to idle and left live
+/// for the caller to end, with what it was told.
+fn branch_and_child(core: &mut Core, snapshot: &Snapshot) -> (Request, BranchAndChild) {
+    let (either, w, x) = (toy::member("either"), toy::member("w"), x());
+    let (request, events) = toy::evaluate_to_idle(core, snapshot, &[&either, &w, &x]);
+    let told = BranchAndChild {
+        either: toy::answer_at(&events, &request, &either).downcast(),
+        w: toy::answer_at(&events, &request, &w).downcast(),
+        x: toy::answer_at(&events, &request, &x).downcast(),
+    };
+    (request, told)
+}
+
+/// A child whose declarer no reader needs any more: either leaves the
+/// branch that read ok on the edit that flips flag, while w, kept, reads
+/// ok's child X. X and w answer as a fresh core does.
+#[test]
+fn a_child_whose_declarer_its_reader_left_answers_as_a_fresh_core_does() {
+    let mut core = builder().build();
+    let (either, w) = (toy::member("either"), toy::member("w"));
+    let s1 = core.snapshot(ok_read_by_a_branch(true));
+    let (first, events) = toy::evaluate_to_idle(&mut core, &s1, &[&either, &w]);
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_at(&events, &first, &w)),
+        300
+    );
+
+    let s2 = edited(&s1, [toy::named("flag", false)]);
+    let (second, told) = branch_and_child(&mut core, &s2);
+    let left = BranchAndChild {
+        either: value(false),
+        w: value(0),
+        x: absent(),
+    };
+    assert_eq!(told, left, "S2's ok declares no X");
+    let mut fresh = builder().build();
+    let snapshot = fresh.snapshot(ok_read_by_a_branch(false));
+    assert_eq!(told, branch_and_child(&mut fresh, &snapshot).1);
+    core.end(first);
+    core.end(second);
+}
+
+/// R's members: p1 = 5, p2 = 7, and maker, whose binding b names R's
+/// member `b`.
+fn maker_members(b: &str) -> Members {
+    toy::members([
+        ("p1", toy::cell(&["five"])),
+        ("p2", toy::cell(&["seven"])),
+        (
+            "maker",
+            Declaration::new(Maker::ID).bind("b", toy::sibling(&[b])),
+        ),
+    ])
+}
+
+/// Root scope R with `maker_members(b)`; the scope maker's run declares
+/// has the member m, a cell over the scope's binding b, which the scope
+/// passes along from maker's own.
+fn passed_through_a_made_scope(b: &str) -> Vec<(InputKey, Input)> {
+    let m = toy::cell_over([Binding::Passed(Ref::binding("b"))]);
+    let mut inputs = vec![
+        toy::named("five", 5_i64),
+        toy::named("seven", 7_i64),
+        toy::named("made.members", toy::members([("m", m)])),
+    ];
+    inputs.extend(toy::root_scope("R", maker_members(b)));
+    inputs
+}
+
+/// A member of a scope a run declared, whose binding the scope passes
+/// along from a binding of its declarer: re-pointing the declarer's
+/// binding re-points the member, although the scope's own declaration and
+/// the declarer's content are unchanged.
+#[test]
+fn repointing_a_binding_passed_through_a_declared_child_reaches_its_member() {
+    let mut core = builder().build();
+    let m = toy::below("R", &["maker"])
+        .child(made_step())
+        .child(Step::named("m"));
+    let s1 = core.snapshot(passed_through_a_made_scope("p1"));
+    let (first, answer) = live_i64(&mut core, &s1, &m);
+    assert_eq!(answer, value(5), "m reads R/p1");
+
+    let [members, _] = toy::root_scope("R", maker_members("p2"));
+    let s2 = edited(&s1, [members]);
+    let (second, answer) = live_i64(&mut core, &s2, &m);
+    assert_eq!(answer, value(7), "m reads R/p2 now");
+    let fresh = fresh_i64(
+        builder(),
+        passed_through_a_made_scope("p2"),
+        std::slice::from_ref(&m),
+    );
+    assert_eq!(fresh, [7], "a fresh core's answer");
+    core.end(first);
+    core.end(second);
+}
+
+/// R's members: call, a toy call whose one child, at call step [1], is a
+/// fea over the input load, set to `load`; and other, a cell over the
+/// input one.
+fn a_call_beside_a_cell(load: i64) -> Vec<(InputKey, Input)> {
+    let calls = Calls(vec![toy::site(&[1], false, 0, fea())]);
+    let mut inputs = vec![
+        toy::named("load", load),
+        toy::named("one", 1_i64),
+        toy::named("calls", calls),
+    ];
+    inputs.extend(toy::root_scope(
+        "R",
+        toy::members([
+            ("call", toy::call([], toy::input("calls"))),
+            ("other", toy::cell(&["one"])),
+        ]),
+    ));
+    inputs
+}
+
+/// Once the only request that wanted a call and its child is ended,
+/// nothing kept reads either: the two do not keep each other. An edit of
+/// what the child read then costs its kind no body run, while a request
+/// on another path stays live.
+#[test]
+fn a_call_and_its_child_are_not_kept_by_one_another() {
+    let mut core = builder().build();
+    let call = toy::below("R", &["call"]);
+    let child = call.child(toy::call_step(&[1], None));
+    let other = toy::below("R", &["other"]);
+    let s1 = core.snapshot(a_call_beside_a_cell(10));
+    let (wanting, events) = toy::evaluate_to_idle(&mut core, &s1, &[&call, &child]);
+    assert_eq!(
+        toy::value_of::<i64>(toy::answer_at(&events, &wanting, &call)),
+        70
+    );
+    let (staying, _) = toy::evaluate_to_idle(&mut core, &s1, &[&other]);
+    core.end(wanting);
+
+    let fea_runs = core.counters().body_runs(Fea::ID);
+    let s2 = edited(&s1, [toy::named("load", 20_i64)]);
+    let (request, events) = toy::evaluate_to_idle(&mut core, &s2, &[&other]);
+    assert_eq!(
+        core.counters().body_runs(Fea::ID),
+        fea_runs,
+        "nothing wants the child in S2"
+    );
+    let others = std::slice::from_ref(&other);
+    assert_eq!(
+        told_i64(&events, &request, others),
+        fresh_i64(builder(), a_call_beside_a_cell(20), others)
+    );
+    core.end(staying);
+    core.end(request);
+}
+
+/// R's members: call, a toy call over the input a whose one child, at call
+/// step [1], is a cell; and maker, whose run declares a scope with the
+/// member leaf, a cell over a. The input "unrelated" is read by nothing.
+fn calls_and_a_maker(unrelated: i64) -> Vec<(InputKey, Input)> {
+    let calls = Calls(vec![toy::site(&[1], false, 0, Declaration::new(Cell::ID))]);
+    let mut inputs = vec![
+        toy::named("a", 1_i64),
+        toy::named("unrelated", unrelated),
+        toy::named("calls", calls),
+        toy::named("made.members", toy::members([("leaf", toy::cell(&["a"]))])),
+    ];
+    inputs.extend(toy::root_scope(
+        "R",
+        toy::members([
+            ("call", toy::call([toy::input("a")], toy::input("calls"))),
+            ("maker", Declaration::new(Maker::ID)),
+        ]),
+    ));
+    inputs
+}
+
+/// The work a core did: paths resolved, body runs of every kind
+/// `calls_and_a_maker` declares, and store lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Work {
+    resolved: u64,
+    runs: u64,
+    lookups: u64,
+}
+
+impl Work {
+    fn of(core: &Core) -> Self {
+        let counters = core.counters();
+        let kinds = [Cell::ID, Scope::ID, Call::ID, Maker::ID];
+        Self {
+            resolved: counters.paths_resolved(),
+            runs: kinds.iter().map(|kind| counters.body_runs(*kind)).sum(),
+            lookups: counters.store_lookups(),
+        }
+    }
+
+    fn since(self, before: Work) -> Work {
+        Work {
+            resolved: self.resolved - before.resolved,
+            runs: self.runs - before.runs,
+            lookups: self.lookups - before.lookups,
+        }
+    }
+}
+
+/// The work of the first request on S2 demanding `demand`, on a core that
+/// first answered `demand` on S1, and the i64s that request was told. S1
+/// is `calls_and_a_maker`; S2 is S1 with only "unrelated" changed. With
+/// `keep`, S1's request is still live when S2's is made, so S2 inherits
+/// what is kept; otherwise it was ended first, and S2 inherits nothing.
+fn after_an_unrelated_edit(demand: &[Path], keep: bool) -> (Work, Vec<i64>) {
+    let mut core = builder().build();
+    let demanded: Vec<&Path> = demand.iter().collect();
+    let s1 = core.snapshot(calls_and_a_maker(1));
+    let (first, _) = toy::evaluate_to_idle(&mut core, &s1, &demanded);
+    let first = if keep {
+        Some(first)
+    } else {
+        core.end(first);
+        None
+    };
+    let before = Work::of(&core);
+    let s2 = edited(&s1, [toy::named("unrelated", 2_i64)]);
+    let (second, events) = toy::evaluate_to_idle(&mut core, &s2, &demanded);
+    let work = Work::of(&core).since(before);
+    let told = told_i64(&events, &second, demand);
+    core.end(second);
+    if let Some(first) = first {
+        core.end(first);
+    }
+    (work, told)
+}
+
+/// Contract 7.1 and 4.4: a kept call and the child its run declared are
+/// inherited, and confirmed with no work where nothing they read changed.
+/// A path under a scope a run declared, demanded alone, is inherited too:
+/// it costs S2 fewer resolutions than a snapshot that inherited nothing,
+/// though the run that declared the scope, which nothing kept reads, is
+/// answered again to declare it.
+#[test]
+fn a_kept_call_and_its_child_are_inherited_and_confirmed_without_work() {
+    let call = toy::below("R", &["call"]);
+    let child = call.child(toy::call_step(&[1], None));
+    let (work, told) = after_an_unrelated_edit(&[call, child], true);
+    assert_eq!(told, [2, 1], "call is a + its child, given a");
+    let none = Work {
+        resolved: 0,
+        runs: 0,
+        lookups: 0,
+    };
+    assert_eq!(work, none, "S2 confirms both with no work");
+
+    let leaf = toy::below("R", &["maker"])
+        .child(made_step())
+        .child(Step::named("leaf"));
+    let leaves = std::slice::from_ref(&leaf);
+    let (inheriting, told) = after_an_unrelated_edit(leaves, true);
+    assert_eq!(told, [1], "leaf is a");
+    let (inheriting_nothing, _) = after_an_unrelated_edit(leaves, false);
+    assert!(
+        inheriting.resolved < inheriting_nothing.resolved,
+        "leaf is inherited: {inheriting:?} against {inheriting_nothing:?}"
+    );
+}

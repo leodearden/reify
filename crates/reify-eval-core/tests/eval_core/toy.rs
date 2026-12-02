@@ -1279,6 +1279,64 @@ pub fn evaluate_within(
     (request, core.take_events())
 }
 
+/// `snapshot` with each input of `changed` set.
+pub fn edited(
+    snapshot: &Snapshot,
+    changed: impl IntoIterator<Item = (InputKey, Input)>,
+) -> Snapshot {
+    snapshot.edit(changed.into_iter().map(|(key, input)| (key, Some(input))))
+}
+
+/// `inputs` with each of `changed` set, as an edit sets it.
+pub fn with_changed(
+    inputs: &[(InputKey, Input)],
+    changed: &[(InputKey, Input)],
+) -> Vec<(InputKey, Input)> {
+    let mut merged: Vec<_> = inputs
+        .iter()
+        .filter(|(key, _)| changed.iter().all(|(set, _)| set != key))
+        .cloned()
+        .collect();
+    merged.extend(changed.iter().cloned());
+    merged
+}
+
+/// A request for `at` alone on `snapshot`, run to idle and left live for
+/// the caller to end, with the i64 answer it was told.
+pub fn live_i64(core: &mut Core, snapshot: &Snapshot, at: &Path) -> (Request, Answer<i64>) {
+    let request = core.evaluate(snapshot, demand([at]), Budget::unlimited());
+    assert_eq!(core.turn(), Turn::Idle);
+    let answer = the_answer(&core.take_events(), &request, at);
+    (request, answer.downcast())
+}
+
+/// The i64 told to `request` at each of `paths`, in order, each told
+/// once. Found through one map of what was told, so that reading N answers
+/// costs no more than N lookups.
+pub fn told_i64(events: &[Event], request: &Request, paths: &[Path]) -> Vec<i64> {
+    let mut told: BTreeMap<Path, Vec<Answer<Erased>>> = BTreeMap::new();
+    for (path, answer) in answers(events, request.id()) {
+        told.entry(path).or_default().push(answer);
+    }
+    paths
+        .iter()
+        .map(|path| match told.remove(path).as_deref() {
+            Some([answer]) => value_of::<i64>(answer.clone()),
+            other => panic!("one answer at {path:?}, not {other:?}"),
+        })
+        .collect()
+}
+
+/// The i64 answers a fresh core built by `builder` gives at `paths` on a
+/// snapshot of `inputs`.
+pub fn fresh_i64(builder: Builder, inputs: Vec<(InputKey, Input)>, paths: &[Path]) -> Vec<i64> {
+    let mut fresh = builder.build();
+    let snapshot = fresh.snapshot(inputs);
+    let demanded: Vec<&Path> = paths.iter().collect();
+    let (request, events) = evaluate_to_idle(&mut fresh, &snapshot, &demanded);
+    told_i64(&events, &request, paths)
+}
+
 /// The answer at `at` to a fresh request for it alone on `snapshot`.
 pub fn answer_alone(core: &mut Core, snapshot: &Snapshot, at: &Path) -> Answer<Erased> {
     let (request, events) = evaluate_to_idle(core, snapshot, &[at]);
