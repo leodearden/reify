@@ -186,6 +186,8 @@ mod queries;
 mod query;
 #[cfg(has_occt)]
 mod execute;
+#[cfg(all(has_occt, feature = "test-fixtures"))]
+mod fixtures;
 #[cfg(has_occt)]
 mod handle;
 #[cfg(has_occt)]
@@ -1436,19 +1438,6 @@ impl WarmStartable for OcctKernel {
 /// real isolation comes from the cfg gate above.
 #[cfg(all(has_occt, feature = "test-fixtures"))]
 impl OcctKernel {
-    /// Store a fixture shape under a stated kind. A `Fixed` policy always names
-    /// its kind, so the insert cannot fail.
-    fn insert_fixture(
-        &mut self,
-        shape: cxx::UniquePtr<ffi::ffi::OcctShape>,
-        kind: BRepKind,
-    ) -> GeometryHandleId {
-        self.store
-            .insert(shape, ReprPolicy::Fixed(kind))
-            .expect("a Fixed policy names its kind")
-            .id
-    }
-
     /// Run the FULL production STEP export — same mutex, same
     /// `wrap_occt_call("export_step")` label, same INV-AD-4 plane-angle
     /// refusal guard — with exactly one fault injected into the transferred
@@ -1473,9 +1462,7 @@ impl OcctKernel {
         schema: &str,
         fault: StepGuardFault,
     ) -> Result<StepGuardProbeResult, ExportError> {
-        let shape = self.store.get(handle)?;
-        ffi::ffi::export_step_with_injected_fault_for_test(shape, schema, fault)
-            .map_err(|e| ExportError::FormatError(e.to_string()))
+        fixtures::export_step_with_injected_fault(&self.store, handle, schema, fault)
     }
 
     /// The same injected export, REPORTING the guard's finding in
@@ -1511,9 +1498,7 @@ impl OcctKernel {
         schema: &str,
         fault: StepGuardFault,
     ) -> Result<StepGuardProbeResult, ExportError> {
-        let shape = self.store.get(handle)?;
-        ffi::ffi::step_guard_probe_for_test(shape, schema, fault)
-            .map_err(|e| ExportError::FormatError(e.to_string()))
+        fixtures::step_guard_probe(&self.store, handle, schema, fault)
     }
 
     /// Outward unit normal at the centroid of `face` as a typed `[f64; 3]`.
@@ -1546,16 +1531,12 @@ impl OcctKernel {
     /// going through the production `GeometryOp` API, which has no standalone
     /// face constructor.
     pub fn store_circle_face_for_test(&mut self, radius: f64, z: f64) -> GeometryHandleId {
-        let shape = ffi::ffi::make_circle_face(radius, z)
-            .expect("make_circle_face should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Face)
+        fixtures::circle_face(&mut self.store, radius, z)
     }
 
     /// Create a circle wire of `radius` at height `z` and store it as a `BRepKind::Wire`.
     pub fn store_circle_wire_for_test(&mut self, radius: f64, z: f64) -> GeometryHandleId {
-        let shape = ffi::ffi::make_circle_wire(radius, z)
-            .expect("make_circle_wire should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Wire)
+        fixtures::circle_wire(&mut self.store, radius, z)
     }
 
     /// Create an open cylindrical lateral face and store it as a `BRepKind::Face`.
@@ -1564,24 +1545,19 @@ impl OcctKernel {
         radius: f64,
         height: f64,
     ) -> GeometryHandleId {
-        let shape = ffi::ffi::make_cylindrical_face(radius, height)
-            .expect("make_cylindrical_face should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Face)
+        fixtures::cylindrical_face(&mut self.store, radius, height)
     }
 
     /// Store the EMPTY `TopoDS_Compound` fixture as a `BRepKind::Compound`.
     pub fn store_empty_compound_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_empty_compound_for_test()
-            .expect("make_empty_compound_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Compound)
+        fixtures::empty_compound(&mut self.store)
     }
 
     /// Store a non-null `OcctShape` wrapping null topology; `ShapeStore::get` refuses it on
     /// every read, whatever its kind. Stamped `BRepKind::Solid`, the kind its tests
     /// always stored it as.
     pub fn store_null_topology_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_null_shape_for_test();
-        self.insert_fixture(shape, BRepKind::Solid)
+        fixtures::null_topology(&mut self.store)
     }
 
     /// Create a `width × height` rectangular face centered at the origin in
@@ -1594,9 +1570,7 @@ impl OcctKernel {
     /// constructor — see `crates/reify-kernel-occt/src/lib.rs` `store_*_for_test`
     /// section docstring for the rationale.
     pub fn store_rect_face_for_test(&mut self, width: f64, height: f64) -> GeometryHandleId {
-        let shape = ffi::ffi::make_rect_face(width, height, 0.0, 0.0, 0.0)
-            .expect("make_rect_face should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Face)
+        fixtures::rect_face(&mut self.store, width, height)
     }
 
     /// Create a `width × height` rectangular face in the XZ plane centered
@@ -1618,13 +1592,7 @@ impl OcctKernel {
         cy: f64,
         cz: f64,
     ) -> GeometryHandleId {
-        let face = ffi::ffi::make_rect_face(width, height, 0.0, 0.0, 0.0)
-            .expect("make_rect_face should succeed in test fixture");
-        let rotated = ffi::ffi::rotate_shape(&face, 1.0, 0.0, 0.0, std::f64::consts::FRAC_PI_2)
-            .expect("rotate_shape should succeed in test fixture");
-        let translated = ffi::ffi::translate_shape(&rotated, cx, cy, cz)
-            .expect("translate_shape should succeed in test fixture");
-        self.insert_fixture(translated, BRepKind::Face)
+        fixtures::rect_face_at(&mut self.store, width, height, cx, cy, cz)
     }
 
     /// Create a triangular face in the plane Y=cy with vertices
@@ -1646,9 +1614,7 @@ impl OcctKernel {
         z3: f64,
         cy: f64,
     ) -> GeometryHandleId {
-        let shape = ffi::ffi::make_triangle_face(x1, z1, x2, z2, x3, z3, cy)
-            .expect("make_triangle_face should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Face)
+        fixtures::triangle_face_at(&mut self.store, x1, z1, x2, z2, x3, z3, cy)
     }
 
     /// Build a non-manifold compound (3 faces sharing 1 edge) and store it.
@@ -1657,9 +1623,7 @@ impl OcctKernel {
     /// `conformance_integration` tests to verify that `IsManifold` returns `false`
     /// when an edge has 3+ incident faces.
     pub fn store_nonmanifold_compound_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_nonmanifold_compound_for_test()
-            .expect("make_nonmanifold_compound_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Compound)
+        fixtures::nonmanifold_compound(&mut self.store)
     }
 
     /// Build a malformed solid (10×10×10 mm box missing one face) and store it.
@@ -1668,9 +1632,7 @@ impl OcctKernel {
     /// `false`, exercising the analyzer branch of `is_watertight` (as opposed to
     /// the shape-type guard branch). Used by `conformance_integration` tests.
     pub fn store_malformed_solid_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_malformed_solid_for_test()
-            .expect("make_malformed_solid_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Solid)
+        fixtures::malformed_solid(&mut self.store)
     }
 
     /// Build a non-orientable shell (2 faces using a shared edge with the same
@@ -1680,9 +1642,7 @@ impl OcctKernel {
     /// found) for this shell, so `is_orientable` returns `false`. Used by
     /// `conformance_integration` tests.
     pub fn store_nonorientable_shell_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_nonorientable_shell_for_test()
-            .expect("make_nonorientable_shell_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Shell)
+        fixtures::nonorientable_shell(&mut self.store)
     }
 
     /// Extract the closed shell of a 10×10×10 mm box and store it.
@@ -1692,9 +1652,7 @@ impl OcctKernel {
     /// `is_orientable`). Used by `conformance_integration` tests to exercise
     /// the `TopAbs_SHELL` guard arm in `is_watertight`.
     pub fn store_closed_shell_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_closed_shell_for_test()
-            .expect("make_closed_shell_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Shell)
+        fixtures::closed_shell(&mut self.store)
     }
 
     /// Build a closed, non-manifold shell and store it.
@@ -1712,9 +1670,7 @@ impl OcctKernel {
     /// Manifold). The C++ fixture validates the closed-non-manifold topology via
     /// a defensive structural self-check.
     pub fn store_closed_nonmanifold_shell_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_closed_nonmanifold_shell_for_test()
-            .expect("make_closed_nonmanifold_shell_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Shell)
+        fixtures::closed_nonmanifold_shell(&mut self.store)
     }
 
     /// Build a single straight edge along the X axis and store it.
@@ -1723,8 +1679,7 @@ impl OcctKernel {
     /// `conformance_integration` tests to exercise the `TopAbs_EDGE`
     /// short-circuit path in `is_watertight`.
     pub fn store_edge_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_edge_for_test().expect("make_edge_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Edge)
+        fixtures::edge(&mut self.store)
     }
 
     /// Build a single vertex at the origin and store it.
@@ -1733,8 +1688,7 @@ impl OcctKernel {
     /// `conformance_integration` tests to exercise the `TopAbs_VERTEX`
     /// short-circuit path in `is_watertight`.
     pub fn store_vertex_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_vertex_for_test().expect("make_vertex_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Vertex)
+        fixtures::vertex(&mut self.store)
     }
 
     /// Build a single vertex at `(x, y, z)` and store it.
@@ -1744,9 +1698,7 @@ impl OcctKernel {
     /// verification in `tests/vertex_point_integration.rs`).
     // G-allow: task #3535 (done) vertex_point FFI test fixture; permanent integration-test support only (no production consumer intended)
     pub fn store_vertex_at_for_test(&mut self, x: f64, y: f64, z: f64) -> GeometryHandleId {
-        let shape = ffi::ffi::make_vertex_at_for_test(x, y, z)
-            .expect("make_vertex_at_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Vertex)
+        fixtures::vertex_at(&mut self.store, x, y, z)
     }
 
     /// Build a CompSolid containing one 10×10×10 mm box solid and store it.
@@ -1755,9 +1707,7 @@ impl OcctKernel {
     /// passes the shape-type guard in `is_watertight` and reaches
     /// `BRepCheck_Analyzer::IsValid()`. Used by `conformance_integration` tests.
     pub fn store_compsolid_for_test(&mut self) -> GeometryHandleId {
-        let shape =
-            ffi::ffi::make_compsolid_for_test().expect("make_compsolid_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Compound)
+        fixtures::compsolid(&mut self.store)
     }
 
     /// Apply a rotation+translation placement to `src_handle`'s shape using
@@ -1784,16 +1734,7 @@ impl OcctKernel {
         dy: f64,
         dz: f64,
     ) -> GeometryHandleId {
-        let src = self
-            .store
-            .get(src_handle)
-            .expect("store_placed_for_test: src_handle must be valid");
-        let placed =
-            ffi::ffi::apply_test_placement_for_test(src, ax, ay, az, angle_rad, dx, dy, dz)
-                .expect("apply_test_placement_for_test should succeed");
-        self.store.insert(placed, ReprPolicy::Inherit(src_handle))
-            .expect("store_placed_for_test: src_handle's repr is recorded with its shape")
-            .id
+        fixtures::placed(&mut self.store, src_handle, ax, ay, az, angle_rad, dx, dy, dz)
     }
 
     /// Build a half-space via the OCCT FFI and store it in the kernel, returning
@@ -1814,9 +1755,7 @@ impl OcctKernel {
         ny: f64,
         nz: f64,
     ) -> Result<GeometryHandleId, GeometryError> {
-        let shape = ffi::ffi::make_half_space(px, py, pz, nx, ny, nz)
-            .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-        Ok(self.store.insert(shape, ReprPolicy::Fixed(BRepKind::Solid))?.id)
+        fixtures::half_space(&mut self.store, px, py, pz, nx, ny, nz)
     }
 }
 
