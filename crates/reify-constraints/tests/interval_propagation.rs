@@ -758,6 +758,53 @@ mod hc4_over_compiled_exprs {
         assert_eq!(revised.revision, Revision::Empty);
     }
 
+    fn revise_from(
+        leaf: &CompiledExpr,
+        start: &[Interval],
+        slack: Slack,
+    ) -> (Relation, Revision, Vec<Interval>) {
+        let classes = Classes::of(&["x", "y"]);
+        let relation = Relation::compile(leaf, &classes).expect("leaf compiles to a relation");
+        let mut bx = start.to_vec();
+        let revision = relation.revise(&mut bx, slack);
+        (relation, revision, bx)
+    }
+
+    /// `a OP b` and its mirror `b OP' a` are one relation: same revision, same
+    /// box, same strictness, under either slack and from either start box.
+    #[test]
+    fn an_order_leaf_and_its_mirror_revise_identically() {
+        let (x, y) = (|| real_ref("x"), || real_ref("y"));
+        let sum = || binop(BinOp::Add, x(), y());
+        let pairs = [
+            (le(x(), num(3.0)), ge(num(3.0), x())),
+            (lt(x(), num(3.0)), gt(num(3.0), x())),
+            (le(sum(), num(10.0)), ge(num(10.0), sum())),
+        ];
+        let starts = [vec![Interval::ENTIRE; 2], vec![iv(0.0, 5.0), iv(2.0, 20.0)]];
+        let slacks = [Slack::Exact, Slack::Acceptance { inequality: 1e-3 }];
+        for (leaf, mirror) in &pairs {
+            for start in &starts {
+                for slack in slacks {
+                    let (relation, revision, bx) = revise_from(leaf, start, slack);
+                    let (mirrored, mirrored_revision, mirrored_bx) =
+                        revise_from(mirror, start, slack);
+                    let case = format!("{leaf:?} vs {mirror:?} from {start:?} under {slack:?}");
+                    assert_eq!(revision, mirrored_revision, "{case}");
+                    assert_eq!(bx, mirrored_bx, "{case}");
+                    assert_eq!(relation.is_strict(), mirrored.is_strict(), "{case}");
+                    assert!(relation.is_order() && mirrored.is_order(), "{case}");
+                }
+            }
+        }
+
+        let start = [iv(0.0, 5.0), Interval::ENTIRE];
+        for leaf in [ge(x(), num(7.0)), le(num(7.0), x())] {
+            let (_, revision, _) = revise_from(&leaf, &start, Slack::Exact);
+            assert_eq!(revision, Revision::Empty, "{leaf:?} on x in [0, 5]");
+        }
+    }
+
     // ── Multi-relation fixpoint contraction ─────────────────────────────────
 
     fn compile_all(leaves: &[CompiledExpr], classes: &Classes) -> Vec<Relation> {

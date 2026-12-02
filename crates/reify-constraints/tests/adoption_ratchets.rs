@@ -39,7 +39,7 @@ const RATCHETS: &[Ratchet] = &[
     Ratchet {
         name: "ge-gt-orientation-arms",
         home: "InequalityLeaf::of in src/inequality.rs (solver-crates-layering D15, leaf ν)",
-        baseline: 2,
+        baseline: 1,
         measure: Measure::Occurrences(Pattern {
             skip_items: ORIENTATION_EXEMPT_AND_TEST_ITEMS,
             ..Pattern::production(
