@@ -404,7 +404,7 @@ mod tests {
         let stray = source.rfind('1').expect("fixture must contain a stray '1'");
 
         with_root(source, |root| {
-            let faults = faults_strictly_inside(root);
+            let faults = faults_strictly_inside(root, &[]);
             assert_eq!(
                 faults.len(),
                 1,
@@ -456,7 +456,7 @@ mod tests {
                 1,
                 "fixture should collapse into ONE top-level ERROR"
             );
-            let faults = faults_strictly_inside(top[0]);
+            let faults = faults_strictly_inside(top[0], &[]);
             let rendered: Vec<_> = faults
                 .iter()
                 .map(|f| (f.kind(), f.start_byte(), f.end_byte()))
@@ -464,7 +464,7 @@ mod tests {
 
             for fault in &faults {
                 assert!(
-                    faults_strictly_inside(*fault).is_empty(),
+                    faults_strictly_inside(*fault, &[]).is_empty(),
                     "recorded fault {:?} still has a broken descendant, so it is not innermost",
                     (fault.kind(), fault.start_byte(), fault.end_byte()),
                 );
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn let_anchors_distinguish_fn_bindings_from_member_declarations() {
         with_root("structure S {\n  let a = 1\n}\n", |root| {
-            let anchors = collect_let_anchors(root);
+            let anchors = collect_let_anchors(root, &[]);
             assert_eq!(anchors.len(), 1, "fixture has exactly one `let`");
             assert!(
                 !anchors[0].in_fn_body,
@@ -507,7 +507,7 @@ mod tests {
         with_root(
             "fn f(x: Int) -> Int {\n  let y = 2;\n  y + x\n}\n",
             |root| {
-                let anchors = collect_let_anchors(root);
+                let anchors = collect_let_anchors(root, &[]);
                 assert_eq!(anchors.len(), 1, "fixture has exactly one `let`");
                 assert!(
                     anchors[0].in_fn_body,
@@ -521,7 +521,7 @@ mod tests {
         with_root(
             "fn g(i: Int) -> Real {\n  let a = 2\n  a * b\n}\n",
             |root| {
-                let anchors = collect_let_anchors(root);
+                let anchors = collect_let_anchors(root, &[]);
                 assert_eq!(anchors.len(), 1, "fixture has exactly one `let`");
                 assert!(
                     anchors[0].in_fn_body,
@@ -543,7 +543,7 @@ mod tests {
         with_root(
             "structure T {\n  fn g() -> Int { let y = (1 }\n  let a = 3\n}\n",
             |root| {
-                let anchors = collect_let_anchors(root);
+                let anchors = collect_let_anchors(root, &[]);
                 assert_eq!(
                     anchors.len(),
                     2,
@@ -598,6 +598,62 @@ mod tests {
              enclose it",
         );
         assert!(last_let_anchor_before(&[], 5).is_none());
+    }
+
+    /// A clean function, then a structure left open with a stray `)` in its body: the root is
+    /// an ERROR whose first child is the dispatched, well-formed function.
+    const CLEAN_FN_THEN_ERROR_ROOT: &str = "fn g(a: Int) -> Int {\n  let b = a;\n  b\n}\nstructure S {\n  param x: Real = 1\n  constraint x > 0 ) (\n    x < 10mm\n    x != 3mm ( (\n  let d = 1\n}\n";
+
+    /// A skipped child is a declaration the lowering already dispatched, so its well-formed
+    /// `let` must never anchor a report about the debris around it.
+    #[test]
+    fn collect_let_anchors_never_enters_a_skipped_subtree() {
+        let fn_let = CLEAN_FN_THEN_ERROR_ROOT
+            .find("let b")
+            .expect("fixture holds `let b`");
+        with_root(CLEAN_FN_THEN_ERROR_ROOT, |root| {
+            let first = root.child(0).expect("premise: the root has a child");
+            assert!(
+                collect_let_anchors(root, &[])
+                    .iter()
+                    .any(|a| a.start_byte == fn_let),
+                "premise: unscoped, the walk finds the function's `let` at byte {fn_let}",
+            );
+            let scoped: Vec<_> = collect_let_anchors(root, &[first])
+                .iter()
+                .map(|a| a.start_byte)
+                .collect();
+            assert!(
+                scoped.iter().all(|&start| start >= first.end_byte()),
+                "an anchor inside the skipped child (bytes 0..{}): {scoped:?}",
+                first.end_byte(),
+            );
+        });
+    }
+
+    /// A skipped child's faults are its own lowering's to report, so the walk records none.
+    #[test]
+    fn faults_strictly_inside_never_enters_a_skipped_subtree() {
+        let source = "structure A { param a : Real = }\nstructure S {\n  param x: Real = 1\n";
+        with_root(source, |root| {
+            let first = root.child(0).expect("premise: the root has a child");
+            let inside_first = |fault: &tree_sitter::Node<'_>| {
+                first.start_byte() <= fault.start_byte() && fault.end_byte() <= first.end_byte()
+            };
+            assert!(
+                faults_strictly_inside(root, &[]).iter().any(inside_first),
+                "premise: unscoped, the walk finds a fault inside the first child",
+            );
+            let scoped = faults_strictly_inside(root, &[first]);
+            assert!(
+                !scoped.iter().any(inside_first),
+                "a fault inside the skipped child: {:?}",
+                scoped
+                    .iter()
+                    .map(|f| (f.kind(), f.start_byte(), f.end_byte()))
+                    .collect::<Vec<_>>(),
+            );
+        });
     }
 
     fn parse_error(start: usize, end: usize) -> ParseError {

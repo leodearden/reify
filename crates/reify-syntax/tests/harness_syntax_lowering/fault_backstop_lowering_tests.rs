@@ -485,3 +485,113 @@ fn a_module_declaration_at_the_top_of_an_error_root_file_is_kept() {
         "debris reported as unexpected children: {rendered:?}",
     );
 }
+
+/// The root diagnosis reads only the recovery debris. A declaration that `lower_source_file`
+/// dispatched is clean here, so nothing in it may be blamed: its well-formed `let` is not
+/// the anchor of a separator report about the break that follows it.
+#[test]
+fn a_well_formed_function_before_an_error_root_break_is_never_blamed() {
+    let source = format!("fn g(a: Int) -> Int {{\n  let b = a;\n  b\n}}\n{ROOT_ERROR_7810}");
+    assert_root_is_error(&source);
+    let fn_end = with_cst(&source, |root| {
+        let first = root.child(0).expect("premise: the root has a child");
+        assert!(
+            first.kind() == "function_definition" && !first.has_error(),
+            "premise: root child 0 is a clean function_definition, got {} (has_error {})",
+            first.kind(),
+            first.has_error(),
+        );
+        first.end_byte()
+    });
+
+    let module = parse(&source);
+    let rendered = module.render_errors(&source);
+    assert!(!module.errors.is_empty(), "no parse error at all");
+    assert!(
+        !module
+            .errors
+            .iter()
+            .any(|e| e.message.contains("missing ';'")),
+        "the well-formed fn's `let` was blamed: {rendered:#?}",
+    );
+    assert!(
+        module
+            .errors
+            .iter()
+            .all(|e| e.span.start as usize >= fn_end),
+        "an error starts inside the well-formed fn (bytes 0..{fn_end}): {rendered:#?}",
+    );
+}
+
+/// A faulty declaration under an ERROR root is reported by its own lowering, so the root
+/// diagnosis must not report it a second time, and must still locate the construct the file
+/// leaves open.
+#[test]
+fn a_faulty_declaration_under_an_error_root_is_reported_once_and_the_open_construct_too() {
+    for source in [
+        "structure A { param a : Real = }\nstructure S {\n  param x: Real = 1\n",
+        "enum E<T: > { A }\nstructure S {\n  param x: Real = 1\n",
+        "trait T : { param x: Real }\nstructure S {\n  param x: Real = 1\n",
+    ] {
+        assert_root_is_error(source);
+        let (d_start, d_end) = with_cst(source, |root| {
+            let first = root.child(0).expect("premise: the root has a child");
+            assert!(
+                !first.is_error() && first.has_error(),
+                "premise: root child 0 of {source:?} is a faulty declaration, got {} \
+                 (has_error {})",
+                first.kind(),
+                first.has_error(),
+            );
+            (first.start_byte(), first.end_byte())
+        });
+
+        let module = parse(source);
+        let rendered = module.render_errors(source);
+        let on_declaration = module
+            .errors
+            .iter()
+            .filter(|e| e.span.start as usize <= d_end && d_start <= e.span.end as usize)
+            .count();
+        assert_eq!(
+            on_declaration, 1,
+            "{source:?}: the faulty declaration [{d_start}..{d_end}] must be reported exactly \
+             once, got {rendered:#?}",
+        );
+        let open = source
+            .find("structure S")
+            .expect("fixture holds `structure S`");
+        assert!(
+            module.errors.iter().any(|e| e.span.start as usize == open),
+            "{source:?}: the construct left open at byte {open} is not located: {rendered:#?}",
+        );
+    }
+}
+
+/// A function left open at the top of the file collapses into the root, so its absorbing
+/// `let` is a SIBLING of the ERROR child that holds the fault. One walk over the root's
+/// debris still pairs them; diagnosing each ERROR child on its own would not.
+#[test]
+fn a_function_left_open_at_the_top_of_an_error_root_file_keeps_its_let_anchor() {
+    let source = "fn f(i: Int) -> Real {\n  let x0 = cos(0deg)\n  x0 * sgn(i, 0)\n}\nstructure S {\n  param x: Real = 1\n";
+    assert_root_is_error(source);
+    assert!(
+        with_cst(source, |root| {
+            let mut cursor = root.walk();
+            root.children(&mut cursor)
+                .any(|child| child.kind() == "let")
+        }),
+        "premise: a `let` keyword is a direct child of the root",
+    );
+
+    let module = parse(source);
+    let let_at = source.find("let x0").expect("fixture holds `let x0`");
+    assert!(
+        module.errors.iter().any(|e| {
+            e.message == "missing ';' after `let` binding in function body"
+                && e.span.start as usize == let_at
+        }),
+        "expected the separator report anchored at `let x0` (byte {let_at}), got {:#?}",
+        module.render_errors(source),
+    );
+}
