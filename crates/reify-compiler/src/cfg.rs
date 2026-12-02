@@ -403,4 +403,78 @@ mod tests {
         assert!(cfg.flags.is_empty(), "flags should start empty");
         assert!(cfg.kv.is_empty(), "kv should start empty");
     }
+
+    // -------------------------------------------------------------------------
+    // CfgSet::from_args — the `key=value|flag` grammar shared by `reify --cfg`
+    // and the LSP's initializationOptions.cfg.
+    // -------------------------------------------------------------------------
+
+    const NO_ARGS: [&str; 0] = [];
+
+    #[test]
+    fn from_args_with_no_args_is_the_host_default() {
+        assert_eq!(CfgSet::from_args(NO_ARGS), Ok(CfgSet::host_default()));
+    }
+
+    #[test]
+    fn from_args_target_value_overrides_the_host_target() {
+        let cfg = CfgSet::from_args(["target=wasm"]).expect("valid cfg");
+        assert_eq!(cfg.target.as_deref(), Some("wasm"));
+    }
+
+    #[test]
+    fn from_args_allows_an_explicit_empty_value() {
+        let cfg = CfgSet::from_args(["target="]).expect("valid cfg");
+        assert_eq!(cfg.target.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn from_args_bare_flag_keeps_the_host_target() {
+        // PRD §4 D-2: a feature flag never silently disables platform gating.
+        let cfg = CfgSet::from_args(["feat"]).expect("valid cfg");
+        assert!(cfg.flags.contains("feat"));
+        assert_eq!(cfg.target.as_deref(), Some(std::env::consts::OS));
+    }
+
+    #[test]
+    fn from_args_non_target_key_value_lands_in_kv_and_keeps_the_host_target() {
+        let cfg = CfgSet::from_args(["k=v"]).expect("valid cfg");
+        assert_eq!(cfg.kv.get("k").map(String::as_str), Some("v"));
+        assert_eq!(cfg.target.as_deref(), Some(std::env::consts::OS));
+    }
+
+    #[test]
+    fn from_args_applies_args_in_order() {
+        let cfg = CfgSet::from_args(["target=wasm", "target=linux"]).expect("valid cfg");
+        assert_eq!(cfg.target.as_deref(), Some("linux"));
+    }
+
+    #[test]
+    fn from_args_accepts_owned_strings() {
+        let args = vec!["feat".to_string()];
+        let cfg = CfgSet::from_args(&args).expect("valid cfg");
+        assert!(cfg.flags.contains("feat"));
+    }
+
+    #[test]
+    fn from_args_rejects_an_empty_arg() {
+        assert_eq!(CfgSet::from_args([""]), Err(CfgArgError::Empty));
+    }
+
+    #[test]
+    fn from_args_rejects_an_empty_key() {
+        assert_eq!(
+            CfgSet::from_args(["=v"]),
+            Err(CfgArgError::EmptyKey { arg: "=v".to_string() }),
+        );
+    }
+
+    #[test]
+    fn cfg_arg_error_display_names_the_offending_value() {
+        assert_eq!(CfgArgError::Empty.to_string(), "value is empty");
+        assert_eq!(
+            CfgArgError::EmptyKey { arg: "=v".to_string() }.to_string(),
+            "value '=v' has an empty key",
+        );
+    }
 }
