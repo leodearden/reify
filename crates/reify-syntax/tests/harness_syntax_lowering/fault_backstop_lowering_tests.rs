@@ -377,3 +377,111 @@ fn every_probe_reports_a_parse_error_at_its_fault() {
         "CST faults not reported at the fault: {failures:#?}",
     );
 }
+
+// ── An ERROR root (PRD D2) ──────────────────────────────────────────────────
+
+fn assert_root_is_error(source: &str) {
+    assert!(
+        with_cst(source, |root| root.is_error()),
+        "premise: the Rust CST root of {source:?} is an ERROR",
+    );
+}
+
+fn unexpected_child_messages(module: &ParsedModule) -> Vec<&str> {
+    module
+        .errors
+        .iter()
+        .map(|e| e.message.as_str())
+        .filter(|message| message.starts_with("unexpected '"))
+        .collect()
+}
+
+/// Under an ERROR root the top-level children are recovery debris, not grammar drift, so
+/// none of them earns an `unexpected '<kind>' in source file` report of its own.
+#[test]
+fn root_error_debris_gets_no_unexpected_child_diagnostic() {
+    for (origin, source) in [
+        ("slc_root_error", SLC_ROOT_ERROR),
+        ("#7810 root-ERROR fixture", ROOT_ERROR_7810),
+    ] {
+        assert_root_is_error(source);
+        let module = parse(source);
+        assert!(!module.errors.is_empty(), "{origin}: no parse error at all");
+        let unexpected = unexpected_child_messages(&module);
+        assert!(
+            unexpected.is_empty(),
+            "{origin}: debris reported as unexpected children: {unexpected:#?}",
+        );
+    }
+}
+
+/// The normal state of a document mid-edit: a well-formed declaration, then one left
+/// unclosed at end of input. The well-formed one still lowers, and the single error names
+/// the broken construct, not the whole file from line 1.
+#[test]
+fn a_well_formed_declaration_under_an_error_root_still_lowers_and_the_break_is_located() {
+    let source = "structure A { param a : Real = 1 }\nstructure S {\n  param x: Real = 1\n";
+    assert_root_is_error(source);
+    assert!(
+        with_cst(source, |root| {
+            let mut cursor = root.walk();
+            root.children(&mut cursor).all(|child| !child.has_error())
+        }),
+        "premise: no root child of {source:?} has a fault",
+    );
+
+    let module = parse(source);
+    assert!(
+        module
+            .declarations
+            .iter()
+            .any(|d| matches!(d, reify_ast::Declaration::Structure(s) if s.name == "A")),
+        "the well-formed structure A must still lower, got {:?}",
+        module.declarations,
+    );
+    assert!(
+        unexpected_child_messages(&module).is_empty(),
+        "debris reported as unexpected children: {:?}",
+        module.render_errors(source),
+    );
+    assert_eq!(
+        module.errors.len(),
+        1,
+        "expected exactly one error, got {:?}",
+        module.render_errors(source),
+    );
+    let broken = source
+        .find("structure S")
+        .expect("fixture holds `structure S`");
+    assert_eq!(
+        module.errors[0].span.start as usize,
+        broken,
+        "the error must start at the broken `structure S`, got {:?}",
+        module.render_errors(source),
+    );
+}
+
+/// The root diagnosis runs after the declarations are dispatched, so a `module` line at the
+/// top of such a file is still accepted as the file's module path.
+#[test]
+fn a_module_declaration_at_the_top_of_an_error_root_file_is_kept() {
+    let source = "module a.b\nstructure S {\n  param x: Real = 1\n";
+    assert_root_is_error(source);
+
+    let module = parse(source);
+    assert_eq!(
+        module.declared_module_path,
+        Some(ModulePath::from_dotted("a.b").expect("a.b is a module path")),
+        "errors: {:?}",
+        module.render_errors(source),
+    );
+    let rendered = module.render_errors(source);
+    assert!(
+        !rendered.iter().any(|e| e.contains("must be at the top")),
+        "the leading module declaration was refused: {rendered:?}",
+    );
+    assert!(
+        unexpected_child_messages(&module).is_empty(),
+        "debris reported as unexpected children: {rendered:?}",
+    );
+}
