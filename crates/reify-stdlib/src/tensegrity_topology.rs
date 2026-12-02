@@ -101,6 +101,9 @@ impl TensegrityTopology {
             members.extend(rows.into_iter().map(|[from, to]| (from, to, group)));
         }
 
+        // The solver has always read an `Undef` `surfaces` as a line-only net.
+        // The viewport shares that one acceptance set instead of propagating
+        // Undef, so the two consumers cannot disagree on what a net contains.
         let surfaces = match fields.get("surfaces") {
             None | Some(Value::Undef) => Vec::new(),
             present => decode_index_rows(present, node_count)

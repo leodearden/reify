@@ -153,11 +153,10 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
     //
     // A present-but-`Undef` 4th slot is treated as empty (line-only), mirroring
     // how the Tensegrity decoder reads a missing/Undef `surfaces` field as no
-    // surfaces. This
-    // keeps the optional surface path symmetric: if engine capture/default-padding
-    // ever materializes `value_inputs[3]` as `Value::Undef`, legacy 3-arg callers
-    // fall back to the line-only solve instead of failing with a spurious
-    // E_FormFindInfeasible.
+    // surfaces. This keeps the optional surface path symmetric: if engine
+    // capture/default-padding ever materializes `value_inputs[3]` as
+    // `Value::Undef`, legacy 3-arg callers fall back to the line-only solve
+    // instead of failing with a spurious E_FormFindInfeasible.
     let surface_stresses = if value_inputs.len() >= 4 && !matches!(value_inputs[3], Value::Undef) {
         crack_reals(&value_inputs[3], "surface_stresses")?
     } else {

@@ -58,12 +58,13 @@ use reify_stdlib::tensegrity_topology::{
 
 /// Crack a single dimensioned `Scalar` into an f64, requiring its unit to equal
 /// `expected`. A bare `Real` is still accepted — the dimensionless ergonomic
-/// escape hatch (so `[1.0, …]`-style literals keep working) — but a *dimensioned* `Scalar` whose unit disagrees (e.g. an Area
-/// passed where a Pressure is expected: the classic `youngs_modulus` ↔ `area`
-/// argument swap, or a Length where a Force is expected) is rejected with a
-/// located error rather than silently solving a physically wrong problem. This
-/// tightens the v1 form-find relaxation for the positionally-adjacent section
-/// scalars without losing the bare-`Real` ergonomics.
+/// escape hatch (so `[1.0, …]`-style literals keep working) — but a
+/// *dimensioned* `Scalar` whose unit disagrees (e.g. an Area passed where a
+/// Pressure is expected: the classic `youngs_modulus` ↔ `area` argument swap,
+/// or a Length where a Force is expected) is rejected with a located error
+/// rather than silently solving a physically wrong problem. This tightens the
+/// v1 form-find relaxation for the positionally-adjacent section scalars
+/// without losing the bare-`Real` ergonomics.
 ///
 /// `label` is the human unit name shown in the diagnostic. `hint` is the
 /// caller-owned argument-order advice appended in parentheses — the same
@@ -460,8 +461,8 @@ mod tests {
 
     /// A bare `Real` is accepted whatever the expected dimension — the
     /// dimensionless ergonomic escape hatch (`[1.0, …]`-style literals keep
-    /// working) that both trampolines rely on. Deliberately NOT pinned: which dimension was expected, because a
-    /// `Real` carries none.
+    /// working) that both trampolines rely on. Deliberately NOT pinned: which
+    /// dimension was expected, because a `Real` carries none.
     #[test]
     fn crack_dimensioned_scalar_accepts_bare_real() {
         let got = crack_dimensioned_scalar(

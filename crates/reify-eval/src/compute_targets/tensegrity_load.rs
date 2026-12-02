@@ -172,9 +172,9 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
 //
 // Topology cracking (the one Tensegrity decoder, and the node-index range check
 // for supports) is shared with the form-find trampoline via
-// `super::tensegrity_crack`. The
-// crackers below are specific to this trampoline's load-analysis inputs
-// (dimensioned section scalars, per-node force vectors, support indices).
+// `super::tensegrity_crack`. The crackers below are specific to this
+// trampoline's load-analysis inputs (dimensioned section scalars, per-node
+// force vectors, support indices).
 
 /// Crack a `List<Force>` into f64 newtons. Each entry must be FORCE-dimensioned
 /// (a bare `Real` is still accepted for ergonomics); a *dimensioned* `Scalar`
