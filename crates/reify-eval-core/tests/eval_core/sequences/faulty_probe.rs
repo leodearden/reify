@@ -191,8 +191,10 @@ fn each_misreporting_probe_is_caught_by_check_1_at_a_gate_case_the_honest_probe_
         if uncaught.is_empty() {
             break;
         }
-        let (here, still): (Vec<_>, Vec<_>) =
-            uncaught.iter().copied().partition(|(_, caught)| caught(&case));
+        let (here, still): (Vec<_>, Vec<_>) = uncaught
+            .iter()
+            .copied()
+            .partition(|(_, caught)| caught(&case));
         if !here.is_empty() && check(&case, &toy_core).is_ok() {
             uncaught = still;
         }
