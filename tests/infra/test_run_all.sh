@@ -2517,6 +2517,93 @@ else
     assert "T25 (continued) control: the serial hang member held until the test released it (outcome: ${t25s_hang_outcome:-none}), not until its own backstop" false
 fi
 
+# -- Test 25 (continued): the legacy serial branch names its in-flight member
+# and leaves TMPDIR empty on SIGTERM (task 9414) ------------------------------
+# The legacy branch (REIFY_RUN_ALL_POOL_DISABLE=1) keeps its out and rc files
+# in a name-keyed serial workdir, not the pool's index-keyed one, and the member
+# is the foreground stream pipeline. As in the capture-mode sub-case above, the
+# TERM stays pending until the member exits; the deferred trap then runs inside
+# _ra_run_member, before the rc file is written, so the member is still in
+# flight and must be named. The trap removes the serial workdir before it
+# re-raises, so the test-owned TMPDIR must hold nothing afterwards.
+echo ""
+echo "--- Test 25 (continued): the legacy serial branch names its in-flight member and leaves TMPDIR empty on SIGTERM ---"
+
+TMPDIR_T25L="$(mktemp -d)"
+_TMPDIRS+=("$TMPDIR_T25L")
+
+T25L_HANG_DIR="$TMPDIR_T25L/hang"
+mkdir -p "$T25L_HANG_DIR"
+mkdir "$TMPDIR_T25L/tmp"
+
+MANIFEST_T25L="$TMPDIR_T25L/classification.manifest"
+printf 'test_legacy_hang.sh pool\n' > "$MANIFEST_T25L"
+_t25_write_hold_member "$TMPDIR_T25L/test_legacy_hang.sh" "$T25L_HANG_DIR"
+
+T25L_OUT="$TMPDIR_T25L/stdout.txt"
+T25L_ERR="$TMPDIR_T25L/stderr.txt"
+t25l_rc=0
+
+env -u REIFY_RUN_ALL_EXCLUDE_HOST_INFRA -u REIFY_RUN_ALL_MEMBER_SUBSET -u REIFY_RUN_ALL_SUBSET_COUNT_ONLY \
+    -u REIFY_RUN_ALL_CONTENT_SKIP -u REIFY_RUN_ALL_SKIP_STATE \
+    REIFY_RUN_ALL_POOL_DISABLE=1 \
+    RUN_ALL_CLASSIFICATION_MANIFEST="$MANIFEST_T25L" \
+    REIFY_RUN_ALL_POOL_LOCK="$TMPDIR_T25L/pool.lock" \
+    REIFY_RUN_ALL_POOL_PSI_DISABLE=1 \
+    REIFY_VERIFY_EVENT_LOG="$TMPDIR_T25L/events.jsonl" \
+    TMPDIR="$TMPDIR_T25L/tmp" \
+    bash "$RUN_ALL" "$TMPDIR_T25L" >"$T25L_OUT" 2>"$T25L_ERR" &
+t25l_pid=$!
+
+if holder_wait_for_marker "$T25L_HANG_DIR/ready"; then t25l_hang_started=1; else t25l_hang_started=0; fi
+
+# The member is the foreground child, so this TERM stays pending until the
+# release below ends the member.
+kill -TERM "$t25l_pid" 2>/dev/null || true
+t25l_hang_pid="$(cat "$T25L_HANG_DIR/ready" 2>/dev/null || true)"
+if [ -n "$t25l_hang_pid" ]; then
+    holder_release "$T25L_HANG_DIR/release" "$t25l_hang_pid" || true
+else
+    touch "$T25L_HANG_DIR/release"
+fi
+# Same wait as above: run_all must die of its re-raised SIGTERM, with a
+# load-scaled SIGKILL backstop and no `( sleep; kill ) &` helper.
+t25l_budget="$(load_tolerant_attempts 25)"
+t25l_polls=0
+while kill -0 "$t25l_pid" 2>/dev/null && [ "$t25l_polls" -lt "$t25l_budget" ]; do
+    sleep 0.2
+    t25l_polls=$((t25l_polls + 1))
+done
+if kill -0 "$t25l_pid" 2>/dev/null; then kill -KILL "$t25l_pid" 2>/dev/null || true; fi
+wait "$t25l_pid" 2>/dev/null || t25l_rc=$?
+
+t25l_dump="stdout: $(sed 's/^/  | /' "$T25L_OUT" 2>&1) stderr: $(sed 's/^/  | /' "$T25L_ERR" 2>&1)" || true
+
+if grep -qxF '=== IN-FLIGHT/HUNG: test_legacy_hang.sh ===' "$T25L_OUT"; then
+    assert "T25u: SIGTERM in the legacy serial branch names the member still running: '=== IN-FLIGHT/HUNG: test_legacy_hang.sh ==='" true
+else
+    assert "T25u: SIGTERM in the legacy serial branch names the member still running: '=== IN-FLIGHT/HUNG: test_legacy_hang.sh ===' (got: $t25l_dump)" false
+fi
+
+if [ -z "$(find "$TMPDIR_T25L/tmp" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    assert "T25v: the test-owned TMPDIR holds no entry after run_all.sh dies of SIGTERM in the legacy serial branch" true
+else
+    assert "T25v: the test-owned TMPDIR holds no entry after run_all.sh dies of SIGTERM in the legacy serial branch (left: $(ls -A "$TMPDIR_T25L/tmp" 2>&1 | tr '\n' ' '))" false
+fi
+
+assert "T25w: run_all.sh exits 143 (the handler re-raises SIGTERM) after a SIGTERM in the legacy serial branch (got rc $t25l_rc)" \
+    test "$t25l_rc" -eq 143
+
+assert "T25 (legacy serial) control: the hang member had started (READY observed) before SIGTERM fired -- the signal landed on a run still mid-member" \
+    test "$t25l_hang_started" -eq 1
+
+t25l_hang_outcome="$(cat "$T25L_HANG_DIR/outcome" 2>/dev/null || true)"
+if [ "$t25l_hang_outcome" = released ]; then
+    assert "T25 (legacy serial) control: the hang member held until the test released it (outcome: released), not until its own backstop" true
+else
+    assert "T25 (legacy serial) control: the hang member held until the test released it (outcome: ${t25l_hang_outcome:-none}), not until its own backstop" false
+fi
+
 # -- Test 26: INTERRUPTED-worktree marker (task #5261, PRD merge-gate-health.md W4e) --
 # Proves run_all.sh detects its OWN worktree (INFRA_DIR) being removed out
 # from under it mid-run -- e.g. the _merge-verify worktree gutted by a
