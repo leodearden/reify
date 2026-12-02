@@ -14,9 +14,12 @@ pub mod impulse_shaper;
 // `pub use trajectory::input_shape::build_train_for_shaper;` in `lib.rs` can
 // name the `input_shape` path segment (task ζ, prereq-1).
 pub(crate) mod input_shape;
+mod marshal;
 mod sampling;
 mod simulate;
 mod spline;
+#[cfg(test)]
+mod test_support;
 mod tots;
 // `pub(crate)` so the crate-root re-exports in `lib.rs` can name the
 // `trampoline` path segment for the cache keys + `*_value` composers that
