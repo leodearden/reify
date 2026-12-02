@@ -16,33 +16,54 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== check-nan-safe-ordering.sh wiring tests ==="
 
-# The orchestrator runs scripts/verify.sh, so wiring is asserted against the
-# verify.sh lint plan. --include-infra so the lint-side infra leaf appears;
-# --scope all for the full plan; env/comment lines stripped via `grep -v '^#'`.
-LINT_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra --print-plan | grep -v '^#')"
-TEST_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --include-infra --print-plan | grep -v '^#')"
-export LINT_PLAN_SEGS TEST_PLAN_SEGS
+# The orchestrator runs scripts/verify.sh, so wiring is asserted against its
+# --scope all plans (--include-infra for the lint-side infra leaf). Each RAW dump
+# is captured and certified complete by plan_capture_lib.sh's capture_print_plan,
+# then reduced to its command lines; certification needs the comment markers.
+LINT_PLAN_FULL=""
+TEST_PLAN_FULL=""
+capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra --print-plan || true
+capture_print_plan TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --include-infra --print-plan || true
+LINT_PLAN_SEGS="$(plan_strip_comments "$LINT_PLAN_FULL")"
+TEST_PLAN_SEGS="$(plan_strip_comments "$TEST_PLAN_FULL")"
+
+# -- (a0): the captures are COMPLETE, before any check consumes them -----------
+echo ""
+echo "--- (a0): the verify.sh plan captures are complete ---"
+assert "a0: lint plan capture is complete (structural markers present)" \
+    plan_capture_complete "$LINT_PLAN_FULL"
+assert "a0: test plan capture is complete (structural markers present)" \
+    plan_capture_complete "$TEST_PLAN_FULL"
+# Positive controls: a complete-but-empty plan would satisfy (f)'s negation.
+assert "a0: lint plan carries at least one command line" \
+    test "$(plan_count_noncomment_lines "$LINT_PLAN_FULL")" -gt 0
+assert "a0: test plan carries a 'cargo (test|nextest run)' step" \
+    plan_match "$TEST_PLAN_SEGS" 'cargo (test|nextest run)'
 
 # -- (a): script is referenced in the lint plan --------------------------------
 echo ""
 echo "--- (a): scripts/check-nan-safe-ordering.sh is in the lint plan ---"
 assert "lint plan contains 'scripts/check-nan-safe-ordering.sh'" \
-    bash -c "printf '%s\n' \"\$LINT_PLAN_SEGS\" | grep -q 'scripts/check-nan-safe-ordering.sh'"
+    plan_match "$LINT_PLAN_SEGS" 'scripts/check-nan-safe-ordering.sh'
 
 # -- (b): if-test-f guard is used ---------------------------------------------
 echo ""
 echo "--- (b): if test -f guard is used in the lint plan ---"
 assert "lint plan contains 'if test -f scripts/check-nan-safe-ordering.sh'" \
-    bash -c "printf '%s\n' \"\$LINT_PLAN_SEGS\" | grep -q 'if test -f scripts/check-nan-safe-ordering.sh'"
+    plan_match "$LINT_PLAN_SEGS" 'if test -f scripts/check-nan-safe-ordering.sh'
 
 # -- (c): WARNING echo is present for guard-skip branch -----------------------
 echo ""
 echo "--- (c): WARNING echo for guard-skip branch in the lint plan ---"
 assert "lint plan has WARNING echo for check-nan-safe-ordering.sh skip" \
-    bash -c "printf '%s\n' \"\$LINT_PLAN_SEGS\" | grep -q 'WARNING.*check-nan-safe-ordering'"
+    plan_match "$LINT_PLAN_SEGS" 'WARNING.*check-nan-safe-ordering'
 
 # -- (d): invocation is wrapped with timeout --kill-after=60 ------------------
 echo ""
@@ -52,7 +73,7 @@ echo "--- (d): timeout --kill-after=60 wraps the invocation in the lint plan ---
 # with no greedy '.*'.
 TIMEOUT_PATTERN='timeout --kill-after=60 [0-9]+m bash scripts/check-nan-safe-ordering\.sh'
 assert "lint plan wraps check-nan-safe-ordering.sh with 'timeout --kill-after=60'" \
-    bash -c "printf '%s\n' \"\$LINT_PLAN_SEGS\" | grep -qE '$TIMEOUT_PATTERN'"
+    plan_match "$LINT_PLAN_SEGS" "$TIMEOUT_PATTERN"
 
 # Synthetic-negative: the tight pattern must reject a 'timeout' on a different
 # clause than the script (a greedy '.*' regex would silently pass this).
@@ -70,8 +91,11 @@ assert "scripts/check-nan-safe-ordering.sh is executable" \
 # -- (f): script is NOT in the test plan (placement in lint only) --------------
 echo ""
 echo "--- (f): scripts/check-nan-safe-ordering.sh is NOT in the test plan ---"
+# Negated in THIS shell: a `bash -c` child lacking plan_match would read
+# command-not-found as a pass.
+_plan_lacks() { ! plan_match "$1" "$2"; }
 assert "test plan does NOT reference scripts/check-nan-safe-ordering.sh" \
-    bash -c "! printf '%s\n' \"\$TEST_PLAN_SEGS\" | grep -q 'scripts/check-nan-safe-ordering.sh'"
+    _plan_lacks "$TEST_PLAN_SEGS" 'scripts/check-nan-safe-ordering[.]sh'
 
 # -- (g): script runs clean (exit 0) against the current tree ------------------
 echo ""
