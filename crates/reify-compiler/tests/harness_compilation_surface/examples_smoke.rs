@@ -1,5 +1,6 @@
-//! Bulk smoke test — every `examples/*.ri` must parse and compile with stdlib
-//! with no Error-severity diagnostics.
+//! Bulk smoke test — every `examples/*.ri` must parse and compile strictly, as
+//! `reify check` compiles it ([`strict_compile`]), with no Error-severity
+//! diagnostics.
 //!
 //! Motivation: per-file test wrappers (m5_integration, m8_stdlib_integration,
 //! m11_full_integration, …) cover a subset of the example files, but files
@@ -15,6 +16,7 @@ use reify_test_support::ctor_conformance_debt::{
 use reify_test_support::examples_corpus::{discover_ri_files, examples_dir, filter_skipped};
 use reify_test_support::missing_paths_under;
 use reify_test_support::is_ctor_conformance_code;
+use reify_test_support::strict_compile;
 
 /// Discovery-regression TRIPWIRE, NOT a corpus-size target: catches a walk
 /// bug, a bad path resolution, or a refactor that stops [`discover_ri_files`]
@@ -44,8 +46,8 @@ const MIN_EXERCISED_RI_FILES: usize = 200;
 /// to carry a one-line human-readable justification, making skips auditable at
 /// review time.
 ///
-/// Entries here are files that cannot yet reach a clean `compile_with_stdlib`
-/// run, or are covered instead by a dedicated gated test elsewhere; every
+/// Entries here are files that cannot yet reach a clean strict program compile,
+/// or are covered instead by a dedicated gated test elsewhere; every
 /// other file discovered under `examples/` is expected to compile clean.
 /// Deliberately does not pin a corpus count or set size here: the live
 /// corpus size is enforced by [`discovery_floor_tracks_the_live_corpus`],
@@ -107,28 +109,21 @@ const SKIP_SET: &[(&str, &str)] = &[
          (gap_c_computed_default_unevaluated_emits_warning_literal_does_not).",
     ),
     (
-        "conditional_compilation/main.ri",
-        "Multi-file cfg-gated entry: `param p : Platform` in type position resolves only \
-         through the #cfg(target)-gated import (platform_linux or platform_wasm), using the \
-         reify check cfg DAG (compile_entry_with_stdlib_cfg_checked). The single-file \
-         compile_with_stdlib bulk smoke path cannot follow gated imports, so `Platform` is an \
-         unresolved-type Error there. The two-way symmetric behaviour (both --cfg target=linux \
-         and --cfg target=wasm exit 0, each resolving the platform-correct Platform variant) \
-         is exercised end-to-end by crates/reify-cli/tests/harness_cli/cli_check_cfg_example.rs. \
-         The siblings (platform_linux.ri, platform_wasm.ri) define their own types, compile \
-         clean single-file, and are intentionally NOT skipped.",
+        "module_visibility/consumer.ri",
+        "Cross-module consumer: the strict program compile follows its `import producer` \
+         edge, so Motor resolves, but the `let hidden = m.rated_torque` dot-access is a \
+         by-design E_PRIV_MEMBER_ACCESS Error (rated_torque is priv on Motor). The \
+         priv-param-hidden / visible-param-resolves two-way signal is exercised end-to-end by \
+         crates/reify-cli/tests/harness_cli/cli_module_visibility_example.rs via the real `reify check` \
+         binary. The sibling producer.ri is self-contained and intentionally NOT skipped.",
     ),
     (
-        "module_visibility/consumer.ri",
-        "Cross-module consumer that fails the single-file smoke for two independent reasons: \
-         (1) its `import producer` edge cannot be followed by compile_with_stdlib (Motor is \
-         unresolved → unresolved-type Error on `sub m = Motor()`); \
-         (2) the `let hidden = m.rated_torque` dot-access is a by-design E_PRIV_MEMBER_ACCESS \
-         Error (rated_torque is priv on Motor). The priv-param-hidden / visible-param-resolves \
-         two-way signal is exercised end-to-end by \
+        "module_visibility/mismatch_variant.ri",
+        "Deliberate E_MODULE_PATH_MISMATCH negative: `module wrong.path.here` does not match \
+         the file's location, and the strict program compile checks the module header against \
+         it. Exercised end-to-end by \
          crates/reify-cli/tests/harness_cli/cli_module_visibility_example.rs via the real `reify check` \
-         binary. The siblings (producer.ri, mismatch_variant.ri) are self-contained / \
-         CLI-only-diagnostic and are intentionally NOT skipped.",
+         binary.",
     ),
     (
         "multi_aspect_objective_mixed.ri",
@@ -142,14 +137,14 @@ const SKIP_SET: &[(&str, &str)] = &[
     ),
 ];
 
-/// Bulk smoke: walk `examples/*.ri`, parse each file and compile it with the
-/// stdlib prelude, accumulate every file that produces an Error-severity
+/// Bulk smoke: walk `examples/*.ri`, parse each file and compile it strictly
+/// ([`strict_compile`]), accumulate every file that produces an Error-severity
 /// diagnostic, and panic once at the end with a report covering ALL failures.
 ///
 /// A single test run therefore surfaces every broken file rather than stopping
 /// at the first one.  Files listed in `SKIP_SET` are excluded from the walk.
 #[test]
-fn all_examples_parse_and_compile_with_stdlib() {
+fn all_examples_parse_and_compile_strict() {
     let mut failures: Vec<(String, String)> = Vec::new();
 
     let paths = discover_ri_files(examples_dir());
@@ -189,7 +184,7 @@ fn all_examples_parse_and_compile_with_stdlib() {
 /// Corpus gate (task 5302 α): NO example file may emit a struct-ctor
 /// field-conformance diagnostic, at ANY severity.
 ///
-/// This is a deliberate sibling to [`all_examples_parse_and_compile_with_stdlib`]
+/// This is a deliberate sibling to [`all_examples_parse_and_compile_strict`]
 /// rather than an extension of it, because the two gates filter on different
 /// axes and only the pair is sufficient:
 ///
@@ -454,39 +449,24 @@ fn ctor_conformance_walk_exercises_exactly_the_exercised_paths_set() {
     );
 }
 
-/// Parse `path`, compile it with the stdlib prelude, and append an entry to
-/// `failures` if either parse errors or Error-severity compile diagnostics are
-/// found.  Returns without appending when the file is clean.
+/// Parse `path`, compile it strictly ([`strict_compile`]), and append an entry
+/// to `failures` if either parse errors or Error-severity diagnostics on the
+/// entry are found.  Returns without appending when the file is clean.
 ///
 /// `rel_key` is the `relative_to_examples_dir()` string computed by the caller;
 /// it is used as the failure-tuple key and in error messages so that nested
 /// files are unambiguous in failure reports.
 fn smoke_one(path: &Path, rel_key: &str, failures: &mut Vec<(String, String)>) {
-    use reify_compiler::{compile_with_stdlib, parse_with_stdlib};
-    use reify_core::{ModulePath, Severity};
-
-    let source = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("examples_smoke: cannot read '{}': {}", rel_key, e));
-
-    // Derive a module name from the file stem (e.g. "m5_geometry_flange").
-    let stem = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let module_path = ModulePath::single(&stem);
+    use reify_core::Severity;
 
     // Parse phase — accumulate, do NOT panic on errors.
-    // Use prelude-aware parsing so `Type.Variant` references against stdlib
-    // enums (e.g. `CorrosionClass.C5`) resolve as `EnumAccess` nodes — see
-    // `parse_with_stdlib` for details.  This matches the `compile_with_stdlib`
-    // companion below.
-    let parsed = parse_with_stdlib(&source, module_path);
-    if !parsed.errors.is_empty() {
-        let msgs: Vec<String> = parsed.errors.iter().map(|e| e.message.clone()).collect();
-        failures.push((rel_key.to_owned(), msgs.join("\n")));
-        return;
-    }
+    let program = match strict_compile::compile_entry_file(path) {
+        Ok(program) => program,
+        Err(parse_errors) => {
+            failures.push((rel_key.to_owned(), parse_errors.join("\n")));
+            return;
+        }
+    };
 
     // Compile phase — filter to Error severity only, less the per-SITE waivers.
     //
@@ -498,8 +478,8 @@ fn smoke_one(path: &Path, rel_key: &str, failures: &mut Vec<(String, String)>) {
     // collapsing the TOTS solve. `is_migration_debt_diagnostic` is the one place that
     // rule is stated; it is keyed on `(file, param)` AND `ArgTypeMismatch` AND Error,
     // so every OTHER diagnostic this file can emit still fails the gate.
-    let compiled = compile_with_stdlib(&parsed);
-    let errors: Vec<String> = compiled
+    let errors: Vec<String> = program
+        .entry()
         .diagnostics
         .iter()
         .filter(|d| d.severity == Severity::Error)
@@ -668,13 +648,13 @@ fn ctor_conformance_migration_debt_is_disjoint_from_skip_set() {
     );
 }
 
-/// Parse `path`, compile it with the stdlib prelude, and append one entry to
-/// `violations` for EVERY ctor-conformance-coded diagnostic found, regardless of
-/// severity.
+/// Parse `path`, compile it strictly ([`strict_compile`]), and append one entry
+/// to `violations` for EVERY ctor-conformance-coded diagnostic on the entry,
+/// regardless of severity.
 ///
 /// Files whose parse phase fails contribute nothing: they cannot produce
 /// meaningful compile diagnostics, and their parse breakage is already the
-/// business of [`all_examples_parse_and_compile_with_stdlib`].  Splitting the
+/// business of [`all_examples_parse_and_compile_strict`].  Splitting the
 /// concerns this way keeps a parse regression from being reported twice under
 /// two different failure headings.
 fn ctor_conformance_one(
@@ -682,24 +662,12 @@ fn ctor_conformance_one(
     rel_key: &str,
     violations: &mut Vec<CtorConformanceViolation>,
 ) {
-    use reify_compiler::{compile_with_stdlib, parse_with_stdlib};
-    use reify_core::ModulePath;
-
-    let source = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("examples_smoke: cannot read '{}': {}", rel_key, e));
-
-    let stem = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let parsed = parse_with_stdlib(&source, ModulePath::single(&stem));
-    if !parsed.errors.is_empty() {
+    let Ok(program) = strict_compile::compile_entry_file(path) else {
         return;
-    }
+    };
 
-    let compiled = compile_with_stdlib(&parsed);
-    for d in compiled
+    for d in program
+        .entry()
         .diagnostics
         .iter()
         .filter(|d| is_ctor_conformance_code(d.code))
@@ -717,7 +685,7 @@ fn ctor_conformance_one(
 //
 // The `examples/best_practices/` exemplar corpus is *compile*-gated for free by
 // this file: `discover_ri_files` walks `examples/` recursively, so every
-// exemplar is already covered by `all_examples_parse_and_compile_with_stdlib`
+// exemplar is already covered by `all_examples_parse_and_compile_strict`
 // and `no_example_emits_ctor_field_conformance_diagnostics` with no new infra.
 //
 // What is NOT covered for free is the corpus's hand-maintained catalogue. The

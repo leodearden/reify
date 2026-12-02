@@ -3,7 +3,8 @@
 
 use reify_ir::{BRepKind, GeometryError};
 
-use crate::{brep_kind_of_shape, ffi};
+use crate::ffi;
+use crate::shape_store::brep_kind_of_shape;
 
 /// Minimum angle, in degrees, between a `sweep` path's start tangent and its
 /// profile's normal. Below this the profile is posed in (or effectively in) the
@@ -97,7 +98,7 @@ pub(crate) fn validate_sweep_pose(
              degrees off-plane, where at least {SWEEP_DEGENERATE_POSE_DEG} \
              degrees is required. Fix: pose the profile normal along that \
              start tangent. The rotation depends on the tangent above; for \
-             a +Y tangent it is `sweep(rotate(circle(r), 1.0, 0.0, 0.0, \
+             a +Y tangent it is `sweep(rotate(circle(r), dir(1, 0, 0), \
              -90deg), path)`."
         )));
     }

@@ -20,7 +20,7 @@
 //!   * Chain body shape (pairwise per element).
 //!   * Non-iterable collection diagnostic.
 
-use reify_core::ModulePath;
+use reify_core::{DimensionVector, ModulePath};
 use reify_ir::{BinOp, CompiledExprKind, Value};
 use reify_test_support::{compile_source, errors_only};
 
@@ -1031,7 +1031,8 @@ structure S {
 ///     `operator == ConnectOp::Forward`,
 ///     `connector_type.is_none()`,
 ///     `params.is_empty()`,
-///     `port_mappings.is_empty()`.
+///     `port_mappings.is_empty()`,
+///     `directions_compatible` (the fixture is Out -> In).
 /// (f) No "not re-elaborated at runtime" info diagnostic for the forall
 ///     connect — it is captured.
 #[test]
@@ -1107,6 +1108,7 @@ structure def S {
             connector_type,
             params,
             port_mappings,
+            directions_compatible,
         } => {
             assert_eq!(
                 *left,
@@ -1143,6 +1145,10 @@ structure def S {
                 port_mappings.is_empty(),
                 "expected no port_mappings for simple connect, got {:?}",
                 port_mappings
+            );
+            assert!(
+                *directions_compatible,
+                "expected the Out -> In fixture's capture-time direction verdict to be compatible"
             );
         }
         other => panic!("expected CompiledForallBody::Connect, got {:?}", other),
@@ -1774,15 +1780,15 @@ structure S {
     }
 }
 
-/// `forall v in [1, 2, 3]: constraint MinThreshold(value: v)` over a
+/// `forall v in [1m, 2m, 3m]: constraint MinThreshold(value: v)` over a
 /// single-predicate `constraint def` should emit exactly 3
 /// CompiledConstraints, one per element. Each label combines the
 /// existing constraint-inst provenance (`<inst_name>#<inst_idx>[<pred_idx>]`)
 /// with the forall element-index suffix (`:forall@<var>[<i>]`), so a
 /// per-element diagnostic can cite both the originating constraint def
 /// and the element that triggered the failure. The substituted `value`
-/// arg is the per-element literal — verified by walking the predicate's
-/// CompiledExpr.
+/// arg is the per-element length literal — verified by walking the
+/// predicate's CompiledExpr.
 #[test]
 fn forall_constraint_inst_body_emits_per_element_inst_predicates() {
     let source = r#"
@@ -1791,7 +1797,7 @@ constraint def MinThreshold {
     value > 0
 }
 structure S {
-    forall v in [1, 2, 3]: constraint MinThreshold(value: v)
+    forall v in [1m, 2m, 3m]: constraint MinThreshold(value: v)
 }
 "#;
     let module = compile_source(source);
@@ -1845,8 +1851,8 @@ structure S {
     }
 
     // Body verification: each emitted constraint substitutes `value` with
-    // the per-element literal. So `value > 0` becomes `<i+1> > 0` — a
-    // BinOp::Gt whose left is Literal(Int(<i+1>)) and right is Literal(Int(0)).
+    // the per-element literal. So `value > 0` becomes `<i+1>m > 0` — a
+    // BinOp::Gt whose left is a LENGTH Literal(Scalar) of SI value <i+1>.
     for (i, c) in forall_inst.iter().enumerate() {
         match &c.expr.kind {
             CompiledExprKind::BinOp { op, left, right } => {
@@ -1857,22 +1863,39 @@ structure S {
                     i,
                     op
                 );
-                let expected = (i as i64) + 1;
+                let expected = (i as f64) + 1.0;
                 match &left.kind {
-                    CompiledExprKind::Literal(Value::Int(n)) => assert_eq!(
-                        *n, expected,
-                        "expected substituted literal {} on left of element {}, got {}",
-                        expected, i, n
-                    ),
+                    CompiledExprKind::Literal(Value::Scalar {
+                        si_value,
+                        dimension,
+                    }) => {
+                        assert!(
+                            (si_value - expected).abs() < 1e-12,
+                            "expected substituted literal {}m on left of element {}, got {}",
+                            expected,
+                            i,
+                            si_value
+                        );
+                        assert_eq!(
+                            *dimension,
+                            DimensionVector::LENGTH,
+                            "expected a LENGTH literal on left of element {}",
+                            i
+                        );
+                    }
                     other => panic!(
-                        "expected Literal(Int({})) on left of element {}, got {:?}",
+                        "expected a {}m LENGTH Literal(Scalar) on left of element {}, got {:?}",
                         expected, i, other
                     ),
                 }
+                // The bare `0` takes the syntactic-zero rewrite (task 4485): it adopts LENGTH.
                 match &right.kind {
-                    CompiledExprKind::Literal(Value::Int(0)) => {}
+                    CompiledExprKind::Literal(Value::Scalar {
+                        si_value,
+                        dimension,
+                    }) if *si_value == 0.0 && *dimension == DimensionVector::LENGTH => {}
                     other => panic!(
-                        "expected Literal(Int(0)) on right of element {}, got {:?}",
+                        "expected a zero LENGTH Literal(Scalar) on right of element {}, got {:?}",
                         i, other
                     ),
                 }
@@ -1880,6 +1903,62 @@ structure S {
             other => panic!("expected BinOp(Gt) for element {}, got {:?}", i, other),
         }
     }
+}
+
+/// `forall v in [1, 2, 3]: constraint MinThreshold(value: v)` with
+/// `param value : Length` binds an Int element at a dimensioned param, which is
+/// rejected at the binding site (task 10029). Every error is a
+/// `ConstraintArgTypeMismatch`, and the rejection short-circuits each
+/// element's instantiation, so no forall-emitted constraint survives.
+///
+/// The error count is not pinned: the forall diagnostic sink collapses only
+/// field-identical repeats, and per-element diagnostics may differ.
+#[test]
+fn forall_constraint_inst_body_int_elements_at_length_param_are_rejected() {
+    use reify_core::DiagnosticCode;
+    let source = r#"
+constraint def MinThreshold {
+    param value : Length
+    value > 0
+}
+structure S {
+    forall v in [1, 2, 3]: constraint MinThreshold(value: v)
+}
+"#;
+    let module = compile_source(source);
+    let errors = errors_only(&module);
+    assert!(
+        !errors.is_empty(),
+        "expected the Int elements at a Length param to be rejected"
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|d| d.code == Some(DiagnosticCode::ConstraintArgTypeMismatch)),
+        "expected every error to be ConstraintArgTypeMismatch, got: {:?}",
+        errors
+            .iter()
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
+
+    let template = module
+        .templates
+        .iter()
+        .find(|t| t.name == "S")
+        .expect("template S not found");
+    assert!(
+        !template
+            .constraints
+            .iter()
+            .any(|c| c.label.as_deref().is_some_and(|l| l.contains(":forall@v["))),
+        "expected no forall-emitted constraint for rejected bindings. Labels present: {:?}",
+        template
+            .constraints
+            .iter()
+            .filter_map(|c| c.label.as_deref())
+            .collect::<Vec<_>>()
+    );
 }
 
 /// `forall v in []: constraint v > 0` should emit zero CompiledConstraints
@@ -3203,5 +3282,337 @@ structure def S {
         "expected no connections — every hop's endpoint failed to resolve \
          (hub has no 'in' port, so chain_hops drops every pair), got {:?}",
         template.connections
+    );
+}
+
+/// A `forall` constraint BODY error that never mentions the bound variable is
+/// reported ONCE per declaration, not once per collection element (task 7520,
+/// the constraint arm of task 7195).
+///
+/// The per-element constraints are asserted UNCHANGED on purpose, so a "stop at
+/// the first error" fix fails this half.
+#[test]
+fn forall_constraint_body_unresolved_name_reported_once_per_declaration() {
+    let source = r#"
+structure S {
+    forall v in [1, 2, 3]: constraint undefined_thing > 0
+}
+"#;
+    let module = compile_source(source);
+
+    let unresolved: Vec<&reify_core::Diagnostic> = module
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.code == Some(reify_core::DiagnosticCode::UnresolvedName)
+                && d.message == "unresolved name: undefined_thing"
+        })
+        .collect();
+    assert_eq!(
+        unresolved.len(),
+        1,
+        "expected the body's unresolved-name error exactly once per declaration, \
+         got {}: {:?}",
+        unresolved.len(),
+        module
+            .diagnostics
+            .iter()
+            .map(|d| &d.message)
+            .collect::<Vec<_>>()
+    );
+
+    let surviving = unresolved[0];
+    assert_eq!(
+        surviving.severity,
+        reify_core::Severity::Error,
+        "expected the surviving diagnostic to stay Severity::Error, got {:?}",
+        surviving.severity
+    );
+    assert_eq!(
+        surviving.labels.len(),
+        1,
+        "expected exactly one label on the surviving diagnostic, got {:?}",
+        surviving.labels
+    );
+    let label_span = surviving.labels[0].span;
+    assert_eq!(
+        &source[label_span.start as usize..label_span.end as usize],
+        "undefined_thing",
+        "expected the surviving diagnostic's label to slice to the unresolved \
+         identifier, got span {:?}",
+        label_span
+    );
+
+    let template = module
+        .templates
+        .iter()
+        .find(|t| t.name == "S")
+        .expect("template S not found");
+    for i in 0..3 {
+        let expected_label = format!("forall@v[{}]", i);
+        assert!(
+            template
+                .constraints
+                .iter()
+                .any(|c| c.label.as_deref() == Some(expected_label.as_str())),
+            "expected a per-element constraint labelled {:?} despite the collapsed \
+             diagnostic. Labels present: {:?}",
+            expected_label,
+            template
+                .constraints
+                .iter()
+                .filter_map(|c| c.label.as_deref())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// An error in the `where` clause of a `forall` constraint body is reported ONCE
+/// per declaration, not once per collection element (task 7520, the constraint
+/// arm of task 7195). The condition never mentions the bound variable, so every
+/// element's guard compiles to the same diagnostic.
+///
+/// One single-constraint guarded group per element is asserted UNCHANGED.
+#[test]
+fn forall_constraint_body_where_clause_diagnostic_reported_once_per_declaration() {
+    let source = r#"
+structure S {
+    forall v in [1, 2, 3]: constraint v > 0 where undefined_flag
+}
+"#;
+    let module = compile_source(source);
+
+    let unresolved: Vec<&reify_core::Diagnostic> = module
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.code == Some(reify_core::DiagnosticCode::UnresolvedName)
+                && d.message == "unresolved name: undefined_flag"
+        })
+        .collect();
+    assert_eq!(
+        unresolved.len(),
+        1,
+        "expected the where clause's unresolved-name error exactly once per \
+         declaration, got {}: {:?}",
+        unresolved.len(),
+        module
+            .diagnostics
+            .iter()
+            .map(|d| &d.message)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        unresolved[0].labels.len(),
+        1,
+        "expected exactly one label on the surviving diagnostic, got {:?}",
+        unresolved[0].labels
+    );
+    let label_span = unresolved[0].labels[0].span;
+    assert_eq!(
+        &source[label_span.start as usize..label_span.end as usize],
+        "undefined_flag",
+        "expected the surviving diagnostic's label to slice to the unresolved \
+         identifier, got span {:?}",
+        label_span
+    );
+
+    let template = module
+        .templates
+        .iter()
+        .find(|t| t.name == "S")
+        .expect("template S not found");
+    assert_eq!(
+        template.guarded_groups.len(),
+        3,
+        "expected one guarded group per forall element despite the collapsed \
+         diagnostic, got {}",
+        template.guarded_groups.len()
+    );
+}
+
+/// Validation errors from a `forall` constraint-INSTANTIATION body are reported
+/// ONCE per declaration, not once per collection element (task 7520, the
+/// constraint arm of task 7195).
+///
+/// `expand_constraint_inst` labels its unknown-definition, unknown-argument and
+/// missing-argument errors at `ci.span`, which substitution leaves unchanged, so
+/// every element renders the same diagnostic.
+///
+/// Per-element artifacts are asserted UNCHANGED: `U` (an unknown argument does
+/// not stop emission) still emits one `MinThreshold#*:forall@w[i]` constraint per
+/// element, while `S` (no such definition) and `V` (a missing argument ends the
+/// expansion) emit none.
+#[test]
+fn forall_constraint_inst_body_validation_errors_reported_once_per_declaration() {
+    let source = r#"
+constraint def MinThreshold {
+    param value : Length
+    value > 0
+}
+constraint def Bounded {
+    param lo : Length
+    param hi : Length
+    lo < hi
+}
+structure S {
+    forall v in [1m, 2m, 3m]: constraint NoSuchDef(value: v)
+}
+structure U {
+    forall w in [1m, 2m, 3m]: constraint MinThreshold(value: w, bogus: w)
+}
+structure V {
+    forall x in [1m, 2m, 3m]: constraint Bounded(lo: x)
+}
+"#;
+    let module = compile_source(source);
+
+    let unknown_def: Vec<&reify_core::Diagnostic> = module
+        .diagnostics
+        .iter()
+        .filter(|d| d.message == "unknown constraint definition: NoSuchDef")
+        .collect();
+    assert_eq!(
+        unknown_def.len(),
+        1,
+        "expected the unknown-definition error exactly once per declaration, \
+         got {}: {:?}",
+        unknown_def.len(),
+        module
+            .diagnostics
+            .iter()
+            .map(|d| &d.message)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        unknown_def[0]
+            .labels
+            .iter()
+            .map(|l| l.message.as_str())
+            .collect::<Vec<_>>(),
+        vec!["no constraint def named 'NoSuchDef'"],
+        "expected the surviving unknown-definition error to keep its single label"
+    );
+
+    let unknown_arg: Vec<&reify_core::Diagnostic> = module
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.message == "unknown argument 'bogus' in constraint instantiation of 'MinThreshold'"
+        })
+        .collect();
+    assert_eq!(
+        unknown_arg.len(),
+        1,
+        "expected the unknown-argument error exactly once per declaration, \
+         got {}: {:?}",
+        unknown_arg.len(),
+        module
+            .diagnostics
+            .iter()
+            .map(|d| &d.message)
+            .collect::<Vec<_>>()
+    );
+
+    let missing_arg: Vec<&reify_core::Diagnostic> = module
+        .diagnostics
+        .iter()
+        .filter(|d| d.message == "missing argument 'hi' in constraint instantiation of 'Bounded'")
+        .collect();
+    assert_eq!(
+        missing_arg.len(),
+        1,
+        "expected the missing-argument error exactly once per declaration, \
+         got {}: {:?}",
+        missing_arg.len(),
+        module
+            .diagnostics
+            .iter()
+            .map(|d| &d.message)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        missing_arg[0]
+            .labels
+            .iter()
+            .map(|l| l.message.as_str())
+            .collect::<Vec<_>>(),
+        vec!["argument 'hi' is required"],
+        "expected the surviving missing-argument error to keep its single label"
+    );
+
+    let template_u = module
+        .templates
+        .iter()
+        .find(|t| t.name == "U")
+        .expect("template U not found");
+    for i in 0..3 {
+        let element_suffix = format!(":forall@w[{}]", i);
+        assert!(
+            template_u.constraints.iter().any(|c| {
+                c.label.as_deref().is_some_and(|label| {
+                    label.starts_with("MinThreshold#") && label.ends_with(element_suffix.as_str())
+                })
+            }),
+            "expected a MinThreshold#*{} constraint despite the collapsed \
+             diagnostic. Labels present: {:?}",
+            element_suffix,
+            template_u
+                .constraints
+                .iter()
+                .filter_map(|c| c.label.as_deref())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    for failing_structure in ["S", "V"] {
+        let template = module
+            .templates
+            .iter()
+            .find(|t| t.name == failing_structure)
+            .unwrap_or_else(|| panic!("template {failing_structure} not found"));
+        assert!(
+            !template
+                .constraints
+                .iter()
+                .any(|c| c.label.as_deref().is_some_and(|l| l.contains(":forall@"))),
+            "expected no forall-emitted constraint in {failing_structure}, whose \
+             instantiation fails validation. Labels present: {:?}",
+            template
+                .constraints
+                .iter()
+                .filter_map(|c| c.label.as_deref())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Anti-over-suppression half of the task-7520 contract: per-element body
+/// diagnostics that DIFFER are all reported.
+///
+/// Substitution puts each list item's name into the body, so the two messages
+/// differ even though both come from the one `forall` declaration — the
+/// suppression key is the full rendered diagnostic, never the declaration alone.
+#[test]
+fn forall_constraint_distinct_per_element_diagnostics_are_all_reported() {
+    let source = r#"
+structure S {
+    forall v in [a, b]: constraint v > 0
+}
+"#;
+    let module = compile_source(source);
+
+    let mut unresolved: Vec<&str> = module
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(reify_core::DiagnosticCode::UnresolvedName))
+        .map(|d| d.message.as_str())
+        .collect();
+    unresolved.sort_unstable();
+    assert_eq!(
+        unresolved,
+        vec!["unresolved name: a", "unresolved name: b"],
+        "expected exactly one unresolved-name error per list element — each \
+         differs from its sibling in the name it carries"
     );
 }

@@ -26,13 +26,13 @@
 //   - structure def EndEffectorTrack    (forward-pass simulator output, η; PRD §6.2)
 //   - fn end_effector_track / deviation_from_nominal / peak_deviation
 //                                       (lazy accessors over EndEffectorTrack, η; PRD §6.2)
+//   - fn simulate_trajectory            (forward-pass simulator, π; PRD §6.1)
 //
-// Module placement: registered last in `stdlib_loader.rs` — `std.trajectory`
-// has no compile-time dependency on any other stdlib module (every type it
-// references is a primitive, builtin parametric container, the `Time`
-// dimension from `std.units`, or a name declared in this file). The trailing
-// position keeps the v0.3 trajectory cluster visually grouped at the end of
-// the loader, ready for the planned `std.modal` / `std.dynamics` siblings.
+// Dependencies: it imports `std.modal.analysis` for `ModalResult` / `Mode`
+// (`EndEffectorTrack.modal_result`, the TOTS shapers' `modes`, and
+// `simulate_trajectory`'s `modal`). Every other type it references is a
+// primitive, a builtin type, the `Time` dimension from `std.units`, or a name
+// declared in this file.
 //
 // Encoding notes:
 //   1. `JointValue` is declared as a `pub type JointValue = Real` alias at
@@ -51,8 +51,10 @@
 //   3. TYPE-ALIAS TIGHTENING (partial — Pose3/Vec3 only): `Pose3` is now
 //      aliased to the core `Transform3` rigid-transform type (rotation +
 //      translation), making Pose3 nominally distinct from `Real` (task 4577).
-//      `Vec3` is `Vector3<Length>` (tightened by task #4575, per
-//      affine-map-type.md §4.2), also nominally distinct from Real/Pose3.
+//      `Vec3<Q>` aliases `Vector3<Q>`: tightened from `Real` by task #4575
+//      (per affine-map-type.md §4.2) and generalised over any Dimension by
+//      task #4794; which Q a field takes is the RULING on the alias block
+//      below. Also nominally distinct from Real/Pose3.
 //      `LocationId` is now a `FaceSelector` (resolved #4655 / R3c): routing it
 //      to the topology-`Selector` substrate was deliberately split out of task
 //      4577 because the trajectory accessors run on the VALUE-EVAL path, where a
@@ -61,6 +63,12 @@
 //      path; R3b (4122) + R3c (4655) supply the runtime resolution in reify-stdlib.
 //      So the alias-collapse hazard is resolved for Pose3/Vec3 (both distinct from
 //      Real) and LocationId now carries its semantically correct type.
+
+module std.trajectory
+
+import std.modal.analysis
+import std.si_units
+import std.units
 
 // ── Type aliases ──────────────────────────────────────────────────────────
 
@@ -96,22 +104,26 @@ pub type Pose3 = Transform3
 //
 // RULING (task 5848) — which Q a stdlib field takes is decided by what the
 // field DENOTES, not by what its neighbours spell:
-//   - a DIRECTION (joint axis, frame axis, build direction) takes a
-//     DIMENSIONLESS slot: a unit vector is genuinely dimensionless.
+//   - a DIRECTION takes `Direction`, the datum (direction-typing D1): the
+//     kinematic joint axes, `FDMProcess.build_direction`,
+//     `ModalOptions.reference_direction` and the modal forcing directions.
+//     `Vector3<Dimensionless>` is reserved for dimensionless NON-directions,
+//     such as `Mode.shape`.
 //   - a POSITION or DISPLACEMENT takes Length.
 // This retired the former guidance here, which claimed a concrete Dimension
 // was "required syntactically" and named fdm.ri's `build_direction` and
 // ports.ri's Frame3 members as the convention to copy. `build_direction` was
-// mis-typed outright and is now dimensionless. Frame3 was mis-typed only in
-// part, and is the clearest illustration of the rule: its three axes moved to
-// the dimensionless slot while `origin` KEEPS Length, because a position is
-// not a direction. Copying a neighbour's spelling is what produced both bugs.
+// mis-typed outright and is now a `Direction` (direction-typing ζ-d). Frame3
+// was mis-typed only in part, and illustrated the then-current rule: its three
+// axes moved to the dimensionless slot while `origin` kept Length, because a
+// position is not a direction. Under D1 those axes would be `Direction` (task
+// 9639 later deleted Frame3; a port frame is the `Frame` datum).
+// Copying a neighbour's spelling is what produced both bugs.
 //
-// Two anchors make the ruling checkable rather than advisory:
-// `validate_dimensionless_unit_axis_vec3` (reify-stdlib/src/helpers.rs), the
-// evaluator guard that already REJECTED a dimensioned joint axis, and the
-// landed `ModalOptions.reference_direction : Vector3<Dimensionless>`
-// (modal_analysis.ri).
+// Two anchors make the ruling checkable rather than advisory: the joint axis
+// fields in kinematic.ri and `ModalOptions.reference_direction`
+// (modal_analysis.ri), which have since moved on to `Direction` and are read
+// by the evaluator through `reify_ir::decode_direction`.
 //
 // Vec3<Pressure> (and other non-Length instantiations) exercises the full
 // parametric path — previously this was an arity error on the old 0-param alias.
@@ -354,8 +366,9 @@ structure def PiecewisePolynomialProfile : Profile {
 // std.modal.analysis), tightened by task 4579 (family M). Cross-module
 // reference resolved via loader slot order (modal before trajectory),
 // mirroring `TOTSShaper.modes : List<Mode>` / `simulate_trajectory(modal:
-// ModalResult)`. The `EndEffectorTrack()` no-arg ctor in trajectory_fns.ri
-// is unaffected (ctor arg checking deferred; coercion shims handle runtime).
+// ModalResult)`. The `EndEffectorTrack()` no-arg ctor in
+// `simulate_trajectory`'s placeholder body below is unaffected (ctor arg
+// checking deferred; coercion shims handle runtime).
 structure def EndEffectorTrack {
     param mechanism        : Real
     param modal_result     : ModalResult
@@ -471,6 +484,37 @@ pub fn deviation_from_nominal(track: EndEffectorTrack, location: LocationId) -> 
 // Value::Undef location propagates Undef loudly (anti-silent-Undef per PRD);
 // see the section header above for the delegate dispatch path.
 pub fn peak_deviation(track: EndEffectorTrack, location: LocationId) -> Length { peak_deviation_at(track, location) }
+
+// ── simulate_trajectory ───────────────────────────────────────────────────────
+
+// `@optimized("trajectory::simulate")` causes the engine to insert a
+// ComputeNode with target == "trajectory::simulate" rather than body-inlining.
+// The trampoline lives at crates/reify-eval/src/trajectory_ops.rs (task π); it
+// marshals (profile, mech, modal) through the pure forward-pass simulator
+// (`reify-stdlib/src/trajectory/{trampoline,simulate}.rs`) and returns a real
+// `EndEffectorTrack` `Value`. The placeholder body below is NEVER evaluated on
+// the registered path — dispatch replaces the whole call with the ComputeNode.
+//
+// Signature deviation from PRD §6.1 `(profile, mechanism, modal_result)`:
+//   `mech : Real` — the kinematic `Mechanism` type lives in `std.kinematic`,
+//     which is loaded AFTER `std.trajectory` in the prelude sequence and
+//     so is unavailable here. Uses the bare `Real` placeholder, the uniform
+//     convention across this module (`PiecewisePolynomialProfile.mechanism :
+//     Real`, `EndEffectorTrack.mechanism : Real` — both above).
+//     TODO(mechanism-type): tighten to `Mechanism` once the kinematic- // ptodo:allow type-placeholder awaiting future type-system PRD
+//     completion PRD lands.
+//   `modal : ModalResult` — in-prelude (`std.modal.analysis` loads earlier).
+//
+// Unregistered-engine fallback: if the "trajectory::simulate" trampoline is not
+// registered, the engine body-inlines this placeholder (+ an Error diagnostic),
+// yielding an empty `EndEffectorTrack()`. Every test needing REAL dispatch must
+// call `reify_eval::compute_targets::register_compute_fns(&mut engine)` first
+// (plan design-decision-10).
+@optimized("trajectory::simulate")
+pub fn simulate_trajectory(p: Profile, mech: Real, modal: ModalResult) -> EndEffectorTrack {
+    EndEffectorTrack()
+}
+
 // ── Shaper marker trait (PRD §5) ──────────────────────────────────────────────
 
 // Shaper — marker trait for every input-shaper variant (PRD §5).
@@ -675,10 +719,7 @@ structure def RevoluteJointLimit : ActuatorLimit {
 //
 // Fields:
 //   - modes              : List<Mode>        — vibration modes resolved via
-//                                              the growing-prelude cross-module
-//                                              mechanism (std.modal.analysis
-//                                              loaded before std.trajectory per
-//                                              `stdlib_loader::stdlib_sources`).
+//                                              `import std.modal.analysis`.
 //   - actuator_limits    : List<JointLimit>  — per-joint force limits
 //                                              (JointLimit declared above).
 //   - velocity_limit     : Scalar<Velocity>  — RESOLVED(velocity-scalar): tightened
@@ -983,38 +1024,46 @@ structure def MarlinDialect : GcodeDialect { }
 // authoring-time params or constraints.
 structure def KlipperDialect : GcodeDialect { }
 
-// gcode_import — lower a g-code program to a list of motion profiles
+// GcodeWaypoint — one resolved g-code move TARGET, in SI (PRD §7.2).
+// x / y / z / e are `Length` (metres); `feedrate` is the `Velocity` (m/s) in
+// effect for the move, `none` when no F word is in effect — never a 0 sentinel.
+structure def GcodeWaypoint {
+    param x : Length
+    param y : Length
+    param z : Length
+    param e : Length
+    param feedrate : Option<Velocity>
+}
+
+// GcodeMotionSegment — one contiguous motion run of a g-code program.
+// Its waypoints are move TARGETS: the start position is the running position
+// carried over from the previous segment and is not re-recorded. Deliberately
+// NOT a `Profile` refinement: it has no time parameterisation.
+structure def GcodeMotionSegment {
+    param waypoints : List<GcodeWaypoint>
+}
+
+// gcode_import — lower a g-code program to a list of motion segments
 // (PRD §7.2, §11 task ο).
 //
 // `source` is the raw g-code text. `dialect : GcodeDialect` selects the parser
 // (`MarlinDialect` / `KlipperDialect`) via the SIR-α nominal type-tag — the same
 // marker-trait dispatch `evaluate_profile(p: Profile, …)` uses to accept
-// any concrete variant. The result is one `Profile` per contiguous motion
-// segment: non-motion commands (temperature/fan/extruder M-codes,
-// SET_VELOCITY_LIMIT, INPUT_SHAPER) split the motion run, while G92 set-position
+// any concrete variant. The result is one `GcodeMotionSegment` per contiguous
+// motion run: non-motion commands (temperature/fan/extruder M-codes,
+// SET_VELOCITY_LIMIT, INPUT_SHAPER) split the run, while G92 set-position
 // and standalone F feed-rate updates are in-segment state that do not split.
 //
 // Runtime dispatch lives in the Rust eval path
 // (`reify-stdlib/src/trajectory/gcode_import.rs::eval_gcode_import`, wired
 // through `trajectory/mod.rs::eval_trajectory`): it marshals the
-// `(String, StructureInstance)` arguments into a `Value::List` of profile
-// records, mirroring the `mechanism` builtin's `Value::Map` structured-result
-// encoding (the `eval_builtin` path has no `StructureRegistry` to mint a real
-// `Value::StructureInstance`).
+// `(String, StructureInstance)` arguments into a `Value::List` of registry-free
+// `Value::StructureInstance`s of the two types declared above, minted by type
+// name (the `eval_builtin` path has no `StructureRegistry`) — the same
+// convention as `dynamics.ri`'s `MotionTrajectory` / `ramp_profile`.
 //
-// UNITS — the returned payload is SI and dimensioned. The profile record is an
-// untyped `Value::Map`, because `Profile` (this file, `trait Profile { }`) is a
-// bare marker trait with NO fields: there is no declaration site on which to
-// hang a field type the way the sibling concrete `PiecewisePolynomialProfile`
-// gives its `Waypoint.t : Time`. This comment is therefore where the payload
-// contract has to be written down. Shape:
-//
-//     { kind: "motion_profile",
-//       waypoints: List<{ x, y, z, e, feedrate? }> }
-//
-// where `x` / `y` / `z` / `e` are `Length` (SI metres) and `feedrate` is
-// `Velocity` (m/s), the latter present only when a feed is in effect for the
-// move — an unknown feed is an ABSENT key, never a 0.0 sentinel.
+// UNITS — the returned payload is SI and dimensioned; the field types are
+// declared on `GcodeWaypoint` / `GcodeMotionSegment` above.
 //
 // The conversion happens in `waypoint_to_value`
 // (`reify-stdlib/src/trajectory/gcode_import.rs`), which is the unit-regime
@@ -1048,32 +1097,11 @@ structure def KlipperDialect : GcodeDialect { }
 // (its F1800 fixture is chosen to discriminate the mm/min -> m/s divisor from a
 // multiply-by-reciprocal, which differ by one ULP — see that test's comment).
 //
-// NOTE — the returned value is NOT evaluable by the `Profile` functions, in
-// spite of the `-> List<Profile>` return type above. The `Value::Map` carrier
-// documented in the UNITS paragraph is the reason: `evaluate_profile`,
-// `evaluate_profile_dot`, `evaluate_profile_ddot` and `profile_duration` (all
-// declared above in this file) route through
-// `trajectory/trampoline.rs::value_to_multijoint_spline`, whose first act is to
-// destructure a `Value::StructureInstance` and return `None` for anything else
-// — so a bare Map never reaches the spline evaluator at all. Measured, on an
-// imported profile `g0 = gcode_import("G1 X10 Y10 F1800", MarlinDialect())[0]`:
-//
-//     profile_duration(g0)        =>  undef   (OpContractViolation)
-//     evaluate_profile(g0, 0.0s)  =>  undef   (OpContractViolation)
-//
-// The supported use today is to read the list itself and its `.count` — which
-// is exactly what both shipped consumers do (`examples/trajectory/`
-// `gcode_import_smoke.ri` and `printer_print_envelope.ri`). An author who
-// needs an *evaluable* profile should build a `PiecewisePolynomialProfile` by
-// hand out of `Waypoint` values instead (both declared above in this file);
-// that path is a real `StructureInstance` and does evaluate — measured, a
-// two-waypoint natural-cubic profile over [0s, 1s] gives `profile_duration`
-// => `1 s` and `evaluate_profile(p, 0.5s)` => `[0.5]`. Closing this gap for
-// `gcode_import` would mean giving the payload a concrete `Profile` variant
-// AND a time parameterisation the g-code waypoints do not carry — there is no
-// `t` in the payload, only positions and an optional feed — so it is a design
-// change well beyond the marshalling boundary the units conversion above
-// touches, not an oversight in it.
+// NOTE — a segment is NOT a `Profile`: passing one to a `Profile` param
+// (`evaluate_profile`, `profile_duration`, …) is a compile-time
+// `TypeNotConformingToTrait` error. An evaluable profile needs a time
+// parameterisation the g-code does not carry, so build a
+// `PiecewisePolynomialProfile` from the typed waypoints instead.
 //
 // The body delegates to the `gcode_import_lower` intrinsic rather than
 // returning a stub `[]`. Because this fn has a `.ri` declaration the compiler's
@@ -1082,23 +1110,25 @@ structure def KlipperDialect : GcodeDialect { }
 // …)` directly. `gcode_import_lower` has no `.ri` declaration, so a call to it
 // inside the body resolves `NoUserFunctions` → `FunctionCall` → `eval_builtin`
 // → `eval_trajectory("gcode_import_lower", …)` → `eval_gcode_import`. The fn
-// signature (`List<Profile>`) and the call site's `UserFunctionCall` result type
-// are unchanged, so `imported.count` and the `profile_count > 0` constraint
-// typecheck correctly. `compile_function` applies no body-vs-return-type check,
-// so the delegate body produces zero Error diagnostics.
+// signature (`List<GcodeMotionSegment>`) and the call site's `UserFunctionCall`
+// result type are unchanged, so `imported.count` and the `segment_count > 0`
+// constraint typecheck correctly. `compile_function` applies no
+// body-vs-return-type check, so the delegate body produces zero Error
+// diagnostics.
 //
 // NOTE — inner-call type discard: `gcode_import_lower(source, dialect)` inside
 // the body is typed by the compiler via the first-arg fallback (result_type =
-// `String`, the type of `source`), NOT as `List<Profile>`. This mis-typed
-// inferred type is intentionally discarded; the outer `UserFunctionCall` at the
-// call site uses the declared return type (`List<Profile>`) as its result_type,
-// so callers typecheck correctly. The discard is load-bearing: if a future
+// `String`, the type of `source`), NOT as `List<GcodeMotionSegment>`. This
+// mis-typed inferred type is intentionally discarded; the outer
+// `UserFunctionCall` at the call site uses the declared return type
+// (`List<GcodeMotionSegment>`) as its result_type, so callers typecheck
+// correctly. The discard is load-bearing: if a future
 // body-vs-declared-return-type check is added to `compile_function`, or the
 // first-arg fallback changes, this delegate pattern will need revisiting.
 // The IR dispatch contract (UserFunctionCall at the call site, FunctionCall
 // inside the body) is pinned by `gcode_import_dispatch_ir_contract` in
 // `crates/reify-eval/tests/gcode_import_eval_e2e.rs`.
-pub fn gcode_import(source: String, dialect: GcodeDialect) -> List<Profile> { gcode_import_lower(source, dialect) }
+pub fn gcode_import(source: String, dialect: GcodeDialect) -> List<GcodeMotionSegment> { gcode_import_lower(source, dialect) }
 
 // input_shape — apply an input shaper to a motion profile
 // (PRD §5.3, §11 Phase 2 task ζ).

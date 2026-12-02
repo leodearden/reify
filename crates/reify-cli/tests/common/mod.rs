@@ -1,5 +1,6 @@
 // Shared helpers for CLI integration tests.
 
+use reify_test_support::{examples_corpus, test_package};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -12,13 +13,13 @@ use tempfile::TempDir;
 /// below is a thin wrapper over this one, which is what the module was created for
 /// (before, the same six-line `Command`/`Stdio` block appeared four times).
 ///
-/// The binary is `env!("CARGO_BIN_EXE_reify")` — cargo builds this package's
+/// The binary is `test_package::bin_exe("reify")` — cargo builds this package's
 /// `[[bin]]` before its integration tests run, which is the build edge the #5718
 /// relocation exists to obtain. Args are `&OsStr` so callers can forward a
 /// `Path` without a lossy UTF-8 round-trip.
 fn spawn_reify(args: &[&OsStr], cwd: Option<&Path>) -> Output {
-    let bin = env!("CARGO_BIN_EXE_reify");
-    let mut cmd = Command::new(bin);
+    let bin = test_package::bin_exe("reify");
+    let mut cmd = Command::new(&bin);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -27,33 +28,30 @@ fn spawn_reify(args: &[&OsStr], cwd: Option<&Path>) -> Output {
         cmd.current_dir(dir);
     }
     cmd.output().unwrap_or_else(|e| {
-        panic!("failed to spawn the cargo-built reify binary at {bin} with args {args:?}: {e}")
+        panic!(
+            "failed to spawn the cargo-built reify binary at {} with args {args:?}: {e}",
+            bin.display()
+        )
     })
 }
 
 /// Resolve a fixture file path relative to the crate's test fixtures directory.
 pub fn fixture_path(name: &str) -> String {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    format!("{}/tests/fixtures/{}", manifest_dir, name)
+    test_package::manifest_dir()
+        .join("tests/fixtures")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// Resolve an example file path relative to the workspace root's `examples/` directory.
+/// Resolve an example file path under the workspace root's `examples/` directory.
 ///
-/// The crate lives at `<root>/crates/reify-cli`, so the examples directory is
-/// two levels up: `<CARGO_MANIFEST_DIR>/../../examples/<name>`.
-///
-/// When the file exists on disk, the path is canonicalized (resolving `..`
-/// segments) so that assertion failure messages are readable.  When the file
-/// does not yet exist (e.g. it belongs to a sibling task not yet merged), the
-/// raw path is returned — callers can still call `.exists()` on it.
+/// The path need not exist (e.g. it belongs to a sibling task not yet merged);
+/// callers can still call `.exists()` on it.
 #[allow(dead_code)]
 pub fn example_path(name: &str) -> String {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let raw = PathBuf::from(manifest_dir)
-        .join("../../examples")
-        .join(name);
-    std::fs::canonicalize(&raw)
-        .unwrap_or(raw)
+    examples_corpus::examples_dir()
+        .join(name)
         .to_string_lossy()
         .into_owned()
 }
@@ -102,10 +100,10 @@ pub fn run_with_args(args: &[&str]) -> (ExitStatus, String, String) {
 /// Run `reify <args...>` with the child process's working directory pinned to
 /// `cwd`, returning `(status, stdout, stderr)`.
 ///
-/// The cwd-pinned twin of [`run_with_args`]. Every test module here compiles
-/// into the SAME `harness_cli` binary, so this is the module-shared place for a
-/// cwd-pinned spawn — a per-module copy would be duplication rather than
-/// isolation.
+/// The cwd-pinned twin of [`run_with_args`]. Every test module that consumes
+/// this file reaches it through its harness's single `mod common;`, so this is
+/// the module-shared place for a cwd-pinned spawn — a per-module copy would be
+/// duplication rather than isolation.
 ///
 /// Pinning matters whenever a test asserts on DESIGN-FILE-relative artifact
 /// paths (io-export B7): it keeps every artifact inside the caller's tempdir and
@@ -129,23 +127,10 @@ pub fn run_with_args_in(cwd: &Path, args: &[&str]) -> (ExitStatus, String, Strin
 // change would shift the goldens as a side effect of the move — indistinguishable
 // from the real drift these tests exist to detect.
 
-/// The workspace root — `<CARGO_MANIFEST_DIR>/../..`, canonicalized.
-///
-/// `reify-cli` lives at `<root>/crates/reify-cli`, so the root is two levels up.
-/// Falls back to the un-canonicalized path if canonicalization fails, keeping
-/// assertion messages readable either way.
-///
-/// The value is a process-lifetime constant, so the `canonicalize` syscall is
-/// memoized: it is otherwise re-run on every fixture/golden resolution and every
-/// [`run_cli_from_workspace_root`] spawn (~30 times across the relocated tests).
+/// The workspace root of the running checkout.
 #[allow(dead_code)]
 pub fn workspace_root() -> PathBuf {
-    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        let raw = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        std::fs::canonicalize(&raw).unwrap_or(raw)
-    })
-    .clone()
+    reify_test_support::workspace_root::workspace_root().to_path_buf()
 }
 
 /// Resolve a fixture under `crates/reify-eval/tests/fixtures/`.
@@ -256,6 +241,60 @@ pub fn assert_or_regenerate_golden(stdout: &str, golden: &Path) -> bool {
     false
 }
 
+/// Assert that every `Parse error: ` line on `stderr` reads `<line>:<col>: <message>`, and
+/// that one of them lands on the line of the `@@@` fault in `fixture`, the fixture the caller
+/// ran.
+///
+/// `report_parse_errors` in src/main.rs owns this format. Its unit test applies the same
+/// per-line rule to the rendered output; this checks the same rule end to end through the
+/// binary. The fault line comes from the fixture rather than being hard-coded, so the check
+/// follows the fixture if its layout changes.
+pub fn assert_parse_error_reports_fault_position(fixture: &str, stderr: &str) {
+    let source = std::fs::read_to_string(fixture_path(fixture))
+        .unwrap_or_else(|e| panic!("fixture {fixture} must be readable: {e}"));
+    let fault_offset = source.find("@@@").unwrap_or_else(|| {
+        panic!("fixture precondition: {fixture} must mark its parse fault with `@@@`")
+    });
+    let fault_line = source[..fault_offset].matches('\n').count() + 1;
+
+    let reported_lines: Vec<usize> = stderr
+        .lines()
+        .filter_map(reported_parse_error_line)
+        .collect();
+    assert!(
+        reported_lines.contains(&fault_line),
+        "stderr should contain `Parse error: {fault_line}:<col>: <message>` for {fixture}'s \
+         `@@@` fault on line {fault_line}; reported lines {reported_lines:?}, got: {stderr}"
+    );
+}
+
+/// The 1-based line of a `Parse error: <line>:<col>: <message>` stderr line, `None` for a
+/// stderr line that is not a parse-error report, and a panic for one that breaks the format.
+fn reported_parse_error_line(reported: &str) -> Option<usize> {
+    let located = reported.strip_prefix("Parse error: ")?;
+    let (line, rest) = located
+        .split_once(':')
+        .unwrap_or_else(|| panic!("expected `line:col: message`; got {reported:?}"));
+    let (col, message) = rest
+        .split_once(':')
+        .unwrap_or_else(|| panic!("expected a column after the line; got {reported:?}"));
+    let line: usize = line
+        .parse()
+        .unwrap_or_else(|_| panic!("the first field must be a line number; got {reported:?}"));
+    let col: usize = col
+        .parse()
+        .unwrap_or_else(|_| panic!("the second field must be a column number; got {reported:?}"));
+    assert!(
+        line >= 1 && col >= 1,
+        "line and column are 1-based; got {reported:?}"
+    );
+    assert!(
+        !message.trim().is_empty(),
+        "the position must be added to the parser's message, not replace it; got {reported:?}"
+    );
+    Some(line)
+}
+
 /// Captures the output of a `reify build` invocation.
 #[allow(dead_code)]
 pub struct BuildOutput {
@@ -309,4 +348,30 @@ pub fn run_build_at(path: &str) -> BuildOutput {
 #[allow(dead_code)]
 pub fn run_build(fixture: &str) -> BuildOutput {
     run_build_at(&fixture_path(fixture))
+}
+
+/// Every non-directory path under `dir`, at any depth, for which `keep` returns
+/// true, sorted so callers can compare or index it stably. An absent or
+/// unreadable directory contributes nothing rather than panicking: a cache root
+/// that was never created reads as empty. Symlinks are never followed, so a
+/// link cycle cannot make the walk loop.
+#[allow(dead_code)]
+pub fn files_under(dir: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                pending.push(path);
+            } else if keep(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
 }

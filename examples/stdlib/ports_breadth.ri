@@ -16,13 +16,16 @@
 //
 // This file is auto-covered by examples_smoke.rs (directory walk).
 
-// All types here come from the stdlib prelude with no inline redeclaration:
-// std.ports supplies Frame3; the three submodules supply the port traits,
-// ThreadSpec, and the thread/fluid enums.
-import std.ports
+// All types here come from the std imports below, with no inline
+// redeclaration: the three std.ports submodules supply the port traits,
+// ThreadSpec, and the thread/fluid enums; a port frame is the built-in
+// `Frame` datum.
+
+import std.ports.fluid
 import std.ports.mechanical
 import std.ports.thermal
-import std.ports.fluid
+import std.si_units
+import std.units
 
 // ── (a) Signal: ThreadSpec derived-let eval numerics ─────────────────────────
 // ThreadAssembly.spec is an M6×1 ISO metric thread.
@@ -30,7 +33,6 @@ import std.ports.fluid
 //   minor_diameter ≈ 0.0049175m  (6mm − 1mm·1.0825)
 //   pitch_diameter ≈ 0.0053505m  (6mm − 1mm·0.6495)
 //   tap_drill      == 0.005m     (6mm − 1mm)
-
 structure def ThreadAssembly {
     sub spec = ThreadSpec(
         system: ThreadSystem.ISO_Metric,
@@ -49,12 +51,7 @@ structure def ThreadAssembly {
 
 structure def AsymmetricRig {
     port mech : out MechanicalPort {
-        param frame : Frame3 = Frame3(
-            origin: vec3(0mm, 0mm, 0mm),
-            x_axis: vec3(1, 0, 0),
-            y_axis: vec3(0, 1, 0),
-            z_axis: vec3(0, 0, 1)
-        )
+        param frame : Frame = frame_at(point3(0mm, 0mm, 0mm), dir(1, 0, 0), dir(0, 0, 1))
     }
     port heat : in ThermalPort {
         param heat_flow : Power = 10W
@@ -80,12 +77,7 @@ structure def HydroConformer {
         param flow_rate : VolumetricFlowRate = 1gal / 1s
         param medium : String = "hydraulic_oil"
         param fluid_type : FluidType = FluidType.Liquid
-        param frame : Frame3 = Frame3(
-            origin: vec3(0mm, 0mm, 0mm),
-            x_axis: vec3(1, 0, 0),
-            y_axis: vec3(0, 1, 0),
-            z_axis: vec3(0, 0, 1)
-        )
+        param frame : Frame = frame_at(point3(0mm, 0mm, 0mm), dir(1, 0, 0), dir(0, 0, 1))
         param fitting_type : FittingStandard = FittingStandard.NPT
     }
 }

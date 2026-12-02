@@ -376,6 +376,12 @@ fn cursor_on_member_segment(members: &[MemberDecl], off: u32, depth: usize) -> b
                         .as_ref()
                         .is_some_and(|w| expr_member_segment_hit(&w.condition, off))
             }
+            MemberDecl::PurposeApplication(p) => {
+                p.args.iter().any(|a| expr_member_segment_hit(a, off))
+                    || p.where_clause
+                        .as_ref()
+                        .is_some_and(|w| expr_member_segment_hit(&w.condition, off))
+            }
             MemberDecl::Sub(s) => {
                 sub_direct_exprs(s).any(|e| expr_member_segment_hit(e, off))
                     // Each keyed entry's own `param_overrides` values (task
@@ -665,6 +671,7 @@ fn member_span(member: &MemberDecl) -> Option<SourceSpan> {
         MemberDecl::Let(l) => Some(l.span),
         MemberDecl::Constraint(c) => Some(c.span),
         MemberDecl::ConstraintInst(c) => Some(c.span),
+        MemberDecl::PurposeApplication(p) => Some(p.span),
         MemberDecl::Sub(s) => Some(s.span),
         MemberDecl::Minimize(m) => Some(m.span),
         MemberDecl::Maximize(m) => Some(m.span),

@@ -1,5 +1,10 @@
 module support_policy_body_tip_target
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
 // support-realization-policy (docs/prds/v0_6/support-realization-policy.md) evidence fixture, leaf β.
 // Body overload of solve_elastic_static with a support whose target names no face the realized
 // path can realize ("tip"). Today the support is ignored: on the gmsh path the solve clamps the AABB
@@ -11,7 +16,7 @@ module support_policy_body_tip_target
 structure SupportPolicyBodyTipTarget {
     let material = Steel_AISI_1045()
     let body = box(1000mm, 100mm, 100mm)
-    let tip_load = PointLoad(point: "tip", force: 1000.0)
-    let wrong_mount = FixedSupport(target: "tip")
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+    let wrong_mount = FixedSupport(target: face(body, "tip"))
     let result = solve_elastic_static(material, body, [tip_load], [wrong_mount], ElasticOptions())
 }

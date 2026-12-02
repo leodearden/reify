@@ -62,7 +62,7 @@ main_gate_unmark() {
 }
 
 # main_gate_token — print the sentinel's token: the main tip the mark was bound
-# to. Empty = a legacy unbound mark (transition arm, removed by L10 #8713).
+# to. An empty token matches no tip, so an unbound mark sanctions nothing.
 main_gate_token() {
     cat "$(main_gate_sentinel)" 2>/dev/null
 }
@@ -130,4 +130,10 @@ stash_guard_enforce_on() {
 
 stash_guard_bypass_on() {
     gate_switch_on REIFY_STASH_GUARD_BYPASS reify.stashGuard.bypass reify-stash-guard-bypass
+}
+
+# audit_reinstall_disabled — a separate switch from the landing/stash rollouts that turns off the
+# reify-audit reinstall launch (task 7192), for operators and for hermetic fixtures carrying the installer.
+audit_reinstall_disabled() {
+    gate_switch_on REIFY_AUDIT_REINSTALL_DISABLE reify.auditReinstall.disable reify-audit-reinstall-disable
 }

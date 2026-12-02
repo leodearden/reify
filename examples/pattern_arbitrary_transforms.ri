@@ -1,3 +1,7 @@
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // End-to-end example for task 4168 (geom-transform ε): `arbitrary_pattern`'s
 // LIST form — a `List<Transform<3>>` carrying a full per-instance rigid
 // transform (rotation + translation) — additively alongside the existing
@@ -28,7 +32,7 @@
 structure def ArbitraryTransformBracket : Physical {
     param geometry : Solid = arbitrary_pattern(
         box(2mm, 2mm, 10mm),
-        [transform3(orient_axis_angle(vec3(0.0, 1.0, 0.0), 90deg), vec3(0mm, 0mm, 0mm))]
+        [transform3(orient_axis_angle(dir(0, 1, 0), 90deg), vec3(0mm, 0mm, 0mm))]
     )
     param material : Material = Material(
         name: "Steel AISI 1045",

@@ -43,6 +43,25 @@ import {
 const mockInvoke = vi.mocked(invoke);
 const mockListen = vi.mocked(listen);
 
+/** A claude store wired the way App wires it: sends and aborts go through the real bridge. */
+function createAppWiredStore() {
+  return createClaudeStore({
+    onSend: (id, text, context) => {
+      claudeSendMessage(id, text, context).catch(console.error);
+    },
+    onAbort: () => {
+      claudeAbort().catch(console.error);
+    },
+    onPermissionDecision: () => {},
+  });
+}
+
+/** The turn id on the wire: the `id` argument of the latest claude_send_message invoke. */
+function wireTurnId(): string | undefined {
+  const sends = mockInvoke.mock.calls.filter(([cmd]) => cmd === 'claude_send_message');
+  return (sends.at(-1)?.[1] as { id?: string } | undefined)?.id;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   rafCallbacks.clear();
@@ -63,33 +82,24 @@ describe('claude bridge integration', () => {
   it('store.sendMessage triggers invoke("claude_send_message") with correct args', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
-    const store = createClaudeStore({
-      onSend: (id, text, context) => {
-        claudeSendMessage(text, {
-          selectedEntity: context.selectedEntity,
-          diagnostics: context.diagnostics,
-          constraints: context.constraints,
-        }).catch(console.error);
-      },
-      onAbort: () => {
-        claudeAbort().catch(console.error);
-      },
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     store.sendMessage('fix the bracket', {
       selectedEntity: 'Bracket.body',
       diagnostics: ['error: undefined reference'],
     });
 
-    // Allow microtask for invoke to be called
+    const turn = store.state.messages.find(
+      (m): m is AssistantMessage => m.role === 'assistant',
+    );
+    expect(turn?.id).toBeTruthy();
     await vi.waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith('claude_send_message', {
+        id: turn!.id,
         text: 'fix the bracket',
         context: {
           selected_entity: 'Bracket.body',
           diagnostics: ['error: undefined reference'],
-          constraints: undefined,
         },
       });
     });
@@ -121,18 +131,14 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     // Wire up events
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     // First, send a message so there's a current message ID
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
     expect(msgId).toBeTruthy();
 
     // Simulate claude-text-delta event
@@ -172,16 +178,12 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
     expect(msgId).toBeTruthy();
 
     // Send multiple text deltas (exercises the rAF batching path)
@@ -218,16 +220,12 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
     expect(msgId).toBeTruthy();
 
     // Send multiple thinking deltas (exercises the rAF batching path for thinkingBuffer)
@@ -277,17 +275,13 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     // Send a message so there's a current message ID
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
     expect(msgId).toBeTruthy();
 
     // Simulate text_delta (schedules rAF internally)
@@ -325,16 +319,13 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
+    expect(msgId).toBeTruthy();
 
     // Simulate claude-error event
     capturedHandlers['claude-error']({
@@ -360,16 +351,13 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
+    expect(msgId).toBeTruthy();
 
     // Receive a partial text_delta first
     capturedHandlers['claude-text-delta']({ payload: { id: msgId, content: 'partial ' } });
@@ -393,7 +381,7 @@ describe('claude bridge integration', () => {
     expect(inFlight!.complete).toBe(false); // not terminated
     expect(inFlight!.error).toBeUndefined(); // not errored
     expect(store.state.sessionStatus).not.toBe('idle'); // session still active
-    // No system message added — host's notice handler does NOT addSystemMessage
+    // No system message added — a diagnostic notice code (degraded_turn_boundary) stays out of the transcript
     const systemMsgs = store.state.messages.filter((m) => m.role === 'system');
     expect(systemMsgs).toHaveLength(0);
 

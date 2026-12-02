@@ -1,0 +1,10 @@
+tests = "a constraint whose expression is not a `Bool` is a compile error, and the constraint has no unit."
+rule = "section 5.4 (a verdict is satisfied, violated or undetermined, so a constraint is a `Bool`); decision D5 (the change takes effect on the second output only)."
+provenance = "integration review 20261201T132751."
+needs = ["compile-error", "constraint"]
+answer_basis = "stated: section 5.4 gives a constraint only the three verdicts of a `Bool`."
+today = "the existing compile warns `constraint expression has type Length, expected Bool`; the second output gave the constraint a unit, Verdict::of panicked on its `Length` value, and the host answered Pending."
+
+[[expect]]
+compile_error = "a constraint must be a `Bool`, but this expression is a `Length`"
+code = "ConstraintExpressionNotBool"

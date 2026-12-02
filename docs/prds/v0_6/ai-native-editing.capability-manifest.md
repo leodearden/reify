@@ -5,10 +5,12 @@ Mechanizes G3 + G6 per leaf for `docs/prds/v0_6/ai-native-editing.md`. Built at 
 **Substrate-verifier posture.** This PRD introduces **no novel `.ri` syntax or semantics** — it is pure Rust/TS wiring plus a span-based rewrite of *existing* param-default literals. Per `procedural_prd_d3_verify_workflow_is_ri_only`, the D3 `.ri`-fixture workflow (`scripts/prd-decompose-verify.mjs`) is **N/A** and not run; substrate is bound below by **wired-on-main grep evidence** and **upstream-producer** references. G6 numeric-floor and field-population sub-checks are **N/A** (no numeric bounds; no result-field sampling).
 
 **Upstream (out-of-batch) producers referenced** — the `gui-state-sync` batch (5029–5037):
-- `task-5034` — L5 `#[derive(GuiSync)]` compile-time-forced full-field `GuiState` coverage (INV-GUI-1). *pending.*
-- `task-5035` — L6 route debug_server mutations through the delta choke-point (INV-GUI-2). *pending.*
-- `task-5037` — L8 delete the dead `reify_`-prefix `claude_bridge` interception. *in-progress.*
-- `task-5036` — L7 sidecar prompt names the real `mcp__reify-debug__*` surface. **done.**
+- `task-5034` — L5 `#[derive(GuiSync)]` compile-time-forced full-field `GuiState` coverage (INV-GUI-1).
+- `task-5035` — L6 route debug_server mutations through the delta choke-point (INV-GUI-2).
+- `task-5037` — L8 delete the dead `reify_`-prefix `claude_bridge` interception.
+- `task-5036` — L7 sidecar prompt names the real `mcp__reify-debug__*` surface.
+
+(Status words removed from these four rows on 2026-12-02: they had gone stale. Read a task's state from the task store.)
 
 Leaves: **ζ, η, θ, ι** (α, β, γ, δ are intermediates — bound transitively as producers).
 
@@ -54,7 +56,7 @@ Signal: the arch test **fails** if any reify-debug write tool bypasses the delta
 
 ## ι — INV-GUI-3 source-canonical enforcement (LEAF)
 
-Signal: the test **fails** on any value-mutation path that skips source write-back.
+Signal: the surface test **fails** on a value-writing surface that skips source write-back, and on a surface added without a classification. (Rewritten 2026-12-02 with task #5101, on Leo's ruling; the PRD's §10 row ι has the shape. As authored: "the test fails on any value-mutation path that skips source write-back".)
 
 | Capability asserted | Check | Evidence | Verdict |
 |---|---|---|---|

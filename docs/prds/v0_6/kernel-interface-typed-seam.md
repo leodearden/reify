@@ -1,6 +1,6 @@
 # PRD — Kernel interface: typed replies, total delegation, one selector
 
-**Status:** authored pass 1, 2026-10-13 (review-all program `review-all-reify-20261010`, stream **S10**, wave 2, spawn mode, size L, risk high; program contract `plans/review-all-program-reify-20261012.md`). Leo ruled R1–R6 in-session (§3). An adversarial critic pass (fable/high: 4 blockers, 10 majors, 10 minors) is folded (lead decisions L13–L17 and premise corrections 11–14 are its outcomes). Decomposed 2026-10-14: α₁ #8930, α₂ #8931, α₃ #8932, α₄ #8933, α₅ #8934, β₁ #8935, β₂ #8936, β₃ #8957, γ #8958, δ₁ #8959, δ₂ #8960, δ₃ #8961, δ₄ #8962, δ₆ #8963, δ₇ #8964, ε₁ #8965, ε₂ #8966, ε₃ #8967, ε₄ #8968, ε₅ #8969, ζ₁ #8970, ζ₂ #8971, ζ₃ #8972, ζ₄ #8973, η₁ #8974, η₂ #8975, η₃ #8976, η₄ #8977, η₅ #8978, η₆ #8979, θ₁ #8980, θ₂ #8981, θ₃ #8982, θ₄ #8983, θ₅ #8985, ι₁ #8987, ι₂ #8989, ι₃ #8992, ι₄ #8993, ι₅ #8995, ι₆ #8998, ω #9000 (close). gap-fill 2026-10-16: α₆ #9301; ι₅ #8995 now depends on #9311. Subsumed and cancelled: #8532, #8790, #8795, #6137, #6474 and S14 κ #8632. v0_6. Approach **B + H** (multi-kernel is a load-bearing seam per the overlay's G5 list): contracts in §5, boundary tests facing both ways in §5's tables.
+**Status:** authored pass 1, 2026-10-13 (review-all program `review-all-reify-20261010`, stream **S10**, wave 2, spawn mode, size L, risk high; program contract `plans/review-all-program-reify-20261012.md`). Leo ruled R1–R6 in-session (§3). An adversarial critic pass (fable/high: 4 blockers, 10 majors, 10 minors) is folded (lead decisions L13–L17 and premise corrections 11–14 are its outcomes). Decomposed 2026-10-14: α₁ #8930, α₂ #8931, α₃ #8932, α₄ #8933, α₅ #8934, β₁ #8935, β₂ #8936, β₃ #8957, γ #8958, δ₁ #8959, δ₂ #8960, δ₃ #8961, δ₄ #8962, δ₆ #8963, δ₇ #8964, ε₁ #8965, ε₂ #8966, ε₃ #8967, ε₄ #8968, ε₅ #8969, ζ₁ #8970, ζ₂ #8971, ζ₃ #8972, ζ₄ #8973, η₁ #8974, η₂ #8975, η₃ #8976, η₄ #8977, η₅ #8978, η₆ #8979, θ₁ #8980, θ₂ #8981, θ₃ #8982, θ₄ #8983, θ₅ #8985, ι₁ #8987, ι₂ #8989, ι₃ #8992, ι₄ #8993, ι₅ #8995, ι₆ #8998, ω #9000 (close). gap-fill 2026-10-16: α₆ #9301; ι₅ #8995 now depends on #9311. Amended 2026-11-26 (#10613, esc-9648-2): θ₁'s half_space probe retired; direction-typing ι-c #9648 makes it unspellable (§1, §4.5, §5 BT-θ2, §7, §8 graph, θ₁ and θ₅). Subsumed and cancelled: #8532, #8790, #8795, #6137, #6474 and S14 κ #8632. v0_6. Approach **B + H** (multi-kernel is a load-bearing seam per the overlay's G5 list): contracts in §5, boundary tests facing both ways in §5's tables.
 **Invariants established or corrected:** **INV-GEO-5** (new; program invariant candidate 6: a delegating `GeometryKernel` wrapper forwards every capability, by type plus a delegation lint; partial at ε₂, enforced at ε₅). **INV-GEO-1** (mechanism made true: the mesh-consuming capability methods take `&ValidatedMesh`; leaf ζ₂). **INV-GEO-2** (consumer-side clause added: a handle is served only by its owning kernel; leaf ι₅). **INV-GEO-4** (corrected now in the landing commit, since its text is inverted at main; completed by leaf δ₄). INV-GEO-3 is **not** S10's: S11 ε #8682 owns its OCCT rewording (§7). Every leaf that extracts a shared primitive names its row in `tests/infra/adoption-ratchet.manifest` (invariant candidate 5). Each flip writes resolving pointers in S24's pointer grammar (`reify-audit-typed-findings-and-registry-lanes.md` §5.7): in the Enforcement cell before S24 ξ #8821 lands, in the Pointer column after it.
 **Finding keys:** 23 owned: the 21 keys in the stream row, fk-030602c2fd62 reassigned from S11, and the prior-instrument canonical `language-pipeline|crates/reify-ir/src/geometry.rs::mesh|h10` (prior key fk-a60cf0fbe772, p10). Nineteen go to leaves here, one of them (fk-0f933e75bf7d) through the subsumed filed task #8532. Three stay on filed tasks that are referenced, not re-filed (#8533, #8529, #8561). One (fk-92d313d2986f) is stamped onto meshing-service β #8285 (R4). β₁ also carries S14's fk-c497935d4b8a when it subsumes S14 κ #8632 (L13). §11 maps every key.
 **Code anchors** verified against main `274a212e0a` (2026-10-13); at commit time main is `cf59570562`, where **#6308 has landed** (export and terminal-owner routing, `kernel_owner.rs`). The leaves that depend on #6308 (ζ₂, ζ₄, ι₃) start from its tree. All other S10 paths are unchanged. `git diff a030ee7528..main` over every S10 path is empty except +4 lines in `crates/reify-kernel-gmsh/src/kernel_real.rs` (a `cfg_attr` on `TetReadback::tag_to_idx`), so the review-run anchors hold. In-flight branches read: `task/8533`, `task/8529`, `task/8652`, `task/6308`. Main moves fast: cite by symbol and re-locate lines at implementation time. Counts carry their rule inline.
@@ -10,10 +10,10 @@
 ## 1. Consumers and user-observable surface (G1, G2)
 
 **Consumers.**
-- **Design authors**, through four behaviours that are wrong today. Each was measured with `target/debug/reify` (built 2026-10-12) on main `274a212e0a`:
+- **Design authors**, through three behaviours that are wrong today, plus a fourth that direction-typing ι-c #9648 retires. Each was measured with `target/debug/reify` (built 2026-10-12) on main `274a212e0a`:
   - `scale(base, 2mm)` silently scales by 0.002: `ScaledBlock.v_bad = 0.000000000008 m^3`, exit 0, no diagnostic. Fixture: `tests/prd-gate/fixtures/kernel_interface_scale_dimensioned_factor.ri`. Leaf θ₅.
   - `linear_pattern(base, 1, 0, 0, 3000mm, 20mm)` reads the count `3000mm` as 3 copies: `Pat.vp = 0.0000029999999999999997 m^3`, exit 0. Fixture: `tests/prd-gate/fixtures/kernel_interface_pattern_dimensioned_count.ri`. Leaf θ₅.
-  - `half_space(0mm, 0mm, 0mm, 0, 0, true)` fails with `error: geometry error: geometry operation failed: expected numeric value`. The error names no op, no argument and no span. Fixture: `tests/prd-gate/fixtures/kernel_interface_halfspace_nonnumeric_normal.ri`. Leaf θ₁.
+  - Retired (provenance only): at main `274a212e0a`, `half_space(0mm, 0mm, 0mm, 0, 0, true)` failed with the context-free `expected numeric value` (fixture `tests/prd-gate/fixtures/kernel_interface_halfspace_nonnumeric_normal.ri`). Direction-typing ι-c #9648 makes it unspellable: half_space becomes `half_space(origin: Point3<Length>, normal: Direction)`, the normal is checked at compile, `prim_half_space` emits the normal's components from the decoded `Direction`, and #9648 deletes that fixture. No leaf here owns this behaviour any more, and θ₁ has no user-visible signal (§8 θ₁).
   - `reify build <union of two overlapping boxes> -o x.stl` exits 1 with `error: internal error: dispatcher named target kernel 'manifold' not present in engine.geometry_kernels for a conversion plan`. It still writes an STL, and that STL holds only `box_b` (12 triangles, x in [0, 10] mm). The dispatcher plans over the process-global registry, which lists kernels this Engine never instantiated. Fixture: `tests/prd-gate/fixtures/kernel_interface_boolean_stl_export.ri`. Leaf ι₄ (with #6104).
 - **The next agent to change the kernel seam.** Every structural finding here is a next-change cost:
   - adding a trait capability (nine forwarders went missing in the holder, and three test proxies mask eleven methods each);
@@ -247,7 +247,7 @@ impl Length { pub fn accept(v: &Value) -> QuantityAcceptance<Length>; pub fn fro
 
 - reify-eval's `accept_length_value`/`accept_angle_value` become thin diagnostic adapters over `accept`. The `required_length_*` family keeps its wording, Undef handling and group policy.
 - Kernels read `.metres()`/`.radians()`, which names the unit at every read site (h1).
-- Directions stay `[f64;3]`, and HalfSpace's normal becomes `f64` read through the direction reader.
+- Directions stay `[f64;3]`, and HalfSpace's normal becomes `f64`, taken from the components of the `Direction` that `prim_half_space` decodes (#9648).
 - Once the 47 `Value` fields are typed, the warn-only tripwire, both extractors, the unused macro and the second classifier family are dead and are **deleted, not unified** (fk-08aa3fff3378 closes by removal).
 
 ### 4.6 Kernel selection (ι; R1, L8)
@@ -319,7 +319,7 @@ pub enum SelectionError { NoKernelChain{..}, OwnerAbsent{owner, need}, NoProvide
 | boundary test | side | postcondition |
 |---|---|---|
 | BT-θ1 | type | `crates/reify-ir/tests/geometry_op_quantity_fields.rs`: `Value`-field count at baseline (47 → 0 across θ₁–θ₃); the justification guard red on an unjustified new `f64` field |
-| BT-θ2 | user surface | the half-space fixture names `half_space` and `nz`; `examples_smoke` green (no corpus file changes meaning) |
+| BT-θ2 | user surface | θ₁: `reify eval tests/prd-gate/fixtures/kernel_interface_query_reply_oracle.ri` and `reify eval examples/half_space.ri`, stdout and stderr captured at the leaf's base commit in the same lane, are byte-identical after it; every θ leaf: `examples_smoke` green (no corpus file changes meaning) |
 
 **C6 — One selector (ι, INV-GEO-2 consumer clause).** `select` returns only a kernel the set holds. A handle-served request goes to the handle's owner or fails with `OwnerAbsent`.
 
@@ -384,6 +384,7 @@ Read with `get_task`/`search_tasks`, 2026-10-13. Decomposition re-runs contract 
 | build-routing reads of the global kernel registry (part of S1's fk-4db43199eda2) | **S10** (R1) | ι₄ deletes them; S1 keeps link anchors, its constructor and `test_registry_override` |
 | Engine constructor signature | S1 | **unchanged** by every S10 leaf (L8) |
 | `reify_ir::arg_acceptance` | S15 | consumed unchanged by θ (R2) |
+| `prim_half_space`'s origin and normal decode (`Point3<Length>`, `Direction`) and the HalfSpace fields it emits | direction-typing ι-c **#9648** | θ₁ types those fields |
 | `GeometryError::BackendUnavailable` (S14 κ #8632) | S14 | its only producer is the gmsh stub arm, which R5 removes; **β₁ subsumes κ** (L13) |
 | owner-routed-or-rejected queries, `QueryKernelMismatch`/`QueryKernelUnserved` | implicit-solids γ **#8391** | ι₅ consumes them and re-expresses the owner check through `select` (L14) |
 | `distance_between_placed` | **S10 ι₅** (L14) | was #6366 part (1) |
@@ -406,7 +407,7 @@ contract      δ₁ ─► δ₂ ─► δ₃ ◄─ α₃ ; δ₃ ─► δ₄ 
 delegation    (α₃, #8533, #8672 ◄ #8284, β₁) ─► ε₁ ─► ε₂ ◄─ δ₇ ; ε₂ ─► ε₃ ─► ε₄ ─► ε₅ ◄─ η₂ ; ε₂ ─► η₁
 mesh          α₂ ─► ζ₁ ─► ζ₂ ◄─ ε₄, #6308 ; ζ₂ ─► ζ₄ ;  (#7636, α₂) ─► ζ₃
 replies       (α₃, ε₂, δ₃, δ₇, #8533, #8684, #8751, #8672) ─► η₁ ─► η₂ ─► η₃ ; η₁ ─► η₄ ◄─ #8748 ; η₁ ─► η₅ ; η₂..η₅ ─► η₆
-quantities    θ₅ ─► θ₁ ◄─ (α₃, #8652, #8669) ; θ₁ ─► θ₂ ─► θ₃ ─► θ₄
+quantities    θ₅ ─► θ₁ ◄─ (α₃, #8652, #8669, #9648) ; θ₁ ─► θ₂ ─► θ₃ ─► θ₄
 selection     ι₁ (independent) ; ι₂ ─► ι₃ ◄─ #6308 ; ι₃ ─► ι₄ ─► ι₅ ◄─ #8391 ; ι₅ ─► ι₆ ◄─ ε₄, ι₂ ; ι₄ ─► #6104 ; ι₅ ─► #6366
 close         ω ◄─ every leaf
 ```
@@ -462,7 +463,7 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
 - **Ratchet:** `structure-instance-literal-eval | ^[^/]*StructureInstanceData [{] | crates/reify-eval/src/**/*.rs | <post-step-one count> | α₅`, plus `-stdlib` and `-expr` rows over `crates/reify-stdlib/src/**/*.rs` and `crates/reify-expr/src/**/*.rs`, each measured at the leaf's base commit (L12).
 
 ### β₁ (#8935) — Native dependencies fail closed; the stub arms are deleted (R5)
-- **Keys:** fk-107e28de9029, fk-0f933e75bf7d; plus S14's fk-c497935d4b8a from the subsumed κ. **Subsumes #8532 and S14 κ #8632** (L13). **INV:** INV-GEO-4 (the stub-arm clause is deleted from the row).
+- **Keys:** fk-107e28de9029, fk-0f933e75bf7d; plus S14's fk-c497935d4b8a from the subsumed κ; plus S21's fk-765ff49d2de5 from the subsumed S21 β (**[Amended 2026-10-20, retro-critic R12]**). **Subsumes #8532 and S14 κ #8632** (L13), **and S21 β #8646** (**[Amended 2026-10-20, retro-critic R12]**; #7623's subsumption is re-pointed here). **INV:** INV-GEO-4 (the stub-arm clause is deleted from the row).
 - **Files:**
   - Build scripts: `crates/reify-kernel-occt/build.rs`, `crates/reify-kernel-gmsh/build.rs`, `crates/reify-kernel-openvdb/build.rs`, `crates/reify-kernel-conformance/build.rs`, `crates/reify-cli/build.rs`, `crates/reify-eval/build.rs`, `crates/reify-mesh-morph/build.rs`, `gui/src-tauri/build.rs`; `crates/reify-build-utils/src/lib.rs` (`require`).
   - OCCT: `crates/reify-kernel-occt/src/stubs.rs` (deleted), `crates/reify-kernel-occt/src/lib.rs`.
@@ -472,6 +473,7 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
   - `scripts/check-manifold-deps.sh` (its "THE SILENT-VACUITY RULE" header describes the fail-open build that β₁ removes). It is a verify-pipeline file, so this leaf takes the full gate (`verify-pipeline-guard.sh requires-full-gate` exits 0).
   - `crates/reify-test-support/src/kernel_assertions.rs` (`assert_stub_kernel_errors!` and the `stub;` arm, if no user remains).
   - `CLAUDE.md` (Native deps bullet); `docs/invariants.md` (INV-GEO-4).
+  - **[Amended 2026-10-20, retro-critic R12]** `tests/infra/adoption-ratchet.manifest` (the absorbed S21 β ratchet rows).
 - **Deps:** none.
 - **Work:**
   - Every build script listed calls `reify_build_utils::require(NativeDep::…)` instead of `find(..)` + `return`. `require` panics with a message naming the dependency, the `*_LIB_DIR`/`*_INCLUDE_DIR` overrides and `scripts/setup-dev.sh`.
@@ -479,10 +481,15 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
   - Rewrite the check-manifold-deps.sh header for a build that fails closed, keeping the preflight as the fast first failure.
   - `has_*` stays emitted (always true) until β₂/β₃ sweep it.
   - Rewrite the openvdb crate doc for its single arm (absorbing #8532).
-  - Update CLAUDE.md's Native-deps bullet: absence now fails the build, and check-manifold-deps.sh stays as the fast first failure.
+  - Update CLAUDE.md's Native-deps bullet: absence now fails the build, and check-manifold-deps.sh stays as the fast first failure. **[Amended 2026-10-20, retro-critic R12]** This leaf rewrites the bullet once, for both S10 and the subsumed S21 β; no 'find() returns None' sentence survives.
+  - **[Amended 2026-10-20, retro-critic R12]** **The absorbed S21 β contract** (supersedes the 2026-10-12 uncontested-block S21 clause and S21 D4's `detect()`). `require(dep)` is the one public discovery entry; `find()` goes private and no `detect()` is added. `require` emits, in order: `cargo::rustc-check-cfg=cfg(<row.cfg>)`; `cargo:rerun-if-env-changed=` for `include_env`, then `lib_env` (the surviving half of fk-765ff49d2de5: today `find()` declares neither); `cargo:rustc-cfg=<row.cfg>` for as long as `has_*` lives (β₂/β₃ sweep it). Every kernel's fail-open warning-and-return branch is deleted, not kept. The 8 `build.rs` lose their 10 hand-written cfg lines, 10 check-cfg lines and 6 env literals, and `reify-mesh-morph` drops its "copied from reify-solver-elastic" header line with its block. #8646's migration list and openvdb four-probe note are ported into #8935's record.
+  - **[Amended 2026-10-20, retro-critic R12]** **Directive contract (S21 M2).** Factor a pure `fn directives(row, resolved) -> Vec<String>` (or use lib.rs's re-exec child pattern) and unit-test the ordered lines: check-cfg, rerun `include_env`, rerun `lib_env`, cfg only when both dirs resolve, and the not-resolved case. This is part of done.
+  - **[Amended 2026-10-20, retro-critic R12]** **Ratchet (S21 M1).** Rows in `tests/infra/adoption-ratchet.manifest` at ceiling 0, owner β₁, one row id per glob (`crates/*/build.rs`, `gui/src-tauri/build.rs`), for `rustc-cfg=has_`, `rustc-check-cfg=cfg\(has_`, `rerun-if-env-changed=(OCCT|GMSH|OPENVDB)_` and `reify_build_utils::find\(`. There is no new section in `test_occt_deps_preflight.sh`. The engine strips only `#` lines, so a `//` comment quoting a pattern counts as a hit.
+  - **[Amended 2026-10-20, retro-critic R12]** Re-check `gui/src-tauri` built without `--features gui` (S21 §3 item 7): it emits zero `rerun-if-*` today, so the new rerun lines switch it off cargo's package-scan heuristic. Report it.
 - **Signal:**
   - The decision is unit-tested where it lives: `require`'s pure core, given an injected empty candidate list, produces a message naming the dependency, both overrides and `scripts/setup-dev.sh`.
-  - `git grep -nE 'reify_build_utils::find\(' -- '*build.rs'` = 0, so every detector goes through `require`.
+  - `git grep -nE 'reify_build_utils::find\(' -- '*build.rs'` = 0, so every detector goes through `require`. **[Amended 2026-10-20, retro-critic R12]** This is a ratchet row, not a delivered check: S21 β's `find()`-private diff alone would satisfy it. The delivered checks are `require-helper` (`pub fn require\(` present) and `hand-written-cfg-sites-gone` (`rustc-cfg=has_` absent over the 8 `build.rs`, moved from S21 β).
+  - **[Amended 2026-10-20, retro-critic R12]** After `GMSH_INCLUDE_DIR=<other dir>`, `cargo build -p reify-eval -v` reports reify-eval's build script dirty on that env var (S21 β's signal); the S21 M1 ratchet rows read 0.
   - `git grep -n 'not(has_occt)\|not(has_gmsh)\|not(has_openvdb)' -- crates gui` = 0.
   - `git ls-files crates/reify-kernel-occt/src/stubs.rs` is empty.
   - The INV-GEO-4 row no longer names a stub arm.
@@ -500,11 +507,12 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
   - The rows below are at 0 for these crates.
   - `git grep -n stub_register -- crates/reify-kernel-gmsh crates/reify-kernel-openvdb` = 0 (β₃ takes the comment mentions elsewhere).
   - Each crate's test count is not lower than before (an un-gated test that now runs is expected), counted once per crate with `scripts/cargo-test-tally.py`.
-- **Ratchet:** `native-cfg-gate-<crate> | ^[^/]*has_(occt|gmsh|openvdb) | crates/<crate>/**/*.rs | 0 | β₂`, one row per crate in the footprint (L12: one id per glob). No guard row yet: the constants' definitions stay until β₃.
+- **Ratchet:** `native-cfg-gate-<crate> | ^[^/]*has_(occt|gmsh|openvdb) | crates/<crate>/**/*.rs | 0 | β₂`, one row per crate in the footprint (L12: one id per glob). No guard row yet: the constants' definitions stay until β₃. **[Amended 2026-10-20, retro-critic R12]** The rows exclude `crates/reify-build-utils`: its one `has_*` hit is S21 α's `every_row_cfg_is_has_row_key` test line (lib.rs:489), which β₃ deletes with native-deps.toml's `cfg` column and takes to 0.
 
 ### β₃ (#8957) — Sweep always-true native cfgs: reify-eval, front ends, the rest; the constants go
 - **Keys:** none.
 - **Files:** `[]` (footprint `crates/reify-eval`, `crates/reify-cli`, `gui/src-tauri`, `crates/reify-mesh-morph`, `crates/reify-solver-elastic` and the remaining crates, plus the two constant definitions in `crates/reify-kernel-occt/src/lib.rs` and `crates/reify-kernel-gmsh/src/lib.rs`; `tests/infra/adoption-ratchet.manifest`).
+  **[Amended 2026-10-20, retro-critic R12]** The task's `files` now list the `cfg`-column retirement set: `crates/reify-build-utils/native-deps.toml`, `crates/reify-build-utils/src/lib.rs`, `scripts/native_deps_table.py`, `scripts/check-manifold-deps.sh`, `tests/infra/test_occt_deps_preflight.sh`.
 - **Deps:** β₂.
 - **Work:**
   - As β₂, over these crates (`OCCT_AVAILABLE` has readers in 110 reify-eval files, 15 reify-cli, 4 gui and 1 solver-elastic; `GMSH_AVAILABLE` in 2 reify-eval, 1 mesh-morph and 6 solver-elastic).
@@ -513,11 +521,12 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
   - `gui/src-tauri/src/kernel_status.rs::current_kernel_status` calls `kernel_status_for(true)`, so it returns "available" unconditionally. The `get_kernel_status` command and its TS consumer stay as they are (S25/S26, §12).
   - Remove the `stub_register` comment mentions in `crates/reify-eval/Cargo.toml`, `crates/reify-mesh-morph/Cargo.toml`, `crates/reify-cli/src/main.rs` and `crates/reify-eval/src/realize_solid_sdf.rs`.
   - meshing-service ζ #8289 also deletes `GMSH_AVAILABLE`; whichever lands second finds it gone.
+  - **[Amended 2026-10-20, retro-critic R12]** **Retire native-deps.toml's `cfg` column end to end** (S21 M3; S21 §6 row `native-deps.toml columns | S21 | S10 β₃ #8957 retires cfg`). Files: `crates/reify-build-utils/native-deps.toml` (the `cfg` rows), `scripts/native_deps_table.py` (`IDENTIFIER_COLUMNS` and its required set), `scripts/check-manifold-deps.sh` (the `$<ROW>_CFG` hint lines), `tests/infra/test_occt_deps_preflight.sh` (section R), `crates/reify-build-utils/src/lib.rs` (`DepRow.cfg`, `check_row`, `every_row_cfg_is_has_row_key`, the lib.rs:489 test line). Otherwise the signal grep below can never reach 0. `check-manifold-deps.sh` and the preflight member are verify-pipeline files, so this leaf takes the full gate.
 - **Signal:**
   - `git grep -nE '^[^/]*(OCCT|GMSH|OPENVDB)_AVAILABLE|has_(occt|gmsh|openvdb)' -- crates gui` = 0.
   - `git grep -n stub_register -- crates gui` = 0.
   - Workspace test counts are measured as in β₂.
-- **Ratchet:** `native-cfg-gate-<crate>` rows for these crates, at 0. `native-available-guard | ^[^/]*(OCCT|GMSH|OPENVDB)_AVAILABLE | crates/**/*.rs | 0 | β₃`.
+- **Ratchet:** `native-cfg-gate-<crate>` rows for these crates, at 0 (**[Amended 2026-10-20, retro-critic R12]** including `crates/reify-build-utils`, excluded from β₂). `native-available-guard | ^[^/]*(OCCT|GMSH|OPENVDB)_AVAILABLE | crates/**/*.rs | 0 | β₃`.
 
 ### γ (#8958) — Crate strata assertion
 - **Keys:** fk-448317051ff9. **Subsumes #6474** (assert-crate-dag.sh B7+ for the expr/compiler/eval/application pairs): the stratum table forbids language → engine and engine → frontend edges, and the crate rule below covers the expr/compiler pair. Dev-dependencies (for example reify-eval's deliberate dev-dep cycle with reify-runtime) are not counted.
@@ -817,13 +826,13 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
 ### θ₁ (#8980) — Length and Angle; the primitives family
 - **Keys:** none (fk-1d857a1e9750 closes in θ₄).
 - **Files:** `crates/reify-ir/src/quantity.rs` (new), `crates/reify-ir/src/lib.rs`, `crates/reify-ir/src/geometry/op.rs`, `crates/reify-ir/Cargo.toml` (`syn` dev-dep), `crates/reify-ir/tests/geometry_op_quantity_fields.rs` (new), `crates/reify-eval/src/geometry_ops.rs` (or its post-S13 children: `accept_length_value`, `accept_angle_value`, `required_length_values`, the `prim_*` builders, `prim_half_space`), `crates/reify-kernel-occt/src/{op_args,lib}.rs` (the primitive arms; `op_args.rs` is created by #8652), `crates/reify-kernel-fidget/src/kernel.rs`, `tests/infra/adoption-ratchet.manifest`, plus primitive test sites by rule (`git grep -l -E 'GeometryOp::(Box|Cylinder|Sphere|Tube|Cone|Wedge|Torus|HalfSpace) \{'`).
-- **Deps:** α₃, #8652, #8669, θ₅ (θ₁ reads HalfSpace's normal through θ₅'s `required_dimensionless_arg`; one direction reader).
+- **Deps:** α₃, #8652, #8669, θ₅, #9648 (direction-typing ι-c: θ₁ types the HalfSpace fields that #9648's `prim_half_space` emits from its decoded origin and normal).
 - **Work:**
   - Add the types (§4.5), rebase the eval gate onto `accept`, and type Box..Torus and HalfSpace px/py/pz as `Length`.
-  - HalfSpace nx/ny/nz become `f64` read through θ₅'s `required_dimensionless_arg`.
+  - HalfSpace nx/ny/nz become `f64` taken from the components of the decoded `Direction` (#9648).
   - Kernels read `.metres()`.
   - Fidget's `extract_length_f64` loses all its callers and goes.
-- **Signal:** `reify eval tests/prd-gate/fixtures/kernel_interface_halfspace_nonnumeric_normal.ri` names `half_space` and `nz` instead of `expected numeric value`. `value_fields_in_geometry_op_within_baseline` moves from 47 to 26. `git grep -c 'extract_length_f64(' crates/reify-kernel-fidget/src` = 0.
+- **Signal:** `value_fields_in_geometry_op_within_baseline` moves from 47 to 26. `git grep -c 'extract_length_f64(' crates/reify-kernel-fidget/src` = 0. BT-θ2's byte-identical oracle pin. θ₁ has no user-visible probe: #9648 makes the non-numeric normal unspellable, and no other primitive-family field reaches the kernel's `expected numeric value`.
 - **Ratchet:** the syn baseline in `geometry_op_quantity_fields.rs`, plus `raw-quantity-ctor | ^[^/]*(Length::from_metres|Angle::from_radians)[(] | crates/reify-eval/src/**/*.rs | <allowlist count> | θ₄` (production SI sources only: engine posing, `decode_plane`, AffineMap decode).
 
 ### θ₂ (#8981) — Modify, sweep and profile families; SweptKind
@@ -861,7 +870,7 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
 - **Files:** `crates/reify-eval/src/geometry_ops.rs` (or its post-S13 `args.rs`: a `required_dimensionless_arg` over `accept_arg(&v, &dimensionless_spec())`, used at factor, count and direction positions); docs-truth (overlay, all four items): `crates/reify-mcp/src/tools/chunks/geometry.md`, `crates/reify-mcp/src/tools/chunks/units.md`, `examples/best_practices/dimensioned_arguments.ri`, `examples/best_practices/INDEX.md`, `.claude/skills/reify-design/SKILL.md`; plus tests.
 - **Deps:** none.
 - **Work:**
-  - Route Scale.factor, ScaleNonUniform, the pattern counts and the direction components through `dimensionless_spec`. HalfSpace's normal is a raw `Value` passthrough today and is θ₁'s, which reuses this reader. A dimensioned value is a `DimensionedArgRejected` Error; Real, Int and Scalar{DIMENSIONLESS} are accepted.
+  - Route Scale.factor, ScaleNonUniform, the pattern counts and the direction components through `dimensionless_spec`. HalfSpace's normal is not one of this reader's positions: #9648 makes it a compile-checked `Direction`. The direction components are conditional, per direction-typing D7 (the note on #8985's record). ι-a #9646 and ι-b #9647 have landed, and the scalar triples left at main `a78117af69` (linear_pattern, linear_pattern_2d, circular_pattern's axis, arc) are the ones #9648 retypes as `Direction`. If #9648 lands first, this reader takes only the factors and counts. A dimensioned value is a `DimensionedArgRejected` Error; Real, Int and Scalar{DIMENSIONLESS} are accepted.
   - This reverses a documented posture, so the docs change in the same diff:
     - the geometry chunk's "The dimensionless column is an authoring rule you uphold … Measured 2026-08-30: `scale(g, 2mm)` is accepted …" paragraph becomes the rejection, and the transform and pattern sections say a scale factor and a count are plain numbers;
     - the units chunk's matching "authoring rule you uphold, not one the compiler enforces" sentence (units.md, the dimensionless-slot paragraph) is rewritten the same way;
@@ -902,7 +911,7 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
 
 ### ι₃ (#8992) — KernelSet keyed by KernelId; the sentinel goes
 - **Keys:** none.
-- **Files:** `crates/reify-eval/src/kernel_set.rs` (new), `crates/reify-eval/src/{lib,engine_admin,engine_build,engine_constraints,engine_eval,geometry_ops,realization_content,realize_solid_sdf,kernel_registry,dispatcher,measure_min_feature,measure_min_wall,realization_read_test_support}.rs`, `crates/reify-eval/src/kernel_owner.rs` (from #6308), `crates/reify-eval/src/engine_build/tests.rs`, every file that calls `with_test_kernels_and_registry` (11 by `git grep -l`, including `crates/reify-eval/src/geometry_op_characterization_probe.rs`), `gui/src-tauri/src/tests/openvdb_kernel_tests.rs`, `crates/reify-eval/tests/ensure_openvdb_kernel.rs`, `tests/infra/adoption-ratchet.manifest`.
+- **Files:** `crates/reify-eval/src/kernel_set.rs` (new), `crates/reify-eval/src/{lib,engine_admin,engine_build,engine_constraints,engine_eval,geometry_ops,realization_content,realize_solid_sdf,kernel_registry,dispatcher,realization_read_test_support}.rs`, `crates/reify-eval/src/kernel_owner.rs` (from #6308), `crates/reify-eval/src/engine_build/tests.rs`, every file that calls `with_test_kernels_and_registry` (11 by `git grep -l`, including `crates/reify-eval/src/geometry_op_characterization_probe.rs`), `gui/src-tauri/src/tests/openvdb_kernel_tests.rs`, `crates/reify-eval/tests/ensure_openvdb_kernel.rs`, `tests/infra/adoption-ratchet.manifest`.
 - **Deps:** ι₂, #6308.
 - **Work:**
   - As in §4.6. `DispatchPlan.kernel: KernelId`.
@@ -942,12 +951,12 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
 
 ### ι₆ (#8998) — CapabilityDescriptor declares queries, exports and projections; the hard-coded arms become rows
 - **Keys:** fk-80c2f82c17d6.
-- **Files:** `crates/reify-ir/src/geometry/capability.rs`, `crates/reify-kernel-{occt,manifold,fidget,openvdb,gmsh}/src/register.rs`, `crates/reify-eval/src/{dispatcher,engine_build,realization_content,realize_solid_sdf,engine_admin,engine_constraints,kernel_registry,measure_min_feature,measure_min_wall}.rs`, `crates/reify-kernel-conformance/tests/descriptor_accessor_parity.rs` (new; reify-kernel-conformance is in the nextest `occt` group, so no registration is needed), `tests/infra/adoption-ratchet.manifest`.
+- **Files:** `crates/reify-ir/src/geometry/capability.rs`, `crates/reify-kernel-{occt,manifold,fidget,openvdb,gmsh}/src/register.rs`, `crates/reify-eval/src/{dispatcher,engine_build,realization_content,realize_solid_sdf,engine_admin,engine_constraints,kernel_registry}.rs`, `crates/reify-kernel-conformance/tests/descriptor_accessor_parity.rs` (new; reify-kernel-conformance is in the nextest `occt` group, so no registration is needed), `tests/infra/adoption-ratchet.manifest`.
 - **Deps:** ι₅, ε₄, ι₂.
 - **Work:**
   - Add `queries: Vec<(QueryKind, ReprKind)>`, `exports: Vec<(ExportFormat, ReprKind)>` and `projections: Vec<(ReprKind, ProjectionKind)>`. Keep `Operation::Convert{from}`.
   - The seven hard-coded lookups become `select(Convert|Project)`.
-  - `kernel_registry::openvdb_kernel_name` and its 14 call sites go (realization_content, realize_solid_sdf, measure_min_feature, measure_min_wall, engine_constraints).
+  - `kernel_registry::openvdb_kernel_name` and its 13 call sites go (realization_content, realize_solid_sdf, engine_constraints, engine_admin, kernel_registry). The DFM thickness reader `Engine::measure_thickness_pair` reaches OpenVDB only through `realize_solid_sdf`; the dead `measure_min_*` twins were deleted by #9217.
   - realization_content's densify keys on the node's owner.
   - The registry test asserts both directions over every registration: each row implies its accessor is `Some`, and each `Some` accessor implies at least one row (L8).
   - gmsh's `register.rs` rows are born-then-deleted under #8288 (L17).
@@ -1049,6 +1058,7 @@ Priorities follow the severity of the stamped key, and enablers take medium. **H
 - **S25 / S26.** After β₃, `get_kernel_status` (`gui/src-tauri/src/kernel_status.rs`) always reports OCCT available. Whether the command and its TS consumer stay is theirs to decide.
 - **S1 (anchors).** β₃ removes `cfg(has_openvdb)` from the link-anchor lines in `crates/reify-cli/src/main.rs` and `gui/src-tauri/src/lib.rs`, and keeps the anchor lines themselves.
 - **#8561.** Lower γ's `kernel-occt → mesh-morph` exception row in the same diff (note appended).
+- **[Amended 2026-10-20, retro-critic R12]** **S21 (`native-dep-table-and-loader-path.md`).** β₁ #8935 subsumes S21 β #8646 (cancelled, `x_subsumed_by = 8935`) and carries its key fk-765ff49d2de5; ω #8663 depends on [8634, 8935, 8654]. S21 §6 records `reify_build_utils discovery API + build.rs native cfg emission | S10 (R5) | S21` and `native-deps.toml columns | S21 | S10 β₃ #8957 retires cfg`. β₂ #8936's reify-build-utils row is scoped out; β₃ #8957 retires the `cfg` column.
 
 ## Gap-fill amendments (2026-10-16)
 
@@ -1056,3 +1066,11 @@ Rulings from `plans/gap-fill-deliberation-reify-20261016.md` (Leo, attended sitt
 
 - **K4-D6** (§K4-D6; contradiction 10; fk-4fdd3e5ffbc1). New leaf **α₆ #9301** after α₂ #8931: `GeometryError::{CorruptHandle(id), ContractViolation { detail }, KernelFailure { op, detail }}` in `geometry/error.rs` with the From impls to QueryError / ExportError / TessError; diagnostics render user text from the variant and keep `op` as a debug field. These variants have producers (S11 λ1 #9304's `FfiFault` decoder, λ2 #9306's `ShapeStore::get` and actor conversion), so they are not the producer-less kind R5 removed (L13 / S14 Q2 unaffected). Read β₁ #8935 first: it deletes the stub arms, `STUB_UNAVAILABLE_MARKER` and the substring routing in the same error surface. #5895 and #5898 are re-scoped onto `KernelFailure.op` and depend on α₆. The S11 halves are in `occt-crate-internals.md` §"Gap-fill amendments (2026-10-16)".
 - **K4-D8** (§K4-D8; review R14 fk-c23fa8fef28c, R16 fk-17a5194418da; Leo, option B: implement both). Two medium standalone tasks: **#9310** — OpenVDB executes the `(BooleanUnion | Difference | Intersection, Voxel)` rows it declares through OpenVDB grid CSG, deleting `VOXEL_BOOL_STUB_MSG`, its execute/query stubs and the malformed "task ε" cites; **#9311** — Manifold's AdjacentFaces/SharedEdges answer in the trait's face index space (positions in `extract_faces`' coalesced planar faces, adjacency through shared canonical edges), with an OCCT/Manifold cube parity test (4 neighbours per face). G1 named exception: **ι₅ #8995 depends on #9311**, because ι₅ makes handle-served adjacency on a Manifold-owned body reachable; BT-ι3 does not cover adjacency, #9311 does. The framing's "every declared (op, repr) executes" follow-up after ι₂ belonged to the refuse option (A), which was not adopted, so no ι₂ follow-up leaf is filed.
+
+## Retro-critic sitting amendments (2026-10-20)
+
+- **R12 B1** (S21 stream) — β₁ #8935 subsumes S21 β #8646 and absorbs its contract (`require(dep)` is the one public discovery entry; ordered check-cfg, `include_env`/`lib_env` reruns, cfg while `has_*` lives). Its `x_finding_key` gains fk-765ff49d2de5; `subsumes` gains 8646; #7623 is re-pointed to 8935; `tests/infra/adoption-ratchet.manifest` joins its files. Pointer: `plans/review-all-program-reify-20261012.md` §Resolved decisions — retro-critic sitting R12.
+- **R12 M1/M2** — β₁ adds the S21 ratchet rows (ceiling 0, one id per glob) and the directive-contract unit test (part of done). Pointer: `plans/review-all-program-reify-20261012.md` §Resolved decisions — retro-critic sitting R12.
+- **R12 polarity** — β₁'s `every-detector-requires` (`reify_build_utils::find\(` absent) delivered check is replaced by `hand-written-cfg-sites-gone` (`rustc-cfg=has_` absent over the 8 `build.rs`); `require-helper` and `occt-stub-deleted` stay. Pointer: `plans/review-all-program-reify-20261012.md` §Resolved decisions — retro-critic sitting R12.
+- **R12 M3** — β₂ #8936's reify-build-utils ratchet row excludes `crates/reify-build-utils`; β₃ #8957's footprint and work delete native-deps.toml's `cfg` column end to end (table, reader, guard hints, preflight section R, `DepRow.cfg`/`check_row`, `every_row_cfg_is_has_row_key`, lib.rs:489). Pointer: `plans/review-all-program-reify-20261012.md` §Resolved decisions — retro-critic sitting R12.
+- **R12 CLAUDE.md** — the Native-deps bullet is rewritten once, by β₁ #8935. Pointer: `plans/review-all-program-reify-20261012.md` §Resolved decisions — retro-critic sitting R12.

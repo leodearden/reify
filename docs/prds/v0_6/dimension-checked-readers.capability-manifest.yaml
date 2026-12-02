@@ -77,7 +77,7 @@ tasks:
       kind: grep
       pattern: d\.severity == Severity::Error
       paths:
-      - crates/reify-cli/src/main.rs
+      - crates/reify-cli/src
       expect: present
   - name: I5-specific-UndefCause-has-no-exercised-path-today
     binding: 'UNLISTED PREMISE. `push_op_contract_failure` (crates/reify-expr/src/lib.rs:2898)
@@ -846,8 +846,8 @@ tasks:
       - docs/reify-stdlib-reference.md
       expect: absent
   - name: thermal_conductivity-is-NOT-declared-only
-    binding: FALSIFIES PRD §2.4 correction 2. `crates/reify-compiler/stdlib/structural_physical.ri:150
-      constraint thermal_conductivity > 0W/(m*K)` is a live DSL reader. The claim
+    binding: FALSIFIES PRD §2.4 correction 2. `trait ThermallyConductive` (crates/reify-compiler/stdlib/structural_physical.ri)
+      carries `constraint thermal_conductivity > 0W/(m*K)`, a live DSL reader. The claim
       is true only when scoped to Rust/host readers. `shear_modulus` (materials_mechanical.ri:100)
       and `thermal_expansion` (materials_thermal.ri:41) ARE genuinely reader-free;
       `cte` does not exist as an identifier anywhere.
@@ -1009,7 +1009,7 @@ tasks:
     binding: 'MEASURED at decompose: `shear_modulus` (crates/reify-compiler/stdlib/materials_mechanical.ri:100)
       and `thermal_expansion` (crates/reify-compiler/stdlib/materials_thermal.ri:41)
       have ZERO production readers repo-wide. `thermal_conductivity` does NOT belong
-      here (structural_physical.ri:150 reads it in a constraint), and `yield_stress`
+      here (trait ThermallyConductive in structural_physical.ri reads it in a constraint), and `yield_stress`
       does not either (7 flexure readers).'
     verdict: PASS
     delivered_check:

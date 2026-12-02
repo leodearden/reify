@@ -16,12 +16,17 @@
 #[cfg(has_openvdb)]
 extern crate reify_kernel_openvdb as _;
 
+pub mod appimage_launch_dir;
+pub mod bundled_cli;
 pub mod claude_bridge;
+pub mod command_line;
 pub mod commands;
 pub mod path_key;
 pub mod debug;
 #[cfg(feature = "gui")]
 pub mod debug_server;
+#[cfg(feature = "gui")]
+pub mod debug_server_slot;
 #[cfg(feature = "gui")]
 pub mod dev_url;
 #[cfg(feature = "gui")]
@@ -36,12 +41,21 @@ pub mod eval_queue;
 pub mod gui_state_schema;
 pub mod kernel_status;
 pub mod large_stack;
+#[cfg(feature = "gui")]
+pub mod launch_mode;
+#[cfg(feature = "gui")]
+mod loopback_request_guard;
 pub mod lsp_bridge;
 pub mod mcp_context;
+pub mod new_file_template;
+pub mod recent_files;
 pub mod screenshot_save;
+pub mod shipped_executables;
+pub mod sidecar_runtime;
 pub mod tcp_port;
 pub mod types;
 pub mod watcher;
+pub mod webkit_env;
 pub mod write_confinement;
 
 #[cfg(test)]

@@ -2,6 +2,17 @@
 
 **Milestone:** v0_6 · **Status:** active — authored 2026-10-14/15 (pass 1, `23390a9d75`); decomposed 2026-10-15 (pass 2): α #9062, β #9063, γ #9064, δ #9065, ε #9066, ζ #9067, η #9068, θ #9069, ι #9070, κ #9071, λ #9072, μ #9073, χ #9074, ν #9075, ξ #9076, ο #9077, π #9078, ρ #9079, σ #9080, τ #9081, υ #9082, ω #9083 (ω close); rulings OQ1–OQ7 (§7); gap-fill 2026-10-16: τ₂ #9276, ξ #9076 / ο #9077 amended · **Approach:** B + H
 
+**Hold (2026-12-02):** every pending leaf of this PRD (#9068–#9083, #9276) is held behind holder
+task #10937. Asked what should happen to the three GUI structure programs when the alpha gate
+resolved, Leo chose "Hold behind a new holder". This PRD was written before the decision of
+2026-11-24 to build a new evaluation engine and does not account for it; every pending leaf sits
+behind leaves of the GUI backend PRD, which restructure the GUI's adapter onto the old engine.
+The session-layer PRD session (milestone #10551, requirement 21) re-reads each held leaf against
+that design before it decomposes: released as written, rewritten, replaced, or cancelled. A leaf
+is released by removing its dependency on #10937. One defect left the hold the same day: the chat
+turn id (finding fk-67feaf8cc7e2, folded into ξ #9076 and ο #9077 on 2026-10-16) has a point fix
+of its own, #10938; the typed bridge port stays in ξ and ο.
+
 Authored 2026-10-14 by the S26 `/team /prd` session of program `review-all-reify-20261010`
 (`plans/review-all-program-reify-20261012.md`, stream **S26 GUI frontend**, wave 3, mode spawn,
 L/medium). Ruling source: the program doc §Resolved decisions → "S26 GUI frontend: generated wire
@@ -128,9 +139,13 @@ releases (§9). `bridge.ts` also carries hidden module state (`EDIT_EPOCH`, `las
 
 ### §2.4 The Rust wire surface is wider and less regular than `types.rs`
 
-- All 34 commands are `#[tauri::command]` fns in `gui/src-tauri/src/main.rs` (the `gui`-gated
-  binary); none is in the library, so no library test can name them. They reach main.rs-private
-  items: `engine_call`, `DebugEnabled`, `DebugMcpEndpoint`, `watch_file`/`create_watcher`.
+- All 34 commands (38 since #9730 added the Start-view commands `set_mode`, `create_new_file`,
+  `list_recent` and `record_recent`) are `#[tauri::command]` fns in `gui/src-tauri/src/main.rs`
+  (the `gui`-gated binary); none is in the library, so no library test can name them. They reach
+  main.rs-private items: `engine_call`, `watch_file`/`create_watcher`,
+  `recent_files_store`/`record_recent_now`. The three that take
+  `tauri::State<'_, DebugServerSlot>` (`is_debug_enabled`, `set_mode`, `claude_send_message`)
+  use the library's managed `debug_server_slot::DebugServerSlot` (#9730), which needs no move.
 - Wire types outside `types.rs`: `PublishedState` and `EditOrder` (`eval_queue.rs`),
   `KernelStatus` (`kernel_status.rs`), `MessageContext` and `PermissionDecisionArgs`
   (`claude_bridge.rs`), and five `reify_core` types behind its optional `serde` feature (six once S25 σ adds `Severity`)
@@ -281,7 +296,11 @@ pub const BINDINGS_TS_PATH: &str = "gui/src/bindings.ts"; // repo-relative
 pub fn export_bindings(path: &std::path::Path) -> Result<(), String>; // the one export config
 // gui/src-tauri/src/tauri_commands.rs  (#[cfg(feature = "gui")], new): every registered command,
 // each #[tauri::command] #[specta::specta], moved verbatim from main.rs with the main.rs-private
-// helpers they reach (engine_call, DebugEnabled, DebugMcpEndpoint, watch_file/create_watcher);
+// helpers they reach (engine_call, watch_file/create_watcher,
+// recent_files_store/record_recent_now); watch_file and record_recent_now are also called from
+// main()'s setup, so they must stay callable from main.rs;
+// #9730's Start-view commands (set_mode, create_new_file, list_recent, record_recent) included;
+// DebugServerSlot stays in the library's debug_server_slot module, not moved;
 // θ's validate_parameter_value included, get_active_fea_case deleted (D28).
 ```
 

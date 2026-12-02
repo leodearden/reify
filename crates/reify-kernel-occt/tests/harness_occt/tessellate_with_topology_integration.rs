@@ -34,9 +34,9 @@ type Fixture = fn(&mut Execute) -> GeometryHandleId;
 
 fn filleted_block(execute: &mut Execute) -> GeometryHandleId {
     let block = execute(&GeometryOp::Box {
-        width: Value::Real(0.02),
-        height: Value::Real(0.01),
-        depth: Value::Real(0.008),
+        size_x: Value::Real(0.02),
+        size_y: Value::Real(0.01),
+        size_z: Value::Real(0.008),
     });
     execute(&GeometryOp::Fillet {
         target: block,
@@ -49,9 +49,9 @@ fn filleted_block(execute: &mut Execute) -> GeometryHandleId {
 /// through with no coplanar end faces.
 fn plate_with_hole(execute: &mut Execute) -> GeometryHandleId {
     let plate = execute(&GeometryOp::Box {
-        width: Value::Real(0.2),
-        height: Value::Real(0.05),
-        depth: Value::Real(0.005),
+        size_x: Value::Real(0.2),
+        size_y: Value::Real(0.05),
+        size_z: Value::Real(0.005),
     });
     let cylinder = execute(&GeometryOp::Cylinder {
         radius: Value::Real(0.005),

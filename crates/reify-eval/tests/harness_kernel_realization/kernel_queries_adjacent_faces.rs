@@ -7,8 +7,8 @@
 //! ```ri
 //! structure def AdjacentFaces {
 //!     let b         = box(10mm, 20mm, 30mm)
-//!     let zdir      = vec3(0.0, 0.0, 1.0)
-//!     let xdir      = vec3(1.0, 0.0, 0.0)
+//!     let zdir      = dir(0, 0, 1)
+//!     let xdir      = dir(1, 0, 0)
 //!     let tol       = 1deg
 //!     let top       = single(faces_by_normal(b, zdir, tol))
 //!     let side      = single(faces_by_normal(b, xdir, tol))
@@ -50,10 +50,9 @@ use reify_ir::{GeometryOp, GeometryQuery, Value};
 
 use super::fixture_scaffolding::read_and_compile_fixture;
 
-const FIXTURE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/kernel_queries/adjacent_faces.ri"
-);
+fn fixture_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("kernel_queries/adjacent_faces.ri")
+}
 
 /// End-to-end pin for KGQ-κ: `adjacent_faces` (4 adjacent faces per box face)
 /// and `shared_edges` (1 shared edge per adjacent face pair) on a 10×20×30 mm box.
@@ -69,7 +68,7 @@ fn adjacent_faces_and_shared_edges_compile_and_return_correct_semantics() {
     // ── assertion 1: fixture exists and compiles cleanly (unconditional) ──────
 
     read_and_compile_fixture(
-        FIXTURE_PATH,
+        &fixture_path(),
         "examples/kernel_queries/adjacent_faces.ri (task 3619 pre-1)",
     );
 
@@ -85,9 +84,9 @@ fn adjacent_faces_and_shared_edges_compile_and_return_correct_semantics() {
     // Build the same 10×20×30 mm box that adjacent_faces.ri models.
     let box_id = kernel
         .execute(&GeometryOp::Box {
-            width: Value::Real(10.0e-3),
-            height: Value::Real(20.0e-3),
-            depth: Value::Real(30.0e-3),
+            size_x: Value::Real(10.0e-3),
+            size_y: Value::Real(20.0e-3),
+            size_z: Value::Real(30.0e-3),
         })
         .expect("10×20×30 mm box should build via OCCT")
         .id;

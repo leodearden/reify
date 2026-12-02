@@ -19,12 +19,15 @@
 use std::sync::Arc;
 
 use crate::common::as_printed::{
-    BOX_MAX, BOX_MIN, as_printed_options, box_mesh, coupon_default, fdm_process, scalar, with_field,
+    BOX_MAX, BOX_MIN, as_printed_options, assert_coded_failure, box_mesh, coupon_default,
+    fdm_process, length, packed_build_axis_bits, scalar, vec3_dimensionless, with_field,
+    zone_params,
 };
-use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId, Severity, Type};
+use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId, Type};
 use reify_eval::compute_targets::as_printed_material::as_printed_material_r_fast_trampoline;
 use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle, RealizedContent};
 use reify_ir::{FieldSourceKind, Value};
+use reify_test_support::stdlib_defaults::stdlib_instance;
 
 fn body_handle() -> RealizationReadHandle {
     RealizationReadHandle::new(
@@ -172,25 +175,13 @@ fn run_r_fast_with(process: Value, options: Value) -> ComputeOutcome {
 /// `outcome` is `Failed` with exactly one `DimensionedArgRejected` Error
 /// naming `path` (the code is the contract; the path is a naming check).
 fn assert_rejects(outcome: ComputeOutcome, path: &str) {
-    let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
-        panic!("a refused {path} must yield Failed, got {outcome:?}");
-    };
-    assert_eq!(
-        diagnostics.len(),
-        1,
-        "exactly one diagnostic, got {diagnostics:?}"
-    );
-    let diagnostic = &diagnostics[0];
-    assert_eq!(diagnostic.severity, Severity::Error);
-    assert_eq!(
-        diagnostic.code,
-        Some(DiagnosticCode::DimensionedArgRejected)
-    );
-    assert!(
-        diagnostic.message.contains(path),
-        "the rejection must name {path:?}, got {:?}",
-        diagnostic.message
-    );
+    assert_coded_failure(&outcome, DiagnosticCode::DimensionedArgRejected, path);
+}
+
+/// `outcome` is `Failed` with exactly one `ComputeInputMalformed` Error
+/// naming `path`.
+fn assert_malformed(outcome: ComputeOutcome, path: &str) {
+    assert_coded_failure(&outcome, DiagnosticCode::ComputeInputMalformed, path);
 }
 
 /// The infill zone's in-plane modulus of a `Completed` run with no diagnostics.
@@ -212,6 +203,107 @@ fn infill_e_in_plane(outcome: ComputeOutcome) -> f64 {
         }
         other => panic!("expected Completed with a Field, got {other:?}"),
     }
+}
+
+/// task 6940: the zone-params slot (lambda items[2]) types its two band widths
+/// — `layer_height`, `line_width` — as `Length`; the counts and the unit build
+/// direction stay dimensionless `Value::Real`.
+#[test]
+fn as_printed_trampoline_types_the_zone_param_lengths() {
+    let ComputeOutcome::Completed { result, .. } = run_r_fast(as_printed_options()) else {
+        panic!("expected Completed with a Field");
+    };
+    let p = zone_params(&result);
+    assert_eq!(p.len(), 7, "params must be a 7-element list");
+    assert_eq!(
+        p[2],
+        scalar(0.0002, DimensionVector::LENGTH),
+        "layer_height"
+    );
+    assert_eq!(p[3], scalar(0.0004, DimensionVector::LENGTH), "line_width");
+    for idx in [0, 1, 4, 5, 6] {
+        assert!(
+            matches!(p[idx], Value::Real(_)),
+            "params[{idx}] must stay a dimensionless Value::Real, got {:?}",
+            p[idx]
+        );
+    }
+}
+
+/// task 6940 → υ #9293: a non-finite `line_width` has no meaningful wall band,
+/// so it is a coded `Failed` naming the field rather than a degraded field.
+#[test]
+fn as_printed_trampoline_fails_on_a_non_finite_line_width() {
+    let options = with_field(as_printed_options(), "line_width", length(f64::NAN));
+    assert_malformed(run_r_fast(options), "AsPrintedOptions.line_width");
+}
+
+/// task 6940 → υ #9293: likewise for a non-finite `layer_height` (the skin
+/// band).
+#[test]
+fn as_printed_trampoline_fails_on_a_non_finite_layer_height() {
+    let process = with_field(fdm_process(), "layer_height", length(f64::INFINITY));
+    assert_malformed(
+        run_r_fast_with(process, as_printed_options()),
+        "FDMProcess.layer_height",
+    );
+}
+
+/// direction-typing ζ-d: `build_direction` is a `Direction`, so a vector is
+/// a coded `Failed`, the old +Z spelling `vec3(0, 0, 1)` included: it is
+/// never read as +Z.
+#[test]
+fn as_printed_trampoline_fails_on_a_vector_build_direction() {
+    let process = with_field(
+        fdm_process(),
+        "build_direction",
+        vec3_dimensionless([0.0, 0.0, 1.0]),
+    );
+    assert_malformed(
+        run_r_fast_with(process, as_printed_options()),
+        "FDMProcess.build_direction",
+    );
+}
+
+/// direction-typing ζ-d: the stdlib `FDMProcess()` default is the Direction
+/// `dir(0, 0, 1)`, exactly +Z, and an explicit `dir(0, 0, 1)` packs the same
+/// zones, its build axis bit for bit [0, 0, 1].
+#[test]
+fn an_explicit_dir_build_direction_packs_the_default_zones_bit_for_bit() {
+    let default = stdlib_instance("FDMProcess()");
+    let explicit = stdlib_instance("FDMProcess(build_direction: dir(0, 0, 1))");
+    let Value::StructureInstance(data) = &default else {
+        panic!("FDMProcess() must evaluate to a StructureInstance, got {default:?}");
+    };
+    match data.fields.get("build_direction") {
+        Some(Value::Direction(unit)) => assert_eq!(
+            unit.components().map(f64::to_bits),
+            [0.0f64, 0.0, 1.0].map(f64::to_bits),
+            "the default build direction must be exactly +Z"
+        ),
+        other => panic!("the default build_direction must be a Direction, got {other:?}"),
+    }
+
+    let from_default = run_r_fast_with(default, as_printed_options());
+    let from_explicit = run_r_fast_with(explicit, as_printed_options());
+    let (
+        ComputeOutcome::Completed {
+            result: default_field,
+            ..
+        },
+        ComputeOutcome::Completed {
+            result: explicit_field,
+            ..
+        },
+    ) = (&from_default, &from_explicit)
+    else {
+        panic!("both runs must complete: {from_default:?} / {from_explicit:?}");
+    };
+    assert_eq!(default_field, explicit_field);
+    assert_eq!(
+        packed_build_axis_bits(default_field),
+        [0.0f64, 0.0, 1.0].map(f64::to_bits)
+    );
 }
 
 fn coupon_with_ex(ex: Value) -> Value {
@@ -248,6 +340,20 @@ fn as_printed_trampoline_rejects_a_length_infill_density() {
         run_r_fast_with(process, as_printed_options()),
         "FDMProcess.infill_density",
     );
+}
+
+/// υ #9293: `infill_density` is a volume fraction in (0, 1]. A value outside
+/// it is a coded `Failed` naming the field; a NaN one never reaches the β
+/// correlation's domain assertion.
+#[test]
+fn as_printed_trampoline_fails_on_an_infill_density_outside_zero_to_one() {
+    for outside in [f64::NAN, 0.0, 1.5] {
+        let process = with_field(fdm_process(), "infill_density", Value::Real(outside));
+        assert_malformed(
+            run_r_fast_with(process, as_printed_options()),
+            "FDMProcess.infill_density",
+        );
+    }
 }
 
 #[test]

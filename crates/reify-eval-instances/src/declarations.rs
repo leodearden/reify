@@ -1,0 +1,331 @@
+//! What each kind of this crate is declared with: the names of its
+//! bindings, the snapshot inputs and places they name, and the marker a
+//! root's declaration alone binds. One function builds each input key, and
+//! nothing parses one back.
+//!
+//! An instance, a root or a sub, holds its definition as a constant; a sub
+//! also holds the arguments its declarer wrote, and the members it wrote in
+//! the sub's braces where it wrote braces, and binds that declarer as its
+//! writer. A cell binds its unit and the instance its unit's names are
+//! read through, or, with no unit, the root marker passed from its
+//! instance. A cell given a braces argument under a guard binds that
+//! guard's `k` and the units on either side of it in place of a unit. A
+//! constraint binds its unit and its own instance, as a cell of its own
+//! unit does; one written in a sub's braces also binds the writer passed
+//! on, as a braces cell does. The verdict on an instance's arguments binds
+//! that instance and the parameters given an argument; the summary binds it
+//! and the steps it reads, which the instance hands it, so neither reads
+//! the instance's own result. Every member an instance declares, a guard
+//! cell included, is declared under the guards it is written under
+//! ([`under_guards`]): it binds its declarer and their guard cells' steps,
+//! outermost first, and reads them before anything else.
+
+use reify_core::{DefinitionName, PathName};
+use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref, Step};
+
+use crate::content::content_of;
+use crate::failure::InstanceFailure;
+use crate::kind_ids;
+use crate::step_map;
+use crate::written_arguments::WrittenArguments;
+use crate::written_braces::WrittenBraces;
+
+/// A definition's member table.
+pub(crate) const TABLE: &str = "table";
+/// The definition table, `defs`.
+pub(crate) const DEFS: &str = "defs";
+/// The table of member kinds.
+pub(crate) const MEMBER_KINDS: &str = "member_kinds";
+/// The root marker: bound on a root's instance alone.
+pub(crate) const AT_ROOT: &str = "at_root";
+/// The program's definition names.
+pub(crate) const NAMES: &str = "names";
+/// The failure an unsupplied member answers.
+pub(crate) const FAILURE: &str = "failure";
+/// The instance a cell's unit reads its own names through.
+pub(crate) const INSTANCE: &str = "instance";
+/// The instance that wrote a sub's arguments, which a unit's `self` names
+/// in braces.
+pub(crate) const WRITER: &str = "writer";
+/// The unit of source a cell or a constraint evaluates.
+pub(crate) const UNIT: &str = "unit";
+/// The unit of a braces argument written under a guard, which the cell it
+/// is given evaluates where that guard holds.
+pub(crate) const GUARDED_ARGUMENT: &str = "guarded_argument";
+/// A cell's own default unit, which a parameter given a guarded braces
+/// argument evaluates where the argument's guard is false.
+pub(crate) const DEFAULT: &str = "default";
+/// The `k` of the braces guard of the argument a cell is given, a cell of
+/// the cell's own instance; bound only on a cell given such an argument.
+pub(crate) const ARGUMENT_GUARD: &str = "argument_guard";
+/// The definition an instance is of.
+pub(crate) const DEFINITION: &str = "definition";
+/// The arguments a sub's declarer wrote.
+pub(crate) const ARGUMENTS: &str = "arguments";
+/// The members a sub's declarer wrote in its braces; bound only on a sub
+/// written with braces.
+pub(crate) const BRACES: &str = "braces";
+/// The parameters an instance's declarer wrote an argument for.
+pub(crate) const GIVEN: &str = "given";
+/// What a summary reads.
+pub(crate) const READS: &str = "reads";
+/// The instance that declares a guarded member, whose guard cells it reads.
+pub(crate) const DECLARER: &str = "declarer";
+/// The step of each guard cell a member is under, outermost first.
+pub(crate) const GUARDS: &str = "guards";
+
+pub(crate) fn member_kinds_key() -> InputKey {
+    InputKey::named("instances.member-kinds")
+}
+
+pub(crate) fn at_root_key() -> InputKey {
+    InputKey::named("instances.at-root")
+}
+
+pub(crate) fn definition_names_key() -> InputKey {
+    InputKey::named("instances.definition-names")
+}
+
+pub(crate) fn member_table_key(definition: &DefinitionName) -> InputKey {
+    InputKey::named(format!(
+        "instances.member-table[{}]",
+        step_map::definition_text(definition)
+    ))
+}
+
+/// The value of the root marker input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AtRoot;
+
+/// The instance at the root of `definition`: its table, the table of
+/// member kinds and the root marker, each a snapshot input.
+pub(crate) fn root_instance(definition: &DefinitionName) -> Declaration {
+    Declaration::new(kind_ids::INSTANCE)
+        .bind(TABLE, Binding::Input(member_table_key(definition)))
+        .bind(MEMBER_KINDS, Binding::Input(member_kinds_key()))
+        .bind(AT_ROOT, Binding::Input(at_root_key()))
+        .bind(DEFINITION, definition_constant(definition))
+}
+
+/// The definition an instance is of, as a constant its declaration holds.
+fn definition_constant(definition: &DefinitionName) -> Binding {
+    Binding::Constant(Input::of(definition.clone(), content_of(definition)))
+}
+
+/// Where a cell's value comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CellSource {
+    /// The unit at `unit`, its names read at the cell's own instance.
+    Own { unit: InputKey },
+    /// A call-form argument: the writer's unit at `unit`, the caller's
+    /// expression, its names read at the writer.
+    Call { unit: InputKey },
+    /// A braces assignment: the writer's unit at `unit`, a bare name read at
+    /// the cell's own instance and `self` at the writer.
+    Braces { unit: InputKey },
+    /// A braces assignment under the braces guard `guard`, of the cell's
+    /// instance: as `Braces` is where the guard holds, else from the
+    /// parameter's own `default`, or with no value given. It binds no
+    /// `unit`, since the guard decides which unit it evaluates.
+    GuardedBraces {
+        unit: InputKey,
+        guard: u64,
+        default: Option<InputKey>,
+    },
+    /// No unit: no value is given.
+    Nothing,
+}
+
+/// A cell, declared by its instance, as `source` says.
+pub(crate) fn cell(source: &CellSource) -> Declaration {
+    let declaration = Declaration::new(kind_ids::CELL);
+    let own_instance = Binding::Declarer(Vec::new());
+    let writer = Binding::Passed(Ref::binding(WRITER));
+    match source {
+        CellSource::Own { unit } => own_unit(declaration, unit),
+        CellSource::Call { unit } => declaration
+            .bind(UNIT, Binding::Input(unit.clone()))
+            .bind(INSTANCE, writer),
+        CellSource::Braces { unit } => declaration
+            .bind(UNIT, Binding::Input(unit.clone()))
+            .bind(INSTANCE, own_instance)
+            .bind(WRITER, writer),
+        CellSource::GuardedBraces {
+            unit,
+            guard,
+            default,
+        } => {
+            let guarded = declaration
+                .bind(GUARDED_ARGUMENT, Binding::Input(unit.clone()))
+                .bind(INSTANCE, own_instance)
+                .bind(WRITER, writer)
+                .bind(
+                    ARGUMENT_GUARD,
+                    Binding::Constant(Input::of(*guard, content_of(guard))),
+                )
+                .bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT)));
+            match default {
+                Some(default) => guarded.bind(DEFAULT, Binding::Input(default.clone())),
+                None => guarded,
+            }
+        }
+        CellSource::Nothing => declaration.bind(AT_ROOT, Binding::Passed(Ref::binding(AT_ROOT))),
+    }
+}
+
+/// Where a constraint's verdict comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ConstraintSource {
+    /// The unit at `unit`, its names read at the constraint's own instance.
+    Own { unit: InputKey },
+    /// A constraint written in a sub's braces: the writer's unit at `unit`,
+    /// a bare name read at the constraint's own instance and `self` at the
+    /// writer.
+    Braces { unit: InputKey },
+}
+
+/// A constraint of the instance that declares it, as `source` says.
+pub(crate) fn constraint(source: &ConstraintSource) -> Declaration {
+    let declaration = Declaration::new(kind_ids::CONSTRAINT);
+    match source {
+        ConstraintSource::Own { unit } => own_unit(declaration, unit),
+        ConstraintSource::Braces { unit } => {
+            own_unit(declaration, unit).bind(WRITER, Binding::Passed(Ref::binding(WRITER)))
+        }
+    }
+}
+
+/// `declaration` evaluating `unit`, its names read at its declarer.
+fn own_unit(declaration: Declaration, unit: &InputKey) -> Declaration {
+    declaration
+        .bind(UNIT, Binding::Input(unit.clone()))
+        .bind(INSTANCE, Binding::Declarer(Vec::new()))
+}
+
+/// A parameter its instance's declarer wrote an argument for: the `k` of
+/// the braces guard that argument is written under, if any, and whether the
+/// instance's table declares that name anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Given {
+    pub(crate) parameter: PathName,
+    pub(crate) argument_guard: Option<u64>,
+    pub(crate) declared: bool,
+}
+
+/// The built-in verdict on its declarer's arguments, `given` the
+/// parameters written an argument for, none at a root.
+pub(crate) fn arguments_verdict(given: &[Given]) -> Declaration {
+    let given = given.to_vec();
+    let content = content_of(&given);
+    Declaration::new(kind_ids::ARGUMENTS_VERDICT)
+        .bind(INSTANCE, Binding::Declarer(Vec::new()))
+        .bind(GIVEN, Binding::Constant(Input::of(given, content)))
+}
+
+/// What a summary is told to read, each a step of its declarer: each
+/// constraint, whose verdict it reads; each member that is an instance,
+/// whose summary it reads; every other member; and each guard cell, whose
+/// failure only it counts. The verdict on arguments is a fixed child of
+/// every instance, which it reads untold.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SummaryReads {
+    pub(crate) constraints: Vec<Step>,
+    pub(crate) instances: Vec<Step>,
+    pub(crate) others: Vec<Step>,
+    pub(crate) guards: Vec<Step>,
+}
+
+/// The summary of its declarer, reading what `reads` says.
+pub(crate) fn summary(reads: &SummaryReads) -> Declaration {
+    Declaration::new(kind_ids::SUMMARY)
+        .bind(INSTANCE, Binding::Declarer(Vec::new()))
+        .bind(
+            READS,
+            Binding::Constant(Input::of(reads.clone(), content_of(reads))),
+        )
+}
+
+/// What a sub instantiates: its definition, the arguments its declarer
+/// wrote, and the members it wrote in the sub's braces, if it wrote braces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Instantiation {
+    pub(crate) definition: DefinitionName,
+    pub(crate) arguments: WrittenArguments,
+    pub(crate) braces: Option<WrittenBraces>,
+}
+
+/// `declaration` under the guard cells at `guards`, steps of its declarer,
+/// outermost first, which its node reads before anything else
+/// ([`crate::guards::hold`]); unchanged under none. Every member an
+/// instance declares goes through here.
+pub(crate) fn under_guards(declaration: Declaration, guards: &[Step]) -> Declaration {
+    if guards.is_empty() {
+        return declaration;
+    }
+    let guards = guards.to_vec();
+    let content = content_of(&guards);
+    declaration
+        .bind(DECLARER, Binding::Declarer(Vec::new()))
+        .bind(GUARDS, Binding::Constant(Input::of(guards, content)))
+}
+
+/// The definition table a root declares at `defs`.
+pub(crate) fn definition_table() -> Declaration {
+    Declaration::new(kind_ids::DEFINITION_TABLE).bind(NAMES, Binding::Input(definition_names_key()))
+}
+
+/// The member table of `definition`, over its snapshot input.
+pub(crate) fn member_table(definition: &DefinitionName) -> Declaration {
+    Declaration::new(kind_ids::MEMBER_TABLE)
+        .bind(TABLE, Binding::Input(member_table_key(definition)))
+}
+
+/// A member no kind evaluates, which answers `failure`.
+pub(crate) fn unsupplied(failure: &InstanceFailure) -> Declaration {
+    let failure = Input::of(failure.clone(), failure.content());
+    Declaration::new(kind_ids::UNSUPPLIED).bind(FAILURE, Binding::Constant(failure))
+}
+
+/// A member evaluated by `kind`, instantiating as `sub` says where it is a
+/// sub, declared by an instance that is a root or not. Under a root, `defs`
+/// and the table are places below the root; below one, they are passed on
+/// from the declarer, as is the table of member kinds. A sub's writer is
+/// its declarer; its braces are bound only where it was written with them.
+pub(crate) fn member(kind: KindId, sub: Option<&Instantiation>, at_root: bool) -> Declaration {
+    let defs = if at_root {
+        Binding::Declarer(vec![step_map::defs()])
+    } else {
+        Binding::Passed(Ref::binding(DEFS))
+    };
+    let declaration = Declaration::new(kind)
+        .bind(DEFS, defs)
+        .bind(MEMBER_KINDS, Binding::Passed(Ref::binding(MEMBER_KINDS)));
+    let Some(Instantiation {
+        definition,
+        arguments,
+        braces,
+    }) = sub
+    else {
+        return declaration;
+    };
+    let table = if at_root {
+        Binding::Declarer(vec![step_map::defs(), step_map::definition(definition)])
+    } else {
+        Binding::Passed(Ref::binding(DEFS).step(step_map::definition(definition)))
+    };
+    let declaration = declaration
+        .bind(TABLE, table)
+        .bind(DEFINITION, definition_constant(definition))
+        .bind(
+            ARGUMENTS,
+            Binding::Constant(Input::of(arguments.clone(), arguments.content())),
+        )
+        .bind(WRITER, Binding::Declarer(Vec::new()));
+    match braces {
+        Some(braces) => declaration.bind(
+            BRACES,
+            Binding::Constant(Input::of(braces.clone(), braces.content())),
+        ),
+        None => declaration,
+    }
+}

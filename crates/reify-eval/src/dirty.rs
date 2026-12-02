@@ -316,6 +316,7 @@ pub fn compute_eval_set(
 ///   been built but wasn't scheduled at all).
 /// - `BackwardEdge`: a realization-to-realization edge where the producer
 ///   is scheduled *after* its consumer (producer_pos >= consumer_pos).
+#[cfg(any(debug_assertions, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DagViolation {
     /// A consumer depends on a producer realization that is not present in
@@ -333,6 +334,10 @@ pub(crate) enum DagViolation {
     },
 }
 
+// Narrower than the enum's gate on purpose: only the debug-only wrapper calls
+// `describe`, so also compiling it under `test` would leave it dead in release
+// test builds.
+#[cfg(debug_assertions)]
 impl DagViolation {
     /// Human-readable description of the violation, used in `panic!` messages.
     pub(crate) fn describe(&self) -> String {
@@ -388,6 +393,7 @@ impl DagViolation {
 /// returns `Ok(())` with zero allocation beyond the `pos` map.
 ///
 /// Returns `Ok(())` when no violation is found.
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn check_dag_complete(
     traces: &HashMap<NodeId, DependencyTrace>,
     exec_order: &[RealizationNodeId],
@@ -468,10 +474,12 @@ pub(crate) fn assert_dag_complete_from_graph(
 
 #[cfg(test)]
 mod tests {
+    use crate::DefEnv;
     use crate::cache::NodeId;
     use crate::deps::ReverseDependencyIndex;
     use crate::dirty::compute_dirty_cone;
     use reify_core::{ConstraintNodeId, ValueCellId};
+    use reify_test_support::module_of;
     use std::collections::HashSet;
 
     #[test]
@@ -491,7 +499,7 @@ mod tests {
         use reify_test_support::bracket_compiled_module;
 
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let index = ReverseDependencyIndex::build_from_graph(&graph);
 
         let e = "Bracket";
@@ -518,7 +526,7 @@ mod tests {
         use reify_test_support::bracket_compiled_module;
 
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let index = ReverseDependencyIndex::build_from_graph(&graph);
 
         let e = "Bracket";
@@ -548,7 +556,7 @@ mod tests {
         use reify_test_support::bracket_compiled_module;
 
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let index = ReverseDependencyIndex::build_from_graph(&graph);
 
         let e = "Bracket";
@@ -577,7 +585,7 @@ mod tests {
         use reify_test_support::bracket_compiled_module;
 
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let index = ReverseDependencyIndex::build_from_graph(&graph);
 
         let e = "Bracket";
@@ -2061,7 +2069,7 @@ mod tests {
         use reify_test_support::bracket_compiled_module;
 
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
 
         let e = "Bracket";
         let c0 = NodeId::Constraint(ConstraintNodeId::new(e, 0));
@@ -2096,7 +2104,7 @@ mod tests {
         use reify_test_support::bracket_compiled_module;
 
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let index = ReverseDependencyIndex::build_from_graph(&graph);
         let traces = crate::deps::build_trace_map(&graph);
 
@@ -2129,7 +2137,7 @@ mod tests {
         use reify_test_support::bracket_compiled_module;
 
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let index = ReverseDependencyIndex::build_from_graph(&graph);
         let traces = crate::deps::build_trace_map(&graph);
 
@@ -2193,9 +2201,9 @@ mod tests {
         let ops = vec![CompiledGeometryOp::Primitive {
             kind: PrimitiveKind::Box,
             args: vec![
-                ("width".to_string(), width_ref()),
-                ("height".to_string(), mm(100.0)),
-                ("depth".to_string(), mm(5.0)),
+                ("size_x".to_string(), width_ref()),
+                ("size_y".to_string(), mm(100.0)),
+                ("size_z".to_string(), mm(5.0)),
             ],
         }];
 
@@ -2206,7 +2214,7 @@ mod tests {
             .realization(e, 0, ops)
             .build();
 
-        let graph = EvaluationGraph::from_templates(&[template]);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template]), &[]));
         let index = ReverseDependencyIndex::build_from_graph(&graph);
         let traces = crate::deps::build_trace_map(&graph);
 

@@ -11,7 +11,7 @@ Help the user author parametric designs in `.ri` files. Be terse and focus on ge
 
 All paths below are relative to the Reify repo root (find it via the working directory or `git rev-parse --show-toplevel` if unsure).
 
-- **Language reference (authoritative):** `crates/reify-mcp/src/tools/chunks/*.md` — one file per topic: `structures`, `syntax`, `types`, `units`, `geometry`, `measurement`, `topology`, `traits`, `parameters`, `constraints`, `enums`, `fields`, `occurrences`, `connect`, `collections`, `functions`, `guards`, `purposes`, `stdlib`. Read the relevant chunk when unsure — these are the same chunks the in-GUI assistant exposes via `reify_language_reference`.
+- **Language reference (authoritative):** `crates/reify-mcp/src/tools/chunks/*.md` — one file per topic: `structures`, `syntax`, `types`, `units`, `geometry`, `measurement`, `topology`, `traits`, `parameters`, `constraints`, `enums`, `fields`, `occurrences`, `connect`, `collections`, `functions`, `guards`, `purposes`, `solving`, `stdlib`. Read the relevant chunk when unsure — these are the same chunks the in-GUI assistant exposes via `reify_language_reference`.
 - **Examples:** `examples/*.ri`. Canonical patterns:
   - `m5_geometry_flange.ri` — `structure def ... : Rigid`, params with units, `cylinder` / `circular_pattern` / `difference`
   - `m8_units.ri`, `m8_materials.ri`, `m8_tolerancing.ri` — units, materials, tolerances
@@ -68,14 +68,19 @@ One line per idiom. Worked, compile-gated exemplars live in `examples/best_pract
   difference two cylinders. (`tube` is base-at-z=0 and needs `inner_r < outer_r`;
   `box_centered` is an op-identical alias for `box`.) → `hollow_primitives.ri`
 - **Symmetric parts**: `mirror` returns a reflected copy — `let twin = union(g, mirror(g, plane_yz(0mm)))`.
-  Plane ctors take exactly one offset arg; the 7-arg scalar form needs a *dimensioned*
-  origin (`0mm`, never bare `0`) — `reify check` rejects that one outright. What stays
-  quiet is a wrong-arity datum ctor: it yields `undef`, and only the consuming op complains.
+  Plane ctors take exactly one offset arg; the 3-arg form
+  `mirror(g, point3(0mm, 0mm, 0mm), dir(1, 0, 0))` needs a *dimensioned* origin (`0mm`, never
+  bare `0`) — a bare one is rejected at build. What stays quiet is a wrong-arity datum ctor:
+  it yields `undef`, and only the consuming op complains.
   → `symmetry_mirror.ri`
 - **Bolt circles**: `circular_pattern(hole, axis_z(point3(…)), n, 360deg)` — angle is the TOTAL
   sweep (step = total/count). Never construct geometry inside `generate` lambdas: silent `undef`
   under a green `check` (#5385); lambdas may only compute `point3`/scalar values.
   → `bolt_circle.ri`
+- **Pattern around a hole's axis / mirror about a face**: pass the feature's datum straight to
+  the op — `circular_pattern(peg, hole.axis, n, 360deg)`, `mirror(g, side.plane)` — never a
+  hand-rebuilt `axis_z(point3(…))` copy of its placement. Inside a `constraint`, let-bind the
+  datum first (spec §3.3.3, tracker #10160). → `feature_datum_as_op_arg.ri`
 - **Imports** resolve under `reify check` + GUI; `eval`/`build` are still single-file — keep
   eval/build entry files self-contained.
 - **Interference/clearance oracle exists — run it before shipping an assembly**:
@@ -101,8 +106,14 @@ One line per idiom. Worked, compile-gated exemplars live in `examples/best_pract
   separate class (2π rad/cycle; no `cycle` unit). → `angle_crossings.ri`
 - **Why a part came out 1000x too big — what units geometry arguments take**: every
   length-semantic argument carries one (`box(20mm, 20mm, 10mm)`, never `box(20, 20, 10)`;
-  bare `0` is not exempt), while axis components, `scale` factors and counts stay bare.
+  bare `0` is not exempt), while `scale` factors and counts stay bare. A direction is a
+  `dir(x, y, z)`: its components are bare, and a dimensioned one is rejected.
   → `dimensioned_arguments.ri`
+- **Directions — a joint axis, a face normal, which way to point a load**: write a
+  `Direction` as `dir(x, y, z)` (unit, dimensionless, signed), or project one (`axis.dir`,
+  `plane.normal`); `-d`, `5mm * d`, `dot`, `cross` need no conversion, and `vector(d)` is the
+  one explicit way back to `Vector3<Dimensionless>`. A `vec3(…)` at a direction slot is a
+  check error. → `directions.ri`
 
 A green `reify check` is weaker than it looks, and the failure mode is the EXIT CODE
 rather than silence: for several classes of geometry error `check` prints `error:` lines on
@@ -124,10 +135,12 @@ When extending an existing `.ri` file:
 
 ### 2. Iterate visually
 
-Reify ships a GUI with a debug MCP for visual verification. Two launch scripts (both auto-set `LD_LIBRARY_PATH` for OCCT's bundled libs, prepend `/opt/reify-deps/tbb-pin` ahead of any inherited `LD_LIBRARY_PATH`, and default `WEBKIT_DISABLE_DMABUF_RENDERER=1`; both refuse fast with no display — `REIFY_GUI_SKIP_PREFLIGHT=1` bypasses):
+Reify ships a GUI with a debug MCP for visual verification. Two launch scripts (both auto-set `LD_LIBRARY_PATH` for OCCT's bundled libs, prepend `/opt/reify-deps/tbb-pin` ahead of any inherited `LD_LIBRARY_PATH`; `reify-gui` itself defaults `WEBKIT_DISABLE_DMABUF_RENDERER=1`, and exporting `0` opts out; both refuse fast with no display — `REIFY_GUI_SKIP_PREFLIGHT=1` bypasses):
 
-- **Dev (HMR + debug MCP):** `scripts/run-gui-dev.sh <file.ri>` — vite on `:${REIFY_VITE_PORT:-1420}`, debug MCP on `127.0.0.1:${REIFY_DEBUG_PORT:-3939}`. Set `REIFY_DEBUG_PORT` per worktree to avoid port collisions, and set `REIFY_VITE_PORT` to run a second dev session while :1420 is taken. Use this when iterating.
-- **Release:** `scripts/run-gui.sh <file.ri>` — what end users will see.
+- **Dev (HMR + debug MCP):** `scripts/run-gui-dev.sh [file.ri]` — vite on `:${REIFY_VITE_PORT:-1420}`, debug MCP on `127.0.0.1:${REIFY_DEBUG_PORT:-3939}`. Set `REIFY_DEBUG_PORT` per worktree to avoid port collisions, and set `REIFY_VITE_PORT` to run a second dev session while :1420 is taken. Use this when iterating.
+- **Release:** `scripts/run-gui.sh [file.ri]` — what end users will see.
+
+With no file, either script opens `reify-gui` on the launcher Start view (Open/New/Recent).
 
 If `reify` is built: `reify gui --debug <file.ri>` (alias `reify gui-debug <file.ri>`).
 

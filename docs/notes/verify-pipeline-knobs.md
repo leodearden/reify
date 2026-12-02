@@ -55,7 +55,7 @@ The verify pipeline is governed by three admission controls that layer in order:
 
 ## verify.sh knob registry (`scripts/reify_verify/knobs.py`)
 
-The authoritative list of every knob `scripts/verify.sh` itself reads is `python3 -I -B scripts/verify.py --print-knobs` (pre-cutover: `verify.sh` is still the gate, and the registry mirrors its read forms). Each knob's parser is its bash read form: `duration` is `_resolve_timeout_knob` (`^[0-9]+[smhd]?$`, invalid → default plus a warning), `text` is `${X:-d}`, `text-unset-only` is `${X-d}` (an explicit empty value is kept), `flag-one` is true only for exactly `1`, and `flag-set` is true when non-empty. A derived default is computed where the knob is used. The admission knobs above and `REIFY_GUI_RETRY_SPECS` below are documented in their own sections; the rest are:
+The authoritative list of every knob `scripts/verify.sh` itself reads, plus `REIFY_VERIFY_DEBUG`, which only the Python package reads (PRD D8), is `python3 -I -B scripts/verify.py --print-knobs` (pre-cutover: `verify.sh` is still the gate, and the registry mirrors its read forms). Each knob's parser is its bash read form: `duration` is `_resolve_timeout_knob` (`^[0-9]+[smhd]?$`, invalid → default plus a warning), `text` is `${X:-d}`, `text-unset-only` is `${X-d}` (an explicit empty value is kept), `flag-one` is true only for exactly `1`, and `flag-set` is true when non-empty. A derived default is computed where the knob is used. The admission knobs above and `REIFY_GUI_RETRY_SPECS` below are documented in their own sections; the rest are:
 
 | Knob | Parser | Default | Meaning |
 |---|---|---|---|
@@ -99,6 +99,8 @@ The authoritative list of every knob `scripts/verify.sh` itself reads is `python
 | `REIFY_VERIFY_LEDGER_DIR` | text | derived: `<main checkout>/data/verify-logs, refused beneath an infra suite` | where a top-level executed run appends its instrumentation record |
 | `REIFY_VERIFY_LEDGER_LANE_DIR` | text | derived: `<repo root>` | the lane whose seed stamp the instrumentation record reads |
 | `REIFY_VERIFY_RUN_ID` | text | empty | a recording run's id; a run that inherits one is nested and records nothing |
+| **Diagnostics** | | | |
+| `REIFY_VERIFY_DEBUG` | flag-one | empty | exactly 1: an internal Python error also prints its traceback to stderr |
 
 ## Exit-75 premise correction & clock-stop seam
 
@@ -188,7 +190,7 @@ Dark-factory ζ activates the agent-launch path from three keys of `dark-factory
 - `apply_env()` captures the loader path as it stood on entry, *before* either prepend, into an exported **`REIFY_AMBIENT_LD_LIBRARY_PATH`**. That is the single source of truth for restoring a clean path. It appears in the `--print-plan` environment block.
 - The OCCT export itself is unchanged and stays scoped to **Rust/cargo plan lines**. It is belt-and-braces there anyway: `.cargo/config.toml`'s `runner = ".cargo/run-with-occt.sh"` re-derives the identical path before `exec`, and `reify_build_utils::emit_rpath_for_bins`/`emit_rpath_for_tests` bake `DT_RUNPATH` into every bin and test binary.
 - **Non-cargo "tool" plan lines are emitted with `add_tool()`**, not `add()`. `add_tool()` prefixes the line with `export LD_LIBRARY_PATH="${REIFY_AMBIENT_LD_LIBRARY_PATH-}"; ` — single-quoted at emission, so the plan carries the *variable name* and the restore happens at execution time, keeping `--print-plan` a hermetic, host-independent oracle. The `${VAR-}` default form keeps a plan line replayable outside verify.sh: `--print-plan` output is routinely pasted into a shell and consumed by dark-factory, and under `set -u` a bare `$VAR` would abort on an unbound variable.
-- Containment relies on `reaper_run_in_pgroup` running each plan line in its own background subshell (`set -m; eval "$cmd" &`), so the export cannot leak forward. **This is not unconditional:** under the break-glass knob `REIFY_PROC_REAPER_DISABLE=1`, `lib_proc_reaper.sh` evaluates plan lines in the *main* shell, and a head-of-line export then leaks into every later line, cargo lines included. In practice the OCCT path is re-derived downstream anyway — `.cargo/config.toml`'s `runner` re-exports it before `exec`, and `DT_RUNPATH` is baked into every bin and test binary — so the expected consequence is degraded, not red. Unset by default; noted so the containment invariant is not read as absolute. Not mitigated by wrapping the scrub in a subshell, because the `run_all.sh` line's scrub must stay at the literal head of the line to stay outside `test_run_all_ambient_isolation.sh`'s `then`-anchored ledger window.
+- Containment relies on `reaper_run_in_pgroup` running each plan line in its own background subshell (`set -m; { set +e; eval "$cmd"; } &`), so the export cannot leak forward. **This is not unconditional:** under the break-glass knob `REIFY_PROC_REAPER_DISABLE=1`, `lib_proc_reaper.sh` evaluates plan lines in the *main* shell, and a head-of-line export then leaks into every later line, cargo lines included. In practice the OCCT path is re-derived downstream anyway — `.cargo/config.toml`'s `runner` re-exports it before `exec`, and `DT_RUNPATH` is baked into every bin and test binary — so the expected consequence is degraded, not red. Unset by default; noted so the containment invariant is not read as absolute. Not mitigated by wrapping the scrub in a subshell, because the `run_all.sh` line's scrub must stay at the literal head of the line to stay outside `test_run_all_ambient_isolation.sh`'s `then`-anchored ledger window.
 
 **Adding a new plan line? The rule is one question: does it reach cargo?** If yes → `add()` (losing the OCCT search dir on a Rust line is a hard link/load failure across the whole gate). If no — shell script, npm, node, git → `add_tool()`.
 
@@ -215,6 +217,34 @@ The **polarity is unchanged and still fail-safe**: every plan line, cargo or too
 **Placement constraint on the `run_all.sh` line.** The scrub must stay a leading `export …;` **statement at the head of the line, ahead of the `if`** — never a fourth `KEY=VALUE` token after `then`. `tests/infra/test_run_all_ambient_isolation.sh` derives the live injected-var set from exactly that `then`-anchored window and cross-checks set equality against `tests/infra/run-all-ambient-vars.manifest`; a token inside the window trips the ledger drift guard and drags in a per-var hostile-ambient sub-case.
 
 The six `LD_LIBRARY_PATH="" sqlite3` workarounds in `tests/infra/test_reify_audit_ptodo.sh` are **retained as defence-in-depth**, not superseded: the plan-line scrub cannot reach a bare `bash tests/infra/test_reify_audit_ptodo.sh` run from a shell that already carries a hostile ambient loader path.
+
+## Selective-infra leaf walls (task 10313)
+
+Every selective-infra member runs as `timeout --kill-after=60 10m ... bash <member>` except the ones named here. `tests/infra/test_tree_sitter_pipeline.sh` gets **30m**. The wall is per member, chosen by `scripts/verify.sh::selected_infra_leaf_wall` and its Python twin `scripts/reify_verify/selection.py::LONG_LEAF_WALLS` / `_leaf_wall`. Both match the member against the leaf's glob, not the glob against a list of exact paths: a map row selecting the member through a wildcard (say `tests/infra/test_tree_sitter_*.sh`) gives that whole loop the member's wall, so a new row can never quietly cut the member at 10m. `tests/infra/test_verify_plan_parity_region.py::TestSelectiveInfraLeafWalls` holds the two planners equal, for an exact-path row and a wildcard row. A member cut by its wall exits 124, and `verify.sh` reports that as `FAILED (exit 124)` (the reaper keeps a plan line's own status; see `docs/notes/orphaned-test-binary-reaper.md`, Layer A).
+
+**Derivation of the 30m.**
+- Standalone in a task lane, the suite took 183s for 49/49 cases, with the loadavg falling from 167 to 97. Its 9 `mk_ts_build_fixture` cold builds were about 80s of that.
+- Under verify contention, full runs took 515s (loadavg 160-180) and 598s (174-207, 21% CPU, so latency-dominated). One run was cut at 600s at case 36/49 at loadavg 213. Scaled from the standalone run's 80%-done-at-case-35 point, that run projects to about 750s.
+- So the suite is roughly 3-4x load-sensitive. 30m is about 3x the worst completed run and 2.4x the projected cut run. It stays a backstop above the suite's own 300s per-cargo-build bound (`run_guarded_cargo_check`), which ends the suite with an INFRA verdict at the first build timeout.
+
+If it is ever cut at 30m, measure again and re-derive; do not multiply. When #8725 partitions the suite into several members, re-target the wall at whichever members inherit the slow cases.
+
+## Merge-gate breadth: `merge_verify_workspace` (task 9871)
+
+**What it does.** Top-level `merge_verify_workspace: true` in `dark-factory-orchestrator.yaml` makes dark-factory's merge role run the yaml's global `test_command` / `lint_command` / `type_check_command` verbatim (`force_workspace`), before any file-scoping, fallback or trivial-pass logic. Those commands run with `DF_VERIFY_ROLE=merge`, under which `verify.sh` forces `--scope all` (contract C2), so the merge gate is the whole-workspace gate. Leave `merge_verify_breadth` at its default: `full` only widens *registered* DF module configs, and reify registers none.
+
+**Why reify needs it.** With no registered modules, DF's verify takes its no-module-config branch, and `_build_fallback_config` engages whenever the diff contains any `.py` file. It keeps a non-default `test_command` only when a collectable `test_*.py`, a `conftest.py` or a test-data module was touched; otherwise it drops the test leg, at task **and** merge role. A diff touching only a non-test `.py` (e.g. a `scripts/*.py` helper) therefore merged on lint+type alone. DF task 7041 owns the DF-side fix; the knob closes reify's merge gate without waiting for it.
+
+**The incident (esc-9761-1).** Both of task 9761's merge verifies ran only the `module:__fallback__:lint` and `module:__fallback__:type` units, and it landed a red tree that #9838 healed. Task 9839 (touching only `scripts/assert-crate-strata.py`) merged the same way.
+
+**Where to read a merge's real gate.**
+- The `units` list of the `merge_verify` events in `data/orchestrator/runs.db`: a merge with no `:test` unit ran no tests.
+- `data/verify-logs/<task>/attempt-*.remote-laptop.pass-summary-*.json`, which records `merge_verify_breadth` and `merge_verify_workspace` for the run; the matching `attempt-*.plan-*.json` records each slot's `scope_kind` (a dropped test leg reads `skipped`).
+- **Not** `data/verify-logs/verify-runs.jsonl`: it holds only runs executed on this host, so `runner=laptop` merges never appear in it.
+
+**Offline-deep rows are not whole-tree evidence.** An offline-role `test all` ledger row runs one release nextest step filtered to the heavy-partition binary list, so its PASS says nothing about other crates' lib tests.
+
+**Activation.** The knob is **red tier** (restart-only): a reload accepts it into the file but it stays inert until the next orchestrator restart or redeploy after landing. Guard: `tests/infra/test_merge_verify_workspace_seam.sh` pins the knob and checks that the merge-role `test_command` still plans `cargo nextest run --workspace`.
 
 ## Merge-worker trivial-pass drift guard (background)
 

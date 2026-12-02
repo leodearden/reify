@@ -1,5 +1,7 @@
 module angle_crossings
 
+import std.si_units
+
 // angle_crossings.ri — IDIOM: an angle reading of an ARC-MEASURE ratio is an
 // explicit crossing — multiply by `1rad` to ENTER Angle, divide by `1rad` to
 // LEAVE it.
@@ -58,14 +60,15 @@ module angle_crossings
 //            evaluates to `Scalar[m·rad]`; declared type and initializer type
 //            must agree
 //     let   x = 2.5 * 1 rad
-//         -> Parse error: syntax error in structure body
+//         -> Parse error: syntax error in structure body — if `rad` in `x` is a unit, it must follow its number with no whitespace: write `1rad` in place of `1 rad`
 //
 // The `-> ` lines transcribe the diagnostic BODY only. Since task #5392 a real
 // `reify check` also prints a `line:col` ahead of it: on the gate's own
 // three-line fixture for the last entry — `structure S`, then the `let` line,
-// then `}` — the run prints `Parse error: 2:19: syntax error in structure
-// body`. That position is a property of where a declaration sits in a file,
-// not of the diagnostic, so it is deliberately not part of the canonical copy.
+// then `}` — the run prints ``Parse error: 2:19: syntax error in structure
+// body — if `rad` … in place of `1 rad` `` (the body above, behind `2:19: `). That
+// position is a property of where a declaration sits in a file, not of the
+// diagnostic, so it is deliberately not part of the canonical copy.
 //
 // Drop the annotation on the arc-length case and the error becomes silence
 // instead: `let arc = r * theta` evaluates clean to `0.005 m·rad` — a value
@@ -101,9 +104,10 @@ module angle_crossings
 //   form of that argument and its durable owner. This is the WHY only — how to
 //   SPELL a torque literal is not taught here.
 //
-// HONEST ABOUT ENFORCEMENT — this is enforced at an ANNOTATED binding over an
-// EXPRESSION, not universally. A bare LITERAL still widens silently:
-//     param theta : Angle = 2.5      -> evaluates to `2.5`, dimension erased
+// HONEST ABOUT ENFORCEMENT — this is enforced at an ANNOTATED binding, not
+// universally. A bare LITERAL at an annotated binding is rejected too, but a
+// dimensionless trig argument is not:
+//     param theta : Angle = 2.5      -> rejected (ParamDefaultTypeMismatch)
 //     sin(<dimensionless 2.5>)       -> 0.5984721441039565, accepted
 // So the annotations below are load-bearing: each one is the assertion. See
 // "Enforcement honesty (D7)" in `docs/legibility/design-invariants.md` for what

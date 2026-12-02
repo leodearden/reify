@@ -10,14 +10,23 @@ use reify_test_support::{
 
 // ─── step-7: Engine stores prelude ──────────────────────────────────
 
-/// Engine::new() stores a non-empty prelude from stdlib_loader.
+/// A template only the stdlib declares (std.io).
+const STDLIB_ONLY_TEMPLATE: &str = "STLOutput";
+
+/// Engine::new() stores the stdlib prelude from stdlib_loader: a stdlib-only
+/// name resolves in a module's environment.
 #[test]
 fn engine_has_non_empty_prelude() {
     let checker = MockConstraintChecker::new();
-    let engine = reify_eval::Engine::new(Box::new(checker), None);
+    let engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
+    let module = parse_and_compile_with_stdlib("structure S {}\n");
     assert!(
-        !engine.prelude().is_empty(),
-        "Engine prelude should be non-empty after new()"
+        engine
+            .env_of(&module)
+            .env()
+            .resolve_template(STDLIB_ONLY_TEMPLATE)
+            .is_some(),
+        "Engine prelude should hold the stdlib after new()"
     );
 }
 
@@ -41,7 +50,7 @@ fn eval_with_prelude_trait_conformance() {
     assert!(errors.is_empty(), "compile errors: {:?}", errors);
 
     let checker = MockConstraintChecker::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), None);
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     // No error diagnostics from eval
@@ -157,7 +166,6 @@ structure S {
     let v : Length = symmetric_tolerance(5mm, 2mm)
 }
 "#;
-    let prelude = stdlib_loader::load_stdlib();
     let parsed = reify_syntax::parse(source, ModulePath::single("test"));
     assert!(
         parsed.errors.is_empty(),
@@ -165,12 +173,14 @@ structure S {
         parsed.errors
     );
 
-    let compiled = reify_compiler::compile_with_prelude(&parsed, prelude);
+    // The ambient whole-stdlib compile: no std module is a declared import,
+    // so the shadowing is a Warning (D-2), not an Error.
+    let compiled = reify_compiler::compile_with_stdlib(&parsed);
     let errors = collect_errors(&compiled.diagnostics);
     assert!(errors.is_empty(), "compile errors: {:?}", errors);
 
     let checker = MockConstraintChecker::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), None);
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     let eval_errors = collect_errors(&result.diagnostics);
@@ -246,7 +256,7 @@ structure S {
     assert!(errors.is_empty(), "compile errors: {:?}", errors);
 
     let checker = MockConstraintChecker::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), None);
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     let eval_errors = collect_errors(&result.diagnostics);
@@ -353,7 +363,7 @@ structure S {
 
     let checker = MockConstraintChecker::new();
     let mut engine =
-        reify_eval::Engine::new(Box::new(checker), None).with_solver(Box::new(DimensionalSolver));
+        reify_eval::Engine::new(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(checker), None).with_solver(Box::new(DimensionalSolver));
     let result = engine.eval(&compiled);
 
     // Only the auto(free) non-unique warning is expected; no errors.
@@ -444,7 +454,6 @@ structure S {
     let v : Length = symmetric_tolerance(5mm, 2mm)
 }
 "#;
-    let prelude = stdlib_loader::load_stdlib();
     let parsed = reify_syntax::parse(source, ModulePath::single("test"));
     assert!(
         parsed.errors.is_empty(),
@@ -452,12 +461,14 @@ structure S {
         parsed.errors
     );
 
-    let compiled = reify_compiler::compile_with_prelude(&parsed, prelude);
+    // The ambient whole-stdlib compile: no std module is a declared import,
+    // so the shadowing is a Warning (D-2), not an Error.
+    let compiled = reify_compiler::compile_with_stdlib(&parsed);
     let errors = collect_errors(&compiled.diagnostics);
     assert!(errors.is_empty(), "compile errors: {:?}", errors);
 
     let checker = MockConstraintChecker::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), None);
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
 
     // First eval
     let result1 = engine.eval(&compiled);
@@ -541,7 +552,7 @@ structure S {
     let errors = collect_errors(&compiled.diagnostics);
     assert!(errors.is_empty(), "compile errors: {:?}", errors);
 
-    let mut engine = reify_eval::Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     let check_result = engine.check(&compiled);
 
     let check_errors = collect_errors(&check_result.diagnostics);
@@ -608,7 +619,7 @@ structure def Bracket : Physical {
     let errors = collect_errors(&compiled.diagnostics);
     assert!(errors.is_empty(), "compile errors: {:?}", errors);
 
-    let mut engine = reify_eval::Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     let check_result = engine.check(&compiled);
 
     let check_errors = collect_errors(&check_result.diagnostics);
@@ -696,7 +707,7 @@ fn end_to_end_material_elastic_conformance() {
 
     // (2) eval returns values for all 5 params
     let checker = MockConstraintChecker::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), None);
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     let eval_errors = collect_errors(&result.diagnostics);
@@ -733,16 +744,20 @@ fn end_to_end_material_elastic_conformance() {
 
 // ── step-5: Engine::with_prelude ──────────────────────────────────────
 
-/// Engine::with_prelude accepts an empty prelude slice; prelude() returns
-/// an empty slice afterwards.
+/// Engine::with_prelude accepts an empty prelude slice; no stdlib name
+/// resolves in a module's environment afterwards.
 #[test]
 fn engine_with_prelude_accepts_custom_slice() {
     let checker = MockConstraintChecker::new();
-    let engine = reify_eval::Engine::with_prelude(Box::new(checker), None, &[]);
+    let engine = reify_eval::Engine::with_prelude(reify_eval::SolverPosture::SolverFree, Box::new(checker), None, &[]);
+    let module = parse_and_compile_with_stdlib("structure S {}\n");
     assert!(
-        engine.prelude().is_empty(),
-        "Engine::with_prelude(&[]) should store an empty prelude, got {} modules",
-        engine.prelude().len()
+        engine
+            .env_of(&module)
+            .env()
+            .resolve_template(STDLIB_ONLY_TEMPLATE)
+            .is_none(),
+        "Engine::with_prelude(&[]) should store an empty prelude"
     );
 }
 

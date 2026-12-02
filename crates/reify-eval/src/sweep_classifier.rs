@@ -171,7 +171,9 @@ pub enum SweptKind {
 /// realization completes (keyed by the realization's final handle — i.e. the
 /// last entry in `step_handles[handle_start..]`). Cleared and repopulated on
 /// every `build()` / `build_snapshot()` / `tessellate_realizations()` /
-/// `tessellate_snapshot()` call (per-build, not per-realization). Mirrors the
+/// `tessellate_snapshot()` call (per-build, not per-realization); a
+/// realization-cache hit restores the cached terminal's entry via
+/// `Engine::probe_realization_cache`. Mirrors the
 /// `TopologyAttributeTable` shape — same four-method API (`record` / `lookup`
 /// / `len` / `is_empty`) and the same last-write-wins semantics on
 /// duplicate-id `record` calls.
@@ -1899,9 +1901,9 @@ mod tests {
         // The profile handle resolves to a Box (a solid primitive, not a 2-D
         // profile op) → the sampler rejects it.
         let (ops, handles, kind) = extrude_fixture(GeometryOp::Box {
-            width: Value::length(0.04),
-            height: Value::length(0.02),
-            depth: Value::length(0.03),
+            size_x: Value::length(0.04),
+            size_y: Value::length(0.02),
+            size_z: Value::length(0.03),
         });
         assert_eq!(
             swept_kind_to_profile_boundary(&kind, &ops, &handles).err(),
@@ -2377,9 +2379,9 @@ mod tests {
         // Profile handle resolves to a Box (non-profile op) → producer
         // Err(NotAProfileOp) → Err(ProfileUnresolvable), before any Gmsh call.
         let (ops, handles, kind) = extrude_fixture(GeometryOp::Box {
-            width: Value::length(0.04),
-            height: Value::length(0.02),
-            depth: Value::length(0.03),
+            size_x: Value::length(0.04),
+            size_y: Value::length(0.02),
+            size_z: Value::length(0.03),
         });
         let result = build_fixture_mesh(&kind, &ops, &handles);
         assert!(

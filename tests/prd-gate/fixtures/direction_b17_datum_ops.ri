@@ -1,0 +1,21 @@
+// direction-typing §6 B17 (task 9651): stdlib- and kernel-minted datums feed
+// circular_pattern and mirror, inline and let-bound.
+module direction_b17_datum_ops
+
+structure def B17 {
+    let a = point3(0mm, 0mm, 0mm)
+    let b = point3(0mm, 10mm, 0mm)
+    let g = translate(box(2mm, 2mm, 2mm), 10mm, 0mm, 0mm)
+    let stdlib_ring = circular_pattern(g, axis_through(a, b), 4, 90deg)
+    let cyl = revolve(rectangle(20mm, 10mm), point3(-10mm, 0mm, 0mm), dir(0.0, 1.0, 0.0), 6.283185307179586rad)
+    let kernel_ring = circular_pattern(g, cyl.axis, 4, 90deg)
+    let ax : Axis = cyl.axis
+    let let_ring = circular_pattern(g, ax, 4, 90deg)
+    let axd = ax.dir
+    let blk = box(10mm, 20mm, 30mm)
+    let top = single(faces_by_normal(blk, dir(0, 0, 1), 1deg))
+    let mirrored = mirror(blk, top.plane)
+    let pl : Plane = top.plane
+    let let_mirrored = mirror(blk, pl)
+    let pln = pl.normal
+}

@@ -32,6 +32,10 @@
 mod compile_api_tests;
 #[path = "harness_compilation_surface/compile_builder_smoke_tests.rs"]
 mod compile_builder_smoke_tests;
+#[path = "harness_compilation_surface/design_trees_smoke.rs"]
+mod design_trees_smoke;
+#[path = "harness_compilation_surface/direction_form_corpus_compile.rs"]
+mod direction_form_corpus_compile;
 #[path = "harness_compilation_surface/doc_propagation_tests.rs"]
 mod doc_propagation_tests;
 #[path = "harness_compilation_surface/examples_smoke.rs"]
@@ -44,6 +48,8 @@ mod meta_compile_tests;
 mod pragma_compile_tests;
 #[path = "harness_compilation_surface/purpose_compile_tests.rs"]
 mod purpose_compile_tests;
+#[path = "harness_compilation_surface/source_unit_mode_tests.rs"]
+mod source_unit_mode_tests;
 #[path = "harness_compilation_surface/test_marker_compile_tests.rs"]
 mod test_marker_compile_tests;
 #[path = "harness_compilation_surface/unresolved_function_corpus_sweep.rs"]

@@ -1,0 +1,12 @@
+// direction-typing §6 B19 (task 9651): each undefined Direction operator is
+// a check error ending "write vector(d)".
+module direction_b19_direction_operator_errors
+
+structure def B19 {
+    let d = dir(0, 0, 1)
+    let sum = d + d
+    let product = d * d
+    let length = magnitude(d)
+    let mixed_dot = dot(d, vec3(0.0, 0.0, 1.0))
+    let quotient = d / 2
+}

@@ -63,17 +63,40 @@ can carry goes to verify.sh's stderr as a `verify-ledger.py:` line instead.
 That covers a failed finalize: an unwritable ledger, a crash composing the
 record, or a missing `meta.json` after a failed run-begin. verify.sh deletes
 the journal right after finalize, so a failed finalize reports there along
-with the journal errors its unwritten record would have carried. A verify
-that a sandboxed agent starts by hand runs inside the agent's landlock
-write-set. Where that set excludes the main checkout, the append fails and the
-run leaves that stderr line instead of a record.
+with the journal errors its unwritten record would have carried.
+
+Any verify started in a sandboxed agent's process tree runs inside the agent's
+landlock write-set. That covers two routes: a verify the agent starts by hand
+in its lane and, where the agent's write-set lets it make one, the
+`hooks/pre-commit` gate of a hook-gated direct-main docs commit (a route found
+while planning dark-factory task 4627). The hook runs `hooks/project-checks`,
+which execs
+`scripts/verify.sh all --profile debug --scope staged --include-infra`. Where
+the write-set excludes `<main checkout>/data/verify-logs`, the append raises
+`PermissionError`: on creating the directory when it is absent, or on opening
+`verify-runs.jsonl.lock` when the directory exists. The run leaves a
+`verify-ledger.py: finalize: ... (no ledger record written)` line on stderr
+instead of a record. The verify outcome and the commit are unaffected.
+
+**If a sandboxed agent makes a docs commit on main, its gate run is left
+unrecorded, by decision (task 9994).** No consumer listed at the top of this
+note reads such a record. A docs-commit gate records role `task`,
+`scope: "staged"` and only `infra_selective` steps. The record has no cargo
+step, so it carries no `sccache` or `concurrency` sample, and its lane is the
+main checkout, which has no seed stamp, so `lane_seed` is `null`. The
+merge-gate recipes filter on role `merge`, E2 and D6 read `lane_seed`, and
+`sccache-report` reads cargo steps. For this gate the stderr line is then the
+whole trace, and it is expected.
+
+Task 9994's ruling does not cover a verify the agent starts by hand in its
+lane. Its cost to E2 / D6 and `sccache-report` is under Known blind spots.
 
 | Knob | Meaning |
 |---|---|
 | `REIFY_VERIFY_LEDGER_DIR` | Ledger directory (default `<main checkout>/data/verify-logs`, which refuses a run beneath the infra harness). |
 | `REIFY_VERIFY_LEDGER_LANE_DIR` | Lane whose seed stamp the record reads (default: the running checkout). |
 | `REIFY_VERIFY_RUN_ID` | Internal. Inheriting it marks a run as nested. |
-| `REIFY_RUN_ALL_TIMING_OUT` | Internal. Exported around each plan step; `run_all.sh` consumes it, unsets it, and writes its timing there. |
+| `REIFY_RUN_ALL_TIMING_OUT` | Internal. Exported around each plan step; `run_all.sh` consumes it, unsets it, and copies its event records there (`scripts/lib_event_log.sh`'s `EVENT_LOG_COPY_TO` sink). |
 | `REIFY_VERIFY_LEDGER_PROC_ROOT` | Test hook: the `/proc` the concurrency scan and the harness check read. |
 
 While a run is in flight, its journal lives in
@@ -119,7 +142,7 @@ One JSON object per line.
 | `sccache` | `{before, after}`, raw `sccache --show-stats --stats-format=json` objects. Present on cargo-bearing steps only. When the wrapper is not sccache, or the call fails, the value is `{available: false, reason}` instead. |
 | `concurrency` | `{before, after}`, one per sccache snapshot. Contents are described below. |
 | `nextest` | The JUnit split, on nextest steps only. |
-| `run_all` | `run_all.sh`'s timing, on any step whose process tree ran it (normally `infra_pool`). |
+| `run_all` | `run_all.sh`'s run, phase and member timing, folded from the event records it copied to the step file. Present on any step whose process tree ran it (normally `infra_pool`). |
 
 **Phases.** The normative definition is `Phase` / `PHASE_RULES` in
 `scripts/verify-ledger.py`. The first matching rule wins.
@@ -165,20 +188,36 @@ no-junit | stale-junit | unparseable-junit}`.
 
 ### `run_all` block
 
-`{summary, members}`, written by `tests/infra/run_all.sh`.
+`{summary, members}`. `tests/infra/run_all.sh` copies its C2 event records to
+the step's `step-<i>.run-all.jsonl`, and `scripts/verify-ledger.py` folds
+them, parsed by `scripts/verify_events_lib.py`. The record schema is
+`tests/infra/README.md` "Verify event channel". A step that wrote no step file
+has no `run_all` key.
 
-`summary` is `{kind: "summary", path, run_id}`, where `path` is `pool`,
-`host-infra`, `member-subset` or `legacy-serial`, and `run_id` is
-run_all.sh's own `<epoch>-<pid>`. On the pool path the summary also has:
+The block describes one run: the step file's first `run_start` and the
+records sharing its `pid`, through that run's `run_finish`. A step file with
+no `run_start` folds every record. One file can hold several runs, because a
+step member that runs nested `run_all.sh` fixtures passes the step file on
+to them.
 
-- `phases`: `{pool, serial, retry}`, each `{began_at, ended_at}`;
-- `totals`: `{members, pool, serial, retried}`.
+`summary` is `{run_id, branch, discovered, phases}`, from the run's
+`run_start` and `phase_finish` records, or `null` when there is no
+`run_start`. `run_id` is run_all.sh's own `<epoch>-<pid>`, and `branch` is
+`pool`, `serial`, `subset` or `host-infra`. `phases` is
+`{<phase>: {began_at, ended_at}}`: `pool`, `serial` and `retry` on the pool
+branch, and `serial` on every serial branch.
 
-`members` lists one row per attempt:
-`{kind: "member", name, phase: pool|serial|retry, queued_at, started_at,
-ended_at, rc}`. `queued_at` is set on pool attempts only and marks the moment
-before the slot wait. The serial-phase wall is
-`phases.serial.ended_at − phases.serial.began_at`.
+`members` lists one row per `member_finish`, in record order:
+`{name, attempt, verdict, rc, queued_at, started_at, ended_at}`, times in
+epoch seconds, `null` when unknown.
+
+- `queued_at` is set only on a pool member's attempt 1, at the moment before
+  its slot wait.
+- A retried member's row times its retry (attempt 2).
+- A member the subset branch skipped has attempt 0, verdict `SKIP` and every
+  time `null`.
+
+The serial-phase wall is `phases.serial.ended_at − phases.serial.began_at`.
 
 ### `lane_seed` block and the `reify.lane-seed/1` stamp
 
@@ -282,6 +321,11 @@ anything in it.
 - **`units_written: 0`** means the first observed cargo wrote no fingerprint.
   Read `fingerprint.units_written_since_seed` and `last_write_at` for the
   lane-wide picture.
+- **`fingerprint.units_total` steps down** at the first base generation
+  refreshed with `--prune-dead-unit-records` (introduced by #9614): dead
+  compile units' `.fingerprint` records are no longer copied into seeds. They
+  were about half the base's entries at gen.602 (2026-10-30). Compare
+  `units_total` across that boundary as a step, not a trend.
 - **For D6:** the ledger records wall seconds, not CPU. The study's
   core-equivalent multiplies by the build's job count (`-j 8`), which is an
   upper bound.
@@ -293,10 +337,34 @@ anything in it.
 - **Node lane:** it runs in the background between `gui_node_launch` and
   `gui_node_join`, so `join.ended_at − launch.began_at` is an upper bound on
   the vitest block, not its wall.
-- **Non-pool `run_all.sh` paths** (`host-infra`, `member-subset`,
-  `legacy-serial`) write a summary but no member timing.
+- **A retried member's first attempt** has only its `member_start` event
+  record. Its `members` row times the retry.
+- **An interrupted `run_all.sh`** (TERM, or the worktree-gone exit) writes no
+  `phase_finish` for the phase in flight and no `member_finish` for a member
+  whose verdict was not yet recorded (on the pool branch, every member until
+  Phase 3), so neither appears in the block.
 - **A run killed with SIGKILL** (or any kill that skips the traps) leaves no
   record.
+- **A verify run inside a sandboxed agent** leaves no record (see Activation).
+  Once sandboxed agents make docs commits on main, the ledger's
+  `scope: "staged"` docs-commit records come only from unsandboxed committers
+  (human, steward), so their count is not a docs-commit count.
+- **A sandboxed agent's by-hand lane verify** reads its own lane's seed stamp,
+  so in a seeded warm lane its lost record would have carried a non-null
+  `lane_seed`. When its scope builds Rust, the record would also have carried
+  cargo-bearing steps, with `sccache` and `concurrency` snapshots. The E2 / D6
+  recipe takes the first record per `seed_id`, and `sccache-report` reads every
+  record's steps. Neither filters on role. When the lost record would have been
+  the first for its seed, E2 and D6 see that agent's build only inside a later
+  record's `unattributed_writes` window, when one exists. An unattributed window
+  is never zero agent cost (see Consumer rules → Seed → first build).
+  `sccache-report` never sees the lost samples.
+- **The `infra_selective` step's `run_all` block** can describe a fixture
+  run. That leaf removes only `REIFY_VERIFY_EVENT_LOG` from the
+  `tests/infra/test_*.sh` members it spawns. A member that runs `run_all.sh`
+  fixtures without scrubbing the step's `REIFY_RUN_ALL_TIMING_OUT`
+  (`test_run_all.sh` does not scrub it) copies their records to the step
+  file, and the block folds the first of them.
 - **Fingerprint scan scope:** only `target/debug` and `target/release`;
   cross-target triples are not scanned.
 - **Concurrency counts are point samples** at the two edges of a step, not
@@ -307,8 +375,9 @@ anything in it.
 These sizes are estimates.
 
 - **Merge-gate record: about 50–60 KB.** The merge plan has 22 entries, 7 of
-  them cargo-bearing, giving 14 sccache objects of about 1.2 KB each. About
-  200 `run_all` member rows add about 150 B each.
+  them cargo-bearing, giving 14 sccache objects of about 1.2 KB each. The
+  `run_all` block holds one row per member, about 200 of them at about
+  170 B each.
 - **Task-scope record: about 5–20 KB.**
 - **At the study's volumes** (24–51 acquires/day, a few verifies each, plus
   merge gates), that is a few MB/day, or roughly 100–150 MB per 30 days.
@@ -338,7 +407,7 @@ python3 -c 'import json,sys,statistics as st; N=[s["nextest"] for r in map(json.
 **E1: infra pool serial-phase wall and the three slowest members per gate:**
 
 ```bash
-python3 -c 'import json,sys; [print(r["run_id"], round(p["serial"]["ended_at"]-p["serial"]["began_at"], 1), sorted((round(m["ended_at"]-m["started_at"], 1), m["name"]) for m in a["members"] if m["started_at"] and m["ended_at"])[-3:]) for r in map(json.loads, open(sys.argv[1])) if r["role"]=="merge" for s in r["steps"] for a in [s.get("run_all") or {}] for p in [(a.get("summary") or {}).get("phases")] if p and p["serial"]["began_at"] and p["serial"]["ended_at"]]' "$L"
+python3 -c 'import json,sys; [print(r["run_id"], round(q["ended_at"]-q["began_at"], 1), sorted((round(m["ended_at"]-m["started_at"], 1), m["name"]) for m in a.get("members") or [] if m.get("started_at") and m.get("ended_at"))[-3:]) for r in map(json.loads, open(sys.argv[1])) if r["role"]=="merge" for s in r["steps"] for a in [s.get("run_all") or {}] for q in [((a.get("summary") or {}).get("phases") or {}).get("serial") or {}] if q.get("began_at") and q.get("ended_at")]' "$L"
 ```
 
 **E1 / E12: sccache hit rate by concurrency bucket (ruling D10):**

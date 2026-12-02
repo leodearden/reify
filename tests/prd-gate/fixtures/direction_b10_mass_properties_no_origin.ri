@@ -1,0 +1,11 @@
+// direction-typing §6 B10 (task 9651): MassProperties has no `origin` field,
+// whether built by `mass_properties(..)` or its ctor.
+module direction_b10_mass_properties_no_origin
+
+import std.dynamics
+import std.si_units
+
+structure def B10 {
+    let from_fn = mass_properties(2.5kg, point3(0mm, 0mm, 0mm), [[1kg*m^2, 0kg*m^2, 0kg*m^2], [0kg*m^2, 1kg*m^2, 0kg*m^2], [0kg*m^2, 0kg*m^2, 1kg*m^2]])
+    let from_ctor = MassProperties(mass: 2.5kg, com: point3(0mm, 0mm, 0mm), inertia: [[1kg*m^2, 0kg*m^2, 0kg*m^2], [0kg*m^2, 1kg*m^2, 0kg*m^2], [0kg*m^2, 0kg*m^2, 1kg*m^2]])
+}

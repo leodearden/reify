@@ -5,23 +5,13 @@
 // into a `.ri`-callable compute target that returns the first-mode frequency
 // √(k_flexure/m_load)/(2π) of a flexure-jointed mechanism.
 //
-// WHY this is a separate module (prelude-ordering constraint — same root cause
-// as esc-3851-32 / the std.modal.analysis / std.modal.analysis.fns split):
-//   This function takes a `mechanism : Mechanism` parameter. `Mechanism` is
-//   declared in `std.kinematic` (its entry in `stdlib_sources()`,
-//   stdlib_loader.rs). The existing `std.modal.analysis.fns`
-//   (modal_analysis_fns.ri) is registered BEFORE the `std.kinematic` entry
-//   there, so `Mechanism` is not yet in the growing sequential
-//   prelude when modal_analysis_fns.ri compiles. Adding `mechanism_modal_analysis`
-//   there would produce an unresolved-type error on `mechanism : Mechanism`.
-//
-//   Tail placement after the `std.dynamics` entry puts BOTH required types in
-//   the prelude:
-//     - `ModalOptions` / `ModalResult` / `Mode` from `std.modal.analysis`
-//     - `Mechanism` from `std.kinematic`
-//   This is the canonical fix for the prelude-ordering constraint; it exactly
-//   mirrors the rationale that forced the `std.modal.analysis` /
-//   `std.modal.analysis.fns` split in the first place.
+// Its imports state its dependencies; folding it into `std.modal.analysis`
+// is stdlib-namespace θ (#5501).
+
+module std.modal.mechanism.fns
+
+import std.kinematic
+import std.modal.analysis
 
 // ── mechanism_modal_analysis ─────────────────────────────────────────────────
 
@@ -31,7 +21,7 @@
 //
 // Model: lumped generalized-coordinate eigensolve — one generalized DOF per
 // spanning-tree body.  Diagonal M[i,i] = body_i scalar mass (via
-// `resolve_body_mass` + `mass_properties_from_value`).  Diagonal K[i,i] =
+// `resolve_body_mass` + `MassProperties::from_value`).  Diagonal K[i,i] =
 // spring_rate of body_i's inbound `at` flexure joint (zero for rigid joints).
 // K is assembled via `reify_solver_elastic::add_joint_stiffness` (the same
 // primitive `joint_stiffness_modal_frequency.rs` uses).  First-mode eigenvalue
@@ -42,7 +32,7 @@
 //   @optimized("dynamics::inverse_dynamics")
 //   pub fn inverse_dynamics(mechanism: Mechanism, ...) -> ...
 // and the placeholder-ctor body pattern from `modal_analysis` in
-// modal_analysis_fns.ri:
+// modal_analysis.ri:
 //   ModalResult() placeholder body — dispatch replaces the body once the
 //   trampoline is registered (task 4271 step-6), so ModalResult() is never
 //   evaluated from a body-inline path.

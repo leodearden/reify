@@ -1,0 +1,12 @@
+import std.fdm
+import std.fea.multi_case
+import std.modal.analysis
+import std.si_units
+
+structure def Bracket {
+    let body = box(40mm, 10mm, 5mm)
+    let tip = PointLoad(point: vertex(body, "tip"), direction: dir(0, 0, -1))
+    let weight = Gravity(direction: dir(0, 0, -1))
+    let kick = StepForce(at: vertex(body, "tip"), direction: dir(0, 0, 1), magnitude: 10N, start_time: 0s)
+    let process = FDMProcess(build_direction: dir(0, 0, 1))
+}

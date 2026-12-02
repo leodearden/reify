@@ -1,0 +1,14 @@
+// direction-typing §6 B1 (task 9651): each `dir(..)` form prints a unit
+// `dir(..)` and fills a user `Direction` slot.
+module direction_b01_dir_constructors
+
+fn take(d: Direction) -> Direction { d }
+
+structure def B01 {
+    let from_ints = dir(0, 1, 0)
+    let from_reals = dir(0.0, 2.0, 0.0)
+    let from_vector = dir(vec3(0, 0, 3))
+    let took_ints = take(dir(0, 1, 0))
+    let took_reals = take(dir(0.0, 2.0, 0.0))
+    let took_vector = take(dir(vec3(0, 0, 3)))
+}

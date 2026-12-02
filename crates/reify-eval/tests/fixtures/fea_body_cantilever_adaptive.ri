@@ -30,13 +30,18 @@
 // mesh, and a remesh preserves no index, so their presence forces the uniform
 // fallback lane by design.
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
 structure FeaBodyCantileverAdaptive {
     let material = Steel_AISI_1045()
 
     let body = box(1000mm, 100mm, 100mm)
 
-    let tip_load = PointLoad(point: "tip", force: 1000.0)
-    let mount = FixedSupport(target: "root")
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+    let mount = FixedSupport(target: face(body, "root"))
 
     let result = solve_elastic_static(
         material,

@@ -23,6 +23,11 @@
 // Opt-out: use `ElasticOptions()` (Auto, no annotation) or
 // `ElasticOptions(shell_force: ShellForce.Off)` (@solid) to avoid this error.
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
 structure FeaShellTooThickAnnotated {
     // Geometry: 50 mm × 20 mm × 20 mm chunky block.
     // height/min(length,width) = 20/20 = 1.0 ≥ shell_threshold 0.2 → too thick.
@@ -34,10 +39,10 @@ structure FeaShellTooThickAnnotated {
     let material = Steel_AISI_1045()
 
     // Loads: 10 N point load applied at the block tip.
-    let tip_load = PointLoad(point: "tip", force: 10.0)
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 10.0N)
 
     // Supports: fully clamped (fixed) at the block root.
-    let mount = FixedSupport(target: "root")
+    let mount = FixedSupport(target: face(body, "root"))
 
     // FEA solve: force the shell route (proxy for `@shell`) with ShellForce.On.
     // Direct list literals type-check against List<Load> / List<Support> (task 4093).

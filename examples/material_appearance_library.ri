@@ -1,5 +1,8 @@
 module material_appearance_library
 
+import std.materials.appearance
+import std.materials.fea
+
 // material_appearance_library.ri — editorial Appearance on the FEA library materials.
 //
 // Demonstrates B6 (task γ, #4762): each FEA material carries an editorial
@@ -12,6 +15,7 @@ module material_appearance_library
 // Instantiate all four FEA library materials and read their appearances.
 // The `.appearance` member is provided by each material's conformance to
 // `Visual` (task γ adds `: ElasticMaterial + Visual` to each structure).
+// `import std.materials.appearance` serves the `.appearance.color.r` reads.
 structure def LibAppearances {
     // Steel — mid-dark neutral grey, slight satin sheen
     let steel         = Steel_AISI_1045()

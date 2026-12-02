@@ -142,7 +142,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "store_state",
-            description: "Snapshot of all Solid.js stores: engine (mesh keys, values, constraints, eval status), editor (open files, active file, cursor), selection, claude (session status, message count)",
+            description: "Snapshot of all Solid.js stores: engine (mesh keys, values, constraints, eval status), editor (open files, active file, cursor), selection, claude (session status, message count), viewports (per-viewport mesh count), viewport (edges: the edges-in-black toggle), document (loaded, error, recent, pending: the Start view's document state), mode (selected, debugPort, error: the launch mode)",
             input_schema: json!({"type": "object", "properties": {}}),
         },
         ToolDef {
@@ -390,7 +390,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "reset_app_state",
-            description: "Reset app-level store state: close all open files, clear the selection, reset the camera view, clear any injected diagnostics (compile and tessellation), and reset layout pane dimensions to their defaults. Does NOT reset the OCCT engine process. Frontend-mediated.",
+            description: "Reset app-level store state: close all open files, clear the selection, reset the camera view, clear any injected diagnostics (compile and tessellation), reset layout pane dimensions to their defaults, and turn the edges-in-black toggle off (persisted). Does NOT reset the OCCT engine process. Frontend-mediated.",
             input_schema: json!({
                 "type": "object",
                 "properties": {}
@@ -411,28 +411,12 @@ fn tool_defs() -> Vec<ToolDef> {
             }),
         },
         ToolDef {
-            name: "morph_stats",
-            description: "Mesh-morph runtime stats: morph_count, remesh_count, last_rejection_reason. \
-                          Surfaces reify-mesh-morph::stats::snapshot(). Per GR-016 / \
-                          docs/prds/v0_3/gui-event-channel-inventory.md §2.3.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "body_id": {
-                        "type": "string",
-                        "description": "Optional body identifier (currently ignored; \
-                                        returns global stats — per-body filtering deferred \
-                                        to mesh-morphing PRD #2947+ engine wiring)."
-                    }
-                }
-            }),
-        },
-        ToolDef {
             name: "mesh_morph_stats",
             description: "Session diagnostic counter snapshot from the mesh-morph engine \
                           (morphed, remeshed_quality_hard_fail, remeshed_quality_soft_fail, \
-                          ineligible_structural_change, ineligible_bijection_failure, \
-                          ineligible_naming_error, panicked) plus session_start_unix_ms \
+                          remeshed_solver_error, ineligible_structural_change, \
+                          ineligible_bijection_failure, ineligible_naming_error, panicked) \
+                          plus session_start_unix_ms \
                           (debug-server spawn time, or the last reset time). Pass reset:true \
                           to zero all counters and restart the measurement clock before \
                           returning the post-reset snapshot — useful for benchmark sequences. \
@@ -1305,7 +1289,9 @@ dimension before choosing a unit."
                 "properties": {
                     "format": {
                         "type": "string",
-                        "description": "Export format: 'step' (or 'stp') or 'stl'."
+                        "enum": crate::commands::EXPORT_FORMAT_SPELLINGS.map(|(spelling, _)| spelling),
+                        "description": "Export format spelling; the geometry kernel refuses a \
+                                        format it cannot write."
                     },
                     "output_path": {
                         "type": "string",
@@ -1472,7 +1458,6 @@ fn mcp_content_blocks(tool_name: &str, result: &Value) -> Value {
 // Returns Some(result) when the name matches a stateless arm, None otherwise.
 async fn dispatch_stateless_tool(name: &str, params: &Value) -> Option<Result<Value, String>> {
     match name {
-        "morph_stats" => Some(handle_morph_stats(params.clone()).await),
         "mesh_morph_stats" => Some(handle_mesh_morph_stats(params.clone()).await),
         _ => None,
     }
@@ -1621,20 +1606,6 @@ async fn handle_mesh_stats(state: &DebugServerState) -> Result<Value, String> {
     .await
 }
 
-/// `morph_stats` debug-MCP RPC handler. Surfaces the process-global
-/// `reify_mesh_morph::stats::snapshot()`. State-free: mesh-morph stats are
-/// not engine-bound, so no DebugServerState / engine lock is needed.
-///
-/// `_params` may carry an optional `body_id` (per PRD §2.3 request shape) but
-/// it is intentionally ignored — per-body filtering is deferred to the
-/// mesh-morphing engine wiring (PRD tasks #2947-#2949). Both the `()` and
-/// `{body_id: ...}` request forms return the same global snapshot. See
-/// docs/prds/v0_3/gui-event-channel-inventory.md §2.3.
-async fn handle_morph_stats(_params: Value) -> Result<Value, String> {
-    let stats = reify_mesh_morph::stats::snapshot();
-    serde_json::to_value(&stats).map_err(|e| format!("failed to serialize MorphStats: {e}"))
-}
-
 // --- Session-start / measurement-window timestamp (process-global) ---
 
 /// Unix-epoch-milliseconds captured at debug-server spawn (see [`spawn_debug_server`]).
@@ -1678,10 +1649,11 @@ fn reset_session_start() {
 
 /// `mesh_morph_stats` debug-MCP RPC handler.
 ///
-/// Returns a flat JSON object containing all seven diagnostic counters from
+/// Returns a flat JSON object containing all eight diagnostic counters from
 /// `reify_mesh_morph::diagnostics::snapshot()` (morphed,
 /// remeshed_quality_hard_fail, remeshed_quality_soft_fail,
-/// ineligible_structural_change, ineligible_bijection_failure,
+/// remeshed_solver_error, ineligible_structural_change,
+/// ineligible_bijection_failure,
 /// ineligible_naming_error, panicked) plus a `session_start_unix_ms` field
 /// (debug-server spawn time, or the last reset time).
 ///
@@ -1837,12 +1809,14 @@ async fn open_path_into_engine(
 /// lock is released), then refreshes the delta baseline — see the
 /// INV-GUI-2 note above for why/how. Routes through
 /// `crate::commands::load_file_into_engine` and its returned
-/// `UnresolvedGuiState::resolve` — the same `EngineSession::load_file` and
-/// abs-path-rewrite pair the normal `open_file_engine_impl` command uses —
-/// so the debug bridge's open_file/load_fixture funnel ADOPTS the
-/// newly-opened file's identity (`FilePathUpdate::Set`) instead of preserving
-/// whatever file was previously loaded, which `update_source` would do (task
-/// #5193). `load_file` already routes through `post_engine_call_telemetry`
+/// `UnresolvedGuiState::resolve`. It shares the identity adoption and the
+/// abs-path rewrite with the normal `open_file_engine_impl` command, so the
+/// debug bridge's open_file/load_fixture funnel ADOPTS the newly-opened
+/// file's identity (`FilePathUpdate::Set`) instead of preserving whatever
+/// file was previously loaded, which `update_source` would do (task #5193).
+/// Unlike that GUI funnel, which opens a source the engine rejects as an
+/// uncompiled document, this one refuses it (`EngineSession::load_file`), so
+/// the MCP open tools report it as an error. `load_file` already routes through `post_engine_call_telemetry`
 /// (the L4 emission choke-point) by construction. The abs-path rewrite runs
 /// AFTER `run_on_engine` returns — i.e. once the engine mutex is released —
 /// so the lock is not held across `std::fs::canonicalize` filesystem I/O
@@ -2553,7 +2527,7 @@ async fn handle_reify_set_parameter(
 /// `FilePathUpdate::Preserve` (engine.rs, task 3370). That is right for the
 /// editor, which only ever edits the active buffer — but this surface takes
 /// `file_path` from an AI client, and on a multi-file project
-/// (`compile_entry_with_imports` is live) `reify_update_source(file_path =
+/// (the file-backed compile resolves imports) `reify_update_source(file_path =
 /// "…/lib.ri")` would silently overwrite the ACTIVE buffer with lib.ri's text
 /// and answer `success: true`. The damage compounds: the diagnostics filter
 /// then matches nothing, the pushed `file` member opens a tab whose content
@@ -3066,7 +3040,7 @@ async fn handle_mcp(
                 },
                 "serverInfo": {
                     "name": "reify-debug",
-                    "version": env!("CARGO_PKG_VERSION")
+                    "version": reify_version::VERSION
                 }
             }),
         ),
@@ -3306,25 +3280,29 @@ impl BoundDebugListener {
     }
 }
 
-/// The bound listener when `debug_enabled` and the bind succeeds; `None` means
-/// the debug server is not live in this process.
-pub fn bind_debug_listener(debug_enabled: bool, port: u16) -> Option<BoundDebugListener> {
-    if !debug_enabled {
-        return None;
-    }
-    match BoundDebugListener::bind(port) {
-        Ok(listener) => Some(listener),
-        Err(e) => {
-            eprintln!(
-                "REIFY_DEBUG=1 but the debug server is NOT live on port {port} ({e}); \
-                 the in-app assistant will get no reify-debug tools"
-            );
-            None
-        }
-    }
-}
-
 // --- Server spawn ---
+
+/// Serve `routes` on `listener`, admitting only requests addressed to its bound
+/// loopback address (docs/debug-mcp-contract.md §7).
+pub(crate) async fn serve_debug_routes(
+    listener: BoundDebugListener,
+    routes: Router,
+) -> Result<(), String> {
+    let endpoint = listener.endpoint_url();
+    let bound = listener
+        .listener
+        .local_addr()
+        .map_err(|e| format!("failed to read debug listener address for {endpoint}: {e}"))?;
+    let app = crate::loopback_request_guard::admit_only_requests_addressed_to(routes, bound);
+    let listener = tokio::net::TcpListener::from_std(listener.listener)
+        .map_err(|e| format!("failed to register debug listener for {endpoint}: {e}"))?;
+
+    tracing::info!("Debug server listening on {endpoint}");
+
+    axum::serve(listener, app.into_make_service())
+        .await
+        .map_err(|e| format!("debug server error: {e}"))
+}
 
 pub async fn spawn_debug_server(
     listener: BoundDebugListener,
@@ -3352,15 +3330,7 @@ pub async fn spawn_debug_server(
         .route("/debug/{command}", post(handle_rest))
         .with_state(state);
 
-    let endpoint = listener.endpoint_url();
-    let listener = tokio::net::TcpListener::from_std(listener.listener)
-        .map_err(|e| format!("failed to register debug listener for {endpoint}: {e}"))?;
-
-    tracing::info!("Debug server listening on {endpoint}");
-
-    axum::serve(listener, app.into_make_service())
-        .await
-        .map_err(|e| format!("debug server error: {e}"))
+    serve_debug_routes(listener, app).await
 }
 
 #[cfg(test)]
@@ -3368,9 +3338,8 @@ mod tests {
     use super::*;
 
     // Process-global lock serializing the tests IN THIS MODULE against each
-    // other when they touch process-global mesh-morph counters —
-    // reify_mesh_morph::diagnostics (seven AtomicU64) and
-    // reify_mesh_morph::stats (Mutex<StatsState>). Acquire this before
+    // other when they touch the process-global mesh-morph counters in
+    // reify_mesh_morph::diagnostics (eight AtomicU64). Acquire this before
     // reset_for_test() + handler call. Scope: private to `debug_server::tests`.
     // Any test elsewhere in this binary that evaluates a morphing design
     // would reach `reify_mesh_morph::compose_morph` via the producer
@@ -3527,31 +3496,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_defs_registers_morph_stats() {
-        let defs = tool_defs();
-        let entry = defs
-            .iter()
-            .find(|t| t.name == "morph_stats")
-            .expect("morph_stats must be present in tool_defs()");
-
-        let schema = &entry.input_schema;
-        assert_eq!(
-            schema["type"].as_str(),
-            Some("object"),
-            "input_schema.type must be 'object'"
-        );
-        assert!(!entry.description.is_empty(), "morph_stats must have a non-empty description");
-        // `body_id` is optional — the no-args `()` form must be valid per PRD §2.3.
-        // `required` may be absent entirely; if present it must not list body_id.
-        if let Some(required) = schema["required"].as_array() {
-            assert!(
-                !required.iter().any(|v| v.as_str() == Some("body_id")),
-                "'body_id' must NOT be listed in required (it is optional)"
-            );
-        }
-    }
-
-    #[test]
     fn tool_defs_includes_wait_for_idle() {
         let defs = tool_defs();
         let entry = defs
@@ -3587,72 +3531,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_morph_stats_returns_morph_stats_shape() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Precondition: pristine stats. reset_for_test() is exposed via the
-        // `testing` feature on reify-mesh-morph (activated by [dev-dependencies]
-        // features = ["testing"] in Cargo.toml). This keeps the test correct even
-        // after engine wiring (PRD #2947-#2949) lands and production code paths
-        // start recording morph activity — without this reset, parallel tests or
-        // leaked state from other test runs could produce non-zero counts.
-        reify_mesh_morph::stats::reset_for_test();
-
-        // State-free handler — call directly (not through dispatch). Zero snapshot expected after reset.
-        let result = super::handle_morph_stats(serde_json::json!({}))
-            .await
-            .expect("morph_stats handler must succeed");
-
-        assert!(result.is_object(), "response must be a JSON object");
-        assert_eq!(result["morph_count"].as_u64(), Some(0), "morph_count key present, default 0");
-        assert_eq!(result["remesh_count"].as_u64(), Some(0), "remesh_count key present, default 0");
-        // last_rejection_reason: skip_serializing_if Option::is_none on Rust ⇒
-        // key absent (Value::Null on index) when no rejection recorded.
-        assert!(
-            result.get("last_rejection_reason").is_none()
-                || result["last_rejection_reason"].is_null(),
-            "last_rejection_reason absent/null by default; got: {:?}",
-            result.get("last_rejection_reason")
-        );
-
-        // body_id is accepted but ignored — `{body_id}` form returns the
-        // identical response as the `()` form (forward-compat, per design).
-        let with_body = super::handle_morph_stats(serde_json::json!({"body_id": "Bracket.body"}))
-            .await
-            .expect("morph_stats with body_id must succeed");
-        assert_eq!(with_body, result, "body_id must be ignored — identical response");
-    }
-
-    #[tokio::test]
-    async fn dispatch_stateless_tool_handles_morph_stats_arm() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Unique coverage: the exact "morph_stats" match-arm string in
-        // dispatch_stateless_tool. A typo or deletion returns None, caught
-        // by the unwrap. Shape assertions live in
-        // handle_morph_stats_returns_morph_stats_shape; here we only verify
-        // delegation fidelity.
-        reify_mesh_morph::stats::reset_for_test();
-
-        let direct = super::handle_morph_stats(serde_json::json!({}))
-            .await
-            .expect("handle_morph_stats must succeed");
-
-        let via_dispatch = super::dispatch_stateless_tool("morph_stats", &serde_json::json!({}))
-            .await
-            .expect("dispatch_stateless_tool must return Some for 'morph_stats'")
-            .expect("morph_stats handler must succeed");
-
-        assert_eq!(via_dispatch, direct, "dispatch_stateless_tool must delegate to handle_morph_stats");
-    }
-
-    #[tokio::test]
     async fn handle_mesh_morph_stats_reset_true_zeros_counters() {
+        use reify_mesh_morph::diagnostics::{MorphOutcome, seed_for_test};
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        // --- (a) reset:true path: counter recorded, then handler zeros it ---
+        // --- (a) reset:true path: counter seeded, then handler zeros it ---
         reify_mesh_morph::diagnostics::reset_for_test();
-        reify_mesh_morph::diagnostics::record_morphed();
+        seed_for_test(MorphOutcome::Morphed);
         // Pre-condition: morphed == 1 before the call.
         assert_eq!(reify_mesh_morph::diagnostics::snapshot().morphed, 1);
 
@@ -3692,7 +3577,7 @@ mod tests {
 
         // --- (b) control: no reset flag — counter must survive ---
         reify_mesh_morph::diagnostics::reset_for_test();
-        reify_mesh_morph::diagnostics::record_morphed();
+        seed_for_test(MorphOutcome::Morphed);
 
         let result_no_reset = super::handle_mesh_morph_stats(serde_json::json!({}))
             .await
@@ -3742,7 +3627,7 @@ mod tests {
     async fn handle_mesh_morph_stats_returns_counters_and_session_start() {
         // Acquire process-global lock so no concurrent test races on counters.
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Reset all 7 diagnostic counters to zero for a clean baseline.
+        // Reset all 8 diagnostic counters to zero for a clean baseline.
         reify_mesh_morph::diagnostics::reset_for_test();
 
         let result = super::handle_mesh_morph_stats(serde_json::json!({}))
@@ -3751,11 +3636,12 @@ mod tests {
 
         assert!(result.is_object(), "response must be a JSON object");
 
-        // All seven named buckets must be present and zero after reset.
+        // All eight named buckets must be present and zero after reset.
         let buckets = [
             "morphed",
             "remeshed_quality_hard_fail",
             "remeshed_quality_soft_fail",
+            "remeshed_solver_error",
             "ineligible_structural_change",
             "ineligible_bijection_failure",
             "ineligible_naming_error",
@@ -3777,6 +3663,29 @@ mod tests {
         assert!(
             session_start > 0,
             "session_start_unix_ms must be > 0; got {session_start}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_mesh_morph_stats_reports_seeded_remeshed_solver_error() {
+        use reify_mesh_morph::diagnostics::{MorphOutcome, seed_for_test};
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reify_mesh_morph::diagnostics::reset_for_test();
+        seed_for_test(MorphOutcome::RemeshedSolverError);
+
+        let result = super::handle_mesh_morph_stats(serde_json::json!({}))
+            .await
+            .expect("handle_mesh_morph_stats must succeed");
+
+        assert_eq!(
+            result["remeshed_solver_error"].as_u64(),
+            Some(1),
+            "an injected solver failure must surface as remeshed_solver_error"
+        );
+        assert_eq!(
+            result["morphed"].as_u64(),
+            Some(0),
+            "seeding the solver-error bucket must not touch morphed"
         );
     }
 

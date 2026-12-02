@@ -7,12 +7,12 @@
 //! ```ri
 //! structure def DirectionalSelectors {
 //!     let b1  = box(10mm, 10mm, 10mm)
-//!     let dir = vec3(0.0, 0.0, 1.0)
+//!     let up = dir(0, 0, 1)
 //!     let tol = 1deg
-//!     let top = faces_by_normal(b1, dir, tol)
+//!     let top = faces_by_normal(b1, up, tol)
 //!
 //!     let b2   = box(10mm, 20mm, 30mm)
-//!     let vert = edges_parallel_to(b2, dir, tol)
+//!     let vert = edges_parallel_to(b2, up, tol)
 //! }
 //! ```
 //!
@@ -38,19 +38,17 @@
 //! Modelled on `topology_selectors_tests.rs::box_faces_integration_test` and
 //! `kernel_queries_normal_smoke.rs`.
 
-use super::fixture_scaffolding::assert_selector_leaf;
 use reify_constraints::SimpleConstraintChecker;
 use reify_core::identity::ValueCellId;
 use reify_core::ty::SelectorKind;
 use reify_eval::Engine;
 use reify_ir::ExportFormat;
 use reify_ir::value::LeafQuery;
-use reify_test_support::{errors_only, parse_and_compile_with_stdlib};
+use reify_test_support::{assert_selector_leaf, errors_only, parse_and_compile_with_stdlib};
 
-const FIXTURE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/kernel_queries/directional_selectors.ri"
-);
+fn fixture_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("kernel_queries/directional_selectors.ri")
+}
 
 /// End-to-end pin for KGQ-ι re-typed by task 4118 (γ): `faces_by_normal` and
 /// `edges_parallel_to` on a box both build a kernel-free `Value::Selector(kind)`
@@ -60,7 +58,7 @@ const FIXTURE_PATH: &str = concat!(
 fn directional_selectors_compile_and_return_geometry_handles() {
     // ── assertion 1: fixture exists and compiles cleanly (unconditional) ──────
 
-    let source = std::fs::read_to_string(FIXTURE_PATH)
+    let source = std::fs::read_to_string(fixture_path())
         .expect("examples/kernel_queries/directional_selectors.ri should exist (task 3618)");
     let compiled = parse_and_compile_with_stdlib(&source);
     assert!(
@@ -79,7 +77,7 @@ fn directional_selectors_compile_and_return_geometry_handles() {
     let checker = SimpleConstraintChecker;
     let kernel: Box<dyn reify_ir::GeometryKernel> =
         Box::new(reify_kernel_occt::OcctKernelHandle::spawn());
-    let mut engine = Engine::new(Box::new(checker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(kernel));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // ── faces_by_normal: kernel-free Value::Selector(Face), ByNormal{+z,1°} ───

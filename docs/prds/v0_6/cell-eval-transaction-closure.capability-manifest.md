@@ -1,6 +1,6 @@
 # Capability manifest — cell-eval-transaction-closure
 
-PRD: `docs/prds/v0_6/cell-eval-transaction-closure.md`. Machine-readable twin: `cell-eval-transaction-closure.capability-manifest.yaml` (schema: dark-factory `shared.capability_manifest.CapabilityManifestDoc`, 23 task blocks, 60 capabilities; φ and χ added by the 2026-10-16 gap-fill, `plans/gap-fill-deliberation-reify-20261016.md` §K3-D1 / §K3-D5). Task ids stamped by `commit_planning` 2026-10-13: α #8858, β #8859, ν #8860, γ #8861, δ #8862, ε #8863, η #8864, ι #8865, θ #8866, ζ #8867, κ #8868, λ #8869, μ #8870, σ #8871, τ #8872, ξ #8873, ο #8874, π #8875, ρ #8876, υ #8877, ω #8878; 2026-10-16: φ #9292, χ #9294. The milestone MS (§9) is not a leaf and has no block.
+**AS-AUTHORED record: the PRD was stamped SUPERSEDED on 2026-11-26** (by the new evaluation engine, `docs/prds/evaluation-core.md` and the PRDs under capstone #10552). The capabilities below are decompose-time evidence about the old orchestration, not current claims or work to do. PRD: `docs/prds/v0_6/cell-eval-transaction-closure.md`. Machine-readable twin: `cell-eval-transaction-closure.capability-manifest.yaml` (schema: dark-factory `shared.capability_manifest.CapabilityManifestDoc`, 23 task blocks, 60 capabilities; φ and χ added by the 2026-10-16 gap-fill, `plans/gap-fill-deliberation-reify-20261016.md` §K3-D1 / §K3-D5). Task ids stamped by `commit_planning` 2026-10-13: α #8858, β #8859, ν #8860, γ #8861, δ #8862, ε #8863, η #8864, ι #8865, θ #8866, ζ #8867, κ #8868, λ #8869, μ #8870, σ #8871, τ #8872, ξ #8873, ο #8874, π #8875, ρ #8876, υ #8877, ω #8878; 2026-10-16: φ #9292, χ #9294. The milestone MS (§9) is not a leaf and has no block.
 
 **Code anchors** verified against main `a4a8862bcc` (2026-10-13). Cite-by-symbol; re-locate lines at implementation time.
 
@@ -59,7 +59,7 @@ Verdicts: PASS = the binding held at authoring (read or probed this session, or 
 | π | partition-symbols-located | cache h14 P1/P3 present; P4 deleted by #8675 | PASS | path `crates/reify-eval/src/freshness_derive.rs` present |
 | π | nodeid-move-vs-s3-oq5 | ruled OQ-4 (A); no `cache → cell_commit` edge with the seal in `cache.rs` | PASS (ruled) | path `crates/reify-eval/src/node_id.rs` present |
 | ρ | hash-algo-tests-misfiled | 29 tests in persistent_cache's `mod tests`; existing home `engine_hash_tests.rs` (9 tests) | PASS | grep `fn compose_engine_version_hash_is_order_sensitive` present in `engine_hash_tests.rs` |
-| ρ | shims-are-s7 | #8551 pending | PASS | — |
+| ρ | shims-are-s7 | #8551 landed (merge 514cc0b991, 2026-11-04) | PASS | — |
 | υ | differential-harness-exists | `tests/common/differential.rs` included by `harness_cache` binaries; fixture sources inlined | PASS | manual |
 | ω | terminal-status-stamped | overlay closed terminal vocabulary | PASS | grep `^\*\*Status:\*\* SHIPPED` present in the PRD |
 | φ | replay-entry-absent | no `replay_last_eval` in `crates/reify-eval/src` at main c7bbfe2519 (gap-fill K3-D1) | PASS | grep `fn replay_last_eval` present in `crates/reify-eval/src/` |

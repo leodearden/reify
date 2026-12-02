@@ -1,0 +1,10 @@
+import std.fea.multi_case
+import std.si_units
+
+structure def Plate {
+    let body = box(40mm, 10mm, 5mm)
+    let tip = PointLoad(point: vertex(body, "tip"), force: 100.0)
+    let inside = PressureLoad(magnitude: 2000000.0)
+    let shear = TractionLoad(face: face(body, "top"), traction: 1000.0)
+    let weight = BodyForce(force_density: 78000.0)
+}

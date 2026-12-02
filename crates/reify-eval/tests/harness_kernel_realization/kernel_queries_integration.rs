@@ -44,7 +44,7 @@
 //! | `intersects`        | overlap / apart                 | `kernel_queries_intersects_smoke::intersects_smoke_evals_expected_booleans` |
 //! | `geo_equiv`         | identical / within-tol / diff   | `kernel_queries_geo_equiv_smoke::geo_equiv_smoke_evals_expected_booleans`   |
 //! | `angle`             | orthogonal / parallel           | `kernel_queries_angle_smoke::angle_smoke_evals_to_ninety_degrees`           |
-//! | `normal`            | +z face / sphere                | `kernel_queries_normal_smoke::normal_smoke_compiles_as_vec3_real_and_face_normal_at_ffis` + OCCT-kernel-occt/tests/face_differential_integration.rs |
+//! | `normal`            | +z face / sphere                | `kernel_queries_normal_smoke::normal_smoke_compiles_as_direction_and_face_normal_at_ffis` + OCCT-kernel-occt/tests/face_differential_integration.rs |
 //! | `curvature(surface)`| sphere κ_max=κ_min=1/r          | `kernel_queries_curvature_smoke::curvature_smoke_compiles_and_occt_query_chain_live` |
 //! | `curvature(curve)`  | circular edge κ=1/r             | `kernel_queries_curvature_smoke::curvature_smoke_compiles_and_occt_query_chain_live` + reify-kernel-occt/tests/harness_occt/curve_curvature_integration.rs |
 //! | `length`            | 10/20/30mm box edges            | `kernel_queries_length_perimeter::length_perimeter_compiles_and_occt_queries_match_expected` |
@@ -69,10 +69,9 @@ use reify_ir::{ExportFormat, GeometryOp, GeometryQuery, Value};
 
 use super::fixture_scaffolding::read_and_compile_fixture;
 
-const ALL_QUERIES_WALK_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/kernel_queries/all_queries_walk.ri"
-);
+fn all_queries_walk_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("kernel_queries/all_queries_walk.ri")
+}
 
 /// Pins fixture presence and that every in-scope §2 helper name/signature
 /// resolves at compile time (no ERROR diagnostics) on every CI runner.
@@ -84,7 +83,7 @@ fn all_queries_walk_compiles_with_stdlib_no_errors() {
     // Warnings from Undef eval are acceptable pre-Phase-3; only error-severity
     // diagnostics fail the compile.
     read_and_compile_fixture(
-        ALL_QUERIES_WALK_PATH,
+        &all_queries_walk_path(),
         "examples/kernel_queries/all_queries_walk.ri (task 3626 step-2)",
     );
 }
@@ -103,7 +102,7 @@ fn all_queries_walk_compiles_with_stdlib_no_errors() {
 fn all_queries_walk_evals_top_level_helpers_to_non_undef() {
     // ── always-on: fixture exists and compiles cleanly ────────────────────────
     let compiled = read_and_compile_fixture(
-        ALL_QUERIES_WALK_PATH,
+        &all_queries_walk_path(),
         "examples/kernel_queries/all_queries_walk.ri (task 3626 step-2)",
     );
 
@@ -118,7 +117,7 @@ fn all_queries_walk_evals_top_level_helpers_to_non_undef() {
     let checker = SimpleConstraintChecker;
     let kernel: Box<dyn reify_ir::GeometryKernel> =
         Box::new(reify_kernel_occt::OcctKernelHandle::spawn());
-    let mut engine = Engine::new(Box::new(checker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(kernel));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // Helper: assert a cell is Some(v) with v != Value::Undef and the expected variant.
@@ -315,9 +314,9 @@ fn multi_feature_part_sub_handle_queries_return_non_undef() {
 
     let box_handle = kernel
         .execute(&GeometryOp::Box {
-            width: Value::Real(10.0e-3),
-            height: Value::Real(20.0e-3),
-            depth: Value::Real(30.0e-3),
+            size_x: Value::Real(10.0e-3),
+            size_y: Value::Real(20.0e-3),
+            size_z: Value::Real(30.0e-3),
         })
         .expect("box(10mm, 20mm, 30mm) should build via OCCT");
 
@@ -556,9 +555,9 @@ fn profile_topology_selectors_and_sub_handle_memory() {
     let n_iters = 100_usize;
     let box_handle = kernel
         .execute(&GeometryOp::Box {
-            width: Value::Real(10.0e-3),
-            height: Value::Real(20.0e-3),
-            depth: Value::Real(30.0e-3),
+            size_x: Value::Real(10.0e-3),
+            size_y: Value::Real(20.0e-3),
+            size_z: Value::Real(30.0e-3),
         })
         .expect("box should build for latency profiling");
 

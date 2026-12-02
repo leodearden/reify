@@ -52,9 +52,10 @@ fn load_case_ctor_round_trips_to_structure_instance() {
 structure def LoadCaseFixture {
     let case = LoadCase(
         name: "g",
-        loads: [PointLoad(point: "a", force: 10.0), PointLoad(point: "b", force: 20.0)],
-        supports: [FixedSupport(target: "r")]
+        loads: [PointLoad(point: vertex(body, "a"), force: 10.0N), PointLoad(point: vertex(body, "b"), force: 20.0N)],
+        supports: [FixedSupport(target: face(body, "r"))]
     )
+    let body = box(1000mm, 100mm, 100mm)
 }
 "#;
 
@@ -181,12 +182,13 @@ fn load_case_member_access_reads_name_loads_supports_through() {
 structure def LoadCaseAccess {
     let case          = LoadCase(
         name: "g",
-        loads: [PointLoad(point: "a", force: 10.0), PointLoad(point: "b", force: 20.0)],
-        supports: [FixedSupport(target: "r")]
+        loads: [PointLoad(point: vertex(body, "a"), force: 10.0N), PointLoad(point: vertex(body, "b"), force: 20.0N)],
+        supports: [FixedSupport(target: face(body, "r"))]
     )
     let case_name     = self.case.name
     let first_load    = self.case.loads[0]
     let first_support = self.case.supports[0]
+    let body = box(1000mm, 100mm, 100mm)
 }
 "#;
 
@@ -254,16 +256,16 @@ structure def LoadCaseAccess {
 /// stdlib prelude AND its documented signal cells evaluate to the correct Value
 /// shapes.
 ///
-/// Path is CARGO_MANIFEST_DIR-anchored per the task-348 convention:
-/// `crates/reify-eval` → `../../examples/load_case.ri` (workspace root).
+/// The path resolves under `examples_corpus::examples_dir()`.
 ///
 /// Pins compile-cleanness AND that the example actually exercises the
 /// user-observable signal cells documented in the file's comments.
 #[test]
 fn load_case_example_evals_clean_and_exercises_signal_cells() {
-    const EXAMPLE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/load_case.ri");
-
-    let src = std::fs::read_to_string(EXAMPLE_PATH).expect("read examples/load_case.ri");
+    let src = std::fs::read_to_string(
+        reify_test_support::examples_corpus::examples_dir().join("load_case.ri"),
+    )
+    .expect("read examples/load_case.ri");
     let compiled = parse_and_compile_with_stdlib(&src);
 
     // Must compile with zero Error-severity diagnostics.

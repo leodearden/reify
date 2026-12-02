@@ -35,7 +35,7 @@ fn helix_sweep_through_full_pipeline_succeeds() {
     }
 
     let source = r#"structure S {
-    let groove = sweep(translate(rotate(circle(3mm), 1.0, 0.0, 0.0, -90deg), 24mm, 0mm, 0mm), helix(24mm, 7mm, 63mm))
+    let groove = sweep(translate(rotate(circle(3mm), dir(1.0, 0.0, 0.0), -90deg), 24mm, 0mm, 0mm), helix(24mm, 7mm, 63mm))
 }"#;
 
     // ---- Parse ----
@@ -63,7 +63,7 @@ fn helix_sweep_through_full_pipeline_succeeds() {
     let checker = reify_constraints::SimpleConstraintChecker;
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)));
 
     let tess_result = engine.tessellate_realizations(&compiled);
     let geom_errors: Vec<_> = tess_result
@@ -98,7 +98,7 @@ fn helix_sweep_through_full_pipeline_succeeds() {
     let checker2 = reify_constraints::SimpleConstraintChecker;
     let mut planner2 = reify_geometry::SingleKernelHolder::new();
     planner2.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let mut engine2 = reify_eval::Engine::new(Box::new(checker2), Some(Box::new(planner2)));
+    let mut engine2 = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker2), Some(Box::new(planner2)));
 
     let build_result = engine2.build(&compiled, ExportFormat::Step);
     let build_errors: Vec<_> = build_result

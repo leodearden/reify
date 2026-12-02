@@ -21,19 +21,23 @@
 #
 # FRESHNESS REFERENCE
 # --------------------
-# Binary mtime is compared against the last git commit epoch of
-# crates/reify-audit/ (`git log -1 --format=%ct -- crates/reify-audit`).
-# A binary with mtime >= crate epoch is considered fresh.
+# Two predicates, chosen by whether the binary has a build record
+# (`<bin>.build-record`, written only by scripts/reify-audit-reinstall.sh):
+#   - record present: the binary is fresh when no file of its recorded source
+#     closure changed between the recorded commit and HEAD
+#     (scripts/reify_audit_build_record.py, reached via
+#     reify_audit_record_verdict below);
+#   - no record (every target/release consumer): binary mtime >= the last
+#     commit epoch of crates/reify-audit/
+#     (`git log -1 --format=%ct -- crates/reify-audit`), pending #6642.
+# Rationale: docs/architecture-audit/f-infra-design.md §11.1.6.
 #
 # SCOPE LIMITATION
 # -----------------
-# The freshness reference only tracks changes inside crates/reify-audit/. A
-# fix that lands in a workspace dependency crate (one that reify-audit links but
-# that lives elsewhere) does NOT advance this epoch — the binary may be judged
-# fresh even though it predates the fix. Dependency changes that affect
-# reify-audit behaviour must also touch crates/reify-audit/ (e.g. bump the dep
-# version in Cargo.toml) or be added to scripts/release-sensitive-crates.txt so
-# the merge-gate release pass rebuilds target/release/reify-audit.
+# The record predicate covers reify-audit's path dependencies and ignores
+# commits that touch only baselines or tests. The mtime predicate does neither:
+# it tracks crates/reify-audit/ alone, so a fix landing in a dependency crate
+# leaves it fresh, and a baseline-only commit makes it stale.
 #
 # FAIL-OPEN POLICY
 # -----------------
@@ -143,18 +147,19 @@
 # TWO ALTERNATIVES REJECTED, both on measurement rather than taste:
 # - Auto-reinstall inline (i.e. REBUILD mode here).  It cannot fit: the hook's
 #   budget is a 30s timeout held under fused-memory's per-project write lock,
-#   while `cargo install --path crates/reify-audit` pulls the whole reify
-#   compiler stack via reify-test-support.  It would convert a refusal into a
-#   TIMEOUT refusal AND serialize every task mutation on the project behind a
-#   30s stall per flip.
+#   and a release build of reify-audit is minutes, not seconds.  It would
+#   convert a refusal into a TIMEOUT refusal AND serialize every task mutation
+#   on the project behind a 30s stall per flip.  The reinstall runs out of band
+#   instead: hooks/reference-transaction launches scripts/reify-audit-reinstall.sh
+#   whenever main advances (§11.1.6).
 # - Adding reify-audit to scripts/release-sensitive-crates.txt.  Wrong
 #   mechanism: that file declares which crates have tests whose behaviour
 #   differs between debug and release, so the merge-gate RELEASE pass runs
 #   them.  It never invokes `cargo install` and never touches ~/.cargo/bin.
 #   Worse, tests/infra/test_release_scoped_scope.sh asserts SET EQUALITY
 #   between that list and a grep-derived set, so an unjustified entry reds the
-#   gate.  A real post-landing install path is orchestrator/merge-worker
-#   territory, not this library's.
+#   gate.  The post-landing install path is the hook-launched installer
+#   above, not this library.
 
 # Source guard — prevent double-sourcing.
 if [ "${_REIFY_AUDIT_FRESHNESS_SH_SOURCED:-}" = "1" ]; then
@@ -187,17 +192,41 @@ reify_audit_crate_commit_epoch() {
     git -C "$repo_root" log -1 --format="%ct" -- crates/reify-audit 2>/dev/null || true
 }
 
+# reify_audit_record_verdict <bin> <repo_root> <rev>
+#
+# Judges <bin> by its build record at <rev>: prints one line of evidence and
+# returns 0 CURRENT, 1 CHANGED, 2 NO_RECORD, 3 BAD_RECORD or 4 UNCOMPARABLE.
+# Callers treat any other code (127: no python3) like NO_RECORD. The one entry
+# point to scripts/reify_audit_build_record.py for every bash caller; the
+# record's path convention lives in that module alone.
+reify_audit_record_verdict() {
+    python3 "$_FRESHNESS_SCRIPT_DIR/reify_audit_build_record.py" check --bin "$1" --repo "$2" --rev "$3"
+}
+
 # reify_audit_is_stale <bin> [repo_root]
 #
-# Returns 0 (stale) when:
+# A binary with a build record is judged by it at HEAD:
+#   CURRENT -> fresh (stale only if the binary is missing);
+#   CHANGED, BAD_RECORD, UNCOMPARABLE -> stale.
+# Otherwise (no record), returns 0 (stale) when:
 #   - binary is missing
 #   - binary mtime < crate commit epoch
-# Returns 1 (fresh) when:
+# and 1 (fresh) when:
 #   - binary mtime >= crate commit epoch
 #   - crate commit epoch is undeterminable (fail-open)
 reify_audit_is_stale() {
     local bin="$1"
     local repo_root="${2:-$PWD}"
+
+    local verdict_rc=0
+    reify_audit_record_verdict "$bin" "$repo_root" HEAD >/dev/null || verdict_rc=$?
+    case "$verdict_rc" in
+        0)
+            if [ -f "$bin" ]; then return 1; fi
+            return 0
+            ;;
+        1|3|4) return 0 ;;
+    esac
 
     local epoch
     epoch=$(reify_audit_crate_commit_epoch "$repo_root")
@@ -230,6 +259,29 @@ reify_audit_is_stale() {
     fi
 
     return 1
+}
+
+# reify_audit_stale_evidence <bin> [repo_root]
+#
+# Prints the observed evidence behind a stale verdict: the build-record verdict
+# line for a binary judged by its record, otherwise its mtime and the crate
+# commit epoch.
+reify_audit_stale_evidence() {
+    local bin="$1"
+    local repo_root="${2:-$PWD}"
+
+    local line verdict_rc=0
+    line=$(reify_audit_record_verdict "$bin" "$repo_root" HEAD) || verdict_rc=$?
+    case "$verdict_rc" in
+        0|1|3|4)
+            printf '%s' "$line"
+            return 0
+            ;;
+    esac
+    local epoch btime
+    epoch=$(reify_audit_crate_commit_epoch "$repo_root")
+    btime=$(portable_mtime "$bin" 2>/dev/null) || btime="<unreadable>"
+    printf 'mtime %s < crate commit epoch %s' "$btime" "$epoch"
 }
 
 # reify_audit_guard <bin> <mode> [repo_root]
@@ -394,10 +446,10 @@ reify_audit_guard() {
         # name the blast radius; the rc-0 advisory must NOT, because nothing
         # is blocked there.
         local _not_a_finding="This is a reify-audit BINARY FRESHNESS condition from scripts/reify-audit-freshness.sh — it is infrastructure, NOT an audit finding: it is not about metadata.files and not about the done_provenance ancestor check."
-        # Keep the substring "reinstall with: cargo install ..." verbatim:
-        # scripts/deploy-reify-audit-predone-hook.sh greps for it.
-        local _remedy="Fix: reinstall with: cargo install --path crates/reify-audit --root ~/.cargo --force"
+        local _remedy="Fix: reinstall with: bash scripts/reify-audit-reinstall.sh (from the main checkout; it also runs by itself whenever main advances)"
         local _blast="BLOCKING: this exit 125 blocks EVERY done-flip in this project until fixed."
+        local _evidence
+        _evidence=$(reify_audit_stale_evidence "$bin" "$repo_root")
 
         if [ -x "$bin" ] && [ "${REIFY_AUDIT_FRESHNESS_STRICT:-0}" != "1" ]; then
             # Fail OPEN: run the STALE detector rather than no detector.  It
@@ -405,7 +457,7 @@ reify_audit_guard() {
             # aside.  That is strictly the pre-existing risk profile of the
             # binary already installed, and a far weaker risk than a
             # project-wide inability to mark work done.
-            echo "$REIFY_AUDIT_E_BIN_STALE: '$bin' predates crates/reify-audit (mtime $btime < crate commit epoch $epoch).
+            echo "$REIFY_AUDIT_E_BIN_STALE: '$bin' predates the reify-audit source ($_evidence).
 $_not_a_finding
 FAILING OPEN: running the stale detector anyway so done-flips are not blocked project-wide.
 $_remedy
@@ -418,7 +470,7 @@ Set REIFY_AUDIT_FRESHNESS_STRICT=1 to refuse instead of falling open." >&2
         # misread "the operator chose strict" as "no binary on disk".
         if [ -x "$bin" ]; then
             # Present and runnable — merely old — and strict is armed.
-            echo "$REIFY_AUDIT_E_BIN_STALE: '$bin' predates crates/reify-audit (mtime $btime < crate commit epoch $epoch); REIFY_AUDIT_FRESHNESS_STRICT=1 is set, refusing rather than falling open.
+            echo "$REIFY_AUDIT_E_BIN_STALE: '$bin' predates the reify-audit source ($_evidence); REIFY_AUDIT_FRESHNESS_STRICT=1 is set, refusing rather than falling open.
 $_not_a_finding
 $_blast Unset REIFY_AUDIT_FRESHNESS_STRICT to fall open instead.
 $_remedy" >&2

@@ -56,16 +56,19 @@ use reify_kernel_occt::OcctKernel;
 use reify_test_support::{assert_no_eval_errors, compile_source_named, make_engine};
 
 /// Absolute path to the shipped perforated-plate fixture.
-const FIXTURE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/perforated_plate.ri"
-);
+fn fixture_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("perforated_plate.ri")
+}
 
 /// Load the fixture source, panicking with a clear message if it is absent (the
 /// RED state before step-10 authors it).
 fn load_fixture() -> String {
-    fs::read_to_string(FIXTURE_PATH)
-        .unwrap_or_else(|e| panic!("{FIXTURE_PATH} should exist (authored in step-10): {e}"))
+    fs::read_to_string(fixture_path()).unwrap_or_else(|e| {
+        panic!(
+            "{} should exist (authored in step-10): {e}",
+            fixture_path().display()
+        )
+    })
 }
 
 /// Return the Error-severity diagnostics from a slice, for precise failure text.
@@ -210,7 +213,7 @@ fn perforated_plate_builds_to_step_occt() {
     let checker = reify_constraints::SimpleConstraintChecker;
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let build_errs = error_msgs(&result.diagnostics);
@@ -257,9 +260,9 @@ fn perforated_plate_volume_and_topology_occt() {
     // The solid plate — a proper closed solid (watertight anchor).
     let plate = kernel
         .execute(&GeometryOp::Box {
-            width: v(PLATE_SIZE),
-            height: v(PLATE_SIZE),
-            depth: v(THICKNESS),
+            size_x: v(PLATE_SIZE),
+            size_y: v(PLATE_SIZE),
+            size_z: v(THICKNESS),
         })
         .expect("plate box should succeed")
         .id;

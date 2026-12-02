@@ -5,8 +5,10 @@
 //! and integration with existing type resolution paths.
 
 use reify_compiler::CompiledTypeAlias;
-use reify_core::{ContentHash, SourceSpan, Type};
-use reify_test_support::{compile_source, errors_only};
+use reify_core::{ContentHash, Diagnostic, SourceSpan, Type};
+use reify_test_support::{
+    compile_source, compile_source_named, compile_source_with_prelude, errors_only,
+};
 
 // ─── step-1: CompiledTypeAlias data structures ──────────────────────────────
 
@@ -21,6 +23,7 @@ fn compiled_type_alias_fields_exist() {
         }),
         type_params: vec![],
         type_expr: None,
+        body_scope: None,
         is_pub: true,
         span: dummy_span,
         content_hash: hash,
@@ -1043,6 +1046,240 @@ fn self_recursive_parameterized_alias_does_not_stack_overflow() {
     );
 }
 
+// ─── parametric alias arity mismatch ──────────────────────────────────────
+
+/// The text of `source` that `diagnostic`'s first label covers; `None` when the
+/// label's span does not lie inside `source`.
+fn first_label_text<'a>(source: &'a str, diagnostic: &Diagnostic) -> Option<&'a str> {
+    let span = diagnostic.labels.first()?.span;
+    source.get(span.start as usize..span.end as usize)
+}
+
+/// Assert `errs` hold exactly one alias-arity error — one naming `P` and
+/// stating `counts` (e.g. `expects 1 type argument(s), got 2`) — and that its
+/// first label covers `anchor` in `source`: the written use that triggered the
+/// instantiation, in the module the diagnostic will be rendered against.
+fn assert_sole_arity_error_covers(errs: &[&Diagnostic], source: &str, counts: &str, anchor: &str) {
+    let arity_errs: Vec<&Diagnostic> = errs
+        .iter()
+        .copied()
+        .filter(|d| d.message.contains("type argument(s)"))
+        .collect();
+    let [arity_err] = arity_errs.as_slice() else {
+        panic!("expected exactly one arity diagnostic; got: {errs:?}");
+    };
+    assert!(
+        arity_err.message.contains("'P'") && arity_err.message.contains(counts),
+        "expected an arity error naming P and stating `{counts}`; got: {errs:?}"
+    );
+    assert_eq!(
+        first_label_text(source, arity_err),
+        Some(anchor),
+        "the arity error must be labelled at the use that triggered the \
+         instantiation, not at an offset into an alias definition; got: {arity_err:?}"
+    );
+}
+
+#[test]
+fn nested_parametric_alias_arity_mismatch_names_inner_alias() {
+    let source = r#"
+        type P<T> = List<T>
+        type Q<X> = P<X, X>
+        structure def S {
+            param q : Q<Int> = [1]
+        }
+    "#;
+    let module = compile_source(source);
+    assert_sole_arity_error_covers(
+        &errors_only(&module),
+        source,
+        "expects 1 type argument(s), got 2",
+        "Q<Int>",
+    );
+}
+
+/// A non-parametric alias body is resolved eagerly by the alias-DFS pre-pass,
+/// which surfaces the nested arity error itself
+/// (`AliasInnerDiagPolicy::Propagate`); resolving `param r : R` afterwards must
+/// not report it a second time.
+#[test]
+fn alias_dfs_nested_arity_mismatch_is_reported_once_at_the_body_use() {
+    let source = r#"
+        type P<T> = List<T>
+        type Q<X> = P<X, X>
+        type R = Q<Int>
+        structure def S {
+            param r : R = [1]
+        }
+    "#;
+    let module = compile_source(source);
+    assert_sole_arity_error_covers(
+        &errors_only(&module),
+        source,
+        "expects 1 type argument(s), got 2",
+        "Q<Int>",
+    );
+}
+
+/// The arity error raised while expanding a PRELUDE alias joins the CONSUMER's
+/// diagnostics, so its label must index the consumer's source (see
+/// `AliasBodyUseSite::span`). Anchored in the prelude alias's own body it would
+/// be an offset into a file the consumer never opened.
+#[test]
+fn prelude_nested_alias_arity_mismatch_is_anchored_in_the_consumer_source() {
+    let consumer_source = "structure def S { param q : Q<Int> = [1] }";
+    let compiled = compile_source_with_prelude(
+        consumer_source,
+        &[compile_source_named(
+            "pub type P<T> = List<T>\npub type Q<X> = P<X, X>\n",
+            "arity_prelude",
+        )],
+    );
+    assert_sole_arity_error_covers(
+        &errors_only(&compiled),
+        consumer_source,
+        "expects 1 type argument(s), got 2",
+        "Q<Int>",
+    );
+}
+
+/// Written directly, `P<Int, Int>` is itself the use: the arity error is
+/// labelled there, not at `P`'s definition.
+#[test]
+fn direct_alias_arity_mismatch_is_anchored_at_the_use() {
+    let source = r#"
+        type P<T> = List<T>
+        structure def S {
+            param q : P<Int, Int> = undef
+        }
+    "#;
+    let module = compile_source(source);
+    assert_sole_arity_error_covers(
+        &errors_only(&module),
+        source,
+        "expects 1 type argument(s), got 2",
+        "P<Int, Int>",
+    );
+}
+
+/// A non-parametric alias body naming `P` directly is resolved by the alias-DFS
+/// pre-pass, which surfaces the arity error at that body use; resolving
+/// `param r : R` afterwards must not report it a second time.
+#[test]
+fn alias_dfs_direct_arity_mismatch_is_reported_once_at_the_body_use() {
+    let source = r#"
+        type P<T> = List<T>
+        type R = P<Int, Int>
+        structure def S {
+            param r : R = undef
+        }
+    "#;
+    let module = compile_source(source);
+    assert_sole_arity_error_covers(
+        &errors_only(&module),
+        source,
+        "expects 1 type argument(s), got 2",
+        "P<Int, Int>",
+    );
+}
+
+/// As for the nested spelling, a direct use of a PRELUDE alias raises its arity
+/// error into the CONSUMER's diagnostics: anchored at the alias definition it
+/// would be an offset into a file the consumer never opened.
+#[test]
+fn prelude_direct_alias_arity_mismatch_is_anchored_in_the_consumer_source() {
+    let consumer_source = "structure def S { param q : P<Int, Int> = undef }";
+    let compiled = compile_source_with_prelude(
+        consumer_source,
+        &[compile_source_named(
+            "pub type P<T> = List<T>\n",
+            "arity_prelude",
+        )],
+    );
+    assert_sole_arity_error_covers(
+        &errors_only(&compiled),
+        consumer_source,
+        "expects 1 type argument(s), got 2",
+        "P<Int, Int>",
+    );
+}
+
+// An alias with defaulted params accepts a RANGE of argument counts
+// (`required..=total`, reported as `N-M`) rather than one exact count, so the
+// nested path's range logic is only reached by a nested alias that has defaults.
+
+/// `P<A, B = Int>` takes one or two arguments, so the nested `P<X>` is in range:
+/// no arity error, and `B` falls back to its default.
+#[test]
+fn nested_alias_with_defaulted_param_accepts_the_in_range_arity() {
+    let source = r#"
+        type P<A, B = Int> = Map<A, B>
+        type Q<X> = P<X>
+        structure def S {
+            param q : Q<String> = undef
+        }
+    "#;
+    let module = compile_source(source);
+    let errs = errors_only(&module);
+    assert!(
+        errs.is_empty(),
+        "an in-range nested arity must not be reported; got: {errs:?}"
+    );
+    let q_cell = module
+        .templates
+        .iter()
+        .find(|t| t.name == "S")
+        .expect("S not found")
+        .value_cells
+        .iter()
+        .find(|c| c.id.member == "q")
+        .expect("q not found");
+    assert_eq!(
+        q_cell.cell_type,
+        Type::Map(Box::new(Type::String), Box::new(Type::Int)),
+        "Q<String> = P<String> must fill P's defaulted `B` with Int"
+    );
+}
+
+/// One argument past `P<A, B = Int>`'s total: reported as the `1-2` range.
+#[test]
+fn nested_alias_with_defaulted_param_reports_excess_arity_as_a_range() {
+    let source = r#"
+        type P<A, B = Int> = Map<A, B>
+        type Q<X> = P<X, X, X>
+        structure def S {
+            param q : Q<Int> = undef
+        }
+    "#;
+    let module = compile_source(source);
+    assert_sole_arity_error_covers(
+        &errors_only(&module),
+        source,
+        "expects 1-2 type argument(s), got 3",
+        "Q<Int>",
+    );
+}
+
+/// One argument short of `P<A, B, C = Int>`'s required two: reported as the
+/// `2-3` range, so the lower bound counts only the params without defaults.
+#[test]
+fn nested_alias_with_defaulted_param_reports_missing_arity_as_a_range() {
+    let source = r#"
+        type P<A, B, C = Int> = Map<A, B>
+        type Q<X> = P<X>
+        structure def S {
+            param q : Q<Int> = undef
+        }
+    "#;
+    let module = compile_source(source);
+    assert_sole_arity_error_covers(
+        &errors_only(&module),
+        source,
+        "expects 2-3 type argument(s), got 1",
+        "Q<Int>",
+    );
+}
+
 // ─── step-33: module boundary separation — CompiledTypeAlias ───────────────
 
 #[test]
@@ -1307,11 +1544,12 @@ mod alias_to_entity_type_parity {
 
     // ── Regression locks ────────────────────────────────────────────────────
     //
-    // Both PASS on `main` today. They are the safety net for the deferred
-    // use-site resolution added by task #6259: the first pins that the deferral
-    // terminates on a cycle instead of recursing forever, the second pins that
-    // re-resolving an alias body at each use site does not re-emit the
-    // definition-site diagnostic for that body.
+    // All PASS on `main` today. They are the safety net for the deferred
+    // use-site resolution added by task #6259: the first two pin that the
+    // deferral terminates on a cycle instead of recursing forever, the second
+    // of them that the guard holds its marker across a repeated
+    // self-reference; the last pins that re-resolving an alias body at each
+    // use site does not re-emit the definition-site diagnostic for that body.
 
     #[test]
     fn circular_alias_still_terminates_and_reports_a_cycle() {
@@ -1327,6 +1565,21 @@ mod alias_to_entity_type_parity {
         assert!(
             errs.iter().any(|d| d.message.contains("circular type alias")),
             "a circular alias must still report the cycle; got: {:?}",
+            errs.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn circular_alias_naming_itself_twice_terminates_and_reports_a_cycle() {
+        let source = "structure def S<A, B> {\n    param k : Length\n}\n\
+                      type C1 = S<C1, C1>\n\
+                      structure def D {\n    param p : C1\n}\n";
+        let module = compile_source_with_stdlib(source);
+        let errs = errors_only(&module);
+        assert!(
+            errs.iter()
+                .any(|d| d.message.contains("circular type alias 'C1'")),
+            "an alias naming itself twice must still report the cycle; got: {:?}",
             errs.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
     }
@@ -1604,10 +1857,12 @@ mod alias_to_entity_type_other_emit_sites {
 // regression lock.
 //
 // The revert-detectors are ABSOLUTE-value locks living elsewhere — the task-6416
-// sections of `tests/constraint_def_compile_tests.rs` (def-side `ty` values) and
-// `tests/constraint_inst_tests.rs` (instantiation-site diagnostic counts). Named
-// by section rather than by test, because nothing keeps a cross-file test name
-// honest.
+// sections of
+// `crates/reify-compiler/tests/harness_statement_semantics/constraint_def_compile_tests.rs`
+// (def-side `ty` values) and
+// `crates/reify-compiler/tests/harness_statement_semantics/constraint_arg_conformance_tests.rs`
+// (instantiation-site diagnostic counts). Named by section rather than by test,
+// because nothing keeps a cross-file test name honest.
 //
 // Do NOT weaken those to parity comparisons, and do not delete them as
 // duplicating this module — they are the only thing that fails if the scope
@@ -3184,7 +3439,7 @@ mod parametric_alias_population_regression {
     /// Each is asserted against a direct-spelling ORACLE that stdlib already
     /// provides, not a frozen `Type` literal:
     ///   * `Rate<Length>` (stdlib/units.ri:132)      vs `Velocity`
-    ///   * `Vec3<Length>` (stdlib/trajectory.ri:118) vs `Vector3<Length>`
+    ///   * `Vec3<Length>` (trajectory.ri :: Vec3) vs `Vector3<Length>`
     ///
     /// This uses the REAL stdlib across the real prelude boundary. The
     /// synthetic `parametric_prelude_dimensional_alias_resolves_cross_module`
@@ -3197,7 +3452,7 @@ mod parametric_alias_population_regression {
         for (label, alias_body, oracle_body) in [
             ("Rate<Length> (stdlib/units.ri:132)", "Rate<Length>", "Velocity"),
             (
-                "Vec3<Length> (stdlib/trajectory.ri:118)",
+                "Vec3<Length> (trajectory.ri :: Vec3)",
                 "Vec3<Length>",
                 "Vector3<Length>",
             ),

@@ -12,8 +12,9 @@ use reify_audit::pdoccover_baseline::{
     BASELINE_HEADER, BASELINE_PATH, BaselineRow, parse_baseline, render_baseline,
 };
 use reify_audit::{AuditContext, MockJCodemunchOps, RealGitOps};
+use reify_test_support::test_package;
 use rusqlite::Connection;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -27,10 +28,10 @@ fn git_available(check: &str) -> bool {
 }
 
 /// Run `git` in `root`, panicking on failure. Built through
-/// `reify_audit::git_env` so an ambient `GIT_INDEX_FILE` (exported by
+/// `reify_git_env` so an ambient `GIT_INDEX_FILE` (exported by
 /// `hooks/pre-commit`) cannot redirect staging into the parent repository.
 fn git_in(root: &Path, args: &[&str]) {
-    let out = reify_audit::git_env::command(root)
+    let out = reify_git_env::command(root)
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("git {args:?} failed to spawn: {e}"));
@@ -66,26 +67,16 @@ fn with_ctx<R>(root: &Path, f: impl FnOnce(&AuditContext<'_>) -> R) -> R {
     let git = RealGitOps::new(root.to_path_buf());
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
-    let ctx = AuditContext {
-        project_root: root.to_path_buf(),
-        conn: &conn,
-        git: &git,
-        jcodemunch: &jc,
-        task_metadata: HashMap::new(),
-        target_task_id: None,
-        window: None,
-        now: None,
-        producer_branch: None,
-    };
+    let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
     f(&ctx)
 }
 
 /// The real generator aimed at `root`. Sanitized directly: the program is a
 /// reify binary that runs git internally, not git itself.
 fn run_generator(root: &Path, extra: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdoccover-baseline-gen"));
+    let mut cmd = Command::new(test_package::bin_exe("pdoccover-baseline-gen"));
     cmd.arg("--project-root").arg(root).args(extra);
-    reify_audit::git_env::sanitize(&mut cmd);
+    reify_git_env::sanitize(&mut cmd);
     cmd.output().expect("pdoccover-baseline-gen spawns")
 }
 
@@ -257,8 +248,7 @@ fn live_checkout(check: &str) -> Option<PathBuf> {
     if !git_available(check) {
         return None;
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
+    let root = reify_test_support::workspace_root::workspace_root()
         .canonicalize()
         .expect("canonicalize repo root");
     if !root.join(".git").exists() {
@@ -288,7 +278,7 @@ fn the_committed_baseline_is_tracked_and_carries_the_generated_header() {
     };
     let content = committed_ledger(&root);
 
-    let tracked = reify_audit::git_env::command(&root)
+    let tracked = reify_git_env::command(&root)
         .args(["ls-files", "--error-unmatch", BASELINE_PATH])
         .output()
         .expect("git ls-files spawns");

@@ -90,7 +90,8 @@ Cross-PRD notes:
 - **single-file-pre-state-real** → PASS *(probe, D3)*. `reify eval`/`build` use
   `parse_and_compile` (`reify-cli/main.rs:173`, no import DAG): importing entry
   yields `import "parts" not resolved by this entry point` + unknown-structure
-  error today.
+  error today. **[Amended 2026-10-22, υ #8775 BLK-1]**
+  delivered check `single-file-pre-state-real` re-scoped from `crates/reify-cli/src/main.rs` to `crates/reify-cli/src`: its future home is the `cmd_eval` / `cmd_build` entry points, which moved to `crates/reify-cli/src/cmd/eval.rs` and `crates/reify-cli/src/cmd/build.rs`.
 - **cfg-threading-substrate** → PASS. `check`'s `--cfg` threading
   (`build_cfg_set`, conditional-compilation.md landed) is the mechanism D-4
   reuses; semantics unchanged.
@@ -193,6 +194,9 @@ Cross-PRD notes:
   importer. λ keeps 5387's acceptance tests (correct-syntax fixtures);
   non-pub invisibility is the rejection half, built by θ/ι's
   visibility-filtered DefEnv and observed by λ's tests.
+  *Corrected 2026-11-23, task #10453:* the compile side resolves `E.V` with
+  ambient import visibility before DefEnv's D-5 filter applies, so the
+  rejection is not built upstream; λ both builds and observes it (PRD §8 λ).
 - **unit-alias-trait-crossing** (#12) → PASS *(probe)*. Verified split:
   `pub unit fortnight : Time = 1209600.0` crosses at **check** (satisfied)
   but fails at **eval** (`error: unknown unit: fortnight`) — the per-kind

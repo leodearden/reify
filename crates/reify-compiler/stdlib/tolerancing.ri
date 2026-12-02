@@ -1,3 +1,4 @@
+module std.tolerancing
 #no_prelude
 // Stdlib: Tolerancing — Dimensional, Geometric (14 GD&T types), Surface
 // Provides core definitions for engineering tolerancing and geometric dimensioning.
@@ -36,9 +37,9 @@ structure def DimensionalTolerance {
     param nominal : Length
     param upper_deviation : Length
     param lower_deviation : Length
-    let upper_limit = nominal + upper_deviation
-    let lower_limit = nominal + lower_deviation
-    let tolerance_band = upper_deviation - lower_deviation
+    pub let upper_limit = nominal + upper_deviation
+    pub let lower_limit = nominal + lower_deviation
+    pub let tolerance_band = upper_deviation - lower_deviation
     constraint upper_deviation >= lower_deviation
 }
 
@@ -53,7 +54,7 @@ trait GeometricTolerance {
     param tolerance_value : Length
     param feature : Geometry
     param material_condition : MaterialCondition = MaterialCondition.RFS
-    let nominal_zone = effective_tolerance_zone(tolerance_value, material_condition, 0mm)
+    pub let nominal_zone = effective_tolerance_zone(tolerance_value, material_condition, 0mm)
 }
 
 // Form tolerances constrain shape without a datum reference.
@@ -269,8 +270,8 @@ structure def Fit {
     param hole_tolerance  : DimensionalTolerance
     param shaft_tolerance : DimensionalTolerance
     param fit_type        : FitCategory
-    let max_clearance = hole_tolerance.upper_limit - shaft_tolerance.lower_limit
-    let min_clearance = hole_tolerance.lower_limit - shaft_tolerance.upper_limit
+    pub let max_clearance = hole_tolerance.upper_limit - shaft_tolerance.lower_limit
+    pub let min_clearance = hole_tolerance.lower_limit - shaft_tolerance.upper_limit
 }
 
 // ── ISO Tolerance Grade ───────────────────────────────────────────────────────
@@ -283,7 +284,7 @@ structure def ISOToleranceGrade {
     param grade : Int
     param nominal_min : Length
     param nominal_max : Length
-    let tolerance_value = iso_it_tolerance(nominal_min, nominal_max, grade)
+    pub let tolerance_value = iso_it_tolerance(nominal_min, nominal_max, grade)
 }
 
 // ── Conforms constraint def ───────────────────────────────────────────────────

@@ -42,8 +42,11 @@
 //! cone), a hierarchical chain of ambiguous `Sub` operands (dropped-operand
 //! seeding), and cross-entity and same-entity pattern ops. The converse of the
 //! ambiguous case — an ambiguous consumer that must HIT after an unrelated
-//! edit — over-evicts by design today (#8338). The conversion intermediate an
-//! evicted family owns is pinned separately, in
+//! edit — over-evicts by design today and will not be fixed in this code,
+//! because the old evaluation orchestration is being replaced
+//! (docs/notes/old-evaluation-core-hold.md; the exact-resolution fix was
+//! filed as #8338). The conversion intermediate an evicted family owns is
+//! pinned separately, in
 //! `selective_eviction_conversion_intermediate`.
 //!
 //! The last test is not a regime pair: it pins the CLASSIFICATION the
@@ -88,10 +91,10 @@ fn canonical_shape(records: &[GeometryOpRecord], handle: GeometryHandleId) -> St
     let parent = |h: &GeometryHandleId| canonical_shape(records, *h);
     match &record.op {
         GeometryOp::Box {
-            width,
-            height,
-            depth,
-        } => format!("box({}, {}, {})", si(width), si(height), si(depth)),
+            size_x,
+            size_y,
+            size_z,
+        } => format!("box({}, {}, {})", si(size_x), si(size_y), si(size_z)),
         GeometryOp::Cylinder { radius, height } => {
             format!("cylinder({}, {})", si(radius), si(height))
         }
@@ -162,7 +165,7 @@ impl Regime {
     fn new(module: &CompiledModule, activations: &[(&str, &str)]) -> Self {
         let kernel = MockGeometryKernel::new();
         let ops = kernel.operations_ref();
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), Some(Box::new(kernel)));
+        let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), Some(Box::new(kernel)));
         engine.set_build_scheduler(BuildScheduler::UnifiedDag);
         engine.eval(module);
         for (purpose, entity) in activations {
@@ -407,11 +410,11 @@ fn body_template(name: &str, width_mm: f64) -> reify_compiler::TopologyTemplate 
         kind: PrimitiveKind::Box,
         args: vec![
             (
-                "width".into(),
+                "size_x".into(),
                 CompiledExpr::value_ref(ValueCellId::new(name, "w"), Type::length()),
             ),
-            ("height".into(), mm_lit(20.0)),
-            ("depth".into(), mm_lit(5.0)),
+            ("size_y".into(), mm_lit(20.0)),
+            ("size_z".into(), mm_lit(5.0)),
         ],
     };
     TopologyTemplateBuilder::new(name)
@@ -787,7 +790,7 @@ pub structure S {
 /// ambiguous and the reverse index links neither hop. `Asm` and `Top` are
 /// reached only because the edit seeds every `Sub` consumer the index drops.
 /// The converse — an ambiguous consumer that must HIT after an unrelated edit
-/// — over-evicts by design today and is #8338's deliverable.
+/// — over-evicts by design; see the module doc's "Consumer kinds".
 #[test]
 fn a_hierarchical_chain_of_ambiguous_sub_operands_is_evicted_by_seeding() {
     const SRC: &str = r#"pub structure P {
@@ -852,12 +855,12 @@ fn pattern_consumers_of_the_edited_body_are_evicted() {
 }
 pub structure Ring {
     sub a = A()
-    let ring = circular_pattern(self.a.body, 0mm, 0mm, 0mm, 0, 0, 1, 4, 90deg)
+    let ring = circular_pattern(self.a.body, axis_z(point3(0mm, 0mm, 0mm)), 4, 90deg)
 }
 pub structure Row {
     param w2 : Length = 4mm
     let base = box(w2, 5mm, 5mm)
-    let row = linear_pattern(base, 1, 0, 0, 3, 10mm)
+    let row = linear_pattern(base, dir(1, 0, 0), 3, 10mm)
 }
 pub structure S {
     let shell = cylinder(5mm, 10mm)
@@ -922,6 +925,7 @@ fn a_realization_reading_a_build_refreshed_let_is_changed_by_an_unrelated_edit()
             .and_then(|node| node.input_cone_hash)
     };
     let mut engine = Engine::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(SimpleConstraintChecker),
         Some(Box::new(MockGeometryKernel::new())),
     );

@@ -23,11 +23,10 @@ use reify_core::Severity;
 use reify_ir::Satisfaction;
 use reify_test_support::{errors_only, parse_and_compile_with_stdlib};
 
-/// Absolute path to the fixture, resolved at compile time from the crate root.
-const EXAMPLE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/fields/fn_field.ri"
-);
+/// Absolute path to the fixture.
+fn example_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("fields/fn_field.ri")
+}
 
 /// Read the fixture and compile it with the stdlib, asserting no error
 /// diagnostics.  Returns the compiled program for further use.
@@ -36,7 +35,7 @@ const EXAMPLE_PATH: &str = concat!(
 /// the two tests below.
 fn compile_fn_field_fixture() -> CompiledModule {
     let source =
-        std::fs::read_to_string(EXAMPLE_PATH).expect("examples/fields/fn_field.ri should exist");
+        std::fs::read_to_string(example_path()).expect("examples/fields/fn_field.ri should exist");
 
     let compiled = parse_and_compile_with_stdlib(&source);
 
@@ -74,7 +73,7 @@ fn fn_field_constraints_all_satisfied() {
     let compiled = compile_fn_field_fixture();
 
     let checker = SimpleConstraintChecker;
-    let mut engine = reify_eval::Engine::new(Box::new(checker), None);
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     // No eval-level errors.

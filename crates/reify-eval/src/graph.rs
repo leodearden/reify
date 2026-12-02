@@ -1,16 +1,32 @@
 // EvaluationGraph: typed graph nodes backed by PersistentMap.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use reify_compiler::{
-    CompiledConnection, CompiledForallTemplate, CompiledGeometryOp, TopologyTemplate,
-    ValueCellKind, find_template,
+    CompiledConnection, CompiledForallTemplate, CompiledGeometryOp, ValueCellKind,
 };
 use reify_core::{
-    ComputeNodeId, ConstraintNodeId, ContentHash, KernelId, RealizationNodeId, ResolutionNodeId,
-    Type, ValueCellId,
+    ComputeNodeId, ConstraintNodeId, ContentHash, Diagnostic, KernelId, RealizationNodeId,
+    ResolutionNodeId, Type, ValueCellId,
 };
 use reify_ir::{CompiledExpr, MemberKey, OpaqueState, PersistentMap, ReprKind, Value, ValueMap};
+
+pub mod cell_contributions;
+#[cfg(test)]
+pub(crate) mod geometry_cell_link_fixture;
+#[cfg(test)]
+mod scalar_geometry_cell_realization_tests;
+#[cfg(test)]
+mod sub_instance_registry_tests;
+#[cfg(test)]
+mod unresolved_sub_tests;
+#[cfg(test)]
+mod value_cell_fold_tests;
+
+use cell_contributions::{ContributedCell, SubShape, contributed_cells};
+
+use crate::DefEnv;
 
 /// A value cell node in the evaluation graph.
 /// Corresponds to a param or let binding in the topology.
@@ -52,7 +68,7 @@ pub struct RealizationNodeData {
     pub produced_repr: ReprKind,
     /// GHR-δ (PRD geometry-handle-runtime.md §8 Phase 4): the value cell that
     /// holds this realization's `Value::GeometryHandle`, if any. Populated by
-    /// [`EvaluationGraph::from_templates`] when a template has a `Type::Geometry`
+    /// [`EvaluationGraph::from_env`] when a template has a `Type::Geometry`
     /// value cell whose member name matches this realization's name (the same
     /// rule GHR-γ uses in `post_process_geometry_handle_cells`). `None` for
     /// realizations with no backing geometry cell. Riding this link on the graph
@@ -202,6 +218,14 @@ pub struct CollectionSubInfo {
     pub child_value_cells: Vec<(String, ValueCellKind, Type, Option<CompiledExpr>)>,
 }
 
+impl CollectionSubInfo {
+    /// The scoped entity of this collection's `index`th instance slot,
+    /// `P.s[i]`.
+    pub(crate) fn slot_entity(&self, index: i64) -> String {
+        cell_contributions::positional_slot_entity(&self.parent_entity, &self.sub_name, index)
+    }
+}
+
 /// Metadata for a keyed sub-component in the evaluation graph.
 ///
 /// A keyed sub (`sub vents : Keyed<Vent> { "intake" => {...} }`) uses
@@ -213,7 +237,7 @@ pub struct CollectionSubInfo {
 ///
 /// **Registry:** stored in `EvaluationGraph::keyed_subs`. NOT mixed into
 /// `topology_fingerprint` (keyed members already stamp value cells that ARE in
-/// the fingerprint via `from_templates`).
+/// the fingerprint via `from_env`).
 #[derive(Debug, Clone)]
 pub struct KeyedSubInfo {
     /// The parent template/entity name (e.g., "Manifold").
@@ -229,6 +253,40 @@ pub struct KeyedSubInfo {
     pub count_cell: Option<ValueCellId>,
     /// The author-assigned member keys, in declaration order.
     pub member_keys: Vec<MemberKey>,
+}
+
+impl KeyedSubInfo {
+    /// The scoped entity of this keyed sub's `key` instance slot, `P.s["k"]`.
+    pub(crate) fn slot_entity(&self, key: &MemberKey) -> String {
+        cell_contributions::keyed_slot_entity(&self.parent_entity, &self.sub_name, key)
+    }
+}
+
+/// A sub-instance slot holding cells in `value_cells` whose registry entry
+/// does not name the template its sub stamps from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubSlotRegistryMismatch {
+    pub(crate) slot: String,
+    pub(crate) sub_template: String,
+    pub(crate) registry_template: Option<String>,
+}
+
+impl std::fmt::Display for SubSlotRegistryMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            slot,
+            sub_template,
+            registry_template,
+        } = self;
+        write!(
+            f,
+            "`{slot}` (a slot of a `{sub_template}` sub) holds cells but the registry records "
+        )?;
+        match registry_template {
+            Some(template) => write!(f, "`{template}`"),
+            None => write!(f, "none"),
+        }
+    }
 }
 
 /// The evaluation graph: holds all typed nodes in PersistentMaps
@@ -262,6 +320,20 @@ pub struct EvaluationGraph {
     /// separate registry so that keyed members are never subject to positional
     /// add/remove operations.
     pub keyed_subs: Vec<KeyedSubInfo>,
+    /// Every sub-instance entity whose cells are in `value_cells` (`P.s`,
+    /// `P.s[i]`, `P.s["k"]`), mapped to the name of the template those cells
+    /// are stamped from. Read through [`Self::sub_instance_template`].
+    /// `from_env` fills it from [`cell_contributions::sub_instances`],
+    /// the same slot enumeration that stamps those cells. The edit path's
+    /// collection resizes stamp through [`Self::insert_sub_instance_cell`] and
+    /// remove through [`Self::remove_collection_slots`].
+    /// [`Self::debug_assert_sub_instance_registry_agrees`] checks the registry
+    /// against `value_cells` at construction and after each collection resize.
+    ///
+    /// **NOT mixed into `topology_fingerprint` or any other hash:** the
+    /// instance cells it names are already in the fingerprint via
+    /// `value_cells`, so, like `keyed_subs`, this registry is metadata-only.
+    sub_instance_templates: PersistentMap<String, String>,
     /// Captured per-element body templates for statement-form `forall`
     /// over deferred-count collection subs (task 2629; PRD criterion 7
     /// second-half). The runtime `Engine::edit_param` collection-count
@@ -308,19 +380,57 @@ pub struct EvaluationGraph {
     ///
     /// **Invariant:** param names must be unique; duplicates are a producer bug.
     pub auto_type_substitution: Vec<(String, String)>,
+
+    /// One [`SubComponentDecl::unknown_structure_diagnostic`] per sub whose
+    /// structure the environment could not resolve; such a sub contributes no
+    /// cells and is not registered. The engine reports these as eval's
+    /// unknown-structure diagnostics.
+    ///
+    /// **NOT mixed into `topology_fingerprint`:** it derives from the templates
+    /// the fingerprint already covers.
+    ///
+    /// [`SubComponentDecl::unknown_structure_diagnostic`]: reify_compiler::SubComponentDecl::unknown_structure_diagnostic
+    pub unresolved_sub_diagnostics: Vec<Diagnostic>,
+}
+
+/// Insert `cell` as a node, unless its policy defers to a cell already there.
+fn insert_contributed_cell(
+    cells: &mut PersistentMap<ValueCellId, ValueCellNode>,
+    cell: ContributedCell<'_>,
+) {
+    let Some(id) = cell.landing_id(|id| cells.contains_key(id)) else {
+        return;
+    };
+    let expr_hash = cell
+        .default_expr()
+        .map(|e| e.content_hash)
+        .unwrap_or(ContentHash(0));
+    let node = ValueCellNode {
+        id: id.clone(),
+        kind: cell.kind(),
+        cell_type: cell.cell_type().clone(),
+        default_expr: cell.default_expr().cloned(),
+        content_hash: ContentHash::of_str(&id.to_string()).combine(expr_hash),
+    };
+    cells.insert(id, node);
 }
 
 impl EvaluationGraph {
-    /// Build an EvaluationGraph from compiled topology templates.
+    /// Build an EvaluationGraph from `env.module()`'s templates, each sub's
+    /// structure resolved through `env`; a sub that does not resolve is
+    /// recorded in [`Self::unresolved_sub_diagnostics`].
     ///
     /// Converts each template's declarations into typed graph nodes:
     /// - ValueCellDecl → ValueCellNode
     /// - CompiledConstraint → ConstraintNodeData
     /// - RealizationDecl → RealizationNodeData
-    pub fn from_templates(templates: &[TopologyTemplate]) -> Self {
+    ///
+    /// `value_cells` is exactly the fold of
+    /// [`cell_contributions::contributed_cells`].
+    pub fn from_env(env: DefEnv<'_>) -> Self {
         let mut graph = EvaluationGraph::default();
 
-        for template in templates {
+        for template in &env.module().templates {
             // task 2629: carry forall templates (deferred-count statement-form
             // forall body shapes) into the runtime graph. Populated alongside
             // other per-template extraction passes so the runtime
@@ -337,23 +447,6 @@ impl EvaluationGraph {
             graph
                 .connections
                 .extend(template.connections.iter().cloned());
-
-            for cell in &template.value_cells {
-                let id_hash = ContentHash::of_str(&format!("{}", cell.id));
-                let expr_hash = cell
-                    .default_expr
-                    .as_ref()
-                    .map(|e| e.content_hash)
-                    .unwrap_or(ContentHash(0));
-                let node = ValueCellNode {
-                    id: cell.id.clone(),
-                    kind: cell.kind,
-                    cell_type: cell.cell_type.clone(),
-                    default_expr: cell.default_expr.clone(),
-                    content_hash: id_hash.combine(expr_hash),
-                };
-                graph.value_cells.insert(cell.id.clone(), node);
-            }
 
             for constraint in &template.constraints {
                 let id_hash = ContentHash::of_str(&format!("{}", constraint.id));
@@ -436,228 +529,62 @@ impl EvaluationGraph {
                 graph.realizations.insert(realization.id.clone(), node);
             }
 
-            // Sub-component elaboration: create scoped ValueCellNode entries
+            // Sub-component registration. The scoped instance cells themselves
+            // come from the value-cell fold below.
             for sub in &template.sub_components {
-                // Keyed subs (task 3931 γ) carry the element structure in
-                // `type_args[0]`; their `structure_name` is the "Keyed" wrapper,
-                // which find_template would miss (so keyed subs would be skipped
-                // entirely). Resolve the element name first.
-                let effective_structure_name: &str = if sub.keyed_members.is_empty() {
-                    &sub.structure_name
-                } else {
-                    match sub.type_args.first() {
-                        Some(Type::StructureRef(name)) => name,
-                        _ => &sub.structure_name,
-                    }
+                let Some(elab) = cell_contributions::resolve_sub(env, template, sub) else {
+                    graph
+                        .unresolved_sub_diagnostics
+                        .push(sub.unknown_structure_diagnostic());
+                    continue;
                 };
-                let child_template = match find_template(templates, effective_structure_name) {
-                    Some(t) => t,
-                    None => continue, // skip unknown structures silently
-                };
-
-                if sub.is_collection {
-                    // Collection sub: determine count from the count cell's default_expr literal
-                    let count = sub.count_cell.as_ref().and_then(|count_id| {
-                        // Look up the count cell in this template's value_cells
-                        template
-                            .value_cells
-                            .iter()
-                            .find(|vc| vc.id == *count_id)
-                            .and_then(|vc| vc.default_expr.as_ref())
-                            .and_then(|expr| {
-                                // If the count expr is a literal Int, use it directly
-                                if let reify_ir::CompiledExprKind::Literal(Value::Int(n)) =
-                                    &expr.kind
-                                {
-                                    Some(*n)
-                                } else {
-                                    // For ValueRef expressions, look up the referenced cell's default
-                                    if let reify_ir::CompiledExprKind::ValueRef(ref_id) = &expr.kind
-                                    {
-                                        template
-                                            .value_cells
-                                            .iter()
-                                            .find(|vc| vc.id == *ref_id)
-                                            .and_then(|vc| vc.default_expr.as_ref())
-                                            .and_then(|e| {
-                                                if let reify_ir::CompiledExprKind::Literal(
-                                                    Value::Int(n),
-                                                ) = &e.kind
-                                                {
-                                                    Some(*n)
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                    } else {
-                                        None
-                                    }
-                                }
-                            })
-                    });
-
-                    if let Some(n) = count {
-                        for i in 0..n {
-                            let scoped_entity = format!("{}.{}[{}]", template.name, sub.name, i);
-                            for child_cell in &child_template.value_cells {
-                                let scoped_id =
-                                    ValueCellId::new(&scoped_entity, &child_cell.id.member);
-                                let id_hash = ContentHash::of_str(&format!("{}", scoped_id));
-                                let expr_hash = child_cell
-                                    .default_expr
-                                    .as_ref()
-                                    .map(|e| e.content_hash)
-                                    .unwrap_or(ContentHash(0));
-                                let node = ValueCellNode {
-                                    id: scoped_id.clone(),
-                                    kind: child_cell.kind,
-                                    cell_type: child_cell.cell_type.clone(),
-                                    default_expr: child_cell.default_expr.clone(),
-                                    content_hash: id_hash.combine(expr_hash),
-                                };
-                                graph.value_cells.insert(scoped_id, node);
-                            }
+                match elab.shape {
+                    SubShape::Collection => {
+                        // Stored for count-driven re-elaboration.
+                        if let Some(count_id) = &sub.count_cell {
+                            graph.collection_subs.push(CollectionSubInfo {
+                                parent_entity: template.name.clone(),
+                                sub_name: sub.name.clone(),
+                                structure_name: sub.structure_name.clone(),
+                                count_cell: count_id.clone(),
+                                child_value_cells: elab
+                                    .child
+                                    .value_cells
+                                    .iter()
+                                    .map(|vc| {
+                                        (
+                                            vc.id.member.clone(),
+                                            vc.kind,
+                                            vc.cell_type.clone(),
+                                            vc.default_expr.clone(),
+                                        )
+                                    })
+                                    .collect(),
+                            });
                         }
                     }
-                    // Store collection sub info for re-elaboration
-                    if let Some(count_id) = &sub.count_cell {
-                        graph.collection_subs.push(CollectionSubInfo {
+                    SubShape::Keyed(member_keys) => {
+                        // Registered so the structural classifier can recognise
+                        // the keyed sub's (optional) count cell as Structural
+                        // (task 3932 δ).
+                        graph.keyed_subs.push(KeyedSubInfo {
                             parent_entity: template.name.clone(),
                             sub_name: sub.name.clone(),
-                            structure_name: sub.structure_name.clone(),
-                            count_cell: count_id.clone(),
-                            child_value_cells: child_template
-                                .value_cells
-                                .iter()
-                                .map(|vc| {
-                                    (
-                                        vc.id.member.clone(),
-                                        vc.kind,
-                                        vc.cell_type.clone(),
-                                        vc.default_expr.clone(),
-                                    )
-                                })
-                                .collect(),
+                            structure_name: elab.element_structure.to_string(),
+                            count_cell: sub.count_cell.clone(),
+                            member_keys: member_keys.to_vec(),
                         });
                     }
-                    // If count is None (Undef), no instances are created
-                } else if !sub.keyed_members.is_empty() {
-                    // Keyed sub (task 3931 γ): one scoped child entity per
-                    // author-assigned key at `<parent>.<sub>["key"]`. Mirrors the
-                    // positional collection loop above, but enumerated by key
-                    // (via `MemberKey::path_segment`) rather than by index, so the
-                    // scoped entity string matches the compiler/eval scope
-                    // byte-for-byte. Per-key overrides are applied at eval time
-                    // (engine_eval.rs); here we only stamp the static cell graph.
-                    for key in &sub.keyed_members {
-                        let scoped_entity =
-                            format!("{}.{}", template.name, key.path_segment(&sub.name));
-                        for child_cell in &child_template.value_cells {
-                            let scoped_id =
-                                ValueCellId::new(&scoped_entity, &child_cell.id.member);
-                            let id_hash = ContentHash::of_str(&format!("{}", scoped_id));
-                            let expr_hash = child_cell
-                                .default_expr
-                                .as_ref()
-                                .map(|e| e.content_hash)
-                                .unwrap_or(ContentHash(0));
-                            let node = ValueCellNode {
-                                id: scoped_id.clone(),
-                                kind: child_cell.kind,
-                                cell_type: child_cell.cell_type.clone(),
-                                default_expr: child_cell.default_expr.clone(),
-                                content_hash: id_hash.combine(expr_hash),
-                            };
-                            graph.value_cells.insert(scoped_id, node);
-                        }
-                    }
-                    // Register this keyed sub in the keyed_subs registry so the
-                    // structural classifier can recognise its (optional) count
-                    // cell as Structural (task 3932 δ). Uses the already-resolved
-                    // `effective_structure_name` (the element type, NOT "Keyed").
-                    graph.keyed_subs.push(KeyedSubInfo {
-                        parent_entity: template.name.clone(),
-                        sub_name: sub.name.clone(),
-                        structure_name: effective_structure_name.to_string(),
-                        count_cell: sub.count_cell.clone(),
-                        member_keys: sub.keyed_members.clone(),
-                    });
-                } else {
-                    // Non-collection sub: single scoped entity
-                    let scoped_entity = format!("{}.{}", template.name, sub.name);
-
-                    for child_cell in &child_template.value_cells {
-                        let scoped_id = ValueCellId::new(&scoped_entity, &child_cell.id.member);
-
-                        // task 3806 (γ) precedence rule: if the parent template
-                        // already inserted an override cell for this scoped id
-                        // (lines 284-298 above, from the parent's own value_cells
-                        // — e.g. a `sub b : Bearing { bore = auto }` override
-                        // emitted by entity.rs step-4), let that cell stand.
-                        // Overwriting it with the child-default-derived node
-                        // would change its `kind` from `Auto` to `Param`, which
-                        // would cause `Snapshot::from_compiled_module` to
-                        // initialise the cell as `Undetermined` instead of `Auto`
-                        // and break incremental-eval cache-key invariants.
-                        if graph.value_cells.contains_key(&scoped_id) {
-                            continue;
-                        }
-
-                        let id_hash = ContentHash::of_str(&format!("{}", scoped_id));
-                        let expr_hash = child_cell
-                            .default_expr
-                            .as_ref()
-                            .map(|e| e.content_hash)
-                            .unwrap_or(ContentHash(0));
-                        let node = ValueCellNode {
-                            id: scoped_id.clone(),
-                            kind: child_cell.kind,
-                            cell_type: child_cell.cell_type.clone(),
-                            default_expr: child_cell.default_expr.clone(),
-                            content_hash: id_hash.combine(expr_hash),
-                        };
-                        graph.value_cells.insert(scoped_id, node);
-                    }
+                    SubShape::Single => {}
                 }
             }
 
-            // Guarded groups: create guard ValueCell nodes, member/else nodes,
-            // constraint/else-constraint nodes, and store GuardedGroupInfo metadata.
+            // Guarded groups: constraint/else-constraint nodes and
+            // GuardedGroupInfo metadata. The guard, member and else-member
+            // cells come from the value-cell fold below.
             for group in &template.guarded_groups {
-                // 1. Create ValueCellNode for the guard cell (Bool, Let kind)
                 let guard_id = &group.guard_value_cell;
-                let guard_id_hash = ContentHash::of_str(&format!("{}", guard_id));
-                let guard_expr_hash = group.guard_expr.content_hash;
-                let guard_node = ValueCellNode {
-                    id: guard_id.clone(),
-                    kind: reify_compiler::ValueCellKind::Let,
-                    cell_type: Type::Bool,
-                    default_expr: Some(group.guard_expr.clone()),
-                    content_hash: guard_id_hash.combine(guard_expr_hash),
-                };
-                graph.value_cells.insert(guard_id.clone(), guard_node);
 
-                // 2. Create ValueCellNodes for all members
-                let mut member_ids = Vec::new();
-                for cell in &group.members {
-                    let id_hash = ContentHash::of_str(&format!("{}", cell.id));
-                    let expr_hash = cell
-                        .default_expr
-                        .as_ref()
-                        .map(|e| e.content_hash)
-                        .unwrap_or(ContentHash(0));
-                    let node = ValueCellNode {
-                        id: cell.id.clone(),
-                        kind: cell.kind,
-                        cell_type: cell.cell_type.clone(),
-                        default_expr: cell.default_expr.clone(),
-                        content_hash: id_hash.combine(expr_hash),
-                    };
-                    graph.value_cells.insert(cell.id.clone(), node);
-                    member_ids.push(cell.id.clone());
-                }
-
-                // 3. Create ConstraintNodeData for guard-true constraints
                 let mut constraint_ids = Vec::new();
                 for constraint in &group.constraints {
                     let id_hash = ContentHash::of_str(&format!("{}", constraint.id));
@@ -672,27 +599,6 @@ impl EvaluationGraph {
                     constraint_ids.push(constraint.id.clone());
                 }
 
-                // 4. Create ValueCellNodes for else_members
-                let mut else_member_ids = Vec::new();
-                for cell in &group.else_members {
-                    let id_hash = ContentHash::of_str(&format!("{}", cell.id));
-                    let expr_hash = cell
-                        .default_expr
-                        .as_ref()
-                        .map(|e| e.content_hash)
-                        .unwrap_or(ContentHash(0));
-                    let node = ValueCellNode {
-                        id: cell.id.clone(),
-                        kind: cell.kind,
-                        cell_type: cell.cell_type.clone(),
-                        default_expr: cell.default_expr.clone(),
-                        content_hash: id_hash.combine(expr_hash),
-                    };
-                    graph.value_cells.insert(cell.id.clone(), node);
-                    else_member_ids.push(cell.id.clone());
-                }
-
-                // 5. Create ConstraintNodeData for else constraints
                 let mut else_constraint_ids = Vec::new();
                 for constraint in &group.else_constraints {
                     let id_hash = ContentHash::of_str(&format!("{}", constraint.id));
@@ -707,19 +613,25 @@ impl EvaluationGraph {
                     else_constraint_ids.push(constraint.id.clone());
                 }
 
-                // 6. Store GuardedGroupInfo
                 graph.guarded_groups.push(GuardedGroupInfo {
                     guard_cell: guard_id.clone(),
-                    members: member_ids,
+                    members: group.members.iter().map(|c| c.id.clone()).collect(),
                     constraints: constraint_ids,
-                    else_members: else_member_ids,
+                    else_members: group.else_members.iter().map(|c| c.id.clone()).collect(),
                     else_constraints: else_constraint_ids,
                 });
 
-                // 7. Add guard cell to structure_controlling
                 graph.structure_controlling.insert(guard_id.clone());
             }
         }
+
+        for cell in contributed_cells(env) {
+            insert_contributed_cell(&mut graph.value_cells, cell);
+        }
+        for (entity, template) in cell_contributions::sub_instances(env) {
+            graph.record_sub_instance(entity, template.to_string());
+        }
+        graph.debug_assert_sub_instance_registry_agrees();
 
         graph
     }
@@ -728,7 +640,7 @@ impl EvaluationGraph {
     /// (a clone of `data.computation_id`) for caller convenience.
     ///
     /// **Note (P3.1 scope):** ComputeNodes are not produced by any builder in
-    /// P3.1 — `from_templates` does not construct them, and the
+    /// P3.1 — `from_env` does not construct them, and the
     /// `topology_fingerprint` does NOT yet include a ComputeNode bucket. P3.2
     /// composes `cache_key` and adds the fingerprint bucket; P3.4 wires
     /// `@optimized` lowering to call this method. See
@@ -762,6 +674,174 @@ impl EvaluationGraph {
     /// `value_cells.get(id).is_some_and(|n| n.kind.is_auto())` form.
     pub(crate) fn is_auto_cell(&self, id: &ValueCellId) -> bool {
         self.value_cells.get(id).is_some_and(|n| n.kind.is_auto())
+    }
+
+    /// The template sub instance `entity`'s cells are stamped from, or `None`
+    /// when `entity` is not a sub instance in this graph.
+    pub(crate) fn sub_instance_template(&self, entity: &str) -> Option<&str> {
+        self.sub_instance_templates.get(entity).map(String::as_str)
+    }
+
+    /// Every collection- or keyed-sub slot holding a cell in `value_cells`
+    /// whose registry entry does not name the template its sub stamps from.
+    pub(crate) fn sub_slot_registry_mismatches(&self) -> Vec<SubSlotRegistryMismatch> {
+        let stamped: HashSet<&str> = self
+            .value_cells
+            .keys()
+            .map(|id| id.entity.as_str())
+            .collect();
+        self.stamped_sub_slots(&stamped)
+            .filter_map(|(slot, sub_template)| {
+                let registry_template = self.sub_instance_template(&slot);
+                (registry_template != Some(sub_template)).then(|| SubSlotRegistryMismatch {
+                    registry_template: registry_template.map(str::to_string),
+                    sub_template: sub_template.to_string(),
+                    slot,
+                })
+            })
+            .collect()
+    }
+
+    /// In a debug build, panic naming every
+    /// [`Self::sub_slot_registry_mismatches`] slot.
+    pub(crate) fn debug_assert_sub_instance_registry_agrees(&self) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let mismatches = self.sub_slot_registry_mismatches();
+        assert!(
+            mismatches.is_empty(),
+            "sub-instance registry disagrees with value_cells (stamp sub-instance cells \
+             through EvaluationGraph::insert_sub_instance_cell): {}",
+            mismatches
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+
+    /// Each sub slot whose entity is in `stamped`, paired with the template
+    /// its sub stamps from. A collection's slots are a contiguous prefix, so
+    /// its walk stops at the first slot holding no cell.
+    fn stamped_sub_slots<'a>(
+        &'a self,
+        stamped: &'a HashSet<&str>,
+    ) -> impl Iterator<Item = (String, &'a str)> + 'a {
+        let positional = self.collection_subs.iter().flat_map(move |col_sub| {
+            (0_i64..)
+                .map(|index| col_sub.slot_entity(index))
+                .take_while(|slot| stamped.contains(slot.as_str()))
+                .map(|slot| (slot, col_sub.structure_name.as_str()))
+        });
+        let keyed = self.keyed_subs.iter().flat_map(move |keyed_sub| {
+            keyed_sub
+                .member_keys
+                .iter()
+                .map(|key| keyed_sub.slot_entity(key))
+                .filter(|slot| stamped.contains(slot.as_str()))
+                .map(|slot| (slot, keyed_sub.structure_name.as_str()))
+        });
+        positional.chain(keyed)
+    }
+
+    /// The realization whose handle the scalar geometry cell `cell` holds: the
+    /// one whose `geometry_cell` link, set by [`Self::from_env`], names
+    /// it. `None` for any other cell. A geometry-list cell is linked N:1 (task
+    /// #5385), and for length 1 that is indistinguishable from 1:1 by link
+    /// count, so the cell's type decides. A list cell's value is never one
+    /// element's handle: it is assembled by the list regroup and by
+    /// `tessellate_snapshot`'s baseline mint.
+    ///
+    /// A scalar geometry cell can be linked twice today, by a top-level Solid
+    /// param and a guarded same-name override: the compiler names both
+    /// realizations after the member, and `from_env` links by name. This
+    /// returns whichever link the map's iteration reaches first, which is
+    /// unspecified.
+    pub(crate) fn scalar_geometry_cell_realization(
+        &self,
+        cell: &ValueCellId,
+    ) -> Option<&RealizationNodeData> {
+        if !self
+            .value_cells
+            .get(cell)
+            .is_some_and(|node| node.cell_type == Type::Geometry)
+        {
+            return None;
+        }
+        self.realizations
+            .values()
+            .find(|realization| realization.geometry_cell.as_ref() == Some(cell))
+    }
+
+    /// Record that `entity`'s cells are stamped from `template`.
+    fn record_sub_instance(&mut self, entity: String, template: String) {
+        self.sub_instance_templates.insert(entity, template);
+    }
+
+    /// Stamp `node`, a cell of sub instance `node.id.entity`, from `template`
+    /// into `value_cells`, recording (or correcting) the instance's template so
+    /// the registry always names the template its cells came from.
+    pub(crate) fn insert_sub_instance_cell(&mut self, template: &str, node: ValueCellNode) {
+        if self.sub_instance_template(&node.id.entity) != Some(template) {
+            self.record_sub_instance(node.id.entity.clone(), template.to_string());
+        }
+        self.value_cells.insert(node.id.clone(), node);
+    }
+
+    /// Remove `col_sub`'s instance slots `slots`, each holding a cell per
+    /// `child_value_cells` member, and forget them; returns those cells' ids,
+    /// slot by slot in member order, none of which remains in `value_cells`.
+    pub(crate) fn remove_collection_slots(
+        &mut self,
+        col_sub: &CollectionSubInfo,
+        slots: Range<i64>,
+    ) -> Vec<ValueCellId> {
+        let entities: Vec<String> = slots.map(|index| col_sub.slot_entity(index)).collect();
+        let removed: Vec<ValueCellId> = entities
+            .iter()
+            .flat_map(|entity| {
+                col_sub
+                    .child_value_cells
+                    .iter()
+                    .map(move |(member, ..)| ValueCellId::new(entity, member))
+            })
+            .collect();
+        for id in &removed {
+            self.value_cells.remove(id);
+        }
+        for entity in &entities {
+            self.sub_instance_templates.remove(entity);
+        }
+        self.debug_assert_forgotten_slots_hold_no_cell(col_sub, &entities);
+        removed
+    }
+
+    /// In a debug build, panic naming every cell `value_cells` still holds in
+    /// one of `col_sub`'s forgotten slots `entities`.
+    fn debug_assert_forgotten_slots_hold_no_cell(
+        &self,
+        col_sub: &CollectionSubInfo,
+        entities: &[String],
+    ) {
+        if !cfg!(debug_assertions) || entities.is_empty() {
+            return;
+        }
+        let forgotten: HashSet<&str> = entities.iter().map(String::as_str).collect();
+        let mut strays: Vec<String> = self
+            .value_cells
+            .keys()
+            .filter(|id| forgotten.contains(id.entity.as_str()))
+            .map(|id| format!("`{id}`"))
+            .collect();
+        strays.sort();
+        assert!(
+            strays.is_empty(),
+            "a removed slot of `{}.{}` still holds a cell its collection's shape does not name: {}",
+            col_sub.parent_entity,
+            col_sub.sub_name,
+            strays.join("; "),
+        );
     }
 
     /// Determine which constraint IDs are active given the current values.
@@ -1008,6 +1088,7 @@ mod tests {
     use reify_ir::{CompiledExpr, Value};
 
     use super::*;
+    use reify_test_support::module_of;
 
     #[test]
     fn value_cell_node_construction() {
@@ -1091,15 +1172,15 @@ mod tests {
             kind: PrimitiveKind::Box,
             args: vec![
                 (
-                    "width".to_string(),
+                    "size_x".to_string(),
                     CompiledExpr::literal(Value::length(0.08), Type::length()),
                 ),
                 (
-                    "height".to_string(),
+                    "size_y".to_string(),
                     CompiledExpr::literal(Value::length(0.10), Type::length()),
                 ),
                 (
-                    "depth".to_string(),
+                    "size_z".to_string(),
                     CompiledExpr::literal(Value::length(0.005), Type::length()),
                 ),
             ],
@@ -1133,11 +1214,11 @@ mod tests {
         use reify_ir::ReprKind;
         use reify_test_support::TopologyTemplateBuilder;
 
-        // from_templates must initialize produced_repr to ReprKind::BRep (v0.2 OCCT default).
+        // from_env must initialize produced_repr to ReprKind::BRep (v0.2 OCCT default).
         let template = TopologyTemplateBuilder::new("A")
             .realization("A", 0, vec![])
             .build();
-        let graph = EvaluationGraph::from_templates(&[template]);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template]), &[]));
         let r_node = graph
             .realizations
             .get(&RealizationNodeId::new("A", 0))
@@ -1145,19 +1226,19 @@ mod tests {
         assert_eq!(
             r_node.produced_repr,
             ReprKind::BRep,
-            "from_templates must initialize produced_repr to ReprKind::BRep \
+            "from_env must initialize produced_repr to ReprKind::BRep \
              (v0.2 default; task ε (3436) wires the per-op dispatcher choice)"
         );
     }
 
-    /// GHR-δ S1: `EvaluationGraph::from_templates` populates
+    /// GHR-δ S1: `EvaluationGraph::from_env` populates
     /// `RealizationNodeData.geometry_cell` with the `Type::Geometry` value cell
     /// whose member name matches the realization's name (the GHR-γ rule from
     /// `post_process_geometry_handle_cells`: `cell.id.member == realization.name
     /// && cell.cell_type == Type::Geometry`), and leaves it `None` for
     /// realizations with no backing geometry cell.
     ///
-    /// RED until S2 wires the population in `from_templates`.
+    /// RED until S2 wires the population in `from_env`.
     #[test]
     fn from_templates_populates_realization_geometry_cell() {
         use reify_test_support::{bracket_compiled_module, parse_and_compile};
@@ -1170,7 +1251,7 @@ mod tests {
     param body : Solid = box(10mm, 20mm, 30mm)
 }"#,
         );
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let widget_r0 = graph
             .realizations
             .get(&RealizationNodeId::new("Widget", 0))
@@ -1185,7 +1266,7 @@ mod tests {
         // Type::Geometry value cell — every member is Length/Scalar — so the
         // realization has no backing geometry cell.
         let bracket = bracket_compiled_module();
-        let bgraph = EvaluationGraph::from_templates(&bracket.templates);
+        let bgraph = EvaluationGraph::from_env(DefEnv::of_module(&bracket, &[]));
         let bracket_r0 = bgraph
             .realizations
             .get(&RealizationNodeId::new("Bracket", 0))
@@ -1219,7 +1300,7 @@ mod tests {
     let loc_box = box(width, width, width)
 }"#,
         );
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let s_r0 = graph
             .realizations
             .get(&RealizationNodeId::new("S", 0))
@@ -1697,7 +1778,7 @@ mod tests {
             )
             .build();
 
-        let graph = EvaluationGraph::from_templates(&[template]);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template]), &[]));
 
         // 2 params + 1 let = 3 value cells
         assert_eq!(graph.value_cells.len(), 3);
@@ -1784,8 +1865,8 @@ mod tests {
             )
             .build();
 
-        let g1 = EvaluationGraph::from_templates(&[template1]);
-        let g2 = EvaluationGraph::from_templates(&[template2]);
+        let g1 = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template1]), &[]));
+        let g2 = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template2]), &[]));
 
         assert_eq!(g1.topology_fingerprint(), g2.topology_fingerprint());
     }
@@ -1817,8 +1898,8 @@ mod tests {
             )
             .build();
 
-        let g1 = EvaluationGraph::from_templates(&[template1]);
-        let g2 = EvaluationGraph::from_templates(&[template2]);
+        let g1 = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template1]), &[]));
+        let g2 = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template2]), &[]));
 
         assert_ne!(g1.topology_fingerprint(), g2.topology_fingerprint());
     }
@@ -1878,8 +1959,8 @@ mod tests {
             )
             .build();
 
-        let graph_a = EvaluationGraph::from_templates(&[template_a]);
-        let graph_b = EvaluationGraph::from_templates(&[template_b]);
+        let graph_a = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template_a]), &[]));
+        let graph_b = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template_b]), &[]));
 
         let hash_width = graph_a
             .value_cells
@@ -1910,7 +1991,7 @@ mod tests {
             .constraint("A", 1, None, expr)
             .build();
 
-        let graph = EvaluationGraph::from_templates(&[template]);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template]), &[]));
 
         let hash_0 = graph
             .constraints
@@ -1939,7 +2020,7 @@ mod tests {
             .param("A", "x", Type::length(), None)
             .build();
 
-        let graph = EvaluationGraph::from_templates(&[template]);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template]), &[]));
         let node = graph.value_cells.get(&ValueCellId::new("A", "x")).unwrap();
 
         assert_ne!(
@@ -1957,15 +2038,15 @@ mod tests {
             kind: PrimitiveKind::Box,
             args: vec![
                 (
-                    "width".to_string(),
+                    "size_x".to_string(),
                     CompiledExpr::literal(Value::length(0.08), Type::length()),
                 ),
                 (
-                    "height".to_string(),
+                    "size_y".to_string(),
                     CompiledExpr::literal(Value::length(0.10), Type::length()),
                 ),
                 (
-                    "depth".to_string(),
+                    "size_z".to_string(),
                     CompiledExpr::literal(Value::length(0.005), Type::length()),
                 ),
             ],
@@ -1981,7 +2062,7 @@ mod tests {
             .realization("A", 0, ops.clone())
             .build();
 
-        let graph = EvaluationGraph::from_templates(&[template]);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template]), &[]));
 
         // Realization should be populated
         assert_eq!(graph.realizations.len(), 1);
@@ -2174,8 +2255,8 @@ mod tests {
             )
             .build();
 
-        let g1 = EvaluationGraph::from_templates(&[template1]);
-        let mut g2 = EvaluationGraph::from_templates(&[template2]);
+        let g1 = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template1]), &[]));
+        let mut g2 = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template2]), &[]));
 
         // Before adding resolution, fingerprints should be equal
         assert_eq!(g1.topology_fingerprint(), g2.topology_fingerprint());
@@ -2296,7 +2377,7 @@ mod tests {
             .sub_component("rib", "Child", vec![("height".to_string(), arg_expr)])
             .build();
 
-        let graph = EvaluationGraph::from_templates(&[child, parent]);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([child, parent]), &[]));
 
         // Should have scoped entries for sub-component
         let scoped_height = ValueCellId::new("Parent.rib", "height");
@@ -2452,7 +2533,7 @@ mod tests {
         );
     }
 
-    /// task-2629 step-6: `EvaluationGraph::from_templates` carries
+    /// task-2629 step-6: `EvaluationGraph::from_env` carries
     /// `TopologyTemplate.forall_templates` through to the graph for the
     /// runtime `engine_edit` collection-count phase to consume. Adding a
     /// `CompiledForallTemplate` to a template with no instantiated
@@ -2486,7 +2567,7 @@ mod tests {
         let template = TopologyTemplateBuilder::new("S")
             .forall_template(ft.clone())
             .build();
-        let graph = EvaluationGraph::from_templates(&[template]);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template]), &[]));
 
         // (a) The forall_templates field carries through.
         assert_eq!(
@@ -2504,7 +2585,8 @@ mod tests {
         // differs (the templates alone don't affect the constraint set;
         // per-element constraints become visible only at runtime emission).
         let template_no_ft = TopologyTemplateBuilder::new("S").build();
-        let graph_no_ft = EvaluationGraph::from_templates(&[template_no_ft]);
+        let graph_no_ft =
+            EvaluationGraph::from_env(DefEnv::of_module(&module_of([template_no_ft]), &[]));
         assert_eq!(
             graph.topology_fingerprint(),
             graph_no_ft.topology_fingerprint(),
@@ -2540,7 +2622,7 @@ mod tests {
         let template = TopologyTemplateBuilder::new("S")
             .connection(conn.clone())
             .build();
-        let graph = EvaluationGraph::from_templates(&[template]);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module_of([template]), &[]));
 
         assert_eq!(
             graph.connections.len(),

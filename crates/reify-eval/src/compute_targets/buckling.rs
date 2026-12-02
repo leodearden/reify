@@ -92,9 +92,11 @@ use reify_solver_elastic::{
     resample_multi_nodal_to_grid, solve_buckling_kernel, solve_buckling_kernel_p2, tet_volume_p1,
 };
 
-use super::fea_inputs::{extract_length_si, extract_material};
-use super::fea_loads::{load_items, point_load_force};
-use super::fea_value_shape::{FeaValueShapeError, failed_outcome};
+use super::stdlib_inputs::{
+    BucklingMode, BucklingOptions, DecodeStdlibInput, InputDecodeError, LoadSpec, decode_loads,
+    read_positional,
+};
+use crate::arg_acceptance::length_spec;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 
 /// Trampoline for `solver::buckling`.
@@ -108,7 +110,7 @@ use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 /// [3] height    : Length             (Value::Scalar { dimension: LENGTH })
 /// [4] loads     : List<…>            (Value::List; PointLoad forces are summed)
 /// [5] supports  : List<…>            (Value::List of FixedSupport StructureInstances)
-/// [6] options   : BucklingOptions    (Value::StructureInstance — solver defaults used)
+/// [6] options   : BucklingOptions    (Value::StructureInstance)
 /// ```
 ///
 /// Returns a `BucklingResult`-shaped `Value::StructureInstance` with:
@@ -137,12 +139,15 @@ pub fn solve_buckling_trampoline(
         total_load,
     } = match read_buckling_inputs(value_inputs) {
         Ok(inputs) => inputs,
-        Err((arg, err)) => return failed_outcome("solve_buckling_trampoline", arg, &err),
+        Err(err) => return err.into_failed("solve_buckling_trampoline"),
     };
 
-    // ── (4) Extract BucklingOptions ───────────────────────────────────────────
-    let (n_modes, eigen_tol, eigen_max_iters, element_order) =
-        extract_buckling_options(&value_inputs[6]);
+    // ── (4) BucklingOptions ──────────────────────────────────────────────────
+    let options = match BucklingOptions::decode(&value_inputs[6]) {
+        Ok(options) => options,
+        Err(err) => return err.into_failed("solve_buckling_trampoline"),
+    };
+    let element_order = options.element_order;
 
     // ── (4b) supports input — intentionally unused in task-ε slice ────────────
     //
@@ -245,9 +250,9 @@ pub fn solve_buckling_trampoline(
     }
 
     let opts = BucklingKernelOptions {
-        n_modes,
-        eigen_tol,
-        eigen_max_iters,
+        n_modes: options.n_modes,
+        eigen_tol: options.tol,
+        eigen_max_iters: options.max_iters,
         cg_tolerance: 1e-10,
         cg_max_iter: 10_000,
     };
@@ -564,7 +569,7 @@ pub fn solve_buckling_trampoline(
     }));
 
     // ── (13) Return ComputeOutcome::Completed ────────────────────────────────
-    let diagnostics = buckling_unsupported_option_diagnostics(&value_inputs[6]);
+    let diagnostics = buckling_unsupported_option_diagnostics(&options);
     ComputeOutcome::Completed {
         result,
         new_warm_state: None,
@@ -576,90 +581,59 @@ pub fn solve_buckling_trampoline(
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-/// Emit a `W_BucklingOptionUnsupported` Warning for each PRESENT-and-non-default
-/// BucklingOptions field that the trampoline silently ignores.
+/// Emit a `W_BucklingOptionUnsupported` Warning for each declared-but-unhonored
+/// `BucklingOptions` param whose value differs from its declared default; the
+/// solve continues with the kernel's own strategy (advisory Warning only).
 ///
-/// The three declared-but-not-yet-honored params are:
-///   - `mode`       — default `"shift_invert"`; any other string triggers a warning.
-///   - `sigma`      — default `0.0`; any non-zero value triggers a warning.
-///     Handles both `Value::Real` and `Value::Int` (integer literals
-///     such as `sigma: 2` may arrive as `Value::Int` even though the
-///     DSL declares `sigma` as `Real`).
-///   - `auto_dense` — default `true`; `false` triggers a warning.
+/// The three params and the default each is compared with:
+///   - `mode`       — `"shift_invert"`; `"dense"` and `"lanczos_no_shift"` warn.
+///   - `sigma`      — `0.0`; any non-zero value warns.
+///   - `auto_dense` — `true`; `false` warns.
 ///
-/// Absent fields AND default values produce no diagnostic — robust to whether the
-/// eval pipeline materializes defaulted params or omits them.
-///
-/// Firing on ANY non-default value (not just out-of-allowlist values) is more honest
-/// than allowlist validation because even a valid value like `mode:"dense"` is silently
-/// dropped today.  The solve continues with kernel defaults (advisory Warning only).
-fn buckling_unsupported_option_diagnostics(val: &Value) -> Vec<Diagnostic> {
-    /// Central template so the three call sites cannot drift apart.
+/// Firing on any non-default value, even a declared one such as
+/// `mode: "dense"`, is honest because the kernel honors none of them.
+/// The comparands restate the `.ri` defaults; #7079 C3 replaces them with the
+/// ctor-evaluated declared default, and #7179 / #7263 honor the params.
+fn buckling_unsupported_option_diagnostics(options: &BucklingOptions) -> Vec<Diagnostic> {
+    /// Central template so the three call sites cannot drift apart. `path` is
+    /// the param's `BucklingOptions.<param>` path.
     fn unsupported_diag(
-        param: &str,
+        path: &str,
         value_str: &str,
         kernel_note: &str,
         default_str: &str,
     ) -> Diagnostic {
         Diagnostic::warning(format!(
-            "BucklingOptions.{param} = {value_str} is declared but not yet honored by \
+            "{path} = {value_str} is declared but not yet honored by \
              the solver::buckling trampoline ({kernel_note}); solve falls back to the \
              default {default_str}",
         ))
         .with_code(DiagnosticCode::BucklingOptionUnsupported)
     }
 
-    let data = match val {
-        Value::StructureInstance(d) => d,
-        _ => return Vec::new(),
-    };
-
     let mut diags = Vec::new();
 
-    // mode: default "shift_invert" — warn for any other string.
-    if let Some(Value::String(m)) = data.fields.get("mode")
-        && m != "shift_invert"
-    {
+    if options.mode != BucklingMode::ShiftInvert {
         diags.push(unsupported_diag(
-            "mode",
-            &format!("{m:?}"),
+            "BucklingOptions.mode",
+            &format!("{:?}", options.mode.spelling()),
             "the buckling kernel has no mode-select input yet",
-            "\"shift_invert\"",
+            &format!("{:?}", BucklingMode::ShiftInvert.spelling()),
         ));
     }
 
-    // sigma: default 0.0 — warn for any non-zero value.
-    // NOTE: sigma is declared `Real` in the DSL so `Value::Real` is the normal
-    // representation, but integer literals (`sigma: 2`) may arrive as `Value::Int`.
-    // Both non-zero cases are caught here so an integer-valued sigma cannot bypass
-    // the warning — mirroring how `extract_buckling_options` accepts `Value::Int`
-    // for the other numeric fields.
-    match data.fields.get("sigma") {
-        Some(Value::Real(s)) if *s != 0.0 => {
-            diags.push(unsupported_diag(
-                "sigma",
-                &s.to_string(),
-                "the buckling kernel has no shift-origin input yet",
-                "0.0",
-            ));
-        }
-        Some(Value::Int(n)) if *n != 0 => {
-            diags.push(unsupported_diag(
-                "sigma",
-                &n.to_string(),
-                "the buckling kernel has no shift-origin input yet",
-                "0.0",
-            ));
-        }
-        _ => {}
+    if options.sigma != 0.0 {
+        diags.push(unsupported_diag(
+            "BucklingOptions.sigma",
+            &options.sigma.to_string(),
+            "the buckling kernel has no shift-origin input yet",
+            "0.0",
+        ));
     }
 
-    // auto_dense: default true — warn for false.
-    if let Some(Value::Bool(b)) = data.fields.get("auto_dense")
-        && !*b
-    {
+    if !options.auto_dense {
         diags.push(unsupported_diag(
-            "auto_dense",
+            "BucklingOptions.auto_dense",
             "false",
             "the buckling kernel has no dense-fallback toggle yet",
             "true",
@@ -679,34 +653,27 @@ struct BucklingInputs {
 }
 
 /// Read material → length → width → height → loads through the same
-/// Result-returning readers as `solve_elastic_static`, returning the first
-/// `Err` with the name of its arg.
-fn read_buckling_inputs(
-    value_inputs: &[Value],
-) -> Result<BucklingInputs, (&'static str, FeaValueShapeError)> {
-    let at = |arg: &'static str| move |err: FeaValueShapeError| (arg, err);
+/// readers as `solve_elastic_static`, returning the first `Err`.
+fn read_buckling_inputs(value_inputs: &[Value]) -> Result<BucklingInputs, InputDecodeError> {
     Ok(BucklingInputs {
-        mat: extract_material(&value_inputs[0]).map_err(at("material"))?,
-        length: extract_length_si(&value_inputs[1]).map_err(at("length"))?,
-        width: extract_length_si(&value_inputs[2]).map_err(at("width"))?,
-        height: extract_length_si(&value_inputs[3]).map_err(at("height"))?,
-        total_load: total_point_load(&value_inputs[4]).map_err(at("loads"))?,
+        mat: IsotropicElastic::decode(&value_inputs[0])?,
+        length: read_positional(&value_inputs[1], "length", &length_spec())?,
+        width: read_positional(&value_inputs[2], "width", &length_spec())?,
+        height: read_positional(&value_inputs[3], "height", &length_spec())?,
+        total_load: total_point_load(&value_inputs[4])?,
     })
 }
 
-/// Sum the `force` of every `PointLoad` in the `loads` list, read by
-/// `fea_loads`; other load kinds do not contribute. Falls back to 1.0 N when
-/// the total is zero.
-fn total_point_load(val: &Value) -> Result<f64, FeaValueShapeError> {
-    let mut total = 0.0f64;
-    for item in load_items(val, "solve_buckling_trampoline loads")? {
-        if let Value::StructureInstance(data) = item
-            && data.type_name == "PointLoad"
-            && let Some(force) = point_load_force(data)?
-        {
-            total += force;
-        }
-    }
+/// Sum the `force` of every `PointLoad` the `loads` list decodes to; other
+/// load kinds do not contribute. Falls back to 1.0 N when the total is zero.
+fn total_point_load(val: &Value) -> Result<f64, InputDecodeError> {
+    let total: f64 = decode_loads(val)?
+        .iter()
+        .map(|load| match load {
+            LoadSpec::Point(point) => point.force,
+            LoadSpec::Pressure(_) | LoadSpec::Gravity(_) => 0.0,
+        })
+        .sum();
     // Guard: fall back to 1.0 N when no load magnitude was extracted.
     //
     // This is intentionally chosen as a non-zero sentinel, NOT an arbitrary
@@ -997,60 +964,6 @@ pub(crate) fn value_from_buckling_result(
         version: 1,
         fields: result_fields,
     }))
-}
-
-/// Extract BucklingOptions fields: `(n_modes, eigen_tol, eigen_max_iters, element_order)`.
-///
-/// `element_order` returns [`ElementOrder::P2`] iff the field carries
-/// `Value::Enum { variant: "P2", .. }` — otherwise [`ElementOrder::P1`]
-/// (the default, covering absent fields and the explicit `ElementOrder.P1` variant).
-/// Mirrors `modal_ops::extract_element_order` (modal_ops.rs:1838-1846).
-///
-/// Falls back to kernel defaults for numeric fields if the value is not a
-/// StructureInstance or the fields are missing.
-fn extract_buckling_options(val: &Value) -> (usize, f64, usize, ElementOrder) {
-    let default_n_modes: usize = 10;
-    let default_tol: f64 = 1e-8;
-    let default_max_iters: usize = 1000;
-
-    let data = match val {
-        Value::StructureInstance(d) => d,
-        _ => {
-            return (
-                default_n_modes,
-                default_tol,
-                default_max_iters,
-                ElementOrder::P1,
-            );
-        }
-    };
-
-    let n_modes = match data.fields.get("n_modes") {
-        Some(Value::Int(n)) => (*n).max(1) as usize,
-        _ => default_n_modes,
-    };
-    let eigen_tol = match data.fields.get("tol") {
-        Some(Value::Real(r)) => {
-            let v = *r;
-            if v.is_finite() && v > 0.0 {
-                v
-            } else {
-                default_tol
-            }
-        }
-        _ => default_tol,
-    };
-    let eigen_max_iters = match data.fields.get("max_iters") {
-        Some(Value::Int(n)) => (*n).max(1) as usize,
-        _ => default_max_iters,
-    };
-    // element_order: Enum { variant: "P2" } → P2; absent or any other variant → P1.
-    let element_order = match data.fields.get("element_order") {
-        Some(Value::Enum { variant, .. }) if variant == "P2" => ElementOrder::P2,
-        _ => ElementOrder::P1,
-    };
-
-    (n_modes, eigen_tol, eigen_max_iters, element_order)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1396,24 +1309,31 @@ mod tests {
     // ── task 6922 γ1: loads read through fea_loads; malformed inputs fail ─────
 
     use crate::arg_acceptance::FieldRejection;
-    use crate::compute_targets::fea_value_shape::FeaValueShapeError;
+    use crate::compute_targets::stdlib_inputs::test_support::{
+        down, gravity_load, named_target, normal_pressure_direction, pressure_load,
+    };
+    use crate::compute_targets::stdlib_inputs::{DecodeFailure, InputDecodeError};
     use crate::compute_targets::{scalar, structure};
     use crate::{CancellationHandle, ComputeOutcome};
 
+    /// A `PointLoad` of `force` along −Z.
     fn point_load(force: Value) -> Value {
-        structure("PointLoad", vec![("force", force)])
+        crate::compute_targets::stdlib_inputs::test_support::point_load(force, down())
     }
 
+    /// Pressure and Gravity contribute nothing: honouring them is #7081's,
+    /// refusing them on buckling #5802's.
     #[test]
     fn total_point_load_sums_bare_and_force_dimensioned_point_loads_only() {
         let loads = Value::List(vec![
             point_load(Value::Real(600.0)),
             point_load(scalar(400.0, DimensionVector::FORCE)),
-            structure(
-                "Gravity",
-                vec![("magnitude", scalar(9.8, DimensionVector::ACCELERATION))],
+            gravity_load(scalar(9.8, DimensionVector::ACCELERATION), down()),
+            pressure_load(
+                Value::Real(5.0e6),
+                named_target("x_max"),
+                normal_pressure_direction(),
             ),
-            structure("PressureLoad", vec![("magnitude", Value::Real(5.0e6))]),
         ]);
         assert_eq!(
             super::total_point_load(&loads),
@@ -1431,20 +1351,59 @@ mod tests {
         );
     }
 
+    /// S15 γ (task 8683): no solver supports a `TractionLoad`, so buckling
+    /// refuses it with a code instead of solving without it.
+    #[test]
+    fn buckling_fails_a_traction_load_as_an_unsupported_kind() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        let mut inputs = buckling_inputs();
+        inputs[4] = Value::List(vec![
+            point_load(Value::Real(1000.0)),
+            structure(
+                "TractionLoad",
+                vec![
+                    ("face", named_target("x_max")),
+                    ("traction", scalar(1.0e3, DimensionVector::PRESSURE)),
+                ],
+            ),
+        ]);
+        let outcome = super::solve_buckling_trampoline(
+            &inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        assert_one_coded_error(
+            &outcome,
+            reify_core::DiagnosticCode::FeaLoadKindUnsupported,
+            "TractionLoad",
+        );
+    }
+
     #[test]
     fn total_point_load_rejects_a_non_list_and_a_wrong_dimension_force() {
         let non_list = super::total_point_load(&Value::Real(1.0));
         assert!(
-            matches!(non_list, Err(FeaValueShapeError::ExpectedList { .. })),
-            "a non-List loads value must be Err(ExpectedList), got {non_list:?}"
+            matches!(
+                non_list,
+                Err(InputDecodeError {
+                    input: "loads",
+                    failure: DecodeFailure::WrongShape { .. },
+                    ..
+                })
+            ),
+            "a non-List loads value must be a WrongShape at loads, got {non_list:?}"
         );
         let length_force = point_load(scalar(2.0, DimensionVector::LENGTH));
         let wrong = super::total_point_load(&Value::List(vec![length_force]));
         assert!(
             matches!(
                 &wrong,
-                Err(FeaValueShapeError::Rejected(FieldRejection { path, rejection }))
-                    if path == "PointLoad.force" && rejection.expected == "Force"
+                Err(InputDecodeError {
+                    failure: DecodeFailure::Rejected(FieldRejection { path, rejection }),
+                    ..
+                }) if path == "PointLoad.force" && rejection.expected == "Force"
             ),
             "a LENGTH force must be Err(Rejected) naming PointLoad.force, got {wrong:?}"
         );
@@ -1469,6 +1428,41 @@ mod tests {
         ]
     }
 
+    /// S15 α T1/T2 (task 8674): the material decodes as an `ElasticMaterial`,
+    /// so a hand-built conformer missing a field or carrying a LENGTH modulus
+    /// fails with ONE coded Error naming the trait path.
+    #[test]
+    fn solve_buckling_trampoline_fails_a_malformed_elastic_material_naming_the_trait_path() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, material_missing_poisson_ratio,
+            material_with_length_youngs_modulus,
+        };
+        use reify_core::DiagnosticCode;
+        for (material, code, path) in [
+            (
+                material_missing_poisson_ratio(),
+                DiagnosticCode::ComputeInputMalformed,
+                "ElasticMaterial.poisson_ratio",
+            ),
+            (
+                material_with_length_youngs_modulus(),
+                DiagnosticCode::DimensionedArgRejected,
+                "ElasticMaterial.youngs_modulus",
+            ),
+        ] {
+            let mut inputs = buckling_inputs();
+            inputs[0] = material;
+            let outcome = super::solve_buckling_trampoline(
+                &inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            assert_one_coded_error(&outcome, code, path);
+        }
+    }
+
     #[test]
     fn solve_buckling_trampoline_fails_malformed_inputs_instead_of_panicking() {
         let mut no_poisson = buckling_inputs();
@@ -1476,10 +1470,10 @@ mod tests {
             "Steel_AISI_1045",
             vec![("youngs_modulus", scalar(205.0e9, DimensionVector::PRESSURE))],
         );
-        let mut cases = vec![(no_poisson, "material")];
+        let mut cases = vec![(no_poisson, "ElasticMaterial.poisson_ratio")];
         for (index, malformed, arg) in [
             (4, Value::Real(1.0), "loads"),
-            (0, Value::Real(0.0), "material"),
+            (0, Value::Real(0.0), "ElasticMaterial"),
             (1, Value::Real(1.0), "length"),
         ] {
             let mut inputs = buckling_inputs();
@@ -1501,9 +1495,12 @@ mod tests {
             let prefix = format!("solve_buckling_trampoline: {arg}:");
             assert!(
                 diagnostics.iter().any(|d| {
-                    d.severity == reify_core::Severity::Error && d.message.starts_with(&prefix)
+                    d.severity == reify_core::Severity::Error
+                        && d.code == Some(reify_core::DiagnosticCode::ComputeInputMalformed)
+                        && d.message.starts_with(&prefix)
                 }),
-                "a malformed {arg} must yield an Error starting {prefix:?}, got {diagnostics:?}"
+                "a malformed {arg} must yield a ComputeInputMalformed Error starting \
+                 {prefix:?}, got {diagnostics:?}"
             );
         }
     }
@@ -1524,13 +1521,12 @@ mod tests {
             let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
                 unreachable!("a MASS {arg} must yield Failed, got {outcome:?}");
             };
-            let prefix = format!("solve_buckling_trampoline: {arg}:");
+            let prefix = format!("solve_buckling_trampoline: {arg} argument expects Length");
             assert!(
                 diagnostics.iter().any(|d| {
                     d.severity == reify_core::Severity::Error
                         && d.code == Some(reify_core::DiagnosticCode::DimensionedArgRejected)
                         && d.message.starts_with(&prefix)
-                        && d.message.contains("Length")
                 }),
                 "a MASS {arg} must yield a DimensionedArgRejected Error starting \
                  {prefix:?} and expecting a Length, got {diagnostics:?}"

@@ -1,0 +1,12 @@
+// direction-typing §6 B2 (task 9651): a zero, sub-floor or non-finite
+// `dir(..)` is E_DegenerateDirection and leaves its cell undef with a cause.
+module direction_b02_degenerate_dir
+
+structure def B02 {
+    let big = 1e308
+    let inf = big * big
+    let nan = inf - inf
+    let zero = dir(0, 0, 0)
+    let tiny = dir(1e-13, 0, 0)
+    let not_finite = dir(nan, 0, 0)
+}

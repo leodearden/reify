@@ -37,6 +37,20 @@
 #     escalation; with it the failure is reclassified as test_failure and handled
 #     by the normal debugger path.
 #
+# Phase log: each phase prints a start line and an end line on stderr, so a
+# run killed mid-phase shows which phase it was in and for how long:
+#   "INFO: run_all.sh phase <id> (<name>) start: members=<n>"
+#   "INFO: run_all.sh phase <id> (<name>) end: members=<n> elapsed_s=<s>"
+# and Phase 2.5 prints "INFO: run_all.sh phase 2.5 (retry) retrying:
+# member=<name>" as each retry starts. The pool branch runs phase 1 (pool),
+# 2 (serial), 2.5 (retry) and 3 (report); each serial-only branch runs one
+# phase 2 (serial). <n> counts the members the phase runs (Phase 3: the
+# members it reports); <s> is whole seconds, or `unknown` when the clock gave
+# none. A TERM that lands while a phase is open adds "=== INTERRUPTED in
+# phase <id> (<name>): members=<n> elapsed_s=<s> ===" to stdout, directly
+# after the interrupted Summary line, and a member that was still running adds
+# "=== IN-FLIGHT/HUNG: <names> ===" before the FAILED lines.
+#
 # Exits 0 if all discovered tests pass (or none are found), 1 if any fail.
 #
 # Worktree-removal interruption (task #5261, W4e): if this suite's own
@@ -94,6 +108,42 @@
 #                                   would let a wedged/over-subscribed pool
 #                                   semaphore block run_all.sh indefinitely,
 #                                   defeating the pool's never-hang contract.
+#   REIFY_RUN_ALL_MEMBER_TIMEOUT    per-member wall-clock budget, seconds
+#                                   (default 1200; task 9441). Applies on
+#                                   EVERY path. A member still running at its
+#                                   budget is TERMed together with its whole
+#                                   process group, is recorded as FAILED with
+#                                   a `MEMBER_TIMEOUT FAIL member=<name>
+#                                   budget_s=<B> elapsed_s=<E> rc=<rc>` line
+#                                   in its output and FAILED-DETAIL block, is
+#                                   named by an `ERROR: run_all.sh: member
+#                                   <name> exceeded ...` line on stderr, and is
+#                                   never retried. Mechanism:
+#                                   run-all-member-budget-lib.sh.
+#                                   Bounds ONE member, not the run: sized so
+#                                   that one member's POOL_WAIT + budget +
+#                                   grace (1800 + 1200 + 30) stays inside
+#                                   verify.sh's 60m merge envelope, so a single
+#                                   stuck member ends as a named FAILED rather
+#                                   than the envelope's anonymous INTERRUPTED.
+#                                   The serial phases run members one after
+#                                   another, so two slow members there (or a
+#                                   slow pool member and a slow serial one) can
+#                                   still reach the envelope.
+#                                   Must be a positive integer (exit 64
+#                                   otherwise; a leading zero is decimal);
+#                                   there is no "unlimited".
+#   REIFY_RUN_ALL_MEMBER_KILL_GRACE seconds between that TERM and a KILL of
+#                                   whatever in the member's group survived it
+#                                   (default 30). Must be a positive integer
+#                                   (exit 64 otherwise). The member's own
+#                                   timeout process counts the grace and sends
+#                                   the KILL, so it lands even when run_all is
+#                                   gone by then. With the default it lands
+#                                   before the merge envelope's --kill-after
+#                                   (60) KILLs run_all; a larger grace works,
+#                                   but a member that ignores TERM then
+#                                   outlives run_all by the difference.
 #   REIFY_RUN_ALL_POOL_PSI_PROC_PATH   PSI source (default /proc/pressure/cpu)
 #   REIFY_RUN_ALL_POOL_PSI_THRESHOLD   avg10 ceiling (default 85; soft)
 #   REIFY_RUN_ALL_POOL_PSI_ATTEMPTS    load_tolerant_attempts base (default 3)
@@ -218,14 +268,15 @@
 #                                      recorded run_ids to consider (task
 #                                      #5142; default 20). A malformed value
 #                                      fails OPEN to 20.
-#   REIFY_RUN_ALL_TIMING_OUT           Path of a JSONL file that receives this
-#                                      run's timing record (task 7424): one
-#                                      summary line naming the path taken
-#                                      and, on the pool path, per-phase
-#                                      begin/end and one line per member
-#                                      attempt. Consumed and UNSET at
-#                                      startup, so no member inherits it.
-#                                      Silent and fail-open. Schema:
+#   REIFY_RUN_ALL_TIMING_OUT           Path of a file that receives a copy of
+#                                      this run's event records, through
+#                                      lib_event_log.sh's EVENT_LOG_COPY_TO
+#                                      sink (task 9309). Consumed and UNSET
+#                                      at startup, and the copy sink is never
+#                                      exported, so no member inherits
+#                                      either. Silent and fail-open. Schema:
+#                                      tests/infra/README.md "Verify event
+#                                      channel"; the ledger's fold of it:
 #                                      docs/notes/verify-instrumentation-ledger.md.
 #   REIFY_VERIFY_EVENT_LOG             Path of the verify-tree JSON-lines
 #                                      event channel, exported by dark-factory
@@ -290,6 +341,35 @@ fi
 # shellcheck source=scripts/lib_event_log.sh
 source "$_RA_EVENT_LOG_LIB"
 
+# ---------------------------------------------------------------------------
+# Per-member budget (task 9441): member_budget_run spawns each member under
+# its REIFY_RUN_ALL_MEMBER_TIMEOUT, and member_budget_exceeded attributes a
+# timeout. Hard-required for the scrub's reason above: every branch spawns
+# members.
+# ---------------------------------------------------------------------------
+_RA_MEMBER_BUDGET_LIB="$SCRIPT_DIR/run-all-member-budget-lib.sh"
+if [ ! -f "$_RA_MEMBER_BUDGET_LIB" ]; then
+    echo "run_all.sh: ERROR — tests/infra/run-all-member-budget-lib.sh not found at $_RA_MEMBER_BUDGET_LIB" >&2
+    exit 1
+fi
+# shellcheck source=tests/infra/run-all-member-budget-lib.sh
+source "$_RA_MEMBER_BUDGET_LIB"
+
+# ---------------------------------------------------------------------------
+# Per-member TMPDIR (task 10372): member_tmpdir_run gives each member a private
+# TMPDIR, removed when the member exits unless a process it left behind still
+# has it as TMPDIR, and member_tmpdir_reap removes the ones a killed run, or such
+# a process, left behind. Hard-required for the scrub's reason above: every
+# branch spawns members.
+# ---------------------------------------------------------------------------
+_RA_MEMBER_TMPDIR_LIB="$SCRIPT_DIR/run-all-member-tmpdir-lib.sh"
+if [ ! -f "$_RA_MEMBER_TMPDIR_LIB" ]; then
+    echo "run_all.sh: ERROR — tests/infra/run-all-member-tmpdir-lib.sh not found at $_RA_MEMBER_TMPDIR_LIB" >&2
+    exit 1
+fi
+# shellcheck source=tests/infra/run-all-member-tmpdir-lib.sh
+source "$_RA_MEMBER_TMPDIR_LIB"
+
 # Per-run identifier for the FLAKY ledger (task #5142): stamps every ledger
 # line so the chronic-offender scan (_ra_flaky_chronic_check) can window
 # over "the last M DISTINCT runs" exactly, even though a single run can
@@ -330,9 +410,9 @@ while [ "$#" -gt 0 ]; do
 done
 INFRA_DIR="${INFRA_DIR:-$SCRIPT_DIR}"
 
-_RA_TIMING_OUT="${REIFY_RUN_ALL_TIMING_OUT:-}"
+EVENT_LOG_COPY_TO="${REIFY_RUN_ALL_TIMING_OUT:-}"
+export -n EVENT_LOG_COPY_TO
 unset REIFY_RUN_ALL_TIMING_OUT
-_RA_PATH=""
 
 # --scope value validation: empty (default) selects the unchanged pool/legacy
 # behavior below; "host-infra" selects the H9 branch; any other non-empty
@@ -386,6 +466,11 @@ export DF_VERIFY_ROLE=task
 # legitimately need the knob (the knob's own drift test) set it inline per
 # command, and that per-command assignment still overrides this.
 export REIFY_RELEASE_DELTA_SKIP=0
+
+# The orchestrator unit exports the live leak-status oracle for its own loops
+# (deploy/systemd/orchestrator-reify.service.d/warm-lane.conf); a member wanting one
+# passes --status-cmd with a stub. Ledger row: tests/infra/run-all-ambient-vars.manifest.
+unset REIFY_LANE_LEAK_STATUS_CMD
 
 # Worktree-removal self-check "armed" gate (task #5261, W4e). The merge
 # suite runs `bash run_all.sh` with NO positional arg, so INFRA_DIR ==
@@ -658,20 +743,25 @@ _ra_emit_fail_detail() {
 # rc file and the out file's fail-detail and duration sidecars.
 # ---------------------------------------------------------------------------
 
-# _ra_spawn_member <name> -- the ONE member spawn line. Every member gets the
-# git-env scrub, an unset REIFY_RUN_ALL_MEMBER_SUBSET (that knob filters this
-# run's discovery only; a member that drives run_all.sh over its own fixtures
-# must not inherit the filter), an unset REIFY_VERIFY_EVENT_LOG (no member
-# writes the parent channel, PRD §4 C4), FD 9 closed (no member holds a lock
-# FD this run or its caller opened) and the run's saved stdout/stderr closed
-# (so no member, nor a background child it leaves behind, holds the verify
-# stream open). The body is a subshell so those closes never reach the main
-# shell, where a deferred TERM trap runs inside this call and writes through
-# the saved fds.
+# _ra_spawn_member <name> -- the ONE member spawn line. Every member runs
+# under its budget, in a process group of its own (member_budget_run; the
+# REIFY_RUN_ALL_MEMBER_TIMEOUT knob), and gets a private TMPDIR, removed when
+# the member exits (member_tmpdir_run), the git-env scrub, an unset
+# REIFY_RUN_ALL_MEMBER_SUBSET (that knob filters this run's discovery only; a
+# member that drives run_all.sh over its own fixtures must not inherit the
+# filter), an unset REIFY_VERIFY_EVENT_LOG (no member writes the parent
+# channel, PRD §4 C4), FD 9 closed (no member holds a lock FD this run or its
+# caller opened) and the run's saved stdout/stderr closed (so no member, nor a
+# background child it leaves behind, holds the verify stream open). The body
+# is a subshell so those closes never reach the main shell, where a deferred
+# TERM trap runs inside this call and writes through the saved fds.
+# The scrub is the printed `env -u ...` argv, not the reify_git_env_scrub
+# function, because timeout must exec the command and cannot exec a function.
 _ra_spawn_member() (
     exec 9<&- {_RA_RUN_STDOUT_FD}>&- {_RA_RUN_STDERR_FD}>&-
-    reify_git_env_scrub env -u REIFY_RUN_ALL_MEMBER_SUBSET -u REIFY_VERIFY_EVENT_LOG \
-        bash "$INFRA_DIR/$1"
+    # shellcheck disable=SC2046  # the scrub prefix is deliberately split into argv words
+    member_tmpdir_run "${TMPDIR:-/tmp}" member_budget_run "$_RA_MEMBER_TIMEOUT" "$_RA_MEMBER_KILL_GRACE" \
+        $(reify_git_env_scrub_prefix) -u REIFY_RUN_ALL_MEMBER_SUBSET -u REIFY_VERIFY_EVENT_LOG bash "$INFRA_DIR/$1"
 )
 
 # _ra_sanitize_stream -- stdin to stdout through the one $_RA_SANITIZE_SED
@@ -703,23 +793,137 @@ _ra_fail_detail_file() {
     printf '%s\n' "$1.detail"
 }
 
-# _ra_duration_file <out-file> -- the path of an out file's duration sidecar
-# (the run's wall time in integer ms). Never ends in .rc, so no `*.rc` glob
-# sees it.
-_ra_duration_file() {
-    printf '%s\n' "$1.ms"
+# _ra_times_file <out-file> -- the path of an out file's times sidecar: the
+# run's queued, started and ended event-clock instants (epoch ns, `-` when
+# unknown). Never ends in .rc, so no `*.rc` glob sees it.
+_ra_times_file() {
+    printf '%s\n' "$1.times"
 }
 
-# _ra_read_duration_ms <out-file> -- the recorded duration, or empty when the
-# sidecar is missing or holds no integer (the record encodes that as null).
-_ra_read_duration_ms() {
-    local _ms
-    _ms="$(cat "$(_ra_duration_file "$1")" 2>/dev/null)" || _ms=""
-    [[ "$_ms" =~ ^[0-9]+$ ]] || _ms=""
-    printf '%s\n' "$_ms"
+# _ra_started_file <rc-file> -- the path of a run's start record: the member's name,
+# written before the spawn. The run is in flight while this exists and the rc
+# file does not. Never ends in .rc, so no `*.rc` glob sees it.
+_ra_started_file() {
+    printf '%s\n' "$1.started"
 }
 
-# _ra_run_member <name> <out-file> <rc-file> <capture|stream> <attempt>
+# _ra_read_times <out-file> <queued-var> <started-var> <ended-var> -- loads the
+# times sidecar's three instants; a `-`, a missing token or a missing sidecar
+# loads empty (the record encodes that as null).
+_ra_read_times() {
+    local _rrt_q="" _rrt_s="" _rrt_e=""
+    { read -r _rrt_q _rrt_s _rrt_e < "$(_ra_times_file "$1")"; } 2>/dev/null || true
+    [ "$_rrt_q" != - ] || _rrt_q=""
+    [ "$_rrt_s" != - ] || _rrt_s=""
+    [ "$_rrt_e" != - ] || _rrt_e=""
+    printf -v "$2" '%s' "$_rrt_q"
+    printf -v "$3" '%s' "$_rrt_s"
+    printf -v "$4" '%s' "$_rrt_e"
+}
+
+# _ra_duration_ms <out-var> <started-ns> <ended-ns> -- the one duration
+# derivation: whole ms between two instants, else empty.
+_ra_duration_ms() {
+    local _rdm_ms=""
+    if [[ "$2" =~ ^[0-9]+$ ]] && [[ "$3" =~ ^[0-9]+$ ]]; then
+        _rdm_ms=$(( ($3 - $2) / 1000000 ))
+    fi
+    printf -v "$1" '%s' "$_rdm_ms"
+}
+
+# _ra_phase_tag <phase> -- the `phase <id> (<name>)` tag of the phase log
+# (header, "Phase log"): the one home of its 1/2/2.5/3 numbering.
+_ra_phase_tag() {
+    case "$1" in
+        pool) echo "phase 1 (pool)" ;;
+        serial) echo "phase 2 (serial)" ;;
+        retry) echo "phase 2.5 (retry)" ;;
+        report) echo "phase 3 (report)" ;;
+        *) echo "ERROR: run_all.sh: _ra_phase_tag: unknown phase '$1'" >&2; return 1 ;;
+    esac
+}
+
+# _ra_phase_log <phase> <kind> <field>... -- prints one stderr line of the
+# phase log: the one home of its `INFO: run_all.sh <tag> <kind>: <fields>` shape.
+_ra_phase_log() {
+    local _rpl_tag
+    _rpl_tag="$(_ra_phase_tag "$1")"
+    shift
+    local _rpl_kind="$1"
+    shift
+    echo "INFO: run_all.sh $_rpl_tag $_rpl_kind: $*" >&2
+}
+
+# _ra_phase_begin <phase> <members> -- opens a phase and prints its start
+# line. The open phase lives in run-lifetime globals because the TERM trap
+# reads them; only this and _ra_phase_end_text write them. _RA_PHASE is set
+# last: the trap reads the other two only once it is non-empty.
+_ra_phase_begin() {
+    _RA_PHASE_MEMBERS="$2"
+    event_log_clock_ns _RA_PHASE_STARTED_NS
+    _RA_PHASE="$1"
+    _ra_phase_log "$1" start "members=$2"
+}
+
+# _ra_phase_elapsed_s <out-var> <ended-ns> -- the open phase's whole seconds
+# from its start to <ended-ns>, else `unknown`.
+_ra_phase_elapsed_s() {
+    local _rpes_ms _rpes_s=unknown
+    _ra_duration_ms _rpes_ms "$_RA_PHASE_STARTED_NS" "$2"
+    if [ -n "$_rpes_ms" ]; then
+        _rpes_s=$(( _rpes_ms / 1000 ))
+    fi
+    printf -v "$1" '%s' "$_rpes_s"
+}
+
+# _ra_phase_end_text [<ended-ns-out-var>] -- closes the open phase with its
+# end line ONLY (no event record), from one clock read, and hands that
+# instant back through the out-var.
+_ra_phase_end_text() {
+    local _rpen_ended _rpen_s
+    event_log_clock_ns _rpen_ended
+    _ra_phase_elapsed_s _rpen_s "$_rpen_ended"
+    _ra_phase_log "$_RA_PHASE" end "members=$_RA_PHASE_MEMBERS" "elapsed_s=$_rpen_s"
+    _RA_PHASE=""
+    if [ -n "${1:-}" ]; then
+        printf -v "$1" '%s' "$_rpen_ended"
+    fi
+}
+
+# _ra_phase_finish -- closes the open phase with its end line AND its one
+# phase_finish event record, both from the same clock read. The event
+# channel's phases are pool, serial and retry; any other phase closes with
+# _ra_phase_end_text.
+_ra_phase_finish() {
+    local _rpf_phase="$_RA_PHASE" _rpf_started="$_RA_PHASE_STARTED_NS" _rpf_ended
+    _ra_phase_end_text _rpf_ended
+    event_log_emit_phase_finish "$_rpf_phase" "$_rpf_started" "$_rpf_ended"
+}
+
+# _ra_timeout_file <out-file> -- the path of an out file's budget sidecar,
+# present only when that run hit its REIFY_RUN_ALL_MEMBER_TIMEOUT.
+_ra_timeout_file() {
+    printf '%s\n' "$1.timeout"
+}
+
+# _ra_note_timeout <name> <out-file> <capture|stream> <rc> <elapsed-ms>
+#   Records a run that hit its budget. It writes the out file's budget sidecar
+#   (Phase 2.5 reads it), and appends a `MEMBER_TIMEOUT FAIL ...` line to the
+#   out file, which the fail-detail collector then carries into FAILED-DETAIL
+#   and member_finish. When streaming, it also prints that line live, inside
+#   the member's block. Then one ERROR line on stderr names the member.
+_ra_note_timeout() {
+    local _name="$1" _out_file="$2" _mode="$3" _rc="$4" _secs=$(( $5 / 1000 )) _line
+    _line="MEMBER_TIMEOUT FAIL member=$_name budget_s=$_RA_MEMBER_TIMEOUT elapsed_s=$_secs rc=$_rc"
+    : > "$(_ra_timeout_file "$_out_file")" || true
+    printf '%s\n' "$_line" >> "$_out_file" || true
+    if [ "$_mode" = stream ]; then
+        printf '%s\n' "$_line"
+    fi
+    echo "ERROR: run_all.sh: member $_name exceeded its ${_RA_MEMBER_TIMEOUT}s budget (elapsed ${_secs}s, rc=$_rc); its process group was killed -- recorded as FAILED" >&2
+}
+
+# _ra_run_member <name> <out-file> <rc-file> <capture|stream> <attempt> [<queued-ns>]
 #   capture: runs the member silently, both streams into <out-file>.
 #   stream: runs it live, both streams merged and sanitized on the way to
 #   stdout, tee'd RAW into <out-file> (the fail-detail collector and the slot
@@ -727,19 +931,24 @@ _ra_read_duration_ms() {
 #   the member's stdout has closed it, so a background child's late output
 #   stays inside the member's block, at the cost of waiting for that child.
 #   <attempt> (1, or 2 for the Phase-2.5 retry) goes on the member_start
-#   record written before the spawn. Then writes the fail-detail sidecar
-#   (rc != 0), the duration sidecar and, LAST, the rc file, so a reader that
-#   sees the rc also sees both sidecars. Returns 0 whatever the member did;
-#   the verdict is the rc file's.
+#   record written before the spawn. <queued-ns> is when a pool worker began
+#   waiting for its slot. A run that hit its budget is recorded by
+#   _ra_note_timeout first. Then writes the fail-detail sidecar (rc != 0),
+#   the times sidecar (queued, started, ended on the event clock) and, LAST,
+#   the rc file, so a reader that sees the rc also sees every sidecar. Before
+#   the spawn it writes the start record (_ra_started_file), which names the
+#   run to _ra_inflight_names for as long as the rc file is absent.
+#   Returns 0 whatever the member did; the verdict is the rc file's.
 _ra_run_member() {
-    if [ "$#" -ne 5 ]; then
-        echo "ERROR: run_all.sh: _ra_run_member: usage: <name> <out-file> <rc-file> <capture|stream> <attempt> (got $# args)" >&2
+    if [ "$#" -lt 5 ] || [ "$#" -gt 6 ]; then
+        echo "ERROR: run_all.sh: _ra_run_member: usage: <name> <out-file> <rc-file> <capture|stream> <attempt> [<queued-ns>] (got $# args)" >&2
         return 64
     fi
-    local _name="$1" _out_file="$2" _rc_file="$3" _mode="$4" _attempt="$5" _rc=0 _ps=()
-    local _t0 _t1 _ms=""
+    local _name="$1" _out_file="$2" _rc_file="$3" _mode="$4" _attempt="$5" _queued="${6:-}" _rc=0 _ps=()
+    local _t0 _t1 _ms
     event_log_emit_member_start "$_name" "$_attempt" "$_mode"
-    _t0="${EPOCHREALTIME//[.,]/}"
+    printf '%s\n' "$_name" > "$(_ra_started_file "$_rc_file")" || true
+    event_log_clock_ns _t0
     case "$_mode" in
         capture)
             _ra_spawn_member "$_name" > "$_out_file" 2>&1 || _rc=$?
@@ -757,9 +966,10 @@ _ra_run_member() {
             return 64
             ;;
     esac
-    _t1="${EPOCHREALTIME//[.,]/}"
-    if [ -n "$_t0" ] && [ -n "$_t1" ]; then
-        _ms=$(( (_t1 - _t0) / 1000 ))
+    event_log_clock_ns _t1
+    _ra_duration_ms _ms "$_t0" "$_t1"
+    if member_budget_exceeded "$_rc" "$_ms" "$_RA_MEMBER_TIMEOUT"; then
+        _ra_note_timeout "$_name" "$_out_file" "$_mode" "$_rc" "$_ms"
     fi
     local _detail
     _detail="$(_ra_fail_detail_file "$_out_file")"
@@ -768,7 +978,7 @@ _ra_run_member() {
     else
         rm -f "$_detail"
     fi
-    printf '%s\n' "$_ms" > "$(_ra_duration_file "$_out_file")" || true
+    printf '%s %s %s\n' "${_queued:--}" "${_t0:--}" "${_t1:--}" > "$(_ra_times_file "$_out_file")" || true
     _ra_write_rc "$_rc_file" "$_rc"
     return 0
 }
@@ -824,17 +1034,20 @@ _ra_record_result() {
         echo "ERROR: run_all.sh: _ra_record_result: rc for $_name must be an integer (got '$_rc')" >&2
         return 64
     fi
-    local _attempt=1 _duration_ms
+    local _attempt=1 _queued _started _ended _duration_ms
     [ -z "$_retried" ] || _attempt=2
-    _duration_ms="$(_ra_read_duration_ms "$_out_file")"
+    _ra_read_times "$_out_file" _queued _started _ended
+    _ra_duration_ms _duration_ms "$_started" "$_ended"
     if [ "$_rc" -eq 0 ]; then
         if [ -n "$_retried" ]; then
             echo "  RESULT: PASS ($_name) [flaky: passed on serial retry]"
             flaky_names+=("$_name")
-            event_log_emit_member_finish "$_name" "$_attempt" "$_rc" FLAKY_PASS "$_duration_ms" 0
+            event_log_emit_member_finish "$_name" "$_attempt" "$_rc" FLAKY_PASS "$_duration_ms" \
+                "$_queued" "$_started" "$_ended" 0
         else
             echo "  RESULT: PASS ($_name)"
-            event_log_emit_member_finish "$_name" "$_attempt" "$_rc" PASS "$_duration_ms" 0
+            event_log_emit_member_finish "$_name" "$_attempt" "$_rc" PASS "$_duration_ms" \
+                "$_queued" "$_started" "$_ended" 0
         fi
         return 0
     fi
@@ -858,8 +1071,8 @@ _ra_record_result() {
         fi
         _ra_fail_detail["$_name"]="$_text"
     fi
-    event_log_emit_member_finish "$_name" "$_attempt" "$_rc" FAIL "$_duration_ms" "$_omitted" \
-        "${_kept[@]+"${_kept[@]}"}"
+    event_log_emit_member_finish "$_name" "$_attempt" "$_rc" FAIL "$_duration_ms" \
+        "$_queued" "$_started" "$_ended" "$_omitted" "${_kept[@]+"${_kept[@]}"}"
     return 0
 }
 
@@ -889,13 +1102,13 @@ _ra_run_serial_member() {
 
 # _ra_record_subset_skip <name> -- the member-subset framing for a discovered
 # member it was not asked to run: acknowledged, never invoked, never a failure.
-# Its member_finish is the SKIP record: attempt 0, no rc, no duration.
+# Its member_finish is the SKIP record: attempt 0, no rc, no duration, no times.
 _ra_record_subset_skip() {
     echo ""
     echo "--- Skipped (member-subset): $1 ---"
     echo "  RESULT: SKIP ($1)"
     member_subset_skipped+=("$1")
-    event_log_emit_member_finish "$1" 0 "" SKIP "" 0
+    event_log_emit_member_finish "$1" 0 "" SKIP "" "" "" "" 0
 }
 
 # _ra_emit_run_finish <interrupted> <failures> [failed-name...] -- the
@@ -920,21 +1133,28 @@ _ra_emit_run_finish() {
 # _ra_on_exit -- the one EXIT handler: stops the pool's progress printer,
 # removes the pool and serial scratch workdirs, and releases the H9 Lane-X
 # lock if this run holds it. Each branch's explicit stop/release stays the
-# primary path; this is the backstop for an early or signal-driven exit. A
-# SIGKILL bypasses every trap; that residue is the orphaned-test-binary
-# reaper's (docs/notes/orphaned-test-binary-reaper.md).
+# primary path; this is the backstop for an early or signal-driven exit.
+# _ra_on_term calls it too, so it is idempotent: each action clears the state
+# it acted on, and a second call does nothing. A SIGKILL bypasses every trap:
+# the progress printer then stops on its own once run_all's main pid is gone,
+# and the remaining residue is the orphaned-test-binary reaper's
+# (docs/notes/orphaned-test-binary-reaper.md).
 _ra_on_exit() {
     if [ -n "${_h2_progress_pid:-}" ]; then
         kill "$_h2_progress_pid" 2>/dev/null || true
+        _h2_progress_pid=""
     fi
     if [ -n "${_H2_WORKDIR:-}" ]; then
         rm -rf "$_H2_WORKDIR" || true
+        _H2_WORKDIR=""
     fi
     if [ -n "${_RA_SERIAL_WORKDIR:-}" ]; then
         rm -rf "$_RA_SERIAL_WORKDIR" || true
+        _RA_SERIAL_WORKDIR=""
     fi
     if [ "${_RA_LANE_X_HELD:-0}" = "1" ]; then
         lane_x_flock_release || true
+        _RA_LANE_X_HELD=0
     fi
     return 0
 }
@@ -981,84 +1201,6 @@ _ra_discovery_diag() {
     echo "ERROR: run_all.sh pool: host state at failure: loadavg=${_la} psi_cpu_avg10=${_avg10} (task #5123 discovery/partition guard)" >&2
 
     exit "$_rc"
-}
-
-# ---------------------------------------------------------------------------
-# Timing record (task 7424) -- written only when REIFY_RUN_ALL_TIMING_OUT was
-# set; silent and fail-open. Marks are epoch-second files in the pool
-# workdir, named so they never end in .rc (the progress printer counts *.rc).
-# Schema: docs/notes/verify-instrumentation-ledger.md.
-# ---------------------------------------------------------------------------
-_ra_mark() {
-    [ -n "$_RA_TIMING_OUT" ] || return 0
-    { printf '%s\n' "${EPOCHREALTIME/,/.}" > "$1"; } 2>/dev/null || true
-    return 0
-}
-
-# _ra_tv <file> -- sets _RA_TV to the number in a mark/rc file, else null.
-_ra_tv() {
-    _RA_TV=null
-    local _v=""
-    [ -f "$1" ] || return 0
-    IFS= read -r _v < "$1" 2>/dev/null || true
-    if [[ "$_v" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then _RA_TV="$_v"; fi
-    return 0
-}
-
-_ra_timing_phase() {
-    local _b _e
-    _ra_tv "$_H2_WORKDIR/phase-$1.begin"; _b="$_RA_TV"
-    _ra_tv "$_H2_WORKDIR/phase-$1.end"; _e="$_RA_TV"
-    printf '"%s":{"began_at":%s,"ended_at":%s}' "$1" "$_b" "$_e"
-}
-
-# _ra_timing_member <name> <phase> <queued-file|""> <start-file> <end-file> <rc-file>
-_ra_timing_member() {
-    local _q _s _e _r
-    _ra_tv "$3"; _q="$_RA_TV"
-    _ra_tv "$4"; _s="$_RA_TV"
-    _ra_tv "$5"; _e="$_RA_TV"
-    _ra_tv "$6"; _r="$_RA_TV"
-    printf '{"kind":"member","name":"%s","phase":"%s","queued_at":%s,"started_at":%s,"ended_at":%s,"rc":%s}\n' \
-        "$1" "$2" "$_q" "$_s" "$_e" "$_r"
-}
-
-_ra_timing_pool_lines() {
-    local _name _i _w="$_H2_WORKDIR"
-    printf '{"kind":"summary","path":"pool","run_id":"%s","phases":{' "$_RA_RUN_ID"
-    _ra_timing_phase pool; printf ','
-    _ra_timing_phase serial; printf ','
-    _ra_timing_phase retry
-    printf '},"totals":{"members":%d,"pool":%d,"serial":%d,"retried":%d}}\n' \
-        "${#_h2_discovered_list[@]}" "${#_h2_pool_members[@]}" "${#_h2_serial_members[@]}" "${#_h2_retried[@]}"
-    for _name in "${_h2_discovered_list[@]}"; do
-        [[ "$_name" =~ ^[A-Za-z0-9_.-]+$ ]] || continue
-        _i="${_h2_index_of[$_name]}"
-        if [ "${_h2_is_pool[$_name]:-0}" = "1" ]; then
-            _ra_timing_member "$_name" pool "$_w/$_i.tq" "$_w/$_i.ts" "$_w/$_i.te" "$_w/$_i.rc"
-        else
-            _ra_timing_member "$_name" serial "" "$_w/$_i.ts" "$_w/$_i.te" "$_w/$_i.rc"
-        fi
-        if [ "${_h2_retried[$_name]:-0}" = "1" ]; then
-            _ra_timing_member "$_name" retry "" "$_w/$_i.retry.ts" "$_w/$_i.retry.te" "$_w/$_i.retry.rc"
-        fi
-    done
-}
-
-# Writes the whole record to a sibling .tmp, then renames it into place.
-_ra_timing_write() {
-    [ -n "$_RA_TIMING_OUT" ] || return 0
-    local _tmp="$_RA_TIMING_OUT.tmp"
-    {
-        {
-            if [ "$_RA_PATH" = "pool" ]; then
-                _ra_timing_pool_lines
-            else
-                printf '{"kind":"summary","path":"%s","run_id":"%s"}\n' "$_RA_PATH" "$_RA_RUN_ID"
-            fi
-        } > "$_tmp" && mv -f "$_tmp" "$_RA_TIMING_OUT"
-    } 2>/dev/null || rm -f "$_tmp" 2>/dev/null || true
-    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1204,12 +1346,44 @@ _ra_partial_failed_names() {
 }
 
 # ---------------------------------------------------------------------------
+# _ra_inflight_names  (task 9414)
+#
+# Prints, one per line, the name of every run that has started but has no rc
+# file yet: the start record (_ra_started_file) exists and its rc file does
+# not. _ra_on_term uses it to name the member a TERM cut short, which the
+# `.rc` scan above cannot see because a running member has no rc file. It
+# reads both live workdirs, the pool branch's (_H2_WORKDIR) and the serial
+# branches' (_RA_SERIAL_WORKDIR: legacy, subset, host-infra). The record
+# carries the name, so the index-keyed pool files and the name-keyed serial
+# files are read alike. A pool worker still queued for its slot has written
+# no start record, so it is not named.
+#
+# Fail-open for the same reason as _ra_partial_failed_names: it runs from
+# inside the TERM handler, so a missing workdir or an unreadable record just
+# yields whatever was gathered so far, and it always returns 0.
+# ---------------------------------------------------------------------------
+_ra_inflight_names() {
+    local _wd _f _name
+    for _wd in "${_H2_WORKDIR:-}" "${_RA_SERIAL_WORKDIR:-}"; do
+        [ -n "$_wd" ] && [ -d "$_wd" ] || continue
+        for _f in "$_wd"/*.started; do
+            [ -f "$_f" ] || continue
+            [ -e "${_f%.started}" ] && continue
+            _name=""
+            IFS= read -r _name < "$_f" 2>/dev/null || true
+            [ -n "$_name" ] && printf '%s\n' "$_name"
+        done
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # _ra_on_term  (task #5147)
 #
 # TERM-signal handler: installed immediately below (before ANY phase work),
 # so it covers both the pool and legacy-serial paths alike. The merge-tier
-# envelope wraps run_all.sh in `timeout --kill-after=60 30m` (verify.sh) --
-# timeout sends SIGTERM first (SIGKILL only after the kill-after grace
+# outer envelope (verify.sh's run_all.sh add_tool line) wraps run_all.sh in
+# `timeout --kill-after=...` -- timeout sends SIGTERM first (SIGKILL only after the kill-after grace
 # period), so this handler gets a real window to reclassify a mid-run kill
 # BEFORE dark-factory's classifier falls through to a tree_sitter_generate_error
 # mislabel for want of any Summary/FAILED line (the normal-path
@@ -1222,6 +1396,12 @@ _ra_partial_failed_names() {
 #   - a distinct `=== Summary: INTERRUPTED ... ===` line, deliberately NOT
 #     matching the byte-exact `=== Summary: N discovered, M failed ===`
 #     substring the contract tests assert (T9a/T13b/T22e class).
+#   - only while a phase is open, `=== INTERRUPTED in phase <id> (<name>):
+#     members=<n> elapsed_s=<s> ===` (header, "Phase log"), naming the phase
+#     the signal cut short.
+#   - only while a member is still running, `=== IN-FLIGHT/HUNG: <names> ===`:
+#     the members that started but have no rc file (_ra_inflight_names),
+#     before the FAILED lines. It is printed only when there is one.
 #   - `=== FAILED: <names> (partial) ===` (human-readable) and the bare
 #     `FAILED <names> (partial)` classifier line (matches DF's `^FAILED\s`
 #     reclassifier -- pattern #7b, checked before the tree-sitter mislabel).
@@ -1248,19 +1428,30 @@ _ra_partial_failed_names() {
 # a bare interrupt as a failure is the accepted tradeoff over risking a
 # silent fall-through back to the tree_sitter_generate_error mislabel.
 #
-# Re-raises via `trap - TERM; kill -TERM $$` (rather than `exit`) so the
-# process's recorded exit status reflects signal death (143), and so the
-# _ra_on_exit cleanup still runs AFTER this handler returns -- this
-# handler's `.rc` scan above therefore sees the workdir before that cleanup
-# removes it.
+# Then runs the _ra_on_exit cleanup itself, after the `.rc` scan above has
+# read the workdir it removes. The EXIT trap cannot be relied on for this:
+# the re-raise below does not run it. Re-raises via `trap - TERM; kill -TERM
+# $$` (rather than `exit`) so the process's recorded exit status reflects
+# signal death (143).
 # ---------------------------------------------------------------------------
 _ra_on_term() {
     set +e
-    local -a _names=()
+    local -a _names=() _inflight=()
+    local _rot_now _rot_elapsed_s
 
     {
         echo ""
         echo "=== Summary: INTERRUPTED (outer timeout; partial results) ==="
+        if [ -n "${_RA_PHASE:-}" ]; then
+            event_log_clock_ns _rot_now
+            _ra_phase_elapsed_s _rot_elapsed_s "$_rot_now"
+            echo "=== INTERRUPTED in $(_ra_phase_tag "$_RA_PHASE"): members=$_RA_PHASE_MEMBERS elapsed_s=$_rot_elapsed_s ==="
+        fi
+
+        mapfile -t _inflight < <(_ra_inflight_names 2>/dev/null | sed '/^$/d' | sort -u)
+        if [ "${#_inflight[@]}" -gt 0 ]; then
+            echo "=== IN-FLIGHT/HUNG: ${_inflight[*]} ==="
+        fi
 
         # One array feeds both the text lines and the run_finish record, so the
         # record's failed names equal the classifier line's by construction.
@@ -1277,6 +1468,7 @@ _ra_on_term() {
         _ra_emit_run_finish true "${#_names[@]}" "${_names[@]+"${_names[@]}"}"
     } >&"$_RA_RUN_STDOUT_FD" 2>&"$_RA_RUN_STDERR_FD"
 
+    _ra_on_exit >&"$_RA_RUN_STDOUT_FD" 2>&"$_RA_RUN_STDERR_FD"
     trap - TERM
     kill -TERM $$
 }
@@ -1323,6 +1515,7 @@ declare -A _ra_fail_detail=()   # failed member name -> bounded FAIL-detail line
 flaky_names=()
 member_subset_skipped=()
 _RA_RUN_FINISH_WRITTEN=0
+_RA_PHASE=""   # the open phase, set by _ra_phase_begin; "" between phases
 
 # Install the TERM trap BEFORE any phase work (pool or legacy), so a
 # mid-run outer-timeout SIGTERM is reclassified regardless of which path is
@@ -1806,8 +1999,43 @@ if [ "${REIFY_RUN_ALL_SUBSET_COUNT_ONLY:-}" = "1" ]; then
     exit 0
 fi
 
+# ---------------------------------------------------------------------------
+# Per-member budget knobs (task 9441; see the Knobs block above). Resolved
+# here, after the count-only probe (which runs no member) and before the
+# branch chain, so every path runs its members under them. Shell-local, never
+# exported: no member inherits them. Load-bearing, so a malformed value exits
+# 64.
+# ---------------------------------------------------------------------------
+# _ra_resolve_seconds_knob <var> <knob> <default> [<hint>]
+#   The one validation of a seconds knob. Sets <var> to the value of the
+#   variable named <knob> (<default> when unset or empty), written as a plain
+#   decimal: bash arithmetic would read a leading zero as octal, while GNU
+#   timeout reads it as decimal. Exits 64 unless the value is a positive
+#   integer; <hint>, when given, ends the malformed-value message.
+_ra_resolve_seconds_knob() {
+    local _raw="${!2:-$3}"
+    case "$_raw" in
+        ''|*[!0-9]*)
+            echo "ERROR: run_all.sh: $2 must be a positive integer number of seconds (got '$_raw')${4:+; $4}" >&2
+            exit 64
+            ;;
+    esac
+    [ "$_raw" -ge 1 ] 2>/dev/null || { echo "ERROR: run_all.sh: $2 must be >= 1 (got '$_raw')" >&2; exit 64; }
+    printf -v "$1" '%d' "$((10#$_raw))"
+}
+_ra_resolve_seconds_knob _RA_MEMBER_TIMEOUT REIFY_RUN_ALL_MEMBER_TIMEOUT 1200
+_ra_resolve_seconds_knob _RA_MEMBER_KILL_GRACE REIFY_RUN_ALL_MEMBER_KILL_GRACE 30
+command -v timeout >/dev/null 2>&1 || {
+    echo "ERROR: run_all.sh: the per-member budget needs GNU timeout (coreutils) on PATH" >&2
+    exit 1
+}
+
+# Reap the member TMPDIRs a SIGKILLed run left behind (task 10372). Once per
+# run, in the main shell, before the branch chain spawns any member; never in a
+# pool worker. A live run's dirs are leased and kept.
+member_tmpdir_reap "${TMPDIR:-/tmp}"
+
 if [ "$SCOPE" = "host-infra" ]; then
-    _RA_PATH=host-infra
     # -------------------------------------------------------------------------
     # H9 host-infra branch (docs/prds/run-all-host-infra-partition.md task H9):
     # runs EXACTLY the declared host-exclusive set (the INVERSE of H3's
@@ -1855,14 +2083,15 @@ if [ "$SCOPE" = "host-infra" ]; then
     discovered=${#_h9_members[@]}
     event_log_emit_run_start "$_RA_RUN_ID" "${SCOPE:-all}" host-infra "$discovered"
     _ra_serial_workdir_create
+    _ra_phase_begin serial "${#_h9_members[@]}"
     for _h9_name in "${_h9_members[@]+"${_h9_members[@]}"}"; do
         _ra_run_serial_member "$_RA_SERIAL_WORKDIR" "$_h9_name"
     done
+    _ra_phase_finish
 
     lane_x_flock_release
     _RA_LANE_X_HELD=0
 elif [ "${#_ra_member_subset[@]}" -gt 0 ]; then
-    _RA_PATH=member-subset
     # -------------------------------------------------------------------------
     # REIFY_RUN_ALL_MEMBER_SUBSET dedicated serial branch (task #5288; PRD
     # docs/prds/verify-retry-failed-only.md task beta, Sec 4.2/8): on a
@@ -1881,15 +2110,23 @@ elif [ "${#_ra_member_subset[@]}" -gt 0 ]; then
     discovered=${#_ra_discovered[@]}
     event_log_emit_run_start "$_RA_RUN_ID" "${SCOPE:-all}" subset "$discovered"
     _ra_serial_workdir_create
+    # The matched list is built first, so the phase's start line counts the
+    # members it runs, not every member it skip-records.
     _ra_subset_matched=()
     for _ra_subset_base in "${_ra_discovered[@]+"${_ra_discovered[@]}"}"; do
         if _ra_in_member_subset "$_ra_subset_base"; then
             _ra_subset_matched+=("$_ra_subset_base")
+        fi
+    done
+    _ra_phase_begin serial "${#_ra_subset_matched[@]}"
+    for _ra_subset_base in "${_ra_discovered[@]+"${_ra_discovered[@]}"}"; do
+        if _ra_in_member_subset "$_ra_subset_base"; then
             _ra_run_serial_member "$_RA_SERIAL_WORKDIR" "$_ra_subset_base"
         else
             _ra_record_subset_skip "$_ra_subset_base"
         fi
     done
+    _ra_phase_finish
 
     # Unmatched subset entries: named in the knob but not present in
     # INFRA_DIR (typo/stale retry name) -- a loud stderr WARNING, never a
@@ -1908,7 +2145,6 @@ elif [ "${#_ra_member_subset[@]}" -gt 0 ]; then
         fi
     done
 elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
-    _RA_PATH=pool
     # -------------------------------------------------------------------------
     # Concurrent pool path.
     # -------------------------------------------------------------------------
@@ -1939,7 +2175,6 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
     # identical policy. Keep both host-global lock defaults in sync if either
     # changes.
     _H2_POOL_LOCK="${REIFY_RUN_ALL_POOL_LOCK:-/tmp/reify-run-all-pool-$(id -u).lock}"
-    _H2_POOL_WAIT="${REIFY_RUN_ALL_POOL_WAIT:-1800}"
 
     # Reject non-integer values -- notably slot_acquire's own "unlimited"
     # sentinel (lib_slot_acquire.sh), which it would otherwise honor verbatim
@@ -1947,15 +2182,9 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
     # SOFT admission that never hangs (admits unslotted on deadline); letting
     # "unlimited" through would silently defeat that guarantee on a
     # wedged/over-subscribed host-global semaphore. Fail fast instead, before
-    # any discovery/execution work, mirroring the REIFY_RUN_ALL_POOL_CONCURRENCY
-    # validation style below.
-    case "$_H2_POOL_WAIT" in
-        ''|*[!0-9]*)
-            echo "ERROR: run_all.sh: REIFY_RUN_ALL_POOL_WAIT must be a positive integer number of seconds (got '${_H2_POOL_WAIT}'); the slot_acquire 'unlimited' sentinel is not supported here -- it would defeat the pool's never-hang soft-admission guarantee" >&2
-            exit 64
-            ;;
-    esac
-    [ "$_H2_POOL_WAIT" -ge 1 ] || { echo "ERROR: run_all.sh: REIFY_RUN_ALL_POOL_WAIT must be >= 1 (got '${_H2_POOL_WAIT}')" >&2; exit 64; }
+    # any discovery/execution work.
+    _ra_resolve_seconds_knob _H2_POOL_WAIT REIFY_RUN_ALL_POOL_WAIT 1800 \
+        "the slot_acquire 'unlimited' sentinel is not supported here -- it would defeat the pool's never-hang soft-admission guarantee"
 
     # Clock-stop reason token for the pool worker's slot_acquire wait (task
     # #5147). Passed as slot_acquire's optional 4th REASON arg so a REAL
@@ -2211,8 +2440,11 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
             # configured, instead of hanging the caller for the whole
             # interval (e.g. up to 3600s at the ceiling exercised by
             # Test 22's fast-pool fixture).
+            # Also stops once run_all's main shell ($$, here as in the
+            # parent) is gone: a SIGKILL'd run_all runs no cleanup, so its
+            # workdir outlives it.
             _h2_slept=0
-            while [ -d "$_H2_WORKDIR" ]; do
+            while [ -d "$_H2_WORKDIR" ] && kill -0 "$$" 2>/dev/null; do
                 sleep 1
                 _h2_slept=$((_h2_slept + 1))
                 if [ "$_h2_slept" -ge "$_h2_progress_secs" ]; then
@@ -2227,7 +2459,7 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
         disown 2>/dev/null || true
     fi
 
-    _ra_mark "$_H2_WORKDIR/phase-pool.begin"
+    _ra_phase_begin pool "${#_h2_pool_members[@]}"
     for _h2_name in "${_h2_pool_members[@]}"; do
         _h2_i="${_h2_index_of[$_h2_name]}"
 
@@ -2251,11 +2483,9 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
             # Soft acquire: on deadline (75) proceed unslotted -- never skip a
             # test, never hang. slot_acquire itself already closes FD 9 on
             # every failed attempt, so no held-slot cleanup is needed here.
-            _ra_mark "$_H2_WORKDIR/${_h2_i}.tq"
+            event_log_clock_ns _h2_queued
             slot_acquire "$_H2_POOL_LOCK" "$_H2_POOL_N" "$_H2_POOL_WAIT" "$_H2_POOL_CLOCK_REASON" "$_H2_POOL_TIMEOUT_REASON" "$_H2_POOL_TIMEOUT_DISPOSITION" "$_H2_POOL_TIMEOUT_EMITTER" || _h2_slot_rc=$?
-            _ra_mark "$_H2_WORKDIR/${_h2_i}.ts"
-            _ra_run_member "$_h2_name" "$_H2_WORKDIR/${_h2_i}.out" "$_H2_WORKDIR/${_h2_i}.rc" capture 1
-            _ra_mark "$_H2_WORKDIR/${_h2_i}.te"
+            _ra_run_member "$_h2_name" "$_H2_WORKDIR/${_h2_i}.out" "$_H2_WORKDIR/${_h2_i}.rc" capture 1 "$_h2_queued"
             if [ "$_h2_slot_rc" -eq 0 ]; then
                 exec 9>&-
             fi
@@ -2267,7 +2497,7 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
     if [ "${#_h2_pids[@]}" -gt 0 ]; then
         wait "${_h2_pids[@]}" 2>/dev/null || true
     fi
-    _ra_mark "$_H2_WORKDIR/phase-pool.end"
+    _ra_phase_finish
 
     # W4e primary check point (task #5261): _H2_WORKDIR lives under TMPDIR
     # (/tmp), so it survives an INFRA_DIR deletion and the Phase-1 join above
@@ -2288,15 +2518,13 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
     fi
 
     # -- Phase 2: serial (foreground, one at a time, discovered order) -----------
-    _ra_mark "$_H2_WORKDIR/phase-serial.begin"
+    _ra_phase_begin serial "${#_h2_serial_members[@]}"
     for _h2_name in "${_h2_serial_members[@]}"; do
         _ra_interrupt_if_worktree_gone
         _h2_i="${_h2_index_of[$_h2_name]}"
-        _ra_mark "$_H2_WORKDIR/${_h2_i}.ts"
         _ra_run_member "$_h2_name" "$_H2_WORKDIR/${_h2_i}.out" "$_H2_WORKDIR/${_h2_i}.rc" capture 1
-        _ra_mark "$_H2_WORKDIR/${_h2_i}.te"
     done
-    _ra_mark "$_H2_WORKDIR/phase-serial.end"
+    _ra_phase_finish
 
     # -- Phase 2.5: serial retry-once of failed pool/intra-run-serial members
     # (deflake) --------------------------------------------------------------
@@ -2315,22 +2543,35 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
     # failed_names/failures) -- see Phase 3 below; a member that fails twice
     # keeps the exact existing FAILED contract. Exactly ONE retry per failed
     # eligible member; no slot_acquire/PSI gate (already serial).
+    # A member that hit its budget is NOT retried (task 9441): a retry could
+    # spend another whole budget here and push the run back toward the merge
+    # envelope, turning a named FAILED into an anonymous INTERRUPTED.
+    # The retry list is built first, so the phase's start line can count it.
     declare -A _h2_retried=()
-    _ra_mark "$_H2_WORKDIR/phase-retry.begin"
+    _h2_retry_members=()
     for _h2_name in "${_h2_discovered_list[@]}"; do
         if [ "${_h2_is_pool[$_h2_name]:-0}" != "1" ] && [ "${_h2_is_intra_serial[$_h2_name]:-0}" != "1" ]; then
             continue
         fi
         _h2_i="${_h2_index_of[$_h2_name]}"
         [ "$(_ra_read_rc "$_H2_WORKDIR/${_h2_i}.rc")" -eq 0 ] && continue
-        _ra_mark "$_H2_WORKDIR/${_h2_i}.retry.ts"
+        if [ -e "$(_ra_timeout_file "$_H2_WORKDIR/${_h2_i}.out")" ]; then
+            echo "INFO: run_all.sh: not retrying $_h2_name -- it exceeded its ${_RA_MEMBER_TIMEOUT}s budget" >&2
+            continue
+        fi
+        _h2_retry_members+=("$_h2_name")
+    done
+    _ra_phase_begin retry "${#_h2_retry_members[@]}"
+    for _h2_name in "${_h2_retry_members[@]+"${_h2_retry_members[@]}"}"; do
+        _h2_i="${_h2_index_of[$_h2_name]}"
+        _ra_phase_log retry retrying "member=$_h2_name"
         _ra_run_member "$_h2_name" "$_H2_WORKDIR/${_h2_i}.retry.out" "$_H2_WORKDIR/${_h2_i}.retry.rc" capture 2
-        _ra_mark "$_H2_WORKDIR/${_h2_i}.retry.te"
         _h2_retried["$_h2_name"]=1
     done
-    _ra_mark "$_H2_WORKDIR/phase-retry.end"
+    _ra_phase_finish
 
     # -- Phase 3: emit (discovered/sorted order -- preserves the output contract) --
+    _ra_phase_begin report "${#_h2_discovered_list[@]}"
     for _h2_name in "${_h2_discovered_list[@]}"; do
         _ra_interrupt_if_worktree_gone
         _h2_w="$_H2_WORKDIR/${_h2_index_of[$_h2_name]}"
@@ -2350,8 +2591,8 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
             _ra_record_result "$_h2_name" "$(_ra_read_rc "$_h2_w.rc")" "$_h2_w.out"
         fi
     done
+    _ra_phase_end_text
 else
-    _RA_PATH=legacy-serial
     # -------------------------------------------------------------------------
     # Legacy all-serial fallback: the pool's members, in the pool's order, run
     # one at a time, each live under the serial policy (_ra_run_serial_member).
@@ -2359,11 +2600,12 @@ else
     discovered=${#_ra_default_scope_members[@]}
     event_log_emit_run_start "$_RA_RUN_ID" "${SCOPE:-all}" serial "$discovered"
     _ra_serial_workdir_create
+    _ra_phase_begin serial "$discovered"
     for _ra_legacy_name in "${_ra_default_scope_members[@]+"${_ra_default_scope_members[@]}"}"; do
         _ra_run_serial_member "$_RA_SERIAL_WORKDIR" "$_ra_legacy_name"
     done
+    _ra_phase_finish
 fi
-_ra_timing_write
 
 # W4e final backstop (task #5261): covers a nuke on the very last member,
 # which no subsequent loop iteration would otherwise catch (there is no

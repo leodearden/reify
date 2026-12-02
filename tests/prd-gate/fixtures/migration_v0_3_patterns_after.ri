@@ -1,0 +1,8 @@
+structure def Grille {
+    let hole = cylinder(2mm, 5mm)
+    let row = linear_pattern(hole, dir(1, 0, 0), 4, 6mm)
+    let grid = linear_pattern_2d(hole, dir(1, 0, 0), 4, 6mm, dir(0, 1, 0), 3, 6mm)
+    let ring = circular_pattern(hole, axis_z(point3(0mm, 0mm, 0mm)), 6, 360deg)
+    let cutter = half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1))
+    let rim = arc(point3(0mm, 0mm, 0mm), 20mm, 0deg, 90deg, dir(0, 0, 1))
+}

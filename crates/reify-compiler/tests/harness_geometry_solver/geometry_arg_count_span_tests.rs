@@ -99,14 +99,14 @@ fn sphere_arg_count_diagnostic_has_span_label() {
 
 #[test]
 fn linear_pattern_arg_count_diagnostic_has_span_label() {
-    // linear_pattern() expects 6 arguments — passing 1 should produce a labeled diagnostic
+    // linear_pattern() expects 4 arguments — passing 1 should produce a labeled diagnostic
     assert_arg_count_label(
         r#"
             structure S {
                 let p = linear_pattern(box(10mm, 10mm, 10mm))
             }
         "#,
-        "linear_pattern() expects 6 arguments",
+        "linear_pattern() expects 4 arguments",
     );
 }
 
@@ -114,14 +114,15 @@ fn linear_pattern_arg_count_diagnostic_has_span_label() {
 
 #[test]
 fn circular_pattern_arg_count_diagnostic_has_span_label() {
-    // circular_pattern() expects 9 arguments — passing 2 should produce a labeled diagnostic
+    // The retired 9-argument scalar form is an arity error naming the Axis
+    // form, the only one left.
     assert_arg_count_label(
         r#"
             structure S {
-                let p = circular_pattern(box(10mm, 10mm, 10mm), 1.0)
+                let p = circular_pattern(box(10mm, 10mm, 10mm), 12mm, 34mm, 56mm, 0, 0, 1, 6, 60deg)
             }
         "#,
-        "circular_pattern() expects 9 arguments",
+        "circular_pattern() expects 4 arguments: circular_pattern(geo, axis, count, angle), got 9",
     );
 }
 
@@ -129,15 +130,30 @@ fn circular_pattern_arg_count_diagnostic_has_span_label() {
 
 #[test]
 fn mirror_arg_count_diagnostic_has_span_label() {
-    // mirror() expects 7 arguments — passing 3 should produce a labeled diagnostic
-    // (2 args is now valid as the plane-value form: mirror(target, plane_value))
+    // mirror() rejects 4 arguments under every form it has had, so the needle
+    // is the prefix alone: the accepted-arity list is not this test's subject.
     assert_arg_count_label(
         r#"
             structure S {
-                let m = mirror(box(10mm, 10mm, 10mm), 1.0, 2.0)
+                let m = mirror(box(10mm, 10mm, 10mm), 1.0, 2.0, 3.0)
             }
         "#,
-        "mirror() expects 7 arguments",
+        "mirror() expects",
+    );
+}
+
+/// The retired scalar `mirror(g, ox, oy, oz, nx, ny, nz)` is a labelled arity
+/// error naming the Direction form (direction-typing ι-a, task 9646; PRD B13).
+#[test]
+fn mirror_retired_scalar_form_is_an_arity_error_naming_the_direction_form() {
+    assert_arg_count_label(
+        r#"
+            structure S {
+                let m = mirror(box(10mm, 10mm, 10mm), 0mm, 0mm, 0mm, 1, 0, 0)
+            }
+        "#,
+        "mirror() expects 2 or 3 arguments: mirror(geo, plane) or \
+         mirror(geo, point3(x, y, z), dir(x, y, z)), got 7",
     );
 }
 
@@ -145,14 +161,14 @@ fn mirror_arg_count_diagnostic_has_span_label() {
 
 #[test]
 fn linear_pattern_2d_arg_count_diagnostic_has_span_label() {
-    // linear_pattern_2d() expects 11 arguments — passing 2 should produce a labeled diagnostic
+    // linear_pattern_2d() expects 7 arguments — passing 2 should produce a labeled diagnostic
     assert_arg_count_label(
         r#"
             structure S {
                 let p = linear_pattern_2d(box(10mm, 10mm, 10mm), 1mm)
             }
         "#,
-        "linear_pattern_2d() expects 11 arguments",
+        "linear_pattern_2d() expects 7 arguments",
     );
 }
 
@@ -344,14 +360,30 @@ fn translate_arg_count_diagnostic_has_span_label() {
 
 #[test]
 fn rotate_arg_count_diagnostic_has_span_label() {
-    // rotate() now accepts 2 or 5 arguments — passing 3 should produce a labeled diagnostic
+    // rotate() rejects 4 arguments under every form it has had, so the needle
+    // is the prefix alone: the accepted-arity list is not this test's subject.
     assert_arg_count_label(
         r#"
             structure S {
-                let r = rotate(box(10mm, 10mm, 10mm), 0.0, 0.0)
+                let r = rotate(box(10mm, 10mm, 10mm), 0.0, 0.0, 0.0)
             }
         "#,
-        "rotate() expects 2 or 5 arguments",
+        "rotate() expects",
+    );
+}
+
+/// The retired scalar `rotate(g, ax, ay, az, angle)` is a labelled arity error
+/// naming the Direction form (direction-typing ι-a, task 9646; PRD B13).
+#[test]
+fn rotate_retired_scalar_form_is_an_arity_error_naming_the_direction_form() {
+    assert_arg_count_label(
+        r#"
+            structure S {
+                let r = rotate(box(10mm, 10mm, 10mm), 0, 0, 1, 90deg)
+            }
+        "#,
+        "rotate() expects 2 or 3 arguments: rotate(geo, orientation) or \
+         rotate(geo, dir(x, y, z), angle), got 5",
     );
 }
 
@@ -370,14 +402,32 @@ fn scale_arg_count_diagnostic_has_span_label() {
 
 #[test]
 fn rotate_around_arg_count_diagnostic_has_span_label() {
-    // rotate_around() expects 8 arguments — passing 2 should produce a labeled diagnostic
+    // rotate_around() rejects 2 arguments under every form it has had, so the
+    // needle is the prefix alone: the accepted-arity list is not this test's
+    // subject.
     assert_arg_count_label(
         r#"
             structure S {
                 let r = rotate_around(box(10mm, 10mm, 10mm), 1mm)
             }
         "#,
-        "rotate_around() expects 8 arguments",
+        "rotate_around() expects",
+    );
+}
+
+/// The retired scalar `rotate_around(g, px, py, pz, ax, ay, az, angle)` is a
+/// labelled arity error naming the Direction form (direction-typing ι-a, task
+/// 9646; PRD B13).
+#[test]
+fn rotate_around_retired_scalar_form_is_an_arity_error_naming_the_direction_form() {
+    assert_arg_count_label(
+        r#"
+            structure S {
+                let r = rotate_around(box(10mm, 10mm, 10mm), 0mm, 0mm, 0mm, 0, 0, 1, 90deg)
+            }
+        "#,
+        "rotate_around() expects 4 arguments: \
+         rotate_around(geo, point3(x, y, z), dir(x, y, z), angle), got 8",
     );
 }
 
@@ -398,14 +448,14 @@ fn line_segment_arg_count_diagnostic_has_span_label() {
 
 #[test]
 fn arc_arg_count_diagnostic_has_span_label() {
-    // arc() expects 9 arguments — passing 3 should produce a labeled diagnostic
+    // arc() expects 5 arguments — passing 3 should produce a labeled diagnostic
     assert_arg_count_label(
         r#"
             structure S {
                 let c = arc(0mm, 0mm, 0mm)
             }
         "#,
-        "arc() expects 9 arguments",
+        "arc() expects 5 arguments",
     );
 }
 

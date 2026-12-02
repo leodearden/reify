@@ -1,0 +1,13 @@
+tests = "a parameter one trait gives a default and another requires is one member with that default, whatever the order of the trait bounds."
+rule = "spec 8.8 (same name, same type: a single declaration satisfies both); PRD 5.2 (a member table lists a name once at its top level)."
+provenance = "task 10880; claim B9 of the 2026-11-30 model-checking session's skeptic trace."
+needs = ["instance"]
+answer_basis = "traced. A's default 1.0 supplies C's requirement in S and in T; both are unused, so roots."
+
+[[expect]]
+path = "S.x"
+value = "1"
+
+[[expect]]
+path = "T.x"
+value = "1"

@@ -86,6 +86,7 @@ use crate::math_signatures::{
 };
 use crate::orientation_signatures::{ORIENTATION_DECOMPOSER_FN_NAMES, ORIENTATION_TYPED_FN_NAMES};
 use crate::relation_signatures::{RELATION_FN_NAMES, is_relation_shared_verb};
+use crate::trajectory_signatures::TRAJECTORY_SCALAR_INTRINSIC_NAMES;
 use crate::units::{
     AFFINE_ALGEBRA_NAMES, AFFINE_MAP_CONSTRUCTOR_NAMES, DATUM_CONSTRUCTOR_NAMES,
     DYNAMICS_CONSTRUCTOR_NAMES, DYNAMICS_QUERY_NAMES, FEA_ENVELOPE_NAMES, FIELD_OP_NAMES,
@@ -213,10 +214,8 @@ pub(crate) const FIRST_ARG_TYPED_NAMES: &[&str] = &[
 /// Groups below are by owning registry task, and every entry has a verified one
 /// — the manifest is a ledger of live deferrals, not a graveyard.
 ///
-/// `RepresentationWithin` (last group) was the last entry to get an owner: it is
-/// constraint-position only, so no value-returning τ enumeration reached it.
-/// #7035 ruled it onto τ8 as an `EnginePostProcess` row — see
-/// `docs/prds/v0_6/builtin-signature-registry.md` §3 decision 4.
+/// #10891 registered `RepresentationWithin`'s τ8 `EnginePostProcess` row (the
+/// #7035 ruling), so it has left this manifest.
 ///
 /// # Screened out — names that look eval-dispatchable but never reach a call site
 ///
@@ -249,9 +248,12 @@ pub(crate) const FIRST_ARG_TYPED_NAMES: &[&str] = &[
 /// removing the group from this manifest is part of that task's diff, and
 /// `eval_deferred_names_are_disjoint_from_every_registered_family` is what
 /// turns a forgotten removal from a silent stale claim into a RED test.
-/// #5476 discharged the 13 `prb_*` ctors into `FLEXURE_CTOR_FN_NAMES`, so the
-/// dated "Derivation (2026-08-29)" counts above record that measurement, not
-/// this slice's current length.
+/// #5476 discharged the 13 `prb_*` ctors into `FLEXURE_CTOR_FN_NAMES`,
+/// #8119 the two scalar trajectory intrinsics into
+/// `TRAJECTORY_SCALAR_INTRINSIC_NAMES`, and #10891 `RepresentationWithin` into
+/// its registry row, so the dated "Derivation
+/// (2026-08-29)" counts above record that measurement, not this slice's
+/// current length.
 ///
 /// Case-sensitive: Reify function names are snake_case.
 pub(crate) const EVAL_DEFERRED_BUILTIN_NAMES: &[&str] = &[
@@ -326,6 +328,9 @@ pub(crate) const EVAL_DEFERRED_BUILTIN_NAMES: &[&str] = &[
     // --- owner #6007 (registry τ5) -----------------------------------------
     // The `*_lower` / `*_at` spellings are the undeclared intrinsics the typed
     // `.ri` wrappers delegate to; τ5 registers the direct-eval names only.
+    // The two scalar-valued `*_at` intrinsics (`profile_duration_at`,
+    // `peak_deviation_at`) are typed by `TRAJECTORY_SCALAR_INTRINSIC_NAMES`
+    // (#8119); the list-valued rest remain deferred here.
     // `piecewise_polynomial` is a permanent `Value::Undef` stub that τ5
     // LEDGERS rather than types.
     "world",
@@ -340,7 +345,6 @@ pub(crate) const EVAL_DEFERRED_BUILTIN_NAMES: &[&str] = &[
     "input_shape",
     "end_effector_track_at",
     "deviation_from_nominal_at",
-    "peak_deviation_at",
     "evaluate_profile",
     "evaluate_profile_at",
     "evaluate_profile_dot",
@@ -348,29 +352,7 @@ pub(crate) const EVAL_DEFERRED_BUILTIN_NAMES: &[&str] = &[
     "evaluate_profile_ddot",
     "evaluate_profile_ddot_at",
     "profile_duration",
-    "profile_duration_at",
     "piecewise_polynomial",
-    // --- representation-tolerance constraint verb — owner #6010 (registry τ8) / #6944 ---
-    // It lands as an `EnginePostProcess` row, per the #7035 ruling
-    // (`docs/prds/v0_6/builtin-signature-registry.md` §9 τ-queries/selectors).
-    //
-    // `RepresentationWithin(subject, bound)` is a landed language feature
-    // (#4198/#4199/#6167/#6170), specified by
-    // `docs/prds/v0_6/precision-nominal-representation-guarantee.md`. It is
-    // recognised engine-side by exact name in `reify-eval`'s
-    // `tolerance_combine::match_representation_within_shape` and reaches no
-    // compiler classification family. It is NOT a typo and NOT dead.
-    //
-    // It is the only manifest entry that appears exclusively in CONSTRAINT
-    // position, which is why the value-returning τ enumerations missed it. The
-    // fallback's mistyping IS observable: it types the call as its StructureRef
-    // subject, so every site draws `constraint expression has type <Subject>,
-    // expected Bool`. τ8's `Const(Bool)` row removes that warning.
-    //
-    // Deliberately NOT snake_case: the surface spelling is PascalCase, unlike
-    // every other name here. Do not "normalise" it — the engine matches this
-    // exact string.
-    "RepresentationWithin",
 ];
 
 /// A [`BUILTIN_NAME_FAMILIES`] row: the slice paired with its own identifier,
@@ -385,15 +367,16 @@ macro_rules! family_row {
 /// identifier so a failure names the family that regressed.
 ///
 /// The ONE list of slice families: [`is_known_builtin`] unions it, and the
-/// disjointness and oracle tests below iterate it. A family absent here is
-/// invisible to the oracle and to every disjointness guard, so a row is
-/// deleted only when its slice is (a registry migration discharging the
-/// family); `family_anchor_names_stay_known_builtins` reds on any other
-/// deletion.
+/// disjointness and oracle tests below iterate it, as do the slot-key sweeps in
+/// `builtin_signatures`' tests, so deleting a row also shrinks what those
+/// sweeps reach. A family absent here is invisible to the oracle and to every
+/// disjointness guard, so a row is deleted only when its slice is (a registry
+/// migration discharging the family);
+/// `family_anchor_names_stay_known_builtins` reds on any other deletion.
 ///
 /// [`EVAL_DEFERRED_BUILTIN_NAMES`] is deliberately not a row: it records names
 /// NO family owns yet, and is checked against every row.
-const BUILTIN_NAME_FAMILIES: &[(&str, &[&str])] = &[
+pub(crate) const BUILTIN_NAME_FAMILIES: &[(&str, &[&str])] = &[
     family_row!(GEOMETRY_QUERY_HELPER_NAMES),
     family_row!(GEOMETRY_KINEMATIC_QUERY_NAMES),
     family_row!(GEOMETRY_TOPOLOGY_SELECTOR_NAMES),
@@ -413,6 +396,7 @@ const BUILTIN_NAME_FAMILIES: &[(&str, &[&str])] = &[
     family_row!(ORIENTATION_TYPED_FN_NAMES),
     family_row!(ORIENTATION_DECOMPOSER_FN_NAMES),
     family_row!(FLEXURE_CTOR_FN_NAMES),
+    family_row!(TRAJECTORY_SCALAR_INTRINSIC_NAMES),
     // Resolver-only families, promoted to slices by #5371.
     family_row!(DATUM_CONSTRUCTOR_NAMES),
     family_row!(SELECTOR_COMPOSITION_NAMES),
@@ -584,6 +568,7 @@ mod tests {
             "orient_slerp",
             "orient_to_euler",
             "prb_cantilever_beam",
+            "peak_deviation_at",
             "midplane",
             "intersect",
             "flat_map",
@@ -690,31 +675,129 @@ mod tests {
         }
     }
 
+    /// Names a registry row deliberately shares with a family slice, as
+    /// `(name, family slice, the argc the family's call shape takes)`. Family
+    /// slices carry no arity, so the argc each one claims is declared here, and
+    /// the sharing is harmless only while no registry row answers that argc.
+    ///
+    /// Keyed on the slice itself rather than its label, so a share cannot name
+    /// a family that does not exist. Slices compare by content, which
+    /// identifies a family because families are pairwise disjoint.
+    ///
+    /// * `offset` — the arity-2 construction datum `offset(Plane, Length)`
+    ///   vs the arity-3 relation row.
+    /// * `angle` / `distance` — the arity-2 geometry-query DERIVE forms vs the
+    ///   arity-3 relation DRIVE rows.
+    const REGISTRY_ROW_FAMILY_SHARES: &[(&str, &[&str], usize)] = &[
+        ("offset", DATUM_CONSTRUCTOR_NAMES, 2),
+        ("angle", GEOMETRY_QUERY_NAMES, 2),
+        ("distance", GEOMETRY_QUERY_NAMES, 2),
+    ];
+
+    /// The argc `family` takes for `name`, if the pair is a declared share.
+    fn registry_row_family_share_argc(name: &str, family: &[&str]) -> Option<usize> {
+        REGISTRY_ROW_FAMILY_SHARES
+            .iter()
+            .find(|&&(n, f, _)| n == name && f == family)
+            .map(|&(_, _, argc)| argc)
+    }
+
+    /// The [`BUILTIN_NAME_FAMILIES`] label of `family`.
+    fn family_label(family: &[&str]) -> &'static str {
+        BUILTIN_NAME_FAMILIES
+            .iter()
+            .find(|&&(_, slice)| slice == family)
+            .map(|&(label, _)| label)
+            .expect("every family slice is a BUILTIN_NAME_FAMILIES row")
+    }
+
     /// The two vocabularies that are not slices — the builtin-signature
-    /// registry rows and the arity-gated relation shared verbs — claim no name
-    /// any family claims. The registry list is derived from
-    /// `reify_builtins::rows()`, so every later τ migration is covered the
-    /// moment its rows land. The shared verbs `angle`/`distance` live in
-    /// `GEOMETRY_QUERY_NAMES` by design (their arity-3 forms are relations),
-    /// so that one family is exempt from the shared-verb leg.
+    /// registry rows and the arity-gated relation shared verbs — claim no
+    /// CALL any family claims. The registry leg is (name, argc)-keyed: a family
+    /// name with a registry row must be a declared
+    /// [`REGISTRY_ROW_FAMILY_SHARES`] entry, and no row may answer the argc
+    /// that family takes. `RELATION_FN_NAMES` is skipped because it is the
+    /// Relation rows' own transitional mirror, pinned both ways by
+    /// `relation_rows_are_exactly_the_compiler_relation_vocabulary`. The
+    /// registry list is derived from `reify_builtins::rows()`, so every later
+    /// τ migration is covered the moment its rows land. The shared verbs
+    /// `angle`/`distance` live in `GEOMETRY_QUERY_NAMES` by design (their
+    /// arity-3 forms are relations), so that one family is exempt from the
+    /// shared-verb leg.
     #[test]
     fn registry_rows_and_shared_verbs_are_disjoint_from_every_family() {
         assert!(
             !reify_builtins::rows().is_empty(),
             "premise guard: the registry holds no rows, so the sweep asserts nothing"
         );
-        for (family, slice) in BUILTIN_NAME_FAMILIES {
-            for name in *slice {
+        for &(family, slice) in BUILTIN_NAME_FAMILIES {
+            for name in slice {
+                if slice != RELATION_FN_NAMES && !reify_builtins::name_group(name).is_empty() {
+                    let argc = registry_row_family_share_argc(name, slice).unwrap_or_else(|| {
+                        panic!(
+                            "{name:?} in {family} is also a builtin-signature-registry \
+                             row name, and the pair is not a declared \
+                             REGISTRY_ROW_FAMILY_SHARES entry"
+                        )
+                    });
+                    assert!(
+                        reify_builtins::lookup(name, argc).is_none(),
+                        "{name:?} in {family} takes argc {argc}, but a registry row also \
+                         answers lookup({name:?}, {argc}) — both would claim the same call"
+                    );
+                }
                 assert!(
-                    reify_builtins::name_group(name).is_empty(),
-                    "{name:?} in {family} is also a builtin-signature-registry row name"
-                );
-                assert!(
-                    *family == "GEOMETRY_QUERY_NAMES" || !is_relation_shared_verb(name),
+                    slice == GEOMETRY_QUERY_NAMES || !is_relation_shared_verb(name),
                     "{name:?} in {family} is also an arity-gated relation shared verb"
                 );
             }
         }
+    }
+
+    /// A declared share that stopped being real is a stale exemption that
+    /// would silently excuse a future genuine collision.
+    #[test]
+    fn registry_row_family_shares_are_still_real() {
+        for &(name, slice, argc) in REGISTRY_ROW_FAMILY_SHARES {
+            let family = family_label(slice);
+            assert!(
+                slice.contains(&name) && !reify_builtins::name_group(name).is_empty(),
+                "({name:?}, {family}, {argc}) is no longer both a {family} member and a \
+                 registry row name — drop it from REGISTRY_ROW_FAMILY_SHARES"
+            );
+        }
+    }
+
+    /// The Relation rows are exactly the compiler's relation vocabulary:
+    /// `RELATION_FN_NAMES` plus the arity-gated shared verbs, both ways.
+    ///
+    /// Transitional: S9 λ #8741 derives `RELATION_FN_NAMES` from the rows and
+    /// deletes this test together with the slice.
+    #[test]
+    fn relation_rows_are_exactly_the_compiler_relation_vocabulary() {
+        use std::collections::BTreeSet;
+
+        for name in ["angle", "distance"] {
+            assert!(
+                is_relation_shared_verb(name),
+                "premise guard: {name:?} is no longer a relation shared verb"
+            );
+        }
+        let rows: BTreeSet<&str> = reify_builtins::rows()
+            .iter()
+            .filter(|r| r.binding == reify_builtins::BindingKind::Relation)
+            .map(|r| r.name)
+            .collect();
+        let vocabulary: BTreeSet<&str> = RELATION_FN_NAMES
+            .iter()
+            .copied()
+            .chain(["angle", "distance"])
+            .collect();
+        assert_eq!(
+            rows, vocabulary,
+            "the Relation-bound registry rows must be exactly RELATION_FN_NAMES \
+             plus the shared verbs angle/distance"
+        );
     }
 
     /// `is_known_builtin` must accept EVERY member of EVERY classification

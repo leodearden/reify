@@ -12,9 +12,6 @@ use reify_ir::{
 };
 use reify_test_support::*;
 
-#[path = "../common/angle_expr.rs"]
-mod angle_expr;
-use angle_expr::angle_literal;
 
 // ---------------------------------------------------------------------------
 // Shared helper: build a CompiledModule with fixed params and optional ops
@@ -30,7 +27,6 @@ use angle_expr::angle_literal;
 /// does not need to accept kernel or format parameters.
 fn build_module_with_ops(path: &str, ops: &[CompiledGeometryOp]) -> reify_compiler::CompiledModule {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     let mut builder = TopologyTemplateBuilder::new(e)
         .param(e, "width", Type::length(), Some(mm_literal(80.0)))
@@ -51,14 +47,13 @@ fn build_module_with_ops(path: &str, ops: &[CompiledGeometryOp]) -> reify_compil
 /// Creates a compiled module with a single structure containing one box
 /// primitive realization, so there is exactly one geometry operation to process.
 fn module_with_box_realization() -> reify_compiler::CompiledModule {
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
 
@@ -85,7 +80,6 @@ fn make_sentinel_module(
     std::sync::Arc<std::sync::Mutex<Vec<GeometryOpRecord>>>,
 ) {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     let sphere_op_0 = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Sphere,
@@ -157,7 +151,7 @@ fn build_returns_no_geometry_when_all_kernel_ops_fail() {
     let module = module_with_box_realization();
     let checker = MockConstraintChecker::new();
     let kernel = FailingMockGeometryKernel;
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // Should have no geometry output when all ops fail
@@ -200,7 +194,7 @@ fn build_returns_no_geometry_when_all_ops_fail_to_compile() {
     // Use standard MockGeometryKernel — kernel.execute() should never be called
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert!(
@@ -271,7 +265,7 @@ fn build_no_export_error_when_all_ops_fail() {
     let module = module_with_box_realization();
     let checker = MockConstraintChecker::new();
     let kernel = FailingExportMockGeometryKernel;
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // Export should not have been attempted
@@ -299,7 +293,7 @@ fn build_with_no_realizations_still_exports() {
     let module = bracket_compiled_module();
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert!(
@@ -321,7 +315,6 @@ fn loft_through_full_eval_pipeline() {
     use reify_compiler::{CompiledGeometryOp, GeomRef, PrimitiveKind, SweepKind};
 
     let e = "TestLoft";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Sphere (produces handle at step index 0)
     let sphere_op_0 = CompiledGeometryOp::Primitive {
@@ -354,7 +347,7 @@ fn loft_through_full_eval_pipeline() {
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let _result = engine.build(&module, ExportFormat::Step);
 
     // Inspect the recorded operations
@@ -413,7 +406,6 @@ fn loft_through_full_eval_pipeline() {
 #[test]
 fn cascading_compile_failures_aborted_after_first() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Three Boolean(Union) ops, all referencing non-existent Step indices.
     // compile_geometry_op returns None for each because step_handles is empty.
@@ -445,7 +437,7 @@ fn cascading_compile_failures_aborted_after_first() {
 
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // All 3 ops are attempted with sentinel — each emits its own diagnostic
@@ -481,31 +473,30 @@ fn cascading_compile_failures_aborted_after_first() {
 #[test]
 fn cascading_kernel_failures_aborted_after_first() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Three Box primitives — all will compile successfully but fail at kernel.execute
     let box_op_0 = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(10.0)),
-            ("height".into(), mm_literal(20.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(10.0)),
+            ("size_y".into(), mm_literal(20.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
     let box_op_1 = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(30.0)),
-            ("height".into(), mm_literal(40.0)),
-            ("depth".into(), mm_literal(15.0)),
+            ("size_x".into(), mm_literal(30.0)),
+            ("size_y".into(), mm_literal(40.0)),
+            ("size_z".into(), mm_literal(15.0)),
         ],
     };
     let box_op_2 = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(50.0)),
-            ("height".into(), mm_literal(60.0)),
-            ("depth".into(), mm_literal(25.0)),
+            ("size_x".into(), mm_literal(50.0)),
+            ("size_y".into(), mm_literal(60.0)),
+            ("size_z".into(), mm_literal(25.0)),
         ],
     };
 
@@ -520,7 +511,7 @@ fn cascading_kernel_failures_aborted_after_first() {
 
     let checker = MockConstraintChecker::new();
     let kernel = FailingMockGeometryKernel;
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     let kernel_errors: Vec<_> = result
@@ -549,7 +540,6 @@ fn cascading_kernel_failures_aborted_after_first() {
 #[test]
 fn realization_abort_is_per_realization() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Realization 0: Boolean union referencing non-existent steps → compile failure
     let union_op = CompiledGeometryOp::Boolean {
@@ -562,9 +552,9 @@ fn realization_abort_is_per_realization() {
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
 
@@ -583,7 +573,7 @@ fn realization_abort_is_per_realization() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // (a) exactly 1 compile-failure diagnostic from realization 0
@@ -631,7 +621,6 @@ fn realization_abort_is_per_realization() {
 #[test]
 fn tessellate_aborts_cascading_compile_failures() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Three Boolean(Union) ops, all referencing non-existent Step indices.
     // With the sentinel fix, all 3 are attempted → 3 compile-failure diagnostics.
@@ -662,7 +651,7 @@ fn tessellate_aborts_cascading_compile_failures() {
 
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.tessellate_realizations(&module);
 
     // All 3 ops attempted with sentinel → 3 compile-failure diagnostics
@@ -701,15 +690,14 @@ fn tessellate_aborts_cascading_compile_failures() {
 fn mixed_failure_then_dependent_ops_aborted() {
     use reify_compiler::ModifyKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Box (succeeds) → handle at step[0]
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
 
@@ -743,7 +731,7 @@ fn mixed_failure_then_dependent_ops_aborted() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // (a) kernel received exactly 1 execute call (the Box from op0)
@@ -801,15 +789,14 @@ fn mixed_failure_then_dependent_ops_aborted() {
 #[test]
 fn partial_failure_tessellate_produces_no_mesh() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Box primitive (compiles and executes OK)
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
 
@@ -833,7 +820,7 @@ fn partial_failure_tessellate_produces_no_mesh() {
 
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.tessellate_realizations(&module);
 
     // (a) The failing realization should produce NO mesh — the intermediate
@@ -880,7 +867,7 @@ fn partial_failure_tessellate_produces_no_mesh() {
 #[test]
 fn tessellate_sentinel_placeholder_continues_independent_ops() {
     let (module, checker, kernel, ops_ref) = make_sentinel_module("test_tess_sentinel_continues");
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.tessellate_realizations(&module);
 
     let kernel_ops = ops_ref.lock().unwrap();
@@ -904,15 +891,14 @@ fn tessellate_sentinel_placeholder_continues_independent_ops() {
 #[test]
 fn partial_failure_build_produces_no_geometry() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Box primitive (compiles and executes OK)
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
 
@@ -936,7 +922,7 @@ fn partial_failure_build_produces_no_geometry() {
 
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // (a) geometry_output should be None — the intermediate Box handle must
@@ -978,15 +964,14 @@ fn partial_failure_build_produces_no_geometry() {
 #[test]
 fn partial_failure_does_not_contaminate_subsequent_realization() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Realization 0: [Box (succeeds), Boolean union with bad refs (compile failure)]
     let box_op_0 = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
     let union_op = CompiledGeometryOp::Boolean {
@@ -999,9 +984,9 @@ fn partial_failure_does_not_contaminate_subsequent_realization() {
     let box_op_1 = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(40.0)),
-            ("height".into(), mm_literal(50.0)),
-            ("depth".into(), mm_literal(10.0)),
+            ("size_x".into(), mm_literal(40.0)),
+            ("size_y".into(), mm_literal(50.0)),
+            ("size_z".into(), mm_literal(10.0)),
         ],
     };
 
@@ -1022,7 +1007,7 @@ fn partial_failure_does_not_contaminate_subsequent_realization() {
     {
         let checker = MockConstraintChecker::new();
         let kernel = MockGeometryKernel::new();
-        let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+        let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
         let result = engine.tessellate_realizations(&module);
 
         // (a) exactly 1 mesh produced (from realization 1 only)
@@ -1059,7 +1044,7 @@ fn partial_failure_does_not_contaminate_subsequent_realization() {
     {
         let checker = MockConstraintChecker::new();
         let kernel = MockGeometryKernel::new();
-        let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+        let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
         let result = engine.build(&module, ExportFormat::Step);
 
         // (d) geometry_output is Some (realization 1 succeeded)
@@ -1084,9 +1069,9 @@ fn partial_failure_does_not_contaminate_subsequent_realization() {
 // Regression guard: missing primitive arg → no kernel call, no 'geometry error'
 // ---------------------------------------------------------------------------
 
-/// When a Box primitive is missing a required arg ('width'), build() should:
+/// When a Box primitive is missing a required arg ('size_x'), build() should:
 /// 1. Short-circuit: return geometry_output=None (kernel never called).
-/// 2. Emit a Warning: "missing required geometry argument" mentioning 'width'.
+/// 2. Emit a Warning: "missing required geometry argument" mentioning 'size_x'.
 /// 3. Emit an Error: "failed to compile geometry operation".
 /// 4. NOT emit any diagnostic containing "geometry error" (kernel was never reached).
 ///
@@ -1095,15 +1080,14 @@ fn partial_failure_does_not_contaminate_subsequent_realization() {
 #[test]
 fn build_primitive_missing_arg_no_kernel_error() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
-    // Box with height and depth present, but 'width' deliberately omitted
+    // Box with size_y and size_z present, but 'size_x' deliberately omitted
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
-            // width deliberately omitted
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
+            // size_x deliberately omitted
         ],
     };
 
@@ -1122,7 +1106,7 @@ fn build_primitive_missing_arg_no_kernel_error() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // Only test exercising the None (zero kernel ops) path of assert_rejected_at_compile.
@@ -1130,7 +1114,7 @@ fn build_primitive_missing_arg_no_kernel_error() {
         &result,
         &ops_ref.lock().unwrap(),
         None,
-        &["missing required geometry argument", "width"],
+        &["missing required geometry argument", "size_x"],
     );
 }
 
@@ -1148,7 +1132,7 @@ fn build_primitive_missing_arg_no_kernel_error() {
 ///
 /// The invariants pinned here:
 /// - `.filter(|d| Severity::Warning).count() == 1` — one (not two) warnings.
-/// - That Warning contains 'missing required geometry argument' and 'width'.
+/// - That Warning contains 'missing required geometry argument' and 'size_x'.
 /// - Exactly one `failed to compile geometry operation` Error diagnostic.
 /// - No diagnostic contains 'expected Geometry' or 'found Undef' (no cascade).
 ///
@@ -1159,14 +1143,13 @@ fn build_primitive_missing_arg_no_kernel_error() {
 #[test]
 fn build_primitive_missing_arg_emits_exactly_one_compile_warning() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
-            // width deliberately omitted
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
+            // size_x deliberately omitted
         ],
     };
 
@@ -1181,23 +1164,23 @@ fn build_primitive_missing_arg_emits_exactly_one_compile_warning() {
 
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
-    // (a) Exactly one Warning containing the missing-arg message and 'width'.
+    // (a) Exactly one Warning containing the missing-arg message and 'size_x'.
     let matching_warnings: Vec<&Diagnostic> = result
         .diagnostics
         .iter()
         .filter(|d| {
             d.severity == reify_core::Severity::Warning
                 && d.message.contains("missing required geometry argument")
-                && d.message.contains("width")
+                && d.message.contains("size_x")
         })
         .collect();
     assert_eq!(
         matching_warnings.len(),
         1,
-        "expected exactly one Warning about missing 'width'; got {}: {:?}",
+        "expected exactly one Warning about missing 'size_x'; got {}: {:?}",
         matching_warnings.len(),
         result
             .diagnostics
@@ -1313,16 +1296,15 @@ fn build_modify_missing_arg_case(
     kind_name_for_warning: &str,
 ) {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Box primitive with all three required args — provides step_handles[0]
     // as the Modify op's target.
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
 
@@ -1349,7 +1331,7 @@ fn build_modify_missing_arg_case(
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
@@ -1497,19 +1479,15 @@ fn assert_rejected_at_compile(
 fn build_scale_negative_factor_emits_diagnostic() {
     use reify_compiler::TransformKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal = |v: f64| {
-        reify_ir::CompiledExpr::literal(reify_ir::Value::Real(v), Type::dimensionless_scalar())
-    };
 
     // Op 0: Box primitive with all three required args — provides step_handles[0]
     // as the Scale op's target
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
 
@@ -1535,7 +1513,7 @@ fn build_scale_negative_factor_emits_diagnostic() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
@@ -1582,7 +1560,6 @@ fn build_scale_negative_factor_emits_diagnostic() {
 fn build_extrude_nonfinite_distance_emits_diagnostic() {
     use reify_compiler::SweepKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Sphere primitive with radius — provides step_handles[0] as the
     // Extrude's profile handle
@@ -1618,7 +1595,7 @@ fn build_extrude_nonfinite_distance_emits_diagnostic() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
@@ -1629,51 +1606,48 @@ fn build_extrude_nonfinite_distance_emits_diagnostic() {
     );
 }
 
+/// A `revolve(profile, point3(0mm, 0mm, 0mm), direction, angle)` op as the
+/// compiler lowers it, with the profile at `Step(0)`.
+fn revolve_op(direction: Value, angle: reify_ir::CompiledExpr) -> CompiledGeometryOp {
+    CompiledGeometryOp::Sweep {
+        kind: reify_compiler::SweepKind::Revolve,
+        profiles: vec![GeomRef::Step(0)],
+        args: vec![
+            (
+                "origin".into(),
+                reify_ir::CompiledExpr::literal(
+                    point3(0.0, 0.0, 0.0),
+                    Type::point3(Type::length()),
+                ),
+            ),
+            (
+                "direction".into(),
+                reify_ir::CompiledExpr::literal(direction, Type::direction()),
+            ),
+            ("angle".into(), angle),
+        ],
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Regression guard: degenerate revolve axis → compile-time rejection, specific Warning
+// Regression guard: unresolved revolve direction → compile-time rejection
 // ---------------------------------------------------------------------------
 
-/// When a Sweep::Revolve op has a zero-length axis (ax=ay=az=0.0), build() should:
-/// 1. Call kernel exactly once — for the preceding Sphere that provides the
-///    profile handle — but never call kernel for the Revolve op itself.
-/// 2. Return geometry_output=None (the realization as a whole fails).
-/// 3. Emit a Warning whose message contains both 'revolve dropped' and 'axis'
-///    (the site-specific diagnostic from lib.rs:3699).
-/// 4. Emit an Error containing 'failed to compile geometry operation'.
-/// 5. NOT emit any diagnostic containing "geometry error" (kernel was never
-///    called for the Revolve op).
-///
-/// This specifically exercises the axis-magnitude check at lib.rs:3698, which
-/// is distinct from the angle check tested in build_revolve_zero_angle_emits_diagnostic.
+/// An Undef `direction` (what a degenerate `dir(0, 0, 0)` cell evaluates to)
+/// drops the Revolve op before the kernel sees it, reporting the shared
+/// unresolved sentence. The retired zero-axis Warning ("revolve dropped …
+/// axis") must not come back: a `Direction` is unit by construction (task
+/// 9647), so there is no magnitude left to check.
 #[test]
-fn build_revolve_degenerate_axis_emits_diagnostic() {
-    use reify_compiler::SweepKind;
+fn build_revolve_undef_direction_drops_the_op_as_unresolved() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal = |v: f64| {
-        reify_ir::CompiledExpr::literal(reify_ir::Value::Real(v), Type::dimensionless_scalar())
-    };
 
     // Op 0: Sphere primitive — provides step_handles[0] as the Revolve's profile handle
     let sphere_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Sphere,
         args: vec![("radius".into(), mm_literal(50.0))],
     };
-
-    // Op 1: Revolve with ax=ay=az=0.0 (zero-length axis) — rejected before angle is evaluated
-    let revolve_op = CompiledGeometryOp::Sweep {
-        kind: SweepKind::Revolve,
-        profiles: vec![GeomRef::Step(0)],
-        args: vec![
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            ("ax".into(), real_literal(0.0)),
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(0.0)),
-            ("angle".into(), angle_literal(std::f64::consts::PI)),
-        ],
-    };
+    let revolve_op = revolve_op(Value::Undef, angle_literal(std::f64::consts::PI));
 
     let template = TopologyTemplateBuilder::new(e)
         .param(e, "radius", Type::length(), Some(mm_literal(50.0)))
@@ -1681,7 +1655,7 @@ fn build_revolve_degenerate_axis_emits_diagnostic() {
         .build();
 
     let module = CompiledModuleBuilder::new(reify_core::ModulePath::single(
-        "test_revolve_degenerate_axis",
+        "test_revolve_undef_direction",
     ))
     .template(template)
     .build();
@@ -1689,14 +1663,34 @@ fn build_revolve_degenerate_axis_emits_diagnostic() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
-    assert_rejected_at_compile(
-        &result,
-        &ops_ref.lock().unwrap(),
-        Some(|op| matches!(op, reify_ir::GeometryOp::Sphere { .. })),
-        &["revolve dropped", "axis"],
+    let ops = ops_ref.lock().unwrap();
+    assert!(
+        ops.len() == 1 && matches!(ops[0].op, GeometryOp::Sphere { .. }),
+        "only the profile Sphere may reach the kernel; got: {:?}",
+        ops.iter().map(|r| &r.op).collect::<Vec<_>>()
+    );
+    assert!(result.geometry_output.is_none());
+    let messages: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == reify_core::Severity::Error
+                && d.message.contains("failed to compile geometry operation")
+                && d.message
+                    .contains("argument 'direction' for revolve is unresolved (Undef)")),
+        "got: {messages:?}"
+    );
+    assert!(
+        !messages.iter().any(|m| m.contains("revolve dropped")),
+        "got: {messages:?}"
     );
 }
 
@@ -1722,12 +1716,7 @@ fn build_revolve_degenerate_axis_emits_diagnostic() {
 /// no kernel error).
 #[test]
 fn build_revolve_zero_angle_emits_diagnostic() {
-    use reify_compiler::SweepKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal = |v: f64| {
-        reify_ir::CompiledExpr::literal(reify_ir::Value::Real(v), Type::dimensionless_scalar())
-    };
 
     // Op 0: Sphere primitive — provides step_handles[0] as the Revolve's profile handle
     let sphere_op = CompiledGeometryOp::Primitive {
@@ -1735,21 +1724,9 @@ fn build_revolve_zero_angle_emits_diagnostic() {
         args: vec![("radius".into(), mm_literal(50.0))],
     };
 
-    // Op 1: Revolve with valid z-axis (az=1.0) but angle=0.0 — rejected because
+    // Op 1: Revolve about dir(0, 0, 1) but angle=0.0 — rejected because
     // |angle| < 1e-12 cannot produce a meaningful revolve
-    let revolve_op = CompiledGeometryOp::Sweep {
-        kind: SweepKind::Revolve,
-        profiles: vec![GeomRef::Step(0)],
-        args: vec![
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            ("ax".into(), real_literal(0.0)),
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(1.0)),
-            ("angle".into(), angle_literal(0.0)),
-        ],
-    };
+    let revolve_op = revolve_op(direction_val(0.0, 0.0, 1.0), angle_literal(0.0));
 
     let template = TopologyTemplateBuilder::new(e)
         .param(e, "radius", Type::length(), Some(mm_literal(50.0)))
@@ -1764,7 +1741,7 @@ fn build_revolve_zero_angle_emits_diagnostic() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
@@ -1790,7 +1767,7 @@ fn build_revolve_zero_angle_emits_diagnostic() {
 #[test]
 fn sentinel_placeholder_continues_independent_ops() {
     let (module, checker, kernel, ops_ref) = make_sentinel_module("test_sentinel_continues");
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     let kernel_ops = ops_ref.lock().unwrap();
@@ -1818,7 +1795,6 @@ fn sentinel_placeholder_continues_independent_ops() {
 #[test]
 fn sentinel_had_failure_triggers_rollback_despite_partial_success() {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Sphere (compiles and executes OK) → valid handle in step_handles[0]
     let sphere_op = CompiledGeometryOp::Primitive {
@@ -1846,7 +1822,7 @@ fn sentinel_had_failure_triggers_rollback_despite_partial_success() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // (a) kernel received exactly 1 execute call (Sphere from op0)
@@ -1902,10 +1878,6 @@ fn sentinel_had_failure_triggers_rollback_despite_partial_success() {
 fn draft_plane_invalid_sentinel_causes_compile_failure() {
     use reify_compiler::ModifyKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal = |v: f64| {
-        reify_ir::CompiledExpr::literal(reify_ir::Value::Real(v), Type::dimensionless_scalar())
-    };
 
     // Op 0: Sphere — succeeds, produces a valid handle at step_handles[0]
     let sphere_op = CompiledGeometryOp::Primitive {
@@ -1954,7 +1926,7 @@ fn draft_plane_invalid_sentinel_causes_compile_failure() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // (a) Kernel received exactly 1 execute call — only the Sphere from op0.
@@ -2019,7 +1991,7 @@ fn draft_plane_invalid_sentinel_causes_compile_failure() {
 fn build_snapshot_sentinel_placeholder_continues_independent_ops() {
     let (module, checker, kernel, ops_ref) =
         make_sentinel_module("test_build_snapshot_sentinel_continues");
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
 
     // Populate the snapshot first so build_snapshot returns Some(...).
     // Eval runs constraint solving only, not geometry compilation, so the bad
@@ -2064,7 +2036,7 @@ fn build_zero_ops_result(path: &str) -> reify_eval::BuildResult {
     let module = build_module_with_ops(path, &[]);
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     engine.build(&module, ExportFormat::Step)
 }
 
@@ -2141,7 +2113,7 @@ fn build_all_ops_fail_diagnostic_emitted_after_refactor() {
     let module = module_with_box_realization(); // total_ops=1
     let checker = MockConstraintChecker::new();
     let kernel = FailingMockGeometryKernel; // all execute() calls return Err
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert!(
@@ -2178,16 +2150,6 @@ fn build_all_ops_fail_diagnostic_emitted_after_refactor() {
 fn build_extrude_distance_just_below_threshold_rejected() {
     use reify_compiler::SweepKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let length_literal = |si_value: f64| {
-        reify_ir::CompiledExpr::literal(
-            reify_ir::Value::Scalar {
-                si_value,
-                dimension: reify_core::DimensionVector::LENGTH,
-            },
-            Type::length(),
-        )
-    };
 
     // Op 0: Sphere primitive — provides step_handles[0] as the Extrude's profile handle
     let sphere_op = CompiledGeometryOp::Primitive {
@@ -2215,7 +2177,7 @@ fn build_extrude_distance_just_below_threshold_rejected() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
@@ -2234,16 +2196,6 @@ fn build_extrude_distance_just_below_threshold_rejected() {
 fn build_extrude_distance_at_threshold_accepted() {
     use reify_compiler::SweepKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let length_literal = |si_value: f64| {
-        reify_ir::CompiledExpr::literal(
-            reify_ir::Value::Scalar {
-                si_value,
-                dimension: reify_core::DimensionVector::LENGTH,
-            },
-            Type::length(),
-        )
-    };
 
     let sphere_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Sphere,
@@ -2269,7 +2221,7 @@ fn build_extrude_distance_at_threshold_accepted() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();
@@ -2316,33 +2268,16 @@ fn build_extrude_distance_at_threshold_accepted() {
 /// exactly 0.0) by pinning the `|angle| < 1e-12` near-zero boundary.
 #[test]
 fn build_revolve_angle_just_below_threshold_rejected() {
-    use reify_compiler::SweepKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal = |v: f64| {
-        reify_ir::CompiledExpr::literal(reify_ir::Value::Real(v), Type::dimensionless_scalar())
-    };
 
     let sphere_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Sphere,
         args: vec![("radius".into(), mm_literal(50.0))],
     };
 
-    // Op 1: Revolve with valid z-axis (az=1.0) but angle=1e-13 rad —
+    // Op 1: Revolve about dir(0, 0, 1) but angle=1e-13 rad —
     // strictly below DEGENERATE_ANGLE_RAD=1e-12
-    let revolve_op = CompiledGeometryOp::Sweep {
-        kind: SweepKind::Revolve,
-        profiles: vec![GeomRef::Step(0)],
-        args: vec![
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            ("ax".into(), real_literal(0.0)),
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(1.0)),
-            ("angle".into(), angle_literal(1e-13)),
-        ],
-    };
+    let revolve_op = revolve_op(direction_val(0.0, 0.0, 1.0), angle_literal(1e-13));
 
     let template = TopologyTemplateBuilder::new(e)
         .realization(e, 0, vec![sphere_op, revolve_op])
@@ -2357,7 +2292,7 @@ fn build_revolve_angle_just_below_threshold_rejected() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
@@ -2375,31 +2310,14 @@ fn build_revolve_angle_just_below_threshold_rejected() {
 /// that regression.
 #[test]
 fn build_revolve_angle_negative_just_below_threshold_rejected() {
-    use reify_compiler::SweepKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal = |v: f64| {
-        reify_ir::CompiledExpr::literal(reify_ir::Value::Real(v), Type::dimensionless_scalar())
-    };
 
     let sphere_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Sphere,
         args: vec![("radius".into(), mm_literal(50.0))],
     };
 
-    let revolve_op = CompiledGeometryOp::Sweep {
-        kind: SweepKind::Revolve,
-        profiles: vec![GeomRef::Step(0)],
-        args: vec![
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            ("ax".into(), real_literal(0.0)),
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(1.0)),
-            ("angle".into(), angle_literal(-1e-13)),
-        ],
-    };
+    let revolve_op = revolve_op(direction_val(0.0, 0.0, 1.0), angle_literal(-1e-13));
 
     let template = TopologyTemplateBuilder::new(e)
         .realization(e, 0, vec![sphere_op, revolve_op])
@@ -2414,7 +2332,7 @@ fn build_revolve_angle_negative_just_below_threshold_rejected() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
@@ -2430,38 +2348,40 @@ fn build_revolve_angle_negative_just_below_threshold_rejected() {
 // ---------------------------------------------------------------------------
 
 /// Circular pattern dispatch rejects a missing `count` argument at compile
-/// time. The Warning message identifies both the arg name and the kind name
-/// (lowercase `circular` via the Display impl).
+/// time. The Warning message identifies both the arg name and the
+/// `circular_pattern` builtin the author typed.
 #[test]
 fn build_circular_pattern_missing_count_no_kernel_error() {
     use reify_compiler::PatternKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal =
-        |v: f64| reify_ir::CompiledExpr::literal(Value::Real(v), Type::dimensionless_scalar());
 
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
-    // Circular pattern with full ox/oy/oz/ax/ay/az/angle but no `count`.
-    // The axis ORIGIN must be a dimensioned Length (task 5350): with a bare
-    // origin the Length gate short-circuits FIRST and masks the missing-`count`
-    // condition this test exercises. The axis DIRECTION stays bare.
+    // Circular pattern with a valid `axis` and `angle` but no `count`.
     let circular_op = CompiledGeometryOp::Pattern {
         kind: PatternKind::Circular,
         target: GeomRef::Step(0),
         args: vec![
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            ("ax".into(), real_literal(0.0)),
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(1.0)),
+            (
+                "axis".into(),
+                reify_ir::CompiledExpr::literal(
+                    reify_ir::Value::Axis {
+                        origin: Box::new(reify_ir::Value::Point(vec![
+                            reify_ir::Value::length(0.0),
+                            reify_ir::Value::length(0.0),
+                            reify_ir::Value::length(0.0),
+                        ])),
+                        direction: Box::new(reify_test_support::direction_val(0.0, 0.0, 1.0)),
+                    },
+                    reify_core::Type::dimensionless_scalar(),
+                ),
+            ),
             ("angle".into(), angle_literal(std::f64::consts::FRAC_PI_2)),
             // count deliberately omitted
         ],
@@ -2479,50 +2399,42 @@ fn build_circular_pattern_missing_count_no_kernel_error() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
         &result,
         &ops_ref.lock().unwrap(),
         Some(|op| matches!(op, reify_ir::GeometryOp::Box { .. })),
-        &["missing required geometry argument", "count", "circular"],
+        &[
+            "missing required geometry argument",
+            "count",
+            "circular_pattern",
+        ],
     );
 }
 
-/// Circular pattern dispatch rejects a missing `ax` (first axis-direction
-/// component) at compile time. `ax` is read after ox/oy/oz; this exercises
-/// the Circular arm after the origin components already resolved.
+/// Circular pattern dispatch rejects a missing `axis` at compile time, with a
+/// valid `count` and `angle` beside it.
 #[test]
 fn build_circular_pattern_missing_axis_no_kernel_error() {
     use reify_compiler::PatternKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal =
-        |v: f64| reify_ir::CompiledExpr::literal(Value::Real(v), Type::dimensionless_scalar());
 
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
-    // Circular pattern missing `ax` (axis X-component).
-    // The axis ORIGIN must be a dimensioned Length (task 5350): with a bare
-    // origin the Length gate short-circuits FIRST and masks the missing-`ax`
-    // condition this test exercises. The axis DIRECTION stays bare.
+    // Circular pattern missing its `axis`.
     let circular_op = CompiledGeometryOp::Pattern {
         kind: PatternKind::Circular,
         target: GeomRef::Step(0),
         args: vec![
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            // ax deliberately omitted
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(1.0)),
+            // axis deliberately omitted
             ("count".into(), real_literal(3.0)),
             ("angle".into(), angle_literal(std::f64::consts::FRAC_PI_2)),
         ],
@@ -2532,53 +2444,53 @@ fn build_circular_pattern_missing_axis_no_kernel_error() {
         .realization(e, 0, vec![box_op, circular_op])
         .build();
     let module =
-        CompiledModuleBuilder::new(reify_core::ModulePath::single("test_circular_missing_ax"))
+        CompiledModuleBuilder::new(reify_core::ModulePath::single("test_circular_missing_axis"))
             .template(template)
             .build();
 
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
         &result,
         &ops_ref.lock().unwrap(),
         Some(|op| matches!(op, reify_ir::GeometryOp::Box { .. })),
-        &["missing required geometry argument", "ax", "circular"],
+        &[
+            "missing required geometry argument",
+            "axis",
+            "circular_pattern",
+        ],
     );
 }
 
-/// Mirror pattern dispatch rejects a missing `ox` (plane origin X) at
-/// compile time. First f64 arg in the Mirror arm; exercises the arm's
-/// entry.
+/// Mirror pattern dispatch rejects a missing `origin` (the plane origin) at
+/// compile time. The first arg the point-direction form reads; exercises the
+/// arm's entry.
 #[test]
 fn build_mirror_pattern_missing_plane_origin_no_kernel_error() {
     use reify_compiler::PatternKind;
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal =
-        |v: f64| reify_ir::CompiledExpr::literal(Value::Real(v), Type::dimensionless_scalar());
 
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
     let mirror_op = CompiledGeometryOp::Pattern {
         kind: PatternKind::Mirror,
         target: GeomRef::Step(0),
         args: vec![
-            // ox deliberately omitted
-            ("oy".into(), real_literal(0.0)),
-            ("oz".into(), real_literal(0.0)),
-            ("nx".into(), real_literal(0.0)),
-            ("ny".into(), real_literal(0.0)),
-            ("nz".into(), real_literal(1.0)),
+            // origin deliberately omitted
+            (
+                "normal".into(),
+                reify_ir::CompiledExpr::literal(direction_val(0.0, 0.0, 1.0), Type::Direction),
+            ),
         ],
     };
 
@@ -2586,21 +2498,21 @@ fn build_mirror_pattern_missing_plane_origin_no_kernel_error() {
         .realization(e, 0, vec![box_op, mirror_op])
         .build();
     let module =
-        CompiledModuleBuilder::new(reify_core::ModulePath::single("test_mirror_missing_ox"))
+        CompiledModuleBuilder::new(reify_core::ModulePath::single("test_mirror_missing_origin"))
             .template(template)
             .build();
 
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     assert_rejected_at_compile(
         &result,
         &ops_ref.lock().unwrap(),
         Some(|op| matches!(op, reify_ir::GeometryOp::Box { .. })),
-        &["missing required geometry argument", "ox", "mirror"],
+        &["missing required geometry argument", "origin", "mirror"],
     );
 }
 
@@ -2718,14 +2630,13 @@ fn run_boolean_unresolved_ref_case(
     std::sync::Arc<std::sync::Mutex<Vec<GeometryOpRecord>>>,
 ) {
     let e = "TestShape";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     let box_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Box,
         args: vec![
-            ("width".into(), mm_literal(80.0)),
-            ("height".into(), mm_literal(100.0)),
-            ("depth".into(), mm_literal(5.0)),
+            ("size_x".into(), mm_literal(80.0)),
+            ("size_y".into(), mm_literal(100.0)),
+            ("size_z".into(), mm_literal(5.0)),
         ],
     };
     let boolean_op = CompiledGeometryOp::Boolean { op, left, right };
@@ -2740,7 +2651,7 @@ fn run_boolean_unresolved_ref_case(
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
     (result, ops_ref)
 }

@@ -1,5 +1,10 @@
 module bottom_deck_v2_selectors
 
+import std.io
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // Two-deck cat litter tray — BOTTOM DECK (collection tray), v2.
 //
 // Concept: compressed wood-pellet litter lives in the top deck (a sieve).
@@ -74,7 +79,7 @@ structure def BottomDeck : Rigid {
     constraint base_fillet < floor_thickness
 
     // ── Geometry ────────────────────────────────────────────────────────
-    let up = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
     let recess_h = recess_depth + 20mm               // cavity pokes above the rim
 
     // Outer envelope: box with vertical edges filleted to the corner radius.

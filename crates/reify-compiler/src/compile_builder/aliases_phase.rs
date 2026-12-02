@@ -13,7 +13,7 @@
 //! phase with `resolved_type: None`, and that is not a failure: structures,
 //! traits and enums are not compiled yet when this phase runs (the resolution
 //! name sets are built *after* it, by `build_resolution_names` and
-//! `enums_phase::build_resolution_enums_from_cache`), so their names cannot be
+//! `enums_phase::bind_resolution_enums`), so their names cannot be
 //! resolved here even in principle.
 //!
 //! Such an alias is instead resolved at each USE SITE, by the deferred arm of
@@ -46,17 +46,21 @@
 //! SAME path as non-parametric ones — `from_compiled_for_prelude` carries
 //! the raw `TypeExpr` body across the module boundary so use-site
 //! instantiation via `resolve_parameterized_alias` can substitute concrete
-//! type args at compile time.  This is PRELUDE-ONLY: general user-module →
-//! user-module alias import is the deferred bookmark (#4687 out-of-scope).
+//! type args at compile time.
 //!
-//! **Cross-phase note:** cross-prelude alias collisions (two prelude modules
-//! declaring the same pub alias name) are resolved by `PreludeContext::new`
-//! *before* this phase is called — the `prelude_aliases` slice passed to
-//! `phase_aliases` is already deduplicated (first-wins).  The seed loop below
-//! is therefore idempotent with respect to prelude-vs-prelude duplicates.
-//! See `prelude_context` § "Cross-prelude collision policy" for the full
-//! cross-phase comparison (units = last-wins/warns; aliases =
-//! first-wins/warns; functions = first-wins/silent).
+//! A module's direct user imports arrive through this same `prelude_aliases`
+//! slice (its `PreludeContext` is built over its import tier), so
+//! user-module → user-module import of
+//! pub aliases is live. A parametric body (#10297), and the body of a
+//! non-parametric alias that names an entity (#10354), resolves its ALIAS
+//! names against the `body_scope` its defining module captured on export, so
+//! an importer's own alias cannot capture them, and its ENTITY names resolve
+//! at the use site.
+//!
+//! Prelude-vs-prelude alias collisions are bound by [`crate::name_env`] when
+//! the `PreludeContext` is built, so the `prelude_aliases` slice holds one
+//! alias per name and the seed loop below never meets a prelude duplicate
+//! (`prelude_context` § "Cross-prelude collision policy").
 
 use std::collections::{HashMap, HashSet};
 
@@ -65,12 +69,11 @@ use reify_core::{Diagnostic, DiagnosticLabel};
 
 use crate::compile_builder::ctx::CompilationCtx;
 use crate::compile_builder::traits_phase::build_trait_registry;
+use crate::name_env;
 use crate::type_resolution::{
     TypeAliasEntry, resolve_alias_dfs, validate_pub_parametric_alias_def_site,
 };
-use crate::types::{
-    CompiledModule, CompiledTrait, CompiledTypeAlias, EntityKind, TopologyTemplate,
-};
+use crate::types::{CompiledModule, CompiledTrait, CompiledTypeAlias, TopologyTemplate};
 
 /// Run phase-5 (type aliases).
 ///
@@ -78,10 +81,12 @@ use crate::types::{
 /// 1. Seed `ctx.alias_registry` with pub entries from `prelude_aliases`
 ///    (skipping any name already declared by the user module, so user aliases
 ///    always shadow prelude aliases without producing a "duplicate type alias"
-///    diagnostic).  Parametric prelude aliases (non-empty `type_params`) are
+///    diagnostic).  Prelude aliases include those of the module's direct user
+///    imports.  Parametric prelude aliases (non-empty `type_params`) are
 ///    seeded via the same path — their raw `TypeExpr` body (carried by
 ///    `CompiledTypeAlias.type_expr` since task 4792) enables use-site
-///    instantiation via `resolve_parameterized_alias`.
+///    instantiation via `resolve_parameterized_alias`, against the alias
+///    bindings in `CompiledTypeAlias.body_scope` (#10297).
 /// 2. Build a name → decl lookup map over user `alias_refs`, emitting
 ///    duplicate-alias diagnostics (keyed on `span` so both declared-here
 ///    locations are pointed at).
@@ -111,8 +116,8 @@ pub(crate) fn phase_aliases(
         let entry = TypeAliasEntry::from_compiled_for_prelude(pa);
         // Use register_as_prelude_seed so the entry is excluded from
         // into_compiled() and iter() (which feed the module's exported
-        // type_aliases and content hash).  Silently ignore Err — duplicates
-        // are already deduplicated by PreludeContext::new (first-wins).
+        // type_aliases and content hash).  Err cannot arise from a prelude
+        // duplicate: PreludeContext::new binds one alias per name.
         let _ = ctx.alias_registry.register_as_prelude_seed(entry);
     }
 
@@ -152,6 +157,10 @@ pub(crate) fn phase_aliases(
 /// Post-entity-phase validation hook: validate every user-declared `pub`
 /// parametric type alias at its definition site.
 ///
+/// Among its rules: such an alias may not name a non-pub alias the module
+/// declares, because a pub alias's meaning must not depend on a name its
+/// importers cannot see (#10297).
+///
 /// Iterates `ctx.alias_registry.iter()` (user-declared aliases only, excluding
 /// prelude-seeded entries), filters to `is_pub && !type_params.is_empty()`,
 /// and calls `validate_pub_parametric_alias_def_site` for each.  That filter
@@ -169,12 +178,12 @@ pub(crate) fn phase_aliases(
 /// already-built `trait_registry` (prelude + local), which contains the same
 /// complete set of names.
 ///
-/// **Note on enum names:** there is no `ctx.resolution_enum_names` field to
-/// read — the name set is derived here from `ctx.resolution_enums`, the
-/// prelude ++ local `Vec<EnumDef>` that `enums_phase::build_resolution_enums_
-/// from_cache` populates well before this phase's `lib.rs` call site.  Without
-/// this fourth namespace the guard rejects `pub type G<T> = Option<SomeEnum>`
-/// at its own definition site for a plainly declared name (#6477).
+/// **Note on enums:** `ctx.resolution_enums`, the local-plus-prelude
+/// `Vec<EnumDef>` that `enums_phase::bind_resolution_enums` populates well
+/// before this phase's `lib.rs` call site, is passed to the guard directly.
+/// Without this fourth namespace the guard rejects
+/// `pub type G<T> = Option<SomeEnum>` at its own definition site for a plainly
+/// declared name (#6477).
 ///
 /// Builds the template registry (prelude structures + local templates) and
 /// trait registry (same composition as `phase_pending_bound_checks`) so the
@@ -192,8 +201,8 @@ pub(crate) fn phase_validate_pub_parametric_alias_defs(
     // iter()` skips prelude-seeded entries, so this holds only the module's own
     // `pub` PARAMETRIC aliases — a population the repo-wide survey behind
     // `parametric_alias_population_regression` puts at two across all of
-    // stdlib. Returning here retires four sets of String clones over the full
-    // prelude alias/trait/enum population per module compile.
+    // stdlib. Returning here retires three sets of String clones over the full
+    // prelude structure/trait population per module compile.
     let entries_to_validate: Vec<_> = ctx
         .alias_registry
         .iter()
@@ -204,14 +213,8 @@ pub(crate) fn phase_validate_pub_parametric_alias_defs(
         return;
     }
 
-    // Build template registry (prelude structures first, then local override).
-    let template_registry: HashMap<String, &TopologyTemplate> = prelude_refs
-        .iter()
-        .flat_map(|m| m.templates.iter())
-        .filter(|t| t.entity_kind == EntityKind::Structure)
-        .map(|t: &TopologyTemplate| (t.name.clone(), t))
-        .chain(ctx.templates.iter().map(|t| (t.name.clone(), t)))
-        .collect();
+    let template_registry: HashMap<String, &TopologyTemplate> =
+        name_env::ctor_template_registry(&ctx.templates, prelude_refs);
 
     // Build trait registry (same composition as phase_pending_bound_checks).
     let trait_registry: HashMap<String, &CompiledTrait> =
@@ -223,22 +226,13 @@ pub(crate) fn phase_validate_pub_parametric_alias_defs(
     // trait_registry already contains the same complete prelude + local set.
     let trait_names_for_guard: HashSet<String> = trait_registry.keys().cloned().collect();
 
-    // Derive the set of known enum names the same way, from ctx.resolution_enums
-    // (prelude ++ local) — the only enum-name source available here, as there is
-    // no ctx.resolution_enum_names field.
-    let enum_names_for_guard: HashSet<String> = ctx
-        .resolution_enums
-        .iter()
-        .map(|e| e.name.clone())
-        .collect();
-
     for entry in &entries_to_validate {
         validate_pub_parametric_alias_def_site(
             entry,
             &ctx.alias_registry,
             &ctx.resolution_structure_names,
             &trait_names_for_guard,
-            &enum_names_for_guard,
+            &ctx.resolution_enums,
             &template_registry,
             &trait_registry,
             &mut ctx.diagnostics,

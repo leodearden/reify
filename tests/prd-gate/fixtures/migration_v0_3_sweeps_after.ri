@@ -1,0 +1,7 @@
+structure def Spool {
+    let profile = translate(rectangle(2mm, 2mm), 5mm, 0mm, 0mm)
+    let quarter = revolve(profile, point3(0mm, 0mm, 0mm), dir(0, 1, 0), 90deg)
+    let ring = revolve_full(profile, point3(0mm, 0mm, 0mm), dir(0, 1, 0))
+    let column = extrude_infinite(circle(3mm), dir(0, 0, -1))
+    let slab = extrude_infinite_symmetric(circle(3mm), dir(0, 0, 1))
+}

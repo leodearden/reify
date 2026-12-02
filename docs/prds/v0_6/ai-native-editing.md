@@ -1,6 +1,6 @@
 # AI-native editing: sidecar engine-mutation tools with source-canonical, choke-point-synced writes
 
-**Milestone:** v0_6 · **Status:** deferred bookmark (planning_mode; sequenced *after* the hotspot-hardening waves) · **Authored:** 2026-07-06 · **Shape:** B+H (contract + two-way boundary tests) · **Provenance:** bug-hotspot survey `docs/notes/bug-hotspot-survey-2026-07-05.md` §H4 (GUI state bridge) proposal C5 (feature half).
+**Milestone:** v0_6 · **Status:** active (released at gate #5117 on 2026-08-20; leaves α #5094, β #5095, γ #5096, δ #5097, ζ #5098, η #5099, θ #5100, ι #5101; ι rewritten 2026-12-02, see §10) · **Authored:** 2026-07-06 · **Shape:** B+H (contract + two-way boundary tests) · **Provenance:** bug-hotspot survey `docs/notes/bug-hotspot-survey-2026-07-05.md` §H4 (GUI state bridge) proposal C5 (feature half).
 
 **Invariants established:** `INV-GUI-2` (AI/MCP entry point half) and `INV-GUI-3` (source-canonical) — see `docs/invariants.md`.
 
@@ -44,6 +44,10 @@ The user GUI slider (`EngineSession::set_parameter`, `engine.rs:1928`) calls `ed
 
 ## 3. Why deferred / activation status
 
+> **As authored on 2026-07-06.** Gate #5117 released this PRD on 2026-08-20, and §8 records the preconditions
+> below as met. The section is kept as the reason for the original sequencing. It does not describe the PRD
+> after that date. The Status line read "deferred bookmark" until 2026-12-02.
+
 Deferred bookmark, sequenced **after** the hotspot-hardening waves, because it has hard upstream dependencies that must land first (see §7 / §8):
 
 - **`gui-state-sync` PRD** — the mutation/emission choke-point `EngineSession::post_engine_call_telemetry` (INV-GUI-2 core) + compile-time-forced full-field `GuiState` coverage (INV-GUI-1). AI mutation must **not** go live until every `GuiState` field has forced sync coverage, or AI edits silently desync the viewport.
@@ -64,7 +68,7 @@ Three moves, in dependency order:
 |---|---|---|
 | D1 | **`reify_set_parameter` writes back to `.ri` source** (not an ephemeral engine-state override). | `INV-GUI-3`: source is canonical. Structured AI edits become file edits and reconcile with the FS-watcher; Claude reads its own edits back. |
 | D2 | **The user GUI slider is *also* wrong and must write durable source edits** through the same path. | Same invariant; the ephemeral-second-source model is a pre-existing bug, filed here as the companion slider-fix task (η). |
-| D3 | **MCP home = the reify-debug HTTP server** (`mcp__reify-debug__*`). | Lowest friction: the sidecar already writes an MCP config pointing at reify-debug (`session.ts:330`) and the allowlist is `mcp__reify-debug__*` (`session.ts:81`). Aligns with Wave-1 pointing the prompt at `mcp__reify-debug__*`. No new server/transport/allowlist entry. **Amended 2026-10-11 (esc-7049-7 / #7816):** the reify-debug surface, and with it the assistant's write tools, is reachable only in `REIFY_DEBUG=1` launches — see `docs/debug-mcp-contract.md` §0 "AI write tools". |
+| D3 | **MCP home = the reify-debug HTTP server** (`mcp__reify-debug__*`). | Lowest friction: the sidecar already writes an MCP config pointing at reify-debug (`session.ts:330`) and the allowlist is `mcp__reify-debug__*` (`session.ts:81`). Aligns with Wave-1 pointing the prompt at `mcp__reify-debug__*`. No new server/transport/allowlist entry. **Amended 2026-10-11 (esc-7049-7 / #7816):** the reify-debug surface, and with it the assistant's write tools, is reachable only while the host's own debug server is live (started by a `REIFY_DEBUG=1` launch or by selecting Debug mode in the Start view, per #9730) — see `docs/debug-mcp-contract.md` §0 "AI write tools". |
 | D4 | **All AI/MCP mutations route through the `gui-state-sync` choke-point pair — `post_engine_call_telemetry` + debug delta-baseline refresh** (§6.2), not a private emit. | `INV-GUI-2`: every AI-driven mutation path shares the same state-sync choke-point as user-driven mutations. |
 | D5 | **`gui-state-sync` owns the choke-point extraction + full-field coverage + GUI/debug/watcher routing; this PRD depends on it** and owns only the AI/MCP entry point + source-write-back + slider fix. | Matches `docs/invariants.md` INV-GUI-1/INV-GUI-2 ownership; keeps this bookmark scoped and sequenced after the hardening waves. |
 | D6 | **Write-back = span-splice + `update_source`, not a full AST re-serializer.** | No round-tripping pretty-printer exists (§6); the exact default span is retained and `update_source` accepts full text. Splice is minimal and preserves user formatting/comments. |
@@ -128,6 +132,9 @@ No reciprocal-ownership ambiguity: the choke-point and coverage are unambiguousl
 
 ## 10. Decomposition plan
 
+> **Task ids (backfilled 2026-12-02).** α #5094, β #5095, γ #5096, δ #5097, ζ #5098, η #5099, θ #5100, ι #5101.
+> The batch was released at gate #5117 on 2026-08-20; the sentence below about deferred bookmarks is as authored.
+
 All tasks: `planning_mode=True`, filed as **deferred bookmarks** (exclude `commit_planning`), sequenced after the hardening waves. Each cites the `INV` it serves (registry usage contract INV-META-1). Greek labels are placeholders; task IDs assigned at decompose.
 
 **Phase 1 — source-write-back substrate (owned here; G3 prerequisites; intermediates roped to the ζ gate):**
@@ -142,7 +149,7 @@ All tasks: `planning_mode=True`, filed as **deferred bookmarks** (exclude `commi
 - **ζ — integration gate (PRIMARY LEAF, the G2 signal + §7 B1–B5, B7).** Claude issues `mcp__reify-debug__reify_set_parameter` in the ChatPanel on `prj/printer_v01` → viewport + property panel update live without a file reload **and** `printer.ri` on disk reflects the new value. · *signal:* debug-MCP mesh/value delta + on-disk file assertion (§7). · **depends on** δ, γ, gui-state-sync, Wave-1. · INV-GUI-2 + INV-GUI-3.
 - **η — user-slider durable-edit fix (LEAF; §7 B6).** Re-home `EngineSession::set_parameter` onto γ; perf-preserving (§9 Q3). · *signal:* user GUI param edit → `.ri` on disk updates durably; viewport syncs (debug-MCP drag + file assertion). · **depends on** γ, gui-state-sync. · INV-GUI-3.
 - **θ — INV-GUI-2 architecture test (AI/MCP entry point) (LEAF).** Assert every reify-debug write tool flows through the §6.2 choke-point pair; warn→enforce rollout + break-glass env knob. **Enforcement gap to close:** `post_engine_call_telemetry` has NO structural source-introspection guard today — `gui-state-sync` deliberately enforces it per-entry-point via behavioral emitter tests (`<name>_emits_fea_diagnostics`, `tests/engine_tests.rs`), an explicitly accepted tradeoff. θ must therefore either add the structural check or extend that behavioral cluster to cover each new write tool; a new entry point that skips both loses telemetry silently. · *signal:* the arch test fails if a write tool bypasses the choke-point. · **depends on** δ. · INV-GUI-2.
-- **ι — INV-GUI-3 source-canonical enforcement (LEAF).** Test/lint asserting every value-mutation path writes back to source (`.ri` reflects; no ephemeral-only durable path). · *signal:* the test fails on a mutation path that skips write-back. · **depends on** γ, η. · INV-GUI-3.
+- **ι — INV-GUI-3 source-canonical enforcement (LEAF).** *Rewritten 2026-12-02 (Leo: "Rewrite as surface test"); the task record #5101 holds the full text.* One surface-level test over a closed table of value-writing surfaces. After each gesture a fresh load of the saved file matches the session's values and verdicts within tolerance. A refused gesture changes nothing. A surface added without a classification fails. There is no source-scan lint over `edit_check` / `commit_check` call sites: the switch to the new evaluation engine deletes those, and the session layer's side of the invariant is requirement 22 of milestone #10551. · *signal:* the test fails on a value-writing surface that skips write-back and on an unclassified surface; `docs/invariants.md` shows INV-GUI-3 as enforced. · **depends on** γ, η, and #8951 (held with the GUI structure programs behind #10937). · INV-GUI-3. · *As authored:* "Test/lint asserting every value-mutation path writes back to source (`.ri` reflects; no ephemeral-only durable path)."
 
 DAG: `α,β → γ → {δ,η,ι}`; `δ → {ζ,θ}`; `{gui-state-sync, Wave-1} → {γ?,δ,ζ,η}`. ζ is the primary integration leaf (C-as-integration-gate); η/θ/ι are additional leaves.
 

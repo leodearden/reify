@@ -35,10 +35,11 @@ After this PRD lands, a user observes:
   buckling's `Mode` fields are unreachable from user code (`m.eigenvalue` →
   `error: structure 'Mode' has no member 'eigenvalue'`) *(probe)*. Buckling's struct is
   renamed `BucklingMode`; a collision like it can never silently recur (stdlib build error).
-- A file that uses `Length`/`10mm` without imports gets a fix-it diagnostic naming the
-  providing module ("`Length` is defined in `std.units` — add `import std.units` or
-  `import std.prelude`") instead of ambient magic; `import std.prelude` alone restores the
-  scripting experience in one visible, versionable line.
+- A file that uses a stdlib-defined name such as `200GPa` without imports gets a fix-it
+  diagnostic naming the providing module ("`GPa` is defined in `std.si_units` — add
+  `import std.si_units` or `import std.prelude`") instead of ambient magic, while builtins
+  such as `Length`/`10mm` stay visible with no import (NS-V1); `import std.prelude` alone
+  restores the scripting experience in one visible, versionable line.
 - `import parts as pp` followed by `pp.Pulley` (expression and type position) resolves —
   today both are parse errors *(grammar-gate probe, fixtures
   `/tmp/prd-gate-fixtures/stdlib-namespace-{1,2}.ri`, both exit 1)*.
@@ -98,8 +99,9 @@ resolved via flat maps. Census (compile side):
 
 Eval-side template lookup is **first**-wins (`find_template_with_prelude`,
 reify-eval/src/engine_eval.rs:64-68) — compile and eval disagree about what `Mode` means
-*(probe)*. The `Mode` comment in `modal_analysis.ri` claiming "first-wins … makes this safe"
-(since corrected by #5496) is wrong on the compile side. resolution-unification's D-6
+*(probe)*. The `Mode` comment in `modal_analysis.ri` then claimed "first-wins … makes this
+safe" — wrong on the compile side; #5496 rewrote that comment to record that the claim was
+false (compile-side LAST-wins, eval-side FIRST-wins). resolution-unification's D-6
 normalizes the **eval** side; its θ/ι/κ tasks do not touch these compile-side sites (scope fence recorded in its §6).
 
 **Smell 2b — the module system half-exists in the parser only.** `ImportKind` supports
@@ -176,11 +178,14 @@ references. N3/N4 consume resolution-unification substrate (§5).
   (`Real`, `Int`, `Bool`, `String`, geometry primitives, builtin fns/dimensions) + the pub
   surfaces of its declared imports. Nothing else. `import std.prelude` is an ordinary
   import of a facade module that `pub import`s the curated core (units, si_units,
-  option_recovery, result, determinacy.purposes, geometry traits — final list is a
-  curation task).
+  option_recovery, result, determinacy.purposes, io — the list decided in ι, §10 Q1).
 - **NS-V2 (fix-it).** An unresolved name that exists in exactly one stdlib module produces
   a structured fix-it diagnostic naming that module and `std.prelude`; ambiguous matches
   list candidates. (G7 `structured-facts-at-failure`.)
+  *Landed in κ (#5503):* `E_STD_NAME_NOT_IMPORTED` (`DiagnosticCode::StdNameNotImported`),
+  one per written name, labelled at its first occurrence; its `candidates` are pick-one
+  import paths, the defining std module(s) first and `std.prelude` last, offered only when
+  the facade's re-export closure contains a candidate.
 - **NS-V3.** Stdlib modules obey NS-V1 themselves (N2): a stdlib module referencing an
   undeclared sibling fails the stdlib build. Stdlib files gain `module std.<path>` headers;
   the `is_std_path` skip of `attach_module_path_diag` (module_dag.rs:527) is removed.
@@ -307,7 +312,7 @@ references. N3/N4 consume resolution-unification substrate (§5).
 | 9 | Embedded mount unification | η | `import std.units` walks the DAG; `CompiledProgram.imports` lists it (`origin: None`); `git grep StdlibMode` empty; a project with a `stdlib/units.ri` on disk compiles identically to one without | N2 (η) |
 | 10 | `mechanism_modal_analysis` fold | ζ (declared imports exist) | resolves from `std.modal.analysis`; file gone | N2 (θ) |
 | 11 | `import std.prelude` one-liner | ι | file with only that import uses `mm`, `Length`, `unwrap_or`, `simulation_ready` | N3 (ι) |
-| 12 | Strict unresolved fix-it | κ | file using `Length` with no import → Error whose text names `std.units` and `std.prelude` (NS-V2); with the import → clean | N3 (κ) |
+| 12 | Strict unresolved fix-it | κ | file using `GPa` (`200GPa`; generated `std.si_units`, not in `reify_core::units::BUILTIN_UNITS`) with no import → Error whose text names `std.si_units` and `std.prelude` (NS-V2); with the import → clean. **Negative control:** a file using `Length`/`10mm` with no import → clean (builtin dimension and unit, NS-V1). *2026-11-26, Leo ruled option A on esc-5503-2: Length is a builtin dimension (NS-V1), so it cannot be the strict-visibility witness; `kg` is builtin too (`BUILTIN_UNITS`), so the witness is `GPa`.* | N3 (κ) |
 | 13 | Corpus migration | λ | examples/ + prj/ compile strict; CI green; `fix --imports` output on a stripped file reproduces the committed headers | N3 (λ) |
 | 14 | `#cfg`-gated std import | κ | cfg-unsatisfied `import std.x` ⇒ its names invisible (Error on use), satisfied ⇒ visible | N3 (κ) |
 | 15 | Qualified-ref grammar | μ | fixtures `stdlib-namespace-{1,2}.ri` shapes parse, 0 ERROR nodes (`tree-sitter parse --quiet` exit 0) | N4 (μ) |
@@ -395,6 +400,21 @@ bump the THROUGHPUT-COUNTS sentinel in-diff.
   #12, #14, #2(Error form). Deps: ι; cross-PRD: resolution-unification P2 (θ/ι/κ).
 - **λ — `fix --imports` + corpus migration** *(leaf)*. Modules: reify-cli (or the ε tool's
   surface), examples/, prj/, gui templates. Signal: #13. Deps: ε, κ.
+  *Landed in λ (#5504):* boundary #13 is held by three gates. (1) Strict compile, as
+  `reify check` compiles a file (`reify_test_support::strict_compile`):
+  harness_compilation_surface `examples_smoke::all_examples_parse_and_compile_strict` and
+  `design_trees_smoke::every_design_tree_file_compiles_strict` (prj/ + designs/). (2) The
+  D-9 reuse proof, harness_cli_surface `cli_fix_imports_corpus`: every examples/, prj/ and
+  designs/ file, its std imports stripped, goes through one real `reify fix --imports`
+  and must byte-equal the committed file. Its one hand-header exclusion is
+  `examples/material_appearance_library.ri`: the tool cannot attribute
+  std.materials.appearance, which is reached only through `.appearance.color.r` member
+  access. (3) The GUI New… template opens with `import std.prelude` (D-4). Known gap,
+  filed against ε's `import_headers::header_edit`: the tool's before-body anchor puts
+  new imports between a declaration's leading comment and the declaration when a blank
+  line follows that comment. Four examples' comments were reflowed by hand around it
+  (process/std_process_dfm*.ri, stdlib/ports_breadth.ri), and the round trip pins the
+  corpus to that placement.
 
 **N4 — qualified references**
 
@@ -431,14 +451,42 @@ decompose (its β/θ carry the interim-seeding + units-flip-compile-side clauses
 1. **`std.prelude` curation list.** Baseline: units, si_units, option_recovery, result,
    determinacy.purposes, geometry traits, io. Decide in ι against dogfood-file usage
    frequency (grep the corpus).
+   *Decided in ι (#5502):* `crates/reify-compiler/stdlib/prelude.ri` `pub import`s, in
+   order, units, si_units, option_recovery, result, determinacy.purposes and io;
+   geometry traits are dropped. Evidence: `reify fix --imports --check` over the 268
+   tracked examples/ + prj/ files found 117 needing any std import (si_units 50,
+   units 42, io 10, option_recovery 4, result 3, geometry.traits 0). The domain modules
+   materials.fea 33, fea.multi_case 24, solver.elastic 22, materials.mechanical 13,
+   tolerancing 12 and structural.physical 12 are excluded as domain vocabulary (D-3).
+   The ε tool cannot attribute purposes, which are applied via `--purpose` rather than
+   named; before ι, simulation_ready/design_review were used in 2 examples and 5 CLI
+   fixtures.
 2. **Migration sweep breadth (λ).** examples/ + prj/ certain; the printer-dogfood
    worktree and any user files outside the repo get the tool, not the sweep. Decide in λ.
+   *Decided in λ (#5504):* swept, with headers committed and gated: examples/, prj/ and
+   designs/. designs/ was added because 9 of its 10 files failed `reify check` under
+   strict. Tool only (`reify fix --imports`): the printer-dogfood worktree and files
+   outside the repo. Not swept: docs/prds/**/fixtures, the tree-sitter-reify fixtures, and
+   tests/prd-gate/fixtures/migration_v0_* (alpha-spine D8). crates/** and gui/test/fixtures
+   were κ's.
 3. **`import std` (bare) under strict.** Disallow with a fix-it pointing at
    `std.prelude`, or alias it to the facade? Suggested: disallow (explicit is the point).
    Decide in κ.
+   *Decided in κ (#5503):* disallowed. A followed bare `import std`, in the entry or in any
+   import unit at any depth, is a coded `E_BARE_STD_IMPORT` Error (`DiagnosticCode::BareStdImport`)
+   whose message points at `import std.prelude` and whose `candidates` are `["std.prelude"]`;
+   an entry's own declarations still compile, while an import unit that declares a bare
+   `import std` fails as a whole, as any failed import does, so its definitions are absent
+   from the entry's tier. An alias would be a second spelling of
+   `std.prelude`. A cfg-gated-out `import std` is inert.
 4. **Build-time stdlib precompilation trigger.** If startup profiling ever attributes
    user-noticeable latency to the per-process stdlib compile, revisit D-5's rejection
    (two-stage build + IR serialization). Requires a measurement first.
-5. **ε tool packaging.** xtask vs `reify` subcommand vs standalone script — λ needs it
-   user-facing (`fix --imports`), which suggests a `reify` subcommand backed by a shared
-   lib fn. Decide in ε.
+5. **ε tool packaging.** *Decided in ε (#5497):* a `reify fix --imports [--check]
+   <file>...` subcommand (`crates/reify-cli/src/cmd/fix.rs`) backed by the library module
+   `reify_compiler::import_headers`. ζ and λ consume the same functions —
+   `derive_std_imports`, whose `ImportPlan::residual_diagnostics` judges an import set
+   against the universe the plan was derived over, and `insert_imports` — or run the CLI.
+   *Decided in #9831:* `fix --imports` takes repeated `--cfg <key=value|flag>` like `check`
+   (target host-defaulted, `conditional-compilation.md` D-2), and counts a `#cfg`-gated
+   import as covering only when that active cfg satisfies it.

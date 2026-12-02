@@ -45,12 +45,18 @@
 //! (task #8443) pins that a cross-kernel conversion intermediate leaves with its owner's
 //! eviction family, over a two-kernel test registry.
 //!
+//! `realized_world_tessellate` (task #10154) tests that a feature datum or a
+//! curated selection reaches its op on the tessellate entries, and which
+//! realizations a selective-warm render re-runs for it.
+//!
 //! Whole-unit size — this root, every `harness_cache/*.rs` module below, and the
 //! `common/differential.rs` include above, which escapes the module directory — is
 //! measured and capped by `tests/infra/test_harness_kloc_cap.sh` rule (a).
 #[path = "common/differential.rs"]
 mod differential;
 
+#[path = "harness_cache/cache_hit_facets.rs"]
+mod cache_hit_facets;
 #[path = "harness_cache/compute_cache_key_population.rs"]
 mod compute_cache_key_population;
 #[path = "harness_cache/eval_cached_diagnostics.rs"]
@@ -67,6 +73,8 @@ mod freshness_pending_compute_dispatch;
 mod freshness_propagation;
 #[path = "harness_cache/persistent_cache_compute_round_trip.rs"]
 mod persistent_cache_compute_round_trip;
+#[path = "harness_cache/realized_world_tessellate.rs"]
+mod realized_world_tessellate;
 #[path = "harness_cache/selective_demand_alpha.rs"]
 mod selective_demand_alpha;
 #[path = "harness_cache/selective_demand_beta.rs"]
@@ -81,6 +89,8 @@ mod selective_demand_gamma;
 mod selective_demand_measurement;
 #[path = "harness_cache/selective_demand_redemand_staleness.rs"]
 mod selective_demand_redemand_staleness;
+#[path = "harness_cache/selective_demand_sub_consumer_staleness.rs"]
+mod selective_demand_sub_consumer_staleness;
 #[path = "harness_cache/selective_eviction_conversion_intermediate.rs"]
 mod selective_eviction_conversion_intermediate;
 #[path = "harness_cache/selective_eviction_slider_drag_dispatch_e2e.rs"]
@@ -89,6 +99,8 @@ mod selective_eviction_slider_drag_dispatch_e2e;
 mod selective_eviction_staleness_differential;
 #[path = "harness_cache/snapshot_cache_divergence_gate.rs"]
 mod snapshot_cache_divergence_gate;
+#[path = "harness_cache/terminal_realization_cache_slot.rs"]
+mod terminal_realization_cache_slot;
 #[path = "harness_cache/unified_dag_boundary_cases.rs"]
 mod unified_dag_boundary_cases;
 #[path = "harness_cache/unified_dag_cycle_contract.rs"]

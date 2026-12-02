@@ -54,7 +54,7 @@ fn build_step(source: &str) -> Option<Vec<u8>> {
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let output = result
@@ -81,7 +81,7 @@ fn build_step(source: &str) -> Option<Vec<u8>> {
 // (a) G2.3: bounded intersection produces valid STEP export
 // ---------------------------------------------------------------------------
 
-/// `intersection(half_space(0mm,0mm,0mm, 0,0,1), box(20mm,20mm,20mm))`:
+/// `intersection(half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)), box(20mm, 20mm, 20mm))`:
 ///   - The box (20mm cube centered at origin) is bisected by the z=0 plane.
 ///   - The retained half is bounded → must produce a valid STEP solid.
 ///
@@ -94,7 +94,7 @@ fn build_step(source: &str) -> Option<Vec<u8>> {
 fn bounded_intersection_step_export() {
     build_step(r#"
 structure S {
-    let result = intersection(half_space(0mm, 0mm, 0mm, 0, 0, 1), box(20mm, 20mm, 20mm))
+    let result = intersection(half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)), box(20mm, 20mm, 20mm))
 }
 "#);
 }
@@ -121,7 +121,7 @@ fn bare_half_space_is_constructible() {
 
     let source = r#"
 structure S {
-    let hs = half_space(0mm, 0mm, 0mm, 0, 0, 1)
+    let hs = half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1))
 }
 "#;
 
@@ -146,7 +146,7 @@ structure S {
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)));
     // Must not panic — an unbounded geometry handle IS constructible.
     let result = engine.build(&compiled, ExportFormat::Step);
     // No build-level errors.
@@ -169,10 +169,9 @@ structure S {
 /// Path to the shipped example file (task #3465, step-10 creates it).
 ///
 /// RED until step-10 creates `examples/half_space.ri`.
-const HALF_SPACE_EXAMPLE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/half_space.ri"
-);
+fn half_space_example_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("half_space.ri")
+}
 
 /// `examples/half_space.ri` must compile with no Error-severity diagnostics
 /// and `engine.build()` must produce non-empty STEP output (the example shows
@@ -188,7 +187,7 @@ const HALF_SPACE_EXAMPLE_PATH: &str = concat!(
 /// RED: `examples/half_space.ri` does not exist yet (created by step-10).
 #[test]
 fn example_half_space_ri_compiles_and_builds() {
-    let source = std::fs::read_to_string(HALF_SPACE_EXAMPLE_PATH)
+    let source = std::fs::read_to_string(half_space_example_path())
         .expect("examples/half_space.ri should exist (created by step-10)");
     // build_step handles the OCCT_AVAILABLE guard internally and returns
     // None when OCCT is unavailable.  If it returns Some(_) the asserts

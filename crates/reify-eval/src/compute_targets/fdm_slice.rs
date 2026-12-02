@@ -23,14 +23,13 @@ use std::time::{Duration, Instant};
 
 use reify_core::{Diagnostic, DiagnosticCode};
 use reify_fdm::{
-    Bead, BeadRole, InfillPattern, Layer, SliceError, SliceSettings, Toolpath, infill_pattern_arg,
+    Bead, BeadRole, Layer, SliceError, SliceSettings, Toolpath, infill_pattern_arg,
     serialize_toolpath_canonical, slice_body,
 };
 use reify_ir::{OpaqueState, Value};
 
-use super::as_printed_material::field_int;
-use super::{rejected_input_outcome, struct_data, structure};
-use crate::arg_acceptance::{FieldRejection, dimensionless_spec, length_spec, read_field};
+use super::stdlib_inputs::{DecodeStdlibInput, FdmProcess, InputDecodeError, positional};
+use super::structure;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 
 /// Marshal a [`Toolpath`] into a `Value::StructureInstance` named `"Toolpath"`
@@ -231,11 +230,11 @@ pub(crate) fn fdm_slice_dispatch(
     prior_warm_state: Option<&OpaqueState>,
     cancellation: &CancellationHandle,
 ) -> ComputeOutcome {
-    // A wrong-dimension FDMProcess field fails the node whether or not a slicer
-    // is installed.
+    // A faulty FDMProcess fails the node whether or not a slicer is installed,
+    // and an unresolved one fails quietly.
     let settings = match read_slice_settings(value_inputs) {
         Ok(settings) => settings,
-        Err(rejection) => return rejected_input_outcome(rejection.to_error("fdm_slice")),
+        Err(err) => return err.into_failed("fdm_slice"),
     };
     let Some(bin) = slicer_bin else {
         return ComputeOutcome::Completed {
@@ -337,56 +336,21 @@ pub(crate) fn fdm_slice_dispatch(
 /// cancellation (the child is always reaped — no orphan/zombie).
 const SLICE_CANCEL_GRACE: Duration = Duration::from_millis(500);
 
-/// Read the mechanically-relevant [`SliceSettings`] off the `FDMProcess` value
-/// (`value_inputs[1]`, mirroring the stdlib `fdm_slice(body, process, options)`
-/// arg order). Missing / `Undef` fields fall back to conventional defaults so a
-/// partial process still yields a deterministic, sliceable profile; a numeric
-/// field of the wrong dimension is an `Err`.
-fn read_slice_settings(value_inputs: &[Value]) -> Result<SliceSettings, FieldRejection> {
-    let process = value_inputs.get(1).and_then(struct_data);
-    let layer_height_m = match process {
-        Some(p) => read_field(p, "layer_height", &length_spec())?,
-        None => None,
-    };
-    let infill_density = match process {
-        Some(p) => read_field(p, "infill_density", &dimensionless_spec())?,
-        None => None,
-    };
+/// The mechanically-relevant [`SliceSettings`] of the `FDMProcess` at
+/// `value_inputs[1]` (the stdlib `fdm_slice(body, process, options)` arg
+/// order), decoded once through [`FdmProcess`]: no field falls back to a
+/// default.
+fn read_slice_settings(value_inputs: &[Value]) -> Result<SliceSettings, InputDecodeError> {
+    let process = FdmProcess::decode(positional(value_inputs, 1, "process")?)?;
     Ok(SliceSettings {
-        // `read_field` yields the SI-metre magnitude of the `Length` field
-        // (`0.2mm` -> 0.0002 m); `SliceSettings.layer_height` is documented in mm
-        // and passed verbatim to PrusaSlicer `--layer-height` (which expects mm),
-        // so convert m -> mm (×1000). The `.unwrap_or(0.2)` Undef fallback is
-        // already mm, so the real-process and Undef paths now agree.
-        layer_height: layer_height_m.map(|m| m * 1000.0).unwrap_or(0.2),
-        // Undef-path fallbacks mirror the stdlib `FDMProcess` defaults
-        // (walls = 3, top_bottom_layers = 4) so an Undef process yields the same
-        // profile `FDMProcess()` would, all in one consistent (mm) unit system.
-        walls: process.and_then(|p| field_int(p, "walls")).unwrap_or(3).max(0) as u32,
-        top_bottom_layers: process
-            .and_then(|p| field_int(p, "top_bottom_layers"))
-            .unwrap_or(4)
-            .max(0) as u32,
-        infill_density: infill_density.unwrap_or(0.2),
-        infill_pattern: process
-            .map(read_infill_pattern)
-            .unwrap_or(InfillPattern::Gyroid),
+        // `SliceSettings.layer_height` is in mm, passed verbatim to PrusaSlicer
+        // `--layer-height`: the outbound m -> mm boundary.
+        layer_height: process.layer_height * 1000.0,
+        walls: process.walls,
+        top_bottom_layers: process.top_bottom_layers,
+        infill_density: process.infill_density,
+        infill_pattern: process.infill_pattern,
     })
-}
-
-/// Map the `FDMProcess.infill_pattern` enum value to an [`InfillPattern`];
-/// unknown / absent → `Gyroid` (mirrors `as_printed_material::read_pattern`).
-fn read_infill_pattern(process: &reify_ir::StructureInstanceData) -> InfillPattern {
-    match process.fields.get("infill_pattern") {
-        Some(Value::Enum { variant, .. }) => match variant.as_str() {
-            "Cubic" => InfillPattern::Cubic,
-            "Grid" => InfillPattern::Grid,
-            "Triangular" => InfillPattern::Triangular,
-            "Honeycomb" => InfillPattern::Honeycomb,
-            _ => InfillPattern::Gyroid,
-        },
-        _ => InfillPattern::Gyroid,
-    }
 }
 
 /// Deterministic hash of the slicing-relevant settings — the "composed-settings
@@ -535,6 +499,17 @@ mod tests {
     // Toolpath}` + `reify_ir::Value` imports alongside `toolpath_to_value`.
     use super::*;
     use reify_core::DimensionVector;
+
+    use super::super::stdlib_inputs::test_support::{
+        assert_one_coded_error, assert_quiet_failure, fdm_process, with_field, without_field,
+    };
+
+    /// The `[body, FDMProcess, FDMSliceOptions]` value inputs: a complete
+    /// FDMProcess, which `read_slice_settings` decodes; the body and options
+    /// are not read from `value_inputs`.
+    fn slice_inputs() -> [Value; 3] {
+        [Value::Undef, fdm_process(), Value::Undef]
+    }
 
     /// A hand-built 2-bead / 2-layer Toolpath with one in-layer and one
     /// inter-layer adjacency pair — the marshalling fixture for
@@ -968,10 +943,9 @@ mod tests {
         use crate::{CancellationHandle, ComputeOutcome};
         use reify_core::{DiagnosticCode, Severity};
 
-        // value_inputs/realization_inputs are unused on the absent path (the
-        // dispatch short-circuits on `slicer_bin == None`); pass placeholders
-        // shaped like the real [body, FDMProcess, FDMSliceOptions] arity.
-        let value_inputs = [Value::Undef, Value::Undef, Value::Undef];
+        // The process decodes before the dispatch short-circuits on
+        // `slicer_bin == None`; no realization is read on the absent path.
+        let value_inputs = slice_inputs();
         let outcome =
             fdm_slice_dispatch(&value_inputs, &[], None, None, &CancellationHandle::new());
 
@@ -1011,8 +985,9 @@ mod tests {
     // Injected stub "slicers" (CI-portable, no live PrusaSlicer): a `#!/bin/sh`
     // script stands in for the binary, passed straight to the race-free
     // `fdm_slice_dispatch` seam. The stub ignores the body STL the trampoline
-    // exports and drives only the outcome a test needs — a long sleeper (the
-    // cancellation poll) or a fixture-emitting `cp` (the warm-state cache).
+    // exports and drives only the outcome a test needs — a fixture-emitting `cp`
+    // (the warm-state cache). The pre-cancelled test passes an absent slicer
+    // path instead, since a cancelled dispatch must never spawn it.
 
     /// Absolute path to the committed ζ PrusaSlicer-vocabulary fixture in the
     /// sibling `reify-fdm` crate (the same fixture `reify-fdm`'s own slice tests
@@ -1059,16 +1034,6 @@ mod tests {
         )
     }
 
-    /// The `[body, FDMProcess, FDMSliceOptions]` value-input placeholder triple.
-    /// The stub slicer ignores the composed settings and `read_slice_settings`
-    /// falls back to defaults for `Undef`, so bare `Undef`s exercise the dispatch
-    /// path without a full stdlib FDMProcess (settings determinism is what the
-    /// cache key needs, and identical inputs → identical settings → identical key).
-    #[cfg(unix)]
-    fn undef_inputs() -> [Value; 3] {
-        [Value::Undef, Value::Undef, Value::Undef]
-    }
-
     /// One realization handle carrying a fixed content hash (the body-hash half of
     /// the `FdmSliceCacheKey`) and no mesh content (the trampoline exports an empty
     /// STL, which the stub ignores).
@@ -1078,32 +1043,27 @@ mod tests {
         RealizationReadHandle::new(RealizationNodeId::new("body", 0), ContentHash(hash), None)
     }
 
-    /// A pre-cancelled dispatch against a long-sleeper stub slicer returns
-    /// `ComputeOutcome::Cancelled` promptly — the `|| is_cancelled()` poll reaches
-    /// `run_slicer`, which SIGTERM→reaps the child (no orphan).
+    /// A pre-cancelled dispatch returns `ComputeOutcome::Cancelled` without ever
+    /// spawning the slicer. The slicer path does not exist, so a spawn attempt
+    /// would yield `Failed`; `Cancelled` therefore also proves the trampoline
+    /// threads the `CancellationHandle` into `slice_body`'s `cancel_poll`.
     #[cfg(unix)]
     #[test]
     fn present_slicer_precancelled_returns_cancelled() {
-        use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().expect("tempdir");
-        let stub = write_stub_script(dir.path(), "sleeper.sh", "exec sleep 30");
+        let absent = dir.path().join("never-spawned-slicer");
 
         let cancel = CancellationHandle::new();
-        cancel.cancel(); // pre-cancelled: the poll fires on the first run_slicer tick.
+        cancel.cancel(); // pre-cancelled: run_slicer's pre-spawn poll sees it.
 
-        let inputs = undef_inputs();
+        let inputs = slice_inputs();
         let realizations = [body_handle(0x1111)];
-        let start = Instant::now();
-        let outcome = fdm_slice_dispatch(&inputs, &realizations, Some(&stub), None, &cancel);
-        let elapsed = start.elapsed();
+        let outcome = fdm_slice_dispatch(&inputs, &realizations, Some(&absent), None, &cancel);
 
         assert!(
             matches!(outcome, ComputeOutcome::Cancelled),
-            "a pre-cancelled dispatch must return Cancelled, got {outcome:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "cancellation must be prompt (≪ the 30s sleeper), took {elapsed:?}"
+            "a pre-cancelled dispatch must return Cancelled without spawning the slicer \
+             (a spawn attempt on the absent path would have produced Failed), got {outcome:?}"
         );
     }
 
@@ -1122,7 +1082,7 @@ mod tests {
             &emit_fixture_counting_body(&fixture_gcode_path(), &counter),
         );
 
-        let inputs = undef_inputs();
+        let inputs = slice_inputs();
         let realizations = [body_handle(0x2222)];
         let never = CancellationHandle::new();
 
@@ -1215,7 +1175,7 @@ mod tests {
             &emit_fixture_counting_body(&fixture_gcode_path(), &counter),
         );
 
-        let inputs = undef_inputs();
+        let inputs = slice_inputs();
         let realizations = [body_handle(0x6301)];
         let never = CancellationHandle::new();
 
@@ -1390,7 +1350,7 @@ mod tests {
         );
 
         let result = match fdm_slice_dispatch(
-            &undef_inputs(),
+            &slice_inputs(),
             &[body_handle(0x7138)],
             Some(&stub),
             None,
@@ -1428,20 +1388,7 @@ mod tests {
     /// Platform-independent — no `#[cfg(unix)]` gate.
     #[test]
     fn read_slice_settings_converts_layer_height_metres_to_mm() {
-        use reify_core::DimensionVector;
-        // `0.2mm` evaluates to a Length Scalar of si_value 0.0002 m.
-        let process = structure(
-            "FDMProcess",
-            vec![(
-                "layer_height",
-                Value::Scalar {
-                    si_value: 0.0002,
-                    dimension: DimensionVector::LENGTH,
-                },
-            )],
-        );
-        let settings = read_slice_settings(&[Value::Undef, process, Value::Undef])
-            .expect("a LENGTH layer_height reads");
+        let settings = read_slice_settings(&slice_inputs()).expect("a complete process decodes");
         assert_eq!(
             settings.layer_height, 0.2,
             "0.0002 m must convert to 0.2 mm, not stay 0.0002"
@@ -1457,29 +1404,57 @@ mod tests {
             args[idx + 1], "0.2",
             "--layer-height must be 0.2 (mm), not 0.0002; got {args:?}"
         );
-        // The Undef-process fallback is mm-consistent with the converted real path.
-        let undef = read_slice_settings(&[Value::Undef, Value::Undef, Value::Undef])
-            .expect("an Undef process reads the defaults");
-        assert_eq!(undef.layer_height, 0.2, "Undef fallback stays 0.2 mm");
     }
 
     /// task 6922 η: a bare `layer_height` is rejected, not read as metres.
     #[test]
     fn read_slice_settings_rejects_a_bare_layer_height() {
-        let process = structure("FDMProcess", vec![("layer_height", Value::Real(0.2))]);
-        let Err(rejection) = read_slice_settings(&[Value::Undef, process, Value::Undef]) else {
+        let process = with_field(fdm_process(), "layer_height", Value::Real(0.2));
+        let Err(err) = read_slice_settings(&[Value::Undef, process, Value::Undef]) else {
             unreachable!("a bare layer_height must be rejected");
         };
-        let diagnostic = rejection.to_error("fdm_slice");
-        assert_eq!(
-            diagnostic.code,
-            Some(DiagnosticCode::DimensionedArgRejected)
+        assert_one_coded_error(
+            &err.into_failed("fdm_slice"),
+            DiagnosticCode::DimensionedArgRejected,
+            "FDMProcess.layer_height",
         );
-        assert!(
-            diagnostic.message.contains("FDMProcess.layer_height"),
-            "got {:?}",
-            diagnostic.message
+    }
+
+    /// υ #9293: `fdm::slice` decodes its FDMProcess once, before the slicer
+    /// check, so a faulty process fails with one coded Error and no
+    /// `FdmSlicerUnavailable` Info, and an unresolved one fails quietly.
+    fn dispatch_without_a_slicer(process: Value) -> ComputeOutcome {
+        fdm_slice_dispatch(
+            &[Value::Undef, process, Value::Undef],
+            &[],
+            None,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    #[test]
+    fn a_process_without_a_layer_height_fails_naming_it() {
+        assert_one_coded_error(
+            &dispatch_without_a_slicer(without_field(fdm_process(), "layer_height")),
+            DiagnosticCode::ComputeInputMalformed,
+            "FDMProcess.layer_height",
         );
+    }
+
+    #[test]
+    fn a_vector_build_direction_fails_naming_it() {
+        let plus_z = reify_test_support::vec3_dimensionless(0.0, 0.0, 1.0);
+        assert_one_coded_error(
+            &dispatch_without_a_slicer(with_field(fdm_process(), "build_direction", plus_z)),
+            DiagnosticCode::ComputeInputMalformed,
+            "FDMProcess.build_direction",
+        );
+    }
+
+    #[test]
+    fn an_unresolved_process_fails_quietly() {
+        assert_quiet_failure(&dispatch_without_a_slicer(Value::Undef));
     }
 
     /// REVIEW-FIX (blocking issue 2/2, robustness_unit_mismatch): the STL
@@ -1548,7 +1523,7 @@ mod tests {
             &emit_fixture_counting_body(&fixture_gcode_path(), &counter),
         );
 
-        let inputs = undef_inputs();
+        let inputs = slice_inputs();
         let none: [RealizationReadHandle; 0] = [];
         let never = CancellationHandle::new();
 
@@ -1593,7 +1568,7 @@ mod tests {
             &emit_fixture_counting_body(&fixture_gcode_path(), &counter),
         );
 
-        let inputs = undef_inputs();
+        let inputs = slice_inputs();
         let never = CancellationHandle::new();
 
         // ── dispatch 1: body with content_hash == 0; donates warm state ──────────

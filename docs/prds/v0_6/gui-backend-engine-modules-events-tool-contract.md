@@ -2,6 +2,17 @@
 
 **Milestone:** v0_6 · **Status:** active — authored 2026-10-13/14; decomposed 2026-10-14 (pass 2): α #8937 … τ #8955, ω #8956 close (ids in §10 and the sidecar); rulings OQ1–OQ5 applied (§7); gap-fill 2026-10-16: μ₂ #9278, λ #8947 / ξ #8950 notes · **Approach:** B + H
 
+**Hold (2026-12-02):** every pending leaf of this PRD (#8937–#8941, #8943–#8956, #9278) is held
+behind holder task #10937. Asked what should happen to the three GUI structure programs when the
+alpha gate resolved, Leo chose "Hold behind a new holder". This PRD was written before the
+decision of 2026-11-24 to build a new evaluation engine and does not account for it: `engine.rs`
+is the GUI's adapter onto the old engine, and the new engine's session layer (milestone #10551)
+switches the GUI over. The session-layer PRD session re-reads each held leaf against that design
+before it decomposes (#10551, requirement 21): released as written, rewritten, replaced, or
+cancelled. A leaf is released by removing its dependency on #10937. The study behind the ruling
+found the three leaves that could start (α #8937, λ #8947, ν #8949) to be structure only, and
+several leaf texts stale against main; re-check a leaf's anchors before releasing it.
+
 Authored 2026-10-13 by the S25 `/prd` session of program `review-all-reify-20261010`
 (`plans/review-all-program-reify-20261012.md`, stream **S25 GUI backend**, wave 2, mode spawn,
 L/high). Ruling source: the program doc §Resolved decisions → "S25 GUI backend: engine.rs

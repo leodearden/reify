@@ -15,42 +15,96 @@
 //! naming this defect) at the time of writing; removing it is out of scope here.
 
 use reify_core::{Severity, ValueCellId};
+use reify_eval::CheckResult;
 use reify_ir::{Satisfaction, Value};
 use reify_test_support::{make_simple_engine, parse_and_compile_with_stdlib};
 
-/// Cantilever beam whose FEA-derived cells are read through a `sub`.
-///
-/// `Asm` instantiates `Beam` with NO constructor overrides, so the instance's
-/// inputs are value-identical to the template's and the two scopes must agree.
+/// Which loads the beam's solve carries.
+#[derive(Clone, Copy)]
+enum BeamLoads {
+    /// The `tip` point load only.
+    TipOnly,
+    /// `tip` plus `press`, whose `face` is a TYPED named-leaf selector over the
+    /// geometry let `body` — a second typed target in the solve's direct read
+    /// set besides the support's, so the instance's solve can only equal the
+    /// template's if the instance's `body` mints the same symbolic geometry
+    /// handle the template's does.
+    WithTypedPressureFace,
+}
+
+/// The cantilever beam every fixture here reads through a `sub`, declared as
+/// `structure {name}`.
 ///
 /// Kept deliberately small and P1 (bare `ElasticOptions()`) — the assertions
 /// below are existence / determinacy / cross-scope-equality only, never a
 /// numeric tolerance, so there is nothing here that a coarser mesh can break.
-fn instance_scope_fea_source() -> &'static str {
-    r#"
-        structure Beam {
+///
+/// `body` always exists: it anchors the support's typed `face(body, "root")`
+/// target (#5312), so every fixture's solve reads a selector over it.
+fn beam_structure(name: &str, loads: BeamLoads) -> String {
+    let (pressure_let, load_list) = match loads {
+        BeamLoads::TipOnly => ("", "[tip]"),
+        BeamLoads::WithTypedPressureFace => (
+            r#"let press    = PressureLoad(magnitude: 1.0Pa, face: face(body, "x_max"))"#,
+            "[tip, press]",
+        ),
+    };
+    format!(
+        r#"
+        structure {name} {{
             param span : Length = 1000mm
             param w    : Length = 100mm
             param h    : Length = 100mm
-            param load : Real   = 1000.0
+            param load : Force  = 1000N
 
             let material = Steel_AISI_1045()
-            let tip      = PointLoad(point: "tip", force: load)
-            let mount    = FixedSupport(target: "root")
+            let body     = box(span, w, h)
+            let tip      = PointLoad(point: vertex(body, "tip"), force: load)
+            let mount    = FixedSupport(target: face(body, "root"))
+            {pressure_let}
 
             let r_static = solve_elastic_static(
-                material, span, w, h, [tip], [mount], ElasticOptions()
+                material, span, w, h, {load_list}, [mount], ElasticOptions()
             )
             let defl     = max(r_static.displacement)
-            let k        : Stiffness = load * 1N / defl
-        }
+            let k        : Stiffness = load / defl
+        }}
+        "#
+    )
+}
 
-        structure Asm {
+/// `Beam` read through a `sub`. `Asm` instantiates it with NO constructor
+/// overrides, so the instance's inputs are value-identical to the template's
+/// and the two scopes must agree.
+fn instance_scope_fea_source(loads: BeamLoads) -> String {
+    format!(
+        r#"
+        {beam}
+        structure Asm {{
             sub beam = Beam()
             let k_from_sub = self.beam.k
             constraint self.beam.k > 1N / 1m
-        }
-    "#
+        }}
+        "#,
+        beam = beam_structure("Beam", loads)
+    )
+}
+
+/// `BeamAuto` read through an override-free `sub` by solver-visible
+/// constraints over an `auto`.
+fn solver_visible_fea_source(loads: BeamLoads) -> String {
+    format!(
+        r#"
+        {beam}
+        structure AsmAuto {{
+            sub beam = BeamAuto()
+            param budget : Stiffness = auto
+            constraint budget <= self.beam.k
+            constraint budget >= 1N / 1m
+        }}
+        "#,
+        beam = beam_structure("BeamAuto", loads)
+    )
 }
 
 /// Extract a named field from an `ElasticResult` value, handling both the
@@ -69,7 +123,15 @@ fn extract_field(result: &Value, field: &str) -> Option<Value> {
 /// values, and the whole downstream chain stays determinate.
 #[test]
 fn instance_scope_fea_cells_equal_template_solved_values() {
-    let compiled = parse_and_compile_with_stdlib(instance_scope_fea_source());
+    assert_instance_fea_cells_equal_template(&instance_scope_fea_source(BeamLoads::TipOnly));
+}
+
+/// Steps (1)-(5) of the `Beam`/`Asm` acceptance check, shared by the
+/// tip-only fixture and the typed-pressure-face one. Returns the check
+/// result so a caller can add fixture-specific cross-scope assertions without
+/// re-running the solve.
+fn assert_instance_fea_cells_equal_template(source: &str) -> CheckResult {
+    let compiled = parse_and_compile_with_stdlib(source);
 
     let mut engine = make_simple_engine();
     reify_eval::compute_targets::register_compute_fns(&mut engine);
@@ -138,7 +200,7 @@ fn instance_scope_fea_cells_equal_template_solved_values() {
 
     // ── (3) The downstream chain is determinate ─────────────────────────────
     //
-    // `defl = max(r_static.displacement)` and `k = load * 1N / defl` are
+    // `defl = max(r_static.displacement)` and `k = load / defl` are
     // ordinary lets over the instance map. With the shell in place they went
     // Undef; this is the chain the task reports as undef.
     for member in ["defl", "k"] {
@@ -228,6 +290,8 @@ fn instance_scope_fea_cells_equal_template_solved_values() {
             entry.id
         );
     }
+
+    result
 }
 
 /// An instance-scope `@optimized` cell that a SOLVER-visible constraint depends
@@ -240,18 +304,28 @@ fn instance_scope_fea_cells_equal_template_solved_values() {
 /// that such a cell is not in those exclusion sets and could be overwritten
 /// with `Undef` by the solver's cost loop, or re-evaluated back to the
 /// body-inline sentinel by a reeval pass.
+#[test]
+fn solver_visible_instance_scope_fea_cell_is_not_clobbered() {
+    assert_solver_visible_instance_fea_cell_survives(&solver_visible_fea_source(
+        BeamLoads::TipOnly,
+    ));
+}
+
+/// Steps (a)-(c) of the `BeamAuto`/`AsmAuto` solver-visible guard, shared by
+/// the tip-only fixture and the typed-pressure-face one. Returns the
+/// check result so a caller can add fixture-specific assertions.
 ///
 /// # The inline engine is load-bearing — do not collapse it to `make_simple_engine()`
 ///
 /// `make_simple_engine()` installs no `ConstraintSolver` at all
-/// (`Engine::new(Box::new(SimpleConstraintChecker), None)`), so no `auto` is
+/// (`Engine::new(SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None)`), so no `auto` is
 /// ever resolved and every constraint over one comes back `Indeterminate`.
 /// MEASURED: under it this very fixture leaves `AsmAuto.budget == Undef` with
 /// both constraints `Indeterminate`, which made an earlier revision of this
 /// guard VACUOUS — the solver never engaged, `build_dependent_cells` never ran,
 /// and the closing non-empty check passed trivially on all-`Indeterminate`
 /// entries. No fixture rewrite works around that, and the `auto`'s type is not
-/// the cause. Only the solver differs from `make_simple_engine()` here; the
+/// the cause. Only the posture differs from `make_simple_engine()` here; the
 /// checker and the compute-fn registration are identical. The first e2e in this
 /// file stays on `make_simple_engine()` because it declares no `auto`.
 ///
@@ -270,41 +344,14 @@ fn instance_scope_fea_cells_equal_template_solved_values() {
 /// INSTANCE-scope cell. The auto's resolved value is deliberately NOT pinned
 /// numerically — that is a Nelder-Mead `DimensionalSolver` output, and
 /// determinacy plus `Satisfied` is the robust signal.
-#[test]
-fn solver_visible_instance_scope_fea_cell_is_not_clobbered() {
-    let source = r#"
-        structure BeamAuto {
-            param span : Length = 1000mm
-            param w    : Length = 100mm
-            param h    : Length = 100mm
-            param load : Real   = 1000.0
-
-            let material = Steel_AISI_1045()
-            let tip      = PointLoad(point: "tip", force: load)
-            let mount    = FixedSupport(target: "root")
-
-            let r_static = solve_elastic_static(
-                material, span, w, h, [tip], [mount], ElasticOptions()
-            )
-            let defl     = max(r_static.displacement)
-            let k        : Stiffness = load * 1N / defl
-        }
-
-        structure AsmAuto {
-            sub beam = BeamAuto()
-            param budget : Stiffness = auto
-            constraint budget <= self.beam.k
-            constraint budget >= 1N / 1m
-        }
-    "#;
+fn assert_solver_visible_instance_fea_cell_survives(source: &str) -> CheckResult {
     let compiled = parse_and_compile_with_stdlib(source);
 
     // Same checker and same compute-fn registration as `make_simple_engine()`;
-    // the ONLY difference is the attached solver, without which the `auto`
+    // the ONLY difference is the `Solve` posture, without which the `auto`
     // below is never resolved and this guard is vacuous. See the doc comment.
     let mut engine =
-        reify_eval::Engine::new(Box::new(reify_constraints::SimpleConstraintChecker), None)
-            .with_solver(Box::new(reify_constraints::SolverRegistry::production()));
+        reify_eval::Engine::new(reify_eval::SolverPosture::Solve(reify_ir::ResolutionProfile::FRESH), Box::new(reify_constraints::SimpleConstraintChecker), None);
     reify_eval::compute_targets::register_compute_fns(&mut engine);
 
     let result = engine.check(&compiled);
@@ -414,4 +461,70 @@ fn solver_visible_instance_scope_fea_cell_is_not_clobbered() {
             entry.satisfaction
         );
     }
+
+    result
+}
+
+/// The reuse gate's cross-scope preconditions for the typed pressure face: the
+/// instance's geometry let and the load struct carrying the selector over it
+/// must EQUAL the template's. Either one differing makes the `@optimized` solve
+/// decline reuse and body-inline the `ElasticResult()` shell.
+fn assert_pressure_face_cells_equal_template(result: &CheckResult, template: &str, instance: &str) {
+    let cell = |entity: &str, member: &str| {
+        result
+            .values
+            .get(&ValueCellId::new(entity, member))
+            .unwrap_or_else(|| panic!("cell {entity}.{member} not found in check result"))
+    };
+
+    let template_body = cell(template, "body");
+    let instance_body = cell(instance, "body");
+    assert!(
+        matches!(instance_body, Value::GeometryHandle { .. }),
+        "{instance}.body must be a symbolic GeometryHandle (it is Undef when the \
+         instance scope never mints), got {instance_body:?}"
+    );
+    assert_eq!(
+        instance_body, template_body,
+        "{instance}.body must equal {template}.body: same realization decl and \
+         same upstream values hash for an override-free sub"
+    );
+
+    let template_press = cell(template, "press");
+    let instance_press = cell(instance, "press");
+    let face = extract_field(instance_press, "face")
+        .unwrap_or_else(|| panic!("{instance}.press has no `face` field: {instance_press:?}"));
+    let face = match face {
+        Value::Option(Some(inner)) => *inner,
+        other => other,
+    };
+    assert!(
+        matches!(face, Value::Selector(_)),
+        "{instance}.press.face (unwrapped from its Option) must be a typed \
+         Selector over {instance}.body, got {face:?}"
+    );
+    assert_eq!(
+        instance_press, template_press,
+        "{instance}.press must equal {template}.press — it is in the solve's \
+         direct read set, so any difference declines reuse"
+    );
+}
+
+/// The acceptance check above with the typed pressure face: the instance's
+/// solve must reuse the template's solved value through `press.face`.
+#[test]
+fn instance_scope_fea_cells_equal_template_solved_values_with_typed_pressure_face() {
+    let result = assert_instance_fea_cells_equal_template(&instance_scope_fea_source(
+        BeamLoads::WithTypedPressureFace,
+    ));
+    assert_pressure_face_cells_equal_template(&result, "Beam", "Asm.beam");
+}
+
+/// The solver-visible guard above with the typed pressure face.
+#[test]
+fn solver_visible_instance_scope_fea_cell_with_typed_pressure_face_is_not_clobbered() {
+    let result = assert_solver_visible_instance_fea_cell_survives(&solver_visible_fea_source(
+        BeamLoads::WithTypedPressureFace,
+    ));
+    assert_pressure_face_cells_equal_template(&result, "BeamAuto", "AsmAuto.beam");
 }

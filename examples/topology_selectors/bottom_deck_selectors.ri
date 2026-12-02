@@ -1,5 +1,9 @@
 module bottom_deck_selectors
 
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // Compact selector-driven design exercising curated 3-arg fillet through the
 // production .ri pipeline (task 5208). Trimmed from the repro
 // designs/litter_tray/bottom_deck_v2_selectors.ri to the three shapes that the
@@ -46,7 +50,7 @@ structure def BottomDeckSelectors : Physical {
     let recess_length = outer_length - 2 * upper_wall
     let recess_width  = outer_width  - 2 * upper_wall
 
-    let up       = vec3(0.0, 0.0, 1.0)
+    let up       = dir(0, 0, 1)
     let recess_h = recess_depth + 20mm
 
     // (1) blank-box lets, corners filleted via edges_parallel_to on the same let.

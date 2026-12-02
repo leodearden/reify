@@ -595,10 +595,10 @@ fn seeded_composition_over_unresolved_cross_cell_operand_is_exempted_by_dependen
 fn seeded_kind_mismatch_composition_undef_is_unexempted_without_caller_discipline() {
     use reify_core::diagnostics::DiagnosticCode;
 
-    let source = std::fs::read_to_string(format!(
-        "{}/tests/fixtures/selectors/bt1_wrong_kind_union.ri",
-        env!("CARGO_MANIFEST_DIR")
-    ))
+    let source = std::fs::read_to_string(
+        reify_test_support::test_package::manifest_dir()
+            .join("tests/fixtures/selectors/bt1_wrong_kind_union.ri"),
+    )
     .expect("fixture bt1_wrong_kind_union.ri must exist");
     let compiled = reify_test_support::compile_source_with_stdlib(&source);
 
@@ -620,6 +620,7 @@ fn seeded_kind_mismatch_composition_undef_is_unexempted_without_caller_disciplin
     // discipline every real caller follows — to empirically settle whether
     // the checker itself would exempt the resulting cell.
     let mut engine = reify_eval::Engine::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(reify_constraints::SimpleConstraintChecker),
         None,
     );
@@ -665,12 +666,10 @@ const DELIBERATELY_UNDEF_FIXTURES: &[&str] = &[
 #[test]
 fn deliberately_undef_fixtures_report_zero_violations() {
     for name in DELIBERATELY_UNDEF_FIXTURES {
-        let path = format!(
-            "{}/tests/fixtures/{name}.ri",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let path = reify_test_support::test_package::manifest_dir()
+            .join(format!("tests/fixtures/{name}.ri"));
         let source = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("reading fixture {name}.ri at {path}: {e}"));
+            .unwrap_or_else(|e| panic!("reading fixture {name}.ri at {}: {e}", path.display()));
 
         let compiled = reify_test_support::compile_source_with_stdlib(&source);
         let errors = reify_test_support::collect_errors(&compiled.diagnostics);
@@ -1093,19 +1092,20 @@ const BUCKLING_MULTI_CASE_PROBE_SRC: &str = r#"structure BucklingMultiCaseProbe 
 
     let lc1 = LoadCase(
         name:     "operating",
-        loads:    [PointLoad(point: "top", force: 1000.0)],
-        supports: [FixedSupport(target: "base")],
+        loads:    [PointLoad(point: vertex(body, "top"), force: 1000.0N)],
+        supports: [FixedSupport(target: face(body, "base"))],
     )
     let lc2 = LoadCase(
         name:     "overload",
-        loads:    [PointLoad(point: "top", force: 2000.0)],
-        supports: [FixedSupport(target: "base")],
+        loads:    [PointLoad(point: vertex(body, "top"), force: 2000.0N)],
+        supports: [FixedSupport(target: face(body, "base"))],
     )
 
     let mcbr = solve_buckling_load_cases(
         material, length, width, height, [lc1, lc2], BucklingOptions(n_modes: 1)
     )
     let worst = worst_buckling_case(mcbr)
+    let body = box(length, width, height)
 }"#;
 
 /// The single covering-set member heavy enough to warrant its own `#[test]`.
@@ -1150,7 +1150,7 @@ const TRAJECTORY_SIMULATE_PROBE_SRC: &str = r#"structure TrajectorySimulateProbe
 
     let material = Steel_AISI_1045()
     let mi = FEAMaterialInput(material: material)
-    let root = FixedSupport(target: "x_min")
+    let root = FixedSupport(target: face(beam, "x_min"))
 
     let modal_opts = ModalOptions(
         n_modes: 1,
@@ -1159,7 +1159,7 @@ const TRAJECTORY_SIMULATE_PROBE_SRC: &str = r#"structure TrajectorySimulateProbe
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P1
     )
     let modal = modal_analysis(mi.material, length, width, height, modal_opts)
@@ -1175,6 +1175,7 @@ const TRAJECTORY_SIMULATE_PROBE_SRC: &str = r#"structure TrajectorySimulateProbe
 
     let track = simulate_trajectory(profile, 1.0, modal)
     let samples = track.t_samples
+    let beam = box(length, width, height)
 }"#;
 
 /// The second heavy covering-set member, in its own `#[test]` for the same
@@ -1812,7 +1813,7 @@ fn build_surface_survey_is_exhaustive() {
 /// solver call would stay green while the covering set kept crediting it with a
 /// target it no longer reaches.
 fn run_build_surface_sweep(label: &str, cases: &[BuildSurfaceCase]) {
-    let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let examples_dir = reify_test_support::examples_corpus::examples_dir();
 
     eprintln!(
         "{label}: building {} case(s) — see \

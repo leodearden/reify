@@ -35,6 +35,8 @@
 //! constructed from it conforms.
 #[path = "common/mod.rs"]
 mod common;
+#[path = "harness_structure_declarations/acceptance_divergence_parity_tests.rs"]
+mod acceptance_divergence_parity_tests;
 #[path = "harness_structure_declarations/collection_compile_tests.rs"]
 mod collection_compile_tests;
 #[path = "harness_structure_declarations/collection_sub_tests.rs"]
@@ -45,6 +47,8 @@ mod constant_compile_tests;
 mod constants_example_tests;
 #[path = "harness_structure_declarations/constructor_hash_tests.rs"]
 mod constructor_hash_tests;
+#[path = "harness_structure_declarations/datum_slot_conformance_tests.rs"]
+mod datum_slot_conformance_tests;
 #[path = "harness_structure_declarations/field_compile_tests.rs"]
 mod field_compile_tests;
 #[path = "harness_structure_declarations/fields_stdlib_compile.rs"]

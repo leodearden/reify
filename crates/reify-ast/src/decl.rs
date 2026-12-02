@@ -14,6 +14,7 @@ use std::ops::ControlFlow;
 use reify_core::{ContentHash, ModulePath, PortDirection, SourceSpan, SpannedIdent};
 
 use crate::ast::{Expr, TypeExpr};
+use crate::import_kind::ImportKind;
 
 /// A parsed module — the output of the parser.
 #[derive(Debug, Clone)]
@@ -40,10 +41,9 @@ impl ParsedModule {
     /// Render every parse error against `source` as `line:col: message`, in parse order.
     ///
     /// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md), task #5392.
-    /// The two production surfaces that print parse errors — the two loops in
-    /// `reify-cli/src/main.rs` — both want exactly this, and
-    /// this is where they get it, so no caller has to rebuild the loop or re-derive positions
-    /// its own way.
+    /// The production surfaces that print parse errors — the CLI's single-file report in
+    /// `reify-cli/src/main.rs` among them — want exactly this, and this is where they get it,
+    /// so no caller has to rebuild the loop or re-derive positions its own way.
     ///
     /// `source` must be the string the spans index (the one handed to the parser); a different
     /// string yields wrong positions, never a panic. Batched via
@@ -59,6 +59,16 @@ impl ParsedModule {
     /// deletion would hand that sweep a breakage. Method resolution needs no crate path.
     pub fn render_errors(&self, source: &str) -> Vec<String> {
         ParseError::render_all(&self.errors, source)
+    }
+
+    /// The 1-based `(line, col)` of each parse error against `source`, with its message, in
+    /// parse order, by the same INV-SF-7 position rule as [`render_errors`](Self::render_errors).
+    /// Returns primitives so a caller that cannot name `reify-ast` types (`reify-cli`) formats
+    /// the line itself.
+    pub fn error_positions(&self, source: &str) -> Vec<((usize, usize), &str)> {
+        ParseError::locate_each(&self.errors, source, |e, line, col| {
+            ((line, col), e.message.as_str())
+        })
     }
 }
 
@@ -204,6 +214,21 @@ pub enum MemberDecl {
     /// constrained-2d-sketch γ replaces those rejections with the real
     /// `SketchTemplate` lowering and the coded `E_SKETCH_*` diagnostics.
     Sketch(SketchDecl),
+    /// `purpose Name(args)`: applies a purpose to the entity it is written in
+    /// (PRD `docs/prds/instances-on-the-core.md`, decision D2).
+    PurposeApplication(PurposeApplicationDecl),
+}
+
+/// `purpose robust(self.bracket) where thick`. `args` and `arg_names` are
+/// parallel, as on a call: `arg_names[i]` is `None` for a positional argument.
+#[derive(Debug, Clone)]
+pub struct PurposeApplicationDecl {
+    pub name: String,
+    pub args: Vec<Expr>,
+    pub arg_names: Vec<Option<String>>,
+    pub where_clause: Option<WhereClause>,
+    pub span: SourceSpan,
+    pub content_hash: ContentHash,
 }
 
 /// A `relate { concentric(…)  flush(…) }` member block (task δ 4384).
@@ -411,7 +436,30 @@ pub struct KeyedSubMemberEntry {
     /// `SubComponentDecl.keyed_member_overrides` and applies them as per-key
     /// elaboration args.
     pub param_overrides: Vec<(String, Expr)>,
+    /// The `where` guard of each entry of `param_overrides`: one slot per
+    /// override, in the same order, as on
+    /// [`SubDecl::spec_param_override_guards`]. Read the pair through
+    /// [`KeyedSubMemberEntry::guarded_param_overrides`]. The old compile's
+    /// lowering ignores it, so there the assignment applies unconditionally.
+    pub param_override_guards: Vec<Option<WhereClause>>,
     pub span: SourceSpan,
+}
+
+impl KeyedSubMemberEntry {
+    /// Each assignment in this entry's braces as `(name, value, guard)`, in
+    /// source order.
+    ///
+    /// Panics if `param_overrides` and `param_override_guards` differ in
+    /// length.
+    pub fn guarded_param_overrides(
+        &self,
+    ) -> impl Iterator<Item = (&str, &Expr, Option<&WhereClause>)> {
+        zip_override_guards(
+            &format_args!("keyed entry \"{}\"", self.key),
+            ("param_overrides", &self.param_overrides),
+            ("param_override_guards", &self.param_override_guards),
+        )
+    }
 }
 
 /// `sub mount_hole = Hole(diameter: 6mm)` or `sub part = Box<Bolt>()`
@@ -458,6 +506,12 @@ pub struct SubDecl {
     /// resolution is deferred to task ε.  Empty for bare instantiation, the
     /// paren-arg form, or any sub with no param_assignment overrides.
     pub spec_param_overrides: Vec<(String, Expr)>,
+    /// The `where` guard of each entry of `spec_param_overrides`: one slot per
+    /// override, in the same order. `t = 6mm where thick` gives `Some`,
+    /// `t = 6mm` gives `None`. Read the pair through
+    /// [`SubDecl::guarded_spec_param_overrides`]. The old compile's lowering
+    /// ignores it, so there the assignment applies unconditionally.
+    pub spec_param_override_guards: Vec<Option<WhereClause>>,
     /// Keyed sub-member entries when this `sub` uses a keyed block
     /// `{ "k" => { overrides } }` (task 3929, PRD §2.2).
     ///
@@ -545,7 +599,8 @@ pub struct SubDecl {
     ///
     /// When `derivation.is_some()`, every specialization-scope field is empty:
     /// `structure_name.is_empty()`, `body.is_none()`,
-    /// `spec_param_overrides.is_empty()`, `keyed_members.is_empty()`,
+    /// `spec_param_overrides.is_empty()`, `spec_param_override_guards.is_empty()`,
+    /// `keyed_members.is_empty()`,
     /// `args.is_empty()`, `type_args.is_empty()`, `is_collection == false`.
     ///
     /// This is enforced at the single producer (`ts_parser::lower_sub`) rather
@@ -577,6 +632,49 @@ pub struct SubDecl {
     pub derivation: Option<Box<SubDerivation>>,
     pub span: SourceSpan,
     pub content_hash: ContentHash,
+}
+
+impl SubDecl {
+    /// Each braces assignment as `(name, value, guard)`, in source order.
+    ///
+    /// Panics if `spec_param_overrides` and `spec_param_override_guards`
+    /// differ in length.
+    pub fn guarded_spec_param_overrides(
+        &self,
+    ) -> impl Iterator<Item = (&str, &Expr, Option<&WhereClause>)> {
+        zip_override_guards(
+            &format_args!("sub `{}`", self.name),
+            ("spec_param_overrides", &self.spec_param_overrides),
+            (
+                "spec_param_override_guards",
+                &self.spec_param_override_guards,
+            ),
+        )
+    }
+}
+
+/// Pairs each `(name, value)` override with its guard slot.
+///
+/// The two lists are parallel by contract: one guard slot per override, in the
+/// same order. The parser keeps them aligned by pushing both in one step; this
+/// checks it again at every read, so a misaligned pair panics naming the owner
+/// and both lengths instead of handing a guard to the wrong override.
+fn zip_override_guards<'a>(
+    owner: &dyn std::fmt::Display,
+    (overrides_field, overrides): (&str, &'a [(String, Expr)]),
+    (guards_field, guards): (&str, &'a [Option<WhereClause>]),
+) -> impl Iterator<Item = (&'a str, &'a Expr, Option<&'a WhereClause>)> + use<'a> {
+    assert!(
+        overrides.len() == guards.len(),
+        "{owner} has {} {overrides_field} but {} {guards_field}: \
+         each override needs exactly one guard slot, in the same order",
+        overrides.len(),
+        guards.len(),
+    );
+    overrides
+        .iter()
+        .zip(guards)
+        .map(|((name, value), guard)| (name.as_str(), value, guard.as_ref()))
 }
 
 /// The derivation clause of a derived sub: which prototype, under which
@@ -737,6 +835,10 @@ pub struct PortDecl {
     pub is_priv: bool,
     pub members: Vec<MemberDecl>,
     pub frame_expr: Option<Expr>,
+    /// The port's own `where` guard: `port p : T where flag`, or
+    /// `port p : T { … } where flag`. The old compile's lowering ignores it, so
+    /// there the port is declared unconditionally.
+    pub where_clause: Option<WhereClause>,
     pub span: SourceSpan,
     pub content_hash: ContentHash,
 }
@@ -956,7 +1058,7 @@ where
 ///
 /// `visitor` sees each member parent-before-children, and the walk never exits
 /// early. Takes a `&[MemberDecl]` rather than the `&SubDecl` its sibling
-/// [`walk_specialization_scope_members`] takes, because its caller applies it
+/// [`walk_specialization_scope_members`] takes, because its callers apply it
 /// to whole declaration bodies (structure / occurrence / trait / purpose, plus
 /// each structure nested in a purpose) rather than to one sub's scope.
 pub fn walk_all_member_bodies<'a, F>(members: &'a [MemberDecl], visitor: &mut F)
@@ -1049,10 +1151,13 @@ impl MemberRecursionSet {
         port_body: false,
         sketch_body: false,
     };
-    /// Used by [`walk_all_member_bodies`] — today, `priv_redundant_lint.rs`'s
-    /// E_PRIV_REDUNDANT pass, which asks "does any `let`/`constraint` anywhere
-    /// under this declaration carry `priv`?" and so may skip no optional body
-    /// at all. Every cell `true`: the widest set in the table above.
+    /// Used by [`walk_all_member_bodies`], whose two consumers may each skip no
+    /// optional body at all: `priv_redundant_lint.rs`'s E_PRIV_REDUNDANT pass,
+    /// which asks "does any `let`/`constraint` anywhere under this declaration
+    /// carry `priv`?", and `dot_chain_lint.rs`'s deep-dot-chain lint, which must
+    /// reach every user expression (spec §5.7; task #7127). Every cell `true`:
+    /// the widest set in the table above. Narrowing it would silently cut both
+    /// passes' coverage.
     const ALL_MEMBER_BODIES: Self = Self {
         sub_overrides: true,
         port_body: true,
@@ -1149,7 +1254,8 @@ where
             | MemberDecl::MetaBlock(_)
             | MemberDecl::ForallConnect(_)
             | MemberDecl::ForallConstraint(_)
-            | MemberDecl::Relate(_) => {}
+            | MemberDecl::Relate(_)
+            | MemberDecl::PurposeApplication(_) => {}
         }
     }
     ControlFlow::Continue(())
@@ -1393,21 +1499,6 @@ pub enum ForallConstraintBody {
     Constraint(ConstraintDecl),
     /// `forall v in coll: constraint MinDist(point: v.center)`
     Instantiation(ConstraintInstDecl),
-}
-
-/// The kind of import (determines how names are brought into scope).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImportKind {
-    /// `import std.math` — import entire module
-    Module,
-    /// `import std.math.sqrt` — import a single entity
-    Entity(String),
-    /// `import std.mech.{Bolt, Nut}` — import multiple entities
-    Destructured(Vec<String>),
-    /// `import std.mech as m` — import module with alias
-    Aliased { alias: String },
-    /// `import std.mech.Bolt as StdBolt` — import entity with alias
-    EntityAliased { entity: String, alias: String },
 }
 
 /// `import std.mechanical.fasteners`
@@ -1907,16 +1998,15 @@ impl ParseError {
     ///
     /// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md), task #5392:
     /// a parse error a user cannot locate is only marginally better than silence. `SourceSpan`
-    /// carries byte offsets only, and this — together with
-    /// [`render_with_offsets`](Self::render_with_offsets), which it delegates to — is the
-    /// single place that converts them for human output, so every caller reports positions the
-    /// same way.
+    /// carries byte offsets only, and this — like every parse-error renderer here — converts
+    /// them through `line_col_with_offsets`, the single home of that rule, so every caller
+    /// reports positions the same way.
     ///
     /// Degrades rather than aborting on a span that does not index `source`: the prelude
     /// sentinel ([`SourceSpan::PRELUDE_SENTINEL_OFFSET`]) becomes the canonical
     /// "no user-file location" fallback `1:1`, and any other out-of-range offset (a stale
     /// span, or one belonging to a different file) is clamped to `source.len()`. See
-    /// [`render_with_offsets`](Self::render_with_offsets) for why each is handled that way.
+    /// `line_col_with_offsets` for why each is handled that way.
     ///
     /// This builds a newline table to serve ONE lookup, which is the same O(len(source)) it
     /// would cost to scan; rendering a whole list should go through
@@ -1936,9 +2026,20 @@ impl ParseError {
     /// parse), each of which would re-scan the whole source from byte 0.
     ///
     /// Same output as mapping [`render`](Self::render), one string per input error, in order —
-    /// by construction, since both go through
-    /// [`render_with_offsets`](Self::render_with_offsets).
+    /// by construction, since both resolve positions through `line_col_with_offsets` (via
+    /// `locate_each`) and format through `render_at`.
     pub fn render_all(errors: &[ParseError], source: &str) -> Vec<String> {
+        Self::locate_each(errors, source, Self::render_at)
+    }
+
+    /// The batching policy every list consumer shares: resolve each error's position against
+    /// ONE newline table for the whole list, then let `at` turn the error and its position
+    /// into an output.
+    fn locate_each<'a, T>(
+        errors: &'a [ParseError],
+        source: &str,
+        at: impl Fn(&'a ParseError, usize, usize) -> T,
+    ) -> Vec<T> {
         // The only short-circuit worth having: with nothing to render, the table would be a
         // scan of the whole source for no lookups at all. A SINGLE error is deliberately NOT
         // special-cased — `render` builds exactly this same table to serve its one lookup, so
@@ -1949,7 +2050,10 @@ impl ParseError {
         let line_offsets = reify_core::build_line_offsets(source);
         errors
             .iter()
-            .map(|e| e.render_with_offsets(source, &line_offsets))
+            .map(|e| {
+                let (line, col) = e.line_col_with_offsets(source, &line_offsets);
+                at(e, line, col)
+            })
             .collect()
     }
 
@@ -1957,8 +2061,21 @@ impl ParseError {
     ///
     /// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md), task #5392.
     /// `line_offsets` must be [`reify_core::build_line_offsets`] of the SAME `source`; passing
-    /// another file's table yields a wrong position, never a panic. O(log M) to find the line
-    /// plus O(column) to count the codepoints on it, against
+    /// another file's table yields a wrong position, never a panic. The position comes from
+    /// `line_col_with_offsets`, which documents the rule and its degenerate inputs.
+    pub fn render_with_offsets(&self, source: &str, line_offsets: &[usize]) -> String {
+        let (line, col) = self.line_col_with_offsets(source, line_offsets);
+        self.render_at(line, col)
+    }
+
+    /// The `line:col: message` shape, at an already-resolved position.
+    fn render_at(&self, line: usize, col: usize) -> String {
+        format!("{line}:{col}: {}", self.message)
+    }
+
+    /// The 1-based `(line, col)` of this error's span start, against a pre-built newline table.
+    ///
+    /// O(log M) to find the line plus O(column) to count the codepoints on it, against
     /// [`reify_core::byte_offset_to_line_col`]'s O(len(source)) scan from byte 0.
     ///
     /// Deliberately reproduces that function's semantics exactly, including its two degenerate
@@ -1983,16 +2100,16 @@ impl ParseError {
     /// equivalence test — exists only to hold the two in lockstep. The conversion belongs in
     /// `reify_core` beside [`reify_core::build_line_offsets`] and its table-based INVERSE
     /// `line_col_to_byte_offset_with_offsets`, as the missing forward sibling of that pair,
-    /// with [`reify_core::byte_offset_to_line_col`] delegating to it; this method would then be
-    /// a formatting wrapper and that test would collapse to a couple of unit cases. Only the
+    /// with [`reify_core::byte_offset_to_line_col`] delegating to it; this method would then
+    /// reduce to a call to it and that test would collapse to a couple of unit cases. Only the
     /// PARSE-ERROR formatting has a reason to live here — `reify-cli` cannot name
     /// `reify_ast::ParseError` — and that reason does not extend to the line/col algorithm,
     /// since `reify-cli` depends on `reify-core` directly. Not done here: `reify-core` is
     /// outside task #5392's lock set.
-    pub fn render_with_offsets(&self, source: &str, line_offsets: &[usize]) -> String {
+    fn line_col_with_offsets(&self, source: &str, line_offsets: &[usize]) -> (usize, usize) {
         let offset = self.span.start as usize;
         if offset == SourceSpan::PRELUDE_SENTINEL_OFFSET {
-            return format!("1:1: {}", self.message);
+            return (1, 1);
         }
         let offset = offset.min(source.len());
 
@@ -2008,14 +2125,14 @@ impl ParseError {
             .take_while(|(i, _)| line_start + i < offset)
             .count()
             + 1;
-        format!("{line}:{col}: {}", self.message)
+        (line, col)
     }
 }
 
 #[cfg(test)]
 mod parse_error_render_tests {
-    use super::ParseError;
-    use reify_core::SourceSpan;
+    use super::{ParseError, ParsedModule};
+    use reify_core::{ContentHash, ModulePath, SourceSpan};
 
     /// A parse error a user cannot locate is only marginally better than silence.
     ///
@@ -2188,6 +2305,73 @@ mod parse_error_render_tests {
         assert_eq!(
             rendered[3], "1:1: prelude",
             "a prelude-sentinel span has no user-file location and must fall back to `1:1`",
+        );
+    }
+
+    /// Each parse error's position, for a caller that formats its own line, follows the same
+    /// rule `render_errors` does, degenerate inputs included: an out-of-range offset clamps to
+    /// the end of the source and the prelude sentinel falls back to `1:1`.
+    ///
+    /// Task #10186.
+    #[test]
+    fn error_positions_locate_each_error_by_the_render_rule() {
+        let source = "fn f() -> Int {
+  let x = 1
+  x
+}
+";
+        let mk = |off: usize, msg: &str| ParseError {
+            message: msg.to_string(),
+            span: SourceSpan::new(off as u32, off as u32),
+        };
+        let mk_module = |errors: Vec<ParseError>| ParsedModule {
+            path: ModulePath::single("f"),
+            declarations: vec![],
+            errors,
+            content_hash: ContentHash(0),
+            pragmas: vec![],
+            declared_module_path: None,
+        };
+
+        let let_offset = source.find("let x").expect("fixture must contain 'let x'");
+        let module = mk_module(vec![
+            mk(let_offset, "missing ';'"),
+            mk(source.len() + 500, "past end"),
+            mk(SourceSpan::PRELUDE_SENTINEL_OFFSET, "prelude"),
+        ]);
+
+        // Derived, not hard-coded: every expected position is what the canonical scanning
+        // conversion reports.
+        let (line, col) = reify_core::byte_offset_to_line_col(source, let_offset);
+        assert!(
+            line > 1 && col > 1,
+            "the fixture error must sit past the first line and column to pin both; \
+             got {line}:{col}",
+        );
+        let (end_line, end_col) = reify_core::byte_offset_to_line_col(source, source.len());
+        let positions = module.error_positions(source);
+        assert_eq!(
+            positions,
+            vec![
+                ((line, col), "missing ';'"),
+                ((end_line, end_col), "past end"),
+                ((1, 1), "prelude"),
+            ],
+        );
+
+        let re_rendered: Vec<String> = positions
+            .iter()
+            .map(|((line, col), msg)| format!("{line}:{col}: {msg}"))
+            .collect();
+        assert_eq!(
+            re_rendered,
+            module.render_errors(source),
+            "each position must be the one `render_errors` reports for the same error",
+        );
+
+        assert!(
+            mk_module(vec![]).error_positions(source).is_empty(),
+            "a module with no parse errors must locate no errors",
         );
     }
 }
@@ -2389,6 +2573,7 @@ mod member_test_fixtures {
             is_priv: false,
             members,
             frame_expr: None,
+            where_clause: None,
             span: SourceSpan::new(0, 1),
             content_hash: ContentHash(0),
         })
@@ -2463,6 +2648,7 @@ mod member_test_fixtures {
             where_clause: None,
             body,
             spec_param_overrides: Vec::new(),
+            spec_param_override_guards: Vec::new(),
             keyed_members: Vec::new(),
             is_aux: false,
             is_priv: false,
@@ -2495,11 +2681,64 @@ mod member_test_fixtures {
                     key: key.to_string(),
                     overrides,
                     param_overrides: Vec::new(),
+                    param_override_guards: Vec::new(),
                     span: SourceSpan::new(0, 1),
                 })
                 .collect(),
             ..sub_with_body(name, None)
         }
+    }
+}
+
+#[cfg(test)]
+mod override_guard_alignment_tests {
+    use super::member_test_fixtures::{dummy_expr, sub_with_body, sub_with_keyed_members};
+    use super::{SubDecl, WhereClause};
+    use reify_core::SourceSpan;
+
+    fn guard() -> WhereClause {
+        WhereClause {
+            condition: dummy_expr(),
+            span: SourceSpan::new(0, 1),
+        }
+    }
+
+    #[test]
+    fn guarded_spec_param_overrides_pairs_each_override_with_its_own_guard() {
+        let sub = SubDecl {
+            spec_param_overrides: vec![("t".into(), dummy_expr()), ("w".into(), dummy_expr())],
+            spec_param_override_guards: vec![Some(guard()), None],
+            ..sub_with_body("p", None)
+        };
+        let pairs: Vec<_> = sub
+            .guarded_spec_param_overrides()
+            .map(|(name, _, guard)| (name, guard.is_some()))
+            .collect();
+        assert_eq!(pairs, [("t", true), ("w", false)]);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "sub `p` has 1 spec_param_overrides but 0 spec_param_override_guards"
+    )]
+    fn guarded_spec_param_overrides_refuses_misaligned_lists() {
+        let sub = SubDecl {
+            spec_param_overrides: vec![("t".into(), dummy_expr())],
+            ..sub_with_body("p", None)
+        };
+        for _ in sub.guarded_spec_param_overrides() {}
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "keyed entry \"a\" has 0 param_overrides but 1 param_override_guards"
+    )]
+    fn guarded_param_overrides_refuses_misaligned_lists() {
+        let mut sub = sub_with_keyed_members("vents", vec![("a", Vec::new())]);
+        sub.keyed_members[0]
+            .param_override_guards
+            .push(Some(guard()));
+        for _ in sub.keyed_members[0].guarded_param_overrides() {}
     }
 }
 
@@ -3442,6 +3681,7 @@ mod member_walker_contract_tests {
             MemberDecl::MatchArmDeclGroup(_) => DescendKind::Always,
             MemberDecl::Relate(_) => DescendKind::Never,
             MemberDecl::Sketch(_) => DescendKind::IfSketchBody,
+            MemberDecl::PurposeApplication(_) => DescendKind::Never,
         }
     }
 

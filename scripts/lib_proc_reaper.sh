@@ -11,9 +11,11 @@
 #       SIGKILL.  ESRCH-safe: a stale/nonexistent PGID returns 0.
 #
 #   reaper_run_in_pgroup <cmd-string>
-#       Run <cmd-string> in its own process group (set -m; eval & ; $!-as-PGID).
+#       Run <cmd-string> in its own process group
+#       (set -m; { set +e; eval; } & ; $!-as-PGID).
 #       Tracks the PGID in _REIFY_REAP_PGIDS for reaper_teardown.
-#       Propagates the command's exit code (set -e safe).
+#       <cmd-string> runs with errexit off, as one line whose own operators
+#       decide; returns <cmd-string>'s own exit status (set -e safe).
 #
 #   reaper_teardown
 #       Kill all PGIDs tracked by reaper_run_in_pgroup (TERM->grace->KILL).
@@ -74,8 +76,9 @@ reaper_kill_pgroup() {
 # reaper_run_in_pgroup <cmd-string>
 #   Run cmd-string in its own process group; track the PGID for teardown.
 #   Uses the set -m + background + $!-as-PGID idiom from lib_portable.sh
-#   portable_timeout(), inheriting its proven exit-code propagation and
-#   PID-reuse-safe PGID tracking.
+#   portable_timeout(), with its PID-reuse-safe PGID tracking. Unlike
+#   portable_timeout's simple `"$@" &`, an async `eval` under the caller's
+#   set -e exits 1 for any failing command, hence the `set +e` below.
 # ---------------------------------------------------------------------------
 reaper_run_in_pgroup() {
     local _cmd="$1"
@@ -99,7 +102,10 @@ reaper_run_in_pgroup() {
         # teardown of this pass will be a no-op rather than a full group kill.
         echo "lib_proc_reaper.sh: WARNING: set -m unavailable; pgroup teardown degraded for: ${_cmd:0:80}" >&2
     fi
-    eval "$_cmd" &
+    # Errexit off inside the line, whatever the caller's context: the line
+    # returns its own status (docs/notes/orphaned-test-binary-reaper.md,
+    # Layer A).
+    { set +e; eval "$_cmd"; } &
     local _pid=$!
     if [ "$_had_monitor" -eq 0 ]; then set +m 2>/dev/null || true; fi
 
@@ -183,6 +189,14 @@ _reaper_reap_orphans() {
         echo "lib_proc_reaper.sh: WARNING: host-wide ps scan exceeded ${REIFY_REAPER_PS_TIMEOUT:-15}s under load; skipping orphan sweep this cycle" >&2
         return 0  # deterministic skip: discard any partial ps output captured before SIGKILL
     fi
+    # Split once with read: an unquoted expansion would also pathname-expand
+    # the deps globs against the caller's CWD (test_proc_reaper.sh Part 10).
+    # -d '' reads past newlines, so one-entry-per-line lists keep every line;
+    # read then reports EOF, hence || true.
+    local -a _deps_globs=() _orphan_ppid_list=() _reaper_comm_list=()
+    IFS=$' \t\n' read -r -d '' -a _deps_globs <<< "$_deps_glob" || true
+    IFS=$' \t\n' read -r -d '' -a _orphan_ppid_list <<< "$_orphan_ppids" || true
+    IFS=$' \t\n' read -r -d '' -a _reaper_comm_list <<< "$_reaper_comms" || true
     local _pid _ppid _etimes _exe _ppid_comm _glob _matched
     while read -r _pid _ppid _etimes; do
         _pid="${_pid# }"; _pid="${_pid% }"
@@ -199,7 +213,7 @@ _reaper_reap_orphans() {
 
         # Deps-glob filter: check against each glob pattern.
         _matched=0
-        for _glob in $_deps_glob; do
+        for _glob in "${_deps_globs[@]+"${_deps_globs[@]}"}"; do
             # shellcheck disable=SC2254
             case "$_exe" in
                 $_glob) _matched=1; break ;;
@@ -211,11 +225,11 @@ _reaper_reap_orphans() {
         _ppid_comm=$(_reaper_bounded_ps "${REIFY_REAPER_PS_PPID_TIMEOUT:-5}" -o comm= -p "$_ppid" 2>/dev/null | tr -d ' ' || echo "")
         _matched=0
         local _opid _comm
-        for _opid in $_orphan_ppids; do
+        for _opid in "${_orphan_ppid_list[@]+"${_orphan_ppid_list[@]}"}"; do
             [ "$_ppid" = "$_opid" ] && { _matched=1; break; }
         done
         if [ "$_matched" -eq 0 ]; then
-            for _comm in $_reaper_comms; do
+            for _comm in "${_reaper_comm_list[@]+"${_reaper_comm_list[@]}"}"; do
                 [ "$_ppid_comm" = "$_comm" ] && { _matched=1; break; }
             done
         fi

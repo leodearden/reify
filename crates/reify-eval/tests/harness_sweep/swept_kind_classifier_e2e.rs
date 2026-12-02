@@ -10,14 +10,11 @@
 use reify_compiler::{
     CompiledGeometryOp, CurveKind, GeomRef, ModifyKind, PrimitiveKind, SweepKind,
 };
-use reify_core::Type;
 use reify_eval::SweptKind;
-use reify_ir::{ExportFormat, Value};
+use reify_core::Type;
+use reify_ir::{CompiledExpr, ExportFormat, Value};
 use reify_test_support::*;
 
-#[path = "../common/angle_expr.rs"]
-mod angle_expr;
-use angle_expr::angle_literal;
 
 /// (a) Extrude-only realization populates the table with a single
 /// `SweptKind::Extrude` keyed by the realization's final handle.
@@ -32,7 +29,6 @@ use angle_expr::angle_literal;
 #[test]
 fn engine_swept_kind_table_records_extrude_realization() {
     let e = "TestSweptExtrude";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Sphere — stand-in profile to produce a handle at step index 0.
     let sphere_op = CompiledGeometryOp::Primitive {
@@ -64,7 +60,7 @@ fn engine_swept_kind_table_records_extrude_realization() {
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let _result = engine.build(&module, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();
@@ -120,7 +116,6 @@ fn engine_swept_kind_table_records_extrude_realization() {
 #[test]
 fn engine_swept_kind_table_empty_for_realization_with_modify_after_extrude() {
     let e = "TestSweptModified";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     let sphere_op = CompiledGeometryOp::Primitive {
         kind: PrimitiveKind::Sphere,
@@ -155,7 +150,7 @@ fn engine_swept_kind_table_empty_for_realization_with_modify_after_extrude() {
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let _result = engine.build(&module, ExportFormat::Step);
 
     let table = engine.swept_kind_table();
@@ -188,7 +183,6 @@ fn engine_swept_kind_table_empty_for_realization_with_modify_after_extrude() {
 /// so `is_empty()` returns false.
 #[test]
 fn engine_swept_kind_table_resets_between_builds() {
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // ── Module #1: extrude-only realization (populates the table) ────────
     let e1 = "TestSweptExtrude";
@@ -241,7 +235,7 @@ fn engine_swept_kind_table_resets_between_builds() {
 
     let checker = MockConstraintChecker::new();
     let kernel = MockGeometryKernel::new();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
 
     // ── Build #1: classifier records exactly one entry ───────────────────
     let _result_1 = engine.build(&module_1, ExportFormat::Step);
@@ -272,21 +266,15 @@ fn engine_swept_kind_table_resets_between_builds() {
 /// `CompiledGeometryOp::Sweep { kind: SweepKind::Revolve, profiles, args }` is
 /// compiled by `compile_geometry_op`'s Revolve arm into
 /// `GeometryOp::Revolve { profile, axis_origin, axis_dir, angle_rad }`. That arm
-/// reads **seven named f64 args**: `ox`, `oy`, `oz` (axis origin), `ax`, `ay`,
-/// `az` (axis direction), and `angle` (angle in radians). They are NOT all one
-/// type. The axis ORIGIN is a point in space, so `ox`/`oy`/`oz` are
-/// `Type::length()` — task 5623 routed them through the LENGTH units gate, and
-/// a bare `Real` in one of them is now REJECTED (it would have been read as SI
-/// metres). The axis DIRECTION `ax`/`ay`/`az` and the `angle` stay
-/// `Type::dimensionless_scalar()`: a unit vector is genuinely dimensionless,
-/// and all ANGLE gating belongs to PRD 3
-/// (`docs/prds/v0_6/angle-units-surface-convergence.md`), not to this gate.
+/// reads the lowered Direction form `revolve(profile, origin, direction,
+/// angle)`: `origin` a `Point3<Length>` (each component LENGTH-gated, task
+/// 5623), `direction` a `Direction` (unit by construction, task 9647) and
+/// `angle` a dimensioned Angle (PRD 3 leaf γ).
 ///
 /// # Non-degenerate parameters chosen
 ///
-/// axis_dir = (0, 0, 1) — unit-length +Z vector; axis_norm = 1.0, well above the
-/// `GEOMETRY_EPSILON ≈ 1e-12` degeneracy guard in `compile_geometry_op` and the
-/// `REVOLVE_DEGENERATE_TOLERANCE` check in the classifier. angle = π/2 (90°);
+/// axis_dir = dir(0, 0, 1), the +Z unit vector; the classifier's
+/// `REVOLVE_DEGENERATE_TOLERANCE` check passes. angle = π/2 (90°);
 /// |angle| = π/2, well above the `DEGENERATE_ANGLE_RAD = 1e-12` guard. Avoids
 /// any edge-case paths (full 2π, negative angle) — those are covered by the unit
 /// tests in `sweep_classifier.rs`.
@@ -303,9 +291,6 @@ fn engine_swept_kind_table_resets_between_builds() {
 #[test]
 fn engine_swept_kind_table_records_revolve_realization() {
     let e = "TestSweptRevolve";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal =
-        |v: f64| reify_ir::CompiledExpr::literal(Value::Real(v), Type::dimensionless_scalar());
 
     // Op 0: Sphere — stand-in profile to produce a handle at step index 0.
     // The classifier only inspects the *last* op, so any handle-producing op works.
@@ -314,21 +299,19 @@ fn engine_swept_kind_table_records_revolve_realization() {
         args: vec![("radius".into(), mm_literal(5.0))],
     };
 
-    // Op 1: Revolve(Step(0), axis=+Z, angle=π/2). The axis ORIGIN is
-    // length-typed (task 5623's units gate rejects a bare Real there) and the
-    // angle is a dimensioned Angle (PRD 3 leaf γ); only the axis DIRECTION
-    // stays Type::dimensionless_scalar(). Reverting ox/oy/oz or the angle to
-    // real_literal here re-trips a gate, not a golden.
+    // Op 1: Revolve(Step(0), axis=+Z, angle=π/2).
     let revolve_op = CompiledGeometryOp::Sweep {
         kind: SweepKind::Revolve,
         profiles: vec![GeomRef::Step(0)],
         args: vec![
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            ("ax".into(), real_literal(0.0)),
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(1.0)),
+            (
+                "origin".into(),
+                CompiledExpr::literal(point3(0.0, 0.0, 0.0), Type::point3(Type::length())),
+            ),
+            (
+                "direction".into(),
+                CompiledExpr::literal(direction_val(0.0, 0.0, 1.0), Type::direction()),
+            ),
             ("angle".into(), angle_literal(std::f64::consts::FRAC_PI_2)),
         ],
     };
@@ -345,7 +328,7 @@ fn engine_swept_kind_table_records_revolve_realization() {
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let _result = engine.build(&module, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();
@@ -422,7 +405,6 @@ fn engine_swept_kind_table_records_revolve_realization() {
 #[test]
 fn engine_swept_kind_table_records_sweep_along_line_segment_realization() {
     let e = "TestSweptSweepLine";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Sphere — stand-in profile to produce a handle at step index 0.
     // The classifier only inspects the *last* op, so any handle-producing op works here.
@@ -467,7 +449,7 @@ fn engine_swept_kind_table_records_sweep_along_line_segment_realization() {
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let _result = engine.build(&module, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();

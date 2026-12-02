@@ -47,7 +47,7 @@ use reify_test_support::{collect_errors, make_simple_engine, parse_and_compile_w
 ///   `fixed_xform`    = `transform_at(fixed_joint, 0)` → identity Transform (2-arg chain-machinery path)
 ///   `fixed_xform_1arg` = `transform_at(fixed_joint)` → identity Transform (1-arg ergonomic form, task 2688)
 ///   `fixed_jac`      = `joint_jacobian(fixed_joint)` → zero-twist Map
-///   `planar_joint`   = `planar(vec3(1,0,0), vec3(0,1,0), 0mm..1m, 0mm..1m, 0rad..6.283185rad)`
+///   `planar_joint`   = `planar(dir(1,0,0), dir(0,1,0), 0mm..1m, 0mm..1m, 0rad..6.283185rad)`
 ///                     → Map { kind="planar", axis_x, axis_y, range_x, range_y, range_theta } (6 keys)
 ///   `planar_xform`   = `transform_at(planar_joint, [0.5m, 0.3m, 0.5rad])`
 ///                     → Transform { translation=[0.5m, 0.3m, 0], rotation=quat(+Z, 0.5rad) }
@@ -60,14 +60,14 @@ use reify_test_support::{collect_errors, make_simple_engine, parse_and_compile_w
 ///   `sj_xform_euler` = `transform_at(sj, q_euler_in)` → Transform { rotation=q_euler_in, translation=0 }
 ///   `sj_euler_back`  = `orient_to_euler(q_euler_in, EulerConvention.XYZ)` → List of 3 angle scalars (round-trips to 0.1, 0.2, 0.3)
 ///   `sj_aa_back`     = `orient_to_axis_angle(q_euler_in)` → Map { angle, axis } (axis-angle facade)
-///   `cyl`            = `cylindrical(vec3(0,0,1), 0mm..1mm, 0rad..pi rad)`
+///   `cyl`            = `cylindrical(dir(0,0,1), 0mm..1mm, 0rad..pi rad)`
 ///                     → Map { kind="cylindrical", axis, translation_range, rotation_range } (4 keys)
 ///   `cyl_xform`      = `transform_at(cyl, [1mm, π/2rad])`
 ///                     → Transform { rotation=(cos(π/4),0,0,sin(π/4)), translation=[0,0,1mm] }
 ///   `cyl_jac`        = `joint_jacobian(cyl)` → 2-element List of analytic twist columns
 ///                     [ Map{angular=[0,0,0], linear=[0,0,1]}, Map{angular=[0,0,1], linear=[0,0,0]} ]
 ///   `screw_joint`    = `screw(prism, 1mm)` → coupling Map { kind="coupling", ratio=1mm/(2π) }
-///   `screw_xform`    = `transform_at(screw_joint, 6.283185307179586)` (2π rad-equivalent input)
+///   `screw_xform`    = `transform_at(screw_joint, 6.283185307179586m)` (2π-equivalent LENGTH input: the prismatic parent's coupled value is a length)
 ///                     → Transform { translation=[1mm,0,0], rotation=identity }
 ///   `screw_jac`      = `joint_jacobian(screw_joint)` → Map { angular=[0,0,0], linear=[1mm/(2π),0,0] }
 ///   `gear_joint`     = `gear(rev, 20, 30)` → coupling Map { kind="coupling", ratio=−1.5 }
@@ -75,12 +75,12 @@ use reify_test_support::{collect_errors, make_simple_engine, parse_and_compile_w
 ///                     → Transform { rotation=(cos(−π/4),0,0,sin(−π/4)), translation=0 }
 ///   `gear_jac`       = `joint_jacobian(gear_joint)` → Map { angular=[0,0,−1.5], linear=[0,0,0] }
 ///   `rp_joint`       = `rack_and_pinion(prism, 10mm)` → coupling Map { kind="coupling", ratio=0.01 }
-///   `rp_xform`       = `transform_at(rp_joint, 6.283185307179586)` → Transform { translation=[0.02π,0,0] }
+///   `rp_xform`       = `transform_at(rp_joint, 6.283185307179586m)` → Transform { translation=[0.02π,0,0] }
 ///   `rp_jac`         = `joint_jacobian(rp_joint)` → Map { angular=[0,0,0], linear=[0.01,0,0] }
 const SMOKE_SOURCE: &str = r#"
 structure def Kinematic {
     let r_id       = orient_identity()
-    let r_z90      = orient_axis_angle(vec3(0, 0, 1), 1.5707963267948966)
+    let r_z90      = orient_axis_angle(dir(0, 0, 1), 1.5707963267948966)
     let r_composed = orient_compose(r_z90, r_z90)
     let r_inv      = orient_inverse(r_z90)
 
@@ -93,8 +93,8 @@ structure def Kinematic {
     let twist      = transform_log(t_unit_x)
     let t_round    = transform_exp(twist)
 
-    let prism      = prismatic(vec3(1, 0, 0), 0mm .. 1mm)
-    let rev        = revolute(vec3(0, 0, 1), 0rad .. 3.141592653589793rad)
+    let prism      = prismatic(dir(1, 0, 0), 0mm .. 1mm)
+    let rev        = revolute(dir(0, 0, 1), 0rad .. 3.141592653589793rad)
     let prism_jac  = joint_jacobian(prism)
     let rev_jac    = joint_jacobian(rev)
 
@@ -103,12 +103,12 @@ structure def Kinematic {
     let fixed_xform_1arg = transform_at(fixed_joint)
     let fixed_jac       = joint_jacobian(fixed_joint)
 
-    let planar_joint = planar(vec3(1, 0, 0), vec3(0, 1, 0), 0mm .. 1m, 0mm .. 1m, 0rad .. 6.283185rad)
+    let planar_joint = planar(dir(1, 0, 0), dir(0, 1, 0), 0mm .. 1m, 0mm .. 1m, 0rad .. 6.283185rad)
     let planar_xform = transform_at(planar_joint, [0.5m, 0.3m, 0.5rad])
     let planar_jac   = joint_jacobian(planar_joint)
 
     let sj             = spherical(0rad .. 3.141592653589793rad)
-    let q_z90          = orient_axis_angle(vec3(0, 0, 1), 1.5707963267948966)
+    let q_z90          = orient_axis_angle(dir(0, 0, 1), 1.5707963267948966)
     let sj_xform       = transform_at(sj, q_z90)
     let sj_jac         = joint_jacobian(sj)
     let q_euler_in     = orient_euler(EulerConvention.XYZ, 0.1, 0.2, 0.3)
@@ -116,12 +116,12 @@ structure def Kinematic {
     let sj_euler_back  = orient_to_euler(q_euler_in, EulerConvention.XYZ)
     let sj_aa_back     = orient_to_axis_angle(q_euler_in)
 
-    let cyl       = cylindrical(vec3(0, 0, 1), 0mm .. 1mm, 0rad .. 3.141592653589793rad)
+    let cyl       = cylindrical(dir(0, 0, 1), 0mm .. 1mm, 0rad .. 3.141592653589793rad)
     let cyl_xform = transform_at(cyl, [1mm, 1.5707963267948966rad])
     let cyl_jac   = joint_jacobian(cyl)
 
     let screw_joint  = screw(prism, 1mm)
-    let screw_xform  = transform_at(screw_joint, 6.283185307179586)
+    let screw_xform  = transform_at(screw_joint, 6.283185307179586m)
     let screw_jac    = joint_jacobian(screw_joint)
 
     let gear_joint   = gear(rev, 20, 30)
@@ -129,7 +129,7 @@ structure def Kinematic {
     let gear_jac     = joint_jacobian(gear_joint)
 
     let rp_joint     = rack_and_pinion(prism, 10mm)
-    let rp_xform     = transform_at(rp_joint, 6.283185307179586)
+    let rp_xform     = transform_at(rp_joint, 6.283185307179586m)
     let rp_jac       = joint_jacobian(rp_joint)
 }
 "#;
@@ -503,7 +503,7 @@ fn kinematic_stdlib_smoke_e2e() {
     );
 
     // ── planar joint (3-DOF: two prismatic + one revolute, all in-plane) ─
-    // planar_joint = planar(vec3(1,0,0), vec3(0,1,0), 0mm..1m, 0mm..1m, 0rad..6.283185rad)
+    // planar_joint = planar(dir(1,0,0), dir(0,1,0), 0mm..1m, 0mm..1m, 0rad..6.283185rad)
     // → Map { kind="planar", axis_x, axis_y, range_x, range_y, range_theta } (6 keys)
     let planar_joint = get_value(v, "planar_joint");
     let pj_map = match planar_joint {
@@ -779,8 +779,8 @@ fn kinematic_stdlib_smoke_e2e() {
     }
 
     // sj_aa_back = orient_to_axis_angle(q_euler_in) → Map { angle, axis }.
-    // angle is an ANGLE-dimensioned Scalar; axis is a Vector3 of unit-magnitude
-    // Real components. Together they reconstruct q_euler_in via the half-angle
+    // angle is an ANGLE-dimensioned Scalar; axis is a unit Direction. Together
+    // they reconstruct q_euler_in via the half-angle
     // identity: q = (cos(angle/2), axis * sin(angle/2)).
     let sj_aa_back = get_value(v, "sj_aa_back");
     let aa_map = match sj_aa_back {
@@ -806,21 +806,10 @@ fn kinematic_stdlib_smoke_e2e() {
     let aa_axis = aa_map
         .get(&Value::String("axis".to_string()))
         .unwrap_or_else(|| panic!("sj_aa_back: missing 'axis' key"));
-    let aa_axis_items = match aa_axis {
-        Value::Vector(v) if v.len() == 3 => v,
-        other => panic!("sj_aa_back.axis: expected Vector3, got {other:?}"),
+    let aa_axis_f: [f64; 3] = match aa_axis {
+        Value::Direction(u) => u.components(),
+        other => panic!("sj_aa_back.axis: expected Direction, got {other:?}"),
     };
-    let aa_axis_f: [f64; 3] = [
-        aa_axis_items[0]
-            .as_f64()
-            .expect("sj_aa_back.axis[0] numeric"),
-        aa_axis_items[1]
-            .as_f64()
-            .expect("sj_aa_back.axis[1] numeric"),
-        aa_axis_items[2]
-            .as_f64()
-            .expect("sj_aa_back.axis[2] numeric"),
-    ];
     let aa_axis_norm =
         (aa_axis_f[0] * aa_axis_f[0] + aa_axis_f[1] * aa_axis_f[1] + aa_axis_f[2] * aa_axis_f[2])
             .sqrt();
@@ -851,7 +840,7 @@ fn kinematic_stdlib_smoke_e2e() {
     );
 
     // ── cylindrical joint (2-DOF: prismatic ⊕ revolute on a shared axis) ─
-    // cyl = cylindrical(vec3(0, 0, 1), 0mm..1mm, 0rad..π) → flat Map with the
+    // cyl = cylindrical(dir(0, 0, 1), 0mm..1mm, 0rad..π) → flat Map with the
     // four keys { kind, axis, translation_range, rotation_range }, mirroring
     // the prismatic/revolute flat-Map convention. PRD v0.2 kinematic task 5.
     let cyl = get_value(v, "cyl");

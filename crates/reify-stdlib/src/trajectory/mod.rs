@@ -31,7 +31,8 @@ pub(crate) mod trampoline;
 ///
 /// `gcode_import` (task ο) is fully wired: it marshals its arguments through the
 /// pure [`gcode_import::lower_gcode`] layer and returns a real `Value::List` of
-/// profile records (or `Value::Undef` on bad args / a hard parse error). See
+/// `GcodeMotionSegment` instances (or `Value::Undef` on bad args / a hard parse
+/// error). See
 /// [`gcode_import::eval_gcode_import`] for the argument contract.
 ///
 /// `gcode_import_lower` is an internal delegate intrinsic: the stdlib `.ri`
@@ -50,14 +51,14 @@ pub(crate) mod trampoline;
 /// `input_shape_apply` name, so both route here to
 /// [`input_shape::eval_input_shape`]. The dispatcher first checks for a
 /// TOTS-family shaper (λ arm) — membership decided by
-/// [`tots::is_tots_shaper_type_name`], the single source of truth, one entry
-/// per joint kind — and runs the real SQP loop (`input_shape::run_tots` →
+/// [`tots::tots_kind`], the single source of truth, one entry per joint
+/// kind — and runs the real SQP loop (`input_shape::run_tots` →
 /// [`tots::solve_tots`]) over a θ-deferred canonical stand-in model, echoing
 /// the input profile's data on success (see `input_shape::eval_input_shape`
 /// for the deferral); only then falls through to the impulse-train arms
-/// (ZV/ZVD/EI/Cascaded, ζ). Returns `Value::Undef` on bad args / infeasible
-/// TOTS / unrecognised shaper. See [`input_shape::eval_input_shape`] for the
-/// full argument contract.
+/// (ZV/ZVD/EI/Cascaded, ζ). Returns `Value::Undef` on bad args / a refused
+/// field / infeasible TOTS / unrecognised shaper. See
+/// [`input_shape::eval_input_shape`] for the full argument contract.
 ///
 /// `evaluate_profile` / `evaluate_profile_dot` / `evaluate_profile_ddot` /
 /// `profile_duration` (task 4539, β residue) are fully wired to the spline

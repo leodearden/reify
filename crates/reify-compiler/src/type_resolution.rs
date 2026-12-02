@@ -1,11 +1,28 @@
-use super::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use reify_core::{
+    ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel, DimensionVector, SourceSpan, Type,
+};
+use reify_ir::{CompiledExpr, CompiledExprKind, Value};
+
+use crate::entity::satisfies_trait_bound;
+use crate::types::{
+    CompiledTrait, CompiledTypeAlias, DefaultKind, RequirementKind, TopologyTemplate,
+};
+use crate::units::{
+    UnitEntry, UnitRegistry, resolve_unit_expr, unit_resolve_error_to_diagnostic, unit_to_scalar,
+};
 
 thread_local! {
-    /// Ambient enum-name set consulted by [`resolve_type_expr_with_aliases_kinded`]
-    /// as a LAST-RESORT fallback for a bare `Named` type that resolves as neither
-    /// a builtin, alias, structure, nor trait (task 2998).
+    /// Ambient map from each in-scope enum's name to its declared type params
+    /// (empty for a non-generic enum), consulted by
+    /// [`resolve_type_expr_with_aliases_kinded`] as a LAST-RESORT fallback for a
+    /// bare `Named` type that resolves as neither a builtin, alias, structure, nor
+    /// trait (task 2998). The params let a bare GENERIC name be held to R2(b)/R3
+    /// via [`resolve_argless_enum_annotation`].
     ///
     /// Why a thread-local rather than an explicit `enum_names` argument: enum names
     /// must be visible at the INNER type-arg resolution of a parameterized builtin
@@ -16,7 +33,7 @@ thread_local! {
     /// crate (including unit tests). Threading a new argument through all of them
     /// for a narrow fallback would be large churn with no behavioural change at the
     /// many sites that would pass it empty. Instead the resolver reads this ambient
-    /// set, installed (via [`EnumNameScope`]) at exactly four sites, each of which
+    /// map, installed (via [`EnumNameScope`]) at exactly four sites, each of which
     /// has the module's `enum_defs` in scope:
     ///
     ///   * `entity.rs`    — struct-param resolution (task 2998);
@@ -31,9 +48,10 @@ thread_local! {
     /// unaffected — the same param-position scoping precedent as qualified-assoc
     /// resolution (`entity.rs`). Keep this list in sync: `grep -rn
     /// 'EnumNameScope::new' crates/` is the authority.
-    /// Type resolution is single-threaded per module and the set lives only for the
+    /// Type resolution is single-threaded per module and the map lives only for the
     /// lifetime of an `EnumNameScope` guard.
-    static RESOLUTION_ENUM_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static RESOLUTION_ENUM_NAMES: RefCell<HashMap<String, Vec<reify_ir::TypeParam>>> =
+        RefCell::new(HashMap::new());
 
     /// Ambient set of MODULE-LOCAL enum names that SHADOW a same-named PRELUDE
     /// `structure def` in param positions (task #5429; PRD
@@ -47,8 +65,8 @@ thread_local! {
     /// conformance walker then rejected an `Enum(Fit)` argument against a
     /// "structure type Fit" param.
     ///
-    /// How this differs from [`RESOLUTION_ENUM_NAMES`] — the two sets are
-    /// deliberately separate, not one hoisted set:
+    /// How this differs from [`RESOLUTION_ENUM_NAMES`] — the two are
+    /// deliberately separate, not one hoisted collection:
     /// - **Membership.** This set is MODULE-LOCAL only (`ctx.enum_defs`), whereas
     ///   `RESOLUTION_ENUM_NAMES` is installed from `ctx.resolution_enums` =
     ///   prelude ++ local. A PRELUDE enum must never shadow a LOCAL structure —
@@ -69,7 +87,7 @@ thread_local! {
     ///
     /// The scope is MODULE-WIDE rather than per-phase on purpose: every phase that
     /// lowers a declared type name must agree on what a shadowed name means.
-    /// Scoping it to `phase_entities` alone left `phase_traits`/`phase_functions`
+    /// Scoping it to `phase_entities` alone left `phase_traits`/`phase_fn_signatures`
     /// (which run earlier) resolving the same name to `Type::StructureRef` while
     /// entity params resolved to `Type::Enum`, so trait conformance and overload
     /// resolution rejected the mismatched pair — a warning-to-error regression on
@@ -77,20 +95,23 @@ thread_local! {
     static RESOLUTION_SHADOWING_ENUM_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
-/// RAII guard that installs an ambient enum-name set into [`RESOLUTION_ENUM_NAMES`]
-/// for its lifetime, restoring the prior set on drop so nested scopes compose
+/// RAII guard that installs the given enums into [`RESOLUTION_ENUM_NAMES`]
+/// for its lifetime, restoring the prior map on drop so nested scopes compose
 /// (task 2998). Construct one around a region of type resolution that should
 /// recognise enum names as inner type args of parameterized builtins (e.g. the
 /// `Option<EnumT>` in a struct `param` type); see `entity.rs` struct-param
 /// resolution.
 pub(crate) struct EnumNameScope {
-    prev: HashSet<String>,
+    prev: HashMap<String, Vec<reify_ir::TypeParam>>,
 }
 
 impl EnumNameScope {
-    pub(crate) fn new(enum_names: HashSet<String>) -> Self {
-        let prev =
-            RESOLUTION_ENUM_NAMES.with(|s| std::mem::replace(&mut *s.borrow_mut(), enum_names));
+    pub(crate) fn new(enum_defs: &[reify_ir::EnumDef]) -> Self {
+        let enums = enum_defs
+            .iter()
+            .map(|e| (e.name.clone(), e.type_params.clone()))
+            .collect();
+        let prev = RESOLUTION_ENUM_NAMES.with(|s| std::mem::replace(&mut *s.borrow_mut(), enums));
         EnumNameScope { prev }
     }
 }
@@ -102,10 +123,24 @@ impl Drop for EnumNameScope {
     }
 }
 
+/// The ambient enum named `name` (see [`RESOLUTION_ENUM_NAMES`]) resolved as an
+/// argument-less annotation, or `None` when no in-scope enum has that name.
+fn resolve_ambient_bare_enum(
+    name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    span: SourceSpan,
+) -> Option<Type> {
+    RESOLUTION_ENUM_NAMES.with(|s| {
+        s.borrow().get(name).map(|type_params| {
+            resolve_argless_enum_annotation(name, type_params, diagnostics, span)
+        })
+    })
+}
+
 /// RAII guard that installs an ambient shadowing-enum-name set into
 /// [`RESOLUTION_SHADOWING_ENUM_NAMES`] for its lifetime, restoring the prior set
 /// on drop so nested scopes compose (task #5429). Modelled on [`EnumNameScope`];
-/// see that type and `RESOLUTION_SHADOWING_ENUM_NAMES` for why the two sets are
+/// see that type and `RESOLUTION_SHADOWING_ENUM_NAMES` for why the two are
 /// separate.
 ///
 /// Construct one around a region of type resolution where a MODULE-LOCAL `enum N`
@@ -136,10 +171,10 @@ impl Drop for LocalEnumShadowScope {
 }
 
 thread_local! {
-    /// Alias names currently being re-resolved by the DEFERRED use-site arm of
-    /// [`resolve_type_expr_with_aliases_kinded`] (task 6259). Membership means
-    /// "this alias is already on the resolution stack" — re-entering it is a
-    /// cycle, and the arm bails out instead of recursing.
+    /// Alias registry entries currently being re-resolved by the DEFERRED
+    /// use-site arm of [`resolve_type_expr_with_aliases_kinded`] (task 6259).
+    /// Membership means "this entry is already on the resolution stack" —
+    /// re-entering it is a cycle, and the arm bails out instead of recursing.
     ///
     /// Why this is mandatory rather than defensive: `type C1 = C2` /
     /// `type C2 = C1` leaves BOTH registry entries with `resolved_type: None`
@@ -159,41 +194,84 @@ thread_local! {
     /// `circular type alias 'C1'` diagnostic instead of being replaced by a
     /// spurious depth-exceeded error.
     ///
+    /// The key is the ENTRY ([`AliasEntryId`]), not the alias name: one name
+    /// can denote different entries in an importer's registry and in a
+    /// `body_scope` registry, and a name key reports a false cycle when a
+    /// body reaches the defining module's own same-named alias (#10354).
+    /// Module-locally one registry holds one entry per name, so the two keys
+    /// agree there.
+    ///
     /// Termination needs no depth cap: each nested level consumes a distinct
-    /// name from the finite alias registry, and this set rejects repeats.
+    /// entry from the finite set reachable through the caller's registry and
+    /// the `body_scope` registries built once at seed time, and this set
+    /// rejects repeats.
     ///
     /// Type resolution is single-threaded per module and every entry is
     /// removed by its [`AliasDeferScope`] guard's `Drop`.
-    static ALIAS_DEFER_IN_PROGRESS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static ALIAS_DEFER_IN_PROGRESS: RefCell<HashSet<AliasEntryId>> = RefCell::new(HashSet::new());
 }
 
-/// RAII guard marking one alias name as in-progress in
+/// RAII guard marking one alias entry as in-progress in
 /// [`ALIAS_DEFER_IN_PROGRESS`] for its lifetime (task 6259).
 ///
-/// [`AliasDeferScope::new`] returns `None` when `name` is ALREADY in progress —
-/// i.e. the deferred arm has looped back onto an alias it is still resolving.
-/// Callers must treat `None` as "cycle: do not recurse" and fall through to
-/// their existing unresolved handling, which preserves the pre-existing
-/// `circular type alias` + `unresolved type` output byte-for-byte.
-struct AliasDeferScope {
-    name: String,
+/// [`AliasDeferScope::new`] returns `None` when the entry is ALREADY in
+/// progress — i.e. the deferred arm has looped back onto an alias it is still
+/// resolving. Callers must treat `None` as "cycle: do not recurse" and fall
+/// through to their existing unresolved handling, which preserves the
+/// pre-existing `circular type alias` + `unresolved type` output byte-for-byte.
+/// A guard must never exist for an insert it did not make, because its `Drop`
+/// removes the marker that the outer guard still holds.
+///
+/// The guard borrows its entry for `'a`, so it cannot outlive the entry whose
+/// address it holds in the set.
+struct AliasDeferScope<'a> {
+    entry: AliasEntryId,
+    _entry: PhantomData<&'a TypeAliasEntry>,
 }
 
-impl AliasDeferScope {
-    fn new(name: &str) -> Option<Self> {
-        let inserted = ALIAS_DEFER_IN_PROGRESS.with(|s| s.borrow_mut().insert(name.to_string()));
-        inserted.then(|| AliasDeferScope {
-            name: name.to_string(),
+impl<'a> AliasDeferScope<'a> {
+    fn new(entry: &'a TypeAliasEntry) -> Option<Self> {
+        let entry = entry.identity();
+        if !ALIAS_DEFER_IN_PROGRESS.with(|s| s.borrow_mut().insert(entry)) {
+            return None;
+        }
+        Some(AliasDeferScope {
+            entry,
+            _entry: PhantomData,
         })
     }
 }
 
-impl Drop for AliasDeferScope {
+impl Drop for AliasDeferScope<'_> {
     fn drop(&mut self) {
         ALIAS_DEFER_IN_PROGRESS.with(|s| {
-            s.borrow_mut().remove(&self.name);
+            s.borrow_mut().remove(&self.entry);
         });
     }
+}
+
+/// A registry entry's identity for the alias cycle checks: its address.
+///
+/// Since #10297/#10354 an alias is identified by its scope and its name, and
+/// the entry's address is exactly that pair while the entry is borrowed:
+/// [`AliasDeferScope`] holds that borrow for its lifetime, and the hop walk's
+/// `visited` set lives inside one borrow of its registry. The address is
+/// never dereferenced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AliasEntryId(*const TypeAliasEntry);
+
+/// Whether an alias's body is read where the alias is USED: a parametric alias
+/// is instantiated at each use site, and a non-parametric one the alias DFS
+/// left unresolved (typically because its body names an entity, task 6259)
+/// is finished there by the deferred arm of
+/// [`resolve_type_expr_with_aliases_kinded`]. Exactly these
+/// aliases carry their body, and the scope its alias names bind in, across a
+/// module boundary.
+fn body_read_at_use_site(
+    type_params: &[reify_ir::TypeParam],
+    resolved_type: Option<&Type>,
+) -> bool {
+    !type_params.is_empty() || resolved_type.is_none()
 }
 
 /// Internal type alias entry — stored in the registry during compilation.
@@ -211,20 +289,49 @@ pub(crate) struct TypeAliasEntry {
     pub(crate) type_params: Vec<reify_ir::TypeParam>,
     /// The original type expression, stored for parameterized alias substitution.
     pub(crate) type_expr: Option<reify_ast::TypeExpr>,
+    /// The defining module's alias bindings for `type_expr`, captured when the
+    /// alias was exported (task 10297). See [`Self::body_registry`].
+    pub(crate) body_scope: Option<Arc<TypeAliasRegistry>>,
     pub(crate) is_pub: bool,
     pub(crate) span: SourceSpan,
     pub(crate) content_hash: ContentHash,
 }
 
 impl TypeAliasEntry {
+    /// The registry this entry's body resolves its ALIAS names against: the
+    /// defining module's captured scope when the entry carries one, otherwise
+    /// `found_in`, the registry the entry was looked up in.
+    ///
+    /// This is what keeps an importer's own alias from capturing a name in an
+    /// imported body, parametric (task 10297) or entity-bodied (task 10354).
+    /// Entity names in the body still resolve at the use site; a parametric
+    /// body reaches them through [`AliasBodyUseSite`].
+    pub(crate) fn body_registry<'a>(
+        &'a self,
+        found_in: &'a TypeAliasRegistry,
+    ) -> &'a TypeAliasRegistry {
+        self.body_scope.as_deref().unwrap_or(found_in)
+    }
+
+    /// This entry's identity for the alias cycle checks.
+    fn identity(&self) -> AliasEntryId {
+        AliasEntryId(std::ptr::from_ref(self))
+    }
+
     /// Convert to the public `CompiledTypeAlias` representation, carrying the `type_expr`
-    /// body across the module boundary for parameterized alias instantiation.
+    /// body across the module boundary for parameterized alias instantiation,
+    /// together with the scope the entry was itself imported with, if any.
     pub(crate) fn into_compiled(self) -> CompiledTypeAlias {
+        let body_scope = self
+            .body_scope
+            .as_deref()
+            .map(TypeAliasRegistry::scope_members);
         CompiledTypeAlias {
             name: self.name,
             resolved_type: self.resolved_type,
             type_params: self.type_params,
             type_expr: self.type_expr,
+            body_scope,
             is_pub: self.is_pub,
             span: self.span,
             content_hash: self.content_hash,
@@ -258,16 +365,15 @@ impl TypeAliasEntry {
             name: cta.name.clone(),
             resolved_type: cta.resolved_type.clone(),
             type_params: cta.type_params.clone(),
-            // Skip the clone ONLY for an already-resolved non-parametric alias:
-            // it resolves via `resolved_type` and nothing reads its body. A
-            // parametric alias needs the body for `resolve_parameterized_alias`;
-            // an unresolved non-parametric one needs it for the deferred
-            // use-site arm (task 6259).
-            type_expr: if cta.type_params.is_empty() && cta.resolved_type.is_some() {
-                None
-            } else {
+            type_expr: if body_read_at_use_site(&cta.type_params, cta.resolved_type.as_ref()) {
                 cta.type_expr.clone()
+            } else {
+                None
             },
+            body_scope: cta
+                .body_scope
+                .as_deref()
+                .map(|scope| Arc::new(TypeAliasRegistry::from_scope(scope))),
             is_pub: cta.is_pub,
             span: cta.span,
             content_hash: cta.content_hash,
@@ -277,9 +383,11 @@ impl TypeAliasEntry {
 
 /// Registry mapping type alias names to compiled alias entries.
 /// Built during the pre-pass so type resolution can check aliases.
-#[derive(Clone)]
+/// Entries iterate in ascending name order, so `CompiledModule.type_aliases`
+/// and the `iter()`-driven diagnostics are deterministic across builds.
+#[derive(Debug, Clone)]
 pub(crate) struct TypeAliasRegistry {
-    entries: HashMap<String, TypeAliasEntry>,
+    entries: BTreeMap<String, TypeAliasEntry>,
     /// Names of entries seeded from prelude modules (not user-declared).
     ///
     /// `into_compiled()` and `iter()` exclude these so the user module's
@@ -293,7 +401,7 @@ impl TypeAliasRegistry {
     /// Create an empty registry.
     pub(crate) fn new() -> Self {
         TypeAliasRegistry {
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
             seeded_names: HashSet::new(),
         }
     }
@@ -335,7 +443,16 @@ impl TypeAliasRegistry {
         self.entries.get(name)
     }
 
-    /// Iterate over user-declared alias entries (excluding prelude-seeded entries).
+    /// Look up a type alias this module declares itself, excluding the
+    /// prelude-seeded entries.
+    pub(crate) fn lookup_declared(&self, name: &str) -> Option<&TypeAliasEntry> {
+        self.entries
+            .get(name)
+            .filter(|e| !self.seeded_names.contains(&e.name))
+    }
+
+    /// Iterate over user-declared alias entries (excluding prelude-seeded entries),
+    /// in ascending name order.
     ///
     /// Used by `compute_module_hash` to ensure only user-declared aliases influence
     /// the module's content hash — changes to prelude aliases must not invalidate
@@ -346,16 +463,91 @@ impl TypeAliasRegistry {
             .filter(|e| !self.seeded_names.contains(&e.name))
     }
 
-    /// Consume the registry, returning compiled entries for user-declared aliases only.
+    /// Consume the registry, returning compiled entries for user-declared aliases only,
+    /// in ascending name order.
     ///
     /// Excludes prelude-seeded entries (registered via `register_as_prelude_seed`) so
     /// the user module's exported `type_aliases` only contains its own declarations —
     /// prelude aliases are visible for resolution but are not re-exported.
+    ///
+    /// Every alias whose body is read at a use site ([`body_read_at_use_site`])
+    /// is exported with its [`Self::defining_scope`], so an importer resolves
+    /// its body's alias names against this module's bindings.
     pub(crate) fn into_compiled(self) -> Vec<CompiledTypeAlias> {
+        let mut scopes: HashMap<String, Vec<CompiledTypeAlias>> = self
+            .iter()
+            .filter(|e| body_read_at_use_site(&e.type_params, e.resolved_type.as_ref()))
+            .map(|e| (e.name.clone(), self.defining_scope(e)))
+            .collect();
         self.entries
             .into_iter()
             .filter(|(name, _)| !self.seeded_names.contains(name))
-            .map(|(_, e)| e.into_compiled())
+            .map(|(name, e)| CompiledTypeAlias {
+                body_scope: scopes.remove(&name),
+                ..e.into_compiled()
+            })
+            .collect()
+    }
+
+    /// The alias bindings `entry`'s body names, transitively, as this module
+    /// sees them: its own declarations and the aliases seeded into it, keyed by
+    /// name. A name with no binding here is an entity or builtin name, which
+    /// resolves at the use site. A member keeps the scope it was itself
+    /// imported with; one without a scope resolves inside this one, so the
+    /// walk follows a member's body only when that body will be read here (an
+    /// unresolved member that carries no scope of its own). The visited map
+    /// ends the walk on an alias cycle.
+    ///
+    /// Members are deliberately not filtered on `is_pub`. The scope is what
+    /// the body means here, and a body can reach a private alias through a
+    /// member the walk follows. Rejecting a pub parametric alias that names a
+    /// non-pub one (`validate_pub_parametric_alias_def_site` case (c)) is a
+    /// visibility policy on its direct body names, not what makes this scope
+    /// resolve.
+    fn defining_scope(&self, entry: &TypeAliasEntry) -> Vec<CompiledTypeAlias> {
+        let mut members: BTreeMap<&str, &TypeAliasEntry> = BTreeMap::new();
+        let mut pending = vec![entry];
+        while let Some(owner) = pending.pop() {
+            let Some(body) = owner.type_expr.as_ref() else {
+                continue;
+            };
+            for name in collect_type_expr_names(body) {
+                if owner.type_params.iter().any(|tp| tp.name == name) {
+                    continue;
+                }
+                let Some((key, member)) = self.entries.get_key_value(&name) else {
+                    continue;
+                };
+                if members.insert(key, member).is_none()
+                    && member.resolved_type.is_none()
+                    && member.body_scope.is_none()
+                {
+                    pending.push(member);
+                }
+            }
+        }
+        members
+            .into_values()
+            .cloned()
+            .map(TypeAliasEntry::into_compiled)
+            .collect()
+    }
+
+    /// A body scope's registry: every member registered as a plain entry.
+    fn from_scope(scope: &[CompiledTypeAlias]) -> TypeAliasRegistry {
+        let mut registry = TypeAliasRegistry::new();
+        for member in scope {
+            let _ = registry.register(TypeAliasEntry::from_compiled_for_prelude(member));
+        }
+        registry
+    }
+
+    /// The inverse of [`Self::from_scope`].
+    fn scope_members(&self) -> Vec<CompiledTypeAlias> {
+        self.entries
+            .values()
+            .cloned()
+            .map(TypeAliasEntry::into_compiled)
             .collect()
     }
 }
@@ -587,6 +779,7 @@ pub(crate) fn evaluate_const_expr(
                         "unknown unit '{}' in unit conversion expression",
                         unit
                     ))
+                    .with_code(DiagnosticCode::UnknownUnit)
                     .with_label(DiagnosticLabel::new(expr.span, "unrecognized unit")),
                 );
                 None
@@ -743,7 +936,7 @@ pub(crate) fn resolve_type_name(name: &str) -> Option<Type> {
         // translation) — see crates/reify-core/src/ty.rs:305/462.  Surfacing the
         // bare "Transform3" name makes `pub type Pose3 = Transform3` and
         // `param : Transform3` annotations resolvable.  "Frame3" is intentionally
-        // absent (collides with the `structure Frame3` in ports.ri), as is
+        // absent (the Frame datum is spelled `Frame`), as is
         // "AffineMap3" (no surface demand).
         "Transform3" => Some(Type::Transform(3)),
         // Orientation type-name surface (task 6384).  WHY: without an arm here
@@ -1373,11 +1566,77 @@ pub(crate) fn resolve_enum_type(name: &str, enum_defs: &[reify_ir::EnumDef]) -> 
     }
 }
 
+fn enum_type_arity_error(
+    name: &str,
+    expected: usize,
+    found: usize,
+    span: SourceSpan,
+) -> Diagnostic {
+    let plural = if expected == 1 { "" } else { "s" };
+    Diagnostic::error(format!(
+        "enum `{name}` expects {expected} type argument{plural}, found {found}"
+    ))
+    .with_label(DiagnosticLabel::new(span, "wrong number of type arguments"))
+}
+
+/// Resolve an enum annotation written with no type arguments.
+///
+/// A non-generic enum is `Type::Enum(name)`. A generic enum is filled from its
+/// declared defaults when every type parameter has one, and is otherwise an arity
+/// error (docs/prds/v0_6/generic-enum-type-arg-retention.md §6 R2(b), R3).
+pub(crate) fn resolve_argless_enum_annotation(
+    name: &str,
+    type_params: &[reify_ir::TypeParam],
+    diagnostics: &mut Vec<Diagnostic>,
+    span: SourceSpan,
+) -> Type {
+    if type_params.is_empty() {
+        return Type::Enum(name.to_string());
+    }
+    match fill_type_param_defaults(type_params) {
+        Some(args) => Type::Applied {
+            name: name.to_string(),
+            args,
+        },
+        None => {
+            diagnostics.push(enum_type_arity_error(name, type_params.len(), 0, span));
+            Type::Enum(name.to_string())
+        }
+    }
+}
+
+/// Every type parameter's declared default, or `None` when any parameter has
+/// none. Filled left to right, so an earlier parameter named anywhere in a
+/// default takes that parameter's filled argument (`<A = Length, B = Option<A>>`
+/// fills `B` as `Option<Length>`).
+///
+/// [`convert_type_params`] resolves defaults without the parameter list in
+/// scope and drops a default's type arguments, so today the only earlier-param
+/// default that arrives is a whole `StructureRef("A")` (`B = Option<A>` arrives
+/// as `StructureRef("Option")`). #5994 lowers the name to `TypeParam("A")` and
+/// keeps the arguments.
+fn fill_type_param_defaults(type_params: &[reify_ir::TypeParam]) -> Option<Vec<Type>> {
+    let mut filled: HashMap<String, Type> = HashMap::new();
+    type_params
+        .iter()
+        .map(|tp| {
+            let default = tp.default.as_ref()?;
+            let arg = match default {
+                Type::StructureRef(name) if filled.contains_key(name) => filled[name].clone(),
+                _ => substitute_type_params(default, &filled),
+            };
+            filled.insert(tp.name.clone(), arg.clone());
+            Some(arg)
+        })
+        .collect()
+}
+
 /// Resolve an enum name with optional type arguments to a `Type`.
 ///
-/// Three cases:
+/// Four cases:
 /// 1. `name` is not a known enum → `None` (caller falls through to other resolution).
-/// 2. `type_args` is empty → `Some(Type::Enum(name))` (plain enum, unchanged).
+/// 2. `type_args` is empty → `resolve_argless_enum_annotation` (plain enum
+///    unchanged; generic: defaults fill or arity error).
 /// 3. Enum is GENERIC (non-empty `EnumDef.type_params`) AND `type_args` non-empty
 ///    → resolve each arg via `resolve_type_expr_with_aliases`, return
 ///    `Some(Type::Applied { name, args })` (reuses the 4603 γ carrier).
@@ -1398,24 +1657,21 @@ pub(crate) fn resolve_enum_type_with_args(
 ) -> Option<Type> {
     let enum_def = enum_defs.iter().find(|e| e.name == name)?;
     if type_args.is_empty() {
-        return Some(Type::Enum(name.to_string()));
+        return Some(resolve_argless_enum_annotation(
+            name,
+            &enum_def.type_params,
+            diagnostics,
+            span,
+        ));
     }
     if !enum_def.type_params.is_empty() {
         if type_args.len() != enum_def.type_params.len() {
-            diagnostics.push(
-                Diagnostic::error(format!(
-                    "enum `{}` expects {} type argument{}, found {}",
-                    name,
-                    enum_def.type_params.len(),
-                    if enum_def.type_params.len() == 1 {
-                        ""
-                    } else {
-                        "s"
-                    },
-                    type_args.len()
-                ))
-                .with_label(DiagnosticLabel::new(span, "wrong number of type arguments")),
-            );
+            diagnostics.push(enum_type_arity_error(
+                name,
+                enum_def.type_params.len(),
+                type_args.len(),
+                span,
+            ));
             return Some(Type::Enum(name.to_string()));
         }
         let args: Vec<Type> = type_args
@@ -1865,7 +2121,9 @@ pub(crate) fn resolve_type_expr_with_aliases(
 ///    docs/prds/v0_6/uniform-member-access.md §4 M5 / D8): a MODULE-LOCAL
 ///    `enum N` outranks a same-named PRELUDE `structure def N`, so `enum Fit` +
 ///    `param fit : Fit` lowers to `Type::Enum("Fit")` rather than being
-///    conflated with std.tolerancing's `structure def Fit`.
+///    conflated with std.tolerancing's `structure def Fit`. A bare GENERIC
+///    shadowing enum goes through `resolve_argless_enum_annotation` when an
+///    `EnumNameScope` holds it, exactly as in step 5.
 ///
 ///    Each conjunct earns its place:
 ///
@@ -1888,13 +2146,14 @@ pub(crate) fn resolve_type_expr_with_aliases(
 /// 5. Enum-name fallback (task 2998): an enum used as an inner type arg of a
 ///    parameterized builtin (e.g. the `QoIDescriptor` in
 ///    `Option<QoIDescriptor>`) reaches here because step 1 resolves builtins /
-///    aliases / structures / traits but NOT enums. Consult the ambient enum set
+///    aliases / structures / traits but NOT enums. Consult the ambient enums
 ///    installed by `EnumNameScope` (non-empty around struct-param, fn
 ///    param/return and constraint-def param resolution; empty otherwise — see
-///    `RESOLUTION_ENUM_NAMES` for the authoritative install-site list). Bare
-///    names only, for the same reason as step 4: an `Enum<Args>` form keeps
-///    `type_args` non-empty and falls through, and entity.rs then emits "enum
-///    does not accept type arguments". This is the same enum fallback the
+///    `RESOLUTION_ENUM_NAMES` for the authoritative install-site list). A bare
+///    GENERIC enum goes through `resolve_argless_enum_annotation`: defaults
+///    fill it, or it is an arity error. Bare names only, for the same reason
+///    as step 4: an `Enum<Args>` form keeps `type_args` non-empty and falls
+///    through to `resolve_enum_type_with_args`. This is the same enum fallback the
 ///    struct-param (entity.rs) and enum-variant-payload (enums_phase.rs) paths
 ///    use via `resolve_enum_type`, lifted to cover the nested-in-builtin
 ///    position that explicit `structure_names` / `trait_names` threading does
@@ -2026,13 +2285,18 @@ fn resolve_entity_name_with_shadowing(
             && matches!(ty, Type::StructureRef(_))
             && RESOLUTION_SHADOWING_ENUM_NAMES.with(|s| s.borrow().contains(name))
         {
-            return Some(Type::Enum(name.to_string()));
+            return Some(
+                resolve_ambient_bare_enum(name, diagnostics, span)
+                    .unwrap_or_else(|| Type::Enum(name.to_string())),
+            );
         }
         return Some(ty);
     }
 
-    if type_args.is_empty() && RESOLUTION_ENUM_NAMES.with(|s| s.borrow().contains(name)) {
-        return Some(Type::Enum(name.to_string()));
+    if type_args.is_empty()
+        && let Some(ty) = resolve_ambient_bare_enum(name, diagnostics, span)
+    {
+        return Some(ty);
     }
 
     None
@@ -2052,7 +2316,7 @@ fn resolve_entity_name_with_shadowing(
 /// makes the next namespace a single-site addition instead of two copies that
 /// must be kept in step by hand.
 ///
-/// Enums answer through the ambient `RESOLUTION_ENUM_NAMES` set, so a caller
+/// Enums answer through the ambient `RESOLUTION_ENUM_NAMES` map, so a caller
 /// that cares about them must install an [`EnumNameScope`] first — the same
 /// channel the `_kinded` and alias-body tails read, rather than a second
 /// plumbing axis for the same question.
@@ -2079,29 +2343,21 @@ fn type_name_is_known(
     if is_parameterized_builtin_name(name) || alias_registry.lookup(name).is_some() {
         return true;
     }
-    // A name-existence question carries no type arguments, and with `type_args`
-    // empty no arm of the resolver can emit a diagnostic or call `resolve_arg`
-    // — so the span is never read and the scratch vector is never written. The
-    // assert keeps that true if an arm is ever added.
+    // A bare generic enum's arity diagnostic is irrelevant to whether the name
+    // exists, so it is dropped.
     let no_type_params = HashSet::new();
-    let mut scratch: Vec<Diagnostic> = Vec::new();
-    let known = resolve_entity_name_with_shadowing(
+    resolve_entity_name_with_shadowing(
         name,
         &[],
         &no_type_params,
         alias_registry,
         structure_names,
         trait_names,
-        &mut scratch,
+        &mut Vec::new(),
         SourceSpan::empty(0),
         &mut |_, _| None,
     )
-    .is_some();
-    debug_assert!(
-        scratch.is_empty(),
-        "a bare name-existence resolution must not emit diagnostics; got {scratch:?}"
-    );
-    known
+    .is_some()
 }
 
 /// Dimension-kinded variant of [`resolve_type_expr_with_aliases`].
@@ -2316,23 +2572,29 @@ pub(crate) fn resolve_type_expr_with_aliases_kinded(
     //     `fn k<Q: Dimension>(..)` report `Q`, a name the alias's declaration
     //     scope never had. Do not "restore" the caller's scope believing it
     //     usefully threads context through.
+    //
+    //   * The body's ALIAS names resolve in the entry's `body_registry`, the
+    //     scope its defining module captured on export, not in the caller's
+    //     registry (#10354). Otherwise an importer's own alias named like one
+    //     the body mentions, or like the entity it names, captures it. Its
+    //     ENTITY names still resolve here, at the use site. Pinned by
+    //     `tests/harness_result_annotation/user_module_alias_import_tests.rs`.
     if type_args.is_empty()
         && let Some(alias_entry) = alias_registry.lookup(name)
         && alias_entry.resolved_type.is_none()
         && alias_entry.type_params.is_empty()
-        // Clone the body to release the `&alias_registry` borrow before recursing.
-        && let Some(body) = alias_entry.type_expr.clone()
-        && let Some(_guard) = AliasDeferScope::new(name)
+        && let Some(body) = alias_entry.type_expr.as_ref()
+        && let Some(_guard) = AliasDeferScope::new(alias_entry)
     {
         let mut tmp_diags = Vec::new();
         // The alias's own declaration scope — a top-level decl has neither a
         // type nor a dimension parameter in scope (see the third bullet above).
         let no_params: HashSet<String> = HashSet::new();
         if let Some(ty) = resolve_type_expr_with_aliases_kinded(
-            &body,
+            body,
             &no_params,
             &no_params,
-            alias_registry,
+            alias_entry.body_registry(alias_registry),
             &mut tmp_diags,
             structure_names,
             trait_names,
@@ -2406,7 +2668,7 @@ pub(crate) fn resolve_type_expr_with_aliases_kinded(
 /// The deferred use-site arm in [`resolve_type_expr_with_aliases_kinded`]
 /// resolves an entity-bodied alias by RECURSING into that same function, so the
 /// body's ENUM-ness is only visible where the ambient [`RESOLUTION_ENUM_NAMES`]
-/// set is live. [`EnumNameScope`] installs it at four places — struct-param
+/// map is live. [`EnumNameScope`] installs it at four places — struct-param
 /// resolution (`entity.rs`), fn param and fn return resolution (`functions.rs`),
 /// and, since task 6416, constraint-def param resolution (`defs_phase.rs`).
 ///
@@ -2463,34 +2725,37 @@ pub(crate) fn resolve_type_expr_with_aliases_kinded(
 ///   cases at today's behaviour — which is also what the DIRECT spelling does
 ///   there, so parity still holds (pinned by the direct-baseline assertions in
 ///   `alias_to_entity_type_private_enum_namespaces`).
+/// * Each hop looks the next name up in the hopped entry's
+///   [`TypeAliasEntry::body_registry`], the scope that defined the alias it
+///   leaves, so an importer's own alias cannot capture a link of an imported
+///   chain (#10354).
 /// * Carries a `visited` set so `type C1 = C2` / `type C2 = C1` terminates
 ///   instead of looping. This is the SAME cycle hazard [`AliasDeferScope`]
 ///   guards for the deferred arm, in a second place — mandatory, not defensive:
 ///   a circular alias leaves BOTH entries in exactly the shape this walk
-///   follows. A local `HashSet` is used rather than the shared
-///   [`ALIAS_DEFER_IN_PROGRESS`] thread-local because this walk is a plain loop
-///   with no re-entrancy into the resolver, so it needs no ambient state and
-///   must not disturb an enclosing deferral in progress.
+///   follows. It is keyed on [`AliasEntryId`] rather than the name, for the
+///   same false-cycle reason as [`ALIAS_DEFER_IN_PROGRESS`]. A local `HashSet`
+///   is used rather than that shared thread-local because this walk is a plain
+///   loop with no re-entrancy into the resolver, so it needs no ambient state
+///   and must not disturb an enclosing deferral in progress.
 /// * Returns the TERMINAL name — the first body name that is not itself an
-///   unresolved non-parametric alias. That name may still be unknown to the
-///   caller's namespace, in which case the caller's existing unresolved
-///   handling runs unchanged.
+///   unresolved non-parametric alias. The caller resolves it against its own,
+///   use-site entity namespace. That name may still be unknown there, in which
+///   case the caller's existing unresolved handling runs unchanged.
 pub(crate) fn unresolved_alias_body_name(name: &str, reg: &TypeAliasRegistry) -> Option<String> {
-    let mut visited: HashSet<&str> = HashSet::new();
+    let mut visited: HashSet<AliasEntryId> = HashSet::new();
+    let mut scope = reg;
     let mut current = name;
     let mut hopped: Option<&str> = None;
 
-    loop {
-        if !visited.insert(current) {
+    while let Some(entry) = scope.lookup(current) {
+        if !visited.insert(entry.identity()) {
             // Cycle (`type C1 = C2` / `type C2 = C1`): the chain has no terminal
             // body name, so yield `None`. The caller then keeps its raw name and
             // runs its existing unresolved handling, which leaves the
             // definition-site `circular type alias` diagnostic as the only report.
             return None;
         }
-        let Some(entry) = reg.lookup(current) else {
-            break;
-        };
         if entry.resolved_type.is_some() || !entry.type_params.is_empty() {
             break;
         }
@@ -2509,6 +2774,7 @@ pub(crate) fn unresolved_alias_body_name(name: &str, reg: &TypeAliasRegistry) ->
         }
         hopped = Some(body_name.as_str());
         current = body_name.as_str();
+        scope = entry.body_registry(scope);
     }
 
     hopped.map(str::to_string)
@@ -2517,6 +2783,41 @@ pub(crate) fn unresolved_alias_body_name(name: &str, reg: &TypeAliasRegistry) ->
 /// Maximum recursion depth for parameterized alias instantiation.
 /// Prevents stack overflow from recursive type aliases like `type A<T> = List<A<T>>`.
 const MAX_ALIAS_INSTANTIATION_DEPTH: usize = 64;
+
+/// Check that `got` type arguments satisfy `alias_entry`'s arity (required
+/// params without defaults up to total params). On violation, return the one
+/// arity diagnostic every alias-instantiation path shares, labelled `label` at
+/// `anchor`.
+fn check_alias_arity(
+    alias_entry: &TypeAliasEntry,
+    got: usize,
+    anchor: SourceSpan,
+    label: &str,
+) -> Option<Diagnostic> {
+    let total_params = alias_entry.type_params.len();
+    let required_params = alias_entry
+        .type_params
+        .iter()
+        .take_while(|p| p.default.is_none())
+        .count();
+    if (required_params..=total_params).contains(&got) {
+        return None;
+    }
+    Some(
+        Diagnostic::error(format!(
+            "type alias '{}' expects {}{} type argument(s), got {}",
+            alias_entry.name,
+            if required_params < total_params {
+                format!("{}-", required_params)
+            } else {
+                String::new()
+            },
+            total_params,
+            got
+        ))
+        .with_label(DiagnosticLabel::new(anchor, label)),
+    )
+}
 
 /// Instantiate a parameterized alias by substituting type arguments.
 ///
@@ -2549,29 +2850,14 @@ pub(crate) fn resolve_parameterized_alias(
         );
         return None;
     }
-    let total_params = alias_entry.type_params.len();
     let got = type_args.len();
-    let required_params = alias_entry
-        .type_params
-        .iter()
-        .take_while(|p| p.default.is_none())
-        .count();
-
-    if got < required_params || got > total_params {
-        diagnostics.push(
-            Diagnostic::error(format!(
-                "type alias '{}' expects {}{} type argument(s), got {}",
-                alias_entry.name,
-                if required_params < total_params {
-                    format!("{}-", required_params)
-                } else {
-                    String::new()
-                },
-                total_params,
-                got
-            ))
-            .with_label(DiagnosticLabel::new(alias_entry.span, "defined here")),
-        );
+    if let Some(arity_error) = check_alias_arity(
+        alias_entry,
+        got,
+        use_site.span,
+        "wrong number of type arguments",
+    ) {
+        diagnostics.push(arity_error);
         return None;
     }
 
@@ -2634,7 +2920,7 @@ pub(crate) fn resolve_parameterized_alias(
     // than in the (possibly PRELUDE) source the body was written in.
     resolve_type_alias_expr_with_subst(
         body,
-        alias_registry,
+        alias_entry.body_registry(alias_registry),
         &subst,
         diagnostics,
         depth + 1,
@@ -3230,156 +3516,62 @@ fn normalize_type_guarded(
 }
 
 /// Recursively rewrite every node's `result_type` in `expr` in place by
-/// applying the type-parameter substitution map `subst`.
+/// applying the type-parameter substitution map `subst`, pre-order.
 ///
-/// Mirrors [`CompiledExpr::walk`] (reify-ir/src/expr.rs) arm-for-arm but
-/// **mutably**, visiting pre-order. The `match` over `CompiledExprKind` is
-/// exhaustive (no `_` wildcard) so that adding a new variant to the enum
-/// produces a compile error here — preventing a new variant from silently
-/// passing through with unsubstituted `result_type` values.
+/// Children come from [`CompiledExpr::for_each_child_mut`], which is where a
+/// new variant's children are declared. The node-local `match` stays
+/// exhaustive (no `_` wildcard) so a new variant must decide whether it
+/// carries a `Type` annotation of its own. `StructureInstanceCtor` lets are
+/// not children, so any `TypeParam` inside a `lets` subtree is NOT
+/// substituted — an accepted α partial-coverage limitation.
 ///
 /// Used during monomorphization (`phase_auto_type_param_resolution`) to
 /// rewrite body expressions in cloned generic templates so that all
 /// `Type::TypeParam` occurrences in expression nodes are replaced with the
 /// resolved concrete `Type::StructureRef` values.
 pub(crate) fn substitute_expr_result_types(expr: &mut CompiledExpr, subst: &HashMap<String, Type>) {
-    // Substitute this node's own result_type (pre-order).
     expr.result_type = substitute_type_params(&expr.result_type, subst);
 
     match &mut expr.kind {
-        CompiledExprKind::Literal(_) => {}
-        CompiledExprKind::ValueRef(_) | CompiledExprKind::CrossSubGeometryRef(_) => {}
-        CompiledExprKind::BinOp { left, right, .. } => {
-            substitute_expr_result_types(left, subst);
-            substitute_expr_result_types(right, subst);
-        }
-        CompiledExprKind::UnOp { operand, .. } => {
-            substitute_expr_result_types(operand, subst);
-        }
-        CompiledExprKind::FunctionCall { args, .. } => {
-            for arg in args {
-                substitute_expr_result_types(arg, subst);
-            }
-        }
-        CompiledExprKind::Conditional {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            substitute_expr_result_types(condition, subst);
-            substitute_expr_result_types(then_branch, subst);
-            substitute_expr_result_types(else_branch, subst);
-        }
-        CompiledExprKind::Match { discriminant, arms } => {
-            substitute_expr_result_types(discriminant, subst);
-            for arm in arms {
-                substitute_expr_result_types(&mut arm.body, subst);
-            }
-        }
-        CompiledExprKind::UserFunctionCall { args, .. } => {
-            for arg in args {
-                substitute_expr_result_types(arg, subst);
-            }
-        }
-        CompiledExprKind::Lambda { params, body, .. } => {
-            // Substitute TypeParam→StructureRef in lambda parameter type
-            // annotations (e.g., `|x: T| ...` inside a generic body).
-            // Mirrors the explicit annotation positions — NOT included in
-            // CompiledExpr::walk because walk only traverses sub-expressions;
-            // we substitute here to prevent residual TypeParam in param types.
+        // Lambda parameter type annotations (e.g. `|x: T| ...` inside a
+        // generic body) are not expressions, so substitute them here.
+        CompiledExprKind::Lambda { params, .. } => {
             for (_, ty) in params.iter_mut() {
                 if let Some(t) = ty {
                     *t = substitute_type_params(t, subst);
                 }
             }
-            substitute_expr_result_types(body, subst);
         }
-        CompiledExprKind::ListLiteral(elements) => {
-            for elem in elements {
-                substitute_expr_result_types(elem, subst);
-            }
-        }
-        CompiledExprKind::ReflectiveCellList(elements) => {
-            for elem in elements {
-                substitute_expr_result_types(elem, subst);
-            }
-        }
-        CompiledExprKind::SetLiteral(elements) => {
-            for elem in elements {
-                substitute_expr_result_types(elem, subst);
-            }
-        }
-        CompiledExprKind::MapLiteral(entries) => {
-            for (key, val) in entries {
-                substitute_expr_result_types(key, subst);
-                substitute_expr_result_types(val, subst);
-            }
-        }
-        CompiledExprKind::IndexAccess { object, index } => {
-            substitute_expr_result_types(object, subst);
-            substitute_expr_result_types(index, subst);
-        }
-        CompiledExprKind::MethodCall { object, args, .. } => {
-            substitute_expr_result_types(object, subst);
-            for arg in args {
-                substitute_expr_result_types(arg, subst);
-            }
-        }
-        CompiledExprKind::Quantifier {
-            collection,
-            predicate,
-            ..
-        } => {
-            substitute_expr_result_types(collection, subst);
-            substitute_expr_result_types(predicate, subst);
-        }
-        CompiledExprKind::OptionSome(inner) => {
-            substitute_expr_result_types(inner, subst);
-        }
-        CompiledExprKind::OptionNone => {}
-        CompiledExprKind::MetaAccess { .. } => {}
-        CompiledExprKind::DeterminacyPredicate { .. } => {}
-        CompiledExprKind::RangeConstructor { lower, upper, .. } => {
-            if let Some(lo) = lower {
-                substitute_expr_result_types(lo, subst);
-            }
-            if let Some(hi) = upper {
-                substitute_expr_result_types(hi, subst);
-            }
-        }
-        CompiledExprKind::AdHocSelector { base, args, .. } => {
-            substitute_expr_result_types(base, subst);
-            for arg in args {
-                substitute_expr_result_types(arg, subst);
-            }
-        }
-        // Leaf placeholder — no child expressions.
-        CompiledExprKind::PurposeReflectiveAggregation { .. } => {}
-        // Mirror walk: only ordered_args and defaults are traversed; `lets`
-        // contains template-local value refs (structural, not type-bearing)
-        // and is intentionally skipped by CompiledExpr::walk — we mirror
-        // that decision here.  Any result_type TypeParam nodes inside a
-        // `lets` subtree are therefore NOT substituted, which is an accepted
-        // α partial-coverage limitation (symmetric with walk's precedent).
-        CompiledExprKind::StructureInstanceCtor {
-            ordered_args,
-            defaults,
-            ..
-        } => {
-            for (_, arg) in ordered_args {
-                substitute_expr_result_types(arg, subst);
-            }
-            for (_, def) in defaults {
-                substitute_expr_result_types(def, subst);
-            }
-        }
-        // task 4118 (γ): recurse into the wrapped selector. The node's own
-        // result_type is the invariant List<Geometry> (no TypeParam to
-        // substitute), but the inner selector may carry substitutable types.
-        CompiledExprKind::ResolveSelector { selector } => {
-            substitute_expr_result_types(selector, subst);
-        }
+        // No `Type` annotation of their own beyond `result_type`.
+        CompiledExprKind::Literal(_)
+        | CompiledExprKind::ValueRef(_)
+        | CompiledExprKind::CrossSubGeometryRef(_)
+        | CompiledExprKind::BinOp { .. }
+        | CompiledExprKind::UnOp { .. }
+        | CompiledExprKind::FunctionCall { .. }
+        | CompiledExprKind::Conditional { .. }
+        | CompiledExprKind::Match { .. }
+        | CompiledExprKind::UserFunctionCall { .. }
+        | CompiledExprKind::ListLiteral(_)
+        | CompiledExprKind::SetLiteral(_)
+        | CompiledExprKind::MapLiteral(_)
+        | CompiledExprKind::IndexAccess { .. }
+        | CompiledExprKind::MethodCall { .. }
+        | CompiledExprKind::Quantifier { .. }
+        | CompiledExprKind::OptionSome(_)
+        | CompiledExprKind::OptionNone
+        | CompiledExprKind::MetaAccess { .. }
+        | CompiledExprKind::DeterminacyPredicate { .. }
+        | CompiledExprKind::RangeConstructor { .. }
+        | CompiledExprKind::AdHocSelector { .. }
+        | CompiledExprKind::PurposeReflectiveAggregation { .. }
+        | CompiledExprKind::ReflectiveCellList(_)
+        | CompiledExprKind::StructureInstanceCtor { .. }
+        | CompiledExprKind::VariantCtor { .. }
+        | CompiledExprKind::ResolveSelector { .. } => {}
     }
+
+    expr.for_each_child_mut(&mut |child| substitute_expr_result_types(child, subst));
 }
 
 /// What the USE SITE contributes to resolving an alias body (task 6477): the
@@ -3393,7 +3585,7 @@ pub(crate) fn substitute_expr_result_types(expr: &mut CompiledExpr, subst: &Hash
 ///
 /// Enum names are deliberately NOT a field: they travel on the ambient
 /// `RESOLUTION_ENUM_NAMES` thread-local, which the non-parametric `_kinded`
-/// tail already reads for exactly this purpose. Adding a third set here would
+/// tail already reads for exactly this purpose. Adding a third field here would
 /// be a second plumbing axis for the same question.
 ///
 /// Both name sets are EMPTY on the alias-DFS pre-pass path, and that emptiness
@@ -3429,9 +3621,9 @@ pub(crate) struct AliasBodyUseSite<'a> {
     ///
     /// Two residues of the same hazard class are deliberately left alone,
     /// both pre-dating this field: `resolve_parameterized_alias` anchors its
-    /// own arity and internal-error labels at `alias_entry.span`, and the
-    /// message text still echoes the body's arguments AS WRITTEN (`given 'U'`
-    /// where the direct spelling says `given 'Real'`).
+    /// internal-error label at `alias_entry.span`, and the message text still
+    /// echoes the body's arguments AS WRITTEN (`given 'U'` where the direct
+    /// spelling says `given 'Real'`).
     pub(crate) span: SourceSpan,
 }
 
@@ -3546,18 +3738,15 @@ pub(crate) fn resolve_type_alias_expr_with_subst(
                 && let Some(alias_entry) = alias_registry.lookup(name)
                 && !alias_entry.type_params.is_empty()
             {
-                // Resolve type args with current substitutions applied,
-                // then build inner substitution for the target alias body
-                let total_params = alias_entry.type_params.len();
                 let got = type_args.len();
-                let required_params = alias_entry
-                    .type_params
-                    .iter()
-                    .take_while(|p| p.default.is_none())
-                    .count();
-                if got < required_params || got > total_params {
+                if let Some(arity_error) =
+                    check_alias_arity(alias_entry, got, use_site.span, "expanded from this use")
+                {
+                    diagnostics.push(arity_error);
                     return None;
                 }
+                // Resolve type args with current substitutions applied,
+                // then build inner substitution for the target alias body
                 let mut inner_subst: HashMap<String, Type> = HashMap::new();
                 for (param, arg_expr) in alias_entry.type_params.iter().zip(type_args.iter()) {
                     let resolved = resolve_type_alias_expr_with_subst(
@@ -3578,7 +3767,7 @@ pub(crate) fn resolve_type_alias_expr_with_subst(
                 let body = alias_entry.type_expr.as_ref()?;
                 return resolve_type_alias_expr_with_subst(
                     body,
-                    alias_registry,
+                    alias_entry.body_registry(alias_registry),
                     &inner_subst,
                     diagnostics,
                     depth + 1,
@@ -3604,6 +3793,10 @@ pub(crate) fn resolve_type_alias_expr_with_subst(
             // through the same path the direct spelling takes, at the same use
             // site, including under shadowing. `parametric_alias_entity_body_\
             // use_site` and `parametric_alias_body_shadow_parity` pin it.
+            // That rule covers the ENTITY namespaces only: the body's ALIAS
+            // names resolve in `alias_registry`, which for an imported
+            // parametric alias is the defining module's captured
+            // `body_registry` (#10297).
             //
             // The alias-DFS pre-pass passes empty sets and so is unaffected;
             // the emptiness there is a deferral, not a gap.
@@ -4447,6 +4640,7 @@ pub(crate) fn resolve_alias_dfs(
             resolved_type: None,
             type_params,
             type_expr: Some(decl.type_expr.clone()),
+            body_scope: None,
             is_pub: decl.is_pub,
             span: decl.span,
             content_hash: decl.content_hash,
@@ -4484,6 +4678,7 @@ pub(crate) fn resolve_alias_dfs(
         resolved_type: resolved,
         type_params,
         type_expr: Some(decl.type_expr.clone()),
+        body_scope: None,
         is_pub: decl.is_pub,
         span: decl.span,
         content_hash: decl.content_hash,
@@ -4772,12 +4967,24 @@ pub(crate) fn check_applied_type_arg_bounds(
 /// exists because the two drifted: this guard had no enum arm while the
 /// resolver had `RESOLUTION_ENUM_NAMES`, so `pub type G<T> = Option<SomeEnum>`
 /// failed its own definition site with "references unknown name" for a plainly
-/// declared name.  The enum names arrive through an [`EnumNameScope`] rather
-/// than a direct set membership for exactly that reason.
+/// declared name.  The enums arrive through an [`EnumNameScope`] rather than
+/// a lookup of this guard's own for exactly that reason.
 ///
 /// Resolving names in isolation (rather than re-resolving the whole body)
 /// avoids false-positives on valid `Rate<Q>=Q/Time` (Q is a free param; the
 /// DimensionalOp arm defers inner diagnostics for free params — task 4792/S2).
+///
+/// # Case (c) — pub-names-non-pub check (task 10297)
+///
+/// In the same walk, a name that is an alias this module declares without
+/// `pub` gets a def-site `DiagnosticCode::NonPubAliasInPubAlias` Error at
+/// `entry.span`. This is a visibility policy, not a guard against a failure:
+/// the exported body scope carries the non-pub alias, so an importer would
+/// resolve the body correctly, but a pub alias's meaning must not depend on a
+/// name its importers cannot see. An alias seeded into the module (stdlib or
+/// import) is pub where it is declared, so it is allowed. So is an alias
+/// named like a builtin type, which the body's name never resolves to (the
+/// builtin takes precedence).
 ///
 /// # Case (b) — param-bound check (step-4)
 ///
@@ -4806,7 +5013,7 @@ pub(crate) fn validate_pub_parametric_alias_def_site(
     alias_registry: &TypeAliasRegistry,
     structure_names: &HashSet<String>,
     trait_names: &HashSet<String>,
-    enum_names: &HashSet<String>,
+    enum_defs: &[reify_ir::EnumDef],
     template_registry: &HashMap<String, &TopologyTemplate>,
     trait_registry: &HashMap<String, &CompiledTrait>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -4829,13 +5036,13 @@ pub(crate) fn validate_pub_parametric_alias_def_site(
     // Strings) to suppress duplicate errors for the same name across the body.
     //
     // The scope is what puts ENUMS in front of `type_name_is_known`: the
-    // resolver reads enum names from the ambient set, so installing
-    // `enum_names` here is how this guard asks about them through the same
+    // resolver reads enums from the ambient map, so installing
+    // `enum_defs` here is how this guard asks about them through the same
     // channel every other caller uses instead of keeping its own arm. It is
     // scoped to case (a) alone — case (b) below deliberately keeps its existing
     // "body did not reduce to a Type ⇒ skip the bound check" behaviour.
     {
-        let _enum_scope = EnumNameScope::new(enum_names.clone());
+        let _enum_scope = EnumNameScope::new(enum_defs);
         let mut seen: HashSet<String> = HashSet::new();
         for name in collect_type_expr_names(body) {
             if !seen.insert(name.clone()) {
@@ -4854,6 +5061,24 @@ pub(crate) fn validate_pub_parametric_alias_def_site(
                     .with_label(DiagnosticLabel::new(
                         entry.span,
                         format!("'{}' is not defined in this scope", name),
+                    )),
+                );
+            } else if resolve_type_name(&name).is_none()
+                && alias_registry
+                    .lookup_declared(&name)
+                    .is_some_and(|named| !named.is_pub)
+            {
+                diagnostics.push(
+                    Diagnostic::error(format!(
+                        "pub type alias '{}' names non-pub type alias '{}'; a pub alias \
+                         must not depend on a name its importers cannot see — mark '{}' \
+                         pub or make '{}' non-pub",
+                        entry.name, name, name, entry.name
+                    ))
+                    .with_code(DiagnosticCode::NonPubAliasInPubAlias)
+                    .with_label(DiagnosticLabel::new(
+                        entry.span,
+                        format!("'{}' is not pub", name),
                     )),
                 );
             }
@@ -5200,6 +5425,7 @@ mod tests {
             variants: vec!["In".into(), "Out".into()],
             doc: None,
             type_params: vec![],
+            is_pub: true,
         }];
         assert_eq!(
             resolve_enum_type("Direction", &enum_defs),
@@ -5214,6 +5440,7 @@ mod tests {
             variants: vec!["In".into(), "Out".into()],
             doc: None,
             type_params: vec![],
+            is_pub: true,
         }];
         assert_eq!(resolve_enum_type("Missing", &enum_defs), None);
     }
@@ -5464,6 +5691,7 @@ mod tests {
             resolved_type: Some(Type::Scalar { dimension: dim }),
             type_params: vec![],
             type_expr: None,
+            body_scope: None,
             is_pub: true,
             span: reify_core::SourceSpan::new(0, 0),
             content_hash: reify_core::ContentHash::of_str(name),
@@ -5730,8 +5958,8 @@ mod tests {
     //    rather than zero-diagnostics: an unresolved bare name returns None
     //    from `resolve_type_expr_with_aliases` WITHOUT a diagnostic → the joint
     //    DOF type becomes `Type::Error` → the §7.1 verdict gate in
-    //    `compile_builder::entities_phase` reads that as already-diagnosed,
-    //    sets `skip_verdict` and emits nothing (anti-cascade). So an
+    //    `joint_self_check::joint_dof_diagnostics` reads that as
+    //    already-diagnosed and emits nothing (anti-cascade). So an
     //    `Orientation` DOF was byte-identical in output to a `Blorp` one, and
     //    `stdlib/joints.ri`'s `with orientation: Orientation` silently disabled
     //    the self-check for every orientation-bearing joint.
@@ -5744,8 +5972,12 @@ mod tests {
     //    DOF self-check cannot run at all); the residual exposure is
     //    out-of-repo models, bounded by `compile_builder::reserved_name_lint`,
     //    whose predicate is `resolve_type_name(name).is_some()` — so this arm
-    //    also WIDENED that lint onto those three declaration forms. Both halves
-    //    are pinned below, being a behaviour change rather than an accident.
+    //    also WIDENED that lint onto those three declaration forms. The
+    //    use-site half is pinned below
+    //    (`builtin_orientation_shadows_same_named_alias_and_structure`); the
+    //    declaration-site half and end-to-end annotation coverage are pinned
+    //    in `tests/harness_modules_ports/reserved_name_lint_tests.rs`. Both
+    //    halves are pinned, being a behaviour change rather than an accident.
     //
     // Arity: bare `Orientation` takes 3 per the `"Frame" => Type::Frame(3)`
     // precedent. Parameterised `Orientation<N>` is not DISTINGUISHED — the
@@ -5803,9 +6035,9 @@ mod tests {
         );
     }
 
-    /// (d) The use-site half of trade 2 above; the declaration-site half is
-    /// `orientation_declaration_draws_reserved_type_name_warning` below. Same
-    /// shape as `builtin_dimension_shadows_same_named_alias_with_different_dimension`
+    /// (d) The use-site half of trade 2 above; the declaration-site half is in
+    /// `tests/harness_modules_ports/reserved_name_lint_tests.rs`. Same shape
+    /// as `builtin_dimension_shadows_same_named_alias_with_different_dimension`
     /// (task #5892).
     #[test]
     fn builtin_orientation_shadows_same_named_alias_and_structure() {
@@ -5863,229 +6095,6 @@ mod tests {
             Some(Type::StructureRef("Rotor".to_string())),
             "a non-builtin name must still resolve FROM the structure-name arm; \
              got: {from_struct:?}"
-        );
-    }
-
-    /// Compile `source` through the crate's OWN stdlib entry points.
-    ///
-    /// Deliberately NOT `reify_test_support::compile_source_with_stdlib`: the
-    /// crate's `[dev-dependencies]` self-pull puts two `reify_compiler`
-    /// instances in the unit-test graph and that helper returns the *external*
-    /// instance's `CompiledModule` (see the same note on
-    /// `relation_signatures.rs`'s `compile_module`).
-    fn compile_orientation_probe(source: &str) -> crate::CompiledModule {
-        let parsed = crate::parse_with_stdlib(source, reify_core::ModulePath::single("test"));
-        crate::compile_with_stdlib(&parsed)
-    }
-
-    /// The resolved `cell_type` of `param o` in the probe's `structure S`.
-    ///
-    /// Panics with the available cells listed rather than a bare `unwrap`, so a
-    /// compile that silently dropped the declaration is attributable.
-    fn probe_param_o_type(module: &crate::CompiledModule) -> &Type {
-        let template = module
-            .templates
-            .iter()
-            .find(|t| t.name == "S")
-            .unwrap_or_else(|| {
-                panic!(
-                    "expected template `S` in the probe module; templates: {:?}",
-                    module.templates.iter().map(|t| &t.name).collect::<Vec<_>>()
-                )
-            });
-        template
-            .value_cells
-            .iter()
-            .find(|vc| vc.kind == crate::types::ValueCellKind::Param && vc.id.member == "o")
-            .map(|vc| &vc.cell_type)
-            .unwrap_or_else(|| {
-                panic!(
-                    "expected `param o` in template `S`; value_cells: {:?}",
-                    template
-                        .value_cells
-                        .iter()
-                        .map(|vc| &vc.id)
-                        .collect::<Vec<_>>()
-                )
-            })
-    }
-
-    /// (f) The declaration-site half of trade 2 above: each row asserts BOTH
-    /// that the declaration draws exactly one `ReservedTypeName` warning AND
-    /// that the annotation still resolves to the builtin — the lint is
-    /// advisory, so it must not let the user declaration win in type position.
-    ///
-    /// HOME. This test and `orientation_annotations_compile_clean` below are
-    /// full-prelude COMPILE tests in a unit-test module, and their two helpers
-    /// re-derive `reserved_name_lint_tests.rs`'s `find_template` /
-    /// `find_param_cell`. Both belong in that file beside
-    /// `structure_named_frame_emits_reserved_type_name_warning` and
-    /// `param_type_resolves_to_builtin_direction_when_user_enum_collides`,
-    /// which pin these same contracts for `Frame` / `Direction`; they are here
-    /// only because that file was outside task 6384's module locks. The
-    /// fold-over, including deleting both helpers, is task #7196.
-    #[test]
-    fn orientation_declaration_draws_reserved_type_name_warning() {
-        for (label, source) in [
-            (
-                "structure def Orientation",
-                "structure def Orientation {}\n\
-                 structure S {\n    param o : Orientation = orient_identity()\n}",
-            ),
-            (
-                "type Orientation = Bool",
-                "pub type Orientation = Bool\n\
-                 structure S {\n    param o : Orientation = orient_identity()\n}",
-            ),
-            // The enum row is NOT redundant with the two above: an enum name
-            // reaches type position through `resolve_enum_type`, a chain
-            // separate from the alias-registry / structure-name arms, so its
-            // shadowing is only assertable here (the arm comment claims all
-            // three declaration forms; this is what stops the enum third of
-            // that claim from being prose alone).
-            (
-                "enum Orientation { A, B }",
-                "enum Orientation { A, B }\n\
-                 structure S {\n    param o : Orientation = orient_identity()\n}",
-            ),
-            (
-                "structure def Orientation3 (Display spelling)",
-                "structure def Orientation3 {}\n\
-                 structure S {\n    param o : Orientation3 = orient_identity()\n}",
-            ),
-        ] {
-            let module = compile_orientation_probe(source);
-            let reserved: Vec<&Diagnostic> = module
-                .diagnostics
-                .iter()
-                .filter(|d| {
-                    d.code == Some(reify_core::DiagnosticCode::ReservedTypeName)
-                        && d.severity == Severity::Warning
-                })
-                .collect();
-            assert_eq!(
-                reserved.len(),
-                1,
-                "{label}: declaring a type named after the new builtin must draw \
-                 exactly one W_RESERVED_TYPE_NAME warning (the predicate is \
-                 `resolve_type_name(name).is_some()`).\nsource:\n{source}\n\
-                 reserved: {reserved:#?}"
-            );
-
-            // The lint is ADVISORY: the builtin must still win in type position.
-            let errors: Vec<&Diagnostic> = module
-                .diagnostics
-                .iter()
-                .filter(|d| d.severity == Severity::Error)
-                .collect();
-            assert!(
-                errors.is_empty(),
-                "{label}: a shadowing declaration must stay Warning-only (programs \
-                 keep compiling); got errors: {errors:#?}"
-            );
-            assert_eq!(
-                probe_param_o_type(&module),
-                &Type::Orientation(3),
-                "{label}: the annotation must still resolve to the BUILTIN \
-                 Type::Orientation(3) despite the same-named user declaration"
-            );
-        }
-
-        // NON-VACUITY control: a structure whose name has no builtin arm must
-        // draw NO ReservedTypeName warning, so the assertions above cannot pass
-        // by the lint firing indiscriminately.
-        let control = compile_orientation_probe("structure def Rotor {}");
-        let control_reserved: Vec<&Diagnostic> = control
-            .diagnostics
-            .iter()
-            .filter(|d| d.code == Some(reify_core::DiagnosticCode::ReservedTypeName))
-            .collect();
-        assert!(
-            control_reserved.is_empty(),
-            "control: `structure def Rotor` binds no builtin name and must draw NO \
-             ReservedTypeName warning; got: {control_reserved:#?}"
-        );
-    }
-
-    /// (e) Annotation-surface coverage end to end through a real compile:
-    /// (a)–(d) call the resolver directly and the integration companions reach
-    /// it only through a joint's `with` DOF record, so a regression confined to
-    /// ordinary annotation positions would otherwise go unnoticed.
-    ///
-    /// The resolved-type oracle is what makes the alias and `Orientation<3>`
-    /// rows mean anything: zero-errors alone stays green if either resolves to
-    /// some wrong-but-compatible type. (`Undef` / unused-binding warnings are
-    /// irrelevant and not filtered on.)
-    #[test]
-    fn orientation_annotations_compile_clean() {
-        for (label, source) in [
-            (
-                "bare param annotation",
-                "structure S {\n    param o : Orientation = orient_identity()\n}",
-            ),
-            (
-                "Display-spelling param annotation",
-                "structure S {\n    param o : Orientation3 = orient_identity()\n}",
-            ),
-            (
-                "param annotation via a type alias bound to the name",
-                "pub type Rot = Orientation\n\
-                 structure S {\n    param o : Rot = orient_identity()\n}",
-            ),
-            // The documented spelling: docs/reify-language-spec.md and
-            // docs/reify-stdlib-reference.md both write `Orientation<3>` /
-            // `Orientation<N>`, so a user copying either lands on the
-            // argument-discarding path (Arity, header above) rather than on a
-            // diagnostic. On record here, not left emergent.
-            (
-                "documented parameterised spelling — the arg is discarded",
-                "structure S {\n    param o : Orientation<3> = orient_identity()\n}",
-            ),
-            (
-                "any arity discards identically — no arity check exists",
-                "structure S {\n    param o : Orientation<7> = orient_identity()\n}",
-            ),
-        ] {
-            let module = compile_orientation_probe(source);
-            let errors: Vec<&Diagnostic> = module
-                .diagnostics
-                .iter()
-                .filter(|d| d.severity == Severity::Error)
-                .collect();
-            assert!(
-                errors.is_empty(),
-                "{label}: `Orientation` must be usable in an ordinary annotation \
-                 position and compile with zero Error-severity diagnostics.\n\
-                 source:\n{source}\nerrors: {errors:#?}"
-            );
-            assert_eq!(
-                probe_param_o_type(&module),
-                &Type::Orientation(3),
-                "{label}: the annotation must RESOLVE to Type::Orientation(3), not \
-                 merely fail to error — for the alias row this is the only \
-                 assertion that exercises the alias→builtin hop at all.\n\
-                 source:\n{source}"
-            );
-        }
-
-        // NON-VACUITY control: a zero-errors oracle proves something only where
-        // an UNRESOLVABLE name in the same position is loud. It is, in `param`
-        // position — but not in the joint `with` DOF position (fact 1 above).
-        let control = compile_orientation_probe(
-            "structure S {\n    param o : Blorp = orient_identity()\n}",
-        );
-        let control_errors: Vec<&Diagnostic> = control
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == Severity::Error)
-            .collect();
-        assert!(
-            control_errors
-                .iter()
-                .any(|d| d.message.contains("unresolved type: Blorp")),
-            "control: an unresolvable param type MUST draw an Error-severity \
-             `unresolved type: …` diagnostic, or the zero-errors assertions above \
-             prove nothing; got: {control_errors:#?}"
         );
     }
 
@@ -6693,6 +6702,45 @@ mod tests {
             result,
             Type::projection(Type::StructureRef("X".to_string()), "M"),
             "Projection with concrete base must be unchanged by substitution"
+        );
+    }
+
+    /// A default that names an earlier type parameter below its top level
+    /// (`<A = Length, B = Option<A>>`, in the `TypeParam` form #5994 lowers the
+    /// name to) takes that parameter's filled argument at depth.
+    #[test]
+    fn argless_enum_annotation_fills_nested_earlier_param_default() {
+        let defaulted = |name: &str, default: Type| reify_ir::TypeParam {
+            name: name.to_string(),
+            bounds: vec![],
+            default: Some(default),
+        };
+        let type_params = [
+            defaulted("A", Type::length()),
+            defaulted(
+                "B",
+                Type::Option(Box::new(Type::TypeParam("A".to_string()))),
+            ),
+        ];
+        let mut diagnostics = Vec::new();
+        let ty = resolve_argless_enum_annotation(
+            "E",
+            &type_params,
+            &mut diagnostics,
+            reify_core::SourceSpan::new(0, 0),
+        );
+        assert!(
+            diagnostics.is_empty(),
+            "a fully defaulted enum must not be an arity error; got: {:?}",
+            diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ty,
+            Type::applied(
+                "E",
+                vec![Type::length(), Type::Option(Box::new(Type::length()))]
+            ),
+            "`B = Option<A>` must fill as `Option<Length>`"
         );
     }
 

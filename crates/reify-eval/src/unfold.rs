@@ -1,20 +1,31 @@
 // Recursive sub-component unfolding — unfold_recursive_sub and elaborate_child_* functions.
+//
+// Every sub's target template on these recursion paths resolves through the
+// one `DefEnv` the caller hands in, the same environment the top-level
+// sub-elaboration loop in `engine_eval.rs` uses. esc-5360-9: the nesting
+// recursion once resolved module-only while that loop also saw the stdlib, so
+// a stdlib-typed `sub o` elaborated at template scope but not at instance
+// scope, and the skip was misreported as an unknown structure.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use reify_compiler::{CompiledModule, TopologyTemplate, ValueCellKind, find_template};
+use reify_compiler::{CompiledGuardedGroup, GuardedGroupCell, TopologyTemplate, ValueCellKind};
 use reify_core::{Diagnostic, ValueCellId, VersionId};
 use reify_expr::ContainmentQuery;
 use reify_ir::{CompiledFunction, DeterminacyState, PersistentMap, Value, ValueMap};
 
 use crate::cache::{CacheStore, NodeId};
-use crate::cell_commit::{CacheLeg, CommitLegs, DeterminacyRule, TraceSource, commit_cell_result};
+use crate::cell_commit::{CacheLeg, CommitLegs, DeterminacyRule, commit_cell_result};
 use crate::cell_eval_ctx::cell_eval_ctx;
+use crate::def_env::DefEnv;
 use crate::deps::{DependencyTrace, extract_dependency_trace, take_trace};
 use crate::dirty::topological_sort;
 use crate::eval_ctx_with_meta;
-use crate::journal::EventJournal;
+use crate::geometry_ops::symbolic_cell_mint::{
+    RealizationSource, SymbolicMintScope, mint_template_keyed_instance_cell,
+};
+use crate::journal::{EventJournal, TraceSource};
 use crate::snapshot::Snapshot;
 
 /// Instance-scope reuse of a template's already-dispatched `@optimized` value —
@@ -26,39 +37,9 @@ use optimized_instance_reuse::{
     resolve_optimized_instance_cell,
 };
 
-/// Single source of truth for sub-component template resolution: the user
-/// module's templates first (module definitions shadow the prelude), then the
-/// engine's compiled stdlib prelude modules.
-///
-/// Stdlib occurrence/structure templates (e.g. `STLOutput` and `DisplayStyle`
-/// from `stdlib/io.ri`) live in `Engine::prelude` and are deliberately NOT
-/// merged into `CompiledModule::templates`, so a module-only lookup reports
-/// them as unknown (io-export δ / esc-4287-15).
-///
-/// EVERY resolver on this file's recursion paths must go through here, not bare
-/// [`find_template`]. esc-5360-9: the instance-scope nesting recursion
-/// originally resolved module-only while the top-level sub-elaboration loop in
-/// `engine_eval.rs` resolved with the prelude fallback. That asymmetry both
-/// (a) silently declined to materialise `Parent.m.o` for a prelude-typed
-/// `sub o` that DOES elaborate at template scope — reintroducing, for every
-/// prelude type, the exact instance/template gap task 5360 exists to close —
-/// and (b) recorded the skip as "target structure not found in this module",
-/// so `report_unresolvable_nested_reads` raised a NEW error naming a structure
-/// that is in fact perfectly resolvable.
-///
-/// `engine_eval::find_template_with_prelude` is the `&CompiledModule` adapter
-/// over this function; it delegates here rather than duplicating the rule.
-pub(crate) fn find_template_in_scope<'a>(
-    templates: &'a [TopologyTemplate],
-    prelude: &'a [CompiledModule],
-    name: &str,
-) -> Option<&'a TopologyTemplate> {
-    find_template(templates, name).or_else(|| {
-        prelude
-            .iter()
-            .find_map(|pm| find_template(&pm.templates, name))
-    })
-}
+mod phase1_walk;
+
+use phase1_walk::{Phase1Step, phase1_walk};
 
 /// No-op [`ContainmentQuery`]: containment stays `None` on this
 /// recursive-unfold path, matching its pre-migration behaviour (restricted-
@@ -119,7 +100,7 @@ impl ContainmentQuery for NoContainment {
 /// - `parent_entity`: the entity currently being processed (e.g., "A" at depth 0, "A.b" at depth 1)
 /// - `depth`: current recursion depth (0 = processing the top-level template)
 /// - `max_depth`: maximum allowed depth before stopping
-/// - `templates`: all templates in the module, used to look up target templates for
+/// - `env`: the definition environment that resolves the target templates of
 ///   child_template's recursive subs in Phase 2.
 /// - `node_budget`: remaining total nodes allowed across all branches. Prevents exponential
 ///   blowup when B > 1 recursive subs exist (B^D total without this limit).
@@ -139,8 +120,7 @@ pub(crate) fn unfold_recursive_sub<'t>(
     max_depth: usize,
     meta_map: &HashMap<String, HashMap<String, String>>,
     diagnostics: &mut Vec<Diagnostic>,
-    templates: &'t [TopologyTemplate],
-    prelude: &'t [CompiledModule],
+    env: DefEnv<'t>,
     node_budget: &mut usize,
 ) {
     // Check total node budget before doing any work.
@@ -233,7 +213,9 @@ pub(crate) fn unfold_recursive_sub<'t>(
     // ONE `@optimized`-name index for this recursion LEVEL's two phase calls.
     // It is not threaded across levels: `unfold_recursive_sub` is `pub(crate)`
     // and called from `engine_eval.rs`, so adding a parameter to the recursive
-    // entry point needs the hoist tracked by #7267.
+    // entry point needs a hoist into that caller (recorded in #7267), which is
+    // not being done in this code: the old evaluation orchestration is being
+    // replaced (docs/notes/old-evaluation-core-hold.md).
     let optimized_names = OptimizedNameIndex::new(functions);
 
     // Phase 1 (top-down): Set params for next_entity so the next recursion level
@@ -271,11 +253,7 @@ pub(crate) fn unfold_recursive_sub<'t>(
         // Look up the target template for next_sub from the module's template list.
         // For self-recursion, this finds the same template. For mutual recursion (A→B→A),
         // this alternates: B's sub "a" targets A, A's sub "b" targets B.
-        let next_child_template = match find_template_in_scope(
-            templates,
-            prelude,
-            &next_sub.structure_name,
-        ) {
+        let next_child_template = match env.resolve_template(&next_sub.structure_name) {
             Some(t) => t,
             None => {
                 diagnostics.push(Diagnostic::error(format!(
@@ -312,8 +290,7 @@ pub(crate) fn unfold_recursive_sub<'t>(
             max_depth,
             meta_map,
             diagnostics,
-            templates,
-            prelude,
+            env,
             node_budget,
         );
     }
@@ -335,8 +312,7 @@ pub(crate) fn unfold_recursive_sub<'t>(
         child_values,
         meta_map,
         &next_recursive_sub_names,
-        templates,
-        prelude,
+        env,
         diagnostics,
         &optimized_names,
     );
@@ -398,8 +374,7 @@ pub(crate) fn elaborate_child_instance<'t>(
     args: &[(String, reify_ir::CompiledExpr)],
     meta_map: &HashMap<String, HashMap<String, String>>,
     diagnostics: &mut Vec<Diagnostic>,
-    templates: &'t [TopologyTemplate],
-    prelude: &'t [CompiledModule],
+    env: DefEnv<'t>,
 ) {
     // ONE `@optimized`-name index for this whole instance TREE — phase 1,
     // phase 1.5, phase 2 and every nested-sub recursion level below them share
@@ -417,8 +392,7 @@ pub(crate) fn elaborate_child_instance<'t>(
         args,
         meta_map,
         diagnostics,
-        templates,
-        prelude,
+        env,
         &mut Vec::new(),
         &optimized_names,
     );
@@ -447,15 +421,16 @@ pub(crate) fn elaborate_child_instance<'t>(
 /// own `let` cells and its plain nested subs form ONE dependency-ordered walk
 /// ([`build_phase15_nodes`] + [`phase15_node_traces`] + [`topological_sort`]).
 /// A nested sub's constructor arg is compiled in `child_template`'s scope, so it
-/// may read anything that scope offers — a param (already in phase 1's
-/// `child_values`), a `let` of the child, or a sibling sub's member via
-/// `self.<sub>.<member>`. Only the param case needs no ordering; the other two
-/// must be produced *before* the consuming sub's args are evaluated, or the read
-/// falls through to the TEMPLATE-scope entry in the global map and silently
-/// substitutes the template default for this instance's value.
+/// may read anything that scope offers — a param or a guarded-group cell (both
+/// already in phase 1's `child_values`), a `let` of the child, or a sibling sub's
+/// member via `self.<sub>.<member>`. Only the first case needs no ordering; the
+/// other two must be produced *before* the consuming sub's args are evaluated,
+/// or the read falls through to the TEMPLATE-scope entry in the global map and
+/// silently substitutes the template default for this instance's value.
 ///
 /// The walk therefore threads a running `overlay` (template-scoped keys, seeded
-/// with phase 1's params): a LET node evaluates into it as a SCRATCH value, and
+/// with phase 1's params and the template's guarded-group cells at their
+/// template values): a LET node evaluates into it as a SCRATCH value, and
 /// a SUB node pre-evaluates its args against it, recurses, then projects its
 /// freshly-committed cells back into it for later nodes. Ordering by dependency
 /// rather than by declaration also makes the result order-insensitive: a sub
@@ -507,8 +482,7 @@ fn elaborate_child_instance_nested<'t, 'f>(
     args: &[(String, reify_ir::CompiledExpr)],
     meta_map: &HashMap<String, HashMap<String, String>>,
     diagnostics: &mut Vec<Diagnostic>,
-    templates: &'t [TopologyTemplate],
-    prelude: &'t [CompiledModule],
+    env: DefEnv<'t>,
     ancestors: &mut Vec<&'t str>,
     optimized_names: &OptimizedNameIndex<'f>,
 ) {
@@ -550,14 +524,13 @@ fn elaborate_child_instance_nested<'t, 'f>(
             skipped_subs.push((sub.name.as_str(), skip_reason_for_shape(sub)));
             continue;
         }
-        // Module-first, then the stdlib prelude — the SAME rule the top-level
+        // Through the environment — the SAME rule the top-level
         // sub-elaboration loop in `engine_eval.rs` applies (esc-5360-9). A bare
         // `find_template(templates, ..)` here would miss every prelude type,
         // leaving `Parent.m.<prelude-typed sub>` unelaborated while `Mid.<same
         // sub>` elaborates at template scope, and would then mis-report the
         // resolvable name as "not found in this module" below.
-        let Some(nested_template) = find_template_in_scope(templates, prelude, &sub.structure_name)
-        else {
+        let Some(nested_template) = env.resolve_template(&sub.structure_name) else {
             skipped_subs.push((
                 sub.name.as_str(),
                 "target structure not found in this module or the stdlib prelude",
@@ -666,10 +639,11 @@ fn elaborate_child_instance_nested<'t, 'f>(
     }
 
     // The running overlay: template-scoped keys visible to this instance's
-    // nested-arg evaluation, seeded with phase 1's params and extended as the
-    // walk goes. None of these SCRATCH LET values reach `child_values` — phase 2
-    // must recompute its lets against its own BFS-enriched map, and seeding it
-    // with them would mask a phase-2 regression. (The collapsed instance values
+    // nested-arg evaluation, seeded with phase 1's params and guarded-group
+    // cells and extended as the walk goes. None of these SCRATCH LET values
+    // reach `child_values` — phase 2 must recompute its lets against its own
+    // BFS-enriched map, and seeding it with them would mask a phase-2
+    // regression. (The collapsed instance values
     // gathered into `collapsed` are the one deliberate exception; the hand-off
     // below says why they are not the same thing.)
     let mut overlay = child_values.clone();
@@ -702,55 +676,18 @@ fn elaborate_child_instance_nested<'t, 'f>(
             // let-eval scope, so the scratch value equals the value phase 2
             // will commit.
             Phase15Node::Let { key, expr } => {
-                // task #6662: the invariant above covers `@optimized` cells
-                // too, and ONLY because this arm resolves them the same way
-                // phase 2 does. Phase 2 commits the template's dispatched value
-                // for a reusable `@optimized` cell; if this arm body-inlined
-                // instead, the overlay would hold the `.ri` sentinel while the
-                // committed cell held the real value — and since the overlay is
-                // exactly what nested subs' ctor args are pre-evaluated
-                // against, a `sub sink = Leaf(seed: computed)` would silently
-                // receive the stale sentinel. That is a quieter instance of the
-                // defect #6662 exists to fix, which is why it routes through
-                // the SAME helper rather than a second copy of the rule.
-                //
-                // No diagnostic is emitted here: phase 2 is the authoritative
-                // site and sees the same cell, so reporting from both would
-                // double every warning. That justification holds ONLY because
-                // the two sites reach the same decision on the same cell — see
-                // `resolve_optimized_instance_cell`'s "Why the two instance maps
-                // reach the SAME decision" for the measured argument, and the
-                // parity tests it names.
-                //
-                // `node_traces` cannot supply `reads` here: it NORMALISES each
-                // read onto a phase-1.5 node key (dropping param reads, remapping
-                // cross-sub reads onto their sub node) so `topological_sort` can
-                // see the edges, which is the wrong set for a value comparison.
-                // The raw trace is what the gate needs — and it is passed as a
-                // CLOSURE so the tree walk happens only on the `@optimized`
-                // path; every other scratch let pays one hash lookup instead of
-                // a full `extract_dependency_trace`.
-                let v = match resolve_optimized_instance_cell(
-                    expr,
-                    optimized_names,
-                    child_template,
-                    &key.member,
-                    || extract_dependency_trace(expr).reads,
+                let v = eval_scratch_let(
                     &overlay,
+                    key,
+                    expr,
+                    child_template,
+                    optimized_names,
                     values,
-                ) {
-                    OptimizedInstanceResolution::Reuse(v) => v,
-                    OptimizedInstanceResolution::NotOptimized
-                    | OptimizedInstanceResolution::Unreusable { .. } => eval_child_expr(
-                        &overlay,
-                        expr,
-                        functions,
-                        meta_map,
-                        &snapshot.values,
-                        &arg_runtime_sink,
-                        &arg_containment,
-                    ),
-                };
+                    functions,
+                    meta_map,
+                    &snapshot.values,
+                    &arg_runtime_sink,
+                );
                 overlay.insert(key.clone(), v);
             }
             // Pre-evaluate the nested sub's constructor args HERE, in this
@@ -816,8 +753,7 @@ fn elaborate_child_instance_nested<'t, 'f>(
                     &concrete_args,
                     meta_map,
                     diagnostics,
-                    templates,
-                    prelude,
+                    env,
                     ancestors,
                     optimized_names,
                 );
@@ -936,8 +872,7 @@ fn elaborate_child_instance_nested<'t, 'f>(
         child_values,
         meta_map,
         &nested_sub_names,
-        templates,
-        prelude,
+        env,
         diagnostics,
         optimized_names,
     );
@@ -1310,120 +1245,96 @@ fn eval_child_expr(
     reify_expr::eval_expr(expr, &ctx)
 }
 
-/// The Param cells of `child_template` in dependency order, so a default that
-/// reads a sibling param sees it already in `child_values`. Same
-/// [`extract_dependency_trace`] + [`topological_sort`] pair
-/// [`elaborate_child_lets_only`] uses for lets: `run_unified_pass_seeded` counts
-/// only in-seed predecessors, so a read naming a let, a global or another entity
-/// contributes no edge and needs no filtering here.
+/// The value of a SCRATCH let: one evaluated into a phase-local map (phase 1's
+/// `scope`, phase 1.5's `overlay`) so later cells can read it, and never
+/// committed. Phase 2 owns the commit.
 ///
-/// Two rules are invisible from the call site, and both are pinned by
-/// tests/harness_engine/instance_scope_param_default_order.rs:
+/// A scratch value must equal what phase 2 commits, so an `@optimized` let is
+/// resolved through the same [`resolve_optimized_instance_cell`] gate phase 2
+/// uses (task #6662). Body-inlining instead would hand every reader the `.ri`
+/// sentinel while the committed cell held the dispatched value. For the same
+/// parity reason an `Undef` scratch value is minted exactly as phase 2's let
+/// site mints it (see [`crate::geometry_ops::symbolic_cell_mint`]).
 ///
-/// - A param named by `args` contributes NO edge. Its `default_expr` is never
-///   evaluated — the arg is evaluated against the PARENT's `values`, the same
-///   scope asymmetry the `@optimized` wiring comment at the args arm calls out —
-///   so edges taken from it are INVENTED, and an invented 2-cycle (`param p = q
-///   param q = p` with `q` arg-supplied) would send both cells into the residue
-///   below, reproducing for arg-supplied instances the bug this ordering closes.
-/// - [`topological_sort`] (Kahn) reports a cycle by OMISSION, so omitted cells
-///   are APPENDED in declaration order rather than dropped: they commit as
-///   `Undef` today, and dropping them would delete cells that exist. The cycle
-///   is already reported once by template scope, so this site stays silent
-///   rather than double-reporting — the mistake [`phase15_cycle_members`]' doc
-///   comment was written to prevent.
-fn params_in_dependency_order<'t>(
-    child_template: &'t TopologyTemplate,
-    args: &[(String, reify_ir::CompiledExpr)],
-) -> Vec<&'t reify_compiler::ValueCellDecl> {
-    let param_cells: Vec<&reify_compiler::ValueCellDecl> = child_template
-        .value_cells
-        .iter()
-        .filter(|c| c.kind == ValueCellKind::Param)
-        .collect();
-
-    // This runs for EVERY param of EVERY instance, collection elements
-    // included, so the cheap exits come first: fewer than two params admits no
-    // edge at all and needs no expression walk, and below, no sibling read
-    // means declaration order is ALREADY a dependency order. Only the third
-    // path pays for [`topological_sort`], whose ready set is a
-    // `BTreeSet<DebugOrd>` that formats both operands on every comparison.
-    if param_cells.len() < 2 {
-        return param_cells;
+/// Silent: phase 2 sees the same cell and owns the decline report, so reporting
+/// here would double every warning. Phase 1.5's overlay reaches phase 2's
+/// decision. Phase 1's scope does not when the let reads a sub member, and what
+/// that costs is measured under "Why the two instance maps reach the SAME
+/// decision" on [`resolve_optimized_instance_cell`].
+///
+/// The gate gets the RAW read trace, not phase 1.5's `node_traces`, which are
+/// normalised onto phase-1.5 node keys: the wrong set for a value comparison.
+/// It is a closure, so only an `@optimized` let pays for the expression walk.
+#[allow(clippy::too_many_arguments)]
+fn eval_scratch_let(
+    scope: &ValueMap,
+    key: &ValueCellId,
+    expr: &reify_ir::CompiledExpr,
+    child_template: &TopologyTemplate,
+    optimized_names: &OptimizedNameIndex<'_>,
+    global_values: &ValueMap,
+    functions: &[CompiledFunction],
+    meta_map: &HashMap<String, HashMap<String, String>>,
+    determinacy: &PersistentMap<ValueCellId, (Value, DeterminacyState)>,
+    runtime_sink: &RefCell<Vec<Diagnostic>>,
+) -> Value {
+    match resolve_optimized_instance_cell(
+        expr,
+        optimized_names,
+        child_template,
+        &key.member,
+        || extract_dependency_trace(expr).reads,
+        scope,
+        global_values,
+    ) {
+        OptimizedInstanceResolution::Reuse(v) => v,
+        OptimizedInstanceResolution::NotOptimized
+        | OptimizedInstanceResolution::Unreusable { .. } => mint_template_keyed_instance_cell(
+            eval_child_expr(
+                scope,
+                expr,
+                functions,
+                meta_map,
+                determinacy,
+                runtime_sink,
+                &NoContainment,
+            ),
+            ValueCellKind::Let,
+            key,
+            expr,
+            &SymbolicMintScope {
+                realizations: RealizationSource::Template(child_template),
+                values: scope,
+                functions,
+                meta_map,
+            },
+        ),
     }
+}
 
-    // Borrowed, so the common path below allocates no `NodeId` at all.
-    let sibling_ids: HashSet<&ValueCellId> = param_cells.iter().map(|c| &c.id).collect();
-    // Two param cells of one template cannot share a member name. Fires loud in
-    // debug/test builds; in release a collision costs ordering only, because
-    // the residue below is keyed on the declaration INDEX rather than on node
-    // identity, so the shadowed cell stays unplaced and is still committed.
-    debug_assert_eq!(
-        sibling_ids.len(),
-        param_cells.len(),
-        "params_in_dependency_order: duplicate param member name in template {}",
-        child_template.name,
-    );
-
-    let traces_by_index: Vec<DependencyTrace> = param_cells
+/// Every cell the template's guarded groups own
+/// ([`CompiledGuardedGroup::owned_cells`]). No sub instance is stamped with one,
+/// because cell_contributions stamps an instance from the child's value_cells
+/// only.
+fn guarded_group_cells(template: &TopologyTemplate) -> impl Iterator<Item = &ValueCellId> {
+    template
+        .guarded_groups
         .iter()
-        .map(|cell| {
-            // The SAME predicate the loop body uses to pick the args arm, so the
-            // two sites cannot disagree about which params are arg-supplied.
-            if args.iter().any(|(name, _)| *name == cell.id.member) {
-                DependencyTrace::default()
-            } else {
-                cell.default_expr
-                    .as_ref()
-                    .map(extract_dependency_trace)
-                    .unwrap_or_default()
-            }
-        })
-        .collect();
-
-    let reads_a_sibling = traces_by_index
-        .iter()
-        .flat_map(|t| &t.reads)
-        .any(|r| sibling_ids.contains(&r));
-    if !reads_a_sibling {
-        return param_cells;
-    }
-
-    let nodes: Vec<NodeId> = param_cells
-        .iter()
-        .map(|c| NodeId::Value(c.id.clone()))
-        .collect();
-    let node_ids: HashSet<NodeId> = nodes.iter().cloned().collect();
-    let traces: HashMap<NodeId, DependencyTrace> =
-        nodes.iter().cloned().zip(traces_by_index).collect();
-
-    let sorted = topological_sort(&node_ids, &traces);
-    let mut placed = vec![false; param_cells.len()];
-    let mut ordered: Vec<&reify_compiler::ValueCellDecl> = Vec::with_capacity(param_cells.len());
-    for nid in &sorted {
-        // First not-yet-placed cell carrying this node id, so one sorted node
-        // consumes one declaration slot; see the `debug_assert_eq!` above.
-        let next = (0..param_cells.len()).find(|i| !placed[*i] && &nodes[*i] == nid);
-        if let Some(i) = next {
-            placed[i] = true;
-            ordered.push(param_cells[i]);
-        }
-    }
-    ordered.extend(
-        (0..param_cells.len())
-            .filter(|i| !placed[*i])
-            .map(|i| param_cells[i]),
-    );
-    ordered
+        .flat_map(CompiledGuardedGroup::owned_cells)
+        .map(GuardedGroupCell::id)
 }
 
 /// Phase 1: Evaluate and store only the param cells for a child instance.
 ///
-/// Params are visited in dependency order ([`params_in_dependency_order`]), so a
-/// default that reads a sibling param — whatever order the two are declared in —
-/// sees that sibling already in `child_values`.
+/// Cells are visited in [`phase1_walk`] order, so a default that reads a sibling
+/// param or a sibling let, whatever order they are declared in, sees it already
+/// in scope. A let a default reads is evaluated as a scratch value only: it is
+/// never committed or returned here, and phase 2 commits it.
 ///
-/// Returns the template-scoped child_values map (params only) for use in phase 2.
+/// Returns the template-scoped child_values map for use in phase 2: the params,
+/// plus the template's guarded-group cells at their template values. An instance
+/// holds no cell of its own for a guarded-group cell, so its read resolves at
+/// the template's value.
 /// All param values are also written to the global `values`, `snapshot`, journal, and cache.
 #[allow(clippy::too_many_arguments)]
 fn elaborate_child_params_only<'f>(
@@ -1440,7 +1351,16 @@ fn elaborate_child_params_only<'f>(
     diagnostics: &mut Vec<Diagnostic>,
     optimized_names: &OptimizedNameIndex<'f>,
 ) -> ValueMap {
-    let mut child_values = ValueMap::new();
+    // What defaults are evaluated against: the guarded-group seeds, the params
+    // so far and the scratch lets. The scratch lets are removed before return,
+    // so phase 2 stays the sole committer of every let.
+    let mut scope = ValueMap::new();
+    for id in guarded_group_cells(child_template) {
+        if let Some(value) = values.get(id) {
+            scope.insert(id.clone(), value.clone());
+        }
+    }
+    let mut scratch_lets: Vec<&ValueCellId> = Vec::new();
     // runtime_sink is required by `cell_eval_ctx`; its contents are
     // discarded rather than surfaced — pre-migration this path never surfaced
     // eval-time diagnostics, and the `diagnostics` param added by the #6662
@@ -1448,7 +1368,27 @@ fn elaborate_child_params_only<'f>(
     // decline below), deliberately not a general drain for this sink.
     let runtime_sink = RefCell::new(Vec::new());
     let containment = NoContainment;
-    for cell in params_in_dependency_order(child_template, args) {
+    for step in phase1_walk(child_template, args) {
+        let cell = match step {
+            Phase1Step::Param(cell) => cell,
+            Phase1Step::ScratchLet { key, expr } => {
+                let v = eval_scratch_let(
+                    &scope,
+                    key,
+                    expr,
+                    child_template,
+                    optimized_names,
+                    values,
+                    functions,
+                    meta_map,
+                    &snapshot.values,
+                    &runtime_sink,
+                );
+                scope.insert(key.clone(), v);
+                scratch_lets.push(key);
+                continue;
+            }
+        };
         let member = &cell.id.member;
         let scoped_id = ValueCellId::new(scoped_entity, member);
 
@@ -1466,11 +1406,11 @@ fn elaborate_child_params_only<'f>(
             .map(|(_, det)| *det == DeterminacyState::Auto)
             .unwrap_or(false)
         {
-            // Still populate child_values from the snapshot so that
-            // downstream let-bindings that reference this member see a
-            // consistent value (Undef for now; the solver will resolve it).
+            // Still populate the scope from the snapshot so that downstream
+            // cells that reference this member see a consistent value (Undef
+            // for now; the solver will resolve it).
             if let Some((val, _)) = snapshot.values.get(&scoped_id) {
-                child_values.insert(cell.id.clone(), val.clone());
+                scope.insert(cell.id.clone(), val.clone());
             }
             continue;
         }
@@ -1511,7 +1451,7 @@ fn elaborate_child_params_only<'f>(
                 child_template,
                 member,
                 || extract_dependency_trace(default_expr).reads,
-                &child_values,
+                &scope,
                 values,
             );
 
@@ -1531,10 +1471,10 @@ fn elaborate_child_params_only<'f>(
             // closes, the gate flips to true and this site starts reporting,
             // which is the point of wiring it now.
             //
-            // SIBLING READS. This loop walks `params_in_dependency_order`, so a
-            // default that reads a sibling PARAM finds it in `child_values`
-            // whatever order the two are declared in, and the gate no longer
-            // compares `None` (instance) against `Some(v)` (global) for a purely
+            // SIBLING READS. This loop walks `phase1_walk`, so a default that
+            // reads a sibling param or a sibling let finds it in `scope`,
+            // whatever order they are declared in, and the gate does not compare
+            // `None` (instance) against `Some(v)` (global) for a purely
             // positional reason. The Auto-precedence branch above does insert —
             // the snapshot's `Undef` placeholder — before its `continue`, so a
             // read of an Auto-OVERRIDDEN sibling sees `Some(Undef)` rather than
@@ -1542,13 +1482,7 @@ fn elaborate_child_params_only<'f>(
             // global value and declines. That is correct: the cell's value is
             // the solver's to resolve, not this loop's.
             //
-            // STILL OPEN: a default that reads a sibling LET. This whole
-            // function runs before `elaborate_child_lets_only`, so no ordering
-            // of params among themselves reaches it; closing it is the
-            // instance-scope analogue of task #4317's template-scope phase
-            // unification, tracked by #7511.
-            //
-            // All three are pinned by
+            // Both are pinned by
             // tests/harness_engine/instance_scope_param_default_order.rs, and
             // the `@optimized` arm additionally by
             // `instance_scope_optimized_param_default_reading_a_later_sibling_is_silent`
@@ -1568,21 +1502,35 @@ fn elaborate_child_params_only<'f>(
             match resolution {
                 OptimizedInstanceResolution::Reuse(v) => v,
                 OptimizedInstanceResolution::NotOptimized
-                | OptimizedInstanceResolution::Unreusable { .. } => eval_child_expr(
-                    &child_values,
-                    default_expr,
-                    functions,
-                    meta_map,
-                    &snapshot.values,
-                    &runtime_sink,
-                    &containment,
-                ),
+                | OptimizedInstanceResolution::Unreusable { .. } => {
+                    let evaluated = eval_child_expr(
+                        &scope,
+                        default_expr,
+                        functions,
+                        meta_map,
+                        &snapshot.values,
+                        &runtime_sink,
+                        &containment,
+                    );
+                    mint_template_keyed_instance_cell(
+                        evaluated,
+                        cell.kind,
+                        &cell.id,
+                        default_expr,
+                        &SymbolicMintScope {
+                            realizations: RealizationSource::Template(child_template),
+                            values: &scope,
+                            functions,
+                            meta_map,
+                        },
+                    )
+                }
             }
         } else {
             Value::Undef
         };
 
-        child_values.insert(cell.id.clone(), val.clone());
+        scope.insert(cell.id.clone(), val.clone());
 
         // TraceSource::GuardedGroup: the PRD (§0, §8) treats this
         // recursive-unfold path and engine_eval.rs's guarded-group param
@@ -1605,12 +1553,16 @@ fn elaborate_child_params_only<'f>(
         );
     }
 
-    child_values
+    for key in scratch_lets {
+        scope.remove(key);
+    }
+    scope
 }
 
 /// Phase 2: Evaluate and store the let-binding cells for a child instance.
 ///
-/// `child_values` should contain the template-scoped params from phase 1.
+/// `child_values` should contain the template-scoped params from phase 1, and
+/// its guarded-group seeds at their template values.
 /// Before evaluating lets, this function enriches `child_values` with sub-component
 /// values projected from the global `values` map — this enables cross-level let
 /// expressions like `let total = if n > 0 then n + S.child.total else n` to see
@@ -1649,8 +1601,7 @@ fn elaborate_child_lets_only<'t, 'f>(
     mut child_values: ValueMap,
     meta_map: &HashMap<String, HashMap<String, String>>,
     elaborated_sub_names: &[&str],
-    templates: &'t [TopologyTemplate],
-    prelude: &'t [CompiledModule],
+    env: DefEnv<'t>,
     diagnostics: &mut Vec<Diagnostic>,
     optimized_names: &OptimizedNameIndex<'f>,
 ) {
@@ -1688,7 +1639,7 @@ fn elaborate_child_lets_only<'t, 'f>(
                 // fail on exactly those names and raise a spurious "unknown
                 // structure" error for a sub that WAS just elaborated.
                 let target_tmpl =
-                    find_template_in_scope(templates, prelude, &sub_decl.structure_name).or_else(
+                    env.resolve_template(&sub_decl.structure_name).or_else(
                         || {
                             diagnostics.push(Diagnostic::error(format!(
                                 "BFS seed: sub \"{}\" in \"{}\" references unknown structure \"{}\"; skipping",
@@ -1740,9 +1691,7 @@ fn elaborate_child_lets_only<'t, 'f>(
                 // For structural intermediaries, the prefix check serves the same purpose.
                 for sub_decl in &entity_template.sub_components {
                     if sub_decl.guard_state.is_compiled() {
-                        if let Some(target_tmpl) =
-                            find_template_in_scope(templates, prelude, &sub_decl.structure_name)
-                        {
+                        if let Some(target_tmpl) = env.resolve_template(&sub_decl.structure_name) {
                             queue.push_back((
                                 format!("{}.{}", depth_entity, sub_decl.name),
                                 target_tmpl,
@@ -1879,15 +1828,29 @@ fn elaborate_child_lets_only<'t, 'f>(
             // Unreusable falls through to body-inlining, unchanged from
             // pre-#6662 behaviour — only the silence is removed.
             OptimizedInstanceResolution::NotOptimized
-            | OptimizedInstanceResolution::Unreusable { .. } => eval_child_expr(
-                &child_values,
-                expr,
-                functions,
-                meta_map,
-                &snapshot.values,
-                &runtime_sink,
-                &containment,
-            ),
+            | OptimizedInstanceResolution::Unreusable { .. } => {
+                let evaluated = eval_child_expr(
+                    &child_values,
+                    expr,
+                    functions,
+                    meta_map,
+                    &snapshot.values,
+                    &runtime_sink,
+                    &containment,
+                );
+                mint_template_keyed_instance_cell(
+                    evaluated,
+                    ValueCellKind::Let,
+                    child_cell_id,
+                    expr,
+                    &SymbolicMintScope {
+                        realizations: RealizationSource::Template(child_template),
+                        values: &child_values,
+                        functions,
+                        meta_map,
+                    },
+                )
+            }
         };
         child_values.insert(child_cell_id.clone(), val.clone());
 
@@ -1973,7 +1936,7 @@ mod tests {
             CompiledModuleBuilder, TopologyTemplateBuilder, binop, gt, literal, value_ref_typed,
         };
 
-        use crate::journal::{EventKind, EventPayload};
+        use crate::journal::{CommitTag, EventKind};
 
         let guard = gt(value_ref_typed("S", "n", Type::Int), literal(Value::Int(0)));
         let n_minus_1 = binop(
@@ -1999,7 +1962,7 @@ mod tests {
         let module = CompiledModuleBuilder::new(ModulePath::single("test"))
             .template(template)
             .build();
-        let mut engine = crate::Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = crate::Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         let result = engine.eval(&module);
 
         let child_m = ValueCellId::new("S.child", "m");
@@ -2015,11 +1978,18 @@ mod tests {
             .events_for_node(&NodeId::Value(child_m.clone()));
         assert!(
             events.iter().any(|e| {
-                matches!(&e.kind, EventKind::Started)
-                    && matches!(&e.payload, Some(EventPayload::Custom(s)) if s == "guarded-group")
+                matches!(
+                    &e.kind,
+                    EventKind::Started {
+                        commit: Some(CommitTag {
+                            trace: TraceSource::GuardedGroup,
+                            ..
+                        })
+                    }
+                )
             }),
-            "expected a Started event for S.child.m carrying \
-             EventPayload::Custom(\"guarded-group\"), got: {:?}",
+            "expected a Started event for S.child.m carrying a GuardedGroup \
+             commit tag, got: {:?}",
             events
         );
     }
@@ -2092,7 +2062,7 @@ mod tests {
             .template(template_s)
             .template(template_c)
             .build();
-        let mut engine = crate::Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = crate::Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         let result = engine.eval(&module);
 
         let root_n = ValueCellId::new("S", "n");
@@ -2177,7 +2147,7 @@ mod tests {
         let module = CompiledModuleBuilder::new(ModulePath::single("test"))
             .template(template)
             .build();
-        let mut engine = crate::Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = crate::Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         let result = engine.eval(&module);
 
         let root_n = ValueCellId::new("S", "n");
@@ -2262,7 +2232,7 @@ mod tests {
         let module = CompiledModuleBuilder::new(ModulePath::single("test"))
             .template(template)
             .build();
-        let mut engine = crate::Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = crate::Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         let result = engine.eval(&module);
 
         let root_n = ValueCellId::new("S", "n");

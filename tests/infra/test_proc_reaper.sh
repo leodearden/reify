@@ -135,7 +135,7 @@ _poll_survivor_alive() {
 #   wait for them — the shared launcher for the "N self-expiring sentinels in
 #   one process group" shape used by both Test 3b (SIGTERM teardown) and the
 #   Test 3d SIGKILL self-reap regression (task 4931 / esc-3002-145 FIX #1).
-#   Intended to run inside reaper_run_in_pgroup's `eval "$_cmd" &` context, so
+#   Intended to run inside reaper_run_in_pgroup's `{ set +e; eval "$_cmd"; } &` context, so
 #   its own PID (captured by the caller via $!) becomes the process-group
 #   leader and each spawned sentinel is a child sharing that pgroup —
 #   identical topology to the inline "sleep <dur> & sleep <dur>; wait" idiom
@@ -509,6 +509,76 @@ assert "reaper_teardown after completed pass is a no-op (exits 0)" \
         reaper_run_in_pgroup "exit 0"
         reaper_teardown
         reaper_teardown
+    '
+
+# -- Test 3a-rc: a failing line keeps its own exit status, and its later
+# statements run — under the caller's `set -euo pipefail` (verify.sh's mode),
+# from an `||` caller (as _run_plan_step calls it) and from a bare statement.
+# A builtin `exit 42` (Test 3a) survives either way; an external command's
+# status and the line's errexit are what these cases pin.
+_P3_RC_DIR="$(mktemp -d)"
+_TMPDIRS+=("$_P3_RC_DIR")
+
+_P3_RC_OR_HARNESS='
+    [ -f "$LIB_REAPER" ] || exit 1
+    set -euo pipefail
+    source "$LIB_REAPER"
+    f() {
+        rc=0
+        reaper_run_in_pgroup "$CMD" || rc=$?
+        echo "rc=$rc want=$WANT"
+        [ "$rc" -eq "$WANT" ] && { [ -z "${MARK:-}" ] || [ -e "$MARK" ]; }
+    }
+    x=0
+    f || x=$?
+    exit "$x"
+'
+
+_P3_RC_BARE_HARNESS='
+    [ -f "$LIB_REAPER" ] || exit 1
+    set -euo pipefail
+    source "$LIB_REAPER"
+    trap "echo rc=\$? > \"\$OUT\"" EXIT
+    reaper_run_in_pgroup "$CMD"
+'
+
+_P3_RC_TIMEOUT_CMD='timeout 1 sleep 30'
+_P3_RC_EXIT7_CMD='sh -c "exit 7"'
+_P3_RC_LEAF_CMD='export X=1; ( for _vt in x; do timeout 1 sleep 30 || exit $?; done )'
+_P3_RC_CONFIRM_CMD='( sh -c "exit 7"; _r=$?; : > "$MARK"; exit $_r )'
+
+for _p3_arm in pgroup disabled; do
+    if [ "$_p3_arm" = disabled ]; then
+        _p3_arm_env=(REIFY_PROC_REAPER_DISABLE=1)
+    else
+        _p3_arm_env=(-u REIFY_PROC_REAPER_DISABLE)
+    fi
+
+    assert "reaper_run_in_pgroup ($_p3_arm arm, ||-caller): 'timeout 1 sleep 30' returns 124" \
+        env "${_p3_arm_env[@]}" LIB_REAPER="$LIB_REAPER" WANT=124 CMD="$_P3_RC_TIMEOUT_CMD" \
+        bash -c "$_P3_RC_OR_HARNESS"
+
+    assert "reaper_run_in_pgroup ($_p3_arm arm, ||-caller): 'sh -c \"exit 7\"' returns 7" \
+        env "${_p3_arm_env[@]}" LIB_REAPER="$LIB_REAPER" WANT=7 CMD="$_P3_RC_EXIT7_CMD" \
+        bash -c "$_P3_RC_OR_HARNESS"
+
+    assert "reaper_run_in_pgroup ($_p3_arm arm, ||-caller): the selective-infra leaf shape returns its member's 124" \
+        env "${_p3_arm_env[@]}" LIB_REAPER="$LIB_REAPER" WANT=124 CMD="$_P3_RC_LEAF_CMD" \
+        bash -c "$_P3_RC_OR_HARNESS"
+
+    assert "reaper_run_in_pgroup ($_p3_arm arm, ||-caller): the confirm-wrapper shape returns 7 and runs its recorder" \
+        env "${_p3_arm_env[@]}" LIB_REAPER="$LIB_REAPER" WANT=7 CMD="$_P3_RC_CONFIRM_CMD" \
+            MARK="$_P3_RC_DIR/mark-or-$_p3_arm" \
+        bash -c "$_P3_RC_OR_HARNESS"
+done
+
+assert "reaper_run_in_pgroup (pgroup arm, bare caller): the confirm-wrapper shape returns 7 and runs its recorder" \
+    env -u REIFY_PROC_REAPER_DISABLE LIB_REAPER="$LIB_REAPER" CMD="$_P3_RC_CONFIRM_CMD" \
+        MARK="$_P3_RC_DIR/mark-bare" OUT="$_P3_RC_DIR/out-bare" HARNESS="$_P3_RC_BARE_HARNESS" \
+    bash -c '
+        bash -c "$HARNESS" || true
+        cat "$OUT"
+        [ "$(cat "$OUT")" = "rc=7" ] && [ -e "$MARK" ]
     '
 
 # Uniquely-named copied-sleep marker binary for Test 3b (task 4931 /
@@ -1447,5 +1517,119 @@ assert "reap-orphans (non-dry-run) does not emit the spared/non-orphan diagnosti
         rm -f "$_err"
         exit "$_rc"
     '
+
+# ===========================================================================
+# Part 10 — deps-glob gate is CWD-independent (task 9661)
+# ===========================================================================
+#
+# The reaper never cd's, so it runs from whatever CWD its cron/post-cancel
+# caller had. An unquoted split of the deps-glob list also pathname-expands
+# each pattern against that CWD: from a CWD holding */target/*/deps/* trees
+# the patterns collapse to relative decoy literals and the gate silently
+# matches nothing. Same root cause as scripts/sample-test-binary-concurrency.sh
+# defect (c) (tests/infra/test_test_binary_concurrency_sampler.sh A10a).
+#
+# 10a runs the PRODUCTION DEFAULT deps glob. The fake binary sits under
+# target/release/deps, which only the SECOND of the default's two
+# space-separated patterns matches, so the same assert also fails a "fix" that
+# stops word-splitting the list or only honours its first element.
+
+echo ""
+echo "--- Part 10: deps-glob gate is CWD-independent (task 9661) ---"
+
+_SENT_CWDGLOB=$(($$ * 10 + 2))
+_P10_DIR="$(mktemp -d)"
+_TMPDIRS+=("$_P10_DIR")
+mkdir -p "$_P10_DIR/target/release/deps"
+_CWDGLOB_BIN="$_P10_DIR/target/release/deps/reify_cwdglob_${_SENT_CWDGLOB}"
+cp "$(command -v sleep)" "$_CWDGLOB_BIN"
+chmod +x "$_CWDGLOB_BIN"
+
+_P10_CWD="$(mktemp -d)"
+_TMPDIRS+=("$_P10_CWD")
+mkdir -p "$_P10_CWD/decoy/target/debug/deps" "$_P10_CWD/decoy/target/release/deps"
+touch "$_P10_CWD/decoy/target/debug/deps/x" "$_P10_CWD/decoy/target/release/deps/x"
+
+assert "10-pre: fixture precondition — both default deps patterns pathname-expand to decoys in the scratch CWD" \
+    bash -c 'cd "$1" && set -- */target/debug/deps/* && [ "$1" = decoy/target/debug/deps/x ] \
+        && set -- */target/release/deps/* && [ "$1" = decoy/target/release/deps/x ]' _ "$_P10_CWD"
+
+# _p10_probe <ppid-list-prefix> [<deps-glob>]
+#   Launches the fixture binary, runs `reap-orphans --dry-run` from _P10_CWD
+#   and succeeds iff the dry run reports it. The orphan-ppid list is
+#   <ppid-list-prefix> followed by the fixture's real PPID; <deps-glob> sets
+#   REIFY_REAPER_DEPS_GLOB, and omitting it leaves the production default.
+_p10_probe() {
+    local _ppid_prefix="$1"
+    local -a _deps_glob_env=(-u REIFY_REAPER_DEPS_GLOB)
+    [ "$#" -ge 2 ] && _deps_glob_env=("REIFY_REAPER_DEPS_GLOB=$2")
+    [ -f "$LIB_REAPER" ] || { echo "FAIL: LIB_REAPER not found at $LIB_REAPER" >&2; exit 1; }
+    _abs_sleep=$(command -v sleep)
+    _abs_ps=$(command -v ps)
+    _abs_kill=$(command -v kill)
+    _abs_grep=$(command -v grep)
+    _abs_awk=$(command -v awk)
+    _abs_readlink=$(command -v readlink)
+
+    # Pre-clean stale instances of this fixture binary.
+    "$_abs_ps" -A -o pid,args 2>/dev/null \
+        | "$_abs_grep" -E "reify_cwdglob_${_SENT_CWDGLOB}" \
+        | "$_abs_awk" "{print \$1}" \
+        | while read -r _p; do "$_abs_kill" -9 "$_p" 2>/dev/null || true; done
+
+    "$_CWDGLOB_BIN" "$_SENTINEL_SLEEP_SECS" </dev/null >/dev/null 2>&1 &
+    _pid=$!
+
+    # Causal gate: wait until the child is running the fixture binary,
+    # so /proc/<pid>/exe is what the deps-glob gate will read.
+    _tries=0
+    until [ "$("$_abs_readlink" "/proc/$_pid/exe" 2>/dev/null)" = "$_CWDGLOB_BIN" ]; do
+        _tries=$((_tries + 1))
+        if [ "$_tries" -gt "$_POLL_ATTEMPTS_PIDFILE" ]; then
+            echo "FAIL: fixture binary never appeared as /proc/$_pid/exe" >&2
+            "$_abs_kill" -9 "$_pid" 2>/dev/null || true
+            wait "$_pid" 2>/dev/null || true
+            exit 1
+        fi
+        load_tolerant_sleep_tick
+    done
+
+    _ppid=$("$_abs_ps" -o ppid= -p "$_pid" 2>/dev/null | tr -d " " || echo "")
+    [ -n "$_ppid" ] || { echo "FAIL: could not read PPID of fixture binary" >&2; "$_abs_kill" -9 "$_pid" 2>/dev/null || true; exit 1; }
+
+    _err=$(mktemp)
+    cd "$_P10_CWD" || exit 1
+    env "${_deps_glob_env[@]}" \
+        REIFY_REAPER_MIN_AGE_SECS=0 \
+        REIFY_REAPER_ORPHAN_PPIDS="${_ppid_prefix}${_ppid}" \
+        REIFY_REAPER_COMMS="" \
+        REIFY_REAPER_UID="$(id -u)" \
+        bash "$LIB_REAPER" reap-orphans --dry-run >/dev/null 2>"$_err" || true
+
+    _rc=0
+    "$_abs_grep" -qF "reap-orphans [dry-run]: pid=$_pid " "$_err" || _rc=1
+
+    "$_abs_kill" -9 "$_pid" 2>/dev/null || true
+    wait "$_pid" 2>/dev/null || true
+    rm -f "$_err"
+    exit "$_rc"
+}
+export -f _p10_probe
+
+# -- Test 10a: the default deps glob still matches from that CWD --
+assert "reap-orphans --dry-run with the DEFAULT deps glob reports a matching binary from a CWD where the glob expands (task 9661)" \
+    env LIB_REAPER="$LIB_REAPER" _CWDGLOB_BIN="$_CWDGLOB_BIN" _SENT_CWDGLOB="$_SENT_CWDGLOB" \
+        _P10_CWD="$_P10_CWD" _SENTINEL_SLEEP_SECS="$_SENTINEL_SLEEP_SECS" \
+        _POLL_ATTEMPTS_PIDFILE="$_POLL_ATTEMPTS_PIDFILE" bash -c '_p10_probe ""'
+
+# -- Test 10b: one-entry-per-line lists keep every line --
+# The lists are whitespace-separated, newlines included, so a list written one
+# entry per line must reach its later lines. Only the SECOND line of each list
+# matches the fixture.
+assert "reap-orphans --dry-run honours the later lines of newline-separated deps-glob and orphan-ppid lists (task 9661)" \
+    env LIB_REAPER="$LIB_REAPER" _CWDGLOB_BIN="$_CWDGLOB_BIN" _SENT_CWDGLOB="$_SENT_CWDGLOB" \
+        _P10_CWD="$_P10_CWD" _SENTINEL_SLEEP_SECS="$_SENTINEL_SLEEP_SECS" \
+        _POLL_ATTEMPTS_PIDFILE="$_POLL_ATTEMPTS_PIDFILE" bash -c '_p10_probe "$1" "$2"' _ \
+        $'999999999\n' $'/nonexistent-9661/*\n*/target/release/deps/*'
 
 test_summary

@@ -74,6 +74,8 @@ Relations never grip "a shape"; they grip a **datum** — the minimal carrier of
 
 `Direction` is a **new first-class type** (dimensionless, unit-normalized) — distinct from `Vector3<Length>` (a displacement) and from `Orientation`. This distinction is load-bearing: it makes "translate by a direction," "angle between two points," and "distance between two directions" *category errors at the source* (§3).
 
+> **Pointer (2026-12).** From 2026-12 the `Direction` type's contract (an enforced unit invariant, construction by `dir(...)` and conversion back by `vector(d)`, and no coercion with `Vector3<Dimensionless>`) is owned by `docs/prds/v0_6/direction-typing.md` §5. This section records the original design.
+
 ### 2.1 Projections (downward in the lattice)
 
 Each datum exposes **only the projections it has**, total downward: `axis.dir : Direction`, `axis.point : Point`; `plane.normal : Direction`, `plane.point : Point`, `plane.offset : Length`; `frame.origin : Point`, `frame.x/y/z : Direction` (or `Axis`), `frame.xy_plane : Plane`. A relation defined on a small datum **lifts** to any datum that projects onto it — structural subtyping by projection (§3.2). A datum that *lacks* a projection (`Direction` has no `→Point`; `Point` has no `→Direction`) is exactly how the type system rejects nonsense.

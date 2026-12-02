@@ -22,14 +22,17 @@ import {
   SolverProgressOverlay,
   BucklingPanel,
   FeaDiagnosticsPanel,
+  StartView,
 } from './panels';
 import type { DiagnosticEntry } from './panels';
-import type { ReferenceResult } from './editor/references';
+import { referenceSourceLocation, type ReferenceResult } from './editor/references';
 import { WarmPoolDebugPanel } from './debug/WarmPoolDebugPanel';
 import { registerDebugPanel } from './debug/types';
 import { Splitter } from './components/Splitter';
 import { alwaysMounted, mountedEntries, sidePanelTracks, type SidePanelEntry } from './app/sidePanel';
-import { createSubscriptionSet, type SubscriptionRow } from './app/subscriptionSet';
+import { createSubscriptionSet, type SubscriptionRow, type Unsubscribe } from './app/subscriptionSet';
+import { createLauncherActions, LaunchFailure } from './app/launcherActions';
+import { createDebugBridgeStarter } from './app/debugBridgeStarter';
 import { KeyboardHelp } from './components/KeyboardHelp';
 import { CommandPalette } from './components/CommandPalette';
 import { useKeyboardShortcuts, paletteCommands, runCommand } from './hooks/useKeyboardShortcuts';
@@ -40,6 +43,8 @@ import { createSelectionStore } from './stores/selectionStore';
 import { createClaudeStore } from './stores/claudeStore';
 import { createViewStateStore, type ViewStateStore } from './stores/viewStateStore';
 import { createLayoutStore } from './stores/layoutStore';
+import { createViewportDisplayStore } from './stores/viewportDisplayStore';
+import { createLauncherStore, initialFileLoadFailureInfo, isDocumentLoaded } from './stores/launcherStore';
 import { createViewportStore, type CameraState, type ViewportState, type ViewportStore } from './stores/viewportStore';
 import { createDefPreviewStore } from './stores/defPreviewStore';
 import { createFeaModeStoreRegistry, type FeaModeStoreRegistry } from './stores/feaModeStoreRegistry';
@@ -59,6 +64,11 @@ import {
   openFile as bridgeOpenFile,
   openFileEngine as bridgeOpenFileEngine,
   saveFile as bridgeSaveFile,
+  createNewFile as bridgeCreateNewFile,
+  listRecent as bridgeListRecent,
+  recordRecent as bridgeRecordRecent,
+  takeInitialFileLoadFailure as bridgeTakeInitialFileLoadFailure,
+  setMode as bridgeSetMode,
   onFileChanged,
   onFileRemoved,
   onSerializationError,
@@ -86,7 +96,10 @@ import {
   navigateToSource,
   navigateToEntity,
   navigateFromConstraint,
+  createLocationNavigator,
+  type OpenFailureReporter,
 } from './navigation';
+import { diagnosticSourceLocation } from './panels/diagnosticsView';
 import type { ExportFormat, FileData, SourceLocation, ConstraintData, ToastMessage, ToastAction, EntityTreeNode, DisplayDirective, MeshData, AppearanceDirective, DisplayStyleData } from './types';
 import { applyTheme } from './theme';
 import { errorMessage } from './utils/errorClassifier';
@@ -105,79 +118,6 @@ import { loadViewPersistence, createDebouncedSaver, type DebouncedSaver } from '
 import { findFuzzyCandidate } from './stores/fuzzyPathMatcher';
 import type { PersistentViewState, ViewportLayoutState } from './types';
 import styles from './App.module.css';
-
-export const NEW_FILE_TEMPLATE = '// New design\n';
-
-/** Minimal structural interface required by {@link navigateToDiagnostic}.
- *  Using a structural interface keeps the function testable without depending
- *  on the concrete createEditorStore return type. */
-export interface NavigateToDiagnosticStore {
-  state: {
-    activeFile: string | null;
-    openFiles: Pick<FileData, 'path'>[];
-  };
-  setActiveFile: (path: string) => void;
-  openFile: (file: FileData) => void;
-}
-
-/**
- * Navigate the editor to a diagnostic location.
- *
- * Extracted from handleNavigateToDiagnostic so it is dependency-injected and
- * unit-testable without rendering App. Follows the precedent of
- * gotoDefinitionCommand / resolveAndNavigate (task 4206).
- *
- * Logic (implemented incrementally across γ steps):
- *  (1) Refuse span-less diagnostics (has_location === false) — strict === false
- *      so absent/undefined or true keep navigating (α's default-true contract).
- *  (2) Same-file: call setScrollToLocation only.
- *  (3) Already-open cross-file: setActiveFile then setScrollToLocation (step-4).
- *  (4) Not-open cross-file: openFile from disk then setScrollToLocation (step-6).
- *  (5) Open failure: error toast; no scroll (step-8).
- */
-export async function navigateToDiagnostic(
-  d: DiagnosticEntry,
-  deps: {
-    store: NavigateToDiagnosticStore;
-    openFile: (path: string) => Promise<FileData>;
-    setScrollToLocation: (loc: SourceLocation) => void;
-    showToast: (message: string, type: ToastMessage['type']) => void;
-  },
-): Promise<void> {
-  // (1) Refuse synthetic span-less diagnostics.
-  if (d.has_location === false) return;
-
-  const loc: SourceLocation = {
-    file_path: d.file_path,
-    line: d.line,
-    column: d.column,
-    end_line: d.end_line,
-    end_column: d.end_column,
-  };
-
-  const active = deps.store.state.activeFile;
-  if (!(active && isSameFile(d.file_path, active))) {
-    // (3) Cross-file: file is already open in a tab → switch to it.
-    const open = deps.store.state.openFiles.find((f) => isSameFile(f.path, d.file_path));
-    if (open) {
-      // (3) Already-open cross-file: just activate.
-      deps.store.setActiveFile(open.path);
-    } else {
-      // (4) Not yet open: read from disk and load into the store.
-      try {
-        const fileData = await deps.openFile(d.file_path);
-        deps.store.openFile(fileData);
-      } catch (err) {
-        deps.showToast(`Could not open ${d.file_path}: ${errorMessage(err)}`, 'error');
-        return;
-      }
-    }
-  }
-
-  // All non-error paths fall through here so the scroll fires AFTER any
-  // file-switch, guaranteeing the Editor sees the swapped doc first.
-  deps.setScrollToLocation(loc);
-}
 
 /** Type alias for a single pane's computed group (pane index + its realized meshes). */
 export interface PaneGroup {
@@ -198,7 +138,7 @@ export interface PaneGroup {
  * Pane 0 is design-main; pane ≥ 1 are model panes (Open-Q 3: no phantom panes
  * materialized for dropped directives).
  *
- * Extracted for unit-testability without rendering App (DI pattern, cf. navigateToDiagnostic).
+ * Extracted for unit-testability without rendering App (DI pattern, cf. navigation.ts createLocationNavigator).
  */
 export function computePaneGroups(
   displayPanes: DisplayDirective[],
@@ -464,8 +404,8 @@ const App: Component = () => {
     },
   });
   const claudeStore = createClaudeStore({
-    onSend: (_id, text, context) => {
-      claudeSendMessage(text, context).catch((err) => {
+    onSend: (id, text, context) => {
+      claudeSendMessage(id, text, context).catch((err) => {
         const msg = errorMessage(err);
         claudeStore.addSystemMessage('ipc_error', `Failed to send message: ${msg}`);
       });
@@ -485,6 +425,7 @@ const App: Component = () => {
 
   const viewStateStore = createViewStateStore();
   const viewportStore = createViewportStore();
+  const viewportDisplayStore = createViewportDisplayStore();
   const defPreviewStore = createDefPreviewStore();
   const mechanismStore = createMechanismStore({ getMechanismDescriptors: bridgeGetMechanismDescriptors });
   const bucklingStore = createBucklingStore();
@@ -534,6 +475,16 @@ const App: Component = () => {
     const sidecar = await loadSidecar(path);
     if (sidecar !== null) return sidecar;
     return loadViewPersistence(path);
+  }
+
+  /**
+   * An unreadable view sidecar opens the document with default views, as a
+   * wrong-version one does. By then open_file_engine has already moved the
+   * backend session to the new document, so the frontend must follow it.
+   */
+  function reportUnrestoredViews(err: unknown): null {
+    showToast(`Saved views not restored: ${errorMessage(err)}`, 'error');
+    return null;
   }
 
   // Debounced persistence of view state to localStorage.
@@ -866,6 +817,7 @@ const App: Component = () => {
         fitToViewRef: pane === 0 ? (fn: () => void) => { fitToViewFn = fn; } : undefined,
         flyToEntityRef: pane === 0 ? (fn: (path: string) => void) => { flyToEntityFn = fn; } : undefined,
         get displayAppearance() { return appearanceData().overrides; },
+        get showEdges() { return viewportDisplayStore.state.edges; },
       };
       return config;
     },
@@ -967,6 +919,7 @@ const App: Component = () => {
   }
 
   const layoutStore = createLayoutStore();
+  const launcherStore = createLauncherStore();
 
   // Init phase: loading → ready | error
   const [initPhase, setInitPhase] = createSignal<'loading' | 'ready' | 'error'>('loading');
@@ -982,8 +935,8 @@ const App: Component = () => {
 
   // Diagnostics panel state lives in layoutStore (problemsCollapsed / problemsHeight).
   // Find-uses panel state (Shift+F12 references provider, task 4202 β). Results
-  // are held in native LSP (0-based) coordinates; onNavigate converts to the
-  // 1-based SourceLocation when driving setScrollToLocation.
+  // are held in native LSP (0-based) coordinates; onNavigate converts a row with
+  // referenceSourceLocation and reveals it through revealInEditor.
   const [findUsesOpen, setFindUsesOpen] = createSignal(false);
   const [findUsesResults, setFindUsesResults] = createSignal<ReferenceResult[]>([]);
   // Both compile and tessellation diagnostics share the DiagnosticInfo schema, so the
@@ -1027,6 +980,29 @@ const App: Component = () => {
 
   // Navigation state
   const [scrollToLocation, setScrollToLocation] = createSignal<SourceLocation | null>(null);
+
+  const navigateToLocation = createLocationNavigator({
+    store: editorStore,
+    openFile: bridgeOpenFile,
+    setScrollToLocation,
+  });
+
+  // A producer's policy for a target file that cannot be opened: explicit
+  // navigations (diagnostics, find-uses, palette, MCP) toast; the best-effort
+  // source reveal of a viewport click only logs.
+  const toastOpenFailure: OpenFailureReporter = (message) => showToast(message, 'error');
+  const logOpenFailure: OpenFailureReporter = (message) =>
+    console.warn('Source reveal skipped:', message);
+
+  // The one door from a source location to the editor: every producer reveals
+  // through here so the target file is opened or activated before the scroll,
+  // and the latest reveal wins. The .catch covers throws outside the
+  // navigator's own disk-read guard.
+  function revealInEditor(loc: SourceLocation, reportOpenFailure: OpenFailureReporter): void {
+    void navigateToLocation(loc, reportOpenFailure).catch((err: unknown) => {
+      showToast(`Navigation error: ${errorMessage(err)}`, 'error');
+    });
+  }
   let flyToEntityFn: ((entityPath: string) => void) | undefined;
   let fitToViewFn: (() => void) | undefined;
   // Live-buffer getter: Editor hands App a closure over the active CM view so
@@ -1040,19 +1016,10 @@ const App: Component = () => {
     layoutStore.setProblemsCollapsed((c) => !c);
   }
 
+  // The panel stays open after navigation (docked design — no modal to dismiss).
   function handleNavigateToDiagnostic(d: DiagnosticEntry) {
-    // Delegate to the exported, dependency-injected function (γ task-4403).
-    // Panel stays open after navigation (docked design — no modal to dismiss).
-    // .catch handles unexpected synchronous throws from store/signal calls that
-    // bypass the internal try/catch (which only wraps the disk-read path).
-    void navigateToDiagnostic(d, {
-      store: editorStore,
-      openFile: bridgeOpenFile,
-      setScrollToLocation,
-      showToast,
-    }).catch((err: unknown) => {
-      showToast(`Navigation error: ${errorMessage(err)}`, 'error');
-    });
+    const loc = diagnosticSourceLocation(d);
+    if (loc) revealInEditor(loc, toastOpenFailure);
   }
 
   // Refs for splitter max-width clamping
@@ -1209,22 +1176,39 @@ const App: Component = () => {
    * Shared post-open load sequence: reads file content + engine state into
    * their stores and restores persisted view state atomically.
    *
-   * Called from both handleOpen (after picking a path) and handleNew (after
-   * writing the starter template).  Keeping this in one place ensures the
-   * batch() ordering invariant is never accidentally diverged between the two
-   * callers — the subtle race it prevents is documented in the batch() block
-   * below.
+   * This is the one open funnel behind `launcherActions.loadDocument`: the
+   * Start view, File→Open, File→New. A source the engine rejects is not a
+   * failure: open_file_engine resolves with the cold-start state, its buffer
+   * and diagnostics with no geometry, so the file opens for repair. It
+   * rejects when the file is unreadable or the engine fails, and only before
+   * its first store write, so a failure leaves the editor, the engine store
+   * and the current path on the previous document and reaches a caller that
+   * can still present it (the Start view stays up until the editor write
+   * dismisses it). Keeping
+   * this in one place also ensures the batch() ordering invariant is never
+   * accidentally diverged between callers — the subtle race it prevents is
+   * documented in the batch() block below. Once `signal` is aborted (an
+   * abandoned launcher attempt), it sends no further engine request and writes
+   * no further store. It rejects if it has not yet written a store and returns
+   * quietly otherwise, so an abandoned attempt never writes over a document
+   * opened since.
    */
-  async function loadPathIntoStores(path: string): Promise<void> {
-    const fileData = await bridgeOpenFile(path);
+  async function loadPathIntoStores(requestedPath: string, signal: AbortSignal): Promise<void> {
+    const fileData = await bridgeOpenFile(requestedPath);
+    signal.throwIfAborted();
+    // The canonical document key, not the spelling the user typed, keys the
+    // engine, the editor tab, view persistence and the save path alike.
+    const path = fileData.path;
+    const published = await bridgeOpenFileEngine(path);
+    signal.throwIfAborted();
     editorStore.openFile(fileData);
-    // Load into engine for evaluation (meshes, values, constraints)
-    engineStore.applyPublishedState(await bridgeOpenFileEngine(path));
+    engineStore.applyPublishedState(published);
 
     // Load persisted view state (sidecar > localStorage > null).
     // Apply BEFORE the entity tree triggers regenerateAutoViews so persisted
     // user views are in place when auto views are generated.
-    const persisted = await loadPersistedViews(path);
+    const persisted = await loadPersistedViews(path).catch(reportUnrestoredViews);
+    if (signal.aborted) return;
     // Wrap the three store writes in a single batch so the debounced-save
     // effect observes the path transition AND the new view/camera state
     // atomically.  Without batch(), a future refactor that reorders or
@@ -1262,33 +1246,36 @@ const App: Component = () => {
     return await bridgeAsk('You have unsaved changes. Discard them?');
   }
 
+  /** A File-menu failure's toast text: a LaunchFailure leads with its code. */
+  function launchFailureText(err: unknown): string {
+    return err instanceof LaunchFailure ? `${err.code}: ${err.message}` : errorMessage(err);
+  }
+
   async function handleOpen() {
-    if (!(await confirmDiscardIfDirty())) return;
     try {
+      launcherActions.refuseIfDocumentPending();
+      if (!(await confirmDiscardIfDirty())) return;
       const path = await pickOpenPath();
       if (!path) return;
-      await loadPathIntoStores(path);
+      await launcherActions.openDocument(path);
     } catch (err) {
-      const msg = errorMessage(err);
+      const msg = launchFailureText(err);
       console.error('Open file failed:', msg);
       showToast(`Open file failed: ${msg}`, 'error');
     }
   }
 
   async function handleNew() {
-    if (!(await confirmDiscardIfDirty())) return;
     try {
+      launcherActions.refuseIfDocumentPending();
+      if (!(await confirmDiscardIfDirty())) return;
       const path = await pickSavePath('untitled.ri', 'ri');
       if (!path) return;
-      await bridgeSaveFile(path, NEW_FILE_TEMPLATE);
-      // Partial-failure note: if bridgeSaveFile succeeds but loadPathIntoStores
-      // throws (e.g. the engine rejects the new file), the stub .ri template is
-      // left on disk at the user-chosen path.  This is intentional — the file is
-      // a valid .ri starting point and the error toast lets the user open it
-      // manually via File→Open once the underlying issue is resolved.
-      await loadPathIntoStores(path);
+      // A load failure after a successful create leaves the starter file on
+      // disk at the chosen path: a valid .ri the user can open via File→Open.
+      await launcherActions.createDocument(path);
     } catch (err) {
-      const msg = errorMessage(err);
+      const msg = launchFailureText(err);
       console.error('New file failed:', msg);
       showToast(`New file failed: ${msg}`, 'error');
     }
@@ -1373,8 +1360,10 @@ const App: Component = () => {
       setShowPalette(true);
     },
     onToggleDiagnostics: handleToggleDiagnostics,
+    onToggleEdges: () => viewportDisplayStore.toggleEdges(),
   };
-  useKeyboardShortcuts(shortcutCallbacks);
+  const documentLoaded = () => isDocumentLoaded(editorStore.state);
+  useKeyboardShortcuts(shortcutCallbacks, { documentLoaded });
 
   // Palette symbol fetch — uses the same URI normalisation as Editor.tsx:104-108
   // so the request URI matches the uri used at didOpen time.
@@ -1490,7 +1479,7 @@ const App: Component = () => {
     {
       subscribe: () =>
         onNavigateToSource(({ file, line, column, end_line, end_column }) => {
-          setScrollToLocation({ file_path: file, line, column, end_line, end_column });
+          revealInEditor({ file_path: file, line, column, end_line, end_column }, toastOpenFailure);
         }),
       onFailure: (err) => console.warn('Failed to subscribe to navigate-to-source events:', err),
     },
@@ -1509,24 +1498,79 @@ const App: Component = () => {
       subscribe: () => subscribeModeShapeFrames(bucklingStore),
       onFailure: (err) => console.error('[buckling] subscribeModeShapeFrames failed:', err),
     },
-    // Debug bridge when REIFY_DEBUG=1 (dynamic import for tree-shaking).
+    // The reify-debug server is already live (REIFY_DEBUG=1 at launch), so the
+    // bridge starts without waiting on set_mode. A set_mode failure is notified
+    // and kept as the mode error; a bridge failure, the graver one, is toasted
+    // and replaces it as the mode error, as a Debug click presents it.
     {
       subscribe: async () => {
-        if (!(await isDebugEnabled())) return () => {};
-        setDebugEnabled(true);
-        const { initDebugBridge } = await import('./debug');
-        return initDebugBridge({
-          engine: engineStore,
-          editor: editorStore,
-          selection: selectionStore,
-          claude: claudeStore,
-          viewState: viewStateStore,
-          layout: layoutStore,
-        });
+        if (await isDebugEnabled()) await launcherActions.adoptLiveDebugServer();
+        return () => {};
       },
-      onFailure: (err) => console.error('[debug-bridge] init failed:', err),
+      onFailure: (err) => {
+        console.error('[debug-bridge] init failed:', err);
+        if (err instanceof LaunchFailure) {
+          launcherStore.failMode(err.toInfo());
+          showToast(`Debug bridge unavailable: ${err.message}`, 'error');
+        }
+      },
     },
   ];
+
+  /** The frontend half of the reify-debug server (dynamic import for tree-shaking). */
+  async function startDebugBridge(): Promise<Unsubscribe> {
+    const { initDebugBridge } = await import('./debug');
+    const stop = await initDebugBridge({
+      engine: engineStore,
+      editor: editorStore,
+      selection: selectionStore,
+      claude: claudeStore,
+      viewState: viewStateStore,
+      layout: layoutStore,
+      viewportDisplay: viewportDisplayStore,
+      launcher: launcherStore,
+    });
+    setDebugEnabled(true);
+    return () => {
+      setDebugEnabled(false);
+      stop();
+    };
+  }
+
+  const ensureDebugBridge = createDebugBridgeStarter({ subscriptions, start: startDebugBridge });
+
+  const launcherActions = createLauncherActions(launcherStore, {
+    loadDocument: loadPathIntoStores,
+    createNewFile: bridgeCreateNewFile,
+    recordRecent: bridgeRecordRecent,
+    listRecent: bridgeListRecent,
+    setMode: bridgeSetMode,
+    showAssistant: (open) => {
+      setChatOpen(open);
+      clampToContainer();
+    },
+    ensureDebugBridge,
+    notify: (message) => showToast(message, 'info'),
+  });
+
+  /**
+   * Show why the launch file failed to load. The backend records it before
+   * getInitialState replies, so it is read after that, and hands it out once.
+   * A source the engine rejects records no failure, because it opens: the
+   * editor presents the failing buffer with its diagnostics. Once a document
+   * is open, the Start view presents no launch failure at all.
+   */
+  async function presentInitialFileLoadFailure(): Promise<void> {
+    try {
+      const failure = await bridgeTakeInitialFileLoadFailure();
+      if (failure && alive && !documentLoaded()) {
+        launcherStore.failDocument(initialFileLoadFailureInfo(failure));
+      }
+    } catch (err) {
+      console.error('[launcher] launch file status unavailable:', err);
+      showToast(`Launch file status unavailable: ${errorMessage(err)}`, 'error');
+    }
+  }
 
   async function initApp() {
     subscriptions.disposeAll();
@@ -1546,6 +1590,9 @@ const App: Component = () => {
       return;
     }
 
+    if (!alive) return;
+
+    await presentInitialFileLoadFailure();
     if (!alive) return;
 
     // Fetch the per-dimension display-unit ladders (task #5199) in the
@@ -1912,13 +1959,13 @@ const App: Component = () => {
       return;
     }
     // Plain click or shift+click: selection is applied unconditionally inside
-    // navigateToSource (mirrors the Ctrl+click toggleSelect path). Editor
-    // source-scroll is best-effort — silently skipped for realized/derived
-    // geometry (boolean results, patterns, auto-generated sub-entities) that
-    // has no 1:1 source span.
+    // navigateToSource (mirrors the Ctrl+click toggleSelect path). The source
+    // reveal is best-effort — skipped for realized/derived geometry (boolean
+    // results, patterns, auto-generated sub-entities) that has no 1:1 source
+    // span, and a file that cannot be opened is logged rather than toasted.
     navigateToSource(entityPath, {
       getSourceLocation: bridgeGetSourceLocation,
-      scrollEditor: (loc) => setScrollToLocation(loc),
+      revealLocation: (loc) => revealInEditor(loc, logOpenFailure),
       selectEntity: (ep) => selectionStore.selectEntity(ep),
     });
   }
@@ -2102,7 +2149,7 @@ const App: Component = () => {
           runCommand={(id) => runCommand(id, shortcutCallbacks)}
           fetchSymbols={fetchPaletteSymbols}
           filePath={editorStore.state.activeFile ?? ''}
-          onJumpToLocation={(loc) => setScrollToLocation(loc)}
+          onJumpToLocation={(loc) => revealInEditor(loc, toastOpenFailure)}
           onClose={() => setShowPalette(false)}
           initialMode={paletteMode()}
         />
@@ -2136,7 +2183,12 @@ const App: Component = () => {
             onToggleChat={handleToggleChat}
             onHelp={() => setShowHelp((v) => !v)}
           />
-          <Toolbar onExport={handleExport} onFitToView={handleFitToView} />
+          <Toolbar
+            onExport={handleExport}
+            onFitToView={handleFitToView}
+            edges={viewportDisplayStore.state.edges}
+            onToggleEdges={() => viewportDisplayStore.toggleEdges()}
+          />
           <ReloadPrompt
             filePaths={Array.from(changedFiles())}
             hasDirtyFiles={confirmReload()}
@@ -2194,6 +2246,7 @@ const App: Component = () => {
                     fitToViewRef={(fn) => { fitToViewFn = fn; }}
                     entityVisibility={effectiveVisibility()}
                     displayAppearance={appearanceData().overrides}
+                    showEdges={viewportDisplayStore.state.edges}
                     feaDiagnostics={engineStore.state.feaDiagnostics}
                     feaConvergence={engineStore.state.feaConvergence}
                     feaModeStore={feaModeStores.get('design-main')}
@@ -2236,17 +2289,7 @@ const App: Component = () => {
             results={findUsesResults()}
             onClose={() => setFindUsesOpen(false)}
             onNavigate={(r) => {
-              // LSP positions are 0-based; SourceLocation/cursor is 1-based (+1).
-              // Reuses the diagnostics setScrollToLocation path, which moves the
-              // cursor AND records the ζ same-file nav-history entry (Editor.tsx
-              // scrollToLocation effect) — so nav-history needs zero new plumbing.
-              setScrollToLocation({
-                file_path: r.uri,
-                line: r.line + 1,
-                column: r.character + 1,
-                end_line: r.endLine + 1,
-                end_column: r.endCharacter + 1,
-              });
+              revealInEditor(referenceSourceLocation(r), toastOpenFailure);
               setFindUsesOpen(false);
             }}
           />
@@ -2284,6 +2327,10 @@ const App: Component = () => {
             </For>
           </div>
         </div>
+        {/* Over the still-mounted layout, so its initPhase-keyed effects run unchanged. */}
+        <Show when={!documentLoaded()}>
+          <StartView launcher={launcherStore} actions={launcherActions} />
+        </Show>
       </Show>
     </>
   );

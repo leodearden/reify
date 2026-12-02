@@ -321,6 +321,11 @@ pub fn length_spec() -> ArgSpec {
 // from rad⁻¹ to rad⁻²; a reader carrying its own tuple would have silently
 // disagreed with the registry from that day on.)
 //
+// Later tasks add constructors under the same rule (task 8674:
+// [`impulse_spec`], for `ImpulseForce.impulse`), seventeen in all; the
+// registry test `prd5_spec_constructors_read_dimensions_from_the_core_registry`
+// lists every one of them.
+//
 // # Why every one of them sets `migration_hint: None`
 //
 // `reify_core::units` today holds exactly two shared hint consts —
@@ -330,10 +335,10 @@ pub fn length_spec() -> ArgSpec {
 // literals that the EVAL layer (this module) and the COMPILE layer
 // (`reify-compiler::builtin_signatures`) must render byte-identically for the
 // same authoring mistake, so they genuinely can drift and that is what earns
-// them a shared const. None of the eleven below has a compile-layer twin to
-// keep byte-identical yet, so minting eleven more consts there would add an
+// them a shared const. None of the specs below has a compile-layer twin to
+// keep byte-identical yet, so minting more consts there would add an
 // edit site with nothing on the other end of it. The slot is left
-// INTENTIONALLY EMPTY until a consuming leaf (β…ι) grows that twin; the leaf
+// INTENTIONALLY EMPTY until a consuming leaf grows that twin; the leaf
 // that does is the one that should hoist the const, following the same
 // hoist-not-a-copy argument.
 
@@ -350,14 +355,16 @@ pub fn length_spec() -> ArgSpec {
 /// `Value::Scalar` with `DimensionVector::ANGLE` (radians). Mirrors
 /// [`length_spec`].
 ///
-/// Two families of position share this spec:
+/// Three families of position share this spec:
 ///
 /// - the PRODUCER angles — `rotate`'s and `rotate_around`'s rotation angle,
 ///   `revolve`'s sweep angle, `arc`'s `start_angle` and `end_angle`, `draft`'s
 ///   draft angle and `circular_pattern`'s total sweep;
 /// - the SELECTOR tolerances — the `tol` of the four directional face
 ///   selectors (`faces_by_normal` and siblings), which is an angular tolerance
-///   rather than a length.
+///   rather than a length;
+/// - the FORCING phases — `HarmonicForce.phase`, the phase offset φ of the
+///   modal transient's `A·sin(ωt + φ)`.
 ///
 /// A bare `Value::Real`/`Int` in one of these positions is silently read as SI
 /// **radians** by `Value::as_f64`, so an author writing `45` meaning 45° gets
@@ -570,6 +577,62 @@ pub fn rotational_damping_spec() -> ArgSpec {
     }
 }
 
+/// Returns the [`ArgSpec`] for an ANGULAR-VELOCITY reader position (rad·s⁻¹):
+/// the revolute twin of [`velocity_spec`] (`RevoluteTOTSShaper.velocity_limit`).
+///
+/// `migration_hint` is intentionally `None` — see the section banner above.
+pub fn angular_velocity_spec() -> ArgSpec {
+    ArgSpec {
+        type_name: "AngularVelocity",
+        dimension: reify_core::DimensionVector::ANGULAR_VELOCITY,
+        migration_hint: None,
+    }
+}
+
+/// Returns the [`ArgSpec`] for an ANGULAR-ACCELERATION reader position
+/// (rad·s⁻²): the revolute twin of [`acceleration_spec`]
+/// (`RevoluteTOTSShaper.acceleration_limit`, declared `Rate<AngularVelocity>`).
+///
+/// Composed from the registry as `ANGULAR_VELOCITY / TIME`, exactly as the
+/// `.ri` declaration composes it: no `ANGULAR_ACCELERATION` registry const
+/// exists yet (minting one is `docs/prds/v0_6/angle-dimension-completion.md`
+/// leaf δ's).
+///
+/// `migration_hint` is intentionally `None` — see the section banner above.
+pub fn angular_acceleration_spec() -> ArgSpec {
+    ArgSpec {
+        type_name: "AngularAcceleration",
+        dimension: reify_core::DimensionVector::ANGULAR_VELOCITY
+            .div(&reify_core::DimensionVector::TIME),
+        migration_hint: None,
+    }
+}
+
+/// Returns the [`ArgSpec`] for a TORQUE reader position (N·m·rad⁻¹): the
+/// revolute twin of [`force_spec`] (`RevoluteJointLimit.max_force`).
+///
+/// `migration_hint` is intentionally `None` — see the section banner above.
+pub fn torque_spec() -> ArgSpec {
+    ArgSpec {
+        type_name: "Torque",
+        dimension: reify_core::DimensionVector::TORQUE,
+        migration_hint: None,
+    }
+}
+
+/// Returns the [`ArgSpec`] for an IMPULSE reader position (N·s =
+/// kg·m·s⁻¹): `ImpulseForce.impulse`, the momentum a Dirac-delta forcing
+/// source transfers.
+///
+/// `migration_hint` is intentionally `None` — see the section banner above.
+pub fn impulse_spec() -> ArgSpec {
+    ArgSpec {
+        type_name: "Impulse",
+        dimension: reify_core::DimensionVector::IMPULSE,
+        migration_hint: None,
+    }
+}
+
 
 /// Returns the [`ArgSpec`] for a DELIBERATELY-BARE reader position — one whose
 /// quantity is genuinely dimensionless (a ratio, a count, a relative
@@ -667,6 +730,16 @@ pub fn accept_arg_or_bare(value: &crate::value::Value, spec: &ArgSpec) -> Accept
     }
 }
 
+/// [`accept_arg`] as a reader's `Result`: `Ok(Some(si))` accepted, `Ok(None)`
+/// unresolved, `Err` refused — the strict twin of [`read_arg_or_bare`], so a
+/// bare number at a dimensioned position is an `Err`.
+pub fn read_arg(
+    value: &crate::value::Value,
+    spec: &ArgSpec,
+) -> Result<Option<f64>, ArgRejection> {
+    acceptance_reading(accept_arg(value, spec))
+}
+
 /// [`accept_arg_or_bare`] as a reader's `Result`: `Ok(Some(si))` accepted,
 /// `Ok(None)` unresolved, `Err` refused.
 ///
@@ -679,7 +752,12 @@ pub fn read_arg_or_bare(
     value: &crate::value::Value,
     spec: &ArgSpec,
 ) -> Result<Option<f64>, ArgRejection> {
-    match accept_arg_or_bare(value, spec) {
+    acceptance_reading(accept_arg_or_bare(value, spec))
+}
+
+/// A positional [`Acceptance`] as a reader's `Result`.
+fn acceptance_reading(acceptance: Acceptance) -> Result<Option<f64>, ArgRejection> {
+    match acceptance {
         Acceptance::Accepted(si) => Ok(Some(si)),
         Acceptance::Undefined => Ok(None),
         Acceptance::Rejected(rejection) => Err(rejection),
@@ -732,8 +810,8 @@ pub enum FieldAcceptance {
 ///    rejection;
 /// 2. `Value::Option` is unwrapped — `Option(None)` →
 ///    [`FieldAcceptance::Absent`], `Option(Some(inner))` → recurse. The
-///    recursion goes all the way down, for behavioural parity with
-///    `reify-stdlib/src/flexures/common.rs`'s `scalar_si`.
+///    recursion unwraps every nesting level, so `Option(Some(Option(Some(x))))`
+///    reads as `x`.
 ///
 /// **Option unwrapping lives here and ONLY here.** [`accept_arg`] stays frozen
 /// (amendment A1), and every Option shape amendment A2 cites is a struct
@@ -762,6 +840,17 @@ pub fn accept_field(
     spec: &ArgSpec,
 ) -> FieldAcceptance {
     accept_present_field(data.fields.get(key), spec, accept_arg)
+}
+
+/// [`accept_field`] for a position that still takes the legacy bare spelling:
+/// the field twin of [`accept_arg_or_bare`], which stays the one home of the
+/// transitional bare rule.
+pub fn accept_field_or_bare(
+    data: &crate::value::StructureInstanceData,
+    key: &str,
+    spec: &ArgSpec,
+) -> FieldAcceptance {
+    accept_present_field(data.fields.get(key), spec, accept_arg_or_bare)
 }
 
 /// The strict struct-field reader: [`accept_field`] as a reader's `Result`.
@@ -844,15 +933,7 @@ fn accept_present_field(
 fn value_short_label(value: &crate::value::Value) -> String {
     match value {
         crate::value::Value::Real(_) => "Real".to_string(),
-        crate::value::Value::Scalar { dimension, .. } => {
-            if dimension.is_dimensionless() {
-                "dimensionless Scalar".to_string()
-            } else if let Some(name) = dimension.canonical_name() {
-                format!("{name} Scalar")
-            } else {
-                "dimensioned Scalar".to_string()
-            }
-        }
+        crate::value::Value::Scalar { dimension, .. } => dimension.diagnostic_scalar_label(),
         crate::value::Value::Bool(_) => "Bool".to_string(),
         crate::value::Value::Int(_) => "Int".to_string(),
         crate::value::Value::GeometryHandle { .. } => "GeometryHandle".to_string(),
@@ -941,7 +1022,7 @@ mod tests {
     fn prd5_spec_constructors_read_dimensions_from_the_core_registry() {
         use reify_core::DimensionVector as DV;
 
-        let cases: [(&str, ArgSpec, DV); 13] = [
+        let cases: [(&str, ArgSpec, DV); 17] = [
             ("pressure_spec", pressure_spec(), DV::PRESSURE),
             ("force_spec", force_spec(), DV::FORCE),
             ("mass_spec", mass_spec(), DV::MASS),
@@ -975,6 +1056,18 @@ mod tests {
                 rotational_damping_spec(),
                 DV::ROTATIONAL_DAMPING,
             ),
+            (
+                "angular_velocity_spec",
+                angular_velocity_spec(),
+                DV::ANGULAR_VELOCITY,
+            ),
+            (
+                "angular_acceleration_spec",
+                angular_acceleration_spec(),
+                DV::ANGULAR_VELOCITY.div(&DV::TIME),
+            ),
+            ("torque_spec", torque_spec(), DV::TORQUE),
+            ("impulse_spec", impulse_spec(), DV::IMPULSE),
         ];
 
         for (name, spec, expected) in cases {
@@ -986,6 +1079,31 @@ mod tests {
                 !spec.type_name.is_empty(),
                 "{name}: type_name must be non-empty (it is the `expects {{…}}` \
                  text in every rejection message)"
+            );
+        }
+    }
+
+    /// `impulse_spec` (`ImpulseForce.impulse`) reads the IMPULSE registry
+    /// const and accepts only an IMPULSE `Scalar`: a FORCE is a neighbouring
+    /// dimension, and a bare `Real` carries none.
+    #[test]
+    fn impulse_spec_accepts_only_an_impulse_scalar() {
+        use reify_core::DimensionVector as DV;
+        let spec = impulse_spec();
+        assert_eq!(spec.dimension, DV::IMPULSE);
+        assert_eq!(spec.type_name, "Impulse");
+        let scalar = |dimension| crate::value::Value::Scalar {
+            si_value: 2.5,
+            dimension,
+        };
+        assert_eq!(
+            accept_arg(&scalar(DV::IMPULSE), &spec),
+            Acceptance::Accepted(2.5)
+        );
+        for refused in [scalar(DV::FORCE), crate::value::Value::Real(2.5)] {
+            assert!(
+                matches!(accept_arg(&refused, &spec), Acceptance::Rejected(_)),
+                "{refused:?} must be refused"
             );
         }
     }
@@ -1207,7 +1325,7 @@ mod tests {
 
     fn point_load(force: crate::value::Value) -> crate::value::StructureInstanceData {
         crate::value::StructureInstanceData {
-            type_id: crate::structure_registry::StructureTypeId(1),
+            type_id: crate::StructureTypeId(1),
             type_name: "PointLoad".to_string(),
             version: 1,
             fields: [("force".to_string(), force)].into_iter().collect(),
@@ -1488,7 +1606,7 @@ mod tests {
         fields: &[(&str, crate::value::Value)],
     ) -> crate::value::StructureInstanceData {
         crate::value::StructureInstanceData {
-            type_id: crate::structure_registry::StructureTypeId(1),
+            type_id: crate::StructureTypeId(1),
             type_name: "Steel_AISI_1045".to_string(),
             version: 1,
             fields: fields
@@ -1503,6 +1621,40 @@ mod tests {
             si_value: si,
             dimension: reify_core::DimensionVector::PRESSURE,
         }
+    }
+
+    /// `accept_field_or_bare` is `accept_field` under the transitional bare
+    /// rule of [`accept_arg_or_bare`]: a bare number is accepted where a
+    /// dimensioned one belongs, a wrong dimension is still refused, and the
+    /// absent / `none` / `Undef` field shapes classify as `accept_field`'s do.
+    #[test]
+    fn accept_field_or_bare_tolerates_a_bare_number_and_refuses_a_wrong_dimension() {
+        use crate::value::Value;
+        use reify_core::DimensionVector as DV;
+        let alpha = |value: Value| steel_instance(&[("alpha", value)]);
+        let accept = |data: &crate::value::StructureInstanceData| {
+            accept_field_or_bare(data, "alpha", &frequency_spec())
+        };
+        let frequency = Value::Scalar {
+            si_value: 0.5,
+            dimension: DV::FREQUENCY,
+        };
+        assert_eq!(accept(&alpha(frequency)), FieldAcceptance::Accepted(0.5));
+        assert_eq!(
+            accept(&alpha(Value::Real(0.5))),
+            FieldAcceptance::Accepted(0.5)
+        );
+        let length = Value::Scalar {
+            si_value: 0.5,
+            dimension: DV::LENGTH,
+        };
+        assert!(
+            matches!(accept(&alpha(length)), FieldAcceptance::Rejected(_)),
+            "a LENGTH at a Frequency field must be refused"
+        );
+        assert_eq!(accept(&steel_instance(&[])), FieldAcceptance::Absent);
+        assert_eq!(accept(&alpha(Value::Option(None))), FieldAcceptance::Absent);
+        assert_eq!(accept(&alpha(Value::Undef)), FieldAcceptance::Undefined);
     }
 
     #[test]
@@ -1576,8 +1728,7 @@ mod tests {
             "a LENGTH inside Option(Some(..)) at a PRESSURE field must be Rejected"
         );
 
-        // (6) Nested Option, for behavioural parity with the recursion in
-        //     crates/reify-stdlib/src/flexures/common.rs:109 `scalar_si`.
+        // (6) Nested Option: the recursion unwraps every nesting level.
         let nested = steel_instance(&[(
             "yield_stress",
             Value::Option(Some(Box::new(Value::Option(Some(Box::new(pressure(
@@ -1587,7 +1738,7 @@ mod tests {
         assert_eq!(
             accept_field(&nested, "yield_stress", &pressure_spec()),
             FieldAcceptance::Accepted(310_000_000.0),
-            "nested Option must unwrap all the way down (parity with scalar_si)"
+            "Option(Some(Option(Some(x)))) must read as x"
         );
 
         // (7) The poisson_ratio shape: a bare Real lands at a dimensionless
@@ -1598,8 +1749,7 @@ mod tests {
             accept_field(&ratio, "poisson_ratio", &dimensionless_spec()),
             FieldAcceptance::Accepted(0.3),
             "a bare Real at a dimensionless_spec field must be Accepted \
-             (common.rs's material_numeric_field records that poisson_ratio \
-             lands as a bare Real at runtime)"
+             (a material's poisson_ratio lands as a bare Real at runtime)"
         );
         let bare_at_pressure = steel_instance(&[("youngs_modulus", Value::Real(2.0e11))]);
         assert!(

@@ -2154,8 +2154,8 @@ assert "T24e: run_all.sh exits 0 (soft-admit past the wait deadline, member pass
     test "$t24_rc" -eq 0
 
 # -- Test 25: partial FAILED/INTERRUPTED marker on outer-timeout SIGTERM (task #5147) --
-# The merge-tier envelope wraps run_all.sh in `timeout --kill-after=60 30m`
-# (verify.sh). timeout sends SIGTERM first (SIGKILL only after the kill-after
+# The merge-tier outer envelope (verify.sh's run_all.sh add_tool line) wraps
+# run_all.sh in `timeout --kill-after=...`. timeout sends SIGTERM first (SIGKILL only after the kill-after
 # grace period), so a TERM trap gets a real window to emit a reclassification
 # marker before death. Without one, a mid-run SIGTERM leaves no Summary/FAILED
 # line and dark-factory's classifier falls through to a tree_sitter_generate_error
@@ -2251,11 +2251,17 @@ if python3 -I "$VERIFY_EVENTS" wait "$T25_CHANNEL" --event member_start --where 
 # rather than assuming it from timing.
 if holder_wait_for_marker "$T25_HANG_DIR/ready"; then t25_hang_started=1; else t25_hang_started=0; fi
 kill -TERM "$t25_pid" 2>/dev/null || true
-( sleep 5; kill -KILL "$t25_pid" 2>/dev/null || true ) &
-t25_killer=$!
+# Same main-shell kill -0 backstop as T25s below, and for the same reason: a
+# `( sleep; kill ) &` helper TERMed straight after its fork still runs this
+# script's EXIT trap and wipes the fixtures before the assertions read them.
+t25_budget="$(load_tolerant_attempts 25)"
+t25_polls=0
+while kill -0 "$t25_pid" 2>/dev/null && [ "$t25_polls" -lt "$t25_budget" ]; do
+    sleep 0.2
+    t25_polls=$((t25_polls + 1))
+done
+if kill -0 "$t25_pid" 2>/dev/null; then kill -KILL "$t25_pid" 2>/dev/null || true; fi
 wait "$t25_pid" 2>/dev/null || t25_rc=$?
-kill "$t25_killer" 2>/dev/null || true
-wait "$t25_killer" 2>/dev/null || true
 
 # End the orphaned hang member now rather than leaving it to its backstop.
 t25_hang_pid="$(cat "$T25_HANG_DIR/ready" 2>/dev/null || true)"
@@ -2281,6 +2287,27 @@ if grep -Eq '^FAILED .*test_pool_boom\.sh.*\(partial\)' "$T25_OUT"; then
     assert "T25c: the partial FAILED line names test_pool_boom.sh" true
 else
     assert "T25c: the partial FAILED line names test_pool_boom.sh (got: $(sed 's/^/  | /' "$T25_OUT"))" false
+fi
+
+# 25p: the member still running when TERM lands is named, and ONLY it: the exact
+# whole line proves it is hang, whose attempt was in flight, and not boom, whose
+# attempt had ended (boom is already on the FAILED lines above).
+if grep -qxF '=== IN-FLIGHT/HUNG: test_pool_hang.sh ===' "$T25_OUT"; then
+    assert "T25p: the mid-run SIGTERM output names the member still running: '=== IN-FLIGHT/HUNG: test_pool_hang.sh ==='" true
+else
+    assert "T25p: the mid-run SIGTERM output names the member still running: '=== IN-FLIGHT/HUNG: test_pool_hang.sh ===' (got: $(sed 's/^/  | /' "$T25_OUT"))" false
+fi
+
+# 25q: the in-flight line comes before both classifier lines, so it never shifts
+# a line dark-factory's `^FAILED\s` attribution reads. A missing line is a failure.
+t25q_inflight_line="$(grep -n -m1 -F '=== IN-FLIGHT/HUNG:' "$T25_OUT" | cut -d: -f1)" || t25q_inflight_line=""
+t25q_banner_line="$(grep -n -m1 -E '^=== FAILED: .*\(partial\) ===$' "$T25_OUT" | cut -d: -f1)" || t25q_banner_line=""
+t25q_failed_line="$(grep -n -m1 -E '^FAILED .*\(partial\)$' "$T25_OUT" | cut -d: -f1)" || t25q_failed_line=""
+if [ -n "$t25q_inflight_line" ] && [ -n "$t25q_banner_line" ] && [ -n "$t25q_failed_line" ] \
+    && [ "$t25q_inflight_line" -lt "$t25q_banner_line" ] && [ "$t25q_inflight_line" -lt "$t25q_failed_line" ]; then
+    assert "T25q: the IN-FLIGHT/HUNG line precedes both '(partial)' FAILED lines" true
+else
+    assert "T25q: the IN-FLIGHT/HUNG line precedes both '(partial)' FAILED lines (IN-FLIGHT/HUNG at line '${t25q_inflight_line}', FAILED banner at '${t25q_banner_line}', FAILED at '${t25q_failed_line}'; got: $(sed 's/^/  | /' "$T25_OUT"))" false
 fi
 
 # 25i: the channel closes the interrupted run with the same names T25c reads
@@ -2340,6 +2367,12 @@ else
     assert "T25g: GREEN regression -- normal path emits no (partial) marker (got: $t25b_out)" false
 fi
 
+if [[ "$t25b_out" != *"IN-FLIGHT/HUNG"* ]]; then
+    assert "T25r: GREEN regression -- normal path emits no IN-FLIGHT/HUNG line" true
+else
+    assert "T25r: GREEN regression -- normal path emits no IN-FLIGHT/HUNG line (got: $t25b_out)" false
+fi
+
 assert "T25h: GREEN regression -- normal path exits 0" \
     test "$t25b_rc" -eq 0
 
@@ -2372,7 +2405,8 @@ _TMPDIRS+=("$TMPDIR_T25S")
 
 T25S_HANG_DIR="$TMPDIR_T25S/hang"
 mkdir -p "$T25S_HANG_DIR"
-# TMPDIR points at a test-owned dir for hygiene only: no assertion reads it.
+# TMPDIR points at a test-owned dir: T25t reads it, to confirm run_all.sh leaves
+# nothing behind in it when the deferred TERM trap ends the run.
 mkdir "$TMPDIR_T25S/tmp"
 
 MANIFEST_T25S="$TMPDIR_T25S/classification.manifest"
@@ -2453,6 +2487,23 @@ fi
 assert "T25o: run_all.sh exits 143 (the handler re-raises SIGTERM) after a SIGTERM during a capture-mode serial member (got rc $t25s_rc)" \
     test "$t25s_rc" -eq 143
 
+# 25s: the capture-mode member the deferred trap cut short is named, on
+# run_all's own stdout (not in the member's capture file).
+if grep -qxF '=== IN-FLIGHT/HUNG: test_serial_hang.sh ===' "$T25S_OUT"; then
+    assert "T25s: SIGTERM during a capture-mode serial member names it on run_all's own stdout: '=== IN-FLIGHT/HUNG: test_serial_hang.sh ==='" true
+else
+    assert "T25s: SIGTERM during a capture-mode serial member names it on run_all's own stdout: '=== IN-FLIGHT/HUNG: test_serial_hang.sh ===' (got: $t25s_dump)" false
+fi
+
+# 25t: run_all.sh removes its own scratch before it dies of the re-raised TERM.
+# The deferred trap runs only after the member, and the removal of that member's
+# private TMPDIR, has finished, so the test-owned TMPDIR must hold no entry.
+if [ -z "$(find "$TMPDIR_T25S/tmp" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    assert "T25t: the test-owned TMPDIR holds no entry after run_all.sh dies of SIGTERM during a capture-mode serial member" true
+else
+    assert "T25t: the test-owned TMPDIR holds no entry after run_all.sh dies of SIGTERM during a capture-mode serial member (left: $(ls -A "$TMPDIR_T25S/tmp" 2>&1 | tr '\n' ' '))" false
+fi
+
 assert "T25 (continued) control: the capture-mode member_start record for test_serial_hang.sh was observed before SIGTERM fired -- boom's Phase-1 failure was already on record" \
     test "$t25s_serial_started" -eq 1
 
@@ -2465,6 +2516,190 @@ if [ "$t25s_hang_outcome" = released ]; then
 else
     assert "T25 (continued) control: the serial hang member held until the test released it (outcome: ${t25s_hang_outcome:-none}), not until its own backstop" false
 fi
+
+# -- Test 25 (continued): the legacy serial branch names its in-flight member
+# and leaves TMPDIR empty on SIGTERM (task 9414) ------------------------------
+# The legacy branch (REIFY_RUN_ALL_POOL_DISABLE=1) keeps its out and rc files
+# in a name-keyed serial workdir, not the pool's index-keyed one, and the member
+# is the foreground stream pipeline. As in the capture-mode sub-case above, the
+# TERM stays pending until the member exits; the deferred trap then runs inside
+# _ra_run_member, before the rc file is written, so the member is still in
+# flight and must be named. The trap removes the serial workdir before it
+# re-raises, so the test-owned TMPDIR must hold nothing afterwards.
+echo ""
+echo "--- Test 25 (continued): the legacy serial branch names its in-flight member and leaves TMPDIR empty on SIGTERM ---"
+
+TMPDIR_T25L="$(mktemp -d)"
+_TMPDIRS+=("$TMPDIR_T25L")
+
+T25L_HANG_DIR="$TMPDIR_T25L/hang"
+mkdir -p "$T25L_HANG_DIR"
+mkdir "$TMPDIR_T25L/tmp"
+
+MANIFEST_T25L="$TMPDIR_T25L/classification.manifest"
+printf 'test_legacy_hang.sh pool\n' > "$MANIFEST_T25L"
+_t25_write_hold_member "$TMPDIR_T25L/test_legacy_hang.sh" "$T25L_HANG_DIR"
+
+T25L_OUT="$TMPDIR_T25L/stdout.txt"
+T25L_ERR="$TMPDIR_T25L/stderr.txt"
+t25l_rc=0
+
+env -u REIFY_RUN_ALL_EXCLUDE_HOST_INFRA -u REIFY_RUN_ALL_MEMBER_SUBSET -u REIFY_RUN_ALL_SUBSET_COUNT_ONLY \
+    -u REIFY_RUN_ALL_CONTENT_SKIP -u REIFY_RUN_ALL_SKIP_STATE \
+    REIFY_RUN_ALL_POOL_DISABLE=1 \
+    RUN_ALL_CLASSIFICATION_MANIFEST="$MANIFEST_T25L" \
+    REIFY_RUN_ALL_POOL_LOCK="$TMPDIR_T25L/pool.lock" \
+    REIFY_RUN_ALL_POOL_PSI_DISABLE=1 \
+    REIFY_VERIFY_EVENT_LOG="$TMPDIR_T25L/events.jsonl" \
+    TMPDIR="$TMPDIR_T25L/tmp" \
+    bash "$RUN_ALL" "$TMPDIR_T25L" >"$T25L_OUT" 2>"$T25L_ERR" &
+t25l_pid=$!
+
+if holder_wait_for_marker "$T25L_HANG_DIR/ready"; then t25l_hang_started=1; else t25l_hang_started=0; fi
+
+# The member is the foreground child, so this TERM stays pending until the
+# release below ends the member.
+kill -TERM "$t25l_pid" 2>/dev/null || true
+t25l_hang_pid="$(cat "$T25L_HANG_DIR/ready" 2>/dev/null || true)"
+if [ -n "$t25l_hang_pid" ]; then
+    holder_release "$T25L_HANG_DIR/release" "$t25l_hang_pid" || true
+else
+    touch "$T25L_HANG_DIR/release"
+fi
+# Same wait as above: run_all must die of its re-raised SIGTERM, with a
+# load-scaled SIGKILL backstop and no `( sleep; kill ) &` helper.
+t25l_budget="$(load_tolerant_attempts 25)"
+t25l_polls=0
+while kill -0 "$t25l_pid" 2>/dev/null && [ "$t25l_polls" -lt "$t25l_budget" ]; do
+    sleep 0.2
+    t25l_polls=$((t25l_polls + 1))
+done
+if kill -0 "$t25l_pid" 2>/dev/null; then kill -KILL "$t25l_pid" 2>/dev/null || true; fi
+wait "$t25l_pid" 2>/dev/null || t25l_rc=$?
+
+t25l_dump="stdout: $(sed 's/^/  | /' "$T25L_OUT" 2>&1) stderr: $(sed 's/^/  | /' "$T25L_ERR" 2>&1)" || true
+
+if grep -qxF '=== IN-FLIGHT/HUNG: test_legacy_hang.sh ===' "$T25L_OUT"; then
+    assert "T25u: SIGTERM in the legacy serial branch names the member still running: '=== IN-FLIGHT/HUNG: test_legacy_hang.sh ==='" true
+else
+    assert "T25u: SIGTERM in the legacy serial branch names the member still running: '=== IN-FLIGHT/HUNG: test_legacy_hang.sh ===' (got: $t25l_dump)" false
+fi
+
+if [ -z "$(find "$TMPDIR_T25L/tmp" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    assert "T25v: the test-owned TMPDIR holds no entry after run_all.sh dies of SIGTERM in the legacy serial branch" true
+else
+    assert "T25v: the test-owned TMPDIR holds no entry after run_all.sh dies of SIGTERM in the legacy serial branch (left: $(ls -A "$TMPDIR_T25L/tmp" 2>&1 | tr '\n' ' '))" false
+fi
+
+assert "T25w: run_all.sh exits 143 (the handler re-raises SIGTERM) after a SIGTERM in the legacy serial branch (got rc $t25l_rc)" \
+    test "$t25l_rc" -eq 143
+
+assert "T25 (legacy serial) control: the hang member had started (READY observed) before SIGTERM fired -- the signal landed on a run still mid-member" \
+    test "$t25l_hang_started" -eq 1
+
+t25l_hang_outcome="$(cat "$T25L_HANG_DIR/outcome" 2>/dev/null || true)"
+if [ "$t25l_hang_outcome" = released ]; then
+    assert "T25 (legacy serial) control: the hang member held until the test released it (outcome: released), not until its own backstop" true
+else
+    assert "T25 (legacy serial) control: the hang member held until the test released it (outcome: ${t25l_hang_outcome:-none}), not until its own backstop" false
+fi
+
+# -- Test 25 (continued): a pool worker still queued for its slot is not in
+# flight (task 9414) ---------------------------------------------------------
+# Two claims about the IN-FLIGHT/HUNG line that every sub-case above leaves
+# open, because each of them has a member running when the TERM lands:
+#   - the line is printed only when some member is in flight (an empty one
+#     would read `=== IN-FLIGHT/HUNG:  ===`, a line naming nothing);
+#   - a pool worker still waiting in slot_acquire has not started, so it is
+#     not named.
+# The pool bound is 1 and the test itself holds the only slot, so the sole
+# worker is queued behind it. Its first failed acquire emits the live
+# clock-stop marker on run_all's stderr, which is the observable fact that the
+# worker is queued; the TERM is sent only after that. The holder is released
+# only after run_all is dead and its stdout has been read, so the worker can
+# never be admitted ahead of the TERM.
+echo ""
+echo "--- Test 25 (continued): SIGTERM while the only pool worker is queued for its slot names no member ---"
+
+# _t25_wait_for_text <file> <text> -- returns 0 once <file> contains the fixed
+# string <text>. The load-scaled budget is a broken-infra backstop, not a timing
+# assertion: reaching it means the text never came.
+_t25_wait_for_text() {
+    local _file="$1" _text="$2" _polls=0 _budget
+    _budget="$(load_tolerant_attempts 100)"
+    while [ "$_polls" -lt "$_budget" ]; do
+        if grep -qF -- "$_text" "$_file" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.2
+        _polls=$((_polls + 1))
+    done
+    return 1
+}
+
+TMPDIR_T25Q="$(mktemp -d)"
+_TMPDIRS+=("$TMPDIR_T25Q")
+
+MANIFEST_T25Q="$TMPDIR_T25Q/classification.manifest"
+printf 'test_queued.sh pool\n' > "$MANIFEST_T25Q"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPDIR_T25Q/test_queued.sh"
+chmod +x "$TMPDIR_T25Q/test_queued.sh"
+
+LOCK_T25Q="$TMPDIR_T25Q/pool.lock"
+T25Q_OUT="$TMPDIR_T25Q/stdout.txt"
+T25Q_ERR="$TMPDIR_T25Q/stderr.txt"
+t25q_rc=0
+
+t25q_holder_pid="$(holder_spawn_gated "${LOCK_T25Q}.slot-1" "$TMPDIR_T25Q/holder.ready" "$TMPDIR_T25Q/holder.release")"
+if holder_wait_until_held "${LOCK_T25Q}.slot-1"; then t25q_slot_held=1; else t25q_slot_held=0; fi
+
+env -u REIFY_RUN_ALL_EXCLUDE_HOST_INFRA -u REIFY_RUN_ALL_MEMBER_SUBSET -u REIFY_RUN_ALL_SUBSET_COUNT_ONLY \
+    -u REIFY_RUN_ALL_CONTENT_SKIP -u REIFY_RUN_ALL_SKIP_STATE -u REIFY_RUN_ALL_POOL_DISABLE \
+    RUN_ALL_CLASSIFICATION_MANIFEST="$MANIFEST_T25Q" \
+    REIFY_RUN_ALL_POOL_LOCK="$LOCK_T25Q" \
+    REIFY_RUN_ALL_POOL_CONCURRENCY=1 \
+    REIFY_RUN_ALL_POOL_PSI_DISABLE=1 \
+    bash "$RUN_ALL" "$TMPDIR_T25Q" >"$T25Q_OUT" 2>"$T25Q_ERR" &
+t25q_pid=$!
+
+if _t25_wait_for_text "$T25Q_ERR" '@@REIFY_CLOCK_STOP@@ reason=test_slot_starvation'; then t25q_queued=1; else t25q_queued=0; fi
+
+# run_all's main shell is blocked in the Phase-1 `wait`, so the trap runs at once.
+kill -TERM "$t25q_pid" 2>/dev/null || true
+t25q_budget="$(load_tolerant_attempts 25)"
+t25q_polls=0
+while kill -0 "$t25q_pid" 2>/dev/null && [ "$t25q_polls" -lt "$t25q_budget" ]; do
+    sleep 0.2
+    t25q_polls=$((t25q_polls + 1))
+done
+if kill -0 "$t25q_pid" 2>/dev/null; then kill -KILL "$t25q_pid" 2>/dev/null || true; fi
+wait "$t25q_pid" 2>/dev/null || t25q_rc=$?
+
+# Read run_all's stdout before the holder lets the orphaned worker through.
+t25q_stdout="$(cat "$T25Q_OUT" 2>&1)" || true
+t25q_dump="stdout: $(sed 's/^/  | /' <<<"$t25q_stdout") stderr: $(sed 's/^/  | /' "$T25Q_ERR" 2>&1)" || true
+holder_release "$TMPDIR_T25Q/holder.release" "$t25q_holder_pid" || true
+
+if [[ "$t25q_stdout" == *'IN-FLIGHT/HUNG'* ]]; then
+    assert "T25x: SIGTERM while the only pool worker is queued for its slot prints no IN-FLIGHT/HUNG line (got: $t25q_dump)" false
+else
+    assert "T25x: SIGTERM while the only pool worker is queued for its slot prints no IN-FLIGHT/HUNG line" true
+fi
+
+if grep -qxF 'FAILED (partial)' <<<"$t25q_stdout"; then
+    assert "T25y: SIGTERM while the only pool worker is queued for its slot still prints the 'FAILED (partial)' classifier line" true
+else
+    assert "T25y: SIGTERM while the only pool worker is queued for its slot still prints the 'FAILED (partial)' classifier line (got: $t25q_dump)" false
+fi
+
+assert "T25z: run_all.sh exits 143 (the handler re-raises SIGTERM) after a SIGTERM while the only pool worker is queued for its slot (got rc $t25q_rc)" \
+    test "$t25q_rc" -eq 143
+
+assert "T25 (queued worker) control: the test held the only pool slot before run_all.sh started" \
+    test "$t25q_slot_held" -eq 1
+
+assert "T25 (queued worker) control: the worker's live clock-stop marker was observed before SIGTERM fired -- the signal landed on a worker queued in slot_acquire" \
+    test "$t25q_queued" -eq 1
 
 # -- Test 26: INTERRUPTED-worktree marker (task #5261, PRD merge-gate-health.md W4e) --
 # Proves run_all.sh detects its OWN worktree (INFRA_DIR) being removed out

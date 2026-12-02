@@ -16,6 +16,9 @@
 #            (<merge-verify>/target non-empty, clean git worktree) -> CHEAP
 #            reflink reseed via refresh-warm-base.sh --landed-commit
 #            "$(git -C <mv> rev-parse HEAD)" <mv>/target <base> (seconds).
+#            HEAD feeds refresh's anti-WIP checks; the gen is stamped with the
+#            built-at commit refresh resolves from dark-factory's on-disk pin
+#            (else HEAD), so this rung needs no verified commit of its own.
 #            On success -> exit 0 silent, NO cold-build, NO escalation.
 #            On reseed failure / base still absent -> escalate + exit non-zero
 #            (exceptional FS/source fault; P2 forbids a silent full-copy
@@ -211,6 +214,8 @@ if [ -d "$MERGE_VERIFY/target" ] && [ -n "$(ls -A "$MERGE_VERIFY/target" 2>/dev/
         escalate "rung2: warm source $MERGE_VERIFY has no resolvable git HEAD"
         exit 1
     fi
+    # HEAD binds refresh's anti-WIP checks; refresh itself resolves the built-at
+    # commit it stamps the gen with (header, Rung 2).
     _r2_rc=0
     "$REFRESH_CMD" --landed-commit "$_r2_head" "$MERGE_VERIFY/target" "$BASE_DIR" || _r2_rc=$?
     if [ "$_r2_rc" -eq 0 ] && base_healthy; then

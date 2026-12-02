@@ -9,16 +9,22 @@
 // `TypeName { field: value, ... }` shape — rather than opaque `undef`,
 // which is the SIR-α user-observable signal (PRD §7, design-decision-4).
 
+import std.fea.multi_case
+import std.fea.types
+import std.materials.fea
+
 // ── Flat construction ───────────────────────────────────────────────────────
 //
-// Concrete stdlib structures, every field defaulted. Each `let` below
-// evaluates to a flat `Value::StructureInstance`.
+// Concrete stdlib structures, every optional field defaulted. Each
+// structure-valued `let` below evaluates to a flat `Value::StructureInstance`.
+// A support's `target` is a required typed selector naming a face of `body`.
 structure def FlatPart {
     let steel    = Steel_AISI_1045()
-    let load     = PointLoad()
+    let load     = PointLoad(point: vertex(body, "tip"))
     let pressure = PressureLoad()
-    let support  = FixedSupport()
-    let pinned   = PinnedSupport()
+    let support  = FixedSupport(target: face(body, "x_min"))
+    let pinned   = PinnedSupport(target: face(body, "x_max"))
+    let body     = box(1000mm, 100mm, 100mm)
 }
 
 // ── Nested compositional construction ───────────────────────────────────────
@@ -26,10 +32,13 @@ structure def FlatPart {
 // `Beam`'s trait-typed params default to structure constructors, so a bare
 // `Beam()` yields a `Value::StructureInstance` whose `material` and `load`
 // fields are *themselves* nested `Value::StructureInstance` values
-// (step-18's nested-default recursion).
+// (step-18's nested-default recursion). A let-constructed instance such as
+// `let primary = Beam()` resolves `load`'s selector over its own geometry
+// `let body`; the geometry itself is not an instance field.
 structure def Beam {
     param material : ElasticMaterial = Steel_AISI_1045()
-    param load     : Load            = PointLoad()
+    param load     : Load            = PointLoad(point: vertex(body, "tip"))
+    let body = box(1000mm, 100mm, 100mm)
 }
 
 // Two `Beam` instances composed into one assembly. `primary` / `secondary`

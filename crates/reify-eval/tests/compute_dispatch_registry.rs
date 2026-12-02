@@ -1312,11 +1312,11 @@ fn instance_scope_optimized_cell_declines_reuse_when_ctor_args_differ() {
     );
 }
 
-/// Guard for the `reify check` path (#6662 S5/S6): when NO trampoline is
+/// Guard for the empty-registry path (#6662 S5/S6): when NO trampoline is
 /// registered, template scope body-inlines too, so instance and template agree
-/// and the reuse gate fires SILENTLY. `reify check` deliberately registers no
-/// trampolines, so a diagnostic here would fire on every `check` of every
-/// fixture with an `@optimized` call in an instantiated structure.
+/// and the reuse gate fires SILENTLY. `reify-lsp` deliberately registers no
+/// trampolines, so a diagnostic here would fire on every LSP eval of every
+/// file with an `@optimized` call in an instantiated structure.
 ///
 /// amend (#6662 reviewer_comprehensive, suggestion #1). The original fixture
 /// pinned only the no-override quadrant, where the gate returns `Reuse` and no
@@ -1361,7 +1361,7 @@ fn instance_scope_optimized_unregistered_target_reuses_silently() {
     "#;
     let compiled = parse_and_compile_with_stdlib(source);
 
-    // NO register_compute_fn — this is the `reify check` shape.
+    // NO register_compute_fn — this is reify-lsp's empty-registry shape.
     let mut engine = make_simple_engine();
     let eval_result = engine.eval(&compiled);
 
@@ -1392,8 +1392,8 @@ fn instance_scope_optimized_unregistered_target_reuses_silently() {
     assert!(
         decline_warnings.is_empty(),
         "an unregistered @optimized target must not produce an instance-scope \
-         decline warning (template and instance agree; `reify check` registers \
-         no trampolines and would otherwise warn on every fixture). Got: {:?}",
+         decline warning (template and instance agree; reify-lsp registers no \
+         trampolines and would otherwise warn on every file). Got: {:?}",
         decline_warnings
     );
 
@@ -1425,7 +1425,7 @@ fn instance_scope_optimized_unregistered_target_reuses_silently() {
     // The point of the quadrant: ZERO INSTANCE-SCOPE decline warnings anywhere
     // in this eval. There is no dispatch to fall back FROM, and template scope
     // owns the unregistered-target report — which on an empty registry is
-    // itself a `Severity::Warning` (the `reify check` posture ruled in
+    // itself a `Severity::Warning` (the empty-registry posture ruled in
     // check-diagnostic-truthfulness.md D4) opening with the same
     // `@optimized target` stem, so severity + prose alone cannot tell the two
     // apart. `DiagnosticCode` can: template scope's report is coded
@@ -1442,7 +1442,7 @@ fn instance_scope_optimized_unregistered_target_reuses_silently() {
     assert!(
         all_declines.is_empty(),
         "a constructor override on an UNREGISTERED @optimized target must stay \
-         silent: `reify check` registers no trampolines, so this would warn on \
+         silent: reify-lsp registers no trampolines, so this would warn on \
          every model that instantiates an @optimized-bearing structure with an \
          override, while claiming a fallback that never happened. Got: {:?}",
         all_declines
@@ -1867,6 +1867,113 @@ fn instance_scope_optimized_param_default_reading_a_later_sibling_is_silent() {
          before assuming the gate is wrong. Got: {:?}",
         declines
     );
+}
+
+/// An instance-scope `@optimized` let reading a where-guarded template let
+/// reuses the template's dispatch, silently.
+///
+/// Since task 10015 `elaborate_child_params_only` seeds phase 1's scope with
+/// the template's guarded-group cells, so `child_values` and phase 1.5's
+/// overlay both carry `half` and the read compares equal. `const777_fn` ignores
+/// its input, so 777 can only come from Reuse; the body `x + 100` makes a
+/// body-inline over the seed read 106.
+///
+/// The CHARACTERIZATION block pins today's template-scope 106: the task-4707
+/// cold guarded-member cone pass re-folds graph-stamped cells through the .ri
+/// body (ticket tkt_0RX54Y62HZT16CB8Q92PED0MVT). When that ticket lands these
+/// cells read 777: replace the characterization block with a contract
+/// assertion that `r` equals `probe.v` (template, instance and phase-1.5
+/// scratch agree), rather than swapping 106 for 777.
+#[test]
+fn instance_scope_optimized_let_over_a_guarded_template_let_reuses_the_dispatch_silently() {
+    let source = r#"
+        @optimized("test::const777")
+        fn guarded_777(x : Int) -> Int { x + 100 }
+        structure GuardProbe { param v : Int = 0 }
+        structure GuardedInner {
+            param n : Int = 3
+            param on : Bool = true
+            where on { let half = n * 2 }
+            let r = guarded_777(half)
+            sub probe = GuardProbe(v: r)
+        }
+        structure GuardedOuter { sub a = GuardedInner() }
+        structure GuardedRack {
+            param k : Int = 2
+            sub items : List<GuardedInner>
+            constraint items.count == k
+        }
+    "#;
+    let compiled = parse_and_compile_with_stdlib(source);
+
+    let mut engine = make_simple_engine();
+    engine.register_compute_fn("test::const777", const777_fn as ComputeFn);
+    engine.set_param_and_invalidate(&ValueCellId::new("GuardedRack", "k"), Value::Int(3));
+
+    let eval_result = engine.eval(&compiled);
+    let value_of = |entity: &str, member: &str| {
+        eval_result
+            .values
+            .get(&ValueCellId::new(entity, member))
+            .cloned()
+    };
+
+    // (a) Premise: the guarded let is determined at template scope, so the
+    //     read comparison below is not two absences comparing equal.
+    assert_eq!(
+        value_of("GuardedInner", "half"),
+        Some(Value::Int(6)),
+        "premise: the guarded template let GuardedInner.half must be determined"
+    );
+
+    // (b) Silent: the read compared equal, so no decline is reported.
+    let declines: Vec<_> = eval_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .filter(|d| d.message.contains("test::const777"))
+        .collect();
+    assert!(
+        declines.is_empty(),
+        "a Warning here is the InputNotComparable decline (\"input \
+         GuardedInner.half is not visible at instance scope\"): the guarded-group \
+         seed no longer reaches the instance map. Got: {:?}",
+        declines
+    );
+
+    // (c) Phase 1.5: the scratch `r` the nested ctor arg reads Reused.
+    assert_eq!(
+        value_of("GuardedOuter.a.probe", "v"),
+        Some(Value::Int(777)),
+        "GuardedOuter.a.probe.v must be the reused dispatch 777. Undef = declined \
+         and body-inlined over an absent input; Int(106) = body-inlined over the \
+         seed"
+    );
+
+    // (d) Phase 2: a slot grown past the count's static default, which no graph
+    //     cell (so no cone pass) reaches, holds the commit as elaborated.
+    assert_eq!(
+        value_of("GuardedRack.items[2]", "r"),
+        Some(Value::Int(777)),
+        "GuardedRack.items[2].r must be the reused dispatch 777. Undef = declined \
+         and body-inlined over an absent input; Int(106) = body-inlined over the \
+         seed"
+    );
+
+    // (e) CHARACTERIZATION — today's behaviour, not the contract. The cone pass
+    //     re-folds the template cell and the graph-stamped instance cell through
+    //     the .ri body, so within GuardedOuter.a, `r` (106) differs from
+    //     `probe.v` (777). Ticket tkt_0RX54Y62HZT16CB8Q92PED0MVT: once it lands,
+    //     replace this block with `r == probe.v` (see this test's doc).
+    for entity in ["GuardedInner", "GuardedOuter.a"] {
+        assert_eq!(
+            value_of(entity, "r"),
+            Some(Value::Int(106)),
+            "characterization: {entity}.r is re-folded through the .ri body by the \
+             task-4707 cone pass (tkt_0RX54Y62HZT16CB8Q92PED0MVT). If this is now \
+             777 that ticket has landed — see this test's doc"
+        );
+    }
 }
 
 /// amend (#6662 reviewer_comprehensive, suggestion #7 — the two instance maps).

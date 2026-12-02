@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use reify_core::{DiagnosticCode, Severity, ValueCellId};
 use reify_eval::{CancellationHandle, ComputeFn, ComputeOutcome, RealizationReadHandle};
 use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use reify_test_support::values::direction_val;
 use reify_test_support::{
     collect_errors, compile_source_with_stdlib, make_simple_engine, parse_and_compile_with_stdlib,
 };
@@ -87,15 +88,17 @@ fn structure_instance_is_constructible() {
 
 /// task 3540 step-19: end-to-end check of the wave-1 stdlib swap.
 ///
-/// Compiles a tiny structure that calls `PointLoad()` (the structure-def
-/// constructor landed in step-20 in `crates/reify-compiler/stdlib/fea_multi_case.ri`).
+/// Compiles a tiny structure that calls `PointLoad(point: vertex(body, "tip"))`
+/// (the structure-def constructor landed in step-20 in
+/// `crates/reify-compiler/stdlib/fea_multi_case.ri`).
 /// Asserts the bound cell value is a `Value::StructureInstance` whose
 /// `type_name` is `"PointLoad"`.
 #[test]
 fn point_load_in_source_lowers_to_structure_instance() {
     const SOURCE: &str = r#"
 structure def PointLoadFixture {
-    let load = PointLoad()
+    let body = box(1m, 0.1m, 0.1m)
+    let load = PointLoad(point: vertex(body, "tip"))
 }
 "#;
 
@@ -308,7 +311,8 @@ structure def BeamN {
 }
 
 structure def BadAsm {
-    sub b = BeamN(mat: PointLoad())
+    let body = box(1m, 0.1m, 0.1m)
+    sub b = BeamN(mat: PointLoad(point: vertex(body, "tip")))
 }
 "#;
     let compiled = compile_source_with_stdlib(SOURCE);
@@ -327,7 +331,7 @@ structure def BadAsm {
             .iter()
             .any(|d| d.message.contains("does not conform to trait")
                 && d.message.contains("ElasticMaterial")),
-        "passing a non-conforming `PointLoad()` to an ElasticMaterial-typed param \
+        "passing a non-conforming `PointLoad(..)` to an ElasticMaterial-typed param \
          must produce a trait-conformance error; got: {errors:?}"
     );
 }
@@ -561,8 +565,6 @@ structure def StructInstanceTrampolineFixture {
 ///   (a) emit a `Diagnostic` with `code == Some(DiagnosticCode::DynamicsInertiaNotPSD)`, and
 ///   (b) replace the `mp` cell value with `Value::Undef`.
 ///
-/// Note: `origin` is a zero `Frame3` (task 4547 retargeted `MassProperties.origin`
-/// from the old `Real` placeholder to the `Frame3` struct declared in std.ports).
 /// `point3(0mm, 0mm, 0mm)` builds the CoM Point3<Length>. The nested-list
 /// literal `[[1,0,0],[0,1,0],[0,0,-1]]` is accepted by the structure ctor
 /// (structure ctors accept any value — no call-site type check).
@@ -573,8 +575,7 @@ structure def NonPsdFixture {
     let mp = MassProperties(
         mass: 1kg,
         com: point3(0mm, 0mm, 0mm),
-        inertia: [[1,0,0],[0,1,0],[0,0,-1]],
-        origin: Frame3(origin: vec3(0mm, 0mm, 0mm), x_axis: vec3(0.0, 0.0, 0.0), y_axis: vec3(0.0, 0.0, 0.0), z_axis: vec3(0.0, 0.0, 0.0))
+        inertia: [[1,0,0],[0,1,0],[0,0,-1]]
     )
 }
 "#;
@@ -610,109 +611,56 @@ structure def NonPsdFixture {
 
 // ── task 4245 — PointLoad.direction field ────────────────────────────────────
 
-/// task 4245 step-1 RED — `PointLoad.direction` field default and round-trip.
+/// task 4245 — `PointLoad.direction` field default and round-trip, typed
+/// `Direction` since direction-typing ζ-b (#9641).
 ///
 /// Compiles two `PointLoad` instances:
-///   (a) default constructor — `direction` must carry the default `vec3(0.0, 0.0, -1.0)`.
-///   (b) explicit override  — `direction: vec3(0.0, -1.0, 0.0)` must round-trip.
-///
-/// task 5905 retyped the param from `List<Real>` to `Vector3<Dimensionless>`
-/// (trajectory.ri's direction-field rule), so both values materialise as
-/// `Value::Vector`, not `Value::List` — the two are disjoint variants, and the
-/// disjointness is exactly what this test pins.
-///
-/// RED: the `direction` field does not exist yet in `fea_multi_case.ri`, so
-/// `field(..., "direction")` is `None` and the assertions fail.
+///   (a) `direction` omitted — it carries the default `dir(0.0, 0.0, -1.0)`,
+///       whose components are exactly `[0.0, 0.0, -1.0]`.
+///   (b) explicit override  — `direction: dir(0.0, -1.0, 0.0)` round-trips.
 #[test]
 fn point_load_direction_field_default_and_override() {
     const SOURCE: &str = r#"
 structure def DirectionFixture {
-    let a = PointLoad()
-    // `direction` is the LAST param (ctors bind positionally), so an explicit
-    // override must also supply point/force in declaration order.
-    let b = PointLoad(point: "", force: 0.0, direction: vec3(0.0, -1.0, 0.0))
+    let body = box(1m, 0.1m, 0.1m)
+    let a = PointLoad(point: vertex(body, "tip"))
+    let b = PointLoad(point: vertex(body, "tip"), force: 0.0N, direction: dir(0.0, -1.0, 0.0))
 }
 "#;
 
     let compiled = parse_and_compile_with_stdlib(SOURCE);
     let mut engine = make_simple_engine();
     let result = engine.eval(&compiled);
-
-    // ── (a) default: direction = vec3(0.0, 0.0, -1.0) ────────────────────────
-    let a = result
+    let direction_of = |cell: &str| match result
         .values
-        .get(&ValueCellId::new("DirectionFixture", "a"))
-        .unwrap_or_else(|| panic!("DirectionFixture.a cell missing from eval result"));
-    match a {
-        Value::StructureInstance(data) => match field(&data.fields, "direction") {
-            Some(Value::Vector(items)) => {
-                assert_eq!(
-                    items.len(),
-                    3,
-                    "PointLoad().direction must have 3 elements; got {:?}",
-                    items
-                );
-                assert_eq!(
-                    items[0],
-                    Value::Real(0.0),
-                    "PointLoad().direction[0] must be 0.0 (default -Z)"
-                );
-                assert_eq!(
-                    items[1],
-                    Value::Real(0.0),
-                    "PointLoad().direction[1] must be 0.0 (default -Z)"
-                );
-                assert_eq!(
-                    items[2],
-                    Value::Real(-1.0),
-                    "PointLoad().direction[2] must be -1.0 (default -Z)"
-                );
-            }
-            other => panic!(
-                "expected Value::Vector for PointLoad().direction, got {:?}",
-                other
-            ),
-        },
-        other => panic!("expected Value::StructureInstance for DirectionFixture.a, got {other:?}"),
-    }
+        .get(&ValueCellId::new("DirectionFixture", cell))
+    {
+        Some(Value::StructureInstance(data)) => field(&data.fields, "direction").cloned(),
+        other => panic!("expected a StructureInstance for DirectionFixture.{cell}, got {other:?}"),
+    };
 
-    // ── (b) override: direction = vec3(0.0, -1.0, 0.0) ───────────────────────
-    let b = result
-        .values
-        .get(&ValueCellId::new("DirectionFixture", "b"))
-        .unwrap_or_else(|| panic!("DirectionFixture.b cell missing from eval result"));
-    match b {
-        Value::StructureInstance(data) => match field(&data.fields, "direction") {
-            Some(Value::Vector(items)) => {
-                assert_eq!(
-                    items.len(),
-                    3,
-                    "PointLoad(direction:vec3(0,-1,0)).direction must have 3 elements; got {:?}",
-                    items
-                );
-                assert_eq!(
-                    items[0],
-                    Value::Real(0.0),
-                    "PointLoad(direction:vec3(0,-1,0)).direction[0] must be 0.0"
-                );
-                assert_eq!(
-                    items[1],
-                    Value::Real(-1.0),
-                    "PointLoad(direction:vec3(0,-1,0)).direction[1] must be -1.0"
-                );
-                assert_eq!(
-                    items[2],
-                    Value::Real(0.0),
-                    "PointLoad(direction:vec3(0,-1,0)).direction[2] must be 0.0"
-                );
-            }
-            other => panic!(
-                "expected Value::Vector for PointLoad(direction:vec3(0,-1,0)).direction, got {:?}",
-                other
-            ),
-        },
-        other => panic!("expected Value::StructureInstance for DirectionFixture.b, got {other:?}"),
-    }
+    // ── (a) default: direction = dir(0.0, 0.0, -1.0) ─────────────────────────
+    let a = direction_of("a");
+    assert_eq!(
+        a,
+        Some(direction_val(0.0, 0.0, -1.0)),
+        "the defaulted PointLoad.direction must be dir(0, 0, -1)"
+    );
+    let Some(Value::Direction(unit)) = a else {
+        unreachable!("checked equal to a Direction above");
+    };
+    assert_eq!(
+        unit.components().map(f64::to_bits),
+        [0.0, 0.0, -1.0].map(f64::to_bits),
+        "the default −Z is exact: {unit:?}"
+    );
+
+    // ── (b) override: direction = dir(0.0, -1.0, 0.0) ────────────────────────
+    assert_eq!(
+        direction_of("b"),
+        Some(direction_val(0.0, -1.0, 0.0)),
+        "PointLoad(direction: dir(0, -1, 0)).direction must round-trip"
+    );
 }
 
 /// Scenario: PSD inertia tensor → `Value::StructureInstance` + no PSD diagnostic.
@@ -727,8 +675,7 @@ structure def PsdFixture {
     let mp = MassProperties(
         mass: 1kg,
         com: point3(0mm, 0mm, 0mm),
-        inertia: [[1,0,0],[0,1,0],[0,0,1]],
-        origin: Frame3(origin: vec3(0mm, 0mm, 0mm), x_axis: vec3(0.0, 0.0, 0.0), y_axis: vec3(0.0, 0.0, 0.0), z_axis: vec3(0.0, 0.0, 0.0))
+        inertia: [[1,0,0],[0,1,0],[0,0,1]]
     )
 }
 "#;
@@ -845,4 +792,79 @@ structure def NamedArgFixture {
             panic!("expected Value::StructureInstance for NamedArgFixture.beam, got {other:?}")
         }
     }
+}
+
+/// T10 (task 8686): a ctor-built conformer overrides a trait-typed param even
+/// though another structure holds registry id 0.
+///
+/// Every ctor-built instance carries the compiler placeholder
+/// `StructureTypeId(0)`, and id 0 is whichever structure the prelude interned
+/// first. The override is judged by `type_name`, so the placeholder must never
+/// stand in for the conformer's identity.
+#[test]
+fn ctor_built_conformer_overrides_trait_typed_param_while_another_structure_holds_id_zero() {
+    const SOURCE: &str = r#"
+trait Probe {
+    param k : Real
+}
+
+structure def ProbeDirect : Probe {
+    param k : Real = 1.0
+}
+
+structure def ProbeHolder {
+    param p : Probe = ProbeDirect()
+    let k_read = self.p.k
+}
+"#;
+    let compiled = compile_source_with_stdlib(SOURCE);
+    let errors = collect_errors(&compiled.diagnostics);
+    assert!(
+        errors.is_empty(),
+        "fixture must compile cleanly; got: {errors:?}"
+    );
+
+    let mut engine = make_simple_engine();
+    let result = engine.eval(&compiled);
+    let p_cell = ValueCellId::new("ProbeHolder", "p");
+    let conformer = match result.values.get(&p_cell) {
+        Some(Value::StructureInstance(data)) => data.as_ref().clone(),
+        other => panic!("expected ProbeHolder.p to be a StructureInstance, got {other:?}"),
+    };
+
+    assert_eq!(conformer.type_name, "ProbeDirect");
+    assert_eq!(
+        conformer.type_id,
+        StructureTypeId(0),
+        "a ctor-built instance carries the compiler placeholder id"
+    );
+    let registry = engine.structure_registry();
+    let id_zero_name = registry
+        .name_for(StructureTypeId(0))
+        .expect("the prelude interns at least one structure");
+    assert_ne!(
+        id_zero_name, "ProbeDirect",
+        "the trap needs another structure to hold id 0"
+    );
+    let id_zero_bounds = registry
+        .declared_bounds(StructureTypeId(0))
+        .expect("id 0 is interned");
+    assert!(
+        !id_zero_bounds.iter().any(|b| b == "Probe"),
+        "the id-0 structure {id_zero_name} must not conform to Probe; bounds: {id_zero_bounds:?}"
+    );
+
+    let mut overridden = conformer;
+    overridden.fields.insert("k".to_string(), Value::Real(2.0));
+    let edited = engine
+        .edit_param(p_cell, Value::StructureInstance(Box::new(overridden)))
+        .unwrap_or_else(|e| panic!("a ProbeDirect conformer must be admitted for p: {e:?}"));
+
+    assert_eq!(
+        edited
+            .values
+            .get(&ValueCellId::new("ProbeHolder", "k_read")),
+        Some(&Value::Real(2.0)),
+        "the override must reach the member read"
+    );
 }

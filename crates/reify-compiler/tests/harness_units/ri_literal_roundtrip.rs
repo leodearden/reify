@@ -24,9 +24,12 @@
 //!
 //! Plain `eval_source` deliberately does NOT seed the stdlib unit registry.
 //! That is not an oversight — it is the guarantee under test. Every symbol the
-//! serializer emits is a bare built-in resolved by the compiler's
-//! unconditional `unit_to_scalar` fallback, so a rewritten literal must parse
-//! in a module that imports nothing.
+//! serializer emits is a built-in, bare (`80mm`) or as a compound factor
+//! (`7850kg/m^3`), and the compiler falls back to the built-in table for both
+//! (for a compound atom via `lookup_unit_atom`, task #5503), so a rewritten
+//! literal must parse in a module that imports nothing. Every case is spliced
+//! as a structure param, which meets a compound literal's
+//! position precondition (`reify_ir::ri_literal` qualification 3).
 //!
 //! That is the *unshadowed* case, and it is the weaker half of what a real
 //! caller needs. γ's edit path splices into user modules, which usually DO
@@ -47,12 +50,10 @@
 //! the seeding order or the literal lowering; a round-trip cannot say which
 //! table entry moved.
 
-use reify_compiler::{UnitEntry, UnitRegistry, stdlib_loader};
-use reify_core::DimensionVector;
+use reify_compiler::{CompiledModule, UnitEntry, UnitRegistry, seed_prelude_units, stdlib_loader};
+use reify_core::{DiagnosticCode, DimensionVector};
 use reify_ir::Value;
-use reify_ir::ri_literal::{
-    UnitScope, value_to_ri_literal, value_to_ri_literal_in_scope,
-};
+use reify_ir::ri_literal::{RiLiteralError, value_to_ri_literal, value_to_ri_literal_with_unit};
 use reify_test_support::{cell_value, eval_source};
 
 // ─── harness ─────────────────────────────────────────────────────────────────
@@ -63,12 +64,6 @@ struct Case {
     value: Value,
     hint: Option<&'static str>,
     expect_literal: Option<&'static str>,
-    /// Which [`UnitScope`] to SERIALIZE under. Independent of [`Prelude`],
-    /// which is what the spliced source is COMPILED under — the whole point of
-    /// section (d)'s negative pin is that the two can disagree, and that a
-    /// compound literal emitted under `SiBaseUnitsSeeded` genuinely fails to
-    /// compile under `Prelude::None`.
-    scope: UnitScope,
     label: String,
 }
 
@@ -78,16 +73,8 @@ impl Case {
             value,
             hint: None,
             expect_literal: None,
-            scope: UnitScope::BareBuiltinsOnly,
             label: label.into(),
         }
-    }
-
-    /// Serialize under an explicit [`UnitScope`]. Defaults to
-    /// `BareBuiltinsOnly`, so every pre-existing case is unaffected.
-    fn in_scope(mut self, scope: UnitScope) -> Self {
-        self.scope = scope;
-        self
     }
 
     fn with_hint(mut self, hint: &'static str) -> Self {
@@ -103,45 +90,25 @@ impl Case {
 
 /// The `.ri` type name to declare a param of, for a value this test generates.
 ///
-/// Every name here is in `NAMED_DIMENSIONS` (or is a primitive), so it
-/// resolves with no stdlib import.
+/// A dimensioned scalar declares its dimension's `NAMED_DIMENSIONS` name
+/// (`canonical_name`), which resolves with no stdlib import.
 fn ri_type_name(v: &Value) -> &'static str {
     match v {
         Value::Bool(_) => "Bool",
         Value::Int(_) => "Int",
         Value::Real(_) => "Real",
         Value::String(_) => "String",
-        Value::Scalar { dimension, .. } => match *dimension {
-            DimensionVector::LENGTH => "Length",
-            DimensionVector::ANGLE => "Angle",
-            DimensionVector::MASS => "Mass",
-            DimensionVector::TIME => "Time",
-            DimensionVector::TEMPERATURE => "Temperature",
-            // A dimensionless Scalar is emitted as a bare real and comes back
-            // as a `Value::Real`, so `Real` is the type its param must declare.
-            // That variant change is the serializer's one documented
-            // exception, pinned by
-            // `a_dimensionless_scalar_downgrades_to_real_with_identical_bits`
-            // — it cannot ride `assert_round_trips`, whose `assert_identical`
-            // asserts discriminant equality.
-            DimensionVector::DIMENSIONLESS => "Real",
-            // The compound dimensions unlocked by `UnitScope::SiBaseUnitsSeeded`
-            // (task #6400). Every name is in `NAMED_DIMENSIONS` too, so the
-            // "resolves with no stdlib import" property above still holds —
-            // which is what lets section (d)'s negative pin splice one into a
-            // `Prelude::None` module and observe the UNIT resolution failing
-            // rather than the type name.
-            DimensionVector::AREA => "Area",
-            DimensionVector::VOLUME => "Volume",
-            DimensionVector::PRESSURE => "Pressure",
-            DimensionVector::FORCE => "Force",
-            DimensionVector::MASS_DENSITY => "Density",
-            DimensionVector::ENERGY => "Energy",
-            DimensionVector::FREQUENCY => "Frequency",
-            DimensionVector::SOLID_ANGLE => "SolidAngle",
-            DimensionVector::MONEY => "Money",
-            other => panic!("no .ri type name wired for dimension {other}"),
-        },
+        // A dimensionless Scalar is emitted as a bare real and comes back as a
+        // `Value::Real`, so `Real` is the type its param must declare. That
+        // variant change is the serializer's one documented exception, pinned
+        // by `a_dimensionless_scalar_downgrades_to_real_with_identical_bits` —
+        // it cannot ride `assert_round_trips`, whose `assert_identical` asserts
+        // discriminant equality.
+        Value::Scalar { dimension, .. } if dimension.is_dimensionless() => "Real",
+        Value::Scalar { dimension, .. } => dimension
+            .canonical_name()
+            .unwrap_or_else(|| panic!("dimension {dimension} has no NAMED_DIMENSIONS name")),
+        Value::Direction(_) => "Direction",
         other => panic!("no .ri type name wired for {other:?}"),
     }
 }
@@ -185,13 +152,12 @@ fn assert_round_trips_under(cases: &[Case], prelude: Prelude) {
     let mut literals: Vec<String> = Vec::with_capacity(cases.len());
 
     for (i, case) in cases.iter().enumerate() {
-        let literal = value_to_ri_literal_in_scope(&case.value, case.hint, case.scope)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "case {i} [{}]: serializer refused {:?}: {e}",
-                    case.label, case.value
-                )
-            });
+        let literal = value_to_ri_literal_with_unit(&case.value, case.hint).unwrap_or_else(|e| {
+            panic!(
+                "case {i} [{}]: serializer refused {:?}: {e}",
+                case.label, case.value
+            )
+        });
         if let Some(expected) = case.expect_literal {
             assert_eq!(
                 literal, expected,
@@ -269,6 +235,20 @@ fn assert_identical(original: &Value, got: &Value, literal: &str, i: usize, labe
                  read    si = {b:?}  bits = {:#018x}",
                 a.to_bits(),
                 b.to_bits()
+            );
+        }
+        // Stricter than the derived numeric `==`: every component's raw bits.
+        Value::Direction(a) => {
+            let Value::Direction(b) = got else {
+                unreachable!("discriminants compared equal above")
+            };
+            assert_eq!(
+                a.components().map(f64::to_bits),
+                b.components().map(f64::to_bits),
+                "case {i} [{label}]: literal {literal:?} did not round-trip exactly: \
+                 wrote {:?}, read back {:?}",
+                a.components(),
+                b.components()
             );
         }
         _ => assert_eq!(
@@ -658,33 +638,26 @@ fn a_dimensionless_scalar_downgrades_to_real_with_identical_bits() {
 
 // ─── (d) the registry precondition ───────────────────────────────────────────
 
-/// Rebuild the stdlib-seeded `UnitRegistry` the way the compiler does.
+/// Build the stdlib-seeded `UnitRegistry` the way the compiler does.
 ///
-/// There is no public accessor for it — `CompilationCtx.unit_registry` and
-/// `phase_units` are both `pub(crate)`, and the seeded registry is never
-/// surfaced across the compile boundary. So this replays the body of
-/// `compile_builder/units_phase.rs`'s prelude loop verbatim from public parts.
+/// The seeded registry is never surfaced across the compile boundary, so this
+/// calls `seed_prelude_units` — the one implementation `phase_units` seeds
+/// with — over the stdlib modules, and asserts that seeding them reports no
+/// collision.
 ///
 /// Iterating EVERY stdlib module matters: `mm` is not declared in
 /// `stdlib/units.ri` at all — it is generated into `std.si_units` from the
 /// milli prefix — so a `std/units`-only scan would miss the single most
-/// frequently emitted symbol in the whole ladder. Last-write-wins is
-/// semantically inert here because `stdlib_loader`'s
-/// `assert_no_cross_module_name_collisions` panics on a duplicate unit name
-/// across stdlib modules.
+/// frequently emitted symbol in the whole ladder.
 fn stdlib_seeded_unit_registry() -> UnitRegistry {
+    let modules: Vec<&CompiledModule> = stdlib_loader::load_stdlib().iter().collect();
     let mut registry = UnitRegistry::new();
-    for module in stdlib_loader::load_stdlib() {
-        let module_display = module.path.to_string();
-        for cu in &module.units {
-            if cu.is_pub {
-                registry.seed_prelude_unit(UnitEntry::from_compiled_for_prelude(
-                    cu,
-                    module_display.clone(),
-                ));
-            }
-        }
-    }
+    let diags = seed_prelude_units(&mut registry, &modules);
+    assert!(
+        diags.is_empty(),
+        "seeding the stdlib must report no cross-module unit collision: {:?}",
+        diags.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
     registry
 }
 
@@ -740,10 +713,9 @@ fn stdlib_unit_declarations_agree_bit_for_bit_with_the_builtin_table() {
 
         let Some(entry) = registry.lookup(sym) else {
             // Not shadowed at all — the built-in fallback wins unconditionally,
-            // which is the *strongest* form of the guarantee, not a gap. `A`,
-            // `mol` and `cd` land here: `si_units.rs` registers them only as
-            // prefix bases (`mA`, `kA`, …) and `SI_PREFIXES` has no empty
-            // prefix, so no bare declaration is ever emitted for them.
+            // which is the *strongest* form of the guarantee, not a gap.
+            // Nothing lands here today: every built-in, `A`/`mol`/`cd`
+            // included, is declared in `stdlib/units.ri`.
             builtin_only.push(sym);
             continue;
         };
@@ -787,12 +759,13 @@ fn stdlib_unit_declarations_agree_bit_for_bit_with_the_builtin_table() {
     );
     // The guard is worthless if it silently compares nothing — e.g. if
     // `load_stdlib()`'s module set changed shape and every lookup missed.
-    // mm/cm/m/deg/rad/kg/s/K/in/g are all declared today.
-    assert!(
-        compared >= 10,
-        "expected at least the 10 stdlib-declared emittable symbols to be \
-         compared, got {compared} (built-in-only: {builtin_only:?}) — did the \
-         stdlib module set or the seeding shape change?"
+    // `stdlib/units.ri` declares exactly these 13: mm/cm/m/in/deg/rad/kg/g/s/K/
+    // A/mol/cd.
+    assert_eq!(
+        compared, 13,
+        "expected exactly the 13 stdlib-declared built-in symbols to be compared \
+         (built-in-only: {builtin_only:?}) — did the stdlib module set or the \
+         seeding shape change?"
     );
 }
 
@@ -813,13 +786,12 @@ fn stdlib_unit_declarations_agree_bit_for_bit_with_the_builtin_table() {
 /// localises a drift to a specific symbol and factor, which a round-trip
 /// failure would only hint at.
 ///
-/// The case list covers every symbol the cross-guard actually compares — the
-/// eleven canonical ladder rungs plus `in` and `g`, which are reachable only
-/// through a caller-supplied hint — so a registry shadow on ANY of them fails
-/// here. It is hand-written rather than driven from `BUILTIN_UNITS` because
-/// each case needs a magnitude and a declared `.ri` type, not just a symbol;
-/// the cross-guard above is the table-driven half, and the two are meant to be
-/// read together.
+/// The case list covers all 13 symbols the cross-guard compares — the eleven
+/// canonical ladder rungs plus `in` and `g`, which are reachable only through a
+/// caller-supplied hint — so a registry shadow on ANY of them fails here. It is
+/// hand-written rather than driven from `BUILTIN_UNITS` because each case needs
+/// a magnitude and a declared `.ri` type, not just a symbol; the cross-guard
+/// above is the table-driven half, and the two are meant to be read together.
 #[test]
 fn emitted_literals_round_trip_under_the_stdlib_unit_registry() {
     let cases = vec![
@@ -883,58 +855,81 @@ fn emitted_literals_round_trip_under_the_stdlib_unit_registry() {
             },
         )
         .emitting("293.15K"),
+        // The three SI bases declared bare in `stdlib/units.ri` alongside the
+        // built-in fallback entries for them.
+        Case::new(
+            "stdlib A",
+            Value::Scalar {
+                si_value: 1.5,
+                dimension: DimensionVector::CURRENT,
+            },
+        )
+        .emitting("1.5A"),
+        Case::new(
+            "stdlib mol",
+            Value::Scalar {
+                si_value: 0.25,
+                dimension: DimensionVector::AMOUNT_OF_SUBSTANCE,
+            },
+        )
+        .emitting("0.25mol"),
+        Case::new(
+            "stdlib cd",
+            Value::Scalar {
+                si_value: 3.0,
+                dimension: DimensionVector::LUMINOUS_INTENSITY,
+            },
+        )
+        .emitting("3cd"),
     ];
     assert_round_trips_under(&cases, Prelude::Stdlib);
 }
 
-// ─── (d2) the COMPOUND precondition (task #6400) ─────────────────────────────
+// ─── (d2) compound literals (tasks #6400, #10778) ────────────────────────────
 
-/// DIRECT: every compound literal `UnitScope::SiBaseUnitsSeeded` unlocks
-/// re-parses BIT-EXACTLY through the registry-first path.
-///
-/// This tier is the only one that can prove the claim at all, because it is the
-/// only one that runs the real parser and `resolve_unit_expr` against a real
-/// seeded registry. `reify-core` can pin the emitted STRING and `reify-ir` can
-/// pin the emitted MAGNITUDE, but neither can see whether `m^2` resolves, what
-/// factor it folds to, or whether `kg/m/s^2` even parses.
+/// Hand-picked compound values, each pinning its exact literal where the shape
+/// is the point. Coverage of every compound dimension the serializer writes is
+/// `named_compound_dimensions`' job.
 ///
 /// The awkward-bits cases are the point, not padding. A naive implementation
 /// that scaled the magnitude — or reproduced `resolve_unit_expr`'s fold by hand
 /// and got the association wrong — passes on `2.5` and fails here.
-#[test]
-fn compound_literals_round_trip_under_the_stdlib_unit_registry() {
+fn compound_cases() -> Vec<Case> {
     fn compound(label: &'static str, si_value: f64, dimension: DimensionVector) -> Case {
-        Case::new(label, Value::Scalar {
-            si_value,
-            dimension,
-        })
-        .in_scope(UnitScope::SiBaseUnitsSeeded)
+        Case::new(
+            label,
+            Value::Scalar {
+                si_value,
+                dimension,
+            },
+        )
     }
 
-    let cases = vec![
-        // One per compound dimension, each pinning its exact literal.
+    vec![
         compound("area", 2.5, DimensionVector::AREA).emitting("2.5m^2"),
         compound("volume", 1e-6, DimensionVector::VOLUME).emitting("1e-6m^3"),
-        // ASSOCIATIVITY WITNESS. `unit_expr` is `prec.left(1)` for `*` and `/`,
-        // so this must fold as `Div(Div(kg, m), Pow(s, 2))`. Under RIGHT
-        // association it would be `Div(kg, Div(m, Pow(s, 2)))` — dimension
-        // `kg·m^-1·s^+2`, with the Time exponent's SIGN flipped — which
-        // `assert_identical`'s dimension check catches. So this case confirms
-        // the association against the real parse rather than assuming it, and
-        // it is the reason a division CHAIN is safe to emit at all.
-        compound("pressure", 101_325.0, DimensionVector::PRESSURE).emitting("101325kg/m/s^2"),
-        compound("force", -9.81, DimensionVector::FORCE).emitting("-9.81m*kg/s^2"),
         compound("density", 7850.0, DimensionVector::MASS_DENSITY).emitting("7850kg/m^3"),
-        compound("energy", 1234.5, DimensionVector::ENERGY).emitting("1234.5m^2*kg/s^2"),
+        // ASSOCIATIVITY WITNESS. `unit_expr` is `prec.left(1)` for `*` and `/`,
+        // so this must fold as `Div(Div(kg, m), s)`. Under RIGHT association it
+        // would be `Div(kg, Div(m, s))` — dimension `kg·m^-1·s^+1`, with the
+        // Time exponent's SIGN flipped — which `assert_identical`'s dimension
+        // check catches. So this case confirms the association against the
+        // real parse rather than assuming it, and it is the reason a division
+        // CHAIN is safe to emit at all.
+        compound(
+            "dynamic viscosity",
+            0.001,
+            DimensionVector::DYNAMIC_VISCOSITY,
+        )
+        .emitting("0.001kg/m/s"),
+        // A second division-chain ASSOCIATIVITY WITNESS: right association
+        // would read `s^3/A` as one denominator and flip A's sign.
+        compound("voltage", 230.0, DimensionVector::VOLTAGE).emitting("230m^2*kg/s^3/A"),
+        compound("charge", 2.5, DimensionVector::CHARGE).emitting("2.5s*A"),
         // The empty-numerator form. A leading `/` is not a valid `unit_expr`,
         // so this is the one shape that MUST use signed powers — and only a
         // real parse can confirm `s^-1` lexes and folds as `Pow(s, -1)`.
         compound("frequency", 60.0, DimensionVector::FREQUENCY).emitting("60s^-1"),
-        // Single-atom compounds with no bare built-in symbol at all: `sr` and
-        // `USD` are absent from `unit_symbol_to_si` entirely, so they are
-        // reachable ONLY through the registry.
-        compound("solid angle", 1.5, DimensionVector::SOLID_ANGLE).emitting("1.5sr"),
-        compound("money", 19.99, DimensionVector::MONEY).emitting("19.99USD"),
         // NEGATIVE ZERO on a compound dimension. `-0.0` and `0.0` are the one
         // pair that compares equal while differing in bits, so `to_bits()` in
         // `assert_identical` is the only assertion here that can tell them
@@ -944,11 +939,130 @@ fn compound_literals_round_trip_under_the_stdlib_unit_registry() {
         // Magnitudes a scaling or rounding implementation gets wrong.
         compound("long decimal area", 0.1 + 0.2, DimensionVector::AREA)
             .emitting("0.30000000000000004m^2"),
-        compound("subnormal volume", f64::MIN_POSITIVE / 2.0, DimensionVector::VOLUME),
-        compound("tiny pressure", 1e-9, DimensionVector::PRESSURE),
-        compound("huge force", 1.7976931348623157e308, DimensionVector::FORCE),
-        compound("awkward density", -0.5566166674539299, DimensionVector::MASS_DENSITY),
-    ];
+        compound(
+            "subnormal volume",
+            f64::MIN_POSITIVE / 2.0,
+            DimensionVector::VOLUME,
+        ),
+        compound("tiny area", 1e-9, DimensionVector::AREA),
+        compound(
+            "huge volume",
+            1.7976931348623157e308,
+            DimensionVector::VOLUME,
+        ),
+        compound(
+            "awkward density",
+            -0.5566166674539299,
+            DimensionVector::MASS_DENSITY,
+        ),
+        // A RATIONAL exponent (task #9236): FractureToughness's Length^(-1/2)
+        // in `Rational`'s `p/q` spelling, read back by the unit grammar.
+        compound(
+            "fracture toughness",
+            5e7,
+            DimensionVector::FRACTURE_TOUGHNESS,
+        )
+        .emitting("50000000kg/m^1/2/s^2"),
+        compound(
+            "awkward fracture toughness",
+            -0.5566166674539299,
+            DimensionVector::FRACTURE_TOUGHNESS,
+        ),
+    ]
+}
+
+/// The serializer's compound literals compile with NO unit registry seeded and
+/// no import, and re-parse BIT-EXACTLY: every atom is a factor-1.0 built-in,
+/// and the compiler resolves a compound atom registry-first, then the built-in
+/// table (task #5503). "No registry seeded" means none SEEDED; a structure
+/// param meets the position precondition (`reify_ir::ri_literal`
+/// qualification 3). This is the "round-trips in a module that imports
+/// nothing" claim.
+///
+/// This tier is the only one that can prove it, because it is the only one that
+/// runs the real parser and `resolve_unit_expr`. `reify-core` can pin the
+/// emitted STRING and `reify-ir` can pin the emitted MAGNITUDE, but neither can
+/// see whether `m^2` resolves, what factor it folds to, or whether `kg/m/s`
+/// even parses.
+#[test]
+fn compound_literals_round_trip_with_no_unit_registry() {
+    assert_round_trips_under(&compound_cases(), Prelude::None);
+}
+
+/// The same compound literals, resolved registry-first against the stdlib
+/// `UnitRegistry` — the SHADOWED case a user module importing `std.units`
+/// presents.
+#[test]
+fn compound_literals_round_trip_under_the_stdlib_unit_registry() {
+    assert_round_trips_under(&compound_cases(), Prelude::Stdlib);
+}
+
+/// Every `NAMED_DIMENSIONS` dimension the serializer writes as a compound:
+/// dimensioned, with no bare ladder, and not refused. Alias rows are skipped,
+/// since each repeats its canonical row's dimension.
+///
+/// Derived rather than listed, like the set it covers: the serializer's
+/// built-in slot table is filtered out of `BUILTIN_UNITS` at call time, so a
+/// dimension it starts writing joins this list, and is re-parsed, the same
+/// day. `a_refused_dimensions_spelling_does_not_compile_without_its_import`
+/// is the refused-side mirror.
+fn named_compound_dimensions() -> Vec<(DimensionVector, &'static str)> {
+    reify_core::NAMED_DIMENSIONS
+        .iter()
+        .copied()
+        .filter(|&(dimension, name)| {
+            dimension.canonical_name() == Some(name)
+                && !dimension.is_dimensionless()
+                && reify_core::ri_emittable_units(&dimension).is_empty()
+                && value_to_ri_literal(&Value::Scalar {
+                    si_value: 1.0,
+                    dimension,
+                })
+                .is_ok()
+        })
+        .collect()
+}
+
+/// SWEPT: every compound dimension the serializer writes re-parses with
+/// identical bits and dimension, under both unit-resolution regimes.
+///
+/// `compound_cases` holds the exact-string and awkward-bits witnesses for a
+/// few dimensions; this carries one plain and one awkward magnitude for all
+/// of them.
+#[test]
+fn every_named_compound_dimension_round_trips_under_both_regimes() {
+    let rows = named_compound_dimensions();
+    // MEASURED: 34 canonical rows today. A floor, not an equality: the set
+    // may grow by itself (see `named_compound_dimensions`), but a shrink means
+    // NAMED_DIMENSIONS lost rows or the serializer stopped writing some.
+    const NAMED_COMPOUND_ROWS_FLOOR: usize = 34;
+    let names: Vec<&str> = rows.iter().map(|&(_, name)| name).collect();
+    println!(
+        "compound NAMED_DIMENSIONS rows swept: {}: {names:?}",
+        rows.len()
+    );
+    assert!(
+        rows.len() >= NAMED_COMPOUND_ROWS_FLOOR,
+        "expected at least {NAMED_COMPOUND_ROWS_FLOOR} compound NAMED_DIMENSIONS \
+         rows, saw {}: {names:?}",
+        rows.len()
+    );
+
+    let cases: Vec<Case> = rows
+        .iter()
+        .flat_map(|&(dimension, name)| {
+            [2.5, -0.5566166674539299].map(|si_value| {
+                Case::new(
+                    format!("{name} {si_value:?}"),
+                    Value::Scalar {
+                        si_value,
+                        dimension,
+                    },
+                )
+            })
+        })
+        .collect();
+    assert_round_trips_under(&cases, Prelude::None);
     assert_round_trips_under(&cases, Prelude::Stdlib);
 }
 
@@ -964,10 +1078,10 @@ fn compound_literals_round_trip_under_the_stdlib_unit_registry() {
 ///     write of that dimension silently lossy while looking right in a debug
 ///     print, and it is exactly the identity `mag * factor == si_value` rests
 ///     on;
-///   - a `None` slot MUST be absent. If the stdlib GAINS a bare `A`/`mol`/`cd`
-///     declaration, the emitter is now needlessly refusing a dimension it could
-///     write — a capability gap, not a corruption, but still a bug, and one no
-///     forward-only test can see.
+///   - a `None` slot MUST be absent. If the stdlib GAINS a bare declaration
+///     for such a slot, the emitter is now needlessly refusing a dimension it
+///     could write — a capability gap, not a corruption, but still a bug, and
+///     one no forward-only test can see.
 #[test]
 fn si_base_symbols_resolve_to_factor_one_in_the_stdlib_registry() {
     let registry = stdlib_seeded_unit_registry();
@@ -986,42 +1100,13 @@ fn si_base_symbols_resolve_to_factor_one_in_the_stdlib_registry() {
                 let entry = registry.lookup(sym).unwrap_or_else(|| {
                     panic!(
                         "slot {i}: RI_COMPOUND_BASE_SYMBOLS marks {sym:?} emittable, \
-                         but it is NOT in the stdlib-seeded UnitRegistry. \
-                         `resolve_unit_expr` is registry-ONLY with no unit_to_scalar \
-                         fallback, so every compound literal naming {sym:?} now fails \
-                         to parse. Either restore the stdlib declaration, or set slot \
-                         {i} to `None` and drop that dimension's cases."
+                         but it is NOT in the stdlib-seeded UnitRegistry, so a \
+                         compound literal naming {sym:?} no longer resolves through \
+                         the stdlib registry. Either restore the stdlib declaration, \
+                         or set slot {i} to `None` and drop that dimension's cases."
                     )
                 });
-                assert!(
-                    entry.offset.is_none(),
-                    "slot {i}: {sym:?} is AFFINE in the registry (offset {:?}). \
-                     `si = mag * factor + offset` is not the arithmetic the compound \
-                     path proves against — its whole exactness argument is that the \
-                     fold is the IEEE identity.",
-                    entry.offset
-                );
-                assert_eq!(
-                    entry.factor.to_bits(),
-                    1.0f64.to_bits(),
-                    "slot {i}: {sym:?} resolves at factor {:?} (bits {:#018x}), not \
-                     exactly 1.0 (bits {:#018x}) — declared in {}. The compound path \
-                     writes the SI value VERBATIM as the magnitude precisely because \
-                     the fold is exactly 1.0 for any tree shape; at any other factor \
-                     every compound write of a dimension touching this slot is \
-                     silently lossy.",
-                    entry.factor,
-                    entry.factor.to_bits(),
-                    1.0f64.to_bits(),
-                    entry.source_module.as_deref().unwrap_or("?")
-                );
-                assert_eq!(
-                    entry.dimension,
-                    basis_dimension(i),
-                    "slot {i}: {sym:?} resolves to dimension {:?}, not the base \
-                     dimension of its own slot",
-                    entry.dimension.canonical_name()
-                );
+                assert_factor_one_entry(entry, sym, basis_dimension(i), &format!("slot {i}"));
                 compared += 1;
             }
             None => {
@@ -1039,9 +1124,8 @@ fn si_base_symbols_resolve_to_factor_one_in_the_stdlib_registry() {
         }
     }
 
-    // Non-vacuity floor, matching the `compared >= 10` the sibling cross-guard
-    // uses: all ten slots are decided, and at least seven are emittable today
-    // (m/kg/s/K/rad/sr/USD).
+    // Non-vacuity: all ten slots are decided, and all ten are emittable
+    // (m/kg/s/A/K/mol/cd/rad/sr/USD).
     assert_eq!(
         compared, 10,
         "every BASE_UNIT_SYMBOLS slot must be decided in one direction or the other"
@@ -1050,11 +1134,80 @@ fn si_base_symbols_resolve_to_factor_one_in_the_stdlib_registry() {
         .iter()
         .filter(|s| s.is_some())
         .count();
+    assert_eq!(
+        emittable, 10,
+        "expected all 10 registry-resolvable base symbols \
+         (m/kg/s/A/K/mol/cd/rad/sr/USD) to be emittable — did the stdlib lose a \
+         unit declaration?"
+    );
+}
+
+/// FORWARD CROSS-GUARD for `RI_NAMED_DERIVED_SYMBOLS`: every named derived
+/// symbol the emitter may write is seeded in the stdlib registry at factor
+/// exactly 1.0, with no offset and the row's dimension.
+///
+/// Forward-only by design. The reverse — "every factor-1.0 registry unit is
+/// tabled" — is false by construction: `Hz`/`Bq` share Frequency and `Gy`/`Sv`
+/// share AbsorbedDose, so a whole-dimension table can hold at most one of each
+/// pair, and other factor-1.0 symbols are deliberately untabled. The reverse
+/// coupling that matters — the emitter actually reads the table — is a pure
+/// reify-core property, pinned by its
+/// `ri_named_derived_symbols_are_unambiguous_and_consulted`.
+#[test]
+fn named_derived_symbols_resolve_to_factor_one_in_the_stdlib_registry() {
+    let registry = stdlib_seeded_unit_registry();
+    for &(sym, dim) in reify_core::RI_NAMED_DERIVED_SYMBOLS {
+        let entry = registry.lookup(sym).unwrap_or_else(|| {
+            panic!(
+                "RI_NAMED_DERIVED_SYMBOLS names {sym:?}, but it is NOT in the \
+                 stdlib-seeded UnitRegistry, so every literal written with it fails \
+                 to resolve. Restore its si_units.rs declaration or drop the row."
+            )
+        });
+        assert_factor_one_entry(entry, sym, dim, "RI_NAMED_DERIVED_SYMBOLS");
+    }
+    assert_eq!(
+        reify_core::RI_NAMED_DERIVED_SYMBOLS.len(),
+        4,
+        "expected exactly the four N/Pa/J/W rows in RI_NAMED_DERIVED_SYMBOLS — \
+         did the named-derived table change?"
+    );
+}
+
+/// The factor-one invariant both registry guards enforce: `entry` (for `sym`)
+/// has no offset, factor bits exactly `1.0`, and dimension `expected`.
+///
+/// `.to_bits()`, not a tolerance: a factor of `0.9999999999999999` would make
+/// every write naming `sym` silently lossy while looking right in a debug
+/// print, and `mag * factor == si_value` is exactly the identity the emitter
+/// rests on. `context` prefixes every message so a failure names its table row.
+fn assert_factor_one_entry(entry: &UnitEntry, sym: &str, expected: DimensionVector, context: &str) {
+    let module = entry.source_module.as_deref().unwrap_or("?");
     assert!(
-        emittable >= 7,
-        "expected at least the 7 registry-resolvable base symbols \
-         (m/kg/s/K/rad/sr/USD) to be emittable, got {emittable} — did the stdlib \
-         lose a unit declaration?"
+        entry.offset.is_none(),
+        "{context}: {sym:?} is AFFINE in the registry (offset {:?}, declared in \
+         {module}). `si = mag * factor + offset` is not the arithmetic the emitter \
+         proves against — its whole exactness argument is that the fold is the \
+         IEEE identity.",
+        entry.offset
+    );
+    assert_eq!(
+        entry.factor.to_bits(),
+        1.0f64.to_bits(),
+        "{context}: {sym:?} resolves at factor {:?} (bits {:#018x}), not exactly 1.0 \
+         (bits {:#018x}) — declared in {module}. The emitter writes the SI value \
+         VERBATIM as the magnitude precisely because the fold is exactly 1.0; at \
+         any other factor every write naming {sym:?} is silently lossy.",
+        entry.factor,
+        entry.factor.to_bits(),
+        1.0f64.to_bits()
+    );
+    assert_eq!(
+        entry.dimension,
+        expected,
+        "{context}: {sym:?} resolves to dimension {:?} (declared in {module}), not {:?}",
+        entry.dimension.canonical_name(),
+        expected.canonical_name()
     );
 }
 
@@ -1073,7 +1226,8 @@ fn basis_dimension(index: usize) -> DimensionVector {
 /// LOCALISING CANARY for the round-trip above: the arithmetic premise itself.
 ///
 /// `resolve_unit_expr` folds a `UnitExpr` with exactly three operations —
-/// `Pow: fa.powi(n)`, `Mul: fa * fb`, `Div: fa / fb`. When every leaf is
+/// `Pow: fa.powi(n)` (or `fa.powf(p/q)` for a rational exponent),
+/// `Mul: fa * fb`, `Div: fa / fb`. When every leaf is
 /// exactly 1.0, all three are the identity, so the folded factor is exactly 1.0
 /// REGARDLESS of tree shape or association, and `expr.rs`'s single
 /// `si_value = value * factor` multiply leaves the magnitude untouched.
@@ -1097,8 +1251,8 @@ fn the_ieee_fold_of_factor_one_atoms_is_exactly_one() {
         "UnitExpr::Div over factor-1.0 atoms must be exactly 1.0"
     );
     // Every exponent the emitter can possibly write: `ri_compound_unit_expr`
-    // accepts exactly what `Rational::as_i8` does, which is exactly the range
-    // `resolve_unit_expr` narrows to via `i8::try_from`.
+    // and `resolve_unit_expr` both accept exactly
+    // `reify_core::unit_exponent_in_range` — numerator and denominator in i8.
     for n in i8::MIN..=i8::MAX {
         assert_eq!(
             one.powi(i32::from(n)).to_bits(),
@@ -1107,91 +1261,147 @@ fn the_ieee_fold_of_factor_one_atoms_is_exactly_one() {
              is the SI value verbatim only because this holds for every exponent"
         );
     }
+    // A rational exponent folds through `powf`, which is exact at base 1.0 too.
+    for p in i8::MIN..=i8::MAX {
+        for q in 2..=i8::MAX {
+            let y = f64::from(p) / f64::from(q);
+            assert_eq!(
+                one.powf(y).to_bits(),
+                one.to_bits(),
+                "1.0f64.powf({p}/{q}) must be exactly 1.0"
+            );
+        }
+    }
 }
 
-/// NEGATIVE PIN — `UnitScope` is NECESSARY, not decorative.
+/// NEGATIVE PIN: every dimension the serializer refuses although
+/// `ri_compound_unit_expr` can spell it really does fail to compile without its
+/// import, so each refusal still guards a real failure.
 ///
-/// A literal emitted under `SiBaseUnitsSeeded` must genuinely FAIL to compile
-/// in a module with no seeded registry. Without this, the opt-in is a claim in
-/// prose: nothing else in the suite demonstrates that `BareBuiltinsOnly` is
-/// protecting against a real failure rather than being conservative for its own
-/// sake.
-///
-/// Written against error DIAGNOSTICS rather than `eval_source`, which asserts
-/// the ABSENCE of errors and would simply panic — a panic proves nothing about
-/// which error fired, or that one fired for the right reason.
-///
-/// The `Area` type name resolves with no import (it is in `NAMED_DIMENSIONS`),
-/// so the failure observed here is the UNIT resolution, not the type.
-///
-/// If `resolve_unit_expr` ever grows a `unit_to_scalar` fallback, this test
-/// fires — and at that point the opt-in can be retired and
-/// `value_to_ri_literal` widened unconditionally. That is the intended way to
-/// discover it.
+/// The refused spellings need `N`/`Pa`/`J`/`W`, `sr` or `USD`, none of which is
+/// a built-in. Swept over `NAMED_DIMENSIONS`, so no refused dimension can dodge
+/// it. If one of those symbols ever becomes import-free, this fires for its
+/// dimensions: that is when the serializer can widen to them.
 #[test]
-fn a_compound_literal_does_not_compile_without_a_seeded_registry() {
-    let area = Value::Scalar {
+fn a_refused_dimensions_spelling_does_not_compile_without_its_import() {
+    let mut swept: Vec<&str> = Vec::new();
+    for &(dim, name) in reify_core::NAMED_DIMENSIONS {
+        if dim.is_dimensionless() {
+            continue;
+        }
+        let refused = matches!(
+            value_to_ri_literal(&Value::Scalar {
+                si_value: 1.0,
+                dimension: dim,
+            }),
+            Err(RiLiteralError::UnrepresentableDimension { .. })
+        );
+        let Some(unit) = reify_core::ri_compound_unit_expr(&dim) else {
+            continue;
+        };
+        if !refused {
+            continue;
+        }
+        let source = format!("structure def S {{\n  param x : {name} = 1{unit}\n}}\n");
+        let compiled = reify_test_support::compile_source_allow_parse_errors(&source);
+        let errors: Vec<&reify_core::Diagnostic> = compiled
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == reify_core::Severity::Error)
+            .collect();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::UnknownUnit)),
+            "{name}: the serializer refuses it, but `1{unit}` does not fail with \
+             DiagnosticCode::UnknownUnit in a module that imports nothing — the refusal no longer \
+             guards a real failure, so the serializer can widen to {name}. \
+             Errors: {errors:?}\nSource:\n{source}"
+        );
+        swept.push(name);
+    }
+    for expected in [
+        "Force",
+        "Pressure",
+        "Energy",
+        "Power",
+        "SolidAngle",
+        "Money",
+        "Illuminance",
+    ] {
+        assert!(
+            swept.contains(&expected),
+            "{expected} was not swept (swept: {swept:?}) — is it no longer refused?"
+        );
+    }
+}
+
+/// POSITION PIN: a compound literal re-parses only where the compile scope
+/// carries a `UnitRegistry`. A fn body and a fn param default compile with
+/// none, whatever the module imports, so the serializer's compound output is
+/// rejected there; a bare literal has no such precondition.
+#[test]
+fn compound_literals_do_not_compile_in_a_fn_body_or_fn_param_default() {
+    const NEEDS_A_REGISTRY: &str = "compound unit expression requires a unit registry in scope";
+
+    fn compile_errors(source: &str, prelude: Prelude) -> Vec<String> {
+        let compiled = match prelude {
+            Prelude::None => reify_test_support::compile_source_allow_parse_errors(source),
+            Prelude::Stdlib => reify_test_support::compile_source_with_stdlib_allow_parse_errors(
+                &format!("import std.units\n{source}"),
+            ),
+        };
+        compiled
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == reify_core::Severity::Error)
+            .map(|d| d.message.clone())
+            .collect()
+    }
+
+    let compound = value_to_ri_literal(&Value::Scalar {
         si_value: 2.5,
         dimension: DimensionVector::AREA,
-    };
-    let literal = value_to_ri_literal_in_scope(&area, None, UnitScope::SiBaseUnitsSeeded)
-        .expect("AREA must be emittable under SiBaseUnitsSeeded");
-    assert_eq!(literal, "2.5m^2");
+    })
+    .expect("an Area is a builtin-only compound the serializer writes");
+    assert_eq!(compound, "2.5m^2");
+    let bare = value_to_ri_literal(&Value::Scalar {
+        si_value: 0.08,
+        dimension: DimensionVector::LENGTH,
+    })
+    .expect("a Length has a bare builtin symbol");
+    assert_eq!(bare, "80mm");
 
-    // Same value, same splice site, no prelude.
-    let source = format!("structure def S {{\n  param x : Area = {literal}\n}}\n");
-    let compiled = reify_test_support::compile_source_allow_parse_errors(&source);
-    let errors: Vec<&reify_core::Diagnostic> = compiled
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == reify_core::Severity::Error)
-        .collect();
-    assert!(
-        !errors.is_empty(),
-        "compound literal {literal:?} COMPILED with no seeded unit registry. \
-         `resolve_unit_expr` must have gained a built-in fallback — if so, \
-         UnitScope::SiBaseUnitsSeeded is no longer a real precondition and the \
-         opt-in can be retired in favour of widening value_to_ri_literal \
-         unconditionally. Source:\n{source}"
-    );
-    println!("no-prelude compound rejection: {errors:?}");
-    // Assert the REASON, not just that something failed. Measured: the first
-    // diagnostic is `unknown unit: m` — `resolve_unit_expr` cannot resolve even
-    // the most basic base symbol without a registry, which is the asymmetry
-    // this whole opt-in exists for. Without this, the test would still pass if
-    // `Area` stopped resolving as a type name, or if the splice broke — i.e. it
-    // could go green for a reason that says nothing about unit scoping.
-    //
-    // (The run also emits a follow-on `declared Scalar[m^2] but ... evaluates to
-    // Real` cascade, which incidentally confirms the type name DID resolve.)
-    assert!(
-        errors
-            .iter()
-            .any(|d| d.message.contains("unknown unit")),
-        "expected an `unknown unit` diagnostic — that is the specific failure \
-         `UnitScope::SiBaseUnitsSeeded` guards against. Got: {errors:?}"
-    );
+    type SourceAt = fn(ty: &str, lit: &str) -> String;
+    let positions: [(&str, SourceAt); 2] = [
+        ("fn param default", |ty, lit| {
+            format!("fn f(x: {ty} = {lit}) -> {ty} {{ x }}\n")
+        }),
+        ("fn body", |ty, lit| format!("fn g() -> {ty} {{ {lit} }}\n")),
+    ];
+    for prelude in [Prelude::None, Prelude::Stdlib] {
+        for (position, source_at) in positions {
+            let source = source_at("Area", &compound);
+            let errors = compile_errors(&source, prelude);
+            assert!(
+                errors.iter().any(|m| m.contains(NEEDS_A_REGISTRY)),
+                "Prelude::{prelude:?}, {position}: the compound literal {compound:?} no longer \
+                 fails for want of a unit registry, so fn scopes now carry one. Drop the \
+                 position precondition from reify-ir ri_literal.rs qualification 3, \
+                 update every doc that points at it (grep `position precondition`), \
+                 then retire this pin. Errors: {errors:?}\nSource:\n{source}"
+            );
 
-    // …and the bare form of the SAME contract still compiles there, so the
-    // failure above is specific to the compound path and not a broken splice.
-    let bare = value_to_ri_literal_in_scope(
-        &Value::length(0.08),
-        None,
-        UnitScope::SiBaseUnitsSeeded,
-    )
-    .expect("a Length is emittable in either scope");
-    let bare_source = format!("structure def S {{\n  param x : Length = {bare}\n}}\n");
-    let bare_compiled = reify_test_support::compile_source_allow_parse_errors(&bare_source);
-    let bare_errors: Vec<&reify_core::Diagnostic> = bare_compiled
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == reify_core::Severity::Error)
-        .collect();
-    assert!(
-        bare_errors.is_empty(),
-        "the bare literal {bare:?} must still compile with no prelude — the \
-         built-in table is an unconditional fallback. Got: {bare_errors:?}"
-    );
+            let control = source_at("Length", &bare);
+            let control_errors = compile_errors(&control, prelude);
+            assert!(
+                control_errors.is_empty(),
+                "Prelude::{prelude:?}, {position}: the bare control {bare:?} must compile \
+                 clean, or the compound failure above is not specific to compound literals. \
+                 Errors: {control_errors:?}\nSource:\n{control}"
+            );
+        }
+    }
 }
 
 // ─── (e) rejections are never spliced ────────────────────────────────────────
@@ -1206,7 +1416,7 @@ fn unrepresentable_values_are_refused_rather_than_written() {
     };
     assert!(
         value_to_ri_literal(&pressure).is_err(),
-        "a Pressure has no bare built-in symbol and must be refused"
+        "a Pressure must be refused: its spelling `Pa` needs an import"
     );
 
     let braced = Value::String("hole {x}".into());
@@ -1215,4 +1425,45 @@ fn unrepresentable_values_are_refused_rather_than_written() {
         "a brace-bearing string must be refused — it would divert the token \
          to interpolated_string, which treats {{expr}} as a hole"
     );
+}
+
+// ─── (f) directions (direction-typing β) ─────────────────────────────────────
+
+/// A `Direction` is written as `dir(x, y, z)` and re-parses with identical
+/// component bits. This rests on `UnitVec3::from_vector` being a bit-level
+/// fixed point (docs/prds/v0_6/direction-typing.md C2): re-normalising an
+/// already-unit vector changes nothing.
+#[test]
+fn directions_round_trip_with_identical_bits() {
+    use reify_ir::UnitVec3;
+
+    let direction = |v: [f64; 3]| Value::Direction(UnitVec3::from_vector(v).unwrap());
+    let mut cases = vec![
+        Case::new("+x", direction([1.0, 0.0, 0.0])).emitting("dir(1, 0, 0)"),
+        Case::new("-x", direction([-1.0, 0.0, 0.0])).emitting("dir(-1, 0, 0)"),
+        Case::new("+y", direction([0.0, 1.0, 0.0])).emitting("dir(0, 1, 0)"),
+        Case::new("-y", direction([0.0, -1.0, 0.0])).emitting("dir(0, -1, 0)"),
+        Case::new("+z", direction([0.0, 0.0, 1.0])).emitting("dir(0, 0, 1)"),
+        Case::new("-z", direction([0.0, 0.0, -1.0])).emitting("dir(0, 0, -1)"),
+        Case::new("3-4-5", direction([0.6, 0.8, 0.0])),
+        Case::new("1-2-3", direction([1.0, 2.0, 3.0])),
+        Case::new("wide range", direction([1e-3, -2.5, 7e5])),
+    ];
+
+    // A sweep of arbitrary triplets; a draw from_vector refuses is skipped.
+    const SWEEP: usize = 256;
+    let fixed = cases.len();
+    let mut rng = XorShift64Star(0xD1EC_7104_B0E7_A5EE);
+    while cases.len() < fixed + SWEEP {
+        let v = [
+            rng.arbitrary_f64(),
+            rng.arbitrary_f64(),
+            rng.arbitrary_f64(),
+        ];
+        if let Ok(u) = UnitVec3::from_vector(v) {
+            let label = format!("sweep #{}", cases.len() - fixed);
+            cases.push(Case::new(label, Value::Direction(u)));
+        }
+    }
+    assert_round_trips(&cases);
 }

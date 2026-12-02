@@ -71,6 +71,7 @@ pub(crate) fn rigid_mass_props_session() -> crate::engine::EngineSession {
     use reify_constraints::SimpleConstraintChecker;
 
     crate::engine::EngineSession::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(SimpleConstraintChecker),
         Some(Box::new(seeded_rigid_mass_props_kernel(1..=16))),
     )
@@ -151,20 +152,14 @@ pub(crate) fn rigid_mass_props_session_seeded_then_failing(
     let ceiling = *good_ids.end();
     let kernel = seeded_rigid_mass_props_kernel(good_ids).fail_after_n_dispatches(ceiling);
     let dispatch_log = kernel.operations_ref();
-    let session = crate::engine::EngineSession::new(Box::new(checker), Some(Box::new(kernel)));
+    let session = crate::engine::EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     (session, dispatch_log)
 }
 
 /// Absolute path to the committed `examples/rigid_mass_props_smoke.ri` fixture,
-/// resolved from this crate's manifest dir (two levels up → workspace root),
-/// mirroring `load_file_returns_gui_state`.
+/// resolved at run time, mirroring `load_file_returns_gui_state`.
 pub(crate) fn rigid_mass_props_fixture_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples/rigid_mass_props_smoke.ri")
+    reify_test_support::examples_corpus::examples_dir().join("rigid_mass_props_smoke.ri")
 }
 
 /// Locate the `moi_principal[0] > 0` positive-definiteness constraint injected by
@@ -726,6 +721,11 @@ pub(crate) async fn init_and_open(bridge: &crate::lsp_bridge::LspBridge, uri: &s
     .await
     .expect("didOpen");
 }
+
+// ── Unparseable source, shared by the commands and engine tests ──────────────
+
+/// A source that fails to parse.
+pub(crate) const UNPARSEABLE_SRC: &str = "this is not valid {{{}}}";
 
 // ── Task 6190: η RepresentationWithin export-refusal fixture ─────────────────
 

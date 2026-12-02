@@ -1,0 +1,5 @@
+import std.fasteners
+
+structure def Plate {
+    param thickness: Length = 3mm
+}

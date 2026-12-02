@@ -19,6 +19,8 @@ mod common;
 
 #[path = "harness_langcore/enum_ctor_param_binding_tests.rs"]
 mod enum_ctor_param_binding_tests;
+#[path = "harness_langcore/field_type_name_set_resolution_tests.rs"]
+mod field_type_name_set_resolution_tests;
 #[path = "harness_langcore/let_annotation_type_mismatch_tests.rs"]
 mod let_annotation_type_mismatch_tests;
 #[path = "harness_langcore/let_scope_tests.rs"]
@@ -45,6 +47,8 @@ mod priv_import_boundary_tests;
 mod priv_member_visibility_tests;
 #[path = "harness_langcore/priv_redundant_tests.rs"]
 mod priv_redundant_tests;
+#[path = "harness_langcore/purpose_application_tests.rs"]
+mod purpose_application_tests;
 #[path = "harness_langcore/sketch_member_unsupported_tests.rs"]
 mod sketch_member_unsupported_tests;
 #[path = "harness_langcore/spec_param_override_compile_tests.rs"]
