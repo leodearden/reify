@@ -529,6 +529,180 @@ mod tests {
         }
     }
 
+    /// The located constructors: how each renders its summary, which
+    /// evidence it puts first, what the accessors read back, and the locus
+    /// invariant every constructor asserts.
+    mod located {
+        use crate::kind::{Kind, PdiagKind, PprdStatusKind, PtodoKind, UnexaminedScope};
+        use crate::model::{EvidenceRef, Finding, Severity};
+
+        fn file_line(path: &str, line: usize, symbol: Option<&str>) -> EvidenceRef {
+            EvidenceRef::FileLine {
+                path: path.to_string(),
+                line,
+                symbol: symbol.map(str::to_string),
+            }
+        }
+
+        fn file(path: &str) -> EvidenceRef {
+            EvidenceRef::File { path: path.to_string() }
+        }
+
+        fn untracked_at_line_12() -> Finding {
+            Finding::at_line(
+                Kind::PTodo(PtodoKind::Untracked),
+                Severity::High,
+                "a.rs",
+                12,
+                None,
+                "   // TODO: x",
+            )
+        }
+
+        fn ratchet_at_path() -> Finding {
+            Finding::at_path(
+                Kind::PDiag(PdiagKind::Ratchet),
+                Severity::High,
+                "crates/x/src/a.rs",
+                "crates/x/src/a.rs has 2 code-less site(s)",
+            )
+        }
+
+        fn phantom_done_for_task_7() -> Finding {
+            Finding::for_task(
+                Kind::P5PhantomDone,
+                Severity::High,
+                "7",
+                "metadata.status=done but no provenance",
+            )
+        }
+
+        fn task_unexamined_run_level() -> Finding {
+            Finding::run_level(
+                Kind::P1TaskUnexamined(UnexaminedScope::Run),
+                Severity::Low,
+                "P1 ran without jcodemunch this run",
+            )
+        }
+
+        #[test]
+        fn a_prefixed_line_kind_renders_token_line_and_detail() {
+            assert_eq!(untracked_at_line_12().summary(), "untracked: line 12:    // TODO: x");
+        }
+
+        #[test]
+        fn a_prefixed_kind_without_line_renders_token_and_detail_only() {
+            let f = Finding::at_line(
+                Kind::PPrdStatus(PprdStatusKind::CiteStatusContradiction),
+                Severity::High,
+                "docs/p.md",
+                4,
+                None,
+                "docs/p.md line 4: #1 is asserted …",
+            );
+            assert_eq!(f.summary(), "cite-status-contradiction: docs/p.md line 4: #1 is asserted …");
+        }
+
+        #[test]
+        fn a_bare_kind_renders_the_detail_verbatim() {
+            assert_eq!(phantom_done_for_task_7().summary(), "metadata.status=done but no provenance");
+        }
+
+        #[test]
+        fn a_run_level_kind_renders_token_and_detail() {
+            assert_eq!(
+                task_unexamined_run_level().summary(),
+                "task-unexamined: P1 ran without jcodemunch this run",
+            );
+        }
+
+        #[test]
+        fn at_line_puts_the_file_line_first() {
+            assert_eq!(untracked_at_line_12().evidence(), [file_line("a.rs", 12, None)]);
+            let with_symbol = Finding::at_line(
+                Kind::PDeadCode,
+                Severity::Low,
+                "crates/x/src/a.rs",
+                3,
+                Some("helper".to_string()),
+                "dead",
+            );
+            assert_eq!(with_symbol.evidence(), [file_line("crates/x/src/a.rs", 3, Some("helper"))]);
+        }
+
+        #[test]
+        fn at_path_puts_the_file_first() {
+            assert_eq!(ratchet_at_path().evidence(), [file("crates/x/src/a.rs")]);
+        }
+
+        #[test]
+        fn for_task_and_run_level_add_no_evidence() {
+            assert_eq!(phantom_done_for_task_7().evidence(), []);
+            assert_eq!(task_unexamined_run_level().evidence(), []);
+        }
+
+        #[test]
+        fn with_evidence_appends_in_order() {
+            let a = file("a.rs");
+            let b = EvidenceRef::RunsDb { table: "runs".to_string(), key: "task_id=7".to_string() };
+            let task = phantom_done_for_task_7().with_evidence(a.clone()).with_evidence(b.clone());
+            assert_eq!(task.evidence(), [a.clone(), b.clone()]);
+            let line = untracked_at_line_12().with_evidence(a.clone());
+            assert_eq!(line.evidence(), [file_line("a.rs", 12, None), a]);
+        }
+
+        #[test]
+        fn line_reads_the_file_line_and_is_none_elsewhere() {
+            assert_eq!(untracked_at_line_12().line(), Some(12));
+            assert_eq!(ratchet_at_path().line(), None);
+            assert_eq!(phantom_done_for_task_7().line(), None);
+            assert_eq!(task_unexamined_run_level().line(), None);
+        }
+
+        #[test]
+        fn pattern_and_severity_are_what_was_given() {
+            let f = untracked_at_line_12();
+            assert_eq!(f.pattern(), Kind::PTodo(PtodoKind::Untracked).pattern());
+            assert_eq!(f.severity(), Severity::High);
+            let g = task_unexamined_run_level();
+            assert_eq!(g.pattern(), Kind::P1TaskUnexamined(UnexaminedScope::Run).pattern());
+            assert_eq!(g.severity(), Severity::Low);
+        }
+
+        /// `subject_key()` is the string the legacy `task_id` carried.
+        #[test]
+        fn subject_key_is_the_path_the_task_id_or_empty() {
+            assert_eq!(untracked_at_line_12().subject_key(), "a.rs");
+            assert_eq!(ratchet_at_path().subject_key(), "crates/x/src/a.rs");
+            assert_eq!(phantom_done_for_task_7().subject_key(), "7");
+            assert_eq!(task_unexamined_run_level().subject_key(), "");
+        }
+
+        #[test]
+        #[should_panic(expected = "kind PTodo(Untracked) has locus Line, but this constructor builds a Path finding")]
+        fn at_path_refuses_a_line_kind() {
+            Finding::at_path(Kind::PTodo(PtodoKind::Untracked), Severity::High, "a.rs", "x");
+        }
+
+        #[test]
+        #[should_panic(expected = "kind P5PhantomDone has locus Task, but this constructor builds a Line finding")]
+        fn at_line_refuses_a_task_kind() {
+            Finding::at_line(Kind::P5PhantomDone, Severity::High, "a.rs", 1, None, "x");
+        }
+
+        #[test]
+        #[should_panic(expected = "kind PDiag(Ratchet) has locus Path, but this constructor builds a Task finding")]
+        fn for_task_refuses_a_path_kind() {
+            Finding::for_task(Kind::PDiag(PdiagKind::Ratchet), Severity::High, "7", "x");
+        }
+
+        #[test]
+        #[should_panic(expected = "kind P1TaskUnexamined(Task) has locus Task, but this constructor builds a Run finding")]
+        fn run_level_refuses_a_task_scope_unexamined_kind() {
+            Finding::run_level(Kind::P1TaskUnexamined(UnexaminedScope::Task), Severity::Low, "x");
+        }
+    }
+
     /// The nine-field record `tests/common/task_json.rs` and
     /// `scripts/smoke-predone-hook.sh` write into a `--tasks-file` still
     /// parses: the hold facts default to "no edges, nothing set".
