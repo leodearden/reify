@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use reify_compiler::cfg::CfgSet;
 use reify_constraints::SimpleConstraintChecker;
 use reify_core::{ModulePath, ValueCellId};
 use reify_ir::{Satisfaction, Value};
@@ -232,4 +233,47 @@ fn an_import_free_document_keeps_the_module_content_hash_as_its_key() {
         &SimpleConstraintChecker,
     );
     assert_eq!(state.last_content_hash(), Some(single_file.content_hash));
+}
+
+const PULLEY_PARTS: &str = "module parts\npub structure def Pulley {\n    param x : Real\n}\n";
+
+/// `Pulley` is referenced in type position, so an import gated out leaves it
+/// an unknown type, a hard Error, as in reify-cli's `cli_check_cfg.rs`.
+const FEATURE_GATED_ENTRY: &str = "module main\n#cfg(feature = \"pulleys\")\nimport parts\n\nstructure def Rig {\n    param marker : Pulley\n}\n";
+
+fn errors_naming(result: &DiagnosticsResult, name: &str) -> Vec<String> {
+    result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR) && d.message.contains(name))
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+#[test]
+fn a_cfg_gated_import_is_followed_only_under_the_eval_states_cfg() {
+    let guard = reify_test_support::prefixed_tempdir("reify-lsp-multifile-");
+    std::fs::write(guard.path().join("parts.ri"), PULLEY_PARTS).expect("write parts.ri");
+    let uri = entry_uri(guard.path());
+
+    let host_default =
+        compute_diagnostics_with_state(&mut EvalState::new(), FEATURE_GATED_ENTRY, &uri);
+    assert!(
+        !errors_naming(&host_default, "Pulley").is_empty(),
+        "under the host default the gated import is inert, so Pulley must be unknown, got {:?}",
+        messages(&host_default)
+    );
+
+    let cfg = CfgSet::from_args(["feature=pulleys"]).expect("valid cfg");
+    let selected =
+        compute_diagnostics_with_state(&mut EvalState::with_cfg(cfg), FEATURE_GATED_ENTRY, &uri);
+    let errors: Vec<_> = selected
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "under feature=pulleys the import is live, expected no errors, got {errors:?}"
+    );
 }
