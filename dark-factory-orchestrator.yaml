@@ -1606,3 +1606,23 @@ ptodo_liveness_sweep_enabled: true
 
 merge_deep:
   chain_cap: 6
+
+# SHADOW EVAL CONCURRENCY (Leo, 2026-11-01, reify task 9676; dark-factory PRD
+# plans/live-shadow-eval-prd.md decision 7; twin of dark_factory task 8120). Two cells at
+# once. Only max_concurrent is set here: `enabled` stays at its default (off) because
+# enabling is dark-factory gate 5393's ruling.
+# Why 2: a shadow cell's config is a model_copy of the project config, so
+# verify_admission_enabled and verify_admission_slots_dir are inherited unchanged and
+# cells verify with role='task' on the same admission semaphore as production task
+# verifies. Reify's task legs now run remote (verify_task_host_policy: remote_all, above),
+# so the workstation semaphore frees more often and can absorb more verifies.
+# FINDING (dark_factory 8120, 2026-11-19): shadow cell verifies are local-only, so every
+# extra cell lands on the workstation's task slots. Do not raise above 2 without remote
+# cell verifies. The code-level evidence and whether a shadow runner is wired yet live in
+# the `shadow_eval:` block of dark-factory's own dark-factory-orchestrator.yaml; do not
+# restate them here.
+# verify_admission_task_slots is deliberately untouched by this task.
+# Rollback: one reload_config with max_concurrent back at 1 (or delete this block).
+# Green tier; apply with reload_config and read the shadow_eval.max_concurrent disposition.
+shadow_eval:
+  max_concurrent: 2
