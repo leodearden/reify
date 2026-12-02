@@ -773,14 +773,16 @@ impl<'a> Lowering<'a> {
                         let dotted = segments.join(".");
                         let span = self.span(child);
                         // Only treat this as a valid top-of-file declaration if
-                        // no declarations or errors have been accumulated yet.
-                        // When tree-sitter error-recovers by wrapping preceding
-                        // content in an ERROR node, that ERROR arm runs first and
-                        // pushes a parse error, so `errors` is non-empty here —
-                        // in that case we emit an error for the misplaced decl
-                        // and leave `declared_module_path` as `None`.
+                        // nothing precedes it: no declaration, no error and no
+                        // recovery debris. Content that tree-sitter's recovery
+                        // wrapped in an ERROR before this line was either
+                        // diagnosed already, so `errors` is non-empty, or, under
+                        // an ERROR root, collected as `debris` for the diagnosis
+                        // after this loop. Either way we emit an error for the
+                        // misplaced decl and leave `declared_module_path` as `None`.
                         let is_at_top = self.declarations.is_empty()
-                            && self.errors.borrow().is_empty();
+                            && self.errors.borrow().is_empty()
+                            && debris.is_empty();
                         if is_at_top {
                             let module_decl = ModuleDecl {
                                 path: dotted.clone(),
