@@ -1,4 +1,5 @@
-//! Locating the real fault inside a tree-sitter `ERROR` node.
+//! Locating the real fault inside a tree-sitter `ERROR` node, and the module-level backstop
+//! that makes sure every CST fault is reported.
 //!
 //! INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md), task #5392.
 //! tree-sitter recovery answers "something below here is broken" with a single `ERROR` node
@@ -6,8 +7,10 @@
 //! diagnostic built from that node names a blob, not a defect: it spans text the author did
 //! not write wrong, and its position lands on a line that is merely downstream of the break.
 //!
-//! This module turns one such node into the facts a diagnostic needs, and nothing else:
+//! Most of this module turns one such node into the facts a diagnostic needs, and words no
+//! message:
 //!
+//! - [`is_faulty`] — the one test for "this node carries a CST fault".
 //! - [`faults_strictly_inside`] — the INNERMOST fault nodes in the subtree, in source order,
 //!   so the report is anchored to the narrow break rather than the enclosing blob.
 //! - [`LetAnchor`] / [`collect_let_anchors`] — every `let` keyword in the subtree, each
@@ -18,13 +21,17 @@
 //! - [`MAX_DIAGNOSTICS`] — the per-`ERROR`-node budget those reports are spent against.
 //! - [`first_error_or_missing_descendant`] — the first fault in a subtree, where every
 //!   narrowed single-fault report is located.
-//! - [`fault_backstop`] — INV-SF-7's safety half at module level: one error for each faulty
-//!   top-level unit that no emitted error touches, so a CST fault never parses silently.
+//! - [`node_ids`] — the id set behind the walks' O(1) test for a `skipped` child.
+//!
+//! The exception is [`fault_backstop`], INV-SF-7's safety half at module level: one error for
+//! each faulty top-level unit that no emitted error touches, so a CST fault never parses
+//! silently. It is the one place here that words a diagnostic, and it words it by the unit's
+//! kind alone (`syntax error in <kind>`): no source excerpt, and no claim about the cause.
 //!
 //! Everything here takes a bare `tree_sitter::Node` (and, for the backstop, the errors
-//! already emitted) and reads no lowering state, so the policy that consumes the
-//! `ERROR`-node facts — which fault earns which message, and how the budget is spent — stays
-//! with `Lowering::diagnose_error_node`.
+//! already emitted) and reads no lowering state. The policy that consumes the `ERROR`-node
+//! facts, meaning which fault earns which message and how the budget is spent, stays with
+//! `Lowering::diagnose_error_node`.
 
 use std::collections::HashSet;
 
@@ -40,6 +47,14 @@ use reify_core::SourceSpan;
 /// still mirrors the value, because `ts_parser` is a private module of this crate and an
 /// integration test can name nothing inside it.
 pub(super) const MAX_DIAGNOSTICS: usize = 8;
+
+/// Does `node` carry a CST fault: is it an `ERROR` or `MISSING` node, or does one lie below it?
+///
+/// `has_error()` alone is not this test. A lexer `ERROR` leaf has error cost 0, so its
+/// `has_error()` is false (measured on `structure S {}\n$\n`, where the `$` is such a leaf).
+pub(super) fn is_faulty(node: tree_sitter::Node<'_>) -> bool {
+    node.has_error() || node.is_error() || node.is_missing()
+}
 
 /// Collect every INNERMOST fault (`ERROR` / `MISSING`) node strictly inside `node`'s subtree,
 /// in source order.
@@ -378,15 +393,16 @@ pub(super) fn fault_backstop(
         .collect()
 }
 
-/// `root`'s direct children with a fault, or `[root]` when none has one yet `root` does. For a
-/// non-`ERROR` root a fault always lies in some child, so that fallback is an `ERROR` root.
+/// `root`'s direct children with a fault (see [`is_faulty`]), or `[root]` when none has one yet
+/// `root` does. For a non-`ERROR` root a fault always lies in some child, so that fallback is
+/// an `ERROR` root.
 fn faulty_units(root: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
     let mut cursor = root.walk();
     let children: Vec<_> = root
         .children(&mut cursor)
-        .filter(|c| c.has_error())
+        .filter(|c| is_faulty(*c))
         .collect();
-    if children.is_empty() && root.has_error() {
+    if children.is_empty() && is_faulty(root) {
         vec![root]
     } else {
         children
@@ -832,6 +848,34 @@ mod tests {
             assert_eq!(
                 rendered(&fault_backstop(root, &[])),
                 vec![("syntax error in source file".to_string(), start, end)],
+            );
+        });
+    }
+
+    /// A lexer `ERROR` leaf has error cost 0, so `has_error()` misses it: `is_faulty` must
+    /// not, or a test of "does this node carry a fault" written with it skips such a leaf.
+    #[test]
+    fn is_faulty_sees_an_error_leaf_that_has_error_misses() {
+        let source = "structure S {}\n$\n";
+        let stray = source.find('$').expect("fixture must contain a stray '$'");
+        with_root(source, |root| {
+            let leaf = root
+                .descendant_for_byte_range(stray, stray + 1)
+                .expect("premise: some node covers the stray '$'");
+            assert!(
+                leaf.is_error() && leaf.child_count() == 0 && !leaf.has_error(),
+                "premise: the stray '$' is an ERROR leaf whose has_error() is false, got {} \
+                 (children {}, has_error {})",
+                leaf.kind(),
+                leaf.child_count(),
+                leaf.has_error(),
+            );
+            assert!(is_faulty(leaf), "the ERROR leaf must count as faulty");
+
+            let structure = root.child(0).expect("premise: the root has a child");
+            assert!(
+                !is_faulty(structure),
+                "the clean `structure S {{}}` must not count as faulty",
             );
         });
     }

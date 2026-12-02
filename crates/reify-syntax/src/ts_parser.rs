@@ -14,7 +14,7 @@ mod unit_exponent;
 
 use fault_diagnosis::{
     MAX_DIAGNOSTICS, collect_let_anchors, fault_backstop, faults_strictly_inside,
-    first_error_or_missing_descendant, last_let_anchor_before, node_ids,
+    first_error_or_missing_descendant, is_faulty, last_let_anchor_before, node_ids,
 };
 
 /// Check a child node for errors before lowering it. If the node has errors, refuse it
@@ -86,7 +86,7 @@ pub fn parse_with_prelude_enums<'a>(
     let errors = lowering.errors.into_inner();
     let safety_half =
         "INV-SF-7 parse-is-value-faithful (safety half): a CST fault yielded no ParseError";
-    debug_assert!(!root.has_error() || !errors.is_empty(), "{safety_half}");
+    debug_assert!(!is_faulty(root) || !errors.is_empty(), "{safety_half}");
 
     let content_hash = ContentHash::of_str(source);
 
@@ -261,7 +261,7 @@ impl<'a> Lowering<'a> {
     /// node's first fault (see [`Self::push_fault_error_with_excerpt`] — INV-SF-7, tasks
     /// #5392 and #6156).
     fn refuse_if_faulty(&self, node: tree_sitter::Node, label: &str) -> bool {
-        let faulty = node.is_error() || node.has_error();
+        let faulty = is_faulty(node);
         if faulty {
             self.push_fault_error_with_excerpt(node, &format!("invalid {label}"));
         }
@@ -445,7 +445,7 @@ impl<'a> Lowering<'a> {
     /// A well-formed bodyless `function_signature` is not faulty and lowers unchanged to
     /// `body: None`.
     fn lower_function_checked(&self, node: tree_sitter::Node) -> Option<FnDef> {
-        if !(node.is_error() || node.has_error()) {
+        if !is_faulty(node) {
             return self.lower_function(node);
         }
         let before = self.errors.borrow().len();
@@ -844,8 +844,7 @@ impl<'a> Lowering<'a> {
     /// is the report. With no debris at all there is nothing beyond the dispatched
     /// declarations to report.
     fn diagnose_error_root(&self, root: tree_sitter::Node, debris: &[tree_sitter::Node]) {
-        let faulty = |n: &tree_sitter::Node| n.has_error() || n.is_error() || n.is_missing();
-        if debris.iter().any(faulty) {
+        if debris.iter().copied().any(is_faulty) {
             let debris_ids = node_ids(debris);
             let mut cursor = root.walk();
             let dispatched: Vec<_> = root
