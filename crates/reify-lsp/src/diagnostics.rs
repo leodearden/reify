@@ -25,8 +25,14 @@ pub(crate) mod eval_guard;
 ///
 /// Holds the Engine and last compiled module so the server can incrementally
 /// update diagnostics when the source changes.
+///
+/// It compiles every document under the one [`CfgSet`] it was built with: the
+/// LSP session's cfg, the host default unless `initializationOptions.cfg`
+/// selects another. Binding the cfg to the state's lifetime is what keeps the
+/// eval cache sound, since the eval-cache key does not cover the cfg.
 pub struct EvalState {
     engine: reify_eval::Engine,
+    cfg: CfgSet,
     version_counter: u64,
     /// The last evaluated document's eval-cache key.
     last_eval_cache_key: Option<ContentHash>,
@@ -47,9 +53,15 @@ impl EvalState {
     /// obscure that the compile-time injection is the thing task #6798
     /// changes.
     pub fn new() -> Self {
+        Self::with_cfg(CfgSet::host_default())
+    }
+
+    /// Like [`EvalState::new`], compiling every document under `cfg`.
+    pub fn with_cfg(cfg: CfgSet) -> Self {
         let checker = SimpleConstraintChecker;
         Self {
             engine: reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None),
+            cfg,
             version_counter: 0,
             last_eval_cache_key: None,
         }
@@ -256,8 +268,7 @@ pub fn compute_diagnostics_with_state(
 
     // Compile. Real checker (task #6798, PRD leaf pi) — see this function's
     // "## Compile-time checker" doc section above for the full rationale.
-    let document =
-        document_compile::compile_document(&parsed, source, uri, &CfgSet::host_default());
+    let document = document_compile::compile_document(&parsed, source, uri, &state.cfg);
     let compiled = document.module();
     for diag in &compiled.diagnostics {
         diagnostics.push(convert::convert_diagnostic(diag, source, uri));
