@@ -7,54 +7,11 @@
  *
  * Load priority (per design decision):
  *   sidecar (.ri.views.json) > localStorage > defaults
- *
- * The same type guard used in viewPersistence.ts is duplicated here (rather
- * than shared) so the two layers can evolve independently without coupling.
  */
 
 import { readViewSidecar, writeViewSidecar } from '../bridge';
 import type { PersistentViewState } from '../types';
-
-// ---------------------------------------------------------------------------
-// Type guard — mirrors viewPersistence.isPersistentViewState
-// ---------------------------------------------------------------------------
-
-/**
- * Runtime type-guard for `PersistentViewState` coming off the wire.
- * Guards against wire-format drift between the Rust backend and the TS types.
- */
-function isPersistentViewState(value: unknown): value is PersistentViewState {
-  if (typeof value !== 'object' || value === null) return false;
-  const v = value as Record<string, unknown>;
-
-  if (v['version'] !== '2') return false;
-  if (typeof v['activeViewId'] !== 'string') return false;
-  if (!Array.isArray(v['userViews'])) return false;
-  if (typeof v['explicit'] !== 'object' || v['explicit'] === null || Array.isArray(v['explicit']))
-    return false;
-  if (
-    typeof v['viewportCameras'] !== 'object' ||
-    v['viewportCameras'] === null ||
-    Array.isArray(v['viewportCameras'])
-  )
-    return false;
-  if (typeof v['timestamp'] !== 'string') return false;
-  // viewportLayout and splitRatio are optional — validate WHEN PRESENT only
-  // (missing-field tolerance keeps old v2 layouts valid).
-  if ('viewportLayout' in v) {
-    if (
-      typeof v['viewportLayout'] !== 'object' ||
-      v['viewportLayout'] === null ||
-      Array.isArray(v['viewportLayout'])
-    )
-      return false;
-  }
-  if ('splitRatio' in v) {
-    if (typeof v['splitRatio'] !== 'number') return false;
-  }
-
-  return true;
-}
+import { isPersistentViewState, PERSISTENT_VIEW_STATE_VERSION } from './persistentViewState';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -79,7 +36,7 @@ export async function loadSidecar(riPath: string): Promise<PersistentViewState |
     if (maybeVersion !== undefined) {
       console.warn(
         `[sidecarPersistence] Discarding sidecar for "${riPath}": ` +
-          `legacy schema version ${JSON.stringify(maybeVersion)} (expected "2"). ` +
+          `legacy schema version ${JSON.stringify(maybeVersion)} (expected ${JSON.stringify(PERSISTENT_VIEW_STATE_VERSION)}). ` +
           `Falling back to defaults.`,
       );
     }
