@@ -123,7 +123,7 @@ fn main() {
     let fingerprints: BTreeSet<String> = findings
         .iter()
         .filter(|f| {
-            reify_audit::ptodo::is_swept_ext(&f.task_id)
+            reify_audit::ptodo::is_swept_ext(f.subject_key())
                 && !reify_audit::ptodo::is_g_allow_finding(f)
         })
         .map(reify_audit::ptodo::fingerprint)

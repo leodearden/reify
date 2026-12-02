@@ -114,14 +114,21 @@ enum TaskIdRank {
     Other(String),
 }
 
-/// A single forensic finding emitted by a detector.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A single forensic finding emitted by a detector: its [`Kind`], how severe
+/// it is, what it is about ([`Subject`]), the detector's own words about it
+/// (the detail), and the evidence it cites. Built only through the located
+/// constructors, each of which asserts the kind's [`Locus`].
+///
+/// Serialises as the legacy `{pattern, severity, task_id, summary, evidence}`
+/// record, with `task_id` the subject's key and `summary` the rendered line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "FindingWire")]
 pub struct Finding {
-    pub pattern: Pattern,
-    pub severity: Severity,
-    pub task_id: String,
-    pub summary: String,
-    pub evidence: Vec<EvidenceRef>,
+    kind: Kind,
+    severity: Severity,
+    subject: Subject,
+    detail: String,
+    evidence: Vec<EvidenceRef>,
 }
 
 impl Finding {
@@ -139,7 +146,7 @@ impl Finding {
         assert_locus(kind, Locus::Line);
         let path = path.into();
         let evidence = EvidenceRef::FileLine { path: path.clone(), line, symbol };
-        Finding::located(kind, severity, Subject::Path(path), Some(line), detail.into(), evidence)
+        Finding::new(kind, severity, Subject::Path(path), detail.into()).with_evidence(evidence)
     }
 
     /// A finding about the file or directory `path`. Its first evidence is
@@ -153,7 +160,7 @@ impl Finding {
         assert_locus(kind, Locus::Path);
         let path = path.into();
         let evidence = EvidenceRef::File { path: path.clone() };
-        Finding::located(kind, severity, Subject::Path(path), None, detail.into(), evidence)
+        Finding::new(kind, severity, Subject::Path(path), detail.into()).with_evidence(evidence)
     }
 
     /// A finding about the task `task_id`, with no evidence yet.
@@ -164,13 +171,13 @@ impl Finding {
         detail: impl Into<String>,
     ) -> Finding {
         assert_locus(kind, Locus::Task);
-        Finding::unlocated(kind, severity, Subject::Task(task_id.into()), detail.into())
+        Finding::new(kind, severity, Subject::Task(task_id.into()), detail.into())
     }
 
     /// A finding about the whole run, with no evidence yet.
     pub fn run_level(kind: Kind, severity: Severity, detail: impl Into<String>) -> Finding {
         assert_locus(kind, Locus::Run);
-        Finding::unlocated(kind, severity, Subject::Run, detail.into())
+        Finding::new(kind, severity, Subject::Run, detail.into())
     }
 
     /// The finding with `evidence` appended after what it already cites.
@@ -179,26 +186,35 @@ impl Finding {
         self
     }
 
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
     pub fn pattern(&self) -> Pattern {
-        self.pattern
+        self.kind.pattern()
     }
 
     pub fn severity(&self) -> Severity {
         self.severity
     }
 
-    /// The finding's one-line summary.
-    pub fn summary(&self) -> String {
-        self.summary.clone()
-    }
-
-    pub fn evidence(&self) -> &[EvidenceRef] {
-        &self.evidence
+    pub fn subject(&self) -> &Subject {
+        &self.subject
     }
 
     /// The finding's subject as one string: see [`Subject::key`].
     pub fn subject_key(&self) -> &str {
-        &self.task_id
+        self.subject.key()
+    }
+
+    /// What the detector says about the subject, without the kind's token
+    /// or the line.
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
+    pub fn evidence(&self) -> &[EvidenceRef] {
+        &self.evidence
     }
 
     /// The line a line-located finding is about.
@@ -209,34 +225,42 @@ impl Finding {
         }
     }
 
-    fn located(
-        kind: Kind,
-        severity: Severity,
-        subject: Subject,
-        line: Option<usize>,
-        detail: String,
-        primary: EvidenceRef,
-    ) -> Finding {
-        Finding { evidence: vec![primary], ..Finding::rendered(kind, severity, subject, line, &detail) }
+    /// The finding's one-line summary, laid out as its kind's [`Layout`]
+    /// says.
+    pub fn summary(&self) -> String {
+        let (token, detail) = (self.kind.token(), &self.detail);
+        match (self.kind.layout(), self.line()) {
+            (Layout::Prefixed { line: true }, Some(line)) => {
+                format!("{token}: line {line}: {detail}")
+            }
+            (Layout::Prefixed { .. }, _) => format!("{token}: {detail}"),
+            (Layout::Bare, _) => detail.clone(),
+        }
     }
 
-    fn unlocated(kind: Kind, severity: Severity, subject: Subject, detail: String) -> Finding {
-        Finding::rendered(kind, severity, subject, None, &detail)
+    fn new(kind: Kind, severity: Severity, subject: Subject, detail: String) -> Finding {
+        Finding { kind, severity, subject, detail, evidence: vec![] }
     }
+}
 
-    fn rendered(
-        kind: Kind,
-        severity: Severity,
-        subject: Subject,
-        line: Option<usize>,
-        detail: &str,
-    ) -> Finding {
-        Finding {
-            pattern: kind.pattern(),
-            severity,
-            task_id: subject.key().to_string(),
-            summary: render(kind, line, detail),
-            evidence: vec![],
+/// The legacy wire record a [`Finding`] serialises as.
+#[derive(Serialize)]
+struct FindingWire {
+    pattern: Pattern,
+    severity: Severity,
+    task_id: String,
+    summary: String,
+    evidence: Vec<EvidenceRef>,
+}
+
+impl From<Finding> for FindingWire {
+    fn from(finding: Finding) -> FindingWire {
+        FindingWire {
+            pattern: finding.pattern(),
+            severity: finding.severity,
+            task_id: finding.subject_key().to_string(),
+            summary: finding.summary(),
+            evidence: finding.evidence,
         }
     }
 }
@@ -249,17 +273,6 @@ fn assert_locus(kind: Kind, expected: Locus) {
         actual == expected,
         "kind {kind:?} has locus {actual:?}, but this constructor builds a {expected:?} finding",
     );
-}
-
-/// A finding's summary, laid out as its kind's [`Layout`] says.
-fn render(kind: Kind, line: Option<usize>, detail: &str) -> String {
-    match (kind.layout(), line) {
-        (Layout::Prefixed { line: true }, Some(line)) => {
-            format!("{}: line {line}: {detail}", kind.token())
-        }
-        (Layout::Prefixed { .. }, _) => format!("{}: {detail}", kind.token()),
-        (Layout::Bare, _) => detail.to_string(),
-    }
 }
 
 // -----------------------------------------------------------------------

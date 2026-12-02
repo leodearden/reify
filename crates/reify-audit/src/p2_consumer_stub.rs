@@ -44,7 +44,8 @@
 
 use crate::ptodo;
 use crate::task_rows::is_terminal_status;
-use crate::{AuditContext, EvidenceRef, Finding, GitOps, Pattern, Severity, TaskMetadata};
+use crate::kind::Kind;
+use crate::{AuditContext, EvidenceRef, Finding, GitOps, Severity, TaskMetadata};
 use std::collections::{HashMap, HashSet};
 
 /// Returns `Some(label)` if the line matches any canonical stub-pattern family,
@@ -394,7 +395,7 @@ impl<'g> MainlineLines<'g> {
 type GroupMap = std::collections::HashMap<(String, String), Vec<(usize, String, &'static str)>>;
 
 /// Scan all tasks in `ctx.task_metadata()` for canonical stub markers in their
-/// added-line diff and return [`Pattern::P2ConsumerStub`] findings.
+/// added-line diff and return [`Pattern::P2ConsumerStub`](crate::Pattern::P2ConsumerStub) findings.
 ///
 /// # Callers
 ///
@@ -564,13 +565,10 @@ pub fn check(ctx: &AuditContext) -> Vec<Finding> {
             )
         };
 
-        findings.push(Finding {
-            pattern: Pattern::P2ConsumerStub,
-            severity,
-            task_id,
-            summary,
-            evidence: vec![EvidenceRef::File { path }],
-        });
+        findings.push(
+            Finding::for_task(Kind::P2ConsumerStub, severity, task_id, summary)
+                .with_evidence(EvidenceRef::File { path }),
+        );
     }
 
     findings
