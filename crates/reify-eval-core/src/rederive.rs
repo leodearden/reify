@@ -1,9 +1,9 @@
 //! The debug mode's check (contract 4.4, PRD 5.5 check 3): a final answer
 //! told is re-derived from its snapshot's index. Its own declaration is
-//! worked out again, from its parent's answer or its root input; one that
-//! is not a node's is the answer. Otherwise the store is followed from the
-//! node's recipe, each stored request served against the index, where every
-//! item must already be answered, to the result filed at the chain's end.
+//! worked out again, as the path is resolved; one that is not a node's is
+//! the answer. Otherwise the store is followed from the node's recipe,
+//! each stored request served against the index, where every item must
+//! already be answered, to the result filed at the chain's end.
 //! Facts about paths that are never stored, and answers a view-opener's
 //! records give, get no verdict.
 
@@ -20,7 +20,7 @@ use crate::kinds::Kinds;
 use crate::limit_check;
 use crate::outcome::{Erased, Outcome};
 use crate::path_table::PathTable;
-use crate::resolve::{declaration_of, root_declaration};
+use crate::resolve::{DeclaredBelow, declared_below, root_declaration};
 use crate::serve;
 use crate::store::{Store, Stored};
 
@@ -48,7 +48,7 @@ pub(crate) fn rederive(
     if entry.reads.is_empty() || entry.opened_view || too_deep {
         return Verdict::Unchecked;
     }
-    let Some(declared) = declared(key, entry, kinds, index, paths) else {
+    let Some(declared) = declared(key, kinds, index, paths) else {
         return Verdict::Unchecked;
     };
     let declaration = match declared {
@@ -65,14 +65,11 @@ pub(crate) fn rederive(
     follow(key, entry, declaration, kinds, store, index, paths)
 }
 
-/// What the node at `key` is declared as: a root by its snapshot input; a
-/// child its parent's run declared, which may be answered while that run
-/// still goes on, as `entry`'s own declaration, which only that run gives;
-/// any other child by its parent's answer at its step. None for a child a
-/// run declared whose answer has no declaration.
+/// What the node at `key` is declared as: a root by its snapshot input,
+/// any other path as `declared_below` gives it. None where that gives
+/// none.
 fn declared(
     key: NodeKey,
-    entry: &Entry,
     kinds: &Kinds,
     index: &Index,
     paths: &PathTable,
@@ -83,12 +80,11 @@ fn declared(
             .expect("a path with no parent is a root");
         return Some(root_declaration(root, index));
     };
-    match index.entry(parent) {
-        Some(parent) if !parent.children_declared.contains(step) => {
-            Some(declaration_of(step, parent, kinds))
-        }
-        _ => entry.declaration.clone().map(Outcome::Value),
-    }
+    let declaration = match declared_below(key.path, parent, step, index, kinds)? {
+        DeclaredBelow::ByRun(declared) => Outcome::Value(declared.declaration),
+        DeclaredBelow::ByParent(declared) => declared.declaration,
+    };
+    Some(declaration)
 }
 
 /// Follows `store` from the recipe of the node at `key`, declared
