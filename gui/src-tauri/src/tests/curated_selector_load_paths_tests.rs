@@ -98,8 +98,15 @@ fn enter(
         Entry::Watcher => {
             commands::open_file_engine_impl(engine, path_str)
                 .map_err(|e| format!("open before reload: {e}"))?;
-            std::fs::write(path, text).map_err(|e| format!("rewriting the file: {e}"))?;
-            commands::reload_for_watch_impl(engine, path_str, text)
+            // An external save: different bytes, same design. Identical bytes
+            // are the watcher's own echo and it would skip them.
+            std::fs::write(path, format!("{text}\n// saved by an external editor\n"))
+                .map_err(|e| format!("rewriting the file: {e}"))?;
+            let on_disk =
+                std::fs::read_to_string(path).map_err(|e| format!("reading the file back: {e}"))?;
+            commands::reload_for_watch_if_changed_impl(engine, path_str, &on_disk)
+                .map_err(|e| format!("reload_for_watch_if_changed_impl: {e}"))?
+                .ok_or_else(|| "the watcher skipped a file whose bytes changed on disk".to_string())
         }
         Entry::DebugOpen => open_through_debug_funnel(engine, path_str),
     }
@@ -149,6 +156,12 @@ fn assert_mass_determined_and_matches_cli(state: &GuiState, ctx: &str) {
         "[{ctx}] mass must be determined (a selector gone Undef leaves `geometry` \
          unrealized); got value={:?}, reason={:?}, freshness={:?}",
         cell.value, cell.reason, cell.freshness
+    );
+    assert_eq!(
+        cell.freshness, "final",
+        "[{ctx}] mass must read `final` in every state, re-render 2 included, where it is \
+         retained across the delta gap; got {:?}",
+        cell.freshness
     );
     assert!(
         cell.reason.is_none(),
@@ -219,7 +232,7 @@ fn assert_every_state_holds(state: &GuiState, ctx: &str) {
 /// |--------------|-----------------------------------------------------|
 /// | `argv`       | `load_initial_file_impl`                            |
 /// | `open_file`  | `open_file_engine_impl`                             |
-/// | `watcher`    | open, then `reload_for_watch_impl`                  |
+/// | `watcher`    | open, rewrite the file on disk, then `reload_for_watch_if_changed_impl` (the FS-watcher's entry point) |
 /// | `debug_open` | the debug-MCP funnel `open_source_into_engine_and_refresh_baseline` |
 ///
 /// Every row then runs the IDENTICAL post-condition sweep, modelled on
@@ -236,7 +249,8 @@ fn assert_every_state_holds(state: &GuiState, ctx: &str) {
 /// re-render is a hash-exempt delta whose meshes are legitimately absent (the
 /// DELTA CONTRACT on `Engine::demand_scoped_unified_pass`), so there the mass
 /// cell, retained across the gap, is the observable. This test runs on the
-/// production OCCT kernel on purpose: a mock kernel realizes any selector.
+/// production OCCT kernel on purpose: a mock kernel has no topology for the
+/// selectors to filter and no real volume behind the mass.
 #[test]
 fn curated_fillets_realize_across_all_gui_load_paths() {
     if !reify_kernel_occt::OCCT_AVAILABLE {
