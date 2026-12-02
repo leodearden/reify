@@ -8,6 +8,7 @@ mod dependence;
 mod design;
 mod expected;
 mod faulty;
+mod faulty_probe;
 mod fresh;
 mod g0;
 mod generator;

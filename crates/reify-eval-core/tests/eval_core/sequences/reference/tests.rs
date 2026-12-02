@@ -5,6 +5,7 @@ use reify_eval_core::{Declaration, Failure, Kind, Ref};
 use super::super::case::{HostEvent, Then};
 use super::super::design::*;
 use super::*;
+use crate::probe::{Log, Saw, Sight};
 use crate::toy;
 
 fn answer(inputs: &Inputs, at: &ModelPath) -> Result<Expected, Invalid> {
@@ -1579,5 +1580,199 @@ fn the_paths_resolved_count_each_trial_s_resolutions_beside_the_snapshot_s() {
         reference.paths_resolved(),
         2 + 3 + 3,
         "r and r/s, then the trials'"
+    );
+}
+
+/// A probe's read that gave `sight`, flagged `depended`.
+fn saw(sight: Sight, depended: bool) -> Saw {
+    Saw { sight, depended }
+}
+
+/// A probe's read that gave the i64 `value`, flagged `depended`.
+fn saw_int(value: i64, depended: bool) -> Saw {
+    saw(Sight::Int(value), depended)
+}
+
+/// A read of another probe that gave its log of `trials`, flagged
+/// `depended`.
+fn saw_log(trials: Vec<Vec<Saw>>, depended: bool) -> Saw {
+    saw(Sight::Log(Log(trials)), depended)
+}
+
+/// A probe's answer: its log of `trials`.
+fn logged(trials: Vec<Vec<Saw>>) -> Result<Expected, Invalid> {
+    value(ToyKind::Probe, Out::Log(Log(trials)))
+}
+
+/// A binding to r's member `name`, read relative to its declarer.
+fn sibling(name: &str) -> Bind {
+    declarer([step(name)])
+}
+
+/// Root scope r: n, a cell over "n0" = 2; a cell over n, a cell over "i0"
+/// = 7 and a cell over n divided by zero; and the probe log over n,
+/// trying 3 and 4, which reads those three and the member none, which
+/// nothing declares.
+fn probe_over_n_r() -> Inputs {
+    let held = members([
+        (step("n"), cell([input("n0")])),
+        (step("over_n"), cell([sibling("n")])),
+        (step("over_input"), cell([input("i0")])),
+        (
+            step("by_zero"),
+            divided(cell([sibling("n")]), constant(int(0))),
+        ),
+        (
+            step("log"),
+            probe(
+                input("problem"),
+                [sibling("n")],
+                ["over_n", "over_input", "none", "by_zero"].map(sibling),
+            ),
+        ),
+    ]);
+    let candidates = [3, 4].map(|n| vec![Part::Int(n)]);
+    solve_r(held, problem(candidates, 4), &[("n0", 2), ("i0", 7)])
+}
+
+#[test]
+fn a_probe_logs_each_read_of_each_trial_with_whether_it_depended_on_the_trial() {
+    let by_zero = Sight::Failed(Failure::OfKind {
+        kind: toy::Cell::ID,
+        code: toy::DIVISION_BY_ZERO,
+    });
+    let under = |n: i64| {
+        vec![
+            saw_int(n, true),
+            saw_int(7, false),
+            saw(Sight::Absent, false),
+            saw(by_zero.clone(), true),
+        ]
+    };
+    assert_eq!(
+        answer(&probe_over_n_r(), &at("r", &["log"])),
+        logged(vec![under(3), under(4)])
+    );
+}
+
+/// Root scope r: the outer unknown n, a cell over "n0" = 1; a collection
+/// elems of n elements, each a scope passed arg = the count, whose probe q
+/// over its own unknown k reads a cell over k, a cell over arg and a cell
+/// over both; a scope d over inputs only, whose probe dq over its own
+/// unknown dk reads a cell over dk; and the probe log over n, trying 1 and
+/// 2, which reads elems/[0]/q and d/dq.
+fn probes_inside_a_probe_r() -> Inputs {
+    let mut element = scope("elem.m");
+    element
+        .bindings
+        .insert(String::from("arg"), passed("count", []));
+    let elem = members([
+        (
+            step("q"),
+            probe(
+                input("q.problem"),
+                [sibling("k")],
+                ["own", "outer", "both"].map(sibling),
+            ),
+        ),
+        (step("k"), cell([input("k0")])),
+        (step("own"), cell([sibling("k")])),
+        (step("outer"), cell([passed("arg", [])])),
+        (step("both"), cell([sibling("k"), passed("arg", [])])),
+    ]);
+    let d = members([
+        (
+            step("dq"),
+            probe(input("dq.problem"), [sibling("dk")], [sibling("dc")]),
+        ),
+        (step("dk"), cell([input("dk0")])),
+        (step("dc"), cell([sibling("dk")])),
+    ]);
+    let held = members([
+        (step("n"), cell([input("n0")])),
+        (step("elems"), collection(sibling("n"), input("elem"))),
+        (step("d"), scope("d.m")),
+        (
+            step("log"),
+            probe(
+                input("problem"),
+                [sibling("n")],
+                [
+                    declarer([step("elems"), index(0), step("q")]),
+                    declarer([step("d"), step("dq")]),
+                ],
+            ),
+        ),
+    ]);
+    let ints = |values: &[i64]| {
+        values
+            .iter()
+            .map(|value| vec![Part::Int(*value)])
+            .collect::<Vec<_>>()
+    };
+    let mut design = solve_r(
+        held,
+        problem(ints(&[1, 2]), 2),
+        &[("n0", 1), ("k0", 0), ("dk0", 0)],
+    );
+    design.extend([
+        (named("elem"), declaration(element)),
+        (named("elem.m"), elem),
+        (named("d.m"), d),
+        (named("q.problem"), problem(ints(&[10, 20]), 3)),
+        (named("dq.problem"), problem(ints(&[5]), 1)),
+    ]);
+    design
+}
+
+#[test]
+fn a_probe_inside_a_probe_logs_flags_against_its_own_trial_and_a_deferred_one_its_snapshot_log() {
+    let q_under = |count: i64| {
+        [10, 20]
+            .map(|k| {
+                vec![
+                    saw_int(k, true),
+                    saw_int(count, false),
+                    saw_int(k + count, true),
+                ]
+            })
+            .to_vec()
+    };
+    let dq = vec![vec![saw_int(5, true)]];
+    let under = |count: i64| vec![saw_log(q_under(count), true), saw_log(dq.clone(), false)];
+    assert_eq!(
+        answer(&probes_inside_a_probe_r(), &at("r", &["log"])),
+        logged(vec![under(1), under(2)]),
+        "q follows each outer trial and flags its reads against its own k; dq took in nothing \
+         of the outer trial and answers its snapshot log"
+    );
+}
+
+#[test]
+fn a_probe_whose_problem_is_absent_is_absent_and_one_whose_unknown_names_no_place_fails() {
+    let mut design = probe_over_n_r();
+    design.remove(&named("problem"));
+    assert_eq!(
+        answer(&design, &at("r", &["log"])),
+        absent(Some(ToyKind::Probe))
+    );
+
+    let held = members([
+        (
+            step("log"),
+            probe(input("problem"), [input("x")], [sibling("k")]),
+        ),
+        (step("k"), cell([input("x")])),
+    ]);
+    let design = solve_r(held, problem([vec![Part::Int(1)]], 1), &[("x", 0)]);
+    assert_eq!(
+        answer(&design, &at("r", &["log"])),
+        Ok(Expected {
+            node: Some(ToyKind::Probe),
+            outcome: Expect::Failure(Failure::NotSupposable {
+                at: Ref::binding("u0"),
+            }),
+        }),
+        "as the solve fails"
     );
 }
