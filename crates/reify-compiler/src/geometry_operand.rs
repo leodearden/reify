@@ -79,6 +79,21 @@ impl GeometryOperand {
             GeometryOperand::NotGeometry(_) | GeometryOperand::Deferred(_) => false,
         }
     }
+
+    /// Whether nothing is statically known about the operand, so no reporter
+    /// owns it: only [`DeferredOperand::Legacy`].
+    ///
+    /// The reporting rule for a consumer whose lowering came back `None` with
+    /// nothing reported: it may report the operand in the untyped form
+    /// ([`untyped_not_geometry_diagnostic`]) only when this holds. Every other
+    /// class that reaches lowering has its own reporter (a nested consumer,
+    /// the declaring let, or the value-level compile for
+    /// [`DeferredOperand::MemberPathRejected`]), which may stay silent on
+    /// purpose; an untyped rejection on top would call a Geometry operand
+    /// non-Geometry.
+    pub(crate) fn has_no_static_verdict(&self) -> bool {
+        matches!(self, GeometryOperand::Deferred(DeferredOperand::Legacy))
+    }
 }
 
 /// Classify `arg` as an operand of a geometry position.
@@ -356,7 +371,8 @@ pub(crate) fn not_geometry_diagnostic(
 }
 
 /// An operand that did not lower as geometry and whose type is not
-/// statically known (the legacy untyped form).
+/// statically known (the legacy untyped form). When a consumer may report a
+/// failed lowering this way: [`GeometryOperand::has_no_static_verdict`].
 pub(crate) fn untyped_not_geometry_diagnostic(slot: &GeometrySlot<'_>) -> Diagnostic {
     not_geometry(slot, "", Vec::new())
 }

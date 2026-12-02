@@ -25,8 +25,13 @@ use crate::types::{BooleanOp, CompiledGeometryOp, GeomRef};
 ///   initializer is re-compiled here rather than referenced (kept in
 ///   esc-5385-3; see `union_all` below). The result is
 ///   `GeomRef::Step(step_offset + ops.len() - 1)`.
-/// - A non-Geometry or not-yet-lowerable operand is reported, and `None`
-///   returned.
+/// - A non-Geometry or not-yet-lowerable operand is reported, typed, and
+///   `None` returned.
+/// - An operand whose inline lowering fails returns `None` with no report of
+///   its own: its reporter is the nested consumer, the declaring let, or the
+///   value-level compile. Only an operand with no static verdict that nothing
+///   reported is rejected here, in the untyped form
+///   (`GeometryOperand::has_no_static_verdict`).
 ///
 /// `arg_idx_for_diag` is the 1-based position of `arg` in the surrounding
 /// boolean op's argument list.
@@ -52,13 +57,15 @@ fn resolve_boolean_arg(
         role: None,
         span: arg.span,
     };
-    match geometry_operand::classify_geometry_operand(
+    let operand = geometry_operand::classify_geometry_operand(
         arg,
         scope,
         enum_defs,
         functions,
         geometry_lets,
-    ) {
+    );
+    let no_static_verdict = operand.has_no_static_verdict();
+    match operand {
         GeometryOperand::SubMember(sub_ref) => return Some((sub_ref, Vec::new())),
         GeometryOperand::InstanceMember(member) => {
             return Some((GeomRef::InstanceMember(member), Vec::new()));
@@ -101,9 +108,12 @@ fn resolve_boolean_arg(
         visiting,
         constraint_sink,
     ) else {
-        // Never silent: when lowering failed without saying why, report the
-        // operand in the untyped form.
-        if diagnostics.len() == diag_len_before {
+        // A Constructed, ControlFlow or GeometryLet operand is Geometry: its
+        // failure belongs to its own reporter, which may stay silent on
+        // purpose. An operand with no static verdict has none, so it is
+        // reported here unless lowering already said why (an unknown callee's
+        // wildcard).
+        if no_static_verdict && diagnostics.len() == diag_len_before {
             diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(&slot));
         }
         return None;

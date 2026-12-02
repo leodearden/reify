@@ -5352,8 +5352,9 @@ pub enum DiagnosticCode {
     /// Canonical message: `"<op>() argument <n> must be a geometry
     /// expression, found <Type>"`; the sweep family names the slot role,
     /// `"<op>() <role> (argument <n>) must be a geometry expression, found
-    /// <Type>"`. When the type is not statically known the `, found <Type>`
-    /// suffix is omitted.
+    /// <Type>"`. The untyped form, without the `, found <Type>` suffix, is for
+    /// an operand whose type is not statically known and that did not lower
+    /// as geometry; a `Geometry`-typed operand never draws it.
     ///
     /// Severity: Error.
     GeometryOperandNotGeometry,
