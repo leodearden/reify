@@ -278,27 +278,32 @@ pub(crate) fn own_unit(
     diagnostics: &mut Vec<Diagnostic>,
     sink: &mut UnitSink,
 ) -> Option<UnitId> {
-    let (expr, expected_type, reader) = match decl {
+    let (expr, expected_type, reader, type_problem) = match decl {
         MemberDecl::Param(param) => (
             param.default.as_ref()?,
             declared_type,
             Reader::Member(param.name.clone()),
+            None,
         ),
         MemberDecl::Let(binding) => (
             &binding.value,
             declared_type,
             Reader::Member(binding.name.clone()),
+            None,
         ),
-        MemberDecl::Constraint(constraint) => {
-            (&constraint.expr, Some(&Type::Bool), Reader::Constraint)
-        }
+        MemberDecl::Constraint(constraint) => (
+            &constraint.expr,
+            Some(&Type::Bool),
+            Reader::Constraint,
+            Some(constraint_type_problem),
+        ),
         _ => return None,
     };
     let reader = reader.written_in(braces_of);
     let compiled =
         compiled.unwrap_or_else(|| scope.local.compile(expr, expected_type, diagnostics));
-    if matches!(decl, MemberDecl::Constraint(_))
-        && let Err(problem) = constraint_type_problem(&compiled.expr.result_type, expr.span)
+    if let Some(type_problem) = type_problem
+        && let Err(problem) = type_problem(&compiled.expr.result_type, expr.span)
     {
         diagnostics.extend(problem);
         return None;
