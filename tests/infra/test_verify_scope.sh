@@ -1539,13 +1539,13 @@ assert "CANON-CTRL-BRANCH: still zero command leaves (--scope branch is untouche
 #
 # A swept .py with an infra-map row, so a selective-infra leaf IS emitted under
 # --scope branch and the pin cannot pass merely because the plan is empty.
-# Rationale for the asymmetry: on a warm-lane task branch, seed-warm-lane.sh
-# stamps target/ mtimes older than the last crates/reify-audit commit and
-# cargo's fingerprint makes the rebuild a no-op, so guard rc 125 with a PRESENT
-# binary is the COMMON state there. Arming the knob on branch scope would turn
-# a routine lane condition into a hard RED on every task; the hook-gated
-# --scope staged path is different in kind, being the last gate before a
-# commit lands on main.
+# Rationale for the asymmetry: on a task branch, guard rc 125 with a PRESENT
+# binary is still reachable, because a FAILED rebuild leaves the older binary
+# executable (since #7691 a successful no-op rebuild of cargo's own artifact
+# returns 0, so a stamped warm-lane target/ alone no longer lands there).
+# Arming the knob on branch scope would turn that failed rebuild into a hard
+# RED on the lane; the hook-gated --scope staged path is different in kind,
+# being the last gate before a commit lands on main.
 # ---------------------------------------------------------------------------
 echo ""
 echo "--- Scenario PT-RATCHET-BRANCH: staged->branch twin of PT-RATCHET-REQ -> no ratchet-required knob anywhere in the plan (control) ---"
@@ -1553,7 +1553,7 @@ plan_for_branch scripts/prd-capability-check.py
 _PT_BR_LEAF="$(printf '%s\n' "$PLAN_OUT" | grep 'test_prd_capability_check' | head -1)" || true
 assert "PT-RATCHET-BRANCH-vacuity: a selective-infra leaf WAS emitted under --scope branch (the negative pin below is not vacuous)" \
     test -n "$_PT_BR_LEAF"
-assert "PT-RATCHET-BRANCH: NO plan line carries REIFY_PTODO_RATCHET_REQUIRED (a stamped warm-lane target/ makes rc-125-with-present-binary routine on a task branch)" \
+assert "PT-RATCHET-BRANCH: NO plan line carries REIFY_PTODO_RATCHET_REQUIRED (a FAILED rebuild still reaches rc-125-with-present-binary on a task branch, and a hard refusal would red that lane)" \
     plan_lacks 'REIFY_PTODO_RATCHET_REQUIRED'
 
 # ---------------------------------------------------------------------------
