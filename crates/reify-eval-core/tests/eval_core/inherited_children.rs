@@ -6,11 +6,12 @@
 
 use reify_eval_core::{
     Answer, Binding, Builder, Core, Cx, Declaration, Hash128, Input, InputKey, Kind, KindId, Link,
-    Outcome, Path, Produced, Ref, Request, Snapshot, Space, Step,
+    Outcome, Path, Produced, Ref, Request, Snapshot, Space, Step, Wanted,
 };
 
 use crate::toy::{
     self, Call, Calls, Cell, Contented, Members, Scope, edited, fresh_i64, live_i64, told_i64,
+    with_changed,
 };
 
 /// The space of the child a peak check declares.
@@ -200,6 +201,58 @@ impl Kind for Maker {
     }
 }
 
+/// The space of the children a fan declares.
+const FAN_SPACE: Space = Space::Named("inherited_children.fan");
+
+/// The step of a fan's `i`th child.
+fn fan_step(i: u64) -> Step {
+    Step::chain(FAN_SPACE, [Link::Iteration(i)])
+}
+
+/// A fan's `i`th child: a cell over the input `x{i}`, divided by the
+/// input "hundred".
+fn fan_child(i: u64) -> Declaration {
+    toy::divided(toy::cell(&[&format!("x{i}")]), toy::input("hundred"))
+}
+
+/// Reads the i64 at "pre", then the count at "n"; declares that many
+/// children, the `i`th a `fan_child(i)` at `fan_step(i)`, reading them in
+/// one read; and answers pre plus their sum.
+struct Fan;
+
+impl Kind for Fan {
+    type Out = i64;
+    const ID: KindId = KindId("inherited_children.fan");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let pre = match cx.read::<i64>(&Ref::binding("pre")).await {
+            Outcome::Value(pre) => *pre,
+            other => return Produced::Outcome(other),
+        };
+        let count = match cx.read::<i64>(&Ref::binding("n")).await {
+            Outcome::Value(count) => u64::try_from(*count).unwrap_or(0),
+            other => return Produced::Outcome(other),
+        };
+        let children: Vec<Wanted> = (0..count)
+            .map(|i| Wanted::child(fan_step(i), fan_child(i)))
+            .collect();
+        let mut total = pre;
+        for child in cx.read_all::<i64>(&children).await {
+            match child {
+                Outcome::Value(value) => total += *value,
+                Outcome::Absent => {}
+                failure @ Outcome::Failure(_) => return Produced::Outcome(failure),
+            }
+        }
+        Produced::Outcome(Outcome::of(total))
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
 /// A builder with the toy cells, scopes and calls and every kind of this
 /// module.
 fn builder() -> Builder {
@@ -211,6 +264,7 @@ fn builder() -> Builder {
         .and_then(|builder| builder.kind::<Fea>())
         .and_then(|builder| builder.kind::<Analysis>())
         .and_then(|builder| builder.kind::<Maker>())
+        .and_then(|builder| builder.kind::<Fan>())
         .expect("this module's kind ids are its own")
 }
 
@@ -616,22 +670,25 @@ fn calls_and_a_maker(unrelated: i64) -> Vec<(InputKey, Input)> {
 }
 
 /// The work a core did: paths resolved, body runs of every kind
-/// `calls_and_a_maker` declares, and store lookups.
+/// `calls_and_a_maker` and `fan_inputs` declare, store lookups and index
+/// entries touched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Work {
     resolved: u64,
     runs: u64,
     lookups: u64,
+    touched: u64,
 }
 
 impl Work {
     fn of(core: &Core) -> Self {
         let counters = core.counters();
-        let kinds = [Cell::ID, Scope::ID, Call::ID, Maker::ID];
+        let kinds = [Cell::ID, Scope::ID, Call::ID, Maker::ID, Fan::ID];
         Self {
             resolved: counters.paths_resolved(),
             runs: kinds.iter().map(|kind| counters.body_runs(*kind)).sum(),
             lookups: counters.store_lookups(),
+            touched: counters.index_entries_touched(),
         }
     }
 
@@ -640,6 +697,7 @@ impl Work {
             resolved: self.resolved - before.resolved,
             runs: self.runs - before.runs,
             lookups: self.lookups - before.lookups,
+            touched: self.touched - before.touched,
         }
     }
 }
@@ -684,12 +742,11 @@ fn a_kept_call_and_its_child_are_inherited_and_confirmed_without_work() {
     let child = call.child(toy::call_step(&[1], None));
     let (work, told) = after_an_unrelated_edit(&[call, child], true);
     assert_eq!(told, [2, 1], "call is a + its child, given a");
-    let none = Work {
-        resolved: 0,
-        runs: 0,
-        lookups: 0,
-    };
-    assert_eq!(work, none, "S2 confirms both with no work");
+    assert_eq!(
+        (work.resolved, work.runs, work.lookups),
+        (0, 0, 0),
+        "S2 confirms both with no work: {work:?}"
+    );
 
     let leaf = toy::below("R", &["maker"])
         .child(made_step())
@@ -702,4 +759,89 @@ fn a_kept_call_and_its_child_are_inherited_and_confirmed_without_work() {
         inheriting.resolved < inheriting_nothing.resolved,
         "leaf is inherited: {inheriting:?} against {inheriting_nothing:?}"
     );
+}
+
+/// The sizes of fan the growth test is asserted at.
+const FAN_SIZES: [usize; 2] = [100, 1000];
+
+/// Root scope R whose member fan is a fan over the inputs pre = 0 and n =
+/// `count`, with hundred = 100 and each x_i = 100 i + 30, so that child i
+/// answers i.
+fn fan_inputs(count: usize) -> Vec<(InputKey, Input)> {
+    let fan = Declaration::new(Fan::ID)
+        .bind("pre", toy::input("pre"))
+        .bind("n", toy::input("n"));
+    let size = i64::try_from(count).expect("sizes are small");
+    let mut inputs = vec![
+        toy::named("pre", 0_i64),
+        toy::named("n", size),
+        toy::named("hundred", 100_i64),
+    ];
+    inputs.extend((0..size).map(|i| toy::named(&format!("x{i}"), 100 * i + 30)));
+    inputs.extend(toy::root_scope("R", toy::members([("fan", fan)])));
+    inputs
+}
+
+/// The work for S2 when a fan of `count` children, kept, is edited by
+/// `changed`; its answer in S2 is a fresh core's.
+fn work_after_a_fan_edit(count: usize, changed: &[(InputKey, Input)]) -> Work {
+    let mut core = builder().build();
+    let fan = toy::below("R", &["fan"]);
+    let fans = std::slice::from_ref(&fan);
+    let inputs = fan_inputs(count);
+    let s1 = core.snapshot(inputs.clone());
+    let (first, _) = toy::evaluate_to_idle(&mut core, &s1, &[&fan]);
+    let before = Work::of(&core);
+    let s2 = edited(&s1, changed.iter().cloned());
+    let (second, events) = toy::evaluate_to_idle(&mut core, &s2, &[&fan]);
+    let work = Work::of(&core).since(before);
+    let fresh = fresh_i64(builder(), with_changed(&inputs, changed), fans);
+    assert_eq!(told_i64(&events, &second, fans), fresh, "N = {count}");
+    core.end(first);
+    core.end(second);
+    work
+}
+
+/// Contract 11 (G1) for a node whose run declared N children: an edit
+/// inside one child, or to what the declarer read before its children,
+/// costs work that does not grow with N. A child that answers alike costs
+/// no lookup, touch or run that grows with N; a child that answers
+/// otherwise, and a declarer run again, cost no store lookup that grows
+/// with N, each unchanged child being confirmed by a re-check rather than
+/// looked up afresh (the declarer, run again, reads all N, so its touches
+/// may grow).
+#[test]
+fn an_edit_inside_a_call_with_n_children_costs_work_independent_of_n() {
+    type Part = (&'static str, fn(&Work) -> u64);
+    let lookups: Part = ("store lookups", |work| work.lookups);
+    let touched: Part = ("entries touched", |work| work.touched);
+    let runs: Part = ("body runs", |work| work.runs);
+    let edits: [(&str, (InputKey, Input), Vec<Part>); 3] = [
+        (
+            "a child answering alike",
+            toy::named("x0", 31_i64),
+            vec![lookups, touched, runs],
+        ),
+        (
+            "a child answering otherwise",
+            toy::named("x0", -1000_i64),
+            vec![lookups],
+        ),
+        (
+            "what the declarer read before its children",
+            toy::named("pre", 7_i64),
+            vec![lookups],
+        ),
+    ];
+    for (what, change, parts) in edits {
+        let changed = [change];
+        let works = FAN_SIZES.map(|count| work_after_a_fan_edit(count, &changed));
+        for (part, of) in parts {
+            let at_each = works.map(|work| of(&work));
+            assert!(
+                at_each.iter().all(|at| *at == at_each[0]),
+                "{what}: {part} grow with N: {at_each:?} at N = {FAN_SIZES:?}"
+            );
+        }
+    }
 }
