@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -146,6 +146,8 @@ impl Debouncer {
 /// worker down and joins it so no thread outlives the watcher.
 pub struct FileWatcher {
     _watcher: RecommendedWatcher,
+    dir: PathBuf,
+    target_file: Option<PathBuf>,
     worker: Option<JoinHandle<()>>,
     shared: Arc<(Mutex<Debouncer>, Condvar)>,
     shutdown: Arc<AtomicBool>,
@@ -191,6 +193,7 @@ impl FileWatcher {
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let notify_shared = shared.clone();
+        let reported_target = target_file.clone();
 
         let mut watcher = RecommendedWatcher::new(
             move |res: Result<Event, notify::Error>| {
@@ -331,10 +334,18 @@ impl FileWatcher {
 
         Ok(FileWatcher {
             _watcher: watcher,
+            dir: dir.to_path_buf(),
+            target_file: reported_target,
             worker: Some(worker),
             shared,
             shutdown,
         })
+    }
+
+    /// The file whose changes this watcher reports, or `None` when it reports every `.ri` file in its directory.
+    pub fn watched_file(&self) -> Option<PathBuf> {
+        let name = self.target_file.as_ref()?.file_name()?;
+        Some(self.dir.join(name))
     }
 
     /// Test-only observability hook: a snapshot of the paths currently
@@ -399,6 +410,32 @@ impl FileWatcher {
             .unwrap_or_else(|e| e.into_inner())
             .record(path, kind, at);
         cvar.notify_one();
+    }
+}
+
+/// Replace the watcher in `slot` with one reporting changes to `file`.
+///
+/// When the new watcher cannot start, the slot is left empty, so the previous
+/// file is not watched either way.
+pub fn repoint_watcher(
+    slot: &Mutex<Option<FileWatcher>>,
+    file: &Path,
+    on_event: impl Fn(FileEvent) + Send + 'static,
+) -> Result<(), String> {
+    let started = match (file.parent(), file.file_name()) {
+        (Some(dir), Some(name)) => FileWatcher::new(dir, Some(PathBuf::from(name)), on_event),
+        _ => Err(format!("{} names no file in a directory", file.display())),
+    };
+    let mut current = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    match started {
+        Ok(watcher) => {
+            *current = Some(watcher);
+            Ok(())
+        }
+        Err(error) => {
+            *current = None;
+            Err(error)
+        }
     }
 }
 

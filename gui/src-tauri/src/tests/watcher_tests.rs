@@ -2373,7 +2373,10 @@ fn repoint_or_skip(slot: &Mutex<Option<FileWatcher>>, file: &std::path::Path) ->
 }
 
 fn slot_watched_file(slot: &Mutex<Option<FileWatcher>>) -> Option<PathBuf> {
-    slot.lock().unwrap().as_ref().and_then(FileWatcher::watched_file)
+    slot.lock()
+        .unwrap()
+        .as_ref()
+        .and_then(FileWatcher::watched_file)
 }
 
 #[test]
