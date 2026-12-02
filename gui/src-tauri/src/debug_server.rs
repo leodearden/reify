@@ -5225,6 +5225,9 @@ mod tests {
     // rebuild cost (docs/debug-mcp-contract.md). ──
     mod rebuild_cost;
 
+    // ── Task 10940: a debug-door open re-points the file watcher. ──
+    mod open_funnel_watch;
+
     // ── Task 5193 step-1: regression — the debug open funnel must adopt the
     // newly-opened file's identity, not the previously-loaded file's ──
     //
