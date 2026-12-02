@@ -119,10 +119,11 @@ enum TaskIdRank {
 /// (the detail), and the evidence it cites. Built only through the located
 /// constructors, each of which asserts the kind's [`Locus`].
 ///
-/// Serialises as the legacy `{pattern, severity, task_id, summary, evidence}`
-/// record, with `task_id` the subject's key and `summary` the rendered line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(into = "FindingWire")]
+/// Serialises as its typed fields plus the ones derived from them (see
+/// `FindingWire`), and deserialises only a record whose kind belongs to its
+/// pattern, fits its subject, and agrees with every derived field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "FindingWire", try_from = "FindingWire")]
 pub struct Finding {
     kind: Kind,
     severity: Severity,
@@ -272,13 +273,19 @@ fn fold_whitespace(s: &str) -> String {
     s.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The legacy wire record a [`Finding`] serialises as.
-#[derive(Serialize)]
+/// The record a [`Finding`] is serialised as: its typed fields, with the kind
+/// spelled as its token, beside the fields derived from them.
+#[derive(Serialize, Deserialize)]
 struct FindingWire {
     pattern: Pattern,
+    kind: String,
     severity: Severity,
+    subject: Subject,
+    subject_key: String,
+    /// Legacy mirror of `subject_key`, deleted by #8809 (PRD D5).
     task_id: String,
     summary: String,
+    detail: String,
     evidence: Vec<EvidenceRef>,
 }
 
@@ -286,11 +293,78 @@ impl From<Finding> for FindingWire {
     fn from(finding: Finding) -> FindingWire {
         FindingWire {
             pattern: finding.pattern(),
+            kind: finding.kind.token().to_string(),
             severity: finding.severity,
+            subject_key: finding.subject_key().to_string(),
             task_id: finding.subject_key().to_string(),
             summary: finding.summary(),
+            subject: finding.subject,
+            detail: finding.detail,
             evidence: finding.evidence,
         }
+    }
+}
+
+impl TryFrom<FindingWire> for Finding {
+    type Error = String;
+
+    fn try_from(wire: FindingWire) -> Result<Finding, String> {
+        let kind = wire_kind(wire.pattern, &wire.kind, &wire.subject, &wire.evidence)?;
+        let finding = Finding {
+            kind,
+            severity: wire.severity,
+            subject: wire.subject,
+            detail: wire.detail,
+            evidence: wire.evidence,
+        };
+        agrees("subject_key", &wire.subject_key, finding.subject_key())?;
+        agrees("task_id", &wire.task_id, finding.subject_key())?;
+        agrees("summary", &wire.summary, &finding.summary())?;
+        Ok(finding)
+    }
+}
+
+/// The kind a wire record names: the one of `pattern`'s kinds with `token`
+/// whose locus is where `subject` and the first evidence place the finding.
+fn wire_kind(
+    pattern: Pattern,
+    token: &str,
+    subject: &Subject,
+    evidence: &[EvidenceRef],
+) -> Result<Kind, String> {
+    let named: Vec<Kind> =
+        Kind::all().filter(|kind| kind.pattern() == pattern && kind.token() == token).collect();
+    if named.is_empty() {
+        return Err(format!("pattern {pattern:?} has no kind {token:?}"));
+    }
+    let locus = wire_locus(subject, evidence);
+    named.iter().copied().find(|kind| kind.locus() == locus).ok_or_else(|| {
+        let loci: Vec<Locus> = named.iter().map(|kind| kind.locus()).collect();
+        format!(
+            "kind {token:?} of pattern {pattern:?} has locus {loci:?}, but the subject              {subject:?} places the finding at {locus:?}"
+        )
+    })
+}
+
+/// Where a finding's subject and first evidence place it: a path subject
+/// whose first evidence is a line of that path is line-located.
+fn wire_locus(subject: &Subject, evidence: &[EvidenceRef]) -> Locus {
+    match subject {
+        Subject::Task(_) => Locus::Task,
+        Subject::Run => Locus::Run,
+        Subject::Path(path) => match evidence.first() {
+            Some(EvidenceRef::FileLine { path: line_path, .. }) if line_path == path => Locus::Line,
+            _ => Locus::Path,
+        },
+    }
+}
+
+/// `Ok` iff a wire record's `field` holds the value its typed fields derive.
+fn agrees(field: &str, wire: &str, derived: &str) -> Result<(), String> {
+    if wire == derived {
+        Ok(())
+    } else {
+        Err(format!("{field} is {wire:?}, but the finding's fields give {derived:?}"))
     }
 }
 
