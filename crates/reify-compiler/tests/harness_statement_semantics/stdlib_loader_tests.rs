@@ -1,7 +1,5 @@
 //! Tests for stdlib_loader — embedded .ri stdlib loading, compilation, and caching.
 
-use std::collections::BTreeSet;
-
 use reify_ast::Pragma;
 use reify_compiler::stdlib_loader;
 use reify_core::{ContentHash, ModulePath, SourceSpan, Type};
@@ -1148,10 +1146,10 @@ fn associated_types_are_not_module_level_type_aliases() {
 // ─── tasks 5498 / 5501 (stdlib-namespace δ / θ): boundaries #6 / #10 — *_fns folds ───
 //
 // Each folded fn is declared by its parent module, with the expected overload
-// count and `@optimized` dispatch target, and by no `*/fns` module. Asserted
-// over the compiled stdlib, so it pins where the fn resolves from without
-// naming the file or module it used to live in. A same-name overload in some
-// other module is legal stdlib and is deliberately not an offender here.
+// count and `@optimized` dispatch target, and no `*/fns` module is loaded at
+// all. Asserted over the compiled stdlib, so it pins where the fn resolves from
+// without naming the file or module it used to live in. A same-name overload in
+// some other module is legal stdlib and is deliberately not an offender here.
 
 struct FoldedFn {
     parent: &'static str,
@@ -1282,23 +1280,15 @@ fn folded_fns_are_declared_by_their_parent_module_and_no_fns_module() {
 }
 
 #[test]
-fn no_fns_sibling_is_loaded_beside_a_folded_parent() {
-    let loaded: BTreeSet<String> = stdlib_loader::load_stdlib()
+fn no_loaded_stdlib_module_is_a_fns_split() {
+    let offenders: Vec<String> = stdlib_loader::load_stdlib()
         .iter()
         .map(|m| m.path.to_string())
+        .filter(|path| path.ends_with("/fns"))
         .collect();
-    let parents: BTreeSet<&str> = FOLDED_FNS.iter().map(|row| row.parent).collect();
-    let offenders: Vec<String> = parents
-        .into_iter()
-        .flat_map(|parent| {
-            let sibling = format!("{parent}/fns");
-            let missing_parent =
-                (!loaded.contains(parent)).then(|| format!("{parent} is not in the loaded stdlib"));
-            let stale_sibling = loaded
-                .contains(&sibling)
-                .then(|| format!("{sibling} is still loaded beside its folded parent"));
-            missing_parent.into_iter().chain(stale_sibling)
-        })
-        .collect();
-    assert!(offenders.is_empty(), "{}", offenders.join("\n"));
+    assert!(
+        offenders.is_empty(),
+        "every *_fns split module has been folded into its parent, so no loaded \
+         stdlib module path may end in /fns; still loaded: {offenders:?}"
+    );
 }
