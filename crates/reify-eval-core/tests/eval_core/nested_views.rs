@@ -91,11 +91,6 @@ impl Kind for Linear {
     }
 }
 
-/// A read that gave the i64 `value`, flagged `depended`.
-fn saw(value: i64, depended: bool) -> Saw {
-    sighted(Sight::Int(value), depended)
-}
-
 /// Whether the i64 at "x" is greater than the i64 at "than".
 struct Exceeds;
 
@@ -688,8 +683,8 @@ fn inner_solve_with_outer_dependent_inputs_follows_each_outer_trial_without_cycl
     assert_eq!(
         fresh(&inputs, &[&log]),
         vec![Got::Log(Log(vec![
-            vec![saw(33, true)],
-            vec![saw(25, true)]
+            vec![Saw::int(33, true)],
+            vec![Saw::int(25, true)]
         ]))],
         "under n := 3 the angle is at pitch 33, under n := 4 at 25"
     );
@@ -700,15 +695,18 @@ fn inner_solve_with_outer_dependent_inputs_follows_each_outer_trial_without_cycl
     assert_eq!(
         fresh(&inputs, &[&log]),
         vec![Got::Log(Log(vec![
-            vec![saw(66, true)],
-            vec![saw(50, true)]
+            vec![Saw::int(66, true)],
+            vec![Saw::int(50, true)]
         ]))],
         "a cell over the pitch, read through the inner view, follows too"
     );
 
     assert_eq!(
         fresh(&slot(&[3, 5]), &[&log]),
-        vec![Got::Log(Log(vec![vec![saw(3, true)], vec![saw(5, true)]]))],
+        vec![Got::Log(Log(vec![
+            vec![Saw::int(3, true)],
+            vec![Saw::int(5, true)]
+        ]))],
         "Example 11: Slot(width = w) solves its depth under each w"
     );
 }
@@ -753,20 +751,20 @@ fn element_solve_independent_of_the_count_answers_under_every_count_trial() {
             toy::named("angle.problem", ints(0..=100, 2)),
         ],
     );
-    let absent = sighted(Sight::Absent, true);
+    let absent = Saw::of(Sight::Absent, true);
     let under_three = vec![
-        saw(90, true),
-        saw(30, true),
-        saw(30, true),
-        saw(30, true),
+        Saw::int(90, true),
+        Saw::int(30, true),
+        Saw::int(30, true),
+        Saw::int(30, true),
         absent,
     ];
     let under_four = vec![
-        saw(120, true),
-        saw(30, true),
-        saw(30, true),
-        saw(30, true),
-        saw(30, true),
+        Saw::int(120, true),
+        Saw::int(30, true),
+        Saw::int(30, true),
+        Saw::int(30, true),
+        Saw::int(30, true),
     ];
 
     assert_eq!(
@@ -970,7 +968,7 @@ fn a_view_opener_that_took_in_nothing_of_the_outer_trial_answers_as_in_the_surro
 
     assert_eq!(
         fresh(&inputs, &[&log, &k]),
-        vec![Got::Log(Log(vec![vec![saw(2, false)]])), Got::Int(2)],
+        vec![Got::Log(Log(vec![vec![Saw::int(2, false)]])), Got::Int(2)],
         "d's solve read only its problem before its view: under n := 5 it answers the \
          snapshot's k, which did not depend on the outer trial"
     );
@@ -994,7 +992,7 @@ fn a_view_opener_declared_under_an_outer_trial_opens_its_view_inside_the_outer_o
 
     assert_eq!(
         fresh(&inputs, &[&log, &k]),
-        vec![Got::Log(Log(vec![vec![saw(5, true)]])), Got::Int(2)],
+        vec![Got::Log(Log(vec![vec![Saw::int(5, true)]])), Got::Int(2)],
         "the element's solve follows the trial n := 5: its constraint sees the outer \
          candidate through its own view"
     );
@@ -1334,17 +1332,6 @@ fn sibling_solves_whose_unknown_and_constraint_are_arguments_answer_under_an_out
     }
 }
 
-/// A read's sight, flagged `depended`.
-fn sighted(sight: Sight, depended: bool) -> Saw {
-    Saw { sight, depended }
-}
-
-/// A read that found another probe's log of `trials`, flagged
-/// `depended`.
-fn saw_log(trials: Vec<Vec<Saw>>, depended: bool) -> Saw {
-    sighted(Sight::Log(Log(trials)), depended)
-}
-
 /// Scope o under root: the unknown n, a cell over "n0" = 2; a cell over n,
 /// a cell over the input "i0", and a cell over n divided by zero; and the
 /// probe log over n, trying 3 and 4, which reads those three and the
@@ -1386,10 +1373,10 @@ fn a_read_through_a_view_tells_whether_it_depended_on_the_view_s_substitution() 
     });
     let under = |n: i64| {
         vec![
-            saw(n, true),
-            saw(7, false),
-            sighted(Sight::Absent, false),
-            sighted(by_zero.clone(), true),
+            Saw::int(n, true),
+            Saw::int(7, false),
+            Saw::of(Sight::Absent, false),
+            Saw::of(by_zero.clone(), true),
         ]
     };
     assert_eq!(
@@ -1469,11 +1456,17 @@ fn a_read_through_a_view_inside_a_view_tells_whether_it_depended_on_that_view_s_
     );
     let q_under = |count: i64| {
         [10, 20]
-            .map(|k| vec![saw(k, true), saw(count, false), saw(k + count, true)])
+            .map(|k| {
+                vec![
+                    Saw::int(k, true),
+                    Saw::int(count, false),
+                    Saw::int(k + count, true),
+                ]
+            })
             .to_vec()
     };
-    let dq = vec![vec![saw(5, true)]];
-    let under = |count: i64| vec![saw_log(q_under(count), true), saw_log(dq.clone(), false)];
+    let dq = vec![vec![Saw::int(5, true)]];
+    let under = |count: i64| vec![Saw::log(q_under(count), true), Saw::log(dq.clone(), false)];
     let expected = vec![
         Got::Log(Log(vec![under(1), under(2)])),
         Got::Log(Log(q_under(1))),

@@ -30,6 +30,24 @@ pub struct Saw {
     pub depended: bool,
 }
 
+impl Saw {
+    /// A read that gave `sight`, flagged `depended`.
+    pub fn of(sight: Sight, depended: bool) -> Self {
+        Saw { sight, depended }
+    }
+
+    /// A read that gave the i64 `value`, flagged `depended`.
+    pub fn int(value: i64, depended: bool) -> Self {
+        Saw::of(Sight::Int(value), depended)
+    }
+
+    /// A read that found another probe's log of `trials`, flagged
+    /// `depended`.
+    pub fn log(trials: Vec<Vec<Saw>>, depended: bool) -> Self {
+        Saw::of(Sight::Log(Log(trials)), depended)
+    }
+}
+
 /// A probe's value: what each of its reads gave, per candidate in order,
 /// and per constraint in order within each.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,13 +92,9 @@ async fn saw(view: &View<'_>, constraint: &Ref) -> Saw {
     match outcome {
         Outcome::Failure(Failure::WrongType { found, .. }) if found == type_name::<Log>() => {
             let Viewed { outcome, depended } = view.read::<Log>(constraint).await;
-            let sight = sight_of(outcome, |log| Sight::Log(log.clone()));
-            Saw { sight, depended }
+            Saw::of(sight_of(outcome, |log| Sight::Log(log.clone())), depended)
         }
-        outcome => Saw {
-            sight: sight_of(outcome, |value| Sight::Int(*value)),
-            depended,
-        },
+        outcome => Saw::of(sight_of(outcome, |value| Sight::Int(*value)), depended),
     }
 }
 

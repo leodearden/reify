@@ -330,10 +330,7 @@ mod tests {
             !reference.trials(&probe).is_empty(),
             "the probe filed the trial whose read reached it"
         );
-        assert_eq!(
-            shapes(&reference, &probe, &answer.outcome),
-            BTreeSet::new()
-        );
+        assert_eq!(shapes(&reference, &probe, &answer.outcome), BTreeSet::new());
     }
 
     /// Every shape of flag is reached by some probe the gate's cases
