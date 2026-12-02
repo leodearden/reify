@@ -8,11 +8,10 @@ use std::ops::RangeInclusive;
 
 use reify_eval_core::{
     Answer, Binding, Builder, Core, Cx, Declaration, Erased, Failure, Hash128, Input, InputKey,
-    Kind, KindId, Outcome, OutsideFailure, Path, Produced, Ref, Snapshot, Step, Substitution,
-    Viewed,
+    Kind, KindId, Outcome, OutsideFailure, Path, Produced, Ref, Snapshot, Step,
 };
 
-use crate::probe::{Log, Sight, probe};
+use crate::probe::{Log, Probe, Saw, Sight, probe};
 use crate::toy::{self, Contented, Members, Part, Problem, Solution, Solve};
 
 /// Reads the i64 at "given" before anything else: a failure there makes
@@ -92,82 +91,9 @@ impl Kind for Linear {
     }
 }
 
-/// What one read through a view gave, rendered comparably.
-#[derive(Debug, Clone, PartialEq)]
-enum Seen {
-    Int(i64),
-    Absent,
-    Failed(Failure),
-}
-
-/// What a read through a view gave, and whether it depended on that
-/// view's substitution.
-#[derive(Debug, Clone, PartialEq)]
-struct Saw {
-    seen: Seen,
-    depended: bool,
-}
-
-impl Saw {
-    fn of(viewed: Viewed<i64>) -> Self {
-        let seen = match viewed.outcome {
-            Outcome::Value(value) => Seen::Int(*value),
-            Outcome::Absent => Seen::Absent,
-            Outcome::Failure(failure) => Seen::Failed(failure),
-        };
-        Saw {
-            seen,
-            depended: viewed.depended,
-        }
-    }
-}
-
+/// A read that gave the i64 `value`, flagged `depended`.
 fn saw(value: i64, depended: bool) -> Saw {
-    Saw {
-        seen: Seen::Int(value),
-        depended,
-    }
-}
-
-/// What a toy solve's view supposes for `candidate`: "u0", "u1", … its
-/// parts, one each.
-fn supposing(candidate: &[Part]) -> Substitution {
-    Substitution::of(candidate.iter().enumerate().map(|(index, part)| {
-        let unknown = Ref::binding(format!("u{index}"));
-        (unknown, Outcome::of(part.input()))
-    }))
-}
-
-/// A solve that keeps a log of its trials instead of choosing: reads the
-/// problem at "problem", then for each candidate opens a view as the toy
-/// solve does and reads each of its constraints "c0", "c1", … through it
-/// as i64, whatever each gives. Its value is what each read gave, per
-/// candidate in order.
-struct Logged;
-
-impl Kind for Logged {
-    type Out = Vec<Vec<Saw>>;
-    const ID: KindId = KindId("nested_views.logged");
-    const VERSION: u32 = 1;
-
-    async fn run(cx: &Cx) -> Produced<Vec<Vec<Saw>>> {
-        let problem = match cx.read::<Problem>(&Ref::binding("problem")).await {
-            Outcome::Value(problem) => problem,
-            Outcome::Absent => return Produced::Outcome(Outcome::Absent),
-            Outcome::Failure(failure) => return Produced::Outcome(Outcome::Failure(failure)),
-        };
-        let mut log = Vec::new();
-        for candidate in &problem.candidates {
-            let view = cx.suppose(supposing(candidate));
-            let mut trial = Vec::new();
-            for index in 0..problem.constraints {
-                let constraint = Ref::binding(format!("c{index}"));
-                trial.push(Saw::of(view.read::<i64>(&constraint).await));
-            }
-            log.push(trial);
-        }
-        Produced::Outcome(Outcome::of(log))
-    }
+    sighted(Sight::Int(value), depended)
 }
 
 /// Whether the i64 at "x" is greater than the i64 at "than".
@@ -223,7 +149,7 @@ fn builder() -> Builder {
     toy::with_solve()
         .kind::<GivenFirst>()
         .and_then(|builder| builder.kind::<Linear>())
-        .and_then(|builder| builder.kind::<Logged>())
+        .and_then(|builder| builder.kind::<Probe>())
         .and_then(|builder| builder.kind::<Exceeds>())
         .and_then(|builder| builder.kind::<Planned>())
         .and_then(|builder| builder.kind::<toy::Call>())
@@ -270,44 +196,13 @@ fn linear(terms: &[(i64, Binding)], constant: i64) -> Declaration {
     cell.bind("c", toy::constant(constant))
 }
 
-/// Binds "problem", "u0", "u1", … and "c0", "c1", … of a solve-shaped
-/// declaration of `kind`.
-fn solve_of(
-    kind: KindId,
-    problem: Binding,
-    unknowns: impl IntoIterator<Item = Binding>,
-    constraints: impl IntoIterator<Item = Binding>,
-) -> Declaration {
-    let declaration = Declaration::new(kind).bind("problem", problem);
-    let declaration = unknowns
-        .into_iter()
-        .enumerate()
-        .fold(declaration, |declaration, (index, unknown)| {
-            declaration.bind(format!("u{index}"), unknown)
-        });
-    constraints
-        .into_iter()
-        .enumerate()
-        .fold(declaration, |declaration, (index, constraint)| {
-            declaration.bind(format!("c{index}"), constraint)
-        })
-}
-
 fn given_first(
     given: Binding,
     problem: Binding,
     unknowns: impl IntoIterator<Item = Binding>,
     constraints: impl IntoIterator<Item = Binding>,
 ) -> Declaration {
-    solve_of(GivenFirst::ID, problem, unknowns, constraints).bind("given", given)
-}
-
-fn logged(
-    problem: Binding,
-    unknowns: impl IntoIterator<Item = Binding>,
-    reads: impl IntoIterator<Item = Binding>,
-) -> Declaration {
-    solve_of(Logged::ID, problem, unknowns, reads)
+    toy::solve_shaped(GivenFirst::ID, problem, unknowns, constraints).bind("given", given)
 }
 
 /// A problem over one int unknown whose candidates are `values` in order.
@@ -350,7 +245,7 @@ fn named(steps: &[&str]) -> Path {
 enum Got {
     Int(i64),
     Solved(Vec<Part>),
-    Log(Vec<Vec<Saw>>),
+    Log(Log),
     Other(&'static str),
     Absent,
     Failed(Failure),
@@ -370,7 +265,7 @@ fn got(answer: Answer<Erased>) -> Got {
     if let Outcome::Value(solution) = value.clone().downcast::<Solution>() {
         return Got::Solved(solution.0.clone());
     }
-    match value.downcast::<Vec<Vec<Saw>>>() {
+    match value.downcast::<Log>() {
         Outcome::Value(log) => Got::Log((*log).clone()),
         Outcome::Failure(Failure::WrongType { found, .. }) => Got::Other(found),
         other => unreachable!("a value downcasts to a value or a wrong type, not {other:?}"),
@@ -685,7 +580,7 @@ fn solves_coupled_through_arguments_are_a_plain_ring() {
 /// Scope o under root: the outer unknown n, a cell over the input "n0"; a
 /// collection `vents` of n elements, each a scope over `vent` passed the
 /// count, whose pitch is 100 / count and whose solve reads its pitch
-/// first, then owns angle over 0 to 100 under `constraint`; and a solve
+/// first, then owns angle over 0 to 100 under `constraint`; and a probe
 /// over n that logs vents/[0]/angle under each of its candidates.
 fn vents(vent: Members, outer: &[i64]) -> Vec<(InputKey, Input)> {
     let element = toy::scope("vent.members").bind("count", passed("count"));
@@ -694,7 +589,7 @@ fn vents(vent: Members, outer: &[i64]) -> Vec<(InputKey, Input)> {
         ("vents", toy::collection(sib(&["n"]), toy::input("vent"))),
         (
             "log",
-            logged(
+            probe(
                 toy::input("n.problem"),
                 [sib(&["n"])],
                 [down(&[n("vents"), i(0), n("angle")])],
@@ -739,7 +634,7 @@ fn vent<'a>(
 
 /// Scope o under root: the outer unknown w, a cell over "w0"; a scope
 /// slot passed width = w, whose solve reads its width first, then owns
-/// depth over 0 to 10 under depth - width >= 0; and a solve over w that
+/// depth over 0 to 10 under depth - width >= 0; and a probe over w that
 /// logs slot/depth under each of its candidates.
 fn slot(outer: &[i64]) -> Vec<(InputKey, Input)> {
     let slot = toy::members([
@@ -766,7 +661,7 @@ fn slot(outer: &[i64]) -> Vec<(InputKey, Input)> {
         ),
         (
             "log",
-            logged(
+            probe(
                 toy::input("w.problem"),
                 [sib(&["w"])],
                 [sib(&["slot", "depth"])],
@@ -792,7 +687,10 @@ fn inner_solve_with_outer_dependent_inputs_follows_each_outer_trial_without_cycl
     let inputs = vents(vent(angle_over_pitch, []), &[3, 4]);
     assert_eq!(
         fresh(&inputs, &[&log]),
-        vec![Got::Log(vec![vec![saw(33, true)], vec![saw(25, true)]])],
+        vec![Got::Log(Log(vec![
+            vec![saw(33, true)],
+            vec![saw(25, true)]
+        ]))],
         "under n := 3 the angle is at pitch 33, under n := 4 at 25"
     );
 
@@ -801,13 +699,16 @@ fn inner_solve_with_outer_dependent_inputs_follows_each_outer_trial_without_cycl
     let inputs = vents(vent(angle_over_q, [("q", q)]), &[3, 4]);
     assert_eq!(
         fresh(&inputs, &[&log]),
-        vec![Got::Log(vec![vec![saw(66, true)], vec![saw(50, true)]])],
+        vec![Got::Log(Log(vec![
+            vec![saw(66, true)],
+            vec![saw(50, true)]
+        ]))],
         "a cell over the pitch, read through the inner view, follows too"
     );
 
     assert_eq!(
         fresh(&slot(&[3, 5]), &[&log]),
-        vec![Got::Log(vec![vec![saw(3, true)], vec![saw(5, true)]])],
+        vec![Got::Log(Log(vec![vec![saw(3, true)], vec![saw(5, true)]]))],
         "Example 11: Slot(width = w) solves its depth under each w"
     );
 }
@@ -834,7 +735,7 @@ fn element_solve_independent_of_the_count_answers_under_every_count_trial() {
         ("total", toy::cell_over((0..4).map(angle_at))),
         (
             "log",
-            logged(
+            probe(
                 toy::input("n.problem"),
                 [sib(&["n"])],
                 [sib(&["total"])].into_iter().chain((0..4).map(angle_at)),
@@ -852,10 +753,7 @@ fn element_solve_independent_of_the_count_answers_under_every_count_trial() {
             toy::named("angle.problem", ints(0..=100, 2)),
         ],
     );
-    let absent = Saw {
-        seen: Seen::Absent,
-        depended: true,
-    };
+    let absent = sighted(Sight::Absent, true);
     let under_three = vec![
         saw(90, true),
         saw(30, true),
@@ -873,7 +771,7 @@ fn element_solve_independent_of_the_count_answers_under_every_count_trial() {
 
     assert_eq!(
         fresh(&inputs, &[&named(&["o", "log"])]),
-        vec![Got::Log(vec![under_three, under_four])],
+        vec![Got::Log(Log(vec![under_three, under_four]))],
         "each present vent answers 30 under each count, and the total sums n of them"
     );
 }
@@ -1024,7 +922,7 @@ fn inner_solve_infeasible_under_all_but_one_outer_trial_is_found_by_the_outer_so
 }
 
 /// Scope o under root: the outer unknown n, a cell over "n0" = 2; and a
-/// solve over n that logs `read` under the candidate 5; with `more`
+/// probe over n that logs `read` under the candidate 5; with `more`
 /// members and `inputs`.
 fn logged_over_n<'a>(
     read: Binding,
@@ -1033,10 +931,7 @@ fn logged_over_n<'a>(
 ) -> Vec<(InputKey, Input)> {
     let mut o = toy::members([
         ("n", toy::cell(&["n0"])),
-        (
-            "log",
-            logged(toy::input("n.problem"), [sib(&["n"])], [read]),
-        ),
+        ("log", probe(toy::input("n.problem"), [sib(&["n"])], [read])),
     ]);
     o.0.extend(toy::members(more).0);
     let mut all = vec![
@@ -1075,7 +970,7 @@ fn a_view_opener_that_took_in_nothing_of_the_outer_trial_answers_as_in_the_surro
 
     assert_eq!(
         fresh(&inputs, &[&log, &k]),
-        vec![Got::Log(vec![vec![saw(2, false)]]), Got::Int(2)],
+        vec![Got::Log(Log(vec![vec![saw(2, false)]])), Got::Int(2)],
         "d's solve read only its problem before its view: under n := 5 it answers the \
          snapshot's k, which did not depend on the outer trial"
     );
@@ -1099,7 +994,7 @@ fn a_view_opener_declared_under_an_outer_trial_opens_its_view_inside_the_outer_o
 
     assert_eq!(
         fresh(&inputs, &[&log, &k]),
-        vec![Got::Log(vec![vec![saw(5, true)]]), Got::Int(2)],
+        vec![Got::Log(Log(vec![vec![saw(5, true)]])), Got::Int(2)],
         "the element's solve follows the trial n := 5: its constraint sees the outer \
          candidate through its own view"
     );
@@ -1566,8 +1461,7 @@ fn probes_inside_a_probe() -> Vec<(InputKey, Input)> {
 }
 
 #[test]
-fn a_read_through_a_view_inside_a_view_tells_whether_it_depended_on_that_view_s_own_substitution()
- {
+fn a_read_through_a_view_inside_a_view_tells_whether_it_depended_on_that_view_s_own_substitution() {
     let inputs = probes_inside_a_probe();
     let (log, q) = (
         named(&["o", "log"]),
