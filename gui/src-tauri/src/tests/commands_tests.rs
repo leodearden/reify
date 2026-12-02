@@ -1818,7 +1818,10 @@ fn assert_not_stale(engine: &Mutex<EngineSession>) {
     })
     .expect("the engine lock");
     assert!(!stale, "a refused edit must not leave the session stale");
-    assert_eq!(reload_error, None, "a refused edit must not record a reload error");
+    assert_eq!(
+        reload_error, None,
+        "a refused edit must not record a reload error"
+    );
 }
 
 /// `Helper.x` as `(value, unit)` in the engine's current state.
@@ -1829,6 +1832,65 @@ fn helper_x(engine: &Mutex<EngineSession>) -> Option<(String, String)> {
         .into_iter()
         .find(|v| v.entity_path == "Helper" && v.name == "x")
         .map(|v| (v.value, v.unit))
+}
+
+#[test]
+fn update_source_target_matches_active_accepts_only_the_active_file() {
+    use crate::commands::update_source_target_matches_active;
+
+    let active = std::path::Path::new("/proj/main.ri");
+
+    // The active path verbatim.
+    assert!(update_source_target_matches_active(
+        Some(active),
+        "/proj/main.ri"
+    ));
+    // The stem-only module key `get_diagnostics` stamps — the spelling an
+    // AI client is most likely to echo back.
+    assert!(update_source_target_matches_active(Some(active), "main.ri"));
+
+    // A DIFFERENT file, in either spelling, is refused — this is the whole
+    // point of the guard.
+    assert!(!update_source_target_matches_active(
+        Some(active),
+        "/proj/lib.ri"
+    ));
+    assert!(!update_source_target_matches_active(Some(active), "lib.ri"));
+    // A same-stem file in another project is NOT the active file.
+    assert!(!update_source_target_matches_active(
+        Some(active),
+        "/elsewhere/main.ri"
+    ));
+
+    // No prior `load_file`: `update_source` honours the caller's path in
+    // that flow, so there is no redirect to guard against.
+    assert!(update_source_target_matches_active(None, "/anything.ri"));
+}
+
+#[test]
+fn update_source_target_matches_active_sees_through_on_disk_spellings() {
+    use crate::commands::update_source_target_matches_active;
+
+    // The `canonicalize` arm: a relative spelling of the active file
+    // resolves to it, so it must be ACCEPTED rather than refused for
+    // failing the string comparison.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("part.ri"), bracket_source()).unwrap();
+    let active = std::fs::canonicalize(dir.path().join("part.ri")).unwrap();
+    let indirect = format!("{}/./sub/../part.ri", dir.path().display());
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+
+    assert!(
+        update_source_target_matches_active(Some(&active), &indirect),
+        "a spelling that canonicalizes to the active file must be accepted"
+    );
+
+    // A path that does not exist cannot be proven equal, so it stays a
+    // refusal — the fallback never accepts on ambiguity.
+    assert!(!update_source_target_matches_active(
+        Some(&active),
+        &format!("{}/absent-elsewhere.txt", dir.path().display()),
+    ));
 }
 
 #[test]
@@ -1861,7 +1923,10 @@ fn update_source_impl_refuses_an_edit_for_an_imported_file_and_accepts_the_entry
         .expect("the entry's file");
     assert_eq!(entry_file.content, project.entry_content);
     assert!(
-        !state.compile_diagnostics.iter().any(|d| d.severity == "Error"),
+        !state
+            .compile_diagnostics
+            .iter()
+            .any(|d| d.severity == "Error"),
         "a refusal publishes no error diagnostic, got: {:?}",
         state.compile_diagnostics
     );
@@ -4475,7 +4540,12 @@ mod queued_requests {
     #[test]
     fn a_queued_editor_sync_of_an_imported_file_is_refused_and_publishes_nothing() {
         let project = entry_and_import();
-        let EntryAndImport { engine, entry, import, .. } = &project;
+        let EntryAndImport {
+            engine,
+            entry,
+            import,
+            ..
+        } = &project;
         let rig = ManualQueue::new();
 
         let refused = rig.queue.submit(editor_source_edit(
@@ -4488,7 +4558,10 @@ mod queued_requests {
 
         let refusal = settled(refused).expect_err("an edit for the import must be refused");
         assert_refusal_names_both_files(&refusal, &project);
-        assert!(rig.observer.deltas().is_empty(), "a refusal publishes nothing");
+        assert!(
+            rig.observer.deltas().is_empty(),
+            "a refusal publishes nothing"
+        );
         assert_not_stale(engine);
 
         let accepted = rig.queue.submit(editor_source_edit(
@@ -4506,21 +4579,33 @@ mod queued_requests {
     #[test]
     fn a_queued_disk_reload_of_an_imported_file_is_refused_and_publishes_nothing() {
         let project = entry_and_import();
-        let EntryAndImport { engine, entry, import, .. } = &project;
+        let EntryAndImport {
+            engine,
+            entry,
+            import,
+            ..
+        } = &project;
         let rig = ManualQueue::new();
 
         std::fs::write(import, HELPER_V2).expect("rewrite helper.ri");
-        let refused = rig.queue.submit(disk_reload_edit(Arc::clone(engine), import.clone()));
+        let refused = rig
+            .queue
+            .submit(disk_reload_edit(Arc::clone(engine), import.clone()));
         rig.executor.run_pending();
 
         let refusal = settled(refused).expect_err("a reload of the import must be refused");
         assert_refusal_names_both_files(&refusal, &project);
-        assert!(rig.observer.deltas().is_empty(), "a refusal publishes nothing");
+        assert!(
+            rig.observer.deltas().is_empty(),
+            "a refusal publishes nothing"
+        );
         assert_not_stale(engine);
         assert_eq!(helper_x(engine), mm("10"));
 
         std::fs::write(entry, MAIN_V2).expect("rewrite main.ri");
-        let accepted = rig.queue.submit(disk_reload_edit(Arc::clone(engine), entry.clone()));
+        let accepted = rig
+            .queue
+            .submit(disk_reload_edit(Arc::clone(engine), entry.clone()));
         rig.executor.run_pending();
 
         assert_eq!(settled(accepted), Ok(()));

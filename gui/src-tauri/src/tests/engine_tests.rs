@@ -22704,16 +22704,15 @@ fn whole_file_reload_resets_geometry_kernel_once_per_reload_slider_does_not() {
 
 /// `source_key_matches_path` is DIRECTIONAL, and both of its live call sites
 /// depend on that. `debug_server::filter_diagnostics_for_file` calls it
-/// `(stamped_key, caller_path)`; `update_source_target_matches_active` calls
-/// it `(caller_spelling, active_path)`. Both put the possibly-stem-only
+/// `(stamped_key, caller_path)`; `commands::update_source_target_matches_active`
+/// calls it `(caller_spelling, active_path)`. Both put the possibly-stem-only
 /// spelling first and the real filesystem path second — but only the second
 /// argument's stem is ever taken, so swapping them changes the answer.
 ///
-/// Pinned here (rather than only through the two debug_server predicates that
-/// consume it) so a future tightening — rejecting an absolute first argument,
-/// or taking stems on BOTH sides — cannot silently break the active-file guard
-/// while the diagnostics filter stays green (task #5097 δ, review finding).
-#[cfg(feature = "gui")]
+/// Pinned here (rather than only through the two predicates that consume it)
+/// so a future tightening — rejecting an absolute first argument, or taking
+/// stems on BOTH sides — cannot silently break the active-file guard while the
+/// diagnostics filter stays green (task #5097 δ, review finding).
 #[test]
 fn source_key_matches_path_is_directional() {
     use crate::engine::source_key_matches_path;

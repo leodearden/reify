@@ -584,7 +584,7 @@ pub struct EngineSession {
     /// `commit_state` cycle or a rejected `open_document_even_if_rejected`, or
     /// before any reload has been attempted).
     ///
-    /// Set by `record_reload_error` at the `commands::update_source_impl`
+    /// Set by `record_reload_error` at the `commands::reload_recording_failure`
     /// chokepoint: inside the failing reload's own lock for a compile error,
     /// and in a second acquisition — after `with_engine_lock` has converted it
     /// to `Err` — for a `check()` panic.  Covers both paths uniformly.
@@ -827,7 +827,7 @@ pub(crate) fn module_key(name: &str) -> String {
 ///  * `debug_server::filter_diagnostics_for_file` —
 ///    `f(&d.file_path, requested)`: the STAMPED key is the loose side, the
 ///    caller's path the strict one.
-///  * `debug_server::update_source_target_matches_active` —
+///  * `commands::update_source_target_matches_active` —
 ///    `f(requested, active)`: the CALLER's spelling is the loose side (an AI
 ///    client may echo back the stem-only key it read off a diagnostic), the
 ///    session's own entry path the strict one.
@@ -836,12 +836,6 @@ pub(crate) fn module_key(name: &str) -> String {
 /// asymmetry itself, so a future tightening (rejecting an absolute `spelling`,
 /// or taking stems on both sides) cannot silently break the active-file guard
 /// while the diagnostics filter stays green.
-///
-/// Gated to match its consumers: `debug_server` is the only one and is itself
-/// `#[cfg(feature = "gui")]` in lib.rs, so an ungated definition is dead code
-/// in the default-feature build that `scripts/verify.sh`'s
-/// `clippy ... -- -D warnings` pass runs.
-#[cfg(feature = "gui")]
 pub(crate) fn source_key_matches_path(spelling: &str, path: &str) -> bool {
     spelling == path
         || Path::new(path)
@@ -3354,7 +3348,7 @@ impl EngineSession {
 
     /// Record a hot-reload failure message as the authoritative staleness signal.
     ///
-    /// Called from `commands::update_source_impl` for any `Err` from
+    /// Called from `commands::reload_recording_failure` for any `Err` from
     /// `update_source`: inside the same lock as the failing reload, or — for a
     /// `check()` panic, which `with_engine_lock` converts to `Err` — in a second
     /// acquisition. Covers the compile-error and check-panic paths uniformly.
@@ -3437,10 +3431,10 @@ impl EngineSession {
     /// Distinct from [`Self::is_stale`], which reports the *hot-reload* banner
     /// (`last_reload_error`) rather than the recorded failing SOURCE.
     ///
-    /// Gated to match its consumers, exactly as [`source_key_matches_path`] is:
-    /// the only production caller is `debug_server`, which is itself
-    /// `#[cfg(feature = "gui")]` in lib.rs, so an ungated definition is dead
-    /// code in the default-feature build that `scripts/verify.sh`'s
+    /// Gated to match its consumers: the only production caller is
+    /// `debug_server`, which is itself `#[cfg(feature = "gui")]` in lib.rs,
+    /// so an ungated definition is dead code in the default-feature build
+    /// that `scripts/verify.sh`'s
     /// `clippy … -- -D warnings` pass runs. `test` is in the `any` so
     /// `engine_tests::holds_rejected_source_tracks_the_compile_failure` still
     /// runs in BOTH feature configurations rather than only under `gui`.

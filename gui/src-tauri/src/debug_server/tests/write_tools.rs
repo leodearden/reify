@@ -569,60 +569,6 @@ async fn reify_update_source_refuses_a_non_active_file_path() {
     );
 }
 
-#[test]
-fn update_source_target_matches_active_accepts_only_the_active_file() {
-    let active = std::path::Path::new("/proj/main.ri");
-
-    // The active path verbatim.
-    assert!(update_source_target_matches_active(
-        Some(active),
-        "/proj/main.ri"
-    ));
-    // The stem-only module key `get_diagnostics` stamps — the spelling an
-    // AI client is most likely to echo back.
-    assert!(update_source_target_matches_active(Some(active), "main.ri"));
-
-    // A DIFFERENT file, in either spelling, is refused — this is the whole
-    // point of the guard.
-    assert!(!update_source_target_matches_active(
-        Some(active),
-        "/proj/lib.ri"
-    ));
-    assert!(!update_source_target_matches_active(Some(active), "lib.ri"));
-    // A same-stem file in another project is NOT the active file.
-    assert!(!update_source_target_matches_active(
-        Some(active),
-        "/elsewhere/main.ri"
-    ));
-
-    // No prior `load_file`: `update_source` honours the caller's path in
-    // that flow, so there is no redirect to guard against.
-    assert!(update_source_target_matches_active(None, "/anything.ri"));
-}
-
-#[test]
-fn update_source_target_matches_active_sees_through_on_disk_spellings() {
-    // The `canonicalize` arm: a relative spelling of the active file
-    // resolves to it, so it must be ACCEPTED rather than refused for
-    // failing the string comparison.
-    let dir = tempfile::tempdir().unwrap();
-    let active = write_and_canonicalize(dir.path(), "part.ri", ai_write_source());
-    let indirect = format!("{}/./sub/../part.ri", dir.path().display());
-    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
-
-    assert!(
-        update_source_target_matches_active(Some(std::path::Path::new(&active)), &indirect),
-        "a spelling that canonicalizes to the active file must be accepted"
-    );
-
-    // A path that does not exist cannot be proven equal, so it stays a
-    // refusal — the fallback never accepts on ambiguity.
-    assert!(!update_source_target_matches_active(
-        Some(std::path::Path::new(&active)),
-        &format!("{}/absent-elsewhere.txt", dir.path().display()),
-    ));
-}
-
 // ── Task 5097 δ step-23: RED — `reify_update_source`'s frontend push must
 // carry the SESSION'S canonical path, never the caller's raw spelling
 // (review finding, correctness) ──

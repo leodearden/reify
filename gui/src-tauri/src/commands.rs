@@ -262,6 +262,95 @@ pub fn sync_demand_impl(
 
 /// Update source code and return updated state.
 ///
+/// A `path` that does not name the session's loaded file is refused before
+/// anything is touched: nothing is recorded or published, and the `Err` names
+/// both files. A session with no loaded file accepts any path. Otherwise this
+/// is `reload_recording_failure`.
+pub fn update_source_impl(
+    engine: &Mutex<EngineSession>,
+    path: &str,
+    content: &str,
+) -> Result<GuiState, String> {
+    refuse_unless_entry_file(engine, path)?;
+    reload_recording_failure(engine, path, content)
+}
+
+/// Does the caller's `requested` path name the session's `active` file?
+///
+/// Pure (bar the `canonicalize` probe): the same headless-testability
+/// contract as `debug_server::filter_diagnostics_for_file`, so the
+/// discrimination is pinned directly over path literals.
+///
+/// Accepts three spellings of the SAME file and nothing else:
+///  * the active path verbatim;
+///  * the stem-only `"<stem>.ri"` module key — the spelling
+///    `EngineSession::get_diagnostics` stamps and therefore the one an AI
+///    client is most likely to echo back — via
+///    [`crate::engine::source_key_matches_path`], which lives beside the
+///    `module_key` that MINTS it so the two can never drift. That predicate is
+///    ASYMMETRIC and is called here `(requested, active)`: the caller's
+///    spelling is its LOOSE side (a real path or the stem-only key), the
+///    session's entry path its STRICT side (the one whose stem is taken). That
+///    is the same argument order `filter_diagnostics_for_file` uses, and both
+///    directions are pinned by `source_key_matches_path_is_directional`;
+///  * any other on-disk spelling (relative, `..`, symlink) that
+///    `canonicalize`s to the active file.
+///
+/// `active == None` means no prior `load_file`, i.e. the `load_from_source`
+/// single-file flow where `update_source` DOES honour the caller's path.
+/// There is nothing to redirect, so anything is accepted.
+///
+/// **Call this with NO engine lock held.** The `canonicalize` fallback is
+/// filesystem I/O, and #5193 forbids holding the engine mutex across it.
+/// Both callers, the debug door
+/// (`debug_server::reify_update_source_on_engine_and_refresh_baseline`) and
+/// [`refuse_unless_entry_file`], read `canonical_file_path()` in a short lock
+/// of their own and then evaluate this outside it.
+pub(crate) fn update_source_target_matches_active(
+    active: Option<&std::path::Path>,
+    requested: &str,
+) -> bool {
+    let Some(active) = active else {
+        return true;
+    };
+    let active_str = active.to_string_lossy();
+    if crate::engine::source_key_matches_path(requested, &active_str) {
+        return true;
+    }
+    // Fall back to the filesystem only for the spellings the string
+    // comparison cannot see through. Both sides must resolve, or this is a
+    // `false` — never an accidental accept.
+    match (
+        std::fs::canonicalize(requested),
+        std::fs::canonicalize(active),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Refuse an edit whose `path` does not name the session's entry file.
+///
+/// [`EngineSession::update_source`] compiles the text it is handed as the
+/// session's entry whatever `path` says, so an edit for an imported module
+/// would otherwise replace the entry with the import's text. The entry path is
+/// read under a short lock and the predicate is evaluated with no lock held,
+/// as [`update_source_target_matches_active`] requires.
+fn refuse_unless_entry_file(engine: &Mutex<EngineSession>, path: &str) -> Result<(), String> {
+    let active = crate::engine_lock::with_engine_lock(engine, |s| {
+        s.canonical_file_path().map(Path::to_path_buf)
+    })?;
+    if update_source_target_matches_active(active.as_deref(), path) {
+        return Ok(());
+    }
+    let active = active.map_or_else(String::new, |p| p.display().to_string());
+    Err(format!(
+        "{path} is not the entry file of the open design ({active}); only edits to the entry file are evaluated"
+    ))
+}
+
+/// Reload `content` as the session's source and return the updated state.
+///
 /// On success: returns `Ok(GuiState)` and the session is not stale (commit_state
 /// cleared `last_reload_error`).
 ///
@@ -274,7 +363,7 @@ pub fn sync_demand_impl(
 /// Every GUI writer is serialized by the `EvalQueue`'s single drainer; the
 /// REIFY_DEBUG debug server is still a concurrent writer
 /// (tkt_0RV0J0HK8TK4WRS6YJVYEFP93C), which the in-lock recording covers too.
-pub fn update_source_impl(
+fn reload_recording_failure(
     engine: &Mutex<EngineSession>,
     path: &str,
     content: &str,
@@ -607,22 +696,26 @@ pub fn demand_dispatch_json(session: &mut EngineSession) -> Result<serde_json::V
 /// * On success: returns `Ok(fresh GuiState)` identical to `update_source_impl`'s
 ///   output.
 /// * On failure (compile error or check()-panic): records staleness via
-///   `update_source_impl`, then falls back to `get_initial_state_impl` which
-///   returns the retained last-good `GuiState` now carrying the reload-error
-///   diagnostic synthesised by `build_gui_state`.  The watcher can emit this
-///   state to push the Error-severity diagnostic to the frontend.
+///   `reload_recording_failure`, then falls back to `get_initial_state_impl`
+///   which returns the retained last-good `GuiState` now carrying the
+///   reload-error diagnostic synthesised by `build_gui_state`.  The watcher can
+///   emit this state to push the Error-severity diagnostic to the frontend.
 ///
-/// The function propagates an `Err` only if the fallback `build_gui_state` itself
-/// fails, which is not expected in normal operation.
+/// A `path` that does not name the session's loaded file is refused with an
+/// `Err` before anything is touched: nothing is recorded, and the caller
+/// publishes nothing. A session with no loaded file accepts any path. Apart
+/// from a refusal, the function propagates an `Err` only if the fallback
+/// `build_gui_state` itself fails, which is not expected in normal operation.
 pub fn reload_for_watch_impl(
     engine: &Mutex<EngineSession>,
     path: &str,
     content: &str,
 ) -> Result<GuiState, String> {
-    match update_source_impl(engine, path, content) {
+    refuse_unless_entry_file(engine, path)?;
+    match reload_recording_failure(engine, path, content) {
         Ok(gui_state) => Ok(gui_state),
         Err(_) => {
-            // update_source_impl already recorded the reload error.
+            // reload_recording_failure already recorded the reload error.
             // Return the retained last-good state; build_gui_state will
             // synthesise the Error-severity diagnostic from last_reload_error.
             get_initial_state_impl(engine)
