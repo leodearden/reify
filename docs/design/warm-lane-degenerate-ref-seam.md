@@ -177,7 +177,8 @@ scripts/warm-lane-degenerate-ref-check.sh --task <id> \
     [--main-ref <ref>] [--branch-prefix <pfx>] [--repo <dir>|-C <dir>]
 ```
 
-Stdout: exactly one line, `<class> <tip_sha>` (or `absent -`).
+Stdout: exactly one line, `<class> <tip_sha>` (or `absent -`), or nothing on
+exit 6.
 
 | Exit | Class | Meaning |
 |---|---|---|
@@ -187,10 +188,16 @@ Stdout: exactly one line, `<class> <tip_sha>` (or `absent -`).
 | 3 | — | structural (not a git work tree, or `--main-ref` unresolvable) |
 | 4 | `landed` | count==0, tip DOES cite N — genuinely merged |
 | 5 | `absent` | no such ref |
+| 6 | — | citation verdict unavailable (a grep in `scripts/lib_task_citation.sh` failed or could not be fed its input); stdout is empty |
 
 Exit 0 is deliberately the "degenerate" signal (not the conventional
 success-with-no-findings 0) so DF can wire the shell idiom directly:
 `if warm-lane-degenerate-ref-check.sh --task N; then skip_sweep; fi`.
+
+Exit 6 needs no dark-factory change: `GitOps.warm_lane_ref_is_degenerate`
+returns True only on exit 0 and reads every other exit as not-degenerate. Before
+exit 6 existed, a failed citation grep read as "does not cite", so a landed ref
+exited 0 and became prune-eligible.
 
 ### 4d. Contract — fleet-audit mode
 
@@ -210,7 +217,9 @@ audit: degenerate=.. live=.. landed=.. absent=.. total=.. flagged=..
 
 Non-numeric branch names under the prefix (e.g. `task/foo`) are skipped with a
 stderr warning; the sweep never aborts on a single bad ref. Exit is always 0 on
-a completed sweep — this is a diagnostic, not a gate.
+a completed sweep — this is a diagnostic, not a gate. A failed citation grep is
+not a bad ref but a host fault that would recur on the next one, so it aborts
+the sweep with exit 6 and no summary line.
 
 **Optional status oracle** (`--status-cmd <cmd>` / `REIFY_DEGENERATE_REF_STATUS_CMD`):
 invoked as `<cmd> <task_id>`, output trimmed of whitespace; empty output or a
