@@ -569,8 +569,15 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Verdict {
+        Accepted,
+        Refused,
+    }
+
     #[test]
-    fn accessors_are_undef_exactly_when_the_decoder_refuses() {
+    fn decoder_and_accessors_refuse_exactly_the_malformed_fixtures() {
+        use Verdict::{Accepted, Refused};
         let string_component = Value::Point(vec![
             length(0.0),
             Value::String("x".to_string()),
@@ -580,10 +587,12 @@ mod tests {
             (
                 "valid line-only",
                 tensegrity(three_points(), &[[0, 1]], &[[1, 2]], None),
+                Accepted,
             ),
             (
                 "valid with surfaces",
                 tensegrity(three_points(), &[[0, 1]], &[[1, 2]], Some(&[[0, 1, 2]])),
+                Accepted,
             ),
             (
                 "vector nodes",
@@ -593,6 +602,7 @@ mod tests {
                     &[],
                     None,
                 ),
+                Accepted,
             ),
             (
                 "well-formed struts, 2-element surfaces row",
@@ -601,10 +611,12 @@ mod tests {
                     "surfaces",
                     Value::List(vec![Value::List(vec![Value::Int(0), Value::Int(1)])]),
                 ),
+                Refused,
             ),
             (
                 "out-of-range strut, absent surfaces",
                 tensegrity(three_points(), &[[0, 5]], &[], None),
+                Refused,
             ),
             (
                 "surfaces = Undef, valid nodes",
@@ -613,6 +625,7 @@ mod tests {
                     "surfaces",
                     Value::Undef,
                 ),
+                Accepted,
             ),
             (
                 "string node component",
@@ -622,10 +635,12 @@ mod tests {
                     &[],
                     None,
                 ),
+                Refused,
             ),
             (
                 "out-of-range strut",
                 tensegrity(three_points(), &[[0, 5]], &[], Some(&[[0, 1, 2]])),
+                Refused,
             ),
             (
                 "type_name NotATensegrity",
@@ -633,20 +648,26 @@ mod tests {
                     tensegrity(three_points(), &[[0, 1]], &[], None),
                     "NotATensegrity",
                 ),
+                Refused,
             ),
         ];
 
-        for (label, t) in fixtures {
-            let refused = TensegrityTopology::from_value(&t).is_err();
+        for (label, t, verdict) in fixtures {
+            let refused = verdict == Refused;
+            assert_eq!(
+                TensegrityTopology::from_value(&t).is_err(),
+                refused,
+                "{label}: the decoder should have {verdict:?} it"
+            );
             assert_eq!(
                 tensegrity_wires(std::slice::from_ref(&t)).is_undef(),
                 refused,
-                "{label}: tensegrity_wires Undef should equal decoder refusal ({refused})"
+                "{label} ({verdict:?}): tensegrity_wires is Undef exactly when Refused"
             );
             assert_eq!(
                 tensegrity_surfaces(&[t]).is_undef(),
                 refused,
-                "{label}: tensegrity_surfaces Undef should equal decoder refusal ({refused})"
+                "{label} ({verdict:?}): tensegrity_surfaces is Undef exactly when Refused"
             );
         }
     }
