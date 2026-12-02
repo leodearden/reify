@@ -2407,33 +2407,35 @@ mod cli {
         );
 
         // Each expected scenario: task_id = root-relative path, summary begins
-        // with the §8.3 kind token, evidence[0] is a File ref at the same path.
-        let has = |path: &str, kind_prefix: &str| -> bool {
+        // with the §8.3 kind token, evidence[0] is a FileLine ref at the same
+        // path and the marker's line.
+        let has = |path: &str, kind_prefix: &str, line: u64| -> bool {
             findings.iter().any(|f| {
                 f["task_id"].as_str() == Some(path)
                     && f["summary"].as_str().is_some_and(|s| s.starts_with(kind_prefix))
-                    && f["evidence"][0]["File"]["path"].as_str() == Some(path)
+                    && f["evidence"][0]["FileLine"]["path"].as_str() == Some(path)
+                    && f["evidence"][0]["FileLine"]["line"].as_u64() == Some(line)
             })
         };
         assert!(
-            has("scenario01_untracked.rs", "untracked:"),
+            has("scenario01_untracked.rs", "untracked:", 2),
             "scenario01 must yield an 'untracked' PTodo finding; findings:\n{:#}",
             serde_json::Value::Array(findings.clone())
         );
         assert!(
-            has("scenario04_malformed_cite.rs", "malformed-cite:"),
+            has("scenario04_malformed_cite.rs", "malformed-cite:", 2),
             "scenario04 must yield a 'malformed-cite' PTodo finding; findings:\n{:#}",
             serde_json::Value::Array(findings.clone())
         );
         assert!(
-            has("scenario05_phantom_tracking.rs", "phantom-tracking:"),
+            has("scenario05_phantom_tracking.rs", "phantom-tracking:", 8),
             "scenario05 must yield a 'phantom-tracking' PTodo finding; findings:\n{:#}",
             serde_json::Value::Array(findings.clone())
         );
 
         // Scenario 7: blocker-prose ignore → untracked finding.
         assert!(
-            has("scenario07_ignore_blocker_prose.rs", "untracked:"),
+            has("scenario07_ignore_blocker_prose.rs", "untracked:", 2),
             "scenario07 must yield an 'untracked' PTodo finding; findings:\n{:#}",
             serde_json::Value::Array(findings.clone())
         );

@@ -148,10 +148,9 @@ fn all_leaves_done_under_a_live_header_is_one_stale_header_finding() {
             finding.summary
         );
     }
-    assert!(
-        finding.evidence.contains(&EvidenceRef::File {
-            path: KERNEL_SEAM_CONTRACTS.to_string()
-        }),
+    assert_eq!(
+        finding.evidence()[0],
+        EvidenceRef::File { path: KERNEL_SEAM_CONTRACTS.to_string() },
         "{:?}",
         finding.evidence
     );
@@ -445,11 +444,10 @@ fn contradicted_status_parenthetical_is_one_finding() {
         );
     }
     assert_eq!(
-        finding.evidence,
-        vec![EvidenceRef::File {
-            path: prd.to_string()
-        }]
+        finding.evidence(),
+        [EvidenceRef::FileLine { path: prd.to_string(), line: 5, symbol: None }],
     );
+    assert_eq!(finding.line(), Some(5));
 }
 
 /// The calibration pair: the pre-fix doc is stale on both lanes, and the

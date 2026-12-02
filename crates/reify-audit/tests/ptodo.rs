@@ -87,17 +87,19 @@ mod tests {
             assert_eq!(f.pattern, Pattern::PTodo, "wrong pattern: {f:?}");
         }
 
-        // Locate the finding whose evidence references `path`.
+        // Locate the finding about `path`.
         let finding_for = |path: &str| -> &Finding {
             findings
                 .iter()
-                .find(|f| {
-                    f.evidence
-                        .iter()
-                        .any(|e| matches!(e, EvidenceRef::File { path: p } if p == path))
-                })
+                .find(|f| f.subject_key() == path)
                 .unwrap_or_else(|| panic!("no finding referencing {path}; findings={findings:?}"))
         };
+
+        // The marker's line is the primary evidence.
+        assert_eq!(
+            finding_for("untracked.rs").evidence()[0],
+            EvidenceRef::FileLine { path: "untracked.rs".to_string(), line: 1, symbol: None },
+        );
 
         // Per-kind severity: untracked→High; malformed-cite→Medium; phantom-tracking→Medium.
         assert_eq!(
@@ -147,11 +149,7 @@ mod tests {
             "notes.md",
             "cited.rs",
         ] {
-            let any = findings.iter().any(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: p } if p == suppressed))
-            });
+            let any = findings.iter().any(|f| f.subject_key() == suppressed);
             assert!(
                 !any,
                 "{suppressed} must not produce a finding; findings={findings:?}"
@@ -188,11 +186,7 @@ mod tests {
         let findings = reify_audit::ptodo::check(&ctx);
 
         let find_for = |path: &str| -> Option<&Finding> {
-            findings.iter().find(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: p } if p == path))
-            })
+            findings.iter().find(|f| f.subject_key() == path)
         };
 
         // The structural lane still flags the untracked marker.
@@ -246,11 +240,7 @@ mod tests {
         let findings = reify_audit::ptodo::check(&ctx);
 
         let find_for = |path: &str| -> Option<&Finding> {
-            findings.iter().find(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: p } if p == path))
-            })
+            findings.iter().find(|f| f.subject_key() == path)
         };
 
         // The liveness lane emits a parked-on-anchor finding for the anchor cite.
@@ -300,9 +290,7 @@ mod tests {
         let findings = reify_audit::ptodo::check(&ctx);
 
         // Blocker-prose → exactly one untracked finding at ignore_blocker.rs.
-        let blocker_finding = findings.iter().find(|f| {
-            f.evidence.iter().any(|e| matches!(e, EvidenceRef::File { path: p } if p == "ignore_blocker.rs"))
-        });
+        let blocker_finding = findings.iter().find(|f| f.subject_key() == "ignore_blocker.rs");
         let bf = blocker_finding.unwrap_or_else(|| {
             panic!("expected untracked finding for ignore_blocker.rs; findings={findings:?}")
         });
@@ -315,9 +303,7 @@ mod tests {
         );
 
         // Operational → no finding for ignore_op.rs.
-        let op_finding = findings.iter().any(|f| {
-            f.evidence.iter().any(|e| matches!(e, EvidenceRef::File { path: p } if p == "ignore_op.rs"))
-        });
+        let op_finding = findings.iter().any(|f| f.subject_key() == "ignore_op.rs");
         assert!(
             !op_finding,
             "operational reason must yield no finding; findings={findings:?}"
@@ -430,11 +416,7 @@ mod tests {
         let findings = reify_audit::ptodo::check(&ctx);
 
         let for_path = |p: &str| -> Option<&Finding> {
-            findings.iter().find(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: q } if q == p))
-            })
+            findings.iter().find(|f| f.subject_key() == p)
         };
 
         let cited = for_path("cited.rs")
@@ -575,11 +557,7 @@ mod tests {
         let findings = reify_audit::ptodo::check(&ctx);
 
         let for_path = |p: &str| -> Option<&Finding> {
-            findings.iter().find(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: q } if q == p))
-            })
+            findings.iter().find(|f| f.subject_key() == p)
         };
 
         let cited = for_path("cited.rs")
@@ -793,11 +771,7 @@ mod tests {
         let mut flagged: Vec<&str> = findings
             .iter()
             .filter(|f| f.summary.starts_with("orphaned:") && f.summary.contains("#4578"))
-            .flat_map(|f| f.evidence.iter())
-            .filter_map(|e| match e {
-                EvidenceRef::File { path } => Some(path.as_str()),
-                _ => None,
-            })
+            .map(|f| f.subject_key())
             .collect();
         flagged.sort_unstable();
         let mut expected = slash.to_vec();
@@ -951,7 +925,7 @@ mod tests {
         // Structural finding must still be present.
         assert!(
             findings.iter().any(|f| {
-                f.evidence.iter().any(|e| matches!(e, EvidenceRef::File { path } if path == "untracked.rs"))
+                f.subject_key() == "untracked.rs"
                     && f.summary.starts_with("untracked:")
             }),
             "structural untracked finding must be present; findings={findings:?}"
@@ -1056,9 +1030,7 @@ mod tests {
         // The structural lane still flags the untracked marker.
         assert!(
             findings.iter().any(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path } if path == "untracked.rs"))
+                f.subject_key() == "untracked.rs"
                     && f.summary.starts_with("untracked:")
             }),
             "untracked structural finding must survive DB-absent degradation; findings={findings:?}"
@@ -1076,11 +1048,7 @@ mod tests {
             );
         }
         assert!(
-            !findings.iter().any(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path } if path == "cited.rs"))
-            }),
+            !findings.iter().any(|f| f.subject_key() == "cited.rs"),
             "cited file must yield no finding when the DB is absent; findings={findings:?}"
         );
     }
@@ -1174,9 +1142,7 @@ mod tests {
             let has_orphaned_4590 = findings.iter().any(|f| {
                 f.summary.starts_with("orphaned:")
                     && f.summary.contains("#4590 ")
-                    && f.evidence
-                        .iter()
-                        .any(|e| matches!(e, EvidenceRef::File { path: p } if p == *path))
+                    && f.subject_key() == *path
             });
             assert!(
                 !has_orphaned_4590,
@@ -1192,9 +1158,7 @@ mod tests {
             f.summary.starts_with("orphaned:")
                 && f.summary.contains("#4590 ")
                 && f.summary.contains("done")
-                && f.evidence.iter().any(|e| {
-                    matches!(e, EvidenceRef::File { path: p } if p == "zzz_ptodo_control.rs")
-                })
+                && f.subject_key() == "zzz_ptodo_control.rs"
         });
         assert!(
             control_orphaned,
@@ -1229,6 +1193,11 @@ mod tests {
         let f = &findings[0];
         assert_eq!(f.pattern, Pattern::PTodo, "pattern: {f:?}");
         assert_eq!(f.severity, Severity::High, "bare-ignore must be High: {f:?}");
+        assert_eq!(
+            f.evidence()[0],
+            EvidenceRef::FileLine { path: "bare.rs".to_string(), line: 1, symbol: None },
+        );
+        assert_eq!(f.line(), Some(1));
         assert!(
             f.summary.starts_with("bare-ignore:"),
             "summary must start with bare-ignore: {}",
@@ -1468,7 +1437,12 @@ mod inverse {
             "summary must contain the commit sha: {}",
             f.summary
         );
-        // Evidence: MetadataFiles + Commit
+        // Evidence: MetadataFiles first, then Commit
+        assert!(
+            matches!(&f.evidence()[0], EvidenceRef::MetadataFiles { entries } if entries == &["crates/deleted.rs".to_string()]),
+            "MetadataFiles must stay the first evidence: {:?}",
+            f.evidence,
+        );
         let has_metadata_files = f.evidence.iter().any(|e| {
             matches!(e, EvidenceRef::MetadataFiles { entries } if entries.contains(&"crates/deleted.rs".to_string()))
         });
@@ -1550,6 +1524,11 @@ mod inverse {
         // Evidence: MetadataFiles carries ONLY the cited path (it is the sort
         // key, and the rename target is by definition not a metadata.files
         // entry); the target rides in a File ref; the commit in a Commit ref.
+        assert!(
+            matches!(&f.evidence()[0], EvidenceRef::MetadataFiles { .. }),
+            "MetadataFiles must stay the first evidence: {:?}",
+            f.evidence,
+        );
         let metadata_entries = f
             .evidence
             .iter()
@@ -1915,10 +1894,10 @@ mod liveness {
         assert!(f.summary.contains("#4444"), "summary must carry id: {}", f.summary);
         assert!(f.summary.contains("done"), "summary must carry status: {}", f.summary);
         assert_eq!(f.task_id, "a.rs");
-        assert!(
-            matches!(&f.evidence[..], [EvidenceRef::File { path }] if path == "a.rs"),
-            "evidence must be a single File ref at the path: {:?}",
-            f.evidence
+        assert_eq!(
+            f.evidence(),
+            [EvidenceRef::FileLine { path: "a.rs".to_string(), line: 2, symbol: None }],
+            "evidence must be a single FileLine ref at the marker's line",
         );
     }
 
@@ -1963,6 +1942,10 @@ mod liveness {
         assert_eq!(findings[0].severity, Severity::Medium); // task η: unknown-id stays Medium (DB-sync race must not hard-fail)
         assert!(findings[0].summary.starts_with("unknown-id:"), "{}", findings[0].summary);
         assert!(findings[0].summary.contains("#999"), "{}", findings[0].summary);
+        assert_eq!(
+            findings[0].evidence()[0],
+            EvidenceRef::FileLine { path: "c.rs".to_string(), line: 5, symbol: None },
+        );
     }
 
     #[test]
@@ -2031,10 +2014,10 @@ mod liveness {
         assert!(f.summary.contains("deferred"), "summary must carry status: {}", f.summary);
         assert!(f.summary.contains("do_not_complete"), "summary must cite the flag: {}", f.summary);
         assert_eq!(f.task_id, "perf.rs");
-        assert!(
-            matches!(&f.evidence[..], [EvidenceRef::File { path }] if path == "perf.rs"),
-            "evidence must be a single File ref: {:?}",
-            f.evidence
+        assert_eq!(
+            f.evidence(),
+            [EvidenceRef::FileLine { path: "perf.rs".to_string(), line: 5, symbol: None }],
+            "evidence must be a single FileLine ref at the marker's line",
         );
     }
 
@@ -2121,7 +2104,7 @@ mod liveness {
 
 mod g_allow_liveness {
     use crate::common::schema::{insert_task, seed_tasks_db};
-    use reify_audit::{Pattern, Severity};
+    use reify_audit::{EvidenceRef, Pattern, Severity};
 
     fn marker(path: &str, line: usize, ids: &[u32], text: &str) -> (String, usize, Vec<u32>, String) {
         (path.to_string(), line, ids.to_vec(), text.to_string())
@@ -2145,6 +2128,10 @@ mod g_allow_liveness {
         assert!(f.summary.contains("#3429"), "must carry id: {}", f.summary);
         assert!(f.summary.contains("cancelled"), "must carry status: {}", f.summary);
         assert_eq!(f.task_id, "src/x.rs");
+        assert_eq!(
+            f.evidence()[0],
+            EvidenceRef::FileLine { path: "src/x.rs".to_string(), line: 10, symbol: None },
+        );
     }
 
     /// A second terminal variant (done status) → High g-allow-orphaned.
@@ -2191,6 +2178,10 @@ mod g_allow_liveness {
         assert_eq!(findings[0].severity, Severity::Medium);
         assert!(findings[0].summary.starts_with("g-allow-unknown-id:"), "{}", findings[0].summary);
         assert!(findings[0].summary.contains("#99999"), "{}", findings[0].summary);
+        assert_eq!(
+            findings[0].evidence()[0],
+            EvidenceRef::FileLine { path: "src/c.rs".to_string(), line: 5, symbol: None },
+        );
     }
 
     /// Two-owner marker [pending, done] → exactly one g-allow-orphaned for the

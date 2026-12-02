@@ -172,15 +172,18 @@ fn test_helper(diagnostics: &mut Vec<Diagnostic>) -> Type {
         f.summary
     );
 
-    // Evidence references the file.
+    // The offender's line (the fixture's line 7) is the reported line and
+    // the primary evidence.
     assert!(
-        f.evidence
-            .iter()
-            .any(|e| matches!(e, EvidenceRef::File { path } if path == entity_path)),
-        "finding evidence must reference the file path {:?}; got: {:?}",
-        entity_path,
-        f.evidence
+        f.summary().starts_with("ds-sentinel: line 7: "),
+        "the summary must report line 7; got: {:?}",
+        f.summary()
     );
+    assert_eq!(
+        f.evidence()[0],
+        EvidenceRef::FileLine { path: entity_path.to_string(), line: 7, symbol: None },
+    );
+    assert_eq!(f.line(), Some(7));
 
     // The allow-marked KEEP site must NOT appear in findings.
     let allow_hit = findings.iter().any(|f| f.summary.contains("allow"));
