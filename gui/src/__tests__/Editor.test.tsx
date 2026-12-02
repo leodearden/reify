@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { deferred } from './test-utils';
 import { render, screen } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
@@ -189,6 +189,37 @@ describe('Editor doc change handling', () => {
     // When closeFile sets activeFile to null, the createEffect (Editor.tsx:218) fires and clears the debounce timer, preventing the updateSource call.
     vi.advanceTimersByTime(EDITOR_DEBOUNCE_MS);
     expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  // The backend refuses an edit for a file that is not the session's entry
+  // (task 10939). Typing in such a tab must stay quiet: one toast per keystroke
+  // would bury the editor. Re-evaluate is where the refusal is shown.
+  it('a typing sync the backend refuses for a non-entry tab raises no toast', async () => {
+    const store = setupStore();
+    const onError = vi.fn();
+    const refusal = `${file1.path} is not the entry file of the open design (/project/main.ri); only edits to the entry file are evaluated`;
+    // A clean LSP start, so the only thing that could reach onError is the sync.
+    mockInvoke.mockImplementation(async (_cmd: string, args: any) =>
+      args?.method === 'initialize' ? JSON.stringify({ capabilities: {} }) : (undefined as any),
+    );
+    const updateSpy = vi.spyOn(bridge, 'updateSource').mockRejectedValue(refusal);
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => {
+      mockInvoke.mockReset();
+      consoleSpy.mockRestore();
+    });
+    render(() => <Editor store={store} onError={onError} />);
+    const view = getEditorView(screen.getByTestId('editor-container'));
+
+    view.dispatch({ changes: { from: 0, insert: 'x' } });
+    vi.advanceTimersByTime(EDITOR_DEBOUNCE_MS);
+
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).toHaveBeenCalledWith(file1.path, expect.any(String));
+    await vi.waitFor(() => {
+      expect(consoleSpy).toHaveBeenCalledWith(expect.any(String), refusal);
+    });
+    expect(onError).not.toHaveBeenCalled();
   });
 });
 
