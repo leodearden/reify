@@ -456,6 +456,7 @@ fn degenerate_sweep_direction_is_no_datum_and_projects_a_coded_error() {
             SweptKind::Extrude {
                 axis: [0.0, 0.0, 0.0],
                 length: Value::length(0.01),
+                span: ExtrudeSpan::OneSided,
                 profile: GeometryHandleId(0),
             },
         ),
