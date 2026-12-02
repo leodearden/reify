@@ -1214,7 +1214,7 @@ const REIFY_FENCE_FLOORS: &[(&str, usize)] = &[
     ("solving", 3),
     ("traits", 3),
     ("types", 1),
-    ("units", 1),
+    ("units", 3),
 ];
 
 /// The EXACT number of fences across the whole chunk corpus.
@@ -1231,17 +1231,18 @@ const REIFY_FENCE_FLOORS: &[(&str, usize)] = &[
 /// separately-named test, `total_fence_count_is_exact_not_slack`, so a diff that
 /// legitimately adds a fence gets a message telling it to re-measure rather
 /// than a vacuity warning describing a bug that did not happen.
-const TOTAL_FENCE_COUNT: usize = 86;
+const TOTAL_FENCE_COUNT: usize = 91;
 
 /// The corpus-wide floor on ```` ```reify-invalid ```` fences.
 ///
 /// `every_reify_invalid_fence_actually_errors` compiles exactly these bodies
 /// and nothing else, so at zero it protects nothing while still reporting
-/// green. One is the count measured after this task's sweep (`units.md`'s
-/// dimension-crossing sample). Not a per-file table like the `reify` one: the
-/// tag is rare enough that a corpus total still attributes a loss unambiguously,
-/// and a per-file entry would freeze WHICH chunk gets to teach by counterexample.
-const REIFY_INVALID_FENCE_FLOOR: usize = 1;
+/// green. Held at the live corpus count, re-measured in the diff that adds or
+/// removes a sample, and never restated here. Not a per-file table like the
+/// `reify` one: the tag is rare enough that a corpus total still attributes a
+/// loss unambiguously, and a per-file entry would freeze WHICH chunk gets to
+/// teach by counterexample.
+const REIFY_INVALID_FENCE_FLOOR: usize = 4;
 
 /// ANTI-VACUITY. Asserted BEFORE every corpus check.
 ///
