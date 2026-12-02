@@ -384,6 +384,42 @@
           "stderr_contains": "argument 'direction' has type 'String' but param 'direction' requires type 'Enum(PressureDirection)'"
         }
       }
+    },
+    {
+      "capability": "naming-convergence P4 PRD (docs/prds/naming-convergence/P4-region-ref-fea-selector-unification.md) §5 π / D1 / D3, task 4833: a coordinate pose frame3(...) at PressureLoad's `face : Option<FaceSelector>`, an FEA load region target. PRE (the 2026-07-20 main baseline): reify check exited 0 with 'All constraints satisfied.' and no diagnostic. POST (since struct-ctor δ #5306 flipped the severity to Error and Bmig2 #5312 typed point/target as selectors): reify check exits 1 with the C1-row-12 pose-vs-set hint on 'face'. The needle starts at `param 'face'` so the gate does not pin the Frame3 display spelling",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/fea_region_target_pose_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "param 'face' requires selector type 'FaceSelector'; a coordinate pose is not a region target; select a face/edge/vertex instead"
+        }
+      }
+    },
+    {
+      "capability": "naming-convergence P4 PRD (docs/prds/naming-convergence/P4-region-ref-fea-selector-unification.md) §5 π / D1 / D3, task 4833: a coordinate pose frame3(...) at PointLoad's `point : VertexSelector`, an FEA load region target. PRE (the 2026-07-20 main baseline): reify check exited 0 with 'All constraints satisfied.' and no diagnostic. POST (since struct-ctor δ #5306 flipped the severity to Error and Bmig2 #5312 typed point/target as selectors): reify check exits 1 with the C1-row-12 pose-vs-set hint on 'point'. The needle starts at `param 'point'` so the gate does not pin the Frame3 display spelling",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/fea_region_target_pose_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "param 'point' requires selector type 'VertexSelector'; a coordinate pose is not a region target; select a face/edge/vertex instead"
+        }
+      }
+    },
+    {
+      "capability": "naming-convergence P4 PRD (docs/prds/naming-convergence/P4-region-ref-fea-selector-unification.md) §5 π / D1 / D3, task 4833: a coordinate pose frame3(...) at FixedSupport's `target : Selector`, an FEA support region target. PRE (the 2026-07-20 main baseline): reify check exited 0 with 'All constraints satisfied.' and no diagnostic. POST (since struct-ctor δ #5306 flipped the severity to Error and Bmig2 #5312 typed point/target as selectors): reify check exits 1 with the C1-row-12 pose-vs-set hint on 'target'. The needle starts at `param 'target'` so the gate does not pin the Frame3 display spelling",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/fea_region_target_pose_rejected.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1,
+          "stderr_contains": "param 'target' requires selector type 'Selector'; a coordinate pose is not a region target; select a face/edge/vertex instead"
+        }
+      }
     }
   ]
 }
