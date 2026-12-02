@@ -1,3 +1,234 @@
+//! Decodes a `structure def Tensegrity` value (crates/reify-compiler/stdlib/tensegrity.ri).
+
+use reify_ir::Value;
+
+/// A decoded `Tensegrity`: every member and surface index is below `nodes().len()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TensegrityTopology {
+    nodes: Vec<TensegrityNode>,
+    members: Vec<(usize, usize, MemberGroup)>,
+    surfaces: Vec<(usize, usize, usize)>,
+}
+
+/// One node: its authored coordinate Values and their SI numbers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TensegrityNode {
+    coordinates: [Value; 3],
+    si: [f64; 3],
+}
+
+/// The `Tensegrity` field a member was declared in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberGroup {
+    Strut,
+    Cable,
+}
+
+/// A node index outside `0..node_count`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeIndexOutOfRange {
+    pub index: i64,
+    pub node_count: usize,
+}
+
+/// Why a value is not a decodable `Tensegrity`, located by field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TopologyDecodeError {
+    NotATensegrity {
+        got: Box<Value>,
+    },
+    Nodes(NodesFault),
+    Members {
+        group: MemberGroup,
+        fault: IndexRowFault,
+    },
+    Surfaces(IndexRowFault),
+}
+
+/// A fault in the `nodes` field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NodesFault {
+    NotAList { got: Option<Box<Value>> },
+    NotAPoint { entry: usize, got: Box<Value> },
+    NonNumericCoordinate { entry: usize },
+}
+
+/// A fault in a list of node-index rows (`struts`, `cables` or `surfaces`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndexRowFault {
+    NotAList {
+        got: Option<Box<Value>>,
+    },
+    WrongArity {
+        entry: usize,
+    },
+    NonIntegerIndex {
+        entry: usize,
+    },
+    OutOfRange {
+        entry: usize,
+        slot: usize,
+        error: NodeIndexOutOfRange,
+    },
+}
+
+/// The one range check for a node index.
+pub fn node_index(index: i64, node_count: usize) -> Result<usize, NodeIndexOutOfRange> {
+    match usize::try_from(index) {
+        Ok(position) if position < node_count => Ok(position),
+        _ => Err(NodeIndexOutOfRange { index, node_count }),
+    }
+}
+
+impl TensegrityTopology {
+    pub fn from_value(value: &Value) -> Result<Self, TopologyDecodeError> {
+        let fields = match value {
+            Value::StructureInstance(data) if data.type_name == "Tensegrity" => &data.fields,
+            _ => {
+                return Err(TopologyDecodeError::NotATensegrity {
+                    got: Box::new(value.clone()),
+                });
+            }
+        };
+
+        let nodes = decode_nodes(fields.get("nodes")).map_err(TopologyDecodeError::Nodes)?;
+        let node_count = nodes.len();
+
+        let mut members = Vec::new();
+        for group in [MemberGroup::Strut, MemberGroup::Cable] {
+            let rows = decode_index_rows(fields.get(group.field()), node_count)
+                .map_err(|fault| TopologyDecodeError::Members { group, fault })?;
+            members.extend(rows.into_iter().map(|[from, to]| (from, to, group)));
+        }
+
+        let surfaces = match fields.get("surfaces") {
+            None | Some(Value::Undef) => Vec::new(),
+            present => decode_index_rows(present, node_count)
+                .map_err(TopologyDecodeError::Surfaces)?
+                .into_iter()
+                .map(|[a, b, c]| (a, b, c))
+                .collect(),
+        };
+
+        Ok(Self {
+            nodes,
+            members,
+            surfaces,
+        })
+    }
+
+    pub fn nodes(&self) -> &[TensegrityNode] {
+        &self.nodes
+    }
+
+    /// Struts, then cables, each in declaration order.
+    pub fn members(&self) -> &[(usize, usize, MemberGroup)] {
+        &self.members
+    }
+
+    pub fn surfaces(&self) -> &[(usize, usize, usize)] {
+        &self.surfaces
+    }
+}
+
+impl TensegrityNode {
+    pub fn coordinates(&self) -> &[Value; 3] {
+        &self.coordinates
+    }
+
+    pub fn si(&self) -> [f64; 3] {
+        self.si
+    }
+
+    fn decode(entry: usize, node: &Value) -> Result<Self, NodesFault> {
+        let coordinates: [Value; 3] = match node {
+            Value::Point(components) | Value::Vector(components) => {
+                <&[Value; 3]>::try_from(components.as_slice()).ok().cloned()
+            }
+            _ => None,
+        }
+        .ok_or_else(|| NodesFault::NotAPoint {
+            entry,
+            got: Box::new(node.clone()),
+        })?;
+
+        let mut si = [0.0; 3];
+        for (number, component) in si.iter_mut().zip(&coordinates) {
+            *number = component
+                .as_f64()
+                .ok_or(NodesFault::NonNumericCoordinate { entry })?;
+        }
+        Ok(Self { coordinates, si })
+    }
+}
+
+impl MemberGroup {
+    pub fn field(self) -> &'static str {
+        match self {
+            MemberGroup::Strut => "struts",
+            MemberGroup::Cable => "cables",
+        }
+    }
+}
+
+fn decode_nodes(value: Option<&Value>) -> Result<Vec<TensegrityNode>, NodesFault> {
+    let Some(Value::List(entries)) = value else {
+        return Err(NodesFault::NotAList {
+            got: value.cloned().map(Box::new),
+        });
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(entry, node)| TensegrityNode::decode(entry, node))
+        .collect()
+}
+
+fn decode_index_rows<const ARITY: usize>(
+    value: Option<&Value>,
+    node_count: usize,
+) -> Result<Vec<[usize; ARITY]>, IndexRowFault> {
+    let Some(Value::List(rows)) = value else {
+        return Err(IndexRowFault::NotAList {
+            got: value.cloned().map(Box::new),
+        });
+    };
+    rows.iter()
+        .enumerate()
+        .map(|(entry, row)| decode_index_row(entry, row, node_count))
+        .collect()
+}
+
+fn decode_index_row<const ARITY: usize>(
+    entry: usize,
+    row: &Value,
+    node_count: usize,
+) -> Result<[usize; ARITY], IndexRowFault> {
+    let items: &[Value; ARITY] = match row {
+        Value::List(items) => items.as_slice().try_into().ok(),
+        _ => None,
+    }
+    .ok_or(IndexRowFault::WrongArity { entry })?;
+
+    let mut indices = [0_i64; ARITY];
+    for (index, item) in indices.iter_mut().zip(items) {
+        let Value::Int(integer) = item else {
+            return Err(IndexRowFault::NonIntegerIndex { entry });
+        };
+        *index = *integer;
+    }
+
+    let mut positions = [0_usize; ARITY];
+    for (slot, (position, &index)) in positions.iter_mut().zip(&indices).enumerate() {
+        *position = node_index(index, node_count).map_err(|error| IndexRowFault::OutOfRange {
+            entry,
+            slot,
+            error,
+        })?;
+    }
+    Ok(positions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,7 +315,11 @@ mod tests {
     }
 
     fn line_only_with_group_rows(group: MemberGroup, value: Option<Value>) -> Value {
-        with_field(tensegrity(two_nodes(), &[], &[], None), group_key(group), value)
+        with_field(
+            tensegrity(two_nodes(), &[], &[], None),
+            group_key(group),
+            value,
+        )
     }
 
     #[test]
@@ -95,7 +330,12 @@ mod tests {
             point3(0.0, 2.0, 0.0),
             point3(0.0, 0.0, 3.0),
         ];
-        let t = tensegrity(nodes.clone(), &[[0, 2], [1, 3]], &[[0, 1], [1, 2]], Some(&[[0, 1, 2], [1, 2, 3]]));
+        let t = tensegrity(
+            nodes.clone(),
+            &[[0, 2], [1, 3]],
+            &[[0, 1], [1, 2]],
+            Some(&[[0, 1, 2], [1, 2, 3]]),
+        );
         let topology = decoded(&t);
 
         assert_eq!(
@@ -115,7 +355,12 @@ mod tests {
         let si: Vec<[f64; 3]> = topology.nodes().iter().map(TensegrityNode::si).collect();
         assert_eq!(
             si,
-            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]]
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [0.0, 0.0, 3.0]
+            ]
         );
     }
 
@@ -128,7 +373,10 @@ mod tests {
         );
 
         let struts_only = tensegrity(three_nodes(), &[[0, 1]], &[], None);
-        assert_eq!(decoded(&struts_only).members(), &[(0, 1, MemberGroup::Strut)]);
+        assert_eq!(
+            decoded(&struts_only).members(),
+            &[(0, 1, MemberGroup::Strut)]
+        );
     }
 
     #[test]
@@ -168,14 +416,19 @@ mod tests {
         assert_eq!(
             refusal(&Value::Real(1.0)),
             TopologyDecodeError::NotATensegrity {
-                got: Value::Real(1.0)
+                got: Box::new(Value::Real(1.0))
             }
         );
 
-        let other = renamed(tensegrity(two_nodes(), &[[0, 1]], &[], None), "NotATensegrity");
+        let other = renamed(
+            tensegrity(two_nodes(), &[[0, 1]], &[], None),
+            "NotATensegrity",
+        );
         assert_eq!(
             refusal(&other),
-            TopologyDecodeError::NotATensegrity { got: other.clone() }
+            TopologyDecodeError::NotATensegrity {
+                got: Box::new(other.clone())
+            }
         );
     }
 
@@ -190,19 +443,31 @@ mod tests {
         assert_eq!(
             refusal(&with_field(base(), "nodes", Some(Value::Int(5)))),
             TopologyDecodeError::Nodes(NodesFault::NotAList {
-                got: Some(Value::Int(5))
+                got: Some(Box::new(Value::Int(5)))
             })
         );
 
         let flat = Value::Point(vec![Value::length(0.0), Value::length(0.0)]);
-        let with_flat_node = tensegrity(vec![point3(0.0, 0.0, 0.0), flat.clone()], &[[0, 1]], &[], None);
+        let with_flat_node = tensegrity(
+            vec![point3(0.0, 0.0, 0.0), flat.clone()],
+            &[[0, 1]],
+            &[],
+            None,
+        );
         assert_eq!(
             refusal(&with_flat_node),
-            TopologyDecodeError::Nodes(NodesFault::NotAPoint { entry: 1, got: flat })
+            TopologyDecodeError::Nodes(NodesFault::NotAPoint {
+                entry: 1,
+                got: Box::new(flat)
+            })
         );
 
         for bad_component in [Value::String("x".to_string()), Value::Undef] {
-            let node = Value::Point(vec![Value::length(0.0), bad_component.clone(), Value::length(0.0)]);
+            let node = Value::Point(vec![
+                Value::length(0.0),
+                bad_component.clone(),
+                Value::length(0.0),
+            ]);
             let t = tensegrity(vec![node, point3(1.0, 0.0, 0.0)], &[[0, 1]], &[], None);
             assert_eq!(
                 refusal(&t),
@@ -215,19 +480,27 @@ mod tests {
     #[test]
     fn member_faults_are_located_and_labelled_with_their_group() {
         for group in GROUPS {
-            let fault = |value: Option<Value>| match refusal(&line_only_with_group_rows(group, value)) {
-                TopologyDecodeError::Members { group: got_group, fault } => {
-                    assert_eq!(got_group, group, "fault group");
-                    fault
-                }
-                other => panic!("{group:?}: expected a Members fault, got {other:?}"),
-            };
+            let fault =
+                |value: Option<Value>| match refusal(&line_only_with_group_rows(group, value)) {
+                    TopologyDecodeError::Members {
+                        group: got_group,
+                        fault,
+                    } => {
+                        assert_eq!(got_group, group, "fault group");
+                        fault
+                    }
+                    other => panic!("{group:?}: expected a Members fault, got {other:?}"),
+                };
 
-            assert_eq!(fault(None), IndexRowFault::NotAList { got: None }, "{group:?}");
+            assert_eq!(
+                fault(None),
+                IndexRowFault::NotAList { got: None },
+                "{group:?}"
+            );
             assert_eq!(
                 fault(Some(Value::Int(5))),
                 IndexRowFault::NotAList {
-                    got: Some(Value::Int(5))
+                    got: Some(Box::new(Value::Int(5)))
                 },
                 "{group:?}"
             );
@@ -267,13 +540,17 @@ mod tests {
     #[test]
     fn surface_faults_are_located() {
         let with_surfaces = |value: Value| {
-            with_field(tensegrity(three_nodes(), &[[0, 1]], &[], None), "surfaces", Some(value))
+            with_field(
+                tensegrity(three_nodes(), &[[0, 1]], &[], None),
+                "surfaces",
+                Some(value),
+            )
         };
 
         assert_eq!(
             refusal(&with_surfaces(Value::Int(5))),
             TopologyDecodeError::Surfaces(IndexRowFault::NotAList {
-                got: Some(Value::Int(5))
+                got: Some(Box::new(Value::Int(5)))
             })
         );
         assert_eq!(
@@ -307,7 +584,7 @@ mod tests {
         assert_eq!(
             refusal(&nodes_and_struts),
             TopologyDecodeError::Nodes(NodesFault::NotAList {
-                got: Some(Value::Int(5))
+                got: Some(Box::new(Value::Int(5)))
             })
         );
 
@@ -353,22 +630,37 @@ mod tests {
 
     #[test]
     fn within_a_field_faults_are_reported_by_entry_with_shape_before_range() {
-        let with_struts = |value: Value| with_field(tensegrity(three_nodes(), &[], &[], None), "struts", Some(value));
+        let with_struts = |value: Value| {
+            with_field(
+                tensegrity(three_nodes(), &[], &[], None),
+                "struts",
+                Some(value),
+            )
+        };
         let strut_fault = |fault: IndexRowFault| TopologyDecodeError::Members {
             group: MemberGroup::Strut,
             fault,
         };
 
         assert_eq!(
-            refusal(&with_struts(rows(vec![int_row(&[0, 5]), int_row(&[0, 1, 2])]))),
+            refusal(&with_struts(rows(vec![
+                int_row(&[0, 5]),
+                int_row(&[0, 1, 2])
+            ]))),
             strut_fault(out_of_range(0, 1, 5, 3))
         );
         assert_eq!(
-            refusal(&with_struts(rows(vec![int_row(&[0, 1, 2]), int_row(&[0, 5])]))),
+            refusal(&with_struts(rows(vec![
+                int_row(&[0, 1, 2]),
+                int_row(&[0, 5])
+            ]))),
             strut_fault(IndexRowFault::WrongArity { entry: 0 })
         );
         assert_eq!(
-            refusal(&with_struts(rows(vec![row(&[Value::Int(5), Value::Real(0.0)])]))),
+            refusal(&with_struts(rows(vec![row(&[
+                Value::Int(5),
+                Value::Real(0.0)
+            ])]))),
             strut_fault(IndexRowFault::NonIntegerIndex { entry: 0 })
         );
 
