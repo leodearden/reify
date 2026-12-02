@@ -1150,6 +1150,15 @@ scripts/reify_verify/diagnostics.py    tests/infra/test_verify_*.sh
 scripts/reify_verify/diagnostics.py    tests/infra/test_verify_policy.sh
 # The plan-model member compares nextest_config_path's lines with the generator's own stderr.
 scripts/gen-nextest-config.sh    tests/infra/test_verify_plan_model.sh
+
+# S18 κ (#9100; PRD verify-structured-plan-and-role-table D12, D15): B3's planner half, the
+# --print-gates member. Its own .py and the B1 helpers it imports select its wrapper; the package
+# modules and scripts/verify.py select it through their tests/infra/test_verify_*.sh rows.
+tests/infra/test_verify_print_gates.py    tests/infra/test_verify_print_gates.sh
+tests/infra/plan_parity_harness.py    tests/infra/test_verify_print_gates.sh
+tests/infra/scope_record_harness.py    tests/infra/test_verify_print_gates.sh
+tests/infra/tree_under_test.py    tests/infra/test_verify_print_gates.sh
+tests/infra/verify_ledger_env.py    tests/infra/test_verify_print_gates.sh
 # Task 10341: the PRD-gate substrate guard is sourced by two wrappers and tested directly by a third.
 scripts/prd-gate-substrate-guard.sh    tests/infra/test_prd_gate_substrate_guard.sh
 scripts/prd-gate-substrate-guard.sh    tests/infra/test_prd_gate_corpus.sh
