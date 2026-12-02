@@ -192,12 +192,12 @@ pub struct DiagnosticsResult {
 /// constraints (e.g. `constraint peak_stress < limit` over
 /// `result.max_von_mises`) body-inline to `undef` and evaluate as
 /// `Satisfaction::Indeterminate`. Because the two constraint-diagnostic
-/// emitters below (both gated on `entry.satisfaction ==
-/// Satisfaction::Violated` — the `violated_messages` skip-set construction
-/// and the span-aware ERROR emission) skip `Indeterminate`, such a
-/// constraint surfaces **no violation diagnostic** today — and, pending
-/// task C2's hint diagnostic, no diagnostic at all, silently
-/// indistinguishable from "no constraint".
+/// emitters, `check_diagnostics` and `violation_diagnostics` (both gated on
+/// `entry.satisfaction == Satisfaction::Violated` — the `violated_messages`
+/// skip-set construction and the span-aware ERROR emission) skip
+/// `Indeterminate`, such a constraint surfaces **no violation diagnostic**
+/// today — and, pending task C2's hint diagnostic, no diagnostic at all,
+/// silently indistinguishable from "no constraint".
 ///
 /// **Severity of the missing-trampoline diagnostic (task 5311):** the engine
 /// surfaces its own "no registered compute trampoline (falling back to
@@ -376,115 +376,9 @@ pub fn compute_diagnostics_with_state(
         }
     };
 
-    let constraint_ranges: HashMap<ConstraintNodeId, lsp_types::Range> = compiled
-        .templates
-        .iter()
-        .enumerate()
-        .flat_map(|(index, t)| t.constraints.iter().map(move |c| (index, c)))
-        .map(|(index, c)| {
-            (
-                c.id.clone(),
-                document.template_span_range(source, index, c.span),
-            )
-        })
-        .collect();
-
-    // Convert non-constraint eval diagnostics from check result.
-    // Skip constraint checker messages (formats: "constraint {id} violated" and, when
-    // a label is present, "constraint {label} violated") since we generate span-aware
-    // versions below.
-    //
-    // When a constraint has a label (e.g. `forall@v[0]` from forall_elaborate.rs),
-    // `engine_constraints::labeled_diagnostics` rewrites the message to replace the raw
-    // ConstraintNodeId with the label — producing `"constraint forall@v[0] violated"`.
-    // We must therefore include both the id-format AND the label-format in the filter set
-    // to correctly skip those messages and avoid double-emission.
-    let violated_messages: std::collections::HashSet<String> = check_result
-        .constraint_results
-        .iter()
-        .filter(|e| e.satisfaction == Satisfaction::Violated)
-        .flat_map(|e| {
-            let id_msg = format!("constraint {} violated", e.id);
-            let label_msg = e
-                .label
-                .as_deref()
-                .map(|l| format!("constraint {} violated", l));
-            std::iter::once(id_msg).chain(label_msg)
-        })
-        .collect();
-    for diag in &check_result.diagnostics {
-        if !violated_messages.contains(&diag.message) {
-            diagnostics.push(convert::convert_diagnostic(diag, source, uri));
-        }
-    }
-
-    // Merge eval-time diagnostics. The `eval_diagnostics_never_use_constraint_violation_format`
-    // and `eval_diag_format_*` tests enforce the invariant that eval() never emits the
-    // `constraint <entity>#constraint[<index>] violated` format, covering every known
-    // eval-time emitter:
-    //   - circular let-binding (unfold.rs / engine_eval.rs)
-    //   - param_override type-kind / dimension mismatch (engine_eval.rs)
-    //   - sub-component lookup failure (engine_eval.rs)
-    //   - solver Infeasible / NoProgress (engine_eval.rs)
-    // No *format*-based filter is applied here: if the invariant ever breaks, the
-    // cluster fails loudly in CI and a maintainer must add a filter or update the
-    // merge loop. Keeping a silent defensive filter would hide the very regression
-    // the cluster is designed to detect.
-    //
-    // Exactly one code-based exclusion applies (task 5240):
-    // `DiagnosticCode::EvalCachedGuardedGroupsFallback`. Every diagnostic in the
-    // list above reports a genuine USER fault. That one does not — it is an
-    // internal engine note saying `eval_cached` delegated to the cold `eval()`
-    // because the module carries `where`-guarded groups. The values returned are
-    // the correct cold-eval ones, so nothing user-facing is wrong and nothing
-    // belongs in the editor. Without this drop, every valid `.ri` file using
-    // `where` — including the shipped stdlib
-    // `crates/reify-compiler/stdlib/determinacy_purposes.ri` and
-    // `examples/m5_guarded_enum.ri` — would show a spurious warning that
-    // flickers in and out as the user types, appearing only on the keystrokes
-    // that take the `content_unchanged` warm path above.
-    //
-    // Matched by CODE, not by message substring, per this crate's
-    // `fea_hint::FEA_NOT_EVALUATED_CODE` precedent: a copy-edit to the engine's
-    // wording must never silently re-open the leak. Its presence on the engine
-    // side is locked by
-    // `crates/reify-eval/tests/harness_engine/eval_cached_guarded_groups.rs`.
-    for diag in &eval_diagnostics {
-        if diag.code == Some(DiagnosticCode::EvalCachedGuardedGroupsFallback) {
-            continue;
-        }
-        diagnostics.push(convert::convert_diagnostic(diag, source, uri));
-    }
-
-    // Generate explicit diagnostics for constraint violations with source spans.
-    //
-    // Per-element forall provenance (PRD criterion 10,
-    // docs/prds/forall-statement-form.md): when a constraint originates from a
-    // `forall` statement, `forall_elaborate.rs` emits one `CompiledConstraint`
-    // per element with `label = Some("forall@<var>[<idx>]")` (e.g. `forall@v[0]`).
-    // That label propagates unchanged through
-    // `ConstraintCheckEntry.label` and surfaces verbatim in the LSP diagnostic
-    // message via the `Some(label)` branch below — the resulting message is
-    // `"constraint violated: forall@v[<idx>]"`.  No parsing or reformatting of the
-    // label is required; the index is the per-element provenance carrier.
-    // Regression-lock: `forall_per_element_constraint_violation_surfaces_element_index`
-    // (this file) pins this contract end-to-end.
-    for entry in &check_result.constraint_results {
-        if entry.satisfaction == Satisfaction::Violated {
-            let msg = constraint_violated_message(entry);
-            let range = constraint_ranges
-                .get(&entry.id)
-                .copied()
-                .unwrap_or_default();
-            diagnostics.push(lsp_types::Diagnostic {
-                range,
-                severity: Some(lsp_types::DiagnosticSeverity::ERROR),
-                source: Some("reify".to_string()),
-                message: msg,
-                ..Default::default()
-            });
-        }
-    }
+    diagnostics.extend(check_diagnostics(&check_result, source, uri));
+    diagnostics.extend(eval_time_diagnostics(&eval_diagnostics, source, uri));
+    diagnostics.extend(violation_diagnostics(&check_result, &document, source));
 
     diagnostics.extend(fea_hint::fea_not_evaluated_hints(
         &state.engine,
@@ -503,6 +397,146 @@ pub fn compute_diagnostics_with_state(
         log_messages,
         check_result: Some(check_result),
     }
+}
+
+/// The check result's own diagnostics, minus the checker's constraint-violation
+/// lines.
+///
+/// Skips constraint checker messages (formats: "constraint {id} violated" and, when
+/// a label is present, "constraint {label} violated") since [`violation_diagnostics`]
+/// generates span-aware versions.
+///
+/// When a constraint has a label (e.g. `forall@v[0]` from forall_elaborate.rs),
+/// `engine_constraints::labeled_diagnostics` rewrites the message to replace the raw
+/// ConstraintNodeId with the label — producing `"constraint forall@v[0] violated"`.
+/// We must therefore include both the id-format AND the label-format in the filter set
+/// to correctly skip those messages and avoid double-emission.
+fn check_diagnostics(
+    check_result: &reify_eval::CheckResult,
+    source: &str,
+    uri: &Url,
+) -> Vec<lsp_types::Diagnostic> {
+    let violated_messages: std::collections::HashSet<String> = check_result
+        .constraint_results
+        .iter()
+        .filter(|e| e.satisfaction == Satisfaction::Violated)
+        .flat_map(|e| {
+            let id_msg = format!("constraint {} violated", e.id);
+            let label_msg = e
+                .label
+                .as_deref()
+                .map(|l| format!("constraint {} violated", l));
+            std::iter::once(id_msg).chain(label_msg)
+        })
+        .collect();
+    let mut diagnostics = Vec::new();
+    for diag in &check_result.diagnostics {
+        if !violated_messages.contains(&diag.message) {
+            diagnostics.push(convert::convert_diagnostic(diag, source, uri));
+        }
+    }
+    diagnostics
+}
+
+/// The eval-time diagnostics captured from `eval()` / `eval_cached()`, converted
+/// for the editor — the merge stage.
+///
+/// The `eval_diagnostics_never_use_constraint_violation_format` and
+/// `eval_diag_format_*` tests enforce the invariant that eval() never emits the
+/// `constraint <entity>#constraint[<index>] violated` format, covering every known
+/// eval-time emitter:
+///   - circular let-binding (unfold.rs / engine_eval.rs)
+///   - param_override type-kind / dimension mismatch (engine_eval.rs)
+///   - sub-component lookup failure (engine_eval.rs)
+///   - solver Infeasible / NoProgress (engine_eval.rs)
+/// No *format*-based filter is applied here: if the invariant ever breaks, the
+/// cluster fails loudly in CI and a maintainer must add a filter or update this
+/// merge. Keeping a silent defensive filter would hide the very regression
+/// the cluster is designed to detect.
+///
+/// Exactly one code-based exclusion applies (task 5240):
+/// `DiagnosticCode::EvalCachedGuardedGroupsFallback`. Every diagnostic in the
+/// list above reports a genuine USER fault. That one does not — it is an
+/// internal engine note saying `eval_cached` delegated to the cold `eval()`
+/// because the module carries `where`-guarded groups. The values returned are
+/// the correct cold-eval ones, so nothing user-facing is wrong and nothing
+/// belongs in the editor. Without this drop, every valid `.ri` file using
+/// `where` — including the shipped stdlib
+/// `crates/reify-compiler/stdlib/determinacy_purposes.ri` and
+/// `examples/m5_guarded_enum.ri` — would show a spurious warning that
+/// flickers in and out as the user types, appearing only on the keystrokes
+/// that take the `content_unchanged` warm path of [`compute_diagnostics_with_state`].
+///
+/// Matched by CODE, not by message substring, per this crate's
+/// `fea_hint::FEA_NOT_EVALUATED_CODE` precedent: a copy-edit to the engine's
+/// wording must never silently re-open the leak. Its presence on the engine
+/// side is locked by
+/// `crates/reify-eval/tests/harness_engine/eval_cached_guarded_groups.rs`.
+fn eval_time_diagnostics(
+    eval_diagnostics: &[Diagnostic],
+    source: &str,
+    uri: &Url,
+) -> Vec<lsp_types::Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for diag in eval_diagnostics {
+        if diag.code == Some(DiagnosticCode::EvalCachedGuardedGroupsFallback) {
+            continue;
+        }
+        diagnostics.push(convert::convert_diagnostic(diag, source, uri));
+    }
+    diagnostics
+}
+
+/// Explicit diagnostics for constraint violations with source spans.
+///
+/// Per-element forall provenance (PRD criterion 10,
+/// docs/prds/forall-statement-form.md): when a constraint originates from a
+/// `forall` statement, `forall_elaborate.rs` emits one `CompiledConstraint`
+/// per element with `label = Some("forall@<var>[<idx>]")` (e.g. `forall@v[0]`).
+/// That label propagates unchanged through
+/// `ConstraintCheckEntry.label` and surfaces verbatim in the LSP diagnostic
+/// message via [`constraint_violated_message`]'s `Some(label)` branch — the
+/// resulting message is `"constraint violated: forall@v[<idx>]"`.  No parsing or
+/// reformatting of the label is required; the index is the per-element provenance carrier.
+/// Regression-lock: `forall_per_element_constraint_violation_surfaces_element_index`
+/// (this file) pins this contract end-to-end.
+fn violation_diagnostics(
+    check_result: &reify_eval::CheckResult,
+    document: &CompiledDocument,
+    source: &str,
+) -> Vec<lsp_types::Diagnostic> {
+    let constraint_ranges: HashMap<ConstraintNodeId, lsp_types::Range> = document
+        .module()
+        .templates
+        .iter()
+        .enumerate()
+        .flat_map(|(index, t)| t.constraints.iter().map(move |c| (index, c)))
+        .map(|(index, c)| {
+            (
+                c.id.clone(),
+                document.template_span_range(source, index, c.span),
+            )
+        })
+        .collect();
+
+    let mut diagnostics = Vec::new();
+    for entry in &check_result.constraint_results {
+        if entry.satisfaction == Satisfaction::Violated {
+            let msg = constraint_violated_message(entry);
+            let range = constraint_ranges
+                .get(&entry.id)
+                .copied()
+                .unwrap_or_default();
+            diagnostics.push(lsp_types::Diagnostic {
+                range,
+                severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+                source: Some("reify".to_string()),
+                message: msg,
+                ..Default::default()
+            });
+        }
+    }
+    diagnostics
 }
 
 /// Freshness diagnostics for Pending and Failed cells (arch §7.1, §9.2).
@@ -582,7 +616,7 @@ fn freshness_diagnostics(
 }
 
 /// Format the span-aware "constraint violated" diagnostic message emitted
-/// above for a `Satisfaction::Violated` entry.
+/// by [`violation_diagnostics`] for a `Satisfaction::Violated` entry.
 ///
 /// Extracted to a shared helper (rather than inlined at the call site) so
 /// that the posture-lock test
