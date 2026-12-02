@@ -189,3 +189,35 @@ fn defined_again(name: &str, repeat: SourceSpan, first: SourceSpan) -> Diagnosti
         .with_label(DiagnosticLabel::new(repeat, "defined again here"))
         .with_label(DiagnosticLabel::new(first, "first defined here"))
 }
+
+#[cfg(test)]
+mod tests {
+    use reify_core::PathName;
+
+    use super::*;
+
+    fn definition(name: &str) -> Definition {
+        Definition {
+            name: DefinitionName::new(None, PathName::new(name).expect("an identifier")),
+            members: MemberTable::default(),
+            units: Units::default(),
+            uses: Vec::new(),
+            marks: Marks {
+                test: false,
+                needs_type_arguments: false,
+            },
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "`A`")]
+    fn a_list_naming_a_definition_twice_is_never_built() {
+        DefinitionList::new(vec![definition("A"), definition("A")]);
+    }
+
+    #[test]
+    fn a_list_naming_each_definition_once_is_built() {
+        let list = DefinitionList::new(vec![definition("A"), definition("B")]);
+        assert_eq!(list.len(), 2);
+    }
+}
