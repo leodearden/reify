@@ -1,11 +1,13 @@
 //! Which place a read names, and what a path below an answered node is
 //! (contract 2.1, 7.1-7.4).
 
+use crate::content::Content;
 use crate::declaration::{Binding, Declaration};
 use crate::index::{Entry, Index};
 use crate::input::{Input, InputKey};
 use crate::kinds::Kinds;
 use crate::outcome::Outcome;
+use crate::path::Root;
 use crate::path_table::{PathId, PathTable};
 use crate::reference::Ref;
 use crate::step::Step;
@@ -27,7 +29,8 @@ pub(crate) enum Target {
 /// snapshot input or a constant declares no children, so steps below one
 /// name nothing; a binding relative to the declarer names nothing on a
 /// root, which has no declarer. With the place comes each declarer whose
-/// declaration a passed binding was read through, in order.
+/// declaration a passed binding was read through, in order: a read the
+/// reader's index entry records, not its key (PRD 13.2 point 30).
 pub(crate) fn target<'a>(
     reader: PathId,
     declaration: &'a Declaration,
@@ -91,5 +94,24 @@ pub(crate) fn declaration_of(step: &Step, entry: &Entry, kinds: &Kinds) -> Outco
             )
         }
         (Outcome::Absent, _) => Outcome::Absent,
+    }
+}
+
+/// What the root `root` is declared as: its snapshot input in `index`,
+/// read with the typed read a body uses (decision D11), absent if there is
+/// none.
+pub(crate) fn root_declaration(root: &Root, index: &Index) -> Outcome<Declaration> {
+    let input = index.input(&InputKey::Root(root.clone()));
+    let declared = input.map_or(Outcome::Absent, Input::outcome);
+    declared.downcast::<Declaration>()
+}
+
+/// The content of what a node was declared as, read as its own
+/// declaration: a declaration's, a failure's, or absent's.
+pub(crate) fn declared_content(declared: &Outcome<Declaration>) -> Content {
+    match declared {
+        Outcome::Value(declaration) => Content::of_declaration(declaration),
+        Outcome::Failure(failure) => Content::of_failure(failure),
+        Outcome::Absent => Content::absent(),
     }
 }

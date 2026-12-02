@@ -33,7 +33,14 @@
 //! is off draws nothing from the rng, so a later leaf's feature leaves this
 //! feature set's stream unchanged; the solve feature draws only from a
 //! stream of its own and names its inputs apart, so with it on the other
-//! features draw as they do with it off.
+//! features draw as they do with it off. With inherit on, the drawn events
+//! are followed by the edit a trailing Drive is owed and then the
+//! inheriting triple: an Evaluate left live on the latest snapshot, an
+//! Edit from it changing inputs its demanded answers read, and an Evaluate
+//! or a Drive on the edit demanding what the first did, so the new
+//! snapshot inherits what the first request keeps (contract 4.4). The
+//! triple is drawn after every other event, so the drawn events are those
+//! of the same features with inherit off.
 
 use std::collections::BTreeMap;
 use std::iter;
@@ -47,16 +54,22 @@ use super::design::{
     cell, collection, constant, declaration, declarer, divided, flag, guard, index, input, int,
     measure, members, named, passed, path, picker, root, scope, shape, site, step, when,
 };
+use super::inherited_shapes::{inputs_read, readers};
 use super::nested_draws::NestedDraws;
+use super::reference::Reference;
 use super::rng::XorShift64Star;
 use super::solve_draws::{SolveDraws, is_group_step, is_instances_root};
 
-/// The seeds the gate runs, each for `GATE_EVENTS` host events.
+/// The seeds the gate runs, each for `GATE_EVENTS` drawn host events.
 pub const GATE_SEEDS: RangeInclusive<u64> = 1..=64;
 pub const GATE_EVENTS: usize = 16;
 
-/// The case G0 runs for `seed`: every feature, and `GATE_EVENTS` host
-/// events.
+/// How many host events the inheriting triple adds after the drawn ones,
+/// besides the edit a trailing Drive is owed.
+pub const INHERITING_EVENTS: usize = 3;
+
+/// The case G0 runs for `seed`: every feature, and `GATE_EVENTS` drawn
+/// host events.
 pub fn gate_case(seed: u64) -> Case {
     generate(seed, Features::every(), GATE_EVENTS)
 }
@@ -91,6 +104,8 @@ pub struct Features {
     /// pairs of solves that read each other's unknowns through their
     /// views.
     pub nested: bool,
+    /// The inheriting triple after the drawn events.
+    pub inherit: bool,
 }
 
 impl Features {
@@ -108,6 +123,7 @@ impl Features {
             call: false,
             solve: false,
             nested: false,
+            inherit: false,
         }
     }
 
@@ -122,13 +138,14 @@ impl Features {
             call: true,
             solve: true,
             nested: true,
+            inherit: true,
             ..Self::structure()
         }
     }
 }
 
-/// The case `seed` gives: a design using `features` and `events` host
-/// events on it.
+/// The case `seed` gives: a design using `features` and `events` drawn
+/// host events on it, then, with inherit on, the inheriting triple.
 pub fn generate(seed: u64, features: Features, events: usize) -> Case {
     let mut generator = Generator {
         rng: XorShift64Star::new(seed),
@@ -787,12 +804,150 @@ impl Generator {
                     }
                 },
             };
-            if let HostEvent::Edit { from, changes } = &event {
-                snapshots.push(edited(&snapshots[*from], changes));
+            push(&mut snapshots, &mut events, event);
+        }
+        if self.features.inherit {
+            if let Some(&HostEvent::Drive { on, .. }) = events.last() {
+                let owed = self.edit(on, &snapshots[on]);
+                push(&mut snapshots, &mut events, owed);
             }
-            events.push(event);
+            for event in self.inheriting(&snapshots) {
+                push(&mut snapshots, &mut events, event);
+            }
         }
         events
+    }
+
+    /// The inheriting triple, after the events that made `snapshots`: an
+    /// Evaluate left live on the latest, an Edit from it, and an Evaluate
+    /// or a Drive on the edit demanding what the first did, and at times
+    /// more. The first demands drawn paths and, mostly, a reader: a path
+    /// whose work reads a place. The edit then changes inputs that first
+    /// place reads, and at times removes an input the reader reads itself,
+    /// which reads absent and stops a cell at that term, so the reader may
+    /// leave a place it read; or else it changes inputs the drawn paths
+    /// read. It also makes the solve feature's changes. Each Evaluate also
+    /// demands the solve of a sibling instance, as every unbudgeted one
+    /// does. The solve feature's draws come from its own streams, and its
+    /// nodes, which no other node reads, do not bias the edit, so with it
+    /// on the generator's own stream draws as it does with it off.
+    fn inheriting(&mut self, snapshots: &[Inputs]) -> [HostEvent; INHERITING_EVENTS] {
+        let on = snapshots.len() - 1;
+        let mut reference = unlimited(&snapshots[on]);
+        let mut drawn = self.drawn_paths();
+        let mut edited_through = drawn.clone();
+        let mut removed = None;
+        let readers = readers(&mut reference, &self.paths);
+        if !readers.is_empty() && self.rng.chance(2, 3) {
+            let (reader, first) = self.rng.choose(&readers).clone();
+            removed = self.removal_read_by(&reference, &reader);
+            drawn.push(reader);
+            edited_through = vec![first];
+        }
+        let mut kept = drawn;
+        kept.extend(self.solve.demand());
+        kept.extend(self.nested.demand());
+        kept.extend(self.solve.instance_demand());
+        let mut changes = self.read_changes(&snapshots[on], &mut reference, &edited_through);
+        changes.extend(removed);
+        changes.extend(self.solve.edit(&snapshots[on]));
+        changes.extend(self.nested.edit(&snapshots[on]));
+        let mut paths = kept.clone();
+        if self.rng.chance(1, 2) {
+            paths.extend(self.demand());
+        }
+        let then = *self.rng.choose(&[Then::Leave, Then::End]);
+        let later = match self.rng.chance(1, 3) {
+            true => HostEvent::Drive {
+                on: on + 1,
+                paths,
+                turns: self.rng.below(3) as u8,
+                then,
+            },
+            false => HostEvent::Evaluate {
+                on: on + 1,
+                paths: paths
+                    .into_iter()
+                    .chain(self.solve.instance_demand())
+                    .collect(),
+                budget: None,
+                then,
+            },
+        };
+        let earlier = HostEvent::Evaluate {
+            on,
+            paths: kept,
+            budget: None,
+            then: Then::Leave,
+        };
+        [earlier, HostEvent::Edit { from: on, changes }, later]
+    }
+
+    /// At times, the removal of an input outside the solve feature's that
+    /// the node at `reader` reads itself in `reference`.
+    fn removal_read_by(
+        &mut self,
+        reference: &Reference,
+        reader: &ModelPath,
+    ) -> Option<(Key, Option<Val>)> {
+        let own: Vec<&Key> = reference
+            .inputs_read_by(reader)
+            .filter(|key| matches!(key, Key::Named(name) if !self.feature_owns(name)))
+            .collect();
+        if own.is_empty() || !self.rng.chance(1, 2) {
+            return None;
+        }
+        Some(((*self.rng.choose(&own)).clone(), None))
+    }
+
+    /// Whether the solve or the nested feature made the input `name`.
+    fn feature_owns(&self, name: &str) -> bool {
+        self.solve.owns(name) || self.nested.owns(name)
+    }
+
+    /// One or two changes to int or flag inputs of `current` that the
+    /// answers at `through` read in `reference`, outside the solve
+    /// feature's: an int moved by one, which often leaves a quotient as it
+    /// was, set to zero, which fails a divisor and empties a count, or
+    /// drawn afresh; a flag flipped. Where they read none, one change of
+    /// any edit.
+    fn read_changes(
+        &mut self,
+        current: &Inputs,
+        reference: &mut Reference,
+        through: &[ModelPath],
+    ) -> Vec<(Key, Option<Val>)> {
+        let read: Vec<(Key, Val)> = inputs_read(reference, through)
+            .into_iter()
+            .filter(|key| matches!(key, Key::Named(name) if !self.feature_owns(name)))
+            .filter_map(|key| match current.get(&key) {
+                Some(value @ (Val::Int(_) | Val::Bool(_))) => Some((key, value.clone())),
+                _ => None,
+            })
+            .collect();
+        if read.is_empty() {
+            return self.change(current);
+        }
+        let mut changes: Vec<(Key, Option<Val>)> = Vec::new();
+        for _ in 0..1 + self.rng.below(2) {
+            let (key, value) = self.rng.choose(&read).clone();
+            let changed = match value {
+                Val::Int(_) if self.counts.iter().any(|count| key == named(count)) => {
+                    int(self.rng.below(5) as i64)
+                }
+                Val::Int(value) => match self.rng.below(4) {
+                    0 => int(value + 1),
+                    1 => int(value - 1),
+                    2 => int(0),
+                    _ => int(self.int_value()),
+                },
+                Val::Bool(value) => flag(!value),
+                _ => unreachable!("only int and flag inputs are drawn"),
+            };
+            changes.retain(|(earlier, _)| *earlier != key);
+            changes.push((key, Some(changed)));
+        }
+        changes
     }
 
     /// A snapshot index below `made`, mostly the latest.
@@ -817,12 +972,18 @@ impl Generator {
     /// Up to four paths the design declares, and, with solve on, at times
     /// a solve or a solved part.
     fn demand(&mut self) -> Vec<ModelPath> {
-        let mut paths: Vec<_> = (0..1 + self.rng.below(4))
-            .map(|_| self.rng.choose(&self.paths).clone())
-            .collect();
+        let mut paths = self.drawn_paths();
         paths.extend(self.solve.demand());
         paths.extend(self.nested.demand());
         paths
+    }
+
+    /// Up to four paths the design declares, drawn from the generator's own
+    /// stream.
+    fn drawn_paths(&mut self) -> Vec<ModelPath> {
+        (0..1 + self.rng.below(4))
+            .map(|_| self.rng.choose(&self.paths).clone())
+            .collect()
     }
 
     /// One or two changes, and, with solve on, at times a new problem.
@@ -961,6 +1122,23 @@ impl Generator {
     }
 }
 
+/// A reference for `inputs` with their limit settings removed: what each
+/// node reads there does not move with a solve group, one member more,
+/// that a children-per-node setting would otherwise cut.
+fn unlimited(inputs: &Inputs) -> Reference {
+    let mut unlimited = inputs.clone();
+    unlimited.retain(|key, _| !matches!(key, Key::Limit(_)));
+    Reference::new(unlimited)
+}
+
+/// Pushes `event`, and the snapshot it makes if it is an Edit.
+fn push(snapshots: &mut Vec<Inputs>, events: &mut Vec<HostEvent>, event: HostEvent) {
+    if let HostEvent::Edit { from, changes } = &event {
+        snapshots.push(edited(&snapshots[*from], changes));
+    }
+    events.push(event);
+}
+
 fn member_step(ordinal: usize) -> Step {
     step(&format!("m{ordinal}"))
 }
@@ -1007,8 +1185,8 @@ mod tests {
     use super::super::reference::{Reference, first_invalid};
     use super::super::trials_rested_on::at_sibling_instances;
     use super::{
-        BLOCKED_PAIR_ZERO, Features, GATE_EVENTS, GATE_SEEDS, gate_case, gate_cases, generate,
-        is_group_step, is_instances_root,
+        BLOCKED_PAIR_ZERO, Features, GATE_EVENTS, GATE_SEEDS, INHERITING_EVENTS, gate_case,
+        gate_cases, generate, is_group_step, is_instances_root,
     };
 
     /// Every input value a case sets, initially or by an edit.
@@ -1057,7 +1235,12 @@ mod tests {
     #[test]
     fn gate_cases_name_made_snapshots_edit_after_each_drive_and_are_valid() {
         for (seed, case) in gate_cases() {
-            assert_eq!(case.events.len(), GATE_EVENTS, "seed {seed}");
+            let tail = GATE_EVENTS + INHERITING_EVENTS;
+            assert!(
+                (tail..=tail + 1).contains(&case.events.len()),
+                "seed {seed}: {} events",
+                case.events.len()
+            );
             assert!(case.names_made_snapshots(), "seed {seed}: {case:?}");
             let mut made = 1;
             for (at, event) in case.events.iter().enumerate() {
@@ -1094,6 +1277,7 @@ mod tests {
             call: true,
             solve: true,
             nested: true,
+            inherit: true,
         };
         assert_eq!(Features::every(), every);
         assert!(!Features::structure().cycles);
@@ -1101,6 +1285,7 @@ mod tests {
         assert!(!Features::structure().budgets);
         assert!(!Features::structure().call);
         assert!(!Features::structure().solve);
+        assert!(!Features::structure().inherit);
         for seed in GATE_SEEDS {
             let case = generate(seed, every, GATE_EVENTS);
             assert_eq!(gate_case(seed), case, "seed {seed}");
@@ -1134,6 +1319,7 @@ mod tests {
             call: false,
             solve: false,
             nested: false,
+            inherit: false,
         };
         let every = Features::every();
         let some_off = [
@@ -1179,6 +1365,38 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// With inherit off a case is the gate's without what follows its
+    /// drawn events: the feature draws nothing until they are drawn.
+    /// With it on, those that follow are the inheriting triple, after the
+    /// edit a trailing Drive is owed.
+    #[test]
+    fn with_inherit_off_a_case_is_the_gate_case_without_its_inheriting_triple() {
+        let inherit_off = Features {
+            inherit: false,
+            ..Features::every()
+        };
+        for (seed, case) in gate_cases() {
+            let drawn = generate(seed, inherit_off, GATE_EVENTS);
+            assert_eq!(drawn.inputs, case.inputs, "seed {seed}");
+            assert_eq!(drawn.events, case.events[..GATE_EVENTS], "seed {seed}");
+            let triple = &case.events[case.events.len() - INHERITING_EVENTS..];
+            let (kept_on, edit) = match triple {
+                [
+                    HostEvent::Evaluate {
+                        on,
+                        budget: None,
+                        then: Then::Leave,
+                        ..
+                    },
+                    HostEvent::Edit { from, .. },
+                    HostEvent::Evaluate { on: later, .. } | HostEvent::Drive { on: later, .. },
+                ] if from == on => (*on, *later),
+                _ => panic!("seed {seed}: {triple:?} is not the inheriting triple"),
+            };
+            assert_eq!(edit, kept_on + 1, "seed {seed}: {triple:?}");
         }
     }
 

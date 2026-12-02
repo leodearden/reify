@@ -30,8 +30,8 @@ pub(crate) struct Place<'a> {
 /// Files `outcome`, which the body `finished` left produced at `place`, in
 /// `store` at the end of the chain its reads took it through, and returns
 /// the node's final answer with its content, the steps of the children
-/// its run declared and the level of the deepest substitution it depended
-/// on. The content of a value not hashed by value is that of the chain's
+/// its run declared, the level of the deepest substitution it depended
+/// on and what it read. The content of a value not hashed by value is that of the chain's
 /// key, which covers what the run read through its views. A run that read
 /// through a view is filed after the record of what its trials rested on,
 /// at the key of its first such read, and not at all where that cannot be
@@ -54,6 +54,8 @@ pub(crate) fn filed(
         dependence,
         opened_view,
         recording,
+        reads,
+        under_declared_child,
     } = finished;
     let kind = kinds
         .get(declaration.kind())
@@ -74,37 +76,42 @@ pub(crate) fn filed(
         }
     }
     Entry {
-        outcome,
         declaration: Some(declaration),
-        content,
         children_declared: children,
-        dependence,
+        reads: reads.into(),
+        opened_view,
+        under_declared_child,
+        ..Entry::settled(outcome, content, dependence)
     }
 }
 
 /// Who a final answer concerns: the live requests to tell, the paths that
 /// waited on it as their parent and can now be worked out, the nodes that
 /// deferred to it, which answer as it does, and the bodies whose reads it
-/// was the last to answer.
+/// was the last to answer; and how many other index entries filing it
+/// touched (`Indexes::file`).
 pub(crate) struct Answered {
     pub tell: BTreeSet<RequestId>,
     pub resolve: Vec<NodeKey>,
     pub follow: Vec<NodeKey>,
     pub resume: Vec<NodeKey>,
+    pub touched: u64,
 }
 
 /// The nodes waiting on another's answer rather than on reads of their
 /// own: the paths waiting on their parent, and the nodes deferring to the
 /// same path in the state their view was opened in, each with the level
-/// of the deepest substitution it had depended on when it deferred.
+/// of the deepest substitution it had depended on when it deferred; and
+/// the core's paths, which name what they wait on.
 pub(crate) struct Waiting<'a> {
     pub resolving: &'a mut BTreeSet<NodeKey>,
     pub deferring: &'a mut BTreeMap<NodeKey, Dependence>,
+    pub paths: &'a PathTable,
 }
 
-/// Files `entry` as the final answer at `key`, which no request wants and
-/// nothing awaits from then on; each node of `waiting` that waited on it
-/// stops waiting.
+/// Files `entry` as the final answer at `key`, and releases what waited on
+/// it, as `released` does, with how many other index entries filing it
+/// touched.
 pub(crate) fn answered(
     key: NodeKey,
     entry: Entry,
@@ -113,7 +120,23 @@ pub(crate) fn answered(
     requests: &mut Requests,
     waiting: Waiting<'_>,
 ) -> Answered {
-    indexes.file(key.state, key.path, entry);
+    let touched = indexes.file(key.state, key.path, entry, waiting.paths);
+    Answered {
+        touched,
+        ..released(key, waits, requests, waiting)
+    }
+}
+
+/// Who the final answer now counting as answered at `key` concerns: no
+/// request wants it and nothing awaits it from then on; each node of
+/// `waiting` that waited on it stops waiting. It files nothing, so it
+/// touches no other entry.
+pub(crate) fn released(
+    key: NodeKey,
+    waits: &mut Waits,
+    requests: &mut Requests,
+    waiting: Waiting<'_>,
+) -> Answered {
     let (mut resolve, mut follow, mut resume) = (Vec::new(), Vec::new(), Vec::new());
     for waiter in waits.release(key) {
         if waiting.resolving.remove(&waiter) {
@@ -129,6 +152,7 @@ pub(crate) fn answered(
         resolve,
         follow,
         resume,
+        touched: 0,
     }
 }
 
