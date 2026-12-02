@@ -188,7 +188,7 @@ exit 6.
 | 3 | — | structural (not a git work tree, or `--main-ref` unresolvable) |
 | 4 | `landed` | count==0, tip DOES cite N — genuinely merged |
 | 5 | `absent` | no such ref |
-| 6 | — | citation verdict unavailable (a grep in `scripts/lib_task_citation.sh` failed); stdout is empty |
+| 6 | — | citation verdict unavailable (a grep in `scripts/lib_task_citation.sh` failed or could not be fed its input); stdout is empty |
 
 Exit 0 is deliberately the "degenerate" signal (not the conventional
 success-with-no-findings 0) so DF can wire the shell idiom directly:

@@ -113,7 +113,7 @@ Resolved in this order; the order *is* the invariant, and it is total:
 
 | Verdict | Meaning |
 |---|---|
-| `UNKNOWN` | the branch was not measured: the store was not read, the id is not in this tag's non-terminal set, the git measurement failed (no such branch, unresolvable `--main-ref`, non-git `--repo`, failed diff), or a commit citation's verdict could not be computed (a grep in `scripts/lib_task_citation.sh` failed) |
+| `UNKNOWN` | the branch was not measured: the store was not read, the id is not in this tag's non-terminal set, the git measurement failed (no such branch, unresolvable `--main-ref`, non-git `--repo`, failed diff), or a commit citation's verdict could not be computed (a grep in `scripts/lib_task_citation.sh` failed or could not be fed its input) |
 | `UNDECLARED` | the task declares no files. **Never** downgraded to `OUT-OF-SCOPE` |
 | `PEER-FILES` | some foreign path is declared by a live task other than this one |
 | `OUT-OF-SCOPE` | the foreign set is non-empty, but no live task declares any of it |

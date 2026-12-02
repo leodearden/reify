@@ -98,8 +98,8 @@
 #   4  — landed      (count==0, tip DOES cite N — genuinely merged)
 #   5  — absent      (no such ref)
 #   6  — citation verdict unavailable (a grep in scripts/lib_task_citation.sh
-#        failed; nothing on stdout in single-ref mode, no summary line in
-#        audit mode)
+#        failed or could not be fed its input; nothing on stdout in single-ref
+#        mode, no summary line in audit mode)
 #
 # See: docs/design/warm-lane-degenerate-ref-seam.md
 
@@ -331,7 +331,7 @@ fi
 
 # ── single-ref classify mode ────────────────────────────────────────────────
 RESULT="$(_classify_ref "$TASK_ID")" || {
-    err "Citation verdict unavailable for task $TASK_ID: a grep in lib_task_citation.sh failed."
+    err "Citation verdict unavailable for task $TASK_ID: a grep in lib_task_citation.sh failed or could not be fed its input."
     exit 6
 }
 printf '%s\n' "$RESULT"

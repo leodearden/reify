@@ -58,8 +58,9 @@
 # parameters. No git invocation, no caller global (REPO_DIR, BRANCH_PREFIX_RE
 # and friends are passed in, never read), no argv parsing, no `set -e` /
 # `pipefail` side effect on a sourcing script, no stdout beyond the documented
-# result, and nothing on stderr but the one-line diagnostic of a failed grep.
-# That is what makes this file safe to `source` from anywhere.
+# result, and nothing on stderr but the one-line diagnostic of an unknown
+# verdict (plus bash's own message when it cannot create a here-string). That
+# is what makes this file safe to `source` from anywhere.
 #
 # The converse of that contract is the reason for the feeding idiom below: this
 # file does not set `pipefail`, but every consumer does, so a pipeline's status
@@ -74,10 +75,21 @@
 # finished set, so there is no SIGPIPE window to lose a citation through.
 # Block G of tests/infra/test_lib_task_citation.sh pins this.
 #
+# A here-string can fail on its own: when bash cannot create it (no free file
+# descriptor, or no space for the temp file a large one needs) it skips the
+# command and reports status 1, which is grep's "no match". So every `<<<` in
+# this file redirects a `{ …; fed=yes; }` group: a failed redirection skips the
+# whole group, and a `fed` still `no` afterwards is an unknown verdict, never a
+# "no". Not `if ! { …; } <<<…`: bash returns a failed redirection's 1 without
+# applying the `!` (bash 5.2.21), so that `if` never fires. The harvest's
+# candidate scan has the command-substitution analogue, handled where it
+# happens. Block K of tests/infra/test_lib_task_citation.sh drives both under
+# `ulimit -n` and `ulimit -f`.
+#
 # Exports exactly three functions:
 #   task_citation_regex_escape  <string>                       -> escaped (stdout)
-#   task_citation_message_cites <message> <id> <escaped_prefix> -> exit 0 cites / 1 does not cite / 2 verdict unknown (stderr names the failing grep)
-#   task_citation_peer_ids      <message> <escaped_prefix>      -> ids (stdout)
+#   task_citation_message_cites <message> <id> <escaped_prefix> -> exit 0 cites / 1 does not cite / 2 verdict unknown (stderr says why)
+#   task_citation_peer_ids      <message> <escaped_prefix>      -> ids (stdout); exit 0 complete set / non-zero set unknown, stdout empty
 
 # Source guard — prevent double-sourcing when two consumers meet in one shell.
 if [ "${_REIFY_LIB_TASK_CITATION_SH_SOURCED:-}" = "1" ]; then
@@ -104,15 +116,22 @@ task_citation_regex_escape() {
 
 # _task_citation_grep <what> <text> <grep-args...>
 # Runs `grep <grep-args...>` over <text> and maps grep's status onto this
-# library's: 0 match, 1 no match, and 2 for any status above 1 (grep's own
-# error, a failed spawn, a signal), after one stderr line naming <what> and
-# grep's status. grep's stdout passes through untouched, so a `-o` caller gets
-# its matches. Every grep in this file goes through here, so none of them can
-# read "grep never answered" as "no match".
+# library's: 0 match, 1 no match, and 2 when grep never answered, after one
+# stderr line naming <what>. Never answering covers any grep status above 1
+# (its own error, a failed spawn, a signal) and a here-string bash could not
+# create, which bash would otherwise report as grep's 1. grep's stdout passes
+# through untouched, so a `-o` caller gets its matches. Every grep in this
+# file goes through here, so none of them can read "grep never answered" as
+# "no match".
 _task_citation_grep() {
-    local what="$1" text="$2" rc=0
+    local what="$1" text="$2" rc=0 fed=no
     shift 2
-    grep "$@" <<<"$text" || rc=$?
+    { grep "$@" || rc=$?; fed=yes; } <<<"$text"
+    if [ "$fed" = no ]; then
+        printf 'lib_task_citation: the shell could not feed %s its input; the citation verdict is unknown\n' \
+            "$what" >&2
+        return 2
+    fi
     [ "$rc" -gt 1 ] || return "$rc"
     printf 'lib_task_citation: grep exited %s in %s; the citation verdict is unknown\n' \
         "$rc" "$what" >&2
@@ -121,10 +140,10 @@ _task_citation_grep() {
 
 # task_citation_message_cites <message> <id> <escaped_prefix>
 # Exit 0 if <message> cites task <id> under the grammar documented above, 1 if
-# it does not, and 2 if a grep failed so the verdict is unknown; the first arm
-# whose grep fails decides, and stderr names it. Callers must branch on
-# 0 / 1 / other, never on truthiness: a bare `if` reads "unknown" as "does not
-# cite". <escaped_prefix> must already have been through
+# it does not, and 2 if a grep failed or could not be fed its input, so the
+# verdict is unknown; the first step that fails decides, and stderr names it.
+# Callers must branch on 0 / 1 / other, never on truthiness: a bare `if` reads
+# "unknown" as "does not cite". <escaped_prefix> must already have been through
 # task_citation_regex_escape.
 #
 # This function is the single ARBITER of the grammar: task_citation_peer_ids
@@ -137,18 +156,23 @@ _task_citation_grep() {
 # `[A-Za-z]` also matches letters such as 'é', so the id boundary would
 # otherwise depend on the caller's environment.
 task_citation_message_cites() {
-    local msg="$1" id="$2" prefix_re="$3" line subject="" kind_ref rc
+    local msg="$1" id="$2" prefix_re="$3" line subject="" kind_ref rc fed=no
     rc=0
     _task_citation_grep "the merge arm (id $id)" "$msg" \
         -qE "^Merge ${prefix_re}${id} into " || rc=$?
     [ "$rc" -eq 1 ] || return "$rc"
-    while IFS= read -r line; do
+    { while IFS= read -r line; do
         if [ -z "${line//[[:space:]]/}" ]; then
             [ -z "$subject" ] || break
             continue
         fi
         subject="${subject:+$subject }$line"
-    done <<<"$msg"
+    done; fed=yes; } <<<"$msg"
+    if [ "$fed" = no ]; then
+        printf 'lib_task_citation: the shell could not feed the subject scan (id %s) its input; the citation verdict is unknown\n' \
+            "$id" >&2
+        return 2
+    fi
     kind_ref="\(${id}[):]"
     [ -z "$prefix_re" ] \
         || kind_ref="$kind_ref|.*[^A-Za-z0-9_]${prefix_re}${id}([^A-Za-z0-9_]|\$)"
@@ -180,7 +204,7 @@ task_citation_message_cites() {
 # yielded nothing), and before that it fused a digit-bearing prefix onto the
 # id. The enumeration cannot do either.
 task_citation_peer_ids() {
-    local msg="$1" prefix_re="$2" runs run i id rc=0
+    local msg="$1" prefix_re="$2" runs rest run i id rc=0
     local -a cited=()
     local -A seen=()
     runs="$(_task_citation_grep 'the candidate scan' "$msg" -oE '[0-9]+')" || rc=$?
@@ -189,7 +213,20 @@ task_citation_peer_ids() {
         1) return 0 ;;
         *) return "$rc" ;;
     esac
-    while IFS= read -r run; do
+    # `grep -o` exits 0 only after printing a match, but bash reports a command
+    # substitution it could not set up (no free file descriptor) as empty
+    # output with status 0, so that pair means the scan never ran.
+    if [ -z "$runs" ]; then
+        printf 'lib_task_citation: the candidate scan exited 0 with no output; the citation verdict is unknown\n' >&2
+        return 2
+    fi
+    # The walk splits $runs (digits and newlines only) in place instead of
+    # reading it from a here-string, so it has no input of its own to lose.
+    rest="$runs"
+    while [ -n "$rest" ]; do
+        run="${rest%%$'\n'*}"
+        rest="${rest#"$run"}"
+        rest="${rest#$'\n'}"
         for ((i = 0; i < ${#run}; i++)); do
             id="${run:i}"
             [ -z "${seen[$id]:-}" ] || continue
@@ -202,6 +239,6 @@ task_citation_peer_ids() {
                 *) return "$rc" ;;
             esac
         done
-    done <<<"$runs"
+    done
     [ "${#cited[@]}" -eq 0 ] || printf '%s\n' "${cited[@]}" | sort -nu
 }

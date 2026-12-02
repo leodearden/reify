@@ -18,7 +18,8 @@
 #            reify's own task commits use and the one the grammar lacked
 #   task #7614 — Block I: a grep error is never a verdict; the arbiter
 #            answers "unknown" (2) and names the failing grep on stderr.
-#            Block J: the harvest never returns a partial set
+#            Block J: the harvest never returns a partial set.
+#            Block K: neither is an input the shell could not create
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -59,10 +60,18 @@ GREP_STUB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/reify-citation-grep-stub.XXXXXX")"
 trap 'rm -rf "$GREP_STUB_DIR"' EXIT
 grep_stub_install "$GREP_STUB_DIR"
 
-# ── negation wrapper ──────────────────────────────────────────────────────────
-# `assert` reports PASS on exit 0, so a "must NOT cite" case needs its verdict
-# inverted. `! "$@"` is exempt from `set -e` inside the function body.
-not() { ! "$@"; }
+# ── the "does not cite" verdict ───────────────────────────────────────────────
+# _does_not_cite <msg> <id> <escaped_prefix> — the arbiter answers EXACTLY 1.
+# Inverting its status would also pass on 2, "verdict unknown", so a grep that
+# errored for some id or prefix shape would leave every negative case green.
+# The arbiter's stderr reaches assert's capture, which a FAIL dumps.
+_does_not_cite() {
+    local st=0
+    task_citation_message_cites "$@" || st=$?
+    [ "$st" -eq 1 ] && return 0
+    printf 'status=%s (want exactly 1, "does not cite")\n' "$st"
+    return 1
+}
 
 # stdout_is <expected> <cmd...> — the function under test writes its result to
 # stdout, so the assertion has to compare captured output, not an exit code.
@@ -99,13 +108,13 @@ A_DOT_RE="$(task_citation_regex_escape 't.sk/')"
 assert "A6: escaped 't.sk/' matches the literal prefix 't.sk/'" \
     task_citation_message_cites 'Merge t.sk/7 into main' 7 "$A_DOT_RE"
 assert "A7: escaped 't.sk/' does NOT match 'task/' ('.' is not a wildcard)" \
-    not task_citation_message_cites 'Merge task/7 into main' 7 "$A_DOT_RE"
+    _does_not_cite 'Merge task/7 into main' 7 "$A_DOT_RE"
 
 A_PLUS_RE="$(task_citation_regex_escape 'a+b/')"
 assert "A8: escaped 'a+b/' matches the literal prefix 'a+b/'" \
     task_citation_message_cites 'Merge a+b/7 into main' 7 "$A_PLUS_RE"
 assert "A9: escaped 'a+b/' does NOT match 'ab/' ('+' is not a repeat)" \
-    not task_citation_message_cites 'Merge ab/7 into main' 7 "$A_PLUS_RE"
+    _does_not_cite 'Merge ab/7 into main' 7 "$A_PLUS_RE"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Block B (step-1b) — merge-subject citation form, with digit boundaries
@@ -123,9 +132,9 @@ B_SUBJ='Merge task/5686 into main'
 assert "B1: 'Merge task/5686 into main' cites 5686" \
     task_citation_message_cites "$B_SUBJ" 5686 "$PFX"
 assert "B2: it does NOT cite 568 (message id is longer)" \
-    not task_citation_message_cites "$B_SUBJ" 568 "$PFX"
+    _does_not_cite "$B_SUBJ" 568 "$PFX"
 assert "B3: it does NOT cite 56860 (queried id is longer)" \
-    not task_citation_message_cites "$B_SUBJ" 56860 "$PFX"
+    _does_not_cite "$B_SUBJ" 56860 "$PFX"
 # B4/B4b pin what `^` actually anchors to, because it is the one place a
 # future reader is likely to "fix" the grammar and thereby break parity.
 # `^` is grep's per-LINE anchor, NOT a message-start anchor. Reify inherits
@@ -138,10 +147,10 @@ assert "B4: '^' is a LINE anchor — a merge subject on a later line counts" \
     task_citation_message_cites "chore: cleanup
 Merge task/5686 into main" 5686 "$PFX"
 assert "B4b: a subject not at line start does NOT count" \
-    not task_citation_message_cites "Re-Merge task/5686 into main
+    _does_not_cite "Re-Merge task/5686 into main
   Merge task/5686 into main" 5686 "$PFX"
 assert "B5: the trailing ' into ' is required" \
-    not task_citation_message_cites 'Merge task/5686 into' 5686 "$PFX"
+    _does_not_cite 'Merge task/5686 into' 5686 "$PFX"
 assert "B6: a multi-line message still matches on its subject line" \
     task_citation_message_cites "$B_SUBJ
 
@@ -158,13 +167,13 @@ assert "C1: a body line containing '#5686' cites 5686" \
 
 Follows up on #5686 as agreed." 5686 "$PFX"
 assert "C2: '#56861' does NOT cite 5686 (trailing digit)" \
-    not task_citation_message_cites 'fix(x): follows up on #56861' 5686 "$PFX"
+    _does_not_cite 'fix(x): follows up on #56861' 5686 "$PFX"
 assert "C3: '#568' does NOT cite 5686" \
-    not task_citation_message_cites 'fix(x): follows up on #568' 5686 "$PFX"
+    _does_not_cite 'fix(x): follows up on #568' 5686 "$PFX"
 assert "C4: 'x5686' does NOT cite 5686 (no '#')" \
-    not task_citation_message_cites 'fix(x): follows up on x5686' 5686 "$PFX"
+    _does_not_cite 'fix(x): follows up on x5686' 5686 "$PFX"
 assert "C5: '4#5686' does NOT cite 5686 (leading digit before '#')" \
-    not task_citation_message_cites 'fix(x): follows up on 4#5686' 5686 "$PFX"
+    _does_not_cite 'fix(x): follows up on 4#5686' 5686 "$PFX"
 assert "C6: '#5686' at end-of-line cites 5686" \
     task_citation_message_cites 'fix(x): follows up on #5686' 5686 "$PFX"
 assert "C7: '#5686' at start-of-line cites 5686" \
@@ -172,7 +181,7 @@ assert "C7: '#5686' at start-of-line cites 5686" \
 assert "C8: 'x#5686' cites 5686 (only a preceding DIGIT breaks the boundary)" \
     task_citation_message_cites 'see esc#5686 for detail' 5686 "$PFX"
 assert "C9: a message citing nothing cites no id" \
-    not task_citation_message_cites 'chore: tidy up the readme' 5686 "$PFX"
+    _does_not_cite 'chore: tidy up the readme' 5686 "$PFX"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Block D (step-1d) — task_citation_peer_ids
@@ -526,9 +535,9 @@ assert "G3: the harvest returns every id of an oversized message" \
 # merely become always-true, so the SAME oversized messages must still reject
 # an absent id and still honour the digit boundary at size.
 assert "G4: an oversized message does NOT cite an id it never names" \
-    not task_citation_message_cites "$G_MERGE" 4242 "$PFX"
+    _does_not_cite "$G_MERGE" 4242 "$PFX"
 assert "G5: the digit boundary still holds at size ('task/200' is not 'task/20')" \
-    not task_citation_message_cites "$G_MERGE" 20 "$PFX"
+    _does_not_cite "$G_MERGE" 20 "$PFX"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -561,26 +570,26 @@ assert "H4: every DF kind is recognised (merge … build)" \
 assert "H5: the arm honours an escaped metacharacter prefix" \
     task_citation_message_cites 'fix: land t.sk/7 now' 7 "$A_DOT_RE"
 assert "H5b: ...LITERALLY — 'tXsk/7' does NOT match the escaped 't.sk/'" \
-    not task_citation_message_cites 'fix: land tXsk/7 now' 7 "$A_DOT_RE"
+    _does_not_cite 'fix: land tXsk/7 now' 7 "$A_DOT_RE"
 
 assert "H6: boundary — 'impl(56860)' does NOT cite 5686, 'impl(5686)' does NOT cite 568" \
     bash -c 'source "$1"; ! task_citation_message_cites "impl(56860): s" 5686 "$2" \
         && ! task_citation_message_cites "impl(5686): s" 568 "$2"' _ "$LIB" "$PFX"
 assert "H6b: boundary — 'task/56860' after a kind does NOT cite 5686" \
-    not task_citation_message_cites 'fix: land task/56860' 5686 "$PFX"
+    _does_not_cite 'fix: land task/56860' 5686 "$PFX"
 assert "H7: SUBJECT-ONLY — a body line 'impl(5686): …' does NOT cite 5686" \
-    not task_citation_message_cites "docs: squash summary
+    _does_not_cite "docs: squash summary
 
 impl(5686): a listed commit, not a citation" 5686 "$PFX"
 assert "H8: a kind outside DF's closed list does NOT cite ('verify(5686)')" \
-    not task_citation_message_cites 'verify(5686): cross-crate sweep' 5686 "$PFX"
+    _does_not_cite 'verify(5686): cross-crate sweep' 5686 "$PFX"
 assert "H8b: kinds are case-sensitive, as DF's are ('Impl(5686)')" \
-    not task_citation_message_cites 'Impl(5686): s' 5686 "$PFX"
+    _does_not_cite 'Impl(5686): s' 5686 "$PFX"
 assert "H9: DF's unanchored paren arms are NOT mirrored ('(task 1933)', '(2)')" \
     bash -c 'source "$1"; ! task_citation_message_cites "chore: save WIP before warm-lane reclaim (task 1933)" 1933 "$2" \
         && ! task_citation_message_cites "feat: gate entry point (2)" 2 "$2"' _ "$LIB" "$PFX"
 assert "H9b: '<prefix><id>' without a kind head does NOT cite (D6's shape)" \
-    not task_citation_message_cites 'rebased onto task/5686 yesterday' 5686 "$PFX"
+    _does_not_cite 'rebased onto task/5686 yesterday' 5686 "$PFX"
 
 # H10 — SUBJECT means git's `%s`: the first paragraph, lines joined by a space.
 #       warm-lane-degenerate-ref-check.sh holds `%B`; the sweep and
@@ -596,7 +605,7 @@ assert "H10b: leading blank lines are skipped before the subject, as git does" \
 
 impl(48): after two blank lines" 48 "$PFX"
 assert "H10c: a whitespace-only line ends the subject paragraph" \
-    not task_citation_message_cites "chore: tidy
+    _does_not_cite "chore: tidy
    
 fix: rebase onto task/48" 48 "$PFX"
 
@@ -604,7 +613,7 @@ fix: rebase onto task/48" 48 "$PFX"
 #       which with nothing to anchor on would accept any bare number.
 H_EMPTY_RE="$(task_citation_regex_escape '')"
 assert "H11: empty prefix — 'fix: bump pool to 2 threads' does NOT cite 2" \
-    not task_citation_message_cites 'fix: bump pool to 2 threads' 2 "$H_EMPTY_RE"
+    _does_not_cite 'fix: bump pool to 2 threads' 2 "$H_EMPTY_RE"
 assert "H11b: empty prefix — 'impl(2): …' still cites 2" \
     task_citation_message_cites 'impl(2): the paren form needs no prefix' 2 "$H_EMPTY_RE"
 
@@ -779,5 +788,102 @@ assert "J3: a failed candidate scan yields no set, not an empty-but-complete one
 assert "J4: control — a digit-free message has no candidate: empty set, exit 0 (grep's 1 is not an error)" \
     _harvest_is '' "$I_TIDY"
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Block K (task #7614) — an input the shell could not create is no verdict
+#
+# Block I fails grep itself. Here grep is never reached: bash reports a
+# here-string it could not create as status 1, grep's "no match", and a command
+# substitution it could not set up as empty output with status 0. Either one
+# read at face value is the same fail-open as a grep error. Two floors make
+# that happen deterministically, whatever this suite inherited:
+#   fd    — `ulimit -n 3` leaves no descriptor beyond stdin, stdout and
+#           stderr, so no here-string and no command substitution can be made;
+#   fsize — `ulimit -f 0` (SIGXFSZ ignored) stops bash writing the temp file it
+#           spools a here-string larger than the pipe buffer through, while
+#           pipes and command substitutions still work: a full TMPDIR.
+# K0a-K0c pin those bash behaviours, so K1-K5 cannot pass against a floor that
+# broke nothing. Block G's oversized messages are the fsize cases' input.
+# ─────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block K: an input the shell could not create is no verdict ---"
+
+# _under_floor <fd|fsize> <cmd...> — run <cmd...> in a subshell under that
+# floor, stdin and stderr opened before it and stdout a pipe (the fsize floor
+# would refuse a write to a regular file). Sets FLOOR_ST and FLOOR_OUT: the
+# command's status and stdout.
+_under_floor() {
+    local floor="$1"
+    shift
+    FLOOR_ST=0
+    FLOOR_OUT="$(
+        exec </dev/null 2>/dev/null
+        case "$floor" in
+            fd) ulimit -n 3 || exit 99 ;;
+            fsize) trap '' XFSZ; { ulimit -c 0 && ulimit -f 0; } || exit 99 ;;
+            *) exit 98 ;;
+        esac
+        st=0
+        "$@" || st=$?
+        exit "$st"
+    )" || FLOOR_ST=$?
+}
+
+# _floor_status_is <fd|fsize> <expected> <cmd...> — under the floor, <cmd...>
+# exits exactly <expected>.
+_floor_status_is() {
+    local floor="$1" expected="$2"
+    shift 2
+    _under_floor "$floor" "$@"
+    [ "$FLOOR_ST" -eq "$expected" ] && return 0
+    printf 'status=%s (want %s)\nstdout:\n%s\n' "$FLOOR_ST" "$expected" "$FLOOR_OUT"
+    return 1
+}
+
+# _floor_harvest_errors <fd|fsize> <msg> — under the floor, the harvest exits
+# non-zero and prints nothing.
+_floor_harvest_errors() {
+    _under_floor "$1" task_citation_peer_ids "$2" "$PFX"
+    [ "$FLOOR_ST" -ne 0 ] && [ -z "$FLOOR_OUT" ] && return 0
+    printf 'status=%s\nstdout:\n%s\n' "$FLOOR_ST" "$FLOOR_OUT"
+    return 1
+}
+
+# _grep_finds_merge_in <text> — a bare here-string grep: exit 0 on a match.
+_grep_finds_merge_in() { grep -q '^Merge ' <<<"$1"; }
+
+# _substitution_is_silent — `$(echo hi)` came back empty, with status 0.
+_substitution_is_silent() {
+    local out st=0
+    out="$(echo hi)" || st=$?
+    [ "$st" -eq 0 ] && [ -z "$out" ]
+}
+
+# _substitution_works — `$(echo hi)` came back as "hi".
+_substitution_works() { [ "$(echo hi)" = hi ]; }
+
+# _fsize_floor_is_selective — under the fsize floor an oversized here-string
+# fails as 1, while a small one still matches and `$(...)` still works.
+_fsize_floor_is_selective() {
+    _floor_status_is fsize 1 _grep_finds_merge_in "$G_MERGE" \
+        && _floor_status_is fsize 0 _grep_finds_merge_in 'Merge task/200 into main' \
+        && _floor_status_is fsize 0 _substitution_works
+}
+
+assert "K0a: control — under the fd floor a here-string fails and bash reports it as 1: a matching grep exits 1" \
+    _floor_status_is fd 1 _grep_finds_merge_in 'Merge task/200 into main'
+assert "K0b: control — under the fd floor a command substitution comes back empty with status 0" \
+    _floor_status_is fd 0 _substitution_is_silent
+assert "K0c: control — under the fsize floor an oversized here-string fails as 1, a small one still matches, and \$(...) still works" \
+    _fsize_floor_is_selective
+assert "K1: fd floor — 'impl(77): s' is status 2, not a verdict" \
+    _floor_status_is fd 2 task_citation_message_cites 'impl(77): s' 77 "$PFX"
+assert "K2: fd floor — '$I_TIDY' is status 2, not 1" \
+    _floor_status_is fd 2 task_citation_message_cites "$I_TIDY" 77 "$PFX"
+assert "K3: fd floor — the harvest yields no set, not an empty-but-complete one" \
+    _floor_harvest_errors fd "$J_MSG"
+assert "K4: fsize floor — an oversized 'Merge task/200 into main' is status 2, not 'does not cite'" \
+    _floor_status_is fsize 2 task_citation_message_cites "$G_MERGE" 200 "$PFX"
+assert "K5: fsize floor — the harvest of an oversized message yields no set" \
+    _floor_harvest_errors fsize "$G_BOTH"
 
 test_summary

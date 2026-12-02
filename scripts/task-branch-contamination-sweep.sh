@@ -114,13 +114,14 @@
 #   R4  Fail-safe degradation. An unreadable store, an id absent from the
 #       tag's non-terminal set, an unresolvable ref, a failed diff, a failed
 #       SQL engine, or a commit citation whose verdict could not be computed
-#       (a grep in scripts/lib_task_citation.sh failed) degrades the affected
-#       row (or the whole report) to UNKNOWN with a stderr warning — never an
-#       abort, never a changed exit code. Every one of them goes through the
-#       one funnel _row_unknown, so a degraded row carries "-" in every column
-#       and can never be read as a benign verdict. The citation cause alone is
-#       found DURING measurement; the funnel discards what was already
-#       measured, so it yields the same all-"-" row.
+#       (a grep in scripts/lib_task_citation.sh failed or could not be fed its
+#       input) degrades the affected row (or the whole report) to UNKNOWN with
+#       a stderr warning — never an abort, never a changed exit code. Every
+#       one of them goes through the one funnel _row_unknown, so a degraded
+#       row carries "-" in every column and can never be read as a benign
+#       verdict. The citation cause alone is found DURING measurement; the
+#       funnel discards what was already measured, so it yields the same
+#       all-"-" row.
 #       Fleet mode's "emit no row at all" is NOT a degradation channel for any
 #       ref it can see: a ref is dropped only on the store's POSITIVE evidence
 #       about it (terminal, absent, non-numeric — each with its own counter),
@@ -627,7 +628,8 @@ _measure_branch() {
 # separate nothing.
 #
 # Returns non-zero when a citation verdict is unknown (a grep in
-# scripts/lib_task_citation.sh failed), and the caller degrades the row.
+# scripts/lib_task_citation.sh failed or could not be fed its input), and the
+# caller degrades the row.
 _census_commits() {
     local id="$1" tip="$2" log msg peer_id own peers
     R_PEER_COMMITS=0
