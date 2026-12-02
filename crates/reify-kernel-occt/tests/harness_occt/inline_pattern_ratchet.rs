@@ -1392,6 +1392,30 @@ fn row_ix_query_ffi_only_in_query_rs() {
     assert_homed_row(&ROW_IX);
 }
 
+// The fixtures' make_half_space and shape_store.rs's cfg(test) make_box calls
+// are outside the production view, so they do not count.
+const ROW_X: HomedRow = HomedRow {
+    id: "x",
+    idents: &[
+        "make_box",
+        "make_cylinder",
+        "make_sphere",
+        "make_cone",
+        "make_wedge",
+        "make_torus",
+        "make_half_space",
+    ],
+    receivers: Some(&["ffi::"]),
+    homes: &[("execute.rs", "execute")],
+    baseline: 0,
+    remedy: "build through an execute::execute arm",
+};
+
+#[test]
+fn row_x_solid_primitive_builders_only_in_execute() {
+    assert_homed_row(&ROW_X);
+}
+
 // ── self-tests: scanner ─────────────────────────────────────────────────────
 
 /// A synthetic source written as an indented raw string, minus its leading
@@ -2479,4 +2503,27 @@ pub(crate) fn query(store: &ShapeStore, query: &GeometryQuery) -> Result<Value, 
             .contains(&("query.rs".to_owned(), "query".to_owned())),
         "{scan:?}"
     );
+}
+
+#[test]
+fn row_x_flags_a_primitive_builder_outside_execute_and_clears_at_home() {
+    let inlined = snippet(
+        r#"
+pub fn store_box(&mut self, x: f64, y: f64, z: f64) -> R {
+    let built = ffi::ffi::make_box(x, y, z).map_err(op_failed)?;
+}
+"#,
+    );
+    assert_eq!(homed_live_lines(&ROW_X, "src/lib.rs", inlined), vec![2]);
+
+    let homed = snippet(
+        r#"
+pub(crate) fn execute(store: &mut ShapeStore, op: &GeometryOp) -> R {
+    let built = ffi::ffi::make_box(x, y, z).map_err(op_failed)?;
+}
+"#,
+    );
+    let scan = homed_scan(&ROW_X, "src/execute.rs", homed);
+    assert!(scan.live.is_empty(), "{scan:?}");
+    assert_eq!(unseen_homes(&ROW_X, &scan.homes_seen), Vec::<String>::new());
 }
