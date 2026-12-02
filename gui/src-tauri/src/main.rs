@@ -515,13 +515,9 @@ async fn open_file_engine(
     path: String,
 ) -> Result<PublishedState, String> {
     let engine = Arc::clone(&state.engine);
-    let opened = evals
-        .submit(reify_gui::commands::open_file_evaluation(
-            engine,
-            path.clone(),
-        ))
-        .await?;
-    watch_file(&app, &state, Path::new(&path));
+    let (canonical, open) = reify_gui::commands::open_file_evaluation(engine, path);
+    let opened = evals.submit(open).await?;
+    watch_file(&app, &state, &canonical);
     Ok(opened)
 }
 

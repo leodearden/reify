@@ -2317,8 +2317,8 @@ fn watcher_drop_discards_a_pending_event_rather_than_delivering_it() {
 /// Constructing and immediately dropping a `FileWatcher` in a loop must
 /// always return -- a smoke test that `Drop` never hangs or leaks its
 /// worker thread across repeated rapid create/destroy cycles, as happens
-/// in the GUI when the user switches files and `create_watcher` runs again
-/// (main.rs re-creates the watcher on `open_file`).
+/// in the GUI when the user switches files and `repoint_watcher` runs again
+/// (main.rs re-creates the watcher on every open).
 ///
 /// `try_watcher` returning `None` mid-loop (OS inotify resources exhausted)
 /// is a legitimate environment skip, same as every other test in this
