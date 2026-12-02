@@ -374,9 +374,11 @@ struct Evaluated {
 /// Evaluate `document` on `state`'s engine: incremental `eval_cached` when
 /// structure is unchanged, else cold-start `eval`.
 ///
-/// The one stage that mutates `state`'s engine and version counter. It leaves
-/// `state.last_eval_cache_key` for the caller to advance once the later stages
-/// have run — see the final statement of [`compute_diagnostics_with_state`].
+/// The one stage that advances `state.version_counter` and may replace
+/// `state.engine`; [`check_stage`]'s full-check fallback also mutates that
+/// engine. It leaves `state.last_eval_cache_key` for the caller to advance once
+/// the later stages have run — see the final statement of
+/// [`compute_diagnostics_with_state`].
 fn eval_stage(state: &mut EvalState, document: CompiledDocument) -> Evaluated {
     let mut log_messages: Vec<LogLine> = Vec::new();
     state.version_counter += 1;
@@ -401,8 +403,8 @@ fn eval_stage(state: &mut EvalState, document: CompiledDocument) -> Evaluated {
         // eval after the engine replacement below followed by the server's Mutex
         // poison recovery, and the right response is to handle it correctly
         // (which we do below) and warn.
-        #[cfg(debug_assertions)]
-        if state.last_eval_cache_key == Some(document.eval_cache_key())
+        if cfg!(debug_assertions)
+            && state.last_eval_cache_key == Some(document.eval_cache_key())
             && !state.is_engine_initialized()
         {
             log_messages.push(LogLine {
@@ -426,7 +428,7 @@ fn eval_stage(state: &mut EvalState, document: CompiledDocument) -> Evaluated {
     // param_override type/dimension mismatches, solver Infeasible / NoProgress.
     // These are NOT reflected in check_snapshot()'s CheckResult and would be
     // silently dropped without this capture. `check_stage` drops the captured
-    // copy on its full-check fallback, which would double-emit them.
+    // copy on its full-check fallback, where keeping it would double-emit them.
     let eval_diagnostics: Vec<Diagnostic> = if content_unchanged {
         state
             .engine
@@ -1861,6 +1863,12 @@ structure S {
         let uri = test_uri();
         let mut state = EvalState::new();
         let first = compute_diagnostics_with_state(&mut state, GUARDED_GROUP_SRC, &uri);
+        assert!(
+            state.is_engine_initialized() && state.last_content_hash().is_some(),
+            "anti-vacuity: the first call must leave the warm-path preconditions behind \
+             (initialized engine, recorded cache key), or the repeat cold-starts and the \
+             exclusion assertions below pass vacuously"
+        );
         let repeat = compute_diagnostics_with_state(&mut state, GUARDED_GROUP_SRC, &uri);
 
         assert!(
@@ -1868,15 +1876,21 @@ structure S {
             "fixture must be evaluated, not skipped, on both calls; got: {:#?}",
             first.diagnostics
         );
+        let fallback_note_code = convert::convert_diagnostic(
+            &Diagnostic::warning("eval_cached fell back to cold eval")
+                .with_code(DiagnosticCode::EvalCachedGuardedGroupsFallback),
+            GUARDED_GROUP_SRC,
+            &uri,
+        )
+        .code;
+        assert!(
+            fallback_note_code.is_some(),
+            "a coded engine diagnostic must convert to a coded LSP diagnostic"
+        );
         let leaked: Vec<_> = repeat
             .diagnostics
             .iter()
-            .filter(|d| {
-                d.code
-                    == Some(lsp_types::NumberOrString::String(
-                        "EvalCachedGuardedGroupsFallback".to_string(),
-                    ))
-            })
+            .filter(|d| d.code == fallback_note_code)
             .collect();
         assert!(
             leaked.is_empty(),
@@ -2039,6 +2053,16 @@ structure S {
     /// checker's line for one is outside the skip set by design.
     const VIOLATED_PLAIN_AND_FORALL_SRC: &str = "structure S {\n    param w : Length = 10mm\n    constraint w > 20mm\n    forall v in [1, 2]: constraint v > 100\n}";
 
+    /// The zero-based line of the fixture source's first line containing
+    /// `needle`: where the span-aware emission for that constraint must sit.
+    fn violated_fixture_line_containing(needle: &str) -> u32 {
+        let line = VIOLATED_PLAIN_AND_FORALL_SRC
+            .lines()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("fixture must contain `{needle}`"));
+        u32::try_from(line).expect("fixture line index fits in u32")
+    }
+
     /// Every Violated constraint is published exactly once, uncoded, at its
     /// span: the span-aware emission stands in for the checker's own
     /// ConstraintViolated-coded line, which the skip set drops for both the
@@ -2107,6 +2131,16 @@ structure S {
                 published.range,
                 lsp_types::Range::default(),
                 "the ERROR for `{subject}` must sit at its constraint's span"
+            );
+            let expected_line = if entry.label.is_none() {
+                violated_fixture_line_containing("constraint w > 20mm")
+            } else {
+                violated_fixture_line_containing("forall v in")
+            };
+            assert_eq!(
+                published.range.start.line, expected_line,
+                "the ERROR for `{subject}` must start on its own constraint's line; got: {:#?}",
+                published.range
             );
         }
     }
