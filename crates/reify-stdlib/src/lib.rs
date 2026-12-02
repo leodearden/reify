@@ -235,6 +235,7 @@ mod registry_dispatch;
 mod supports;
 mod sweep;
 mod tensegrity;
+pub mod tensegrity_topology;
 mod tolerancing;
 mod trajectory;
 mod trig;
