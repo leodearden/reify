@@ -18,8 +18,8 @@ use crate::engine::{CompileFailure, CompileFailureKind, CoreState, EngineSession
 use crate::mcp_context::TauriToolContext;
 use crate::tests::test_helpers::{
     UNPARSEABLE_SRC, assert_rigid_mass_props_determined, bounded_bracket_source,
-    find_moi_principal_constraint, rigid_mass_props_fixture_path, rigid_mass_props_session,
-    visible_realization_keys,
+    find_moi_principal_constraint, loaded_helper_session, rigid_mass_props_fixture_path,
+    rigid_mass_props_session, visible_realization_keys,
 };
 use crate::types::EntityTreeNode;
 
@@ -8081,60 +8081,6 @@ fn load_file_unresolved_import_returns_clear_err() {
         err_msg.contains("not found") || err_msg.contains("failed to read"),
         "error message should mention 'not found' or 'failed to read'; got: {err_msg}"
     );
-}
-
-// ── update_source multi-file fixture ─────────────────────────────────────────
-
-/// Multi-file project fixture used by `update_source` regression tests.
-///
-/// Creates a [`tempfile::TempDir`] containing:
-/// - `helper.ri`: `pub structure Helper { param x: Length = 10mm }`
-/// - `main.ri`: `import helper\nstructure Top { sub h = Helper() }`
-///
-/// Calls `load_file` on `main.ri`, asserts the baseline `Helper.x` value cell
-/// is present, and returns `(dir, session, main_path, main_content)` so the
-/// caller can proceed directly to the scenario under test without
-/// copy-pasting the scaffold.
-///
-/// The fourth field `main_content` is the exact string written to `main.ri`,
-/// so callers that pass it to `update_source` (e.g. for a round-trip or
-/// rollback-recovery call) are guaranteed to use the same literal the helper
-/// wrote to disk — preventing silent divergence if either copy is edited
-/// without updating the other.
-///
-/// The [`TempDir`](tempfile::TempDir) is returned to keep the temporary
-/// directory alive for the duration of the test; dropping it early would
-/// delete the files before any follow-up `update_source` calls that re-read
-/// from disk.
-fn loaded_helper_session() -> (tempfile::TempDir, EngineSession, std::path::PathBuf, String) {
-    let checker = SimpleConstraintChecker;
-    let kernel = MockGeometryKernel::new();
-    let mut session = EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
-
-    let dir = tempfile::tempdir().expect("tempdir should be created");
-
-    std::fs::write(
-        dir.path().join("helper.ri"),
-        "pub structure Helper { param x: Length = 10mm }\n",
-    )
-    .expect("write helper.ri");
-
-    let main_content = "import helper\nstructure Top { sub h = Helper() }\n";
-    std::fs::write(dir.path().join("main.ri"), main_content).expect("write main.ri");
-
-    let main_path = dir.path().join("main.ri");
-    let load_state = session
-        .load_file(&main_path)
-        .expect("load_file should succeed with resolved import");
-    assert!(
-        load_state
-            .values
-            .iter()
-            .any(|v| v.name == "x" && v.entity_path == "Helper"),
-        "loaded_helper_session: load_file should produce Helper.x value cell (baseline)"
-    );
-
-    (dir, session, main_path, main_content.to_string())
 }
 
 // ── update_source multi-file regression (task 3318) ──────────────────────────

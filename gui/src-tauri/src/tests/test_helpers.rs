@@ -722,6 +722,73 @@ pub(crate) async fn init_and_open(bridge: &crate::lsp_bridge::LspBridge, uri: &s
     .expect("didOpen");
 }
 
+// ── update_source multi-file fixture, shared by the commands and engine tests ─
+//
+// Promoted here from `engine_tests.rs` by task #10939 (prerequisite pre-1) so the
+// command-level entry-file refusal tests in `commands_tests.rs` can drive the SAME
+// two-file project. Pure move, no behaviour change.
+
+/// Multi-file project fixture used by `update_source` regression tests.
+///
+/// Creates a [`tempfile::TempDir`] containing:
+/// - `helper.ri`: `pub structure Helper { param x: Length = 10mm }`
+/// - `main.ri`: `import helper\nstructure Top { sub h = Helper() }`
+///
+/// Calls `load_file` on `main.ri`, asserts the baseline `Helper.x` value cell
+/// is present, and returns `(dir, session, main_path, main_content)` so the
+/// caller can proceed directly to the scenario under test without
+/// copy-pasting the scaffold.
+///
+/// The fourth field `main_content` is the exact string written to `main.ri`,
+/// so callers that pass it to `update_source` (e.g. for a round-trip or
+/// rollback-recovery call) are guaranteed to use the same literal the helper
+/// wrote to disk — preventing silent divergence if either copy is edited
+/// without updating the other.
+///
+/// The [`TempDir`](tempfile::TempDir) is returned to keep the temporary
+/// directory alive for the duration of the test; dropping it early would
+/// delete the files before any follow-up `update_source` calls that re-read
+/// from disk.
+pub(crate) fn loaded_helper_session() -> (
+    tempfile::TempDir,
+    crate::engine::EngineSession,
+    std::path::PathBuf,
+    String,
+) {
+    let checker = reify_constraints::SimpleConstraintChecker;
+    let kernel = reify_test_support::MockGeometryKernel::new();
+    let mut session = crate::engine::EngineSession::new(
+        reify_eval::SolverPosture::SolverFree,
+        Box::new(checker),
+        Some(Box::new(kernel)),
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir should be created");
+
+    std::fs::write(
+        dir.path().join("helper.ri"),
+        "pub structure Helper { param x: Length = 10mm }\n",
+    )
+    .expect("write helper.ri");
+
+    let main_content = "import helper\nstructure Top { sub h = Helper() }\n";
+    std::fs::write(dir.path().join("main.ri"), main_content).expect("write main.ri");
+
+    let main_path = dir.path().join("main.ri");
+    let load_state = session
+        .load_file(&main_path)
+        .expect("load_file should succeed with resolved import");
+    assert!(
+        load_state
+            .values
+            .iter()
+            .any(|v| v.name == "x" && v.entity_path == "Helper"),
+        "loaded_helper_session: load_file should produce Helper.x value cell (baseline)"
+    );
+
+    (dir, session, main_path, main_content.to_string())
+}
+
 // ── Unparseable source, shared by the commands and engine tests ──────────────
 
 /// A source that fails to parse.
