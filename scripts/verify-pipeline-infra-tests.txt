@@ -911,18 +911,18 @@ scripts/setup-dev.sh                          tests/infra/test_canon_interactive
 scripts/install-canon-trampoline.sh           tests/infra/test_canon_interactive.sh
 
 # Task 7044 (Gap 3): task 7630's GUI vitest worker->host RPC-hardening runner.
-# scripts/gui-vitest-run.sh already routes to the full --scope all gate via
-# scripts/verify-pipeline-paths.txt (task 7630), but that only fires the
-# expensive gate — it does not select the fast, hermetic, `pool`-classified
-# fail-fast pole. Mirrors scripts/check-manifold-deps.sh -> test_occt_deps_preflight.sh
+# scripts/gui-vitest-run.sh routes to the full --scope all gate through the
+# Python planner's --print-gates (its gui node-lane emitters declare it; S18 κ
+# #9100), but that only fires the expensive gate — it does not select the
+# fast, hermetic, `pool`-classified fail-fast pole. Mirrors scripts/check-manifold-deps.sh -> test_occt_deps_preflight.sh
 # above, the same full-gate-plus-selective-row pattern.
 scripts/gui-vitest-run.sh    tests/infra/test_gui_vitest_rpc_hardening.sh
 # The suite also asserts statically on two further artifacts, neither of which
 # routes to the full gate via scripts/verify-pipeline-paths.txt (measured:
 # requires-full-gate exits 1 for both), so an edit to either selected no
-# fail-fast pole AND forced no full-gate route. Closes the gap
-# scripts/verify-pipeline-paths.txt's "COMPLEMENTARY REGISTRATION STILL
-# MISSING" note (7630 amendment pass) flags:
+# fail-fast pole AND forced no full-gate route. Closes the gap task 7630's
+# amendment pass left open (a task-scope verify of the runner's config selected
+# no guard test):
 #   - gui/vitest.config.ts: Section A2 pins that the file cites no false
 #     source ('verify.sh:328') and still gates isVerifyLane on DF_VERIFY_ROLE
 #     (test_gui_vitest_rpc_hardening.sh:72,75).
