@@ -44,6 +44,7 @@ use std::rc::Rc;
 use reify_eval_core::{Failure, Kind, Limit, Space, Step, StepKey};
 
 use super::case::Case;
+use super::dependence::{Seeds, Trace};
 use super::design::{
     Bind, Decl, Inputs, Key, ModelPath, ModelRef, Part, PartType, Site, ToyKind, Val, call_step,
     constraint, unknown,
@@ -260,6 +261,29 @@ impl Trial {
     pub fn paths_resolved(&self) -> usize {
         self.reference.paths_resolved()
     }
+
+    /// Where dependence on the trial's own substitution starts: the places
+    /// its own view supposes that exist here, and its solve.
+    pub fn own_seeds(&self) -> Seeds {
+        self.seeds(self.reference.suppositions.last())
+    }
+
+    /// Where dependence on any substitution the trial is under starts: its
+    /// own and those of the trials it is inside.
+    pub fn any_seeds(&self) -> Seeds {
+        self.seeds(&self.reference.suppositions)
+    }
+
+    fn seeds<'a>(&self, suppositions: impl IntoIterator<Item = &'a Rc<Supposition>>) -> Seeds {
+        let mut seeds = Seeds::default();
+        for supposition in suppositions {
+            seeds.openers.insert(supposition.opener.clone());
+            let places = supposition.supposed.keys();
+            let exist = places.filter(|place| self.reference.declares_node(place));
+            seeds.supposed.extend(exist.cloned());
+        }
+        seeds
+    }
 }
 
 /// The answers of one snapshot, or of one trial under it.
@@ -283,6 +307,9 @@ pub struct Reference {
     /// The distinct steps each call's furthest run declared a child at, in
     /// the order it first declared them.
     run_children: BTreeMap<ModelPath, Vec<Step>>,
+    /// Each child a call's run declared, with the call and how many places
+    /// the call's work had reached when it first declared it.
+    declaring_runs: BTreeMap<ModelPath, (ModelPath, usize)>,
     /// Every place a read named.
     read: BTreeSet<ModelPath>,
     /// What each node's work reached, in order.
@@ -315,6 +342,7 @@ impl Reference {
             frames: Vec::new(),
             resolving: BTreeSet::new(),
             run_children: BTreeMap::new(),
+            declaring_runs: BTreeMap::new(),
             read: BTreeSet::new(),
             reached: BTreeMap::new(),
             inputs_read: BTreeMap::new(),
@@ -509,6 +537,27 @@ impl Reference {
             .iter()
             .filter(|(_, steps)| !steps.is_empty())
             .map(|(call, _)| call)
+    }
+
+    /// Each call whose run declared a child but that is not answered here:
+    /// each stopped once it declared a child read here, and nothing here
+    /// read the call itself.
+    pub fn dropped_calls(&self) -> impl Iterator<Item = &ModelPath> {
+        self.calls_that_declared()
+            .filter(|call| !self.answers.get(*call).is_some_and(Result::is_ok))
+    }
+
+    /// Each path answered here.
+    pub fn paths_answered(&self) -> impl Iterator<Item = &ModelPath> {
+        self.answers
+            .iter()
+            .filter(|(_, answer)| answer.is_ok())
+            .map(|(path, _)| path)
+    }
+
+    /// Whether a node is declared at `path` here, as far as answering found.
+    pub fn declares_node(&self, path: &ModelPath) -> bool {
+        matches!(self.declared.get(path), Some((Declared::Node(_), _)))
     }
 
     /// Every place a read of the reference named.
@@ -982,7 +1031,7 @@ impl Reference {
                     Some(_) => {}
                     None => {
                         run.push((step.clone(), callee.clone()));
-                        self.declare_child(&child, callee);
+                        self.declare_child(at, &child, callee);
                     }
                 }
                 if self.resolving.contains(&child) {
@@ -1222,16 +1271,40 @@ impl Reference {
         })
     }
 
-    /// Enters the child a run declared `decl` at `path` in the memo of
-    /// declarations, as a path resolved: a node, or the depth failure of a
-    /// node too deep; at the level the run has reached.
-    fn declare_child(&mut self, path: &ModelPath, decl: Decl) {
+    /// Enters the child the run of the call at `call` declared `decl` at
+    /// `path` in the memo of declarations, as a path resolved: a node, or
+    /// the depth failure of a node too deep; at the level the run has
+    /// reached. The first time, notes how far the call's work had reached.
+    fn declare_child(&mut self, call: &ModelPath, path: &ModelPath, decl: Decl) {
         let declared = match self.too_deep(path) {
             Some(failure) => Declared::Settled(Expect::Failure(failure)),
             None => Declared::Node(Rc::new(decl)),
         };
         let level = self.reached();
         self.declared.insert(path.clone(), (declared, level));
+        let reached = self.reached_by(call).len();
+        self.declaring_runs
+            .entry(path.clone())
+            .or_insert_with(|| (call.clone(), reached));
+    }
+}
+
+impl Trace for Reference {
+    fn worked_out(&self) -> impl Iterator<Item = &ModelPath> {
+        self.paths_answered().chain(self.dropped_calls())
+    }
+
+    fn places_reached(&self, path: &ModelPath) -> impl Iterator<Item = &ModelPath> {
+        self.reached_by(path).iter().map(Reached::path)
+    }
+
+    fn read_through(&self, path: &ModelPath) -> impl Iterator<Item = &ModelPath> {
+        self.read_through_by(path)
+    }
+
+    fn declaring_run(&self, path: &ModelPath) -> Option<(&ModelPath, usize)> {
+        let (call, reached) = self.declaring_runs.get(path)?;
+        Some((call, *reached))
     }
 }
 

@@ -4,10 +4,8 @@
 //! solve's set in an edited snapshot with its set in the snapshot edited
 //! from, to count the edits a stored solve is checked against.
 //!
-//! In a trial, a path depended on the substitution if the view supposes
-//! it, if its parent did (its declaration came from that answer), if a
-//! place its work reached did or is the solve's own path, or if a passed
-//! binding it read walked through a declarer whose parent did. A member is
+//! In a trial, a path depended on the substitution by the rule of
+//! dependence.rs, seeded with the trial's own supposition. A member is
 //! an independent path that a path which depended reached, or that the
 //! solve read through the view; the independent parent of a path which
 //! depended, or of a declarer such a path read through; or an input such a
@@ -29,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use reify_eval_core::Failure;
 
+use super::dependence::depended;
 use super::design::{Decl, Key, ModelPath, ModelRef};
 use super::expected::{Expect, Expected};
 use super::reach::Shape;
@@ -71,7 +70,7 @@ impl RestedOn {
             filed: true,
         };
         for trial in reference.trials(solve) {
-            rested_on.add(trial, solve);
+            rested_on.add(trial);
         }
         Some(rested_on)
     }
@@ -83,13 +82,12 @@ impl RestedOn {
         self.read_by_dropped_calls.contains(member) && !self.read_by_answered_paths.contains(member)
     }
 
-    /// Adds what `trial`, of the solve at `solve`, rested on.
-    fn add(&mut self, trial: &Trial, solve: &ModelPath) {
+    /// Adds what `trial` rested on.
+    fn add(&mut self, trial: &Trial) {
         let answers: BTreeMap<&ModelPath, &Expected> = trial.answers().collect();
-        let dropped = dropped_calls(trial, &answers);
-        let paths: BTreeSet<&ModelPath> = answers.keys().copied().chain(dropped.clone()).collect();
-        let depended = depended(trial, solve, &paths);
         let reference = trial.reference();
+        let dropped: BTreeSet<&ModelPath> = reference.dropped_calls().collect();
+        let depended = depended(reference, &trial.own_seeds());
         if reference.solves_tried().next().is_some() {
             self.filed = false;
         }
@@ -136,52 +134,6 @@ impl RestedOn {
             }
         }
         self.depended.extend(depended);
-    }
-}
-
-/// The calls of `trial` whose run declared a child but that it did not
-/// answer, `answers` holding each path it answered: each stopped once it
-/// declared a child the trial read, and nothing read the call itself.
-fn dropped_calls<'a>(
-    trial: &'a Trial,
-    answers: &BTreeMap<&ModelPath, &Expected>,
-) -> BTreeSet<&'a ModelPath> {
-    trial
-        .reference()
-        .calls_that_declared()
-        .filter(|call| !answers.contains_key(call))
-        .collect()
-}
-
-/// The paths of `trial`, of the solve at `solve`, that depended on its
-/// substitution, among `paths`: each path it answered and each call it
-/// dropped.
-fn depended(trial: &Trial, solve: &ModelPath, paths: &BTreeSet<&ModelPath>) -> BTreeSet<ModelPath> {
-    let reference = trial.reference();
-    let mut depended: BTreeSet<ModelPath> = trial.supposed().cloned().collect();
-    loop {
-        let on = |path: &ModelPath| path == solve || depended.contains(path);
-        let depends = |path: &ModelPath| {
-            let parent_depended = path.parent().is_some_and(|(parent, _)| on(&parent));
-            let reached = reference
-                .reached_by(path)
-                .iter()
-                .any(|reached| on(reached.path()));
-            let through = reference
-                .read_through_by(path)
-                .any(|declarer| declarer.parent().is_some_and(|(parent, _)| on(&parent)));
-            parent_depended || reached || through
-        };
-        let more: Vec<ModelPath> = paths
-            .iter()
-            .copied()
-            .filter(|path| !depended.contains(*path) && depends(path))
-            .cloned()
-            .collect();
-        if more.is_empty() {
-            return depended;
-        }
-        depended.extend(more);
     }
 }
 

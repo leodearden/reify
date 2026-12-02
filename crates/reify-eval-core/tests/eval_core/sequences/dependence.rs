@@ -1,12 +1,141 @@
 //! Which paths of one trial depended on a substitution, by the meaning of
-//! contract 6.
+//! contract 6 alone: a fixed point over what the trial worked out, sharing
+//! nothing with the levels the reference interpreter keeps to decide
+//! deferral. A path depended when any of these holds:
+//!
+//! - it is a place the substitution supposes and that exists in the trial;
+//! - its declaration depended: for a child a call's run declared, when the
+//!   call's declaration did or a place the run reached before it first
+//!   declared the child did; for any other path but a root, when its
+//!   parent did, whose answer declared it;
+//! - a place its work reached depended, or is the path of the view-opener
+//!   whose substitution it is, in progress outside the trial;
+//! - the declaration of a declarer whose passed binding it read depended.
+//!
+//! Seeded with one substitution's places, the rule says what depended on
+//! that substitution; seeded with every substitution a nested trial is
+//! under, what depended on any of them.
+
+use std::collections::BTreeSet;
+
+use super::design::ModelPath;
+
+/// What one trial worked out, as the rule reads it.
+pub trait Trace {
+    /// Each path the trial worked out: each it answered and each call it
+    /// dropped.
+    fn worked_out(&self) -> impl Iterator<Item = &ModelPath>;
+
+    /// The places the work of the node at `path` reached, in order.
+    fn places_reached(&self, path: &ModelPath) -> impl Iterator<Item = &ModelPath>;
+
+    /// The declarers of the passed bindings the node at `path` read.
+    fn read_through(&self, path: &ModelPath) -> impl Iterator<Item = &ModelPath>;
+
+    /// The call whose run declared the child at `path`, if a run did, and
+    /// how many places the call's work had reached when it first declared
+    /// it.
+    fn declaring_run(&self, path: &ModelPath) -> Option<(&ModelPath, usize)>;
+}
+
+/// Where dependence on a substitution starts: the places it supposes that
+/// exist in the trial, and the paths of the view-openers whose
+/// substitutions they are.
+#[derive(Debug, Clone, Default)]
+pub struct Seeds {
+    pub supposed: BTreeSet<ModelPath>,
+    pub openers: BTreeSet<ModelPath>,
+}
+
+/// Which paths are on: those that depended so far, and the openers.
+struct On<'a> {
+    depended: &'a BTreeSet<ModelPath>,
+    openers: &'a BTreeSet<ModelPath>,
+}
+
+impl On<'_> {
+    fn holds(&self, path: &ModelPath) -> bool {
+        self.depended.contains(path) || self.openers.contains(path)
+    }
+
+    /// Whether the declaration of `path` depended.
+    fn declaration<T: Trace>(&self, trace: &T, path: &ModelPath) -> bool {
+        match trace.declaring_run(path) {
+            Some((call, reached_before)) => self
+                .run_depended_after(trace, call)
+                .is_some_and(|reached| reached <= reached_before),
+            None => path.parent().is_some_and(|(parent, _)| self.holds(&parent)),
+        }
+    }
+
+    /// How many places the run of the call at `call` had reached when it
+    /// first depended: none if its declaration did; nothing if it never
+    /// did.
+    fn run_depended_after<T: Trace>(&self, trace: &T, call: &ModelPath) -> Option<usize> {
+        if self.declaration(trace, call) {
+            return Some(0);
+        }
+        let first = trace
+            .places_reached(call)
+            .position(|place| self.holds(place))?;
+        Some(first + 1)
+    }
+
+    /// Whether `path` depends on what is on.
+    fn depends<T: Trace>(&self, trace: &T, path: &ModelPath) -> bool {
+        self.declaration(trace, path)
+            || trace.places_reached(path).any(|place| self.holds(place))
+            || trace
+                .read_through(path)
+                .any(|declarer| self.declaration(trace, declarer))
+    }
+}
+
+/// The paths of `trace` that depended on the substitution `seeds` start
+/// from.
+pub fn depended<T: Trace>(trace: &T, seeds: &Seeds) -> BTreeSet<ModelPath> {
+    let mut depended = seeds.supposed.clone();
+    let paths: BTreeSet<&ModelPath> = trace.worked_out().collect();
+    loop {
+        let on = On {
+            depended: &depended,
+            openers: &seeds.openers,
+        };
+        let more: Vec<ModelPath> = paths
+            .iter()
+            .filter(|path| !on.holds(path) && on.depends(trace, path))
+            .map(|path| ModelPath::clone(path))
+            .collect();
+        if more.is_empty() {
+            return depended;
+        }
+        depended.extend(more);
+    }
+}
+
+/// How many places the run of the call at `call` had reached when it first
+/// depended on the substitution, `depended` being what depended on it in
+/// `trace` and `seeds` where it started: none if the call's declaration
+/// did; nothing if the run never did.
+pub fn run_depended_after<T: Trace>(
+    trace: &T,
+    depended: &BTreeSet<ModelPath>,
+    seeds: &Seeds,
+    call: &ModelPath,
+) -> Option<usize> {
+    let on = On {
+        depended,
+        openers: &seeds.openers,
+    };
+    on.run_depended_after(trace, call)
+}
 
 mod tests {
     use std::collections::BTreeSet;
 
     use super::super::design::*;
     use super::super::reference::{Reference, Trial};
-    use super::depended;
+    use super::{depended, run_depended_after};
 
     /// The path `steps` down from the root r, each step named.
     fn at(steps: &[&str]) -> ModelPath {
@@ -128,21 +257,26 @@ mod tests {
                 (named("problem"), one_candidate(&[1], 1)),
             ],
         );
-        let own = own_per_trial(inputs);
+        let solve = at(&["s"]);
+        let mut reference = Reference::new(inputs);
+        reference.answer(&solve).expect("the design is valid");
+        let [trial] = reference.trials(&solve) else {
+            panic!("one trial")
+        };
+        let own = own(trial);
         assert_eq!(
             own,
-            vec![set([
-                at(&["n"]),
-                at(&["call"]),
-                child(2),
-                child(3),
-                at(&["k"])
-            ])],
+            set([at(&["n"]), at(&["call"]), child(2), child(3), at(&["k"])]),
             "[2] read n through the call's x; [3] was declared after the run read [2]"
         );
         assert!(
-            !own[0].contains(&child(1)),
+            !own.contains(&child(1)),
             "[1] was declared before the run depended, not because its call depended later"
+        );
+        assert_eq!(
+            run_depended_after(trial.reference(), &own, &trial.own_seeds(), &at(&["call"])),
+            Some(2),
+            "the run first depended once it had reached [1] and [2]"
         );
     }
 
