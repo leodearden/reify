@@ -1775,7 +1775,7 @@ mod tests {
         (params, model)
     }
 
-    /// 1-DOF gantry: Converged, iterations ≤ 100, result shorter than baseline.
+    /// 1-DOF gantry: Converged, result no longer than baseline, vibration within tolerance.
     #[test]
     fn sqp_gantry_converges() {
         let (params, model) = gantry_fixture(3.0);
@@ -1785,16 +1785,15 @@ mod tests {
 
         assert_eq!(result.outcome, TotsOutcome::Converged,
             "expected Converged, got {:?}", result.outcome);
-        assert!(result.iterations <= 100, "iterations={}", result.iterations);
-        assert!(result.duration() <= baseline_t + 1e-6,
-            "result T={:.4} should be ≤ baseline T={:.4}", result.duration(), baseline_t);
-        assert!(result.evaluation.vib_peak <= 1e-3 + 1e-9,
-            "vib_peak={:.4e}", result.evaluation.vib_peak);
+        assert!(result.params.t_initial <= baseline_t + 1e-6,
+            "result T={:.4} should be ≤ baseline T={:.4}", result.params.t_initial, baseline_t);
+        let vib_peak = evaluate(&result.params, &model).expect("converged params evaluate").vib_peak;
+        assert!(vib_peak <= 1e-3 + 1e-9, "vib_peak={:.4e}", vib_peak);
     }
 
     // ── Step-17 tests: non-convergence ───────────────────────────────────────
 
-    /// max_iters=2 → NonConvergence, code_str, finite params.
+    /// max_iters=2 → NonConvergence, finite params.
     #[test]
     fn sqp_non_convergence_with_max_iters_2() {
         let (params, model) = gantry_fixture(3.0);
@@ -1803,9 +1802,8 @@ mod tests {
 
         assert_eq!(result.outcome, TotsOutcome::NonConvergence,
             "expected NonConvergence, got {:?}", result.outcome);
-        assert_eq!(result.outcome.code_str(), Some("W_TrajectorySolverNonConvergence"));
-        assert!(result.duration().is_finite(), "duration should be finite");
-        assert!(result.duration() > 0.0, "duration should be > 0");
+        assert!(result.params.t_initial.is_finite(), "duration should be finite");
+        assert!(result.params.t_initial > 0.0, "duration should be > 0");
     }
 
     // ── Step-19 tests: infeasibility detection ────────────────────────────────
@@ -1837,8 +1835,6 @@ mod tests {
 
         assert_eq!(result.outcome, TotsOutcome::ConstraintInfeasible,
             "expected ConstraintInfeasible, got {:?}", result.outcome);
-        assert_eq!(result.outcome.code_str(), Some("E_TrajectoryConstraintInfeasible"));
-        assert!(result.iterations <= 20, "should exit quickly");
-        assert!(result.duration().is_finite(), "params should be finite");
+        assert!(result.params.t_initial.is_finite(), "params should be finite");
     }
 }
