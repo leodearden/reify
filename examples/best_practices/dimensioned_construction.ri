@@ -1,0 +1,97 @@
+module dimensioned_construction
+
+import std.materials.mechanical
+import std.si_units
+
+// dimensioned_construction.ri — IDIOM: give a material its stiffness (Young's
+// modulus) and density, set a speed or acceleration limit, write a `param` or
+// `let` default — a value that fills a dimensioned slot carries a unit of that
+// slot's dimension. A plain number is not accepted there: it is dimensionless,
+// and it is rejected, never read as mm, GPa or an SI base unit.
+//
+//     let steel = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 200GPa)
+//     param t : Length = 5mm
+//
+// ANTI-PATTERN this replaces, as a complete module. Each marked line is a
+// compile error and names the code it reports; the module is uncommented,
+// compiled and held to those codes line by line by
+// crates/reify-compiler/tests/harness_doc_chunks/construction_boundary_chunk_smoke.rs.
+//
+//     structure def BareSpellings {
+//         let soft  = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 200)  // ArgTypeMismatch
+//         let light = Material(name: "steel", density: 7850, youngs_modulus: 200GPa)     // ArgTypeMismatch
+//         param t         : Length   = 1.0                                               // ParamDefaultTypeMismatch
+//         param max_speed : Velocity = 300                                               // ParamDefaultTypeMismatch
+//         let wall        : Length   = 0                                                 // LetAnnotationTypeMismatch
+//     }
+//
+// TWO SPELLINGS OF A COMPOUND QUANTITY. In a structure position — a `param` or
+// `let` default, a constructor argument — write the compound literal
+// `300mm/s`. A `fn` body and a `fn` parameter default compile without a unit
+// registry, so the literal is an error there:
+//
+//     fn rapid_speed() -> Velocity { 300mm/s }              // rejected inside a fn
+//
+// Write the compositional form instead, `300.0 * 1mm / 1s`: the same value
+// with the same type, which `max_speed == rapid` below asserts EXACTLY.
+//
+// EVERYTHING ELSE ABOUT THE RULE HAS ONE OWNER, and is deliberately NOT
+// restated here: the units chunk, section "The Construction Boundary" (topic
+// `units` of `reify_language_reference`), holds every position, the code each
+// reports, and — under "Writing a compound quantity: two spellings" — the
+// wording of the `fn` error. Units on GEOMETRY arguments (`box(20mm, ..)`) are
+// `dimensioned_arguments.ri`.
+//
+// Verified contracts, stated as constraints below:
+//
+//   THE UNITS READ BACK. `200GPa` and `7850kg/m^3` land on the stdlib
+//   `Material`'s `Pressure` and `Density` slots at those magnitudes.
+//
+//   COMPOSITIONAL == LITERAL. The `fn` spellings equal the structure literals
+//   exactly, so moving a constant into a `fn` changes its spelling, not its
+//   value.
+//
+//   DIMENSIONED ARITHMETIC COMPOSES. The stopping distance v^2 / (2a) of a
+//   Velocity and an Acceleration is a Length; the `: Length` annotation
+//   rejects any other dimension, and the band pins its 9mm magnitude.
+//
+// Bands, not sign guards: `t > 0mm` would survive a regression that kept the
+// dimension and moved the magnitude. These bands fail instead.
+
+fn rapid_speed() -> Velocity { 300.0 * 1mm / 1s }
+
+fn rapid_accel() -> Acceleration { 5000.0 * 1mm / (1s * 1s) }
+
+structure def DimensionedConstruction {
+    // Stiffness and density: each slot takes a unit of its own dimension.
+    let steel = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 200GPa)
+
+    // Param defaults and limits: the compound literal, in a structure position.
+    param t         : Length       = 5mm
+    param max_speed : Velocity     = 300mm/s
+    param max_accel : Acceleration = 5000mm/s^2
+
+    // The same limits written inside a `fn`, compositionally.
+    param rapid : Velocity = rapid_speed()
+    let peak = rapid_accel()
+
+    // Velocity^2 / Acceleration -> Length.
+    let stop_distance : Length = max_speed * max_speed / (2 * max_accel)
+
+    // Exact: the compositional spelling is the same value.
+    constraint max_speed == rapid
+    constraint max_accel == peak
+
+    // The units read back at the magnitudes written.
+    constraint steel.youngs_modulus > 199GPa
+    constraint steel.youngs_modulus < 201GPa
+    constraint steel.density > 7849kg/m^3
+    constraint steel.density < 7851kg/m^3
+
+    constraint t > 4.9mm
+    constraint t < 5.1mm
+
+    // 0.3 m/s squared over 2 * 5 m/s^2 is 9mm.
+    constraint stop_distance > 8.9mm
+    constraint stop_distance < 9.1mm
+}
