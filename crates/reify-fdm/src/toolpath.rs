@@ -1716,11 +1716,14 @@ G1 X30 Y10 E1.0
 
     // ── step-4858: differential correctness harness ──────────────────────────
 
-    /// In-crate O(B²) oracle — verbatim copy of the pre-task-4858
-    /// `compute_adjacency` double-loop body.  This is the immutable reference
-    /// and must NOT be updated to track any algorithmic change in
-    /// `compute_adjacency`.
-    fn compute_adjacency_reference(beads: &[Bead]) -> (AdjacencyPairs, AdjacencyPairs) {
+    /// In-crate O(B²) oracle — the pre-task-4858 `compute_adjacency`
+    /// double-loop body, with its two thresholds taken from `rule`.  This is
+    /// the immutable reference and must NOT be updated to track any
+    /// algorithmic change in `compute_adjacency`.
+    fn compute_adjacency_reference(
+        beads: &[Bead],
+        rule: AdjacencyRule,
+    ) -> (AdjacencyPairs, AdjacencyPairs) {
         let mut in_layer: AdjacencyPairs = Vec::new();
         let mut inter_layer: AdjacencyPairs = Vec::new();
         for i in 0..beads.len() {
@@ -1734,9 +1737,9 @@ G1 X30 Y10 E1.0
                 }
                 let d = min_polyline_distance(&a.centerline, &b.centerline);
                 let threshold = if same_layer {
-                    adjacency_threshold(a.width, b.width)
+                    rule.in_layer_threshold(a, b)
                 } else {
-                    inter_layer_threshold(a, b)
+                    rule.inter_layer_threshold(a, b)
                 };
                 if d <= threshold {
                     if same_layer {
@@ -1828,12 +1831,28 @@ G1 X30 Y10 E1.0
         beads
     }
 
+    /// A 10 mm bead along +x at lateral offset `y` and height `z`, on layer
+    /// `layer_index`.
+    fn row_bead(width: f64, height: f64, layer_index: usize, y: f64, z: f64) -> Bead {
+        Bead {
+            centerline: vec![[0.0, y, z], [10.0, y, z]],
+            width,
+            height,
+            role: BeadRole::Perimeter,
+            layer_index,
+            layer_z: z,
+            nominal_temp: Some(210.0),
+            speed: 9000.0,
+        }
+    }
+
     /// Assert `compute_adjacency_with_stats` returns lists equal to both the
-    /// O(B²) oracle reference and the public `compute_adjacency`.
-    fn assert_matches_reference(label: &str, beads: &[Bead]) {
-        let (in_ref, inter_ref) = compute_adjacency_reference(beads);
-        let (in_pub, inter_pub) = compute_adjacency(beads);
-        let (in_new, inter_new, _stats) = compute_adjacency_with_stats(beads);
+    /// O(B²) oracle reference and the public `compute_adjacency`, all under
+    /// the same `rule`.
+    fn assert_matches_reference(label: &str, beads: &[Bead], rule: AdjacencyRule) {
+        let (in_ref, inter_ref) = compute_adjacency_reference(beads, rule);
+        let (in_pub, inter_pub) = compute_adjacency(beads, rule);
+        let (in_new, inter_new, _stats) = compute_adjacency_with_stats(beads, rule);
         assert_eq!(
             in_new, in_ref,
             "[{label}] in_layer: seam != O(B²) reference"
@@ -1862,7 +1881,7 @@ G1 X30 Y10 E1.0
     #[test]
     fn compute_adjacency_with_stats_matches_reference() {
         // ── case 1: empty input ──────────────────────────────────────────────
-        assert_matches_reference("empty", &[]);
+        assert_matches_reference("empty", &[], AdjacencyRule::DEFAULT);
 
         // ── case 2: single bead ─────────────────────────────────────────────
         {
@@ -1876,7 +1895,7 @@ G1 X30 Y10 E1.0
                 nominal_temp: Some(210.0),
                 speed: 9000.0,
             };
-            assert_matches_reference("single", &[b]);
+            assert_matches_reference("single", &[b], AdjacencyRule::DEFAULT);
         }
 
         // ── case 3: two same-layer near (adjacent) ───────────────────────────
@@ -1894,7 +1913,7 @@ G1 X30 Y10 E1.0
                     layer_index: 0, layer_z: 0.2, nominal_temp: Some(210.0), speed: 9000.0,
                 },
             ];
-            assert_matches_reference("same-layer-near", &beads);
+            assert_matches_reference("same-layer-near", &beads, AdjacencyRule::DEFAULT);
         }
 
         // ── case 4: two same-layer far (NOT adjacent) ────────────────────────
@@ -1911,7 +1930,7 @@ G1 X30 Y10 E1.0
                     layer_index: 0, layer_z: 0.2, nominal_temp: Some(210.0), speed: 9000.0,
                 },
             ];
-            assert_matches_reference("same-layer-far", &beads);
+            assert_matches_reference("same-layer-far", &beads, AdjacencyRule::DEFAULT);
         }
 
         // ── case 5: consecutive-layer overlapping (inter-layer adjacent) ─────
@@ -1929,7 +1948,7 @@ G1 X30 Y10 E1.0
                     layer_index: 1, layer_z: 0.4, nominal_temp: Some(210.0), speed: 9000.0,
                 },
             ];
-            assert_matches_reference("consec-layer-adjacent", &beads);
+            assert_matches_reference("consec-layer-adjacent", &beads, AdjacencyRule::DEFAULT);
         }
 
         // ── case 6: beads 2 layers apart (excluded by |Δlayer|==1) ──────────
@@ -1946,7 +1965,7 @@ G1 X30 Y10 E1.0
                     layer_index: 2, layer_z: 0.6, nominal_temp: Some(210.0), speed: 9000.0,
                 },
             ];
-            assert_matches_reference("skip-2-layers", &beads);
+            assert_matches_reference("skip-2-layers", &beads, AdjacencyRule::DEFAULT);
         }
 
         // ── case 7: beads straddling a spatial-hash cell boundary ────────────
@@ -1965,7 +1984,7 @@ G1 X30 Y10 E1.0
                     layer_index: 0, layer_z: 0.2, nominal_temp: Some(210.0), speed: 9000.0,
                 },
             ];
-            assert_matches_reference("cell-boundary", &beads);
+            assert_matches_reference("cell-boundary", &beads, AdjacencyRule::DEFAULT);
         }
 
         // ── case 8: tall-layer height-threshold (height 0.5 / width 0.2) ─────
@@ -1984,7 +2003,7 @@ G1 X30 Y10 E1.0
                     layer_index: 1, layer_z: 1.0, nominal_temp: Some(210.0), speed: 9000.0,
                 },
             ];
-            assert_matches_reference("tall-layer", &beads);
+            assert_matches_reference("tall-layer", &beads, AdjacencyRule::DEFAULT);
         }
 
         // ── case 9: parsed prusaslicer_bracket.gcode fixture ─────────────────
@@ -1993,13 +2012,13 @@ G1 X30 Y10 E1.0
                 "../tests/fixtures/prusaslicer_bracket.gcode"
             ))
             .expect("fixture must parse");
-            assert_matches_reference("bracket-fixture", &tp.beads);
+            assert_matches_reference("bracket-fixture", &tp.beads, AdjacencyRule::DEFAULT);
         }
 
         // ── case 10: large deterministic synthetic input (~2000 beads) ────────
         {
             let beads = build_synthetic_beads(5, 400, 100.0, 0xdead_beef_cafe_babe);
-            assert_matches_reference("large-synthetic", &beads);
+            assert_matches_reference("large-synthetic", &beads, AdjacencyRule::DEFAULT);
         }
 
         // ── case 11: zero-width / zero-height beads at large coordinates ──────
@@ -2035,7 +2054,7 @@ G1 X30 Y10 E1.0
                     speed: 9000.0,
                 },
             ];
-            assert_matches_reference("zero-dim-overlapping", &overlap);
+            assert_matches_reference("zero-dim-overlapping", &overlap, AdjacencyRule::DEFAULT);
 
             // Two non-overlapping zero-dim beads (4 mm gap, same layer):
             // distance = 4 mm > threshold = 0 → NOT adjacent.
@@ -2061,7 +2080,76 @@ G1 X30 Y10 E1.0
                     speed: 9000.0,
                 },
             ];
-            assert_matches_reference("zero-dim-separated", &separated);
+            assert_matches_reference("zero-dim-separated", &separated, AdjacencyRule::DEFAULT);
+        }
+
+        // ── case 12: default-near-boundary ───────────────────────────────────
+        // width=0.45 → in-layer threshold 0.675 mm.  A y-gap of 0.674 mm sits
+        // just inside it (adjacent); 0.676 mm sits just outside (not adjacent).
+        {
+            let inside = vec![
+                row_bead(0.45, 0.2, 0, 0.0, 0.2),
+                row_bead(0.45, 0.2, 0, 0.674, 0.2),
+            ];
+            let (in_ref, _) = compute_adjacency_reference(&inside, AdjacencyRule::DEFAULT);
+            assert_eq!(in_ref, vec![(0, 1)], "gap 0.674 is inside threshold 0.675");
+            assert_matches_reference("default-boundary-inside", &inside, AdjacencyRule::DEFAULT);
+
+            let outside = vec![
+                row_bead(0.45, 0.2, 0, 0.0, 0.2),
+                row_bead(0.45, 0.2, 0, 0.676, 0.2),
+            ];
+            let (in_ref, _) = compute_adjacency_reference(&outside, AdjacencyRule::DEFAULT);
+            assert!(in_ref.is_empty(), "gap 0.676 is outside threshold 0.675");
+            assert_matches_reference("default-boundary-outside", &outside, AdjacencyRule::DEFAULT);
+        }
+    }
+
+    /// The spatial hash's inflation radius must follow the thresholds' slack,
+    /// not a restated constant: with `slack = 1.0` (threshold coefficient 1.5)
+    /// every pair below is adjacent under the reference, and a hash that still
+    /// inflated by a literal 0.75·max(w, h) would put each pair in disjoint
+    /// cells and silently drop it.
+    ///
+    /// Hash arithmetic of the literal radius (cell = 2·max radius):
+    /// - (a) cell 0.675; y-ranges cover cells {-1,0} vs {1,2} — disjoint.
+    /// - (c) cell 0.75; cells {-1,0} vs {1,2} — disjoint.  A radius derived
+    ///   from width alone would miss (c) too.
+    #[test]
+    fn adjacency_hash_stays_complete_when_slack_is_raised() {
+        let rule = AdjacencyRule { slack: 1.0 };
+
+        // ── (a) in-layer: threshold 1.5·0.9 = 1.35 ≥ gap 1.2 ─────────────────
+        {
+            let beads = vec![
+                row_bead(0.45, 0.2, 0, 0.0, 0.2),
+                row_bead(0.45, 0.2, 0, 1.2, 0.2),
+            ];
+            let (in_ref, _) = compute_adjacency_reference(&beads, rule);
+            assert_eq!(in_ref, vec![(0, 1)], "gap 1.2 ≤ threshold 1.35");
+            assert_matches_reference("raised-slack-in-layer", &beads, rule);
+        }
+
+        // ── (b) inter-layer: d = √(1.2² + 0.2²) ≈ 1.217 ≤ threshold 1.35 ──────
+        {
+            let beads = vec![
+                row_bead(0.45, 0.2, 0, 0.0, 0.2),
+                row_bead(0.45, 0.2, 1, 1.2, 0.4),
+            ];
+            let (_, inter_ref) = compute_adjacency_reference(&beads, rule);
+            assert_eq!(inter_ref, vec![(0, 1)], "d ≈ 1.217 ≤ threshold 1.35");
+            assert_matches_reference("raised-slack-inter-layer", &beads, rule);
+        }
+
+        // ── (c) tall layer: d = √(1.3² + 0.5²) ≈ 1.393 ≤ max(1.5·1.0, 1.5·0.4) ─
+        {
+            let beads = vec![
+                row_bead(0.2, 0.5, 0, 0.0, 0.5),
+                row_bead(0.2, 0.5, 1, 1.3, 1.0),
+            ];
+            let (_, inter_ref) = compute_adjacency_reference(&beads, rule);
+            assert_eq!(inter_ref, vec![(0, 1)], "d ≈ 1.393 ≤ threshold 1.5");
+            assert_matches_reference("raised-slack-tall-layer", &beads, rule);
         }
     }
 
@@ -2097,8 +2185,8 @@ G1 X30 Y10 E1.0
         let beads_m = build_synthetic_beads(LAYERS, PER_LAYER_M, area_m, SEED);
         let beads_2m = build_synthetic_beads(LAYERS, PER_LAYER_2M, area_2m, SEED);
 
-        let (_, _, stats_m) = compute_adjacency_with_stats(&beads_m);
-        let (_, _, stats_2m) = compute_adjacency_with_stats(&beads_2m);
+        let (_, _, stats_m) = compute_adjacency_with_stats(&beads_m, AdjacencyRule::DEFAULT);
+        let (_, _, stats_2m) = compute_adjacency_with_stats(&beads_2m, AdjacencyRule::DEFAULT);
 
         let probes_m = stats_m.distance_probes;
         let probes_2m = stats_2m.distance_probes;
@@ -2221,8 +2309,8 @@ G1 X30 Y10 E1.0
         let beads_2m =
             build_long_segment_beads(LAYERS, PER_LAYER_2M, TOTAL_WIDTH, SEGS, Y_SPACING);
 
-        let (_, _, stats_m) = compute_adjacency_with_stats(&beads_m);
-        let (_, _, stats_2m) = compute_adjacency_with_stats(&beads_2m);
+        let (_, _, stats_m) = compute_adjacency_with_stats(&beads_m, AdjacencyRule::DEFAULT);
+        let (_, _, stats_2m) = compute_adjacency_with_stats(&beads_2m, AdjacencyRule::DEFAULT);
 
         let probes_m = stats_m.distance_probes;
         let probes_2m = stats_2m.distance_probes;
