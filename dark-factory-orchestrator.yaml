@@ -1616,13 +1616,11 @@ merge_deep:
 # cells verify with role='task' on the same admission semaphore as production task
 # verifies. Reify's task legs now run remote (verify_task_host_policy: remote_all, above),
 # so the workstation semaphore frees more often and can absorb more verifies.
-# FINDING (dark_factory 8120, read from code 2026-11-19): shadow cell verifies are
-# LOCAL-ONLY. A cell's task_verify is verify.py::run_scoped_verification (the in-process
-# local verify); TaskVerifyDispatcher (the remote dispatcher) is constructed only in
-# harness.py, so no cell reaches it and every cell verifies on the workstation. Each extra
-# cell lands entirely on the workstation's task slots: do not raise above 2 without
-# remote cell verifies. No shadow runner is wired in production yet, so this value has no
-# runtime effect until one is.
+# FINDING (dark_factory 8120, 2026-11-19): shadow cell verifies are local-only, so every
+# extra cell lands on the workstation's task slots. Do not raise above 2 without remote
+# cell verifies. The code-level evidence and whether a shadow runner is wired yet live in
+# the `shadow_eval:` block of dark-factory's own dark-factory-orchestrator.yaml; do not
+# restate them here.
 # verify_admission_task_slots is deliberately untouched by this task.
 # Rollback: one reload_config with max_concurrent back at 1 (or delete this block).
 # Green tier; apply with reload_config and read the shadow_eval.max_concurrent disposition.
