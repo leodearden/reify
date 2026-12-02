@@ -779,6 +779,7 @@ real edge is wired, and φ is `pending`. Ω (#6808) is no longer blocked on a pa
   `cfg` map honoured in `initializationOptions` alongside the one option read today.
   *Leaf.* Signal: a cfg-gated import is inert under LSP diagnostics with the host default
   and live when the client supplies the cfg. Depends: resolution-unification β and ζ.
+  The host default itself arrived with #5520 (commit 44a78b6697); υ made it selectable.
 - **φ (#6804) — `--purpose` on the other CLI drivers.** Modules: `reify-cli`. Consumes the shared
   purpose seam. *Leaf.* Signal: a purpose-injected constraint is checked under `reify
   eval` and `reify build`, not only under `reify check`. Depends: the GUI purpose PRD's
@@ -966,3 +967,8 @@ re-locate by symbol at implementation time regardless.
 6. **`υ`'s cfg-map shape in `initializationOptions`** — flat string map versus mirroring
    the CLI's `--cfg key=value|flag` grammar. Suggested: mirror the CLI grammar so a
    workspace config and a command line say the same thing. Decide during υ.
+   **Decided in υ (#6802):** `initializationOptions.cfg` is a JSON list of strings in the
+   `--cfg key=value|flag` grammar (e.g. `["target=wasm", "debug"]`), parsed from the host
+   default by `reify_compiler::cfg::CfgSet::from_args`, the parser `reify --cfg` uses.
+   Absent, `null` or empty selects the host default; a malformed value is ignored as a
+   whole, with a `window/logMessage` WARNING.
