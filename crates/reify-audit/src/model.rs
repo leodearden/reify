@@ -414,6 +414,68 @@ mod tests {
         assert_eq!(ctx.now(), 1_700_000_000);
     }
 
+    /// A subject's key is the string the legacy `task_id` field carried.
+    #[test]
+    fn subject_key_is_the_legacy_task_id_string() {
+        use super::Subject;
+
+        assert_eq!(Subject::Task("8612".to_string()).key(), "8612");
+        assert_eq!(Subject::Path("crates/x/src/a.rs".to_string()).key(), "crates/x/src/a.rs");
+        assert_eq!(Subject::Run.key(), "");
+    }
+
+    /// Task ids order numerically, with a non-numeric id after every numeric
+    /// one and non-numerics lexically among themselves; paths order
+    /// lexically; and the forms rank Path, then Task, then Run.
+    #[test]
+    fn subject_sort_key_orders_ids_numerically_paths_lexically_and_forms_path_task_run() {
+        use super::Subject;
+
+        let task = |id: &str| Subject::Task(id.to_string());
+        let path = |p: &str| Subject::Path(p.to_string());
+        let mut subjects = vec![
+            Subject::Run,
+            task("abd"),
+            task("10"),
+            path("crates/b.rs"),
+            task("8612"),
+            task("abc"),
+            task("9"),
+            path("crates/a.rs"),
+        ];
+        subjects.sort_by_key(|subject| subject.sort_key());
+        assert_eq!(
+            subjects,
+            vec![
+                path("crates/a.rs"),
+                path("crates/b.rs"),
+                task("9"),
+                task("10"),
+                task("8612"),
+                task("abc"),
+                task("abd"),
+                Subject::Run,
+            ],
+        );
+    }
+
+    #[test]
+    fn subject_serialises_externally_tagged_lowercase_and_round_trips() {
+        use super::Subject;
+        use serde_json::json;
+
+        let cases = [
+            (Subject::Task("8612".to_string()), json!({"task": "8612"})),
+            (Subject::Path("crates/x/src/a.rs".to_string()), json!({"path": "crates/x/src/a.rs"})),
+            (Subject::Run, json!("run")),
+        ];
+        for (subject, wire) in cases {
+            assert_eq!(serde_json::to_value(&subject).expect("serialise"), wire);
+            let back: Subject = serde_json::from_value(wire).expect("deserialise");
+            assert_eq!(back, subject);
+        }
+    }
+
     /// The nine-field record `tests/common/task_json.rs` and
     /// `scripts/smoke-predone-hook.sh` write into a `--tasks-file` still
     /// parses: the hold facts default to "no edges, nothing set".
