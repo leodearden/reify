@@ -299,12 +299,20 @@ impl<'a> Lowering<'a> {
     /// wording from [`fault_diagnosis::LetAnchor::in_fn_body`], which is a property of the
     /// anchoring `let` itself.
     ///
+    /// `skipped` names direct children of `node` whose faults are reported elsewhere; neither
+    /// the fault walk nor the `let` walk enters them (see [`Self::diagnose_error_root`]).
+    ///
     /// The CST-walking half of this — innermost-fault selection, the `let` anchor table and
     /// its search, and the [`MAX_DIAGNOSTICS`] budget — lives in [`fault_diagnosis`]; what
     /// stays here is the policy that reads those facts and decides which fault earns which
     /// message, which is the only part that needs `self`.
-    fn diagnose_error_node(&self, node: tree_sitter::Node, context: &str) {
-        let mut faults = faults_strictly_inside(node);
+    fn diagnose_error_node(
+        &self,
+        node: tree_sitter::Node,
+        skipped: &[tree_sitter::Node],
+        context: &str,
+    ) {
+        let mut faults = faults_strictly_inside(node, skipped);
         if faults.is_empty() {
             // An `ERROR` leaf with nothing broken below it is its own single fault.
             faults.push(node);
@@ -313,7 +321,7 @@ impl<'a> Lowering<'a> {
         // Hoisted out of the fault loop: one walk for the whole `ERROR` node, then a binary
         // search per fault. Re-walking the subtree per fault made a badly broken file cost
         // O(faults × nodes) on the LSP's per-keystroke path.
-        let let_anchors = collect_let_anchors(node);
+        let let_anchors = collect_let_anchors(node, skipped);
 
         // Classify every fault before emitting any of it, so the budget can be spent on the
         // reports worth keeping rather than on whichever faults the walk reached first.
@@ -582,7 +590,7 @@ impl<'a> Lowering<'a> {
         let mut pending_annotations: Vec<Annotation> = Vec::new();
         let mut pending_cfg: Vec<Pragma> = Vec::new();
         let root_is_error = node.is_error();
-        let mut first_debris: Option<tree_sitter::Node> = None;
+        let mut debris: Vec<tree_sitter::Node> = Vec::new();
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             match child.kind() {
@@ -797,45 +805,54 @@ impl<'a> Lowering<'a> {
                     // leak past a syntax error to the next successfully-parsed declaration.
                     let _ = std::mem::take(&mut pending_annotations);
                     let _ = std::mem::take(&mut pending_cfg);
-                    if !root_is_error {
-                        self.diagnose_error_node(child, "source file");
+                    if root_is_error {
+                        debris.push(child);
+                    } else {
+                        self.diagnose_error_node(child, &[], "source file");
                     }
                 }
                 _ if root_is_error => {
                     if !child.is_extra() {
-                        first_debris.get_or_insert(child);
+                        debris.push(child);
                     }
                 }
                 _ => self.warn_unexpected_child(child, "source file"),
             }
         }
         if root_is_error {
-            self.diagnose_error_root(node, first_debris);
+            self.diagnose_error_root(node, &debris);
         }
     }
 
-    /// Diagnose an `ERROR` root once, after its declarations were dispatched.
+    /// Diagnose an `ERROR` root once, after its declarations were dispatched, reading only
+    /// its `debris`: the non-extra children `lower_source_file` did not dispatch.
     ///
     /// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md),
     /// docs/prds/v0_6/syntax-lowering-contract.md D2: under an `ERROR` root the unhandled
     /// top-level children are recovery debris, so reporting each as an unexpected child names
-    /// tokens rather than the break. When some child holds a fault, the root's innermost
-    /// faults locate it. When none does (an unclosed body at end of input), the root's only
-    /// fault is the root, whose span is the whole file from line 1, so the first debris token
-    /// (the start of the construct left open) anchors the report instead.
-    fn diagnose_error_root(
-        &self,
-        root: tree_sitter::Node,
-        first_debris: Option<tree_sitter::Node>,
-    ) {
-        let mut cursor = root.walk();
-        let has_inner_fault = root.children(&mut cursor).any(|c| c.has_error());
-        let anchor = if has_inner_fault {
-            root
-        } else {
-            first_debris.unwrap_or(root)
-        };
-        self.diagnose_error_node(anchor, "source file");
+    /// tokens rather than the break. A dispatched declaration is left out of the walk: its own
+    /// lowering reports its faults (and `fault_backstop` covers any it misses), and its
+    /// well-formed `let`s are not anchors for a break outside it.
+    ///
+    /// When some debris node faults, one walk over the root minus the dispatched declarations
+    /// locates it; one walk, not one per `ERROR` child, because the `let` that absorbed a
+    /// missing `;` can be a sibling of the `ERROR` holding the fault. When no debris faults (an
+    /// unclosed body at end of input), the root's only fault is the root, whose span is the
+    /// whole file from line 1, so the first debris node (the start of the construct left open)
+    /// is the report. With no debris at all there is nothing beyond the dispatched
+    /// declarations to report.
+    fn diagnose_error_root(&self, root: tree_sitter::Node, debris: &[tree_sitter::Node]) {
+        let faulty = |n: &tree_sitter::Node| n.has_error() || n.is_error() || n.is_missing();
+        if debris.iter().any(faulty) {
+            let mut cursor = root.walk();
+            let dispatched: Vec<_> = root
+                .children(&mut cursor)
+                .filter(|child| !child.is_extra() && !debris.contains(child))
+                .collect();
+            self.diagnose_error_node(root, &dispatched, "source file");
+        } else if let Some(&open) = debris.first() {
+            self.diagnose_error_node(open, &[], "source file");
+        }
     }
 
     /// Record the module-namespace binding, if any, that one
@@ -2593,7 +2610,7 @@ impl<'a> Lowering<'a> {
                     // INV-SF-7 parse-is-value-faithful (docs/legibility/design-invariants.md),
                     // #7809: the twin of `lower_members`' arm.
                     let _ = std::mem::take(&mut pending_annotations);
-                    self.diagnose_error_node(child, "trait body");
+                    self.diagnose_error_node(child, &[], "trait body");
                 }
                 _ => {
                     // Header tokens, braces and comments: drain pending annotations so they
@@ -2746,7 +2763,7 @@ impl<'a> Lowering<'a> {
                 self.lower_forall_statement(child)
             ),
             "ERROR" => {
-                self.diagnose_error_node(child, "structure body");
+                self.diagnose_error_node(child, &[], "structure body");
                 None
             }
             _ => None,
@@ -2788,7 +2805,7 @@ impl<'a> Lowering<'a> {
                     // swallowing the following member. A member fn collapses into an `ERROR`
                     // here exactly as a top-level one collapses in `lower_source_file`, so it
                     // gets the same let-anchored treatment.
-                    self.diagnose_error_node(child, "structure body");
+                    self.diagnose_error_node(child, &[], "structure body");
                 }
                 _ => {
                     // Drain pending annotations before lowering the member.
@@ -2900,7 +2917,7 @@ impl<'a> Lowering<'a> {
                 "ERROR" => {
                     let _ = std::mem::take(&mut pending_annotations);
                     // Shadowed by `check_and_lower!("guarded block")` in `lower_member`.
-                    self.diagnose_error_node(child, "guarded block");
+                    self.diagnose_error_node(child, &[], "guarded block");
                 }
                 _ => {
                     let annotations = std::mem::take(&mut pending_annotations);

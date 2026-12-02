@@ -71,9 +71,15 @@ pub(super) const MAX_DIAGNOSTICS: usize = 8;
 /// Iterative, matching the tree-walk pattern used elsewhere in this file: recursion here would
 /// be bounded only by CST depth.
 ///
-/// Returns an empty vector when no fault exists strictly below `node` — including the common
-/// case where `node` is itself an `ERROR` leaf.
-pub(super) fn faults_strictly_inside(node: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+/// `skipped` holds direct children of `node` whose faults are reported elsewhere (a
+/// declaration the lowering dispatched): the walk neither enters nor records them.
+///
+/// Returns an empty vector when no fault exists strictly below `node` outside `skipped` —
+/// including the common case where `node` is itself an `ERROR` leaf.
+pub(super) fn faults_strictly_inside<'t>(
+    node: tree_sitter::Node<'t>,
+    skipped: &[tree_sitter::Node<'t>],
+) -> Vec<tree_sitter::Node<'t>> {
     let mut out = Vec::new();
     let mut cursor = node.walk();
     if !cursor.goto_first_child() {
@@ -82,11 +88,13 @@ pub(super) fn faults_strictly_inside(node: tree_sitter::Node<'_>) -> Vec<tree_si
     // Fault nodes the walk has descended INTO, each paired with `out.len()` at that moment.
     // On the ascent an unchanged length proves nothing broken lies below, making the node
     // itself innermost. Depth-bounded, and only fault nodes are ever pushed.
-    let mut descended_faults: Vec<(tree_sitter::Node<'_>, usize)> = Vec::new();
+    let mut descended_faults: Vec<(tree_sitter::Node<'t>, usize)> = Vec::new();
     loop {
         let cur = cursor.node();
-        let cur_is_fault = cur.is_error() || cur.is_missing();
-        if cur.has_error() && cursor.goto_first_child() {
+        // A skipped child is treated like a clean subtree: not entered, not recorded.
+        let skip = at_skipped_child(&cursor, skipped);
+        let cur_is_fault = !skip && (cur.is_error() || cur.is_missing());
+        if !skip && cur.has_error() && cursor.goto_first_child() {
             // Something MAY be broken deeper down — keep narrowing.
             if cur_is_fault {
                 descended_faults.push((cur, out.len()));
@@ -214,9 +222,13 @@ pub(super) struct LetAnchor {
 /// where a transiently malformed large file is the normal state. One pass plus a binary search
 /// per fault (see [`Lowering::diagnose_error_node`]) makes it O(nodes + faults × log n).
 ///
-/// The search is confined to `node`'s subtree, so an unrelated well-formed `let` elsewhere in
-/// the file can never be blamed for a fault it does not enclose. Pre-order DFS visits nodes in
-/// source order, so the result is sorted by `start_byte` and binary-searchable.
+/// The search is confined to `node`'s subtree minus `skipped` (direct children of `node`), so
+/// an unrelated well-formed `let` elsewhere in the file, or inside a declaration the lowering
+/// dispatched and reports itself, can never be blamed for a fault it does not enclose. A
+/// skipped child is not entered, and its braces and `fn` keywords are not counted: it is a
+/// complete reduced node, so leaving it out keeps the surrounding brace scope intact.
+/// Pre-order DFS visits nodes in source order, so the result is sorted by `start_byte` and
+/// binary-searchable.
 ///
 /// The [`LetAnchor::in_fn_body`] fallback is BRACE-SCOPED, not latched. Recovery routinely
 /// collapses a function AND the structure members that follow it into one `ERROR`; measured on
@@ -228,7 +240,10 @@ pub(super) struct LetAnchor {
 /// a member `let` whose RHS ran onto the next line satisfies that too. So the walk tracks `{`
 /// / `}` nesting and treats a `let` as a function-body binding only while the braces opened
 /// after the most recent `fn` keyword are still open.
-pub(super) fn collect_let_anchors(node: tree_sitter::Node<'_>) -> Vec<LetAnchor> {
+pub(super) fn collect_let_anchors<'t>(
+    node: tree_sitter::Node<'t>,
+    skipped: &[tree_sitter::Node<'t>],
+) -> Vec<LetAnchor> {
     let mut out: Vec<LetAnchor> = Vec::new();
     let mut cursor = node.walk();
     if !cursor.goto_first_child() {
@@ -243,7 +258,8 @@ pub(super) fn collect_let_anchors(node: tree_sitter::Node<'_>) -> Vec<LetAnchor>
     let mut fn_scope: Option<usize> = None;
     loop {
         let cur = cursor.node();
-        if !cur.is_named() {
+        let skip = at_skipped_child(&cursor, skipped);
+        if !skip && !cur.is_named() {
             match cur.kind() {
                 "fn" => fn_scope = Some(brace_depth),
                 "{" => brace_depth += 1,
@@ -275,7 +291,7 @@ pub(super) fn collect_let_anchors(node: tree_sitter::Node<'_>) -> Vec<LetAnchor>
                 _ => {}
             }
         }
-        if cursor.goto_first_child() {
+        if !skip && cursor.goto_first_child() {
             continue;
         }
         loop {
@@ -287,6 +303,15 @@ pub(super) fn collect_let_anchors(node: tree_sitter::Node<'_>) -> Vec<LetAnchor>
             }
         }
     }
+}
+
+/// Is `cursor` on one of `skipped`, a direct child of the node its walk started from? Only
+/// depth 1 is tested, so a deep walk pays no membership test per node.
+fn at_skipped_child<'t>(
+    cursor: &tree_sitter::TreeCursor<'t>,
+    skipped: &[tree_sitter::Node<'t>],
+) -> bool {
+    cursor.depth() == 1 && skipped.contains(&cursor.node())
 }
 
 /// The LAST anchor in `anchors` starting strictly before byte offset `before`, or `None`.
