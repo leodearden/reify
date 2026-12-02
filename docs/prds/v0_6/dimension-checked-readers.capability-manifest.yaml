@@ -570,13 +570,15 @@ tasks:
       (type_compat.rs:1155, :1194-1200). Committed fixture tests/prd-gate/fixtures/dcr_fn_force_param_already_rejects.ri
       gives EXIT 1 on BOTH `reify eval` and `reify check` — "no matching overload
       for scale_load(Scalar[m])". RESOLVED by amendment H1: ι targets `envelope_critical_load`
-      instead.'
+      instead. CORRECTED 2026-12-02 by #10972: #5498 folded solver_buckling_fns.ri
+      into solver_buckling.ri (9894c72938), so delivered_check.paths now names crates/reify-compiler/stdlib/solver_buckling.ri,
+      where the param sits in pub fn critical_load; pattern and expect unchanged.'
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: 'reference_load : Force'
       paths:
-      - crates/reify-compiler/stdlib/solver_buckling_fns.ri
+      - crates/reify-compiler/stdlib/solver_buckling.ri
       expect: present
   - name: envelope_critical_load-is-a-bare-eval_builtin-with-no-overload-gate
     binding: grep — `envelope_critical_load` is defined at crates/reify-stdlib/src/fea.rs:1455
