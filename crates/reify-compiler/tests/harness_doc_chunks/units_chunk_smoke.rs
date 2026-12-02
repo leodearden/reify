@@ -9,7 +9,9 @@
 //! (`fence_call_forms` / `callee_names`), and their registry through
 //! `callable_registries.rs`. What "compiles clean" means is
 //! `module_compile.rs`'s; `fence_call_forms` holds every ```` ```reify ```` fence
-//! to a shape stricter than that — see its doc.
+//! of the "Dimensioned Geometry Arguments" section to a shape stricter than
+//! that — see its doc. The chunk's construction-boundary fences are
+//! `construction_boundary_chunk_smoke.rs`'s.
 //!
 //! What this file DOES own is the handful of helpers no sibling has a use for —
 //! `assert_module_compiles`, `rejected_form_rows`, `strip_reify_comments`,
@@ -31,11 +33,11 @@
 //! Three properties are pinned, each by feeding CHUNK-DERIVED BYTES to the real
 //! compiler or to a live name registry:
 //!
-//! 1. The ```` ```reify ````-tagged fences CALL the migration idiom's sentinel
-//!    forms (`units_reify_fences_call_the_migration_idiom_sentinels`), and the
+//! 1. The section's ```` ```reify ````-tagged fences CALL the migration idiom's
+//!    sentinel forms (`units_reify_fences_call_the_migration_idiom_sentinels`), and the
 //!    fence gate compiles every such fence with zero `Severity::Error` — so the
 //!    documented migration idiom is something the compiler actually accepts.
-//! 2. Every call NAME in those fences is a real registry entry
+//! 2. Every call NAME in the section's fences is a real registry entry
 //!    (`documented_call_names_in_units_chunk_are_real_registry_entries`) — the
 //!    phantom-signature direction that cost live probe cycles in the 2026-07-24
 //!    language review (tasks #5347 / #5364).
@@ -351,8 +353,25 @@ fn assert_rejected_as_documented(form: &str) {
     );
 }
 
+/// The heading that opens units.md's geometry-argument section, the subject of
+/// the two fence-walk tests below.
+const GEOMETRY_ARGS_SECTION: &str = "## Dimensioned Geometry Arguments";
+
+/// The distinct callee names of the ```` ```reify ```` fences in
+/// [`GEOMETRY_ARGS_SECTION`].
+fn geometry_args_fence_callee_names() -> Vec<String> {
+    let section = section_body(
+        &read_chunk(UNITS_CHUNK_PATH),
+        GEOMETRY_ARGS_SECTION,
+        UNITS_CHUNK_PATH,
+        "Dimensioned Geometry Arguments",
+    );
+    let section_label = format!("{UNITS_CHUNK_PATH} § Dimensioned Geometry Arguments");
+    callee_names(&fence_call_forms(&section, &section_label))
+}
+
 /// Every form units.md's migration idiom turns on is CALLED, in parsed code, by
-/// one of its ```` ```reify ```` fences.
+/// one of the ```` ```reify ```` fences in [`GEOMETRY_ARGS_SECTION`].
 ///
 /// That is what makes the idiom compile-verified: the fence gate
 /// (`fence_gate.rs::every_reify_tagged_fence_compiles_clean`) compiles every
@@ -374,8 +393,6 @@ fn assert_rejected_as_documented(form: &str) {
 /// `documented_call_names_in_units_chunk_are_real_registry_entries`.
 #[test]
 fn units_reify_fences_call_the_migration_idiom_sentinels() {
-    let markdown = read_chunk(UNITS_CHUNK_PATH);
-
     // Sentinels, read off the fences' parsed AST, so a call written only in a
     // `//` annotation or a string literal never counts. `box` is the primitive
     // whose bare-number rejection is the chunk's headline example; `mirror` is
@@ -383,7 +400,7 @@ fn units_reify_fences_call_the_migration_idiom_sentinels() {
     // origin, bare normal components), so losing it would quietly retire the only
     // fence-verified demonstration that the legitimately-bare tail really is
     // accepted.
-    let called = callee_names(&fence_call_forms(&markdown, UNITS_CHUNK_PATH));
+    let called = geometry_args_fence_callee_names();
     for sentinel in ["box", "mirror"] {
         assert!(
             called.iter().any(|name| name == sentinel),
@@ -412,8 +429,8 @@ const UNITS_FENCE_NAME_ALLOWLIST: &[&str] = &[
     "dir",
 ];
 
-/// Every call name in units.md's ```` ```reify ```` fences must be a REAL
-/// registry entry.
+/// Every call name in the ```` ```reify ```` fences of units.md's
+/// [`GEOMETRY_ARGS_SECTION`] must be a REAL registry entry.
 ///
 /// This is the load-bearing half of the chunk's claim. The fence compile gate
 /// above establishes much less than it looks like it does: a `structure def`
@@ -432,9 +449,7 @@ const UNITS_FENCE_NAME_ALLOWLIST: &[&str] = &[
 /// SCOPE — NAMES only; see "What is NOT established" in the module doc.
 #[test]
 fn documented_call_names_in_units_chunk_are_real_registry_entries() {
-    let markdown = read_chunk(UNITS_CHUNK_PATH);
-
-    let names = callee_names(&fence_call_forms(&markdown, UNITS_CHUNK_PATH));
+    let names = geometry_args_fence_callee_names();
 
     // Anti-vacuity. An emptied scan — the ```reify tag dropped, or the fence
     // rewritten as prose or into a form with no calls — would otherwise iterate
@@ -564,8 +579,8 @@ fn bare_zero_is_not_special_cased() {
 /// a lowered floor is a SYNC row that has quietly stopped claiming anything. How
 /// to re-measure one — and why a batched sweep under-reports — is stated once,
 /// next to `geometry_chunk_smoke.rs::MINIMUM_FN_CITES`, not repeated here.
-const MINIMUM_FN_CITES: usize = 12;
-const MINIMUM_RS_FILES: usize = 7;
+const MINIMUM_FN_CITES: usize = 17;
+const MINIMUM_RS_FILES: usize = 11;
 const MINIMUM_RI_FILES: usize = 2;
 
 /// Every test units.md cites as PINNING a claim must still exist.
