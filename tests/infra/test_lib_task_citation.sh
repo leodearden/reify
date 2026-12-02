@@ -17,7 +17,8 @@
 #   esc-7244-16 — Block H: the conventional-commit subject arm, the form
 #            reify's own task commits use and the one the grammar lacked
 #   task #7614 — Block I: a grep error is never a verdict; the arbiter
-#            answers "unknown" (2) and names the failing grep on stderr
+#            answers "unknown" (2) and names the failing grep on stderr.
+#            Block J: the harvest never returns a partial set
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -366,34 +367,51 @@ echo "--- Block F: harvest/arbiter agreement ---"
 # digit-bearing prefix the accepted id is a PROPER suffix of a longer run
 # (prefix `t2` over "Merge t2200 into main" accepts 200 out of the run 2200),
 # so a whole-run oracle would be blind to exactly the shape under test.
+#
+# grep's exit 1 is "no digit run"; anything above 1 is a failed scan and
+# fails the oracle rather than posing as an empty set.
 _candidate_ids() {
-    local msg="$1" run i n
+    local msg="$1" runs run i n st=0
+    runs="$(grep -oE '[0-9]+' <<<"$msg")" || st=$?
+    [ "$st" -le 1 ] || { echo "oracle candidate scan: grep exited $st" >&2; return "$st"; }
     while IFS= read -r run; do
         n=${#run}
         for ((i = 0; i < n; i++)); do
             printf '%s\n' "${run:i}"
         done
-    done < <(printf '%s\n' "$msg" | grep -oE '[0-9]+' || true) | sort -u
+    done <<<"$runs" | sort -u
 }
 
 # _arbiter_accepts <message> <escaped_prefix> — the ids the ARBITER accepts,
 # in the harvest's own ordering contract so the two are directly comparable.
+# The arbiter's status is read as 0 / 1 / other: an unknown verdict fails the
+# oracle instead of dropping the candidate.
 _arbiter_accepts() {
-    local msg="$1" prefix_re="$2" cand
+    local msg="$1" prefix_re="$2" cands cand st accepted=()
+    cands="$(_candidate_ids "$msg")" || return 1
     while IFS= read -r cand; do
         [ -n "$cand" ] || continue
-        if task_citation_message_cites "$msg" "$cand" "$prefix_re"; then
-            printf '%s\n' "$cand"
-        fi
-    done < <(_candidate_ids "$msg") | sort -nu
+        st=0
+        task_citation_message_cites "$msg" "$cand" "$prefix_re" || st=$?
+        case "$st" in
+            0) accepted+=("$cand") ;;
+            1) ;;
+            *) return "$st" ;;
+        esac
+    done <<<"$cands"
+    [ "${#accepted[@]}" -eq 0 ] || printf '%s\n' "${accepted[@]}" | sort -nu
 }
 
 # _harvest_agrees <message> <escaped_prefix> — the invariant. On failure it
-# prints both sets, which `assert` dumps, so a mismatch localises itself.
+# prints both sets, which `assert` dumps, so a mismatch localises itself. A
+# side that ERRORED says so before any comparison: esc-7244-10's flake
+# signature was a grep error posing as a set mismatch.
 _harvest_agrees() {
-    local msg="$1" prefix_re="$2" harvested accepted
-    harvested="$(task_citation_peer_ids "$msg" "$prefix_re")"
-    accepted="$(_arbiter_accepts "$msg" "$prefix_re")"
+    local msg="$1" prefix_re="$2" harvested accepted st=0
+    harvested="$(task_citation_peer_ids "$msg" "$prefix_re")" || st=$?
+    [ "$st" -eq 0 ] || { printf 'harvest errored (rc=%s)\n' "$st"; return 1; }
+    accepted="$(_arbiter_accepts "$msg" "$prefix_re")" || st=$?
+    [ "$st" -eq 0 ] || { printf 'arbiter errored (rc=%s)\n' "$st"; return 1; }
     [ "$harvested" = "$accepted" ] && return 0
     printf 'harvest=[%s] arbiter=[%s]\n' \
         "${harvested//$'\n'/,}" "${accepted//$'\n'/,}"
@@ -614,19 +632,21 @@ assert "H12: 'fix: task/48é' cites 48 under a UTF-8 locale too (the arm runs un
 echo ""
 echo "--- Block I: a grep error is never a verdict (arbiter) ---"
 
-# _run_cites_stubbed <needle> <rc> <msg> <id> — run the arbiter with the stub
-# first on PATH, failing the grep whose arguments contain <needle> with <rc>.
-# Sets STUB_ST (the arbiter's status) and STUB_ERR (its stderr). The subshell
-# keeps the PATH change out of this shell, where assert's counters live.
-_run_cites_stubbed() {
-    local needle="$1" rc="$2" msg="$3" id="$4" errf
+# _run_stubbed <needle> <rc> <cmd...> — run <cmd...> with the stub first on
+# PATH, failing the grep whose arguments contain <needle> with <rc>. Sets
+# STUB_ST, STUB_OUT and STUB_ERR: the command's status, stdout and stderr. The
+# command substitution's subshell keeps the PATH change out of this shell,
+# where assert's counters live.
+_run_stubbed() {
+    local needle="$1" rc="$2" errf
+    shift 2
     errf="$(mktemp "${TMPDIR:-/tmp}/reify-citation-stderr.XXXXXX")" || return 1
     STUB_ST=0
-    (
+    STUB_OUT="$(
         PATH="$GREP_STUB_DIR:$PATH"
         export GREP_STUB_FAIL_ON="$needle" GREP_STUB_RC="$rc"
-        task_citation_message_cites "$msg" "$id" "$PFX"
-    ) 2>"$errf" || STUB_ST=$?
+        "$@" 2>"$errf"
+    )" || STUB_ST=$?
     STUB_ERR="$(<"$errf")"
     rm -f "$errf"
 }
@@ -648,7 +668,7 @@ _has_lib_diagnostic() {
 # 2 and stderr carries the library's diagnostic. On failure it prints what it
 # saw, which assert dumps.
 _cites_errors() {
-    _run_cites_stubbed "$@" || return 1
+    _run_stubbed "$1" "$2" task_citation_message_cites "$3" "$4" "$PFX" || return 1
     [ "$STUB_ST" -eq 2 ] && _has_lib_diagnostic "$STUB_ERR" && return 0
     printf 'status=%s\nstderr:\n%s\n' "$STUB_ST" "$STUB_ERR"
     return 1
@@ -659,7 +679,7 @@ _cites_errors() {
 _cites_status_is() {
     local expected="$1"
     shift
-    _run_cites_stubbed "$1" 2 "$2" "$3" || return 1
+    _run_stubbed "$1" 2 task_citation_message_cites "$2" "$3" "$PFX" || return 1
     [ "$STUB_ST" -eq "$expected" ] && return 0
     printf 'status=%s (want %s)\nstderr:\n%s\n' "$STUB_ST" "$expected" "$STUB_ERR"
     return 1
@@ -697,6 +717,67 @@ for _needle in "$E_MERGE_FRAGMENT" "$E_KINDS_FRAGMENT" "$E_HASH_FRAGMENT"; do
 done
 assert "I5: any status above 1 counts — a could-not-spawn 127 on the merge arm is status 2" \
     _cites_errors "$E_MERGE_FRAGMENT" 127 'Merge task/77 into main' 77
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Block J (task #7614) — the harvest never returns a partial set
+#
+# task_citation_peer_ids is read as a COMPLETE set: the contamination sweep
+# counts peer commits from it. A grep error mid-walk used to drop the
+# candidate it hit and keep going, so the result was a short list that exited
+# 0 and looked complete; a failed candidate scan became an empty set. The
+# contract callers depend on: exit 0 means stdout is the whole set; any
+# non-zero means the set is unknown, stdout is EMPTY, and stderr says why.
+# ─────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block J: the harvest never returns a partial set ---"
+
+J_MSG="Merge task/200 into main
+
+Carries #4880 and #99."
+
+# _harvest_is <expected> <msg> — no stub: the harvest exits 0 AND prints
+# exactly <expected>. stdout_is alone ignores the status.
+_harvest_is() {
+    local expected="$1" msg="$2" out st=0
+    out="$(task_citation_peer_ids "$msg" "$PFX")" || st=$?
+    [ "$st" -eq 0 ] && [ "$out" = "$expected" ] && return 0
+    printf 'status=%s stdout=[%s]\n' "$st" "${out//$'\n'/,}"
+    return 1
+}
+
+# _harvest_errors <needle> <msg> — with the stub failing <needle>'s grep, the
+# harvest exits non-zero, prints NOTHING on stdout, and stderr carries the
+# library's diagnostic, not only the stub's line.
+_harvest_errors() {
+    _run_stubbed "$1" 2 task_citation_peer_ids "$2" "$PFX" || return 1
+    [ "$STUB_ST" -ne 0 ] && [ -z "$STUB_OUT" ] && _has_lib_diagnostic "$STUB_ERR" \
+        && return 0
+    printf 'status=%s\nstdout:\n%s\nstderr:\n%s\n' "$STUB_ST" "$STUB_OUT" "$STUB_ERR"
+    return 1
+}
+
+J_SCAN_NEEDLE='[0-9]+'
+
+assert "J0: control — with no stub the message harvests exactly 99/200/4880, exit 0" \
+    _harvest_is '99
+200
+4880' "$J_MSG"
+assert "J1: a '#<id>'-arm grep error yields no set, not the short list '200'" \
+    _harvest_errors "$E_HASH_FRAGMENT" "$J_MSG"
+assert "J2: a merge-arm grep error yields no set" \
+    _harvest_errors "$E_MERGE_FRAGMENT" "$J_MSG"
+# J3a-c pin that '$J_SCAN_NEEDLE' selects ONLY the candidate scan: under it,
+# every arm still answers truthfully, so J3's failure can only be the scan's.
+assert "J3a: control — '$J_SCAN_NEEDLE' leaves the merge arm alone (200 cites)" \
+    _cites_status_is 0 "$J_SCAN_NEEDLE" "$J_MSG" 200
+assert "J3b: control — '$J_SCAN_NEEDLE' leaves the conventional-commit arm alone ('impl(77): s' cites 77)" \
+    _cites_status_is 0 "$J_SCAN_NEEDLE" 'impl(77): s' 77
+assert "J3c: control — '$J_SCAN_NEEDLE' leaves the '#<id>' arm alone (4880 cites)" \
+    _cites_status_is 0 "$J_SCAN_NEEDLE" "$J_MSG" 4880
+assert "J3: a failed candidate scan yields no set, not an empty-but-complete one" \
+    _harvest_errors "$J_SCAN_NEEDLE" "$J_MSG"
+assert "J4: control — a digit-free message has no candidate: empty set, exit 0 (grep's 1 is not an error)" \
+    _harvest_is '' "$I_TIDY"
 
 
 test_summary
