@@ -16,6 +16,7 @@ use reify_core::scalar_tolerance::equality_band;
 use reify_core::{DimensionVector, ValueCellId};
 use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, UnOp, dimension_of};
 
+use crate::inequality::InequalityLeaf;
 use crate::interval::Interval;
 
 /// What a value-cell reference is to the box being contracted.
@@ -127,7 +128,6 @@ fn endpoint_moved(old: f64, new: f64, scale: f64) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Comparison {
     AtLeast,
-    AtMost,
     Equal,
 }
 
@@ -170,18 +170,26 @@ pub struct Relation {
 
 impl Relation {
     /// Compile a `>=`/`>`/`<=`/`<`/`==` leaf with numeric operands; `None` for
-    /// any other leaf, and for an `==` whose operand dimensions differ.
+    /// any other leaf, and for an `==` whose operand dimensions differ. An order
+    /// leaf is read as `greater >= lesser` through [`InequalityLeaf::of`], so
+    /// every order relation compares at-least; `==` alone is read here.
     pub fn compile(leaf: &CompiledExpr, classifier: &impl OperandClassifier) -> Option<Relation> {
-        let CompiledExprKind::BinOp { op, left, right } = &leaf.kind else {
+        let (left, right, comparison, strict) = if let Some(order) = InequalityLeaf::of(leaf) {
+            (
+                order.greater,
+                order.lesser,
+                Comparison::AtLeast,
+                order.strict,
+            )
+        } else if let CompiledExprKind::BinOp {
+            op: BinOp::Eq,
+            left,
+            right,
+        } = &leaf.kind
+        {
+            (&**left, &**right, Comparison::Equal, false)
+        } else {
             return None;
-        };
-        let (comparison, strict) = match op {
-            BinOp::Ge => (Comparison::AtLeast, false),
-            BinOp::Gt => (Comparison::AtLeast, true),
-            BinOp::Le => (Comparison::AtMost, false),
-            BinOp::Lt => (Comparison::AtMost, true),
-            BinOp::Eq => (Comparison::Equal, false),
-            _ => return None,
         };
         if !(is_numeric(left) && is_numeric(right)) {
             return None;
@@ -268,13 +276,11 @@ impl Relation {
         let lhs = values[self.lhs];
         let narrowed_lhs = match self.comparison {
             Comparison::AtLeast => lhs.intersect(at_least(relax(values[self.rhs]).lo()))?,
-            Comparison::AtMost => lhs.intersect(at_most(relax(values[self.rhs]).hi()))?,
             Comparison::Equal => lhs.intersect(relax(values[self.rhs]))?,
         };
         let rhs = values[self.rhs];
         let narrowed_rhs = match self.comparison {
             Comparison::AtLeast => rhs.intersect(at_most(relax(narrowed_lhs).hi()))?,
-            Comparison::AtMost => rhs.intersect(at_least(relax(narrowed_lhs).lo()))?,
             Comparison::Equal => rhs.intersect(relax(narrowed_lhs))?,
         };
         values[self.lhs] = narrowed_lhs;

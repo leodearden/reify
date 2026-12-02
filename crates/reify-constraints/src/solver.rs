@@ -1768,9 +1768,11 @@ fn derive_param_intervals(
 /// its strictness on every side: at worst one ulp lost, the safe direction for
 /// every [`StrictBound`] policy.
 ///
-/// Must read a SUPERSET of the `collect_slack_terms` / `collect_floor_terms`
-/// op rules: every `l − r >= m` slack form `synthesise_floor_constraints`
-/// emits is a compilable order relation for any compilable `l` and `r`.
+/// HC4 compiles order leaves through the same
+/// [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of) the slack and
+/// floor collectors use, so every `l − r >= m` floor slack
+/// `synthesise_floor_constraints` emits is a compilable order relation by
+/// construction, for any compilable `l` and `r`.
 ///
 /// Takes ONE leaf and does not recurse: an `A AND B` node is not a relation
 /// and derives NOTHING; go through [`for_each_leaf_conjunct`].
