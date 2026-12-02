@@ -14,8 +14,11 @@
 //! op lowers and later diagnostics stay meaningful (anti-cascade):
 //! `step_offset + idx` for the sweep and loft families (unique per slot),
 //! `step_offset` for single-target ops (the `geom_ref` closure). The fallback
-//! is silent only for an operand with no static verdict that lowered to
-//! nothing, whose value-level compile is its reporter.
+//! adds no report of its own for an operand whose report belongs to another
+//! reporter (a nested consumer, the declaring let, or the value-level
+//! compile). A role-labelled slot reports an operand with no static verdict
+//! that lowered to nothing in the untyped form
+//! (`GeometryOperand::has_no_static_verdict`).
 //!
 //! See `loft_guided_compiler_non_geom_args_are_typed_and_still_lowered`,
 //! `loft_non_geom_args_fallback_uses_step_offset` and
@@ -335,22 +338,23 @@ fn geometry_slot<'s>(
 /// whose slots are individually meaningful (see [`geometry_slot_role`]),
 /// falling back to `GeomRef::Step(step_offset + idx)`.
 ///
-/// A slot the generic slot loop left unresolved WITHOUT reporting it (an
-/// operand with no static verdict that lowered to nothing) is reported here in
-/// the untyped form, so every unresolved slot is reported exactly once.
+/// An unresolved slot outside `reported_slots` (an operand with no static
+/// verdict that lowered to nothing, which no other reporter owns) is reported
+/// here in the untyped form, so every unresolved slot is reported exactly
+/// once.
 fn resolve_named_geom_arg(
     idx: usize,
     fn_name: &str,
     args: &[reify_ast::Expr],
     geom_refs: &HashMap<usize, GeomRef>,
-    diagnosed_slots: &HashSet<usize>,
+    reported_slots: &HashSet<usize>,
     diagnostics: &mut Vec<Diagnostic>,
     step_offset: usize,
 ) -> GeomRef {
     if let Some(r) = geom_refs.get(&idx).cloned() {
         return r;
     }
-    if !diagnosed_slots.contains(&idx) {
+    if !reported_slots.contains(&idx) {
         diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(
             &geometry_slot(fn_name, idx, &args[idx]),
         ));
@@ -1675,8 +1679,9 @@ fn compile_geometry_call_inner(
 
     let mut sub_ops: Vec<CompiledGeometryOp> = Vec::new();
     let mut geom_refs: HashMap<usize, GeomRef> = HashMap::new();
-    // Slots whose operand was already reported, typed, by the loop below.
-    let mut diagnosed_slots: HashSet<usize> = HashSet::new();
+    // Slots whose operand already has its report: the loop's typed report
+    // below, or the reporter its classification defers to.
+    let mut reported_slots: HashSet<usize> = HashSet::new();
     let mut current_offset = step_offset;
 
     if needs_geom_resolution {
@@ -1692,13 +1697,15 @@ fn compile_geometry_call_inner(
             };
             // `geometry_operand` is the acceptance authority; this loop owns
             // the slot-position lowering policy.
-            match geometry_operand::classify_geometry_operand(
+            let operand = geometry_operand::classify_geometry_operand(
                 arg,
                 scope,
                 enum_defs,
                 functions,
                 geometry_lets,
-            ) {
+            );
+            let no_static_verdict = operand.has_no_static_verdict();
+            match operand {
                 // A sub's realized member (task 3441) lowers to a compound-key
                 // reference — no sub-ops, no step_offset perturbation for
                 // sibling args. The eval side populates the matching
@@ -1725,7 +1732,7 @@ fn compile_geometry_call_inner(
                         &found,
                         scope,
                     ));
-                    diagnosed_slots.insert(idx);
+                    reported_slots.insert(idx);
                     continue;
                 }
                 GeometryOperand::Unsupported(operand) => {
@@ -1733,13 +1740,14 @@ fn compile_geometry_call_inner(
                         &geometry_slot(name, idx, arg),
                         &operand,
                     ));
-                    diagnosed_slots.insert(idx);
+                    reported_slots.insert(idx);
                     continue;
                 }
-                // Not statically decidable: the pre-#5425 path, whose
-                // value-level reporters (the `compiled_args` pass below)
-                // already cover unknown / `priv` members and collection-sub
-                // near-misses — so this loop reports nothing for them.
+                // Lowered inline below. A failure there has its reporter: a
+                // nested consumer for a Geometry-typed operand, and for a
+                // deferred one the value-level `compiled_args` pass below
+                // (unknown / `priv` members, collection-sub near-misses) — so
+                // this loop reports nothing for them.
                 GeometryOperand::Constructed
                 | GeometryOperand::ControlFlow
                 | GeometryOperand::Deferred(_) => {}
@@ -1767,9 +1775,15 @@ fn compile_geometry_call_inner(
                 // Propagate the failure so callers see None rather than ops
                 // built from a GeomRef::Step fallback.
                 return None;
+            } else if !no_static_verdict {
+                // Lowered to nothing, and nothing said why: the slot falls
+                // back, and the operand's own reporter (a nested consumer, the
+                // declaring let, or the value-level pass) owns its report. An
+                // operand with no static verdict has no such reporter, so it
+                // is left to `resolve_named_geom_arg`'s untyped report at a
+                // role-labelled slot.
+                reported_slots.insert(idx);
             }
-            // else: a statically undeterminable operand that lowered to
-            // nothing — the slot falls back, and the value-level pass reports.
         }
     }
 
@@ -2431,7 +2445,7 @@ fn compile_geometry_call_inner(
                 "sweep",
                 args,
                 &geom_refs,
-                &diagnosed_slots,
+                &reported_slots,
                 diagnostics,
                 step_offset,
             );
@@ -2440,7 +2454,7 @@ fn compile_geometry_call_inner(
                 "sweep",
                 args,
                 &geom_refs,
-                &diagnosed_slots,
+                &reported_slots,
                 diagnostics,
                 step_offset,
             );
@@ -2473,7 +2487,7 @@ fn compile_geometry_call_inner(
                 "sweep_guided",
                 args,
                 &geom_refs,
-                &diagnosed_slots,
+                &reported_slots,
                 diagnostics,
                 step_offset,
             );
@@ -2482,7 +2496,7 @@ fn compile_geometry_call_inner(
                 "sweep_guided",
                 args,
                 &geom_refs,
-                &diagnosed_slots,
+                &reported_slots,
                 diagnostics,
                 step_offset,
             );
@@ -2491,7 +2505,7 @@ fn compile_geometry_call_inner(
                 "sweep_guided",
                 args,
                 &geom_refs,
-                &diagnosed_slots,
+                &reported_slots,
                 diagnostics,
                 step_offset,
             );
@@ -2523,7 +2537,7 @@ fn compile_geometry_call_inner(
                 "pipe",
                 args,
                 &geom_refs,
-                &diagnosed_slots,
+                &reported_slots,
                 diagnostics,
                 step_offset,
             );
@@ -2563,7 +2577,7 @@ fn compile_geometry_call_inner(
                 "zone_cylinder",
                 args,
                 &geom_refs,
-                &diagnosed_slots,
+                &reported_slots,
                 diagnostics,
                 step_offset,
             );
@@ -2610,7 +2624,7 @@ fn compile_geometry_call_inner(
                 "zone_annulus",
                 args,
                 &geom_refs,
-                &diagnosed_slots,
+                &reported_slots,
                 diagnostics,
                 step_offset,
             );
