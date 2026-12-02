@@ -18,9 +18,13 @@
 //! of its guarded groups, and its constraint-def instantiations (task 10037).
 //! Every other position — under a lambda, quantifier or match arm, in a
 //! `forall` body, in a purpose body, in a fn body — is never reached, so an
-//! inline query there could only ever evaluate Indeterminate. In the existing
-//! compile mode, `compile_expr` refuses such a query with the coded Error
-//! [`unhoisted_query_error`] builds (`InlineGeometryQueryNotHoisted`).
+//! inline query there could only ever evaluate Indeterminate. Nor is a query
+//! whose argument reads a conditionally declared name
+//! ([`conditionally_declared_names`]) lifted, wherever it sits: the lifted let
+//! is unconditional, so it could not resolve that name whenever its guard is
+//! false. In the existing compile mode, `compile_expr` refuses every such query
+//! with the coded Error [`unhoisted_query_error`] builds
+//! (`InlineGeometryQueryNotHoisted`).
 
 use std::collections::HashSet;
 
@@ -58,13 +62,106 @@ fn is_hoistable_query_call(
         && is_geometry_let(&args[0], functions, &HashSet::new(), &HashSet::new())
 }
 
+/// The names of an entity's conditionally declared members: every top-level
+/// `Param`/`Let` carrying its own `where` clause, and every `Param`/`Let`
+/// inside a guarded group, in either arm and at any depth, whatever its own
+/// clause.
+///
+/// These are exactly the members the compiler turns into guarded cells:
+/// `compile_per_decl_guard` in `compile_entity`'s `Param`/`Let` arms, and
+/// `register_guarded_names`/`compile_block_guard` (guards.rs) for groups. A new
+/// guarded member kind belongs here too. The set is entity-wide, not per group,
+/// because a query in one group may read a name another group declares.
+fn conditionally_declared_names(members: &[reify_ast::MemberDecl]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for member in members {
+        match member {
+            reify_ast::MemberDecl::Param(p) if p.where_clause.is_some() => {
+                names.insert(p.name.clone());
+            }
+            reify_ast::MemberDecl::Let(l) if l.where_clause.is_some() => {
+                names.insert(l.name.clone());
+            }
+            reify_ast::MemberDecl::GuardedGroup(group) => {
+                collect_arm_declared_names(&group.members, &mut names);
+                collect_arm_declared_names(&group.else_members, &mut names);
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Insert into `names` every `Param`/`Let` name a guarded arm's `members`
+/// declare, nested groups included.
+fn collect_arm_declared_names(members: &[reify_ast::MemberDecl], names: &mut HashSet<String>) {
+    for member in members {
+        match member {
+            reify_ast::MemberDecl::Param(p) => {
+                names.insert(p.name.clone());
+            }
+            reify_ast::MemberDecl::Let(l) => {
+                names.insert(l.name.clone());
+            }
+            reify_ast::MemberDecl::GuardedGroup(group) => {
+                collect_arm_declared_names(&group.members, names);
+                collect_arm_declared_names(&group.else_members, names);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `true` iff any sub-expression of `expr` reads a name in `names`, as a bare
+/// `Ident` or as a `self.<name>` access. Every child is walked, binder bodies
+/// included, so a binder-bound name shadowing one in `names` only causes a
+/// loud refusal, never a wrong lift.
+fn reads_any_name(expr: &reify_ast::Expr, names: &HashSet<String>) -> bool {
+    use reify_ast::ExprKind;
+    let read_here = match &expr.kind {
+        ExprKind::Ident(name) => names.contains(name),
+        ExprKind::MemberAccess { object, member } => {
+            matches!(&object.kind, ExprKind::Ident(object) if object == "self")
+                && names.contains(member)
+        }
+        _ => false,
+    };
+    let mut found = read_here;
+    for_each_child(expr, &mut |child| {
+        found = found || reads_any_name(child, names);
+    });
+    found
+}
+
+/// What decides whether one entity's inline query is lifted: the compiled
+/// functions that classify a geometry ctor, and the entity's
+/// [`conditionally_declared_names`].
+#[derive(Clone, Copy)]
+struct LiftScope<'a> {
+    functions: &'a [CompiledFunction],
+    conditional_names: &'a HashSet<String>,
+}
+
+impl LiftScope<'_> {
+    /// `true` iff the call `name(args…)` is lifted into an unconditional
+    /// `__geoq_<N>` let: it is shape-hoistable ([`is_hoistable_query_call`])
+    /// and its argument reads no conditionally declared name, which an
+    /// unconditional let could not resolve whenever that name's guard is
+    /// false. The one predicate both the pre-scan and the rewrite use.
+    fn lifts(&self, name: &str, args: &[reify_ast::Expr]) -> bool {
+        is_hoistable_query_call(name, args, self.functions)
+            && !reads_any_name(&args[0], self.conditional_names)
+    }
+}
+
 /// The coded Error for a call `name(args…)` that reached compilation with an
 /// inline argument [`is_hoistable_query_call`] would have hoisted, or `None`
 /// for any other call (task 10037).
 ///
 /// Only the existing compile mode may ask: there, the entity's desugar has
 /// already lifted every such call it can reach, so one still in place sits
-/// where no hoist reaches and is never realized. The message names no
+/// where no hoist reaches, or reads a conditionally declared name
+/// ([`LiftScope::lifts`]), and is never realized. The message names no
 /// position-specific remedy: in a purpose body, a `let` of the purpose would
 /// not realize either, so it points at a `let` of the structure.
 pub(crate) fn unhoisted_query_error(
@@ -80,8 +177,11 @@ pub(crate) fn unhoisted_query_error(
             "the inline geometry argument of `{name}` is never realized in this position, so \
              `{name}` can never be evaluated here. Inline geometry arguments are lifted only in \
              a structure's own body (its plain members, guarded groups and constraint-def \
-             instantiations), outside lambdas, quantifiers, match arms and `forall` bodies; \
-             declare the geometry as a `let` of the structure and query that name"
+             instantiations), outside lambdas, quantifiers, match arms and `forall` bodies, \
+             and only when they read no conditionally declared name (one declared in a guarded \
+             group or under a `where` clause); declare the geometry as a `let` of the \
+             structure, outside any guarded group or `where` clause and reading only \
+             unconditionally declared names, and query that name"
         ))
         .with_code(DiagnosticCode::InlineGeometryQueryNotHoisted)
         .with_label(DiagnosticLabel::new(
@@ -378,8 +478,8 @@ fn expr_introduces_binder(expr: &reify_ast::Expr) -> bool {
     }
 }
 
-/// Read-only: does any sub-expression of `expr` contain a hoistable inline
-/// geometry-query call (per [`is_hoistable_query_call`])? Drives the cheap
+/// Read-only: does any sub-expression of `expr` contain an inline
+/// geometry-query call `scope` lifts ([`LiftScope::lifts`])? Drives the cheap
 /// pre-scan so the common path (no inline query) clones nothing.
 ///
 /// Scoped identically to [`hoist_queries_in_expr`] — the two MUST stay in
@@ -387,24 +487,24 @@ fn expr_introduces_binder(expr: &reify_ast::Expr) -> bool {
 /// rewrite drives the actual hoist, and a guard on only one would leave them
 /// disagreeing about which members carry hoistable work. In particular a
 /// binder-introducing node ([`expr_introduces_binder`]) is opaque here too.
-fn expr_has_hoistable_query(expr: &reify_ast::Expr, functions: &[CompiledFunction]) -> bool {
+fn expr_has_hoistable_query(expr: &reify_ast::Expr, scope: LiftScope<'_>) -> bool {
     if expr_introduces_binder(expr) {
         return false;
     }
     if let reify_ast::ExprKind::FunctionCall { name, args, .. } = &expr.kind
-        && is_hoistable_query_call(name, args, functions)
+        && scope.lifts(name, args)
     {
         return true;
     }
     let mut found = false;
     for_each_child(expr, &mut |child| {
-        found = found || expr_has_hoistable_query(child, functions);
+        found = found || expr_has_hoistable_query(child, scope);
     });
     found
 }
 
-/// Post-order in-place rewrite: hoist every hoistable whole-handle geometry
-/// query in `expr` into a synthetic geometry let appended to `out` (a
+/// Post-order in-place rewrite: hoist every whole-handle geometry query in
+/// `expr` that `scope` lifts ([`LiftScope::lifts`]) into a synthetic geometry let appended to `out` (a
 /// `__geoq_<*counter>` let carrying arg[0] verbatim), replacing arg[0] with an
 /// `Ident` to it. Children are visited first so both leaves of e.g.
 /// `volume(a) + area(b)` are hoisted. In-place mutation: an `ExprKind` not
@@ -423,7 +523,7 @@ fn expr_has_hoistable_query(expr: &reify_ast::Expr, functions: &[CompiledFunctio
 fn hoist_queries_in_expr(
     expr: &mut reify_ast::Expr,
     counter: &mut usize,
-    functions: &[CompiledFunction],
+    scope: LiftScope<'_>,
     out: &mut Vec<reify_ast::MemberDecl>,
     minted: &mut HashSet<String>,
 ) {
@@ -431,10 +531,10 @@ fn hoist_queries_in_expr(
         return;
     }
     for_each_child_mut(expr, &mut |child| {
-        hoist_queries_in_expr(child, counter, functions, out, minted);
+        hoist_queries_in_expr(child, counter, scope, out, minted);
     });
     if let reify_ast::ExprKind::FunctionCall { name, args, .. } = &mut expr.kind
-        && is_hoistable_query_call(name, args, functions)
+        && scope.lifts(name, args)
     {
         let syn_name = format!("{GEOMETRY_QUERY_HOIST_PREFIX}{}", *counter);
         *counter += 1;
@@ -509,17 +609,14 @@ fn hoist_scan_expr_mut(member: &mut reify_ast::MemberDecl) -> Option<&mut reify_
 /// when any member of either arm does, recursively; any other member when its
 /// [`hoist_scan_expr`] has a hoistable query. [`hoist_member`] is the rewrite
 /// over the same members — keep the two in lockstep.
-fn member_has_hoistable_query(
-    member: &reify_ast::MemberDecl,
-    functions: &[CompiledFunction],
-) -> bool {
+fn member_has_hoistable_query(member: &reify_ast::MemberDecl, scope: LiftScope<'_>) -> bool {
     match member {
         reify_ast::MemberDecl::GuardedGroup(group) => group
             .members
             .iter()
             .chain(&group.else_members)
-            .any(|m| member_has_hoistable_query(m, functions)),
-        _ => hoist_scan_expr(member).is_some_and(|e| expr_has_hoistable_query(e, functions)),
+            .any(|m| member_has_hoistable_query(m, scope)),
+        _ => hoist_scan_expr(member).is_some_and(|e| expr_has_hoistable_query(e, scope)),
     }
 }
 
@@ -530,18 +627,18 @@ fn member_has_hoistable_query(
 fn hoist_member(
     member: &mut reify_ast::MemberDecl,
     counter: &mut usize,
-    functions: &[CompiledFunction],
+    scope: LiftScope<'_>,
     out: &mut Vec<reify_ast::MemberDecl>,
     minted: &mut HashSet<String>,
 ) {
     if let reify_ast::MemberDecl::GuardedGroup(group) = member {
         for arm_member in group.members.iter_mut().chain(&mut group.else_members) {
-            hoist_member(arm_member, counter, functions, out, minted);
+            hoist_member(arm_member, counter, scope, out, minted);
         }
     } else if let Some(expr) = hoist_scan_expr_mut(member)
-        && expr_has_hoistable_query(expr, functions)
+        && expr_has_hoistable_query(expr, scope)
     {
-        hoist_queries_in_expr(expr, counter, functions, out, minted);
+        hoist_queries_in_expr(expr, counter, scope, out, minted);
     }
 }
 
@@ -588,10 +685,10 @@ pub(crate) struct DesugaredMembers {
 }
 
 /// The predicates `instantiate` yields for a `ConstraintInst` `member` when
-/// any of them carries a hoistable query; `None` for any other member.
+/// any of them carries a query `scope` lifts; `None` for any other member.
 fn hoistable_instantiation(
     member: &reify_ast::MemberDecl,
-    functions: &[CompiledFunction],
+    scope: LiftScope<'_>,
     instantiate: &dyn Fn(&reify_ast::ConstraintInstDecl) -> Option<Vec<reify_ast::Expr>>,
 ) -> Option<Vec<reify_ast::Expr>> {
     let reify_ast::MemberDecl::ConstraintInst(inst) = member else {
@@ -600,7 +697,7 @@ fn hoistable_instantiation(
     instantiate(inst).filter(|predicates| {
         predicates
             .iter()
-            .any(|predicate| expr_has_hoistable_query(predicate, functions))
+            .any(|predicate| expr_has_hoistable_query(predicate, scope))
     })
 }
 
@@ -621,10 +718,8 @@ fn hoistable_instantiation(
 /// - top-level `Let`/`Param`/`Constraint` members;
 /// - the same members inside a guarded group (`where <guard> { … } else { … }`),
 ///   through both arms and nested groups (task 10037). Their lets are minted at
-///   the TOP LEVEL, immediately before the outermost group: a geometry let
-///   inside a guarded arm emits no realization, and every group-declared name
-///   is registered in the flat entity scope, so the top-level let resolves the
-///   predicate's free names;
+///   the TOP LEVEL, immediately before the outermost group, because a geometry
+///   let inside a guarded arm emits no realization;
 /// - top-level constraint-def instantiations (task 10037). `instantiate`
 ///   yields an instantiation's def predicates with its arguments substituted,
 ///   or `None` when it will not expand. The lets their queries hoist are
@@ -636,8 +731,15 @@ fn hoistable_instantiation(
 /// member compiler drops it, so a let minted for it would realize for
 /// nothing) and match-cluster members.
 ///
-/// No guard is consulted, neither a member's `where` clause nor a group's
-/// guard. The synthetic realization is therefore unguarded: a known gap, not a
+/// Every lifted let is unconditional, so at every one of these lift points a
+/// query whose argument reads a conditionally declared name
+/// ([`conditionally_declared_names`]) is left in place, to be refused by
+/// [`unhoisted_query_error`]. Lifting it under its guard would need guard-gated
+/// realization, which #8450 owns.
+///
+/// The consuming member's guard is never consulted, neither its own `where`
+/// clause nor its group's guard. The synthetic realization is therefore
+/// unguarded: a known gap, not a
 /// contract, owned by #8450 and pinned by
 /// `known_gap_constraint_where_guard_does_not_gate_its_hoisted_realization`,
 /// `known_gap_guarded_group_does_not_gate_its_hoisted_realization` and
@@ -654,9 +756,14 @@ pub(crate) fn desugar_inline_geometry_query_args(
     functions: &[CompiledFunction],
     instantiate: &dyn Fn(&reify_ast::ConstraintInstDecl) -> Option<Vec<reify_ast::Expr>>,
 ) -> Option<DesugaredMembers> {
+    let conditional_names = conditionally_declared_names(members);
+    let scope = LiftScope {
+        functions,
+        conditional_names: &conditional_names,
+    };
     let has_any = members.iter().any(|m| {
-        member_has_hoistable_query(m, functions)
-            || hoistable_instantiation(m, functions, instantiate).is_some()
+        member_has_hoistable_query(m, scope)
+            || hoistable_instantiation(m, scope, instantiate).is_some()
     });
     if !has_any {
         return None;
@@ -667,17 +774,11 @@ pub(crate) fn desugar_inline_geometry_query_args(
     let mut instantiation_hoists = InstantiationHoists::default();
     let mut counter: usize = 0;
     for member in members {
-        if let Some(instantiated) = hoistable_instantiation(member, functions, instantiate) {
+        if let Some(instantiated) = hoistable_instantiation(member, scope, instantiate) {
             if instantiation_hoists.rewritten(&instantiated).is_none() {
                 let mut rewritten = instantiated.clone();
                 for predicate in &mut rewritten {
-                    hoist_queries_in_expr(
-                        predicate,
-                        &mut counter,
-                        functions,
-                        &mut out,
-                        &mut minted,
-                    );
+                    hoist_queries_in_expr(predicate, &mut counter, scope, &mut out, &mut minted);
                 }
                 instantiation_hoists.entries.push((instantiated, rewritten));
             }
@@ -685,7 +786,7 @@ pub(crate) fn desugar_inline_geometry_query_args(
             continue;
         }
         let mut member = member.clone();
-        hoist_member(&mut member, &mut counter, functions, &mut out, &mut minted);
+        hoist_member(&mut member, &mut counter, scope, &mut out, &mut minted);
         out.push(member);
     }
     Some(DesugaredMembers {

@@ -146,7 +146,10 @@ knowing before you debug the number:
    structural rather than a free-identifier analysis, so an inline argument that happens to use no
    bound name is refused too. Remedy: declare the geometry as a `let` of the structure and query
    that name. When the geometry depends on the bound variable itself there is no let-bound rewrite
-   to reach for today.
+   to reach for today. Even inside the reached body, an inline argument that reads a conditionally
+   declared name (a `param` or `let` declared inside a guarded group, or carrying its own `where`
+   clause) is never lifted, because the synthetic let is unconditional; it is the same compile
+   error. Remedy: declare those names unconditionally.
 3. **No OCCT.** The kernel gate is all-or-nothing, not per-query: with OCCT unavailable the whole
    geometry pipeline is skipped, every query cell stays `undef`, and the exit code is still 0. There
    is no per-query fallback to a cheaper representation, so do not write code that expects one.

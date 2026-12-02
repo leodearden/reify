@@ -5758,14 +5758,18 @@ pub enum DiagnosticCode {
     /// inline geometry-constructing call the entity's hoist could not lift
     /// into a realized `let`: a binder-scoped position, a `forall` body, a
     /// purpose body, and every other position outside a structure's own
-    /// members, guarded groups and constraint-def instantiations. Such a
-    /// query could only ever evaluate Indeterminate. A query over a named
-    /// geometry (a `let`, a subject path) is never refused.
+    /// members, guarded groups and constraint-def instantiations. Within those
+    /// positions too, an inline argument that reads a conditionally declared
+    /// name (a `param`/`let` declared in a guarded group or under its own
+    /// `where` clause) is never lifted, because the lifted `let` is
+    /// unconditional. Such a query could only ever evaluate Indeterminate. A
+    /// query over a named geometry (a `let`, a subject path) is never refused.
     ///
     /// Canonical message: ``"the inline geometry argument of `<query>` is
     /// never realized in this position, so `<query>` can never be evaluated
-    /// here …; declare the geometry as a `let` of the structure and query
-    /// that name"``.
+    /// here …; declare the geometry as a `let` of the structure, outside any
+    /// guarded group or `where` clause and reading only unconditionally
+    /// declared names, and query that name"``.
     ///
     /// Severity: Error.
     InlineGeometryQueryNotHoisted,
