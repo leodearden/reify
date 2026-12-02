@@ -550,6 +550,105 @@ const CTOR_CONFORMANCE_REJECTION_FIXTURES: &[(&str, Option<&str>, &str)] = &[
          asserts only that it exits 1",
     ),
     (
+        "tests/prd-gate/fixtures/migration_v0_3_direction_default_before.ri",
+        Some("axis_dir"),
+        "the v0.3-alpha migration note's before-image for \
+         \"A `Direction` parameter takes a `Direction` (already rejected at v0.2-alpha)\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_frames_before.ri",
+        Some("frame"),
+        "the v0.3-alpha migration note's before-image for \
+         \"`Frame3` and `MaterialFrame` are replaced by `Frame`\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_joint_axis_before.ri",
+        Some("axis"),
+        "the v0.3-alpha migration note's before-image for \
+         \"A joint axis is a `Direction` (already rejected at v0.2-alpha)\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_directions_before.ri",
+        Some("build_direction"),
+        "the v0.3-alpha migration note's before-image for \
+         \"Load, forcing and build directions are `Direction`s\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_directions_before.ri",
+        Some("direction"),
+        "the v0.3-alpha migration note's before-image for \
+         \"Load, forcing and build directions are `Direction`s\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_magnitudes_before.ri",
+        Some("force"),
+        "the v0.3-alpha migration note's before-image for \
+         \"FEA load magnitudes carry their unit\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_magnitudes_before.ri",
+        Some("force_density"),
+        "the v0.3-alpha migration note's before-image for \
+         \"FEA load magnitudes carry their unit\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_magnitudes_before.ri",
+        Some("magnitude"),
+        "the v0.3-alpha migration note's before-image for \
+         \"FEA load magnitudes carry their unit\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_magnitudes_before.ri",
+        Some("traction"),
+        "the v0.3-alpha migration note's before-image for \
+         \"FEA load magnitudes carry their unit\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_mass_properties_origin_before.ri",
+        Some("origin"),
+        "the v0.3-alpha migration note's before-image for \
+         \"`MassProperties` has no `origin`\" (E_CTOR_UNKNOWN_FIELD); the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_pressure_direction_before.ri",
+        Some("direction"),
+        "the v0.3-alpha migration note's before-image for \
+         \"`PressureLoad.direction` is a `PressureDirection`\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
         "tests/prd-gate/fixtures/s15_pressure_direction_unknown.ri",
         Some("direction"),
         "S15 T6's String PressureLoad direction, a check-time signal since direction-typing κ \
