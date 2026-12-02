@@ -11,6 +11,7 @@ mod dependent_reads;
 mod discrete_fallback;
 mod dual_jacobian;
 pub mod hc4;
+mod inequality;
 pub mod interval;
 pub mod linalg;
 pub mod relate_solve;
