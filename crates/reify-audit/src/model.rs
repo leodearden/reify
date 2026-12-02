@@ -1141,6 +1141,133 @@ mod tests {
         }
     }
 
+    /// The JSON a finding serialises to carries its typed fields beside the
+    /// legacy ones, and deserialising it checks the typed fields agree.
+    mod wire {
+        use crate::kind::{Kind, PdiagKind, PtodoKind, UnexaminedScope};
+        use crate::model::{EvidenceRef, Finding, Severity};
+        use serde_json::{Value, json};
+        use std::collections::BTreeSet;
+
+        fn g_allow_at_line_9() -> Finding {
+            Finding::at_line(
+                Kind::PTodo(PtodoKind::GAllowOrphaned),
+                Severity::High,
+                "a.rs",
+                9,
+                None,
+                "#1 status=done: // G-allow: x",
+            )
+        }
+
+        fn ratchet_at_path() -> Finding {
+            Finding::at_path(
+                Kind::PDiag(PdiagKind::Ratchet),
+                Severity::High,
+                "crates/x/src/a.rs",
+                "crates/x/src/a.rs has 2 code-less site(s)",
+            )
+        }
+
+        fn phantom_done_for_task_8612() -> Finding {
+            Finding::for_task(Kind::P5PhantomDone, Severity::High, "8612", "no provenance")
+                .with_evidence(EvidenceRef::MetadataFiles { entries: vec!["a.rs".to_string()] })
+        }
+
+        fn task_unexamined_run_level() -> Finding {
+            Finding::run_level(
+                Kind::P1TaskUnexamined(UnexaminedScope::Run),
+                Severity::Low,
+                "P1 ran without jcodemunch this run",
+            )
+        }
+
+        fn one_of_every_locus() -> [Finding; 4] {
+            [g_allow_at_line_9(), ratchet_at_path(), phantom_done_for_task_8612(), task_unexamined_run_level()]
+        }
+
+        fn to_value(finding: &Finding) -> Value {
+            serde_json::to_value(finding).expect("serialise")
+        }
+
+        fn rejection(value: Value) -> String {
+            match serde_json::from_value::<Finding>(value) {
+                Ok(finding) => panic!("accepted {finding:?}"),
+                Err(e) => e.to_string().to_lowercase(),
+            }
+        }
+
+        #[test]
+        fn a_finding_serialises_its_typed_and_legacy_keys() {
+            let value = to_value(&g_allow_at_line_9());
+            let keys: BTreeSet<&str> = value.as_object().expect("an object").keys().map(String::as_str).collect();
+            let expected = [
+                "pattern", "kind", "severity", "subject", "subject_key", "task_id", "summary", "detail",
+                "evidence",
+            ];
+            assert_eq!(keys, BTreeSet::from(expected));
+        }
+
+        #[test]
+        fn the_kind_is_its_token_the_summary_rendered_and_the_detail_raw() {
+            let value = to_value(&g_allow_at_line_9());
+            assert_eq!(value["pattern"], "PTodo");
+            assert_eq!(value["kind"], "g-allow-orphaned");
+            assert_eq!(value["summary"], "g-allow-orphaned: line 9: #1 status=done: // G-allow: x");
+            assert_eq!(value["detail"], "#1 status=done: // G-allow: x");
+        }
+
+        #[test]
+        fn the_subject_is_a_tagged_path_or_task_or_the_bare_run() {
+            assert_eq!(to_value(&ratchet_at_path())["subject"], json!({"path": "crates/x/src/a.rs"}));
+            assert_eq!(to_value(&phantom_done_for_task_8612())["subject"], json!({"task": "8612"}));
+            assert_eq!(to_value(&task_unexamined_run_level())["subject"], json!("run"));
+        }
+
+        #[test]
+        fn subject_key_and_the_legacy_task_id_are_the_subjects_key() {
+            for finding in one_of_every_locus() {
+                let value = to_value(&finding);
+                assert_eq!(value["subject_key"], finding.subject().key(), "{value}");
+                assert_eq!(value["task_id"], finding.subject().key(), "{value}");
+            }
+        }
+
+        #[test]
+        fn a_finding_of_every_locus_round_trips() {
+            for finding in one_of_every_locus() {
+                let back: Finding = serde_json::from_value(to_value(&finding)).expect("deserialise");
+                assert_eq!(back, finding);
+            }
+        }
+
+        #[test]
+        fn a_kind_token_outside_its_pattern_is_rejected_naming_both() {
+            let mut value = to_value(&ratchet_at_path());
+            value["kind"] = json!("untracked");
+            let error = rejection(value);
+            assert!(error.contains("pdiag") && error.contains("untracked"), "{error}");
+        }
+
+        #[test]
+        fn a_subject_contradicting_the_kinds_locus_is_rejected_naming_both() {
+            let mut value = to_value(&g_allow_at_line_9());
+            value["subject"] = json!("run");
+            let error = rejection(value);
+            assert!(error.contains("g-allow-orphaned") && error.contains("run"), "{error}");
+        }
+
+        #[test]
+        fn a_derived_field_disagreeing_with_the_fields_is_rejected_naming_both() {
+            for (key, stale) in [("summary", "untracked: x"), ("subject_key", "b.rs"), ("task_id", "b.rs")] {
+                let mut value = to_value(&g_allow_at_line_9());
+                value[key] = json!(stale);
+                let error = rejection(value);
+                assert!(error.contains(key) && error.contains(stale), "{key}: {error}");
+            }
+        }
+    }
+
     /// The nine-field record `tests/common/task_json.rs` and
     /// `scripts/smoke-predone-hook.sh` write into a `--tasks-file` still
     /// parses: the hold facts default to "no edges, nothing set".

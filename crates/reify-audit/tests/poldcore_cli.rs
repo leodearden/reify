@@ -179,7 +179,7 @@ fn assert_only_missed(out: &Output) {
         Some("POldCoreHold"),
         "{finding:#}"
     );
-    assert_eq!(finding["task_id"].as_str(), Some(MISSED), "{finding:#}");
+    assert_eq!(finding["subject_key"].as_str(), Some(MISSED), "{finding:#}");
     let summary = finding["summary"]
         .as_str()
         .expect("a finding's summary is a string");

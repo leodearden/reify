@@ -240,7 +240,7 @@ fn assert_one_run_level_unexamined(findings: &[Value], pattern: &str, reason: &s
     let finding = matching[0];
     assert_eq!(finding["severity"].as_str(), Some("Low"), "{finding:#}");
     assert_eq!(
-        finding["task_id"].as_str(),
+        finding["subject_key"].as_str(),
         Some(""),
         "the start-of-run record is run-level, not about one task: {finding:#}"
     );
@@ -342,7 +342,7 @@ fn assert_phantom_done_reported(findings: &[Value], task_id: &str) {
     assert!(
         findings.iter().any(|f| f["pattern"] == "P5PhantomDone"
             && f["severity"] == "High"
-            && f["task_id"] == task_id),
+            && f["subject_key"] == task_id),
         "P5's provenance pass must still report the phantom-done task: {:#}",
         Value::Array(findings.to_vec())
     );
