@@ -1114,7 +1114,13 @@ impl OcctKernel {
         axis_dir: [f64; 3],
         angle_rad: f64,
     ) -> Result<(GeometryHandle, SweepOpHistoryRecords), GeometryError> {
-        history::revolve_with_history(&mut self.store, profile_id, axis_origin, axis_dir, angle_rad)
+        history::revolve_with_history(
+            &mut self.store,
+            profile_id,
+            axis_origin,
+            axis_dir,
+            angle_rad,
+        )
     }
 
     /// Sweep `profile` along `path` (a wire) via `BRepOffsetAPI_MakePipe`,
@@ -1734,7 +1740,17 @@ impl OcctKernel {
         dy: f64,
         dz: f64,
     ) -> GeometryHandleId {
-        fixtures::placed(&mut self.store, src_handle, ax, ay, az, angle_rad, dx, dy, dz)
+        fixtures::placed(
+            &mut self.store,
+            src_handle,
+            ax,
+            ay,
+            az,
+            angle_rad,
+            dx,
+            dy,
+            dz,
+        )
     }
 
     /// Build a half-space via the OCCT FFI and store it in the kernel, returning
