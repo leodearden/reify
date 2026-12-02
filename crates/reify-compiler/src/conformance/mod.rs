@@ -4473,10 +4473,9 @@ mod tests {
     /// REJECTS a conflicting dimension.
     ///
     /// `matrix_param_accepts_matrix_arg_without_arity_check` below builds a
-    /// DIMENSIONLESS `Matrix` arg, so it exercises only
-    /// [`crate::type_acceptance::arg_quantity_slot_dimension`]'s `None` return; the family's one `.ri`-level
-    /// tightening fixture routes through a `Type::Tensor` arg. This is the
-    /// `Type::Matrix`-arg reject leg.
+    /// same-dimension `Matrix` arg, so it exercises only the accept leg; the
+    /// family's one `.ri`-level tightening fixture routes through a `Type::Tensor`
+    /// arg. This is the `Type::Matrix`-arg reject leg.
     ///
     /// Note the deliberate arity AGREEMENT here (`Matrix<3,3>` at `Matrix<3,3>`):
     /// the arm applies no arity check, so the quantity slot is the only thing
@@ -4647,7 +4646,9 @@ mod tests {
             Type::Matrix {
                 m: 2,
                 n: 2,
-                quantity: Box::new(Type::dimensionless_scalar()),
+                quantity: Box::new(Type::Scalar {
+                    dimension: DimensionVector::LENGTH,
+                }),
             },
         );
         let param_type = Type::Matrix {
@@ -4674,7 +4675,7 @@ mod tests {
             diagnostics.len(),
             0,
             "a Matrix-typed arg must be accepted at a Matrix param (nominal family self-accept, \
-             loose quantity, NO arity check), got {}: {:?}",
+             NO arity check), got {}: {:?}",
             diagnostics.len(),
             diagnostics,
         );
