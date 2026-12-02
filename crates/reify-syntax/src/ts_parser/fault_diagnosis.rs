@@ -16,10 +16,18 @@
 //! - [`last_let_anchor_before`] — the nearest preceding anchor for a given fault, by binary
 //!   search over that source-ordered table.
 //! - [`MAX_DIAGNOSTICS`] — the per-`ERROR`-node budget those reports are spent against.
+//! - [`first_error_or_missing_descendant`] — the first fault in a subtree, where every
+//!   narrowed single-fault report is located.
+//! - [`fault_backstop`] — INV-SF-7's safety half at module level: one error for each faulty
+//!   top-level unit that no emitted error touches, so a CST fault never parses silently.
 //!
-//! Everything here takes a bare `tree_sitter::Node` and reads no lowering state, so the
-//! policy that consumes it — which fault earns which message, and how the budget is spent —
-//! stays with `Lowering::diagnose_error_node`, its sole caller.
+//! Everything here takes a bare `tree_sitter::Node` (and, for the backstop, the errors
+//! already emitted) and reads no lowering state, so the policy that consumes the
+//! `ERROR`-node facts — which fault earns which message, and how the budget is spent — stays
+//! with `Lowering::diagnose_error_node`.
+
+use reify_ast::ParseError;
+use reify_core::SourceSpan;
 
 /// Upper bound on diagnostics from a single `ERROR` node, so a badly broken file cannot bury
 /// its first real error under recovery noise. Truncation is always announced — never silent.
@@ -109,6 +117,59 @@ pub(super) fn faults_strictly_inside(node: tree_sitter::Node<'_>) -> Vec<tree_si
             }
             if parent == node {
                 return out;
+            }
+        }
+    }
+}
+
+/// Walk `node`'s descendants depth-first and return the first node whose
+/// `is_error()` or `is_missing()` is true, pruning subtrees where
+/// `has_error()` is false for O(1) early-out on clean branches.
+///
+/// Uses an iterative `TreeCursor` pre-order walk (goto_first_child /
+/// goto_next_sibling / goto_parent) rather than recursion, so deeply-nested
+/// type-arg trees cannot cause a stack overflow — matching the iterative
+/// tree-walk pattern used elsewhere in this file.
+///
+/// Uses the same `is_error() || is_missing()` predicate as the test-only
+/// `count_errors` helper (`ts_parser::tests`) and the production guards
+/// in struct/connect lowering — keeping the predicate shape canonical.
+///
+/// Returns `None` only when the subtree contains no ERROR or MISSING node.
+/// For a node whose `has_error()` holds this cannot happen, so callers treat
+/// `None` as a purely defensive fallback and anchor at the node itself.
+pub(super) fn first_error_or_missing_descendant(
+    node: tree_sitter::Node<'_>,
+) -> Option<tree_sitter::Node<'_>> {
+    if node.is_error() || node.is_missing() {
+        return Some(node);
+    }
+    if !node.has_error() {
+        return None; // O(1) prune — no error anywhere in this subtree
+    }
+    // Iterative pre-order DFS: descend into subtrees that contain an error,
+    // skip clean subtrees in O(1), and terminate when we ascend back to `node`.
+    let mut cursor = node.walk();
+    if !cursor.goto_first_child() {
+        return None; // defensive: has_error() true but node has no children
+    }
+    loop {
+        let cur = cursor.node();
+        if cur.is_error() || cur.is_missing() {
+            return Some(cur);
+        }
+        // Descend only into subtrees that contain an error (O(1) per node).
+        if cur.has_error() && cursor.goto_first_child() {
+            continue;
+        }
+        // No error in this subtree (or no children); advance to next sibling,
+        // ascending as needed until we find one or return to the starting node.
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() || cursor.node() == node {
+                return None;
             }
         }
     }
@@ -238,6 +299,65 @@ pub(super) fn collect_let_anchors(node: tree_sitter::Node<'_>) -> Vec<LetAnchor>
 pub(super) fn last_let_anchor_before(anchors: &[LetAnchor], before: usize) -> Option<LetAnchor> {
     let idx = anchors.partition_point(|a| a.start_byte < before);
     idx.checked_sub(1).map(|i| anchors[i])
+}
+
+/// The errors that make `errors` cover every CST fault under `root`: one for each faulty
+/// top-level unit that no element of `errors` touches, in source order.
+///
+/// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md), safety half: a
+/// subtree with an ERROR or MISSING node lowers to an AST that no longer matches its source,
+/// so it must never parse with no error. The lowering reports most faults itself, with a
+/// precise message; this guarantees the property for the ones it does not, rather than
+/// resting it on every lowering path remembering to check.
+///
+/// A unit is a direct child of `root` with a fault, or `root` itself when it is an `ERROR`
+/// whose children are all clean (an unclosed body at end of input). At most one error per
+/// unit, located at its first fault, worded only by its kind: no source excerpt.
+pub(super) fn fault_backstop(
+    root: tree_sitter::Node<'_>,
+    errors: &[ParseError],
+) -> Vec<ParseError> {
+    faulty_units(root)
+        .into_iter()
+        .filter(|unit| !errors.iter().any(|e| touches(e.span, *unit)))
+        .map(|unit| {
+            let anchor = first_error_or_missing_descendant(unit).unwrap_or(unit);
+            ParseError::new(
+                format!("syntax error in {}", fault_context(unit.kind())),
+                SourceSpan::new(anchor.start_byte() as u32, anchor.end_byte() as u32),
+            )
+        })
+        .collect()
+}
+
+/// `root`'s direct children with a fault, or `[root]` when none has one yet `root` does. For a
+/// non-`ERROR` root a fault always lies in some child, so that fallback is an `ERROR` root.
+fn faulty_units(root: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+    let mut cursor = root.walk();
+    let children: Vec<_> = root
+        .children(&mut cursor)
+        .filter(|c| c.has_error())
+        .collect();
+    if children.is_empty() && root.has_error() {
+        vec![root]
+    } else {
+        children
+    }
+}
+
+/// Does `span` overlap or abut `node`? Inclusive at both ends, so a zero-width span (a
+/// MISSING token) at the node's edge counts.
+fn touches(span: SourceSpan, node: tree_sitter::Node<'_>) -> bool {
+    span.start as usize <= node.end_byte() && node.start_byte() <= span.end as usize
+}
+
+/// How a backstop message names a unit of `kind`: the kind in words, with an `ERROR` read as
+/// the source file, the wording the lowering uses for a top-level `ERROR`.
+fn fault_context(kind: &str) -> String {
+    match kind {
+        "ERROR" => "source file".to_string(),
+        _ => kind.replace('_', " "),
+    }
 }
 
 /// Parse `source` and hand the root node to `f`. Deliberately tolerates a broken parse:
@@ -542,12 +662,19 @@ mod tests {
     fn fault_backstop_counts_a_touching_error_inclusively() {
         with_root("\n\nstructure S<T: > { param x: Real = 1 }", |root| {
             let units = faulty_children(root);
-            assert_eq!(units.len(), 1, "premise: exactly one faulty top-level child");
+            assert_eq!(
+                units.len(),
+                1,
+                "premise: exactly one faulty top-level child"
+            );
             let (start, end) = (units[0].start_byte(), units[0].end_byte());
 
             for (what, error) in [
                 ("zero-width at the unit's end byte", parse_error(end, end)),
-                ("ending exactly at the unit's start byte", parse_error(0, start)),
+                (
+                    "ending exactly at the unit's start byte",
+                    parse_error(0, start),
+                ),
                 ("inside the unit", parse_error(start + 1, start + 2)),
             ] {
                 let backstop = fault_backstop(root, &[error]);

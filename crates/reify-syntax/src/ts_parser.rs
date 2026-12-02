@@ -13,7 +13,8 @@ mod fault_diagnosis;
 mod unit_exponent;
 
 use fault_diagnosis::{
-    MAX_DIAGNOSTICS, collect_let_anchors, faults_strictly_inside, last_let_anchor_before,
+    MAX_DIAGNOSTICS, collect_let_anchors, fault_backstop, faults_strictly_inside,
+    first_error_or_missing_descendant, last_let_anchor_before,
 };
 
 /// Check a child node for errors before lowering it. If the node has errors, refuse it
@@ -89,59 +90,6 @@ pub fn parse_with_prelude_enums<'a>(
         content_hash,
         pragmas: lowering.module_pragmas,
         declared_module_path: lowering.declared_module_path,
-    }
-}
-
-// ── Tree-walk helpers ────────────────────────────────────────────────────────
-
-/// Walk `node`'s descendants depth-first and return the first node whose
-/// `is_error()` or `is_missing()` is true, pruning subtrees where
-/// `has_error()` is false for O(1) early-out on clean branches.
-///
-/// Uses an iterative `TreeCursor` pre-order walk (goto_first_child /
-/// goto_next_sibling / goto_parent) rather than recursion, so deeply-nested
-/// type-arg trees cannot cause a stack overflow — matching the iterative
-/// tree-walk pattern used elsewhere in this file.
-///
-/// Uses the same `is_error() || is_missing()` predicate as the test-only
-/// `count_errors` helper (`ts_parser::tests`) and the production guards
-/// in struct/connect lowering — keeping the predicate shape canonical.
-///
-/// Returns `None` only when the subtree contains no ERROR or MISSING node.
-/// Under the `has_error()` precondition at its sole call site this cannot
-/// happen, so `None` is a purely defensive fallback.
-fn first_error_or_missing_descendant(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    if node.is_error() || node.is_missing() {
-        return Some(node);
-    }
-    if !node.has_error() {
-        return None; // O(1) prune — no error anywhere in this subtree
-    }
-    // Iterative pre-order DFS: descend into subtrees that contain an error,
-    // skip clean subtrees in O(1), and terminate when we ascend back to `node`.
-    let mut cursor = node.walk();
-    if !cursor.goto_first_child() {
-        return None; // defensive: has_error() true but node has no children
-    }
-    loop {
-        let cur = cursor.node();
-        if cur.is_error() || cur.is_missing() {
-            return Some(cur);
-        }
-        // Descend only into subtrees that contain an error (O(1) per node).
-        if cur.has_error() && cursor.goto_first_child() {
-            continue;
-        }
-        // No error in this subtree (or no children); advance to next sibling,
-        // ascending as needed until we find one or return to the starting node.
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() || cursor.node() == node {
-                return None;
-            }
-        }
     }
 }
 
@@ -246,7 +194,9 @@ impl<'a> Lowering<'a> {
 
     /// Push a parse error diagnostic.
     fn push_error(&self, message: String, span: SourceSpan) {
-        self.errors.borrow_mut().push(ParseError { message, span });
+        self.errors
+            .borrow_mut()
+            .push(ParseError::new(message, span));
     }
 
     /// Push a parse error for a faulty subtree, narrowing the span to the first
@@ -1415,7 +1365,7 @@ impl<'a> Lowering<'a> {
     /// base is inserted as a zero-width `identifier` (so `child_by_field_name("base")`
     /// returns `Some(missing)` and the `Some` arm fires instead).  This helper
     /// exists as a defensive guard aligned with the file's no-stack-overflow norm
-    /// (see the iterative `first_error_or_missing_descendant` walk, ts_parser.rs:84-133).
+    /// (see the iterative walk in `fault_diagnosis::first_error_or_missing_descendant`).
     fn qualified_type_recovery_base(&self, node: tree_sitter::Node) -> TypeExpr {
         TypeExpr {
             kind: TypeExprKind::Named {
