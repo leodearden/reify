@@ -331,8 +331,10 @@ assert "control: with the export stripped, the gate child records REIFY_GATE_EXC
 # pins the DEFAULT (nothing set => heavy members excluded); this pins that the
 # default is a default. An operator who deliberately wants full local heavy
 # coverage — the behaviour every local land had before task 6485 — asks for it
-# with REIFY_GATE_EXCLUDE_HEAVY=0 and gets it, accepting that a hang on that path
-# then attributes nothing (docs/prds/offline-deep-test-lane.md DA5).
+# with REIFY_GATE_EXCLUDE_HEAVY=0 and gets it, paying the heavy set's runtime on
+# every local land. A heavy hang on that path is still attributed by name:
+# nextest's 2160s per-test ceiling sits below the 3600s debug --workspace wall
+# (docs/prds/offline-deep-test-lane.md DA5, DA6).
 #
 # Invoked directly rather than through land(), because land()'s whole job is to
 # CLEAR this variable. The `env -u NAME … NAME=VALUE` form is the same one land()
