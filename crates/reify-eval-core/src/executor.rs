@@ -1686,8 +1686,7 @@ impl Executor {
     /// record of the opener of its view, if any, or in its own record where
     /// it read through a view it opened, and queues it.
     fn reply_to_body(&mut self, key: NodeKey, answers: Answers) {
-        recorder::reads(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
-        recorder::read_through_view(key, &answers, &self.indexes, &mut self.tasks);
+        recorder::replied(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
         let task = self.tasks.get_mut(&key).expect("a body replied to is held");
         task.answer_read(answers, self.indexes.of(key.state));
         self.queue(key);

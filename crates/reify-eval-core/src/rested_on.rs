@@ -257,12 +257,16 @@ impl<N: Ord + Copy> Recording<N> {
         self.pending.entry(reader).or_default().unpinned = true;
     }
 
-    /// Notes that the opener itself read `read` as `content`, which did not
-    /// depend on the substitution: through a view, or as the declaration of
-    /// a declarer its own passed binding walked through.
-    pub fn rested_on(&mut self, read: Read, content: Content) {
+    /// Notes that the opener itself read `read`, which did not depend on the
+    /// substitution: through a view, or as the declaration of a declarer
+    /// its own passed binding walked through. A member holds what its first
+    /// read found, so `content` is worked out only where `read` is not a
+    /// member yet.
+    pub fn rested_on(&mut self, read: Read, content: impl FnOnce() -> Content) {
         let order = self.next();
-        self.members.entry(read).or_insert((order, content));
+        self.members
+            .entry(read)
+            .or_insert_with(|| (order, content()));
     }
 
     /// Notes that `node` was declared by a run not known to depend.

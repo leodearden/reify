@@ -175,8 +175,8 @@ impl Task {
     /// substitution any answer did. A read through a view it opened is replied to with what
     /// depended on that view's substitution, which its own answer does not
     /// depend on: its run is in the state that opened the view. What such
-    /// a read rested on the executor has already noted in its recording.
-    /// `own` is the index of its own state.
+    /// a read rested on, `recorder::replied` notes in its recording before
+    /// the reply. `own` is the index of its own state.
     pub fn answer_read(&mut self, mut answers: Answers, own: &Index) {
         if let Some(substitution) = answers.through_view() {
             let (wanted, contents) = (answers.wanted(), answers.contents());

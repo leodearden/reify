@@ -107,19 +107,33 @@ pub(crate) fn reads(
     }
 }
 
+/// Notes what the body at `reader` read, as `answers` give it, before they
+/// are replied to it: a read through a view it opened, in its own record;
+/// any other, as `reads` does, in the record of the opener of its view.
+pub(crate) fn replied(
+    reader: NodeKey,
+    answers: &Answers,
+    indexes: &Indexes,
+    paths: &PathTable,
+    tasks: &mut BTreeMap<NodeKey, Task>,
+) {
+    if answers.through_view().is_some() {
+        read_through_view(reader, answers, indexes, tasks);
+    } else {
+        reads(reader, answers, indexes, paths, tasks);
+    }
+}
+
 /// Notes, in the record of the body at `opener`, what it read through a
-/// view it opened, if `answers` are of such a read: the declaration of
-/// each declarer a passed binding of its own was read through, as its own
-/// state holds it, then each item that did not depend.
-pub(crate) fn read_through_view(
+/// view it opened, as `answers` give it: the declaration of each declarer
+/// a passed binding of its own was read through, as its own state holds
+/// it, then each item that did not depend.
+fn read_through_view(
     opener: NodeKey,
     answers: &Answers,
     indexes: &Indexes,
     tasks: &mut BTreeMap<NodeKey, Task>,
 ) {
-    if answers.through_view().is_none() {
-        return;
-    }
     let recording = tasks
         .get_mut(&opener)
         .expect("a body that read through its view is held")
@@ -128,7 +142,7 @@ pub(crate) fn read_through_view(
     for item in answers.items() {
         walked(recording, item.through, index);
         if let (Some(read), false) = (item.read, item.depended) {
-            recording.rested_on(read.clone(), item.content);
+            recording.rested_on(read.clone(), || item.content);
         }
     }
 }
@@ -140,7 +154,7 @@ pub(crate) fn read_through_view(
 /// answer says which declaration was read.
 pub(crate) fn walked(recording: &mut Recording<NodeKey>, through: &[PathId], index: &Index) {
     for declarer in through {
-        let content = declaration_content(*declarer, index);
+        let content = || declaration_content(*declarer, index);
         recording.rested_on(Read::Declaration(*declarer), content);
     }
 }
