@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::content::Content;
 use crate::declaration::Declaration;
-use crate::declared_children::DeclaredChildren;
+use crate::declared_children::{DeclaredChildren, RunDeclarers};
 use crate::dependence::Dependence;
 use crate::index::{Declared, Entry, Index, Place, StateId};
 use crate::key::Key;
@@ -85,6 +85,11 @@ impl Lookup {
         &self.children
     }
 
+    /// The ancestors whose runs declared the way down to its node's path.
+    pub fn run_declarers(&self) -> &RunDeclarers {
+        &self.declared.run_declarers
+    }
+
     /// The level of the deepest substitution the answer it finds depends
     /// on so far.
     pub fn dependence(&self) -> Dependence {
@@ -98,18 +103,18 @@ impl Lookup {
     }
 
     /// Gives up the lookup, which found the result `outcome` of `content`:
-    /// the node's final answer, with the node's declaration, the steps of
-    /// the children it declared, the level of the deepest substitution the
+    /// the node's final answer, with the node's declaration, the children
+    /// it declared with theirs, the level of the deepest substitution the
     /// result depended on and what it read. Found after checking what a
     /// view-opener's trials rested on, it is a view-opener's answer.
     pub fn found(self, outcome: Outcome<Erased>, content: Content) -> Entry {
         let opened_view = self.is_checking();
         Entry {
             declaration: Some(self.declared.declaration),
-            children_declared: self.children.into_steps(),
+            children_declared: self.children.into_record(),
             reads: self.reads.into(),
             opened_view,
-            under_declared_child: self.declared.under_declared_child,
+            run_declarers: self.declared.run_declarers,
             ..Entry::settled(outcome, content, self.dependence)
         }
     }

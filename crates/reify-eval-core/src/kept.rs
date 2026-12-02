@@ -1,11 +1,18 @@
-//! What a new snapshot inherits (contract 4.4, PRD 12.2): what is kept, at
-//! its first request, in the index of the snapshot it was edited from, less
-//! the entries no snapshot inherits. Whether it inherits at all, and which
-//! places changed between the two, are decided here; confirming what it
+//! What a new snapshot inherits (contract 4.4, 7.1, PRD 12.2): what is
+//! kept, at its first request, in the index of the snapshot it was edited
+//! from, less the entries no snapshot inherits. A node whose run declared
+//! children is inherited with them; a kept child reads its own declaration
+//! back from its declarer's record, a read that keeps nothing, so a child
+//! whose declarer is not inherited with it starts dirty. Whether a new
+//! snapshot inherits at all, which places changed between the two, and
+//! which entries start dirty, are decided here; confirming what it
 //! inherited is `confirm`'s.
+
+use std::collections::BTreeSet;
 
 use crate::index::{Index, Indexes, NodeKey, StateId};
 use crate::limits::Limits;
+use crate::path_table::PathId;
 use crate::path_table::PathTable;
 use crate::rested_on::Read;
 use crate::snapshot::Edited;
@@ -36,10 +43,12 @@ fn same(one: &Limits, other: &Limits) -> bool {
 }
 
 /// What a new snapshot's index took over from the one it was edited from:
-/// the places that changed, and how many inherited entries left it unkept
-/// or left out.
+/// the places that changed; the kept entries that back-read a node with no
+/// kept entry, which start dirty; and how many inherited entries left it
+/// unkept or left out.
 pub(crate) struct TakenOver {
     pub changed: Vec<Read>,
+    pub orphans: BTreeSet<PathId>,
     pub removed: u64,
 }
 
@@ -50,7 +59,9 @@ pub(crate) struct TakenOver {
 /// unkept is dropped; then each kept entry no snapshot inherits is
 /// removed. The places that changed are each input the edit changed, and
 /// the node and the declaration of each entry left out, which whatever
-/// read it answers afresh.
+/// read it answers afresh. The orphans are the kept entries that then
+/// back-read a node with no kept entry: one whose declarer, or the
+/// ancestor that declared the way down to it, was not inherited with it.
 pub(crate) fn take_over(
     indexes: &mut Indexes,
     state: StateId,
@@ -71,5 +82,10 @@ pub(crate) fn take_over(
         removed += indexes.remove_unconfirmed(NodeKey { state, path }, paths);
         changed.extend([Read::Node(path), Read::Declaration(path)]);
     }
-    TakenOver { changed, removed }
+    let orphans = indexes.of(state).orphans();
+    TakenOver {
+        changed,
+        orphans,
+        removed,
+    }
 }

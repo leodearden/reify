@@ -495,9 +495,9 @@ fn a_call_declaring_a_call() -> Vec<(InputKey, Input)> {
 /// G0 at seed 101 of REIFY_EVAL_CORE_SEQUENCES=2000, shrunk and restated
 /// with the toy kinds: with m0's child demanded, and so kept, filing m0
 /// raises its kept readers, and the child and its own child read one
-/// another. Neither is inherited by a new snapshot, so neither has a place
-/// in the order a confirmation takes entries in, and the raise passes them
-/// by. The core comes to idle with both answers told.
+/// another. The grandchild's read of its own declaration from the child's
+/// record is a back read, no link of the kept set, so the raise meets no
+/// ring. The core comes to idle with both answers told.
 #[test]
 fn filing_a_call_whose_child_declares_a_child_comes_to_an_end() {
     let mut core = toy::with_calls().build();

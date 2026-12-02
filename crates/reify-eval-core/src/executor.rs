@@ -19,7 +19,7 @@ use crate::core_id::CoreId;
 use crate::counters::Counters;
 use crate::cycle;
 use crate::declaration::Declaration;
-use crate::declared_children::Conflict;
+use crate::declared_children::{Conflict, RunDeclarers};
 use crate::demand::Demand;
 use crate::dependence::Dependence;
 use crate::event::{Event, RequestError, RequestId};
@@ -232,6 +232,7 @@ impl Executor {
         let walk = Walk::start(
             Arc::clone(&edited.changed),
             &taken.changed,
+            &taken.orphans,
             self.indexes.of(state),
         );
         self.walks.insert(state.snapshot, walk);
@@ -507,7 +508,7 @@ impl Executor {
                         waiting,
                     );
                     self.counters.count_index_entries_touched(answered.touched);
-                    self.walk_settled(key, change);
+                    self.walk_settled(key, &change);
                     self.pass_on(key, answer, answered, &mut queue);
                 }
                 Work::Confirmed(key, entry) => {
@@ -521,7 +522,7 @@ impl Executor {
                     };
                     let answered =
                         finish::released(key, &mut self.waits, &mut self.requests, waiting);
-                    self.walk_settled(key, Change::NONE);
+                    self.walk_settled(key, &Change::NONE);
                     self.pass_on(key, answer, answered, &mut queue);
                 }
                 Work::Resolve(key) if self.unwanted(key) => {}
@@ -582,7 +583,7 @@ impl Executor {
                     read: declared_content(&declaration),
                     declaration,
                     dependence: Dependence::NONE,
-                    under_declared_child: false,
+                    run_declarers: RunDeclarers::default(),
                 }
             }
             Some((parent, step)) => {
@@ -657,7 +658,7 @@ impl Executor {
         };
         let entry = Entry {
             reads: index::own_declaration(declared.read),
-            under_declared_child: declared.under_declared_child,
+            run_declarers: declared.run_declarers,
             ..Entry::settled(outcome, content, declared.dependence)
         };
         Some(Work::Answered(key, entry))
@@ -718,7 +719,7 @@ impl Executor {
             read: Content::of_declaration(&declaration),
             declaration,
             dependence: self.dependence_so_far(reader),
-            under_declared_child: true,
+            run_declarers: self.run_declarers_of(reader).and(reader.path),
         };
         self.indexes
             .file_declared_by_run(key.state, key.path, &declared);
@@ -752,6 +753,16 @@ impl Executor {
                 .get(&key)
                 .copied()
                 .unwrap_or(Dependence::NONE),
+        }
+    }
+
+    /// The ancestors whose runs declared the way down to the path of the
+    /// lookup or body at `key`; none for any other node.
+    fn run_declarers_of(&self, key: NodeKey) -> RunDeclarers {
+        match (self.lookups.get(&key), self.tasks.get(&key)) {
+            (Some(lookup), _) => lookup.run_declarers().clone(),
+            (None, Some(task)) => task.run_declarers().clone(),
+            (None, None) => RunDeclarers::default(),
         }
     }
 
@@ -974,12 +985,18 @@ impl Executor {
     /// Notes in its snapshot's confirmation, if one goes on, that the
     /// entry at `key` counts as answered, as `change` says it differs from
     /// the one inherited there.
-    fn walk_settled(&mut self, key: NodeKey, change: Change) {
-        if key.state.view.is_some() {
+    fn walk_settled(&mut self, key: NodeKey, change: &Change) {
+        if key.state.view.is_some() || !self.walks.contains_key(&key.state.snapshot) {
             return;
         }
+        let paths = &mut self.paths;
+        let children: Vec<_> = change
+            .children()
+            .iter()
+            .map(|step| paths.child(key.path, step))
+            .collect();
         if let Some(walk) = self.walks.get_mut(&key.state.snapshot) {
-            walk.settled(key.path, change, self.indexes.of(key.state));
+            walk.settled(key.path, change, &children, self.indexes.of(key.state));
         }
     }
 

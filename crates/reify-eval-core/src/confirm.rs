@@ -14,6 +14,16 @@
 //! that dirty. Once no dirty entry is left, the deferred entries no reader
 //! re-checked are passed over, and every inherited entry never made dirty
 //! is confirmed with no work: nothing it read changed.
+//!
+//! A back read (`index`), a child's own declaration taken from its
+//! declarer's record or a declaration read from an ancestor whose run
+//! declared the way down, links nothing, so the walk covers it: an answer
+//! whose record of declared children differs at a step makes the entry at
+//! that step dirty, whatever became of its content; a changed declaration,
+//! and an entry deferred or gone from the index while dirty, make their
+//! back readers dirty; and an entry whose back-read node was not inherited
+//! with it starts dirty (`kept`). A child is re-checked only through its
+//! declarer: a reader deferred is no reason to re-check what it read.
 
 use std::collections::BTreeSet;
 use std::mem;
@@ -24,8 +34,9 @@ use crate::index::{Entry, Index, Order, Place, read_keys};
 use crate::input::InputKey;
 use crate::kinds::Kinds;
 use crate::path_table::{PathId, PathTable};
-use crate::resolve::{declaration_of, declared_content, root_declaration};
+use crate::resolve::{DeclaredBelow, declared_below, declared_content, root_declaration};
 use crate::rested_on::Read;
+use crate::step::Step;
 
 /// The confirmation of one new snapshot's inherited entries.
 pub(crate) struct Walk {
@@ -57,13 +68,15 @@ pub(crate) enum Decision {
 }
 
 /// How an entry answered in a new snapshot differs from the one inherited
-/// at its path: in its content, which its node's readers read, or in its
+/// at its path: in its content, which its node's readers read; in its
 /// declaration, which the readers below it that were passed its bindings
-/// read (PRD 13.2 point 30).
-#[derive(Clone, Copy)]
+/// read (PRD 13.2 point 30); or in the children its run declared, at each
+/// step where the two records differ (contract 7.1).
+#[derive(Clone)]
 pub(crate) struct Change {
     content: bool,
     declaration: bool,
+    children: Vec<Step>,
 }
 
 impl Change {
@@ -72,6 +85,7 @@ impl Change {
     pub const NONE: Change = Change {
         content: false,
         declaration: false,
+        children: Vec::new(),
     };
 
     /// How `answered` differs from `inherited`, if anything was inherited.
@@ -80,20 +94,30 @@ impl Change {
             return Change::NONE;
         };
         let declaration = |entry: &Entry| entry.declaration.as_deref().map(Content::of_declaration);
+        let children = &inherited.children_declared;
         Change {
             content: inherited.content != answered.content,
             declaration: declaration(inherited) != declaration(answered),
+            children: children.differing_steps(&answered.children_declared),
         }
+    }
+
+    /// The steps at which the children the two answers' runs declared
+    /// differ.
+    pub fn children(&self) -> &[Step] {
+        &self.children
     }
 }
 
 impl Walk {
     /// The walk over the index `index`, just inherited, from the places
     /// `changed_places`: the inputs in `changed_inputs`, which the edit
-    /// changed, and the nodes and declarations of the entries left out.
+    /// changed, and the nodes and declarations of the entries left out;
+    /// each of `orphans` starts dirty.
     pub fn start(
         changed_inputs: Arc<BTreeSet<InputKey>>,
         changed_places: &[Read],
+        orphans: &BTreeSet<PathId>,
         index: &Index,
     ) -> Self {
         let mut walk = Walk {
@@ -111,15 +135,34 @@ impl Walk {
             }
             walk.dirty_readers(read, index);
         }
+        for orphan in orphans {
+            walk.dirty(*orphan, index);
+        }
         walk
+    }
+
+    /// Makes the inherited entry at `path` dirty, if it is not confirmed
+    /// yet.
+    fn dirty(&mut self, path: PathId, index: &Index) {
+        if let Some(entry) = index.unconfirmed(path)
+            && self.dirty.insert(path)
+        {
+            self.queue.insert((entry.order(), path));
+        }
     }
 
     fn dirty_readers(&mut self, read: &Read, index: &Index) {
         for reader in index.kept_readers(read) {
-            if let Some(entry) = index.unconfirmed(reader)
-                && self.dirty.insert(reader)
-            {
-                self.queue.insert((entry.order(), reader));
+            self.dirty(reader, index);
+        }
+    }
+
+    /// Makes dirty each kept entry that back-reads the node at `path` or
+    /// its declaration.
+    fn dirty_back_readers(&mut self, path: PathId, index: &Index) {
+        for read in [Read::Node(path), Read::Declaration(path)] {
+            for reader in index.back_readers(&read) {
+                self.dirty(reader, index);
             }
         }
     }
@@ -145,11 +188,15 @@ impl Walk {
 
     /// The next dirty entry to decide on, the one of least key of those
     /// still inherited and not yet confirmed, not deferred and not being
-    /// worked on; none when no dirty entry is left.
+    /// worked on; none when no dirty entry is left. A dirty entry that
+    /// left the index unanswered makes its back readers dirty.
     pub fn next(&mut self, index: &Index) -> Option<PathId> {
         while let Some((order, path)) = self.queue.pop_first() {
             let Some(entry) = index.unconfirmed(path) else {
                 self.dirty.remove(&path);
+                if index.entry(path).is_none() {
+                    self.dirty_back_readers(path, index);
+                }
                 continue;
             };
             if entry.order() != order {
@@ -177,8 +224,9 @@ impl Walk {
     /// re-checked if a live request on the snapshot demands it
     /// (`demanded`), or if some kept reader of it read nothing before it
     /// that is not as it was below the frontier; otherwise it is deferred.
-    /// The frontier is the least key of the entry at `path` and of those
-    /// being worked on. With the decision, how many readers were looked at.
+    /// A reader deferred needs nothing, and is passed by. The frontier is
+    /// the least key of the entry at `path` and of those being worked on.
+    /// With the decision, how many readers were looked at.
     pub fn decide(
         &self,
         path: PathId,
@@ -203,6 +251,9 @@ impl Walk {
             .chain(index.kept_readers(&Read::Declaration(path)));
         for reader in readers {
             looked += 1;
+            if self.deferred.contains(&reader) {
+                continue;
+            }
             let Some(entry) = index.unconfirmed(reader) else {
                 continue;
             };
@@ -263,8 +314,9 @@ impl Walk {
 
     /// Defers the entry at `path`: no reader is known to need it as it is,
     /// so each kept reader becomes dirty and re-checks it, if it still
-    /// reads it, on its own behalf. Also what becomes of an entry whose
-    /// re-check or new answer was dropped.
+    /// reads it, on its own behalf, and each back reader becomes dirty,
+    /// since the record it reads may yet change. Also what becomes of an
+    /// entry whose re-check or new answer was dropped.
     pub fn defer(&mut self, path: PathId, index: &Index) {
         self.deferred.insert(path);
         self.working.remove(&path);
@@ -273,12 +325,15 @@ impl Walk {
         }
         self.dirty_readers(&Read::Node(path), index);
         self.dirty_readers(&Read::Declaration(path), index);
+        self.dirty_back_readers(path, index);
     }
 
     /// Notes that the entry at `path` counts as answered, as `change` says
     /// it differs from the one inherited there: the kept readers of what
-    /// changed become dirty.
-    pub fn settled(&mut self, path: PathId, change: Change, index: &Index) {
+    /// changed become dirty, the back readers of a changed declaration too,
+    /// and the inherited entry at each of `children`, the paths at the
+    /// steps where the two records of declared children differ.
+    pub fn settled(&mut self, path: PathId, change: &Change, children: &[PathId], index: &Index) {
         self.working.remove(&path);
         self.deferred.remove(&path);
         if self.current == Some(path) {
@@ -291,6 +346,12 @@ impl Walk {
         if change.declaration {
             self.altered.insert(path);
             self.dirty_readers(&Read::Declaration(path), index);
+            for reader in index.back_readers(&Read::Declaration(path)) {
+                self.dirty(reader, index);
+            }
+        }
+        for child in children {
+            self.dirty(*child, index);
         }
     }
 
@@ -349,8 +410,8 @@ impl Confirmer {
     }
 
     /// Reads again, from where it stands, what the entry inherited at
-    /// `path` read, in `index`: its own declaration, from its parent's
-    /// answer at its step or its snapshot input; each node; each declarer's
+    /// `path` read, in `index`: its own declaration, as `declared_below`
+    /// gives it or from its snapshot input; each node; each declarer's
     /// declaration; each input. It stops at the first read that differs,
     /// or that awaits a node not answered in `index`.
     pub fn check(
@@ -363,10 +424,13 @@ impl Confirmer {
         while let Some((place, recorded)) = self.entry.reads.get(self.next) {
             let content = match place {
                 Place::OwnDeclaration => match paths.parent(path) {
-                    Some((parent, step)) => match index.entry(parent) {
-                        Some(entry) => declared_content(&declaration_of(step, entry, kinds)),
-                        None => return Check::Awaits(parent),
-                    },
+                    Some((parent, step)) => {
+                        match declared_below(path, parent, step, index, kinds) {
+                            Some(DeclaredBelow::ByRun(declared)) => declared.read,
+                            Some(DeclaredBelow::ByParent(declared)) => declared.read,
+                            None => return Check::Awaits(parent),
+                        }
+                    }
                     None => {
                         let root = paths
                             .as_root(path)

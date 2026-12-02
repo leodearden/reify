@@ -111,7 +111,7 @@ fn follow(
             Some(Stored::Result(result)) => {
                 let found = Entry {
                     declaration: Some(declaration),
-                    children_declared: children.into_steps(),
+                    children_declared: children.into_record(),
                     ..Entry::settled(result.outcome.clone(), result.content, entry.dependence)
                 };
                 let found = limit_check::children(found, index.limits(), kinds);
