@@ -747,19 +747,23 @@ fn hemisphere_quadrant_mesh(nx: usize, ny: usize) -> (Vec<[f64; 3]>, Vec<[usize;
     (nodes, connectivity)
 }
 
-/// Antisymmetry Dirichlet BCs for the MacNeal-Harder hemisphere quadrant model.
+/// Mirror-symmetry Dirichlet BCs for the MacNeal-Harder hemisphere quadrant
+/// model.
 ///
-/// The hemisphere quadrant (x≥0, y≥0) has two symmetry planes:
+/// The hemisphere quadrant (x≥0, y≥0) has two symmetry planes. The alternating
+/// ±P loads at the four equator points (see [`hemisphere_quadrant_loads`]) are
+/// mirror images of each other across both planes, so the planes carry
+/// mirror-SYMMETRY conditions:
 ///
-/// | Plane      | Physical role     | Constrained DOFs          |
-/// |------------|-------------------|---------------------------|
-/// | x=0 (θ=90°) | x-antisymmetry  | u_x=0, θ_y=0, θ_z=0      |
-/// | y=0 (θ=0°)  | y-antisymmetry  | u_y=0, θ_x=0, θ_z=0      |
+/// | Plane      | Physical role | Constrained DOFs          |
+/// |------------|---------------|---------------------------|
+/// | x=0 (θ=90°) | x-mirror     | u_x=0, θ_y=0, θ_z=0      |
+/// | y=0 (θ=0°)  | y-mirror     | u_y=0, θ_x=0, θ_z=0      |
 ///
 /// `tol` must be well below the mesh spacing so no interior node is
 /// accidentally pinned as a boundary node.  On the 4×4 quadrant mesh
 /// `tol=0.5` is well inside every inter-node arc-length.
-fn hemisphere_antisymmetry_bcs(nodes: &[[f64; 3]], tol: f64) -> Vec<DirichletBc> {
+fn hemisphere_quadrant_symmetry_bcs(nodes: &[[f64; 3]], tol: f64) -> Vec<DirichletBc> {
     let mut bcs = Vec::new();
     for (node, n) in nodes.iter().enumerate() {
         let dof = |d: usize| node * 6 + d;
@@ -779,19 +783,32 @@ fn hemisphere_antisymmetry_bcs(nodes: &[[f64; 3]], tol: f64) -> Vec<DirichletBc>
     bcs
 }
 
-/// Locate the equator corner (R, 0, 0) in the hemisphere mesh.
+/// Point loads of the MacNeal-Harder hemisphere quadrant model, as
+/// `(dof_index, force)` pairs: `+1.0` F_x at the equator point `(R, 0, 0)`
+/// (outward) and `−1.0` F_y at `(0, R, 0)` (inward).
 ///
-/// Returns the index of the node satisfying
-/// `|x − R| < tol  &&  |y| < tol  &&  |z| < tol`.
+/// MacNeal-Harder load the full hemisphere with alternating ±2 radial point
+/// loads at four equator points. Each of those points lies on a symmetry plane
+/// of the quadrant, so the quadrant carries half of each load: P/2 = 1 at each
+/// of its two points. (The single P/4 at one point, which the hemisphere tests
+/// applied before, models neither point and converges to about 0.27 of the
+/// reference.)
+///
+/// The first entry is the load at `(R, 0, 0)`; its DOF index is also the u_x DOF
+/// whose displacement MacNeal-Harder report (reference 0.0940).
 ///
 /// # Panics
 ///
-/// Panics if no such node exists — use a `tol` well below the mesh spacing.
-fn hemisphere_load_node(nodes: &[[f64; 3]], r: f64, tol: f64) -> usize {
-    nodes
-        .iter()
-        .position(|n| (n[0] - r).abs() < tol && n[1].abs() < tol && n[2].abs() < tol)
-        .expect("hemisphere_load_node: (R, 0, 0) not found in hemisphere mesh")
+/// Panics if either equator point is missing from the mesh — use a `tol` well
+/// below the mesh spacing.
+fn hemisphere_quadrant_loads(nodes: &[[f64; 3]], r: f64, tol: f64) -> Vec<(usize, f64)> {
+    let node_at = |x: f64, y: f64| {
+        nodes
+            .iter()
+            .position(|n| (n[0] - x).abs() < tol && (n[1] - y).abs() < tol && n[2].abs() < tol)
+            .unwrap_or_else(|| panic!("hemisphere_quadrant_loads: ({x}, {y}, 0) not in mesh"))
+    };
+    vec![(node_at(r, 0.0) * 6, 1.0), (node_at(0.0, r) * 6 + 1, -1.0)]
 }
 
 /// One MacNeal-Harder curved-shell benchmark, fully specified (mesh, analytic
@@ -843,7 +860,7 @@ fn hemisphere_benchmark(n: usize) -> CurvedShellBenchmark {
     // tol=0.1 is well below half the smallest inter-node spacing up to 16×16
     // (about 0.30 along the φ=18° cut-out edge).
     let tol = 0.1_f64;
-    let bcs = hemisphere_antisymmetry_bcs(&nodes, tol);
+    let bcs = hemisphere_quadrant_symmetry_bcs(&nodes, tol);
     let directors = nodes.iter().map(|&p| normalize3(p)).collect();
 
     let response_node = n * (n + 1);
@@ -852,8 +869,12 @@ fn hemisphere_benchmark(n: usize) -> CurvedShellBenchmark {
         (p[0] - R).abs() < tol && p[1].abs() < tol && p[2].abs() < tol,
         "hemisphere_benchmark({n}): node {response_node} is {p:?}, expected (R, 0, 0)"
     );
-    // Today's load convention: the single P/4 = 0.5 F_x at (R, 0, 0).
-    let loads = vec![(response_node * 6, 0.5)];
+    let loads = hemisphere_quadrant_loads(&nodes, R, tol);
+    assert_eq!(
+        loads[0].0,
+        response_node * 6,
+        "hemisphere_benchmark({n}): the +F_x load must sit at the response node"
+    );
 
     CurvedShellBenchmark {
         nodes,
@@ -1292,7 +1313,7 @@ fn scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band() {
 ///
 /// **NOT a validated benchmark** — see file-level docs. Asserts only that
 /// the response is finite, signed, and within a wide order-of-magnitude
-/// band; bare MITC3 under-predicts the published reference by ~80× (flat
+/// band; bare MITC3 under-predicts the published reference by ~20× (flat
 /// facets on this very thin shell, R/t=250; element-level membrane locking
 /// requires a curved element).
 ///
@@ -1306,25 +1327,25 @@ fn scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band() {
 ///
 /// | Plane | Physical role | Constrained DOFs |
 /// |-------|---------------|-----------------|
-/// | x=0 (θ=90°) | x-antisymmetry | u_x=0, θ_y=0, θ_z=0 |
-/// | y=0 (θ=0°)  | y-antisymmetry | u_y=0, θ_x=0, θ_z=0 |
+/// | x=0 (θ=90°) | x-mirror symmetry | u_x=0, θ_y=0, θ_z=0 |
+/// | y=0 (θ=0°)  | y-mirror symmetry | u_y=0, θ_x=0, θ_z=0 |
 ///
 /// The 18° polar cut-out edge and the equator edge (φ=90°) are both free.
 ///
 /// # Loading
 ///
-/// Full model: ±P=±2 alternating loads at the four equator points. In the 1/4
-/// quadrant model, the equator corner at (R,0,0) receives P/4 = 0.5 in the
-/// +x direction (outward radial load). The x=0 symmetry plane carries the
-/// equal-and-opposite −P contribution from the other half, so only a P/4 net
-/// load appears in the quadrant model.
+/// Full model: alternating ±P=±2 radial loads at the four equator points
+/// (R,0,0), (0,R,0), (−R,0,0), (0,−R,0). Each point lies on a symmetry plane of
+/// the quadrant, so the quadrant carries P/2 = 1 at each of its two load
+/// points: +1 F_x at (R,0,0) (outward) and −1 F_y at (0,R,0) (inward, the
+/// alternating sign). [`hemisphere_quadrant_loads`] builds that pair.
 ///
 /// # Smoke-test envelope
 ///
 /// Bare MITC3 (4×4 quadrant) gives an outward radial displacement of
-/// **~1.18×10⁻³** at the loaded equator corner, against the published
-/// MacNeal-Harder (1985) reference **0.0940** (~80× under; flat-facet bubble
-/// enrichment is mathematically inert, see the file header in
+/// **4.7231×10⁻³** at the loaded equator corner (ratio 0.050), against the
+/// published MacNeal-Harder (1985) reference **0.0940** (~20× under; flat-facet
+/// bubble enrichment is mathematically inert, see the file header in
 /// `shell_assembly.rs`).
 ///
 /// This test asserts only sign / finiteness / order-of-magnitude — see the
@@ -1335,7 +1356,6 @@ fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outw
     const T: f64 = 0.04;
     const NX: usize = 4; // polar angle (φ) divisions
     const NY: usize = 4; // azimuthal angle (θ) divisions
-    const P: f64 = 2.0; // full load magnitude per load point
     const MACNEAL_HARDER_REF: f64 = 0.0940;
 
     let mat = IsotropicElastic {
@@ -1351,27 +1371,27 @@ fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outw
     let stiffness = build_shell_stiffnesses(&nodes, &connectivity, T, &mat);
     let elements = assembly_elements_for(&connectivity, &stiffness);
 
-    // BCs: x=0/y=0 antisymmetry.  tol=0.5 is well inside every inter-node
+    // BCs: x=0/y=0 mirror symmetry.  tol=0.5 is well inside every inter-node
     // arc-length on the 4×4 mesh (≈ 3.1 in the φ-direction).
     let tol = 0.5_f64;
-    let bcs = hemisphere_antisymmetry_bcs(&nodes, tol);
+    let bcs = hemisphere_quadrant_symmetry_bcs(&nodes, tol);
 
-    // Load: P/4 in the +x direction at the equator corner (R, 0, 0).
-    // The radial direction at (R, 0, 0) is +x, so F_x = +P/4 (outward).
-    let load_node = hemisphere_load_node(&nodes, R, tol);
-    let point_loads = vec![(load_node * 6 + 0, P / 4.0)]; // F_x = +P/4
+    // Loads: P/2 at each of the quadrant's two load points. The first entry is
+    // the outward +x load at (R, 0, 0), whose DOF is the measured u_x.
+    let point_loads = hemisphere_quadrant_loads(&nodes, R, tol);
+    let radial_dof = point_loads[0].0;
 
     let u = solve_shell_system(&elements, n_nodes, &bcs, &point_loads);
 
     // Radial displacement at (R, 0, 0): the radial direction is +x at this
     // equator point, so the radial displacement = u_x (positive = outward).
-    let radial_disp = u[load_node * 6 + 0];
+    let radial_disp = u[radial_dof];
 
-    // Order-of-magnitude envelope around the bare-MITC3 output (~1.18e-3) and
+    // Order-of-magnitude envelope around the bare-MITC3 output (~4.72e-3) and
     // the published reference (0.0940), wide enough to absorb a future
     // curved-element correctness fix.
-    //   floor = 1e-7 → ~12000× below the observed output
-    //   ceil  = 1.0  → 11× above the published reference
+    //   floor = 1e-7 → ~47000× below the observed output
+    //   ceil  = 1.0  → ~10.6× above the published reference
     const SMOKE_FLOOR: f64 = 1.0e-7;
     const SMOKE_CEIL: f64 = 1.0;
     assert!(
@@ -1388,7 +1408,7 @@ fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outw
         radial_disp > SMOKE_FLOOR && radial_disp < SMOKE_CEIL,
         "hemisphere smoke test: radial_disp = {radial_disp:.4e} outside \
          envelope [{SMOKE_FLOOR:.0e}, {SMOKE_CEIL:.0e}]. Bare MITC3 4×4 \
-         gives ~1.18e-3; published MacNeal-Harder reference is \
+         gives ~4.72e-3; published MacNeal-Harder reference is \
          {MACNEAL_HARDER_REF:.4e}."
     );
 }
@@ -2356,9 +2376,13 @@ fn degenerate_element_stiffness_diagonals_stay_nonnegative_when_directors_oppose
 /// # Geometry / load
 ///
 /// MacNeal-Harder hemisphere (§3.5): quadrant mesh (4×4), R=10, T=0.04,
-/// E=6.825e7, ν=0.3, with x=0/y=0 antisymmetry BCs and an outward +x load
-/// P/4=0.5 at the equator corner (R,0,0).  Mesh and BCs replicated verbatim
-/// from [`hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outward`].
+/// E=6.825e7, ν=0.3, with x=0/y=0 mirror-symmetry BCs and the two-point
+/// quadrant load of [`hemisphere_quadrant_loads`] (+1 F_x at (R,0,0), −1 F_y at
+/// (0,R,0)).  Mesh, BCs and loads are shared with
+/// [`hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outward`].
+///
+/// Measured 4×4 radial displacement at (R,0,0): degenerate 1.1273e-3, ANS
+/// 3.4843e-2.
 ///
 /// # No-regression check
 ///
@@ -2372,8 +2396,7 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
     const T: f64 = 0.04;
     const NX: usize = 4; // polar angle (φ) divisions
     const NY: usize = 4; // azimuthal angle (θ) divisions
-    const P: f64 = 2.0; // full load magnitude per load point
-    // Loose runaway ceiling: 10× above the MacNeal-Harder reference (0.0940).
+    // Loose runaway ceiling: ~10.6× above the MacNeal-Harder reference (0.0940).
     // Absolute accuracy stays gated on task 4065.
     const SMOKE_CEIL: f64 = 1.0;
 
@@ -2390,20 +2413,21 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
     let directors: Vec<[f64; 3]> =
         nodes.iter().map(|n| normalize3([n[0], n[1], n[2]])).collect();
 
-    // BCs: x=0/y=0 antisymmetry.  tol=0.5 is well inside every inter-node
+    // BCs: x=0/y=0 mirror symmetry.  tol=0.5 is well inside every inter-node
     // arc-length on the 4×4 mesh.
     let tol = 0.5_f64;
-    let bcs = hemisphere_antisymmetry_bcs(&nodes, tol);
+    let bcs = hemisphere_quadrant_symmetry_bcs(&nodes, tol);
 
-    // Outward +x load P/4 at the equator corner (R, 0, 0).
-    let load_node = hemisphere_load_node(&nodes, R, tol);
-    let point_loads = vec![(load_node * 6 + 0, P / 4.0)]; // F_x = +P/4 (outward)
+    // Loads: P/2 at each of the quadrant's two load points; the first entry is
+    // the outward +x load at (R, 0, 0), whose DOF is the measured u_x.
+    let point_loads = hemisphere_quadrant_loads(&nodes, R, tol);
+    let radial_dof = point_loads[0].0;
 
     // ── Non-ANS degenerate substrate ─────────────────────────────────────────
     let k_deg = build_shell_stiffnesses_degenerate(&nodes, &connectivity, &directors, T, &mat);
     let e_deg = assembly_elements_for(&connectivity, &k_deg);
     let u_deg = solve_shell_system(&e_deg, n_nodes, &bcs, &point_loads);
-    let radial_deg = u_deg[load_node * 6 + 0]; // u_x at (R,0,0): outward = positive
+    let radial_deg = u_deg[radial_dof]; // u_x at (R,0,0): outward = positive
 
     assert!(
         radial_deg.is_finite(),
@@ -2426,7 +2450,7 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
         build_shell_stiffnesses_degenerate_ans(&nodes, &connectivity, &directors, T, &mat);
     let e_ans = assembly_elements_for(&connectivity, &k_ans);
     let u_ans = solve_shell_system(&e_ans, n_nodes, &bcs, &point_loads);
-    let radial_ans = u_ans[load_node * 6 + 0];
+    let radial_ans = u_ans[radial_dof];
 
     assert!(
         radial_ans.is_finite(),
@@ -2593,10 +2617,11 @@ fn degenerate_shell_ans_bubble_pinched_cylinder_strictly_improves_over_inert_bas
 ///
 /// | Quantity                | Value          |
 /// |-------------------------|----------------|
-/// | radial (ANS + bubble)   | ≈ 9.477e-3     |
-/// | ratio (ANS + bubble)    | ≈ 0.101        |
-/// | ratio (ANS inert)       | ≈ 0.100        |
-/// | gain                    | +0.8% (+0.001) |
+/// | radial (ANS inert)      | 3.4843e-2      |
+/// | ratio (ANS inert)       | 0.3707         |
+/// | radial (ANS + bubble)   | 3.6512e-2      |
+/// | ratio (ANS + bubble)    | 0.3884         |
+/// | gain                    | +4.8% (+0.018) |
 ///
 /// MacNeal-Harder reference: 0.0940; modest gain expected at R/t=250 4×4.
 /// Absolute ~50%/4×4 target parked with deferred task 4136.
@@ -2606,7 +2631,6 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
     const T: f64 = 0.04;
     const NX: usize = 4; // polar angle (φ) divisions
     const NY: usize = 4; // azimuthal angle (θ) divisions
-    const P: f64 = 2.0; // full load magnitude per load point (same as 4068/4069 tests)
     const MACNEAL_HARDER_REF: f64 = 0.0940; // published reference radial displacement
     const SMOKE_CEIL: f64 = 1.0; // runaway ceiling: 10× above reference
 
@@ -2622,13 +2646,15 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
     let directors: Vec<[f64; 3]> =
         nodes.iter().map(|n| normalize3([n[0], n[1], n[2]])).collect();
 
-    // Antisymmetry BCs: x=0 / y=0 planes.
+    // Mirror-symmetry BCs: x=0 / y=0 planes.
     let tol = 0.5_f64;
-    let bcs = hemisphere_antisymmetry_bcs(&nodes, tol);
+    let bcs = hemisphere_quadrant_symmetry_bcs(&nodes, tol);
 
-    // Outward +x load P/4 at the equator corner (R, 0, 0) — same as 4068/4069 tests.
-    let load_node = hemisphere_load_node(&nodes, R, tol);
-    let point_loads = vec![(load_node * 6 + 0, P / 4.0)]; // F_x = +P/4 (outward)
+    // Loads: P/2 at each of the quadrant's two load points — same as 4068/4069
+    // tests; the first entry is the outward +x load at (R, 0, 0), whose DOF is
+    // the measured u_x.
+    let point_loads = hemisphere_quadrant_loads(&nodes, R, tol);
+    let radial_dof = point_loads[0].0;
 
     // ANS-inert baseline on the same mesh: bubble K_NB disabled.
     // Gating the non-regression check against the live baseline (not a frozen constant)
@@ -2638,14 +2664,14 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
         build_shell_stiffnesses_degenerate_ans(&nodes, &connectivity, &directors, T, &mat);
     let e_ans = assembly_elements_for(&connectivity, &k_ans);
     let u_ans = solve_shell_system(&e_ans, n_nodes, &bcs, &point_loads);
-    let radial_ans = u_ans[load_node * 6 + 0]; // u_x at (R,0,0): outward = positive
+    let radial_ans = u_ans[radial_dof]; // u_x at (R,0,0): outward = positive
 
     // ANS+bubble degenerate substrate (task 4065).
     let k_bubble =
         build_shell_stiffnesses_degenerate_ans_bubble(&nodes, &connectivity, &directors, T, &mat);
     let e_bubble = assembly_elements_for(&connectivity, &k_bubble);
     let u_bubble = solve_shell_system(&e_bubble, n_nodes, &bcs, &point_loads);
-    let radial_bubble = u_bubble[load_node * 6 + 0]; // u_x at (R,0,0): outward = positive
+    let radial_bubble = u_bubble[radial_dof]; // u_x at (R,0,0): outward = positive
 
     let ratio = radial_bubble.abs() / MACNEAL_HARDER_REF;
 
@@ -2686,5 +2712,5 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
     // Surface the measured ratio for FE review (design doc §6 honest-report; absolute
     // target parked with deferred task 4136). No band-gaming: only the non-regression
     // gate is asserted; the measured value informs the 4136 deferral decision.
-    // OBSERVED 4×4: radial≈9.477e-3, ratio≈0.101 — see docstring for full table.
+    // OBSERVED 4×4: radial=3.6512e-2, ratio=0.3884 — see docstring for full table.
 }
