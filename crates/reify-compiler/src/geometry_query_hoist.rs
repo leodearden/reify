@@ -26,6 +26,7 @@
 //! with the coded Error [`unhoisted_query_error`] builds
 //! (`InlineGeometryQueryNotHoisted`).
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use reify_core::{ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan};
@@ -70,51 +71,56 @@ fn is_hoistable_query_call(
 /// These are the members the compiler guards: `compile_per_decl_guard` in
 /// `compile_entity`'s `Param`/`Let` arms, the `where`-clause `GuardState` of
 /// its `Sub` arm, and `register_guarded_names`/`compile_block_guard`
-/// (guards.rs) for groups. A new guarded member kind belongs here too. The set
-/// is entity-wide, not per group, because a query in one group may read a name
-/// another group declares.
+/// (guards.rs) for groups. The set is entity-wide, not per group, because a
+/// query in one group may read a name another group declares.
 fn conditionally_declared_names(members: &[reify_ast::MemberDecl]) -> HashSet<String> {
     let mut names = HashSet::new();
-    for member in members {
-        match member {
-            reify_ast::MemberDecl::Param(p) if p.where_clause.is_some() => {
-                names.insert(p.name.clone());
-            }
-            reify_ast::MemberDecl::Let(l) if l.where_clause.is_some() => {
-                names.insert(l.name.clone());
-            }
-            reify_ast::MemberDecl::Sub(s) if s.where_clause.is_some() => {
-                names.insert(s.name.clone());
-            }
-            reify_ast::MemberDecl::GuardedGroup(group) => {
-                collect_arm_declared_names(&group.members, &mut names);
-                collect_arm_declared_names(&group.else_members, &mut names);
-            }
-            _ => {}
-        }
-    }
+    collect_conditionally_declared_names(members, false, &mut names);
     names
 }
 
-/// Insert into `names` every `Param`/`Let`/`Sub` name a guarded arm's
-/// `members` declare, nested groups included.
-fn collect_arm_declared_names(members: &[reify_ast::MemberDecl], names: &mut HashSet<String>) {
+/// Insert into `names` each name `members` declares conditionally: under its
+/// own `where` clause, or anywhere when `in_guarded_arm`. Every `MemberDecl`
+/// kind is classified explicitly, so a new kind fails to compile here until
+/// someone decides whether a guard can withhold the name it declares.
+fn collect_conditionally_declared_names(
+    members: &[reify_ast::MemberDecl],
+    in_guarded_arm: bool,
+    names: &mut HashSet<String>,
+) {
+    use reify_ast::MemberDecl;
     for member in members {
-        match member {
-            reify_ast::MemberDecl::Param(p) => {
-                names.insert(p.name.clone());
+        let (name, where_clause) = match member {
+            MemberDecl::Param(p) => (&p.name, &p.where_clause),
+            MemberDecl::Let(l) => (&l.name, &l.where_clause),
+            MemberDecl::Sub(s) => (&s.name, &s.where_clause),
+            MemberDecl::GuardedGroup(group) => {
+                collect_conditionally_declared_names(&group.members, true, names);
+                collect_conditionally_declared_names(&group.else_members, true, names);
+                continue;
             }
-            reify_ast::MemberDecl::Let(l) => {
-                names.insert(l.name.clone());
-            }
-            reify_ast::MemberDecl::Sub(s) => {
-                names.insert(s.name.clone());
-            }
-            reify_ast::MemberDecl::GuardedGroup(group) => {
-                collect_arm_declared_names(&group.members, names);
-                collect_arm_declared_names(&group.else_members, names);
-            }
-            _ => {}
+            // No guard withholds a name these declare: most declare none, this
+            // compile ignores a `port`'s `where` clause, an exhaustive `match`
+            // binds its name in every arm, and a `sketch` is refused outright.
+            MemberDecl::Constraint(_)
+            | MemberDecl::ConstraintInst(_)
+            | MemberDecl::Minimize(_)
+            | MemberDecl::Maximize(_)
+            | MemberDecl::AssociatedType(_)
+            | MemberDecl::Fn(_)
+            | MemberDecl::Port(_)
+            | MemberDecl::Connect(_)
+            | MemberDecl::Chain(_)
+            | MemberDecl::MetaBlock(_)
+            | MemberDecl::ForallConnect(_)
+            | MemberDecl::ForallConstraint(_)
+            | MemberDecl::MatchArmDeclGroup(_)
+            | MemberDecl::Relate(_)
+            | MemberDecl::Sketch(_)
+            | MemberDecl::PurposeApplication(_) => continue,
+        };
+        if in_guarded_arm || where_clause.is_some() {
+            names.insert(name.clone());
         }
     }
 }
@@ -141,12 +147,15 @@ fn reads_any_name(expr: &reify_ast::Expr, names: &HashSet<String>) -> bool {
 }
 
 /// What decides whether one entity's inline query is lifted: the compiled
-/// functions that classify a geometry ctor, and the entity's
-/// [`conditionally_declared_names`].
+/// functions that classify a geometry ctor, and the entity's `members`, whose
+/// [`conditionally_declared_names`] `conditional_names` holds once the first
+/// shape-hoistable call needs them. An entity with no such call never builds
+/// the set.
 #[derive(Clone, Copy)]
 struct LiftScope<'a> {
     functions: &'a [CompiledFunction],
-    conditional_names: &'a HashSet<String>,
+    members: &'a [reify_ast::MemberDecl],
+    conditional_names: &'a OnceCell<HashSet<String>>,
 }
 
 impl LiftScope<'_> {
@@ -157,7 +166,11 @@ impl LiftScope<'_> {
     /// false. The one predicate both the pre-scan and the rewrite use.
     fn lifts(&self, name: &str, args: &[reify_ast::Expr]) -> bool {
         is_hoistable_query_call(name, args, self.functions)
-            && !reads_any_name(&args[0], self.conditional_names)
+            && !reads_any_name(
+                &args[0],
+                self.conditional_names
+                    .get_or_init(|| conditionally_declared_names(self.members)),
+            )
     }
 }
 
@@ -782,9 +795,10 @@ pub(crate) fn desugar_inline_geometry_query_args(
     functions: &[CompiledFunction],
     instantiate: &dyn Fn(&reify_ast::ConstraintInstDecl) -> Option<Vec<reify_ast::Expr>>,
 ) -> Option<DesugaredMembers> {
-    let conditional_names = conditionally_declared_names(members);
+    let conditional_names = OnceCell::new();
     let scope = LiftScope {
         functions,
+        members,
         conditional_names: &conditional_names,
     };
     let has_any = members.iter().any(|m| {
