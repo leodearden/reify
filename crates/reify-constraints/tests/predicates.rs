@@ -1,9 +1,12 @@
 //! The crate-root seam of the solver's predicate home (solver-crates-layering
 //! D15): every name here is imported from `reify_constraints` itself.
 
-use reify_constraints::{objective_is_money, signed_term_contribution};
-use reify_core::{DimensionVector, Type};
-use reify_ir::{CompiledExpr, ObjectiveSense, ObjectiveSet, ObjectiveTerm, Value};
+use reify_constraints::{
+    centrality_gate, has_inequality_slack, objective_is_money, robustness_floor_applies,
+    signed_term_contribution,
+};
+use reify_core::{DimensionVector, Type, ValueCellId};
+use reify_ir::{BinOp, CompiledExpr, ObjectiveSense, ObjectiveSet, ObjectiveTerm, Value};
 
 fn scalar(v: f64, dimension: DimensionVector) -> CompiledExpr {
     CompiledExpr::literal(
@@ -132,4 +135,102 @@ fn a_nan_value_contributes_nan() {
     for sense in [ObjectiveSense::Minimize, ObjectiveSense::Maximize] {
         assert!(signed_term_contribution(&term(sense, 2.0), f64::NAN).is_nan());
     }
+}
+
+fn auto(name: &str) -> CompiledExpr {
+    CompiledExpr::value_ref(ValueCellId::new("Gate", name), Type::length())
+}
+
+fn cmp(op: BinOp, left: CompiledExpr, right: CompiledExpr) -> CompiledExpr {
+    CompiledExpr::binop(op, left, right, Type::Bool)
+}
+
+fn x_vs_one(op: BinOp) -> CompiledExpr {
+    cmp(op, auto("x"), scalar(1.0, DimensionVector::LENGTH))
+}
+
+#[test]
+fn an_inequality_slack_is_an_order_leaf_of_the_and_conjunction() {
+    for op in [BinOp::Ge, BinOp::Gt, BinOp::Le, BinOp::Lt] {
+        assert!(has_inequality_slack(&x_vs_one(op)), "{op:?}");
+    }
+    let and = |l, r| CompiledExpr::binop(BinOp::And, l, r, Type::Bool);
+    assert!(has_inequality_slack(&and(
+        x_vs_one(BinOp::Eq),
+        x_vs_one(BinOp::Ge)
+    )));
+    assert!(has_inequality_slack(&and(
+        x_vs_one(BinOp::Lt),
+        x_vs_one(BinOp::Eq)
+    )));
+
+    assert!(!has_inequality_slack(&x_vs_one(BinOp::Eq)));
+    assert!(!has_inequality_slack(&x_vs_one(BinOp::Ne)));
+    let or = CompiledExpr::binop(
+        BinOp::Or,
+        x_vs_one(BinOp::Ge),
+        x_vs_one(BinOp::Le),
+        Type::Bool,
+    );
+    assert!(!has_inequality_slack(&or), "`or` is not descended");
+    assert!(!has_inequality_slack(&auto("x")), "a non-comparison");
+}
+
+#[test]
+fn centrality_needs_scalar_autos_and_some_inequality() {
+    let length = Type::length();
+    let ge = x_vs_one(BinOp::Ge);
+    let eq = x_vs_one(BinOp::Eq);
+
+    assert!(!centrality_gate([], [&ge]), "no autos");
+    assert!(centrality_gate([&length], [&ge]));
+    assert!(
+        !centrality_gate([&length, &Type::Int], [&ge]),
+        "a non-Scalar auto"
+    );
+    assert!(
+        !centrality_gate([&length, &Type::Bool], [&ge]),
+        "a Bool auto"
+    );
+    assert!(!centrality_gate([&length], [&eq]), "only `==` constraints");
+
+    let auto_free = cmp(
+        BinOp::Le,
+        CompiledExpr::value_ref(ValueCellId::new("Gate", "fixed"), Type::length()),
+        scalar(2.0, DimensionVector::LENGTH),
+    );
+    assert!(
+        centrality_gate([&length], [&eq, &auto_free]),
+        "no auto-read filter: an inequality reading no auto still qualifies"
+    );
+}
+
+#[test]
+fn the_robustness_floor_applies_to_a_plain_money_objective_with_an_inequality() {
+    let ge = x_vs_one(BinOp::Ge);
+    let eq = x_vs_one(BinOp::Eq);
+    let money_objective = ObjectiveSet::single(ObjectiveSense::Minimize, money(1.0));
+
+    assert!(robustness_floor_applies(&money_objective, [&ge]));
+
+    let mut tradeoff = money_objective.clone();
+    tradeoff.cost_robustness_lambda = Some(0.5);
+    assert!(
+        !robustness_floor_applies(&tradeoff, [&ge]),
+        "the tradeoff form replaces the floor"
+    );
+
+    let length_objective = ObjectiveSet::single(
+        ObjectiveSense::Minimize,
+        scalar(1.0, DimensionVector::LENGTH),
+    );
+    assert!(!robustness_floor_applies(&length_objective, [&ge]));
+    assert!(
+        !robustness_floor_applies(&money_objective, [&eq]),
+        "only `==` constraints"
+    );
+    assert!(
+        !robustness_floor_applies(&objective_of(vec![]), [&ge]),
+        "no terms"
+    );
 }
