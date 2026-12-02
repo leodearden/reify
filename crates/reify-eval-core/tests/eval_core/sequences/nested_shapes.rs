@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use reify_eval_core::Failure;
 
-use super::design::ModelPath;
+use super::design::{ModelPath, ToyKind};
 use super::expected::Expect;
 use super::reach::Shape;
 use super::reference::{Reference, Trial};
@@ -47,9 +47,15 @@ pub fn shapes(reference: &mut Reference, solve: &ModelPath) -> BTreeSet<Shape> {
 
 /// Whether a solve answered in `trial` ran trials of its own there: what
 /// it took in before its trials depended on the trial's own supposition.
+/// A probe that did is another view-opener, not a solve this census
+/// counts.
 fn follows(trial: &Trial) -> bool {
-    let mut inner = trial.reference().solves_tried();
-    inner.any(|(solve, _)| trial.answers().any(|(path, _)| path == solve))
+    let mut inner = trial.reference().openers_tried();
+    inner.any(|(opener, _)| {
+        trial
+            .answers()
+            .any(|(path, answer)| path == opener && answer.node == Some(ToyKind::Solve))
+    })
 }
 
 /// Whether the solve at `solve` answers "cycle" in `reference`.
@@ -273,10 +279,15 @@ mod tests {
                     let answered = reference.answer(path);
                     answered.unwrap_or_else(|invalid| panic!("seed {seed}: {invalid:?}"));
                 }
-                let solves: Vec<ModelPath> = reference
-                    .solves_tried()
-                    .map(|(solve, _)| solve.clone())
+                let openers: Vec<ModelPath> = reference
+                    .openers_tried()
+                    .map(|(opener, _)| opener.clone())
                     .collect();
+                let solves = openers.into_iter().filter(|opener| {
+                    let answer = reference.answer(opener);
+                    answer.is_ok_and(|answer| answer.node == Some(ToyKind::Solve))
+                });
+                let solves: Vec<ModelPath> = solves.collect();
                 for solve in &solves {
                     reached.extend(shapes(&mut reference, solve));
                 }

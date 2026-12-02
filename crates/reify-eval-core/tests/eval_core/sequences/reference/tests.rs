@@ -1350,7 +1350,7 @@ fn an_inner_solve_declared_under_an_outer_trial_follows_each_outer_trial() {
             inner_trials,
             "under n = {n} t tries each m up to {solved} in a trial of its own"
         );
-        let tried: Vec<_> = trial.reference().solves_tried().map(|(at, _)| at).collect();
+        let tried: Vec<_> = trial.reference().openers_tried().map(|(at, _)| at).collect();
         assert_eq!(tried, [&t], "n = {n}");
         assert!(trial.deferrals().is_empty(), "n = {n}: t follows");
     }

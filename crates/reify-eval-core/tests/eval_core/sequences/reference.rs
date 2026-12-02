@@ -203,22 +203,22 @@ enum Tried {
     Ended(Failure),
 }
 
-/// One view a solve opened: the reference that answered the reads made
-/// through it, the places those reads named, in order, and the paths it
-/// deferred to the reference the solve runs in.
+/// One view a view-opener (a solve or a probe) opened: the reference that
+/// answered the reads made through it, the places those reads named, in
+/// order, and the paths it deferred to the reference the opener runs in.
 pub struct Trial {
     reference: Reference,
     demand: Vec<ModelPath>,
     deferrals: Vec<Deferral>,
-    /// How many paths the reference the solve runs in resolved answering
+    /// How many paths the reference the opener runs in resolved answering
     /// the paths the trial deferred.
     resolved_deferring: usize,
 }
 
-/// A solve a trial met that took in nothing depending on the trial's own
-/// supposition: its path, and what it answered in the reference the
-/// trial's solve runs in, which the trial answers there too; none where
-/// working it out there halted, as on a ring through the trial's solve.
+/// A view-opener a trial met that took in nothing depending on the trial's
+/// own supposition: its path, and what it answered in the reference the
+/// trial's opener runs in, which the trial answers there too; none where
+/// working it out there halted, as on a ring through the trial's opener.
 pub struct Deferral {
     pub path: ModelPath,
     pub answer: Option<Expected>,
@@ -229,8 +229,8 @@ impl Trial {
         &self.reference
     }
 
-    /// The places the solve's reads through the view named, in order: what
-    /// the trial was demanded.
+    /// The places the opener's reads through the view named, in order:
+    /// what the trial was demanded.
     pub fn demand(&self) -> &[ModelPath] {
         &self.demand
     }
@@ -253,7 +253,7 @@ impl Trial {
             .filter_map(|(path, answer)| Some((path, &*answer.as_ref().ok()?.expected)))
     }
 
-    /// The solves the trial deferred, in order.
+    /// The view-openers the trial deferred, in order.
     pub fn deferrals(&self) -> &[Deferral] {
         &self.deferrals
     }
@@ -264,7 +264,7 @@ impl Trial {
     }
 
     /// Where dependence on the trial's own substitution starts: the places
-    /// its own view supposes that exist here, and its solve.
+    /// its own view supposes that exist here, and its opener.
     pub fn own_seeds(&self) -> Seeds {
         self.seeds(self.reference.suppositions.last())
     }
@@ -323,7 +323,7 @@ pub struct Reference {
     /// What this reference supposes, if it is a trial: what each trial it
     /// is inside supposes, the outermost first, then its own.
     suppositions: Vec<Rc<Supposition>>,
-    /// The trials each solve ran, in order.
+    /// The trials each view-opener ran, in order.
     trials: BTreeMap<ModelPath, Vec<Trial>>,
 }
 
@@ -468,27 +468,28 @@ impl Reference {
         }
     }
 
-    /// The trials the solve at `opener` ran, in order.
+    /// The trials the view-opener at `opener` ran, in order.
     pub fn trials(&self, opener: &ModelPath) -> &[Trial] {
         self.trials.get(opener).map_or(&[], Vec::as_slice)
     }
 
-    /// Every trial any solve ran here, not those run inside them.
+    /// Every trial any view-opener ran here, not those run inside them.
     pub fn every_trial(&self) -> impl Iterator<Item = &Trial> {
         self.trials.values().flatten()
     }
 
-    /// Each solve that ran trials here, with its trials in order.
-    pub fn solves_tried(&self) -> impl Iterator<Item = (&ModelPath, &[Trial])> {
+    /// Each view-opener that ran trials here, a solve or a probe, with its
+    /// trials in order.
+    pub fn openers_tried(&self) -> impl Iterator<Item = (&ModelPath, &[Trial])> {
         self.trials
             .iter()
             .filter(|(_, trials)| !trials.is_empty())
-            .map(|(solve, trials)| (solve, trials.as_slice()))
+            .map(|(opener, trials)| (opener, trials.as_slice()))
     }
 
     /// How many resolutions the trials run here account for: each path
     /// they and the trials inside them worked out the declaration of, and
-    /// each path resolved here answering the solves they deferred, which a
+    /// each path resolved here answering the openers they deferred, which a
     /// core resolves only for a trial it runs.
     pub fn resolved_for_trials(&self) -> usize {
         let for_trial = |trial: &Trial| trial.paths_resolved() + trial.resolved_deferring;
