@@ -158,6 +158,9 @@ fn caught<F: Fault>(case: &Case) -> bool {
     check(case, &faulty_core::<F>).is_err_and(|mismatch| mismatch.kind() == MismatchKind::Reference)
 }
 
+/// `caught` instantiated at one fault.
+type CatchesFault = fn(&Case) -> bool;
+
 #[test]
 fn a_probe_misreporting_whether_its_reads_depended_is_caught_by_check_1() {
     let case = probe_case();
@@ -181,7 +184,7 @@ fn a_probe_misreporting_whether_its_reads_depended_is_caught_by_check_1() {
 /// generated probe reads what each misreport gets wrong.
 #[test]
 fn each_misreporting_probe_is_caught_by_check_1_at_a_gate_case_the_honest_probe_passes() {
-    let mut uncaught: Vec<(&str, fn(&Case) -> bool)> = vec![
+    let mut uncaught: Vec<(&str, CatchesFault)> = vec![
         ("never depended", caught::<NeverDepended>),
         ("always depended", caught::<AlwaysDepended>),
         ("failures not depended", caught::<FailuresNotDepended>),

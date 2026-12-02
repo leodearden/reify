@@ -154,7 +154,7 @@ impl ProbeDraws {
         if self.parts.nested {
             let (elems, d) = (step("elems"), step("d"));
             let element = self.following(needed);
-            let count = in_flat(&[n.clone()]);
+            let count = in_flat(std::slice::from_ref(&n));
             held.insert(elems.clone(), collection(count, input(&element)));
             held.insert(d.clone(), scope(&self.deferred(needed)));
             let q = [elems.clone(), index(0), step("q")];
