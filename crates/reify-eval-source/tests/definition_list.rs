@@ -8,9 +8,12 @@ use reify_ast::Declaration;
 use reify_compiler::parse_with_stdlib;
 use reify_compiler::stdlib_loader::stdlib_sources;
 use reify_core::{
-    DefinitionName, DiagnosticCode, DimensionVector, ModulePath, PathName, Severity, Type,
+    DefinitionName, Diagnostic, DiagnosticCode, DimensionVector, ModulePath, PathName, Severity,
+    Type,
 };
-use reify_eval_source::{DeclaredType, DefinitionList, MemberKind, SourceRefusal, compile_entry};
+use reify_eval_source::{
+    DeclaredType, DefinitionList, MemberKind, SourceOutput, SourceRefusal, compile_entry,
+};
 
 mod common;
 #[path = "common/modules.rs"]
@@ -21,6 +24,14 @@ use modules::module_definition;
 fn names(list: &DefinitionList) -> Vec<DefinitionName> {
     list.iter()
         .map(|definition| definition.name.clone())
+        .collect()
+}
+
+fn errors_of(output: &SourceOutput) -> Vec<&Diagnostic> {
+    output
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
         .collect()
 }
 
@@ -275,11 +286,7 @@ fn the_standard_library_lowers_with_no_error() {
         Path::new("probe.ri"),
         "structure def Probe { param x : Length = 1mm }\n",
     );
-    let errors: Vec<_> = output
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect();
+    let errors = errors_of(&output);
     assert!(
         errors.is_empty(),
         "the standard library lowers with no error: {errors:#?}"
@@ -393,11 +400,7 @@ fn a_definition_declared_twice_is_reported_and_its_first_declaration_listed() {
             "structure def A {{ param t : Length = 1mm }}\n{second} A {{ param w : Length = 2mm }}\n"
         );
         let output = accepted(Path::new("twice.ri"), &source);
-        let errors: Vec<_> = output
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == Severity::Error)
-            .collect();
+        let errors = errors_of(&output);
         assert_eq!(
             errors.iter().map(|d| d.code).collect::<Vec<_>>(),
             vec![Some(DiagnosticCode::DuplicateDefinition)],
@@ -451,13 +454,10 @@ fn one_name_in_two_modules_is_no_repeat() {
     .expect("lib.ri written");
 
     let output = accepted(&dir.path().join("main.ri"), main_source);
+    let errors = errors_of(&output);
     assert!(
-        output
-            .diagnostics
-            .iter()
-            .all(|d| d.code != Some(DiagnosticCode::DuplicateDefinition)),
-        "a name defined once in each of two modules is no repeat: {:#?}",
-        output.diagnostics
+        errors.is_empty(),
+        "a name defined once in each of two modules is no repeat: {errors:#?}"
     );
     for definition in [entry_definition("A"), module_definition("lib", "A")] {
         assert!(
@@ -473,7 +473,30 @@ fn an_explicit_std_import_lists_each_definition_once() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let source = "import std.tolerancing\nstructure def A { sub d : DimensionalTolerance }\n";
     let output = accepted(&dir.path().join("tolerant.ri"), source);
+    let errors = errors_of(&output);
+    assert!(
+        errors.is_empty(),
+        "the explicit standard-library import resolves with no error: {errors:#?}"
+    );
+    let tolerance = module_definition("std.tolerancing", "DimensionalTolerance");
+    let d = output
+        .definitions
+        .get(&entry_definition("A"))
+        .expect("`A` is listed")
+        .members
+        .iter()
+        .find(|member| member.name == Some(name("d")))
+        .expect("`d` is in A's table");
+    assert_eq!(
+        d.declared_type,
+        DeclaredType::Definition(tolerance.clone()),
+        "`d` binds through the explicit import into std.tolerancing"
+    );
     let listed = names(&output.definitions);
+    assert!(
+        listed.contains(&tolerance),
+        "the imported definition is listed: {listed:?}"
+    );
     let distinct: HashSet<&DefinitionName> = listed.iter().collect();
     assert_eq!(
         distinct.len(),
