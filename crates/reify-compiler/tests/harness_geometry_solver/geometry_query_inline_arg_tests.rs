@@ -1021,10 +1021,10 @@ purpose review(subject : P) {{
 // ---------------------------------------------------------------------------
 // Conditionally declared names are never lifted (task 10037 review)
 //
-// A lifted `__geoq_<N>` let is unconditional. A `param`/`let` declared inside
-// a guarded group (either arm, any depth), or carrying its own `where` clause,
-// is a guarded cell: when its guard is false it does not exist, and an
-// unconditional let reading it fails to realize. So an inline query whose
+// A lifted `__geoq_<N>` let is unconditional. A conditionally declared name
+// (the hoist's `conditionally_declared_names` defines the set) is a guarded
+// cell: when its guard is false it does not exist, and an unconditional let
+// reading it fails to realize. So an inline query whose
 // argument reads such a name is never lifted; it is the coded compile Error,
 // whose remedy is to declare those names unconditionally.
 // ---------------------------------------------------------------------------

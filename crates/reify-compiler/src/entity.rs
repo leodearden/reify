@@ -5681,7 +5681,7 @@ fn emit_guarded_geometry_realizations(
                         name: Some(param.name.clone()),
                         // Guarded Solid-typed params carry no `aux` modifier.
                         is_aux: false,
-                        // Guarded groups are outside the hoist's member scope.
+                        // The hoist mints its lets at the top level, never in a group.
                         is_query_only: false,
                         list_binding: None,
                         operations: ops,

@@ -14,12 +14,15 @@
 //! untouched. Mirrors the nested-target hoist precedents (task 5009
 //! `linear_pattern_2d(box(..))`, task 4168 `arbitrary_pattern`).
 //!
-//! The desugar reaches a structure's own body: its plain members, the members
-//! of its guarded groups, and its constraint-def instantiations (task 10037).
-//! Every other position — under a lambda, quantifier or match arm, in a
-//! `forall` body, in a purpose body, in a fn body — is never reached, so an
-//! inline query there could only ever evaluate Indeterminate. Nor is a query
-//! whose argument reads a conditionally declared name
+//! The desugar reaches three expression slots ([`hoist_scan_expr`]): the `Let`
+//! values, `Param` defaults and `Constraint` predicates of a structure's own
+//! body and of its guarded groups, plus the predicates of its top-level
+//! constraint-def instantiations (task 10037). Every other position is never
+//! reached, so an inline query there could only ever evaluate Indeterminate:
+//! under a lambda, quantifier or match arm; in a `forall`, purpose or fn body;
+//! and in any other expression of the body, such as a `minimize`/`maximize`
+//! objective, a `sub` argument, a group guard or a `where` condition. Nor is a
+//! query whose argument reads a conditionally declared name
 //! ([`conditionally_declared_names`]) lifted, wherever it sits: the lifted let
 //! is unconditional, so it could not resolve that name whenever its guard is
 //! false. In the existing compile mode, `compile_expr` refuses every such query
@@ -195,11 +198,12 @@ pub(crate) fn unhoisted_query_error(
     Some(
         Diagnostic::error(format!(
             "the inline geometry argument of `{name}` is never realized in this position, so \
-             `{name}` can never be evaluated here. Inline geometry arguments are lifted only in \
-             a structure's own body (its plain members, guarded groups and constraint-def \
-             instantiations), outside lambdas, quantifiers, match arms and `forall` bodies, \
-             and only when they read no conditionally declared name (one declared in a guarded \
-             group or under a `where` clause); declare the geometry as a `let` of the \
+             `{name}` can never be evaluated here. Inline geometry arguments are lifted only \
+             from the `let` values, `param` defaults and `constraint` predicates of a \
+             structure's body and of its guarded groups, and from its top-level constraint-def \
+             instantiations, never from a `forall` body or from inside a lambda, quantifier or \
+             match arm, and only when they read no conditionally declared name (one declared in \
+             a guarded group or under a `where` clause); declare the geometry as a `let` of the \
              structure, outside any guarded group or `where` clause and reading only \
              unconditionally declared names, and query that name"
         ))

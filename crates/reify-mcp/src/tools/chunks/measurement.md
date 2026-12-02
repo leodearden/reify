@@ -134,22 +134,25 @@ knowing before you debug the number:
    `area`, `centroid`, `bounding_box` — where the compiler hoists an inline geometry argument into
    a synthetic let for you. Every other query in the family requires the let-bound form, so write
    let-bound everywhere and the rule never bites.
-2. **Binder scope — where that carve-out stops.** The hoist reaches a structure's own body: its
-   plain members, the members of its guarded (`where … { }`) groups, and its constraint-def
-   instantiations. It treats a lambda, a quantifier and a `match` as **opaque**: it neither
-   descends into one nor rewrites inside one, because the argument is lifted verbatim out to the
-   member list, where a name bound by the lambda param / quantifier variable / match binder would
-   be unbound. A `forall` body and a purpose body are not reached either. In any of those unreached
-   positions an inline geometry argument to `volume`, `area`, `centroid` or `bounding_box` (say a
-   quantifier predicate over an inline `box(s, s, s)`) is not a silent `undef`: it is a compile
-   error, `InlineGeometryQueryNotHoisted`, because that geometry is never realized. The guard is
-   structural rather than a free-identifier analysis, so an inline argument that happens to use no
-   bound name is refused too. Remedy: declare the geometry as a `let` of the structure and query
-   that name. When the geometry depends on the bound variable itself there is no let-bound rewrite
-   to reach for today. Even inside the reached body, an inline argument that reads a conditionally
-   declared name (a `param` or `let` declared inside a guarded group, or carrying its own `where`
-   clause) is never lifted, because the synthetic let is unconditional; it is the same compile
-   error. Remedy: declare those names unconditionally.
+2. **Binder scope — where that carve-out stops.** The hoist reaches only the `let` values, `param`
+   defaults and `constraint` predicates of a structure's body and of its guarded (`where … { }`)
+   groups, plus the structure's top-level constraint-def instantiations. Any other expression of
+   the body (a `minimize`/`maximize` objective, a `sub` argument, a group guard, a `where`
+   condition) is not reached. Within the reached slots it treats a lambda, a quantifier and a
+   `match` as **opaque**: it neither descends into one nor rewrites inside one, because the
+   argument is lifted verbatim out to the member list, where a name bound by the lambda param /
+   quantifier variable / match binder would be unbound. A `forall` body and a purpose body are not
+   reached either. In any of those unreached positions an inline geometry argument to `volume`,
+   `area`, `centroid` or `bounding_box` (say a quantifier predicate over an inline `box(s, s, s)`)
+   is not a silent `undef`: it is a compile error, `InlineGeometryQueryNotHoisted`, because that
+   geometry is never realized. The guard is structural rather than a free-identifier analysis, so
+   an inline argument that happens to use no bound name is refused too. Remedy: declare the
+   geometry as a `let` of the structure and query that name. When the geometry depends on the
+   bound variable itself there is no let-bound rewrite to reach for today. Even inside the reached
+   slots, an inline argument that reads a conditionally declared name (a `param`, `let` or `sub`
+   declared inside a guarded group, or carrying its own `where` clause) is never lifted, because
+   the synthetic let is unconditional; it is the same compile error. Remedy: declare those names
+   unconditionally.
 3. **No OCCT.** The kernel gate is all-or-nothing, not per-query: with OCCT unavailable the whole
    geometry pipeline is skipped, every query cell stays `undef`, and the exit code is still 0. There
    is no per-query fallback to a cheaper representation, so do not write code that expects one.

@@ -5756,12 +5756,18 @@ pub enum DiagnosticCode {
     /// Emitted, in the existing compile mode only, for a whole-handle geometry
     /// query (`volume`/`area`/`centroid`/`bounding_box`) whose argument is an
     /// inline geometry-constructing call the entity's hoist could not lift
-    /// into a realized `let`: a binder-scoped position, a `forall` body, a
-    /// purpose body, and every other position outside a structure's own
-    /// members, guarded groups and constraint-def instantiations. Within those
-    /// positions too, an inline argument that reads a conditionally declared
-    /// name (a `param`/`let` declared in a guarded group or under its own
-    /// `where` clause) is never lifted, because the lifted `let` is
+    /// into a realized `let`. The hoist lifts only from the `let` values,
+    /// `param` defaults and `constraint` predicates of a structure's body and
+    /// of its guarded groups, and from its top-level constraint-def
+    /// instantiations, outside binder scopes
+    /// (`crates/reify-compiler/src/geometry_query_hoist.rs::hoist_scan_expr`).
+    /// Every other position is refused: a binder-scoped position, a `forall`
+    /// body, a purpose body, and any other expression of a structure's body,
+    /// such as a `minimize`/`maximize` objective, a `sub` argument, a group
+    /// guard or a member's `where` condition. Within the lifted slots too, an
+    /// inline argument that reads a conditionally declared name, as
+    /// `crates/reify-compiler/src/geometry_query_hoist.rs::conditionally_declared_names`
+    /// defines one, is never lifted, because the lifted `let` is
     /// unconditional. Such a query could only ever evaluate Indeterminate. A
     /// query over a named geometry (a `let`, a subject path) is never refused.
     ///
