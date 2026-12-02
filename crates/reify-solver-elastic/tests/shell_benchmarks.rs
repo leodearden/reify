@@ -12,10 +12,10 @@
 //! shell-formulation geometries: the pinched cylinder, Scordelis-Lo roof,
 //! hemisphere-with-point-loads, and twisted cantilever beam.
 //!
-//! These geometries are **drawn from** MacNeal & Harder (1985). Except for the
-//! twisted-cantilever ±10% reference band (below) and the regression pins
-//! documented at their own tests, the tests are **smoke tests**, not validated
-//! benchmarks: their tip-displacement assertions check only:
+//! These geometries are **drawn from** MacNeal & Harder (1985). Apart from the
+//! reference-anchored tests listed below and the regression pins documented at
+//! their own tests, the tests are **smoke tests**, not validated benchmarks:
+//! their tip-displacement assertions check only:
 //!   - **sign** (response is in the loaded direction),
 //!   - **finiteness** (not NaN, not infinite),
 //!   - **order of magnitude** (within a wide physically-plausible band).
@@ -25,20 +25,21 @@
 //! that curved geometry under-predicts at the 4×4 coarse mesh, reading 0.71 /
 //! 0.14 / 0.05 of the reference on the roof / pinched cylinder / hemisphere.
 //! Flat MITC3+ reads 0.74 / 0.28 / 0.68 there, and the curved
-//! degenerate+ANS+bubble stack is no closer (0.76 / 0.27 / 0.39).
+//! degenerate+ANS+bubble stack (0.76 / 0.27 / 0.39) is never meaningfully closer:
+//! within 0.03 on the roof, farther on the pinched cylinder and the hemisphere.
 //!
 //! The reference-anchored tests are:
 //!   - `scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band`,
 //!   - `hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band`,
 //!   - the twisted-beam ±10% band (below),
-//!   - `curved_stack_is_no_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`,
-//!     which pins the shells PRD's routing decision (curved bodies route to
-//!     flat MITC3+).
+//!   - `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`,
+//!     a tripwire on the measured evidence behind the shells PRD's routing
+//!     decision (curved bodies route to flat MITC3+).
 //!
-//! The pinched-cylinder octant and the hemisphere quadrant models were
-//! corrected at task 9567 (in-plane rigid diaphragm and every-z=0-node mirror;
-//! P/2 at both hemisphere load points). The full measured table and the
-//! decision are in the 2026-12 §Updates bullet of the shells PRD.
+//! The pinched-cylinder octant carries an in-plane rigid diaphragm and a mirror
+//! on every z=0 node; the hemisphere quadrant carries P/2 at both of its load
+//! points. The full measured table and the decision are in the 2026-12 §Updates
+//! bullet of the shells PRD.
 //!
 //! The **twisted cantilever** additionally carries an absolute band:
 //! `twisted_beam_flat_shell_tip_deflection_within_10_percent_of_reference`
@@ -488,7 +489,7 @@ fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) ->
 /// The band here documents observed bare-MITC3 behaviour on a 4×4 octant mesh
 /// — roughly 7× under the published reference. Flat MITC3+ reads 0.285 of the
 /// reference on this mesh and the curved degenerate+ANS+bubble stack 0.270 (see
-/// `curved_stack_is_no_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`).
+/// `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`).
 /// See the file header in `shell_assembly.rs` for the K_NB ≡ 0 proof that
 /// flat-facet bubble enrichment is mathematically inert.
 ///
@@ -1567,13 +1568,18 @@ fn hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band() {
 
 /// **Routing-decision evidence (task 9567).** On the curved benchmarks the
 /// full curved stack — degenerate substrate + ANS membrane + rotation bubble,
-/// [`shell_element_stiffness_degenerate_ans_bubble`] — is NO more accurate than
-/// the flat-facet MITC3+ element [`shell_element_stiffness_mitc3_plus`], on the
-/// identical mesh, BCs, loads and (for the stack) analytic directors.
+/// [`shell_element_stiffness_degenerate_ans_bubble`] — is never meaningfully more
+/// accurate than the flat-facet MITC3+ element
+/// [`shell_element_stiffness_mitc3_plus`], on the identical mesh, BCs, loads and
+/// (for the stack) analytic directors.
 ///
-/// This pins the fact the shells PRD's 2026-12 routing decision rests on:
-/// curved bodies route to flat MITC3+, the element `solve_flat_plate_shell`
-/// already uses, and the degenerate stack gets no production route. See the
+/// This is a tripwire on the measured evidence behind the shells PRD's
+/// 2026-12-02 routing decision: curved bodies route to flat MITC3+, the element
+/// `solve_flat_plate_shell` already uses, and the degenerate stack gets no
+/// production route. A red here does NOT mean the curved stack regressed; it
+/// means that evidence has changed (for example a drilling stabilization that
+/// makes the stack more accurate). Re-measure, then revisit that decision and
+/// decision gate #4136 rather than undoing the improvement. See the
 /// `docs/prds/v0_4/structural-analysis-shells.md` §Updates bullet dated
 /// 2026-12-02 (task 9567) for the full measurement and the decision.
 ///
@@ -1590,7 +1596,9 @@ fn hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band() {
 /// - pinched cylinder and hemisphere: flat MITC3+ is strictly closer to the
 ///   reference than the stack, `|ratio_flat − 1| < |ratio_stack − 1|`, at 4×4
 ///   and 8×8 (the stack is stiffer there);
-/// - Scordelis-Lo roof: the two agree to within 0.05.
+/// - Scordelis-Lo roof: the two agree to within 0.05. The stack is not
+///   asserted to be the less accurate of the two there: it reads 0.7646 against
+///   flat MITC3+'s 0.7386 at 4×4.
 ///
 /// On a flat facet the stack equals flat MITC3+ (pinned at element level by
 /// `degenerate_flat_reduces_to_mitc3_plus_on_any_flat_triangle` in
@@ -1600,7 +1608,7 @@ fn hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band() {
 /// contaminated by an unstabilized drilling rotation on non-planar meshes (see
 /// the PRD bullet), so it says nothing about curvature handling.
 #[test]
-fn curved_stack_is_no_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks() {
+fn curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks() {
     for n in [4_usize, 8] {
         for (name, bench) in [
             ("pinched cylinder", pinched_cylinder_benchmark(n)),
@@ -1610,8 +1618,10 @@ fn curved_stack_is_no_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks() 
             let stack = bench.curved_stack_ratio();
             assert!(
                 (flat - 1.0).abs() < (stack - 1.0).abs(),
-                "{name} {n}×{n}: flat MITC3+ ratio {flat:.4} must be strictly closer to 1 \
-                 than the curved stack's {stack:.4}"
+                "{name} {n}×{n}: flat MITC3+ ratio {flat:.4} is no longer strictly closer to 1 \
+                 than the curved stack's {stack:.4}. The measured evidence for the shells PRD \
+                 2026-12-02 routing decision has changed: re-measure and revisit that decision \
+                 (and #4136); this is not a regression in the curved stack"
             );
         }
 
@@ -1621,7 +1631,9 @@ fn curved_stack_is_no_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks() 
         assert!(
             (flat - stack).abs() < 0.05,
             "Scordelis-Lo {n}×{n}: flat MITC3+ ratio {flat:.4} and curved stack ratio \
-             {stack:.4} must agree within 0.05"
+             {stack:.4} no longer agree within 0.05. The measured evidence for the shells PRD \
+             2026-12-02 routing decision has changed: re-measure and revisit that decision \
+             (and #4136); this is not a regression in the curved stack"
         );
     }
 }
@@ -2509,7 +2521,7 @@ fn degenerate_element_stiffness_diagonals_stay_nonnegative_when_directors_oppose
 /// hemisphere test is `hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band`,
 /// and the stack's ratios (0.012 degenerate, 0.371 ANS at 4×4) are compared with
 /// flat MITC3+ in
-/// `curved_stack_is_no_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`.
+/// `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`.
 /// This test keeps the sign-only convention of the pinched-cylinder degenerate
 /// benchmarks: an absolute tolerance here would be a formulation-vs-bound false
 /// premise.
@@ -2629,7 +2641,7 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
 /// MacNeal-Harder reference: 1.8248e-5. Ratio 0.2701 is below the ~50%/4×4
 /// target that decision gate #4136 weighs, and below flat MITC3+'s 0.2848 on the
 /// identical mesh (see
-/// `curved_stack_is_no_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`).
+/// `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`).
 ///
 /// # Achievability (Schur/Loewner argument)
 ///
@@ -2751,7 +2763,7 @@ fn degenerate_shell_ans_bubble_pinched_cylinder_strictly_improves_over_inert_bas
 /// 3. The measured ratio is surfaced in the assert message for FE review.
 ///    Decision gate #4136 weighs absolute accuracy; on this mesh the stack reads
 ///    0.388 against flat MITC3+'s 0.676 (see
-///    `curved_stack_is_no_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`).
+///    `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`).
 ///
 /// # Achievability
 ///
