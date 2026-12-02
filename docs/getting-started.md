@@ -24,7 +24,7 @@ You should see:
 All constraints satisfied.
 ```
 
-`reify check` also builds the design's geometry, so it reports the geometry and kernel errors that `reify build` would (it does not run FEA). Like `eval` and `build`, it exits 1 whenever it prints an `error:` line, even if its last line says "All constraints satisfied." That line speaks for the constraints only.
+`reify check` also builds the design's geometry, so it reports the geometry and kernel errors that `reify build` would. It also runs the design's compute targets, such as FEA solves, as `eval` and `build` do, so a check can take as long as a build. Like `eval` and `build`, it exits 1 whenever it prints an `error:` line, even if its last line says "All constraints satisfied." That line speaks for the constraints only.
 
 ## 2. Build a STEP file
 
