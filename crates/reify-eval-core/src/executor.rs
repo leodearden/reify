@@ -336,6 +336,8 @@ impl Executor {
 
     /// Drops the index of each snapshot that is no longer live: the host
     /// holds it in no value and no live request is on it (contract 4.4).
+    /// A confirmation of such a snapshot's entries, abandoned, goes with
+    /// its index, so that it never outlives the index it confirms.
     ///
     /// # Panics
     ///
@@ -353,6 +355,7 @@ impl Executor {
         {
             index::lost(key.state);
         }
+        self.walks.retain(|snapshot, _| !dropped.contains(snapshot));
     }
 
     /// Tells the request the answer at `key`, which it demands, at once
