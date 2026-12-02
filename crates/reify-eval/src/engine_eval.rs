@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use reify_compiler::{CompiledModule, TopologyTemplate, ValueCellDecl, ValueCellKind};
 use reify_core::{
-    ConstraintNodeId, ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel, DimensionVector,
+    ConstraintNodeId, ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel,
     FIELD_ENTITY_PREFIX, SnapshotId, SourceSpan, ValueCellId, VersionId,
 };
 use reify_ir::sampled::{LinspaceError, linspace_inclusive};
@@ -3919,30 +3919,6 @@ fn scope_qualifies_for_centrality(template: &reify_compiler::TopologyTemplate) -
         .any(|c| has_inequality_slack(&c.expr))
 }
 
-/// Return `true` when an objective is purely Money-dimensioned.
-///
-/// An objective is Money-dimensioned when all of its terms' expression result types
-/// carry `DimensionVector::MONEY`.  An empty term list returns `false` (no terms
-/// ≠ Money-dimensioned objective).
-///
-/// **Intentional duplication**: mirrors `solver.rs::objective_is_money`.
-/// reify-eval src does NOT depend on reify-constraints (only a dev-dep), so this
-/// predicate is independently reproduced here following the documented
-/// intentional-duplication convention (same as `has_inequality_slack` /
-/// `collect_slack_terms`).  If you change the predicate in either location, apply
-/// the same change to the other.
-///
-/// Cross-reference: `solver.rs::objective_is_money` (the primary impl).
-fn objective_is_money(obj: &ObjectiveSet) -> bool {
-    !obj.terms.is_empty()
-        && obj.terms.iter().all(|t| {
-            matches!(
-                &t.expr.result_type,
-                reify_core::Type::Scalar { dimension } if *dimension == DimensionVector::MONEY
-            )
-        })
-}
-
 /// Return `true` when a template qualifies for the robustness floor synthesis
 /// (task #4789, PRD §2.2/§8.1).
 ///
@@ -3978,14 +3954,12 @@ fn objective_is_money(obj: &ObjectiveSet) -> bool {
 /// Cross-reference: `solver.rs::objective_is_money`, `solver.rs::collect_floor_terms`,
 /// `solver.rs::solve_with_meta` (`cost_robustness_lambda` dispatch).
 fn scope_qualifies_for_robustness_floor(template: &TopologyTemplate) -> bool {
-    template
-        .objective
-        .as_ref()
-        .is_some_and(|obj| objective_is_money(obj) && obj.cost_robustness_lambda.is_none())
-        && template
-            .constraints
-            .iter()
-            .any(|c| has_inequality_slack(&c.expr))
+    template.objective.as_ref().is_some_and(|obj| {
+        reify_constraints::objective_is_money(obj) && obj.cost_robustness_lambda.is_none()
+    }) && template
+        .constraints
+        .iter()
+        .any(|c| has_inequality_slack(&c.expr))
 }
 
 /// Emit `Diagnostic::info` (code `RobustnessFloorApplied`) for every template
@@ -5135,24 +5109,13 @@ impl Engine {
     /// Uses `eval_ctx_with_meta` + `reify_expr::eval_expr` to evaluate term expressions.
     ///
     /// A non-Scalar or failed eval records `realized_value = f64::NAN` (noisy sentinel).
-    /// Contribution is `weight × σ(sense) × realized_value` with σ(Minimize)=+1,
-    /// σ(Maximize)=−1 (PRD §6.2 invariant I3).
+    /// Contribution is `reify_constraints::signed_term_contribution(term, realized_value)`:
+    /// `weight × realized_value`, negated for `Maximize` (PRD §6.2 invariant I3).
     ///
-    /// **Note — I3 fold duplicated:** The σ(sense) sign convention and the
-    /// `weight × σ × realized_value` fold are intentionally re-implemented here.
-    /// The canonical instances live in `reify-constraints/src/solver.rs` (see
-    /// `eval_objective_set`) and `reify-constraints/src/registry.rs`.  Those are
-    /// across a crate boundary that `reify-eval` does not import for this path.
-    /// If PRD §6.2 invariant I3 changes, update all three call sites.
-    ///
-    /// **Also triplicated — I-UNITS coherence assert (PRD D2/I-UNITS, task α
-    /// #5018):** each of the three fold sites above carries an identical
-    /// non-diagnosing `debug_assert!(reify_ir::objective_terms_coherent(...).is_ok())`
-    /// backstop guarding the same units-coherence invariant that the compile-time
-    /// gate (`E_OBJECTIVE_MIXED_DIMENSION`, `check_objective_dimension_coherence` in
-    /// reify-compiler/src/entity.rs) enforces as the sole user-facing diagnostic.
-    /// If that assert's wording or the `objective_terms_coherent` contract changes,
-    /// update all three fold sites' debug_assert too.
+    /// The `objective_terms_coherent` debug_assert is a non-diagnosing I-UNITS
+    /// backstop (PRD D2/I-UNITS, task α #5018); the compile-time gate
+    /// (`E_OBJECTIVE_MIXED_DIMENSION`, `check_objective_dimension_coherence` in
+    /// reify-compiler/src/entity.rs) is the sole user-facing diagnostic.
     fn objective_term_contributions(
         &self,
         objective: &ObjectiveSet,
@@ -5175,11 +5138,8 @@ impl Engine {
                     Value::Scalar { si_value, .. } => si_value,
                     _ => f64::NAN,
                 };
-                let sigma = match term.sense {
-                    ObjectiveSense::Minimize => 1.0_f64,
-                    ObjectiveSense::Maximize => -1.0_f64,
-                };
-                let contribution = term.weight * sigma * realized_value;
+                let contribution =
+                    reify_constraints::signed_term_contribution(term, realized_value);
                 TermContribution {
                     sense: term.sense,
                     weight: term.weight,

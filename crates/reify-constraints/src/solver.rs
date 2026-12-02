@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::dependent_reads::{CellReads, DependentCellReads};
 use crate::hc4;
 use crate::inequality::{for_each_inequality_leaf, for_each_leaf_conjunct};
+use crate::predicates::{objective_is_money, signed_term_contribution};
 use crate::interval::Interval;
 use argmin::core::{CostFunction, Error as ArgminError, Executor, State, TerminationReason};
 use argmin::solver::neldermead::NelderMead;
@@ -970,33 +971,6 @@ const REL_MARGIN: f64 = 0.02;
 ///
 /// Ensures m > 0 even when the bound operand is ~0 (e.g. `x > 0`).
 const ABS_FLOOR_SI: f64 = 1e-9;
-
-/// True iff an `ObjectiveSet` is Money-dimensioned.
-///
-/// An objective is Money-iff it is non-empty AND every term's expression has
-/// `result_type == Scalar { dimension: MONEY }`.
-///
-/// **Duplication note**: `engine_eval.rs::objective_is_money` mirrors this
-/// predicate exactly (same MONEY check, same non-empty guard). The duplication
-/// is intentional — the two crates cannot share a helper without adding a
-/// reify-eval → reify-constraints src dependency, which would break dependency
-/// inversion. If you change the predicate here, apply the same change to
-/// `engine_eval.rs::objective_is_money` and vice versa.
-///
-/// **Structural parity**: uses `matches!(Type::Scalar { dimension } if *dimension == MONEY)`
-/// — the same form as `engine_eval.rs::objective_is_money` — so a reviewer can verify
-/// the two mirrors at a glance.  Non-Scalar result types fail the `matches!` and return
-/// `false` (same outcome as the former `dimension_of(ty)` path, which mapped any
-/// non-Scalar to `DimensionVector::DIMENSIONLESS` ≠ MONEY).
-fn objective_is_money(obj: &ObjectiveSet) -> bool {
-    !obj.terms.is_empty()
-        && obj.terms.iter().all(|t| {
-            matches!(
-                &t.expr.result_type,
-                Type::Scalar { dimension } if *dimension == DimensionVector::MONEY
-            )
-        })
-}
 
 /// Collect `(slack_expr, bound_expr, slack_type)` per inequality leaf of
 /// `expr`'s `And` conjunction, oriented by [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of).
@@ -2704,8 +2678,7 @@ impl ObjectiveAbstention {
 ///   acc = 0.0
 ///   for each term t:
 ///     v = eval(t.expr)           — abstains if Undef or non-finite
-///     Minimize → acc += t.weight * v
-///     Maximize → acc -= t.weight * v
+///     acc += signed_term_contribution(t, v)
 ///
 /// Abstains instead of returning a score in three cases:
 /// [`ObjectiveAbstention::Undefined`] when a term does not evaluate to a number,
@@ -2769,10 +2742,7 @@ pub(crate) fn eval_objective_set(
         if !v.is_finite() {
             return Err(ObjectiveAbstention::NonFiniteTerm);
         }
-        match term.sense {
-            ObjectiveSense::Minimize => acc += term.weight * v,
-            ObjectiveSense::Maximize => acc -= term.weight * v,
-        }
+        acc += signed_term_contribution(term, v);
     }
     // Fail-closed (task #6377; PRD docs/prds/compute-fea-hardening.md decision 4
     // taxonomy). The per-term check above guards each `v` — it does NOT guard
