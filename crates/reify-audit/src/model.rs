@@ -128,7 +128,6 @@ impl Finding {
     /// A finding about line `line` of `path`, and the `symbol` on it when the
     /// finding is about a symbol rather than the line. Its first evidence is
     /// that line.
-    // G-allow: the line-located constructor every line detector migrates onto
     pub fn at_line(
         kind: Kind,
         severity: Severity,
@@ -145,7 +144,6 @@ impl Finding {
 
     /// A finding about the file or directory `path`. Its first evidence is
     /// that path.
-    // G-allow: the path-located constructor every path detector migrates onto
     pub fn at_path(
         kind: Kind,
         severity: Severity,
@@ -159,7 +157,6 @@ impl Finding {
     }
 
     /// A finding about the task `task_id`, with no evidence yet.
-    // G-allow: the task-located constructor every task detector migrates onto
     pub fn for_task(
         kind: Kind,
         severity: Severity,
@@ -178,7 +175,6 @@ impl Finding {
     }
 
     /// The finding with `evidence` appended after what it already cites.
-    // G-allow: appends the secondary evidence the migrated detectors cite
     pub fn with_evidence(mut self, evidence: EvidenceRef) -> Self {
         self.evidence.push(evidence);
         self
@@ -202,7 +198,6 @@ impl Finding {
     }
 
     /// The finding's subject as one string: see [`Subject::key`].
-    // G-allow: the subject string the tests and the bin's report read
     pub fn subject_key(&self) -> &str {
         &self.task_id
     }

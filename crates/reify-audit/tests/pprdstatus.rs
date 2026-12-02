@@ -110,7 +110,7 @@ fn write_file(root: &Path, path: &str, content: &str) {
 fn with_prefix(findings: Vec<Finding>, prefix: &str) -> Vec<Finding> {
     findings
         .into_iter()
-        .filter(|finding| finding.summary.starts_with(prefix))
+        .filter(|finding| finding.summary().starts_with(prefix))
         .collect()
 }
 
@@ -138,21 +138,21 @@ fn all_leaves_done_under_a_live_header_is_one_stale_header_finding() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let finding = &findings[0];
-    assert_eq!(finding.pattern, Pattern::PPrdStatus);
-    assert_eq!(finding.severity, Severity::High);
-    assert_eq!(finding.task_id, KERNEL_SEAM_CONTRACTS);
+    assert_eq!(finding.pattern(), Pattern::PPrdStatus);
+    assert_eq!(finding.severity(), Severity::High);
+    assert_eq!(finding.subject_key(), KERNEL_SEAM_CONTRACTS);
     for needle in ["'contract'", "stamp SHIPPED", "#4876", "#5116"] {
         assert!(
-            finding.summary.contains(needle),
+            finding.summary().contains(needle),
             "{needle} missing: {}",
-            finding.summary
+            finding.summary()
         );
     }
     assert_eq!(
         finding.evidence()[0],
         EvidenceRef::File { path: KERNEL_SEAM_CONTRACTS.to_string() },
         "{:?}",
-        finding.evidence
+        finding.evidence()
     );
 }
 
@@ -186,7 +186,7 @@ fn all_leaves_cancelled_recommends_withdrawn() {
     let findings = stale_headers(&project);
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    let summary = &findings[0].summary;
+    let summary = &findings[0].summary();
     assert!(summary.contains("stamp WITHDRAWN"), "{summary}");
     assert!(!summary.contains("SHIPPED"), "{summary}");
 }
@@ -203,9 +203,9 @@ fn done_and_cancelled_leaves_recommend_shipped() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert!(
-        findings[0].summary.contains("stamp SHIPPED"),
+        findings[0].summary().contains("stamp SHIPPED"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -220,9 +220,9 @@ fn absent_status_label_is_reported_as_absent() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert!(
-        findings[0].summary.contains("is absent"),
+        findings[0].summary().contains("is absent"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -258,18 +258,18 @@ fn prd_paths_are_normalised_before_grouping() {
     let findings = stale_headers(&project);
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    assert_eq!(findings[0].task_id, prd);
+    assert_eq!(findings[0].subject_key(), prd);
     for id in ["#6001", "#6002", "#6003"] {
         assert!(
-            findings[0].summary.contains(id),
+            findings[0].summary().contains(id),
             "{id}: {}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
     assert!(
-        !findings[0].summary.contains("#6004"),
+        !findings[0].summary().contains("#6004"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 
     let with_live_dotted_leaf = project.task(leaf("6005", "pending", "./docs/prds/x.md"));
@@ -308,11 +308,11 @@ fn only_the_first_status_token_decides_terminality() {
     let findings = stale_headers(&project);
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    assert_eq!(findings[0].task_id, kinematic);
+    assert_eq!(findings[0].subject_key(), kinematic);
     assert!(
-        findings[0].summary.contains("'deferred'"),
+        findings[0].summary().contains("'deferred'"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -326,7 +326,7 @@ fn findings_are_sorted_by_prd_path() {
 
     let paths: Vec<String> = stale_headers(&project)
         .into_iter()
-        .map(|finding| finding.task_id)
+        .map(|finding| finding.subject_key().to_string())
         .collect();
 
     assert_eq!(paths, ["docs/prds/a.md", "docs/prds/b.md"]);
@@ -405,8 +405,8 @@ fn cited(findings: &[Finding]) -> Vec<(String, String)> {
     findings
         .iter()
         .map(|finding| {
-            let after_line = finding
-                .summary
+            let summary = finding.summary();
+            let after_line = summary
                 .split_once(": #")
                 .map(|(_, rest)| rest)
                 .expect("summary carries ': #<id>'");
@@ -414,7 +414,7 @@ fn cited(findings: &[Finding]) -> Vec<(String, String)> {
                 .chars()
                 .take_while(char::is_ascii_digit)
                 .collect();
-            (finding.task_id.clone(), id)
+            (finding.subject_key().to_string(), id)
         })
         .collect()
 }
@@ -433,14 +433,14 @@ fn contradicted_status_parenthetical_is_one_finding() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let finding = &findings[0];
-    assert_eq!(finding.pattern, Pattern::PPrdStatus);
-    assert_eq!(finding.severity, Severity::High);
-    assert_eq!(finding.task_id, prd);
+    assert_eq!(finding.pattern(), Pattern::PPrdStatus);
+    assert_eq!(finding.severity(), Severity::High);
+    assert_eq!(finding.subject_key(), prd);
     for needle in ["line 5", "#4876", "'deferred'", "task is done"] {
         assert!(
-            finding.summary.contains(needle),
+            finding.summary().contains(needle),
             "{needle} missing: {}",
-            finding.summary
+            finding.summary()
         );
     }
     assert_eq!(
@@ -654,14 +654,14 @@ fn findings_are_per_cite_deduplicated_and_sorted_by_path_line_and_id() {
         ]
     );
     assert!(
-        findings[0].summary.contains("line 5"),
+        findings[0].summary().contains("line 5"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
     assert!(
-        findings[2].summary.contains("line 6"),
+        findings[2].summary().contains("line 6"),
         "{}",
-        findings[2].summary
+        findings[2].summary()
     );
 }
 

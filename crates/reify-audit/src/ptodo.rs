@@ -37,8 +37,8 @@ mod ignore_attribute;
 use crate::ptodo_promise::is_owner_position;
 use ignore_attribute::{IgnoreForm, extract_ignore_reason, ignore_attr};
 use crate::scan_util::{contains_word, is_word_byte};
-use crate::kind::enum_with_all;
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::{Kind, PtodoKind, enum_with_all};
+use crate::{AuditContext, EvidenceRef, Finding, Severity};
 use rusqlite::OptionalExtension;
 use std::collections::HashSet;
 // §8.4 terminal set and the §6.3 membership test now live in the shared
@@ -1153,10 +1153,10 @@ pub fn is_swept_ext(path: &str) -> bool {
 
 enum_with_all! {
     /// The structural-lane finding kinds α emits (severity per
-    /// [`Kind::severity`]). The §8.3 `kind` token is carried as a stable summary prefix under the single
+    /// [`StructuralKind::severity`]). The §8.3 `kind` token is carried as a stable summary prefix under the single
     /// [`Pattern::PTodo`](crate::Pattern::PTodo) variant.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Kind {
+    enum StructuralKind {
         /// A TODO-family marker with no task citation at all.
         Untracked,
         /// A marker citing a task in a banned form (Greek / PRD-relative / legacy).
@@ -1168,14 +1168,14 @@ enum_with_all! {
     }
 }
 
-impl Kind {
-    /// The §8.3 kind token, used as the finding summary prefix.
-    const fn as_str(self) -> &'static str {
+impl StructuralKind {
+    /// The PTODO kind this structural kind is reported as.
+    const fn kind(self) -> PtodoKind {
         match self {
-            Kind::Untracked => "untracked",
-            Kind::MalformedCite => "malformed-cite",
-            Kind::PhantomTracking => "phantom-tracking",
-            Kind::BareIgnore => "bare-ignore",
+            StructuralKind::Untracked => PtodoKind::Untracked,
+            StructuralKind::MalformedCite => PtodoKind::MalformedCite,
+            StructuralKind::PhantomTracking => PtodoKind::PhantomTracking,
+            StructuralKind::BareIgnore => PtodoKind::BareIgnore,
         }
     }
 
@@ -1187,22 +1187,22 @@ impl Kind {
             // Source-marker debt: a real untracked TODO or bare #[ignore] must
             // be fixed before the code is correct — these are High so they
             // hard-fail verify via reify-audit's exit-code = High-count gate.
-            Kind::Untracked | Kind::BareIgnore => Severity::High,
+            StructuralKind::Untracked | StructuralKind::BareIgnore => Severity::High,
             // Advisory: malformed cites and phantom-tracking phrases are noisy
             // but do not indicate code that is definitively broken — stay Medium.
-            Kind::MalformedCite | Kind::PhantomTracking => Severity::Medium,
+            StructuralKind::MalformedCite | StructuralKind::PhantomTracking => Severity::Medium,
         }
     }
 }
 
 /// The §8.3 kind tokens the structural lane emits — the only kinds a §6.6
-/// baseline may carry (PRD §19). One token per [`Kind`], derived from
-/// `Kind::ALL`, so a new variant joins it without a second edit.
-pub const STRUCTURAL_KINDS: [&str; Kind::ALL.len()] = {
-    let mut tokens = [""; Kind::ALL.len()];
+/// baseline may carry (PRD §19). One token per [`StructuralKind`], derived from
+/// `StructuralKind::ALL`, so a new variant joins it without a second edit.
+pub const STRUCTURAL_KINDS: [&str; StructuralKind::ALL.len()] = {
+    let mut tokens = [""; StructuralKind::ALL.len()];
     let mut i = 0;
     while i < tokens.len() {
-        tokens[i] = Kind::ALL[i].as_str();
+        tokens[i] = StructuralKind::ALL[i].kind().token();
         i += 1;
     }
     tokens
@@ -1215,7 +1215,7 @@ pub const STRUCTURAL_KINDS: [&str; Kind::ALL.len()] = {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LineClass {
     /// A structural finding kind (α) — constructed by [`scan_file`].
-    Structural(Kind),
+    Structural(StructuralKind),
     /// A tracked marker carrying one or more canonical `#NNNN` cites (β) — the
     /// liveness lane resolves these ids against the task DB.
     Cited(Vec<u32>),
@@ -1280,7 +1280,7 @@ fn scan_file(content: &str, lang: SweptLang) -> Vec<(usize, LineClass, String)> 
             //     else (operational) → no entry.
             match form {
                 IgnoreForm::Bare => {
-                    out.push((line_no, LineClass::Structural(Kind::BareIgnore), line.trim().to_string()));
+                    out.push((line_no, LineClass::Structural(StructuralKind::BareIgnore), line.trim().to_string()));
                 }
                 IgnoreForm::WithReason => {
                     if let Some(reason) = extract_ignore_reason(line) {
@@ -1288,7 +1288,7 @@ fn scan_file(content: &str, lang: SweptLang) -> Vec<(usize, LineClass, String)> 
                             // cite-first (§8.3): reason contains a canonical #NNNN → β resolves it.
                             out.push((line_no, LineClass::Cited(extract_cites(reason)), line.trim().to_string()));
                         } else if has_blocker_prose(reason) {
-                            out.push((line_no, LineClass::Structural(Kind::Untracked), line.trim().to_string()));
+                            out.push((line_no, LineClass::Structural(StructuralKind::Untracked), line.trim().to_string()));
                         }
                         // else: operational reason → no entry (pass)
                     }
@@ -1303,9 +1303,9 @@ fn scan_file(content: &str, lang: SweptLang) -> Vec<(usize, LineClass, String)> 
                 // so an unrelated cite on the prior line cannot mask this one.
                 out.push((line_no, LineClass::Cited(on_line_cites(line)), line.trim().to_string()));
             } else if has_malformed_cite(line) {
-                out.push((line_no, LineClass::Structural(Kind::MalformedCite), line.trim().to_string()));
+                out.push((line_no, LineClass::Structural(StructuralKind::MalformedCite), line.trim().to_string()));
             } else {
-                out.push((line_no, LineClass::Structural(Kind::Untracked), line.trim().to_string()));
+                out.push((line_no, LineClass::Structural(StructuralKind::Untracked), line.trim().to_string()));
             }
         } else if lang.is_rust() && find_macro_stub(line) {
             // (4) stub macros (.rs only) with above-line cite lookback.
@@ -1319,7 +1319,7 @@ fn scan_file(content: &str, lang: SweptLang) -> Vec<(usize, LineClass, String)> 
                 dedup_in_place(&mut ids);
                 out.push((line_no, LineClass::Cited(ids), line.trim().to_string()));
             } else {
-                out.push((line_no, LineClass::Structural(Kind::Untracked), line.trim().to_string()));
+                out.push((line_no, LineClass::Structural(StructuralKind::Untracked), line.trim().to_string()));
             }
         } else if lang.is_rust()
             && let Some(rationale) = allow_dead_code_attr(line)
@@ -1339,7 +1339,7 @@ fn scan_file(content: &str, lang: SweptLang) -> Vec<(usize, LineClass, String)> 
             // read as comment prose.
             //
             // Emits only the EXISTING classes (§8.3 taxonomy unchanged, no new
-            // `Kind`), and the three-way split MIRRORS arm (3) rather than
+            // `StructuralKind`), and the three-way split MIRRORS arm (3) rather than
             // inventing its own: canonical cite → the unmodified β liveness lane
             // (→ orphaned / unknown-id); legacy/Greek cite → malformed-cite;
             // otherwise unmarked debt → untracked.
@@ -1364,13 +1364,13 @@ fn scan_file(content: &str, lang: SweptLang) -> Vec<(usize, LineClass, String)> 
             if has_canonical_cite(rationale) {
                 out.push((line_no, LineClass::Cited(extract_cites(rationale)), line.trim().to_string()));
             } else if has_malformed_cite(rationale) {
-                out.push((line_no, LineClass::Structural(Kind::MalformedCite), line.trim().to_string()));
+                out.push((line_no, LineClass::Structural(StructuralKind::MalformedCite), line.trim().to_string()));
             } else {
-                out.push((line_no, LineClass::Structural(Kind::Untracked), line.trim().to_string()));
+                out.push((line_no, LineClass::Structural(StructuralKind::Untracked), line.trim().to_string()));
             }
         } else if !has_canon && phantom_phrase(line) {
             // (6) phantom tracking — claim of tracking with no canonical cite.
-            out.push((line_no, LineClass::Structural(Kind::PhantomTracking), line.trim().to_string()));
+            out.push((line_no, LineClass::Structural(StructuralKind::PhantomTracking), line.trim().to_string()));
         } else if has_canon && phantom_phrase(line) && g_allow_marker_body(line).is_none() {
             // (6′) discharged phantom tracking: the cite backs the claim, so β
             // re-checks it as arm (3) does (PRD §19(d)). A `// G-allow:` line
@@ -1578,37 +1578,39 @@ pub fn resolve_inverse(
             // deleted kind, so the lane never trades one misleading finding
             // for another.
             if let Some(new_path) = rename_target {
-                out.push(Finding {
-                    pattern: Pattern::PTodo,
-                    severity: Severity::Medium,
-                    task_id: id.to_string(),
-                    summary: format!(
-                        "task-cites-renamed-path: task #{id} cites renamed path '{path}' (renamed to '{new_path}' in {sha})",
-                        sha = commit.sha,
-                    ),
-                    evidence: vec![
-                        // Only the CITED path: `MetadataFiles` means
-                        // "entries from a task's metadata.files", and it is
-                        // this lane's path sort key (see the sort below).
-                        EvidenceRef::MetadataFiles { entries: vec![path.clone()] },
-                        EvidenceRef::File { path: new_path },
-                        EvidenceRef::Commit { sha: commit.sha, subject: commit.subject },
-                    ],
-                });
+                let detail = format!(
+                    "task #{id} cites renamed path '{path}' (renamed to '{new_path}' in {sha})",
+                    sha = commit.sha,
+                );
+                out.push(
+                    Finding::for_task(
+                        Kind::PTodo(PtodoKind::TaskCitesRenamedPath),
+                        Severity::Medium,
+                        id.to_string(),
+                        detail,
+                    )
+                    // Only the CITED path: `MetadataFiles` means "entries from
+                    // a task's metadata.files", and it is this lane's path sort
+                    // key (see the sort below).
+                    .with_evidence(EvidenceRef::MetadataFiles { entries: vec![path.clone()] })
+                    .with_evidence(EvidenceRef::File { path: new_path })
+                    .with_evidence(EvidenceRef::Commit { sha: commit.sha, subject: commit.subject }),
+                );
             } else {
-                out.push(Finding {
-                    pattern: Pattern::PTodo,
-                    severity: Severity::Medium,
-                    task_id: id.to_string(),
-                    summary: format!(
-                        "task-cites-deleted-path: task #{id} cites deleted path '{path}' (last touched {sha})",
-                        sha = commit.sha,
-                    ),
-                    evidence: vec![
-                        EvidenceRef::MetadataFiles { entries: vec![path.clone()] },
-                        EvidenceRef::Commit { sha: commit.sha, subject: commit.subject },
-                    ],
-                });
+                let detail = format!(
+                    "task #{id} cites deleted path '{path}' (last touched {sha})",
+                    sha = commit.sha,
+                );
+                out.push(
+                    Finding::for_task(
+                        Kind::PTodo(PtodoKind::TaskCitesDeletedPath),
+                        Severity::Medium,
+                        id.to_string(),
+                        detail,
+                    )
+                    .with_evidence(EvidenceRef::MetadataFiles { entries: vec![path.clone()] })
+                    .with_evidence(EvidenceRef::Commit { sha: commit.sha, subject: commit.subject }),
+                );
             }
         }
     }
@@ -1616,10 +1618,10 @@ pub fn resolve_inverse(
     // Deterministic order: (task_id parsed as integer, path). Deleted paths are
     // absent from `tracked` so there is no cross-lane sort key collision.
     out.sort_by(|a, b| {
-        let id_a = a.task_id.parse::<i64>().unwrap_or(i64::MAX);
-        let id_b = b.task_id.parse::<i64>().unwrap_or(i64::MAX);
+        let id_a = a.subject_key().parse::<i64>().unwrap_or(i64::MAX);
+        let id_b = b.subject_key().parse::<i64>().unwrap_or(i64::MAX);
         let path_a = a
-            .evidence
+            .evidence()
             .iter()
             .find_map(|e| {
                 if let EvidenceRef::MetadataFiles { entries } = e {
@@ -1630,7 +1632,7 @@ pub fn resolve_inverse(
             })
             .unwrap_or_default();
         let path_b = b
-            .evidence
+            .evidence()
             .iter()
             .find_map(|e| {
                 if let EvidenceRef::MetadataFiles { entries } = e {
@@ -1707,14 +1709,18 @@ pub fn resolve_g_allow_owner_liveness(
                     out.push(liveness_finding(
                         path,
                         Severity::High,
-                        format!("g-allow-orphaned: line {line}: #{id} status={s}: {text}"),
+                        PtodoKind::GAllowOrphaned,
+                        *line,
+                        format!("#{id} status={s}: {text}"),
                     ));
                 }
                 None => {
                     out.push(liveness_finding(
                         path,
                         Severity::Medium,
-                        format!("g-allow-unknown-id: line {line}: #{id}: {text}"),
+                        PtodoKind::GAllowUnknownId,
+                        *line,
+                        format!("#{id}: {text}"),
                     ));
                 }
                 Some(_) => { /* live — no finding */ }
@@ -1814,7 +1820,9 @@ fn resolve_liveness_keyed(
                     liveness_finding(
                         path,
                         Severity::High,
-                        format!("orphaned: line {line}: #{id} status={s}: {text}"),
+                        PtodoKind::Orphaned,
+                        *line,
+                        format!("#{id} status={s}: {text}"),
                     )
                 }
                 Some(s) if dnc => {
@@ -1825,7 +1833,9 @@ fn resolve_liveness_keyed(
                     liveness_finding(
                         path,
                         Severity::Medium,
-                        format!("parked-on-anchor: line {line}: #{id} status={s} (do_not_complete): {text}"),
+                        PtodoKind::ParkedOnAnchor,
+                        *line,
+                        format!("#{id} status={s} (do_not_complete): {text}"),
                     )
                 }
                 Some(s) => {
@@ -1854,7 +1864,9 @@ fn resolve_liveness_keyed(
                 None => liveness_finding(
                     path,
                     Severity::Medium,
-                    format!("unknown-id: line {line}: #{id}: {text}"),
+                    PtodoKind::UnknownId,
+                    *line,
+                    format!("#{id}: {text}"),
                 ),
             };
             out.push((path.clone(), *line, finding));
@@ -1864,20 +1876,20 @@ fn resolve_liveness_keyed(
     Ok(out)
 }
 
-/// Build a PTODO liveness [`Finding`] at `path` with the given severity and summary.
+/// Build a PTODO liveness [`Finding`] of `kind` at `line` of `path`.
 ///
 /// `severity` is caller-supplied per-kind (task η, #4559): `orphaned` → High;
 /// `unknown-id` → Medium. The inverse-lane kinds (`task-cites-deleted-path`,
 /// `task-cites-renamed-path`) are always Medium and built directly in
 /// [`resolve_inverse`] without calling this helper.
-fn liveness_finding(path: &str, severity: Severity, summary: String) -> Finding {
-    Finding {
-        pattern: Pattern::PTodo,
-        severity,
-        summary,
-        task_id: path.to_string(),
-        evidence: vec![EvidenceRef::File { path: path.to_string() }],
-    }
+fn liveness_finding(
+    path: &str,
+    severity: Severity,
+    kind: PtodoKind,
+    line: usize,
+    detail: String,
+) -> Finding {
+    Finding::at_line(Kind::PTodo(kind), severity, path, line, None, detail)
 }
 
 // -----------------------------------------------------------------------
@@ -1889,7 +1901,7 @@ fn liveness_finding(path: &str, severity: Severity, summary: String) -> Finding 
 ///
 /// Shape: `{path} :: {kind} :: {text}`
 ///
-/// - `path` = `finding.task_id` (root-relative file path for all PTODO kinds).
+/// - `path` = `finding.subject_key()` (root-relative file path for all PTODO kinds).
 /// - `kind` = the summary prefix up to the first `':'` (e.g. `"untracked"`,
 ///   `"orphaned"`, `"unknown-id"`, `"phantom-tracking"`, …).
 /// - `text` = the remainder of the summary after `"{kind}: "`, with an
@@ -1902,8 +1914,8 @@ fn liveness_finding(path: &str, severity: Severity, summary: String) -> Finding 
 /// in PRD §6.6.
 // G-allow: sole callers are tests/ptodo_baseline.rs (separate crate, cannot use pub(crate)) and check(); mirrors resolve_liveness/resolve_inverse pub-for-integration-test pattern.
 pub fn fingerprint(finding: &Finding) -> String {
-    let path = &finding.task_id;
-    let summary = &finding.summary;
+    let path = &finding.subject_key();
+    let summary = &finding.summary();
 
     // Extract `kind`: everything up to the first ':'.
     let (kind, after_kind) = match summary.split_once(':') {
@@ -1978,7 +1990,7 @@ fn fold_whitespace(s: &str) -> String {
 // separate bin that cannot see crate-private items). Mirrors the
 // resolve_liveness/resolve_inverse pub-for-integration-test pattern.
 pub fn is_g_allow_finding(f: &Finding) -> bool {
-    f.summary.starts_with("g-allow-")
+    f.summary().starts_with("g-allow-")
 }
 
 // -----------------------------------------------------------------------
@@ -2011,14 +2023,14 @@ fn scan_g_allow_markers(content: &str) -> Vec<(usize, Vec<u32>, String)> {
 /// `(path, line)` sort key when merging G-allow findings into `keyed`.
 fn g_allow_finding_line(f: &Finding) -> usize {
     let parsed = f
-        .summary
+        .summary()
         .split_once(": line ")
         .and_then(|(_, rest)| rest.split_once(':').map(|(n, _)| n))
         .and_then(|n| n.trim().parse().ok());
     debug_assert!(
         parsed.is_some(),
         "g_allow_finding_line: unexpected summary format (no ': line N:' segment): {:?}",
-        f.summary
+        f.summary()
     );
     parsed.unwrap_or(0)
 }
@@ -2121,7 +2133,7 @@ pub fn check_with_stats(ctx: &AuditContext) -> (Vec<Finding>, ScanStats) {
     let mut stats = ScanStats::default();
     // Structural offenders (α) and cited markers (β) from the single scan_file
     // pass, kept separate so each feeds its own lane.
-    let mut struct_hits: Vec<(String, usize, Kind, String)> = Vec::new();
+    let mut struct_hits: Vec<(String, usize, StructuralKind, String)> = Vec::new();
     let mut cited: Vec<(String, usize, Vec<u32>, String)> = Vec::new();
     // G-allow owner-cite lines for the advisory lane (.rs files only).
     let mut g_allow_cited: Vec<(String, usize, Vec<u32>, String)> = Vec::new();
@@ -2167,13 +2179,14 @@ pub fn check_with_stats(ctx: &AuditContext) -> (Vec<Finding>, ScanStats) {
     let mut keyed: Vec<(String, usize, Finding)> = struct_hits
         .into_iter()
         .map(|(path, line_no, kind, text)| {
-            let finding = Finding {
-                pattern: Pattern::PTodo,
-                severity: kind.severity(),
-                summary: format!("{}: line {}: {}", kind.as_str(), line_no, text),
-                task_id: path.clone(),
-                evidence: vec![EvidenceRef::File { path: path.clone() }],
-            };
+            let finding = Finding::at_line(
+                Kind::PTodo(kind.kind()),
+                kind.severity(),
+                path.clone(),
+                line_no,
+                None,
+                text,
+            );
             (path, line_no, finding)
         })
         .collect();
@@ -2205,7 +2218,7 @@ pub fn check_with_stats(ctx: &AuditContext) -> (Vec<Finding>, ScanStats) {
             // same reasoning as PTODO unknown-id staying Medium — PRD §8.4).
             for f in g_allow {
                 let line_no = g_allow_finding_line(&f);
-                let path = f.task_id.clone();
+                let path = f.subject_key().to_string();
                 keyed.push((path, line_no, f));
             }
         }
@@ -2263,7 +2276,7 @@ mod tests {
     /// Production [`check`] drives [`scan_file`] directly (it needs the `Cited`
     /// markers this filter discards), so this "structural = scan_file ∩ Structural"
     /// view lives here purely to exercise α's precedence unit tests.
-    fn classify_file(content: &str, lang: SweptLang) -> Vec<(usize, Kind, String)> {
+    fn classify_file(content: &str, lang: SweptLang) -> Vec<(usize, StructuralKind, String)> {
         scan_file(content, lang)
             .into_iter()
             .filter_map(|(line_no, class, text)| match class {
@@ -2843,7 +2856,7 @@ mod tests {
         assert_eq!(
             classify_file(marker, SweptLang::Rust),
             vec![],
-            "a genuine cite must not degrade to Kind::MalformedCite: {marker}"
+            "a genuine cite must not degrade to StructuralKind::MalformedCite: {marker}"
         );
 
         // (ii) Lane δ-B, arm (7).  δ-B is cite-ANCHORED, so an unbounded family
@@ -2991,7 +3004,7 @@ mod tests {
             got,
             vec![(
                 1,
-                Kind::MalformedCite,
+                StructuralKind::MalformedCite,
                 "// TODO: deferred to PRD task #10".to_string()
             )]
         );
@@ -3023,7 +3036,7 @@ mod tests {
         ] {
             assert_eq!(
                 classify_file(line, SweptLang::Rust),
-                vec![(1, Kind::Untracked, line.to_string())],
+                vec![(1, StructuralKind::Untracked, line.to_string())],
                 "a PRD reference is not a citation attempt: {line}"
             );
         }
@@ -3228,14 +3241,14 @@ mod tests {
         let content = lines.join("\n");
         let got = classify_file(&content, SweptLang::Rust);
 
-        let expected: Vec<(usize, Kind, String)> = vec![
-            (2, Kind::PhantomTracking, "// tracked as a follow-up task".to_string()),
-            (3, Kind::MalformedCite, "// TODO(task δ): migrate".to_string()),
-            (4, Kind::Untracked, "// TODO: wire this".to_string()),
-            (5, Kind::BareIgnore, "#[ignore]".to_string()),
+        let expected: Vec<(usize, StructuralKind, String)> = vec![
+            (2, StructuralKind::PhantomTracking, "// tracked as a follow-up task".to_string()),
+            (3, StructuralKind::MalformedCite, "// TODO(task δ): migrate".to_string()),
+            (4, StructuralKind::Untracked, "// TODO: wire this".to_string()),
+            (5, StructuralKind::BareIgnore, "#[ignore]".to_string()),
             // γ: blocker-prose reason "blocked" → Untracked (was "no entry" pre-γ).
-            (6, Kind::Untracked, "#[ignore = \"blocked\"]".to_string()),
-            (10, Kind::Untracked, "todo!(\"later\")".to_string()),
+            (6, StructuralKind::Untracked, "#[ignore = \"blocked\"]".to_string()),
+            (10, StructuralKind::Untracked, "todo!(\"later\")".to_string()),
         ];
         assert_eq!(got, expected);
     }
@@ -3258,9 +3271,9 @@ mod tests {
         let got = scan_file(&content, SweptLang::Rust);
 
         let expected: Vec<(usize, LineClass, String)> = vec![
-            (1, LineClass::Structural(Kind::Untracked),
+            (1, LineClass::Structural(StructuralKind::Untracked),
              "#[ignore = \"pending fillet binding\"]".to_string()),
-            (3, LineClass::Structural(Kind::BareIgnore), "#[ignore]".to_string()),
+            (3, LineClass::Structural(StructuralKind::BareIgnore), "#[ignore]".to_string()),
         ];
         assert_eq!(got, expected);
     }
@@ -3276,7 +3289,7 @@ mod tests {
             got,
             vec![(
                 1,
-                LineClass::Structural(Kind::Untracked),
+                LineClass::Structural(StructuralKind::Untracked),
                 "#[ignore=\"pending fillet binding\"]".to_string(),
             )]
         );
@@ -3305,7 +3318,7 @@ mod tests {
             (3, LineClass::Cited(vec![42]), "todo!()".to_string()),
             // γ cite-first: reason "see #42" has a canonical cite → Cited([42]).
             (4, LineClass::Cited(vec![42]), "#[ignore = \"see #42\"]".to_string()),
-            (5, LineClass::Structural(Kind::Untracked), "// TODO: wire this".to_string()),
+            (5, LineClass::Structural(StructuralKind::Untracked), "// TODO: wire this".to_string()),
         ];
         assert_eq!(got, expected);
 
@@ -3313,8 +3326,8 @@ mod tests {
         // Structural variants — the Cited markers (1, 3, 4) and the suppressed
         // lines (2, 6) drop out, leaving byte-identical α output.
         let classified = classify_file(&content, SweptLang::Rust);
-        let expected_structural: Vec<(usize, Kind, String)> =
-            vec![(5, Kind::Untracked, "// TODO: wire this".to_string())];
+        let expected_structural: Vec<(usize, StructuralKind, String)> =
+            vec![(5, StructuralKind::Untracked, "// TODO: wire this".to_string())];
         assert_eq!(classified, expected_structural);
     }
 
@@ -3342,7 +3355,7 @@ mod tests {
         let line = "#[allow(dead_code)] // wiring pending the morph rewrite";
         assert_eq!(
             scan_file(line, SweptLang::Rust),
-            vec![(1, LineClass::Structural(Kind::Untracked), line.to_string())]
+            vec![(1, LineClass::Structural(StructuralKind::Untracked), line.to_string())]
         );
     }
 
@@ -3367,7 +3380,7 @@ mod tests {
             "#[allow(dead_code)] // production wiring deferred to task 4050 (in-realization conversion executor)";
         assert_eq!(
             scan_file(line, SweptLang::Rust),
-            vec![(1, LineClass::Structural(Kind::MalformedCite), line.to_string())]
+            vec![(1, LineClass::Structural(StructuralKind::MalformedCite), line.to_string())]
         );
     }
 
@@ -3839,7 +3852,7 @@ mod tests {
             scan_file(malformed, SweptLang::SlashComment),
             vec![(
                 1,
-                LineClass::Structural(Kind::MalformedCite),
+                LineClass::Structural(StructuralKind::MalformedCite),
                 malformed.to_string()
             )]
         );
@@ -3860,7 +3873,7 @@ mod tests {
             scan_file(phantom, SweptLang::SlashComment),
             vec![(
                 1,
-                LineClass::Structural(Kind::PhantomTracking),
+                LineClass::Structural(StructuralKind::PhantomTracking),
                 phantom.to_string()
             )]
         );
@@ -4020,9 +4033,9 @@ mod tests {
         let content = lines.join("\n");
         let got = classify_file(&content, SweptLang::HashComment);
 
-        let expected: Vec<(usize, Kind, String)> = vec![
-            (1, Kind::Untracked, "# TODO: wire this sh script".to_string()),
-            (4, Kind::PhantomTracking, "tracked separately".to_string()),
+        let expected: Vec<(usize, StructuralKind, String)> = vec![
+            (1, StructuralKind::Untracked, "# TODO: wire this sh script".to_string()),
+            (4, StructuralKind::PhantomTracking, "tracked separately".to_string()),
         ];
         assert_eq!(got, expected);
     }
@@ -4087,7 +4100,7 @@ mod tests {
             scan_file(line, SweptLang::Rust),
             vec![(
                 1,
-                LineClass::Structural(Kind::PhantomTracking),
+                LineClass::Structural(StructuralKind::PhantomTracking),
                 line.to_string()
             )]
         );
@@ -4117,7 +4130,7 @@ mod tests {
             classify_file(&content, SweptLang::Rust),
             vec![(
                 1,
-                Kind::PhantomTracking,
+                StructuralKind::PhantomTracking,
                 "// tracked as a follow-up task".to_string()
             )]
         );
@@ -4130,13 +4143,14 @@ mod tests {
     /// (a) Structural finding: line-N stripped, internal whitespace folded.
     #[test]
     fn fingerprint_structural_untracked() {
-        let finding = Finding {
-            pattern: Pattern::PTodo,
-            severity: Severity::Medium,
-            task_id: "crates/foo/bar.rs".to_string(),
-            summary: "untracked: line 12:    // TODO: wire   this".to_string(),
-            evidence: vec![],
-        };
+        let finding = Finding::at_line(
+            Kind::PTodo(PtodoKind::Untracked),
+            Severity::Medium,
+            "crates/foo/bar.rs",
+            12,
+            None,
+            "   // TODO: wire   this",
+        );
         assert_eq!(
             fingerprint(&finding),
             "crates/foo/bar.rs :: untracked :: // TODO: wire this",
@@ -4146,13 +4160,14 @@ mod tests {
     /// (b) Malformed-cite finding: same stripping/folding rules as structural.
     #[test]
     fn fingerprint_structural_malformed_cite() {
-        let finding = Finding {
-            pattern: Pattern::PTodo,
-            severity: Severity::Medium,
-            task_id: "crates/reify-eval/src/dispatcher.rs".to_string(),
-            summary: "malformed-cite: line 5: // TODO(task-3445): some  text".to_string(),
-            evidence: vec![],
-        };
+        let finding = Finding::at_line(
+            Kind::PTodo(PtodoKind::MalformedCite),
+            Severity::Medium,
+            "crates/reify-eval/src/dispatcher.rs",
+            5,
+            None,
+            "// TODO(task-3445): some  text",
+        );
         assert_eq!(
             fingerprint(&finding),
             "crates/reify-eval/src/dispatcher.rs :: malformed-cite :: // TODO(task-3445): some text",
@@ -4164,13 +4179,14 @@ mod tests {
     /// (`#id status=done: <text>`) that must be preserved.
     #[test]
     fn fingerprint_liveness_orphaned() {
-        let finding = Finding {
-            pattern: Pattern::PTodo,
-            severity: Severity::Medium,
-            task_id: "crates/reify-eval/src/engine_purposes.rs".to_string(),
-            summary: "orphaned: line 7: #4551 status=done: // FIXME(#4551): x".to_string(),
-            evidence: vec![],
-        };
+        let finding = Finding::at_line(
+            Kind::PTodo(PtodoKind::Orphaned),
+            Severity::Medium,
+            "crates/reify-eval/src/engine_purposes.rs",
+            7,
+            None,
+            "#4551 status=done: // FIXME(#4551): x",
+        );
         assert_eq!(
             fingerprint(&finding),
             "crates/reify-eval/src/engine_purposes.rs :: orphaned :: #4551 status=done: // FIXME(#4551): x",
@@ -4180,13 +4196,14 @@ mod tests {
     /// Unknown-id liveness finding: `unknown-id` kind, `line N: #id: <text>`.
     #[test]
     fn fingerprint_liveness_unknown_id() {
-        let finding = Finding {
-            pattern: Pattern::PTodo,
-            severity: Severity::Medium,
-            task_id: "crates/reify-solver/src/lib.rs".to_string(),
-            summary: "unknown-id: line 99: #9999: // TODO(#9999): placeholder".to_string(),
-            evidence: vec![],
-        };
+        let finding = Finding::at_line(
+            Kind::PTodo(PtodoKind::UnknownId),
+            Severity::Medium,
+            "crates/reify-solver/src/lib.rs",
+            99,
+            None,
+            "#9999: // TODO(#9999): placeholder",
+        );
         assert_eq!(
             fingerprint(&finding),
             "crates/reify-solver/src/lib.rs :: unknown-id :: #9999: // TODO(#9999): placeholder",
@@ -4196,13 +4213,14 @@ mod tests {
     /// `phantom-tracking` taxonomy kind (structural lane, `line N:` prefix).
     #[test]
     fn fingerprint_phantom_tracking() {
-        let finding = Finding {
-            pattern: Pattern::PTodo,
-            severity: Severity::Medium,
-            task_id: "crates/reify-core/src/primitives.rs".to_string(),
-            summary: "phantom-tracking: line 59: // work   tracked separately".to_string(),
-            evidence: vec![],
-        };
+        let finding = Finding::at_line(
+            Kind::PTodo(PtodoKind::PhantomTracking),
+            Severity::Medium,
+            "crates/reify-core/src/primitives.rs",
+            59,
+            None,
+            "// work   tracked separately",
+        );
         assert_eq!(
             fingerprint(&finding),
             "crates/reify-core/src/primitives.rs :: phantom-tracking :: // work tracked separately",
@@ -4212,13 +4230,14 @@ mod tests {
     /// `bare-ignore` taxonomy kind (structural lane, `line N:` prefix).
     #[test]
     fn fingerprint_bare_ignore() {
-        let finding = Finding {
-            pattern: Pattern::PTodo,
-            severity: Severity::Medium,
-            task_id: "crates/reify-eval/tests/connect_eval.rs".to_string(),
-            summary: "bare-ignore: line 12: #[ignore]".to_string(),
-            evidence: vec![],
-        };
+        let finding = Finding::at_line(
+            Kind::PTodo(PtodoKind::BareIgnore),
+            Severity::Medium,
+            "crates/reify-eval/tests/connect_eval.rs",
+            12,
+            None,
+            "#[ignore]",
+        );
         assert_eq!(
             fingerprint(&finding),
             "crates/reify-eval/tests/connect_eval.rs :: bare-ignore :: #[ignore]",
@@ -4232,16 +4251,15 @@ mod tests {
     /// swept-ext gate, but `fingerprint()` must still derive a stable string.)
     #[test]
     fn fingerprint_no_line_prefix() {
-        let finding = Finding {
-            pattern: Pattern::PTodo,
-            severity: Severity::Medium,
-            task_id: "crates/reify-eval/src/dispatcher.rs".to_string(),
-            summary: "orphaned: #4592   status=done: x".to_string(),
-            evidence: vec![],
-        };
+        let finding = Finding::for_task(
+            Kind::PTodo(PtodoKind::TaskCitesDeletedPath),
+            Severity::Medium,
+            "4592",
+            "task #4592   cites deleted path 'a.rs' (last touched abc)",
+        );
         assert_eq!(
             fingerprint(&finding),
-            "crates/reify-eval/src/dispatcher.rs :: orphaned :: #4592 status=done: x",
+            "4592 :: task-cites-deleted-path :: task #4592 cites deleted path 'a.rs' (last touched abc)",
         );
     }
 
@@ -4252,15 +4270,14 @@ mod tests {
     /// committed baseline. Pinning the contract here documents that boundary.
     #[test]
     fn fingerprint_no_colon_summary_yields_empty_text() {
-        let finding = Finding {
-            pattern: Pattern::PTodo,
-            severity: Severity::Medium,
-            task_id: "crates/foo/bar.rs".to_string(),
-            summary: "weird summary with no colon".to_string(),
-            evidence: vec![],
-        };
+        let finding = Finding::for_task(
+            Kind::P5PhantomDone,
+            Severity::Medium,
+            "7",
+            "weird summary with no colon",
+        );
         let fp = fingerprint(&finding);
-        assert_eq!(fp, "crates/foo/bar.rs :: weird summary with no colon :: ");
+        assert_eq!(fp, "7 :: weird summary with no colon :: ");
         // The text field (after the second ` :: `) is empty by construction.
         assert!(fp.ends_with(" :: "), "no-colon branch must leave an empty text field");
     }
@@ -4374,13 +4391,14 @@ mod tests {
     /// Pins the fingerprint so the empty-baseline ratchet can depend on it.
     #[test]
     fn fingerprint_parked_on_anchor() {
-        let finding = Finding {
-            pattern: Pattern::PTodo,
-            severity: Severity::Medium,
-            task_id: "crates/foo/bar.rs".to_string(),
-            summary: "parked-on-anchor: line 7: #42 status=deferred (do_not_complete): // TODO(#42): perf".to_string(),
-            evidence: vec![],
-        };
+        let finding = Finding::at_line(
+            Kind::PTodo(PtodoKind::ParkedOnAnchor),
+            Severity::Medium,
+            "crates/foo/bar.rs",
+            7,
+            None,
+            "#42 status=deferred (do_not_complete): // TODO(#42): perf",
+        );
         assert_eq!(
             fingerprint(&finding),
             "crates/foo/bar.rs :: parked-on-anchor :: #42 status=deferred (do_not_complete): // TODO(#42): perf",
@@ -4663,23 +4681,17 @@ mod tests {
     /// RED until step-6 adds `pub fn is_g_allow_finding`.
     #[test]
     fn is_g_allow_finding_predicate() {
-        use crate::{EvidenceRef, Pattern, Severity};
+        use crate::Severity;
 
-        let make_finding = |summary: &str| -> Finding {
-            Finding {
-                pattern: Pattern::PTodo,
-                severity: Severity::Medium,
-                task_id: "crates/x/src/a.rs".to_string(),
-                summary: summary.to_string(),
-                evidence: vec![EvidenceRef::File {
-                    path: "crates/x/src/a.rs".to_string(),
-                }],
-            }
+        let make_finding = |kind: PtodoKind, line: usize, detail: &str| -> Finding {
+            Finding::at_line(Kind::PTodo(kind), Severity::Medium, "crates/x/src/a.rs", line, None, detail)
         };
 
         // g-allow-orphaned → true
         let g_allow_orphaned = make_finding(
-            "g-allow-orphaned: line 3: #1234 status=done: // G-allow: consumer task #1234",
+            PtodoKind::GAllowOrphaned,
+            3,
+            "#1234 status=done: // G-allow: consumer task #1234",
         );
         assert!(
             is_g_allow_finding(&g_allow_orphaned),
@@ -4688,7 +4700,9 @@ mod tests {
 
         // g-allow-unknown-id → true (both kinds detected)
         let g_allow_unknown = make_finding(
-            "g-allow-unknown-id: line 7: #9999: // G-allow: consumer task #9999",
+            PtodoKind::GAllowUnknownId,
+            7,
+            "#9999: // G-allow: consumer task #9999",
         );
         assert!(
             is_g_allow_finding(&g_allow_unknown),
@@ -4697,7 +4711,7 @@ mod tests {
 
         // source-marker orphaned → false (different taxonomy)
         let source_orphaned =
-            make_finding("orphaned: line 3: #1234 status=done: // TODO(#1234): wire");
+            make_finding(PtodoKind::Orphaned, 3, "#1234 status=done: // TODO(#1234): wire");
         assert!(
             !is_g_allow_finding(&source_orphaned),
             "source-marker 'orphaned' must NOT be detected as a g-allow finding"

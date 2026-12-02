@@ -43,7 +43,8 @@
 use crate::scan_util::{
     allow_marker_body, find_word_boundary_token, is_identifier_shaped, is_word_byte,
 };
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::{Kind, PciteKind};
+use crate::{AuditContext, Finding, Severity};
 use std::collections::HashSet;
 
 /// The tree the capability manifests live under.
@@ -86,7 +87,7 @@ pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
     keyed.into_iter().map(|(_, finding)| finding).collect()
 }
 
-/// A finding with its `(category, name, path)` sort key.
+/// A finding with its `(kind token, name, path)` sort key.
 type Keyed = ((&'static str, String, String), Finding);
 
 fn manifest_findings(path: &str, content: &str, known: &HashSet<&str>) -> Vec<Keyed> {
@@ -99,7 +100,7 @@ fn manifest_findings(path: &str, content: &str, known: &HashSet<&str>) -> Vec<Ke
                 continue;
             }
             out.push(keyed(
-                "allow-missing-reason",
+                PciteKind::AllowMissingReason,
                 path,
                 line_no,
                 None,
@@ -109,7 +110,7 @@ fn manifest_findings(path: &str, content: &str, known: &HashSet<&str>) -> Vec<Ke
         for name in cited_symbols(line) {
             if !known.contains(name) && reported.insert(name) {
                 out.push(keyed(
-                    "fabricated-cite",
+                    PciteKind::FabricatedCite,
                     path,
                     line_no,
                     Some(name),
@@ -127,26 +128,17 @@ fn manifest_findings(path: &str, content: &str, known: &HashSet<&str>) -> Vec<Ke
 /// One finding about `path:line` — about the cited `symbol` there, or about
 /// the line itself when `symbol` is `None`. The summary names the same handle
 /// the evidence carries.
-fn keyed(
-    category: &'static str,
-    path: &str,
-    line: usize,
-    symbol: Option<&str>,
-    detail: &str,
-) -> Keyed {
+fn keyed(kind: PciteKind, path: &str, line: usize, symbol: Option<&str>, detail: &str) -> Keyed {
     let name = symbol.map_or_else(|| format!("{path}:{line}"), str::to_string);
-    let finding = Finding {
-        pattern: Pattern::PManifestCite,
-        severity: Severity::Medium,
-        task_id: path.to_string(),
-        summary: format!("{category}: {name} {detail}"),
-        evidence: vec![EvidenceRef::FileLine {
-            path: path.to_string(),
-            line,
-            symbol: symbol.map(str::to_string),
-        }],
-    };
-    ((category, name, path.to_string()), finding)
+    let finding = Finding::at_line(
+        Kind::PManifestCite(kind),
+        Severity::Medium,
+        path,
+        line,
+        symbol.map(str::to_string),
+        format!("{name} {detail}"),
+    );
+    ((kind.token(), name, path.to_string()), finding)
 }
 
 /// The symbols one capability-manifest line cites as grep evidence, in line
