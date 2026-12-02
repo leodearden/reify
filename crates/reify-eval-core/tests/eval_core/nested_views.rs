@@ -12,6 +12,7 @@ use reify_eval_core::{
     Viewed,
 };
 
+use crate::probe::{Log, Sight, probe};
 use crate::toy::{self, Contented, Members, Part, Problem, Solution, Solve};
 
 /// Reads the i64 at "given" before anything else: a failure there makes
@@ -1436,4 +1437,168 @@ fn sibling_solves_whose_unknown_and_constraint_are_arguments_answer_under_an_out
             }
         }
     }
+}
+
+/// A read's sight, flagged `depended`.
+fn sighted(sight: Sight, depended: bool) -> Saw {
+    Saw { sight, depended }
+}
+
+/// A read that found another probe's log of `trials`, flagged
+/// `depended`.
+fn saw_log(trials: Vec<Vec<Saw>>, depended: bool) -> Saw {
+    sighted(Sight::Log(Log(trials)), depended)
+}
+
+/// Scope o under root: the unknown n, a cell over "n0" = 2; a cell over n,
+/// a cell over the input "i0", and a cell over n divided by zero; and the
+/// probe log over n, trying 3 and 4, which reads those three and the
+/// member none, which nothing declares.
+fn probe_over_n() -> Vec<(InputKey, Input)> {
+    let o = toy::members([
+        ("n", toy::cell(&["n0"])),
+        ("over_n", toy::cell_over([sib(&["n"])])),
+        ("over_input", toy::cell(&["i0"])),
+        (
+            "by_zero",
+            toy::divided(toy::cell_over([sib(&["n"])]), toy::constant(0)),
+        ),
+        (
+            "log",
+            probe(
+                toy::input("n.problem"),
+                [sib(&["n"])],
+                ["over_n", "over_input", "none", "by_zero"].map(|read| sib(&[read])),
+            ),
+        ),
+    ]);
+    under_root(
+        "o",
+        o,
+        [
+            toy::named("n0", 2_i64),
+            toy::named("i0", 7_i64),
+            toy::named("n.problem", ints([3, 4], 4)),
+        ],
+    )
+}
+
+#[test]
+fn a_read_through_a_view_tells_whether_it_depended_on_the_view_s_substitution() {
+    let by_zero = Sight::Failed(Failure::OfKind {
+        kind: toy::Cell::ID,
+        code: toy::DIVISION_BY_ZERO,
+    });
+    let under = |n: i64| {
+        vec![
+            saw(n, true),
+            saw(7, false),
+            sighted(Sight::Absent, false),
+            sighted(by_zero.clone(), true),
+        ]
+    };
+    assert_eq!(
+        fresh(&probe_over_n(), &[&named(&["o", "log"])]),
+        vec![Got::Log(Log(vec![under(3), under(4)]))],
+        "a cell over n and its failure depended on the trial; a cell over an input and a \
+         place nothing declares did not"
+    );
+}
+
+/// Scope o under root: the outer unknown n, a cell over "n0" = 1; a
+/// collection elems of n elements, each a scope passed arg = the count,
+/// whose probe q over its own unknown k reads a cell over k (own), a cell
+/// over arg (outer) and a cell over both; a scope d over inputs only,
+/// whose probe dq over its own unknown dk reads a cell over dk; and the
+/// probe log over n, trying 1 and 2, which reads elems/[0]/q and d/dq.
+fn probes_inside_a_probe() -> Vec<(InputKey, Input)> {
+    let element = toy::scope("elem.members").bind("arg", passed("count"));
+    let elem = toy::members([
+        (
+            "q",
+            probe(
+                toy::input("q.problem"),
+                [sib(&["k"])],
+                ["own", "outer", "both"].map(|read| sib(&[read])),
+            ),
+        ),
+        ("k", toy::cell(&["k0"])),
+        ("own", toy::cell_over([sib(&["k"])])),
+        ("outer", toy::cell_over([passed("arg")])),
+        ("both", toy::cell_over([sib(&["k"]), passed("arg")])),
+    ]);
+    let d = toy::members([
+        (
+            "dq",
+            probe(toy::input("dq.problem"), [sib(&["dk"])], [sib(&["dc"])]),
+        ),
+        ("dk", toy::cell(&["dk0"])),
+        ("dc", toy::cell_over([sib(&["dk"])])),
+    ]);
+    let o = toy::members([
+        ("n", toy::cell(&["n0"])),
+        ("elems", toy::collection(sib(&["n"]), toy::input("elem"))),
+        ("d", toy::scope("d.members")),
+        (
+            "log",
+            probe(
+                toy::input("n.problem"),
+                [sib(&["n"])],
+                [down(&[n("elems"), i(0), n("q")]), sib(&["d", "dq"])],
+            ),
+        ),
+    ]);
+    under_root(
+        "o",
+        o,
+        [
+            toy::named("elem", element),
+            toy::named("elem.members", elem),
+            toy::named("d.members", d),
+            toy::named("n0", 1_i64),
+            toy::named("k0", 0_i64),
+            toy::named("dk0", 0_i64),
+            toy::named("n.problem", ints([1, 2], 2)),
+            toy::named("q.problem", ints([10, 20], 3)),
+            toy::named("dq.problem", ints([5], 1)),
+        ],
+    )
+}
+
+#[test]
+fn a_read_through_a_view_inside_a_view_tells_whether_it_depended_on_that_view_s_own_substitution()
+ {
+    let inputs = probes_inside_a_probe();
+    let (log, q) = (
+        named(&["o", "log"]),
+        path(&[n("o"), n("elems"), i(0), n("q")]),
+    );
+    let q_under = |count: i64| {
+        [10, 20]
+            .map(|k| vec![saw(k, true), saw(count, false), saw(k + count, true)])
+            .to_vec()
+    };
+    let dq = vec![vec![saw(5, true)]];
+    let under = |count: i64| vec![saw_log(q_under(count), true), saw_log(dq.clone(), false)];
+    let expected = vec![
+        Got::Log(Log(vec![under(1), under(2)])),
+        Got::Log(Log(q_under(1))),
+    ];
+
+    assert_eq!(
+        fresh(&inputs, &[&log, &q]),
+        expected,
+        "q follows each outer trial and flags what depended on its own k: outer read only \
+         the outer n. dq took in nothing of the outer trial and answers its snapshot log, \
+         which did not depend on it"
+    );
+
+    let mut q_first = core();
+    let snapshot = q_first.snapshot(inputs);
+    ask(&mut q_first, &snapshot, &[&q]);
+    assert_eq!(
+        ask(&mut q_first, &snapshot, &[&log, &q]),
+        expected,
+        "the same answers whichever is asked first"
+    );
 }
