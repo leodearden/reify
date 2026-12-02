@@ -6,7 +6,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -267,9 +266,6 @@ pub enum SidecarState {
     Crashed(String),
 }
 
-/// Counter for generating unique message IDs per session.
-static MSG_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// The sidecar's stdin, written by `SidecarHandle`'s inbound-message methods.
 type SharedStdin = Arc<Mutex<Box<dyn AsyncWrite + Unpin + Send>>>;
 
@@ -517,24 +513,23 @@ impl SidecarHandle {
         write_to_sidecar(&mut *writer, &InboundMessage::ClearSession).await
     }
 
-    /// Send a user message to the sidecar. Returns the generated message ID.
+    /// Send a user message to the sidecar under the caller's (the chat store's)
+    /// turn id, forwarded unchanged; the sidecar echoes it on every output.
     ///
     /// The caller is responsible for ensuring the sidecar is in the Ready state.
     pub async fn send_message(
         &mut self,
+        id: &str,
         text: &str,
         context: Option<MessageContext>,
-    ) -> Result<String, String> {
-        let n = MSG_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let id = format!("msg-{}", n);
+    ) -> Result<(), String> {
         let msg = InboundMessage::SendMessage {
-            id: id.clone(),
+            id: id.to_string(),
             text: text.to_string(),
             context,
         };
         let mut writer = self.stdin.lock().await;
-        write_to_sidecar(&mut *writer, &msg).await?;
-        Ok(id)
+        write_to_sidecar(&mut *writer, &msg).await
     }
 
     /// Forward a permission decision to the sidecar.
@@ -573,21 +568,23 @@ impl Drop for SidecarHandle {
 
 // --- High-level command implementations ---
 
-/// Send a message to the sidecar. Returns the generated message ID.
+/// Send a message to the sidecar under the caller's (the chat store's) turn id,
+/// forwarded unchanged.
 ///
 /// Returns an error if the sidecar is not started or not in the Ready state.
 pub async fn claude_send_message_impl(
     sidecar: &Mutex<Option<SidecarHandle>>,
+    id: &str,
     text: &str,
     context: Option<MessageContext>,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let mut guard = sidecar.lock().await;
     match guard.as_mut() {
         None => Err("sidecar not started".to_string()),
         Some(handle) => {
             let state = handle.state().lock().await.clone();
             match state {
-                SidecarState::Ready => handle.send_message(text, context).await,
+                SidecarState::Ready => handle.send_message(id, text, context).await,
                 SidecarState::Crashed(msg) => Err(format!("sidecar crashed: {}", msg)),
                 SidecarState::NotStarted => Err("sidecar not started".to_string()),
                 SidecarState::Starting => Err("sidecar not ready (still starting)".to_string()),

@@ -243,6 +243,18 @@ describe('claudeStore', () => {
       expect(onSend).toHaveBeenCalledWith(expect.any(String), 'hello', ctx);
     });
 
+    it('hands onSend a distinct turn id per send, each the id its assistant message is filed under', () => {
+      const onSend = vi.fn();
+      const { state, sendMessage } = makeStore({ onSend });
+      sendMessage('first', {});
+      sendMessage('second', {});
+      const sentIds = onSend.mock.calls.map(([id]) => id as string);
+      expect(sentIds).toHaveLength(2);
+      expect(sentIds[0]).not.toBe(sentIds[1]);
+      const assistantIds = state.messages.filter((m) => m.role === 'assistant').map((m) => m.id);
+      expect(assistantIds).toEqual(sentIds);
+    });
+
     it('creates an assistant message shell after user message', () => {
       const { state, sendMessage } = makeStore();
       sendMessage('hello', {});

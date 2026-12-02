@@ -439,7 +439,7 @@ fn parse_outbound_missing_required_field_returns_err() {
 async fn claude_send_message_impl_errors_when_sidecar_is_none() {
     let sidecar: tokio::sync::Mutex<Option<SidecarHandle>> = tokio::sync::Mutex::new(None);
 
-    let result = claude_send_message_impl(&sidecar, "hello", None).await;
+    let result = claude_send_message_impl(&sidecar, "msg-1764633600000-1", "hello", None).await;
 
     assert!(
         result.is_err(),
@@ -465,15 +465,10 @@ async fn claude_send_message_impl_sends_message_when_sidecar_ready() {
 
     let sidecar = tokio::sync::Mutex::new(Some(handle));
 
-    let result = claude_send_message_impl(&sidecar, "hello world", None).await;
+    let id = "msg-1764633600000-2";
+    let result = claude_send_message_impl(&sidecar, id, "hello world", None).await;
 
-    assert!(
-        result.is_ok(),
-        "Expected success when sidecar is Ready: {:?}",
-        result
-    );
-    let id = result.unwrap();
-    assert!(id.starts_with("msg-"), "ID should start with msg-: {}", id);
+    assert_eq!(result, Ok(()), "Expected success when sidecar is Ready");
 
     // Verify message was written to sidecar stdin
     let mut buf = vec![0u8; 1024];
@@ -498,7 +493,7 @@ async fn claude_send_message_impl_errors_when_sidecar_not_ready() {
 
     let sidecar = tokio::sync::Mutex::new(Some(handle));
 
-    let result = claude_send_message_impl(&sidecar, "hello", None).await;
+    let result = claude_send_message_impl(&sidecar, "msg-1764633600000-3", "hello", None).await;
 
     // Should error since sidecar is not in Ready state
     assert!(
@@ -536,13 +531,19 @@ async fn claude_send_message_impl_forwards_the_callers_turn_id_and_events_echo_i
         .expect("send to a Ready sidecar succeeds");
 
     let mut stdin_line = String::new();
-    timeout(FAIL_SAFE, BufReader::new(stdin_reader).read_line(&mut stdin_line))
-        .await
-        .expect("the send_message line reaches the sidecar's stdin")
-        .unwrap();
+    timeout(
+        FAIL_SAFE,
+        BufReader::new(stdin_reader).read_line(&mut stdin_line),
+    )
+    .await
+    .expect("the send_message line reaches the sidecar's stdin")
+    .unwrap();
     let sent: Value = serde_json::from_str(stdin_line.trim_end()).unwrap();
     assert_eq!(sent["type"], "send_message");
-    assert_eq!(sent["id"], TURN_ID, "the caller's turn id is forwarded unchanged");
+    assert_eq!(
+        sent["id"], TURN_ID,
+        "the caller's turn id is forwarded unchanged"
+    );
 
     let echoed = sent["id"].as_str().unwrap();
     let sidecar_lines = [
@@ -1017,7 +1018,7 @@ async fn sidecar_handle_clear_session_writes_clear_session_json() {
 // --- SidecarHandle::send_message tests (step-15) ---
 
 #[tokio::test]
-async fn send_message_returns_message_id_and_writes_to_stdin() {
+async fn send_message_writes_the_given_id_to_stdin() {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, BufReader};
     use tokio::sync::Mutex;
@@ -1029,9 +1030,8 @@ async fn send_message_returns_message_id_and_writes_to_stdin() {
     let empty_reader = BufReader::new(data);
     let mut handle = SidecarHandle::from_parts(writer, empty_reader, state);
 
-    let id = handle.send_message("hello world", None).await.unwrap();
-    assert!(!id.is_empty(), "ID should not be empty");
-    assert!(id.starts_with("msg-"), "ID should start with msg-: {}", id);
+    let id = "msg-1764633600000-4";
+    handle.send_message(id, "hello world", None).await.unwrap();
 
     // Read what was written to stdin
     let mut buf = vec![0u8; 1024];
@@ -1042,27 +1042,6 @@ async fn send_message_returns_message_id_and_writes_to_stdin() {
     assert_eq!(json_val["type"], "send_message");
     assert_eq!(json_val["id"], id);
     assert_eq!(json_val["text"], "hello world");
-}
-
-#[tokio::test]
-async fn send_message_ids_are_unique_across_calls() {
-    use std::sync::Arc;
-    use tokio::io::BufReader;
-    use tokio::sync::Mutex;
-
-    let state = Arc::new(Mutex::new(SidecarState::Ready));
-    let (writer, _reader_end) = tokio::io::duplex(4096); // Keep _reader_end alive
-    let data: &[u8] = b"";
-    let empty_reader = BufReader::new(data);
-    let mut handle = SidecarHandle::from_parts(writer, empty_reader, state);
-
-    let id1 = handle.send_message("msg 1", None).await.unwrap();
-    let id2 = handle.send_message("msg 2", None).await.unwrap();
-    let id3 = handle.send_message("msg 3", None).await.unwrap();
-    assert_ne!(id1, id2);
-    assert_ne!(id2, id3);
-    assert_ne!(id1, id3);
-    drop(_reader_end); // Explicit drop to clarify intent
 }
 
 // --- SidecarState and SidecarHandle tests (step-13) ---
