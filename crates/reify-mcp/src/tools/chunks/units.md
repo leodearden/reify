@@ -153,6 +153,13 @@ structure def Gantry {
   every rejection reports the code its annotation names, and all four positions are shown —
     PINNED by
     construction_boundary_chunk_smoke.rs::units_construction_boundary_rejections_carry_the_codes_they_name
+  an Int at a Real slot is accepted — PINNED by that same test only while the reify-invalid
+    fence keeps its unannotated `param ratio : Real = 1` line, which must compile clean; nothing
+    requires the line to stay, and the spelled-right fence writes `1.0`
+  each rejection makes `reify check` exit 1 — UNPINNED at the CLI seam: the chunk tests compile
+    in-process and never run the binary. Measured 2026-12-02 with a release build of the warm
+    base: exit 1 on this section's reify-invalid fence (7 errors) and on those of parameters.md
+    and structures.md (3 each). Re-verify before relying on it.
   both spelled-right modules compile clean — PINNED by
     construction_boundary_chunk_smoke.rs::units_construction_boundary_spelled_right_compiles_clean
   a compound literal is an error in a fn body and a fn parameter default, which the chunk tests
