@@ -43,7 +43,9 @@ use crate::record::{Answers, Reading};
 use crate::recorder;
 use crate::rederive::{self, Verdict};
 use crate::requests::{Request, Requests};
-use crate::resolve::{DeclaredBelow, Target, declared_below, declared_content, root_declaration};
+use crate::resolve::{
+    self, DeclaredBelow, Target, declared_below, declared_content, root_declaration,
+};
 use crate::resource::Resources;
 use crate::rested_on::{Read, RestedOn};
 use crate::serve;
@@ -697,11 +699,13 @@ impl Executor {
     /// child is declared as, so that `resolve` works it out so if it is
     /// asked for once the reader's run has ended (contract 7.1). A path
     /// already answered, or already a lookup, a body or deferring, is left
-    /// as it is; a path waiting on its parent is taken over, its wait on
-    /// the parent ended, since the parent's run is what declares it. Taking
-    /// it over can leave the reader with nothing waiting on it: the reader
-    /// is then dropped with whatever only it kept (contract 10), before the
-    /// child is worked out for whoever needs it.
+    /// as it is; an inherited entry not yet confirmed is re-checked against
+    /// it (`recheck_as_declared`); a path waiting on its parent is taken
+    /// over, its wait on the parent ended, since the parent's run is what
+    /// declares it. Taking it over can leave the reader with nothing
+    /// waiting on it: the reader is then dropped with whatever only it
+    /// kept (contract 10), before the child is worked out for whoever needs
+    /// it.
     fn declare(
         &mut self,
         reader: NodeKey,
@@ -723,9 +727,36 @@ impl Executor {
         };
         self.indexes
             .file_declared_by_run(key.state, key.path, &declared);
+        self.take_up_declared(reader, key, declared);
+    }
+
+    /// Declares the child at `child` again as the inherited entry of its
+    /// declarer at `declarer`, not yet confirmed, records it (O2), filing
+    /// as `declare` does; what it was declared as.
+    fn redeclare(&mut self, declarer: NodeKey, child: PathId) -> Declared {
+        let entry = self.indexes.of(declarer.state).unconfirmed(declarer.path);
+        let entry = entry.expect("a child is declared again from its declarer's inherited entry");
+        let (_, step) = self.paths.parent(child).expect("a child has a parent");
+        let declared = resolve::recorded(declarer.path, step, entry);
+        let declared = declared.expect("a child declared again is one its declarer records");
+        let declaration = entry.declaration.clone();
+        let declaration = declaration.expect("a node whose run declared a child has a declaration");
+        let state = declarer.state;
+        self.indexes
+            .file_declarer(state, declarer.path, &declaration);
+        self.indexes.file_declared_by_run(state, child, &declared);
+        declared
+    }
+
+    /// Takes up the child at `key`, which the reader at `reader` has just
+    /// declared `declared`, as `declare` says.
+    fn take_up_declared(&mut self, reader: NodeKey, key: NodeKey, declared: Declared) {
         let running = self.lookups.contains_key(&key) || self.tasks.contains_key(&key);
         if self.answered(key) || running || self.deferring.contains_key(&key) {
             return;
+        }
+        if self.is_unconfirmed(key) && !self.resolving.contains(&key) {
+            return self.recheck_as_declared(key, reader);
         }
         let rechecking = self.confirmers.remove(&key).is_some();
         let took_over = self.resolving.remove(&key) || rechecking;
@@ -753,6 +784,25 @@ impl Executor {
                 .get(&key)
                 .copied()
                 .unwrap_or(Dependence::NONE),
+        }
+    }
+
+    /// Re-checks the inherited entry at `key`, not yet confirmed, against
+    /// the declaration its declarer at `declarer` has just filed, rather
+    /// than looking it up afresh: a re-check of it that waits on the
+    /// declarer stops waiting and is queued again, which can leave the
+    /// declarer with nothing waiting on it (contract 10); otherwise one
+    /// starts.
+    fn recheck_as_declared(&mut self, key: NodeKey, declarer: NodeKey) {
+        if !self.confirmers.contains_key(&key) {
+            return self.recheck(key, false);
+        }
+        if self.waits.awaits(key).any(|awaited| awaited == declarer) {
+            self.waits.forget(key);
+            self.queue(key);
+            if self.unwanted(declarer) {
+                self.drop_unwanted_work();
+            }
         }
     }
 
@@ -951,6 +1001,15 @@ impl Executor {
                 self.work(Work::Confirmed(key, confirmer.into_entry()));
             }
             Check::Differs => self.answer_again(key),
+            Check::Declares(child) => {
+                let declared = self.redeclare(key, child);
+                let child = NodeKey {
+                    state: key.state,
+                    path: child,
+                };
+                self.take_up_declared(key, child, declared);
+                self.queue(key);
+            }
             Check::Awaits(path) => {
                 let node = NodeKey {
                     state: key.state,
@@ -963,8 +1022,10 @@ impl Executor {
     }
 
     /// Ends the re-check at `key`, and answers its node again by the
-    /// routine (contract 4.2): once its parent is answered, if it is not.
-    /// A re-check on a ring of waits ends so too, as a lookup there misses.
+    /// routine (contract 4.2): once its parent is answered, if it is not
+    /// and no run or lookup in this state declared the path, whose run
+    /// may be the one waiting on it. A re-check on a ring of waits ends so
+    /// too, as a lookup there misses.
     fn answer_again(&mut self, key: NodeKey) {
         self.confirmers.remove(&key);
         self.waits.forget(key);
@@ -972,8 +1033,10 @@ impl Executor {
             state: key.state,
             path: parent,
         });
+        let index = self.indexes.of(key.state);
+        let declared_by_run = index.declared_by_run(key.path).is_some();
         match parent {
-            Some(parent) if !self.answered(parent) => {
+            Some(parent) if !self.answered(parent) && !declared_by_run => {
                 self.resolving.insert(key);
                 self.waits.add(key, parent);
                 self.ensure(parent);
@@ -1071,6 +1134,15 @@ impl Executor {
             moved = true;
             match decision {
                 Decision::Recheck => {
+                    self.recheck(key, true);
+                    return true;
+                }
+                Decision::RecheckDeclaredBy(declarer) => {
+                    let declarer = NodeKey {
+                        state,
+                        path: declarer,
+                    };
+                    self.redeclare(declarer, path);
                     self.recheck(key, true);
                     return true;
                 }

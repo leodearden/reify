@@ -97,13 +97,8 @@ pub(crate) fn declared_below(
         return Some(DeclaredBelow::ByRun(declared.clone()));
     }
     let answer = index.entry(parent)?;
-    if let Some(declaration) = answer.children_declared.at(step) {
-        return Some(DeclaredBelow::ByRun(Declared {
-            read: Content::of_declaration(declaration),
-            declaration: Arc::clone(declaration),
-            dependence: answer.dependence,
-            run_declarers: answer.run_declarers.and(parent),
-        }));
+    if let Some(declared) = recorded(parent, step, answer) {
+        return Some(DeclaredBelow::ByRun(declared));
     }
     let declaration = declaration_of(step, answer, kinds);
     Some(DeclaredBelow::ByParent(Declared {
@@ -112,6 +107,20 @@ pub(crate) fn declared_below(
         dependence: answer.dependence,
         run_declarers: answer.run_declarers.clone(),
     }))
+}
+
+/// What the child at `step` below `parent`, answered `answer`, was
+/// declared as by the run that produced that answer, as its record holds
+/// it, with that answer's dependence; none where the run declared nothing
+/// there.
+pub(crate) fn recorded(parent: PathId, step: &Step, answer: &Entry) -> Option<Declared> {
+    let declaration = answer.children_declared.at(step)?;
+    Some(Declared {
+        read: Content::of_declaration(declaration),
+        declaration: Arc::clone(declaration),
+        dependence: answer.dependence,
+        run_declarers: answer.run_declarers.and(parent),
+    })
 }
 
 /// What the child at `step` below a node answered `entry` is, where no run

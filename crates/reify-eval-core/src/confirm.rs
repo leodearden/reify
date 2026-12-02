@@ -24,6 +24,10 @@
 //! back readers dirty; and an entry whose back-read node was not inherited
 //! with it starts dirty (`kept`). A child is re-checked only through its
 //! declarer: a reader deferred is no reason to re-check what it read.
+//! Where the walk re-checks a child on its declarer's behalf, or the
+//! declarer's re-check reaches its read of the child, the declarer read
+//! nothing before the child that is not as it was, so the child is
+//! declared again as recorded, as the run would declare it (O2).
 
 use std::collections::BTreeSet;
 use std::mem;
@@ -64,6 +68,10 @@ pub(crate) struct Walk {
 /// What becomes of a dirty entry.
 pub(crate) enum Decision {
     Recheck,
+    /// Re-check it as the child the declarer at this path records: that
+    /// declarer, a reader of it, read nothing before it that is not as it
+    /// was, so its run would declare it again so (O2).
+    RecheckDeclaredBy(PathId),
     Defer,
 }
 
@@ -258,7 +266,14 @@ impl Walk {
                 continue;
             };
             if self.as_it_was_before(reader, entry, path, frontier, index, paths) {
-                return (Decision::Recheck, looked);
+                let declared_by = paths.parent(path).is_some_and(|(parent, step)| {
+                    parent == reader && entry.children_declared.contains(step)
+                });
+                let decision = match declared_by {
+                    true => Decision::RecheckDeclaredBy(reader),
+                    false => Decision::Recheck,
+                };
+                return (decision, looked);
             }
         }
         (Decision::Defer, looked)
@@ -383,6 +398,11 @@ pub(crate) enum Check {
     Differs,
     /// The read it is at awaits the answer at this path.
     Awaits(PathId),
+    /// The read it is at is of the child at this path, which the entry
+    /// records its run declaring and this state has not declared yet: the
+    /// reads before it are as they were, so it is declared again as
+    /// recorded (O2), and the re-check stepped again.
+    Declares(PathId),
 }
 
 impl Confirmer {
@@ -438,6 +458,9 @@ impl Confirmer {
                         declared_content(&root_declaration(root, index))
                     }
                 },
+                Place::Read(Read::Node(node)) if self.declares_again(path, *node, index, paths) => {
+                    return Check::Declares(*node);
+                }
                 Place::Read(Read::Node(node)) => match index.entry(*node) {
                     Some(entry) => entry.content,
                     None => return Check::Awaits(*node),
@@ -456,5 +479,14 @@ impl Confirmer {
             self.next += 1;
         }
         Check::Same
+    }
+
+    /// Whether `node` is a child the entry inherited at `path` records its
+    /// run declaring, and that no run or lookup has declared in `index`.
+    fn declares_again(&self, path: PathId, node: PathId, index: &Index, paths: &PathTable) -> bool {
+        let recorded = paths.parent(node).is_some_and(|(parent, step)| {
+            parent == path && self.entry.children_declared.contains(step)
+        });
+        recorded && index.declared_by_run(node).is_none()
     }
 }
