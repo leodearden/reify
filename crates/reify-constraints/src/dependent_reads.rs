@@ -252,7 +252,12 @@ pub(crate) fn dependent_cell_auto_reads(
         // UNION across every occurrence of a duplicated id, matching the
         // all-occurrences child edges above; ANY unfoldable occurrence makes
         // the id unfoldable.
-        entry.autos.extend(memo[i].take().unwrap_or_default());
+        // A missing slot must not degrade to "reads no autos": the fold filter
+        // would keep the cell and the bound guard treat it as constant.
+        let reach = memo[i].take().unwrap_or_else(|| {
+            panic!("memo slot filled by the DFS: dependent cell {i} ({id:?}) has no memoised reach")
+        });
+        entry.autos.extend(reach);
         entry.foldable &= !incomplete[i];
     }
     DependentCellReads { cells }
