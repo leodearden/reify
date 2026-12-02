@@ -129,29 +129,12 @@ pub fn declaration_depended<T: Trace>(
     on.declaration(trace, path)
 }
 
-/// How many places the run of the call at `call` had reached when it first
-/// depended on the substitution, `depended` being what depended on it in
-/// `trace` and `seeds` where it started: none if the call's declaration
-/// did; nothing if the run never did.
-pub fn run_depended_after<T: Trace>(
-    trace: &T,
-    depended: &BTreeSet<ModelPath>,
-    seeds: &Seeds,
-    call: &ModelPath,
-) -> Option<usize> {
-    let on = On {
-        depended,
-        openers: &seeds.openers,
-    };
-    on.run_depended_after(trace, call)
-}
-
 mod tests {
     use std::collections::BTreeSet;
 
     use super::super::design::*;
     use super::super::reference::{Reference, Trial};
-    use super::{depended, run_depended_after};
+    use super::{declaration_depended, depended};
 
     /// The path `steps` down from the root r, each step named.
     fn at(steps: &[&str]) -> ModelPath {
@@ -289,10 +272,14 @@ mod tests {
             !own.contains(&child(1)),
             "[1] was declared before the run depended, not because its call depended later"
         );
+        let declaration_on_trial = |site: u64| {
+            declaration_depended(trial.reference(), &own, &trial.own_seeds(), &child(site))
+        };
         assert_eq!(
-            run_depended_after(trial.reference(), &own, &trial.own_seeds(), &at(&["call"])),
-            Some(2),
-            "the run first depended once it had reached [1] and [2]"
+            [1, 2, 3].map(declaration_on_trial),
+            [false, false, true],
+            "the run first depended once it had reached [1] and [2], so only [3] was declared \
+             after it did"
         );
     }
 
