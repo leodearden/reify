@@ -794,6 +794,84 @@ fn hemisphere_load_node(nodes: &[[f64; 3]], r: f64, tol: f64) -> usize {
         .expect("hemisphere_load_node: (R, 0, 0) not found in hemisphere mesh")
 }
 
+/// One MacNeal-Harder curved-shell benchmark, fully specified (mesh, analytic
+/// directors, section, BCs, loads, measured response and published reference),
+/// so a test can run any element formulation on the IDENTICAL model and compare
+/// the resulting `response / reference` ratios.
+///
+/// `response_sign` is chosen so that `response_sign · u[response_dof]` is
+/// positive in the load direction; the published references are positive.
+struct CurvedShellBenchmark {
+    nodes: Vec<[f64; 3]>,
+    connectivity: Vec<[usize; 3]>,
+    /// Analytic unit through-thickness normals, one per node.
+    directors: Vec<[f64; 3]>,
+    thickness: f64,
+    material: IsotropicElastic,
+    bcs: Vec<DirichletBc>,
+    loads: Vec<(usize, f64)>,
+    response_dof: usize,
+    response_sign: f64,
+    reference: f64,
+}
+
+impl CurvedShellBenchmark {
+    /// Solve this benchmark with the given per-element stiffness (one entry per
+    /// triangle of `connectivity`) and return the measured response, positive in
+    /// the load direction.
+    fn response(&self, stiffness: &[ElementStiffness]) -> f64 {
+        let elements = assembly_elements_for(&self.connectivity, stiffness);
+        let u = solve_shell_system(&elements, self.nodes.len(), &self.bcs, &self.loads);
+        self.response_sign * u[self.response_dof]
+    }
+
+    /// [`Self::response`] as a fraction of the published reference.
+    fn ratio(&self, stiffness: &[ElementStiffness]) -> f64 {
+        self.response(stiffness) / self.reference
+    }
+}
+
+/// The MacNeal-Harder hemisphere benchmark on an `n × n` quadrant mesh (R=10,
+/// t=0.04, E=6.825×10⁷, ν=0.3, 18° polar cut-out); the response is the radial
+/// displacement u_x at the loaded equator point (R, 0, 0), reference 0.0940.
+///
+/// Node `(R, 0, 0)` is `n(n+1)` in the documented row-major ordering of
+/// [`hemisphere_quadrant_mesh`] (equator row `i = n`, `j = 0`).
+fn hemisphere_benchmark(n: usize) -> CurvedShellBenchmark {
+    const R: f64 = 10.0;
+    let (nodes, connectivity) = hemisphere_quadrant_mesh(n, n);
+    // tol=0.1 is well below half the smallest inter-node spacing up to 16×16
+    // (about 0.30 along the φ=18° cut-out edge).
+    let tol = 0.1_f64;
+    let bcs = hemisphere_antisymmetry_bcs(&nodes, tol);
+    let directors = nodes.iter().map(|&p| normalize3(p)).collect();
+
+    let response_node = n * (n + 1);
+    let p = nodes[response_node];
+    assert!(
+        (p[0] - R).abs() < tol && p[1].abs() < tol && p[2].abs() < tol,
+        "hemisphere_benchmark({n}): node {response_node} is {p:?}, expected (R, 0, 0)"
+    );
+    // Today's load convention: the single P/4 = 0.5 F_x at (R, 0, 0).
+    let loads = vec![(response_node * 6, 0.5)];
+
+    CurvedShellBenchmark {
+        nodes,
+        connectivity,
+        directors,
+        thickness: 0.04,
+        material: IsotropicElastic {
+            youngs_modulus: 6.825e7,
+            poisson_ratio: 0.3,
+        },
+        bcs,
+        loads,
+        response_dof: response_node * 6,
+        response_sign: 1.0,
+        reference: 0.0940,
+    }
+}
+
 /// Mesh the helicoid mid-surface of the MacNeal-Harder twisted cantilever beam.
 ///
 /// # Geometry
@@ -1312,6 +1390,38 @@ fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outw
          envelope [{SMOKE_FLOOR:.0e}, {SMOKE_CEIL:.0e}]. Bare MITC3 4×4 \
          gives ~1.18e-3; published MacNeal-Harder reference is \
          {MACNEAL_HARDER_REF:.4e}."
+    );
+}
+
+/// **Reference-anchored hemisphere band.** Flat MITC3+ on the 8×8 hemisphere
+/// quadrant lands within `[0.85, 1.05]` of the MacNeal-Harder reference 0.0940.
+///
+/// Unlike the smoke tests, which only pin an order-of-magnitude envelope around
+/// whatever the element happened to produce, this band is anchored to the
+/// published value: it fails when the benchmark MODEL is wrong (a mis-stated
+/// load or BC set cannot land inside it) as well as when the element is.
+///
+/// # Achievability basis
+///
+/// Measured under the correct two-point quarter-model load (P/2 at both
+/// symmetry-plane load points), flat MITC3+ reads 0.676 (4×4), 0.9394 (8×8) and
+/// 0.9763 (16×16) of the reference, converging from below, so the 8×8 value sits
+/// inside the band with margin on both sides.
+#[test]
+fn hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band() {
+    let bench = hemisphere_benchmark(8);
+    let stiffness = build_shell_stiffnesses_mitc3_plus(
+        &bench.nodes,
+        &bench.connectivity,
+        bench.thickness,
+        &bench.material,
+    );
+    let ratio = bench.ratio(&stiffness);
+    assert!(
+        ratio.is_finite() && (0.85..=1.05).contains(&ratio),
+        "flat MITC3+ hemisphere 8×8 radial displacement is {ratio:.4}× the MacNeal-Harder \
+         reference {:.4e}, outside [0.85, 1.05]",
+        bench.reference
     );
 }
 
