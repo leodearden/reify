@@ -38,8 +38,14 @@ std::optional<gp_Dir> semi_infinite_line_direction(const TopoDS_Edge& edge) {
     return curve.Line().Direction();
 }
 
-AxisFlags axes_a_semi_infinite_line_runs_negative_along(const TopTools_ListOfShape& operands) {
-    AxisFlags runs_negative{false, false, false};
+// One semi-infinite line direction per sign seen along an axis.
+struct AxisSigns {
+    std::optional<gp_Dir> positive;
+    std::optional<gp_Dir> negative;
+};
+
+std::array<AxisSigns, 3> semi_infinite_line_signs(const TopTools_ListOfShape& operands) {
+    std::array<AxisSigns, 3> signs;
     for (TopTools_ListIteratorOfListOfShape it(operands); it.More(); it.Next()) {
         for (TopExp_Explorer ex(it.Value(), TopAbs_EDGE); ex.More(); ex.Next()) {
             const std::optional<gp_Dir> direction =
@@ -48,13 +54,16 @@ AxisFlags axes_a_semi_infinite_line_runs_negative_along(const TopTools_ListOfSha
                 continue;
             }
             for (int axis = 0; axis < 3; ++axis) {
-                if (direction->Coord(axis + 1) < -Precision::Angular()) {
-                    runs_negative[axis] = true;
+                const double component = direction->Coord(axis + 1);
+                if (component > Precision::Angular()) {
+                    signs[axis].positive = *direction;
+                } else if (component < -Precision::Angular()) {
+                    signs[axis].negative = *direction;
                 }
             }
         }
     }
-    return runs_negative;
+    return signs;
 }
 
 // Negates every flipped axis; an odd number of negations also swaps x and y, which
@@ -83,8 +92,16 @@ gp_Trsf cube_rotation_flipping(const AxisFlags& flipped) {
 BooleanSafeFrame::BooleanSafeFrame(const TopLoc_Location& world_to_frame)
     : world_to_frame_(world_to_frame) {}
 
-BooleanSafeFrame BooleanSafeFrame::for_operands(const TopTools_ListOfShape& operands) {
-    const AxisFlags flipped = axes_a_semi_infinite_line_runs_negative_along(operands);
+std::variant<BooleanSafeFrame, OpposedSemiInfiniteEdges> BooleanSafeFrame::for_operands(
+    const TopTools_ListOfShape& operands) {
+    const std::array<AxisSigns, 3> signs = semi_infinite_line_signs(operands);
+    AxisFlags flipped{false, false, false};
+    for (int axis = 0; axis < 3; ++axis) {
+        if (signs[axis].positive && signs[axis].negative) {
+            return OpposedSemiInfiniteEdges{*signs[axis].positive, *signs[axis].negative};
+        }
+        flipped[axis] = signs[axis].negative.has_value();
+    }
     if (!flipped[0] && !flipped[1] && !flipped[2]) {
         return BooleanSafeFrame(TopLoc_Location());
     }

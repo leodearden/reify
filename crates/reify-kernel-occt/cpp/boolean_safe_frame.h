@@ -6,15 +6,26 @@
 // direction's sign, and the boolean then prunes real interferences (#9654;
 // tests/harness_occt_measurement/boolean_safe_frame_integration.rs).
 
+#include <variant>
+
 #include <TopLoc_Location.hxx>
 #include <TopTools_ListOfShape.hxx>
 #include <TopoDS_Shape.hxx>
+#include <gp_Dir.hxx>
 
 namespace occt {
 
+// Two semi-infinite straight-edge directions with opposite signs on one axis, which
+// no cube rotation makes both non-negative; `first` is the positive one.
+struct OpposedSemiInfiniteEdges {
+    gp_Dir first;
+    gp_Dir second;
+};
+
 class BooleanSafeFrame {
 public:
-    static BooleanSafeFrame for_operands(const TopTools_ListOfShape& operands);
+    static std::variant<BooleanSafeFrame, OpposedSemiInfiniteEdges> for_operands(
+        const TopTools_ListOfShape& operands);
 
     bool is_identity() const;
     TopoDS_Shape enter(const TopoDS_Shape& world_shape) const;

@@ -1248,13 +1248,32 @@ void build_boolean_pass(BRepAlgoAPI_BooleanOperation& op,
     t_boolean_pass_count += 1;
 }
 
+std::string axis_text(const gp_Dir& direction) {
+    std::ostringstream text;
+    text << "(" << direction.X() << ", " << direction.Y() << ", " << direction.Z() << ")";
+    return text.str();
+}
+
+// The one check every boolean entry point shares.
+BooleanSafeFrame require_boolean_safe_frame(const TopTools_ListOfShape& operands) {
+    auto frame_or_refusal = BooleanSafeFrame::for_operands(operands);
+    if (const auto* opposed = std::get_if<OpposedSemiInfiniteEdges>(&frame_or_refusal)) {
+        throw ContractViolation(
+            "operands carry semi-infinite edges along " + axis_text(opposed->first) + " and " +
+            axis_text(opposed->second) +
+            " that OCCT cannot bound in one boolean; bound one operand first, e.g. intersect "
+            "it with a box");
+    }
+    return std::get<BooleanSafeFrame>(std::move(frame_or_refusal));
+}
+
 // `op` default-constructed; the boolean runs, and is normalized, in the operands'
 // BooleanSafeFrame, and only the result leaves it.
 TopoDS_Shape run_binary_boolean(BRepAlgoAPI_BooleanOperation& op,
                                 const TopoDS_Shape& left,
                                 const TopoDS_Shape& right,
                                 const char* failure_message) {
-    const BooleanSafeFrame frame = BooleanSafeFrame::for_operands(operand_pair(left, right));
+    const BooleanSafeFrame frame = require_boolean_safe_frame(operand_pair(left, right));
     const TopoDS_Shape framed_left = frame.enter(left);
     const TopoDS_Shape framed_right = frame.enter(right);
     build_boolean_pass(op, single_shape_list(framed_left), single_shape_list(framed_right),
@@ -1299,7 +1318,7 @@ TopoDS_Shape fuse_shape_list(const TopTools_ListOfShape& shapes) {
         // Single instance: no boolean pass, return it unchanged.
         return shapes.First();
     }
-    const BooleanSafeFrame frame = BooleanSafeFrame::for_operands(shapes);
+    const BooleanSafeFrame frame = require_boolean_safe_frame(shapes);
     TopTools_ListOfShape framed_shapes, args, tools;
     for (TopTools_ListIteratorOfListOfShape it(shapes); it.More(); it.Next()) {
         framed_shapes.Append(frame.enter(it.Value()));
@@ -1635,7 +1654,7 @@ std::unique_ptr<BooleanOpHistory> run_binary_boolean_with_history(
     const OcctShape& right,
     const char* failure_message) {
     const BooleanSafeFrame frame =
-        BooleanSafeFrame::for_operands(operand_pair(left.shape, right.shape));
+        require_boolean_safe_frame(operand_pair(left.shape, right.shape));
     if (frame.is_identity()) {
         build_boolean_pass(op, single_shape_list(left.shape), single_shape_list(right.shape),
                            failure_message);
