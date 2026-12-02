@@ -2,6 +2,7 @@
 //! read.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use reify_core::DefinitionName;
 use reify_eval_core::{Input, InputKey, Limit};
@@ -21,14 +22,15 @@ pub(crate) type Inputs = BTreeMap<InputKey, Input>;
 /// member table and one input per unit of source for each definition, one
 /// root declaration for each of `roots` in the list, and the core's depth
 /// setting where `settings` bound the path depth. A root not in the list
-/// gets no input, so it answers absent.
+/// gets no input, so it answers absent. Panics if two inputs built from the
+/// list share a key.
 pub(crate) fn inputs(
     definitions: &DefinitionList,
     member_kinds: &MemberKinds,
     roots: &[DefinitionName],
     settings: &Settings,
 ) -> Inputs {
-    let mut inputs = vec![
+    let mut inputs = Inputs::from([
         (
             declarations::member_kinds_key(),
             Input::of(member_kinds.clone(), member_kinds.content()),
@@ -42,22 +44,22 @@ pub(crate) fn inputs(
             let content = content_of(&names);
             Input::of(names, content)
         }),
-    ];
-    inputs.extend(definitions.iter().map(|definition| {
+    ]);
+    for definition in definitions {
         let content = member_table_content(&definition.members);
-        (
+        insert_once(
+            &mut inputs,
             declarations::member_table_key(&definition.name),
             Input::of(definition.members.clone(), content),
-        )
-    }));
-    inputs.extend(definitions.iter().flat_map(|definition| {
-        definition.units.iter().map(|(id, unit)| {
-            (
+        );
+        for (id, unit) in definition.units.iter() {
+            insert_once(
+                &mut inputs,
                 unit_key::of(&definition.name, id),
                 Input::of(unit.clone(), content_of(&unit.content)),
-            )
-        })
-    }));
+            );
+        }
+    }
     inputs.extend(
         roots
             .iter()
@@ -78,12 +80,22 @@ pub(crate) fn inputs(
             Input::of(depth, content_of(&depth)),
         )
     }));
-    inputs.into_iter().collect()
+    inputs
 }
 
-/// Sets `key` to `input` in `inputs`.
+/// Sets `key` to `input` in `inputs`. Panics if `key` is already set: a
+/// program's inputs set each key once, so no input overwrites another.
 fn insert_once(inputs: &mut Inputs, key: InputKey, input: Input) {
-    inputs.insert(key, input);
+    match inputs.entry(key) {
+        Entry::Occupied(set) => panic!(
+            "{:?} is set twice: a program's inputs set each key once, so a definition \
+             named twice cannot overwrite another's input",
+            set.key()
+        ),
+        Entry::Vacant(slot) => {
+            slot.insert(input);
+        }
+    }
 }
 
 /// The changes that make `previous` into `next`: each input of `next` that
