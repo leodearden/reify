@@ -76,20 +76,16 @@ const FIX_UNITS: &str = "crates/reify-compiler/src/units.rs";
 const FIX_CHUNK: &str = "crates/reify-mcp/src/tools/chunks/geometry.md";
 const FIX_BASELINE: &str = "crates/reify-audit/pdoccover-baseline.txt";
 
-/// The summary body after a `<category>: ` prefix, up to the first space —
-/// i.e. the offending name a finding is about.
+/// The detail up to the first space — i.e. the offending name a finding is
+/// about.
 fn finding_name(f: &Finding) -> &str {
-    let after = f
-        .summary
-        .split_once(": ")
-        .map(|(_, rest)| rest)
-        .unwrap_or(&f.summary);
-    after.split_whitespace().next().unwrap_or(after)
+    let detail = f.detail();
+    detail.split_whitespace().next().unwrap_or(detail)
 }
 
-/// The `<category>` prefix of a finding summary.
-fn finding_category(f: &Finding) -> &str {
-    f.summary.split_once(':').map(|(c, _)| c).unwrap_or("")
+/// The finding's category: its kind's token.
+fn finding_category(f: &Finding) -> &'static str {
+    f.kind().token()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -376,8 +372,8 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
     // Re-running over the same tree must reproduce the list byte-for-byte.
     let again = reify_audit::pdoccover::check(&ctx);
     assert_eq!(
-        again.iter().map(|f| f.summary().clone()).collect::<Vec<_>>(),
-        findings.iter().map(|f| f.summary().clone()).collect::<Vec<_>>(),
+        again.iter().map(Finding::summary).collect::<Vec<_>>(),
+        findings.iter().map(Finding::summary).collect::<Vec<_>>(),
         "two runs over an unchanged tree must produce identical output"
     );
 }
@@ -1827,7 +1823,7 @@ fn live_debt_equals_the_debt_findings_of_an_unbaselined_run() {
     let fabrications: Vec<BaselineRow> = findings
         .iter()
         .filter(|f| finding_category(f) == "fabricated-name")
-        .map(|f| fabricated(&f.subject_key(), finding_name(f)))
+        .map(|f| fabricated(f.subject_key(), finding_name(f)))
         .collect();
     assert!(
         !omissions.is_empty() && !fabrications.is_empty(),

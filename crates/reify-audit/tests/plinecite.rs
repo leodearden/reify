@@ -81,15 +81,15 @@ const CLEAN: &str = "// no line cite here\nstructure Clean {}\n";
 
 const CITING: &str = "structure S {}\n// header\n// see cache.rs:617-621 for the rule\n";
 
-fn category(f: &Finding) -> &str {
-    f.summary.split_once(':').map(|(c, _)| c).unwrap_or("")
+fn category(f: &Finding) -> &'static str {
+    f.kind().token()
 }
 
-/// The handle between `<category>: ` and the ` — ` that opens the detail. An
+/// The handle before the ` — ` that opens the rest of the detail. An
 /// esc-anchored cite holds a space, so the first whitespace token is not it.
 fn name(f: &Finding) -> &str {
-    let rest = f.summary.split_once(": ").map(|(_, r)| r).unwrap_or("");
-    rest.split_once(" — ").map(|(n, _)| n).unwrap_or(rest)
+    let detail = f.detail();
+    detail.split_once(" — ").map(|(n, _)| n).unwrap_or(detail)
 }
 
 fn names_in(findings: &[Finding], wanted: &str) -> Vec<String> {

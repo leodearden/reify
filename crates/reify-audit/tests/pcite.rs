@@ -80,13 +80,13 @@ fn manifest(rows: &str) -> String {
     format!("# Capability manifest\n\n{rows}")
 }
 
-fn category(f: &Finding) -> &str {
-    f.summary.split_once(':').map(|(c, _)| c).unwrap_or("")
+fn category(f: &Finding) -> &'static str {
+    f.kind().token()
 }
 
 fn name(f: &Finding) -> &str {
-    let rest = f.summary.split_once(": ").map(|(_, r)| r).unwrap_or("");
-    rest.split_whitespace().next().unwrap_or(rest)
+    let detail = f.detail();
+    detail.split_whitespace().next().unwrap_or(detail)
 }
 
 fn names_in(findings: &[Finding], wanted: &str) -> Vec<String> {

@@ -410,14 +410,14 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
-        assert_eq!(f.severity, Severity::High);
-        assert_eq!(f.task_id, "3242");
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
+        assert_eq!(f.severity(), Severity::High);
+        assert_eq!(f.subject_key(), "3242");
         assert_eq!(f.kind(), Kind::P5PhantomDone);
         assert_eq!(f.subject(), &Subject::Task("3242".to_string()));
 
         // Evidence must include a MetadataFiles ref naming the missing path.
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -491,21 +491,21 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "Cargo.lock-only divergence must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
         assert_eq!(f.kind(), Kind::P5PhantomDone);
         assert_eq!(f.subject(), &Subject::Task("2000".to_string()));
         assert!(
-            f.summary.to_lowercase().contains("cargo.lock"),
+            f.summary().to_lowercase().contains("cargo.lock"),
             "summary should mention Cargo.lock; got {:?}",
-            f.summary
+            f.summary()
         );
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -587,28 +587,28 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "convergent-FF should downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        let s = f.summary.to_lowercase();
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("convergent") || s.contains("sibling") || s.contains("fast-forward"),
             "summary should mention convergent / sibling / fast-forward; got {:?}",
-            f.summary
+            f.summary()
         );
         // Evidence must cite the sibling commit SHA.
-        let cited_sibling = f.evidence.iter().any(|e| match e {
+        let cited_sibling = f.evidence().iter().any(|e| match e {
             EvidenceRef::Commit { sha, .. } => sha == "sib_sha_aaaa",
             _ => false,
         });
         assert!(
             cited_sibling,
             "expected EvidenceRef::Commit citing sib_sha_aaaa; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -677,17 +677,17 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5MetadataFilesGitignored);
-        assert_eq!(f.severity, Severity::Medium);
-        assert_eq!(f.task_id, "6000");
+        assert_eq!(f.pattern(), Pattern::P5MetadataFilesGitignored);
+        assert_eq!(f.severity(), Severity::Medium);
+        assert_eq!(f.subject_key(), "6000");
         assert_eq!(f.kind(), Kind::P5MetadataFilesGitignored);
         assert_eq!(f.subject(), &Subject::Task("6000".to_string()));
         assert!(
-            f.summary.to_lowercase().contains("gitignored"),
+            f.summary().to_lowercase().contains("gitignored"),
             "summary should mention gitignored entry; got {:?}",
-            f.summary
+            f.summary()
         );
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -844,21 +844,21 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Medium,
             "unreadable runs.db must emit Medium; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "8000");
+        assert_eq!(f.subject_key(), "8000");
         assert!(
-            f.summary.to_lowercase().contains("runs.db unreadable"),
+            f.summary().to_lowercase().contains("runs.db unreadable"),
             "summary should mention 'runs.db unreadable'; got {:?}",
-            f.summary
+            f.summary()
         );
         // Evidence must be RunsDb citing the events table and task_id.
-        let runsdb_ev = f.evidence.iter().find_map(|e| match e {
+        let runsdb_ev = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::RunsDb { table, key } => Some((table, key)),
             _ => None,
         });
@@ -927,17 +927,17 @@ mod tests {
         );
         let f = &findings[0];
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::High,
             "degenerate single-file Cargo.lock must NOT downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert!(
-            f.summary.to_lowercase().contains("mismatch")
-                || f.summary.to_lowercase().contains("not reachable"),
+            f.summary().to_lowercase().contains("mismatch")
+                || f.summary().to_lowercase().contains("not reachable"),
             "summary should mention mismatch or not reachable; got {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -1021,7 +1021,7 @@ mod tests {
         // Sanity: full check returns the single phantom finding.
         let all = p5_phantom_done::check(&ctx);
         assert_eq!(all.len(), 1);
-        assert_eq!(all[0].task_id, "5000");
+        assert_eq!(all[0].subject_key(), "5000");
 
         // Scoped to "5000" → returns the phantom finding.
         let phantom_only = p5_phantom_done::check_pre_done(&ctx, "5000");
@@ -1031,8 +1031,8 @@ mod tests {
             "check_pre_done(5000) should return only 5000's finding; got {:?}",
             phantom_only
         );
-        assert_eq!(phantom_only[0].task_id, "5000");
-        assert_eq!(phantom_only[0].severity, Severity::High);
+        assert_eq!(phantom_only[0].subject_key(), "5000");
+        assert_eq!(phantom_only[0].severity(), Severity::High);
 
         // Scoped to "5001" (clean) → returns empty.
         let clean_only = p5_phantom_done::check_pre_done(&ctx, "5001");
@@ -1232,7 +1232,7 @@ mod tests {
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345G");
 
         let highs: Vec<&Finding> =
-            findings.iter().filter(|f| f.severity == Severity::High).collect();
+            findings.iter().filter(|f| f.severity() == Severity::High).collect();
         assert!(
             highs.is_empty(),
             "a gitignored metadata.files entry must not refuse the done-flip; got {:?}",
@@ -1244,8 +1244,8 @@ mod tests {
             "expected exactly the gitignored breadcrumb; got {:?}",
             findings
         );
-        assert_eq!(findings[0].pattern, Pattern::P5MetadataFilesGitignored);
-        assert_eq!(findings[0].severity, Severity::Medium);
+        assert_eq!(findings[0].pattern(), Pattern::P5MetadataFilesGitignored);
+        assert_eq!(findings[0].severity(), Severity::Medium);
     }
 
     /// The ALL-gitignored declared set must reach `check_pre_done_landing`'s
@@ -1288,7 +1288,7 @@ mod tests {
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345GALL");
 
         assert!(
-            findings.iter().all(|f| f.pattern != Pattern::P5PhantomDone),
+            findings.iter().all(|f| f.pattern() != Pattern::P5PhantomDone),
             "a declared set consisting solely of gitignored entries must never \
              produce a pre-done refusal at ANY severity; got {:?}",
             findings
@@ -1299,8 +1299,8 @@ mod tests {
             "expected exactly the gitignored breadcrumb; got {:?}",
             findings
         );
-        assert_eq!(findings[0].pattern, Pattern::P5MetadataFilesGitignored);
-        assert_eq!(findings[0].severity, Severity::Medium);
+        assert_eq!(findings[0].pattern(), Pattern::P5MetadataFilesGitignored);
+        assert_eq!(findings[0].severity(), Severity::Medium);
     }
 
     /// Defect 2, on the SWEEP path: a task whose claimed commit has LANDED
@@ -1494,23 +1494,23 @@ mod tests {
 
         let findings = p5_phantom_done::check(&ctx);
 
-        let for_593: Vec<&Finding> = findings.iter().filter(|f| f.task_id == "593").collect();
+        let for_593: Vec<&Finding> = findings.iter().filter(|f| f.subject_key() == "593").collect();
         assert_eq!(
             for_593.len(),
             1,
             "expected exactly one finding for task 593; got {:?}",
             for_593
         );
-        assert_eq!(for_593[0].pattern, Pattern::P5PhantomDone);
+        assert_eq!(for_593[0].pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            for_593[0].severity,
+            for_593[0].severity(),
             Severity::High,
             "\"Merge task/5937 into main\" must NOT rescue task 593 — a substring \
              collision is not landing evidence; got {:?}",
             for_593[0]
         );
 
-        let for_5937: Vec<&Finding> = findings.iter().filter(|f| f.task_id == "5937").collect();
+        let for_5937: Vec<&Finding> = findings.iter().filter(|f| f.subject_key() == "5937").collect();
         assert_eq!(
             for_5937.len(),
             1,
@@ -1518,7 +1518,7 @@ mod tests {
             for_5937
         );
         assert_eq!(
-            for_5937[0].severity,
+            for_5937[0].severity(),
             Severity::Low,
             "the filter must NARROW the rescue, not disable it: the same subject \
              \"Merge task/5937 into main\" must still rescue task 5937; got {:?}",
@@ -1618,22 +1618,22 @@ mod tests {
             "expected exactly one refusal for 6345E; got {:?}",
             findings
         );
-        assert_eq!(findings[0].pattern, Pattern::P5PhantomDone);
+        assert_eq!(findings[0].pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "a landing commit that touched something else entirely must not rescue \
              an absent deliverable; got {:?}",
             findings[0]
         );
         assert!(
-            findings[0].evidence.iter().any(|e| matches!(
+            findings[0].evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::MetadataFiles { entries }
                     if entries == &vec!["crates/reify-x/src/never_landed.rs".to_string()]
             )),
             "the refusal must cite the still-absent entry; got {:?}",
-            findings[0].evidence
+            findings[0].evidence()
         );
     }
 
@@ -1754,7 +1754,7 @@ mod tests {
              declared entry — the prefix match must be anchored at a `/`; got {:?}",
             findings
         );
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity(), Severity::High);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345SLASH");
         assert!(
@@ -1800,17 +1800,17 @@ mod tests {
             "the degraded-git case must still be VISIBLE, not silent; got {:?}",
             findings
         );
-        assert_eq!(findings[0].pattern, Pattern::P5PhantomDone);
+        assert_eq!(findings[0].pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "a refusal built on a git failure must not block a done-flip; got {:?}",
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory"),
+            findings[0].summary().contains("[advisory"),
             "the downgrade reason must be legible in the summary; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
 
@@ -1870,7 +1870,7 @@ mod tests {
             findings
         );
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "a refusal resting on an ls-tree that FAILED must not block a done-flip \
              — `false` from a failed `git ls-tree` is not evidence of absence; \
@@ -1878,17 +1878,17 @@ mod tests {
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory")
-                && findings[0].summary.contains("ls-tree"),
+            findings[0].summary().contains("[advisory")
+                && findings[0].summary().contains("ls-tree"),
             "the failing seam must be named in the summary so an operator can \
              re-check it by hand; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345LSOK");
         assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "git ANSWERING \"not tracked\" is evidence and must still refuse — \
              otherwise the fix above has merely muted the gate; got {:?}",
@@ -1939,23 +1939,23 @@ mod tests {
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345LGERR");
         assert_eq!(findings.len(), 1, "expected one finding; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "an empty rescue candidate list produced by a FAILED `git log --grep` \
              is not evidence that no commit references the task; got {:?}",
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory")
-                && findings[0].summary.contains("log --grep"),
+            findings[0].summary().contains("[advisory")
+                && findings[0].summary().contains("log --grep"),
             "the failing seam must be named in the summary; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345LGOK");
         assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "a rescue search that RAN and matched nothing is evidence and must \
              still refuse; got {:?}",
@@ -2026,24 +2026,24 @@ mod tests {
             findings
         );
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "a refusal resting on a declared set built by a FAILED \
              `git check-ignore` must not block a done-flip; got {:?}",
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory")
-                && findings[0].summary.contains("check-ignore"),
+            findings[0].summary().contains("[advisory")
+                && findings[0].summary().contains("check-ignore"),
             "the failing seam must be named in the summary so an operator can \
              re-check it by hand; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345GIOK");
         assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "git ANSWERING \"not ignored\" is evidence and must still refuse — \
              otherwise the fix above has merely muted the gate; got {:?}",
@@ -2149,7 +2149,7 @@ mod tests {
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345GIMIX");
         assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "the refusal rests ONLY on an entry git answered for, so an              unanswered probe on a DIFFERENT entry must not disarm it; got {:?}",
             findings[0]
@@ -2264,7 +2264,7 @@ mod tests {
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345CAP");
         assert_eq!(findings.len(), 1, "expected one finding; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "a refusal built on a scan truncated at the cap must be advisory, not \
              blocking — the corroborating commit may be the one never inspected; \
@@ -2272,9 +2272,9 @@ mod tests {
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory"),
+            findings[0].summary().contains("[advisory"),
             "the truncation must be legible in the summary; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
 
@@ -2398,20 +2398,20 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "all entries present on main → must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        let s = f.summary.to_lowercase();
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("deliverable") && s.contains("present"),
             "summary should mention 'deliverable' and 'present'; got {:?}",
-            f.summary
+            f.summary()
         );
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -2485,20 +2485,20 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::High,
             "absent entry remains → must stay High; got {:?}",
-            f.severity
+            f.severity()
         );
-        let s = f.summary.to_lowercase();
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("mismatch") || s.contains("not reachable"),
             "summary should mention 'mismatch' or 'not reachable'; got {:?}",
-            f.summary
+            f.summary()
         );
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -2593,35 +2593,35 @@ mod tests {
 
         let findings = p5_phantom_done::check(&ctx);
         // Find findings for each task.
-        let f4200 = findings.iter().find(|f| f.task_id == "4200")
+        let f4200 = findings.iter().find(|f| f.subject_key() == "4200")
             .expect("finding for task 4200 must exist");
-        let f4201 = findings.iter().find(|f| f.task_id == "4201")
+        let f4201 = findings.iter().find(|f| f.subject_key() == "4201")
             .expect("finding for task 4201 must exist");
 
         assert_eq!(
-            f4200.severity,
+            f4200.severity(),
             Severity::Low,
             "ancestor commit → must downgrade to Low; got {:?}",
-            f4200.severity
+            f4200.severity()
         );
-        let s4200 = f4200.summary.to_lowercase();
+        let s4200 = f4200.summary().to_lowercase();
         assert!(
             s4200.contains("deliverable") && s4200.contains("ancestor"),
             "summary should mention 'deliverable' and 'ancestor'; got {:?}",
-            f4200.summary
+            f4200.summary()
         );
 
         assert_eq!(
-            f4201.severity,
+            f4201.severity(),
             Severity::High,
             "non-ancestor commit → must stay High; got {:?}",
-            f4201.severity
+            f4201.severity()
         );
-        let s4201 = f4201.summary.to_lowercase();
+        let s4201 = f4201.summary().to_lowercase();
         assert!(
             s4201.contains("no task_completed event") || s4201.contains("task_completed"),
             "summary should mention 'no task_completed event'; got {:?}",
-            f4201.summary
+            f4201.summary()
         );
     }
 
@@ -2678,15 +2678,15 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "ancestor commit → must be Low; got {:?}",
-            f.severity
+            f.severity()
         );
         // The evidence must include an EvidenceRef::Commit citing the ancestor sha.
-        let cited_commit = f.evidence.iter().find_map(|e| match e {
+        let cited_commit = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::Commit { sha, .. } => Some(sha.as_str()),
             _ => None,
         });
@@ -2694,7 +2694,7 @@ mod tests {
             cited_commit,
             Some("ancestor_sha2"),
             "Low finding must include EvidenceRef::Commit {{ sha: 'ancestor_sha2' }}; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -2765,7 +2765,7 @@ mod tests {
 
         p5_phantom_done::check(&ctx)
             .into_iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect()
     }
     // ── end H1 test helper ────────────────────────────────────────────────────
@@ -2912,7 +2912,7 @@ mod tests {
         ] {
             assert!(
                 !findings.iter().any(|f| matches!(
-                    f.pattern,
+                    f.pattern(),
                     Pattern::P5LivePathStranded | Pattern::P5LivePathUnexamined
                 )),
                 "{caller} must emit no live-path finding under an inert seam; got {findings:?}",
@@ -2999,7 +2999,7 @@ mod tests {
         let findings = p5_phantom_done::check(&ctx);
         let h1_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect();
         assert_eq!(
             h1_findings.len(),
@@ -3008,26 +3008,26 @@ mod tests {
             findings
         );
         let f = h1_findings[0];
-        assert_eq!(f.severity, Severity::Medium, "H1 must fire at Medium; got {:?}", f.severity);
-        assert_eq!(f.task_id, "H1T1");
+        assert_eq!(f.severity(), Severity::Medium, "H1 must fire at Medium; got {:?}", f.severity());
+        assert_eq!(f.subject_key(), "H1T1");
         assert_eq!(f.kind(), Kind::P5TestsAssertEmpty);
         assert_eq!(f.subject(), &Subject::Task("H1T1".to_string()));
         // Evidence must cite the test file.
-        let file_ev = f.evidence.iter().find_map(|e| match e {
+        let file_ev = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::File { path } => Some(path.as_str()),
             _ => None,
         });
         assert!(
             file_ev.is_some_and(|p| p.contains("expander_tests.rs")),
             "evidence must cite the test file; got {:?}",
-            f.evidence
+            f.evidence()
         );
 
         // check_pre_done must also return the H1 finding (D-1 parity).
         let pre_done = p5_phantom_done::check_pre_done(&ctx, "H1T1");
         let h1_pre: Vec<_> = pre_done
             .iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect();
         assert_eq!(
             h1_pre.len(),
@@ -3109,7 +3109,7 @@ mod tests {
         let findings = p5_phantom_done::check(&ctx);
         let h1_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect();
         assert!(
             h1_findings.is_empty(),
@@ -3195,7 +3195,7 @@ mod tests {
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert_eq!(
             h2_findings.len(),
@@ -3204,26 +3204,26 @@ mod tests {
             findings
         );
         let f = h2_findings[0];
-        assert_eq!(f.severity, Severity::Medium, "H2 must fire at Medium; got {:?}", f.severity);
-        assert_eq!(f.task_id, "H2T1");
+        assert_eq!(f.severity(), Severity::Medium, "H2 must fire at Medium; got {:?}", f.severity());
+        assert_eq!(f.subject_key(), "H2T1");
         assert_eq!(f.kind(), Kind::P5LivePathStranded);
         assert_eq!(f.subject(), &Subject::Task("H2T1".to_string()));
         // Evidence must cite the symbol's file.
-        let file_ev = f.evidence.iter().find_map(|e| match e {
+        let file_ev = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::File { path } => Some(path.as_str()),
             _ => None,
         });
         assert!(
             file_ev.is_some_and(|p| p.contains("reify-eval")),
             "evidence must cite the symbol's file in reify-eval; got {:?}",
-            f.evidence
+            f.evidence()
         );
 
         // check_pre_done must also return the H2 finding (D-1 parity).
         let pre_done = p5_phantom_done::check_pre_done(&ctx, "H2T1");
         let h2_pre: Vec<_> = pre_done
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert_eq!(
             h2_pre.len(),
@@ -3309,7 +3309,7 @@ mod tests {
         let findings = p5_phantom_done::check(&ctx);
         let h1_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect();
         assert!(
             h1_findings.is_empty(),
@@ -3394,7 +3394,7 @@ mod tests {
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert!(
             h2_findings.is_empty(),
@@ -3472,7 +3472,7 @@ mod tests {
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert!(
             h2_findings.is_empty(),
@@ -3551,7 +3551,7 @@ mod tests {
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert!(
             h2_findings.is_empty(),
@@ -3646,7 +3646,7 @@ mod tests {
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert_eq!(
             h2_findings.len(),
@@ -3655,14 +3655,14 @@ mod tests {
              must not; got {h2_findings:?}",
         );
         assert!(
-            h2_findings[0].summary.contains("located_helper"),
+            h2_findings[0].summary().contains("located_helper"),
             "the surviving finding must be the LOCATED symbol's; got summary: {:?}",
-            h2_findings[0].summary
+            h2_findings[0].summary()
         );
         assert!(
             !h2_findings
                 .iter()
-                .any(|f| f.summary.contains("unlocatable_helper")),
+                .any(|f| f.summary().contains("unlocatable_helper")),
             "a symbol whose declaration was never located must not be stranded \
              — nothing read its opt-outs; got {h2_findings:?}",
         );
@@ -3778,13 +3778,13 @@ mod tests {
         assert!(
             !findings
                 .iter()
-                .any(|f| f.pattern == Pattern::P5LivePathStranded),
+                .any(|f| f.pattern() == Pattern::P5LivePathStranded),
             "a failed query examined no symbol, so nothing can be stranded; \
              got {findings:?}",
         );
         let unexamined: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathUnexamined)
+            .filter(|f| f.pattern() == Pattern::P5LivePathUnexamined)
             .collect();
         assert_eq!(
             unexamined.len(),
@@ -3793,19 +3793,19 @@ mod tests {
              got {findings:?}",
         );
         let f = unexamined[0];
-        assert_eq!(f.severity, Severity::Low, "Low keeps the exit code neutral");
-        assert_eq!(f.task_id, "H2FP5");
+        assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
+        assert_eq!(f.subject_key(), "H2FP5");
         assert_eq!(f.kind(), Kind::P5LivePathUnexamined(UnexaminedScope::Task));
         assert_eq!(f.subject(), &Subject::Task("H2FP5".to_string()));
         assert!(
-            f.summary.contains("h2fp5_commit^1..h2fp5_commit"),
+            f.summary().contains("h2fp5_commit^1..h2fp5_commit"),
             "the summary must name the range that went unexamined; got {:?}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("timed out reading response"),
+            f.summary().contains("timed out reading response"),
             "the summary must carry the failure detail; got {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -3891,7 +3891,7 @@ mod tests {
         let findings = p5_phantom_done::check(&ctx);
         let stranded: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert_eq!(
             stranded.len(),
@@ -3900,14 +3900,14 @@ mod tests {
              got {findings:?}",
         );
         assert!(
-            stranded[0].summary.contains("`beta`") && !stranded[0].summary.contains("`alpha`"),
+            stranded[0].summary().contains("`beta`") && !stranded[0].summary().contains("`alpha`"),
             "the stranded finding must be `beta`'s alone; got {:?}",
-            stranded[0].summary
+            stranded[0].summary()
         );
 
         let unexamined: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathUnexamined)
+            .filter(|f| f.pattern() == Pattern::P5LivePathUnexamined)
             .collect();
         assert_eq!(
             unexamined.len(),
@@ -3916,22 +3916,22 @@ mod tests {
              P5LivePathUnexamined; got {findings:?}",
         );
         let f = unexamined[0];
-        assert_eq!(f.severity, Severity::Low, "Low keeps the exit code neutral");
-        assert_eq!(f.task_id, "H2FP6");
+        assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
+        assert_eq!(f.subject_key(), "H2FP6");
         for needle in [
             "`alpha`",
             "h2fp6_commit^1..h2fp6_commit",
             "timed out reading response",
         ] {
             assert!(
-                f.summary.contains(needle),
+                f.summary().contains(needle),
                 "the summary must carry {needle:?} (the skipped symbol, the \
                  range and the failure); got {:?}",
-                f.summary
+                f.summary()
             );
         }
         assert_eq!(
-            f.evidence,
+            f.evidence(),
             vec![EvidenceRef::FileLine {
                 path: "crates/reify-eval/src/lib.rs".to_string(),
                 line: 100,
@@ -4168,10 +4168,10 @@ mod tests {
         let all_findings = p5_phantom_done::check(&ctx);
         let regr1_new: Vec<_> = all_findings
             .iter()
-            .filter(|f| f.task_id == "REGR1")
+            .filter(|f| f.subject_key() == "REGR1")
             .filter(|f| {
-                f.pattern == Pattern::P5TestsAssertEmpty
-                    || f.pattern == Pattern::P5LivePathStranded
+                f.pattern() == Pattern::P5TestsAssertEmpty
+                    || f.pattern() == Pattern::P5LivePathStranded
             })
             .collect();
         assert!(
@@ -4186,8 +4186,8 @@ mod tests {
         let pre_done_new: Vec<_> = pre_done_regr1
             .iter()
             .filter(|f| {
-                f.pattern == Pattern::P5TestsAssertEmpty
-                    || f.pattern == Pattern::P5LivePathStranded
+                f.pattern() == Pattern::P5TestsAssertEmpty
+                    || f.pattern() == Pattern::P5LivePathStranded
             })
             .collect();
         assert_eq!(
@@ -4202,10 +4202,10 @@ mod tests {
         // REGR2 (clean control): must produce ZERO new-pattern findings.
         let regr2_new: Vec<_> = all_findings
             .iter()
-            .filter(|f| f.task_id == "REGR2")
+            .filter(|f| f.subject_key() == "REGR2")
             .filter(|f| {
-                f.pattern == Pattern::P5TestsAssertEmpty
-                    || f.pattern == Pattern::P5LivePathStranded
+                f.pattern() == Pattern::P5TestsAssertEmpty
+                    || f.pattern() == Pattern::P5LivePathStranded
             })
             .collect();
         assert!(
@@ -4327,23 +4327,23 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "task-id commit reachable (siblings non-empty) → must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "4242");
+        assert_eq!(f.subject_key(), "4242");
         // Evidence must cite the sibling commit.
-        let cited_sibling = f.evidence.iter().any(|e| match e {
+        let cited_sibling = f.evidence().iter().any(|e| match e {
             EvidenceRef::Commit { sha, .. } => sha == "sibling_sha_4242",
             _ => false,
         });
         assert!(
             cited_sibling,
             "expected EvidenceRef::Commit citing sibling_sha_4242; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -4416,19 +4416,19 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "all deliverables present on main → must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "4285");
-        let s = f.summary.to_lowercase();
+        assert_eq!(f.subject_key(), "4285");
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("deliverable") && s.contains("present"),
             "summary should mention 'deliverable' and 'present'; got {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -4505,23 +4505,23 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "task-id commit reachable on main → must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "4284");
+        assert_eq!(f.subject_key(), "4284");
         // Summary must mention reachability / landed / not phantom-done.
-        let s = f.summary.to_lowercase();
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("reachable") || s.contains("landed") || s.contains("not phantom"),
             "summary should mention reachable/landed/not phantom; got {:?}",
-            f.summary
+            f.summary()
         );
         // Evidence must include EvidenceRef::Commit citing the merge commit sha.
-        let cited_commit = f.evidence.iter().find_map(|e| match e {
+        let cited_commit = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::Commit { sha, .. } => Some(sha.as_str()),
             _ => None,
         });
@@ -4529,7 +4529,7 @@ mod tests {
             cited_commit,
             Some("4f7b633f"),
             "Low finding must include EvidenceRef::Commit {{ sha: '4f7b633f' }}; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
