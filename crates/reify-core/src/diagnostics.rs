@@ -5779,6 +5779,30 @@ pub enum DiagnosticCode {
     ///
     /// Severity: Error.
     InlineGeometryQueryNotHoisted,
+    /// Origin: the second output, `reify-eval-source`
+    /// (docs/prds/instances-on-the-core.md, section 5.2).
+    ///
+    /// Emitted when a structure or occurrence definition repeats the name of
+    /// an earlier one in the same module. The earlier definition is listed and
+    /// the repeat is not.
+    ///
+    /// Canonical message: ``"`<Name>` is defined more than once in this
+    /// module"``, with a label at the repeat ("defined again here") and one at
+    /// the first definition ("first defined here").
+    ///
+    /// Severity: Error.
+    DuplicateDefinition,
+    /// Origin: the second output, `reify-eval-source`
+    /// (docs/prds/instances-on-the-core.md, section 5.2).
+    ///
+    /// Emitted when a constraint's expression is typed neither `Bool` nor the
+    /// poison `Error`. The constraint has no unit.
+    ///
+    /// Canonical message: ``"a constraint must be a `Bool`, but this
+    /// expression is a `<type>`"``, labelled at the expression.
+    ///
+    /// Severity: Error.
+    ConstraintExpressionNotBool,
 }
 
 /// A diagnostic message with location and optional labels.

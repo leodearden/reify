@@ -43,7 +43,8 @@
 //!   test-caught — see the "Negative-test proof recipe" section on
 //!   `reify-stdlib`'s `registry_dispatch` module, whose E0004 text was observed
 //!   by temporary mutation-then-revert, not guessed. `RelationKind` has no
-//!   exhaustive dispatcher yet; that binding is S6 γ #8830's.
+//!   exhaustive dispatcher yet; that binding is S6 γ #8830's. Nor has
+//!   `EnginePostProcessId`; that binding is #6944's.
 //! - **I-REG-7**: every row carries a `basis`; the `Artifact` count is a
 //!   visible, reviewed ratchet toward zero (see [`artifact_basis_rows`]).
 //!
@@ -71,8 +72,8 @@ pub mod row;
 // re-exported here is spelled `row`: `row` is the MODULE, and the accessor is
 // `row_for(id)`.
 pub use registry::{
-    BuiltinId, EvalBuiltinId, RelationKind, artifact_basis_rows, lookup, name_group, row_for, rows,
-    rows_bound_by,
+    BuiltinId, EnginePostProcessId, EvalBuiltinId, RelationKind, artifact_basis_rows, lookup,
+    name_group, row_for, rows, rows_bound_by,
 };
 pub use resolvers::scalar_or_real;
 pub use row::{Arity, ArgSlot, Basis, BindingKind, BuiltinRow, Family, ResultSpec};

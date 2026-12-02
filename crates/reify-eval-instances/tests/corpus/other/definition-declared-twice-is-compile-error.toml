@@ -1,0 +1,10 @@
+tests = "a structure definition whose name repeats an earlier one in the same module is a compile error; the first is listed and the repeat is not."
+rule = "section 5.2 (the definition list is keyed by qualified name, so a module names a definition once); the existing compile reports `duplicate entity definition` and keeps the first (crates/reify-compiler/src/compile_builder/ctx.rs, record_or_report_duplicate)."
+provenance = "integration review 20261201T132751."
+needs = ["compile-error"]
+answer_basis = "stated: section 5.2 keys the definition list by qualified name, and the existing compile already rejects the repeat."
+today = "the second output lowers both declarations, the second against the first's template, and the host loads a mix of the two."
+
+[[expect]]
+compile_error = "`Plate` is defined more than once in this module"
+code = "DuplicateDefinition"

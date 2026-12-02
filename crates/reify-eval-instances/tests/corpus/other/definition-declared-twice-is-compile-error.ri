@@ -1,0 +1,6 @@
+structure def Plate {
+    param t : Length = 3mm
+}
+structure def Plate {
+    param w : Length = 5mm
+}

@@ -101,15 +101,31 @@ fn definitions_of_entry(output: &SourceOutput) -> Vec<&Definition> {
 
 /// Whether the written member `decl` has an expression of its own the
 /// output must build a unit for: an unguarded top-level param's default,
-/// let's value or constraint's verdict.
-fn has_own_unit(decl: &MemberDecl) -> bool {
-    let unguarded = match decl {
+/// let's value or constraint's verdict. A verdict holding one of the
+/// reported `errors` did not compile to a `Bool`, so it has none.
+fn has_own_unit(decl: &MemberDecl, errors: &[SourceSpan]) -> bool {
+    let owns = match decl {
         MemberDecl::Param(param) => param.where_clause.is_none(),
         MemberDecl::Let(binding) => binding.where_clause.is_none(),
-        MemberDecl::Constraint(constraint) => constraint.where_clause.is_none(),
+        MemberDecl::Constraint(constraint) => {
+            constraint.where_clause.is_none()
+                && !errors
+                    .iter()
+                    .any(|error| holds(constraint.expr.span, *error))
+        }
         _ => false,
     };
-    unguarded && own_expression(decl).is_some()
+    owns && own_expression(decl).is_some()
+}
+
+/// The spans an error `output` reported is labelled at.
+fn error_spans(output: &SourceOutput) -> Vec<SourceSpan> {
+    output
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .flat_map(|diagnostic| diagnostic.labels.iter().map(|label| label.span))
+        .collect()
 }
 
 /// An argument the oracle expects a member to list.
@@ -122,9 +138,10 @@ struct ExpectedArgument<'d> {
 
 /// The places, in its braces, of the members written in the braces of
 /// `decl`, an unguarded single sub, that must have a unit of their own: each
-/// `let` and constraint written with no guard and no `auto`. Empty for every
+/// `let` and constraint written with no guard and no `auto`, as
+/// `has_own_unit` judges it over the reported `errors`. Empty for every
 /// other member.
-fn braces_members_owning_a_unit(decl: &MemberDecl) -> Vec<usize> {
+fn braces_members_owning_a_unit(decl: &MemberDecl, errors: &[SourceSpan]) -> Vec<usize> {
     let MemberDecl::Sub(sub) = decl else {
         return Vec::new();
     };
@@ -137,7 +154,7 @@ fn braces_members_owning_a_unit(decl: &MemberDecl) -> Vec<usize> {
         .enumerate()
         .filter(|(_, member)| {
             matches!(member, MemberDecl::Let(_) | MemberDecl::Constraint(_))
-                && has_own_unit(member)
+                && has_own_unit(member, errors)
                 && own_expression(member).is_none_or(|expr| !writes_auto(expr))
         })
         .map(|(place, _)| place)
@@ -236,9 +253,13 @@ fn argument_problems(
 }
 
 /// How the units of `definition`, whose body is `written`, fall short of
-/// what the body writes. Its own members lower the body one to one and in
-/// order (scenario C6).
-fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String> {
+/// what the body writes, given the spans of the reported `errors`. Its own
+/// members lower the body one to one and in order (scenario C6).
+fn unit_problems(
+    written: &[MemberDecl],
+    definition: &Definition,
+    errors: &[SourceSpan],
+) -> Vec<String> {
     let own: Vec<&Member> = definition
         .members
         .iter()
@@ -255,7 +276,7 @@ fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String>
     for (at, (decl, member)) in written.iter().zip(own).enumerate() {
         let name = member.name.as_ref().map(PathName::as_str);
         match member.unit {
-            None if has_own_unit(decl) => {
+            None if has_own_unit(decl, errors) => {
                 problems.push(format!("member {at} ({name:?}) has no unit"));
             }
             Some(id) if id.index() >= definition.units.len() => problems.push(format!(
@@ -272,7 +293,7 @@ fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String>
                     .map(|what| format!("member {at} ({name:?}): {what}")),
             );
         }
-        for place in braces_members_owning_a_unit(decl) {
+        for place in braces_members_owning_a_unit(decl, errors) {
             let listed = member
                 .braces
                 .as_ref()
@@ -297,6 +318,7 @@ fn unit_problems(written: &[MemberDecl], definition: &Definition) -> Vec<String>
 /// short of what it writes.
 fn vacuity_problems(entry: &LoadedEntry, text: &str, output: &SourceOutput) -> Vec<Problem> {
     let listed = definitions_of_entry(output);
+    let errors = error_spans(output);
     let mut problems = Vec::new();
     for written in WrittenModule::parse(text).definitions {
         let subject = format!("{} `{}`", entry.id, written.name);
@@ -306,7 +328,7 @@ fn vacuity_problems(entry: &LoadedEntry, text: &str, output: &SourceOutput) -> V
         {
             None => problems.push(Problem::new(&subject, "is not in the list")),
             Some(definition) => problems.extend(
-                unit_problems(&written.members, definition)
+                unit_problems(&written.members, definition, &errors)
                     .into_iter()
                     .map(|what| Problem::new(&subject, what)),
             ),

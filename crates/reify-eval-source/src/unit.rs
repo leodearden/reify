@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use reify_ast::{Expr, MemberDecl, SubDecl};
 use reify_compiler::CompiledSourceUnit;
-use reify_core::{DefinitionName, Diagnostic, ModuleName, PathName, SourceSpan, Type};
+use reify_core::{
+    DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, ModuleName, PathName, SourceSpan,
+    Type,
+};
 use reify_ir::CompiledExpr;
 
 use crate::definition_scope::DefinitionNames;
@@ -262,10 +265,10 @@ impl UnitScope<'_, '_> {
 /// The unit of the member `decl`'s own expression, compiled in `scope`: a
 /// param's default, expected to be of the param's `declared_type`; a let's
 /// value, expected to be of its type when one is written; a constraint's
-/// verdict, a `Bool`. `compiled` is a let's value already compiled for its
-/// type, which is not compiled again. A member written in the braces of the
-/// sub `braces_of` is read as one. `None` for a form with no expression of
-/// its own.
+/// verdict, which has a unit only when it is a `Bool`. `compiled` is a let's
+/// value already compiled for its type, which is not compiled again. A member
+/// written in the braces of the sub `braces_of` is read as one. `None` for a
+/// form with no expression of its own, and for a constraint of another type.
 pub(crate) fn own_unit(
     decl: &MemberDecl,
     declared_type: Option<&Type>,
@@ -275,27 +278,54 @@ pub(crate) fn own_unit(
     diagnostics: &mut Vec<Diagnostic>,
     sink: &mut UnitSink,
 ) -> Option<UnitId> {
-    let (expr, expected_type, reader) = match decl {
+    let (expr, expected_type, reader, type_problem) = match decl {
         MemberDecl::Param(param) => (
             param.default.as_ref()?,
             declared_type,
             Reader::Member(param.name.clone()),
+            None,
         ),
         MemberDecl::Let(binding) => (
             &binding.value,
             declared_type,
             Reader::Member(binding.name.clone()),
+            None,
         ),
-        MemberDecl::Constraint(constraint) => {
-            (&constraint.expr, Some(&Type::Bool), Reader::Constraint)
-        }
+        MemberDecl::Constraint(constraint) => (
+            &constraint.expr,
+            Some(&Type::Bool),
+            Reader::Constraint,
+            Some(constraint_type_problem),
+        ),
         _ => return None,
     };
     let reader = reader.written_in(braces_of);
-    Some(match compiled {
-        Some(compiled) => scope.push(compiled, reader, expr.span, sink),
-        None => scope.unit(expr, expected_type, reader, diagnostics, sink),
-    })
+    let compiled =
+        compiled.unwrap_or_else(|| scope.local.compile(expr, expected_type, diagnostics));
+    if let Some(type_problem) = type_problem
+        && let Err(problem) = type_problem(&compiled.expr.result_type, expr.span)
+    {
+        diagnostics.extend(problem);
+        return None;
+    }
+    Some(scope.push(compiled, reader, expr.span, sink))
+}
+
+/// Why a constraint whose expression, written at `span`, is of type `ty` has
+/// no unit: it is not a `Bool`. The poison `Error` gives no report, since the
+/// expression compiler reported its cause.
+fn constraint_type_problem(ty: &Type, span: SourceSpan) -> Result<(), Option<Diagnostic>> {
+    match ty {
+        Type::Bool => Ok(()),
+        Type::Error => Err(None),
+        other => Err(Some(
+            Diagnostic::error(format!(
+                "a constraint must be a `Bool`, but this expression is a `{other}`"
+            ))
+            .with_code(DiagnosticCode::ConstraintExpressionNotBool)
+            .with_label(DiagnosticLabel::new(span, "not a `Bool`")),
+        )),
+    }
 }
 
 /// The arguments of the single sub `sub`: its call-form arguments, whose
