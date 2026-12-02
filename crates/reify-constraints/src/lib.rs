@@ -27,7 +27,10 @@ pub mod trust_region;
 pub use classifier::ConstraintClassifier;
 pub use cpsat::{CpSatSolver, SolveAllResult};
 pub use decompose::{SubProblem, decompose_into_components};
-pub use predicates::{objective_is_money, signed_term_contribution};
+pub use predicates::{
+    centrality_gate, has_inequality_slack, objective_is_money, robustness_floor_applies,
+    signed_term_contribution,
+};
 pub use registry::{ObjectiveConsumption, SolverRegistry, objective_consumption};
 // Constrained-2D-sketch solver substrate (docs/prds/v0_6/constrained-2d-sketch.md
 // §7 C5).  The typed data model is re-exported at the crate root so consumers

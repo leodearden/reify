@@ -3843,123 +3843,30 @@ fn governing_objective(
         .collect()
 }
 
-/// Recursively check whether a compiled expression contains any inequality
-/// sub-expression (Ge/Gt/Le/Lt) at the top level or nested under BinOp::And.
-///
-/// **Intentional duplication**: `solver.rs::collect_slack_terms` applies the same
-/// rule (same ops, same And-recursion, same skips).  The two cannot share a helper
-/// because reify-eval src does not depend on reify-constraints (only a dev-dep).
-/// If you change which ops decompose (e.g. add Or handling, treat Eq as two
-/// inequalities), apply the matching change to `collect_slack_terms` as well.
-fn has_inequality_slack(expr: &reify_ir::CompiledExpr) -> bool {
-    match &expr.kind {
-        reify_ir::CompiledExprKind::BinOp { op, left, right } => match op {
-            reify_ir::BinOp::Ge
-            | reify_ir::BinOp::Gt
-            | reify_ir::BinOp::Le
-            | reify_ir::BinOp::Lt => true,
-            reify_ir::BinOp::And => has_inequality_slack(left) || has_inequality_slack(right),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// Return `true` when a template qualifies for the default Chebyshev-centre
-/// centrality objective synthesis (PRD η, I5 provenance hook).
-///
-/// The predicate mirrors `solver.rs::build_centrality_objective`'s gate:
-///   1. At least one auto cell (otherwise `build_solver_problem` returns `None`).
-///   2. **Continuous-only guard (B7)**: every auto cell has `Type::Scalar { .. }`.
-///   3. At least one constraint contains an inequality slack (Ge/Gt/Le/Lt,
-///      possibly nested under BinOp::And) — checked across ALL constraints,
-///      NOT filtered by whether the constraint reads an auto cell.
-///
-/// **Why no auto-read filter (alignment with solver)**: `build_centrality_objective`
-/// collects slacks from ALL constraints regardless of auto-cell involvement.
-/// An earlier engine version filtered by `trace.reads ∩ auto_ids`, but this diverged
-/// from the solver: a scope whose only inequality constraint involves no auto cell
-/// would get a synthetic objective from the solver but be absent from
-/// `centrality_synthesized_scopes` (under-reporting).  Removing the filter aligns
-/// the two predicates.
-///
-/// **Known limitation (finite-bounds)**: `build_centrality_objective` also returns
-/// `None` when any auto param has non-finite (NaN/Inf) effective bounds.  This check
-/// cannot be replicated here because `ValueCellDecl` does not carry numeric bounds
-/// (they are derived from runtime values in `build_solver_problem`).  In the rare
-/// case where bounds are degenerate the engine over-reports (records the scope as
-/// centrality-synthesized even though the solver returns `None`), but this is a
-/// benign inaccuracy and the scope is otherwise a degenerate problem.
-///
-/// Cross-reference: `solver.rs::build_centrality_objective`.
+/// Whether `template` gets the default Chebyshev-centre objective (PRD η, I5
+/// provenance hook): `reify_constraints::centrality_gate` over its auto cells'
+/// types and its constraint expressions.
 fn scope_qualifies_for_centrality(template: &reify_compiler::TopologyTemplate) -> bool {
-    let auto_cells: Vec<_> = template
-        .value_cells
-        .iter()
-        .filter(|cell| cell.kind.is_auto())
-        .collect();
-
-    if auto_cells.is_empty() {
-        return false;
-    }
-
-    // Continuous-only guard: all auto cells must have a Scalar type.
-    if !auto_cells
-        .iter()
-        .all(|cell| matches!(cell.cell_type, reify_core::Type::Scalar { .. }))
-    {
-        return false;
-    }
-
-    // At least one constraint (anywhere in the scope) must contain an inequality.
-    // We do NOT filter by auto-cell reads — see the doc comment above.
-    template
-        .constraints
-        .iter()
-        .any(|c| has_inequality_slack(&c.expr))
+    reify_constraints::centrality_gate(
+        template
+            .value_cells
+            .iter()
+            .filter(|c| c.kind.is_auto())
+            .map(|c| &c.cell_type),
+        template.constraints.iter().map(|c| &c.expr),
+    )
 }
 
-/// Return `true` when a template qualifies for the robustness floor synthesis
-/// (task #4789, PRD §2.2/§8.1).
-///
-/// Gate:
-///   1. The template's objective is Money-dimensioned (`objective_is_money`).
-///   2. At least one constraint contains an inequality slack (`has_inequality_slack`).
-///   3. The objective is NOT a `cost_robustness_tradeoff` form (task γ #4791,
-///      PRD §2.4/§8.1: `cost_robustness_lambda.is_none()`) — the tradeoff's own
-///      two-anchor blend REPLACES the floor rather than composing with it, so a
-///      tradeoff-marked objective must never qualify here even though it is
-///      Money-dimensioned.
-///
-/// All three conditions are necessary: (1) activates the solver-side floor; (2)
-/// ensures there is at least one slack term to floor; (3) excludes the tradeoff
-/// override.
-///
-/// **Intentional duplication**: this predicate mirrors the solver-side gate in
-/// `solver.rs::collect_floor_terms` / `solver.rs::objective_is_money` (and, for
-/// (3), the `cost_robustness_lambda` gate in `solver.rs::solve_with_meta`'s
-/// dispatch).  The eval-side cannot call the solver gate directly because
-/// reify-eval src does NOT depend on reify-constraints (only a dev-dep).  This
-/// follows the same intentional-duplication convention as `has_inequality_slack`
-/// ↔ `collect_slack_terms` and `scope_qualifies_for_centrality` ↔
-/// `build_centrality_objective`.  If you change any of these gates, apply the
-/// change to all sides.
-///
-/// **Known limitation (bounds)**: same as `scope_qualifies_for_centrality` — this
-/// predicate cannot inspect numeric bounds (not carried by `TopologyTemplate`), so
-/// in pathological cases (degenerate bounds) it may over-report a floor as applied
-/// even if the solver returns `None`.  This is a benign inaccuracy (rare and
-/// accepted; matches the accepted limitation in `scope_qualifies_for_centrality`).
-///
-/// Cross-reference: `solver.rs::objective_is_money`, `solver.rs::collect_floor_terms`,
-/// `solver.rs::solve_with_meta` (`cost_robustness_lambda` dispatch).
+/// Whether `template` gets the robustness floor (task #4789, PRD §2.2/§8.1):
+/// `reify_constraints::robustness_floor_applies` over its objective and its
+/// constraint expressions.
 fn scope_qualifies_for_robustness_floor(template: &TopologyTemplate) -> bool {
     template.objective.as_ref().is_some_and(|obj| {
-        reify_constraints::objective_is_money(obj) && obj.cost_robustness_lambda.is_none()
-    }) && template
-        .constraints
-        .iter()
-        .any(|c| has_inequality_slack(&c.expr))
+        reify_constraints::robustness_floor_applies(
+            obj,
+            template.constraints.iter().map(|c| &c.expr),
+        )
+    })
 }
 
 /// Emit `Diagnostic::info` (code `RobustnessFloorApplied`) for every template
@@ -6061,8 +5968,8 @@ impl Engine {
                     // γ (#4824): inherited scopes are excluded (INV-3 — centrality suppressed
                     // in favour of the inherited objective).
                     //
-                    // This mirrors solver.rs::build_centrality_objective's gate predicate;
-                    // cross-reference that function when updating either site.
+                    // The gate is reify_constraints::centrality_gate, the same one
+                    // build_centrality_objective asks.
                     self.centrality_synthesized_scopes
                         .insert(template.name.clone());
                 }
@@ -7044,7 +6951,7 @@ impl Engine {
         // Placed OUTSIDE the `has_active_solver` gate: the floor is synthesised in the solver, but
         // this Info diagnostic is emitted from the eval post-pass (decoupled from the two solve
         // sites) so that it surfaces on `reify check` and `reify eval` alike.
-        // Predicate: scope_qualifies_for_robustness_floor (Money objective + inequality slack).
+        // Predicate: scope_qualifies_for_robustness_floor (robustness_floor_applies).
         // Suppressed when RobustnessFloorInfeasible is already in `diagnostics` (see fn doc).
         // NB: compute into a local first to avoid a simultaneous mut+immut borrow of `diagnostics`.
         let floor_applied_diags =

@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use crate::dependent_reads::{CellReads, DependentCellReads};
 use crate::hc4;
 use crate::inequality::{for_each_inequality_leaf, for_each_leaf_conjunct};
-use crate::predicates::{objective_is_money, signed_term_contribution};
 use crate::interval::Interval;
+use crate::predicates::{centrality_gate, robustness_floor_applies, signed_term_contribution};
 use argmin::core::{CostFunction, Error as ArgminError, Executor, State, TerminationReason};
 use argmin::solver::neldermead::NelderMead;
 use reify_core::diagnostics::{BoundSide, UnboundedSide, unbounded_auto_clause};
@@ -1007,9 +1007,9 @@ fn robustness_margin_for(
 ///
 /// For each inequality slack collected from `constraints`, appends a synthetic
 /// `Ge(slack_i, literal(m_i, dim_i))` constraint to `effective_constraints`.
-/// Returns `true` if at least one floor constraint was added.
 ///
-/// Called only when `objective_is_money(obj)` is true.  Non-Money objectives
+/// Called only when [`robustness_floor_applies`] holds, which guarantees at
+/// least one constraint and at least one inequality slack.  Any other solve
 /// → no call → `effective_constraints` equals `problem.constraints` verbatim
 /// → bit-identical solve (invariant ii).
 ///
@@ -1023,14 +1023,15 @@ fn synthesise_floor_constraints(
     functions: &[CompiledFunction],
     effective_constraints: &mut Vec<(ConstraintNodeId, CompiledExpr)>,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> bool {
+) {
     let mut floor_terms: Vec<(CompiledExpr, CompiledExpr, Type)> = Vec::new();
     for (_, expr) in constraints {
         collect_floor_terms(expr, &mut floor_terms);
     }
-    if floor_terms.is_empty() {
-        return false;
-    }
+    debug_assert!(
+        !floor_terms.is_empty(),
+        "synthesise_floor_constraints: called without robustness_floor_applies"
+    );
 
     // Use the first original constraint's ID as a stable anchor for all floor
     // constraints (avoids panics; the ID is not diagnostic-significant here).
@@ -1051,7 +1052,6 @@ fn synthesise_floor_constraints(
             CompiledExpr::binop(BinOp::Ge, slack_expr, margin_literal, Type::Bool);
         effective_constraints.push((anchor_id.clone(), floor_constraint));
     }
-    true
 }
 
 /// The worst UNMET robustness-floor term at `values`, as `(achieved, required)`.
@@ -2512,23 +2512,15 @@ fn centrality_corner_picks(
 /// The synthetic objective `Maximize(min_j slack_j)` drives the solver to the
 /// centre of the feasible region, not just any feasible boundary point (PRD η).
 ///
-/// Returns `Some(ObjectiveSet)` when:
-/// - All auto params have finite, valid effective bounds.
-/// - At least one inequality constraint decomposes into a signed-slack expression.
-///
-/// Returns `None` when:
-/// - Any auto param has non-finite (NaN/Inf) effective bounds → degenerate problem,
-///   fall back to first-feasible behaviour to avoid panics in the optimiser's clamp path.
-/// - There are no inequality slacks → pure-feasibility / first-feasible behaviour is
-///   preserved (equality-only or unconstrained scopes are unaffected).
+/// Returns `None` (first-feasible behaviour) unless [`centrality_gate`] holds —
+/// at least one auto, every auto `Type::Scalar` (PRD η, B7: discrete scopes stay
+/// first-feasible), and some inequality slack — and every auto param has finite
+/// effective bounds (a degenerate problem would panic the optimiser's clamp path).
 ///
 /// **Normalisation**: all slacks are used at raw SI scale (UNIFORM — same divisor for
 /// the whole scope). With uniform scale the argmax of `min(slack_0, …, slack_n-1)` is
 /// the Chebyshev centre regardless of the scale value (cancelled terms), so dividing
 /// by any common constant is a no-op and is omitted for simplicity.
-///
-/// **Continuous-only guard**: the discrete-type guard (`Type::Scalar` check, B7) is
-/// added in step-4; at this step the function is called only on Scalar problems.
 ///
 /// `pub` (re-exported from `lib.rs`, mirroring `SolverRegistry` / the loop-closure
 /// items) so the γ cost_robustness_tradeoff blend (task #4791) can use it both
@@ -2539,18 +2531,15 @@ pub fn build_centrality_objective(
     auto_params: &[AutoParam],
     constraints: &[(ConstraintNodeId, CompiledExpr)],
 ) -> Option<ObjectiveSet> {
-    // Continuous-only guard (PRD η, B7): return None unless every auto param has
-    // a Scalar type.  Discrete (Int, Bool, Enum, …) scopes stay first-feasible;
-    // the CP-SAT and SolveSpace solvers are separate impls and never reach this
-    // function, so they are naturally unaffected.
-    for param in auto_params {
-        if !matches!(param.param_type, Type::Scalar { .. }) {
-            return None;
-        }
+    if !centrality_gate(
+        auto_params.iter().map(|p| &p.param_type),
+        constraints.iter().map(|(_, e)| e),
+    ) {
+        return None;
     }
 
-    // Degenerate bounds guard: skip synthesis for any problem with non-finite
-    // (NaN, ±Inf) effective bounds.  Such problems are already degenerate; synthesis
+    // Solver-only check: skip synthesis for any problem with non-finite (NaN,
+    // ±Inf) effective bounds.  Such problems are already degenerate; synthesis
     // would proceed to the optimiser, whose `val.clamp(lo, hi)` panics on NaN bounds.
     for param in auto_params {
         let (lo, hi) = effective_bounds(param);
@@ -2559,15 +2548,10 @@ pub fn build_centrality_objective(
         }
     }
 
-    // Collect signed-slack sub-expressions from all inequality constraints.
+    // The gate guarantees at least one inequality slack.
     let mut slacks: Vec<CompiledExpr> = Vec::new();
     for (_, expr) in constraints {
         collect_slack_terms(expr, &mut slacks);
-    }
-
-    // No inequality slacks → preserve first-feasible behaviour.
-    if slacks.is_empty() {
-        return None;
     }
 
     // Performance note: the nested-Conditional fold below has O(2^n) expression-tree
@@ -3033,7 +3017,8 @@ fn solve_core_with_sd_tolerance(
     // rejected-final-residual branch) does NOT mask the
     // infeasibility by falling back to Solved.
     //
-    // Gate on `problem.objective` money-ness AND [`SolveRegime::RobustnessFloor`]
+    // Gate on [`robustness_floor_applies`] (a Money objective that is not the
+    // tradeoff form, plus an inequality) AND [`SolveRegime::RobustnessFloor`]
     // (task γ #4791: the cost_robustness_tradeoff two-anchor blend runs all three
     // of its sub-solves under `TradeoffBlend` — the tradeoff form REPLACES the
     // floor rather than composing with it, PRD §2.4/§8.1).  NOT the synthetic
@@ -3054,23 +3039,19 @@ fn solve_core_with_sd_tolerance(
 
     let mut effective_constraints: Vec<(ConstraintNodeId, CompiledExpr)> =
         problem.constraints.clone();
-    let floor_applied = if matches!(regime, SolveRegime::RobustnessFloor)
-        && let Some(obj) = &problem.objective
-    {
-        if objective_is_money(obj) {
-            synthesise_floor_constraints(
-                &problem.constraints,
-                &trial_values, // reuse — no redundant build_trial_values call
-                &problem.functions,
-                &mut effective_constraints,
-                dispatch,
-            )
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let floor_applied = matches!(regime, SolveRegime::RobustnessFloor)
+        && problem.objective.as_ref().is_some_and(|obj| {
+            robustness_floor_applies(obj, problem.constraints.iter().map(|(_, e)| e))
+        });
+    if floor_applied {
+        synthesise_floor_constraints(
+            &problem.constraints,
+            &trial_values, // reuse — no redundant build_trial_values call
+            &problem.functions,
+            &mut effective_constraints,
+            dispatch,
+        );
+    }
     // ─────────────────────────────────────────────────────────────────────────
 
     // Constraint-derived CLAMP box (task #5618).  Derived from
@@ -3200,7 +3181,7 @@ fn solve_core_with_sd_tolerance(
     // user-supplied objective; no new cost branch is added.
     //
     // `synth` lives for the rest of the function so the borrow in `effective_objective`
-    // remains valid.  Discrete-type guard (Type::Scalar check) is added in step-4.
+    // remains valid.
     //
     // Note: we pass `&effective_constraints` here.  When `problem.objective.is_none()`
     // the floor is never synthesised (floor_applied=false → effective_constraints ==
@@ -4666,7 +4647,8 @@ impl DimensionalSolver {
         // two-anchor blend. Detected via the `cost_robustness_lambda` marker
         // threaded onto `ObjectiveSet` by the compiler (entity.rs). Every other
         // objective shape falls through to the ordinary `solve_core` path,
-        // unchanged.
+        // unchanged. [`robustness_floor_applies`] is the floor-side statement of
+        // the same λ rule: a tradeoff objective never gets the floor.
         let (result, meta) = match problem
             .objective
             .as_ref()
