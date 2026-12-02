@@ -1,7 +1,7 @@
 //! The audit data model: what a detector is handed ([`AuditContext`], [`TaskMetadata`]) and what it emits ([`Finding`] with its [`Severity`], [`Pattern`] and [`EvidenceRef`]s).
 
 use crate::git_ops::GitOps;
-use crate::kind::Pattern;
+use crate::kind::{Kind, Layout, Locus, Pattern};
 use crate::jcodemunch_ops::JCodemunchOps;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -122,6 +122,150 @@ pub struct Finding {
     pub task_id: String,
     pub summary: String,
     pub evidence: Vec<EvidenceRef>,
+}
+
+impl Finding {
+    /// A finding about line `line` of `path`, and the `symbol` on it when the
+    /// finding is about a symbol rather than the line. Its first evidence is
+    /// that line.
+    // G-allow: the line-located constructor every line detector migrates onto
+    pub fn at_line(
+        kind: Kind,
+        severity: Severity,
+        path: impl Into<String>,
+        line: usize,
+        symbol: Option<String>,
+        detail: impl Into<String>,
+    ) -> Finding {
+        assert_locus(kind, Locus::Line);
+        let path = path.into();
+        let evidence = EvidenceRef::FileLine { path: path.clone(), line, symbol };
+        Finding::located(kind, severity, Subject::Path(path), Some(line), detail.into(), evidence)
+    }
+
+    /// A finding about the file or directory `path`. Its first evidence is
+    /// that path.
+    // G-allow: the path-located constructor every path detector migrates onto
+    pub fn at_path(
+        kind: Kind,
+        severity: Severity,
+        path: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Finding {
+        assert_locus(kind, Locus::Path);
+        let path = path.into();
+        let evidence = EvidenceRef::File { path: path.clone() };
+        Finding::located(kind, severity, Subject::Path(path), None, detail.into(), evidence)
+    }
+
+    /// A finding about the task `task_id`, with no evidence yet.
+    // G-allow: the task-located constructor every task detector migrates onto
+    pub fn for_task(
+        kind: Kind,
+        severity: Severity,
+        task_id: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Finding {
+        assert_locus(kind, Locus::Task);
+        Finding::unlocated(kind, severity, Subject::Task(task_id.into()), detail.into())
+    }
+
+    /// A finding about the whole run, with no evidence yet.
+    // G-allow: the run-level constructor the unexamined findings migrate onto
+    pub fn run_level(kind: Kind, severity: Severity, detail: impl Into<String>) -> Finding {
+        assert_locus(kind, Locus::Run);
+        Finding::unlocated(kind, severity, Subject::Run, detail.into())
+    }
+
+    /// The finding with `evidence` appended after what it already cites.
+    // G-allow: appends the secondary evidence the migrated detectors cite
+    pub fn with_evidence(mut self, evidence: EvidenceRef) -> Self {
+        self.evidence.push(evidence);
+        self
+    }
+
+    pub fn pattern(&self) -> Pattern {
+        self.pattern
+    }
+
+    pub fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    /// The finding's one-line summary.
+    pub fn summary(&self) -> String {
+        self.summary.clone()
+    }
+
+    pub fn evidence(&self) -> &[EvidenceRef] {
+        &self.evidence
+    }
+
+    /// The finding's subject as one string: see [`Subject::key`].
+    // G-allow: the subject string the tests and the bin's report read
+    pub fn subject_key(&self) -> &str {
+        &self.task_id
+    }
+
+    /// The line a line-located finding is about.
+    pub fn line(&self) -> Option<usize> {
+        match self.evidence.first() {
+            Some(EvidenceRef::FileLine { line, .. }) => Some(*line),
+            _ => None,
+        }
+    }
+
+    fn located(
+        kind: Kind,
+        severity: Severity,
+        subject: Subject,
+        line: Option<usize>,
+        detail: String,
+        primary: EvidenceRef,
+    ) -> Finding {
+        Finding { evidence: vec![primary], ..Finding::rendered(kind, severity, subject, line, &detail) }
+    }
+
+    fn unlocated(kind: Kind, severity: Severity, subject: Subject, detail: String) -> Finding {
+        Finding::rendered(kind, severity, subject, None, &detail)
+    }
+
+    fn rendered(
+        kind: Kind,
+        severity: Severity,
+        subject: Subject,
+        line: Option<usize>,
+        detail: &str,
+    ) -> Finding {
+        Finding {
+            pattern: kind.pattern(),
+            severity,
+            task_id: subject.key().to_string(),
+            summary: render(kind, line, detail),
+            evidence: vec![],
+        }
+    }
+}
+
+/// The locus invariant: a finding is built only by the constructor of its
+/// kind's own [`Locus`], in release builds too.
+fn assert_locus(kind: Kind, expected: Locus) {
+    let actual = kind.locus();
+    assert!(
+        actual == expected,
+        "kind {kind:?} has locus {actual:?}, but this constructor builds a {expected:?} finding",
+    );
+}
+
+/// A finding's summary, laid out as its kind's [`Layout`] says.
+fn render(kind: Kind, line: Option<usize>, detail: &str) -> String {
+    match (kind.layout(), line) {
+        (Layout::Prefixed { line: true }, Some(line)) => {
+            format!("{}: line {line}: {detail}", kind.token())
+        }
+        (Layout::Prefixed { .. }, _) => format!("{}: {detail}", kind.token()),
+        (Layout::Bare, _) => detail.to_string(),
+    }
 }
 
 // -----------------------------------------------------------------------

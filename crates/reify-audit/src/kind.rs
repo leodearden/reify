@@ -588,7 +588,6 @@ impl Kind {
         }
     }
 
-    // G-allow: the locus rule Finding's located constructors will assert
     pub const fn locus(self) -> Locus {
         use Locus::{Line, Path, Run, Task};
         match self {
@@ -655,7 +654,6 @@ impl Kind {
         }
     }
 
-    // G-allow: the layout rule Finding's summary renderer will follow
     pub const fn layout(self) -> Layout {
         const PREFIXED: Layout = Layout::Prefixed { line: false };
         const PREFIXED_LINE: Layout = Layout::Prefixed { line: true };
@@ -1163,6 +1161,16 @@ mod tests {
             assert!(covered.contains(pattern), "no Kind has pattern {pattern:?}");
         }
         assert_eq!(Pattern::ALL.len(), 23);
+    }
+
+    /// A summary numbers its line only when the finding is about a line.
+    #[test]
+    fn a_line_numbered_layout_belongs_to_a_line_kind() {
+        for kind in Kind::all() {
+            if kind.layout() == (Layout::Prefixed { line: true }) {
+                assert_eq!(kind.locus(), Locus::Line, "{kind:?}");
+            }
+        }
     }
 
     /// `(pattern, token, locus)` identifies a kind. `(pattern, token)` alone
