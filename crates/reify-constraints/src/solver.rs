@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::dependent_reads::{CellReads, DependentCellReads};
 use crate::hc4;
+use crate::inequality::{for_each_inequality_leaf, for_each_leaf_conjunct};
 use crate::interval::Interval;
+use crate::predicates::{centrality_gate, robustness_floor_applies, signed_term_contribution};
 use argmin::core::{CostFunction, Error as ArgminError, Executor, State, TerminationReason};
 use argmin::solver::neldermead::NelderMead;
 use reify_core::diagnostics::{BoundSide, UnboundedSide, unbounded_auto_clause};
@@ -930,64 +932,13 @@ fn compute_total_violation(
         .sum()
 }
 
-/// Recursively collect signed-slack expressions from a single constraint expression.
-///
-/// For each inequality sub-expression, appends a `CompiledExpr` that evaluates
-/// to a positive value when the constraint is interior (satisfied with margin)
-/// and a negative value when violated:
-///
-/// - `BinOp::Ge` / `BinOp::Gt`: slack = `left − right`  (positive when `left ≥ right`)
-/// - `BinOp::Le` / `BinOp::Lt`: slack = `right − left`  (positive when `right ≥ left`)
-/// - `BinOp::And`: recurse into both branches
-/// - `Eq`, `Ne`, `Or`, and all other ops: skip (no well-defined signed interior slack)
-///
-/// **Duplication note**: `engine_eval.rs::has_inequality_slack` mirrors this rule
-/// exactly (same ops, same And-recursion, same skips).  The duplication is intentional
-/// — the two crates cannot share a common helper without adding a reify-eval →
-/// reify-constraints dependency, which would break dependency inversion.  If you change
-/// the decomposition rules here, apply the same change to `has_inequality_slack` and
-/// vice versa (both functions carry the cross-reference comment).
-///
-/// **Op-rule pact (two members, in-crate)**: `collect_floor_terms` reuses this
-/// exact Ge/Gt/Le/Lt/And decomposition; any op-rule change here must be reflected
-/// there, and both carry the cross-reference comment.  The bound derivation is no
-/// longer a member that mirrors the rules: `derive_from_leaf` must read a
-/// SUPERSET of them (every `l − r >= m` slack form is an HC4 order relation for
-/// any compilable `l` and `r`), and its `And` split is `for_each_leaf_conjunct`.
-/// A change to the `And` rule therefore lands here, in `collect_floor_terms`, and
-/// in `for_each_leaf_conjunct`.
+/// Collect one signed-slack expression per inequality leaf of `expr`'s `And`
+/// conjunction: positive when the leaf is interior (satisfied with margin),
+/// negative when violated. `Eq`, `Ne`, `Or` and other ops have no well-defined
+/// signed interior slack and contribute nothing. The orientation is
+/// [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of)'s.
 fn collect_slack_terms(expr: &CompiledExpr, slacks: &mut Vec<CompiledExpr>) {
-    if let CompiledExprKind::BinOp { op, left, right } = &expr.kind {
-        match op {
-            BinOp::Ge | BinOp::Gt => {
-                // Interior slack: left − right > 0 when left ≥ right (satisfied, interior)
-                let slack_type = left.result_type.clone();
-                slacks.push(CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**left).clone(),
-                    (**right).clone(),
-                    slack_type,
-                ));
-            }
-            BinOp::Le | BinOp::Lt => {
-                // Interior slack: right − left > 0 when right ≥ left (satisfied, interior)
-                let slack_type = right.result_type.clone();
-                slacks.push(CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**right).clone(),
-                    (**left).clone(),
-                    slack_type,
-                ));
-            }
-            BinOp::And => {
-                // Recurse: AND composes multiple inequalities
-                collect_slack_terms(left, slacks);
-                collect_slack_terms(right, slacks);
-            }
-            // Eq, Ne, Or, arithmetic ops — no well-defined signed interior slack
-            _ => {}
-        }
-    }
+    for_each_inequality_leaf(expr, |leaf| slacks.push(leaf.slack()));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1021,84 +972,16 @@ const REL_MARGIN: f64 = 0.02;
 /// Ensures m > 0 even when the bound operand is ~0 (e.g. `x > 0`).
 const ABS_FLOOR_SI: f64 = 1e-9;
 
-/// True iff an `ObjectiveSet` is Money-dimensioned.
+/// Collect `(slack_expr, bound_expr, slack_type)` per inequality leaf of
+/// `expr`'s `And` conjunction, oriented by [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of).
 ///
-/// An objective is Money-iff it is non-empty AND every term's expression has
-/// `result_type == Scalar { dimension: MONEY }`.
-///
-/// **Duplication note**: `engine_eval.rs::objective_is_money` mirrors this
-/// predicate exactly (same MONEY check, same non-empty guard). The duplication
-/// is intentional — the two crates cannot share a helper without adding a
-/// reify-eval → reify-constraints src dependency, which would break dependency
-/// inversion. If you change the predicate here, apply the same change to
-/// `engine_eval.rs::objective_is_money` and vice versa.
-///
-/// **Structural parity**: uses `matches!(Type::Scalar { dimension } if *dimension == MONEY)`
-/// — the same form as `engine_eval.rs::objective_is_money` — so a reviewer can verify
-/// the two mirrors at a glance.  Non-Scalar result types fail the `matches!` and return
-/// `false` (same outcome as the former `dimension_of(ty)` path, which mapped any
-/// non-Scalar to `DimensionVector::DIMENSIONLESS` ≠ MONEY).
-fn objective_is_money(obj: &ObjectiveSet) -> bool {
-    !obj.terms.is_empty()
-        && obj.terms.iter().all(|t| {
-            matches!(
-                &t.expr.result_type,
-                Type::Scalar { dimension } if *dimension == DimensionVector::MONEY
-            )
-        })
-}
-
-/// Recursively collect (slack_expr, bound_expr, slack_type) tuples from a
-/// constraint expression, using the same Ge/Gt/Le/Lt/And decomposition as
-/// `collect_slack_terms`.
-///
-/// `bound_expr` is the "far operand" of the inequality — the value we compare
-/// against — so `robustness_margin_for` can evaluate it at the seed to derive
-/// `scale_i = |eval(bound)|`.
-///
-/// - `Ge`/`Gt`: slack = left − right, bound = right, type = left.result_type
-/// - `Le`/`Lt`: slack = right − left, bound = left,  type = right.result_type
-/// - `And`: recurse into both branches
-/// - All other ops: skip
-///
-/// **Parallel to `collect_slack_terms`**: any op-rule change there must also be
-/// reflected here; the cross-reference comment in `collect_slack_terms` records
-/// the pact, and the superset contract the bound derivation (`derive_from_leaf`)
-/// owes the slack form this emits.
+/// `bound_expr` is the "far operand" of the inequality — the lesser side, the
+/// value we compare against — so `robustness_margin_for` can evaluate it at the
+/// seed to derive `scale_i = |eval(bound)|`.
 fn collect_floor_terms(expr: &CompiledExpr, out: &mut Vec<(CompiledExpr, CompiledExpr, Type)>) {
-    if let CompiledExprKind::BinOp { op, left, right } = &expr.kind {
-        match op {
-            BinOp::Ge | BinOp::Gt => {
-                // slack = left − right  (positive when left ≥ right)
-                // bound = right (the limit we must exceed)
-                let slack_type = left.result_type.clone();
-                let slack = CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**left).clone(),
-                    (**right).clone(),
-                    slack_type.clone(),
-                );
-                out.push((slack, (**right).clone(), slack_type));
-            }
-            BinOp::Le | BinOp::Lt => {
-                // slack = right − left  (positive when right ≥ left)
-                // bound = left (the limit we must stay below)
-                let slack_type = right.result_type.clone();
-                let slack = CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**right).clone(),
-                    (**left).clone(),
-                    slack_type.clone(),
-                );
-                out.push((slack, (**left).clone(), slack_type));
-            }
-            BinOp::And => {
-                collect_floor_terms(left, out);
-                collect_floor_terms(right, out);
-            }
-            _ => {}
-        }
-    }
+    for_each_inequality_leaf(expr, |leaf| {
+        out.push((leaf.slack(), leaf.lesser.clone(), leaf.slack_type().clone()));
+    });
 }
 
 /// Compute the robustness margin for one inequality constraint.
@@ -1124,9 +1007,9 @@ fn robustness_margin_for(
 ///
 /// For each inequality slack collected from `constraints`, appends a synthetic
 /// `Ge(slack_i, literal(m_i, dim_i))` constraint to `effective_constraints`.
-/// Returns `true` if at least one floor constraint was added.
 ///
-/// Called only when `objective_is_money(obj)` is true.  Non-Money objectives
+/// Called only when [`robustness_floor_applies`] holds, which guarantees at
+/// least one constraint and at least one inequality slack.  Any other solve
 /// → no call → `effective_constraints` equals `problem.constraints` verbatim
 /// → bit-identical solve (invariant ii).
 ///
@@ -1140,18 +1023,22 @@ fn synthesise_floor_constraints(
     functions: &[CompiledFunction],
     effective_constraints: &mut Vec<(ConstraintNodeId, CompiledExpr)>,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> bool {
+) {
     let mut floor_terms: Vec<(CompiledExpr, CompiledExpr, Type)> = Vec::new();
     for (_, expr) in constraints {
         collect_floor_terms(expr, &mut floor_terms);
     }
-    if floor_terms.is_empty() {
-        return false;
-    }
+    debug_assert!(
+        !floor_terms.is_empty(),
+        "synthesise_floor_constraints: called without robustness_floor_applies"
+    );
 
     // Use the first original constraint's ID as a stable anchor for all floor
-    // constraints (avoids panics; the ID is not diagnostic-significant here).
-    let anchor_id = constraints[0].0.clone();
+    // constraints (the ID is not diagnostic-significant here). No constraint
+    // means no floor term, so there is nothing to append.
+    let Some((anchor_id, _)) = constraints.first() else {
+        return;
+    };
 
     for (slack_expr, bound_expr, slack_type) in floor_terms {
         let margin = robustness_margin_for(&bound_expr, values, functions, dispatch);
@@ -1168,7 +1055,6 @@ fn synthesise_floor_constraints(
             CompiledExpr::binop(BinOp::Ge, slack_expr, margin_literal, Type::Bool);
         effective_constraints.push((anchor_id.clone(), floor_constraint));
     }
-    true
 }
 
 /// The worst UNMET robustness-floor term at `values`, as `(achieved, required)`.
@@ -1621,8 +1507,8 @@ enum StrictBound {
     /// That guarantee is exact for the DIRECT shape only. A rearranged shape
     /// (`p − k OP c`, `2·p OP c`, …) is directed-rounded by HC4, so an exact
     /// rearrangement stays exact; an inexact one is settled onto the leaf's own
-    /// non-strict verdict ([`LeafProbe::edge`]), but one step inside it is not
-    /// guaranteed to satisfy the STRICT leaf (task #7959).
+    /// non-strict verdict ([`LeafProbe::settled_edge`]), but one step inside it
+    /// is not guaranteed to satisfy the STRICT leaf (task #7959).
     SteppedInside,
 }
 
@@ -1815,39 +1701,6 @@ fn constant_operand_value(expr: &CompiledExpr, ctx: &DerivationCtx<'_>) -> Optio
         .filter(|v| v.is_finite())
 }
 
-/// Visit every LEAF CONJUNCT of `expr` — i.e. split on `BinOp::And` all the way
-/// down and hand `f` each non-`And` node, in left-to-right order. A non-`And`
-/// expression is its own single leaf.
-///
-/// THE ONLY `And`-splitting recursion in the derivation family (review
-/// suggestion 3). [`derive_param_intervals`] and
-/// [`params_in_underivable_constraints`] both drive it, so the two cannot
-/// drift apart: before this extraction each carried its own copy, and the
-/// per-conjunct abstention granularity documented on
-/// [`params_in_underivable_constraints`] silently depended on those two copies
-/// agreeing. If a future change teaches the family another STRUCTURAL
-/// connective — splitting `Or`, the blind spot the abstention docs repeatedly
-/// name — it belongs here, once, and both callers inherit it.
-///
-/// Deliberately NOT part of the `collect_slack_terms` op-rule pact: the pact
-/// governs the per-leaf OP RULES (`Ge`/`Gt` vs `Le`/`Lt` vs skip), which
-/// [`collect_slack_terms`] and [`collect_floor_terms`] own and
-/// [`derive_from_leaf`] reads a superset of. This owns only the structural walk
-/// down to the leaves.
-fn for_each_leaf_conjunct(expr: &CompiledExpr, f: &mut impl FnMut(&CompiledExpr)) {
-    if let CompiledExprKind::BinOp {
-        op: BinOp::And,
-        left,
-        right,
-    } = &expr.kind
-    {
-        for_each_leaf_conjunct(left, &mut *f);
-        for_each_leaf_conjunct(right, f);
-    } else {
-        f(expr);
-    }
-}
-
 /// Derive one [`DerivedInterval`] per auto param (in `auto_params` order) from the
 /// inequality constraints.
 ///
@@ -1892,9 +1745,11 @@ fn derive_param_intervals(
 /// its strictness on every side: at worst one ulp lost, the safe direction for
 /// every [`StrictBound`] policy.
 ///
-/// Must read a SUPERSET of the `collect_slack_terms` / `collect_floor_terms`
-/// op rules: every `l − r >= m` slack form `synthesise_floor_constraints`
-/// emits is a compilable order relation for any compilable `l` and `r`.
+/// HC4 compiles order leaves through the same
+/// [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of) the slack and
+/// floor collectors use, so every `l − r >= m` floor slack
+/// `synthesise_floor_constraints` emits is a compilable order relation by
+/// construction, for any compilable `l` and `r`.
 ///
 /// Takes ONE leaf and does not recurse: an `A AND B` node is not a relation
 /// and derives NOTHING; go through [`for_each_leaf_conjunct`].
@@ -1909,7 +1764,7 @@ fn derive_from_leaf(leaf: &CompiledExpr, ctx: &DerivationCtx<'_>, out: &mut [Der
     let mut probe = LeafProbe::of(leaf, &relation, ctx);
     for (auto, (side, derived)) in bx.iter().zip(out.iter_mut()).enumerate() {
         let mut edge = |value: f64, inward: fn(f64) -> f64| match probe.as_mut() {
-            Some(probe) if probe.auto == auto => probe.edge(value, inward),
+            Some(probe) if probe.auto == auto => probe.settled_edge(value, inward),
             _ => (value, relation.is_strict()),
         };
         if side.lo().is_finite() {
@@ -1971,7 +1826,7 @@ fn refuted_before_solve(
     })
 }
 
-/// How many ulps [`LeafProbe::edge`] may move a derived side.
+/// How many ulps [`LeafProbe::settled_edge`] may move a derived side.
 const SETTLE_MAX_STEPS: usize = 4;
 
 /// A fully compiled order leaf over ONE Scalar auto and no other moving
@@ -2041,7 +1896,7 @@ impl<'p> LeafProbe<'p> {
     /// [`SETTLE_MAX_STEPS`], until the leaf's NON-STRICT closure holds there;
     /// one that never settles is kept as derived. It is strict when the leaf is
     /// and the strict leaf does not hold at the settled value.
-    fn edge(&mut self, derived: f64, inward: fn(f64) -> f64) -> (f64, bool) {
+    fn settled_edge(&mut self, derived: f64, inward: fn(f64) -> f64) -> (f64, bool) {
         let closure = match self.op {
             BinOp::Gt => BinOp::Ge,
             BinOp::Lt => BinOp::Le,
@@ -2660,23 +2515,15 @@ fn centrality_corner_picks(
 /// The synthetic objective `Maximize(min_j slack_j)` drives the solver to the
 /// centre of the feasible region, not just any feasible boundary point (PRD η).
 ///
-/// Returns `Some(ObjectiveSet)` when:
-/// - All auto params have finite, valid effective bounds.
-/// - At least one inequality constraint decomposes into a signed-slack expression.
-///
-/// Returns `None` when:
-/// - Any auto param has non-finite (NaN/Inf) effective bounds → degenerate problem,
-///   fall back to first-feasible behaviour to avoid panics in the optimiser's clamp path.
-/// - There are no inequality slacks → pure-feasibility / first-feasible behaviour is
-///   preserved (equality-only or unconstrained scopes are unaffected).
+/// Returns `None` (first-feasible behaviour) unless [`centrality_gate`] holds —
+/// at least one auto, every auto `Type::Scalar` (PRD η, B7: discrete scopes stay
+/// first-feasible), and some inequality slack — and every auto param has finite
+/// effective bounds (a degenerate problem would panic the optimiser's clamp path).
 ///
 /// **Normalisation**: all slacks are used at raw SI scale (UNIFORM — same divisor for
 /// the whole scope). With uniform scale the argmax of `min(slack_0, …, slack_n-1)` is
 /// the Chebyshev centre regardless of the scale value (cancelled terms), so dividing
 /// by any common constant is a no-op and is omitted for simplicity.
-///
-/// **Continuous-only guard**: the discrete-type guard (`Type::Scalar` check, B7) is
-/// added in step-4; at this step the function is called only on Scalar problems.
 ///
 /// `pub` (re-exported from `lib.rs`, mirroring `SolverRegistry` / the loop-closure
 /// items) so the γ cost_robustness_tradeoff blend (task #4791) can use it both
@@ -2687,18 +2534,15 @@ pub fn build_centrality_objective(
     auto_params: &[AutoParam],
     constraints: &[(ConstraintNodeId, CompiledExpr)],
 ) -> Option<ObjectiveSet> {
-    // Continuous-only guard (PRD η, B7): return None unless every auto param has
-    // a Scalar type.  Discrete (Int, Bool, Enum, …) scopes stay first-feasible;
-    // the CP-SAT and SolveSpace solvers are separate impls and never reach this
-    // function, so they are naturally unaffected.
-    for param in auto_params {
-        if !matches!(param.param_type, Type::Scalar { .. }) {
-            return None;
-        }
+    if !centrality_gate(
+        auto_params.iter().map(|p| &p.param_type),
+        constraints.iter().map(|(_, e)| e),
+    ) {
+        return None;
     }
 
-    // Degenerate bounds guard: skip synthesis for any problem with non-finite
-    // (NaN, ±Inf) effective bounds.  Such problems are already degenerate; synthesis
+    // Solver-only check: skip synthesis for any problem with non-finite (NaN,
+    // ±Inf) effective bounds.  Such problems are already degenerate; synthesis
     // would proceed to the optimiser, whose `val.clamp(lo, hi)` panics on NaN bounds.
     for param in auto_params {
         let (lo, hi) = effective_bounds(param);
@@ -2707,15 +2551,10 @@ pub fn build_centrality_objective(
         }
     }
 
-    // Collect signed-slack sub-expressions from all inequality constraints.
+    // The gate guarantees at least one inequality slack.
     let mut slacks: Vec<CompiledExpr> = Vec::new();
     for (_, expr) in constraints {
         collect_slack_terms(expr, &mut slacks);
-    }
-
-    // No inequality slacks → preserve first-feasible behaviour.
-    if slacks.is_empty() {
-        return None;
     }
 
     // Performance note: the nested-Conditional fold below has O(2^n) expression-tree
@@ -2826,8 +2665,7 @@ impl ObjectiveAbstention {
 ///   acc = 0.0
 ///   for each term t:
 ///     v = eval(t.expr)           — abstains if Undef or non-finite
-///     Minimize → acc += t.weight * v
-///     Maximize → acc -= t.weight * v
+///     acc += signed_term_contribution(t, v)
 ///
 /// Abstains instead of returning a score in three cases:
 /// [`ObjectiveAbstention::Undefined`] when a term does not evaluate to a number,
@@ -2891,10 +2729,7 @@ pub(crate) fn eval_objective_set(
         if !v.is_finite() {
             return Err(ObjectiveAbstention::NonFiniteTerm);
         }
-        match term.sense {
-            ObjectiveSense::Minimize => acc += term.weight * v,
-            ObjectiveSense::Maximize => acc -= term.weight * v,
-        }
+        acc += signed_term_contribution(term, v);
     }
     // Fail-closed (task #6377; PRD docs/prds/compute-fea-hardening.md decision 4
     // taxonomy). The per-term check above guards each `v` — it does NOT guard
@@ -3185,7 +3020,8 @@ fn solve_core_with_sd_tolerance(
     // rejected-final-residual branch) does NOT mask the
     // infeasibility by falling back to Solved.
     //
-    // Gate on `problem.objective` money-ness AND [`SolveRegime::RobustnessFloor`]
+    // Gate on [`robustness_floor_applies`] (a Money objective that is not the
+    // tradeoff form, plus an inequality) AND [`SolveRegime::RobustnessFloor`]
     // (task γ #4791: the cost_robustness_tradeoff two-anchor blend runs all three
     // of its sub-solves under `TradeoffBlend` — the tradeoff form REPLACES the
     // floor rather than composing with it, PRD §2.4/§8.1).  NOT the synthetic
@@ -3206,23 +3042,19 @@ fn solve_core_with_sd_tolerance(
 
     let mut effective_constraints: Vec<(ConstraintNodeId, CompiledExpr)> =
         problem.constraints.clone();
-    let floor_applied = if matches!(regime, SolveRegime::RobustnessFloor)
-        && let Some(obj) = &problem.objective
-    {
-        if objective_is_money(obj) {
-            synthesise_floor_constraints(
-                &problem.constraints,
-                &trial_values, // reuse — no redundant build_trial_values call
-                &problem.functions,
-                &mut effective_constraints,
-                dispatch,
-            )
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let floor_applied = matches!(regime, SolveRegime::RobustnessFloor)
+        && problem.objective.as_ref().is_some_and(|obj| {
+            robustness_floor_applies(obj, problem.constraints.iter().map(|(_, e)| e))
+        });
+    if floor_applied {
+        synthesise_floor_constraints(
+            &problem.constraints,
+            &trial_values, // reuse — no redundant build_trial_values call
+            &problem.functions,
+            &mut effective_constraints,
+            dispatch,
+        );
+    }
     // ─────────────────────────────────────────────────────────────────────────
 
     // Constraint-derived CLAMP box (task #5618).  Derived from
@@ -3352,7 +3184,7 @@ fn solve_core_with_sd_tolerance(
     // user-supplied objective; no new cost branch is added.
     //
     // `synth` lives for the rest of the function so the borrow in `effective_objective`
-    // remains valid.  Discrete-type guard (Type::Scalar check) is added in step-4.
+    // remains valid.
     //
     // Note: we pass `&effective_constraints` here.  When `problem.objective.is_none()`
     // the floor is never synthesised (floor_applied=false → effective_constraints ==
@@ -4818,7 +4650,8 @@ impl DimensionalSolver {
         // two-anchor blend. Detected via the `cost_robustness_lambda` marker
         // threaded onto `ObjectiveSet` by the compiler (entity.rs). Every other
         // objective shape falls through to the ordinary `solve_core` path,
-        // unchanged.
+        // unchanged. [`robustness_floor_applies`] is the floor-side statement of
+        // the same λ rule: a tradeoff objective never gets the floor.
         let (result, meta) = match problem
             .objective
             .as_ref()
@@ -6820,54 +6653,6 @@ mod tests {
     /// Conjuncts are scored SEPARATELY: an `And` of two readable bounds flags
     /// nothing, and mixing in an unreadable conjunct flags only what that
     /// conjunct mentions opaquely.
-    /// The shared `And` walk both derivation consumers drive (review suggestion
-    /// 3). Pinned directly, not only through its two callers: it is now the
-    /// ONLY structural recursion in the family, so its contract — nested `And`
-    /// flattens left-to-right, anything else is its own single leaf, and no
-    /// `And` node is ever handed to the leaf callback — is what keeps
-    /// `derive_param_intervals` and `params_in_underivable_constraints` from
-    /// disagreeing about what a leaf is.
-    #[test]
-    fn for_each_leaf_conjunct_flattens_nested_ands_and_yields_non_and_verbatim() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-
-        let q = reify_core::ValueCellId::new("Derive", "q");
-
-        // A non-`And` expression is its own single leaf.
-        let leaf = cmp_ref_lit(BinOp::Ge, &q, 1.0);
-        let mut seen = 0usize;
-        super::for_each_leaf_conjunct(&leaf, &mut |_| seen += 1);
-        assert_eq!(seen, 1, "a non-`And` expression is its own single leaf");
-
-        // `((a AND b) AND c)` → three leaves, left to right, no `And` among them.
-        let a = cmp_ref_lit(BinOp::Ge, &q, 1.0);
-        let b = cmp_ref_lit(BinOp::Le, &q, 4.0);
-        let c = cmp_ref_lit(BinOp::Eq, &q, 2.0);
-        let nested = CompiledExpr::binop(
-            BinOp::And,
-            CompiledExpr::binop(BinOp::And, a, b, Type::Bool),
-            c,
-            Type::Bool,
-        );
-
-        let mut ops = Vec::new();
-        super::for_each_leaf_conjunct(&nested, &mut |leaf| {
-            if let reify_ir::CompiledExprKind::BinOp { op, .. } = &leaf.kind {
-                ops.push(*op);
-            } else {
-                panic!("every leaf here is a BinOp comparison");
-            }
-        });
-        assert_eq!(
-            ops,
-            vec![BinOp::Ge, BinOp::Le, BinOp::Eq],
-            "nested `And`s must flatten left-to-right, and no `And` node may reach the \
-             leaf callback — `derive_from_leaf` does not recurse, so an `And` that \
-             leaked through would derive nothing at all"
-        );
-    }
-
     #[test]
     fn params_in_underivable_constraints_splits_conjunctions() {
         use reify_core::Type;
@@ -9658,9 +9443,8 @@ mod tests {
     /// [step-3 GREEN immediately] Scalar auto param with equality-only constraints:
     /// `build_centrality_objective` must return `None` (no inequality slacks → first-feasible).
     ///
-    /// `collect_slack_terms` skips BinOp::Eq entirely, so slacks is empty → None is
-    /// returned already by the step-2 implementation (no inequality slacks guard).
-    /// This test documents and locks in that existing correct behaviour.
+    /// `centrality_gate` declines a scope with no inequality slack, and an `==`
+    /// leaf has none.
     #[test]
     fn centrality_objective_none_without_inequalities() {
         use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
