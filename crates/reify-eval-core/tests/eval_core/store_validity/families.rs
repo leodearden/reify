@@ -428,29 +428,36 @@ pub fn roots_of_one_source_binding_k() -> Family {
     }
 }
 
-/// The members of a slot whose solve reads its arguments through
-/// passed-along bindings: with `reads_limit`, a solve over u whose one
-/// constraint is the argument limit; otherwise a solve whose unknown is
-/// the argument x, under c = z - 6, with cells z and w of 0.
-fn slot_reading_its_arguments(reads_limit: bool) -> Option<Input> {
-    let passed = |name: &str| Binding::Passed(Ref::binding(name));
-    let solve = |unknown, constraint| toy::solve(toy::input("problem"), [unknown], [constraint]);
-    let members = match reads_limit {
-        true => toy::members([
-            ("solve", solve(toy::sibling(&["u"]), passed("limit"))),
-            ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
-        ]),
-        false => toy::members([
-            ("solve", solve(passed("x"), toy::sibling(&["c"]))),
-            ("z", toy::cell_over([toy::constant(0)])),
-            ("w", toy::cell_over([toy::constant(0)])),
-            (
-                "c",
-                toy::cell_over([toy::sibling(&["z"]), toy::constant(-6)]),
-            ),
-        ]),
-    };
-    Some(toy::input_of(members))
+/// The members of a slot whose solve over u has one constraint, the
+/// argument limit, read through a passed-along binding.
+fn slot_constrained_by_its_argument_limit() -> Option<Input> {
+    let limit = Binding::Passed(Ref::binding("limit"));
+    Some(toy::input_of(toy::members([
+        (
+            "solve",
+            toy::solve(toy::input("problem"), [toy::sibling(&["u"])], [limit]),
+        ),
+        ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+    ])))
+}
+
+/// The members of a slot whose solve's unknown is the argument x, read
+/// through a passed-along binding, under c = z - 6, with cells z and w
+/// of 0.
+fn slot_solving_for_its_argument_x() -> Option<Input> {
+    let x = Binding::Passed(Ref::binding("x"));
+    Some(toy::input_of(toy::members([
+        (
+            "solve",
+            toy::solve(toy::input("problem"), [x], [toy::sibling(&["c"])]),
+        ),
+        ("z", toy::cell_over([toy::constant(0)])),
+        ("w", toy::cell_over([toy::constant(0)])),
+        (
+            "c",
+            toy::cell_over([toy::sibling(&["z"]), toy::constant(-6)]),
+        ),
+    ])))
 }
 
 /// Sibling slots of root over one source of members, slot1 binding limit
@@ -492,11 +499,11 @@ pub fn slots_reading_their_arguments() -> Family {
                 vec![
                     (
                         "the solve's constraint is the argument limit",
-                        slot_reading_its_arguments(true),
+                        slot_constrained_by_its_argument_limit(),
                     ),
                     (
                         "the solve's unknown is the argument x",
-                        slot_reading_its_arguments(false),
+                        slot_solving_for_its_argument_x(),
                     ),
                 ],
             ),
