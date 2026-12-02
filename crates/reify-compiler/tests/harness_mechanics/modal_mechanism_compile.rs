@@ -10,7 +10,7 @@
 //! ~line 440) — embeds a `structure def Probe` whose `let` cells are
 //! inspected for their resolved `cell_type`.
 //!
-//! RED until step-2 adds `modal_mechanism_fns.ri` + stdlib_loader registration.
+//! `mechanism_modal_analysis` is declared in std.modal.analysis (modal_analysis.ri).
 
 use reify_core::*;
 use reify_test_support::compile_source_with_stdlib;
@@ -24,9 +24,8 @@ use reify_test_support::compile_source_with_stdlib;
 /// dynamics.ri:257 — the function's `mechanism : Mechanism` parameter accepts the
 /// `StructureRef("Mechanism")` value produced by `mechanism()`.
 ///
-/// RED: fails with a compile error until step-2 registers
-/// `std.modal.mechanism.fns` (containing the `@optimized("modal::mechanism_modal")`
-/// function declaration) in stdlib_loader.rs.
+/// The `@optimized("modal::mechanism_modal")` declaration of
+/// `mechanism_modal_analysis` lives in std.modal.analysis.
 #[test]
 fn mechanism_modal_analysis_call_types_as_modal_result() {
     let source = r#"
