@@ -526,6 +526,184 @@ fn a_child_declared_by_the_read_its_declarer_awaited_when_it_ended_on_a_ring_ans
     }
 }
 
+/// Answers the sum of the i64s at "k", "o" and "y", read in one read, a
+/// failure counting as zero; absent where one is absent.
+struct SumOrZero;
+
+impl Kind for SumOrZero {
+    type Out = i64;
+    const ID: KindId = KindId("test.sum_or_zero");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let wanted = ["k", "o", "y"].map(|name| Wanted::Ref(Ref::binding(name)));
+        let mut sum = 0;
+        for read in cx.read_all::<i64>(&wanted).await {
+            match read {
+                Outcome::Value(value) => sum += *value,
+                Outcome::Failure(_) => {}
+                Outcome::Absent => return Produced::Outcome(Outcome::Absent),
+            }
+        }
+        Produced::Outcome(Outcome::of(sum))
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// Reads the i64 at "offset"; then declares, at `declared_step`, a
+/// `SumOrZero` given its own "k" and "y" and that offset as a constant
+/// "o", and reads that child and the i64 at "x" in one read; answers their
+/// sum, or the first failure or absence.
+struct OffsetChildWithX;
+
+impl Kind for OffsetChildWithX {
+    type Out = i64;
+    const ID: KindId = KindId("test.offset_child_with_x");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let offset = match cx.read::<i64>(&Ref::binding("offset")).await {
+            Outcome::Value(offset) => *offset,
+            other => return Produced::Outcome(other),
+        };
+        let child = Declaration::new(SumOrZero::ID)
+            .bind("k", Binding::Passed(Ref::binding("k")))
+            .bind("o", Binding::Constant(toy::input_of(offset)))
+            .bind("y", Binding::Passed(Ref::binding("y")));
+        let wanted = [
+            Wanted::child(declared_step(), child),
+            Wanted::Ref(Ref::binding("x")),
+        ];
+        let mut sum = 0;
+        for read in cx.read_all::<i64>(&wanted).await {
+            match read {
+                Outcome::Value(value) => sum += *value,
+                other => return Produced::Outcome(other),
+            }
+        }
+        Produced::Outcome(Outcome::of(sum))
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+fn with_late_child_under_trials() -> Core {
+    toy::with_solve()
+        .kind::<OrZero>()
+        .and_then(|builder| builder.kind::<SumOrZero>())
+        .and_then(|builder| builder.kind::<OffsetChildWithX>())
+        .expect("kinds of the test's own")
+        .build()
+}
+
+/// The inputs of a toy solve over k, tried at 1 to 6 in order, whose
+/// constraints are the members named `constraints`. R/P is an
+/// `OffsetChildWithX` given the input "offset" = `offset`, on a ring with
+/// X; P's child c reads Y, on a ring with Z. The constraint c0 reads P,
+/// and c1 reads c, k + `offset`. Under each trial P reads the offset, which
+/// does not depend on k, before declaring c. Offset 0 solves k = 1, and
+/// offset -4 solves k = 4.
+fn solve_over_a_child_of_an_offset_reader(
+    constraints: &[&str],
+    offset: i64,
+) -> Vec<(InputKey, Input)> {
+    let p = Declaration::new(OffsetChildWithX::ID)
+        .bind("offset", toy::input("offset"))
+        .bind("k", toy::sibling(&["k"]))
+        .bind("x", toy::sibling(&["X"]))
+        .bind("y", toy::sibling(&["Y"]));
+    let candidates = (1..=6).map(|k| vec![toy::Part::Int(k)]);
+    let p_s_child = Binding::Declarer(vec![Step::named("P"), declared_step()]);
+    let over = |sibling: &str| toy::cell_over([toy::sibling(&[sibling])]);
+    let solve = toy::solve(
+        toy::input("problem"),
+        [toy::sibling(&["k"])],
+        constraints
+            .iter()
+            .map(|constraint| toy::sibling(&[constraint])),
+    );
+    scope_r(
+        [
+            ("solve", solve),
+            ("k", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("P", p),
+            ("X", over("P")),
+            ("Y", over("Z")),
+            ("Z", over("Y")),
+            (
+                "c0",
+                Declaration::new(OrZero::ID).bind("y", toy::sibling(&["P"])),
+            ),
+            ("c1", toy::cell_over([p_s_child])),
+        ],
+        [
+            toy::named(
+                "problem",
+                toy::problem(candidates, constraints.len() as u64),
+            ),
+            toy::named("offset", offset),
+        ],
+    )
+}
+
+/// Solves `solve_over_a_child_of_an_offset_reader` over `constraints` at
+/// offset 0, where P's child runs `child_runs` times, then at offset -4 on
+/// the same core, which must answer as a fresh core does and run the solve
+/// again: the offset P read before declaring the child that c1 depended on
+/// changed, and P, which did not depend on k, left nothing that holds it.
+fn a_stored_solve_over_a_child_of_an_offset_reader_is_not_found_after_an_edit_to_the_offset(
+    constraints: &[&str],
+    child_runs: u64,
+) {
+    let k = toy::below("R", &["k"]);
+    let mut core = with_late_child_under_trials();
+    let snapshot = core.snapshot(solve_over_a_child_of_an_offset_reader(constraints, 0));
+    assert_eq!(i64s(&mut core, &snapshot, &[&k]), [value(1)]);
+    assert_eq!(core.counters().body_runs(toy::Solve::ID), 1);
+    assert_eq!(
+        core.counters().body_runs(SumOrZero::ID),
+        child_runs,
+        "the runs of P's child under the trial k = 1: the precondition of this case"
+    );
+
+    let edited = solve_over_a_child_of_an_offset_reader(constraints, -4);
+    let snapshot = core.snapshot(edited.clone());
+    let answer = i64s(&mut core, &snapshot, &[&k]);
+    let mut fresh = with_late_child_under_trials();
+    let fresh_snapshot = fresh.snapshot(edited);
+    assert_eq!(answer, i64s(&mut fresh, &fresh_snapshot, &[&k]));
+    assert_eq!(answer, [value(4)]);
+    assert_eq!(core.counters().body_runs(toy::Solve::ID), 2);
+}
+
+/// c1 alone reads P's child: P runs only to declare it, and is dropped as
+/// it does, so the child runs once, as P declared it.
+#[test]
+fn a_stored_solve_is_not_found_after_an_edit_to_what_a_child_s_declarer_read_before_it_was_dropped_declaring_it()
+ {
+    a_stored_solve_over_a_child_of_an_offset_reader_is_not_found_after_an_edit_to_the_offset(
+        &["c1"],
+        1,
+    );
+}
+
+/// c0 reads P first: P answers "cycle" while its child still waits on Y,
+/// and the child, unanswered, is dropped, so c0 holds at 0. c1 then asks
+/// for the child, which runs again after P ended, as P declared it.
+#[test]
+fn a_stored_solve_is_not_found_after_an_edit_to_what_a_child_s_declarer_read_before_it_ended_on_a_ring()
+ {
+    a_stored_solve_over_a_child_of_an_offset_reader_is_not_found_after_an_edit_to_the_offset(
+        &["c0", "c1"],
+        2,
+    );
+}
+
 /// The inputs of R/P, a call whose one site [1] declares a cell given the
 /// call's sum, five, plus one.
 fn one_child() -> Vec<(InputKey, Input)> {
