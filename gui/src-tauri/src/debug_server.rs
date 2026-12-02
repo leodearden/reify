@@ -1353,6 +1353,9 @@ impl JsonRpcResponse {
 
 // --- Server state ---
 
+/// Points the GUI's file watcher at a file; main.rs hands in its `watch_file`.
+pub type WatchFile = Arc<dyn Fn(&std::path::Path) + Send + Sync>;
+
 #[derive(Clone)]
 struct DebugServerState {
     engine: Arc<Mutex<EngineSession>>,
@@ -1368,6 +1371,7 @@ struct DebugServerState {
     /// The GUI's evaluation queue, read-only here: its `progress()` feeds
     /// `engine_activity`. Routing debug writes through it is #7854.
     evals: Arc<crate::eval_queue::EvalQueue>,
+    watch_file: WatchFile,
 }
 
 fn is_image_tool(name: &str) -> bool {
@@ -1743,9 +1747,13 @@ async fn open_path_into_engine(
     // against S1 while the frontend is still at S0. Safe only because debug
     // sessions (the e2e visual-regression harness) run serially and never
     // overlap a debug op with a normal command; see PRD §4 D7.
-    let gui_state =
-        open_source_into_engine_and_refresh_baseline(&state.engine, &state.last_state, &path)
-            .await?;
+    let gui_state = open_source_into_engine_and_refresh_baseline(
+        &state.engine,
+        &state.last_state,
+        state.watch_file.as_ref(),
+        &path,
+    )
+    .await?;
 
     // Debug-only canary for the serial-debug-ops assumption the double-read
     // above relies on: if `path`'s contents changed between the `content`
@@ -1823,10 +1831,12 @@ async fn open_path_into_engine(
 /// (#5193). On failure, the underlying `load_file_into_engine`
 /// error is wrapped with an "open funnel failed to load {path}" prefix so
 /// debug-harness failure triage can tell the error came from this open
-/// funnel rather than a normal command.
+/// funnel rather than a normal command. On a successful load the file watcher
+/// is pointed at `path`, the canonical path the session now holds.
 pub async fn open_source_into_engine_and_refresh_baseline(
     engine: &Arc<Mutex<EngineSession>>,
     last_state: &std::sync::Mutex<Option<crate::types::GuiState>>,
+    watch_file: &(dyn Fn(&std::path::Path) + Send + Sync),
     path: &str,
 ) -> Result<crate::types::GuiState, String> {
     let path = path.to_owned();
@@ -1836,6 +1846,7 @@ pub async fn open_source_into_engine_and_refresh_baseline(
     })
     .await
     .map_err(|e| format!("open funnel failed to load {path}: {e}"))?;
+    watch_file(std::path::Path::new(&path));
     let gui_state = unresolved.resolve(std::path::Path::new(&path));
     crate::diff::compute_delta(last_state, &gui_state);
     Ok(gui_state)
@@ -3311,6 +3322,7 @@ pub async fn spawn_debug_server(
     debug_bridge: Arc<DebugBridge>,
     last_state: Arc<Mutex<Option<crate::types::GuiState>>>,
     evals: Arc<crate::eval_queue::EvalQueue>,
+    watch_file: WatchFile,
 ) -> Result<(), String> {
     // Initialize the measurement-window clock at server spawn so
     // session_start_unix_ms reports the true debug-server start time
@@ -3323,6 +3335,7 @@ pub async fn spawn_debug_server(
         debug_bridge,
         last_state,
         evals,
+        watch_file,
     };
 
     let app = Router::new()
@@ -5174,6 +5187,7 @@ mod tests {
         let s1 = open_source_into_engine_and_refresh_baseline(
             &engine,
             &last_state,
+            &|_: &std::path::Path| {},
             &bracket_canonical,
         )
         .await
@@ -5286,10 +5300,14 @@ mod tests {
             std::sync::Mutex::new(None);
 
         // Debug-driven open of a DIFFERENT file (deck.ri) through the helper.
-        let state =
-            open_source_into_engine_and_refresh_baseline(&engine, &last_state, &deck_canonical)
-                .await
-                .expect("open_source_into_engine_and_refresh_baseline must return Ok");
+        let state = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &deck_canonical,
+        )
+        .await
+        .expect("open_source_into_engine_and_refresh_baseline must return Ok");
 
         assert!(
             !state.files.is_empty(),
@@ -5337,10 +5355,14 @@ mod tests {
 
         // Debug-driven open of a DIFFERENT file (warn.ri, the
         // fixture-after-launch variant of load_fixture) through the helper.
-        let state =
-            open_source_into_engine_and_refresh_baseline(&engine, &last_state, &warn_canonical)
-                .await
-                .expect("open_source_into_engine_and_refresh_baseline must return Ok");
+        let state = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &warn_canonical,
+        )
+        .await
+        .expect("open_source_into_engine_and_refresh_baseline must return Ok");
 
         assert!(
             !state.compile_diagnostics.is_empty(),
@@ -5420,10 +5442,14 @@ mod tests {
 
         // Debug-driven RE-open of the SAME file (warn.ri again) through the
         // helper.
-        let state =
-            open_source_into_engine_and_refresh_baseline(&engine, &last_state, &warn_canonical)
-                .await
-                .expect("open_source_into_engine_and_refresh_baseline must return Ok");
+        let state = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &warn_canonical,
+        )
+        .await
+        .expect("open_source_into_engine_and_refresh_baseline must return Ok");
 
         assert!(
             !state.files.is_empty(),
@@ -5477,9 +5503,14 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        let err = open_source_into_engine_and_refresh_baseline(&engine, &last_state, &missing_path)
-            .await
-            .expect_err("opening a nonexistent path must return Err");
+        let err = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &missing_path,
+        )
+        .await
+        .expect_err("opening a nonexistent path must return Err");
 
         assert!(
             err.contains("open funnel") && err.contains("load"),

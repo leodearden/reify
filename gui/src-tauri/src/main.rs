@@ -1138,6 +1138,15 @@ fn main() {
             let debug_bridge = Arc::new(reify_gui::debug::DebugBridge::new(app.handle().clone()));
             app.manage(debug_bridge.clone());
 
+            // A design the debug server opens is the one the file watcher follows.
+            let debug_watch_file: reify_gui::debug_server::WatchFile = {
+                let handle = app.handle().clone();
+                Arc::new(move |file: &Path| {
+                    let state: tauri::State<'_, AppState> = handle.state();
+                    watch_file(&handle, &state, file)
+                })
+            };
+
             // The one debug server: started here under REIFY_DEBUG=1, or later by
             // set_mode("debug"). Bound in setup() because its deps only exist here;
             // no command dispatches before setup() returns, so nothing sees the gap.
@@ -1154,6 +1163,7 @@ fn main() {
                         Arc::clone(&debug_bridge),
                         Arc::clone(&last_state),
                         Arc::clone(&evals),
+                        Arc::clone(&debug_watch_file),
                     );
                     tauri::async_runtime::spawn(async move {
                         if let Err(e) = serve.await {
