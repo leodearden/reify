@@ -14,8 +14,8 @@ vi.mock('../debug', async () => (await import('./appHarness/moduleMocks')).debug
 vi.mock('../stores/sidecarPersistence', async () => (await import('./appHarness/moduleMocks')).sidecarPersistenceMock());
 vi.mock('../stores/viewPersistence', async (importOriginal) => (await import('./appHarness/moduleMocks')).viewPersistenceMock(await importOriginal()));
 
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { invoke, type InvokeArgs } from '@tauri-apps/api/core';
+import { listen, type EventCallback } from '@tauri-apps/api/event';
 import App from '../App';
 import * as bridge from '../bridge';
 import './appHarness/harness';
@@ -122,18 +122,18 @@ describe('App chat turn id', () => {
 
     let wireId: string | undefined;
     const defaultInvoke = vi.mocked(invoke).getMockImplementation()!;
-    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: InvokeArgs) => {
       if (cmd !== 'claude_send_message') return defaultInvoke(cmd, args);
       wireId = backendTurnId(args);
       return Promise.resolve(undefined);
     });
 
-    const handlers = new Map<string, (event: { payload: unknown }) => void>();
-    vi.mocked(listen).mockImplementation((name: string, handler: (event: { payload: unknown }) => void) => {
-      handlers.set(name, handler);
+    const handlers = new Map<string, EventCallback<unknown>>();
+    vi.mocked(listen).mockImplementation((name, handler) => {
+      handlers.set(name, handler as EventCallback<unknown>);
       return Promise.resolve(() => {});
     });
-    const emit = (name: string, payload: Record<string, unknown>) => handlers.get(name)!({ payload });
+    const emit = (name: string, payload: Record<string, unknown>) => handlers.get(name)!({ event: name, id: 0, payload });
 
     render(() => <App />);
     await waitFor(() => expect(screen.getByTestId('app-layout')).toBeTruthy());
@@ -206,7 +206,9 @@ describe('App onSend context forwarding', () => {
     });
 
     const callArgs = vi.mocked(bridge.claudeSendMessage).mock.calls[0];
-    const contextArg = callArgs[1];
+    expect(typeof callArgs[0]).toBe('string');
+    expect(callArgs[0]).not.toBe('');
+    const contextArg = callArgs[2];
     expect(contextArg).toBeDefined();
     expect(contextArg!.currentFile).toBe('bracket.ri');
     expect(contextArg!.attachedContexts).toContain('file');

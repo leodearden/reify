@@ -355,9 +355,10 @@ export function mapContextToWire(ctx: MessageContext): WireMessageContext {
   return wire as WireMessageContext;
 }
 
-/** Send a message to the Claude sidecar. Maps camelCase context to snake_case for Rust. */
-export async function claudeSendMessage(text: string, context?: MessageContext): Promise<void> {
+/** Send a message to the Claude sidecar under the store's turn id, forwarded unchanged. Maps camelCase context to snake_case for Rust. */
+export async function claudeSendMessage(id: string, text: string, context?: MessageContext): Promise<void> {
   return invoke('claude_send_message', {
+    id,
     text,
     context: context && Object.values(context).some(v => v !== undefined)
       ? mapContextToWire(context)

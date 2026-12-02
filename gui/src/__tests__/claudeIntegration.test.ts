@@ -63,9 +63,11 @@ describe('claude bridge integration', () => {
   it('store.sendMessage triggers invoke("claude_send_message") with correct args', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
+    let sentId: string | undefined;
     const store = createClaudeStore({
       onSend: (id, text, context) => {
-        claudeSendMessage(text, {
+        sentId = id;
+        claudeSendMessage(id, text, {
           selectedEntity: context.selectedEntity,
           diagnostics: context.diagnostics,
           constraints: context.constraints,
@@ -83,8 +85,10 @@ describe('claude bridge integration', () => {
     });
 
     // Allow microtask for invoke to be called
+    expect(sentId).toBeTruthy();
     await vi.waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith('claude_send_message', {
+        id: sentId,
         text: 'fix the bracket',
         context: {
           selected_entity: 'Bracket.body',
