@@ -241,11 +241,7 @@ pub fn resolve_delivered_check_paths(
         }
     }
 
-    out.sort_by(|a, b| {
-        let id_a = a.subject_key().parse::<i64>().unwrap_or(i64::MAX);
-        let id_b = b.subject_key().parse::<i64>().unwrap_or(i64::MAX);
-        id_a.cmp(&id_b).then_with(|| check_name_of(a).cmp(&check_name_of(b)))
-    });
+    out.sort_by_cached_key(|f| (f.subject().sort_key(), check_name_of(f)));
     Ok(out)
 }
 

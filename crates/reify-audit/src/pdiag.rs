@@ -1275,7 +1275,7 @@ fn empty_census_finding(rows: usize) -> Finding {
 /// it verbatim as that manifest. Keeping generation and enforcement on the same
 /// scan is what makes a regenerated baseline necessarily agreeable to the
 /// ratchet that checks it — the PRD §6.6 invariant, mirroring how
-/// `ptodo-baseline-gen` calls `ptodo::fingerprint` rather than re-deriving.
+/// `ptodo-baseline-gen` calls `Finding::fingerprint` rather than re-deriving.
 ///
 /// The generator cannot be built on [`check`] instead: a file sitting exactly
 /// at its baseline row produces no finding at all, and the four verdict

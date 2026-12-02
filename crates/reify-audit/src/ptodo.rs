@@ -1086,7 +1086,7 @@ const ALLOWLIST_PREFIXES: &[&str] = &[
 
 /// §6.8 allowlist check: `true` when `path` (root-relative) starts with any
 /// [`ALLOWLIST_PREFIXES`] entry. Reused by `tests/ptodo_baseline.rs` (separate
-/// crate — cannot use `pub(crate)`). Mirrors `resolve_liveness`/`fingerprint`.
+/// crate — cannot use `pub(crate)`). Mirrors `resolve_liveness`/`resolve_inverse`.
 // G-allow: reused by tests/ptodo_baseline.rs well-formedness test (separate crate; pub(crate) would break it).
 pub fn is_allowlisted(path: &str) -> bool {
     ALLOWLIST_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
@@ -1391,7 +1391,7 @@ fn scan_file(content: &str, lang: SweptLang) -> Vec<(usize, LineClass, String)> 
             //
             // (i) APPENDED LAST, after arm (6), so every earlier arm keeps
             // every line it owned. The `else if` chain is what guarantees
-            // at-most-one entry per line, which `fingerprint` and the §6.6
+            // at-most-one entry per line, which `Finding::fingerprint` and the §6.6
             // baseline machinery assume.
             //
             // (ii) CITE-ANCHORED, hence NO structural kind. δ-A has an
@@ -1447,7 +1447,7 @@ fn scan_file(content: &str, lang: SweptLang) -> Vec<(usize, LineClass, String)> 
 
 /// The canonical cites on `line`, each id once, in first-seen order — the
 /// payload of a `Cited` entry anchored on its own line. Deduped because
-/// `resolve_liveness_keyed` emits one finding per id, so a line naming the
+/// `resolve_liveness` emits one finding per id, so a line naming the
 /// same id twice would otherwise report it twice.
 fn on_line_cites(line: &str) -> Vec<u32> {
     let mut ids = extract_cites(line);
@@ -1615,65 +1615,24 @@ pub fn resolve_inverse(
         }
     }
 
-    // Deterministic order: (task_id parsed as integer, path). Deleted paths are
-    // absent from `tracked` so there is no cross-lane sort key collision.
-    out.sort_by(|a, b| {
-        let id_a = a.subject_key().parse::<i64>().unwrap_or(i64::MAX);
-        let id_b = b.subject_key().parse::<i64>().unwrap_or(i64::MAX);
-        let path_a = a
-            .evidence()
-            .iter()
-            .find_map(|e| {
-                if let EvidenceRef::MetadataFiles { entries } = e {
-                    entries.first().cloned()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
-        let path_b = b
-            .evidence()
-            .iter()
-            .find_map(|e| {
-                if let EvidenceRef::MetadataFiles { entries } = e {
-                    entries.first().cloned()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
-        id_a.cmp(&id_b).then(path_a.cmp(&path_b))
-    });
+    // Deterministic order: by task, then cited path. Deleted paths are absent
+    // from `tracked` so there is no cross-lane sort key collision.
+    out.sort_by_cached_key(|f| (f.subject().sort_key(), cited_path(f)));
 
     Ok(out)
 }
 
-/// §8.2/§8.3 liveness resolution: per cited marker, resolve each `#NNNN` id's
-/// status against the task DB and classify.
-///
-/// §8.2 multi-cite rule — "one genuinely-live cite suffices for tracking":
-/// genuinely-live = present ∧ non-terminal ∧ ¬do_not_complete. If ANY cite
-/// is genuinely-live the marker is tracked and emits nothing. Otherwise every
-/// dead cite is explained:
-/// - present + terminal (done / cancelled) → `orphaned` (High; task η, #4559)
-/// - present + non-terminal + `do_not_complete == true` → `parked-on-anchor`
-///   (Medium; task ι, #4644): permanently-parked anchor, "parked not promised"
-/// - absent → `unknown-id` (Medium; DB-sync race must not hard-fail verify)
-///
-/// All findings are [`Pattern::PTodo`] with `task_id = path` and a single
-/// [`EvidenceRef::File`] ref.
-///
-/// A statement-prepare error (missing `tasks` table / corrupt DB) is propagated
-/// as `Err` so [`check`] degrades fail-soft (§6.7) instead of panicking.
-// G-allow: test-facing thin wrapper over `resolve_liveness_keyed`. MUST stay `pub` (not `pub(crate)`/`#[cfg(test)]`): its sole caller is the tests/ptodo.rs integration test — a SEPARATE crate that cannot see crate-private or cfg(test)-gated items — while production `check` calls the keyed variant directly.
-pub fn resolve_liveness(
-    conn: &rusqlite::Connection,
-    cited: &[(String, usize, Vec<u32>, String)],
-) -> rusqlite::Result<Vec<Finding>> {
-    Ok(resolve_liveness_keyed(conn, cited)?
-        .into_iter()
-        .map(|(_path, _line, finding)| finding)
-        .collect())
+/// The `metadata.files` entry an inverse-lane finding cites: the first entry
+/// of its [`EvidenceRef::MetadataFiles`] evidence.
+fn cited_path(finding: &Finding) -> String {
+    finding
+        .evidence()
+        .iter()
+        .find_map(|e| match e {
+            EvidenceRef::MetadataFiles { entries } => entries.first().cloned(),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Resolve G-allow OWNER cites for liveness, emitting distinct finding kinds.
@@ -1748,22 +1707,28 @@ fn metadata_do_not_complete(metadata_opt: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
-/// Internal variant of [`resolve_liveness`] that tags each finding with its
-/// `(path, line)` sort key, so [`check`] can merge the liveness findings with
-/// the structural ones into a single deterministic `(path, line)`-ordered
-/// stream. [`resolve_liveness`] is the thin public wrapper that drops the keys;
-/// the findings and their order are identical either way.
+/// §8.2/§8.3 liveness resolution: per cited marker, resolve each `#NNNN` id's
+/// status against the task DB and classify.
 ///
-/// **parked-on-anchor** (task ι, #4644): a cite whose task is non-terminal but
-/// carries `metadata.do_not_complete == true` (a permanently-parked anchor) is
-/// classified as `parked-on-anchor` (Severity::Medium, advisory) rather than
-/// live. This preserves §8.2 — genuinely-live is redefined as:
-/// present ∧ non-terminal ∧ ¬do_not_complete. A parked anchor co-cited with a
-/// genuinely-live task still suppresses all findings (§8.2 one-live-suffices).
-fn resolve_liveness_keyed(
+/// §8.2 multi-cite rule — "one genuinely-live cite suffices for tracking":
+/// genuinely-live = present ∧ non-terminal ∧ ¬do_not_complete. If ANY cite
+/// is genuinely-live the marker is tracked and emits nothing. Otherwise every
+/// dead cite is explained:
+/// - present + terminal (done / cancelled) → `orphaned` (High; task η, #4559)
+/// - present + non-terminal + `do_not_complete == true` → `parked-on-anchor`
+///   (Medium; task ι, #4644): permanently-parked anchor, "parked not promised"
+/// - absent → `unknown-id` (Medium; DB-sync race must not hard-fail verify)
+///
+/// All findings are [`Pattern::PTodo`] findings located at the marker's line
+/// (see [`Finding::at_line`]).
+///
+/// A statement-prepare error (missing `tasks` table / corrupt DB) is propagated
+/// as `Err` so [`check`] degrades fail-soft (§6.7) instead of panicking.
+// G-allow: test-facing pub fn (mirrors resolve_inverse's pattern). MUST stay `pub` (not `pub(crate)`/`#[cfg(test)]`): its callers are check() (same module) and the tests/ptodo.rs integration test — a SEPARATE crate that cannot see crate-private or cfg(test)-gated items.
+pub fn resolve_liveness(
     conn: &rusqlite::Connection,
     cited: &[(String, usize, Vec<u32>, String)],
-) -> rusqlite::Result<Vec<(String, usize, Finding)>> {
+) -> rusqlite::Result<Vec<Finding>> {
     // §6.7 normative (PRD `reify-audit-ptodo-detector.md` line 181, "rows
     // filtered to `tag='master'`"): the reify task DB uses the single canonical
     // `master` tag context, so a cite is resolved ONLY there. Consequence — an id
@@ -1869,7 +1834,7 @@ fn resolve_liveness_keyed(
                     format!("#{id}: {text}"),
                 ),
             };
-            out.push((path.clone(), *line, finding));
+            out.push(finding);
         }
     }
 
@@ -1890,107 +1855,6 @@ fn liveness_finding(
     detail: String,
 ) -> Finding {
     Finding::at_line(Kind::PTodo(kind), severity, path, line, None, detail)
-}
-
-// -----------------------------------------------------------------------
-// §6.6 baseline fingerprint derivation
-// -----------------------------------------------------------------------
-
-/// §6.6 baseline fingerprint: the canonical one-line representation of a
-/// PTODO finding used to key the committed `ptodo-baseline.txt` ratchet.
-///
-/// Shape: `{path} :: {kind} :: {text}`
-///
-/// - `path` = `finding.subject_key()` (root-relative file path for all PTODO kinds).
-/// - `kind` = the summary prefix up to the first `':'` (e.g. `"untracked"`,
-///   `"orphaned"`, `"unknown-id"`, `"phantom-tracking"`, …).
-/// - `text` = the remainder of the summary after `"{kind}: "`, with an
-///   optional leading `"line <digits>: "` segment removed, then internal runs
-///   of whitespace folded to a single space and the result trimmed.
-///
-/// This is the SINGLE canonical derivation that both generates the committed
-/// baseline (δ step-11) and computes live fingerprints for the ε ratchet
-/// check — keeping the two lock-step and preventing the drift warned about
-/// in PRD §6.6.
-// G-allow: sole callers are tests/ptodo_baseline.rs (separate crate, cannot use pub(crate)) and check(); mirrors resolve_liveness/resolve_inverse pub-for-integration-test pattern.
-pub fn fingerprint(finding: &Finding) -> String {
-    let path = &finding.subject_key();
-    let summary = &finding.summary();
-
-    // Extract `kind`: everything up to the first ':'.
-    let (kind, after_kind) = match summary.split_once(':') {
-        Some((k, rest)) => (k.trim(), rest),
-        None => {
-            // Malformed summary — return a best-effort fingerprint rather than
-            // panicking; ε's well-formedness test will catch any ill-formed
-            // baseline entry.
-            return format!("{path} :: {summary} :: ");
-        }
-    };
-
-    // Strip a leading space after the ':' separator.
-    let after_kind = after_kind.strip_prefix(' ').unwrap_or(after_kind);
-
-    // Strip an optional "line <digits>: " prefix (present in structural and
-    // liveness findings; absent in the inverse lane's `task-cites-deleted-path`
-    // / `task-cites-renamed-path` findings).
-    let text_raw = if let Some(rest) = after_kind.strip_prefix("line ") {
-        // Consume the digit run and the ": " that follows.
-        let end = rest
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        let after_digits = &rest[end..];
-        after_digits.strip_prefix(": ").unwrap_or(after_digits)
-    } else {
-        after_kind
-    };
-
-    // Fold internal whitespace runs to a single space, then trim.
-    let text = fold_whitespace(text_raw);
-
-    format!("{path} :: {kind} :: {text}")
-}
-
-/// Fold every internal run of ASCII whitespace in `s` to a single space and
-/// trim leading/trailing whitespace. Returns an owned `String`.
-fn fold_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_ws = true; // treat leading whitespace as if preceded by space
-    for c in s.chars() {
-        if c.is_ascii_whitespace() {
-            if !in_ws {
-                out.push(' ');
-                in_ws = true;
-            }
-        } else {
-            out.push(c);
-            in_ws = false;
-        }
-    }
-    // Trim trailing space (produced when `s` ends with whitespace).
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
-/// Return `true` iff `f` is a G-allow finding (summary starts with
-/// `"g-allow-"`).  The two G-allow kinds are `g-allow-orphaned` (High —
-/// hard gate in both the engine-seam primitive and the repo-wide lane; task
-/// η #4559 analogue) and `g-allow-unknown-id` (Medium).
-///
-/// Used by `ptodo-baseline-gen` to exclude the G-allow advisory lane from the
-/// source-marker baseline, mirroring the ζ inverse-lane exclusion: G-allow
-/// findings are a distinct orphan-suppression-provenance taxonomy (path-keyed,
-/// `.rs` files) whose kind strings (`g-allow-*`) are outside
-/// [`STRUCTURAL_KINDS`] — including them in the baseline would make a regen
-/// fail `baseline_is_well_formed`'s kind check.
-// G-allow: pub for an external caller (src/bin/ptodo-baseline-gen.rs — a
-// separate bin that cannot see crate-private items). Mirrors the
-// resolve_liveness/resolve_inverse pub-for-integration-test pattern.
-pub fn is_g_allow_finding(f: &Finding) -> bool {
-    f.summary().starts_with("g-allow-")
 }
 
 // -----------------------------------------------------------------------
@@ -2016,23 +1880,6 @@ fn scan_g_allow_markers(content: &str) -> Vec<(usize, Vec<u32>, String)> {
         }
     }
     out
-}
-
-/// Extract the line number embedded in a G-allow finding's summary.
-/// Format: `"g-allow-*: line {N}: ..."` — used to reconstruct the
-/// `(path, line)` sort key when merging G-allow findings into `keyed`.
-fn g_allow_finding_line(f: &Finding) -> usize {
-    let parsed = f
-        .summary()
-        .split_once(": line ")
-        .and_then(|(_, rest)| rest.split_once(':').map(|(n, _)| n))
-        .and_then(|n| n.trim().parse().ok());
-    debug_assert!(
-        parsed.is_some(),
-        "g_allow_finding_line: unexpected summary format (no ': line N:' segment): {:?}",
-        f.summary()
-    );
-    parsed.unwrap_or(0)
 }
 
 /// RUN evidence for one [`check_with_stats`] sweep — proof that the detector
@@ -2175,19 +2022,11 @@ pub fn check_with_stats(ctx: &AuditContext) -> (Vec<Finding>, ScanStats) {
         }
     }
 
-    // α structural findings, each tagged with its (path, line) sort key.
-    let mut keyed: Vec<(String, usize, Finding)> = struct_hits
+    // α structural findings.
+    let mut path_keyed: Vec<Finding> = struct_hits
         .into_iter()
         .map(|(path, line_no, kind, text)| {
-            let finding = Finding::at_line(
-                Kind::PTodo(kind.kind()),
-                kind.severity(),
-                path.clone(),
-                line_no,
-                None,
-                text,
-            );
-            (path, line_no, finding)
+            Finding::at_line(Kind::PTodo(kind.kind()), kind.severity(), path, line_no, None, text)
         })
         .collect();
 
@@ -2201,26 +2040,22 @@ pub fn check_with_stats(ctx: &AuditContext) -> (Vec<Finding>, ScanStats) {
     let db_path = tasks_db_path(ctx.project_root());
     let mut inverse_findings: Vec<Finding> = Vec::new();
     match open_tasks_db(&db_path).and_then(|conn| {
-        let live = resolve_liveness_keyed(&conn, &cited)?;
+        let live = resolve_liveness(&conn, &cited)?;
         let inv = resolve_inverse(&conn, ctx.git(), &tracked_set)?;
         let g_allow = resolve_g_allow_owner_liveness(&conn, &g_allow_cited)?;
         Ok((live, inv, g_allow))
     }) {
         Ok((live, inv, g_allow)) => {
             stats.tasks_db = TasksDbMode::Present;
-            keyed.extend(live);
-            inverse_findings = inv;
-            // Insert G-allow findings into keyed so they sort with the other
-            // path-keyed lanes.  Severities flow through unchanged from
+            path_keyed.extend(live);
+            // G-allow findings sort with the other path-keyed lanes.
+            // Severities flow through unchanged from
             // resolve_g_allow_owner_liveness: g-allow-orphaned = Severity::High
             // (hard gate, exactly like PTODO orphaned; task η #4559) and
             // g-allow-unknown-id = Severity::Medium (DB-sync race, fail-soft;
             // same reasoning as PTODO unknown-id staying Medium — PRD §8.4).
-            for f in g_allow {
-                let line_no = g_allow_finding_line(&f);
-                let path = f.subject_key().to_string();
-                keyed.push((path, line_no, f));
-            }
+            path_keyed.extend(g_allow);
+            inverse_findings = inv;
         }
         Err(_) => eprintln!(
             "reify-audit: tasks.db unreachable at '{}' — PTODO liveness (β), inverse (ζ), and G-allow advisory lanes degraded; structural checks still run",
@@ -2229,12 +2064,14 @@ pub fn check_with_stats(ctx: &AuditContext) -> (Vec<Finding>, ScanStats) {
     }
 
     // Deterministic merged order across structural + liveness + G-allow lanes:
-    // (path, line). A given line yields at most one structural/liveness entry
+    // Finding::sort_key, which for these lanes is (path, line), and the sort
+    // is stable, so the several dead cites of one marker line keep their cite
+    // order. A given line yields at most one structural/liveness entry
     // (scan_file emits one LineClass per line) but may yield one G-allow advisory
     // entry (// G-allow: lines are inert to scan_file — not a TODO/FIXME/HACK
     // marker, #[ignore], or stub — so there is no double-counting between lanes).
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut out: Vec<Finding> = keyed.into_iter().map(|(_path, _line, finding)| finding).collect();
+    path_keyed.sort_by_cached_key(Finding::sort_key);
+    let mut out = path_keyed;
     // ζ inverse findings are already sorted by (task_id, path); append as a
     // deterministic trailing block. Deleted paths are absent from tracked_set
     // so they never share a (path,line) sort key with structural/liveness findings.
@@ -3720,7 +3557,7 @@ mod tests {
     /// δ-B emits NO structural kind, ever — the whole lane is invisible to α
     /// and reaches only the unchanged β liveness lane. Pinned as its own
     /// assertion because it is the property that keeps §8.3's taxonomy (and
-    /// therefore `STRUCTURAL_KINDS`, `fingerprint` and the §8.4 severity map)
+    /// therefore `STRUCTURAL_KINDS`, `Finding::fingerprint` and the §8.4 severity map)
     /// byte-unchanged by this lane.
     #[test]
     fn scan_file_delta_b_emits_no_structural_kind() {
@@ -3880,7 +3717,7 @@ mod tests {
     }
 
     /// δ-C emits NO structural kind, so §8.3's taxonomy, `STRUCTURAL_KINDS`
-    /// and `fingerprint` are untouched by it.
+    /// and `Finding::fingerprint` are untouched by it.
     #[test]
     fn scan_file_delta_c_emits_no_structural_kind() {
         let content = [
@@ -4137,178 +3974,6 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // §6.6 fingerprint() — baseline fingerprint derivation
-    // -------------------------------------------------------------------
-
-    /// (a) Structural finding: line-N stripped, internal whitespace folded.
-    #[test]
-    fn fingerprint_structural_untracked() {
-        let finding = Finding::at_line(
-            Kind::PTodo(PtodoKind::Untracked),
-            Severity::Medium,
-            "crates/foo/bar.rs",
-            12,
-            None,
-            "   // TODO: wire   this",
-        );
-        assert_eq!(
-            fingerprint(&finding),
-            "crates/foo/bar.rs :: untracked :: // TODO: wire this",
-        );
-    }
-
-    /// (b) Malformed-cite finding: same stripping/folding rules as structural.
-    #[test]
-    fn fingerprint_structural_malformed_cite() {
-        let finding = Finding::at_line(
-            Kind::PTodo(PtodoKind::MalformedCite),
-            Severity::Medium,
-            "crates/reify-eval/src/dispatcher.rs",
-            5,
-            None,
-            "// TODO(task-3445): some  text",
-        );
-        assert_eq!(
-            fingerprint(&finding),
-            "crates/reify-eval/src/dispatcher.rs :: malformed-cite :: // TODO(task-3445): some text",
-        );
-    }
-
-    /// (c) Liveness finding: kind up to first ':', `line N: ` stripped, rest kept verbatim
-    /// modulo whitespace folding. The `orphaned` kind has additional structure
-    /// (`#id status=done: <text>`) that must be preserved.
-    #[test]
-    fn fingerprint_liveness_orphaned() {
-        let finding = Finding::at_line(
-            Kind::PTodo(PtodoKind::Orphaned),
-            Severity::Medium,
-            "crates/reify-eval/src/engine_purposes.rs",
-            7,
-            None,
-            "#4551 status=done: // FIXME(#4551): x",
-        );
-        assert_eq!(
-            fingerprint(&finding),
-            "crates/reify-eval/src/engine_purposes.rs :: orphaned :: #4551 status=done: // FIXME(#4551): x",
-        );
-    }
-
-    /// Unknown-id liveness finding: `unknown-id` kind, `line N: #id: <text>`.
-    #[test]
-    fn fingerprint_liveness_unknown_id() {
-        let finding = Finding::at_line(
-            Kind::PTodo(PtodoKind::UnknownId),
-            Severity::Medium,
-            "crates/reify-solver/src/lib.rs",
-            99,
-            None,
-            "#9999: // TODO(#9999): placeholder",
-        );
-        assert_eq!(
-            fingerprint(&finding),
-            "crates/reify-solver/src/lib.rs :: unknown-id :: #9999: // TODO(#9999): placeholder",
-        );
-    }
-
-    /// `phantom-tracking` taxonomy kind (structural lane, `line N:` prefix).
-    #[test]
-    fn fingerprint_phantom_tracking() {
-        let finding = Finding::at_line(
-            Kind::PTodo(PtodoKind::PhantomTracking),
-            Severity::Medium,
-            "crates/reify-core/src/primitives.rs",
-            59,
-            None,
-            "// work   tracked separately",
-        );
-        assert_eq!(
-            fingerprint(&finding),
-            "crates/reify-core/src/primitives.rs :: phantom-tracking :: // work tracked separately",
-        );
-    }
-
-    /// `bare-ignore` taxonomy kind (structural lane, `line N:` prefix).
-    #[test]
-    fn fingerprint_bare_ignore() {
-        let finding = Finding::at_line(
-            Kind::PTodo(PtodoKind::BareIgnore),
-            Severity::Medium,
-            "crates/reify-eval/tests/connect_eval.rs",
-            12,
-            None,
-            "#[ignore]",
-        );
-        assert_eq!(
-            fingerprint(&finding),
-            "crates/reify-eval/tests/connect_eval.rs :: bare-ignore :: #[ignore]",
-        );
-    }
-
-    /// Non-`line ` branch: a summary whose post-kind text does NOT carry a
-    /// `line <digits>: ` prefix is folded and kept verbatim (no stripping).
-    /// (Inverse `task-cites-deleted-path` findings take this branch; they are
-    /// excluded from the source-marker baseline by the convergence test's
-    /// swept-ext gate, but `fingerprint()` must still derive a stable string.)
-    #[test]
-    fn fingerprint_no_line_prefix() {
-        let finding = Finding::for_task(
-            Kind::PTodo(PtodoKind::TaskCitesDeletedPath),
-            Severity::Medium,
-            "4592",
-            "task #4592   cites deleted path 'a.rs' (last touched abc)",
-        );
-        assert_eq!(
-            fingerprint(&finding),
-            "4592 :: task-cites-deleted-path :: task #4592 cites deleted path 'a.rs' (last touched abc)",
-        );
-    }
-
-    /// Malformed (no-colon) summary: the best-effort branch returns
-    /// `"{path} :: {summary} :: "` with an EMPTY text field. This fingerprint is
-    /// intentionally ill-formed — `baseline_is_well_formed` (tests/ptodo_baseline.rs)
-    /// rejects an empty text field, so such a finding can never silently enter the
-    /// committed baseline. Pinning the contract here documents that boundary.
-    #[test]
-    fn fingerprint_no_colon_summary_yields_empty_text() {
-        let finding = Finding::for_task(
-            Kind::P5PhantomDone,
-            Severity::Medium,
-            "7",
-            "weird summary with no colon",
-        );
-        let fp = fingerprint(&finding);
-        assert_eq!(fp, "7 :: weird summary with no colon :: ");
-        // The text field (after the second ` :: `) is empty by construction.
-        assert!(fp.ends_with(" :: "), "no-colon branch must leave an empty text field");
-    }
-
-    // -------------------------------------------------------------------
-    // fold_whitespace() — internal whitespace normalization
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn fold_whitespace_folds_internal_runs() {
-        // Mixed internal whitespace (spaces, tab, newline) folds to single spaces.
-        assert_eq!(fold_whitespace("a\t\n  b   c"), "a b c");
-    }
-
-    #[test]
-    fn fold_whitespace_trims_leading_and_trailing() {
-        // Leading whitespace is dropped; trailing whitespace is popped.
-        assert_eq!(fold_whitespace("   abc"), "abc");
-        assert_eq!(fold_whitespace("abc   "), "abc");
-        assert_eq!(fold_whitespace("  abc  "), "abc");
-    }
-
-    #[test]
-    fn fold_whitespace_all_whitespace_and_empty() {
-        // All-whitespace input collapses to the empty string (no trailing space left).
-        assert_eq!(fold_whitespace("    "), "");
-        assert_eq!(fold_whitespace("\t\n "), "");
-        assert_eq!(fold_whitespace(""), "");
-    }
-
-    // -------------------------------------------------------------------
     // θ (#4560) assess-NO regression guard — softer vocabularies
     // -------------------------------------------------------------------
 
@@ -4383,25 +4048,6 @@ mod tests {
             scan_file(stub_mode_line, SweptLang::Rust),
             vec![],
             "doc-comment with 'stub mode' must not trigger the detector",
-        );
-    }
-
-    /// `parked-on-anchor` liveness finding: kind up to first ':' → `parked-on-anchor`;
-    /// `line N:` prefix stripped; rest kept verbatim modulo whitespace folding.
-    /// Pins the fingerprint so the empty-baseline ratchet can depend on it.
-    #[test]
-    fn fingerprint_parked_on_anchor() {
-        let finding = Finding::at_line(
-            Kind::PTodo(PtodoKind::ParkedOnAnchor),
-            Severity::Medium,
-            "crates/foo/bar.rs",
-            7,
-            None,
-            "#42 status=deferred (do_not_complete): // TODO(#42): perf",
-        );
-        assert_eq!(
-            fingerprint(&finding),
-            "crates/foo/bar.rs :: parked-on-anchor :: #42 status=deferred (do_not_complete): // TODO(#42): perf",
         );
     }
 
@@ -4664,70 +4310,16 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // is_g_allow_finding predicate — baseline-exclusion gate.
-    // RED until step-6 adds the function.
+    // G-allow kinds stay out of the source-marker baseline.
     // -------------------------------------------------------------------
 
-    /// Pin the `is_g_allow_finding` predicate used by the baseline gen + ratchet
-    /// to exclude the advisory G-allow lane from the source-marker baseline.
-    ///
-    /// Rationale for the exclusion: g-allow-orphaned / g-allow-unknown-id are a
-    /// distinct orphan-suppression-provenance taxonomy (path-keyed, .rs files).
-    /// Including them in the baseline would make a regen emit lines whose
-    /// `kind` is outside [`STRUCTURAL_KINDS`], which `baseline_is_well_formed`
-    /// rejects.
-    /// The `fingerprint()` check below documents WHY the exclusion is necessary.
-    ///
-    /// RED until step-6 adds `pub fn is_g_allow_finding`.
+    /// The baseline generator drops the G-allow lane's findings because their
+    /// tokens are not structural kinds, which `baseline_is_well_formed`
+    /// requires of every baseline line.
     #[test]
-    fn is_g_allow_finding_predicate() {
-        use crate::Severity;
-
-        let make_finding = |kind: PtodoKind, line: usize, detail: &str| -> Finding {
-            Finding::at_line(Kind::PTodo(kind), Severity::Medium, "crates/x/src/a.rs", line, None, detail)
-        };
-
-        // g-allow-orphaned → true
-        let g_allow_orphaned = make_finding(
-            PtodoKind::GAllowOrphaned,
-            3,
-            "#1234 status=done: // G-allow: consumer task #1234",
-        );
-        assert!(
-            is_g_allow_finding(&g_allow_orphaned),
-            "g-allow-orphaned must be detected as a g-allow finding"
-        );
-
-        // g-allow-unknown-id → true (both kinds detected)
-        let g_allow_unknown = make_finding(
-            PtodoKind::GAllowUnknownId,
-            7,
-            "#9999: // G-allow: consumer task #9999",
-        );
-        assert!(
-            is_g_allow_finding(&g_allow_unknown),
-            "g-allow-unknown-id must be detected as a g-allow finding"
-        );
-
-        // source-marker orphaned → false (different taxonomy)
-        let source_orphaned =
-            make_finding(PtodoKind::Orphaned, 3, "#1234 status=done: // TODO(#1234): wire");
-        assert!(
-            !is_g_allow_finding(&source_orphaned),
-            "source-marker 'orphaned' must NOT be detected as a g-allow finding"
-        );
-
-        // Demonstrate WHY exclusion is needed: fingerprint() extracts the kind
-        // segment "g-allow-orphaned", which is NOT one of the STRUCTURAL_KINDS a
-        // baseline may carry. A regen including it would fail
-        // baseline_is_well_formed's kind check — so it must be excluded upstream.
-        let fp = fingerprint(&g_allow_orphaned);
-        let kind_segment = fp.split(" :: ").nth(1).unwrap_or("");
-        assert!(
-            !STRUCTURAL_KINDS.contains(&kind_segment),
-            "fingerprint kind {kind_segment:?} must NOT be in STRUCTURAL_KINDS — \
-             this documents why g-allow findings must be excluded from the \
-             baseline ratchet"
-        );
+    fn no_g_allow_token_is_a_structural_kind() {
+        for kind in PtodoKind::ALL.iter().filter(|kind| kind.is_g_allow()) {
+            assert!(!STRUCTURAL_KINDS.contains(&kind.token()), "{kind:?}");
+        }
     }
 }

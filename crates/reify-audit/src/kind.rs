@@ -79,7 +79,7 @@ enum_with_all! {
     /// `f-infra-design.md` §5 invariant. New detector variants must follow the
     /// same `P<N><Name>` shape so downstream dispatch (T-4 CLI report renderer)
     /// can route on prefix without an out-of-band mapping table.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
     pub enum Pattern {
         /// P5 — phantom-done: a task marked `status=done` whose claimed
         /// provenance commit cannot be corroborated against runs.db /
@@ -388,6 +388,14 @@ token_kinds! {
         GAllowUnknownId => "g-allow-unknown-id",
         TaskCitesDeletedPath => "task-cites-deleted-path",
         TaskCitesRenamedPath => "task-cites-renamed-path",
+    }
+}
+
+impl PtodoKind {
+    /// Whether the kind is one of the G-allow lane's, which resolves the owner
+    /// cites of `// G-allow:` lines rather than source markers.
+    pub const fn is_g_allow(self) -> bool {
+        matches!(self, PtodoKind::GAllowOrphaned | PtodoKind::GAllowUnknownId)
     }
 }
 
@@ -1199,5 +1207,12 @@ mod tests {
             .map(|wrap| UnexaminedScope::ALL.iter().copied().map(wrap).collect())
             .collect();
         assert_eq!(shared, expected);
+    }
+
+    #[test]
+    fn the_g_allow_kinds_are_the_two_owner_cite_kinds() {
+        let g_allow: Vec<PtodoKind> =
+            PtodoKind::ALL.iter().copied().filter(|kind| kind.is_g_allow()).collect();
+        assert_eq!(g_allow, [PtodoKind::GAllowOrphaned, PtodoKind::GAllowUnknownId]);
     }
 }

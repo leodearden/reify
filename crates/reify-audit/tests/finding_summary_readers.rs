@@ -22,7 +22,9 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        for entry in
+            std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        {
             let path = entry.expect("directory entry").path();
             if path.is_dir() {
                 pending.push(path);
@@ -45,7 +47,9 @@ fn production_lines(source: &str) -> Vec<&str> {
                 .find(|line| !line.is_empty() && !line.starts_with("#["))
                 .is_some_and(|line| line.starts_with("mod "))
     };
-    let end = (0..lines.len()).find(|&index| opens_test_module(index)).unwrap_or(lines.len());
+    let end = (0..lines.len())
+        .find(|&index| opens_test_module(index))
+        .unwrap_or(lines.len());
     lines[..end].to_vec()
 }
 
@@ -75,12 +79,21 @@ fn declared_fn(line: &str) -> Option<&str> {
 /// The functions in `source`'s production region that read a summary, one
 /// entry per reading line.
 fn summary_readers(source: &str) -> Vec<&str> {
-    let lines: Vec<&str> = production_lines(source).into_iter().filter(|line| !is_comment(line)).collect();
+    let lines: Vec<&str> = production_lines(source)
+        .into_iter()
+        .filter(|line| !is_comment(line))
+        .collect();
     lines
         .iter()
         .enumerate()
         .filter(|(_, line)| reads_summary(line))
-        .map(|(index, _)| lines[..=index].iter().rev().find_map(|line| declared_fn(line)).unwrap_or("<no fn>"))
+        .map(|(index, _)| {
+            lines[..=index]
+                .iter()
+                .rev()
+                .find_map(|line| declared_fn(line))
+                .unwrap_or("<no fn>")
+        })
         .collect()
 }
 
@@ -90,7 +103,11 @@ fn only_the_renderer_and_the_printer_read_a_findings_summary() {
     let mut offenders = BTreeSet::new();
     let mut printer_reads = 0;
     for file in rust_files(&root.join("src")) {
-        let path = file.strip_prefix(root).expect("under the crate").to_string_lossy().replace('\\', "/");
+        let path = file
+            .strip_prefix(root)
+            .expect("under the crate")
+            .to_string_lossy()
+            .replace('\\', "/");
         if path == RENDERER {
             continue;
         }
@@ -110,7 +127,11 @@ fn only_the_renderer_and_the_printer_read_a_findings_summary() {
          or line() instead:\n{}",
         offenders.into_iter().collect::<Vec<_>>().join("\n")
     );
-    assert!(printer_reads > 0, "the walk must see {}'s own read, or it saw nothing", PRINTER.1);
+    assert!(
+        printer_reads > 0,
+        "the walk must see {}'s own read, or it saw nothing",
+        PRINTER.1
+    );
 }
 
 #[test]

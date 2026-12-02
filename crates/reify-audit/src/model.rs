@@ -238,9 +238,38 @@ impl Finding {
         }
     }
 
+    /// The finding's baseline fingerprint, `"{subject_key} :: {token} ::
+    /// {detail}"`, with the detail's whitespace runs folded to one space and
+    /// trimmed, so reflowing a marker's text leaves it unchanged.
+    pub fn fingerprint(&self) -> String {
+        let (subject, token) = (self.subject_key(), self.kind.token());
+        format!("{subject} :: {token} :: {}", fold_whitespace(&self.detail))
+    }
+
+    /// The order findings are listed in: by pattern, then subject (see
+    /// [`Subject::sort_key`]), then line. Findings on one line of one file
+    /// tie, so a stable sort keeps them in the order they were emitted.
+    pub fn sort_key(&self) -> SortKey {
+        SortKey { pattern: self.pattern(), subject: self.subject.sort_key(), line: self.line() }
+    }
+
     fn new(kind: Kind, severity: Severity, subject: Subject, detail: String) -> Finding {
         Finding { kind, severity, subject, detail, evidence: vec![] }
     }
+}
+
+/// [`Finding::sort_key`]'s value; only its order is public.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SortKey {
+    pattern: Pattern,
+    subject: SubjectSortKey,
+    line: Option<usize>,
+}
+
+/// `s` with every run of ASCII whitespace folded to one space, and leading
+/// and trailing whitespace dropped.
+fn fold_whitespace(s: &str) -> String {
+    s.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The legacy wire record a [`Finding`] serialises as.
@@ -1061,7 +1090,7 @@ mod tests {
 
         #[test]
         fn findings_sort_by_pattern_then_subject_then_line() {
-            let mut findings = vec![
+            let mut findings = [
                 ptodo_at_line(PtodoKind::Orphaned, "b.rs", 1),
                 ptodo_at_line(PtodoKind::Untracked, "a.rs", 10),
                 Finding::run_level(Kind::P1TaskUnexamined(UnexaminedScope::Run), Severity::Low, "x"),
