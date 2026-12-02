@@ -43,6 +43,25 @@ import {
 const mockInvoke = vi.mocked(invoke);
 const mockListen = vi.mocked(listen);
 
+/** A claude store wired the way App wires it: sends and aborts go through the real bridge. */
+function createAppWiredStore() {
+  return createClaudeStore({
+    onSend: (id, text, context) => {
+      claudeSendMessage(id, text, context).catch(console.error);
+    },
+    onAbort: () => {
+      claudeAbort().catch(console.error);
+    },
+    onPermissionDecision: () => {},
+  });
+}
+
+/** The turn id on the wire: the `id` argument of the latest claude_send_message invoke. */
+function wireTurnId(): string | undefined {
+  const sends = mockInvoke.mock.calls.filter(([cmd]) => cmd === 'claude_send_message');
+  return (sends.at(-1)?.[1] as { id?: string } | undefined)?.id;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   rafCallbacks.clear();
@@ -125,18 +144,14 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     // Wire up events
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     // First, send a message so there's a current message ID
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
     expect(msgId).toBeTruthy();
 
     // Simulate claude-text-delta event
@@ -176,16 +191,12 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
     expect(msgId).toBeTruthy();
 
     // Send multiple text deltas (exercises the rAF batching path)
@@ -222,16 +233,12 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
     expect(msgId).toBeTruthy();
 
     // Send multiple thinking deltas (exercises the rAF batching path for thinkingBuffer)
@@ -281,17 +288,13 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     // Send a message so there's a current message ID
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
     expect(msgId).toBeTruthy();
 
     // Simulate text_delta (schedules rAF internally)
@@ -329,16 +332,13 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
+    expect(msgId).toBeTruthy();
 
     // Simulate claude-error event
     capturedHandlers['claude-error']({
@@ -364,16 +364,13 @@ describe('claude bridge integration', () => {
       return vi.fn();
     });
 
-    const store = createClaudeStore({
-      onSend: () => {},
-      onAbort: () => {},
-      onPermissionDecision: () => {},
-    });
+    const store = createAppWiredStore();
 
     await subscribeToClaudeEvents(store.handleOutboundMessage);
 
     store.sendMessage('hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = wireTurnId()!;
+    expect(msgId).toBeTruthy();
 
     // Receive a partial text_delta first
     capturedHandlers['claude-text-delta']({ payload: { id: msgId, content: 'partial ' } });
