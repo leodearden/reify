@@ -4,12 +4,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use reify_compiler::cfg::CfgSet;
 use tokio::sync::RwLock;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
 use crate::blocking_work::BlockingWorkPlacement;
+use crate::cfg_option::cfg_from_initialization_options;
 use crate::diagnostics::EvalState;
 use crate::document::{DocumentState, DocumentStore};
 
@@ -58,20 +60,20 @@ pub trait NotificationSink: Send + Sync {
     /// would queue every other `did_open`/`did_change`/`did_close` behind
     /// third-party code.
     ///
-    /// WHAT ENFORCES IT, exactly. The server has three log sites and two
+    /// WHAT ENFORCES IT, exactly. The server has four log sites and two
     /// probe tests, each observing the write lock at the moment a line
     /// arrives:
     /// `log_message_is_never_called_while_the_state_write_lock_is_held`
     /// (`crates/reify-lsp/tests/in_process_bridge.rs`) covers `did_change`'s
-    /// unknown-URI line, and
+    /// unknown-URI line and `initialize`'s malformed-cfg warning, and
     /// `eval_state_poison_recovery_is_reported_on_the_log_channel` (this
     /// file) covers [`ReifyLanguageServer::lock_eval_state`]'s notice. The
-    /// third site — the diagnostics pipeline's own lines — has no trigger
+    /// remaining site — the diagnostics pipeline's own lines — has no trigger
     /// reachable from the public handler surface (it needs `EvalState`
     /// internals), so it is not probed directly; it fires from the same
-    /// [`ReifyLanguageServer::evaluate_and_forward_logs`] body as the second,
-    /// which acquires no `ServerState` lock, so the second probe's verdict
-    /// is the third's as well.
+    /// [`ReifyLanguageServer::evaluate_and_forward_logs`] body as
+    /// `lock_eval_state`'s notice, which acquires no `ServerState` lock, so
+    /// that probe's verdict is the pipeline's as well.
     fn log_message(&self, line: LogLine);
 }
 
@@ -262,10 +264,10 @@ impl ReifyLanguageServer {
     /// `eval_state_poison_recovery_is_reported_on_the_log_channel`, which
     /// drives both handlers and asserts exactly one notice.
     ///
-    /// Shared by `did_open` and `did_change` so the recovery semantics, the
-    /// wording and the severity have exactly one spelling. Both callers
-    /// invoke it outside every [`ServerState`] write-lock scope — see
-    /// [`NotificationSink::log_message`]'s contract.
+    /// Shared by `did_open`, `did_change` and `initialize` so the recovery
+    /// semantics, the wording and the severity have exactly one spelling.
+    /// Every caller invokes it outside every [`ServerState`] write-lock scope
+    /// — see [`NotificationSink::log_message`]'s contract.
     fn lock_eval_state(&self) -> std::sync::MutexGuard<'_, EvalState> {
         self.eval_state.lock().unwrap_or_else(|e| {
             let already_reported = self
@@ -405,6 +407,7 @@ impl LanguageServer for ReifyLanguageServer {
             .and_then(|opts| opts.get("stdlibPath"))
             .and_then(|v| v.as_str())
             .map(PathBuf::from);
+        let cfg = cfg_from_initialization_options(params.initialization_options.as_ref());
         // Only an explicit `true` opts the client into versioned documentChanges;
         // an absent capability is the LSP default (false) and keeps the legacy
         // `changes` map that third-party stdio editors rely on.
@@ -421,6 +424,18 @@ impl LanguageServer for ReifyLanguageServer {
             state.stdlib_path = stdlib_path;
             state.client_supports_document_changes = supports_document_changes;
         }
+        let cfg = cfg.unwrap_or_else(|error| {
+            self.sink.log_message(LogLine {
+                typ: MessageType::WARNING,
+                message: format!(
+                    "[reify-lsp] initializationOptions.cfg ignored, compiling under the host \
+                     default: {}",
+                    truncate_for_log(&error.to_string())
+                ),
+            });
+            CfgSet::host_default()
+        });
+        *self.lock_eval_state() = EvalState::with_cfg(cfg);
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
