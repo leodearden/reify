@@ -1145,7 +1145,7 @@ fn associated_types_are_not_module_level_type_aliases() {
     );
 }
 
-// ─── task 5498 (stdlib-namespace δ): boundary #6 — vestigial *_fns folds ───
+// ─── tasks 5498 / 5501 (stdlib-namespace δ / θ): boundaries #6 / #10 — *_fns folds ───
 //
 // Each folded fn is declared by its parent module, with the expected overload
 // count and `@optimized` dispatch target, and by no `*/fns` module. Asserted
@@ -1220,6 +1220,12 @@ const FOLDED_FNS: &[FoldedFn] = &[
         name: "displacement_at",
         overloads: 2,
         optimized_target: Some("modal::displacement_at"),
+    },
+    FoldedFn {
+        parent: "std/modal/analysis",
+        name: "mechanism_modal_analysis",
+        overloads: 1,
+        optimized_target: Some("modal::mechanism_modal"),
     },
     FoldedFn {
         parent: "std/trajectory",
