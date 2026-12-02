@@ -507,6 +507,67 @@ async fn claude_send_message_impl_errors_when_sidecar_not_ready() {
     );
 }
 
+#[tokio::test]
+async fn claude_send_message_impl_forwards_the_callers_turn_id_and_events_echo_it() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    const TURN_ID: &str = "msg-1764633600000-7";
+    const FAIL_SAFE: Duration = Duration::from_secs(10);
+
+    let (stdin_writer, stdin_reader) = tokio::io::duplex(4096);
+    let (mut stdout_writer, stdout_reader) = tokio::io::duplex(4096);
+    let state = Arc::new(tokio::sync::Mutex::new(SidecarState::Ready));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+    let handle = SidecarHandle::from_parts_with_events(
+        stdin_writer,
+        BufReader::new(stdout_reader),
+        state,
+        move |name: String, payload: Value| {
+            let _ = tx.send((name, payload));
+        },
+    );
+    let sidecar = tokio::sync::Mutex::new(Some(handle));
+
+    claude_send_message_impl(&sidecar, TURN_ID, "hello", None)
+        .await
+        .expect("send to a Ready sidecar succeeds");
+
+    let mut stdin_line = String::new();
+    timeout(FAIL_SAFE, BufReader::new(stdin_reader).read_line(&mut stdin_line))
+        .await
+        .expect("the send_message line reaches the sidecar's stdin")
+        .unwrap();
+    let sent: Value = serde_json::from_str(stdin_line.trim_end()).unwrap();
+    assert_eq!(sent["type"], "send_message");
+    assert_eq!(sent["id"], TURN_ID, "the caller's turn id is forwarded unchanged");
+
+    let echoed = sent["id"].as_str().unwrap();
+    let sidecar_lines = [
+        json!({"type": "tool_call", "id": echoed, "tool_name": "reify_update_source", "tool_input": {}, "tool_use_id": "tu-1"}),
+        json!({"type": "done", "id": echoed}),
+    ];
+    for line in &sidecar_lines {
+        stdout_writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    for expected_name in ["claude-tool-call", "claude-done"] {
+        let (name, payload) = timeout(FAIL_SAFE, rx.recv())
+            .await
+            .expect("the bridge emits an event for each sidecar line")
+            .expect("the emitter channel stays open while the handle lives");
+        assert_eq!(name, expected_name);
+        assert_eq!(payload["id"], TURN_ID, "{name} carries the store's turn id");
+    }
+
+    drop(stdout_writer);
+}
+
 // --- Boundary tests for deletion of the reify_ prefix MCP interception (task 5037) ---
 //
 // The in-process interception that ran `reify_`-prefixed tool calls via
