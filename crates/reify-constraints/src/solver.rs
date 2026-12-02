@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::dependent_reads::{CellReads, DependentCellReads};
 use crate::hc4;
+use crate::inequality::{for_each_inequality_leaf, for_each_leaf_conjunct};
 use crate::interval::Interval;
 use argmin::core::{CostFunction, Error as ArgminError, Executor, State, TerminationReason};
 use argmin::solver::neldermead::NelderMead;
@@ -930,64 +931,13 @@ fn compute_total_violation(
         .sum()
 }
 
-/// Recursively collect signed-slack expressions from a single constraint expression.
-///
-/// For each inequality sub-expression, appends a `CompiledExpr` that evaluates
-/// to a positive value when the constraint is interior (satisfied with margin)
-/// and a negative value when violated:
-///
-/// - `BinOp::Ge` / `BinOp::Gt`: slack = `left − right`  (positive when `left ≥ right`)
-/// - `BinOp::Le` / `BinOp::Lt`: slack = `right − left`  (positive when `right ≥ left`)
-/// - `BinOp::And`: recurse into both branches
-/// - `Eq`, `Ne`, `Or`, and all other ops: skip (no well-defined signed interior slack)
-///
-/// **Duplication note**: `engine_eval.rs::has_inequality_slack` mirrors this rule
-/// exactly (same ops, same And-recursion, same skips).  The duplication is intentional
-/// — the two crates cannot share a common helper without adding a reify-eval →
-/// reify-constraints dependency, which would break dependency inversion.  If you change
-/// the decomposition rules here, apply the same change to `has_inequality_slack` and
-/// vice versa (both functions carry the cross-reference comment).
-///
-/// **Op-rule pact (two members, in-crate)**: `collect_floor_terms` reuses this
-/// exact Ge/Gt/Le/Lt/And decomposition; any op-rule change here must be reflected
-/// there, and both carry the cross-reference comment.  The bound derivation is no
-/// longer a member that mirrors the rules: `derive_from_leaf` must read a
-/// SUPERSET of them (every `l − r >= m` slack form is an HC4 order relation for
-/// any compilable `l` and `r`), and its `And` split is `for_each_leaf_conjunct`.
-/// A change to the `And` rule therefore lands here, in `collect_floor_terms`, and
-/// in `for_each_leaf_conjunct`.
+/// Collect one signed-slack expression per inequality leaf of `expr`'s `And`
+/// conjunction: positive when the leaf is interior (satisfied with margin),
+/// negative when violated. `Eq`, `Ne`, `Or` and other ops have no well-defined
+/// signed interior slack and contribute nothing. The orientation is
+/// [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of)'s.
 fn collect_slack_terms(expr: &CompiledExpr, slacks: &mut Vec<CompiledExpr>) {
-    if let CompiledExprKind::BinOp { op, left, right } = &expr.kind {
-        match op {
-            BinOp::Ge | BinOp::Gt => {
-                // Interior slack: left − right > 0 when left ≥ right (satisfied, interior)
-                let slack_type = left.result_type.clone();
-                slacks.push(CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**left).clone(),
-                    (**right).clone(),
-                    slack_type,
-                ));
-            }
-            BinOp::Le | BinOp::Lt => {
-                // Interior slack: right − left > 0 when right ≥ left (satisfied, interior)
-                let slack_type = right.result_type.clone();
-                slacks.push(CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**right).clone(),
-                    (**left).clone(),
-                    slack_type,
-                ));
-            }
-            BinOp::And => {
-                // Recurse: AND composes multiple inequalities
-                collect_slack_terms(left, slacks);
-                collect_slack_terms(right, slacks);
-            }
-            // Eq, Ne, Or, arithmetic ops — no well-defined signed interior slack
-            _ => {}
-        }
-    }
+    for_each_inequality_leaf(expr, |leaf| slacks.push(leaf.slack()));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1048,57 +998,16 @@ fn objective_is_money(obj: &ObjectiveSet) -> bool {
         })
 }
 
-/// Recursively collect (slack_expr, bound_expr, slack_type) tuples from a
-/// constraint expression, using the same Ge/Gt/Le/Lt/And decomposition as
-/// `collect_slack_terms`.
+/// Collect `(slack_expr, bound_expr, slack_type)` per inequality leaf of
+/// `expr`'s `And` conjunction, oriented by [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of).
 ///
-/// `bound_expr` is the "far operand" of the inequality — the value we compare
-/// against — so `robustness_margin_for` can evaluate it at the seed to derive
-/// `scale_i = |eval(bound)|`.
-///
-/// - `Ge`/`Gt`: slack = left − right, bound = right, type = left.result_type
-/// - `Le`/`Lt`: slack = right − left, bound = left,  type = right.result_type
-/// - `And`: recurse into both branches
-/// - All other ops: skip
-///
-/// **Parallel to `collect_slack_terms`**: any op-rule change there must also be
-/// reflected here; the cross-reference comment in `collect_slack_terms` records
-/// the pact, and the superset contract the bound derivation (`derive_from_leaf`)
-/// owes the slack form this emits.
+/// `bound_expr` is the "far operand" of the inequality — the lesser side, the
+/// value we compare against — so `robustness_margin_for` can evaluate it at the
+/// seed to derive `scale_i = |eval(bound)|`.
 fn collect_floor_terms(expr: &CompiledExpr, out: &mut Vec<(CompiledExpr, CompiledExpr, Type)>) {
-    if let CompiledExprKind::BinOp { op, left, right } = &expr.kind {
-        match op {
-            BinOp::Ge | BinOp::Gt => {
-                // slack = left − right  (positive when left ≥ right)
-                // bound = right (the limit we must exceed)
-                let slack_type = left.result_type.clone();
-                let slack = CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**left).clone(),
-                    (**right).clone(),
-                    slack_type.clone(),
-                );
-                out.push((slack, (**right).clone(), slack_type));
-            }
-            BinOp::Le | BinOp::Lt => {
-                // slack = right − left  (positive when right ≥ left)
-                // bound = left (the limit we must stay below)
-                let slack_type = right.result_type.clone();
-                let slack = CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**right).clone(),
-                    (**left).clone(),
-                    slack_type.clone(),
-                );
-                out.push((slack, (**left).clone(), slack_type));
-            }
-            BinOp::And => {
-                collect_floor_terms(left, out);
-                collect_floor_terms(right, out);
-            }
-            _ => {}
-        }
-    }
+    for_each_inequality_leaf(expr, |leaf| {
+        out.push((leaf.slack(), leaf.lesser.clone(), leaf.slack_type().clone()));
+    });
 }
 
 /// Compute the robustness margin for one inequality constraint.
@@ -1813,39 +1722,6 @@ fn constant_operand_value(expr: &CompiledExpr, ctx: &DerivationCtx<'_>) -> Optio
     reify_expr::eval_expr(expr, &ctx.eval_ctx())
         .as_f64()
         .filter(|v| v.is_finite())
-}
-
-/// Visit every LEAF CONJUNCT of `expr` — i.e. split on `BinOp::And` all the way
-/// down and hand `f` each non-`And` node, in left-to-right order. A non-`And`
-/// expression is its own single leaf.
-///
-/// THE ONLY `And`-splitting recursion in the derivation family (review
-/// suggestion 3). [`derive_param_intervals`] and
-/// [`params_in_underivable_constraints`] both drive it, so the two cannot
-/// drift apart: before this extraction each carried its own copy, and the
-/// per-conjunct abstention granularity documented on
-/// [`params_in_underivable_constraints`] silently depended on those two copies
-/// agreeing. If a future change teaches the family another STRUCTURAL
-/// connective — splitting `Or`, the blind spot the abstention docs repeatedly
-/// name — it belongs here, once, and both callers inherit it.
-///
-/// Deliberately NOT part of the `collect_slack_terms` op-rule pact: the pact
-/// governs the per-leaf OP RULES (`Ge`/`Gt` vs `Le`/`Lt` vs skip), which
-/// [`collect_slack_terms`] and [`collect_floor_terms`] own and
-/// [`derive_from_leaf`] reads a superset of. This owns only the structural walk
-/// down to the leaves.
-fn for_each_leaf_conjunct(expr: &CompiledExpr, f: &mut impl FnMut(&CompiledExpr)) {
-    if let CompiledExprKind::BinOp {
-        op: BinOp::And,
-        left,
-        right,
-    } = &expr.kind
-    {
-        for_each_leaf_conjunct(left, &mut *f);
-        for_each_leaf_conjunct(right, f);
-    } else {
-        f(expr);
-    }
 }
 
 /// Derive one [`DerivedInterval`] per auto param (in `auto_params` order) from the
@@ -6820,54 +6696,6 @@ mod tests {
     /// Conjuncts are scored SEPARATELY: an `And` of two readable bounds flags
     /// nothing, and mixing in an unreadable conjunct flags only what that
     /// conjunct mentions opaquely.
-    /// The shared `And` walk both derivation consumers drive (review suggestion
-    /// 3). Pinned directly, not only through its two callers: it is now the
-    /// ONLY structural recursion in the family, so its contract — nested `And`
-    /// flattens left-to-right, anything else is its own single leaf, and no
-    /// `And` node is ever handed to the leaf callback — is what keeps
-    /// `derive_param_intervals` and `params_in_underivable_constraints` from
-    /// disagreeing about what a leaf is.
-    #[test]
-    fn for_each_leaf_conjunct_flattens_nested_ands_and_yields_non_and_verbatim() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-
-        let q = reify_core::ValueCellId::new("Derive", "q");
-
-        // A non-`And` expression is its own single leaf.
-        let leaf = cmp_ref_lit(BinOp::Ge, &q, 1.0);
-        let mut seen = 0usize;
-        super::for_each_leaf_conjunct(&leaf, &mut |_| seen += 1);
-        assert_eq!(seen, 1, "a non-`And` expression is its own single leaf");
-
-        // `((a AND b) AND c)` → three leaves, left to right, no `And` among them.
-        let a = cmp_ref_lit(BinOp::Ge, &q, 1.0);
-        let b = cmp_ref_lit(BinOp::Le, &q, 4.0);
-        let c = cmp_ref_lit(BinOp::Eq, &q, 2.0);
-        let nested = CompiledExpr::binop(
-            BinOp::And,
-            CompiledExpr::binop(BinOp::And, a, b, Type::Bool),
-            c,
-            Type::Bool,
-        );
-
-        let mut ops = Vec::new();
-        super::for_each_leaf_conjunct(&nested, &mut |leaf| {
-            if let reify_ir::CompiledExprKind::BinOp { op, .. } = &leaf.kind {
-                ops.push(*op);
-            } else {
-                panic!("every leaf here is a BinOp comparison");
-            }
-        });
-        assert_eq!(
-            ops,
-            vec![BinOp::Ge, BinOp::Le, BinOp::Eq],
-            "nested `And`s must flatten left-to-right, and no `And` node may reach the \
-             leaf callback — `derive_from_leaf` does not recurse, so an `And` that \
-             leaked through would derive nothing at all"
-        );
-    }
-
     #[test]
     fn params_in_underivable_constraints_splits_conjunctions() {
         use reify_core::Type;

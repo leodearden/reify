@@ -1,3 +1,87 @@
+//! A constraint's inequality leaves, each read oriented `greater ≥ lesser`
+//! (solver-crates-layering D15). The slack and floor collectors, HC4 and the
+//! solver's predicates all take their `Ge`/`Gt`/`Le`/`Lt` orientation from here.
+
+use reify_core::Type;
+use reify_ir::{BinOp, CompiledExpr, CompiledExprKind};
+
+/// One order comparison, read as `greater ≥ lesser` (`>` when `strict`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InequalityLeaf<'a> {
+    pub(crate) greater: &'a CompiledExpr,
+    pub(crate) lesser: &'a CompiledExpr,
+    pub(crate) strict: bool,
+}
+
+impl<'a> InequalityLeaf<'a> {
+    /// `Some` for a `>=`, `>`, `<=` or `<` node; `None` for anything else,
+    /// `And` included: split conjunctions with [`for_each_leaf_conjunct`].
+    pub(crate) fn of(leaf: &'a CompiledExpr) -> Option<Self> {
+        let CompiledExprKind::BinOp { op, left, right } = &leaf.kind else {
+            return None;
+        };
+        let (greater, lesser) = match op {
+            BinOp::Ge | BinOp::Gt => (left, right),
+            BinOp::Le | BinOp::Lt => (right, left),
+            _ => return None,
+        };
+        Some(Self {
+            greater,
+            lesser,
+            strict: matches!(op, BinOp::Gt | BinOp::Lt),
+        })
+    }
+
+    /// `greater − lesser`: positive when the leaf holds with margin.
+    pub(crate) fn slack(&self) -> CompiledExpr {
+        CompiledExpr::binop(
+            BinOp::Sub,
+            self.greater.clone(),
+            self.lesser.clone(),
+            self.slack_type().clone(),
+        )
+    }
+
+    /// The slack's type, which is the greater operand's.
+    pub(crate) fn slack_type(&self) -> &'a Type {
+        &self.greater.result_type
+    }
+}
+
+/// Visit every LEAF CONJUNCT of `expr` — i.e. split on `BinOp::And` all the way
+/// down and hand `f` each non-`And` node, in left-to-right order. A non-`And`
+/// expression is its own single leaf.
+///
+/// THE ONLY `And`-splitting recursion in the crate. The slack and floor
+/// collectors (through [`for_each_inequality_leaf`]), the bound derivation and
+/// the pre-solve refutation all drive it, so they cannot disagree about what a
+/// leaf is. If a future change teaches them another STRUCTURAL connective —
+/// splitting `Or`, the blind spot the abstention docs repeatedly name — it
+/// belongs here, once, and every caller inherits it.
+pub(crate) fn for_each_leaf_conjunct(expr: &CompiledExpr, f: &mut impl FnMut(&CompiledExpr)) {
+    if let CompiledExprKind::BinOp {
+        op: BinOp::And,
+        left,
+        right,
+    } = &expr.kind
+    {
+        for_each_leaf_conjunct(left, &mut *f);
+        for_each_leaf_conjunct(right, f);
+    } else {
+        f(expr);
+    }
+}
+
+/// Visit every inequality leaf of `expr`'s `And` conjunction, left to right.
+/// `==`, `!=`, `Or` and non-comparison conjuncts yield nothing.
+pub(crate) fn for_each_inequality_leaf(expr: &CompiledExpr, mut f: impl FnMut(InequalityLeaf<'_>)) {
+    for_each_leaf_conjunct(expr, &mut |leaf| {
+        if let Some(leaf) = InequalityLeaf::of(leaf) {
+            f(leaf);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
