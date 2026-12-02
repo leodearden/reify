@@ -581,6 +581,8 @@ impl<'a> Lowering<'a> {
         // `pending_cfg` and drained into the import's `cfg_predicates` field.
         let mut pending_annotations: Vec<Annotation> = Vec::new();
         let mut pending_cfg: Vec<Pragma> = Vec::new();
+        let root_is_error = node.is_error();
+        let mut first_debris: Option<tree_sitter::Node> = None;
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             match child.kind() {
@@ -795,11 +797,45 @@ impl<'a> Lowering<'a> {
                     // leak past a syntax error to the next successfully-parsed declaration.
                     let _ = std::mem::take(&mut pending_annotations);
                     let _ = std::mem::take(&mut pending_cfg);
-                    self.diagnose_error_node(child, "source file");
+                    if !root_is_error {
+                        self.diagnose_error_node(child, "source file");
+                    }
+                }
+                _ if root_is_error => {
+                    if !child.is_extra() {
+                        first_debris.get_or_insert(child);
+                    }
                 }
                 _ => self.warn_unexpected_child(child, "source file"),
             }
         }
+        if root_is_error {
+            self.diagnose_error_root(node, first_debris);
+        }
+    }
+
+    /// Diagnose an `ERROR` root once, after its declarations were dispatched.
+    ///
+    /// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md),
+    /// docs/prds/v0_6/syntax-lowering-contract.md D2: under an `ERROR` root the unhandled
+    /// top-level children are recovery debris, so reporting each as an unexpected child names
+    /// tokens rather than the break. When some child holds a fault, the root's innermost
+    /// faults locate it. When none does (an unclosed body at end of input), the root's only
+    /// fault is the root, whose span is the whole file from line 1, so the first debris token
+    /// (the start of the construct left open) anchors the report instead.
+    fn diagnose_error_root(
+        &self,
+        root: tree_sitter::Node,
+        first_debris: Option<tree_sitter::Node>,
+    ) {
+        let mut cursor = root.walk();
+        let has_inner_fault = root.children(&mut cursor).any(|c| c.has_error());
+        let anchor = if has_inner_fault {
+            root
+        } else {
+            first_debris.unwrap_or(root)
+        };
+        self.diagnose_error_node(anchor, "source file");
     }
 
     /// Record the module-namespace binding, if any, that one
