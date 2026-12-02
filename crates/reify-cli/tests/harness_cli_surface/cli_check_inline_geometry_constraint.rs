@@ -182,3 +182,80 @@ fn check_refuses_an_inline_geometry_query_the_hoist_cannot_reach() {
         );
     }
 }
+
+/// Task 10037 review: an inline geometry query reading a name a guarded group
+/// declares is refused at compile time, never lifted into an unconditional
+/// let that fails to realize whenever the declaring arm is inactive. Not
+/// OCCT-gated: the refusal is compile-time.
+#[test]
+fn check_refuses_an_inline_geometry_query_over_a_conditionally_declared_name() {
+    for (stem, body) in [
+        (
+            "geocd1",
+            "structure def ElseArm {\n    param on : Bool = true\n    \
+             where on {\n        constraint on\n    } else {\n        \
+             param g : Length = 5mm\n        \
+             constraint volume(box(g, g, g)) > 1mm^3\n    }\n}",
+        ),
+        (
+            "geocd2",
+            "structure def OffArm {\n    param on : Bool = false\n    \
+             where on {\n        param g : Length = 5mm\n        \
+             constraint volume(box(g, g, g)) > 1mm^3\n    }\n}",
+        ),
+    ] {
+        let out = check_module(stem, body);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let both = format!("{stdout}{stderr}");
+        assert!(
+            !out.status.success(),
+            "{stem}: a refused query must exit non-zero;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            both.contains("is never realized in this position"),
+            "{stem}: expected the refusal;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        for lifted in [
+            "failed to compile geometry operation",
+            "unguarded reference to guarded cell",
+        ] {
+            assert!(
+                !both.contains(lifted),
+                "{stem}: `{lifted}` means the query was lifted;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        assert!(
+            !stdout.contains("INDETERMINATE"),
+            "{stem}: refused at compile time, never evaluated;\nstdout:\n{stdout}"
+        );
+    }
+}
+
+/// Task 10037 review: the refusal's remedy. With the queried name declared at
+/// structure level, a guarded query whose arm is inactive checks clean.
+#[test]
+fn check_passes_a_guarded_inline_geometry_query_whose_arm_is_inactive() {
+    if !reify_kernel_occt::OCCT_AVAILABLE {
+        eprintln!("skipping: OCCT unavailable, so no volume() can be realized");
+        return;
+    }
+
+    let out = check_module(
+        "geocd3",
+        "structure def Remedy {\n    param g : Length = 5mm\n    \
+         param on : Bool = false\n    \
+         where on {\n        constraint volume(box(g, g, g)) > 1mm^3\n    }\n}",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the remedy must check clean: {:?};\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        !stdout.contains("INDETERMINATE") && !format!("{stdout}{stderr}").contains("error:"),
+        "expected no INDETERMINATE and no error;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

@@ -296,6 +296,22 @@ struct HoistProbe {
     not_hoisted: usize,
     /// The names of all `__geoq_`-prefixed realizations across all templates.
     hoisted: Vec<String>,
+    /// How many Warnings contain [`UNGUARDED_REF_WARNING`]. That lint (the
+    /// reference-safety block of `compile_entity`) carries no `DiagnosticCode`,
+    /// so this message fragment is its only handle.
+    unguarded_refs: usize,
+}
+
+/// The message fragment of the warning for an unconditional read of a cell a
+/// guarded group declares.
+const UNGUARDED_REF_WARNING: &str = "unguarded reference to guarded cell";
+
+/// How many Warnings in `diagnostics` contain [`UNGUARDED_REF_WARNING`].
+fn unguarded_ref_warnings(diagnostics: &[Diagnostic]) -> usize {
+    diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning && d.message.contains(UNGUARDED_REF_WARNING))
+        .count()
 }
 
 /// Parse + compile `source` into a [`HoistProbe`].
@@ -324,24 +340,28 @@ fn compile_probe(source: &str) -> HoistProbe {
         errors,
         not_hoisted: not_hoisted_errors(&compiled.diagnostics).len(),
         hoisted,
+        unguarded_refs: unguarded_ref_warnings(&compiled.diagnostics),
     }
 }
 
 /// Assert the hoist-specific invariants: exactly `expected_hoists` `__geoq_`
 /// realizations, zero `unresolved name` Error diagnostics, and exactly
 /// `expected_not_hoisted` `InlineGeometryQueryNotHoisted` Errors — one per
-/// inline query left in a position the hoist cannot reach.
+/// inline query left in a position the hoist cannot reach. Returns the probe
+/// for any further assertion.
 fn assert_hoist_scope(
     what: &str,
     source: &str,
     expected_hoists: usize,
     expected_not_hoisted: usize,
-) {
+) -> HoistProbe {
+    let probe = compile_probe(source);
     let HoistProbe {
         errors,
         not_hoisted,
         hoisted,
-    } = compile_probe(source);
+        ..
+    } = &probe;
     let unresolved: Vec<&String> = errors
         .iter()
         .filter(|m| m.contains("unresolved name"))
@@ -360,10 +380,11 @@ fn assert_hoist_scope(
         hoisted.len()
     );
     assert_eq!(
-        not_hoisted, expected_not_hoisted,
+        *not_hoisted, expected_not_hoisted,
         "{what}: expected exactly {expected_not_hoisted} InlineGeometryQueryNotHoisted \
          Error(s) (all errors: {errors:?})"
     );
+    probe
 }
 
 /// `ExprKind::Quantifier` binder: `forall s in sizes: volume(box(s, s, s))`. The
@@ -591,15 +612,17 @@ fn constraint_binder_scoped_query_is_not_hoisted_but_its_sibling_is() {
 //
 // A constraint inside a `where <guard> { … } else { … }` block hoists like a
 // top-level one. The synthetic `__geoq_<N>` lets are minted at the TOP LEVEL,
-// immediately before the outermost group: a geometry let inside a guarded arm
-// emits no realization, and every group-declared name is registered in the
-// flat entity scope, so a top-level let resolves the predicate's free names.
+// immediately before the outermost group, because a geometry let inside a
+// guarded arm emits no realization. A top-level let is unconditional, so only
+// an arm query over unconditionally declared names is lifted; a query over a
+// conditionally declared name is refused (section "Conditionally declared
+// names are never lifted" below).
 // ---------------------------------------------------------------------------
 
-/// Constraints in a where arm, a nested where arm and an else arm all hoist,
-/// numbered in source+post order from one counter, into top-level query-only
-/// realizations. The group-declared `g` resolves inside its hoisted let, and
-/// the unguarded constraint keeps its source index.
+/// Constraints in a where arm, a nested where arm and an else arm, each
+/// querying the unconditional `w`, all hoist, numbered in source+post order
+/// from one counter, into top-level query-only realizations. No lifted let
+/// reads a guarded cell, and the unguarded constraint keeps its source index.
 #[test]
 fn guarded_group_inline_query_args_hoist_into_top_level_query_only_realizations() {
     let compiled = compile_clean(
@@ -608,8 +631,7 @@ fn guarded_group_inline_query_args_hoist_into_top_level_query_only_realizations(
     param on : Bool = true
     constraint w > 1mm
     where on {
-        param g : Length = 5mm
-        constraint volume(box(g, g, g)) > g * g * g * 0.5
+        constraint volume(box(w, w, w)) > w * w * w * 0.5
         where on {
             constraint volume(box(w, w, w)) > w * w * w * 0.5
         }
@@ -657,6 +679,12 @@ fn guarded_group_inline_query_args_hoist_into_top_level_query_only_realizations(
         unguarded,
         [&ConstraintNodeId::new("GG", 0)],
         "only the unguarded `w > 1mm` is unconditional, at its source index"
+    );
+    assert_eq!(
+        unguarded_ref_warnings(&compiled.diagnostics),
+        0,
+        "no lifted let reads a guarded cell: {:?}",
+        compiled.diagnostics
     );
 }
 
@@ -949,4 +977,131 @@ purpose review(subject : P) {{
     constraint volume(g) > 1mm * 1mm * 1mm * 0.5
 }}"
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Conditionally declared names are never lifted (task 10037 review)
+//
+// A lifted `__geoq_<N>` let is unconditional. A `param`/`let` declared inside
+// a guarded group (either arm, any depth), or carrying its own `where` clause,
+// is a guarded cell: when its guard is false it does not exist, and an
+// unconditional let reading it fails to realize. So an inline query whose
+// argument reads such a name is never lifted; it is the coded compile Error,
+// whose remedy is to declare those names unconditionally.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn where_arm_query_over_an_arm_declared_name_is_not_lifted() {
+    let source = r#"structure def C1 {
+    param on : Bool = true
+    where on {
+        param g : Length = 5mm
+        constraint volume(box(g, g, g)) > g * g * g * 0.5
+    }
+}"#;
+    assert_hoist_scope("where arm, arm-declared `g`", source, 0, 1);
+}
+
+#[test]
+fn else_arm_query_over_an_arm_declared_name_is_not_lifted() {
+    let source = r#"structure def C2 {
+    param on : Bool = true
+    where on {
+        constraint on
+    } else {
+        param g : Length = 5mm
+        constraint volume(box(g, g, g)) > g * g * g * 0.5
+    }
+}"#;
+    assert_hoist_scope("else arm, arm-declared `g`", source, 0, 1);
+}
+
+#[test]
+fn nested_arm_query_over_an_outer_arm_declared_name_is_not_lifted() {
+    let source = r#"structure def C3 {
+    param on : Bool = true
+    where on {
+        param g : Length = 5mm
+        where on {
+            constraint volume(box(g, g, g)) > g * g * g * 0.5
+        }
+    }
+}"#;
+    assert_hoist_scope("nested arm, outer-arm-declared `g`", source, 0, 1);
+}
+
+/// The conditional set is entity-wide: a query in one group over a name
+/// another group declares is refused too.
+#[test]
+fn query_over_a_name_another_group_declares_is_not_lifted() {
+    let source = r#"structure def C4 {
+    param on : Bool = false
+    param w : Length = 10mm
+    where on {
+        param g : Length = 5mm
+    }
+    where w > 1mm {
+        constraint volume(box(g, g, g)) > g * g * g * 0.5
+    }
+}"#;
+    assert_hoist_scope("cross-group `g`", source, 0, 1);
+}
+
+#[test]
+fn self_path_query_over_an_arm_declared_name_is_not_lifted() {
+    let source = r#"structure def C5 {
+    param on : Bool = true
+    where on {
+        param g : Length = 5mm
+        constraint volume(box(self.g, self.g, self.g)) > g * g * g * 0.5
+    }
+}"#;
+    assert_hoist_scope("where arm, `self.g`", source, 0, 1);
+}
+
+#[test]
+fn query_over_a_member_level_where_declared_name_is_not_lifted() {
+    let source = r#"structure def C6 {
+    param on : Bool = false
+    param g : Length = 5mm where on
+    constraint volume(box(g, g, g)) > g * g * g * 0.5 where on
+}"#;
+    assert_hoist_scope("member-level `where` on `g`", source, 0, 1);
+}
+
+#[test]
+fn constraint_def_instantiation_over_a_conditionally_declared_name_is_not_lifted() {
+    let source = r#"constraint def MinVol {
+    param w : Length
+    volume(box(w, w, w)) > w * w * w * 0.5
+}
+
+structure def C7 {
+    param on : Bool = true
+    param g : Length = 5mm where on
+    constraint MinVol(w: g)
+}"#;
+    assert_hoist_scope("instantiation over a `where`-declared `g`", source, 0, 1);
+}
+
+/// In one arm, the query over the unconditional `w` is lifted and the query
+/// over the arm-declared `g` is refused, and the compiler never synthesizes an
+/// unguarded reference.
+#[test]
+fn arm_lifts_its_unconditional_query_and_refuses_its_conditional_one() {
+    let source = r#"structure def C8 {
+    param w : Length = 10mm
+    param on : Bool = true
+    where on {
+        param g : Length = 5mm
+        constraint volume(box(w, w, w)) > w * w * w * 0.5
+        constraint volume(box(g, g, g)) > g * g * g * 0.5
+    }
+}"#;
+    let probe = assert_hoist_scope("mixed arm", source, 1, 1);
+    assert_eq!(
+        probe.unguarded_refs, 0,
+        "the compiler never synthesizes an unguarded reference (errors: {:?})",
+        probe.errors
+    );
 }
