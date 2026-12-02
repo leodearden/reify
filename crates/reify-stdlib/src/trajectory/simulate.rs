@@ -5,24 +5,12 @@
 //!
 //! # Scope / pure-Rust layer
 //!
-//! Like the sibling submodules (`spline.rs`, `sampling.rs`, `impulse_shaper.rs`,
-//! `gcode_import.rs`) and `modal/transient.rs`, this module is a **pure-Rust
-//! f64 layer** — all inputs and outputs are plain Rust types with no
-//! `reify_ir::Value` dependency.
+//! Like the sibling submodules (`spline.rs`, `sampling.rs`, `impulse_shaper.rs`)
+//! and `modal/transient.rs`, this module is a **pure-Rust f64 layer** — all
+//! inputs and outputs are plain Rust types with no `reify_ir::Value`
+//! dependency. The Value boundary is `trampoline.rs::simulate_trajectory_value`,
+//! with the Value conversions in `marshal.rs`.
 //!
-//! The following are **deferred** to the downstream Value-wiring task (π
-//! ComputeNode trampoline / dedicated dispatch):
-//! - `eval_trajectory` match-arm dispatch wiring
-//! - Value marshalling (EndEffectorTrack Value construction)
-//! - FK-snapshot integration (Value-level `snapshot`/`end_effector_pose`)
-//! - `.ri` accessor bodies (`end_effector_track`, `deviation_from_nominal`,
-//!   `peak_deviation`) — currently stub TODO(θ) bodies in trajectory.ri // ptodo:allow trajectory θ-phase stub, no live task
-//!
-//! # Dead-code suppression
-//!
-//! The public(crate) API here is tested at the pure-function level ahead of
-//! the π consumer that will wire it to the Value layer.  Suppress the lint
-//! rather than adding a premature marshalling layer.
 //! # Robustness contract
 //!
 //! `simulate_trajectory_core` handles all degenerate inputs without panicking:
@@ -33,15 +21,6 @@
 //! - **Consistent output shaping**: `vibration_offset`, `nominal_pose`, and
 //!   `combined_pose` outer length always equals `effector_locations.len()`;
 //!   inner lengths always equal `t_samples.len()`.
-//!
-//! # Downstream wiring (deferred to π trampoline task)
-//!
-//! Value marshalling, `eval_trajectory` dispatch, FK-snapshot integration,
-//! `EndEffectorTrack` Value construction, and the `.ri` accessor bodies
-//! (`end_effector_track`, `deviation_from_nominal`, `peak_deviation`) are owned
-//! by the downstream Value-wiring task — exactly as ζ owns impulse-shaper
-//! marshalling and the modal ι trampoline owns `transient_response` marshalling.
-#![allow(dead_code)]
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -58,8 +37,7 @@
 /// * `duration ≤ 0` or non-finite → returns a safe positive floor of `1e-6` s
 ///   so callers always receive a finite positive dt.
 /// * Non-positive or non-finite entries in `freqs_hz` are ignored.
-// G-allow: simulate_trajectory forward-pass helper (modal-aware dt), task #3869 (θ — simulate_trajectory, DONE); entry point simulate_trajectory_value is wired via `simulate_trajectory_trampoline` in trajectory_ops.rs; helper is 0-external-caller by design.
-pub(crate) fn modal_aware_dt(freqs_hz: &[f64], duration: f64) -> f64 {
+fn modal_aware_dt(freqs_hz: &[f64], duration: f64) -> f64 {
     // Guard duration.
     let safe_duration = if duration.is_finite() && duration > 0.0 {
         duration
@@ -199,8 +177,7 @@ pub(crate) struct Pose3 {
 ///
 /// The chain must be in topological order (parent before child) with the
 /// effector link last.  An empty chain returns the identity pose.
-// G-allow: simulate_trajectory forward-pass helper (nominal FK chain), task #3869 (θ — simulate_trajectory, DONE); entry point simulate_trajectory_value is wired via `simulate_trajectory_trampoline` in trajectory_ops.rs; helper is 0-external-caller by design.
-pub(crate) fn nominal_fk_chain(link_chain: &[SpatialTransform6]) -> Pose3 {
+fn nominal_fk_chain(link_chain: &[SpatialTransform6]) -> Pose3 {
     // R maps from world frame to current accumulated frame (same direction as E).
     let mut r_acc = [[1.0_f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let mut p_world = [0.0_f64; 3];
@@ -320,8 +297,7 @@ fn rotation_matrix_to_quat(e: [[f64; 3]; 3]) -> [f64; 4] {
 ///
 /// # Returns
 /// `[n_locations][n_times]` physical vibration displacement time series.
-// G-allow: simulate_trajectory forward-pass helper (modal superposition), task #3869 (θ — simulate_trajectory, DONE); entry point simulate_trajectory_value is wired via `simulate_trajectory_trampoline` in trajectory_ops.rs; helper is 0-external-caller by design.
-pub(crate) fn superpose_modes(
+fn superpose_modes(
     times: &[f64],
     modes: &[(f64, f64, Vec<f64>)],  // (omega, zeta, forcing)
     location_coeffs: &[Vec<f64>],
@@ -357,8 +333,7 @@ pub(crate) fn superpose_modes(
 /// The dot product at each time step uses the common DOF length
 /// `min(forces[j].len(), projections[i].len())` — surplus entries are silently
 /// ignored rather than indexing out of bounds.
-// G-allow: simulate_trajectory forward-pass helper (forces → modal forcing history), task #3869 (θ — simulate_trajectory, DONE); entry point simulate_trajectory_value is wired via `simulate_trajectory_trampoline` in trajectory_ops.rs; helper is 0-external-caller by design.
-pub(crate) fn forces_to_forcing_history(
+fn forces_to_forcing_history(
     forces: &[Vec<f64>],
     projections: &[Vec<f64>],
 ) -> Vec<Vec<f64>> {
