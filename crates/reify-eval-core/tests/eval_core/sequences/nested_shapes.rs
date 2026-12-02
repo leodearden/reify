@@ -52,9 +52,8 @@ pub fn shapes(reference: &mut Reference, solve: &ModelPath) -> BTreeSet<Shape> {
 fn follows(trial: &Trial) -> bool {
     let mut inner = trial.reference().openers_tried();
     inner.any(|(opener, _)| {
-        trial
-            .answers()
-            .any(|(path, answer)| path == opener && answer.node == Some(ToyKind::Solve))
+        let answer = trial.answer(opener);
+        answer.is_some_and(|answer| answer.node == Some(ToyKind::Solve))
     })
 }
 

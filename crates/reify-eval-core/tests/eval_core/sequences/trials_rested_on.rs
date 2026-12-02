@@ -13,11 +13,11 @@
 //! which depended answered "cycle" or a limit failure, facts about paths
 //! no later check re-derives, nor where a view-opener (a solve or a probe)
 //! ran trials inside a trial, whose reads the outer trial's set does not
-//! see (contract 6, a view inside a view). A call a trial dropped, its run stopped once it
-//! declared a child the trial read with no read of the call itself
-//! (contract 10), counts as a path of the trial as though it had answered:
-//! it depended by the same rule, and where it did, the inputs it read are
-//! members.
+//! see (contract 6, a view inside a view). A call a trial dropped, its run
+//! stopped once it declared a child the trial read with no read of the
+//! call itself (contract 10), counts as a path of the trial as though it
+//! had answered: it depended by the same rule, and where it did, the
+//! inputs it read are members.
 //!
 //! The census also compares a solve with the same member of a sibling
 //! instance answered earlier: alike before their views, but declared
