@@ -108,8 +108,8 @@ describe('PersistentViewState — runtime constructor shape', () => {
     };
     expect(state.version).toBe('2');
     // Note: the string-vs-number constraint is enforced by the `version: '2'`
-    // literal type in types.ts; the runtime check is exercised in the
-    // loadViewPersistence '(e3)' test below where the type guard actually runs.
+    // literal type in types.ts; the runtime check is exercised in
+    // persistentViewState.test.ts, which drives the type guard directly.
   });
 
   it('userViews array holds ViewDefinition objects with all required fields', () => {
@@ -227,40 +227,6 @@ describe('loadViewPersistence', () => {
         viewportCameras: {},
         timestamp: '2026-04-22T00:00:00.000Z',
         // no version
-      }),
-    );
-    expect(loadViewPersistence(TEST_PATH)).toBeNull();
-  });
-
-  it('(e2) returns null when userViews is not an array', () => {
-    localStorage.setItem(
-      `${STORAGE_KEY_PREFIX}${TEST_PATH}`,
-      JSON.stringify({
-        version: '2',
-        activeViewId: 'auto:default',
-        userViews: 'wrong',
-        explicit: {},
-        viewportCameras: {},
-        timestamp: '2026-04-22T00:00:00.000Z',
-      }),
-    );
-    expect(loadViewPersistence(TEST_PATH)).toBeNull();
-  });
-
-  it('(e3) returns null when version is numeric 2 instead of string "2"', () => {
-    // Exercises the real production type guard via the localStorage path.
-    // Strict equality `v['version'] !== '2'` rejects the number 2 without
-    // type coercion, so this asserts a concrete runtime behaviour rather than
-    // restating a compile-time invariant.
-    localStorage.setItem(
-      `${STORAGE_KEY_PREFIX}${TEST_PATH}`,
-      JSON.stringify({
-        version: 2, // numeric — strict equality guard rejects this
-        activeViewId: 'auto:default',
-        userViews: [],
-        explicit: {},
-        viewportCameras: {},
-        timestamp: '2026-04-22T00:00:00.000Z',
       }),
     );
     expect(loadViewPersistence(TEST_PATH)).toBeNull();
@@ -492,74 +458,5 @@ describe('viewPersistence — camera state round-trip (step-37)', () => {
       expect(loaded!.viewportCameras[`vp-${i}`].position[0]).toBe(i);
       expect(loaded!.viewportCameras[`vp-${i}`].zoom).toBe(i + 1);
     }
-  });
-});
-
-// step-7 RED: viewportLayout / splitRatio guard tests (task-4768 ε)
-describe('loadViewPersistence — viewportLayout / splitRatio guard (task-4768 ε)', () => {
-  beforeEach(() => { localStorage.clear(); });
-
-  it('(a) valid v2 payload WITHOUT viewportLayout and splitRatio still loads (missing-tolerance)', () => {
-    localStorage.setItem(
-      `${STORAGE_KEY_PREFIX}${TEST_PATH}`,
-      JSON.stringify({
-        version: '2',
-        activeViewId: 'auto:default',
-        userViews: [],
-        explicit: {},
-        viewportCameras: {},
-        timestamp: '2026-01-01T00:00:00.000Z',
-        // viewportLayout and splitRatio deliberately absent
-      }),
-    );
-    expect(loadViewPersistence(TEST_PATH)).not.toBeNull();
-  });
-
-  it('(b1) viewportLayout that is an array is REJECTED', () => {
-    localStorage.setItem(
-      `${STORAGE_KEY_PREFIX}${TEST_PATH}`,
-      JSON.stringify({
-        version: '2',
-        activeViewId: 'auto:default',
-        userViews: [],
-        explicit: {},
-        viewportCameras: {},
-        timestamp: '2026-01-01T00:00:00.000Z',
-        viewportLayout: [],
-      }),
-    );
-    expect(loadViewPersistence(TEST_PATH)).toBeNull();
-  });
-
-  it('(b2) viewportLayout that is null is REJECTED', () => {
-    localStorage.setItem(
-      `${STORAGE_KEY_PREFIX}${TEST_PATH}`,
-      JSON.stringify({
-        version: '2',
-        activeViewId: 'auto:default',
-        userViews: [],
-        explicit: {},
-        viewportCameras: {},
-        timestamp: '2026-01-01T00:00:00.000Z',
-        viewportLayout: null,
-      }),
-    );
-    expect(loadViewPersistence(TEST_PATH)).toBeNull();
-  });
-
-  it('(c) splitRatio that is a string is REJECTED', () => {
-    localStorage.setItem(
-      `${STORAGE_KEY_PREFIX}${TEST_PATH}`,
-      JSON.stringify({
-        version: '2',
-        activeViewId: 'auto:default',
-        userViews: [],
-        explicit: {},
-        viewportCameras: {},
-        timestamp: '2026-01-01T00:00:00.000Z',
-        splitRatio: '0.5',
-      }),
-    );
-    expect(loadViewPersistence(TEST_PATH)).toBeNull();
   });
 });

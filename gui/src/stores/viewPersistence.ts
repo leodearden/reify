@@ -10,6 +10,7 @@
  */
 
 import type { PersistentViewState } from '../types';
+import { isPersistentViewState, PERSISTENT_VIEW_STATE_VERSION } from './persistentViewState';
 
 // ---------------------------------------------------------------------------
 // Storage key
@@ -17,47 +18,6 @@ import type { PersistentViewState } from '../types';
 
 /** Prefix for all view-state localStorage keys. Full key: `${STORAGE_KEY_PREFIX}${absPath}`. */
 export const STORAGE_KEY_PREFIX = 'reify:views:';
-
-// ---------------------------------------------------------------------------
-// Type guard
-// ---------------------------------------------------------------------------
-
-/**
- * Runtime type-guard for PersistentViewState read from localStorage.
- * Checks required fields and their types; returns false on any mismatch.
- */
-function isPersistentViewState(value: unknown): value is PersistentViewState {
-  if (typeof value !== 'object' || value === null) return false;
-  const v = value as Record<string, unknown>;
-
-  if (v['version'] !== '2') return false;
-  if (typeof v['activeViewId'] !== 'string') return false;
-  if (!Array.isArray(v['userViews'])) return false;
-  if (typeof v['explicit'] !== 'object' || v['explicit'] === null || Array.isArray(v['explicit']))
-    return false;
-  if (
-    typeof v['viewportCameras'] !== 'object' ||
-    v['viewportCameras'] === null ||
-    Array.isArray(v['viewportCameras'])
-  )
-    return false;
-  if (typeof v['timestamp'] !== 'string') return false;
-  // viewportLayout and splitRatio are optional — validate WHEN PRESENT only
-  // (missing-field tolerance keeps old v2 layouts valid).
-  if ('viewportLayout' in v) {
-    if (
-      typeof v['viewportLayout'] !== 'object' ||
-      v['viewportLayout'] === null ||
-      Array.isArray(v['viewportLayout'])
-    )
-      return false;
-  }
-  if ('splitRatio' in v) {
-    if (typeof v['splitRatio'] !== 'number') return false;
-  }
-
-  return true;
-}
 
 // ---------------------------------------------------------------------------
 // Load
@@ -87,7 +47,7 @@ export function loadViewPersistence(absPath: string): PersistentViewState | null
         const legacyVersion = (parsed as Record<string, unknown>)['version'];
         console.warn(
           `[viewPersistence] Discarding persisted state for "${absPath}": ` +
-            `legacy schema version ${JSON.stringify(legacyVersion)} (expected "2"). ` +
+            `legacy schema version ${JSON.stringify(legacyVersion)} (expected ${JSON.stringify(PERSISTENT_VIEW_STATE_VERSION)}). ` +
             `Falling back to defaults.`,
         );
       }
