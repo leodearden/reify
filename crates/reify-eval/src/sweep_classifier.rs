@@ -106,7 +106,7 @@ impl ExtrudeSpan {
     /// `Symmetric` gives `-length / 2.0`: reify-ir documents
     /// [`GeometryOp::ExtrudeSymmetric`] as a `[0, length]` prism translated by
     /// `-length / 2` along the axis.
-    pub fn start_offset(self, length: f64) -> f64 {
+    fn start_offset(self, length: f64) -> f64 {
         match self {
             ExtrudeSpan::OneSided => 0.0,
             ExtrudeSpan::Symmetric => -length / 2.0,
