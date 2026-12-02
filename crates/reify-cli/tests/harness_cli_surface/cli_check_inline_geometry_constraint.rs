@@ -203,6 +203,13 @@ fn check_refuses_an_inline_geometry_query_over_a_conditionally_declared_name() {
              where on {\n        param g : Length = 5mm\n        \
              constraint volume(box(g, g, g)) > 1mm^3\n    }\n}",
         ),
+        (
+            "geocd4",
+            "structure def Inner {\n    param w : Length = 5mm\n}\n\n\
+             structure def WhereSub {\n    param on : Bool = false\n    \
+             sub s = Inner(w: 5mm) where on\n    \
+             where on {\n        constraint volume(box(s.w, s.w, s.w)) > 1mm^3\n    }\n}",
+        ),
     ] {
         let out = check_module(stem, body);
         let stdout = String::from_utf8_lossy(&out.stdout);

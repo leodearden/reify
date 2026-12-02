@@ -1069,6 +1069,24 @@ fn query_over_a_member_level_where_declared_name_is_not_lifted() {
     assert_hoist_scope("member-level `where` on `g`", source, 0, 1);
 }
 
+/// A `sub` with its own `where` clause is a conditionally declared name too:
+/// reading its member through `s.w` is never lifted.
+#[test]
+fn query_over_a_where_guarded_sub_is_not_lifted() {
+    let source = r#"structure def Inner {
+    param w : Length = 5mm
+}
+
+structure def C9 {
+    param on : Bool = false
+    sub s = Inner(w: 5mm) where on
+    where on {
+        constraint volume(box(s.w, s.w, s.w)) > 1mm^3
+    }
+}"#;
+    assert_hoist_scope("where-guarded `sub s`", source, 0, 1);
+}
+
 #[test]
 fn constraint_def_instantiation_over_a_conditionally_declared_name_is_not_lifted() {
     let source = r#"constraint def MinVol {

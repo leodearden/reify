@@ -63,15 +63,16 @@ fn is_hoistable_query_call(
 }
 
 /// The names of an entity's conditionally declared members: every top-level
-/// `Param`/`Let` carrying its own `where` clause, and every `Param`/`Let`
-/// inside a guarded group, in either arm and at any depth, whatever its own
-/// clause.
+/// `Param`/`Let`/`Sub` carrying its own `where` clause, and every
+/// `Param`/`Let`/`Sub` inside a guarded group, in either arm and at any depth,
+/// whatever its own clause.
 ///
-/// These are exactly the members the compiler turns into guarded cells:
-/// `compile_per_decl_guard` in `compile_entity`'s `Param`/`Let` arms, and
-/// `register_guarded_names`/`compile_block_guard` (guards.rs) for groups. A new
-/// guarded member kind belongs here too. The set is entity-wide, not per group,
-/// because a query in one group may read a name another group declares.
+/// These are the members the compiler guards: `compile_per_decl_guard` in
+/// `compile_entity`'s `Param`/`Let` arms, the `where`-clause `GuardState` of
+/// its `Sub` arm, and `register_guarded_names`/`compile_block_guard`
+/// (guards.rs) for groups. A new guarded member kind belongs here too. The set
+/// is entity-wide, not per group, because a query in one group may read a name
+/// another group declares.
 fn conditionally_declared_names(members: &[reify_ast::MemberDecl]) -> HashSet<String> {
     let mut names = HashSet::new();
     for member in members {
@@ -81,6 +82,9 @@ fn conditionally_declared_names(members: &[reify_ast::MemberDecl]) -> HashSet<St
             }
             reify_ast::MemberDecl::Let(l) if l.where_clause.is_some() => {
                 names.insert(l.name.clone());
+            }
+            reify_ast::MemberDecl::Sub(s) if s.where_clause.is_some() => {
+                names.insert(s.name.clone());
             }
             reify_ast::MemberDecl::GuardedGroup(group) => {
                 collect_arm_declared_names(&group.members, &mut names);
@@ -92,8 +96,8 @@ fn conditionally_declared_names(members: &[reify_ast::MemberDecl]) -> HashSet<St
     names
 }
 
-/// Insert into `names` every `Param`/`Let` name a guarded arm's `members`
-/// declare, nested groups included.
+/// Insert into `names` every `Param`/`Let`/`Sub` name a guarded arm's
+/// `members` declare, nested groups included.
 fn collect_arm_declared_names(members: &[reify_ast::MemberDecl], names: &mut HashSet<String>) {
     for member in members {
         match member {
@@ -102,6 +106,9 @@ fn collect_arm_declared_names(members: &[reify_ast::MemberDecl], names: &mut Has
             }
             reify_ast::MemberDecl::Let(l) => {
                 names.insert(l.name.clone());
+            }
+            reify_ast::MemberDecl::Sub(s) => {
+                names.insert(s.name.clone());
             }
             reify_ast::MemberDecl::GuardedGroup(group) => {
                 collect_arm_declared_names(&group.members, names);
