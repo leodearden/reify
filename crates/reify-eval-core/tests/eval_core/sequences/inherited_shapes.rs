@@ -1,11 +1,13 @@
-//! The census of what a new snapshot inherits (contract 4.4, leaf μ₁),
-//! from what the reference interpreter read answering the snapshot edited
-//! from and the new one, with no code shared with the core. A node is kept
-//! in a snapshot where a live request demanded it, or a demanded answer
-//! reads it, directly or through what it reads. Once a request that
-//! inherited is answered in full, the census looks for the two shapes the
-//! order of confirming turns on: a change that stops at a node answering
-//! the same, and a reader that leaves a place it read before.
+//! The census of what a new snapshot inherits (contract 4.4, 7.1, leaves
+//! μ₁ and μ₂), from what the reference interpreter read answering the
+//! snapshot edited from and the new one, with no code shared with the core.
+//! A node is kept in a snapshot where a live request demanded it, or a
+//! demanded answer reads it, directly or through what it reads. Once a
+//! request that inherited is answered in full, the census looks for the two
+//! shapes the order of confirming turns on, a change that stops at a node
+//! answering the same and a reader that leaves a place it read before, and
+//! for the two that inheriting a declarer turns on: a node answering alike
+//! whose run comes to declare a child it did not, or stops declaring one.
 
 use std::collections::BTreeSet;
 
@@ -44,6 +46,19 @@ pub fn shapes(earlier: Side<'_>, later: Side<'_>) -> BTreeSet<Shape> {
         .any(|node| left_a_place(earlier.reference, later.reference, node));
     if left {
         reached.insert(Shape::InheritedReaderLeftBranch);
+    }
+    for node in kept.intersection(&answered) {
+        if !answers_alike(earlier.reference, later.reference, node) {
+            continue;
+        }
+        let before = earlier.reference.steps_declared_by(node);
+        let after = later.reference.steps_declared_by(node);
+        if before.iter().any(|step| !after.contains(step)) {
+            reached.insert(Shape::InheritedChildDisappeared);
+        }
+        if after.iter().any(|step| !before.contains(step)) {
+            reached.insert(Shape::InheritedChildAppeared);
+        }
     }
     reached
 }
@@ -256,6 +271,93 @@ mod tests {
             ],
         };
         if let Err(mismatch) = check(&case, &toy_core) { panic!("{mismatch}") }
+    }
+
+    /// Root scope "r" whose member k is a call over the input a, declaring
+    /// its children while the input flag reads true: at its one site [1],
+    /// a cell over the call's sum divided by the input big, so the child
+    /// adds 0 and k answers a either way.
+    fn a_call_on_a_flag(holds: bool) -> Inputs {
+        let child = divided(cell([]), input("big"));
+        let k = when(call([input("a")], input("calls")), input("flag"));
+        inputs([
+            (root("r"), declaration(scope("r.m"))),
+            (named("r.m"), members([(step("k"), k)])),
+            (named("calls"), calls_value([site(&[1], false, 0, child)])),
+            (named("a"), int(3)),
+            (named("big"), int(1000)),
+            (named("flag"), flag(holds)),
+        ])
+    }
+
+    /// k demanded on `a_call_on_a_flag(holds)` and left live, the edit
+    /// `changes`, and k demanded on the edit.
+    fn flag_flipped_from(holds: bool, changes: Vec<(Key, Option<Val>)>) -> Reach {
+        let demand = || vec![r(&["k"])];
+        let case = Case {
+            inputs: a_call_on_a_flag(holds),
+            events: vec![
+                HostEvent::Evaluate {
+                    on: 0,
+                    paths: demand(),
+                    budget: None,
+                    then: Then::Leave,
+                },
+                HostEvent::Edit { from: 0, changes },
+                HostEvent::Evaluate {
+                    on: 1,
+                    paths: demand(),
+                    budget: None,
+                    then: Then::End,
+                },
+            ],
+        };
+        check(&case, &toy_core).unwrap_or_else(|mismatch| panic!("{mismatch}"))
+    }
+
+    /// The edit that sets flag to `to`.
+    fn flag_set(to: bool) -> (Key, Option<Val>) {
+        (named("flag"), Some(flag(to)))
+    }
+
+    #[test]
+    fn a_declarer_answering_alike_that_stops_declaring_a_child_reaches_disappeared() {
+        let reach = flag_flipped_from(true, vec![flag_set(false)]);
+        assert_eq!(reach.count(Shape::Inherited), 1, "{reach:?}");
+        assert_eq!(
+            reach.count(Shape::InheritedChildDisappeared),
+            1,
+            "{reach:?}"
+        );
+        assert_eq!(reach.count(Shape::InheritedChildAppeared), 0, "{reach:?}");
+    }
+
+    #[test]
+    fn a_declarer_answering_alike_that_comes_to_declare_a_child_reaches_appeared() {
+        let reach = flag_flipped_from(false, vec![flag_set(true)]);
+        assert_eq!(reach.count(Shape::Inherited), 1, "{reach:?}");
+        assert_eq!(reach.count(Shape::InheritedChildAppeared), 1, "{reach:?}");
+        assert_eq!(
+            reach.count(Shape::InheritedChildDisappeared),
+            0,
+            "{reach:?}"
+        );
+    }
+
+    #[test]
+    fn a_declarer_whose_answer_changes_reaches_neither_child_shape() {
+        for from in [true, false] {
+            let changes = vec![flag_set(!from), (named("a"), Some(int(4)))];
+            let reach = flag_flipped_from(from, changes);
+            assert_eq!(reach.count(Shape::Inherited), 1, "{reach:?}");
+            let shapes = [
+                Shape::InheritedChildDisappeared,
+                Shape::InheritedChildAppeared,
+            ];
+            for shape in shapes {
+                assert_eq!(reach.count(shape), 0, "{shape:?} from {from}: {reach:?}");
+            }
+        }
     }
 
     /// g goes to 250, which moves h to 2: the change does not stop at h,

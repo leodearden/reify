@@ -167,6 +167,16 @@ shapes! {
     /// changed left a branch, which must not be brought up to date for it
     /// (PRD 13.1 point 1).
     InheritedReaderLeftBranch,
+    /// After an `Inherited` request is answered in full, a node kept in the
+    /// snapshot edited from and answered in the new one, answering alike in
+    /// both, whose run declared a child in the earlier snapshot that it
+    /// does not declare in the later one (contract 7.1, leaf μ₂).
+    InheritedChildDisappeared,
+    /// After an `Inherited` request is answered in full, a node kept in the
+    /// snapshot edited from and answered in the new one, answering alike in
+    /// both, whose run declares a child in the later snapshot that it did
+    /// not declare in the earlier one (contract 7.1, leaf μ₂).
+    InheritedChildAppeared,
     /// A final answer the debug mode re-derived from its snapshot's index
     /// (check 3 of PRD 5.5), so a run shows check 3 ran.
     AnswerRederived,
