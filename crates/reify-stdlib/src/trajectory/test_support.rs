@@ -1,7 +1,7 @@
 //! Value and core-struct builders shared by the trajectory submodules' test modules.
 
 use reify_core::DimensionVector;
-use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use reify_ir::{PersistentMap, StructureInstanceData, Value};
 
 use super::simulate::{EndEffectorTrackData, Pose3};
 
@@ -11,12 +11,9 @@ use super::simulate::{EndEffectorTrackData, Pose3};
 /// inputs whose `content_hash` folds in every field.
 pub(super) fn instance(type_name: &str, fields: Vec<(String, Value)>) -> Value {
     let fields: PersistentMap<String, Value> = fields.into_iter().collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: type_name.to_string(),
-        version: 1,
-        fields,
-    }))
+    Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
+        type_name, fields,
+    )))
 }
 
 /// Loose tolerance for marshalled-spline knot-interpolation assertions
