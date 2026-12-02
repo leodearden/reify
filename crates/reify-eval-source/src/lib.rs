@@ -49,8 +49,10 @@ pub use unit_id::UnitId;
 #[derive(Debug, Clone)]
 pub struct SourceOutput {
     pub definitions: DefinitionList,
-    /// Every defect found in a member, each coded; the member stays in its
-    /// table.
+    /// Every defect found, each coded. A defect in a member leaves the
+    /// member in its table; a constraint not typed `Bool` stays there with
+    /// no unit. A definition that repeats an earlier name in its module is
+    /// reported and not listed.
     pub diagnostics: Vec<Diagnostic>,
 }
 

@@ -23,9 +23,11 @@ pub(crate) enum VerdictState {
 
 impl Verdict {
     /// The verdict of a Bool unit that evaluated to `value`, undefined as
-    /// `undefined` says, having read `about`. The second output types a
-    /// constraint's unit Bool, so any other defined value is an earlier
-    /// stage's fault: it panics, which the core answers as a fault.
+    /// `undefined` says, having read `about`. The second output gives a
+    /// constraint a unit only when its expression is typed Bool
+    /// (`reify_eval_source`'s `unit.rs::own_unit`), so any other defined
+    /// value is an earlier stage's defect: it panics, which the core answers
+    /// as a fault.
     pub(crate) fn of(value: &Value, undefined: Option<Undefined>, about: Vec<Ref>) -> Self {
         let state = match value {
             Value::Bool(true) => VerdictState::Satisfied,
