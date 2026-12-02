@@ -1595,6 +1595,8 @@ convert_to_blocked_enforce: true
 # restarted inside the window. Restart-only, so it goes live at the next fleet
 # restart.
 workflow_exit_contract_enforce: true
+# dark_factory:5796 PTODO liveness sweep, per reify PRD reify-audit-ptodo-detector §19. Restart-only.
+ptodo_liveness_sweep_enabled: true
 
 merge_deep:
   chain_cap: 6
