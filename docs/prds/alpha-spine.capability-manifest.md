@@ -1,6 +1,12 @@
 # Capability manifest — alpha-spine
 
-PRD: `docs/prds/alpha-spine.md`. Evidence verified against main `f8e47e232c` (2026-11-02). Bindings are pattern-anchored (symbol, file, section), never `file:line`. The YAML twin `alpha-spine.capability-manifest.yaml` carries the mechanical `delivered_check`s; both are kept in sync by hand after landing (overlay: "Correcting a landed check is THREE writes").
+PRD: `docs/prds/alpha-spine.md`.
+
+**Status:** **SHIPPED (alpha spine; v0.2-alpha and v0.3-alpha)** — all decomposition leaves (α1 #9727, α2 #9728, α4 #9729, β #9730, γ #9731, δ #9732, ε #9733, ζ #9734, ρ1 #9735, Ω1 #9736, ζ2 #9737, ρ2 #9738, Ω #9739, ω #9740, plus the dark-factory resume capstone κ dark_factory #8275) and the adopted leaves (#8116, #5646, #5762, #5763, #5312, #8102, #5404, #9652, #5503, #5504) **landed**.
+
+**The body below is the AS-AUTHORED design record.** The verdicts, evidence and delivered-check descriptors per leaf are dated measurements taken against main `f8e47e232c`, retained as provenance — they are not current statements of fact about the code. The PRD's LIVE sections (§5, §6, the cited §3 rulings D6 and D8, plus §7 as the seam-ownership record whose Status column is as of the decompose) are mapped in `alpha-spine.md`'s header.
+
+Evidence verified against main `f8e47e232c` (2026-11-02). Bindings are pattern-anchored (symbol, file, section), never `file:line`. The YAML twin `alpha-spine.capability-manifest.yaml` carries the mechanical `delivered_check`s; both are kept in sync by hand after landing (overlay: "Correcting a landed check is THREE writes").
 
 Every mechanical check below was confirmed ABSENT on main at the pin (polarity: a sound check fails when written, passes when its producer lands).
 
