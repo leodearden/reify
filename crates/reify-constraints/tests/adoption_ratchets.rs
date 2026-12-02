@@ -55,7 +55,7 @@ const RATCHETS: &[Ratchet] = &[
     Ratchet {
         name: "weight-sigma-fold-sites",
         home: "signed_term_contribution in src/predicates.rs (solver-crates-layering D15, leaf ν)",
-        baseline: 2,
+        baseline: 1,
         measure: Measure::Occurrences(Pattern {
             skip_items: SIGNED_TERM_EXPR_AND_TEST_ITEMS,
             ..Pattern::production(
