@@ -51,7 +51,7 @@ use super::design::{
 };
 use super::expected::{
     Expect, Expected, Invalid, Out, Typed, out_of, part_out, typed_bool, typed_calls, typed_decl,
-    typed_int, typed_log, typed_members, typed_problem, typed_shape, typed_solution,
+    typed_int, typed_members, typed_problem, typed_shape, typed_solution,
 };
 use crate::probe::{Log, Saw, Sight};
 use crate::toy;
@@ -1412,17 +1412,15 @@ impl Trace for Reference {
 }
 
 /// What a probe's read of `outcome` as an i64 gives: where the value read
-/// is another probe's log, that log.
+/// is another probe's log, that log. A failure the node answered is that
+/// failure, whatever it names.
 fn sight(outcome: Expect) -> Sight {
-    match typed_int(outcome.clone()) {
+    if let Expect::Value(Out::Log(log)) = outcome {
+        return Sight::Log(log);
+    }
+    match typed_int(outcome) {
         Typed::Value(value) => Sight::Int(value),
         Typed::Absent => Sight::Absent,
-        Typed::Failure(Failure::WrongType { found, .. }) if found == type_name::<Log>() => {
-            match typed_log(outcome) {
-                Typed::Value(log) => Sight::Log(log),
-                _ => unreachable!("a value of the log's type reads as a log"),
-            }
-        }
         Typed::Failure(failure) => Sight::Failed(failure),
     }
 }

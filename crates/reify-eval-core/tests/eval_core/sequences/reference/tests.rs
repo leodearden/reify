@@ -1776,3 +1776,43 @@ fn a_probe_whose_problem_is_absent_is_absent_and_one_whose_unknown_names_no_plac
         "as the solve fails"
     );
 }
+
+/// Root scope r: n, a cell over "n0" = 1; a probe p over its own unknown
+/// pk, a cell over "pk0" = 0, reading a cell over pk; a cell wrong over p,
+/// which reads p's log as an i64; and the probe log over n, trying 1 and
+/// 2, which reads wrong.
+fn probe_reading_a_cell_over_a_probe_r() -> Inputs {
+    let held = members([
+        (step("n"), cell([input("n0")])),
+        (step("pk"), cell([input("pk0")])),
+        (step("pc"), cell([sibling("pk")])),
+        (
+            step("p"),
+            probe(input("p.problem"), [sibling("pk")], [sibling("pc")]),
+        ),
+        (step("wrong"), cell([sibling("p")])),
+        (
+            step("log"),
+            probe(input("problem"), [sibling("n")], [sibling("wrong")]),
+        ),
+    ]);
+    let candidates = [1, 2].map(|n| vec![Part::Int(n)]);
+    let mut design = solve_r(held, problem(candidates, 1), &[("n0", 1), ("pk0", 0)]);
+    design.insert(named("p.problem"), problem([vec![Part::Int(5)]], 1));
+    design
+}
+
+#[test]
+fn a_probe_logs_a_node_that_answered_a_wrong_type_failure_naming_the_log_as_that_failure() {
+    let wrong = Sight::Failed(Failure::WrongType {
+        expected: type_name::<i64>(),
+        found: type_name::<Log>(),
+    });
+    let trial = vec![saw(wrong, false)];
+    assert_eq!(
+        answer(&probe_reading_a_cell_over_a_probe_r(), &at("r", &["log"])),
+        logged(vec![trial.clone(), trial]),
+        "wrong answered the failure of reading p's log as an i64, and nothing it read \
+         depended on n"
+    );
+}

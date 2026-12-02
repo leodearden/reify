@@ -167,10 +167,3 @@ pub fn typed_solution(read: Expect) -> Typed<Vec<Part>> {
         _ => None,
     })
 }
-
-pub fn typed_log(read: Expect) -> Typed<Log> {
-    typed(read, type_name::<Log>(), |out| match out {
-        Out::Log(log) => Some(log),
-        _ => None,
-    })
-}
