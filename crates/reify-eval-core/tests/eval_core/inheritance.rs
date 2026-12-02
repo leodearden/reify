@@ -315,6 +315,176 @@ fn reader_whose_earlier_read_changed_is_rechecked_before_the_branch_it_leaves() 
     core.end(second);
 }
 
+/// `detailed_big_estimate` with detailed over d and d2, and r picking
+/// arms/[detailed2], detailed2 being over detailed.
+fn detailed_twice_big_estimate() -> Members {
+    toy::members([
+        ("detailed", toy::cell(&["d", "d2"])),
+        ("detailed2", toy::cell_over([toy::sibling(&["detailed"])])),
+        ("arms", toy::scope("arms.members")),
+        (
+            "r",
+            toy::picker(toy::sibling(&["detailed2"]), toy::sibling(&["arms"])),
+        ),
+    ])
+}
+
+/// PRD 13.1 point 1 over two edits: an entry answered again with unchanged
+/// content must not move ahead of the readers it was read before. S2
+/// answers detailed again, alike; S3 flips it and changes what big read, and
+/// r, which reads detailed2 before big, still leaves big's branch before
+/// big is re-checked, so big's body never runs for S3.
+#[test]
+fn reader_first_rule_holds_across_successive_inheriting_edits() {
+    let mut core = with_big().build();
+    let mut inputs = arms_inputs(0, 2);
+    inputs.push(toy::named("d2", 0_i64));
+    inputs.extend(toy::root_scope("root", detailed_twice_big_estimate()));
+    let r = toy::member("r");
+    let s1 = core.snapshot(inputs.clone());
+    let (first, answer) = live_i64(&mut core, &s1, &r);
+    assert_eq!(answer, Answer::Final(Outcome::of(2000)), "r is big");
+
+    let second_edit = [toy::named("d", 1_i64), toy::named("d2", -1_i64)];
+    let s2 = edited(&s1, second_edit.clone());
+    let (second, answer) = live_i64(&mut core, &s2, &r);
+    assert_eq!(
+        answer,
+        Answer::Final(Outcome::of(2000)),
+        "detailed is 0 again"
+    );
+    core.end(first);
+
+    let third_edit = [toy::named("d", 2_i64), toy::named("bigsrc", 9_i64)];
+    let s3 = edited(&s2, third_edit.clone());
+    let big_runs = core.counters().body_runs(Big::ID);
+    let (third, answer) = live_i64(&mut core, &s3, &r);
+    assert_eq!(answer, Answer::Final(Outcome::of(3)), "r is estimate");
+    assert_eq!(
+        core.counters().body_runs(Big::ID),
+        big_runs,
+        "big's body does not run for S3"
+    );
+    let s3_inputs = with_changed(&with_changed(&inputs, &second_edit), &third_edit);
+    assert_eq!(
+        fresh_i64(with_big(), s3_inputs, std::slice::from_ref(&r)),
+        [3],
+        "r is a fresh core's"
+    );
+    core.end(second);
+    core.end(third);
+}
+
+/// Members `{prefix}1` … `{prefix}{length}`: the first a cell over the
+/// input `input`, each other a cell over the member before it, so that the
+/// last answers what `input` is, `length` cells deep.
+fn chain_over(prefix: &str, length: usize, input: &str) -> BTreeMap<Step, Declaration> {
+    (1..=length)
+        .map(|at| {
+            let cell = match at {
+                1 => toy::cell(&[input]),
+                _ => toy::cell_over([toy::sibling(&[format!("{prefix}{}", at - 1).as_str()])]),
+            };
+            (Step::named(format!("{prefix}{at}")), cell)
+        })
+        .collect()
+}
+
+/// How many cells deep big's src reads bigsrc: enough that big lies deeper
+/// than detailed while X reads v directly.
+const BIG_DEPTH: usize = 4;
+
+/// How many cells deep opts/[1] reads v: enough that detailed, once X reads
+/// opts/[1], lies deeper than big.
+const OPTS_DEPTH: usize = BIG_DEPTH + 2;
+
+/// The design of `reader_first_rule_holds_after_an_answer_comes_to_read_deeper`,
+/// as members of root scope "root". X picks opts/[s], where opts/[0] is v
+/// and opts/[1] is v through `OPTS_DEPTH` cells; detailed is over X; r picks
+/// arms/[detailed], where arms/[0] is big over bigsrc through `BIG_DEPTH`
+/// cells and arms/[1] is estimate.
+fn deepening_inputs(s: i64, v: i64, bigsrc: i64) -> Vec<(InputKey, Input)> {
+    let deepest_c = format!("c{OPTS_DEPTH}");
+    let mut opts = chain_over("c", OPTS_DEPTH, "v");
+    opts.insert(Step::index(0), toy::cell(&["v"]));
+    opts.insert(
+        Step::index(1),
+        toy::cell_over([toy::sibling(&[&deepest_c])]),
+    );
+    let deepest_b = format!("b{BIG_DEPTH}");
+    let mut arms = chain_over("b", BIG_DEPTH, "bigsrc");
+    let big = Declaration::new(Big::ID).bind("src", toy::sibling(&[&deepest_b]));
+    arms.insert(Step::index(0), big);
+    arms.insert(Step::index(1), toy::cell(&["est"]));
+    let mut inputs = vec![
+        toy::named("s", s),
+        toy::named("v", v),
+        toy::named("bigsrc", bigsrc),
+        toy::named("est", 3_i64),
+        toy::named("opts.members", Members(opts)),
+        toy::named("arms.members", Members(arms)),
+    ];
+    inputs.extend(toy::root_scope(
+        "root",
+        toy::members([
+            ("s", toy::cell(&["s"])),
+            ("opts", toy::scope("opts.members")),
+            (
+                "X",
+                toy::picker(toy::sibling(&["s"]), toy::sibling(&["opts"])),
+            ),
+            ("detailed", toy::cell_over([toy::sibling(&["X"])])),
+            ("arms", toy::scope("arms.members")),
+            (
+                "r",
+                toy::picker(toy::sibling(&["detailed"]), toy::sibling(&["arms"])),
+            ),
+        ]),
+    ));
+    inputs
+}
+
+/// After an answer comes to read deeper, the readers it was read before stay
+/// after it in the walk's order. S2 re-points X, keeping its content, at a
+/// place far deeper than big reads its input, so detailed, which reads X,
+/// comes to lie deeper than big, where before S2 it lay shallower. S3
+/// changes what X and big read and flips detailed, and r, which reads
+/// detailed before big, leaves big's branch before big is re-checked.
+#[test]
+fn reader_first_rule_holds_after_an_answer_comes_to_read_deeper() {
+    let mut core = with_big().build();
+    let r = toy::member("r");
+    let s1 = core.snapshot(deepening_inputs(0, 0, 2));
+    let (first, answer) = live_i64(&mut core, &s1, &r);
+    assert_eq!(answer, Answer::Final(Outcome::of(2000)), "r is big");
+
+    let s2 = edited(&s1, [toy::named("s", 1_i64)]);
+    let (second, answer) = live_i64(&mut core, &s2, &r);
+    assert_eq!(answer, Answer::Final(Outcome::of(2000)), "X is v still");
+    core.end(first);
+
+    let s3 = edited(&s2, [toy::named("v", 1_i64), toy::named("bigsrc", 9_i64)]);
+    let big_runs = core.counters().body_runs(Big::ID);
+    let (third, answer) = live_i64(&mut core, &s3, &r);
+    assert_eq!(answer, Answer::Final(Outcome::of(3)), "r is estimate");
+    assert_eq!(
+        core.counters().body_runs(Big::ID),
+        big_runs,
+        "big's body does not run for S3"
+    );
+    assert_eq!(
+        fresh_i64(
+            with_big(),
+            deepening_inputs(1, 1, 9),
+            std::slice::from_ref(&r)
+        ),
+        [3],
+        "r is a fresh core's"
+    );
+    core.end(second);
+    core.end(third);
+}
+
 /// How many index entries a fresh evaluation of a root scope with `parts`
 /// cell members, all demanded, touches, and how many paths it answered.
 fn fresh_touches(parts: usize) -> (u64, u64) {
