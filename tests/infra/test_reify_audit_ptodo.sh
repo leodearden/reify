@@ -81,10 +81,13 @@
 #     ratchet, closing the residual the bullet above leaves open: a PRESENT
 #     binary keeps (c)-(g) running, but that gate is High-severity only while
 #     phantom-tracking is MEDIUM, so a degraded run still exits green with the
-#     ratchet unrun.  Opt-in and default-off, because that degradation is the
-#     COMMON warm-lane state and must not red every task branch; the one caller
-#     that arms it is scripts/verify.sh's selective-infra leaf for this file
-#     under --scope staged — a hook-gated `git commit` on main, which is NOT
+#     ratchet unrun.  Opt-in and default-off, because a degraded skip stays
+#     routine wherever REIFY_AUDIT_NO_COLD_BUILD=1 meets a stamped warm-lane
+#     target/ (guard rc 75) and reachable after any failed rebuild (guard rc
+#     125; since #7691 a successful no-op rebuild returns 0), and those runs
+#     must not red; the one caller that arms it is scripts/verify.sh's
+#     selective-infra leaf for this file under --scope staged — a hook-gated
+#     `git commit` on main, which is NOT
 #     the same as "every main landing": the DF_VERIFY_ROLE=merge tier
 #     suppresses that leaf entirely and runs this file from the run_all.sh
 #     pool under REIFY_AUDIT_NO_COLD_BUILD=1, where the same skip stays
@@ -617,16 +620,17 @@ if [ "$_guard_rc" -eq 75 ]; then
     RATCHET_SKIP=1
 elif [ "$_guard_rc" -ne 0 ]; then
     # Any other nonzero rc — 125 from reify_audit_guard means the binary is
-    # STILL judged stale after the rebuild path ran.  That covers two very
-    # different worlds: a failed `cargo build -p reify-audit` (no usable
-    # detector at all), and a build that was a legitimate no-op — cargo's
-    # fingerprint says up-to-date — while the on-disk mtime still predates the
-    # last crates/reify-audit commit, e.g. a warm-lane seeded target/ with
-    # stamped mtimes, where the binary is fully usable.
+    # STILL judged stale after the rebuild path ran.  Since #7691 that means
+    # the `cargo build -p reify-audit` FAILED — with nothing on disk to run, or
+    # with an older binary still executable — or that $REIFY_AUDIT_BIN is not
+    # cargo's own artifact (a copy or stub elsewhere, or a build redirected by
+    # CARGO_BUILD_TARGET_DIR/CARGO_BUILD_TARGET), which runs fine but is old by
+    # mtime.  A successful no-op rebuild of cargo's own artifact returns 0, not
+    # 125, even against a stamped target/.
     #
     # So split on detector USABILITY, exactly as the rc-75 partition above
-    # does (#5962 review).  Collapsing both worlds into one unconditional
-    # `exit 1` would turn every stamped-mtime warm-lane run into a hard RED
+    # does (#5962 review).  Collapsing every world into one unconditional
+    # `exit 1` would hard-RED every run against an executable-but-stale binary
     # while emitting a diagnostic ("could not be made usable") that is
     # factually wrong about an executable binary.
     if [ -x "$REIFY_AUDIT_BIN" ]; then
@@ -678,9 +682,10 @@ fi
 # that still exits 0 on the strength of the staleness-tolerant (c)-(g) hard
 # gate.  That gate is High-severity only, while phantom-tracking is MEDIUM,
 # so on the hook-gated `--scope staged` main-landing path — where
-# REIFY_AUDIT_NO_COLD_BUILD is deliberately unset and a no-op rebuild against
-# a stamped target/ mtime yields guard rc 125 with the binary still
-# executable — the gate can report green having never run the ratchet.  A
+# REIFY_AUDIT_NO_COLD_BUILD is deliberately unset, and a FAILED rebuild (or a
+# $REIFY_AUDIT_BIN that is not cargo's own artifact) yields guard rc 125 with
+# the binary still executable; since #7691 a successful no-op rebuild returns
+# 0 — the gate can report green having never run the ratchet.  A
 # caller that cannot tolerate that sets this knob; scripts/verify.sh sets it
 # on exactly the one selective-infra leaf it emits for this file under
 # --scope staged.
@@ -708,14 +713,17 @@ if [ "${REIFY_PTODO_RATCHET_REQUIRED:-0}" = "1" ] && [ "$RATCHET_SKIP" != "0" ];
     # for.  That rc comes OUT of the rebuild path: reify_audit_guard has ALREADY
     # run `cargo build --release -q -p reify-audit` and the binary is still
     # judged stale, so the generic "build a fresh detector" advice is the very
-    # command that just ran, and an operator who follows it gets a no-op plus a
-    # second identical refusal while every `git commit` on main stays blocked.
-    # What is actually stale there is the MTIME, not the build product: cargo's
-    # fingerprint says up-to-date while the on-disk mtime predates the last
-    # crates/reify-audit commit (a warm-lane seeded target/ with stamped
-    # mtimes).  Every other skip cause (guard rc 75, ptodo-baseline-gen absent
-    # or unavailable) IS a missing/unbuilt artifact, and the generic remedy is
-    # correct for those.
+    # command that just ran, and an operator who follows it re-runs that same
+    # build and gets a second identical refusal while every `git commit` on
+    # main stays blocked.  Since #7691 rc 125 here means that build FAILED, or
+    # $REIFY_AUDIT_BIN is not cargo's own artifact.  The rc-125 remedy below
+    # fits only the second case, and only for a binary with no build record,
+    # which the guard judges by mtime alone; a binary with a build record is
+    # judged by that record instead.  It does not fit a failed build: there
+    # the binary's content really is older than HEAD, and the cause is the
+    # cargo error the guard already printed above this refusal.  Every other
+    # skip cause (guard rc 75, ptodo-baseline-gen absent or unavailable) IS a
+    # missing/unbuilt artifact, and the generic remedy is correct for those.
     if [ "$_guard_rc" -eq 125 ]; then
         _ratchet_remedy="the freshness guard already ran 'cargo build --release -p reify-audit' and the binary is STILL judged stale, so its mtime — not its content — is what fails the check: force a real relink with 'cargo clean -p reify-audit && cargo build --release -p reify-audit', or, once you have confirmed target/release/{reify-audit,ptodo-baseline-gen} were built from this HEAD, 'touch' them forward"
     else
