@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::tests::test_helpers::is_watch_resource_exhaustion;
 use crate::watcher::{ChangeKind, Debouncer, FileEvent, FileWatcher};
 
 /// Clock seam for the `wait_*` helpers below, so their retry/poll contract
@@ -191,12 +192,7 @@ where
 {
     match FileWatcher::new(dir, target_file, callback) {
         Ok(w) => Some(w),
-        Err(e)
-            if e.contains("Too many open files")
-                || e.contains("OS file watch limit reached")
-                || e.contains("watch limit reached")
-                || e.contains("No space left on device") =>
-        {
+        Err(e) if is_watch_resource_exhaustion(&e) => {
             eprintln!("SKIP: inotify resources exhausted: {e}");
             None
         }
@@ -2351,5 +2347,74 @@ fn watcher_construct_and_drop_in_a_loop_never_hangs() {
          cycle could run -- this test would otherwise pass vacuously \
          without exercising Drop at all (see the SKIP message above for \
          the underlying try_watcher error)"
+    );
+}
+
+// ── Task 10940: repoint_watcher swaps which file the slot's watcher reports ──
+
+/// Write an empty `.ri` file named `name` into `dir` and return its canonical path.
+fn written_and_canonical(dir: &std::path::Path, name: &str) -> PathBuf {
+    let file = dir.join(name);
+    std::fs::write(&file, "").unwrap();
+    std::fs::canonicalize(&file).unwrap()
+}
+
+/// Re-point `slot` at `file`. Returns false, after a SKIP line, when the host's
+/// inotify resources are exhausted.
+fn repoint_or_skip(slot: &Mutex<Option<FileWatcher>>, file: &std::path::Path) -> bool {
+    match crate::watcher::repoint_watcher(slot, file, |_| {}) {
+        Ok(()) => true,
+        Err(e) if is_watch_resource_exhaustion(&e) => {
+            eprintln!("SKIP: inotify resources exhausted: {e}");
+            false
+        }
+        Err(e) => panic!("re-pointing the watcher at {} failed: {e}", file.display()),
+    }
+}
+
+fn slot_watched_file(slot: &Mutex<Option<FileWatcher>>) -> Option<PathBuf> {
+    slot.lock().unwrap().as_ref().and_then(FileWatcher::watched_file)
+}
+
+#[test]
+fn repoint_watcher_points_the_slot_at_the_new_file_and_off_the_old_one() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let a = written_and_canonical(dir_a.path(), "a.ri");
+    let b = written_and_canonical(dir_b.path(), "b.ri");
+    let slot = Mutex::new(None::<FileWatcher>);
+
+    if !repoint_or_skip(&slot, &a) {
+        return;
+    }
+    assert_eq!(slot_watched_file(&slot), Some(a.clone()));
+
+    if !repoint_or_skip(&slot, &b) {
+        return;
+    }
+    let watched = slot_watched_file(&slot);
+    assert_eq!(watched, Some(b));
+    assert_ne!(watched, Some(a));
+}
+
+#[test]
+fn a_failed_repoint_leaves_the_slot_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = written_and_canonical(dir.path(), "a.ri");
+    let slot = Mutex::new(None::<FileWatcher>);
+
+    if !repoint_or_skip(&slot, &a) {
+        return;
+    }
+    let missing = dir.path().join("missing_dir").join("c.ri");
+    let result = crate::watcher::repoint_watcher(&slot, &missing, |_| {});
+
+    assert!(
+        result.is_err(),
+        "watching a file in a directory that does not exist must fail"
+    );
+    assert!(
+        slot.lock().unwrap().is_none(),
+        "a failed re-point must leave the slot empty, so the previous file is no longer watched"
     );
 }
