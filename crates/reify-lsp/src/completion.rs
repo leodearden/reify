@@ -3004,75 +3004,262 @@ type Speed = Length
         count
     }
 
-    /// The differential operators take the field alone and return a field,
-    /// and `sample` takes a field and a point; none is "not yet implemented".
-    /// Arity is pinned against the evaluator (`reify-expr` dispatches each
-    /// differential operator only with one argument, `sample` with two) and
-    /// the return shape against the compiler's type for the call.
+    /// The parts of `text` separated by commas outside any `<..>` nesting,
+    /// trimmed.
+    fn split_top_level_commas(text: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (index, ch) in text.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    parts.push(text[start..index].trim());
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(text[start..].trim());
+        parts
+    }
+
+    /// The top-level generic arguments of a type spelled `Name<A, B, ..>`.
+    fn top_level_generic_args(ty: &str) -> Vec<&str> {
+        let inner = ty
+            .split_once('<')
+            .and_then(|(_, rest)| rest.rsplit_once('>'))
+            .map(|(inner, _)| inner)
+            .unwrap_or_else(|| panic!("type has no generic arguments: {ty}"));
+        split_top_level_commas(inner)
+    }
+
+    /// The type a served signature gives its first parameter: the text after
+    /// the first `:` of the first top-level parameter.
+    fn served_first_param_type(signature: &str) -> &str {
+        let params = signature
+            .rsplit_once("->")
+            .map(|(head, _)| head.trim())
+            .and_then(|head| head.strip_suffix(')'))
+            .and_then(|head| head.split_once('('))
+            .map(|(_, params)| params)
+            .unwrap_or_else(|| panic!("signature has no parameter list: {signature}"));
+        split_top_level_commas(params)
+            .first()
+            .and_then(|param| param.split_once(':'))
+            .map(|(_, ty)| ty.trim())
+            .unwrap_or_else(|| panic!("signature has no typed first parameter: {signature}"))
+    }
+
+    /// The codomain of a `reify_core::Type::Field`; panics on any other type.
+    fn field_codomain(ty: &reify_core::Type) -> &reify_core::Type {
+        match ty {
+            reify_core::Type::Field { codomain, .. } => codomain,
+            other => panic!("expected a Field type; got {other}"),
+        }
+    }
+
+    /// The (kind, quantity dimension) the compiler gives a field codomain:
+    /// `Scalar` and its dimension, or `Vector` and its component quantity's
+    /// dimension.
+    fn compiler_codomain_claim(
+        codomain: &reify_core::Type,
+    ) -> (&'static str, reify_core::DimensionVector) {
+        use reify_core::Type;
+        let quantity_dimension = |quantity: &Type| match quantity {
+            Type::Scalar { dimension } => *dimension,
+            other => panic!("a codomain quantity must be a Scalar; got {other}"),
+        };
+        match codomain {
+            Type::Scalar { dimension } => ("Scalar", *dimension),
+            Type::Vector { quantity, .. } => ("Vector", quantity_dimension(quantity)),
+            other => panic!("a differential codomain must be a Scalar or Vector; got {other}"),
+        }
+    }
+
+    /// What a served differential-operator return type claims about its
+    /// result codomain: the codomain's kind (`Scalar` or `Vector`, ignoring any
+    /// dimension suffix such as the `3` of `Vector3`) and the power of
+    /// `Length` the operand's codomain quantity is divided by.
+    fn served_codomain_claim(served_return: &str) -> (&str, i8) {
+        let codomain = top_level_generic_args(served_return)
+            .get(1)
+            .copied()
+            .unwrap_or_else(|| panic!("a Field type needs a codomain: {served_return}"));
+        let kind = codomain
+            .split(|ch: char| !ch.is_alphanumeric())
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(|ch: char| ch.is_ascii_digit());
+        let length_power = if codomain.contains("/Length^2") {
+            2
+        } else if codomain.contains("/Length") {
+            1
+        } else {
+            0
+        };
+        (kind, length_power)
+    }
+
+    /// The differential operators must be served with the codomain the
+    /// compiler gives them, over Length-dimensioned fixtures.
+    ///
+    /// For each operator, the served return type's codomain must claim the
+    /// same kind (Scalar or Vector) as the compiler's codomain for a call,
+    /// and the Length power it divides the operand's quantity by must be the
+    /// power the compiler divides it by. A Length codomain makes the power
+    /// observable: were the compiler to fall back to the operand's type, the
+    /// result dimension would no longer be the operand's divided by a Length
+    /// power. Parameter and codomain spellings are not compared.
+    ///
+    /// `sample` returns the codomain of its field argument: the compiler's
+    /// codomain for the call must equal the field's, and the served return
+    /// must be the codomain slot of the served first parameter's `Field<D, C>`.
     #[test]
-    fn field_operator_completion_rows_agree_with_the_compiler() {
+    fn differential_operator_completion_rows_claim_the_compiler_codomain() {
         let items = compute_completions(
             reify_test_support::bracket_source(),
             &test_uri(),
             Position::new(1, 0),
         );
         let rows = [
-            ("gradient", "Field<Point3<Length>, Real>", "gradient(f)", 1),
-            (
-                "divergence",
-                "Field<Point3<Length>, Vector3<Real>>",
-                "divergence(f)",
-                1,
-            ),
-            (
-                "curl",
-                "Field<Point3<Length>, Vector3<Real>>",
-                "curl(f)",
-                1,
-            ),
-            (
-                "laplacian",
-                "Field<Point3<Length>, Real>",
-                "laplacian(f)",
-                1,
-            ),
-            (
-                "sample",
-                "Field<Point3<Length>, Real>",
-                "sample(f, point3(0mm, 0mm, 0mm))",
-                2,
-            ),
+            ("gradient", "Field<Point3<Length>, Length>"),
+            ("divergence", "Field<Point3<Length>, Vector3<Length>>"),
+            ("curl", "Field<Point3<Length>, Vector3<Length>>"),
+            ("laplacian", "Field<Point3<Length>, Length>"),
         ];
 
-        for (name, field_type, call, arity) in rows {
-            let item = find_builtin_item(&items, name);
+        for (name, field_type) in rows {
             let signature = served_signature(&items, name);
-            let documentation = format!("{:?}", item.documentation);
-            assert!(
-                !documentation.contains("Not yet implemented"),
-                "{name}: the served documentation must not claim it is unimplemented: {documentation}"
-            );
-            assert_eq!(
-                served_param_count(&signature),
-                arity,
-                "{name}: the served signature `{signature}` must name the {arity} \
-                 argument(s) the evaluator dispatches on"
-            );
+            let (served_kind, length_power) = served_codomain_claim(served_return(&signature));
 
-            let source =
-                format!("structure def S {{\n    param f : {field_type}\n    let r = {call}\n}}\n");
+            let source = format!(
+                "structure def S {{\n    param f : {field_type}\n    let r = {name}(f)\n}}\n"
+            );
             let compiled = reify_test_support::compile_source_with_stdlib(&source);
-            let compiler_type = reify_test_support::get_value_cell(&compiled, "r")
-                .cell_type
-                .to_string();
-            let served_returns_field = signature
-                .rsplit_once("->")
-                .is_some_and(|(_, ret)| ret.trim().starts_with("Field<"));
+            let errors = reify_test_support::errors_only(&compiled);
+            assert!(
+                errors.is_empty(),
+                "{name}(f) over `{field_type}` must compile cleanly; got: {errors:?}"
+            );
+            let operand = reify_test_support::get_value_cell(&compiled, "f");
+            let result = reify_test_support::get_value_cell(&compiled, "r");
+            let (operand_kind, operand_dimension) =
+                compiler_codomain_claim(field_codomain(&operand.cell_type));
+            let (result_kind, result_dimension) =
+                compiler_codomain_claim(field_codomain(&result.cell_type));
+
             assert_eq!(
-                served_returns_field,
-                compiler_type.starts_with("Field<"),
-                "{name}: the served signature `{signature}` and the compiler type \
-                 `{compiler_type}` for `{call}` must agree on returning a field"
+                served_kind, result_kind,
+                "{name}: the served signature `{signature}` must return a {result_kind} \
+                 codomain, as the compiler types `{name}(f)` (`{}`)",
+                result.cell_type
+            );
+            assert_eq!(
+                result_dimension,
+                operand_dimension.div(&reify_core::DimensionVector::LENGTH.pow(length_power)),
+                "{name}: the served signature `{signature}` divides the operand's \
+                 {operand_kind} quantity by Length^{length_power}, but the compiler types \
+                 `{name}(f)` as `{}`",
+                result.cell_type
+            );
+        }
+
+        let signature = served_signature(&items, "sample");
+        let source = "structure def S {\n    param f : Field<Point3<Length>, Length>\n    \
+                      let r = sample(f, point3(0mm, 0mm, 0mm))\n}\n";
+        let compiled = reify_test_support::compile_source_with_stdlib(source);
+        let errors = reify_test_support::errors_only(&compiled);
+        assert!(
+            errors.is_empty(),
+            "sample(f, ..) must compile cleanly; got: {errors:?}"
+        );
+        let operand = reify_test_support::get_value_cell(&compiled, "f");
+        let result = reify_test_support::get_value_cell(&compiled, "r");
+        assert_eq!(
+            &result.cell_type,
+            field_codomain(&operand.cell_type),
+            "sample(f, ..) must type as the codomain of f"
+        );
+        let served_field_type = served_first_param_type(&signature);
+        assert_eq!(
+            top_level_generic_args(served_field_type).get(1).copied(),
+            Some(served_return(&signature)),
+            "sample: the served signature `{signature}` must return the codomain \
+             of its first parameter's field type"
+        );
+    }
+
+    /// The arities `gradient`, `laplacian` and `sample` are served with must
+    /// be the arities the evaluator accepts.
+    ///
+    /// Over a 1-D `fn_field`, a call with as many arguments as the served
+    /// signature names must compile and evaluate to a field (`gradient`,
+    /// `laplacian`) or a defined value (`sample`), and the same call with one
+    /// further argument must evaluate to undef.
+    ///
+    /// `divergence` and `curl` are not covered: both reject a 1-D domain at
+    /// any arity, and a field over `Point3` cannot be written in source (a
+    /// lambda parameter typed `Point3<Length>` and a `field def` domain of
+    /// `Point3` are both unresolved types), so no source call can tell their
+    /// arities apart.
+    #[test]
+    fn field_operator_completion_rows_name_the_arity_the_evaluator_accepts() {
+        let items = compute_completions(
+            reify_test_support::bracket_source(),
+            &test_uri(),
+            Position::new(1, 0),
+        );
+
+        for name in ["gradient", "laplacian", "sample"] {
+            let signature = served_signature(&items, name);
+            let served_arguments: Vec<&str> = std::iter::once("f")
+                .chain(std::iter::repeat_n(
+                    "3.0",
+                    served_param_count(&signature) - 1,
+                ))
+                .collect();
+            let call = format!("{name}({})", served_arguments.join(", "));
+            let call_with_extra_argument = format!("{name}({}, 1.0)", served_arguments.join(", "));
+            let source_of = |call: &str| {
+                format!(
+                    "structure def S {{\n    let f = fn_field(|p| 2.0 * p)\n    let r = {call}\n}}\n"
+                )
+            };
+
+            let source = source_of(&call);
+            let compiled = reify_test_support::compile_source_with_stdlib(&source);
+            let errors = reify_test_support::errors_only(&compiled);
+            assert!(
+                errors.is_empty(),
+                "{call} must compile cleanly; got: {errors:?}"
+            );
+            let ctx = AnalysisContext::new(&source, &test_uri());
+            let value = ctx.get_value("S", "r");
+            if name == "sample" {
+                assert!(
+                    value.is_some_and(|value| !value.is_undef()),
+                    "{name}: the served signature `{signature}` names {} argument(s), \
+                     but `{call}` evaluated to {value:?}",
+                    served_arguments.len()
+                );
+            } else {
+                assert!(
+                    matches!(value, Some(reify_ir::Value::Field { .. })),
+                    "{name}: the served signature `{signature}` names {} argument(s), \
+                     but `{call}` evaluated to {value:?}",
+                    served_arguments.len()
+                );
+            }
+
+            let source = source_of(&call_with_extra_argument);
+            let ctx = AnalysisContext::new(&source, &test_uri());
+            assert!(
+                ctx.get_value("S", "r")
+                    .is_none_or(reify_ir::Value::is_undef),
+                "{name}: `{call_with_extra_argument}` has one argument more than the \
+                 served signature `{signature}` and must not evaluate to a value"
             );
         }
     }
