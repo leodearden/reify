@@ -846,6 +846,29 @@ impl CurvedShellBenchmark {
     fn ratio(&self, stiffness: &[ElementStiffness]) -> f64 {
         self.response(stiffness) / self.reference
     }
+
+    /// The reference ratio of the flat-facet MITC3+ element, the production
+    /// shell kernel.
+    fn flat_mitc3_plus_ratio(&self) -> f64 {
+        self.ratio(&build_shell_stiffnesses_mitc3_plus(
+            &self.nodes,
+            &self.connectivity,
+            self.thickness,
+            &self.material,
+        ))
+    }
+
+    /// The reference ratio of the full curved stack: degenerate substrate +
+    /// ANS membrane + rotation bubble, fed this benchmark's analytic directors.
+    fn curved_stack_ratio(&self) -> f64 {
+        self.ratio(&build_shell_stiffnesses_degenerate_ans_bubble(
+            &self.nodes,
+            &self.connectivity,
+            &self.directors,
+            self.thickness,
+            &self.material,
+        ))
+    }
 }
 
 /// The MacNeal-Harder hemisphere benchmark on an `n × n` quadrant mesh (R=10,
@@ -890,6 +913,95 @@ fn hemisphere_benchmark(n: usize) -> CurvedShellBenchmark {
         response_dof: response_node * 6,
         response_sign: 1.0,
         reference: 0.0940,
+    }
+}
+
+/// The MacNeal-Harder pinched-cylinder benchmark on an `n × n` octant mesh
+/// (R=300, L=600, t=3, E=3×10⁶, ν=0.3); the response is the inward radial
+/// displacement −u_y at the loaded point (0, R, 0), reference 1.8248×10⁻⁵.
+///
+/// Node `(0, R, 0)` is `n` in the documented row-major ordering of
+/// [`cylinder_octant_mesh`] (mid-span row `i = 0`, `j = n`).
+fn pinched_cylinder_benchmark(n: usize) -> CurvedShellBenchmark {
+    const R: f64 = 300.0;
+    const L: f64 = 600.0;
+    let (nodes, connectivity) = cylinder_octant_mesh(n, n, R, L);
+    let tol = 1.0_f64;
+    let bcs = pinched_cylinder_octant_symmetry_bcs(&nodes, L, tol);
+    let directors = nodes
+        .iter()
+        .map(|p| normalize3([p[0], p[1], 0.0]))
+        .collect();
+
+    let load_node = n;
+    let p = nodes[load_node];
+    assert!(
+        p[0].abs() < tol && (p[1] - R).abs() < tol && p[2].abs() < tol,
+        "pinched_cylinder_benchmark({n}): node {load_node} is {p:?}, expected (0, R, 0)"
+    );
+
+    CurvedShellBenchmark {
+        nodes,
+        connectivity,
+        directors,
+        thickness: 3.0,
+        material: IsotropicElastic {
+            youngs_modulus: 3e6,
+            poisson_ratio: 0.3,
+        },
+        bcs,
+        // The P = 1 radial pinch load, one quarter of it at the octant's corner.
+        loads: vec![(load_node * 6 + 1, -0.25)],
+        response_dof: load_node * 6 + 1,
+        response_sign: -1.0,
+        reference: 1.8248e-5,
+    }
+}
+
+/// The MacNeal-Harder Scordelis-Lo roof benchmark on an `n × n` quadrant mesh
+/// (R=25, L=50, t=0.25, E=4.32×10⁸, ν=0, gravity 90 per unit area); the
+/// response is the downward deflection −u_z at the free-edge centre
+/// (x = L/2, θ = 40°), reference 0.3024.
+///
+/// The free-edge centre is node `n(n+1) + n` in the documented row-major
+/// ordering of [`roof_quadrant_mesh`] (axial row `i = n`, `j = n`).
+fn scordelis_lo_benchmark(n: usize) -> CurvedShellBenchmark {
+    const R: f64 = 25.0;
+    const L: f64 = 50.0;
+    let (nodes, connectivity) = roof_quadrant_mesh(n, n);
+    let tol = 0.3_f64;
+    let bcs = roof_quadrant_symmetry_bcs(&nodes, L, tol);
+    let loads = roof_quadrant_gravity_loads(&nodes, &connectivity, 90.0);
+    let directors = nodes
+        .iter()
+        .map(|p| normalize3([0.0, p[1], p[2]]))
+        .collect();
+
+    let free_edge_centre = n * (n + 1) + n;
+    let p = nodes[free_edge_centre];
+    let theta = 40.0_f64.to_radians();
+    assert!(
+        (p[0] - L / 2.0).abs() < tol
+            && (p[1] - R * theta.sin()).abs() < tol
+            && (p[2] - R * theta.cos()).abs() < tol,
+        "scordelis_lo_benchmark({n}): node {free_edge_centre} is {p:?}, expected the \
+         free-edge centre (L/2, R·sin 40°, R·cos 40°)"
+    );
+
+    CurvedShellBenchmark {
+        nodes,
+        connectivity,
+        directors,
+        thickness: 0.25,
+        material: IsotropicElastic {
+            youngs_modulus: 4.32e8,
+            poisson_ratio: 0.0,
+        },
+        bcs,
+        loads,
+        response_dof: free_edge_centre * 6 + 2,
+        response_sign: -1.0,
+        reference: 0.3024,
     }
 }
 
@@ -1430,19 +1542,74 @@ fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outw
 #[test]
 fn hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band() {
     let bench = hemisphere_benchmark(8);
-    let stiffness = build_shell_stiffnesses_mitc3_plus(
-        &bench.nodes,
-        &bench.connectivity,
-        bench.thickness,
-        &bench.material,
-    );
-    let ratio = bench.ratio(&stiffness);
+    let ratio = bench.flat_mitc3_plus_ratio();
     assert!(
         ratio.is_finite() && (0.85..=1.05).contains(&ratio),
         "flat MITC3+ hemisphere 8×8 radial displacement is {ratio:.4}× the MacNeal-Harder \
          reference {:.4e}, outside [0.85, 1.05]",
         bench.reference
     );
+}
+
+/// **Routing-decision evidence (task 9567).** On the curved benchmarks the
+/// full curved stack — degenerate substrate + ANS membrane + rotation bubble,
+/// [`shell_element_stiffness_degenerate_ans_bubble`] — is NO more accurate than
+/// the flat-facet MITC3+ element [`shell_element_stiffness_mitc3_plus`], on the
+/// identical mesh, BCs, loads and (for the stack) analytic directors.
+///
+/// This pins the fact the shells PRD's 2026-12 routing decision rests on:
+/// curved bodies route to flat MITC3+, the element `solve_flat_plate_shell`
+/// already uses, and the degenerate stack gets no production route. See the
+/// `docs/prds/v0_4/structural-analysis-shells.md` §Updates bullet dated
+/// 2026-12-02 (task 9567) for the full measurement and the decision.
+///
+/// # Measured `response / reference` ratios (flat MITC3+ / curved stack)
+///
+/// | Benchmark          | 4×4              | 8×8              |
+/// |--------------------|------------------|------------------|
+/// | pinched cylinder   | 0.2848 / 0.2701  | 0.6592 / 0.5667  |
+/// | hemisphere         | 0.6759 / 0.3884  | 0.9394 / 0.9255  |
+/// | Scordelis-Lo roof  | 0.7386 / 0.7646  | 0.8818 / 0.8819  |
+///
+/// # What is asserted
+///
+/// - pinched cylinder and hemisphere: flat MITC3+ is strictly closer to the
+///   reference than the stack, `|ratio_flat − 1| < |ratio_stack − 1|`, at 4×4
+///   and 8×8 (the stack is stiffer there);
+/// - Scordelis-Lo roof: the two agree to within 0.05.
+///
+/// On a flat facet the stack equals flat MITC3+ (pinned at element level by
+/// `degenerate_flat_reduces_to_mitc3_plus_on_any_flat_triangle` in
+/// `shell_assembly.rs`), so one element serves flat and curved bodies.
+///
+/// The twisted beam is excluded on purpose: its ordering between the two is
+/// contaminated by an unstabilized drilling rotation on non-planar meshes (see
+/// the PRD bullet), so it says nothing about curvature handling.
+#[test]
+fn curved_stack_is_no_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks() {
+    for n in [4_usize, 8] {
+        for (name, bench) in [
+            ("pinched cylinder", pinched_cylinder_benchmark(n)),
+            ("hemisphere", hemisphere_benchmark(n)),
+        ] {
+            let flat = bench.flat_mitc3_plus_ratio();
+            let stack = bench.curved_stack_ratio();
+            assert!(
+                (flat - 1.0).abs() < (stack - 1.0).abs(),
+                "{name} {n}×{n}: flat MITC3+ ratio {flat:.4} must be strictly closer to 1 \
+                 than the curved stack's {stack:.4}"
+            );
+        }
+
+        let roof = scordelis_lo_benchmark(n);
+        let flat = roof.flat_mitc3_plus_ratio();
+        let stack = roof.curved_stack_ratio();
+        assert!(
+            (flat - stack).abs() < 0.05,
+            "Scordelis-Lo {n}×{n}: flat MITC3+ ratio {flat:.4} and curved stack ratio \
+             {stack:.4} must agree within 0.05"
+        );
+    }
 }
 
 // ─── step-9: twisted beam (MacNeal-Harder §3.6) ──────────────────────────────
