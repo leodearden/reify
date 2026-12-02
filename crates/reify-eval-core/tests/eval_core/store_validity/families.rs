@@ -365,3 +365,160 @@ pub fn cells_behind_a_guard() -> Family {
         places: Vec::new(),
     }
 }
+
+/// A scope over the members at the input "shared.members" that binds k as
+/// `k`.
+fn sharing_k(k: Binding) -> Declaration {
+    toy::scope("shared.members").bind("k", k)
+}
+
+/// One source of members, a solve over u with u + k - 10 >= 0 that reads
+/// k through a passed-along binding, at roots r1 and r2 and at q's member
+/// x: r2 binds k to the input "k1" = 4, and x binds k to q's j passed
+/// along, which q binds to "k1". A solve stored at one root is found at the other only
+/// where their declarations agree (contract 6, "How a member is named"),
+/// and one stored at r1 is never found at x, which is no root. What r1
+/// binds k to, and the unrelated input, vary: k1 as r2 does, the input
+/// "k2" = 7, or j passed along, which names nothing on a root, so that k
+/// reads absent.
+pub fn roots_of_one_source_binding_k() -> Family {
+    let passed = |name: &str| Binding::Passed(Ref::binding(name));
+    let r1 = |k: Binding| Some(toy::root("r1", sharing_k(k)).1);
+    let shared = toy::members([
+        ("solve", solve_over("u", &["c"])),
+        ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+        (
+            "c",
+            toy::cell_over([toy::sibling(&["u"]), passed("k"), toy::constant(-10)]),
+        ),
+    ]);
+    Family {
+        name: "roots of one source binding k",
+        fixed: vec![
+            toy::named("shared.members", shared),
+            (InputKey::named("problem"), ints(0..=10, 1)),
+            toy::root("r2", sharing_k(toy::input("k1"))),
+            toy::root("q", toy::scope("q.members").bind("j", toy::input("k1"))),
+            toy::named("q.members", toy::members([("x", sharing_k(passed("j")))])),
+            toy::named("k1", 4_i64),
+            toy::named("k2", 7_i64),
+        ],
+        varied: vec![
+            Varied {
+                key: InputKey::root("r1"),
+                values: vec![
+                    ("r1 binds k to k1, as r2 does", r1(toy::input("k1"))),
+                    ("r1 binds k to k2", r1(toy::input("k2"))),
+                    (
+                        "r1 binds k to j passed along, which names nothing on a root",
+                        r1(passed("j")),
+                    ),
+                ],
+            },
+            unrelated(),
+        ],
+        asked: vec![toy::below("r1", &["u"]), toy::below("r2", &["u"])],
+        never_asked: vec![
+            toy::below("q", &["x", "u"]),
+            toy::below("r1", &["solve"]),
+            toy::below("q", &["x", "solve"]),
+            toy::below("r1", &["c"]),
+        ],
+        places: vec![toy::at("r1"), toy::at("r2")],
+    }
+}
+
+/// The members of a slot whose solve over u has one constraint, the
+/// argument limit, read through a passed-along binding.
+fn slot_constrained_by_its_argument_limit() -> Option<Input> {
+    let limit = Binding::Passed(Ref::binding("limit"));
+    Some(toy::input_of(toy::members([
+        (
+            "solve",
+            toy::solve(toy::input("problem"), [toy::sibling(&["u"])], [limit]),
+        ),
+        ("u", toy::solved_int(toy::sibling(&["solve"]), 0)),
+    ])))
+}
+
+/// The members of a slot whose solve's unknown is the argument x, read
+/// through a passed-along binding, under c = z - 6, with cells z and w
+/// of 0.
+fn slot_solving_for_its_argument_x() -> Option<Input> {
+    let x = Binding::Passed(Ref::binding("x"));
+    Some(toy::input_of(toy::members([
+        (
+            "solve",
+            toy::solve(toy::input("problem"), [x], [toy::sibling(&["c"])]),
+        ),
+        ("z", toy::cell_over([toy::constant(0)])),
+        ("w", toy::cell_over([toy::constant(0)])),
+        (
+            "c",
+            toy::cell_over([toy::sibling(&["z"]), toy::constant(-6)]),
+        ),
+    ])))
+}
+
+/// Sibling slots of root over one source of members, slot1 binding limit
+/// to c1 = slot1/u - 6 and x to its own z, slot2 binding limit to c2 =
+/// slot2/u - 3 and x to its own w. Their solve's own read through its
+/// view, or its substitution's ref, walks through its slot's declaration,
+/// so a stored solve is found at the other slot nowhere (contract 6). The
+/// source, whose solve reads limit (slot1 solves at 6, slot2 at 3) or
+/// supposes x (slot1 solves at 6, and slot2's c reads its own z, 0, on
+/// every trial, so no candidate holds), and the unrelated input vary.
+pub fn slots_reading_their_arguments() -> Family {
+    let slot = |limit: &str, x: [&str; 2]| {
+        toy::scope("slot.members")
+            .bind("limit", toy::sibling(&[limit]))
+            .bind("x", toy::sibling(&x))
+    };
+    let below_the_root = |steps: &[&str]| toy::below("root", steps);
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("slot1", slot("c1", ["slot1", "z"])),
+            ("slot2", slot("c2", ["slot2", "w"])),
+            (
+                "c1",
+                toy::cell_over([toy::sibling(&["slot1", "u"]), toy::constant(-6)]),
+            ),
+            (
+                "c2",
+                toy::cell_over([toy::sibling(&["slot2", "u"]), toy::constant(-3)]),
+            ),
+        ]),
+    );
+    Family {
+        name: "sibling slots whose solve reads its arguments",
+        fixed: vec![members, root, (InputKey::named("problem"), ints(0..=10, 1))],
+        varied: vec![
+            varied(
+                "slot.members",
+                vec![
+                    (
+                        "the solve's constraint is the argument limit",
+                        slot_constrained_by_its_argument_limit(),
+                    ),
+                    (
+                        "the solve's unknown is the argument x",
+                        slot_solving_for_its_argument_x(),
+                    ),
+                ],
+            ),
+            unrelated(),
+        ],
+        asked: vec![
+            below_the_root(&["slot1", "solve"]),
+            below_the_root(&["slot2", "solve"]),
+        ],
+        never_asked: vec![
+            below_the_root(&["slot1", "u"]),
+            below_the_root(&["slot2", "u"]),
+            below_the_root(&["c1"]),
+            below_the_root(&["slot1", "c"]),
+        ],
+        places: Vec::new(),
+    }
+}

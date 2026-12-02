@@ -1318,11 +1318,14 @@ impl Executor {
 
     /// Opens the view `ordinal` of the run of the body at `key`, which
     /// supposes `substitution`, on the run's first read through it, and
-    /// returns its state; none where the body ends or defers instead. A
-    /// body under a view opens its view inside that view, or defers, by the
-    /// rule of `serve::view_read::opens`; a substitution that names no
-    /// place of its own is the body's answer. A view opened inside a view
-    /// leaves the records of the enclosing openers unfileable.
+    /// returns its state; none where the body ends or defers instead.
+    /// Opening it notes in the body's record what the view supposes and the
+    /// declaration of each declarer its refs walked through, before anything
+    /// is read through it, so those members come first. A body under a view
+    /// opens its view inside that view, or defers, by the rule of
+    /// `serve::view_read::opens`; a substitution that names no place of its
+    /// own is the body's answer. A view opened inside a view leaves the
+    /// records of the enclosing openers unfileable.
     fn open_view(
         &mut self,
         key: NodeKey,
@@ -1351,9 +1354,8 @@ impl Executor {
         let view = self.indexes.open_view(key.state, key.path, opened.supposed);
         task.opened(ordinal, view);
         task.recording().supposes(substitution);
-        if opened.through_passed {
-            task.recording().refuse();
-        }
+        let index = self.indexes.of(key.state);
+        recorder::walked(task.recording(), &opened.through, index);
         recorder::opened_inside(key.state, &self.indexes, &mut self.tasks);
         Some(view)
     }
@@ -1573,7 +1575,11 @@ impl Executor {
 
     /// Opens the view in which the lookup at `key` checks `record`, if the
     /// record frames its node: at the node's path, supposing what the
-    /// record's trials supposed. Whether it opened.
+    /// record's trials supposed at the places its refs name from there, as
+    /// the lookup's own snapshot resolves them. The record's first members
+    /// are the declarations those refs walked through, so a substitution
+    /// resolved to other places misses before anything is evaluated in the
+    /// view. Whether it opened.
     fn open_check(&mut self, key: NodeKey, record: &RestedOn) -> bool {
         let lookup = &self.lookups[&key];
         let index = self.indexes.of(key.state);
@@ -1588,7 +1594,7 @@ impl Executor {
             index,
         };
         let opened = serve::view_read::open(&opener, record.substitution(), &mut self.paths);
-        let Some(opened) = opened.ok().filter(|opened| !opened.through_passed) else {
+        let Ok(opened) = opened else {
             return false;
         };
         let view = self.indexes.open_view(key.state, key.path, opened.supposed);
@@ -1677,9 +1683,10 @@ impl Executor {
     }
 
     /// Replies `answers` to the body at `key`, noting what it read in the
-    /// record of the opener of its view, if any, and queues it.
+    /// record of the opener of its view, if any, or in its own record where
+    /// it read through a view it opened, and queues it.
     fn reply_to_body(&mut self, key: NodeKey, answers: Answers) {
-        recorder::reads(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
+        recorder::replied(key, &answers, &self.indexes, &self.paths, &mut self.tasks);
         let task = self.tasks.get_mut(&key).expect("a body replied to is held");
         task.answer_read(answers, self.indexes.of(key.state));
         self.queue(key);

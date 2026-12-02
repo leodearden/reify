@@ -1342,3 +1342,98 @@ fn a_call_dropped_under_a_nested_view_that_depended_only_on_the_outer_trial_is_p
     );
     assert_eq!(after, fresh, "as a fresh core answers the edited snapshot");
 }
+
+/// Scope o under root: the outer toy solve a over n, trying 1 to 6, whose
+/// constraints c0 and c1 hold where b1/m >= 5 and b2/m >= 5. Scopes b1
+/// and b2 share one source of members and are each passed n, their own m
+/// as the argument x and their own d as the argument limit. Their solve s
+/// reads n first, so that it follows each of a's trials, and owns its
+/// unknown x under its one constraint limit, both read through passed-along
+/// bindings. dI = bI/m - n + `limits`[I], so bI/m = n - `limits`[I]. With
+/// `unrelated`, the input "unrelated" is set, which nothing reads.
+fn argument_solves_under_outer_trials(limits: [i64; 2], unrelated: bool) -> Vec<(InputKey, Input)> {
+    let b = toy::members([
+        ("m", toy::solved_int(sib(&["s"]), 0)),
+        (
+            "s",
+            given_first(
+                passed("n"),
+                toy::input("m.problem"),
+                [passed("x")],
+                [passed("limit")],
+            ),
+        ),
+    ]);
+    let instance = |name: &str, limit: &str| {
+        toy::scope("b.members")
+            .bind("n", sib(&["n"]))
+            .bind("x", sib(&[name, "m"]))
+            .bind("limit", sib(&[limit]))
+    };
+    let o = toy::members([
+        ("n", toy::solved_int(sib(&["a"]), 0)),
+        (
+            "a",
+            toy::solve(
+                toy::input("a.problem"),
+                [sib(&["n"])],
+                [sib(&["c0"]), sib(&["c1"])],
+            ),
+        ),
+        ("c0", linear(&[(1, sib(&["b1", "m"]))], -5)),
+        ("c1", linear(&[(1, sib(&["b2", "m"]))], -5)),
+        (
+            "d1",
+            linear(&[(1, sib(&["b1", "m"])), (-1, sib(&["n"]))], limits[0]),
+        ),
+        (
+            "d2",
+            linear(&[(1, sib(&["b2", "m"])), (-1, sib(&["n"]))], limits[1]),
+        ),
+        ("b1", instance("b1", "d1")),
+        ("b2", instance("b2", "d2")),
+    ]);
+    let mut others = vec![
+        toy::named("b.members", b),
+        toy::named("a.problem", ints(1..=6, 2)),
+        toy::named("m.problem", ints(0..=10, 1)),
+    ];
+    if unrelated {
+        others.push(toy::named("unrelated", 1_i64));
+    }
+    under_root("o", o, others)
+}
+
+#[test]
+fn sibling_solves_whose_unknown_and_constraint_are_arguments_answer_under_an_outer_solve_s_trials_as_a_fresh_core_does()
+ {
+    let n = named(&["o", "n"]);
+    let m = [named(&["o", "b1", "m"]), named(&["o", "b2", "m"])];
+    let expected = |limits: [i64; 2], path: &Path| match m.iter().position(|at| at == path) {
+        Some(slot) => Got::Int(5 - limits[slot]),
+        None => Got::Int(5),
+    };
+    let [m1, m2] = &m;
+    for (order_name, order) in [
+        ("n, b1/m, b2/m", [&n, m1, m2]),
+        ("b2/m, b1/m, n", [m2, m1, &n]),
+        ("b1/m, b2/m, n", [m1, m2, &n]),
+        ("b2/m, n, b1/m", [m2, &n, m1]),
+    ] {
+        let mut core = core();
+        for (snapshot_name, limits, unrelated) in [
+            ("the base", [0, -2], false),
+            ("the base with an unrelated input", [0, -2], true),
+            ("the limits swapped", [-2, 0], false),
+        ] {
+            let inputs = argument_solves_under_outer_trials(limits, unrelated);
+            let snapshot = core.snapshot(inputs.iter().cloned());
+            for path in order {
+                let case = format!("in the order {order_name}, on {snapshot_name}, at {path:?}");
+                let answer = ask(&mut core, &snapshot, &[path]);
+                assert_eq!(answer, fresh(&inputs, &[path]), "{case}");
+                assert_eq!(answer, vec![expected(limits, path)], "{case}");
+            }
+        }
+    }
+}

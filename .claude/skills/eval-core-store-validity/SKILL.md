@@ -49,6 +49,8 @@ One sequence of host calls is one schedule: `Executor::turn` runs every ready bo
 | `a_solve_over_plain_cells` | an input a trial reads; the constraint's source; which constraint the solve names; an input nothing reads | a record member left out or not compared |
 | `limits_on_a_call_and_its_child_under_a_trial` | the depth setting; the children setting; an input nothing reads | a record applied under another limit setting |
 | `cells_behind_a_guard` | a term; the guard's condition; the depth setting | a plain stored result found after its reads changed; a path fact travelling by content |
+| `roots_of_one_source_binding_k` | what root r1 binds k to: what root r2 binds it to, another input, or a binding passed along, which names nothing on a root; an input nothing reads | a record found under a root declared otherwise, or where its node's root-ness differs (r1's record at q's member x, declared as r1 is) |
+| `slots_reading_their_arguments` | whether the two slots' shared solve reads its argument as its constraint or supposes it as its unknown; an input nothing reads | a record found at a sibling whose own read through its view, or whose substitution's ref, walks another argument |
 
 ## Coverage record
 
@@ -76,6 +78,7 @@ If it prints anything, read the diff against this record before trusting a pass.
 ## Shown to fail
 
 Each of these was applied to the source as a scratch change at the sync commit, the command above was run, and the change was dropped.
+The last four rows were applied the same way on task/10821 (#10821), not at the sync commit.
 
 | Broken variant | Caught by |
 |---|---|
@@ -85,6 +88,10 @@ Each of these was applied to the source as a scratch change at the sync commit, 
 | `Recording::answered`: only a node's first read becomes a member | three solve families |
 | `Frame::holds`: the depth setting is not compared | limits family |
 | `Key::then`: the contents read do not enter the key | every family |
+| `recorder::reads`: a root declarer's declaration is not noted, and the read is not refused either | roots family, in one ask: r1's record for k1 is found under r1 bound to k2 |
+| `Member::read_from`: a declaration member's `root` flag is ignored | roots family, in one ask: r1's record is found at q's member x, declared as r1 is |
+| `recorder::read_through_view`: the declarations the opener's own read through its view walked through are not noted | slots family, in one ask, where the solve's constraint is the argument: slot1's record is found at slot2 |
+| `Executor::open_view`: the declarations its substitution's refs walked through are not noted | slots family, in one ask, where the solve's unknown is the argument: slot1's record is found at slot2 |
 
 Two variants are **not** caught, and are recorded as the check's known blind spots:
 

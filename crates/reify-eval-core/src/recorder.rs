@@ -64,7 +64,8 @@ pub(crate) fn opened_inside(
 /// of each declarer a passed binding was read through, which its parent's
 /// answer holds; a declarer that is the opener or above it has its
 /// declaration noted too, since its step from its parent is the opener's
-/// own path step. What a reader read through a view of its own is not of
+/// own path step, and so does a root declarer, whose declaration is its
+/// snapshot input. What a reader read through a view of its own is not of
 /// its state, and is its own record's.
 pub(crate) fn reads(
     reader: NodeKey,
@@ -91,10 +92,12 @@ pub(crate) fn reads(
                 Some(_) if recording.is_declared_by_independent_run(key) => {
                     recording.note_unpinned(reader);
                 }
-                None => recording.note_unpinned(reader),
+                None => note_declaration(recording, reader, *declarer, index),
                 Some(parent) => {
                     note_answer(recording, reader, parent, index);
-                    note_declaration_on_path(recording, reader, *declarer, index, paths);
+                    if is_on_openers_path(*declarer, index, paths) {
+                        note_declaration(recording, reader, *declarer, index);
+                    }
                 }
             }
         }
@@ -102,6 +105,67 @@ pub(crate) fn reads(
             recording.note(reader, read.clone(), item.content);
         }
     }
+}
+
+/// Notes what the body at `reader` read, as `answers` give it, before they
+/// are replied to it: a read through a view it opened, in its own record;
+/// any other, as `reads` does, in the record of the opener of its view.
+pub(crate) fn replied(
+    reader: NodeKey,
+    answers: &Answers,
+    indexes: &Indexes,
+    paths: &PathTable,
+    tasks: &mut BTreeMap<NodeKey, Task>,
+) {
+    if answers.through_view().is_some() {
+        read_through_view(reader, answers, indexes, tasks);
+    } else {
+        reads(reader, answers, indexes, paths, tasks);
+    }
+}
+
+/// Notes, in the record of the body at `opener`, what it read through a
+/// view it opened, as `answers` give it: the declaration of each declarer
+/// a passed binding of its own was read through, as its own state holds
+/// it, then each item that did not depend.
+fn read_through_view(
+    opener: NodeKey,
+    answers: &Answers,
+    indexes: &Indexes,
+    tasks: &mut BTreeMap<NodeKey, Task>,
+) {
+    let recording = tasks
+        .get_mut(&opener)
+        .expect("a body that read through its view is held")
+        .recording();
+    let index = indexes.of(opener.state);
+    for item in answers.items() {
+        walked(recording, item.through, index);
+        if let (Some(read), false) = (item.read, item.depended) {
+            recording.rested_on(read.clone(), || item.content);
+        }
+    }
+}
+
+/// Notes, as what an opener's trials rested on, the declaration `index`
+/// holds for each declarer in `through`, which a passed binding of the
+/// opener's own walked through: in a read through its view, or in a ref of
+/// its view's substitution. Each is above the opener, so no member's
+/// answer says which declaration was read.
+pub(crate) fn walked(recording: &mut Recording<NodeKey>, through: &[PathId], index: &Index) {
+    for declarer in through {
+        let content = || declaration_content(*declarer, index);
+        recording.rested_on(Read::Declaration(*declarer), content);
+    }
+}
+
+/// The content of the declaration `index` holds for the declarer at
+/// `declarer`, which a passed binding was read through.
+fn declaration_content(declarer: PathId, index: &Index) -> Content {
+    let declaration = index
+        .declaration(declarer)
+        .expect("a declarer a passed binding was read through has its declaration filed");
+    Content::of_declaration(declaration)
 }
 
 /// Notes that the reader at `reader` read the answer at `path`, if it is
@@ -114,25 +178,22 @@ fn note_answer(recording: &mut Recording<NodeKey>, reader: NodeKey, path: PathId
     }
 }
 
-/// Notes that the reader at `reader` read the declaration of the declarer
-/// at `declarer`, where it is the opener of `index`'s view or above it.
-fn note_declaration_on_path(
+/// Whether `node` is the opener of `index`'s view or above it.
+fn is_on_openers_path(node: PathId, index: &Index, paths: &PathTable) -> bool {
+    index
+        .opener()
+        .is_some_and(|opener| paths.steps_up(opener, node).is_some())
+}
+
+/// Notes that the reader at `reader` read the declaration `index` holds
+/// for the declarer at `declarer`.
+fn note_declaration(
     recording: &mut Recording<NodeKey>,
     reader: NodeKey,
     declarer: PathId,
     index: &Index,
-    paths: &PathTable,
 ) {
-    let Some(opener) = index.opener() else {
-        return;
-    };
-    if paths.steps_up(opener, declarer).is_none() {
-        return;
-    }
-    let declaration = index
-        .declaration(declarer)
-        .expect("a declarer a passed binding was read through has its declaration filed");
-    let content = Content::of_declaration(declaration);
+    let content = declaration_content(declarer, index);
     recording.note(reader, Read::Declaration(declarer), content);
 }
 

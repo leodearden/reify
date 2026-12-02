@@ -10,7 +10,8 @@ use reify_eval_core::{Core, Store};
 
 use super::families::{
     a_constraint_over_a_call_s_child, a_solve_over_plain_cells, cells_behind_a_guard,
-    limits_on_a_call_and_its_child_under_a_trial, sibling_instances_of_one_source,
+    limits_on_a_call_and_its_child_under_a_trial, roots_of_one_source_binding_k,
+    sibling_instances_of_one_source, slots_reading_their_arguments,
 };
 use super::family::Family;
 use super::walk::walk;
@@ -153,4 +154,17 @@ fn a_solve_stored_under_limit_settings_is_found_only_where_a_fresh_run_gives_it(
 #[test]
 fn cells_stored_behind_a_guard_are_found_only_where_a_fresh_run_gives_them() {
     walked(&cells_behind_a_guard(), Holds::NoSolve);
+}
+
+#[test]
+fn a_solve_stored_under_roots_declared_alike_is_found_only_where_a_fresh_run_gives_it() {
+    walked(
+        &roots_of_one_source_binding_k(),
+        Holds::ASolveAtEachOfTwoPlaces,
+    );
+}
+
+#[test]
+fn a_solve_stored_over_its_slot_s_arguments_is_found_only_where_a_fresh_run_gives_it() {
+    walked(&slots_reading_their_arguments(), Holds::ASolve);
 }
