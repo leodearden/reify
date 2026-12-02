@@ -27,7 +27,7 @@ use std::collections::HashSet;
 use reify_core::diagnostics::DiagnosticCode;
 use reify_test_support::{compile_source_with_stdlib, error_codes, errors_only};
 
-use crate::chunk_io::{UNITS_CHUNK_PATH, read_chunk, report};
+use crate::chunk_io::{UNITS_CHUNK_PATH, chunk_label, read_chunk, read_chunk_file, report};
 use crate::chunk_markdown::{section_body, tagged_fence_bodies};
 use crate::module_compile::{ModuleCompile, compile_module};
 
@@ -139,12 +139,37 @@ fn single_invalid_fence(markdown: &str, label: &str) -> String {
     fences.remove(0)
 }
 
-/// The codes of the Errors compiling `body` emits, deduplicated.
-fn emitted_codes(body: &str) -> HashSet<DiagnosticCode> {
-    error_codes(&compile_source_with_stdlib(body))
+/// Holds the ```` ```reify-invalid ```` fence of surface `label` to the
+/// bijection, and requires it to emit every code in `required`, so the
+/// surface keeps demonstrating the positions it is there to show.
+fn assert_surface(label: &str, fence: &str, required: &[DiagnosticCode]) {
+    report(
+        &format!("construction-boundary rejections in {label}"),
+        &surface_violations(label, fence),
+    );
+
+    let emitted: HashSet<DiagnosticCode> = error_codes(&compile_source_with_stdlib(fence))
         .into_iter()
         .flatten()
-        .collect()
+        .collect();
+    let missing: Vec<DiagnosticCode> = required
+        .iter()
+        .copied()
+        .filter(|code| !emitted.contains(code))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{label}: the ```reify-invalid fence must demonstrate {required:?}; no line emits \
+         {missing:?}"
+    );
+}
+
+/// [`assert_surface`] over the one ```` ```reify-invalid ```` fence of the
+/// chunk named `stem`, read whole.
+fn assert_whole_chunk_surface(stem: &str, required: &[DiagnosticCode]) {
+    let label = chunk_label(stem);
+    let fence = single_invalid_fence(&read_chunk_file(stem), &label);
+    assert_surface(&label, &fence, required);
 }
 
 fn units_section() -> String {
@@ -168,21 +193,7 @@ fn units_section_label() -> String {
 fn units_construction_boundary_rejections_carry_the_codes_they_name() {
     let label = units_section_label();
     let fence = single_invalid_fence(&units_section(), &label);
-    report(
-        "construction-boundary rejections in units.md",
-        &surface_violations(&label, &fence),
-    );
-
-    let emitted = emitted_codes(&fence);
-    let missing: Vec<DiagnosticCode> = DOCUMENTED_CODES
-        .into_iter()
-        .filter(|code| !emitted.contains(code))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "{label}: the ```reify-invalid fence must demonstrate every construction position; \
-         no line emits {missing:?}"
-    );
+    assert_surface(&label, &fence, &DOCUMENTED_CODES);
 }
 
 #[test]
@@ -205,6 +216,31 @@ fn units_construction_boundary_spelled_right_compiles_clean() {
             );
         }
     }
+}
+
+/// What parameters.md's fence must keep showing: a `param` default, and a value
+/// set in a `sub` block — the chunk's "Setting Parameters" form.
+const PARAMETERS_REQUIRED_CODES: &[DiagnosticCode] = &[
+    DiagnosticCode::ParamDefaultTypeMismatch,
+    DiagnosticCode::ArgTypeMismatch,
+];
+
+#[test]
+fn parameters_chunk_rejections_carry_the_codes_they_name() {
+    assert_whole_chunk_surface("parameters", PARAMETERS_REQUIRED_CODES);
+}
+
+/// What structures.md's fence must keep showing: a `param` default, and a
+/// `sub` block field or constructor argument — the chunk's "Instantiation"
+/// form.
+const STRUCTURES_REQUIRED_CODES: &[DiagnosticCode] = &[
+    DiagnosticCode::ParamDefaultTypeMismatch,
+    DiagnosticCode::ArgTypeMismatch,
+];
+
+#[test]
+fn structures_chunk_rejections_carry_the_codes_they_name() {
+    assert_whole_chunk_surface("structures", STRUCTURES_REQUIRED_CODES);
 }
 
 // ---------------------------------------------------------------------------
