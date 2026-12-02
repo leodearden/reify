@@ -43,10 +43,12 @@ impl Counters {
     /// after an edit; each inherited entry a confirmation reads, once
     /// however that reading ends, among them each child whose declaration
     /// is compared and each reader looked at to decide whether an entry is
-    /// re-checked; and each inherited entry passed over and removed.
-    /// Confirming an inherited entry files no new answer, so it counts
-    /// only as the read. Telling a request an answer, and keeping count of
-    /// what is kept and of who read what, touch no entry.
+    /// re-checked; each inherited entry passed over and removed; and each
+    /// kept entry raised above an answer it read that was filed lying
+    /// higher than it, which moves it in the order a confirmation takes
+    /// entries in. Confirming an inherited entry files no new answer, so
+    /// it counts only as the read. Telling a request an answer, and keeping
+    /// count of what is kept and of who read what, touch no entry.
     pub fn index_entries_touched(&self) -> u64 {
         self.index_entries_touched
     }
@@ -76,7 +78,11 @@ impl Counters {
     }
 
     pub(crate) fn count_index_entry_touched(&mut self) {
-        self.index_entries_touched += 1;
+        self.count_index_entries_touched(1);
+    }
+
+    pub(crate) fn count_index_entries_touched(&mut self, count: u64) {
+        self.index_entries_touched += count;
     }
 
     pub(crate) fn count_answer_rederived(&mut self) {

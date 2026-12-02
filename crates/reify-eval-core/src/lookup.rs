@@ -112,6 +112,7 @@ impl Lookup {
             dependence: self.dependence,
             reads: self.reads.into(),
             seq: 0,
+            height: 0,
             opened_view,
             under_declared_child: self.declared.under_declared_child,
         }

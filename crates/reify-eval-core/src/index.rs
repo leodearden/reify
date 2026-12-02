@@ -73,12 +73,21 @@ pub(crate) fn own_declaration(content: Content) -> Reads {
     Arc::new([(Place::OwnDeclaration, content)])
 }
 
+/// Where an entry stands in the order a confirmation takes inherited
+/// entries in (contract 4.4): every entry lies after each entry it read, by
+/// its height, and the order it was filed in breaks ties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Order {
+    pub height: u64,
+    pub seq: u64,
+}
+
 /// A path's final answer: its outcome, its content and, when a body
 /// produced it, the declaration of the node that body ran for and the
 /// steps of the children that run declared (contract 7.1); the level of
 /// the deepest substitution it depended on, which is never above its
-/// state's own; what it read; when it was filed; and what keeps a new
-/// snapshot from inheriting it.
+/// state's own; what it read; where it stands in its index; and what keeps
+/// a new snapshot from inheriting it.
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub outcome: Outcome<Erased>,
@@ -90,6 +99,11 @@ pub(crate) struct Entry {
     /// Its place in the order answers are filed in the core's indexes,
     /// given when it is filed.
     pub seq: u64,
+    /// One past the greatest height among the entries of its index at the
+    /// places it read, an input or a place with no entry counting none;
+    /// given when it is filed, and raised as what it read comes to lie
+    /// higher.
+    pub height: u64,
     /// Whether the run that produced it opened a view, or the lookup that
     /// found it checked what a view-opener's trials rested on.
     pub opened_view: bool,
@@ -109,8 +123,16 @@ impl Entry {
             dependence,
             reads: Arc::new([]),
             seq: 0,
+            height: 0,
             opened_view: false,
             under_declared_child: false,
+        }
+    }
+
+    pub fn order(&self) -> Order {
+        Order {
+            height: self.height,
+            seq: self.seq,
         }
     }
 
@@ -409,17 +431,67 @@ impl Index {
         }
     }
 
+    /// The height of `entry`, the answer at `path`: one past the greatest
+    /// among the entries of this index at the places it read, inherited
+    /// ones not yet confirmed included.
+    fn height_of(&self, path: PathId, entry: &Entry, paths: &PathTable) -> u64 {
+        let read = read_keys(path, entry, paths)
+            .filter_map(|read| kept_path(&read))
+            .filter_map(|read| self.entries.get(&read))
+            .map(|read| read.height);
+        read.max().unwrap_or(0) + 1
+    }
+
+    /// Raises each kept entry that read the node at `path`, or its
+    /// declaration, and is not above it, to one above it, and so on to
+    /// what read those, so that every kept entry lies above what it read.
+    /// How many entries it raised.
+    fn raise_readers(&mut self, path: PathId) -> u64 {
+        let mut raised = 0;
+        let mut risen = vec![path];
+        while let Some(read) = risen.pop() {
+            let height = self.entries.get(&read).map_or(0, |entry| entry.height);
+            let readers: Vec<_> = self
+                .kept_readers(&Read::Node(read))
+                .chain(self.kept_readers(&Read::Declaration(read)))
+                .collect();
+            for reader in readers {
+                let Some(entry) = self.entries.get_mut(&reader) else {
+                    continue;
+                };
+                if entry.height > height {
+                    continue;
+                }
+                entry.height = height + 1;
+                if let Some(kept) = self.kept.entries.get_mut(&reader) {
+                    kept.height = height + 1;
+                }
+                raised += 1;
+                risen.push(reader);
+            }
+        }
+        raised
+    }
+
     /// Files `entry` at `path`, in place of what was filed there, if
-    /// anything; it counts as answered from then on. A path that is kept
-    /// keeps the new entry: what it reads is kept before what the kept one
-    /// read is let go, so that what both read stays kept throughout.
-    fn file(&mut self, path: PathId, entry: Entry, paths: &PathTable) {
+    /// anything, one above what it read; it counts as answered from then
+    /// on. A path that is kept keeps the new entry: what it reads is kept
+    /// before what the kept one read is let go, so that what both read
+    /// stays kept throughout. Each kept entry that read it and is not
+    /// above it is raised, as `raise_readers` says. How many entries were
+    /// raised.
+    fn file(&mut self, path: PathId, mut entry: Entry, paths: &PathTable) -> u64 {
         if let Some(settled) = &mut self.settled {
             settled.insert(path);
         }
+        entry.height = self.height_of(path, &entry, paths);
         self.entries.insert(path, entry);
-        if self.opened.is_some() || !self.kept.keepers.contains_key(&path) {
-            return;
+        if self.opened.is_some() {
+            return 0;
+        }
+        let raised = self.raise_readers(path);
+        if !self.kept.keepers.contains_key(&path) {
+            return raised;
         }
         let entry = self
             .entries
@@ -443,7 +515,7 @@ impl Index {
             }
         }
         let Some(old) = old else {
-            return;
+            return raised;
         };
         for read in read_keys(path, &old, paths).collect::<Vec<_>>() {
             if !new_reads.contains(&read) {
@@ -453,6 +525,7 @@ impl Index {
                 self.remove_keeper(kept, paths);
             }
         }
+        raised
     }
 }
 
@@ -594,14 +667,21 @@ impl Indexes {
     }
 
     /// Files the final answer at `path` in the index of `state`, next in
-    /// the order answers are filed.
+    /// the order answers are filed, one above what it read. How many kept
+    /// entries that read it were raised above it.
     ///
     /// # Panics
     ///
     /// If the index of `state` was never opened or has been dropped, or if
     /// `entry` depended on a substitution deeper than `state`'s own: a state
     /// sees no substitution of a view opened inside it.
-    pub fn file(&mut self, state: StateId, path: PathId, mut entry: Entry, paths: &PathTable) {
+    pub fn file(
+        &mut self,
+        state: StateId,
+        path: PathId,
+        mut entry: Entry,
+        paths: &PathTable,
+    ) -> u64 {
         let Some(index) = self.by_state.get_mut(&state) else {
             lost(state)
         };
@@ -614,7 +694,7 @@ impl Indexes {
         );
         self.filed += 1;
         entry.seq = self.filed;
-        index.file(path, entry, paths);
+        index.file(path, entry, paths)
     }
 
     /// Adds a keeper to the path at `key`, a node a live request on its
@@ -649,16 +729,18 @@ impl Indexes {
 
     /// Makes the inherited entry at `key`, whose reads were all found as
     /// they were, count as answered: `entry`, as it was inherited. One that
-    /// left the index meanwhile is filed again.
+    /// left the index meanwhile is filed again. How many kept entries that
+    /// read it were raised above it, as filing does.
     ///
     /// # Panics
     ///
     /// If the index of `key`'s state was never opened or has been dropped.
-    pub fn confirm(&mut self, key: NodeKey, entry: Entry, paths: &PathTable) {
+    pub fn confirm(&mut self, key: NodeKey, entry: Entry, paths: &PathTable) -> u64 {
         let index = self.of_mut(key.state);
         match &mut index.settled {
             Some(settled) if index.entries.contains_key(&key.path) => {
                 settled.insert(key.path);
+                0
             }
             _ => self.file(key.state, key.path, entry, paths),
         }

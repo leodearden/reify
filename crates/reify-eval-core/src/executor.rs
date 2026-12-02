@@ -501,12 +501,14 @@ impl Executor {
                         &mut self.requests,
                         waiting,
                     );
+                    self.counters.count_index_entries_touched(answered.raised);
                     self.walk_settled(key, change);
                     self.pass_on(key, answer, answered, &mut queue);
                 }
                 Work::Confirmed(key, entry) => {
                     let answer = Answer::Final(entry.outcome.clone());
-                    self.indexes.confirm(key, entry, &self.paths);
+                    let raised = self.indexes.confirm(key, entry, &self.paths);
+                    self.counters.count_index_entries_touched(raised);
                     let waiting = finish::Waiting {
                         resolving: &mut self.resolving,
                         deferring: &mut self.deferring,
@@ -1035,9 +1037,7 @@ impl Executor {
             let key = NodeKey { state, path };
             let demanded = self.requests.demands(key);
             let (decision, looked) = walk.decide(path, demanded, index, &self.paths);
-            for _ in 0..looked {
-                self.counters.count_index_entry_touched();
-            }
+            self.counters.count_index_entries_touched(looked);
             moved = true;
             match decision {
                 Decision::Recheck => {

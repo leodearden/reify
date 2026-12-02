@@ -83,6 +83,7 @@ pub(crate) fn filed(
         dependence,
         reads: reads.into(),
         seq: 0,
+        height: 0,
         opened_view,
         under_declared_child,
     }
@@ -91,12 +92,13 @@ pub(crate) fn filed(
 /// Who a final answer concerns: the live requests to tell, the paths that
 /// waited on it as their parent and can now be worked out, the nodes that
 /// deferred to it, which answer as it does, and the bodies whose reads it
-/// was the last to answer.
+/// was the last to answer; and how many kept entries filing it raised.
 pub(crate) struct Answered {
     pub tell: BTreeSet<RequestId>,
     pub resolve: Vec<NodeKey>,
     pub follow: Vec<NodeKey>,
     pub resume: Vec<NodeKey>,
+    pub raised: u64,
 }
 
 /// The nodes waiting on another's answer rather than on reads of their
@@ -111,7 +113,7 @@ pub(crate) struct Waiting<'a> {
 }
 
 /// Files `entry` as the final answer at `key`, and releases what waited on
-/// it, as `released` does.
+/// it, as `released` does, with how many kept entries filing it raised.
 pub(crate) fn answered(
     key: NodeKey,
     entry: Entry,
@@ -120,13 +122,17 @@ pub(crate) fn answered(
     requests: &mut Requests,
     waiting: Waiting<'_>,
 ) -> Answered {
-    indexes.file(key.state, key.path, entry, waiting.paths);
-    released(key, waits, requests, waiting)
+    let raised = indexes.file(key.state, key.path, entry, waiting.paths);
+    Answered {
+        raised,
+        ..released(key, waits, requests, waiting)
+    }
 }
 
 /// Who the final answer now counting as answered at `key` concerns: no
 /// request wants it and nothing awaits it from then on; each node of
-/// `waiting` that waited on it stops waiting.
+/// `waiting` that waited on it stops waiting. It files nothing, so it
+/// raises nothing.
 pub(crate) fn released(
     key: NodeKey,
     waits: &mut Waits,
@@ -148,6 +154,7 @@ pub(crate) fn released(
         resolve,
         follow,
         resume,
+        raised: 0,
     }
 }
 

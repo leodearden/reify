@@ -1,23 +1,26 @@
 //! Confirming what a new snapshot inherited (contract 4.4), outward from
 //! the places that changed. The kept readers of a changed place are dirty.
-//! Dirty entries are taken one at a time, in the order they were filed:
-//! each is re-checked if a live request demands it, or if some kept reader
-//! of it read nothing before it that is not as it was; otherwise it is
-//! deferred, and its readers become dirty, each to re-check it on its own
-//! behalf if it still reads it (PRD 13.1 point 1). A re-check reads the
-//! entry's recorded reads again, in order: all as they were confirms it,
-//! and the first that differs answers it again. An entry whose content or
-//! declaration came out otherwise makes the readers of that dirty. Once no
-//! dirty entry is left, the deferred entries no reader re-checked are
-//! passed over, and every inherited entry never made dirty is confirmed
-//! with no work: nothing it read changed.
+//! Dirty entries are taken one at a time, in the order of their keys
+//! (`index::Order`), in which every entry lies after what it read: each is
+//! re-checked if a live request demands it, or if some kept reader of it
+//! read nothing before it that is not as it was; otherwise it is deferred,
+//! and its readers become dirty, each to re-check it on its own behalf if
+//! it still reads it (PRD 13.1 point 1). An inherited entry not reached yet
+//! counts as it was only below the frontier, the least key of the entry
+//! decided on and of those being worked on: one above it may yet change.
+//! A re-check reads the entry's recorded reads again, in order: all as they
+//! were confirms it, and the first that differs answers it again. An entry
+//! whose content or declaration came out otherwise makes the readers of
+//! that dirty. Once no dirty entry is left, the deferred entries no reader
+//! re-checked are passed over, and every inherited entry never made dirty
+//! is confirmed with no work: nothing it read changed.
 
 use std::collections::BTreeSet;
 use std::mem;
 use std::sync::Arc;
 
 use crate::content::Content;
-use crate::index::{Entry, Index, Place, read_keys};
+use crate::index::{Entry, Index, Order, Place, read_keys};
 use crate::input::InputKey;
 use crate::kinds::Kinds;
 use crate::path_table::{PathId, PathTable};
@@ -28,8 +31,11 @@ use crate::rested_on::Read;
 pub(crate) struct Walk {
     /// The inputs the edit changed.
     changed: Arc<BTreeSet<InputKey>>,
-    /// The dirty inherited entries, in the order they were filed.
-    dirty: BTreeSet<(u64, PathId)>,
+    /// The dirty inherited entries.
+    dirty: BTreeSet<PathId>,
+    /// The dirty entries by their keys when they became dirty; a key
+    /// only rises, so one taken that has risen since is put back.
+    queue: BTreeSet<(Order, PathId)>,
     /// The inherited entries deferred, which only a reader's re-check
     /// confirms or answers again.
     deferred: BTreeSet<PathId>,
@@ -89,6 +95,7 @@ impl Walk {
         let mut walk = Walk {
             changed: inputs,
             dirty: BTreeSet::new(),
+            queue: BTreeSet::new(),
             deferred: BTreeSet::new(),
             altered: BTreeSet::new(),
             current: None,
@@ -105,8 +112,10 @@ impl Walk {
 
     fn dirty_readers(&mut self, read: &Read, index: &Index) {
         for reader in index.kept_readers(read) {
-            if let Some(entry) = index.unconfirmed(reader) {
-                self.dirty.insert((entry.seq, reader));
+            if let Some(entry) = index.unconfirmed(reader)
+                && self.dirty.insert(reader)
+            {
+                self.queue.insert((entry.order(), reader));
             }
         }
     }
@@ -130,15 +139,21 @@ impl Walk {
         self.working.iter().copied()
     }
 
-    /// The next dirty entry to decide on, the first filed of those still
-    /// inherited and not yet confirmed, not deferred and not being worked
-    /// on; none when no dirty entry is left.
+    /// The next dirty entry to decide on, the one of least key of those
+    /// still inherited and not yet confirmed, not deferred and not being
+    /// worked on; none when no dirty entry is left.
     pub fn next(&mut self, index: &Index) -> Option<PathId> {
-        while let Some((_, path)) = self.dirty.pop_first() {
-            let waiting = index.unconfirmed(path).is_some()
-                && !self.working.contains(&path)
-                && !self.deferred.contains(&path);
-            if waiting {
+        while let Some((order, path)) = self.queue.pop_first() {
+            let Some(entry) = index.unconfirmed(path) else {
+                self.dirty.remove(&path);
+                continue;
+            };
+            if entry.order() != order {
+                self.queue.insert((entry.order(), path));
+                continue;
+            }
+            self.dirty.remove(&path);
+            if !self.working.contains(&path) && !self.deferred.contains(&path) {
                 return Some(path);
             }
         }
@@ -157,8 +172,9 @@ impl Walk {
     /// Decides on the dirty entry at `path` (PRD 13.1 point 1): it is
     /// re-checked if a live request on the snapshot demands it
     /// (`demanded`), or if some kept reader of it read nothing before it
-    /// that is not as it was; otherwise it is deferred. With the decision,
-    /// how many readers were looked at.
+    /// that is not as it was below the frontier; otherwise it is deferred.
+    /// The frontier is the least key of the entry at `path` and of those
+    /// being worked on. With the decision, how many readers were looked at.
     pub fn decide(
         &self,
         path: PathId,
@@ -169,6 +185,14 @@ impl Walk {
         if demanded {
             return (Decision::Recheck, 0);
         }
+        let decided = index
+            .unconfirmed(path)
+            .expect("an entry decided on is inherited and not yet confirmed");
+        let frontier = self
+            .working
+            .iter()
+            .filter_map(|working| index.unconfirmed(*working))
+            .fold(decided.order(), |least, entry| least.min(entry.order()));
         let mut looked = 0;
         let readers = index
             .kept_readers(&Read::Node(path))
@@ -178,7 +202,7 @@ impl Walk {
             let Some(entry) = index.unconfirmed(reader) else {
                 continue;
             };
-            if self.as_it_was_before(reader, entry, path, index, paths) {
+            if self.as_it_was_before(reader, entry, path, frontier, index, paths) {
                 return (Decision::Recheck, looked);
             }
         }
@@ -187,12 +211,14 @@ impl Walk {
 
     /// Whether everything `entry`, inherited at `reader`, read before it
     /// first read the node at `path` or its declaration is, as far as the
-    /// walk knows, as it was.
+    /// walk knows, as it was, an entry not reached yet only below
+    /// `frontier`.
     fn as_it_was_before(
         &self,
         reader: PathId,
         entry: &Entry,
         path: PathId,
+        frontier: Order,
         index: &Index,
         paths: &PathTable,
     ) -> bool {
@@ -201,7 +227,9 @@ impl Walk {
                 Read::Node(read) | Read::Declaration(read) if read == path => return true,
                 Read::Input(key) if self.changed.contains(&key) => return false,
                 Read::Input(_) => {}
-                Read::Node(read) | Read::Declaration(read) if !self.as_it_was(read, index) => {
+                Read::Node(read) | Read::Declaration(read)
+                    if !self.as_it_was(read, frontier, index) =>
+                {
                     return false;
                 }
                 Read::Node(_) | Read::Declaration(_) => {}
@@ -211,9 +239,12 @@ impl Walk {
     }
 
     /// Whether the node at `path` is, as far as the walk knows, as it was
-    /// inherited: answered alike, or inherited and neither dirty, deferred
-    /// nor being worked on.
-    fn as_it_was(&self, path: PathId, index: &Index) -> bool {
+    /// inherited: answered alike, or inherited, neither dirty, deferred nor
+    /// being worked on, and with its key below `frontier`. Every entry an
+    /// edit is yet to change lies above some entry dirty or worked on, so
+    /// an entry below the frontier that none of those is will stay as it
+    /// was.
+    fn as_it_was(&self, path: PathId, frontier: Order, index: &Index) -> bool {
         let unsettled = self.altered.contains(&path)
             || self.deferred.contains(&path)
             || self.working.contains(&path);
@@ -221,7 +252,7 @@ impl Walk {
             return false;
         }
         match index.unconfirmed(path) {
-            Some(entry) => !self.dirty.contains(&(entry.seq, path)),
+            Some(entry) => !self.dirty.contains(&path) && entry.order() < frontier,
             None => index.entry(path).is_some(),
         }
     }
