@@ -36,10 +36,7 @@
 //   - structure def Snapshot           (free_values, is_singular)
 //   - structure def SweepDim           (joint, range, steps)
 //
-// Dependencies: none. This module must not import std.trajectory:
-// std.modal.analysis imports this module (for `Mechanism`), and std.trajectory
-// imports std.modal.analysis, so that import would close a cycle. That is why
-// `JointValue` is declared here.
+// Dependencies: none (why JointValue lives here: docs/prds/v0_6/stdlib-namespace.md §8 θ).
 //
 // Encoding notes:
 //   1. `Joint` is an empty root marker trait. `DrivingJoint` refines it
@@ -70,8 +67,8 @@ module std.kinematic
 
 // JointValue: per-joint scalar — position / velocity / acceleration depending
 // on the call-site. Currently aliased to `Real`; retargeting this line
-// propagates the type tightening to every consumer (here, std.trajectory and
-// std.dynamics) without touching any structure_def body.
+// propagates the type tightening to every consumer without touching any
+// structure_def body.
 //
 // TODO(joint-value-type): retarget to the kinematic-completion PRD's // ptodo:allow type-placeholder; no live owner (future type-system PRD)
 // `JointValue` (likely `Scalar<...>` or a struct) when that PRD lands.
