@@ -737,7 +737,8 @@ fn debug_response(
 }
 
 /// Lazy-spawn the Claude sidecar (if not already running) and send a user message.
-/// Returns the generated message ID for correlating response events.
+/// The chat store's turn id is forwarded to the sidecar, which echoes it on every
+/// claude-* event of the turn.
 ///
 /// All outbound messages from the sidecar are emitted as Tauri events:
 /// - `claude-ready`, `claude-text-delta`, `claude-thinking-delta`
@@ -754,9 +755,10 @@ async fn claude_send_message(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     debug_server: tauri::State<'_, DebugServerSlot>,
+    id: String,
     text: String,
     context: Option<reify_gui::claude_bridge::MessageContext>,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let gui_exe = tauri::utils::platform::current_exe().map_err(|e| {
         format!(
             "cannot resolve reify-gui's own executable to locate {}: {e}",
@@ -819,7 +821,7 @@ async fn claude_send_message(
     )
     .await?;
 
-    reify_gui::claude_bridge::claude_send_message_impl(&state.sidecar, &text, context).await
+    reify_gui::claude_bridge::claude_send_message_impl(&state.sidecar, &id, &text, context).await
 }
 
 /// Send an abort signal to the sidecar (cancels the current in-flight message).
