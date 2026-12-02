@@ -1731,6 +1731,73 @@ structure S {
         );
     }
 
+    /// A `where`-guarded group, the shape `examples/m5_guarded_enum.ri` uses:
+    /// `eval_cached` delegates such a module to the cold `eval()` and says so
+    /// in an internal engine note.
+    const GUARDED_GROUP_SRC: &str = "structure G {\n    param bore : Real = 1.0\n    where bore > 0.5 {\n        param depth : Length = 10mm\n    }\n}";
+
+    /// An unchanged repeat of a `where`-guarded document publishes exactly what
+    /// its first call published: the engine's internal "eval_cached fell back
+    /// to cold eval" note, which only the warm path emits, never reaches the
+    /// editor (task 5240).
+    ///
+    /// Characterization guard for the eval stage's warm path and the merge
+    /// stage's code exclusion. The exclusion is otherwise pinned engine-side
+    /// only, in `reify-eval`'s `harness_engine/eval_cached_guarded_groups.rs`.
+    /// The anti-vacuity half drives the engine directly: if it stopped
+    /// emitting the note, the exclusion assertion below would pass vacuously.
+    #[test]
+    fn unchanged_repeat_of_a_guarded_document_publishes_its_first_diagnostics() {
+        let parsed =
+            reify_compiler::parse_with_stdlib(GUARDED_GROUP_SRC, ModulePath::single("test"));
+        let compiled = compile_like_production(&parsed);
+        let mut engine = reify_eval::Engine::new(
+            reify_eval::SolverPosture::SolverFree,
+            Box::new(SimpleConstraintChecker),
+            None,
+        );
+        engine.eval(&compiled);
+        let warm = engine.eval_cached(&compiled, VersionId(2));
+        assert!(
+            warm.eval_result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::EvalCachedGuardedGroupsFallback)),
+            "anti-vacuity: the warm engine path must emit the guarded-groups fallback \
+             note for this fixture; got: {:#?}",
+            warm.eval_result.diagnostics
+        );
+
+        let uri = test_uri();
+        let mut state = EvalState::new();
+        let first = compute_diagnostics_with_state(&mut state, GUARDED_GROUP_SRC, &uri);
+        let repeat = compute_diagnostics_with_state(&mut state, GUARDED_GROUP_SRC, &uri);
+
+        assert!(
+            first.check_result.is_some() && repeat.check_result.is_some(),
+            "fixture must be evaluated, not skipped, on both calls; got: {:#?}",
+            first.diagnostics
+        );
+        let leaked: Vec<_> = repeat
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.code
+                    == Some(lsp_types::NumberOrString::String(
+                        "EvalCachedGuardedGroupsFallback".to_string(),
+                    ))
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "the warm path must not publish the engine's internal fallback note; got: {leaked:#?}"
+        );
+        assert_eq!(
+            repeat.diagnostics, first.diagnostics,
+            "an unchanged repeat must publish the diagnostics its first call published"
+        );
+    }
+
     // --- constraint violation diagnostic range tests (step-31) ---
 
     #[test]
