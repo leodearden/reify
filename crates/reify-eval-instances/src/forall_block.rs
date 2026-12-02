@@ -90,7 +90,7 @@ mod tests {
     use reify_eval_core::{Kind, Step};
 
     use super::{BlockElements, ForallBlockKind};
-    use crate::declarations::{self, SummaryReads};
+    use crate::declarations::{self, SummaryReads, WrittenEntry};
     use crate::elements::{Elements, ElementsBy};
     use crate::kind_ids;
     use crate::step_map;
@@ -134,11 +134,12 @@ mod tests {
 
     #[test]
     fn a_block_over_keys_steps_by_key_in_order() {
-        let entry = || WrittenArguments::new(in_entry("Manifold"), Vec::new());
-        let block = over(ElementsBy::Keys(vec![
-            (PathKey::new("intake"), entry()),
-            (PathKey::new("exhaust"), entry()),
-        ]));
+        let entry = |key: &str| WrittenEntry {
+            key: PathKey::new(key),
+            arguments: WrittenArguments::new(in_entry("Manifold"), Vec::new()),
+            braces: None,
+        };
+        let block = over(ElementsBy::Keys(vec![entry("intake"), entry("exhaust")]));
         assert_eq!(
             declared_steps::<ForallBlockKind>(&block),
             [keyed("intake"), keyed("exhaust"), step_map::summary()]

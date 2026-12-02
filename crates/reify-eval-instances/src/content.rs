@@ -8,8 +8,8 @@
 //! matched with no `_`, so a field or variant
 //! the second output adds is a compile error here rather than a content that
 //! silently stops covering it. A unit is hashed as its id: its tree and its
-//! content are not the table's. The arguments a sub's declarer wrote are
-//! hashed the same way.
+//! content are not the table's. The arguments a sub's declarer wrote, and
+//! the members it wrote in the sub's braces, are hashed the same way.
 
 use std::hash::{Hash, Hasher};
 
@@ -32,15 +32,20 @@ pub(crate) fn member_table_content(table: &MemberTable) -> Hash128 {
     content_of(&Table(table))
 }
 
-/// A member table, hashed as its count, then each member in order.
+/// A member table, hashed as [`hash_table`] hashes it.
 struct Table<'t>(&'t MemberTable);
 
 impl Hash for Table<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_usize(self.0.len());
-        for member in self.0 {
-            hash_member(member, state);
-        }
+        hash_table(self.0, state);
+    }
+}
+
+/// A member table, hashed as its count, then each member in order.
+pub(crate) fn hash_table<H: Hasher>(table: &MemberTable, state: &mut H) {
+    state.write_usize(table.len());
+    for member in table {
+        hash_member(member, state);
     }
 }
 
@@ -56,6 +61,8 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
         arguments,
         collection,
         branches,
+        braces,
+        rejected,
     } = member;
     name.hash(state);
     kind.hash(state);
@@ -68,7 +75,21 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
     hash_collection(collection.as_ref(), state);
     state.write_usize(branches.len());
     for branch in branches {
-        Table(branch).hash(state);
+        hash_table(branch, state);
+    }
+    hash_braces(braces.as_ref(), state);
+    rejected.hash(state);
+}
+
+/// The members braces write besides their assignments, hashed as whether
+/// braces were written, then their table.
+fn hash_braces<H: Hasher>(braces: Option<&MemberTable>, state: &mut H) {
+    match braces {
+        None => state.write_u8(0),
+        Some(braces) => {
+            state.write_u8(1);
+            hash_table(braces, state);
+        }
     }
 }
 
@@ -103,9 +124,15 @@ fn hash_collection<H: Hasher>(collection: Option<&CollectionMember>, state: &mut
         Some(CollectionMember::Keyed(entries)) => {
             state.write_u8(2);
             state.write_usize(entries.len());
-            for KeyedEntry { key, arguments } in entries {
+            for KeyedEntry {
+                key,
+                arguments,
+                braces,
+            } in entries
+            {
                 key.hash(state);
                 hash_arguments(arguments, state);
+                hash_braces(braces.as_ref(), state);
             }
         }
         Some(CollectionMember::Count { collection }) => {

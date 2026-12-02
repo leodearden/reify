@@ -1,9 +1,11 @@
 //! Scenario C6, first half (docs/prds/instances-on-the-core.md section 10):
 //! every member written in a corpus source that parses is in its
 //! definition's member table, with the name its form gives and a kind its
-//! form allows. The oracle is the syntax tree and the map below, not the
-//! lowering it checks.
+//! form allows. A module lists only its first definition of a name (section
+//! 5.2), so a repeat, a compile error, has no table to compare. The oracle is
+//! the syntax tree and the map below, not the lowering it checks.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use reify_ast::{Declaration, MemberDecl};
@@ -13,6 +15,7 @@ use reify_eval_source::{MemberKind, MemberOrigin, MemberTable, SourceOutput, com
 use crate::compile_step::entry_file;
 use crate::corpus_tree::{self, LoadedEntry, Problem, SourceFile};
 use crate::parse_check::first_parse_fault;
+use crate::written_units::braces_members;
 
 /// The name a written member gives itself; `None` for a form that names
 /// nothing.
@@ -81,8 +84,26 @@ fn written_branches(decl: &MemberDecl) -> Vec<&[MemberDecl]> {
     }
 }
 
+/// How the braces table of the entry `member` departs from the braces the
+/// member `decl` writes, which it lowers one to one and in order.
+fn braces_problems(decl: &MemberDecl, member: &reify_eval_source::Member) -> Vec<String> {
+    match (braces_members(decl), &member.braces) {
+        (None, None) => Vec::new(),
+        (Some(written), Some(listed)) => {
+            let listed: Vec<&reify_eval_source::Member> = listed.iter().collect();
+            correspondence_problems(written, &listed)
+        }
+        (written, listed) => vec![format!(
+            "writes braces {:?}, its entry lists braces {:?}",
+            written.map(<[MemberDecl]>::len),
+            listed.as_ref().map(MemberTable::len)
+        )],
+    }
+}
+
 /// How the table entries `table` differ from the members `written`, which
-/// they lower one to one and in order.
+/// they lower one to one and in order. A sub's braces table is checked the
+/// same way against its braces.
 fn correspondence_problems(
     written: &[MemberDecl],
     table: &[&reify_eval_source::Member],
@@ -115,6 +136,11 @@ fn correspondence_problems(
                 member.kind
             ));
         }
+        problems.extend(
+            braces_problems(decl, member)
+                .into_iter()
+                .map(|what| format!("in the braces of member {at} ({expected_name:?}): {what}")),
+        );
         let branches = written_branches(decl);
         if branches.len() != member.branches.len() {
             problems.push(format!(
@@ -190,7 +216,8 @@ fn identifier(text: &str) -> PathName {
 }
 
 /// The problems of one covered file of `entry`, lowered as `output`, and how
-/// many of its definitions' tables were compared with their bodies.
+/// many of its definitions' tables were compared with their bodies. Only the
+/// first definition of each name is compared: the list does not hold a repeat.
 fn file_problems(
     entry: &LoadedEntry,
     file: &SourceFile,
@@ -201,12 +228,16 @@ fn file_problems(
     let module = listed_module(file, is_entry, parsed.declared_module_path.as_ref());
     let mut problems = Vec::new();
     let mut compared = 0;
+    let mut declared = HashSet::new();
     for declaration in &parsed.declarations {
         let (written_definition, members) = match declaration {
             Declaration::Structure(def) => (&def.name, &def.members),
             Declaration::Occurrence(def) => (&def.name, &def.members),
             _ => continue,
         };
+        if !declared.insert(written_definition) {
+            continue;
+        }
         let name = DefinitionName::new(module.clone(), identifier(written_definition));
         let subject = format!("{} `{written_definition}` of {}", entry.id, file.name);
         match output.definitions.get(&name) {

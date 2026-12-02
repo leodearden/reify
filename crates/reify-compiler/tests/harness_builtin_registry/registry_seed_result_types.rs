@@ -542,3 +542,51 @@ fn registry_result_type_forwards_a_field_argument_to_the_resolver_unmodified() {
          the compiler's registry seam"
     );
 }
+
+// ── `RepresentationWithin` is a Bool constraint verb (#7035, τ8) ────────────
+
+/// `RepresentationWithin(subject, bound)` is typed `Bool` through its registry
+/// row, so a constraint written with it is a `Bool` and draws no
+/// non-Bool-constraint warning. Before the row, the first-arg fallback typed
+/// the call as its subject's structure.
+#[test]
+fn representation_within_is_typed_bool_through_the_registry() {
+    assert_eq!(
+        registry_result_type(
+            "RepresentationWithin",
+            &[Type::StructureRef("S".to_string()), Type::length()],
+        ),
+        Some(Type::Bool),
+        "RepresentationWithin(S, Length) types Bool through the registry seam"
+    );
+
+    let module = compile_with_stdlib_helper(
+        "structure S { param r : Length = 1mm }\n\
+         structure C {\n    param subject : S\n    constraint RepresentationWithin(subject, 1mm)\n}\n",
+    );
+    let errors: Vec<_> = module
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "the RepresentationWithin fixture compiles with no Error diagnostics: {errors:#?}"
+    );
+    let template = module
+        .templates
+        .iter()
+        .find(|t| t.name == "C")
+        .unwrap_or_else(|| panic!("template C not found"));
+    let [constraint] = template.constraints.as_slice() else {
+        panic!(
+            "template C compiles exactly its one constraint; got {:#?}",
+            template.constraints
+        );
+    };
+    assert_eq!(
+        constraint.expr.result_type,
+        Type::Bool,
+        "a RepresentationWithin constraint compiles to a Bool"
+    );
+}

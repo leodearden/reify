@@ -1,0 +1,4 @@
+structure def Plate {
+    param t : Length = 3mm
+    constraint t
+}

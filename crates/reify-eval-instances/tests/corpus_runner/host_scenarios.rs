@@ -3,12 +3,16 @@
 
 use std::path::Path;
 
-use reify_core::{DefinitionName, Diagnostic, DiagnosticCode, InstancePath, PathName, Severity};
+use reify_core::{
+    DefinitionName, Diagnostic, DiagnosticCode, InstancePath, PathName, Severity, Type,
+};
 use reify_eval_instances::{
-    AnswerFailure, Class, Host, HostAnswer, InstanceFailure, Loaded, MemberKinds, Settings,
+    AnswerFailure, Class, Host, HostAnswer, InstanceFailure, Loaded, MemberKinds, Settings, Totals,
     Unbuilt, VerdictAnswer,
 };
-use reify_eval_source::{DefinitionList, MemberKind, compile_entry};
+use reify_eval_source::{
+    DeclaredType, DefinitionList, Member, MemberKind, MemberTable, compile_entry,
+};
 
 use crate::expected_value;
 use crate::value_match::value_mismatch;
@@ -438,6 +442,359 @@ fn in_braces_self_is_the_writer_and_a_bare_name_the_instances_own() {
     assert_value("Asm.s.a", &answered[1], "6 mm");
 }
 
+/// What an entry of a keyed collection writes in its braces is declared
+/// below that entry's element, as a single sub's braces are below the sub:
+/// two entries writing a `let` of one name and a constraint each have
+/// their own, at `/braces.name` and `/braces/constraint[0]` of their own
+/// element. In them a bare name reads the element and `self` the writer,
+/// an assignment under a guard is read under the element's own braces
+/// guard, and the collection's summary counts the entries' braces
+/// constraints.
+#[test]
+fn a_keyed_entrys_braces_are_declared_below_its_element() {
+    let answered = answers(
+        "structure def Vent { param w : Length = 2mm }\n\
+         structure def Asm { param t : Length = 10mm  param wide : Bool = false\n\
+         sub ducts : Keyed<Vent> {\n\
+         \"a\" => { w = 4mm  let reach = w + self.t  constraint reach > 20mm }\n\
+         \"b\" => { w = 30mm where wide  let reach = w * 2  constraint reach > 1mm }\n\
+         } }\n",
+        "Asm",
+        &MemberKinds::built(),
+        &[
+            "Asm.ducts[\"a\"].w",
+            "Asm.ducts[\"a\"]/braces.reach",
+            "Asm.ducts[\"a\"]/braces/constraint[0]",
+            "Asm.ducts[\"b\"].w",
+            "Asm.ducts[\"b\"]/braces/guard[0]",
+            "Asm.ducts[\"b\"]/braces.reach",
+            "Asm.ducts[\"b\"]/braces/constraint[0]",
+            "Asm.ducts[\"a\"]/braces/guard[0]",
+            "Asm.ducts/braces.reach",
+            "Asm/summary",
+        ],
+    );
+    let verdict = HostAnswer::Verdict;
+    assert_value("Asm.ducts[\"a\"].w", &answered[0], "4 mm");
+    assert_value("Asm.ducts[\"a\"]/braces.reach", &answered[1], "14 mm");
+    assert_eq!(answered[2], verdict(VerdictAnswer::Violated));
+    assert_value("Asm.ducts[\"b\"].w", &answered[3], "2 mm");
+    assert_value("Asm.ducts[\"b\"]/braces/guard[0]", &answered[4], "false");
+    assert_value("Asm.ducts[\"b\"]/braces.reach", &answered[5], "4 mm");
+    assert_eq!(answered[6], verdict(VerdictAnswer::Satisfied));
+    assert_eq!(
+        answered[7..9],
+        [HostAnswer::Absent, HostAnswer::Absent],
+        "an entry with no guard declares no guard cell, and a collection no braces member"
+    );
+    let HostAnswer::Summary(summary) = &answered[9] else {
+        panic!("`Asm/summary` answers a summary, not {:?}", answered[9]);
+    };
+    assert_eq!(
+        summary.totals(),
+        Totals {
+            violated: 1,
+            undetermined: 0,
+            failed: 0
+        }
+    );
+}
+
+/// A sub's braces declare no collection's count and no forall block over a
+/// collection: a constraint on a count written there is a constraint, so
+/// the sub's own count constraint still gives the count once, and a
+/// `forall` written there keeps its `k` among the braces' constraints and
+/// answers `no-kind-supplied`.
+#[test]
+fn a_count_and_a_forall_written_in_braces_are_a_constraint_and_no_block() {
+    let answered = answers(
+        "structure def Vent { param w : Length = 2mm }\n\
+         structure def Rack { sub vents : List<Vent>  constraint vents.count == 2 }\n\
+         structure def Asm { sub r : Rack {\n\
+         forall v in vents: constraint v.w > 1mm\n\
+         constraint vents.count == 2\n\
+         } }\n",
+        "Asm",
+        &MemberKinds::built(),
+        &[
+            "Asm.r/braces/constraint[0]",
+            "Asm.r/braces/constraint[1]",
+            "Asm.r/count[vents]",
+            "Asm.r.vents[1].w",
+            "Asm.r/braces/constraint[0][0]",
+        ],
+    );
+    assert_eq!(
+        answered[0],
+        no_kind_supplied(MemberKind::ForallConstraint, false)
+    );
+    assert_eq!(answered[1], HostAnswer::Verdict(VerdictAnswer::Satisfied));
+    assert_value("Asm.r/count[vents]", &answered[2], "2");
+    assert_value("Asm.r.vents[1].w", &answered[3], "2 mm");
+    assert_eq!(
+        answered[4], answered[0],
+        "a path below it answers its failure"
+    );
+}
+
+/// The braces' table of the sub `sub` of the definition `definition`.
+fn braces_table<'d>(
+    definitions: &'d DefinitionList,
+    definition: &str,
+    sub: &str,
+) -> &'d MemberTable {
+    definitions
+        .get(&in_entry(definition))
+        .unwrap_or_else(|| panic!("the source defines `{definition}`"))
+        .members
+        .iter()
+        .find(|member| member.name.as_ref().map(PathName::as_str) == Some(sub))
+        .and_then(|member| member.braces.as_ref())
+        .unwrap_or_else(|| panic!("`{definition}` writes braces on `{sub}`"))
+}
+
+/// Each member of `table`, those its branches hold included, in table order,
+/// each before those it holds.
+fn every_member(table: &MemberTable) -> Vec<&Member> {
+    table
+        .iter()
+        .flat_map(|member| {
+            std::iter::once(member).chain(member.branches.iter().flat_map(every_member))
+        })
+        .collect()
+}
+
+/// Each member named `name` written in the braces of the sub `sub` of the
+/// definition `definition`, those in their `where` blocks included, in
+/// source order.
+fn braces_members_named<'d>(
+    definitions: &'d DefinitionList,
+    definition: &str,
+    sub: &str,
+    name: &str,
+) -> Vec<&'d Member> {
+    let named: Vec<&Member> = every_member(braces_table(definitions, definition, sub))
+        .into_iter()
+        .filter(|member| member.name.as_ref().map(PathName::as_str) == Some(name))
+        .collect();
+    assert!(!named.is_empty(), "the braces of `{sub}` write `{name}`");
+    named
+}
+
+/// The type the second output declares for the `let` `name` written in the
+/// braces of the sub `sub` of the definition `definition`.
+fn braces_let_type(
+    definitions: &DefinitionList,
+    definition: &str,
+    sub: &str,
+    name: &str,
+) -> DeclaredType {
+    braces_members_named(definitions, definition, sub, name)[0]
+        .declared_type
+        .clone()
+}
+
+/// The source of `Asm`, whose sub `p : Plate` is written with the braces
+/// `braces`, after the members `before`.
+fn braces_source(before: &str, braces: &str) -> String {
+    format!(
+        "enum Kind {{ A, B }}\n\
+         structure def Plate {{ param t : Length = 3mm }}\n\
+         structure def Asm {{ {before} sub p : Plate {{ {braces} }} }}\n"
+    )
+}
+
+/// Each braces `let` is declared with its own type, as each compiles: of
+/// two `let`s of one name, the earlier is not given the later's type.
+#[test]
+fn each_braces_let_is_declared_with_its_own_type() {
+    let declared = |definitions: &DefinitionList, name: &str| -> Vec<DeclaredType> {
+        braces_members_named(definitions, "Asm", "p", name)
+            .into_iter()
+            .map(|member| member.declared_type.clone())
+            .collect()
+    };
+    let twice = compiled(&braces_source(
+        "",
+        "let a : Length = 1mm  let a : Bool = true  constraint a",
+    ));
+    assert_eq!(
+        declared(&twice, "a"),
+        [
+            DeclaredType::Value(Type::length()),
+            DeclaredType::Value(Type::Bool)
+        ]
+    );
+    let in_branches = compiled(&braces_source(
+        "",
+        "where t > 1mm { let x = 1mm } else { let x = true }",
+    ));
+    assert_eq!(
+        declared(&in_branches, "x"),
+        [
+            DeclaredType::Value(Type::length()),
+            DeclaredType::Value(Type::Bool)
+        ]
+    );
+}
+
+/// What a member the braces reject holds is rejected with it: reported
+/// once, by the member, and given no unit.
+#[test]
+fn what_a_rejected_braces_member_holds_is_rejected_with_it() {
+    compiled_with(
+        &braces_source(
+            "param kind : Kind = Kind.A",
+            "match kind { A => sub x : Plate, B => sub y : Plate }",
+        ),
+        &[DiagnosticCode::MemberFormForbiddenInBraces],
+    );
+    let definitions = compiled_with(
+        &braces_source(
+            "",
+            "where Plate(t: auto).t > 1mm { let x = 2mm  constraint x > 1mm }",
+        ),
+        &[DiagnosticCode::AutoInSubBraces],
+    );
+    let held: Vec<&Member> = every_member(braces_table(&definitions, "Asm", "p"))
+        .into_iter()
+        .skip(1)
+        .collect();
+    assert_eq!(
+        held.len(),
+        2,
+        "the `where` block holds `x` and a constraint"
+    );
+    for member in held {
+        assert_eq!(member.unit, None, "{member:?} has no unit");
+    }
+}
+
+/// A `param` written in braces is rejected, and is no `let` of the braces:
+/// a read of it from outside them is of a member the sub does not have.
+#[test]
+fn a_param_rejected_in_braces_is_no_braces_let() {
+    compiled_with(
+        "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { sub p : Plate { param w : Length = 1mm }  constraint p.w > 0mm }\n",
+        &[
+            DiagnosticCode::SpecializationForbiddenDecl,
+            DiagnosticCode::StructureMemberNotFound,
+        ],
+    );
+}
+
+/// An `auto` in a `forall` written in braces has no single owner, as in any
+/// other member the braces hold.
+#[test]
+fn an_auto_in_a_forall_in_braces_is_rejected() {
+    compiled_with(
+        &braces_source(
+            "param xs : List<Length> = [1mm, 2mm]",
+            "forall v in xs: constraint Plate(t: auto).t > v",
+        ),
+        &[DiagnosticCode::AutoInSubBraces],
+    );
+}
+
+/// A braces `where` block whose guard reads a `let` it guards is a compile
+/// error, as one written in a definition is.
+#[test]
+fn a_braces_guard_reading_a_let_it_guards_is_rejected() {
+    compiled_with(
+        &braces_source("", "where b > 1mm { let b = 2mm }"),
+        &[DiagnosticCode::GuardReadsGuardedMember],
+    );
+}
+
+/// An untyped braces `let` reading a later one is typed by what it reads:
+/// the braces' own `b`, whether or not the writer has a member `b` too.
+#[test]
+fn an_untyped_braces_let_reading_a_later_one_is_typed_by_what_it_reads() {
+    const WITH_WRITER_B: &str = "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { param b : Bool = true  \
+         sub p : Plate { let a = b * 2  let b = 3mm  constraint a > 5mm } }\n";
+    const WITHOUT_WRITER_B: &str = "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { sub p : Plate { let a = b * 2  let b = 3mm  constraint a > 5mm } }\n";
+    for source in [WITH_WRITER_B, WITHOUT_WRITER_B] {
+        let definitions = compiled(source);
+        assert_eq!(
+            braces_let_type(&definitions, "Asm", "p", "a"),
+            DeclaredType::Value(Type::length()),
+            "the type of `a` in {source:?}"
+        );
+        let answered = answers(
+            source,
+            "Asm",
+            &MemberKinds::built(),
+            &["Asm.p/braces.a", "Asm.p/braces/constraint[0]"],
+        );
+        assert_value("Asm.p/braces.a", &answered[0], "6 mm");
+        assert_eq!(
+            answered[1],
+            HostAnswer::Verdict(VerdictAnswer::Satisfied),
+            "`Asm.p/braces/constraint[0]` of {source:?}"
+        );
+    }
+}
+
+/// Untyped braces `let`s reading each other have no type to give: each on
+/// the ring is a compile error. A typed `let` breaks the compile-time ring,
+/// which is then a run-time cycle, as `t = t / 2` is.
+#[test]
+fn untyped_braces_lets_reading_each_other_are_a_compile_error() {
+    let in_braces = |braces: &str| {
+        format!(
+            "structure def Plate {{ param t : Length = 3mm }}\n\
+             structure def Asm {{ sub p : Plate {{ {braces} }} }}\n"
+        )
+    };
+    let has_no_unit = |definitions: &DefinitionList, name: &str| {
+        let member = braces_members_named(definitions, "Asm", "p", name)[0];
+        assert_eq!(member.unit, None, "`{name}`, on a ring, has no unit");
+    };
+    let ring = compiled_with(
+        &in_braces("let a = b  let b = a * 1"),
+        &[
+            DiagnosticCode::UnresolvedType,
+            DiagnosticCode::UnresolvedType,
+        ],
+    );
+    has_no_unit(&ring, "a");
+    has_no_unit(&ring, "b");
+    let reading_itself = compiled_with(
+        &in_braces("let a = a * 2"),
+        &[DiagnosticCode::UnresolvedType],
+    );
+    has_no_unit(&reading_itself, "a");
+    compiled(&in_braces("let a : Length = b  let b = a * 1"));
+}
+
+/// A read through a braces `let` holding a structure value opens that value,
+/// as a read through a definition's `let` does: neither is built.
+#[test]
+fn a_read_through_a_braces_let_opens_its_value_as_a_definitions_let_does() {
+    let through_definition_let = answers(
+        "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { param v : Plate  let c = v  constraint c.t > 1mm }\n",
+        "Asm",
+        &MemberKinds::built(),
+        &["Asm/constraint[0]"],
+    );
+    let through_braces_let = answers(
+        "structure def Plate { param t : Length = 3mm }\n\
+         structure def Asm { param v : Plate  sub p : Plate { let c = v  constraint c.t > 1mm } }\n",
+        "Asm",
+        &MemberKinds::built(),
+        &["Asm.p/braces/constraint[0]"],
+    );
+    assert_eq!(through_definition_let, [not_built(Unbuilt::OpeningAValue)]);
+    assert_eq!(through_braces_let, through_definition_let);
+    if let HostAnswer::Failed(AnswerFailure::Instance(failure)) = &through_braces_let[0] {
+        assert_eq!(failure.code(), "no-kind-supplied");
+    }
+}
+
 /// An argument read at a sub of a sub is read at its own writer.
 #[test]
 fn an_argument_below_a_sub_is_read_at_its_writer() {
@@ -458,8 +815,9 @@ fn an_argument_below_a_sub_is_read_at_its_writer() {
 /// argument, a false one the parameter's default, and an undefined one an
 /// undefined parameter, which leaves the verdict on arguments undetermined
 /// of the guard's class (D13 item 3; `u` is a root's parameter with no
-/// value). No corpus entry that runs at θ₁ pins this: the braces entries
-/// need `braces` (#10653).
+/// value). The corpus entry
+/// `braces-let-constraint-and-guarded-assignment-compiled` pins a false
+/// guard alone; this pins all three.
 #[test]
 fn a_guarded_argument_is_read_under_its_guard() {
     let answered = answers(
@@ -632,5 +990,46 @@ fn scenario_h4() {
         undefined_guard,
         [failed(AnswerFailure::PresenceUndetermined(Class::Partial))],
         "a member whose guard is a root's parameter with no value"
+    );
+}
+
+/// Reproduces defect `explore:20261201T132751:1`: a definition declared twice
+/// was loaded as a mix of its two declarations.
+#[test]
+fn a_definition_declared_twice_loads_its_first_declaration_only() {
+    let definitions = compiled_with(
+        "structure def A { param t : Length = 1mm }\nstructure def A { param w : Length = 2mm }\n",
+        &[DiagnosticCode::DuplicateDefinition],
+    );
+    let mut host = Host::new();
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("A")],
+        &Settings::default(),
+    );
+    assert_value("A.t", &ask(&mut host, &loaded, "A.t"), "1 mm");
+}
+
+/// Reproduces defect `explore:20261201T132751:2`: a constraint whose
+/// expression is not a `Bool` panicked in its verdict, and the host
+/// answered `Pending`.
+#[test]
+fn a_constraint_not_typed_bool_answers_a_failure_never_a_panic() {
+    let definitions = compiled_with(
+        "structure def A { param w : Length = 1mm  constraint w }\n",
+        &[DiagnosticCode::ConstraintExpressionNotBool],
+    );
+    let mut host = Host::new();
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("A")],
+        &Settings::default(),
+    );
+    let answer = ask(&mut host, &loaded, "A/constraint[0]");
+    assert!(
+        matches!(answer, HostAnswer::Failed(AnswerFailure::Instance(_))),
+        "a constraint with no unit answers a failure, not {answer:?}"
     );
 }

@@ -2,6 +2,19 @@
 
 **Status:** active — authored 2026-10-18 by the gap-fill stream session for gui-engine-admission (plans/gap-fill-deliberation-reify-20261016.md §K7-D1, with §K7-D2, the uncontested block's K7-D5/K7-D8/K7-D10 (1), and the fk-0ea9b4872587 rider). Decomposed in the same session (2026-10-19): α #9387 (high, gate #9171), β #9388, γ #9389, δ #9390, ε #9391, ζ #9392, η #9393, ω #9394 (close); absorbed and cancelled: #8471 → γ, #8574 → ε + S25 ρ #8954
 
+**Hold (2026-12-02):** every leaf of this PRD (#9387–#9394) is held behind holder task #10937.
+Asked what should happen to the three GUI structure programs when the alpha gate resolved, Leo
+chose "Hold behind a new holder". This PRD was written before the decision of 2026-11-24 to build
+a new evaluation engine and does not account for it; every leaf is written against the end state
+of the GUI backend and frontend PRDs, which are held with it. The session-layer PRD session
+(milestone #10551, requirement 21) re-reads each held leaf against that design before it
+decomposes: released as written, rewritten, replaced, or cancelled. A leaf is released by
+removing its dependency on #10937. Two defects left the hold the same day as stopgaps, each a
+task of its own: #10939 refuses a source edit for a file that is not the session's entry (a guard
+at the command door; α #9387 and β #9388 keep the structural home, admission in the engine API),
+and #10940 re-points the file watcher after a debug-door open (ε #9391 keeps `DesignWatch`).
+Neither closes its finding.
+
 Approach: **B+H** (contract §6, boundary tests §7). Milestone: v0_6.
 
 **Code anchors** verified against main `b77273634a` (2026-10-18). The design and scout seats read main

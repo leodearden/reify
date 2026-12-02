@@ -18,10 +18,11 @@
      THE CALL FORM COLUMN is therefore UNPINNED, and it is the column whose errors are silent.
      A wrong arity is not a compile error: the compiler types a topology-selector call from its
      NAME alone, and eval's arity gate — crates/reify-eval/src/geometry_ops.rs::expected_arity —
-     simply declines to dispatch, so the cell stays `Value::Undef` with no diagnostic. That is
-     exactly the shape of the 2026-07-24 finding (`rotate(geo, axis, angle)` documented at a
-     signature the compiler had never been shown, tasks #5347 / #5364). Check an argument list
-     against that arity table, or against docs/reify-stdlib-reference.md §3.9, before trusting it;
+     declines to dispatch, so the cell stays `Value::Undef`, reported only by an undef note
+     (OpContractViolation) with no error and exit 0. Measured 2026-12-01: a two-argument
+     `faces_by_normal(b, dir(0, 0, 1))` passes `reify check` and evaluates to undef. Check an
+     argument list against that arity table, or against docs/reify-stdlib-reference.md §3.9,
+     before trusting it;
      making this column registry-checkable the way the first column is needs that arity table
      exposed outside reify-eval.
 
@@ -42,7 +43,9 @@ the resolved sub-handles. The compiler bridges `Selector` to `List<Geometry>` by
 selector to a function/feature **parameter**, passing it to `single()` or another list helper, and
 **indexing** it (`sel[0]`). Anywhere else — a bare `let all_faces = faces(b)`, or the value handed to
 something that expects a list without being one of those three sites — it is still a `Selector`, and
-you get a silent wrong answer rather than an error.
+you get a silent wrong answer rather than an error. The selector argument of `fillet`, `chamfer` and
+`chamfer_asymmetric` (edges), `draft` (faces) and `shell_open` (open faces) is not such a place: the
+op resolves it against the built body.
 Note this differs from `docs/reify-stdlib-reference.md` §3.9, which documents the *post-coercion*
 surface type (`fn faces(solid: Solid) -> List<Surface>`); §3.9 describes what a consumption site
 sees, this table describes what the value IS.
@@ -98,6 +101,10 @@ The relational rows (`adjacent_faces`, `shared_edges`, `siblings_of_face`,
 `ancestor_faces_of_edge`) take a face or edge HANDLE as their second argument, not a selector. The
 canonical way to produce one is `single(...)` over a selector, inlined at the call site —
 `adjacent_faces(body, single(faces_by_normal(body, up, 1deg)))`.
+
+A selected face also carries its datums, so the same inline `single(...)` feeds an op that wants a
+plane: `mirror(block, single(faces_by_normal(block, dir(1, 0, 0), 1deg)).plane)`. Feature datums as
+op arguments are covered in the `geometry` chunk — topic `geometry` of `reify_language_reference`.
 
 **Worked reference:** `examples/topology_selectors/all_topology_selectors_wiring.ri` wires the
 family end-to-end; read it as a runnable example rather than as normative prose, since its own

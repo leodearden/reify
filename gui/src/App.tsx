@@ -404,8 +404,8 @@ const App: Component = () => {
     },
   });
   const claudeStore = createClaudeStore({
-    onSend: (_id, text, context) => {
-      claudeSendMessage(text, context).catch((err) => {
+    onSend: (id, text, context) => {
+      claudeSendMessage(id, text, context).catch((err) => {
         const msg = errorMessage(err);
         claudeStore.addSystemMessage('ipc_error', `Failed to send message: ${msg}`);
       });

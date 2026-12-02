@@ -1,6 +1,7 @@
 // realized-world-evaluation PRD (docs/prds/v0_6/realized-world-evaluation.md) baseline, main dd2a97059a 2026-11-17.
-// Row B17. Today the pattern gets undef in the default instance as well (the row B1 failure). After leaf
-// alpha the default instance builds and the overridden instance must stay a loud error until leaf beta.
+// Row B17. Today the pattern gets undef in the default instance as well (the row B1 failure).
+// After #10154: the default instance builds, and the overridden instance is a per-instance
+// re-realization compile error carrying DiagnosticCode::AwaitingRealization.
 module realized_world_override_instance_datum
 
 pub structure Inner {

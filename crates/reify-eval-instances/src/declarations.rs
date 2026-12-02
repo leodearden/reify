@@ -4,28 +4,31 @@
 //! nothing parses one back.
 //!
 //! An instance, a root or a sub, holds its definition as a constant; a sub
-//! also holds the arguments its declarer wrote, and binds that declarer as
-//! its writer. A cell binds its unit and the instance its unit's names are
+//! also holds the arguments its declarer wrote, and the members it wrote in
+//! the sub's braces where it wrote braces, and binds that declarer as its
+//! writer. A cell binds its unit and the instance its unit's names are
 //! read through, or, with no unit, the root marker passed from its
 //! instance. A cell given a braces argument under a guard binds that
 //! guard's `k` and the units on either side of it in place of a unit. A
 //! constraint binds its unit and its own instance, as a cell of its own
-//! unit does. The verdict on an instance's arguments binds that
-//! instance and the parameters given an argument; the summary binds it and
-//! the steps it reads, which the instance hands it, so neither reads the
-//! instance's own result. Every member an instance declares, a guard cell
-//! included, is declared under the guards it is written under
-//! ([`under_guards`]): it binds its declarer and their `k`, outermost
-//! first, and reads them before anything else.
+//! unit does; one written in a sub's braces also binds the writer passed
+//! on, as a braces cell does. The verdict on an instance's arguments binds
+//! that instance and the parameters given an argument; the summary binds it
+//! and the steps it reads, which the instance hands it, so neither reads
+//! the instance's own result. Every member an instance declares, a guard
+//! cell included, is declared under the guards it is written under
+//! ([`under_guards`]): it binds its declarer and their guard cells' steps,
+//! outermost first, and reads them before anything else.
 //!
 //! A collection is declared as a sub is, its definition its elements', and
 //! binds where its count is, a count cell of its declarer, for a list, or
 //! its entries, for a keyed one. Each element is an instance its collection
 //! declares, given the definition table, member table, table of member
-//! kinds and writer its collection was. A forall block binds its body, its
-//! own instance and the collection it ranges over; each constraint it
-//! declares is the constraint kind's, binding its block's body and
-//! instance, and the element it is about.
+//! kinds and writer its collection was, and, for a keyed one, what its
+//! entry wrote, bound as a sub's arguments and braces are. A forall block
+//! binds its body, its own instance and the collection it ranges over; each
+//! constraint it declares is the constraint kind's, binding its block's
+//! body and instance, and the element it is about.
 
 use reify_core::{DefinitionName, PathKey, PathName};
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref, Step};
@@ -35,6 +38,7 @@ use crate::failure::InstanceFailure;
 use crate::kind_ids;
 use crate::step_map;
 use crate::written_arguments::WrittenArguments;
+use crate::written_braces::WrittenBraces;
 
 /// A definition's member table.
 pub(crate) const TABLE: &str = "table";
@@ -71,18 +75,20 @@ pub(crate) const ARGUMENT_GUARD: &str = "argument_guard";
 pub(crate) const DEFINITION: &str = "definition";
 /// The arguments a sub's declarer wrote.
 pub(crate) const ARGUMENTS: &str = "arguments";
+/// The members an instance's declarer wrote in its braces; bound only on
+/// a sub written with braces and on an element of a keyed collection.
+pub(crate) const BRACES: &str = "braces";
 /// The parameters an instance's declarer wrote an argument for.
 pub(crate) const GIVEN: &str = "given";
 /// What a summary reads.
 pub(crate) const READS: &str = "reads";
 /// The instance that declares a guarded member, whose guard cells it reads.
 pub(crate) const DECLARER: &str = "declarer";
-/// The `k` of each guard a member is under, outermost first.
+/// The step of each guard cell a member is under, outermost first.
 pub(crate) const GUARDS: &str = "guards";
 /// A list collection's count cell, a cell of the collection's declarer.
 pub(crate) const COUNT: &str = "count";
-/// A keyed collection's entries: each key, with the arguments its braces
-/// write.
+/// A keyed collection's entries: each key, with what its braces write.
 pub(crate) const KEYS: &str = "keys";
 /// The collection a forall block ranges over.
 pub(crate) const COLLECTION: &str = "collection";
@@ -186,9 +192,26 @@ pub(crate) fn cell(source: &CellSource) -> Declaration {
     }
 }
 
-/// A constraint of the instance that declares it, evaluating `unit`.
-pub(crate) fn constraint(unit: &InputKey) -> Declaration {
-    own_unit(Declaration::new(kind_ids::CONSTRAINT), unit)
+/// Where a constraint's verdict comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ConstraintSource {
+    /// The unit at `unit`, its names read at the constraint's own instance.
+    Own { unit: InputKey },
+    /// A constraint written in a sub's braces: the writer's unit at `unit`,
+    /// a bare name read at the constraint's own instance and `self` at the
+    /// writer.
+    Braces { unit: InputKey },
+}
+
+/// A constraint of the instance that declares it, as `source` says.
+pub(crate) fn constraint(source: &ConstraintSource) -> Declaration {
+    let declaration = Declaration::new(kind_ids::CONSTRAINT);
+    match source {
+        ConstraintSource::Own { unit } => own_unit(declaration, unit),
+        ConstraintSource::Braces { unit } => {
+            own_unit(declaration, unit).bind(WRITER, Binding::Passed(Ref::binding(WRITER)))
+        }
+    }
 }
 
 /// `declaration` evaluating `unit`, its names read at its declarer.
@@ -244,12 +267,13 @@ pub(crate) fn summary(reads: &SummaryReads) -> Declaration {
         )
 }
 
-/// What a sub instantiates: its definition, and the arguments its declarer
-/// wrote.
+/// What a sub instantiates: its definition, the arguments its declarer
+/// wrote, and the members it wrote in the sub's braces, if it wrote braces.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Instantiation {
     pub(crate) definition: DefinitionName,
     pub(crate) arguments: WrittenArguments,
+    pub(crate) braces: Option<WrittenBraces>,
 }
 
 /// What a collection is: its elements' definition, with the arguments its
@@ -266,9 +290,17 @@ pub(crate) enum CollectionBy {
     /// A list: as many as the count cell of the collection of this name
     /// says.
     Count(PathName),
-    /// Keyed: one per entry, in source order, each with the arguments its
-    /// braces write.
-    Keys(Vec<(PathKey, WrittenArguments)>),
+    /// Keyed: one per entry, in source order.
+    Keys(Vec<WrittenEntry>),
+}
+
+/// What one entry of a keyed collection wrote for its element: the
+/// arguments its braces write, and the members they write besides.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WrittenEntry {
+    pub(crate) key: PathKey,
+    pub(crate) arguments: WrittenArguments,
+    pub(crate) braces: Option<WrittenBraces>,
 }
 
 /// A collection, declared by an instance that is a root or not: as a sub of
@@ -286,14 +318,12 @@ pub(crate) fn collection(collection: &Collection, at_root: bool) -> Declaration 
     }
 }
 
-/// An element of a collection: an instance of `definition`, given the
-/// arguments its entry wrote, which a list's elements have none of. Its
-/// definition table, member table, table of member kinds and writer are
-/// its collection's; it is no root and is under no guard.
-pub(crate) fn element(
-    definition: &DefinitionName,
-    arguments: Option<&WrittenArguments>,
-) -> Declaration {
+/// An element of a collection: an instance of `definition`, given what its
+/// `entry` wrote, as a sub is given what its declarer wrote; a list's
+/// elements have no entry. Its definition table, member table, table of
+/// member kinds and writer are its collection's; it is no root and is
+/// under no guard.
+pub(crate) fn element(definition: &DefinitionName, entry: Option<&WrittenEntry>) -> Declaration {
     let passed = |name: &str| Binding::Passed(Ref::binding(name));
     let declaration = Declaration::new(kind_ids::INSTANCE)
         .bind(DEFS, passed(DEFS))
@@ -301,10 +331,27 @@ pub(crate) fn element(
         .bind(TABLE, passed(TABLE))
         .bind(DEFINITION, definition_constant(definition))
         .bind(WRITER, passed(WRITER));
-    match arguments {
-        Some(arguments) => declaration.bind(
-            ARGUMENTS,
-            Binding::Constant(Input::of(arguments.clone(), arguments.content())),
+    match entry {
+        Some(entry) => written(declaration, &entry.arguments, entry.braces.as_ref()),
+        None => declaration,
+    }
+}
+
+/// `declaration` holding what its instance's declarer wrote for it: the
+/// `arguments`, and the `braces` where it wrote braces.
+fn written(
+    declaration: Declaration,
+    arguments: &WrittenArguments,
+    braces: Option<&WrittenBraces>,
+) -> Declaration {
+    let declaration = declaration.bind(
+        ARGUMENTS,
+        Binding::Constant(Input::of(arguments.clone(), arguments.content())),
+    );
+    match braces {
+        Some(braces) => declaration.bind(
+            BRACES,
+            Binding::Constant(Input::of(braces.clone(), braces.content())),
         ),
         None => declaration,
     }
@@ -331,10 +378,11 @@ pub(crate) fn element_constraint(element: &Step) -> Declaration {
         )
 }
 
-/// `declaration` under the guards `guards`, outermost first, which its
-/// node reads before anything else ([`crate::guards::hold`]); unchanged
-/// under none. Every member an instance declares goes through here.
-pub(crate) fn under_guards(declaration: Declaration, guards: &[u64]) -> Declaration {
+/// `declaration` under the guard cells at `guards`, steps of its declarer,
+/// outermost first, which its node reads before anything else
+/// ([`crate::guards::hold`]); unchanged under none. Every member an
+/// instance declares goes through here.
+pub(crate) fn under_guards(declaration: Declaration, guards: &[Step]) -> Declaration {
     if guards.is_empty() {
         return declaration;
     }
@@ -366,7 +414,7 @@ pub(crate) fn unsupplied(failure: &InstanceFailure) -> Declaration {
 /// sub, declared by an instance that is a root or not. Under a root, `defs`
 /// and the table are places below the root; below one, they are passed on
 /// from the declarer, as is the table of member kinds. A sub's writer is
-/// its declarer.
+/// its declarer; its braces are bound only where it was written with them.
 pub(crate) fn member(kind: KindId, sub: Option<&Instantiation>, at_root: bool) -> Declaration {
     let defs = if at_root {
         Binding::Declarer(vec![step_map::defs()])
@@ -379,6 +427,7 @@ pub(crate) fn member(kind: KindId, sub: Option<&Instantiation>, at_root: bool) -
     let Some(Instantiation {
         definition,
         arguments,
+        braces,
     }) = sub
     else {
         return declaration;
@@ -388,12 +437,9 @@ pub(crate) fn member(kind: KindId, sub: Option<&Instantiation>, at_root: bool) -
     } else {
         Binding::Passed(Ref::binding(DEFS).step(step_map::definition(definition)))
     };
-    declaration
+    let declaration = declaration
         .bind(TABLE, table)
         .bind(DEFINITION, definition_constant(definition))
-        .bind(
-            ARGUMENTS,
-            Binding::Constant(Input::of(arguments.clone(), arguments.content())),
-        )
-        .bind(WRITER, Binding::Declarer(Vec::new()))
+        .bind(WRITER, Binding::Declarer(Vec::new()));
+    written(declaration, arguments, braces.as_ref())
 }

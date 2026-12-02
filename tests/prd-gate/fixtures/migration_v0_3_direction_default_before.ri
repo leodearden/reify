@@ -1,0 +1,3 @@
+structure def Spindle {
+    param axis_dir: Direction = vec3(0, 0, 1)
+}

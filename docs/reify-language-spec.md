@@ -366,6 +366,27 @@ Matrix<M: Nat, N: Nat, Q: Dimension>
 
 Separate type for general M x N rectangular arrays. `Tensor<2, N, Q>` implicitly converts to `Matrix<N, N, Q>` but NOT the reverse (an arbitrary square matrix is not necessarily a physics tensor with correct transformation properties).
 
+**Direction:**
+
+`Direction` is a finite, dimensionless, unit, signed 3-vector: a joint axis, a face normal, the way a load points. It is a type of its own, distinct from every `Vector3<Q>`, from `Orientation` and from the `Axis`, `Plane` and `Frame` datums. Unit length is an invariant of the value, enforced where a Direction is made, and it is a different property from being dimensionless.
+
+Construction:
+- `dir(x, y, z)` from three dimensionless components (`Int`, `Real` or a dimensionless `Scalar`), normalised;
+- `dir(v)` from a `Vector3<Dimensionless>`, normalised;
+- the projections `axis.dir`, `plane.normal` and `frame.x` / `.y` / `.z`.
+
+A zero or non-finite input to `dir` is an `E_DegenerateDirection` error, and a dimensioned component (`dir(1mm, 0, 0)`) is a `DimensionedArgRejected` error. `vector(d)` is the named conversion from a Direction to a `Vector3<Dimensionless>`. No acceptance site coerces in either direction: a `vec3(..)` where a Direction is expected is an error hinting `write dir(x, y, z)`.
+
+Operators:
+- `-d` is a `Direction`;
+- `s * d` is a `Vector3<Q>` for a `Scalar<Q>` `s` (`Vector3<Dimensionless>` for a bare number);
+- `dot(d1, d2)` is a `Real`, `cross(d1, d2)` a `Vector3<Dimensionless>` (not normalised), and `angle(d1, d2)` an `Angle`;
+- `d.x`, `d.y` and `d.z` are `Real`, and `normalize(d)` is the identity.
+
+Every other operation on a Direction, such as `d + x`, `d * d`, `magnitude(d)`, or `dot` with a vector operand, is an error whose message ends `write vector(d)`. `d == d` is an error too: a Direction is not an equatable kind.
+
+`Vector3<Dimensionless>` stays the type of a dimensionless vector that is not a direction, such as a mode shape or a Jacobian column. The contract is `docs/prds/v0_6/direction-typing.md` §5.
+
 **Orientation:**
 
 Opaque type representing rotation in N-dimensional space. Language does NOT commit to a representation. Construction from any common representation:
@@ -428,6 +449,34 @@ Core geometric entity types are opaque handles -- designers cannot inspect verti
 Geometric property traits: `Closed`, `Manifold`, `Orientable`, `Convex`, `Connected`, `Bounded`, `Watertight` (= `Closed + Manifold`). `Solid` no longer implies `Bounded` -- operations requiring bounded inputs require the `Bounded` trait explicitly.
 
 The `Geometry` supertrait is the parent of all geometric entity types. `Transformable` trait marks types that can be spatially transformed.
+
+#### 3.3.3 Values Read from Realized Geometry
+
+Some members are read from the solid an operation builds rather than computed from parameters: a feature's datums, and the geometry a selector selects. Written inline, such a member has the value it has let-bound, provided its geometry receiver is a cell: a let-bound geometry, or a selector over one. So these two build the same solid:
+
+```
+let ring = circular_pattern(peg, hub.axis, 6, 360deg)
+
+let a : Axis = hub.axis
+let ring = circular_pattern(peg, a, 6, 360deg)
+```
+
+What the guarantee covers today:
+
+- **Kinds.** The feature datums `.axis`, `.plane`, `.point` and `.dir` of a geometry or of a selector. A selector's geometry where it is consumed as geometry: bound to a `List<Geometry>` fn parameter (§4.9), `single(selector)`, `selector[i]`, and the selector argument of `fillet`, `chamfer` and `chamfer_asymmetric` (`edges`), `draft` (`faces`) and `shell_open` (`open_faces`).
+- **Positions.** Operation arguments at any depth, nested calls, user-function bodies and lambda bodies included; and `let`s, lets derived from such lets included.
+
+Where no realization ran, a feature datum (`.axis`, `.plane`, `.point`, `.dir`) is `undef` with cause `AwaitingRealization` (§9.2.9). A selector consumed as geometry there records no such cause: bound to a `List<Geometry>` fn parameter it holds the selector itself (§4.9), `single(selector)` is `undef` with cause `OpContractFailed`, and `selector[i]` is `undef` and records no cause. So a datum read through `single(selector)`, such as `single(sel).plane`, is `undef` through propagation (§9.2.1) and carries `single`'s `OpContractFailed`. A datum with several candidates is an error: a box's `.plane` could be any of its six faces.
+
+Not yet covered:
+
+- geometry queries: `volume`, `area`, `centroid`, `bounding_box`, `max_deviation`; and a `param` default that reads realized geometry (#10156);
+- topology helpers that need the kernel (`adjacent_faces`, `shared_edges`, `closest_point`, …), `feature(g)`, and ad-hoc selectors such as `g @ face("top")` (#10157);
+- conformance predicates, kinematic queries and mass properties (#10158);
+- the positions: a constraint, a compute argument, and the members of `where`-guarded groups and match-declaration arms (#10160). An inline datum in a constraint is indeterminate today, so let-bind it first;
+- an overridden sub-instance: an inline member there is an error naming the instance, and a let-bound one holds the default instance's value (#10136).
+
+A member over an inline receiver, such as `revolve(..).axis`, is outside the guarantee.
 
 ### 3.4 Collection Types
 
@@ -905,7 +954,7 @@ fn footprint(surface: Surface) -> Scalar<Area> { ... }
 fn footprint(solid: Solid) -> Scalar<Area> { ... }
 
 // Valid: same name, different arity
-fn align<G: Transformable>(geometry: G, axis: Vector3<Dimensionless>, angle: Angle) -> G { ... }
+fn align<G: Transformable>(geometry: G, axis: Direction, angle: Angle) -> G { ... }
 fn align<G: Transformable>(geometry: G, orientation: Orientation<3>) -> G { ... }
 ```
 
@@ -1231,7 +1280,7 @@ structure def Fixture {
 | `List<T>` / `Set<T>` / `Map<K, V>` | a collection of the same kind | checked element by element |
 | `List<T>` / `Set<T>` / `Map<K, V>` | an empty `[]` | legal: its element type is unresolved and skipped. Typed enforcement belongs to [the expected-type pushdown stub](prds/expected-type-pushdown-return-field.md) |
 | `List<T>` / `Set<T>` / `Map<K, V>` | a non-collection value | illegal (wrapper shape) |
-| `List<Geometry>` | a single selector such as `face(body, "y_max")` | **illegal at construction sites** today, though legal as a `fn` argument (see Known limitations) |
+| `List<Geometry>` | a single selector such as `face(body, "y_max")` | **illegal at construction sites** today, though legal as a `fn` argument, where the callee receives the geometry it selects once it is realized and the selector itself where no realization ran (§3.3.3; see Known limitations) |
 | `List<Tr>` / `Set<Tr>` / `Option<Tr>`, `Tr` a trait | a structure conforming to `Tr`, directly or through refinement | legal |
 | `List<Tr>` / `Set<Tr>` / `Option<Tr>`, `Tr` a trait | a non-conforming structure | illegal |
 | bare trait `Tr` | anything | **not checked** in expression-position constructors (`let`, `fn` body, ...), a deliberate escape hatch; **checked** in both `sub` forms |
@@ -1271,7 +1320,7 @@ structure def Assembly {
 
 **Known limitations.** Each of these is a gap, not a rule:
 
-- **Known limitation (#7956).** A single selector given to a `List<Geometry>` field is rejected at construction sites, though the same argument to a `fn` parameter is accepted.
+- **Known limitation (#7956).** A single selector given to a `List<Geometry>` field is rejected at construction sites, though the same argument to a `fn` parameter is accepted. At a `fn` parameter the selector resolves to the geometry it selects wherever the call is evaluated against realized geometry (§3.3.3); with no realization the parameter holds the selector itself.
 - **Known limitation (#7958).** These field types are not yet checked and accept any argument: `Transform3`, `Orientation`, `Complex`, `Range`, `BoundingBox`, function types, and generic structure types.
 - **Known limitation (#8101).** A `Geometry`-typed field accepts any argument, though a `Geometry` parameter default is checked.
 - **Known limitation (#8121).** A scalar argument at a `Point` field (a bare number, a quantity of any dimension, or a scalar-returning call) is not rejected.
@@ -1432,7 +1481,7 @@ v0.1 statement scope: `connect` and `constraint` only.
 if condition then expr_a else expr_b
 ```
 
-Expression-level conditional (always has both branches, always produces a value). Not a statement-level `if`. When the condition is determined, only the selected branch contributes; the unselected branch's determinacy is irrelevant. When the condition is `undef`, the result is `undef`. See Section 9.2.4.
+Expression-level conditional (always has both branches, always produces a value). Not a statement-level `if`. When the condition is determined, only the selected branch contributes, and only that branch is evaluated; the unselected branch's determinacy is irrelevant. When the condition is `undef`, the result is `undef`. See Section 9.2.4.
 
 ### 5.6 Lambda Expressions
 
@@ -1517,7 +1566,7 @@ let area = match outline {
 
 A bare variant name (`Point`) or wildcard `_` that ignores the payload remains legal in any arm position.
 
-Exhaustiveness enforced. Wildcard `_` catches remaining cases. Multiple variants with `|`: `Socket | Button => recessed_drive`. No fall-through. When the discriminant is `undef`, the result is `undef` (see Section 9.2.5).
+Exhaustiveness enforced. Wildcard `_` catches remaining cases. Multiple variants with `|`: `Socket | Button => recessed_drive`. No fall-through, and only the selected arm is evaluated. When the discriminant is `undef`, the result is `undef` (see Section 9.2.5).
 
 ### 5.11 Indexing
 
@@ -1644,14 +1693,14 @@ Standard library selectors:
 | `@edge(name_or_expr)` | A named or computed edge |
 | `@body(name_or_expr)` | A named or computed volume region |
 
-**Preferred selector form.** Use function-call predicate/role selectors (`faces_by_normal(body, +Z)`, `face(body, …)`, `created_by_feature(…)`) or the already-spec'd `@region(surface, predicate)` ad-hoc form (see the `@region` example in the code block above and the table row). A `let`-bound selector content-hashes its query tree (excluding ephemeral kernel handles) and is therefore re-eval-stable — this is the language's naming mechanism; no new string namespace is introduced. *(The `faces_by_normal(body, +Z)` two-arg form is the **P0 target surface** using direction-literal sugar; it is not yet shipping. The compiling form today is the three-arg `faces_by_normal(solid, vec3(0,0,1), 1deg)` — see the v0.1 compatibility note below.)*
+**Preferred selector form.** Use function-call predicate/role selectors (`faces_by_normal(body, +Z)`, `face(body, …)`, `created_by_feature(…)`) or the already-spec'd `@region(surface, predicate)` ad-hoc form (see the `@region` example in the code block above and the table row). A `let`-bound selector content-hashes its query tree (excluding ephemeral kernel handles) and is therefore re-eval-stable — this is the language's naming mechanism; no new string namespace is introduced. *(The `faces_by_normal(body, +Z)` two-arg form is the **P0 target surface** using direction-literal sugar; it is not yet shipping. The compiling form today is the three-arg `faces_by_normal(solid, dir(0, 0, 1), 1deg)` — see the v0.1 compatibility note below.)*
 
 > **`@face("string")` deprecated (D5).** The string-key form `@face("top")` (and analogously `@edge("name")`, `@body("name")`) is **deprecated** — it contradicts spec §1.3 #1 (Regularity) / #4 (keywords over symbols) and the first-class-identifier convention, and is currently non-functional on every kernel (the role dict resolves via `LeafQuery::Named`, whose resolver arm returns empty + `TopologyTagStale`). Replace with function-call selectors or `@region(surface, predicate)`.
 
-**Geometry selector stability.** Predicate selectors (`faces_by_normal(body, +Z)` *(P0 target; shipping form: `faces_by_normal(solid, vec3(0,0,1), tol)`)*, `face(body, …)`) resolve on any kernel that can answer the geometric predicate. Provenance/role selectors (`created_by_feature(…)`) resolve only where a construction-history attribute table exists; they are fail-closed on raw mesh, SDF, and voxel representations with no history.
+**Geometry selector stability.** Predicate selectors (`faces_by_normal(body, +Z)` *(P0 target; shipping form: `faces_by_normal(solid, dir(0, 0, 1), tol)`)*, `face(body, …)`) resolve on any kernel that can answer the geometric predicate. Provenance/role selectors (`created_by_feature(…)`) resolve only where a construction-history attribute table exists; they are fail-closed on raw mesh, SDF, and voxel representations with no history.
 
 v0.1 compatibility:
-- **Computed features:** Selectors using geometric queries (e.g., `faces_by_normal(solid, vec3(0, 0, 1), 1deg)`) are the stable, preferred form.
+- **Computed features:** Selectors using geometric queries (e.g., `faces_by_normal(solid, dir(0, 0, 1), 1deg)`) are the stable, preferred form.
 - **Failure behavior:** When a selector cannot resolve, the ad-hoc port's frame becomes `Value::Undef`, and any constraints referencing it propagate `undef` or become `indeterminate`. A diagnostic is emitted identifying the broken selector and the parameter change that caused the failure.
 
 Strengthened persistent naming and advanced topological queries are deferred to v0.2 (see Section 18 and `docs/prds/naming-convergence/P0-region-reference-layer-model.md`).
@@ -2276,6 +2325,18 @@ if condition then expr_a else expr_b
 <!-- sc-anchor: sc-29c0df -->
 When the condition is determined, only the selected branch's determinacy matters. `if true then 5mm else undef` evaluates to `5mm`. The compiler does not attempt to prove branch equivalence when the condition is `undef` -- even `if undef then 5mm else 5mm` evaluates to `undef`.
 
+<!-- sc-anchor: sc-aea083 -->
+**Effects:** Only the selected branch is evaluated. The unselected branch raises no evaluation-time diagnostic and makes no kernel query, and a condition that is `undef` evaluates neither branch. This is language semantics, not an optimisation.
+
+<!-- sc-anchor: sc-ce53a8 -->
+Scheduling is not lazy. Every value either branch reads, a geometry cell included, is still realized and ordered before the conditional, whichever branch is selected. What the unselected branch skips is the evaluation of its own expression, not the computation of the values it reads.
+
+<!-- sc-anchor: sc-8f38e3 -->
+So a conditional can guard a branch that would fail when evaluated, with an evaluation error or an operation-contract failure, where the tested predicate fails. With `n = 0`, `if n > 0 then len / n else 0mm` is `0mm` and has no `undef` cause, where a bare `len / n` is `undef` with cause `OpContractFailed` (§9.2.9). With `slab` a box, whose `.plane` is ambiguous among its six faces, `if use_side then slab.plane else plane_yz(0mm)` raises no ambiguity error when `use_side` is `false`.
+
+<!-- sc-anchor: sc-b12fec -->
+The logical operators are not guards. For `and` and `or` the result does not depend on operand order (§9.2.3), and the language makes no promise about which operand of `and`, `or` or `implies` is evaluated. With `use_side` false, `use_side and slab.plane.normal.z == 1` and `slab.plane.normal.z == 1 and use_side` are both `false`, but either may still report the ambiguous `.plane`. Write a guard as a conditional: `if use_side then slab.plane.normal.z == 1 else false`.
+
 <!-- sc-anchor: sc-2d7b07 -->
 #### 9.2.5 `match` Expressions
 
@@ -2287,6 +2348,9 @@ When the condition is determined, only the selected branch's determinacy matters
 
 <!-- sc-anchor: sc-81a5d5 -->
 **D2/INV-4 note:** A discriminant whose variant tag is determined always selects that arm, even when a payload field is `undef`. The `undef` payload is bound to the field binder and propagates through the arm body per the normal `undef`-propagation rules (§9.2.7). This is distinct from a wholly-`undef` discriminant (second row above, D3), where no arm can be selected. See `examples/m6_data_carrying_enum_undef.ri` for an observable example (`Circle { radius: undef }` selects the `Circle` arm; `area` evaluates to `undef`).
+
+<!-- sc-anchor: sc-1c448a -->
+**Effects:** Arms follow the rule of §9.2.4. Only the selected arm is evaluated: an arm that is not selected raises no evaluation-time diagnostic and makes no kernel query, and an `undef` discriminant evaluates no arm. Scheduling is not lazy here either: every value any arm reads is still realized and ordered before the `match`, whichever arm is selected.
 
 <!-- sc-anchor: sc-e56c05 -->
 #### 9.2.6 Collection Operations
@@ -2359,9 +2423,12 @@ match outer {
 
 An undefined value carries no cause. A cell's or a constraint's result that is undefined or undetermined names, by ref, the undefined things it read. The reason for an undefined value is found by following those reads back to what was not there. The tracer below is that walk.
 
-A read-only undef-cause tracer reconstructs the complete, deduplicated set of root causes for an `undef` cell: `Unbound` (a required param with no value), `AwaitingSolve` (an `auto` param not yet resolved by the constraint solver), `SolveFailed` (the solve was infeasible or made no progress), `OpContractFailed` (an operation returned `undef` although every input was determined -- a type or contract violation), or `UserUndef` (an explicit `undef` literal). The tracer walks forward dependencies through undef cells only, so a value made `undef` by propagation (§9.2.1) reports its upstream roots, not itself.
+A read-only undef-cause tracer reconstructs the complete, deduplicated set of root causes for an `undef` cell: `Unbound` (a required param with no value), `AwaitingSolve` (an `auto` param not yet resolved by the constraint solver), `SolveFailed` (the solve was infeasible or made no progress), `OpContractFailed` (an operation returned `undef` although every input was determined -- a type or contract violation), `UserUndef` (an explicit `undef` literal), or `AwaitingRealization` (a feature datum read where no realization ran). The tracer walks forward dependencies through undef cells only, so a value made `undef` by propagation (§9.2.1) reports its upstream roots, not itself.
 
 These causes classify as **expected** or **unexpected** (INV-SF-4, `docs/legibility/design-invariants.md`). `Unbound` and `UserUndef` are expected: the design is declaredly unfinished at that point. The rest are unexpected, because a mechanism failed to deliver a value: `SolveFailed`, `OpContractFailed`, and `AwaitingSolve` on a driver that resolves `auto` (§9.3, §10.2). What gates today: `reify check --strict` fails on every indeterminate constraint, whatever its cause. Plain `reify check` exits 0 for an indeterminate constraint and fails on errors, such as an infeasible solve or a strict `auto` missing a bound. Plain `check` does not yet fail on every unexpected cause: a constraint that reads a sub-instance member as `x.length` instead of `self.x.length` is reported INDETERMINATE (`operator undefined for these operand kinds: StructureInstance`), and `check` still exits 0.
+
+<!-- sc-anchor: sc-6f3e1d -->
+`AwaitingRealization` is the cause of a feature datum, such as `hub.axis` or `side.plane`, evaluated where no realization ran (§3.3.3). A selector consumed as geometry there does not record it; §3.3.3 states what each such coercion yields. It classifies as `AwaitingSolve` does: it is unexpected on a surface that realizes geometry, where the member is read from the built solid. `reify eval` renders it `awaiting realization`.
 
 <!-- sc-anchor: sc-66993d -->
 Three tooling surfaces expose the tracer: the CLI's `reify eval` (a `note: <cell> is undef (because: <causes>)` line per printed undef cell, widened to every undef cell with `--explain-undef`), the GUI parameter panel and hover (via the `reify-debug` MCP server), and the LSP hover. All three report the same underlying cause set for a given cell but apply surface-appropriate framing -- e.g. the CLI qualifies each cause by entity (`Tube.outer_diameter unbound`) where the GUI/LSP hover already has the entity in view (`outer_diameter unbound`). `reify check` and `reify build` do not run the tracer: they print each indeterminate constraint's direct reason, such as `undefined inputs: Plate.b`, where `reify eval` traces that cell to its root (`Plate.b is undef (because: Plate.a unbound)`).

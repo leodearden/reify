@@ -13,7 +13,13 @@
 //! depended, or of a declarer such a path read through; or an input such a
 //! path read: each with what it answered. A set is not filed where a path
 //! which depended answered "cycle" or a limit failure, facts about paths
-//! no later check re-derives.
+//! no later check re-derives, nor where a solve ran trials inside a trial,
+//! whose reads the outer trial's set does not see (contract 6, a view
+//! inside a view). A call a trial dropped, its run stopped once it
+//! declared a child the trial read with no read of the call itself
+//! (contract 10), counts as a path of the trial as though it had answered:
+//! it depended by the same rule, and where it did, the inputs it read are
+//! members.
 //!
 //! The census also compares a solve with the same member of a sibling
 //! instance answered earlier: alike before their views, but declared
@@ -35,36 +41,58 @@ pub enum Member {
     Input(Key),
 }
 
-/// What every trial of one solve rested on.
+/// What every trial of one solve rested on, and what the solve answered.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RestedOn {
+    answer: Expect,
     /// Each member, with what it answered in the first trial that read it.
     members: BTreeMap<Member, Expect>,
     /// Every path that depended on the substitution in some trial.
     depended: BTreeSet<ModelPath>,
+    /// The input members a call that depended read in a trial that
+    /// dropped it.
+    read_by_dropped_calls: BTreeSet<Member>,
+    /// The input members a path that depended and answered read.
+    read_by_answered_paths: BTreeSet<Member>,
     /// Whether no path that depended answered a fact about paths.
     filed: bool,
 }
 
 impl RestedOn {
-    /// What the trials the solve at `solve` ran in `reference` rested on.
-    pub fn of(reference: &Reference, solve: &ModelPath) -> Self {
+    /// What the trials the solve at `solve` ran in `reference` rested on;
+    /// none where the solve's answer cannot be judged.
+    pub fn of(reference: &mut Reference, solve: &ModelPath) -> Option<Self> {
         let mut rested_on = RestedOn {
+            answer: reference.answer(solve).ok()?.outcome,
             members: BTreeMap::new(),
             depended: BTreeSet::new(),
+            read_by_dropped_calls: BTreeSet::new(),
+            read_by_answered_paths: BTreeSet::new(),
             filed: true,
         };
         for trial in reference.trials(solve) {
             rested_on.add(trial, solve);
         }
-        rested_on
+        Some(rested_on)
+    }
+
+    /// Whether `member` is an input that only calls the trials dropped
+    /// read, so that a record of the trials holding no dropped call's
+    /// reads would not hold it.
+    fn read_only_by_dropped_calls(&self, member: &Member) -> bool {
+        self.read_by_dropped_calls.contains(member) && !self.read_by_answered_paths.contains(member)
     }
 
     /// Adds what `trial`, of the solve at `solve`, rested on.
     fn add(&mut self, trial: &Trial, solve: &ModelPath) {
         let answers: BTreeMap<&ModelPath, &Expected> = trial.answers().collect();
-        let depended = depended(trial, solve, &answers);
+        let dropped = dropped_calls(trial, &answers);
+        let paths: BTreeSet<&ModelPath> = answers.keys().copied().chain(dropped.clone()).collect();
+        let depended = depended(trial, solve, &paths);
         let reference = trial.reference();
+        if reference.solves_tried().next().is_some() {
+            self.filed = false;
+        }
         let mut nodes: Vec<&ModelPath> = trial.demand().iter().collect();
         let mut parents = Vec::new();
         for path in &depended {
@@ -85,6 +113,12 @@ impl RestedOn {
             parents.extend(through.filter_map(|declarer| Some(declarer.parent()?.0)));
             for key in reference.inputs_read_by(path) {
                 let member = Member::Input(key.clone());
+                let readers = if dropped.contains(path) {
+                    &mut self.read_by_dropped_calls
+                } else {
+                    &mut self.read_by_answered_paths
+                };
+                readers.insert(member.clone());
                 self.members
                     .entry(member)
                     .or_insert_with(|| reference.input(key));
@@ -105,13 +139,24 @@ impl RestedOn {
     }
 }
 
-/// The paths of `trial`, of the solve at `solve`, that depended on its
-/// substitution, `answers` holding each path it answered.
-fn depended(
-    trial: &Trial,
-    solve: &ModelPath,
+/// The calls of `trial` whose run declared a child but that it did not
+/// answer, `answers` holding each path it answered: each stopped once it
+/// declared a child the trial read, and nothing read the call itself.
+fn dropped_calls<'a>(
+    trial: &'a Trial,
     answers: &BTreeMap<&ModelPath, &Expected>,
-) -> BTreeSet<ModelPath> {
+) -> BTreeSet<&'a ModelPath> {
+    trial
+        .reference()
+        .calls_that_declared()
+        .filter(|call| !answers.contains_key(call))
+        .collect()
+}
+
+/// The paths of `trial`, of the solve at `solve`, that depended on its
+/// substitution, among `paths`: each path it answered and each call it
+/// dropped.
+fn depended(trial: &Trial, solve: &ModelPath, paths: &BTreeSet<&ModelPath>) -> BTreeSet<ModelPath> {
     let reference = trial.reference();
     let mut depended: BTreeSet<ModelPath> = trial.supposed().cloned().collect();
     loop {
@@ -127,8 +172,8 @@ fn depended(
                 .any(|declarer| declarer.parent().is_some_and(|(parent, _)| on(&parent)));
             parent_depended || reached || through
         };
-        let more: Vec<ModelPath> = answers
-            .keys()
+        let more: Vec<ModelPath> = paths
+            .iter()
             .copied()
             .filter(|path| !depended.contains(*path) && depends(path))
             .cloned()
@@ -170,11 +215,28 @@ pub fn edit_shapes(
     if earlier.members.keys().any(came_to_depend) {
         shapes.push(Shape::RestedOnMemberCameToDepend);
     }
-    let changed = earlier.members.iter().any(|(member, was)| {
-        !came_to_depend(member) && now(member).is_some_and(|answer| answer != *was)
-    });
-    if changed {
+    let mut changed =
+        |member: &Member, was: &Expect| now(member).is_some_and(|answer| answer != *was);
+    let member_changed = earlier
+        .members
+        .iter()
+        .any(|(member, was)| !came_to_depend(member) && changed(member, was));
+    if member_changed {
         shapes.push(Shape::RestedOnMemberChanged);
+    }
+    let (read_only_by_dropped_calls, others): (Vec<_>, Vec<_>) = earlier
+        .members
+        .iter()
+        .partition(|(member, _)| earlier.read_only_by_dropped_calls(member));
+    let found_wrongly_without_dropped_calls_reads = earlier.answer != later.answer
+        && read_only_by_dropped_calls
+            .iter()
+            .any(|(member, was)| changed(member, was))
+        && !others
+            .iter()
+            .any(|(member, was)| came_to_depend(member) || changed(member, was));
+    if found_wrongly_without_dropped_calls_reads {
+        shapes.push(Shape::RestedOnDroppedCallChangedAnswer);
     }
     shapes
 }
@@ -263,8 +325,9 @@ pub fn declared_otherwise(earlier: &SolveAt, later: &SolveAt) -> bool {
 
 mod tests {
     use super::super::design::*;
+    use super::super::reach::Shape;
     use super::super::reference::Reference;
-    use super::{SolveAt, at_sibling_instances, declared_otherwise};
+    use super::{Member, RestedOn, SolveAt, at_sibling_instances, declared_otherwise, edit_shapes};
 
     #[test]
     fn at_sibling_instances_holds_for_one_member_of_two_children_of_one_parent() {
@@ -426,5 +489,149 @@ mod tests {
             ],
         );
         assert!(!declared_otherwise, "n = 5 at a1, n = 8 at a2");
+    }
+
+    /// The root r over "r.m": the solve s over n, n its int, a call over n
+    /// whose sites are the input "sites", and the constraint k, which reads
+    /// the input "bias" and the call's child at the site [1] but never the
+    /// call, so the core drops the call as it declares the child under each
+    /// trial. The child is n + offset, so k = n + offset + bias, tried at
+    /// n = 1 to 4: the first n where k is not negative is the answer.
+    fn solve_over_a_call_s_child(offset: i64, bias: i64) -> Inputs {
+        solve_over_a_call(offset, bias, &["k"])
+    }
+
+    /// As `solve_over_a_call_s_child`, with the solve's constraints the
+    /// members named by `constraints`: besides k, the member j is the cell
+    /// over the call itself, which holds wherever the trial reads it.
+    fn solve_over_a_call(offset: i64, bias: i64, constraints: &[&str]) -> Inputs {
+        let read = |name: &str| declarer([step(name)]);
+        let child = declarer([step("call"), call_step(&[1], None)]);
+        let count = u64::try_from(constraints.len()).expect("a count fits u64");
+        inputs([
+            (root("r"), declaration(scope("r.m"))),
+            (
+                named("r.m"),
+                members([
+                    (
+                        step("s"),
+                        solve(
+                            input("problem"),
+                            [read("n")],
+                            constraints.iter().map(|name| read(name)),
+                        ),
+                    ),
+                    (step("n"), solved_int(read("s"), 0)),
+                    (step("call"), call([read("n")], input("sites"))),
+                    (step("k"), cell([input("bias"), child])),
+                    (step("j"), cell([read("call")])),
+                ]),
+            ),
+            (
+                named("problem"),
+                problem((1..=4).map(|n| vec![Part::Int(n)]), count),
+            ),
+            (
+                named("sites"),
+                calls_value([site(&[1], false, offset, cell([]))]),
+            ),
+            (named("bias"), int(bias)),
+        ])
+    }
+
+    /// The shapes the edit from `earlier` to `later` reached for the solve
+    /// at r/s.
+    fn edit_shapes_of_the_solve(earlier: Inputs, later: Inputs) -> Vec<Shape> {
+        let solve = path("r", [step("s")]);
+        let (mut from, mut to) = (Reference::new(earlier), Reference::new(later));
+        let rested_on = |reference: &mut Reference| {
+            RestedOn::of(reference, &solve).expect("the design is valid")
+        };
+        let (earlier, later) = (rested_on(&mut from), rested_on(&mut to));
+        edit_shapes(&earlier, &later, |member| match member {
+            Member::Node(path) => to.answer(path).ok().map(|answer| answer.outcome),
+            Member::Input(key) => Some(to.input(key)),
+        })
+    }
+
+    #[test]
+    fn an_edit_to_the_sites_of_a_call_dropped_under_the_trials_reaches_its_shape() {
+        let shapes = edit_shapes_of_the_solve(
+            solve_over_a_call_s_child(0, -3),
+            solve_over_a_call_s_child(5, -3),
+        );
+        assert!(
+            shapes.contains(&Shape::RestedOnDroppedCallChangedAnswer),
+            "n = 3 before the edit and n = 1 after: {shapes:?}"
+        );
+    }
+
+    #[test]
+    fn an_edit_to_the_sites_of_a_dropped_call_that_leaves_the_answer_does_not_reach_its_shape() {
+        let shapes = edit_shapes_of_the_solve(
+            solve_over_a_call_s_child(-5, -3),
+            solve_over_a_call_s_child(-6, -3),
+        );
+        assert!(
+            shapes.contains(&Shape::RestedOnMemberChanged),
+            "the sites, a member, changed: {shapes:?}"
+        );
+        assert!(
+            !shapes.contains(&Shape::RestedOnDroppedCallChangedAnswer),
+            "no candidate holds before the edit or after it: {shapes:?}"
+        );
+    }
+
+    #[test]
+    fn an_edit_also_to_an_input_a_path_that_answered_read_does_not_reach_the_dropped_call_shape() {
+        let shapes = edit_shapes_of_the_solve(
+            solve_over_a_call_s_child(0, -3),
+            solve_over_a_call_s_child(5, -4),
+        );
+        assert!(
+            shapes.contains(&Shape::RestedOnMemberChanged),
+            "the bias, read by k, changed: {shapes:?}"
+        );
+        assert!(
+            !shapes.contains(&Shape::RestedOnDroppedCallChangedAnswer),
+            "n = 3 before the edit and n = 1 after, but a record holding \
+             only the bias would miss: {shapes:?}"
+        );
+    }
+
+    /// The trials at n = 1 and 2 fail at k, so they drop the call; the one
+    /// at n = 3 goes on to j, which reads the call, so there the call
+    /// answers, having read the sites.
+    #[test]
+    fn an_edit_to_the_sites_of_a_call_that_also_answered_does_not_reach_the_dropped_call_shape() {
+        let shapes = edit_shapes_of_the_solve(
+            solve_over_a_call(0, -3, &["k", "j"]),
+            solve_over_a_call(5, -3, &["k", "j"]),
+        );
+        assert!(
+            shapes.contains(&Shape::RestedOnMemberChanged),
+            "the sites, a member, changed: {shapes:?}"
+        );
+        assert!(
+            !shapes.contains(&Shape::RestedOnDroppedCallChangedAnswer),
+            "n = 3 before the edit and n = 1 after, but a record holding \
+             only what answered holds the sites: {shapes:?}"
+        );
+    }
+
+    #[test]
+    fn an_edit_to_an_input_nothing_reads_does_not_reach_the_dropped_call_shape() {
+        let earlier = solve_over_a_call_s_child(0, -3);
+        let mut later = earlier.clone();
+        later.insert(named("unrelated"), int(1));
+        let shapes = edit_shapes_of_the_solve(earlier, later);
+        assert!(
+            shapes.contains(&Shape::RestedOnUnchanged),
+            "the set is filed and compared: {shapes:?}"
+        );
+        assert!(
+            !shapes.contains(&Shape::RestedOnDroppedCallChangedAnswer),
+            "{shapes:?}"
+        );
     }
 }

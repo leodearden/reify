@@ -5,13 +5,18 @@
 //! a failed one blocks it (D13 item 17). Reading one guard per request
 //! keeps an inner guard unread under a false outer one.
 //!
+//! A member's guards are bound as the steps of their cells, of the instance
+//! that declares the member: a guard written in the definition's text at
+//! `/guard[k]`, one written in a sub's braces at `/braces/guard[k]`. So one
+//! rule serves both, and nothing here tells them apart.
+//!
 //! A guard cell is declared wherever it is read: a member's guards under
 //! exactly the enclosing guards already read true, and a braces guard for
-//! each argument written under one. So a guard cell that answers absent,
-//! or is no cell, means the numbering is broken, and the reader panics
-//! rather than read a guard as holding or not.
+//! each argument or member written under one. So a guard cell that answers
+//! absent, or is no cell, means the numbering is broken, and the reader
+//! panics rather than read a guard as holding or not.
 
-use reify_eval_core::{Cx, KindId, Produced, Ref, Value};
+use reify_eval_core::{Cx, KindId, Produced, Ref, Step, Value};
 
 use crate::cause::Class;
 use crate::core_seam::{self, Answered};
@@ -70,11 +75,14 @@ pub(crate) async fn read(cx: &Cx, at: &Ref) -> Answered {
 ///
 /// As [`reading`] says.
 pub(crate) async fn hold<T: Value>(cx: &Cx, kind: KindId) -> Result<(), Produced<T>> {
-    let Some(guards) = core_seam::optional::<Vec<u64>, T>(cx, &Ref::binding(GUARDS)).await? else {
+    let Some(guards) = core_seam::optional::<Vec<Step>, T>(cx, &Ref::binding(GUARDS)).await? else {
         return Ok(());
     };
-    for &k in guards.iter() {
-        let at = Ref::binding(DECLARER).step(step_map::guard(k));
+    for guard in guards.iter() {
+        let k = step_map::guard_index(guard)
+            .or_else(|| step_map::braces_guard_index(guard))
+            .expect("a member's guards are bound as guard steps");
+        let at = Ref::binding(DECLARER).step(guard.clone());
         let class = match reading(&at, k, read(cx, &at).await) {
             GuardReading::Holds => continue,
             GuardReading::DoesNotHold => return Err(core_seam::absent()),

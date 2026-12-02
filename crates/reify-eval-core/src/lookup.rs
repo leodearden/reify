@@ -10,21 +10,28 @@
 use std::mem;
 use std::sync::Arc;
 
+use crate::content::Content;
 use crate::declaration::Declaration;
-use crate::declared_children::{ChildSteps, DeclaredChildren};
-use crate::index::{Declared, StateId};
+use crate::declared_children::DeclaredChildren;
+use crate::dependence::Dependence;
+use crate::index::{Declared, Entry, Index, Place, StateId};
 use crate::key::Key;
+use crate::outcome::{Erased, Outcome};
 use crate::record::Answers;
 use crate::rested_on::RestedOn;
 
 pub(crate) struct Lookup {
     declared: Declared,
-    /// Whether the answer it finds depends on a substitution so far: its
-    /// declaration did, or a request it moved past read an answer that did.
-    depended: bool,
+    /// The level of the deepest substitution the answer it finds depends
+    /// on so far: its declaration's, or that of an answer a request it
+    /// moved past read.
+    dependence: Dependence,
     key: Key,
     /// The children the requests it moved past declared.
     children: DeclaredChildren,
+    /// What the answer it finds read so far, in order: its own
+    /// declaration, then what the requests it moved past read.
+    reads: Vec<(Place, Content)>,
     /// Whether it is queued to be stepped; as a task's `owed_poll`.
     queued: bool,
     /// The check of the records filed where it stands, once it reaches
@@ -59,7 +66,8 @@ impl Lookup {
     /// A lookup for a node `declared` so, starting at `key`.
     pub fn new(declared: Declared, key: Key) -> Self {
         Self {
-            depended: declared.depended,
+            dependence: declared.dependence,
+            reads: vec![(Place::OwnDeclaration, declared.read)],
             declared,
             key,
             children: DeclaredChildren::default(),
@@ -77,9 +85,10 @@ impl Lookup {
         &self.children
     }
 
-    /// Whether the answer it finds depends on a substitution so far.
-    pub fn depended(&self) -> bool {
-        self.depended
+    /// The level of the deepest substitution the answer it finds depends
+    /// on so far.
+    pub fn dependence(&self) -> Dependence {
+        self.dependence
     }
 
     /// Gives up the lookup, which found nothing to apply, leaving what the
@@ -88,22 +97,33 @@ impl Lookup {
         self.declared
     }
 
-    /// Gives up the lookup, which found a result: the node's declaration,
-    /// the steps of the children it declared and whether the result
-    /// depended on a substitution.
-    pub fn found(self) -> (Arc<Declaration>, ChildSteps, bool) {
-        let declaration = self.declared.declaration;
-        (declaration, self.children.into_steps(), self.depended)
+    /// Gives up the lookup, which found the result `outcome` of `content`:
+    /// the node's final answer, with the node's declaration, the steps of
+    /// the children it declared, the level of the deepest substitution the
+    /// result depended on and what it read. Found after checking what a
+    /// view-opener's trials rested on, it is a view-opener's answer.
+    pub fn found(self, outcome: Outcome<Erased>, content: Content) -> Entry {
+        let opened_view = self.is_checking();
+        Entry {
+            declaration: Some(self.declared.declaration),
+            children_declared: self.children.into_steps(),
+            reads: self.reads.into(),
+            opened_view,
+            under_declared_child: self.declared.under_declared_child,
+            ..Entry::settled(outcome, content, self.dependence)
+        }
     }
 
     pub fn key(&self) -> Key {
         self.key
     }
 
-    /// Moves on past the request stored at its key, given what it read.
-    pub fn advance(&mut self, mut answers: Answers) {
-        self.depended |= answers.depended();
+    /// Moves on past the request stored at its key, given what it read in
+    /// its own state, whose index is `own`.
+    pub fn advance(&mut self, mut answers: Answers, own: &Index) {
+        self.dependence = self.dependence.max(answers.dependence());
         answers.record_children(&mut self.children);
+        self.reads.extend(answers.places(own));
         self.key = self.key.then(answers.wanted(), answers.contents());
     }
 

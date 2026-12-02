@@ -26,7 +26,10 @@
 //!
 //! A trial of a solve is charged to the request the solve's resolution is,
 //! by the same rule, its demand being the places the solve read through
-//! its view.
+//! its view; so is a trial opened inside it, through its own reference. A
+//! solve a trial deferred is resolved in the reference the trial's solve
+//! runs in, as the core resolves it in the state the view was opened in,
+//! and counted there.
 
 use std::collections::BTreeSet;
 

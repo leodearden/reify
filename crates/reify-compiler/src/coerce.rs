@@ -11,32 +11,17 @@
 //! [`type_compatible`]`(List<Geometry>, Selector(k))` shipped by task 4117. This
 //! module *reads* that rule; it does not extend `type_compat.rs`.
 //!
-//! ## Runtime-resolution scope (compile-time wrap vs. kernel pass)
+//! ## Runtime-resolution scope
 //!
 //! These three sites are **compiler** coercions: each inserts a `ResolveSelector`
 //! node so the call type-checks and the emitted IR carries the correct
-//! `List<Geometry>` shape. Turning a `ResolveSelector` into a concrete
-//! `Value::List` of handles is the job of `reify_eval`'s
-//! `try_eval_resolve_selector` / `post_process_topology_selectors` pass, which
-//! only resolves a cell whose **top-level** `default_expr` is a `ResolveSelector`,
-//! an `IndexAccess`-over-selector, or `single(<selector>)`.
-//!
-//! A `ResolveSelector` nested **inside a user-function-call argument** — e.g.
-//! `let n = takes_faces(faces(b))`, compiled to
-//! `UserFunctionCall { takes_faces, [ResolveSelector{ faces(b) }] }` — is
-//! therefore NOT kernel-resolved: the pure (registry-free) evaluator passes
-//! `ResolveSelector` through as the inner `Value::Selector`, so a user-function
-//! body that consumes the parameter as `List<Geometry>` would observe an
-//! unresolved `Value::Selector` at runtime. The param-binding site (#1) below is
-//! consequently a **compile-time-only** coercion today — it makes the call
-//! type-check, but does not by itself guarantee a resolved list inside the callee.
-//!
-//! This is an accepted limitation of the ratified γ scope: the user-observable
-//! signal is `single(faces_by_normal(...))` (golden, fully wired end-to-end), and
-//! the only other consumer — 3-arg edge-targeted `fillet` — is out of scope
-//! (esc-4118-52). Resolving nested-argument `ResolveSelector`s at runtime is a
-//! documented follow-up, not a working path today; do not mistake the
-//! compile-time wrap for a runtime resolution.
+//! `List<Geometry>` shape. reify-expr's evaluator resolves a `ResolveSelector`
+//! against the realized world wherever one is attached (an op argument at its
+//! Realize slot, a let that reads geometry at its HydrateCell slot), at any
+//! depth, including inside a user-function-call argument: `let n =
+//! takes_faces(faces(b))` hands the callee the selected faces. With no world
+//! attached it passes the selector through. Mechanism:
+//! `docs/prds/v0_6/realized-world-evaluation.md` §5.2 and §5.5.
 //!
 //! **Why a `NoMatch`-arm retry for site #1?** `resolve_function_overload` matches
 //! parameters by *exact* type equality, so a `Selector(k)` argument fed to a
@@ -81,10 +66,10 @@ pub(crate) fn coerce_selector_arg(arg: CompiledExpr, param_ty: &Type) -> Compile
 /// **Lockstep invariant** — every name here MUST have a matching runtime
 /// resolution arm in `reify_eval::geometry_ops::try_eval_resolve_selector`,
 /// because the compiler wraps `helper(<selector>)`'s argument in a
-/// `ResolveSelector` that the pure (kernel-free) evaluator cannot resolve. Adding
-/// a name here WITHOUT adding the paired eval arm makes `helper(selector(...))`
-/// cells silently fall through to the pure path and retain an unresolved
-/// `Value::Selector` at runtime.
+/// `ResolveSelector` that the evaluator resolves only with a realized world
+/// attached. Adding a name here WITHOUT adding the paired eval arm makes
+/// `helper(selector(...))` cells silently fall through to the pure path and
+/// retain an unresolved `Value::Selector` at runtime.
 ///
 /// The compiler and eval sites cannot share this constant directly: the eval
 /// crate would need it re-exported from `reify-compiler`'s crate root

@@ -16,6 +16,7 @@
 //! | P1  | SELECTOR_BOX_SRC / OCCT           | BRepAndMesh → Occt     | no QNS + non-Undef   |
 //! | P2  | SELECTOR_BOX_SRC / Manifold Mesh  | BRepAndMesh → Manifold | no QNS + non-Undef   |
 //! | P3  | BY_ROLE_OVER_MESH_SRC / Manifold  | BRepOnly → Unsupported | 1 QNS + Undef        |
+//! | P3b | CURATED_BY_ROLE_OVER_MESH_SRC / Manifold | BRepOnly → Unsupported, curated op | 1 QNS + 1 op error |
 //! | P4  | #[cfg(has_gmsh)] VOLUME_MESH_GATE_SRC | any → Unsupported | 1 QNS + Undef        |
 //! | P5  | β's crate-internal ::tests        | (cross-ref, see below) | (see P5 note)        |
 //! | P6  | SELECTOR_BOX_SRC / kernel-free    | eval, no kernel        | stable content_hash  |
@@ -419,6 +420,71 @@ fn fail_closed_byrole_over_mesh_produces_qns_error_and_undef() {
 
     // (b) Result cell is Value::Undef (no panic, no silent empty list).
     assert_cell_undef(&build, "Fail", "m");
+}
+
+// ── P3b: a curated op over a let-bound ByRole selection of a Mesh body ──────
+
+/// Two structures: `MeshBody`'s union is realized as Mesh (see
+/// `BY_ROLE_OVER_MESH_SRC`), so the body's repr is known when `Shelled`'s walk
+/// starts. `open` is a let-bound `mid_surface` selection of that body, read
+/// only by the curated `shell_open`.
+const CURATED_BY_ROLE_OVER_MESH_SRC: &str = r#"structure MeshBody {
+    let box_a     = box(10mm, 10mm, 10mm)
+    let box_b_raw = box(10mm, 10mm, 10mm)
+    let box_b     = translate(box_b_raw, 5mm, 0mm, 0mm)
+    let body      = union(box_a, box_b)
+}
+
+structure Shelled {
+    sub m = MeshBody()
+    let open = mid_surface(self.m.body)
+    let shelled = shell_open(self.m.body, 1mm, open)
+}"#;
+
+/// P3b: the curated `shell_open` over a let-bound `mid_surface` selection of a
+/// Mesh body fails, and the build reports why: exactly one
+/// `QueryNotSupportedOnRepr` error from the repr gate, beside the op's own
+/// compile error.
+#[test]
+fn curated_op_over_a_let_bound_by_role_selection_of_a_mesh_body_reports_the_repr_gate() {
+    if !reify_kernel_occt::OCCT_AVAILABLE {
+        eprintln!(
+            "SKIP curated_op_over_a_let_bound_by_role_selection_of_a_mesh_body: \
+             OCCT not available (BRep primitive realization requires OCCT)"
+        );
+        return;
+    }
+    let compiled = parse_and_compile_with_stdlib(CURATED_BY_ROLE_OVER_MESH_SRC);
+    assert!(
+        compile_errors(&compiled).is_empty(),
+        "P3b: the source must compile cleanly, got {:#?}",
+        compile_errors(&compiled)
+    );
+    let build = build_manifold_stl(&compiled);
+
+    let qns = qns_errors(&build);
+    assert_eq!(
+        qns.len(),
+        1,
+        "P3b: expected exactly 1 QueryNotSupportedOnRepr Error (ByRole BRepOnly → Mesh); \
+         got: {:#?}",
+        build.diagnostics
+    );
+    let op_errors: Vec<_> = build
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.severity == Severity::Error
+                && d.message
+                    .starts_with("failed to compile geometry operation: shell_open")
+        })
+        .collect();
+    assert_eq!(
+        op_errors.len(),
+        1,
+        "P3b: the shell_open still reports its own failure once; got: {:#?}",
+        build.diagnostics
+    );
 }
 
 // ── P4: VolumeMesh fail-closed (#[cfg(has_gmsh)]) ────────────────────────────

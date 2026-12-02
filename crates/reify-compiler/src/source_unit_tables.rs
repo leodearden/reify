@@ -4,7 +4,7 @@
 //! Plain data. A reference's steps are given as written in the source; the
 //! second output turns them into typed paths.
 
-use reify_core::ValueCellId;
+use reify_core::{SourceSpan, ValueCellId};
 use reify_ir::CompiledExpr;
 
 /// The entity of every reference a source unit mints. `$` cannot start an
@@ -117,10 +117,27 @@ pub struct InstanceRequest {
     pub arguments: Vec<RequestArgument>,
 }
 
+/// A member a path looked for on an instance, which the instance's
+/// definition does not declare: where the path starts, the steps it took
+/// before, as written, and the member. Its `StructureMemberNotFound` is
+/// reported beside it; the second output reads it to say why, when the
+/// member is one a sub's braces declare.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingMember {
+    pub root: ReferenceRoot,
+    pub steps: Vec<SourceStep>,
+    pub member: String,
+    pub span: SourceSpan,
+}
+
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct CompiledSourceUnit {
     pub expr: CompiledExpr,
     pub references: Vec<LocalReference>,
     pub instance_requests: Vec<InstanceRequest>,
+    /// The members the unit's paths looked for and found missing, in the
+    /// order met.
+    pub missing_members: Vec<MissingMember>,
 }

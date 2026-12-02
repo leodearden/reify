@@ -1,0 +1,6 @@
+import std.fea.multi_case
+
+structure def Vessel {
+    let inside = PressureLoad(direction: PressureDirection.Normal)
+    let side = PressureLoad(direction: Fixed { dir: dir(0, 0, -1) })
+}

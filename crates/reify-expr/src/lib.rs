@@ -21,6 +21,7 @@ pub mod kleene;
 mod non_differentiable;
 mod option_recovery;
 mod reader;
+mod realized;
 pub mod sampled;
 mod sampled_fd;
 mod sanitize;
@@ -44,6 +45,7 @@ pub use dual_eval::{eval_dual, eval_dual_with_env, jacobian_row, jacobian_row_wi
 pub use dual_seeds::Seeds;
 pub use non_differentiable::NonDifferentiable;
 pub use reader::{CellRead, PendingReader};
+pub use realized::{RealizedAnswer, RealizedQueries};
 pub use upstream_values_hash::realization_upstream_values_hash;
 
 use std::cell::RefCell;
@@ -54,6 +56,7 @@ use reify_ast::QuantifierKind;
 use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, FIELD_ENTITY_PREFIX, Rational, SourceSpan, Type, ValueCellId};
 use reify_core::overload::{slot_matches_head_tier, slot_matches_wildcard_tier};
 use reify_core::scalar_tolerance::scalars_equal;
+use reify_ir::realized_query::{DatumMember, RealizedQueryKind, SelectorCoercion};
 use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, CompiledPattern, CtorGeometryLet, DeterminacyPredicateKind, DeterminacyState, FieldSourceKind, InterpolationKind, PersistentMap, SampledField, SampledGridKind, SelectorKind, StructureInstanceData, StructureTypeId, UnOp, UndefCause, Value, ValueMap, quaternion_is_finite};
 
 use ctor_member_order::{CtorMember, ctor_member_order};
@@ -132,7 +135,7 @@ pub struct EvalContext<'a> {
     /// for every call site that does not attach the sink (A1/G3 transparency:
     /// main-eval values are byte-identical with and without a sink attached).
     ///
-    /// The engine's `record_op_contract_failures` helper attaches this sink during
+    /// The engine's `record_eval_time_undef_causes` helper attaches this sink during
     /// the post-eval re-evaluation pass; callers that want to test the sink
     /// directly can use `with_undef_cause_sink`.
     pub undef_causes: Option<&'a RefCell<Vec<UndefCause>>>,
@@ -163,6 +166,11 @@ pub struct EvalContext<'a> {
     /// [`SymbolicSelectorCtorFn`] for the contract. When `None`, a selector ctor the
     /// builtins do not know evaluates to `Value::Undef` (legacy behaviour).
     pub symbolic_selector_ctor: Option<SymbolicSelectorCtorFn>,
+    /// Optional realized world (realized-world evaluation PRD §5.2). When
+    /// `Some`, a realization-dependent member (a feature's datum) is the
+    /// world's answer; when `None`, it is `Undef` awaiting realization.
+    /// Inherited by every child scope.
+    pub realized: Option<&'a dyn RealizedQueries>,
     /// The scope every cell read goes through: local frames over the store's reader.
     scope: ScopeChain<'a>,
 }
@@ -181,6 +189,7 @@ impl<'a> EvalContext<'a> {
             containment: None,
             compute_dispatch: None,
             symbolic_selector_ctor: None,
+            realized: None,
             scope: ScopeChain::over(values),
         }
     }
@@ -198,6 +207,7 @@ impl<'a> EvalContext<'a> {
             containment: None,
             compute_dispatch: None,
             symbolic_selector_ctor: None,
+            realized: None,
             scope: ScopeChain::over(values),
         }
     }
@@ -216,6 +226,7 @@ impl<'a> EvalContext<'a> {
             containment: None,
             compute_dispatch: None,
             symbolic_selector_ctor: None,
+            realized: None,
             scope: ScopeChain::over(values),
         }
     }
@@ -250,7 +261,7 @@ impl<'a> EvalContext<'a> {
     /// into the sink at each op/builtin site that returns `Value::Undef` with
     /// ALL inputs determined (genuine domain/contract failure, not propagated undef).
     ///
-    /// The cell-level drain boundary in `record_op_contract_failures` (reify-eval)
+    /// The cell-level drain boundary in `record_eval_time_undef_causes` (reify-eval)
     /// re-stamps the span with the owning cell's `decl.span`; the push site itself
     /// uses an empty placeholder span because `CompiledExpr` carries no span
     /// (spans are lost at compile).
@@ -288,6 +299,13 @@ impl<'a> EvalContext<'a> {
     /// (user-fn bodies, lambdas, let-blocks, quantifier predicates).
     pub fn with_symbolic_selector_ctor(mut self, f: SymbolicSelectorCtorFn) -> Self {
         self.symbolic_selector_ctor = Some(f);
+        self
+    }
+
+    /// Attach the realized world a realization-dependent member asks. Inherited
+    /// by every child scope.
+    pub fn with_realized_queries(mut self, q: &'a dyn RealizedQueries) -> Self {
+        self.realized = Some(q);
         self
     }
 
@@ -333,6 +351,7 @@ impl<'a> EvalContext<'a> {
             containment: self.containment,
             compute_dispatch: self.compute_dispatch,
             symbolic_selector_ctor: self.symbolic_selector_ctor,
+            realized: self.realized,
             scope,
         }
     }
@@ -458,6 +477,9 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             // Strict Undef propagation: if any arg is Undef, short-circuit
             if evaluated_args.iter().any(|v| v.is_undef()) {
                 return Value::Undef;
+            }
+            if let Some(element) = probe_single_of_selector(&function.name, &evaluated_args, ctx) {
+                return element;
             }
             // Field operations: sample, gradient, divergence, curl
             // These need access to the eval context for lambda application,
@@ -1026,9 +1048,13 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             if let Some(datum) = eval_self_datum_projection(&object.result_type, method) {
                 return datum;
             }
+            let mark = ctx.pending_mark();
             let obj = eval_expr(object, ctx);
             if obj.is_undef() {
                 return Value::Undef;
+            }
+            if let Some(datum) = probe_feature_datum(&obj, method, mark, ctx) {
+                return datum;
             }
             eval_method_call(&obj, method, &expr.result_type)
         }
@@ -1232,13 +1258,7 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
             payload,
         } => eval_variant_ctor(type_name, variant, payload, ctx),
 
-        // task 4118 (γ): Selector→List<Geometry> coercion node. In the
-        // registry-free evaluator this is a PASSTHROUGH — evaluate the inner
-        // selector (yielding a `Value::Selector`) and return it unchanged.
-        // Resolving the selector into a concrete `Value::List` of geometry
-        // handles requires a `GeometryKernel`, so the real coercion happens in
-        // the kernel-bearing post-process (reify-eval), not here.
-        CompiledExprKind::ResolveSelector { selector } => eval_expr(selector, ctx),
+        CompiledExprKind::ResolveSelector { selector } => eval_resolve_selector(selector, ctx),
     }
 }
 
@@ -1397,6 +1417,9 @@ fn eval_structure_instance_ctor(
 /// template or a `sub` produces. Otherwise the member stays out of scope, and a
 /// sibling selector over it is Undef. Returns the minted handle, if any.
 ///
+/// The fold evaluates with no realized world: a realized value is not part of
+/// a realization's identity, and the engine's own fold never sees one.
+///
 /// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
 #[inline(never)]
 fn insert_symbolic_geometry_member(
@@ -1406,7 +1429,10 @@ fn insert_symbolic_geometry_member(
     ctx: &EvalContext,
 ) -> Option<Value> {
     let frame = ctx.scope.sealed_frame(scope);
-    let member_ctx = ctx.with_frame(&frame);
+    let member_ctx = EvalContext {
+        realized: None,
+        ..ctx.with_frame(&frame)
+    };
     let mut unresolved = false;
     let upstream_values_hash = realization_upstream_values_hash(&geometry.upstream_args, |e| {
         let value = eval_expr(e, &member_ctx);
@@ -1486,6 +1512,107 @@ fn member_scope(type_name: &str, fields: &PersistentMap<String, Value>) -> Value
     scope
 }
 
+/// A feature datum (`.axis`, `.plane`, `.point`, `.dir`) of a realized
+/// geometry receiver, a `GeometryHandle` or a `Selector`: the attached realized
+/// world's answer, or `Undef` awaiting realization when there is no world.
+///
+/// `None` lets the ordinary member projection run: for any other member or
+/// receiver, and when a read made since `mark` was pending, since a pending
+/// operand runs nothing beyond giving a value.
+///
+/// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
+#[inline(never)]
+fn probe_feature_datum(
+    obj: &Value,
+    method: &str,
+    mark: PendingMark,
+    ctx: &EvalContext,
+) -> Option<Value> {
+    if ctx.pending_since(mark) {
+        return None;
+    }
+    let member = DatumMember::from_method(method)?;
+    if !matches!(obj, Value::GeometryHandle { .. } | Value::Selector(_)) {
+        return None;
+    }
+    let kind = RealizedQueryKind::FeatureDatum(member);
+    Some(ask_realized_world(&kind, std::slice::from_ref(obj), ctx))
+}
+
+/// The realized world's answer to `kind` over `args` as a value. An answer
+/// with no value is `Undef`, its cause pushed into the undef-cause sink.
+fn ask_realized_world(kind: &RealizedQueryKind, args: &[Value], ctx: &EvalContext) -> Value {
+    let answer = match ctx.realized {
+        Some(world) => world.resolve(kind, args),
+        None => RealizedAnswer::AwaitingRealization,
+    };
+    let cause = match answer {
+        RealizedAnswer::Value(value) => return value,
+        RealizedAnswer::AwaitingRealization => UndefCause::AwaitingRealization,
+        RealizedAnswer::Failed(cause) => cause,
+    };
+    if let Some(sink) = ctx.undef_causes {
+        sink.borrow_mut().push(cause);
+    }
+    Value::Undef
+}
+
+/// `ResolveSelector`: the geometry the inner selector selects, as the attached
+/// realized world answers it. The node is value-driven: any value other than a
+/// `Value::Selector` (a list already, say) passes through unchanged, as does
+/// the selector itself when there is no world, the world awaits realization,
+/// or a read made while evaluating it was pending.
+///
+/// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
+#[inline(never)]
+fn eval_resolve_selector(selector: &CompiledExpr, ctx: &EvalContext) -> Value {
+    let mark = ctx.pending_mark();
+    let value = eval_expr(selector, ctx);
+    if !matches!(value, Value::Selector(_)) || ctx.pending_since(mark) {
+        return value;
+    }
+    coerce_selector_in_world(SelectorCoercion::List, &value, ctx).unwrap_or(value)
+}
+
+/// `single(selector)`: the selector's one element, as the attached realized
+/// world answers it. `None` leaves the call to the builtin: for any other call
+/// or argument, with no world, and while the world awaits realization. The
+/// caller has already declined every call with a pending argument.
+///
+/// Out of line for the stack budget pinned by `eval_user_fn_recursion_depth_exceeded`.
+#[inline(never)]
+fn probe_single_of_selector(name: &str, args: &[Value], ctx: &EvalContext) -> Option<Value> {
+    match args {
+        [selector @ Value::Selector(_)] if name == "single" => {
+            coerce_selector_in_world(SelectorCoercion::Single, selector, ctx)
+        }
+        _ => None,
+    }
+}
+
+/// The attached realized world's answer to coercing `selector`. `None` keeps
+/// the value the evaluator has without a world: when none is attached, and
+/// while the world awaits realization. A failed answer is `Undef`, its cause
+/// pushed into the undef-cause sink.
+fn coerce_selector_in_world(
+    coercion: SelectorCoercion,
+    selector: &Value,
+    ctx: &EvalContext,
+) -> Option<Value> {
+    let world = ctx.realized?;
+    let kind = RealizedQueryKind::SelectorGeometry(coercion);
+    match world.resolve(&kind, std::slice::from_ref(selector)) {
+        RealizedAnswer::Value(value) => Some(value),
+        RealizedAnswer::AwaitingRealization => None,
+        RealizedAnswer::Failed(cause) => {
+            if let Some(sink) = ctx.undef_causes {
+                sink.borrow_mut().push(cause);
+            }
+            Some(Value::Undef)
+        }
+    }
+}
+
 /// Evaluate `CompiledExprKind::IndexAccess`. Extracted from `eval_expr`'s
 /// match arm and marked `#[inline(never)]` for the same reason
 /// `eval_structure_instance_ctor` is hoisted out: the local `Value` slots
@@ -1498,12 +1625,22 @@ fn member_scope(type_name: &str, fields: &PersistentMap<String, Value>) -> Value
 /// frame the guard relies on. The `Value::StructureInstance` arm here is the
 /// SIR-α (task 3540) field-projection path; lowering site is
 /// `CompiledExpr::index_access` in `reify-compiler/src/expr.rs`.
+///
+/// An index into a `Value::Selector` asks the realized world for that element.
 #[inline(never)]
 fn eval_index_access(object: &CompiledExpr, index: &CompiledExpr, ctx: &EvalContext) -> Value {
+    let mark = ctx.pending_mark();
     let obj = eval_expr(object, ctx);
     let idx = eval_expr(index, ctx);
     if obj.is_undef() || idx.is_undef() {
         return Value::Undef;
+    }
+    if let (Value::Selector(_), Value::Int(i)) = (&obj, &idx)
+        && let Ok(i) = usize::try_from(*i)
+        && !ctx.pending_since(mark)
+        && let Some(element) = coerce_selector_in_world(SelectorCoercion::Index(i), &obj, ctx)
+    {
+        return element;
     }
     match (&obj, &idx) {
         (Value::List(items), Value::Int(i)) => {
@@ -2275,7 +2412,7 @@ fn interp_render(value: &Value) -> String {
 #[inline(never)]
 fn emit_undef_builtin_diagnostics(name: &str, args: &[Value], result: &Value, ctx: &EvalContext) {
     // The classifiers run when EITHER sink is attached: the undef-cause capture
-    // pass (`record_op_contract_failures`) re-evaluates with a cause sink and no
+    // pass (`record_eval_time_undef_causes`) re-evaluates with a cause sink and no
     // diagnostics sink, and it is the pass that records the I5 cause below. With
     // capture on, an Undef builtin cell is therefore classified once per pass.
     if !matches!(result, Value::Undef) || (ctx.diagnostics.is_none() && ctx.undef_causes.is_none())
@@ -3258,7 +3395,7 @@ fn push_eval_error(ctx: &EvalContext, msg: &str, code: DiagnosticCode) {
 ///
 /// Uses an **empty placeholder span** (`SourceSpan::default()`) because
 /// `CompiledExpr` carries no span (spans are lost at compile). The engine's
-/// drain boundary (`record_op_contract_failures`) re-stamps the span with the
+/// drain boundary (`record_eval_time_undef_causes`) re-stamps the span with the
 /// owning cell's `decl.span` before writing to the side-map.
 ///
 /// When `ctx.undef_causes` is `None`, this function is a complete no-op —
@@ -3269,7 +3406,7 @@ fn push_op_contract_failure(ctx: &EvalContext, code: DiagnosticCode) {
         sink.borrow_mut().push(UndefCause::OpContractFailed {
             code,
             // Placeholder span: CompiledExpr carries no span (spans are lost at
-            // compile).  The engine's drain boundary (record_op_contract_failures)
+            // compile).  The engine's drain boundary (record_eval_time_undef_causes)
             // re-stamps this with the owning cell's decl.span before writing to
             // the side-map.
             span: SourceSpan::empty(0),

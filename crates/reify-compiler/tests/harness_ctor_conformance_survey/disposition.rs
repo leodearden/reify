@@ -164,9 +164,8 @@ fn pinned_clean_files_emit_no_ctor_conformance_diagnostic() {
 /// `docs/prds/v0_6/dimension-checked-readers.md`'s, kept alongside the `#NNNN`
 /// cite so the attribution stays legible if those cluster tasks are re-split:
 /// γ1/ε/η are #6922, γ2/β/ζ are #6941. Those cites name the leaf whose reader
-/// gate landed; the owner column names who retires the entry. The
-/// `direction_typing_*` rows' δ/μ are `docs/prds/v0_6/direction-typing.md`'s:
-/// δ is #9637, μ is #9651. The `s8_*` rows' η is S8-η #8898 of
+/// gate landed; the owner column names who retires the entry. The `s8_*` rows'
+/// η is S8-η #8898 of
 /// `docs/prds/v0_6/builtin-registry-migration-and-interception-classifier.md`.
 ///
 /// # Sibling of `CTOR_CONFORMANCE_MIGRATION_DEBT`, not a merge of it
@@ -268,26 +267,6 @@ pub(crate) const CTOR_CONFORMANCE_CORPUS_RESIDUAL: &[(&str, &str, &str, &str)] =
          (row B5), kept failing at compile (#5306 ArgTypeMismatch); the reader gate \
          landed in #6941 (β), whose flexure readers reject a LENGTH yield_stress as \
          DimensionedArgRejected",
-    ),
-    (
-        "tests/prd-gate/fixtures/direction_typing_p1_bad_int.ri",
-        "f",
-        "#9651",
-        "`S(f: 5)`: a grammar-gate study probe of the direction-typing PRD \
-         (docs/prds/v0_6/direction-typing.md §4) whose Frame-field mismatch was silent \
-         until δ #9637 promoted datum slots; μ #9651 owns the survey's direction-typing \
-         rows (PRD §8: the ctor-conformance rejection table and probe-set rows for \
-         B6/B8/B22) and retires or promotes this before-image",
-    ),
-    (
-        "tests/prd-gate/fixtures/direction_typing_p1_bad_str.ri",
-        "f",
-        "#9651",
-        "`S(f: \"hello\")`: a grammar-gate study probe of the direction-typing PRD \
-         (docs/prds/v0_6/direction-typing.md §4) whose Frame-field mismatch was silent \
-         until δ #9637 promoted datum slots; μ #9651 owns the survey's direction-typing \
-         rows (PRD §8: the ctor-conformance rejection table and probe-set rows for \
-         B6/B8/B22) and retires or promotes this before-image",
     ),
     (
         "tests/prd-gate/fixtures/s8_geometry_ctor_conformance_inline.ri",
@@ -440,6 +419,15 @@ const REJECTION_PROBE_SET_REL: &str = "tests/prd-gate/struct-ctor-conformance-pr
 /// independently asserts that it DOES reject.
 const CTOR_CONFORMANCE_REJECTION_FIXTURES: &[(&str, Option<&str>, &str)] = &[
     (
+        "crates/reify-cli/tests/fixtures/joint_direction_axis_rejections.ri",
+        Some("axis"),
+        "direction-typing ζ-a's (#9640) CLI check fixture (docs/prds/v0_6/direction-typing.md): \
+         a Vector3 and a String at Revolute's `axis : Direction`, each a ctor ArgTypeMismatch \
+         naming Direction, beside the fn-call joint rejections the same file carries; declared \
+         by task 9651's corpus sweep and asserted to exit 1 by the `check` probes for this file \
+         in tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
         "tests/prd-gate/fixtures/coordinate_target_fea_pose_rejected.ri",
         Some("at"),
         "the coordinate-target-fea PRD's BT14 \"rejection observed\" signal \
@@ -447,6 +435,102 @@ const CTOR_CONFORMANCE_REJECTION_FIXTURES: &[(&str, Option<&str>, &str)] = &[
          bt14-pose-at-at-rejected / bt14-pose-at-pointmass-rejected): a coordinate pose at a \
          Point3<Length> field is rejected by the param type; asserted to exit 1 by the `check` \
          probe for this file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b06_revolute_axis_rejected.ri",
+        Some("axis"),
+        "direction-typing §6 B6 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a Vector3, a String and an Int at Revolute's `axis : Direction`, each a \
+         ctor ArgTypeMismatch naming Direction since δ #9637; asserted to exit 1 by the \
+         `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b06_revolute_zero_axis_rejected.ri",
+        Some("axis"),
+        "direction-typing §6 B6 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a zero Vector3 at Revolute's `axis : Direction`, the same ctor \
+         ArgTypeMismatch, so a zero axis never reaches eval; asserted to exit 1 by the \
+         `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b08_direction_default_rejected.ri",
+        Some("d"),
+        "direction-typing §6 B8 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a Vector3 default at a `param d : Direction`, a default-site \
+         ArgTypeMismatch with the dir(x, y, z) hint since δ #9637; asserted to exit 1 \
+         by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b09_point_load_vector_rejected.ri",
+        Some("direction"),
+        "direction-typing §6 B9 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a non-unit Vector3 at PointLoad's `direction : Direction`, rejected at \
+         the ctor so the old silent ×2 force is unreachable; asserted to exit 1 by the \
+         `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b10_mass_properties_origin_rejected.ri",
+        Some("origin"),
+        "direction-typing §6 B10 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): an `origin:` argument to MassProperties, E_CTOR_UNKNOWN_FIELD since η \
+         deleted the field; asserted to exit 1 by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b21_pressure_direction_string_rejected.ri",
+        Some("direction"),
+        "direction-typing §6 B21 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): the String \"normal\" at PressureLoad's `direction : PressureDirection`, \
+         a ctor ArgTypeMismatch naming the enum; asserted to exit 1 by the `check` \
+         probe for this file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b22_datum_slots_rejected.ri",
+        Some("a"),
+        "direction-typing §6 B22 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): an Int at a `param a : Axis`, a ctor ArgTypeMismatch naming Axis since \
+         δ #9637; asserted to exit 1 by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b22_datum_slots_rejected.ri",
+        Some("f"),
+        "direction-typing §6 B22 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a String at a `param f : Frame`, a ctor ArgTypeMismatch naming the \
+         Frame type since δ #9637; asserted to exit 1 by the `check` probe for this \
+         file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_b22_datum_slots_rejected.ri",
+        Some("p"),
+        "direction-typing §6 B22 (docs/prds/v0_6/direction-typing.md, added by task \
+         9651): a Vector3 at a `param p : Plane`, a ctor ArgTypeMismatch naming Plane \
+         since δ #9637; asserted to exit 1 by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_typing_p1_bad_int.ri",
+        Some("f"),
+        "direction-typing PRD §4 grammar-gate study probe (docs/prds/v0_6/direction-typing.md) \
+         of an Int `S(f: 5)` at a `param f : Frame` slot, silent before δ #9637 promoted datum \
+         slots; promoted to a rejection fixture by μ (task 9651) with its module line \
+         corrected; asserted to exit 1 by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json, whose `absent` twin pins that \
+         no E_MODULE_PATH_MISMATCH shares the exit",
+    ),
+    (
+        "tests/prd-gate/fixtures/direction_typing_p1_bad_str.ri",
+        Some("f"),
+        "direction-typing PRD §4 grammar-gate study probe (docs/prds/v0_6/direction-typing.md) \
+         of a String `S(f: \"hello\")` at a `param f : Frame` slot, silent before δ #9637 \
+         promoted datum slots; promoted to a rejection fixture by μ (task 9651) with its \
+         module line corrected; asserted to exit 1 by the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json, whose `absent` twin pins that \
+         no E_MODULE_PATH_MISMATCH shares the exit",
     ),
     (
         "tests/prd-gate/fixtures/migration_v0_2_ctor_field_type_before.ri",
@@ -464,6 +548,114 @@ const CTOR_CONFORMANCE_REJECTION_FIXTURES: &[(&str, Option<&str>, &str)] = &[
          docs/releases/v0.2-alpha.md, asserted by tests/infra/test_migration_note_v0_2.sh, so \
          the `check` probe for this file in tests/prd-gate/struct-ctor-conformance-probe-set.json \
          asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_direction_default_before.ri",
+        Some("axis_dir"),
+        "the v0.3-alpha migration note's before-image for \
+         \"A `Direction` parameter takes a `Direction` (already rejected at v0.2-alpha)\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_frames_before.ri",
+        Some("frame"),
+        "the v0.3-alpha migration note's before-image for \
+         \"`Frame3` and `MaterialFrame` are replaced by `Frame`\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_joint_axis_before.ri",
+        Some("axis"),
+        "the v0.3-alpha migration note's before-image for \
+         \"A joint axis is a `Direction` (already rejected at v0.2-alpha)\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_directions_before.ri",
+        Some("build_direction"),
+        "the v0.3-alpha migration note's before-image for \
+         \"Load, forcing and build directions are `Direction`s\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_directions_before.ri",
+        Some("direction"),
+        "the v0.3-alpha migration note's before-image for \
+         \"Load, forcing and build directions are `Direction`s\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_magnitudes_before.ri",
+        Some("force"),
+        "the v0.3-alpha migration note's before-image for \
+         \"FEA load magnitudes carry their unit\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_magnitudes_before.ri",
+        Some("force_density"),
+        "the v0.3-alpha migration note's before-image for \
+         \"FEA load magnitudes carry their unit\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_magnitudes_before.ri",
+        Some("magnitude"),
+        "the v0.3-alpha migration note's before-image for \
+         \"FEA load magnitudes carry their unit\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_load_magnitudes_before.ri",
+        Some("traction"),
+        "the v0.3-alpha migration note's before-image for \
+         \"FEA load magnitudes carry their unit\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_mass_properties_origin_before.ri",
+        Some("origin"),
+        "the v0.3-alpha migration note's before-image for \
+         \"`MassProperties` has no `origin`\" (E_CTOR_UNKNOWN_FIELD); the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/migration_v0_3_pressure_direction_before.ri",
+        Some("direction"),
+        "the v0.3-alpha migration note's before-image for \
+         \"`PressureLoad.direction` is a `PressureDirection`\"; the exact error line lives in \
+         docs/releases/v0.3-alpha.md, asserted by \
+         tests/infra/test_migration_note_v0_3.sh, so the `check` probe for this file in \
+         tests/prd-gate/struct-ctor-conformance-probe-set.json asserts only that it exits 1",
+    ),
+    (
+        "tests/prd-gate/fixtures/s15_pressure_direction_unknown.ri",
+        Some("direction"),
+        "S15 T6's String PressureLoad direction, a check-time signal since direction-typing κ \
+         (#9649, docs/prds/v0_6/direction-typing.md) retyped the field to the \
+         PressureDirection enum: a ctor ArgTypeMismatch naming Enum(PressureDirection); \
+         declared by task 9651's corpus sweep and asserted to exit 1 by the `check` probe for \
+         this file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
     ),
     (
         "tests/prd-gate/fixtures/struct_ctor_conformance_int_at_string_field.ri",

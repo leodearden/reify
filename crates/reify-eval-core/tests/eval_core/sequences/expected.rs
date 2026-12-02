@@ -44,9 +44,6 @@ pub enum Out {
 pub enum Invalid {
     /// What the node at `path` works out is past i64.
     Overflow { path: ModelPath },
-    /// The solve at `path` runs under a view another solve opened, which
-    /// the core does not evaluate until views nest (leaf λ, #10563).
-    ViewInsideView { path: ModelPath },
 }
 
 /// A read typed as the Rust type the core reads it as.

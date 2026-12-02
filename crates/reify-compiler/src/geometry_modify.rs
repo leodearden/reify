@@ -31,6 +31,18 @@ pub(crate) fn compile_modify_2arg(
     Some(sub_ops)
 }
 
+/// A curated edge or face selection, as the op reads it: wrapped in
+/// `ResolveSelector` unless its static type is already `List<Geometry>`. The
+/// wrap is value-driven when evaluated, so a value that is not a selector
+/// passes through it unchanged.
+fn curated_selection(arg: CompiledExpr) -> CompiledExpr {
+    if crate::coerce::is_list_geometry(&arg.result_type) {
+        arg
+    } else {
+        CompiledExpr::resolve_selector(arg)
+    }
+}
+
 /// Compile a modify operation into CompiledGeometryOps.
 ///
 /// Takes pre-resolved target GeomRef, expr_span for diagnostics, and pre-accumulated sub_ops.
@@ -183,7 +195,7 @@ pub(crate) fn compile_modify_op(
                     target,
                     args: vec![
                         ("target".to_string(), it.next().unwrap()),
-                        ("faces".to_string(), it.next().unwrap()),
+                        ("faces".to_string(), curated_selection(it.next().unwrap())),
                         ("angle".to_string(), it.next().unwrap()),
                         ("plane".to_string(), it.next().unwrap()),
                     ],
@@ -220,7 +232,10 @@ pub(crate) fn compile_modify_op(
                 args: vec![
                     ("target".to_string(), it.next().unwrap()),
                     ("thickness".to_string(), it.next().unwrap()),
-                    ("open_faces".to_string(), it.next().unwrap()),
+                    (
+                        "open_faces".to_string(),
+                        curated_selection(it.next().unwrap()),
+                    ),
                 ],
             };
             sub_ops.push(op);
@@ -246,7 +261,7 @@ pub(crate) fn compile_modify_op(
                     target,
                     args: vec![
                         ("target".to_string(), it.next().unwrap()),
-                        ("edges".to_string(), it.next().unwrap()),
+                        ("edges".to_string(), curated_selection(it.next().unwrap())),
                         ("distance".to_string(), it.next().unwrap()),
                     ],
                 };
@@ -284,7 +299,7 @@ pub(crate) fn compile_modify_op(
                 target,
                 args: vec![
                     ("target".to_string(), it.next().unwrap()),
-                    ("edges".to_string(), it.next().unwrap()),
+                    ("edges".to_string(), curated_selection(it.next().unwrap())),
                     ("d1".to_string(), it.next().unwrap()),
                     ("d2".to_string(), it.next().unwrap()),
                 ],
@@ -312,7 +327,7 @@ pub(crate) fn compile_modify_op(
                     target,
                     args: vec![
                         ("target".to_string(), it.next().unwrap()),
-                        ("edges".to_string(), it.next().unwrap()),
+                        ("edges".to_string(), curated_selection(it.next().unwrap())),
                         ("radius".to_string(), it.next().unwrap()),
                     ],
                 };
@@ -1713,5 +1728,149 @@ mod tests {
             !diagnostics.is_empty(),
             "expected at least one diagnostic for 1-arg offset_surface"
         );
+    }
+
+    // ── The curated selection slot coerces its selector (realized-world α) ──
+
+    /// Each curated-selection form, its arity, and the name and index of the
+    /// slot holding the selected edges or faces.
+    const CURATED_FORMS: &[(&str, usize, &str, usize)] = &[
+        ("fillet", 3, "edges", 1),
+        ("chamfer", 3, "edges", 1),
+        ("chamfer_asymmetric", 4, "edges", 1),
+        ("draft", 4, "faces", 1),
+        ("shell_open", 3, "open_faces", 2),
+    ];
+
+    fn read_typed(member: &str, ty: Type) -> CompiledExpr {
+        CompiledExpr::value_ref(ValueCellId::new("P", member), ty)
+    }
+
+    fn edge_selector() -> CompiledExpr {
+        read_typed("e", Type::Selector(reify_core::ty::SelectorKind::Edge))
+    }
+
+    /// The named args `name` lowers `args` to.
+    fn modify_args(name: &str, args: Vec<CompiledExpr>) -> Vec<(String, CompiledExpr)> {
+        let mut diagnostics: Vec<Diagnostic> = vec![];
+        let ops = compile_modify_op(
+            name,
+            args,
+            GeomRef::Step(7),
+            SourceSpan::new(0, 0),
+            &mut diagnostics,
+            vec![],
+        )
+        .unwrap_or_else(|| panic!("{name} must compile: {diagnostics:?}"));
+        assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
+        match ops.into_iter().next() {
+            Some(CompiledGeometryOp::Modify { args, .. }) => args,
+            other => panic!("{name}: expected a Modify op, got {other:?}"),
+        }
+    }
+
+    /// Args of `arity` scalars with `curated` at `slot`.
+    fn args_with(arity: usize, slot: usize, curated: &CompiledExpr) -> Vec<CompiledExpr> {
+        (0..arity)
+            .map(|i| {
+                if i == slot {
+                    curated.clone()
+                } else {
+                    scalar_literal(i as f64)
+                }
+            })
+            .collect()
+    }
+
+    /// `true` when `got` is exactly `ResolveSelector { arg }`.
+    fn is_resolve_selector_of(got: &CompiledExpr, arg: &CompiledExpr) -> bool {
+        matches!(got.kind, CompiledExprKind::ResolveSelector { .. })
+            && got.content_hash == CompiledExpr::resolve_selector(arg.clone()).content_hash
+    }
+
+    /// Lower every curated form with `curated` in its curated slot, asserting
+    /// that slot is wrapped in `ResolveSelector` exactly when `wrapped`, and
+    /// every other slot is passed through unchanged.
+    fn assert_curated_slot(curated: &CompiledExpr, wrapped: bool) {
+        for &(name, arity, slot_name, slot) in CURATED_FORMS {
+            let inputs = args_with(arity, slot, curated);
+            let lowered = modify_args(name, inputs.clone());
+            assert_eq!(lowered.len(), arity, "{name}");
+            for (i, ((arg_name, got), input)) in lowered.iter().zip(&inputs).enumerate() {
+                if i == slot {
+                    assert_eq!(arg_name, slot_name, "{name}");
+                    assert_eq!(
+                        is_resolve_selector_of(got, input),
+                        wrapped,
+                        "{name}: curated `{slot_name}` slot, wrap expected = {wrapped}, got {got:?}"
+                    );
+                    if !wrapped {
+                        assert_eq!(got.content_hash, input.content_hash, "{name}");
+                    }
+                } else {
+                    assert_eq!(
+                        got.content_hash, input.content_hash,
+                        "{name}: non-curated `{arg_name}` must pass through unchanged"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compile_modify_op_wraps_a_selector_in_the_curated_slot() {
+        assert_curated_slot(&edge_selector(), true);
+    }
+
+    #[test]
+    fn compile_modify_op_wraps_any_other_non_list_geometry_in_the_curated_slot() {
+        assert_curated_slot(&read_typed("g", Type::Geometry), true);
+        assert_curated_slot(&scalar_literal(9.0), true);
+    }
+
+    #[test]
+    fn compile_modify_op_leaves_a_list_of_geometry_in_the_curated_slot() {
+        let list_geometry = Type::List(Box::new(Type::Geometry));
+        let edge = read_typed("e", Type::Geometry);
+        assert_curated_slot(
+            &CompiledExpr::list_literal(vec![edge], list_geometry.clone()),
+            false,
+        );
+        assert_curated_slot(&read_typed("es", list_geometry), false);
+    }
+
+    /// A selector in a magnitude slot is never wrapped, and the all-edges /
+    /// all-faces forms carry no curated slot to wrap.
+    #[test]
+    fn compile_modify_op_never_wraps_a_non_curated_slot() {
+        let all_forms: &[(&str, usize)] = &[
+            ("fillet", 2),
+            ("chamfer", 2),
+            ("fillet_all", 2),
+            ("draft", 3),
+            ("fillet", 3),
+            ("chamfer", 3),
+            ("chamfer_asymmetric", 4),
+            ("draft", 4),
+            ("shell_open", 3),
+        ];
+        for &(name, arity) in all_forms {
+            let curated_slot = CURATED_FORMS
+                .iter()
+                .find(|(n, a, _, _)| *n == name && *a == arity)
+                .map(|&(_, _, _, slot)| slot);
+            for magnitude in 1..arity {
+                if Some(magnitude) == curated_slot {
+                    continue;
+                }
+                let inputs = args_with(arity, magnitude, &edge_selector());
+                let lowered = modify_args(name, inputs.clone());
+                let (arg_name, got) = &lowered[magnitude];
+                assert_eq!(
+                    got.content_hash, inputs[magnitude].content_hash,
+                    "{name}/{arity}: `{arg_name}` must not be wrapped"
+                );
+            }
+        }
     }
 }

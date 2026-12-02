@@ -170,6 +170,7 @@ const STDLIB_GEOMETRY: &str = "crates/reify-stdlib/src/geometry.rs";
 const EVAL_GEOMETRY_OPS: &str = "crates/reify-eval/src/geometry_ops.rs";
 const EVAL_GEOMETRY_OPS_TESTS: &str = "crates/reify-eval/src/geometry_ops/tests.rs";
 const EVAL_REGISTRY_DRIFT_TESTS: &str = "crates/reify-eval/src/registry_drift_tests.rs";
+const EVAL_TOLERANCE_COMBINE: &str = "crates/reify-eval/src/tolerance_combine.rs";
 
 const WHY_FIELD_ARG_INTERCEPT: &str =
     "Field-arg intercept — needs BindingKind::ExprIntercept (τ-fea/analysis)";
@@ -190,6 +191,8 @@ const WHY_DATUM_OFFSET: &str =
     "arity-2 construction datum `offset(Plane, Length)`, a different builtin — τ7 rows in #6944";
 const WHY_TOPOLOGY_SELECTOR_HELPER: &str =
     "TopologySelectorHelper string map — #6944 (fk-c02915c1952e)";
+const WHY_REPRESENTATION_WITHIN_MATCHER: &str = "RepresentationWithin matcher's exact-name \
+     compare — τ8 retires it in #6944 (builtin-signature-registry.md §9)";
 const WHY_OUT_OF_LINE_TEST_MODULE: &str = "out-of-line `#[cfg(test)]` module, not dispatch — the \
      scanner's cfg(test) mask is in-file only (ticket tkt_0RW1M0N2PGJKPYWNSHA35CJ5T5)";
 
@@ -317,6 +320,10 @@ const SEED_STRING_DISPATCH_LEDGER: &[LedgerEntry] = &[
     // `BuiltinId`-keyed dispatch.
     ledgered(EVAL_GEOMETRY_OPS, "angle", 1, WHY_TOPOLOGY_SELECTOR_HELPER),
     ledgered(EVAL_GEOMETRY_OPS, "distance", 1, WHY_TOPOLOGY_SELECTOR_HELPER),
+    //
+    // The engine-side RepresentationWithin shape matcher, which recognises the
+    // constraint verb by its exact name until #6944 binds EnginePostProcessId.
+    ledgered(EVAL_TOLERANCE_COMBINE, "RepresentationWithin", 1, WHY_REPRESENTATION_WITHIN_MATCHER),
     //
     // Test-only modules declared out of line in their parent. Not dispatch at all:
     // see "What this scan still cannot see" in the module doc.

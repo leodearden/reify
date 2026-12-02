@@ -8,11 +8,13 @@
 //! a problem input, its int and flag unknowns, which are solved parts of
 //! it, and the nodes its trials read: a guard on the flag unknown, a
 //! collection counting the int unknown, a cell over the int unknown and,
-//! with calls on, a call over it. Those nodes read only the group's
-//! unknowns, inputs and constants, so no trial reaches another solve: one
-//! view deep. The solve reads them only through its view, where its
-//! unknowns are supposed, so the group forms no ring of waits. With cycles
-//! on, at times a constraint reads the solve itself.
+//! with calls on, a call over it, whose child the last constraint reads at
+//! times in place of the call, so that the core drops the call as it
+//! declares the child under each trial (contract 10). Those nodes read
+//! only the group's unknowns, inputs and constants, so no trial reaches
+//! another solve: one view deep. The solve reads them only through its
+//! view, where its unknowns are supposed, so the group forms no ring of
+//! waits. With cycles on, at times a constraint reads the solve itself.
 //!
 //! An edit may change, besides a problem, one of two inputs the group holds
 //! for what a stored solve's trials rested on (contract 6), so that each
@@ -21,7 +23,12 @@
 //! the guard "watched" on a flag input, whose member `z` reads the int
 //! unknown: while it reads false, the constraint reading `z` reads absent,
 //! independent of the unknown, so toggling it on makes `z`, a member of
-//! what the trials rested on, come to depend on the unknown.
+//! what the trials rested on, come to depend on the unknown. With calls
+//! on, an edit may also set the offset of the call's site one more or one
+//! less: an input the call reads under each trial, whether the trial reads
+//! the call or only its child. Whether the last constraint reads the
+//! child, and that edit, are drawn from a stream of their own, so the
+//! group's other draws stay as they were.
 //!
 //! Beside the group, with solve on, every case declares a pair of sibling
 //! instances under a root of their own: two scopes over one members source
@@ -40,9 +47,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use reify_eval_core::{Space, Step, StepKey};
 
 use super::design::{
-    Bind, Decl, Inputs, Key, ModelPath, Part, Val, call, calls_value, cell, collection, constant,
-    declaration, declarer, flag, guard, index, input, int, members, named, passed, path, problem,
-    root, scope, site, solve, solved_flag, solved_int, step,
+    Bind, Decl, Inputs, Key, ModelPath, Part, Val, call, call_step, calls_value, cell, collection,
+    constant, declaration, declarer, flag, guard, index, input, int, members, named, passed, path,
+    problem, root, scope, site, solve, solved_flag, solved_int, step,
 };
 use super::rng::XorShift64Star;
 
@@ -51,6 +58,10 @@ const SOLVE_STREAM: u64 = 0x5017_E5EE_D5EE_D501;
 
 /// What the sibling instances' stream's seed is the case seed mixed with.
 const INSTANCES_STREAM: u64 = 0x1257_A2CE_5EED_1257;
+
+/// What the seed of the stream of the group call's child reads and site
+/// edits is the case seed mixed with.
+const CALL_CHILD_STREAM: u64 = 0x9710_1DCE_4E7B_FB79;
 
 /// The root the sibling instances are declared under, apart from the
 /// generator's roots.
@@ -79,6 +90,11 @@ pub fn is_group_step(at: &Step) -> bool {
     at.space() == SOLVE_SPACE
 }
 
+/// The step a group of solves named `name` is drawn at.
+pub fn group_step(name: &str) -> Step {
+    Step::new(SOLVE_SPACE, StepKey::Name(name.into()))
+}
+
 /// The draws of the solve feature for one case. It draws nothing until its
 /// group is drawn.
 pub struct SolveDraws {
@@ -96,6 +112,11 @@ pub struct SolveDraws {
     offset: Option<String>,
     /// The input holding the condition of the guard `z` reads through.
     condition: Option<String>,
+    /// The input holding the sites of the group's call.
+    sites: Option<String>,
+    /// Draws whether the last constraint reads the call's child, and the
+    /// edits of the call's sites.
+    call_child: XorShift64Star,
     /// The path of the group's scope, once drawn.
     scope: Option<ModelPath>,
     instances: SiblingInstances,
@@ -123,6 +144,8 @@ impl SolveDraws {
             problems: Vec::new(),
             offset: None,
             condition: None,
+            sites: None,
+            call_child: XorShift64Star::new(seed ^ CALL_CHILD_STREAM),
             scope: None,
             instances: SiblingInstances {
                 rng: XorShift64Star::new(seed ^ INSTANCES_STREAM),
@@ -222,7 +245,7 @@ impl SolveDraws {
         group.insert(n, solved_int(read(&solved), 0));
         group.insert(f, solved_flag(read(&solved), 1));
         let group_input = self.input("pq", members(group), needed);
-        let at_group = Step::new(SOLVE_SPACE, StepKey::Name("group".into()));
+        let at_group = group_step("group");
         self.scope = Some(at.child(at_group.clone()));
         (at_group, scope(&group_input))
     }
@@ -238,11 +261,20 @@ impl SolveDraws {
         Some(group.child(step(member)))
     }
 
-    /// Once the group is drawn, at times a change to add to an edit of
-    /// `current`: a new value for its problem, its offset one more or one
-    /// less, or its condition toggled; none for an input `current`, made
-    /// before an edit drew the group, does not hold.
-    pub fn edit(&mut self, current: &Inputs) -> Option<(Key, Option<Val>)> {
+    /// Once the group is drawn, at times changes to add to an edit of
+    /// `current`: from the solve stream, a new value for its problem, its
+    /// offset one more or one less, or its condition toggled; and from the
+    /// call's own stream, its call's site offset one more or one less. None
+    /// for an input `current`, made before an edit drew the group, does not
+    /// hold.
+    pub fn edit(&mut self, current: &Inputs) -> Vec<(Key, Option<Val>)> {
+        let drawn = self.solve_edit(current);
+        drawn.into_iter().chain(self.sites_edit(current)).collect()
+    }
+
+    /// At times a new value for the group's problem, its offset one more or
+    /// one less, or its condition toggled.
+    fn solve_edit(&mut self, current: &Inputs) -> Option<(Key, Option<Val>)> {
         if self.problems.is_empty() || !self.rng.chance(1, 3) {
             return None;
         }
@@ -269,14 +301,33 @@ impl SolveDraws {
         }
     }
 
+    /// With calls on, at times the group's call site's offset one more or
+    /// one less.
+    fn sites_edit(&mut self, current: &Inputs) -> Option<(Key, Option<Val>)> {
+        let key = named(self.sites.as_ref()?);
+        if !self.call_child.chance(1, 2) {
+            return None;
+        }
+        let Some(Val::Calls(sites)) = current.get(&key) else {
+            return None;
+        };
+        let by = if self.call_child.chance(1, 2) { 1 } else { -1 };
+        let moved = sites.iter().cloned().map(|mut site| {
+            site.offset += by;
+            site
+        });
+        Some((key, Some(calls_value(moved))))
+    }
+
     /// Puts into `group` the nodes a solve group's trials read, over its int
     /// unknown at `n` and its flag unknown at `f`. Returns the reads of
     /// them the constraints before the last make (the member of a guard on
     /// f, an element of a collection counting n, the cell `z` and, with
     /// calls on, a cell over n that most candidates hold), and the last
     /// constraint's: a node over n that the smallest candidates fail (a
-    /// call, or, with calls off, the cell), so that a trial that fails
-    /// there has read the others, and so has the next.
+    /// call or, at times, its child, which is n plus the site's offset; or,
+    /// with calls off, the cell), so that a trial that fails there has read
+    /// the others, and so has the next.
     fn trial_nodes(
         &mut self,
         n: &Step,
@@ -317,7 +368,13 @@ impl SolveDraws {
         let sites = calls_value([site(&[1], false, offset, cell([]))]);
         let sites = self.input("pk", sites, needed);
         group.insert(step("call"), call([declarer([n.clone()])], input(&sites)));
-        (reads, declarer([step("call")]))
+        self.sites = Some(sites);
+        let last = if self.call_child.chance(1, 2) {
+            declarer([step("call"), call_step(&[1], None)])
+        } else {
+            declarer([step("call")])
+        };
+        (reads, last)
     }
 
     /// The cell over the int unknown at `n`, adding to it an offset input

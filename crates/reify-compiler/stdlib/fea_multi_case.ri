@@ -383,6 +383,12 @@ structure def PinnedSupport : Support {
     param target : Selector
 }
 
+// The direction a PressureLoad pushes: see its `direction` field below.
+enum PressureDirection {
+    Normal,
+    Fixed { dir: Direction }
+}
+
 // PressureLoad — wave-2 replacement for the `pressure_load` builtin
 // (crates/reify-stdlib/src/loads.rs::eval_loads arm retired in task 3544
 // SIR-β-load step-4). Field shapes mirror the three keys emitted by the
@@ -402,11 +408,16 @@ structure def PinnedSupport : Support {
 //                  `box_face_plane`. `none` (the `= none` default) leaves the
 //                  pressure faceless (no traction applied). The retired
 //                  `face: "x_max"` String form is a compile error (task 5312).
-//   `direction`  — outward-normal sentinel or explicit direction. `String` is
-//                  a placeholder; mirrors the `direction` key in the retired
-//                  builtin. The `"normal"` sentinel means "outward face normal";
-//                  explicit dimensionless Vector3 directions are the alternative
-//                  (tightened when the dimensional vector aliases land).
+//   `direction`  — a `PressureDirection`. `PressureDirection.Normal`, the
+//                  default, pushes along the face's INWARD normal: the solver
+//                  applies traction magnitude * inward_normal. `Fixed { dir }`
+//                  applies traction magnitude * dir, with `dir` in the solve's
+//                  global coordinates: not face-relative and not projected
+//                  onto the face, so `Fixed { dir: <inward normal> }` equals
+//                  Normal, and an outward `dir` pulls for a positive
+//                  magnitude. Write `PressureDirection.Normal`; a bare
+//                  `Normal` does not resolve. PRD:
+//                  docs/prds/v0_6/direction-typing.md D9/D9′.
 //
 // All three fields default so a bare `PressureLoad()` constructor succeeds
 // (covers SIR-β-load boundary tests in `crates/reify-eval/tests/pressure_load.rs`
@@ -419,7 +430,7 @@ structure def PinnedSupport : Support {
 structure def PressureLoad : Load {
     param magnitude : Pressure = 0Pa
     param face      : Option<FaceSelector> = none
-    param direction : String = "normal"
+    param direction : PressureDirection = PressureDirection.Normal
 }
 
 // TractionLoad — wave-3 replacement for the `traction_load` builtin (loads.rs).

@@ -1115,6 +1115,12 @@ merge_verify_breadth: "full"
 # Restart-only (not in RELOADABLE_FIELDS); live from the next orchestrator restart.
 main_tip_sweep_cold_interval_secs: 315360000
 
+# Requeue cap: 10, up from dark-factory's default of 3 (Leo, 2026-12-02, reify
+# esc-10648-7). The cap of 3 is not remembered catching anything useful; it blocked
+# θ₂ #10648 after three plan lock-conflict requeues. Dark-factory task 12412 makes 10
+# the shipped default. Remove this override once that task lands.
+requeue_cap: 10
+
 # Pre-merge rebase-and-reverify: run it ONCE and never repeat it (Leo, 2026-09-06,
 # applied to reify after the same ruling on dark-factory). workflow.py's merge
 # phase rebases the task branch onto main and runs a full task-role scoped
@@ -1595,6 +1601,8 @@ convert_to_blocked_enforce: true
 # restarted inside the window. Restart-only, so it goes live at the next fleet
 # restart.
 workflow_exit_contract_enforce: true
+# dark_factory:5796 PTODO liveness sweep, per reify PRD reify-audit-ptodo-detector §19. Restart-only.
+ptodo_liveness_sweep_enabled: true
 
 merge_deep:
   chain_cap: 6

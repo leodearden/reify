@@ -85,3 +85,9 @@ auditcontext-struct-literal | AuditContext [{] | crates/reify-audit/**/*.rs | 1 
 test-path-baked-at-compile-time | ^ *([^/ ].*|/([^/].*)?)?env!\("(CARGO_MANIFEST_DIR|OUT_DIR|CARGO_TARGET_TMPDIR|CARGO_BIN_EXE_[A-Za-z0-9_-]+)"\) | crates/*/tests/**/*.rs | 18 | #10170
 test-path-baked-at-compile-time-gui | ^ *([^/ ].*|/([^/].*)?)?env!\("(CARGO_MANIFEST_DIR|OUT_DIR|CARGO_TARGET_TMPDIR|CARGO_BIN_EXE_[A-Za-z0-9_-]+)"\) | gui/src-tauri/**/tests/**/*.rs | 0 | #10170
 test-path-baked-at-compile-time-tree-sitter | ^ *([^/ ].*|/([^/].*)?)?env!\("(CARGO_MANIFEST_DIR|OUT_DIR|CARGO_TARGET_TMPDIR|CARGO_BIN_EXE_[A-Za-z0-9_-]+)"\) | tree-sitter-reify/tests/**/*.rs | 4 | #10170
+# curated-prehydrate: realized-world-evaluation PRD §5.8 (docs/prds/v0_6/realized-world-evaluation.md); a curated selection resolves only through the realized world, so #5208's pre-resolve stays deleted.
+curated-prehydrate | prehydrate_inline_curated_selector_args|CURATED_SELECTOR_ARG_NAMES|InlineSelectorMemo | crates/reify-eval/src/**/*.rs | 0 | α #10154
+# value-resolving-pass: realized-world-evaluation PRD §5.8; each value-resolving post-pass folds into the one resolver, so the count only falls.
+value-resolving-pass | ^ *(pub(\(crate\))? )?fn post_process_ | crates/reify-eval/src/engine_build.rs | 14 | α #10154
+# shape-recognizer: realized-world-evaluation PRD §5.8; each top-level-shape recognizer folds into the one resolver, so the count only falls.
+shape-recognizer | ^ *(pub(\(crate\))? )?fn try_eval_ | crates/reify-eval/src/geometry_ops.rs | 11 | α #10154

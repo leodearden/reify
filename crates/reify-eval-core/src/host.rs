@@ -31,6 +31,16 @@ impl Core {
     /// as one `Event::Ended` with `RequestError::PathsBudgetExhausted`, and
     /// the work no other live request waits on is dropped.
     ///
+    /// A request keeps its demand, and what its answers read, until the
+    /// host or its budget ends it. The first request on a snapshot made by
+    /// `Snapshot::edit` takes what the new snapshot inherits (contract
+    /// 4.4): what is kept then on the snapshot it was edited from, if a
+    /// live request is on that one and none there still wants an answer,
+    /// that one's own inherited entries have all been confirmed, and the
+    /// two hold the same limit settings. What it inherits is confirmed
+    /// outward from what the edit changed, and is answered again only
+    /// where a read differs.
+    ///
     /// # Panics
     ///
     /// If another core made `snapshot`, or if a limit setting of `snapshot`
@@ -41,8 +51,14 @@ impl Core {
 
     /// Ends `request`, dropping every node in progress that no live request
     /// still waits on, directly or through what it reads; a running section
-    /// such a body started is told through `cancelled`. Ending a request
-    /// the core has already ended does nothing.
+    /// such a body started is told through `cancelled`. Its demand is
+    /// released: what only it kept is no longer inherited by a later
+    /// snapshot. A snapshot that already inherited from its snapshot keeps
+    /// what it took, so ending the request afterwards drops only the work
+    /// nothing else needs. Ending the last live request on a snapshot while
+    /// what it inherited is still being confirmed leaves the snapshot able
+    /// to answer, but no snapshot edited from it inherits from it. Ending a
+    /// request the core has already ended does nothing.
     ///
     /// # Panics
     ///
@@ -52,7 +68,8 @@ impl Core {
     }
 
     /// The answers, progress notes and request endings given since the last
-    /// call, in the order they were given.
+    /// call, in the order they were given; in the debug mode, also each
+    /// disagreement found re-deriving an answer told.
     pub fn take_events(&mut self) -> Vec<Event> {
         self.executor.take_events()
     }

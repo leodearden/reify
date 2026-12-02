@@ -1,11 +1,13 @@
-//! Which place a read names, and what a path below an answered node is
-//! (contract 2.1, 7.1-7.4).
+//! Which place a read names, and what a path is declared as (contract
+//! 2.1, 7.1-7.4).
 
+use crate::content::Content;
 use crate::declaration::{Binding, Declaration};
-use crate::index::{Entry, Index};
+use crate::index::{Declared, Entry, Index};
 use crate::input::{Input, InputKey};
 use crate::kinds::Kinds;
 use crate::outcome::Outcome;
+use crate::path::Root;
 use crate::path_table::{PathId, PathTable};
 use crate::reference::Ref;
 use crate::step::Step;
@@ -27,7 +29,8 @@ pub(crate) enum Target {
 /// snapshot input or a constant declares no children, so steps below one
 /// name nothing; a binding relative to the declarer names nothing on a
 /// root, which has no declarer. With the place comes each declarer whose
-/// declaration a passed binding was read through, in order.
+/// declaration a passed binding was read through, in order: a read the
+/// reader's index entry records, not its key (PRD 13.2 point 30).
 pub(crate) fn target<'a>(
     reader: PathId,
     declaration: &'a Declaration,
@@ -66,11 +69,44 @@ pub(crate) fn target<'a>(
     }
 }
 
-/// What the child at `step` below a node answered `entry` is: the
-/// declaration its kind gives for that step; absent where it gives none,
-/// where the node is absent, or where its value is not of its kind's `Out`,
-/// as only a supposed value can be; the node's failure where it failed
-/// (design decision).
+/// What a path below a node is declared as in a state.
+pub(crate) enum DeclaredBelow {
+    /// A child a running body or lookup declared: as that run declared
+    /// it, however the run ends (contract 7.1).
+    ByRun(Declared),
+    /// Any other path: as its parent's answer gives it at its step, with
+    /// that answer's dependence, under a child a running body declared if
+    /// the parent is at or under one.
+    ByParent(Declared<Outcome<Declaration>>),
+}
+
+/// What the path at `path`, at `step` below `parent`, is declared as in
+/// `index`; none where no run declared it and its parent is unanswered.
+pub(crate) fn declared_below(
+    path: PathId,
+    parent: PathId,
+    step: &Step,
+    index: &Index,
+    kinds: &Kinds,
+) -> Option<DeclaredBelow> {
+    if let Some(declared) = index.declared_by_run(path) {
+        return Some(DeclaredBelow::ByRun(declared.clone()));
+    }
+    let parent = index.entry(parent)?;
+    let declaration = declaration_of(step, parent, kinds);
+    Some(DeclaredBelow::ByParent(Declared {
+        read: declared_content(&declaration),
+        declaration,
+        dependence: parent.dependence,
+        under_declared_child: parent.under_declared_child,
+    }))
+}
+
+/// What the child at `step` below a node answered `entry` is, where no run
+/// declared it: the declaration its kind gives for that step; absent where
+/// it gives none, where the node is absent, or where its value is not of
+/// its kind's `Out`, as only a supposed value can be; the node's failure
+/// where it failed (design decision).
 pub(crate) fn declaration_of(step: &Step, entry: &Entry, kinds: &Kinds) -> Outcome<Declaration> {
     match (&entry.outcome, &entry.declaration) {
         (Outcome::Failure(failure), _) => Outcome::Failure(failure.clone()),
@@ -91,5 +127,24 @@ pub(crate) fn declaration_of(step: &Step, entry: &Entry, kinds: &Kinds) -> Outco
             )
         }
         (Outcome::Absent, _) => Outcome::Absent,
+    }
+}
+
+/// What the root `root` is declared as: its snapshot input in `index`,
+/// read with the typed read a body uses (decision D11), absent if there is
+/// none.
+pub(crate) fn root_declaration(root: &Root, index: &Index) -> Outcome<Declaration> {
+    let input = index.input(&InputKey::Root(root.clone()));
+    let declared = input.map_or(Outcome::Absent, Input::outcome);
+    declared.downcast::<Declaration>()
+}
+
+/// The content of what a node was declared as, read as its own
+/// declaration: a declaration's, a failure's, or absent's.
+pub(crate) fn declared_content(declared: &Outcome<Declaration>) -> Content {
+    match declared {
+        Outcome::Value(declaration) => Content::of_declaration(declaration),
+        Outcome::Failure(failure) => Content::of_failure(failure),
+        Outcome::Absent => Content::absent(),
     }
 }

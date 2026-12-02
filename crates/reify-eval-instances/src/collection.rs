@@ -12,27 +12,26 @@
 //! negative one fails `count-negative`; and a failed one blocks the
 //! collection.
 
-use reify_core::{DefinitionName, PathKey};
+use reify_core::DefinitionName;
 use reify_eval_core::{Cx, Declaration, Hash128, Kind, KindId, Produced, Ref, Step};
 
 use crate::cause::Class;
 use crate::content::content_of;
 use crate::core_seam::{self, Answered};
-use crate::declarations::{self, COUNT, DEFINITION, KEYS, SummaryReads};
+use crate::declarations::{self, COUNT, DEFINITION, KEYS, SummaryReads, WrittenEntry};
 use crate::elements::{Elements, ElementsBy};
 use crate::failure::{CountFailure, InstanceFailure};
 use crate::guards;
 use crate::kind_ids;
 use crate::presence::PresenceUndetermined;
 use crate::step_map;
-use crate::written_arguments::WrittenArguments;
 
 pub(crate) struct CollectionKind;
 
 impl Kind for CollectionKind {
     type Out = Elements;
     const ID: KindId = kind_ids::COLLECTION;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     async fn run(cx: &Cx) -> Produced<Elements> {
         match elements(cx).await {
@@ -65,8 +64,7 @@ impl Kind for CollectionKind {
 async fn elements(cx: &Cx) -> Result<Elements, Produced<Elements>> {
     guards::hold(cx, CollectionKind::ID).await?;
     let definition = core_seam::need::<DefinitionName, _>(cx, &Ref::binding(DEFINITION)).await?;
-    let keys =
-        core_seam::optional::<Vec<(PathKey, WrittenArguments)>, _>(cx, &Ref::binding(KEYS)).await?;
+    let keys = core_seam::optional::<Vec<WrittenEntry>, _>(cx, &Ref::binding(KEYS)).await?;
     let by = match keys {
         Some(entries) => ElementsBy::Keys(entries.to_vec()),
         None => ElementsBy::Positions(positions(cx).await?),
@@ -121,15 +119,16 @@ async fn positions(cx: &Cx) -> Result<u64, Produced<Elements>> {
 mod tests {
     use reify_core::{PathElement, PathKey, PathName};
     use reify_eval_core::{Kind, Step};
-    use reify_eval_source::{Argument, ArgumentScope};
+    use reify_eval_source::{Argument, ArgumentScope, MemberTable};
 
     use super::CollectionKind;
-    use crate::declarations::{self, SummaryReads};
+    use crate::declarations::{self, SummaryReads, WrittenEntry};
     use crate::elements::{Elements, ElementsBy};
     use crate::kind_ids;
     use crate::step_map;
     use crate::test_support::{declared_steps, in_entry};
     use crate::written_arguments::WrittenArguments;
+    use crate::written_braces::WrittenBraces;
 
     fn at(position: u64) -> Step {
         step_map::element(&PathElement::Index(position))
@@ -139,9 +138,9 @@ mod tests {
         step_map::element(&PathElement::Key(PathKey::new(key)))
     }
 
-    /// The arguments `Asm` writes in an entry's braces, one per parameter
-    /// named.
-    fn written(parameters: &[&str]) -> WrittenArguments {
+    /// The entry `key` as `Asm` writes it, its braces holding one argument
+    /// per parameter named and no other member.
+    fn entry(key: &str, parameters: &[&str]) -> WrittenEntry {
         let arguments = parameters
             .iter()
             .map(|parameter| Argument {
@@ -151,7 +150,14 @@ mod tests {
                 unit: None,
             })
             .collect();
-        WrittenArguments::new(in_entry("Asm"), arguments)
+        WrittenEntry {
+            key: PathKey::new(key),
+            arguments: WrittenArguments::new(in_entry("Asm"), arguments),
+            braces: Some(WrittenBraces {
+                writer: in_entry("Asm"),
+                table: MemberTable::default(),
+            }),
+        }
     }
 
     fn summary_of(elements: Vec<Step>) -> SummaryReads {
@@ -186,10 +192,7 @@ mod tests {
 
     #[test]
     fn a_keyed_collection_steps_through_its_keys_in_source_order() {
-        let entries = vec![
-            (PathKey::new("intake"), written(&["w"])),
-            (PathKey::new("exhaust"), written(&[])),
-        ];
+        let entries = vec![entry("intake", &["w"]), entry("exhaust", &[])];
         let elements = Elements {
             definition: in_entry("Vent"),
             by: ElementsBy::Keys(entries),
@@ -202,7 +205,7 @@ mod tests {
             CollectionKind::declares(&elements, &keyed("intake")),
             Some(declarations::element(
                 &in_entry("Vent"),
-                Some(&written(&["w"]))
+                Some(&entry("intake", &["w"]))
             ))
         );
         assert!(CollectionKind::declares(&elements, &keyed("missing")).is_none());

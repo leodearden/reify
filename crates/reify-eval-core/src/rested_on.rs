@@ -7,16 +7,27 @@
 //! binding reads the declaration of each declarer it walks through, which
 //! that declarer's parent's answer holds. Where the declarer is the opener
 //! or above it, the step from its parent to it is the opener's own path
-//! step, which no member pins, so its declaration is itself a member.
+//! step, which no member pins, so its declaration is itself a member; so
+//! is a root declarer's, which no parent's answer holds. The opener's own
+//! reads through its views, and the refs of their substitutions, walk
+//! only through declarers above it, whose declarations are members too,
+//! read in the opener's own state.
 //!
 //! A node member is named from the opener: steps up to the nearest place
 //! above both, then steps down, so a record applies at another place. A
 //! declaration member is named by the steps up from the opener to its
-//! node. An input is named by its key, which the member its reader's
+//! node, and whether that node is a root: on a root a passed-along or
+//! declarer binding names nothing, where below one it walks on to the
+//! declarer. An input is named by its key, which the member its reader's
 //! declaration came from pins, or that declaration where it is itself a
 //! member. The record's frame pins what members do not: the opener's own
 //! declaration, the limit settings, and how far from the opener the nodes
 //! that depended lie.
+//!
+//! A record holds only what the opener's own views read. So a run in whose
+//! trials a view-opener opened a view of its own, which reads what no
+//! record of the outer run sees, is filed nowhere; the inner opener's own
+//! record is filed as any record (contract 6, "When nothing is filed").
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,9 +59,11 @@ pub(crate) enum Member {
         up: usize,
         down: Vec<Step>,
     },
-    /// The declaration of the node `up` steps above the opener.
+    /// The declaration of the node `up` steps above the opener, which is
+    /// a root exactly where `root` holds.
     Declaration {
         up: usize,
+        root: bool,
     },
     Input(InputKey),
 }
@@ -58,14 +71,17 @@ pub(crate) enum Member {
 impl Member {
     /// The place this member names from the opener at `opener`, the
     /// inverse of `named`; none where there are fewer than `up` steps
-    /// above it.
+    /// above it, or where a declaration member's node is a root and it was
+    /// not, or the other way round.
     pub fn read_from(&self, opener: PathId, paths: &mut PathTable) -> Option<Read> {
         let above = |up: usize, paths: &PathTable| {
             (0..up).try_fold(opener, |at, _| Some(paths.parent(at)?.0))
         };
         match self {
             Member::Input(key) => Some(Read::Input(key.clone())),
-            Member::Declaration { up } => above(*up, paths).map(Read::Declaration),
+            Member::Declaration { up, root } => above(*up, paths)
+                .filter(|at| paths.parent(*at).is_none() == *root)
+                .map(Read::Declaration),
             Member::Node { up, down } => {
                 let at = above(*up, paths)?;
                 let node = down.iter().fold(at, |at, step| paths.child(at, step));
@@ -82,8 +98,11 @@ impl Member {
                     .number(*up as u64)
                     .sequence(down.iter(), |encoder, step| step.encode(encoder));
             }
-            Member::Declaration { up } => {
-                encoder.tag("member.declaration").number(*up as u64);
+            Member::Declaration { up, root } => {
+                encoder
+                    .tag("member.declaration")
+                    .number(*up as u64)
+                    .tag(if *root { "root" } else { "below" });
             }
             Member::Input(key) => {
                 encoder.tag("member.input");
@@ -238,11 +257,16 @@ impl<N: Ord + Copy> Recording<N> {
         self.pending.entry(reader).or_default().unpinned = true;
     }
 
-    /// Notes that the opener itself read `read` through a view as
-    /// `content`, which did not depend on the substitution.
-    pub fn rested_on(&mut self, read: Read, content: Content) {
+    /// Notes that the opener itself read `read`, which did not depend on the
+    /// substitution: through a view, or as the declaration of a declarer
+    /// its own passed binding walked through. A member holds what its first
+    /// read found, so `content` is worked out only where `read` is not a
+    /// member yet.
+    pub fn rested_on(&mut self, read: Read, content: impl FnOnce() -> Content) {
         let order = self.next();
-        self.members.entry(read).or_insert((order, content));
+        self.members
+            .entry(read)
+            .or_insert_with(|| (order, content()));
     }
 
     /// Notes that `node` was declared by a run not known to depend.
@@ -274,6 +298,15 @@ impl<N: Ord + Copy> Recording<N> {
             Some((least, most)) => (least.min(depth), most.max(depth)),
             None => (depth, depth),
         });
+    }
+
+    /// Notes that `node`, `depth` steps below its root, was dropped before
+    /// it answered (contract 10): where it had `depended`, what it read
+    /// becomes members, and the checks for a read no member can pin or a
+    /// node declared by an independent run apply, as for an answer;
+    /// otherwise what it read is forgotten.
+    pub fn dropped(&mut self, node: N, depended: bool, depth: usize) {
+        self.answered(node, depended, depth, false);
     }
 
     /// Notes that a view of the run supposes `substitution`.
@@ -345,7 +378,8 @@ fn named(read: Read, opener: PathId, paths: &PathTable) -> Option<Member> {
         Read::Input(key) => return Some(Member::Input(key)),
         Read::Declaration(node) => {
             let up = paths.steps_up(opener, node)?;
-            return Some(Member::Declaration { up });
+            let root = paths.parent(node).is_none();
+            return Some(Member::Declaration { up, root });
         }
         Read::Node(node) => node,
     };

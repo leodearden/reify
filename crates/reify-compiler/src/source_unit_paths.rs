@@ -20,7 +20,9 @@ use crate::expr::{
 use crate::member_path::{self, MemberPathError};
 use crate::scope::CompilationScope;
 use crate::source_unit::{ElementBinder, SourceUnitNames, SourceUnitRecorder};
-use crate::source_unit_tables::{ReferenceRead, ReferenceRoot, SourceStep, StructuralQuery};
+use crate::source_unit_tables::{
+    MissingMember, ReferenceRead, ReferenceRoot, SourceStep, StructuralQuery,
+};
 use crate::types::{GuardedDeclGroup, TopologyTemplate, ValueCellDecl};
 
 /// Why the source-unit mode does not compile an expression as a path.
@@ -67,6 +69,12 @@ pub(crate) fn compile_member_path(
     let Walked { root, steps, end } = match walked {
         Ok(walked) => walked,
         Err(Halt::Poison(poison)) => return Ok(*poison),
+        Err(Halt::NoSuchMember { poison, missing }) => {
+            if let Some(missing) = missing {
+                recorder.missing_member(*missing);
+            }
+            return Ok(*poison);
+        }
         Err(Halt::NotAPath(why)) => return Err(why),
     };
     match end {
@@ -190,7 +198,7 @@ fn qualified_member(
         Ok(Next::Into(target)) if let Some(ty) = target.value_type() => {
             Ok(recorder.reference(root, steps, ReferenceRead::Value, ty))
         }
-        Err(Halt::Poison(poison)) => Err(poison),
+        Err(Halt::Poison(poison) | Halt::NoSuchMember { poison, .. }) => Err(poison),
         Ok(_) | Err(Halt::NotAPath(_)) => {
             let owner = format!("trait '{trait_name}'");
             Err(no_such_member(&owner, member, span, diagnostics))
@@ -270,7 +278,30 @@ fn walk_path<'s>(
         };
     let last = hops.len().saturating_sub(1);
     for (position, hop) in hops.iter().enumerate() {
-        let end = match next_target(target, hop, &mut steps, scope, expr.span, diagnostics)? {
+        let on_instance = matches!(target, Target::Instance(_));
+        let next = next_target(target, hop, &mut steps, scope, expr.span, diagnostics);
+        let next = next.map_err(|halt| match (halt, hop) {
+            (
+                Halt::NoSuchMember {
+                    poison,
+                    missing: None,
+                },
+                Hop::Member(member),
+            ) if on_instance => {
+                let missing = MissingMember {
+                    root: root.clone(),
+                    steps: steps.clone(),
+                    member: (*member).to_string(),
+                    span: expr.span,
+                };
+                Halt::NoSuchMember {
+                    poison,
+                    missing: Some(Box::new(missing)),
+                }
+            }
+            (halt, _) => halt,
+        });
+        let end = match next? {
             Next::Into(next) => {
                 target = next;
                 continue;
@@ -437,6 +468,13 @@ enum Next<'s> {
 enum Halt {
     /// A coded error, already reported.
     Poison(Box<CompiledExpr>),
+    /// A member a definition does not declare, its coded error already
+    /// reported; with the path that looked for it on an instance, once the
+    /// walk knows it.
+    NoSuchMember {
+        poison: Box<CompiledExpr>,
+        missing: Option<Box<MissingMember>>,
+    },
     NotAPath(NotAPath),
 }
 
@@ -649,12 +687,11 @@ fn member_hop<'s>(
     if let Some(query) = StructuralQuery::from_member(member) {
         return Ok(Next::Query(query));
     }
-    Err(member_not_found(
-        &format!("structure '{name}'"),
-        member,
-        span,
-        diagnostics,
-    ))
+    let owner = format!("structure '{name}'");
+    Err(Halt::NoSuchMember {
+        poison: no_such_member(&owner, member, span, diagnostics),
+        missing: None,
+    })
 }
 
 /// A `priv` member of `definition` read from outside it, as the crate's

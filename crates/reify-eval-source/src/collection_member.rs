@@ -1,41 +1,12 @@
-//! What a member says of collections: whether a collection is a list or
-//! keyed, with its entries; which list collection a count constraint gives
-//! the count of; and what a forall block ranges over. And the collections a
-//! definition's table writes, which the lowering recognises those against.
+//! The collections a definition's table writes, which the lowering
+//! recognises a count constraint and a forall block against, and how a sub
+//! is written as one.
 
 use reify_ast::{MemberDecl, SubDecl, TypeExprKind};
-use reify_core::{DefinitionName, PathKey, PathName, PathStep, SourceSpan};
+use reify_core::{DefinitionName, SourceSpan};
 
 use crate::group::held_branches;
 use crate::module_context::ModuleContext;
-use crate::unit::Argument;
-
-/// What a collection, a count constraint or a forall block says of
-/// collections.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CollectionMember {
-    /// A list collection: how many elements it has is its count cell's
-    /// value, which its count constraint gives.
-    List,
-    /// A keyed collection: one element per entry, in source order.
-    Keyed(Vec<KeyedEntry>),
-    /// A count constraint, the source of the count cell of the list
-    /// collection `collection`.
-    Count { collection: PathName },
-    /// A forall block, over the collection the member steps `over` reach
-    /// from the instance; `None` when what it ranges over is not such a
-    /// collection, which is not built.
-    Forall { over: Option<Vec<PathStep>> },
-}
-
-/// One entry of a keyed collection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyedEntry {
-    pub key: PathKey,
-    /// The arguments the entry's braces write, their guards numbered among
-    /// the entry's own braces guards.
-    pub arguments: Vec<Argument>,
-}
 
 /// A collection the definition's table writes.
 pub(crate) struct WrittenCollection {

@@ -392,7 +392,7 @@ mod tests {
     use super::super::design::{
         Inputs, ModelPath, Part, ToyKind, inputs, int, named, path, problem,
     };
-    use super::super::generator::gate_cases;
+    use super::super::generator::{GATE_SEEDS, gate_case, gate_cases};
     use super::super::reference::{Reference, first_invalid};
     use super::super::shrink::shrink;
     use super::{candidates, size};
@@ -446,9 +446,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_candidate_is_smaller_and_well_formed() {
-        for (seed, case) in gate_cases() {
+    /// One test per listed shard of the gate's seeds, so the shards run
+    /// side by side: shard i holds the seeds congruent to i modulo the
+    /// number of shards listed.
+    macro_rules! gate_shards {
+        ($($shard:literal => $test:ident),+ $(,)?) => {
+            const SHARDS: u64 = [$($shard),+].len() as u64;
+            $(
+                #[test]
+                fn $test() {
+                    every_candidate_is_smaller_and_well_formed(
+                        GATE_SEEDS.filter(|seed| seed % SHARDS == $shard),
+                    );
+                }
+            )+
+        };
+    }
+
+    gate_shards! {
+        0 => every_candidate_of_gate_shard_0_is_smaller_and_well_formed,
+        1 => every_candidate_of_gate_shard_1_is_smaller_and_well_formed,
+        2 => every_candidate_of_gate_shard_2_is_smaller_and_well_formed,
+        3 => every_candidate_of_gate_shard_3_is_smaller_and_well_formed,
+    }
+
+    /// Every candidate the gate case of each of `seeds` shrinks to is
+    /// smaller than the case, names only snapshots it makes, and is valid.
+    fn every_candidate_is_smaller_and_well_formed(seeds: impl Iterator<Item = u64>) {
+        for seed in seeds {
+            let case = gate_case(seed);
             let smaller = candidates(&case);
             assert!(!smaller.is_empty(), "seed {seed} has no candidate");
             for candidate in smaller {

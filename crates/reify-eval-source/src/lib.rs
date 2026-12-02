@@ -7,6 +7,8 @@
 //! resolver; its diagnostics are not forwarded, since the two lowerings
 //! disagree by design on what compiles.
 
+mod braces;
+mod braces_let_types;
 mod collection_counts;
 mod collection_member;
 mod count_constraint;
@@ -35,12 +37,13 @@ use std::path::Path;
 
 use reify_core::Diagnostic;
 
-pub use collection_member::{CollectionMember, KeyedEntry};
 pub use default_roots::default_roots;
 pub use definition_list::{Definition, DefinitionList, Marks};
 pub use guard::Guard;
 pub use member_kind::MemberKind;
-pub use member_table::{DeclaredType, Member, MemberOrigin, MemberTable, Visibility};
+pub use member_table::{
+    CollectionMember, DeclaredType, KeyedEntry, Member, MemberOrigin, MemberTable, Visibility,
+};
 pub use reference_table::{InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable};
 pub use refusal::SourceRefusal;
 pub use unit::{Argument, ArgumentScope, Unit, Units};
@@ -51,8 +54,10 @@ pub use unit_id::UnitId;
 #[derive(Debug, Clone)]
 pub struct SourceOutput {
     pub definitions: DefinitionList,
-    /// Every defect found in a member, each coded; the member stays in its
-    /// table.
+    /// Every defect found, each coded. A defect in a member leaves the
+    /// member in its table; a constraint not typed `Bool` stays there with
+    /// no unit. A definition that repeats an earlier name in its module is
+    /// reported and not listed.
     pub diagnostics: Vec<Diagnostic>,
 }
 

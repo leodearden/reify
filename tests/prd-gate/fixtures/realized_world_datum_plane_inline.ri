@@ -1,5 +1,6 @@
 // realized-world-evaluation PRD (docs/prds/v0_6/realized-world-evaluation.md) baseline, main dd2a97059a 2026-11-17.
 // Rows B1 and B5. Today: mirror fails "expected a Plane value, got undef".
+// After #10154: both mirrors build.
 module realized_world_datum_plane_inline
 
 structure P {

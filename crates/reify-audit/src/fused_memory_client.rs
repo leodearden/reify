@@ -277,10 +277,7 @@ impl FusedMemoryClient {
         &self,
         project_root: &str,
     ) -> Result<Vec<TaskMetadata>, LoadError> {
-        let v = self.call_tool(
-            "get_tasks",
-            json!({"project_root": project_root, "with_subtasks": true}),
-        )?;
+        let v = self.call_tool("get_tasks", json!({"project_root": project_root}))?;
         tasks_from_get_tasks_reply(&v)
     }
 }

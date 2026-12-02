@@ -81,7 +81,7 @@ impl WrittenModule {
             ));
         }
         let mut members: Vec<(&MemberDecl, &Member)> = written.members.iter().zip(own).collect();
-        members.extend(self.inherited_members(written, definition)?);
+        members.extend(self.inherited_members(definition)?);
         Ok(members
             .into_iter()
             .flat_map(|(decl, member)| member_units(decl, member))
@@ -89,15 +89,15 @@ impl WrittenModule {
     }
 
     /// Each member `definition` inherits from a trait of the entry file, with
-    /// the trait's member it lowers. A trait's members come in order, less
-    /// those whose name the definition's own body declares.
+    /// the trait's member it lowers: the next of that trait's written members
+    /// of the same name, or for a member that names nothing, the next of its
+    /// written members that name nothing.
     fn inherited_members<'w, 'd>(
         &'w self,
-        written: &WrittenDefinition,
         definition: &'d Definition,
     ) -> Result<Vec<(&'w MemberDecl, &'d Member)>, String> {
-        let own_names: Vec<&str> = written.members.iter().filter_map(written_name).collect();
-        let mut remaining: HashMap<&str, std::vec::IntoIter<&'w MemberDecl>> = HashMap::new();
+        let mut remaining: HashMap<(&str, Option<&str>), std::vec::IntoIter<&'w MemberDecl>> =
+            HashMap::new();
         let mut members = Vec::new();
         for member in &definition.members {
             let MemberOrigin::Inherited(from) = &member.origin else {
@@ -112,11 +112,13 @@ impl WrittenModule {
                     "inherits from `{trait_name}`, which is not written"
                 ));
             };
-            let decls = remaining.entry(trait_name).or_insert_with(|| {
-                let listed = trait_written.members.iter().filter(|decl| {
-                    written_name(decl).is_none_or(|name| !own_names.contains(&name))
-                });
-                listed.collect::<Vec<_>>().into_iter()
+            let name = member.name.as_ref().map(PathName::as_str);
+            let decls = remaining.entry((trait_name, name)).or_insert_with(|| {
+                let alike = trait_written
+                    .members
+                    .iter()
+                    .filter(|decl| written_name(decl) == name);
+                alike.collect::<Vec<_>>().into_iter()
             });
             let Some(decl) = decls.next() else {
                 return Err(format!(
@@ -131,7 +133,8 @@ impl WrittenModule {
 
 /// The units the written member `decl` stands for, as its lowering `member`
 /// names them: its guard's condition, its own expression, its arguments and
-/// their guards' conditions, then the units of the members its branches hold.
+/// their guards' conditions, then the units of the members its branches hold,
+/// then those of the members a sub's braces hold.
 fn member_units<'w>(decl: &'w MemberDecl, member: &Member) -> Vec<(UnitId, &'w Expr)> {
     let guard = guard_condition(decl).zip(member.guard.and_then(|guard| guard.unit));
     let own = own_expression(decl).zip(member.unit);
@@ -152,13 +155,32 @@ fn member_units<'w>(decl: &'w MemberDecl, member: &Member) -> Vec<(UnitId, &'w E
                 .zip(table)
                 .flat_map(|(decl, member)| member_units(decl, member))
         });
+    let braces = braces_members(decl)
+        .into_iter()
+        .zip(&member.braces)
+        .flat_map(|(decls, table)| {
+            decls
+                .iter()
+                .zip(table)
+                .flat_map(|(decl, member)| member_units(decl, member))
+        });
     guard
         .into_iter()
         .chain(own)
         .chain(arguments)
         .map(|(expr, id)| (id, expr))
         .chain(branches)
+        .chain(braces)
         .collect()
+}
+
+/// The members a sub's braces hold besides its assignments; `None` for a
+/// sub with no braces and every other form.
+pub fn braces_members(decl: &MemberDecl) -> Option<&[MemberDecl]> {
+    match decl {
+        MemberDecl::Sub(sub) => sub.body.as_deref(),
+        _ => None,
+    }
 }
 
 /// The condition of the guard the member `decl` writes: its trailing

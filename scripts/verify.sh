@@ -1621,8 +1621,16 @@ is_occt_crate() {
 #     s6_joint_position_display.ri (`reify eval` by cli_eval_joint_position_enum.rs, task 8834)
 #     dce_runtime_payload.ri (`reify check`/`reify eval` by cli_eval_data_carrying_enum.rs, task 7456)
 #     the six realized_world_*.ri (`reify check` by cli_sweep_direction_forms.rs, task 9647)
+#     realized_world_datum_plane_inline.ri, realized_world_datum_plane_let.ri,
+#     realized_world_derived_let.ri, realized_world_single_relational_edge.ri
+#     (`reify eval` by harness_cli/cli_realized_world.rs, task 10154)
 #     s15_pressure_direction_unknown.ri, s15_pressure_face_unresolved.ri (`reify eval`
 #     by cli_eval_pressure_load_decode.rs, task 8683)
+#     the direction_b*.ri direction-typing §6 boundary-matrix fixtures (`reify
+#     check`/`reify eval` by harness_cli/cli_direction_typing_matrix.rs, task
+#     9651); direction_b04_stdlib_datum_directions.ri and
+#     direction_b05_frame_at_basis.ri are also read by reify-eval
+#     harness_geometry/direction_typing_boundary_e2e.rs
 #   compile-time embeds (include_str! bakes the bytes straight into the test
 #   binary — a tighter coupling than a runtime read, since the fixture is a
 #   build input of the target, not just a file it happens to open):
@@ -1665,7 +1673,7 @@ is_occt_crate() {
 #     dcr_reader_ctor_dimension_silent.ri,
 #     dcr_shaper_frequency_dimension_silent.ri,
 #     dcr_solver_load_dropped_dimensioned.ri,
-#     dcr_yield_stress_dimension_silent.ri), direction_typing_p1_bad_*.ri and
+#     dcr_yield_stress_dimension_silent.ri) and
 #     s8_geometry_ctor_conformance_inline.ri.
 #     That target compiles the whole tracked corpus and cross-checks each entry
 #     against the warning it excuses, and its gate-resident liveness guard
@@ -1674,8 +1682,20 @@ is_occt_crate() {
 #     commit would otherwise carry to main ungated.
 #   named by the SAME target's rejection table (task 5306): the
 #     struct_ctor_conformance_*.ri boundary-row fixtures, plus
-#     coordinate_target_fea_pose_rejected.ri and the
-#     migration_v0_2_ctor_*_before.ri migration-note before-images, keyed by
+#     coordinate_target_fea_pose_rejected.ri, the
+#     migration_v0_2_ctor_*_before.ri migration-note before-images, the
+#     migration_v0_3_*_before.ri migration-note before-images whose quoted
+#     errors carry a ctor site (the ones the rejection table claims) and the
+#     direction-typing §6 ctor/default rejection fixtures
+#     (direction_b06_revolute_axis_rejected.ri,
+#     direction_b06_revolute_zero_axis_rejected.ri,
+#     direction_b08_direction_default_rejected.ri,
+#     direction_b09_point_load_vector_rejected.ri,
+#     direction_b10_mass_properties_origin_rejected.ri,
+#     direction_b21_pressure_direction_string_rejected.ri,
+#     direction_b22_datum_slots_rejected.ri), the direction-typing PRD §4
+#     study probes direction_typing_p1_bad_*.ri, and
+#     s15_pressure_direction_unknown.ri (also listed above), keyed by
 #     (file, param) in CTOR_CONFORMANCE_REJECTION_FIXTURES, whose entries that
 #     target also cross-checks against the probe-set asserting each file is
 #     rejected.
@@ -1718,7 +1738,7 @@ is_occt_crate() {
 # (mirrors select_infra_tests/select_harness_kloc_guard) — required here
 # because one name is a strict prefix of another
 # (geometry_let_selector_consumer.ri vs …_consumer_edit.ri).
-_RUST_COUPLED_RI_FIXTURES=" adt_mirror_of_arm.ri adt_relation_verbs.ri arrow_type.ri cmc_bolt_feasible.ri cmc_bolt_gap.ri cmc_bolt_two_fit.ri cmc_int_range.ri cmc_local_catalogs.ri cmc_membership_check.ri cmc_sugar_equivalence.ri cmc_unextractable.ri compiler_type_hygiene_trait_args_silent_accept.ri coordinate_target_fea_pose_rejected.ri cost_robustness_tradeoff_form.ri curvature_rad_literal.ri damped_material_mixin_conformance.ri damped_material_preset_conformance.ri dce_runtime_payload.ri dcr_load_ctor_dimension_silent.ri dcr_material_dimension_silent.ri dcr_reader_ctor_dimension_silent.ri dcr_shaper_frequency_dimension_silent.ri dcr_solver_load_dropped_dimensioned.ri dcr_yield_stress_dimension_silent.ri decl_passes_purpose_body_sub_swallowed.ri direction_typing_p1_bad_int.ri direction_typing_p1_bad_str.ri driver_parity_auto_ctl.ri driver_parity_one_sided_auto.ri driver_parity_one_sided_auto_free.ri driver_parity_two_sided_auto.ri geometry_let_selector_consumer.ri geometry_let_selector_consumer_edit.ri indexed_sub_coll_arm_baseline.ri indexed_sub_forall_range_baseline.ri indexed_sub_inst_arm_baseline.ri indexed_sub_spec_arm_baseline.ri jacobian_column_members.ri joint_constrained_dof_compliance.ri migration_v0_2_ctor_field_type_before.ri migration_v0_2_ctor_unknown_field_before.ri occt_internals_centroid_translated_profile.ri occt_internals_fillet_extruded_wire.ri occt_internals_fillet_translated_disjoint_union.ri r3b_displacement_at_selector_grammar.ri realized_world_datum_axis_inline.ri realized_world_datum_axis_let.ri realized_world_datum_user_fn.ri realized_world_guarded_branch.ri realized_world_override_instance_datum.ri realized_world_override_instance_datum_let.ri s15_pressure_direction_unknown.ri s15_pressure_face_unresolved.ri s6_corexy_tie_orientation.ri s6_joint_position_display.ri s8_geometry_ctor_conformance_inline.ri shift_invert_modal_shifted.ri shift_invert_modal_unshifted.ri sketch_auto_seed_target.ri sketch_aux_let_premise.ri sketch_block_target.ri sketch_member_extrude_premise.ri slc_annotation_arg_fault.ri slc_field_analytical_fault.ri slc_field_imported_fault.ri slc_purpose_body_error.ri slc_purpose_param_missing.ri slc_root_error.ri slc_struct_header_fault.ri slc_trait_body_port.ri ssc_refuted_pair.ri stdlib_ns_buckling_mode_coexist.ri stdlib_ns_mode_member.ri stdlib_ns_qualified_expr.ri stdlib_ns_qualified_type.ri step_import_surface.ri struct_ctor_conformance_int_at_string_field.ri struct_ctor_conformance_over_arity.ri struct_ctor_conformance_pose_at_selector_field.ri struct_ctor_conformance_string_at_selector_field.ri struct_ctor_conformance_unknown_field.ri unit_curated_labels_ascii.ri unit_middot_mul.ri unit_nm_torque_immediate.ri "
+_RUST_COUPLED_RI_FIXTURES=" adt_mirror_of_arm.ri adt_relation_verbs.ri arrow_type.ri cmc_bolt_feasible.ri cmc_bolt_gap.ri cmc_bolt_two_fit.ri cmc_int_range.ri cmc_local_catalogs.ri cmc_membership_check.ri cmc_sugar_equivalence.ri cmc_unextractable.ri compiler_type_hygiene_trait_args_silent_accept.ri coordinate_target_fea_pose_rejected.ri cost_robustness_tradeoff_form.ri curvature_rad_literal.ri damped_material_mixin_conformance.ri damped_material_preset_conformance.ri dce_runtime_payload.ri dcr_load_ctor_dimension_silent.ri dcr_material_dimension_silent.ri dcr_reader_ctor_dimension_silent.ri dcr_shaper_frequency_dimension_silent.ri dcr_solver_load_dropped_dimensioned.ri dcr_yield_stress_dimension_silent.ri decl_passes_purpose_body_sub_swallowed.ri direction_b01_dir_constructors.ri direction_b02_degenerate_dir.ri direction_b03_dimensioned_dir.ri direction_b04_normal_is_direction.ri direction_b04_stdlib_datum_directions.ri direction_b05_frame_at_basis.ri direction_b06_revolute_axis_rejected.ri direction_b06_revolute_zero_axis_rejected.ri direction_b07_fn_slot_accepts_directions.ri direction_b07_fn_slot_rejects_vector.ri direction_b08_direction_default_rejected.ri direction_b09_point_load_dir.ri direction_b09_point_load_vector_rejected.ri direction_b10_mass_properties_no_origin.ri direction_b10_mass_properties_origin_rejected.ri direction_b12_transforms.ri direction_b12p_sweeps.ri direction_b12pp_patterns_primitives.ri direction_b13_scalar_forms_retired.ri direction_b14_orient_axis_angle_dir.ri direction_b14_orient_axis_angle_vector_rejected.ri direction_b15_faces_by_normal_vector_rejected.ri direction_b15_selectors_dir.ri direction_b16_relate_parallel_dir.ri direction_b16_relate_vector_operand_rejected.ri direction_b17_datum_ops.ri direction_b18_direction_operators.ri direction_b19_direction_operator_errors.ri direction_b20_vector_conversion.ri direction_b21_pressure_direction_enum.ri direction_b21_pressure_direction_string_rejected.ri direction_b22_datum_slots_rejected.ri direction_b23_frame_at_vector_rejected.ri direction_b25_angle_directions.ri direction_b25_angle_vector_rejected.ri direction_typing_p1_bad_int.ri direction_typing_p1_bad_str.ri driver_parity_auto_ctl.ri driver_parity_one_sided_auto.ri driver_parity_one_sided_auto_free.ri driver_parity_two_sided_auto.ri geometry_let_selector_consumer.ri geometry_let_selector_consumer_edit.ri indexed_sub_coll_arm_baseline.ri indexed_sub_forall_range_baseline.ri indexed_sub_inst_arm_baseline.ri indexed_sub_spec_arm_baseline.ri jacobian_column_members.ri joint_constrained_dof_compliance.ri migration_v0_2_ctor_field_type_before.ri migration_v0_2_ctor_unknown_field_before.ri migration_v0_3_direction_default_before.ri migration_v0_3_frames_before.ri migration_v0_3_joint_axis_before.ri migration_v0_3_load_directions_before.ri migration_v0_3_load_magnitudes_before.ri migration_v0_3_mass_properties_origin_before.ri migration_v0_3_pressure_direction_before.ri occt_internals_centroid_translated_profile.ri occt_internals_fillet_extruded_wire.ri occt_internals_fillet_translated_disjoint_union.ri r3b_displacement_at_selector_grammar.ri realized_world_datum_axis_inline.ri realized_world_datum_axis_let.ri realized_world_datum_plane_inline.ri realized_world_datum_plane_let.ri realized_world_datum_user_fn.ri realized_world_derived_let.ri realized_world_guarded_branch.ri realized_world_override_instance_datum.ri realized_world_override_instance_datum_let.ri realized_world_single_relational_edge.ri s15_pressure_direction_unknown.ri s15_pressure_face_unresolved.ri s6_corexy_tie_orientation.ri s6_joint_position_display.ri s8_geometry_ctor_conformance_inline.ri shift_invert_modal_shifted.ri shift_invert_modal_unshifted.ri sketch_auto_seed_target.ri sketch_aux_let_premise.ri sketch_block_target.ri sketch_member_extrude_premise.ri slc_annotation_arg_fault.ri slc_field_analytical_fault.ri slc_field_imported_fault.ri slc_purpose_body_error.ri slc_purpose_param_missing.ri slc_root_error.ri slc_struct_header_fault.ri slc_trait_body_port.ri ssc_refuted_pair.ri stdlib_ns_buckling_mode_coexist.ri stdlib_ns_mode_member.ri stdlib_ns_qualified_expr.ri stdlib_ns_qualified_type.ri step_import_surface.ri struct_ctor_conformance_int_at_string_field.ri struct_ctor_conformance_over_arity.ri struct_ctor_conformance_pose_at_selector_field.ri struct_ctor_conformance_string_at_selector_field.ri struct_ctor_conformance_unknown_field.ri unit_curated_labels_ascii.ri unit_middot_mul.ri unit_nm_torque_immediate.ri "
 
 # GUI-COUPLED prd-gate fixtures (task 6435). Basenames PINNED in EXPECTED_CLEAN
 # in gui/src/__tests__/reifyGrammarCorpus.test.ts — the grammar drift ledger,

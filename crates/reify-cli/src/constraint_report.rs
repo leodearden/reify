@@ -19,6 +19,7 @@ use crate::check_verdict::{ConstraintOutcome, check_fails};
 /// | `SolveFailed { detail }` | `"solve failed: <detail>"` |
 /// | `OpContractFailed { code, .. }` | `"op contract failed (<code:?>)"` |
 /// | `UserUndef { .. }` | `"explicit undef"` |
+/// | `AwaitingRealization` | `"awaiting realization"` |
 ///
 /// The `OpContractFailed` branch is wired for task γ forward-compatibility:
 /// γ constructs this variant; δ just formats it so the CLI auto-enriches once
@@ -30,6 +31,7 @@ pub(crate) fn format_undef_cause(cause: &UndefCause) -> String {
         UndefCause::SolveFailed { detail } => format!("solve failed: {detail}"),
         UndefCause::OpContractFailed { code, .. } => format!("op contract failed ({code:?})"),
         UndefCause::UserUndef { .. } => "explicit undef".to_string(),
+        UndefCause::AwaitingRealization => "awaiting realization".to_string(),
     }
 }
 
@@ -812,6 +814,16 @@ mod format_undef_cause_tests {
     fn user_undef_renders_explicit_undef() {
         let cause = UndefCause::UserUndef { span: span(5, 5) };
         assert_eq!(format_undef_cause(&cause), "explicit undef");
+    }
+
+    /// AwaitingRealization: a realization-dependent member read with no
+    /// realized world renders as "awaiting realization".
+    #[test]
+    fn awaiting_realization_renders_awaiting_realization() {
+        assert_eq!(
+            format_undef_cause(&UndefCause::AwaitingRealization),
+            "awaiting realization"
+        );
     }
 
     /// OpContractFailed (γ forward-compat): non-empty and contains "contract".

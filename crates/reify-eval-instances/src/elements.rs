@@ -1,19 +1,19 @@
 //! A collection's elements (PRD 5.4): what the collection kind answers, and
 //! what a forall block ranges over. A list's elements are its positions,
 //! as many as its count; a keyed collection's are its keys, in source
-//! order, each with the arguments its entry's braces write. Each element
-//! is an instance of the collection's element definition, declared at its
+//! order, each with what its entry's braces write: arguments, and members
+//! besides, which its element declares below itself. Each element is an
+//! instance of the collection's element definition, declared at its
 //! element step.
 //!
 //! It imports no kind, so a forall block reads a collection's elements
 //! without importing the collection kind.
 
-use reify_core::{DefinitionName, PathElement, PathKey};
+use reify_core::{DefinitionName, PathElement};
 use reify_eval_core::{Declaration, Step};
 
-use crate::declarations;
+use crate::declarations::{self, WrittenEntry};
 use crate::step_map;
-use crate::written_arguments::WrittenArguments;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Elements {
@@ -26,8 +26,8 @@ pub(crate) struct Elements {
 pub(crate) enum ElementsBy {
     /// The positions from 0 up to this count.
     Positions(u64),
-    /// These keys, in source order, each with its entry's arguments.
-    Keys(Vec<(PathKey, WrittenArguments)>),
+    /// One per entry, in source order.
+    Keys(Vec<WrittenEntry>),
 }
 
 impl Elements {
@@ -41,7 +41,7 @@ impl Elements {
             ElementsBy::Keys(entries) => Box::new(
                 entries
                     .iter()
-                    .map(|(key, _)| step_map::element(&PathElement::Key(key.clone()))),
+                    .map(|entry| step_map::element(&PathElement::Key(entry.key.clone()))),
             ),
         }
     }
@@ -55,8 +55,8 @@ impl Elements {
             }
             (ElementsBy::Keys(entries), PathElement::Key(key)) => entries
                 .iter()
-                .find(|(written, _)| *written == key)
-                .map(|(_, arguments)| declarations::element(&self.definition, Some(arguments))),
+                .find(|entry| entry.key == key)
+                .map(|entry| declarations::element(&self.definition, Some(entry))),
             _ => None,
         }
     }

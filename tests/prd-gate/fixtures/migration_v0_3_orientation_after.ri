@@ -1,0 +1,5 @@
+structure def Nozzle {
+    let tilt = orient_axis_angle(dir(1, 0, 0), 30deg)
+    let aim = orient_look_at(dir(1, 0, 0), dir(0, 0, 1))
+    let square = orient_basis(dir(1, 0, 0), dir(0, 1, 0), dir(0, 0, 1))
+}

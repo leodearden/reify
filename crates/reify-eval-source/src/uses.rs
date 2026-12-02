@@ -6,11 +6,11 @@
 //!
 //! A constructor call counts only from a unit. One written where this output
 //! builds no unit is therefore no use: in a member at or below an else branch
-//! or a match arm, a collection's or keyed sub's arguments, or the
-//! assignments of braces that declare a `let` or that no one scope can bind.
-//! A definition constructed only there reads as unused. A guarded member, a
-//! member of a `where` block's then-branch and a guard's condition have
-//! units, so a call written there counts.
+//! or a match arm, a collection's or keyed sub's arguments, or what is written
+//! in braces that no one scope can bind. A definition constructed only there
+//! reads as unused. A guarded member, a member of a `where` block's
+//! then-branch or of a sub's braces, and a guard's condition have units, so a
+//! call written there counts.
 
 use reify_core::{DefinitionName, Type};
 
@@ -62,7 +62,8 @@ impl Uses {
     }
 
     /// The uses of each member of `members`, of a definition declared in
-    /// `declaring`, at any depth.
+    /// `declaring`, at any depth: in a group's branches and in a sub's or a
+    /// keyed entry's braces.
     fn of_members<'p, 'm>(
         &mut self,
         members: &MemberTable,
@@ -84,8 +85,8 @@ impl Uses {
                 }
                 DeclaredType::None | DeclaredType::Written(_) => {}
             }
-            for branch in &member.branches {
-                self.of_members(branch, declaring, modules);
+            for held in member.held_tables() {
+                self.of_members(held, declaring, modules);
             }
         }
     }

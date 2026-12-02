@@ -214,10 +214,8 @@ pub(crate) const FIRST_ARG_TYPED_NAMES: &[&str] = &[
 /// Groups below are by owning registry task, and every entry has a verified one
 /// — the manifest is a ledger of live deferrals, not a graveyard.
 ///
-/// `RepresentationWithin` (last group) was the last entry to get an owner: it is
-/// constraint-position only, so no value-returning τ enumeration reached it.
-/// #7035 ruled it onto τ8 as an `EnginePostProcess` row — see
-/// `docs/prds/v0_6/builtin-signature-registry.md` §3 decision 4.
+/// #10891 registered `RepresentationWithin`'s τ8 `EnginePostProcess` row (the
+/// #7035 ruling), so it has left this manifest.
 ///
 /// # Screened out — names that look eval-dispatchable but never reach a call site
 ///
@@ -250,9 +248,10 @@ pub(crate) const FIRST_ARG_TYPED_NAMES: &[&str] = &[
 /// removing the group from this manifest is part of that task's diff, and
 /// `eval_deferred_names_are_disjoint_from_every_registered_family` is what
 /// turns a forgotten removal from a silent stale claim into a RED test.
-/// #5476 discharged the 13 `prb_*` ctors into `FLEXURE_CTOR_FN_NAMES`, and
+/// #5476 discharged the 13 `prb_*` ctors into `FLEXURE_CTOR_FN_NAMES`,
 /// #8119 the two scalar trajectory intrinsics into
-/// `TRAJECTORY_SCALAR_INTRINSIC_NAMES`, so the dated "Derivation
+/// `TRAJECTORY_SCALAR_INTRINSIC_NAMES`, and #10891 `RepresentationWithin` into
+/// its registry row, so the dated "Derivation
 /// (2026-08-29)" counts above record that measurement, not this slice's
 /// current length.
 ///
@@ -354,27 +353,6 @@ pub(crate) const EVAL_DEFERRED_BUILTIN_NAMES: &[&str] = &[
     "evaluate_profile_ddot_at",
     "profile_duration",
     "piecewise_polynomial",
-    // --- representation-tolerance constraint verb — owner #6010 (registry τ8) / #6944 ---
-    // It lands as an `EnginePostProcess` row, per the #7035 ruling
-    // (`docs/prds/v0_6/builtin-signature-registry.md` §9 τ-queries/selectors).
-    //
-    // `RepresentationWithin(subject, bound)` is a landed language feature
-    // (#4198/#4199/#6167/#6170), specified by
-    // `docs/prds/v0_6/precision-nominal-representation-guarantee.md`. It is
-    // recognised engine-side by exact name in `reify-eval`'s
-    // `tolerance_combine::match_representation_within_shape` and reaches no
-    // compiler classification family. It is NOT a typo and NOT dead.
-    //
-    // It is the only manifest entry that appears exclusively in CONSTRAINT
-    // position, which is why the value-returning τ enumerations missed it. The
-    // fallback's mistyping IS observable: it types the call as its StructureRef
-    // subject, so every site draws `constraint expression has type <Subject>,
-    // expected Bool`. τ8's `Const(Bool)` row removes that warning.
-    //
-    // Deliberately NOT snake_case: the surface spelling is PascalCase, unlike
-    // every other name here. Do not "normalise" it — the engine matches this
-    // exact string.
-    "RepresentationWithin",
 ];
 
 /// A [`BUILTIN_NAME_FAMILIES`] row: the slice paired with its own identifier,

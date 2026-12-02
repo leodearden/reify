@@ -1,5 +1,6 @@
 //! The registry: one `registry!` group per [`BindingKind`](crate::BindingKind)
-//! that holds rows — EvalBuiltin (parse + analysis) and Relation. Each group's
+//! that holds rows — EvalBuiltin (parse + analysis), Relation and
+//! EnginePostProcess (the representation-tolerance verb). Each group's
 //! comment states the basis its rows share; migration history is in
 //! `docs/prds/v0_6/builtin-signature-registry.md` and
 //! `docs/prds/v0_6/builtin-registry-migration-and-interception-classifier.md`.
@@ -295,6 +296,31 @@ crate::macros::registry! {
             basis: Doc("docs/design/geometric-relations.md §3.1")
         },
     }
+
+    // ── EnginePostProcess group ─────────────────────────────────────────────
+    //
+    // The representation-tolerance constraint verb. Its spec's home is
+    // docs/prds/v0_6/builtin-signature-registry.md §9 (τ-queries/selectors).
+    // The name is PascalCase on purpose: the engine compares the exact string.
+    // Compiler typing comes from this row through reify-compiler's
+    // builtin_registry seam, and the call stays a FunctionCall. The exhaustive
+    // reify-eval binding of `EnginePostProcessId` (retiring
+    // tolerance_combine.rs's exact-name compare) and the move of the fixtures
+    // to the id are #6944's.
+    //
+    // Ledgered exemption: in value position the call types Bool but has no
+    // evaluator (eval_builtin answers Undef, as it did before the row). A
+    // value-position diagnostic is #6944's.
+    EnginePostProcess => EnginePostProcessId, as_engine_post_process {
+        RepresentationWithin {
+            name: "RepresentationWithin",
+            family: RepresentationTolerance,
+            arity: Exact(2),
+            arg_slots: [Any, Any],
+            result: Const(Type::Bool),
+            basis: Ruling("#7035")
+        },
+    }
 }
 
 /// The names of every row whose signature has no independent justification
@@ -466,6 +492,10 @@ mod tests {
         assert_eq!(
             rows_bound_by(BindingKind::Relation).count(),
             RelationKind::COUNT
+        );
+        assert_eq!(
+            rows_bound_by(BindingKind::EnginePostProcess).count(),
+            EnginePostProcessId::COUNT
         );
     }
 
@@ -891,30 +921,40 @@ mod lint {
     /// so the skip is unreachable today. It exists so the first τ to register
     /// one gets a green test and a documented rule instead of a mystery
     /// failure in a lint it had no reason to read.
+    ///
+    /// # A PascalCase name is its own ident
+    ///
+    /// `RepresentationWithin` is spelled in PascalCase at the surface, and the
+    /// engine compares that exact string, so its ident is the name verbatim.
+    /// A name starting with an uppercase letter is therefore compared with the
+    /// ident itself rather than with the ident's snake_case form.
     #[test]
     fn every_variant_ident_matches_its_row_name() {
         for id in BuiltinId::iter() {
             let variant = format!("{id:?}");
             let r = row_for(id);
-            let snake = to_snake_case(&variant);
+            let form = if r.name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                variant.clone()
+            } else {
+                to_snake_case(&variant)
+            };
             if name_group(r.name).len() > 1 {
                 // Overloaded name: two idents, one name — see the doc above.
                 assert!(
-                    snake.starts_with(r.name),
+                    form.starts_with(r.name),
                     "BuiltinId::{variant} is one row of the overloaded name \
-                     group {:?}, so its snake_case form {snake:?} is not \
-                     required to EQUAL the name — but it must still start with \
-                     it, or the ident has drifted onto an unrelated builtin",
+                     group {:?}, so its name form {form:?} is not required to \
+                     EQUAL the name — but it must still start with it, or the \
+                     ident has drifted onto an unrelated builtin",
                     r.name
                 );
                 continue;
             }
             assert_eq!(
-                snake,
-                r.name,
-                "BuiltinId::{variant} declares name {:?}, but its snake_case \
-                 form is {snake:?} — the macro takes the two independently, so \
-                 a typo in either shows up only here",
+                form, r.name,
+                "BuiltinId::{variant} declares name {:?}, but its name form is \
+                 {form:?} — the macro takes the two independently, so a typo in \
+                 either shows up only here",
                 r.name
             );
         }

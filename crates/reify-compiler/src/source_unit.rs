@@ -17,8 +17,8 @@ use reify_ir::{CompiledExpr, CompiledExprKind, CompiledFunction};
 use crate::expr::compile_expr_guarded_with_expected;
 use crate::scope::CompilationScope;
 use crate::source_unit_tables::{
-    CompiledSourceUnit, InstanceRequest, LOCAL_REFERENCE_ENTITY, LocalReference, ReferenceRead,
-    ReferenceRoot, RequestArgument, SourceStep,
+    CompiledSourceUnit, InstanceRequest, LOCAL_REFERENCE_ENTITY, LocalReference, MissingMember,
+    ReferenceRead, ReferenceRoot, RequestArgument, SourceStep,
 };
 
 /// Which compile an expression gets.
@@ -62,12 +62,13 @@ pub struct ElementBinder<'s> {
     pub definition: &'s str,
 }
 
-/// The unit being compiled: how its names resolve, and the table of the
-/// references it reads.
+/// The unit being compiled: how its names resolve, the table of the
+/// references it reads, and the members its paths found missing.
 pub(crate) struct SourceUnitRecorder<'u> {
     names: SourceUnitNames<'u>,
     element: Option<ElementBinder<'u>>,
     references: RefCell<Vec<LocalReference>>,
+    missing_members: RefCell<Vec<MissingMember>>,
 }
 
 impl<'u> SourceUnitRecorder<'u> {
@@ -76,6 +77,7 @@ impl<'u> SourceUnitRecorder<'u> {
             names,
             element,
             references: RefCell::default(),
+            missing_members: RefCell::default(),
         }
     }
 
@@ -104,6 +106,12 @@ impl<'u> SourceUnitRecorder<'u> {
             .map(|r| r.id.clone());
         let id = known.unwrap_or_else(|| self.mint(root, steps, read));
         CompiledExpr::value_ref(id, ty)
+    }
+
+    /// A member a path of the unit looked for on an instance and found
+    /// missing.
+    pub(crate) fn missing_member(&self, missing: MissingMember) {
+        self.missing_members.borrow_mut().push(missing);
     }
 
     /// A read of the unknown an `auto` argument for `parameter` stands for,
@@ -174,6 +182,7 @@ pub fn compile_source_unit(
         expr: tree,
         references,
         instance_requests,
+        missing_members: recorder.missing_members.into_inner(),
     }
 }
 

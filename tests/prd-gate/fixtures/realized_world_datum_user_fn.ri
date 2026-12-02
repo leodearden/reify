@@ -1,5 +1,6 @@
 // realized-world-evaluation PRD (docs/prds/v0_6/realized-world-evaluation.md) baseline, main dd2a97059a 2026-11-17.
 // Row B4. Today: `a` is undef and the pattern gets undef.
+// After #10154: `a` displays the axis and the pattern builds.
 module realized_world_datum_user_fn
 
 fn ax_of(c : Solid) -> Axis { c.axis }

@@ -1,19 +1,21 @@
 // Geometry operation compilation: evaluates CompiledGeometryOp into runtime GeometryOp.
 //
-// Free functions with no Engine coupling — they take values, functions, meta_map
-// as plain arguments.
+// Free functions with no Engine coupling — they read their arguments through an
+// `OpEnv` (values, functions, meta_map) passed as a plain argument.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use reify_core::Diagnostic;
+use reify_expr::RealizedAnswer;
+use reify_ir::realized_query::{DatumMember, RealizedQueryKind};
 use reify_ir::{
-    CompiledFunction, GeometryHandleId, GeometryKernel, KernelHandle, KernelId, UnitVec3,
-    ValueMap, decode_direction,
+    GeometryHandleId, GeometryKernel, KernelHandle, KernelId, UnitVec3, ValueMap, decode_direction,
 };
 use reify_solver_elastic::DEGENERATE_RING_AREA_TOLERANCE;
 
-use crate::eval_ctx_with_meta;
 use crate::kernel_owner::resolve_owning_kernel_name;
+use crate::op_env::OpEnv;
+use crate::realized_world::{CapabilityRoute, RealizedWorld, first_leaf_target, route_capability};
 
 pub(crate) mod symbolic_cell_mint;
 
@@ -33,116 +35,6 @@ pub(crate) const DEGENERATE_LENGTH_M: f64 = 1e-12;
 /// well-defined revolved solid. Boundary semantics are pinned by
 /// `build_revolve_angle_*_threshold_*` tests.
 pub(crate) const DEGENERATE_ANGLE_RAD: f64 = 1e-12;
-
-/// Routing outcome returned by [`gate_query_capability`].
-///
-/// Maps directly to the downstream dispatcher choice:
-/// - `Occt` → invoke the OCCT BRep kernel
-/// - `Manifold` → invoke the Manifold Mesh kernel
-/// - `Unsupported` → fail closed; the caller maps this to `None` so the cell
-///   retains `Value::Undef` (the existing fall-through-is-preservation
-///   contract invariant).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // used in #[cfg(test)] and by downstream dispatcher tasks (KGQ-ο/π/ρ)
-pub(crate) enum CapabilityRoute {
-    /// Route to the OCCT BRep kernel.
-    Occt,
-    /// Route to the Manifold Mesh kernel.
-    Manifold,
-    /// Query is unsupported for this repr; fail closed.
-    ///
-    /// The gate has already pushed a `Diagnostic::error` carrying
-    /// [`reify_types::DiagnosticCode::QueryNotSupportedOnRepr`] onto the
-    /// diagnostics vec.
-    Unsupported,
-}
-
-/// Capability-gating decision + diagnostic helper (PRD §5.4).
-///
-/// Maps `(produced_repr, query.capability_kind())` to a [`CapabilityRoute`]:
-///
-/// | repr          | capability    | route       | diagnostic |
-/// |---------------|---------------|-------------|------------|
-/// | BRep          | BRepOnly      | Occt        | —          |
-/// | BRep          | BRepAndMesh   | Occt        | —          |
-/// | BRep          | MeshOnly      | Unsupported | Error      |
-/// | Mesh          | MeshOnly      | Manifold    | —          |
-/// | Mesh          | BRepAndMesh   | Manifold    | —          |
-/// | Mesh          | BRepOnly      | Unsupported | Error      |
-/// | Sdf/Voxel/VolumeMesh | any    | Unsupported | Error      |
-///
-/// # Fail-closed contract
-///
-/// Every `Unsupported` branch pushes exactly one
-/// `Diagnostic::error(...).with_code(DiagnosticCode::QueryNotSupportedOnRepr)`
-/// onto `diagnostics`, then returns `Unsupported`. The caller must map
-/// `Unsupported` → `None` → `Value::Undef` (the existing fall-through-
-/// is-preservation contract). This function never panics.
-///
-/// # Message text
-///
-/// The 'requires' clause is derived from the query's capability kind:
-/// - `BRepOnly` → `'<name>' requires BRep representation; this geometry is realized as <repr>`
-/// - `MeshOnly` → `'<name>' requires Mesh representation; this geometry is realized as <repr>`
-/// - `BRepAndMesh` → `'<name>' requires BRep or Mesh representation; this geometry is realized as <repr>`
-///
-/// `query_display_name` is the user-written `.ri` helper name (e.g.
-/// `"curvature"`, `"edge_length"`) — thread it like existing `&function.name`
-/// callers. `produced_repr` is rendered via `{:?}` (`"Mesh"`, `"BRep"`, …).
-///
-/// # Exhaustiveness
-///
-/// The inner `match produced_repr` covers all five [`reify_types::ReprKind`]
-/// variants explicitly (no `_` wildcard) so a future repr addition is a
-/// compile error at this site.
-/// Core `(QueryCapability, ReprKind)` → `CapabilityRoute` decision + diagnostic
-/// push (task #4812, P0β refactor).
-///
-/// Shared by the geometry-query path ([`gate_query_capability`]) and the new
-/// region-selector path (`resolve_selector_to_list`).  Pushes exactly one
-/// `Diagnostic::error(...).with_code(QueryNotSupportedOnRepr)` on
-/// `Unsupported`; the caller maps `Unsupported` → `Value::Undef`.
-#[allow(dead_code)] // used by gate_query_capability + region path; KGQ-ο/π/ρ will use directly
-pub(crate) fn route_capability(
-    capability: reify_ir::QueryCapability,
-    produced_repr: reify_ir::ReprKind,
-    query_display_name: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> CapabilityRoute {
-    use reify_core::DiagnosticCode;
-    use reify_ir::{QueryCapability, ReprKind};
-
-    let requires_clause = match capability {
-        QueryCapability::BRepOnly => "requires BRep representation",
-        QueryCapability::MeshOnly => "requires Mesh representation",
-        QueryCapability::BRepAndMesh => "requires BRep or Mesh representation",
-    };
-
-    let unsupported = |diagnostics: &mut Vec<Diagnostic>| {
-        diagnostics.push(
-            Diagnostic::error(format!(
-                "'{query_display_name}' {requires_clause}; \
-                 this geometry is realized as {produced_repr:?}"
-            ))
-            .with_code(DiagnosticCode::QueryNotSupportedOnRepr),
-        );
-        CapabilityRoute::Unsupported
-    };
-
-    match produced_repr {
-        ReprKind::BRep => match capability {
-            QueryCapability::BRepOnly | QueryCapability::BRepAndMesh => CapabilityRoute::Occt,
-            QueryCapability::MeshOnly => unsupported(diagnostics),
-        },
-        ReprKind::Mesh => match capability {
-            QueryCapability::MeshOnly | QueryCapability::BRepAndMesh => CapabilityRoute::Manifold,
-            QueryCapability::BRepOnly => unsupported(diagnostics),
-        },
-        ReprKind::Sdf => unsupported(diagnostics),
-        ReprKind::Voxel => unsupported(diagnostics),
-        ReprKind::VolumeMesh => unsupported(diagnostics),
-    }
-}
 
 #[allow(dead_code)]
 // G-allow: no production caller yet (unit tests in geometry_ops/tests.rs only; the region path calls route_capability directly); wiring it into try_eval_geometry_query per PRD §5.4, or deleting it, is owned by #8192
@@ -171,12 +63,10 @@ pub(crate) fn eval_named_arg(
     name: &str,
     kind_label: impl std::fmt::Display,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<reify_ir::Value> {
-    let value = lookup_named_arg_value(name, args, values, functions, meta_map);
+    let value = lookup_named_arg_value(name, args, env);
     if value.is_none() {
         diagnostics.push(Diagnostic::warning(format!(
             "missing required geometry argument '{}' for {}",
@@ -201,15 +91,10 @@ pub(crate) fn eval_named_arg(
 fn lookup_named_arg_value(
     name: &str,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
 ) -> Option<reify_ir::Value> {
     let (_, expr) = args.iter().find(|(n, _)| n == name)?;
-    Some(reify_expr::eval_expr(
-        expr,
-        &eval_ctx_with_meta(values, functions, meta_map),
-    ))
+    Some(env.eval(expr))
 }
 
 /// Look up a named argument, evaluate it, and convert to a finite `f64`.
@@ -226,18 +111,14 @@ pub(crate) fn eval_named_arg_f64(
     name: &str,
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<f64> {
     let value = eval_named_arg(
         name,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     match value.as_f64() {
@@ -326,9 +207,7 @@ pub(crate) fn eval_named_arg_length(
     name: &str,
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> LengthArg {
     // A missing arg is `Invalid`, not `Unresolved`: `eval_named_arg` has
@@ -337,9 +216,7 @@ pub(crate) fn eval_named_arg_length(
         name,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     ) else {
         return LengthArg::Invalid;
@@ -519,9 +396,7 @@ pub(crate) fn required_length_arg(
     name: &str,
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<f64, String> {
     length_arg_to_result(
@@ -529,9 +404,7 @@ pub(crate) fn required_length_arg(
             name,
             kind_label,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         ),
         name,
@@ -616,18 +489,14 @@ pub(crate) fn required_length_value(
     name: &str,
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::Value, String> {
     required_length_values(
         [name],
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .map(|[v]| v)
@@ -734,18 +603,14 @@ fn required_angle_arg(
     name: &str,
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<f64, String> {
     let Some(value) = eval_named_arg(
         name,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     ) else {
         // `eval_named_arg` has already named the culprit; adding a dimension
@@ -766,18 +631,14 @@ fn required_angle_value(
     name: &str,
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::Value, String> {
     required_angle_arg(
         name,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .map(reify_ir::Value::angle)
@@ -798,9 +659,7 @@ fn required_angle_args<const N: usize>(
     names: [&str; N],
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<[f64; N], String> {
     required_args_with(names, |name| {
@@ -808,9 +667,7 @@ fn required_angle_args<const N: usize>(
             name,
             kind_label,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         )
     })
@@ -840,18 +697,14 @@ fn required_length_values<const N: usize>(
     names: [&str; N],
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<[reify_ir::Value; N], String> {
     required_length_args(
         names,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .map(|si| si.map(reify_ir::Value::length))
@@ -888,9 +741,7 @@ fn required_length_args<const N: usize>(
     names: [&str; N],
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<[f64; N], String> {
     required_args_with(names, |name| {
@@ -898,9 +749,7 @@ fn required_length_args<const N: usize>(
             name,
             kind_label,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         )
     })
@@ -921,13 +770,10 @@ fn required_length_args<const N: usize>(
 /// ([`accept_variadic_length_args`], `curve_nurbs_curve`'s phase-1 head loop).
 pub(crate) fn eval_all_args_to_values(
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
 ) -> Vec<reify_ir::Value> {
-    let ctx = eval_ctx_with_meta(values, functions, meta_map);
     args.iter()
-        .map(|(_, expr)| reify_expr::eval_expr(expr, &ctx))
+        .map(|(_, expr)| env.eval(expr))
         .collect()
 }
 
@@ -1370,198 +1216,6 @@ fn canonical_subhandle_ids(
         .collect()
 }
 
-/// The curated sub-shape selector argument names carried by a
-/// [`reify_compiler::CompiledGeometryOp::Modify`] op (task 5208).
-///
-/// **Lockstep invariant** — this set MUST mirror the selector argument names
-/// emitted by `reify_compiler::geometry_modify::compile_modify_op`: `"edges"`
-/// (3-arg `fillet` / `chamfer`, 4-arg `chamfer_asymmetric`), `"faces"` (4-arg
-/// curated `draft`) and `"open_faces"` (3-arg `shell_open`). A curated form
-/// added there without a matching name here silently loses inline-selector
-/// pre-hydration (it would fall back to the pure-eval `Undef` error path);
-/// the eval arms that consume these args are the `resolve_curated_edges_p2`
-/// call sites in `compile_geometry_op`.
-const CURATED_SELECTOR_ARG_NAMES: &[&str] = &["edges", "faces", "open_faces"];
-
-/// Per-realization-walk memo for [`prehydrate_inline_curated_selector_args`],
-/// keyed on the selector argument's [`reify_ir::CompiledExpr::content_hash`]
-/// (task 5208).
-///
-/// # Why memoize
-///
-/// The same AUTHORED op is dispatched once per realization of its parent, and
-/// an entity that is both its own named realization AND an operand of a later
-/// boolean realizes twice — `examples/topology_selectors/bottom_deck_selectors.ri`
-/// records 10 curated `Fillet` ops for 7 authored fillets for exactly that
-/// reason. A named-let selector pays its kernel query once (at its scheduled
-/// `HydrateCell` slot); without this memo the INLINE form — the authoring
-/// shape the docs steer designers toward — would pay a full
-/// `resolve_with_attributes` round-trip (out-of-process under
-/// `OcctKernelHandle::spawn()`) on every one of those dispatches.
-///
-/// # Why the key is sufficient
-///
-/// A resolution is a pure function of `(selector_expr, named_steps, values,
-/// table, realized_reprs, kernel)`. Across one call of the realization walk
-/// that owns the memo, all five non-expr inputs are FIXED: `named_steps`,
-/// `values`, `table` and `realized_reprs` are shared `&` borrows for the
-/// walk's whole lifetime, and kernel handles are immutable once created (an op
-/// produces a NEW handle rather than mutating an input), so re-resolving an
-/// already-resolved selector against an already-realized parent is guaranteed
-/// to yield the same ids. The expression's content hash therefore identifies
-/// the resolution completely. The memo MUST NOT outlive one walk — construct
-/// it at the top of the realization loop and drop it there.
-pub(crate) type InlineSelectorMemo = HashMap<reify_core::ContentHash, reify_ir::Value>;
-
-/// Pre-resolve an **inline** curated edge/face selector argument of a
-/// `Modify` op to a concrete `Value::List<Geometry>` literal, using the kernel
-/// at the in-loop slot where the op's parent solid is already realized
-/// (task 5208).
-///
-/// # Why this exists (the inline-vs-named-let reachability gap)
-///
-/// The curated eval arms (`modify_fillet` / `modify_chamfer` / …) evaluate
-/// their `edges`/`faces` argument with the **pure, kernel-free**
-/// [`reify_expr::eval_expr`]. That works when the designer binds the selector
-/// to its own `let` —
-///
-/// ```ri
-/// let e = edges_parallel_to(b, up, 1deg)   // ← a top-level value CELL
-/// let f = fillet(b, e, 3mm)                // ← arg is ValueRef(e): already a List
-/// ```
-///
-/// — because the cell is hydrated to a `List<Geometry>` by
-/// [`crate::Engine::hydrate_value_cell_in_loop`] at its scheduled `HydrateCell`
-/// slot, so the pure evaluator just reads the resolved list out of `values`.
-///
-/// It does **not** work when the selector is written INLINE at the call site —
-///
-/// ```ri
-/// let f = fillet(b, edges_parallel_to(b, up, 1deg), 3mm)   // ← no cell exists
-/// ```
-///
-/// — because an inline argument expression is not a top-level value cell, so
-/// nothing hydrates it: the kernel-free evaluator cannot execute the
-/// kernel-bearing topology query and yields `Value::Undef`, and the eval arm
-/// then rejects the op ("the edge selector cannot be resolved at the point this
-/// fillet runs"). Inline selectors are the natural authoring form (every
-/// curated fillet in `examples/topology_selectors/bottom_deck_selectors.ri`
-/// writes one), so the capability was unreachable from the production `.ri`
-/// pipeline despite the named-let path passing its e2e.
-///
-/// This helper closes that gap at the realization slot: it performs the same
-/// resolution `hydrate_value_cell_in_loop` branch (b) performs for a cell —
-/// [`resolve_selector_to_list`], the kernel-bearing query — but for an
-/// argument expression, and rewrites the argument to a literal carrying the
-/// result so the downstream pure eval arm reads a `List` exactly as it would
-/// for the named-let form. The two forms therefore converge on ONE resolution
-/// policy (`resolve_selector_to_list`), rather than the inline form getting a
-/// second, divergent one.
-///
-/// # Contract
-///
-/// * Returns `None` — meaning "use the original op unchanged" — for every op
-///   that is not a `Modify`, that carries no curated selector argument, or
-///   whose curated arguments the pure evaluator can ALREADY produce as a
-///   `List` (the named-let form). Every such op is byte-identical to
-///   pre-5208 behaviour; the fast path is a match + a name compare.
-/// * Only an argument whose pure evaluation is **not** a `Value::List` is
-///   offered to `resolve_selector_to_list`, and only a `Value::List` result is
-///   substituted. A selector that genuinely cannot resolve (`None`, or the
-///   gated `Value::Undef`) is left untouched so the eval arm emits its own
-///   actionable diagnostic — this helper never converts a hard failure into a
-///   silent all-edges fallback.
-/// * An **empty** resolved list is substituted verbatim: distinguishing
-///   "selector present but matched nothing" from "no selector at all" is the
-///   eval arm's `E_EMPTY_SELECTION` guard's job, not this helper's.
-/// * **Silent on failure.** Diagnostics that [`resolve_selector_to_list`]
-///   pushes on a path whose result is then DISCARDED (the #4812 capability
-///   gate's `QueryNotSupportedOnRepr` Error, the kernel-error / `ByRole` /
-///   provenance warnings — all of which return `Undef`) are buffered and
-///   dropped, so the eval arm stays the single reporter for a selector that
-///   did not resolve. Without this the designer would see the same authoring
-///   mistake reported twice per dispatch (and the op is re-dispatched
-///   whenever its parent realizes more than once).
-/// * **Memoized per realization walk** via `memo`: see [`InlineSelectorMemo`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prehydrate_inline_curated_selector_args(
-    op: &reify_compiler::CompiledGeometryOp,
-    named_steps: &HashMap<String, KernelHandle>,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
-    kernel: &mut dyn GeometryKernel,
-    table: &reify_ir::TopologyAttributeTable,
-    realized_reprs: &HashMap<reify_core::identity::RealizationNodeId, reify_ir::ReprKind>,
-    memo: &mut InlineSelectorMemo,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<reify_compiler::CompiledGeometryOp> {
-    let reify_compiler::CompiledGeometryOp::Modify { args, .. } = op else {
-        return None;
-    };
-    // Collect (arg index, resolved list) for every curated selector argument the
-    // PURE evaluator cannot already produce as a `List<Geometry>`. Collected
-    // first (rather than mutating as we go) so the common no-op case never
-    // clones the op.
-    let mut resolved: Vec<(usize, reify_ir::Value)> = Vec::new();
-    for (idx, (name, expr)) in args.iter().enumerate() {
-        if !CURATED_SELECTOR_ARG_NAMES.contains(&name.as_str()) {
-            continue;
-        }
-        // Named-let form: the cell is already hydrated, the pure eval yields the
-        // list. Leave it alone — re-resolving would re-run the kernel query.
-        if matches!(
-            reify_expr::eval_expr(expr, &eval_ctx_with_meta(values, functions, meta_map)),
-            reify_ir::Value::List(_)
-        ) {
-            continue;
-        }
-        // Memo hit: this exact selector expression already resolved during this
-        // realization walk (the SAME authored op re-dispatches once per parent
-        // realization). Reuse the list — a repeat is a pure kernel round-trip
-        // with no new information. A memoized entry is by construction a
-        // `List` (only the success path is inserted), and the resolution that
-        // produced it emitted no diagnostics (see below), so replaying it
-        // needs no diagnostic replay either.
-        if let Some(cached) = memo.get(&expr.content_hash) {
-            resolved.push((idx, cached.clone()));
-            continue;
-        }
-        // Buffer-then-merge — the same scratch-buffer contract
-        // [`eval_variadic_composition_symbolic`] already uses in this file:
-        // `resolve_selector_to_list` reports on paths
-        // whose value we discard, and a discarded resolution must stay silent —
-        // the eval arm's own "did not resolve to a concrete edge list" Err is
-        // the single designer-facing report for that case.
-        let mut scratch: Vec<Diagnostic> = Vec::new();
-        if let Some(value @ reify_ir::Value::List(_)) = resolve_selector_to_list(
-            expr,
-            named_steps,
-            values,
-            kernel,
-            table,
-            realized_reprs,
-            &mut scratch,
-        ) {
-            diagnostics.append(&mut scratch);
-            memo.insert(expr.content_hash, value.clone());
-            resolved.push((idx, value));
-        }
-    }
-    if resolved.is_empty() {
-        return None;
-    }
-    let mut rewritten = op.clone();
-    let reify_compiler::CompiledGeometryOp::Modify { args, .. } = &mut rewritten else {
-        unreachable!("`rewritten` is a clone of the `Modify` op matched above");
-    };
-    let list_geometry = reify_core::Type::List(Box::new(reify_core::Type::Geometry));
-    for (idx, value) in resolved {
-        args[idx].1 = reify_ir::CompiledExpr::literal(value, list_geometry.clone());
-    }
-    Some(rewritten)
-}
-
 /// Op-specific user-facing wording for the shared legacy-P2 curated-edge
 /// resolver [`resolve_curated_edges_p2`]. The resolution POLICY is identical
 /// across the three local-feature ops (Fillet, Chamfer, ChamferAsymmetric);
@@ -1750,18 +1404,14 @@ fn required_pattern_count(
     name: &str,
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<usize, String> {
     let raw = eval_named_arg_f64(
         name,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .ok_or_else(|| format!("missing or non-finite argument '{name}' for {kind_label}"))?;
@@ -1835,18 +1485,14 @@ fn required_positive_profile_dimensions<const N: usize>(
     names: [&str; N],
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<[reify_ir::Value; N], String> {
     let si = required_length_args(
         names,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     for (value, name) in si.iter().zip(names) {
@@ -2056,18 +1702,14 @@ fn required_resolved_arg(
     name: &str,
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::Value, String> {
     let value = eval_named_arg(
         name,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .ok_or_else(|| format!("missing required argument '{name}' for {kind_label}"))?;
@@ -2097,18 +1739,14 @@ fn required_direction_arg(
     name: &str,
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<UnitVec3, String> {
     let value = required_resolved_arg(
         name,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     decode_direction(&value).map_err(|e| labelled(kind_label, format_args!("{name}: {e}")))
@@ -2139,18 +1777,14 @@ fn required_length_point3_arg<N: std::fmt::Display + Copy>(
     component_names: [N; 3],
     kind_label: impl std::fmt::Display + Copy,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<[f64; 3], String> {
     let value = required_resolved_arg(
         name,
         kind_label,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     accept_length_point3(
@@ -2165,6 +1799,22 @@ fn required_length_point3_arg<N: std::fmt::Display + Copy>(
         },
         diagnostics,
     )
+}
+
+/// [`compile_geometry_op_in`] over an [`OpEnv`] built from the three
+/// evaluation inputs, for the unit tests and the characterization probe.
+#[cfg(any(test, feature = "test-instrumentation"))]
+pub(crate) fn compile_geometry_op(
+    op: &reify_compiler::CompiledGeometryOp,
+    values: &ValueMap,
+    step_handles: &[GeometryHandleId],
+    functions: &[reify_ir::CompiledFunction],
+    meta_map: &crate::op_env::MetaMap,
+    named_steps: &HashMap<String, reify_ir::KernelHandle>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<reify_ir::GeometryOp, String> {
+    let env = OpEnv::new(values, functions, meta_map);
+    compile_geometry_op_in(op, &env, step_handles, named_steps, diagnostics)
 }
 
 /// Translate a compiled geometry operation into a runtime `GeometryOp` by
@@ -2195,9 +1845,9 @@ fn required_length_point3_arg<N: std::fmt::Display + Copy>(
 /// `Error`-severity diagnostic; the `Warning` carries the full, per-argument
 /// explanation.
 ///
-/// # Ordering invariant for `functions`
+/// # Ordering invariant for `env.functions`
 ///
-/// `functions` is the slice of [`CompiledFunction`]s from the module.  The
+/// `env.functions` is the slice of [`reify_ir::CompiledFunction`]s from the module.  The
 /// evaluator passes the *full* module-level slice so that any expression
 /// inside an op's args can reference user-defined functions by index.
 /// Forward references within the same structure are resolved during
@@ -2205,12 +1855,10 @@ fn required_length_point3_arg<N: std::fmt::Display + Copy>(
 /// to keep indices valid.  Callers that construct a partial functions slice
 /// (e.g. for testing) must ensure indices in compiled expressions stay
 /// in-bounds or the lookup will silently return `Value::Undef`.
-pub(crate) fn compile_geometry_op(
+pub(crate) fn compile_geometry_op_in(
     op: &reify_compiler::CompiledGeometryOp,
-    values: &ValueMap,
+    env: &OpEnv<'_>,
     step_handles: &[GeometryHandleId],
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
@@ -2301,7 +1949,7 @@ pub(crate) fn compile_geometry_op(
     match op {
         CompiledGeometryOp::Primitive { kind, args } => lookup_primitive(*kind)
             .ok_or_else(|| format!("no registered compiler for {:?}", kind))?
-            (kind, args, values, functions, meta_map, diagnostics),
+            (kind, args, env, diagnostics),
         CompiledGeometryOp::Boolean { op, left, right } => {
             // Fail-fast: `?` on `left` short-circuits before `right` is resolved,
             // so at most one "unresolvable GeomRef::Step" Error surfaces per
@@ -2329,19 +1977,19 @@ pub(crate) fn compile_geometry_op(
             let target_id = resolve_geom_ref(target, step_handles)?;
             lookup_modify(*kind)
                 .ok_or_else(|| format!("no registered compiler for {:?}", kind))?
-                (kind, target_id, step_handles, args, values, functions, meta_map, diagnostics)
+                (kind, target_id, step_handles, args, env, diagnostics)
         }
         CompiledGeometryOp::Transform { kind, target, args } => {
             let target_id = resolve_geom_ref(target, step_handles)?;
             lookup_transform(*kind)
                 .ok_or_else(|| format!("no registered compiler for {:?}", kind))?
-                (kind, target_id, args, values, functions, meta_map, diagnostics)
+                (kind, target_id, args, env, diagnostics)
         }
         CompiledGeometryOp::Pattern { kind, target, args } => {
             let target_id = resolve_geom_ref(target, step_handles)?;
             lookup_pattern(*kind)
                 .ok_or_else(|| format!("no registered compiler for {:?}", kind))?
-                (kind, target_id, args, values, functions, meta_map, diagnostics)
+                (kind, target_id, args, env, diagnostics)
         }
         CompiledGeometryOp::Sweep {
             kind,
@@ -2350,17 +1998,17 @@ pub(crate) fn compile_geometry_op(
         } => {
             lookup_sweep(*kind)
                 .ok_or_else(|| format!("no registered compiler for {:?}", kind))?
-                (kind, profiles, step_handles, named_steps, args, values, functions, meta_map, diagnostics)
+                (kind, profiles, step_handles, named_steps, args, env, diagnostics)
         }
         CompiledGeometryOp::Curve { kind, args } => {
             lookup_curve(*kind)
                 .ok_or_else(|| format!("no registered compiler for {:?}", kind))?
-                (kind, args, values, functions, meta_map, diagnostics)
+                (kind, args, env, diagnostics)
         }
         CompiledGeometryOp::Profile { kind, args } => {
             lookup_profile(*kind)
                 .ok_or_else(|| format!("no registered compiler for {:?}", kind))?
-                (kind, args, values, functions, meta_map, diagnostics)
+                (kind, args, env, diagnostics)
         }
         // u_degree, v_degree) and constructs reify_ir::GeometryOp::NurbsSurface.
         CompiledGeometryOp::Surface { kind, args } => {
@@ -2370,27 +2018,27 @@ pub(crate) fn compile_geometry_op(
                     // Evaluate all 6 named args to Values (sequential, each borrow
                     // of `diagnostics` ends before the next call).
                     let cp_val = eval_named_arg(
-                        "control_points", kind, args, values, functions, meta_map, diagnostics,
+                        "control_points", kind, args, env, diagnostics,
                     )
                     .ok_or_else(|| "nurbs_surface: missing control_points argument".to_string())?;
                     let w_val = eval_named_arg(
-                        "weights", kind, args, values, functions, meta_map, diagnostics,
+                        "weights", kind, args, env, diagnostics,
                     )
                     .ok_or_else(|| "nurbs_surface: missing weights argument".to_string())?;
                     let uk_val = eval_named_arg(
-                        "u_knots", kind, args, values, functions, meta_map, diagnostics,
+                        "u_knots", kind, args, env, diagnostics,
                     )
                     .ok_or_else(|| "nurbs_surface: missing u_knots argument".to_string())?;
                     let vk_val = eval_named_arg(
-                        "v_knots", kind, args, values, functions, meta_map, diagnostics,
+                        "v_knots", kind, args, env, diagnostics,
                     )
                     .ok_or_else(|| "nurbs_surface: missing v_knots argument".to_string())?;
                     let ud_val = eval_named_arg(
-                        "u_degree", kind, args, values, functions, meta_map, diagnostics,
+                        "u_degree", kind, args, env, diagnostics,
                     )
                     .ok_or_else(|| "nurbs_surface: missing u_degree argument".to_string())?;
                     let vd_val = eval_named_arg(
-                        "v_degree", kind, args, values, functions, meta_map, diagnostics,
+                        "v_degree", kind, args, env, diagnostics,
                     )
                     .ok_or_else(|| "nurbs_surface: missing v_degree argument".to_string())?;
 
@@ -2691,7 +2339,7 @@ pub(crate) fn compile_geometry_op(
         CompiledGeometryOp::Isosurface { grid, args } => {
             let grid_id = resolve_geom_ref(grid, step_handles)?;
 
-            let iso = lookup_named_arg_value("iso", args, values, functions, meta_map);
+            let iso = lookup_named_arg_value("iso", args, env);
             let iso_level =
                 match optional_length_value("iso", "isosurface", iso.as_ref(), diagnostics) {
                     Ok(present) => present.unwrap_or(0.0),
@@ -2725,7 +2373,7 @@ pub(crate) fn compile_geometry_op(
             // warn-and-default-to-false behaviour (decision D12 gates `iso`
             // alone) — the asymmetry above is deliberate.
             let adaptive =
-                match lookup_named_arg_value("adaptive", args, values, functions, meta_map) {
+                match lookup_named_arg_value("adaptive", args, env) {
                     None => false,
                     Some(reify_ir::Value::Bool(b)) => b,
                     Some(_) => {
@@ -2800,9 +2448,7 @@ fn resolve_geom_ref_impl(
 type PrimitiveCompileFn = fn(
     kind: &reify_compiler::PrimitiveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String>;
 
@@ -2811,9 +2457,7 @@ type ModifyCompileFn = fn(
     target_id: GeometryHandleId,
     step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String>;
 
@@ -2821,9 +2465,7 @@ type TransformCompileFn = fn(
     kind: &reify_compiler::TransformKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String>;
 
@@ -2831,9 +2473,7 @@ type PatternCompileFn = fn(
     kind: &reify_compiler::PatternKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String>;
 
@@ -2843,27 +2483,21 @@ type SweepCompileFn = fn(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String>;
 
 type CurveCompileFn = fn(
     kind: &reify_compiler::CurveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String>;
 
 type ProfileCompileFn = fn(
     kind: &reify_compiler::ProfileKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String>;
 
@@ -2872,9 +2506,7 @@ type ProfileCompileFn = fn(
 fn prim_box(
     kind: &reify_compiler::PrimitiveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // ONE grouped read, not three `?`-chained ones: a bare `box(20, 20, 10)`
@@ -2884,9 +2516,7 @@ fn prim_box(
         ["size_x", "size_y", "size_z"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Box {
@@ -2899,18 +2529,14 @@ fn prim_box(
 fn prim_cylinder(
     kind: &reify_compiler::PrimitiveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let [radius, height] = required_length_values(
         ["radius", "height"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Cylinder { radius, height })
@@ -2919,16 +2545,14 @@ fn prim_cylinder(
 fn prim_sphere(
     kind: &reify_compiler::PrimitiveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // One gated slot, so the singular form is the whole set — nothing to
     // short-circuit past.
     Ok(reify_ir::GeometryOp::Sphere {
         radius: required_length_value(
-            "radius", kind, args, values, functions, meta_map, diagnostics,
+            "radius", kind, args, env, diagnostics,
         )?,
     })
 }
@@ -2936,18 +2560,14 @@ fn prim_sphere(
 fn prim_tube(
     kind: &reify_compiler::PrimitiveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let [outer_r, inner_r, height] = required_length_values(
         ["outer_r", "inner_r", "height"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Tube {
@@ -2960,18 +2580,14 @@ fn prim_tube(
 fn prim_cone(
     kind: &reify_compiler::PrimitiveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let [bottom_radius, top_radius, height] = required_length_values(
         ["bottom_radius", "top_radius", "height"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Cone {
@@ -2984,18 +2600,14 @@ fn prim_cone(
 fn prim_wedge(
     kind: &reify_compiler::PrimitiveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let [width, depth, height, top_width] = required_length_values(
         ["width", "depth", "height", "top_width"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Wedge {
@@ -3009,18 +2621,14 @@ fn prim_wedge(
 fn prim_torus(
     kind: &reify_compiler::PrimitiveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let [major_radius, minor_radius] = required_length_values(
         ["major_radius", "minor_radius"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Torus {
@@ -3032,9 +2640,7 @@ fn prim_torus(
 fn prim_half_space(
     kind: &reify_compiler::PrimitiveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // Both are read before either `?`, so a bad normal and a bare origin are
@@ -3044,18 +2650,14 @@ fn prim_half_space(
         ["origin.x", "origin.y", "origin.z"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     let normal = required_direction_arg(
         "normal",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     let [px, py, pz] = origin?.map(reify_ir::Value::length);
@@ -3078,9 +2680,7 @@ fn modify_fillet(
     target_id: GeometryHandleId,
     _step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // R7 LENGTH chokepoint (task 5744, units-length γ; PRD
@@ -3091,9 +2691,7 @@ fn modify_fillet(
         "radius",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     let edges_expr = args.iter().find(|(n, _)| n == "edges").map(|(_, e)| e);
@@ -3104,10 +2702,7 @@ fn modify_fillet(
             radius,
         }),
         Some(expr) => {
-            let edges_val = reify_expr::eval_expr(
-                expr,
-                &eval_ctx_with_meta(values, functions, meta_map),
-            );
+            let edges_val = env.eval(expr);
             let edges = resolve_curated_edges_p2(
                 &edges_val,
                 CuratedEdgeLabels::FILLET,
@@ -3128,9 +2723,7 @@ fn modify_chamfer(
     target_id: GeometryHandleId,
     _step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // R7 LENGTH chokepoint (task 5744, units-length γ). Gated BEFORE the
@@ -3140,9 +2733,7 @@ fn modify_chamfer(
         "distance",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     let edges_expr = args.iter().find(|(n, _)| n == "edges").map(|(_, e)| e);
@@ -3153,10 +2744,7 @@ fn modify_chamfer(
             distance,
         }),
         Some(expr) => {
-            let edges_val = reify_expr::eval_expr(
-                expr,
-                &eval_ctx_with_meta(values, functions, meta_map),
-            );
+            let edges_val = env.eval(expr);
             let edges = resolve_curated_edges_p2(
                 &edges_val,
                 CuratedEdgeLabels::CHAMFER,
@@ -3177,9 +2765,7 @@ fn modify_chamfer_asymmetric(
     target_id: GeometryHandleId,
     _step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // R7 LENGTH chokepoint (task 5744, units-length γ). ONE group read, not
@@ -3189,9 +2775,7 @@ fn modify_chamfer_asymmetric(
         ["d1", "d2"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     let edges_expr = args.iter().find(|(n, _)| n == "edges").map(|(_, e)| e);
@@ -3203,10 +2787,7 @@ fn modify_chamfer_asymmetric(
             d2,
         }),
         Some(expr) => {
-            let edges_val = reify_expr::eval_expr(
-                expr,
-                &eval_ctx_with_meta(values, functions, meta_map),
-            );
+            let edges_val = env.eval(expr);
             let edges = resolve_curated_edges_p2(
                 &edges_val,
                 CuratedEdgeLabels::CHAMFER_ASYMMETRIC,
@@ -3228,9 +2809,7 @@ fn modify_shell(
     target_id: GeometryHandleId,
     _step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // R7 LENGTH chokepoint (task 5744, units-length γ). Gated BEFORE the
@@ -3239,18 +2818,13 @@ fn modify_shell(
         "thickness",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     let open_faces_expr =
         args.iter().find(|(n, _)| n == "open_faces").map(|(_, e)| e);
     if let Some(expr) = open_faces_expr {
-        let faces_val = reify_expr::eval_expr(
-            expr,
-            &eval_ctx_with_meta(values, functions, meta_map),
-        );
+        let faces_val = env.eval(expr);
         match &faces_val {
             reify_ir::Value::List(elems) => {
                 let mut raw_ids: Vec<GeometryHandleId> =
@@ -3323,10 +2897,7 @@ fn modify_shell(
     }
     let mut faces_to_remove: Vec<usize> = Vec::new();
     for (name, expr) in args.iter().filter(|(n, _)| n.starts_with("face_")) {
-        let val = reify_expr::eval_expr(
-            expr,
-            &eval_ctx_with_meta(values, functions, meta_map),
-        );
+        let val = env.eval(expr);
         match val.as_f64() {
             None => {
                 diagnostics.push(Diagnostic::warning(format!(
@@ -3377,9 +2948,7 @@ fn modify_draft(
     target_id: GeometryHandleId,
     step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // δ BREADCRUMB: this ONE read is the whole gate, deliberately. PRD §11 Q4
@@ -3401,9 +2970,7 @@ fn modify_draft(
         "angle",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     // TODO(#5818): resolve the `plane` argument here. It is read from
@@ -3430,10 +2997,7 @@ fn modify_draft(
             plane: plane_id,
         }),
         Some(expr) => {
-            let faces_val = reify_expr::eval_expr(
-                expr,
-                &eval_ctx_with_meta(values, functions, meta_map),
-            );
+            let faces_val = env.eval(expr);
             match &faces_val {
                 reify_ir::Value::List(elems) => {
                     let mut raw_ids: Vec<GeometryHandleId> =
@@ -3509,9 +3073,7 @@ fn modify_thicken(
     target_id: GeometryHandleId,
     _step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // R7 LENGTH chokepoint (task 5744, units-length γ).
@@ -3519,9 +3081,7 @@ fn modify_thicken(
         "offset",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Thicken {
@@ -3536,9 +3096,7 @@ fn modify_zone_slab(
     target_id: GeometryHandleId,
     _step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // R7 LENGTH chokepoint (task 5744, units-length γ).
@@ -3546,9 +3104,7 @@ fn modify_zone_slab(
         "width",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::ZoneSlab {
@@ -3568,9 +3124,7 @@ fn modify_offset_distance(
     kind: &reify_compiler::ModifyKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
     build: fn(GeometryHandleId, reify_ir::Value) -> reify_ir::GeometryOp,
 ) -> Result<reify_ir::GeometryOp, String> {
@@ -3578,9 +3132,7 @@ fn modify_offset_distance(
         "distance",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(build(target_id, distance))
@@ -3592,13 +3144,11 @@ fn modify_offset_solid(
     target_id: GeometryHandleId,
     _step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     modify_offset_distance(
-        kind, target_id, args, values, functions, meta_map, diagnostics,
+        kind, target_id, args, env, diagnostics,
         |target, distance| reify_ir::GeometryOp::OffsetSolid { target, distance },
     )
 }
@@ -3609,13 +3159,11 @@ fn modify_offset_surface(
     target_id: GeometryHandleId,
     _step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     modify_offset_distance(
-        kind, target_id, args, values, functions, meta_map, diagnostics,
+        kind, target_id, args, env, diagnostics,
         |target, distance| reify_ir::GeometryOp::OffsetSurface { target, distance },
     )
 }
@@ -3626,9 +3174,7 @@ fn modify_offset_curve(
     target_id: GeometryHandleId,
     _step_handles: &[GeometryHandleId],
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // R7 LENGTH chokepoint (task 5744, units-length γ). Gated BEFORE the
@@ -3637,9 +3183,7 @@ fn modify_offset_curve(
         "distance",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     let third_expr = args.iter().find(|(n, _)| n == "third").map(|(_, e)| e);
@@ -3647,14 +3191,11 @@ fn modify_offset_curve(
         None => (None, None),
         Some(expr) => {
             if let Some((_, _, kernel_handle)) =
-                resolve_parent_geometry_handle_arg(expr, values)
+                resolve_parent_geometry_handle_arg(expr, env.values)
             {
                 (Some(kernel_handle), None)
             } else {
-                let v = reify_expr::eval_expr(
-                    expr,
-                    &eval_ctx_with_meta(values, functions, meta_map),
-                );
+                let v = env.eval(expr);
                 if matches!(v, reify_ir::Value::Undef) {
                     return Err(unresolved_arg_message("third", kind));
                 }
@@ -3696,9 +3237,7 @@ fn transform_translate(
     kind: &reify_compiler::TransformKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // Every component of a translation is length-semantic (a displacement in
@@ -3707,9 +3246,7 @@ fn transform_translate(
         ["dx", "dy", "dz"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Translate {
@@ -3724,13 +3261,11 @@ fn transform_rotate(
     kind: &reify_compiler::TransformKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     if args.iter().any(|(n, _)| n == "orientation") {
-        let v = eval_named_arg("orientation", kind, args, values, functions, meta_map, diagnostics)
+        let v = eval_named_arg("orientation", kind, args, env, diagnostics)
             .ok_or_else(|| "rotate: 'orientation' arg is missing".to_string())?;
         match decode_orientation_to_axis_angle(&v) {
             Some((axis, angle_rad)) => Ok(reify_ir::GeometryOp::Rotate {
@@ -3749,15 +3284,13 @@ fn transform_rotate(
     } else {
         // Both are read before either `?`: a bad axis must not hide a bare angle.
         let axis =
-            required_direction_arg("axis", kind, args, values, functions, meta_map, diagnostics)
+            required_direction_arg("axis", kind, args, env, diagnostics)
                 .map(|unit| unit.components());
         let angle_rad = required_angle_arg(
             "angle",
             kind,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         );
         Ok(reify_ir::GeometryOp::Rotate {
@@ -3772,13 +3305,11 @@ fn transform_scale(
     kind: &reify_compiler::TransformKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let mut f64_arg = |name: &str| -> Result<f64, String> {
-        eval_named_arg_f64(name, kind, args, values, functions, meta_map, diagnostics)
+        eval_named_arg_f64(name, kind, args, env, diagnostics)
             .ok_or_else(|| {
                 format!("missing or non-finite argument '{}' for {}", name, kind)
             })
@@ -3809,9 +3340,7 @@ fn transform_rotate_around(
     kind: &reify_compiler::TransformKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // All three are read before any `?`: a bad pivot or axis must not hide a
@@ -3821,20 +3350,16 @@ fn transform_rotate_around(
         ["pivot.x", "pivot.y", "pivot.z"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
-    let axis = required_direction_arg("axis", kind, args, values, functions, meta_map, diagnostics)
+    let axis = required_direction_arg("axis", kind, args, env, diagnostics)
         .map(|unit| unit.components());
     let angle_rad = required_angle_arg(
         "angle",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     Ok(reify_ir::GeometryOp::RotateAround {
@@ -3849,18 +3374,14 @@ fn transform_apply(
     kind: &reify_compiler::TransformKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     match eval_named_arg(
         "transform",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     ) {
         // The LOUD route into the ζ/R8 gate: a wrong-DIMENSION translation gets
@@ -3908,18 +3429,14 @@ fn transform_affine_apply(
     kind: &reify_compiler::TransformKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     match eval_named_arg(
         "map",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     ) {
         Some(reify_ir::Value::AffineMap { linear, translation }) => {
@@ -3963,18 +3480,14 @@ fn transform_scale_non_uniform(
     kind: &reify_compiler::TransformKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let value = eval_named_arg(
         "factors",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .ok_or_else(|| "scale: 'factors' arg is missing".to_string())?;
@@ -4029,9 +3542,7 @@ fn pattern_linear(
     kind: &reify_compiler::PatternKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // Every argument is read before any `?`, so a bad direction, a bad count
@@ -4040,9 +3551,7 @@ fn pattern_linear(
         "direction",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .map(|unit| unit.components());
@@ -4050,9 +3559,7 @@ fn pattern_linear(
         "count",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     // LENGTH-required: reject a bare/dimensionless spacing (op dropped) rather
@@ -4062,9 +3569,7 @@ fn pattern_linear(
         "spacing",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     Ok(reify_ir::GeometryOp::LinearPattern {
@@ -4079,22 +3584,18 @@ fn pattern_circular(
     kind: &reify_compiler::PatternKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // Every argument is read before any `?`, so a bad axis, a bad count and a
     // bare angle are all reported in one build.
-    let axis = required_resolved_arg("axis", kind, args, values, functions, meta_map, diagnostics)
+    let axis = required_resolved_arg("axis", kind, args, env, diagnostics)
         .and_then(|axis_val| decode_axis(&axis_val, kind, diagnostics));
     let count = required_pattern_count(
         "count",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     // TASK #1763 REVERSED HERE: a bare `circular_pattern` angle no longer
@@ -4107,9 +3608,7 @@ fn pattern_circular(
         "angle",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     let (axis_origin, axis_dir) = axis?;
@@ -4126,9 +3625,7 @@ fn pattern_mirror(
     kind: &reify_compiler::PatternKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     if args.iter().any(|(n, _)| n == "plane") {
@@ -4136,9 +3633,7 @@ fn pattern_mirror(
             "plane",
             kind,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         )
         .ok_or_else(|| format!("missing required argument 'plane' for {}", kind))?;
@@ -4156,18 +3651,14 @@ fn pattern_mirror(
             ["origin.x", "origin.y", "origin.z"],
             kind,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         );
         let plane_normal = required_direction_arg(
             "normal",
             kind,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         )
         .map(|unit| unit.components());
@@ -4183,9 +3674,7 @@ fn pattern_linear2d(
     kind: &reify_compiler::PatternKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // Every argument is read, in source order, before any `?`, so every bad
@@ -4194,9 +3683,7 @@ fn pattern_linear2d(
         "direction1",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .map(|unit| unit.components());
@@ -4204,9 +3691,7 @@ fn pattern_linear2d(
         "count1",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     // LENGTH-required: a bare/dimensionless spacing is rejected (op dropped)
@@ -4216,18 +3701,14 @@ fn pattern_linear2d(
         "spacing1",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     let direction2 = required_direction_arg(
         "direction2",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .map(|unit| unit.components());
@@ -4235,18 +3716,14 @@ fn pattern_linear2d(
         "count2",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     let spacing2 = required_length_value(
         "spacing2",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     Ok(reify_ir::GeometryOp::LinearPattern2D {
@@ -4264,9 +3741,7 @@ fn pattern_arbitrary(
     kind: &reify_compiler::PatternKind,
     target_id: GeometryHandleId,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // List form: arbitrary_pattern(target, transforms: List<Transform<3>>).
@@ -4280,9 +3755,7 @@ fn pattern_arbitrary(
             "transform_list",
             kind,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         )
         .ok_or_else(|| format!("{kind}: 'transform_list' arg is missing"))?;
@@ -4363,9 +3836,7 @@ fn pattern_arbitrary(
             [&dx_name, &dy_name, &dz_name],
             kind,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         )?;
         // Scalar-triple form: translation-only, so the rotation quaternion is
@@ -4391,9 +3862,7 @@ fn sweep_loft(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     _args: &[(String, reify_ir::CompiledExpr)],
-    _values: &ValueMap,
-    _functions: &[CompiledFunction],
-    _meta_map: &HashMap<String, HashMap<String, String>>,
+    _env: &OpEnv<'_>,
     _diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let resolved: Result<Vec<GeometryHandleId>, String> = profiles
@@ -4412,9 +3881,7 @@ fn sweep_extrude(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let profile_handle = resolve_geom_ref_impl(
@@ -4431,9 +3898,7 @@ fn sweep_extrude(
         "distance",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     // RETAINED as defence-in-depth, not dead code: the near-zero arm is still
@@ -4468,9 +3933,7 @@ fn sweep_revolve(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let profile_handle = resolve_geom_ref_impl(
@@ -4496,7 +3959,7 @@ fn sweep_revolve(
     // lowering) a Point3 origin beside a Direction. Neither has a magnitude to
     // check: a Direction is unit by construction.
     let axis = if args.iter().any(|(n, _)| n == "axis") {
-        required_resolved_arg("axis", kind, args, values, functions, meta_map, diagnostics)
+        required_resolved_arg("axis", kind, args, env, diagnostics)
             .and_then(|axis| decode_axis(&axis, kind, diagnostics))
     } else {
         let origin = required_length_point3_arg(
@@ -4504,18 +3967,14 @@ fn sweep_revolve(
             ["ox", "oy", "oz"],
             kind,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         );
         let direction = required_direction_arg(
             "direction",
             kind,
             args,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
         );
         origin.and_then(|origin| direction.map(|direction| (origin, direction.components())))
@@ -4528,9 +3987,7 @@ fn sweep_revolve(
         "angle",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     let (axis_origin, axis_dir) = axis?;
@@ -4558,9 +4015,7 @@ fn sweep_sweep(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     _args: &[(String, reify_ir::CompiledExpr)],
-    _values: &ValueMap,
-    _functions: &[CompiledFunction],
-    _meta_map: &HashMap<String, HashMap<String, String>>,
+    _env: &OpEnv<'_>,
     _diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let profile_handle = resolve_geom_ref_impl(
@@ -4590,9 +4045,7 @@ fn sweep_extrude_symmetric(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let profile_handle = resolve_geom_ref_impl(
@@ -4609,9 +4062,7 @@ fn sweep_extrude_symmetric(
         "distance",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     // RETAINED as defence-in-depth, not dead code: the near-zero arm is still
@@ -4647,9 +4098,7 @@ fn sweep_extrude_infinite(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let profile_handle = resolve_geom_ref_impl(
@@ -4663,9 +4112,7 @@ fn sweep_extrude_infinite(
         "direction",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     // `symmetric` is synthesized by the lowering: false for
@@ -4676,9 +4123,7 @@ fn sweep_extrude_infinite(
         "symmetric",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .ok_or_else(|| format!("missing required argument 'symmetric' for {kind}"))?;
@@ -4702,9 +4147,7 @@ fn sweep_sweep_guided(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     _args: &[(String, reify_ir::CompiledExpr)],
-    _values: &ValueMap,
-    _functions: &[CompiledFunction],
-    _meta_map: &HashMap<String, HashMap<String, String>>,
+    _env: &OpEnv<'_>,
     _diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let profile_handle = resolve_geom_ref_impl(
@@ -4742,9 +4185,7 @@ fn sweep_loft_guided(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     _args: &[(String, reify_ir::CompiledExpr)],
-    _values: &ValueMap,
-    _functions: &[CompiledFunction],
-    _meta_map: &HashMap<String, HashMap<String, String>>,
+    _env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     if profiles.len() < 3 {
@@ -4781,9 +4222,7 @@ fn sweep_pipe(
     step_handles: &[GeometryHandleId],
     named_steps: &HashMap<String, reify_ir::KernelHandle>,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let path_handle = resolve_geom_ref_impl(
@@ -4800,9 +4239,7 @@ fn sweep_pipe(
         "radius",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Pipe {
@@ -4816,9 +4253,7 @@ fn sweep_pipe(
 fn curve_line_segment(
     kind: &reify_compiler::CurveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // BOTH endpoints are points in space, so all six components are gated
@@ -4834,9 +4269,7 @@ fn curve_line_segment(
         ["x1", "y1", "z1", "x2", "y2", "z2"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::LineSegment {
@@ -4852,9 +4285,7 @@ fn curve_line_segment(
 fn curve_arc(
     kind: &reify_compiler::CurveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // Every argument is read before any `?`, so a bare centre, a bare radius
@@ -4864,36 +4295,28 @@ fn curve_arc(
         ["center.x", "center.y", "center.z"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     let radius = required_length_arg(
         "radius",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     let angles = required_angle_args(
         ["start_angle", "end_angle"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     );
     let normal = required_direction_arg(
         "normal",
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )
     .map(|unit| unit.components());
@@ -4912,9 +4335,7 @@ fn curve_arc(
 fn curve_helix(
     kind: &reify_compiler::CurveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // All three are lengths — a radius, a rise-per-turn, and a height — so all
@@ -4926,9 +4347,7 @@ fn curve_helix(
         ["radius", "pitch", "height"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::Helix {
@@ -4941,9 +4360,7 @@ fn curve_helix(
 fn curve_interp_curve(
     _kind: &reify_compiler::CurveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // EVERY position is a coordinate of a point in space, so every position is
@@ -4953,7 +4370,7 @@ fn curve_interp_curve(
     //
     // The literal `"interp"` label, not `CurveKind`'s `Display` (which renders
     // `interp_curve`): the diagnostic must name the builtin the author wrote.
-    let vals = eval_all_args_to_values(args, values, functions, meta_map);
+    let vals = eval_all_args_to_values(args, env);
     let coords = accept_variadic_length_args(
         "interp",
         args,
@@ -4969,16 +4386,14 @@ fn curve_interp_curve(
 fn curve_bezier_curve(
     _kind: &reify_compiler::CurveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // EVERY position is a coordinate of a control point, so every position is
     // gated (task 5658's R2 sweep). Like `interp` and `line_segment`, `bezier`
     // has no dimensionless neighbour — no direction vector, no count, no angle
     // — so the gate closure is unconditional.
-    let vals = eval_all_args_to_values(args, values, functions, meta_map);
+    let vals = eval_all_args_to_values(args, env);
     let coords = accept_variadic_length_args(
         "bezier",
         args,
@@ -4994,9 +4409,7 @@ fn curve_bezier_curve(
 fn curve_nurbs_curve(
     _kind: &reify_compiler::CurveKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // TWO-PHASE, and the phasing is load-bearing (task 5658's R2 sweep).
@@ -5040,7 +4453,7 @@ fn curve_nurbs_curve(
     // Both are pinned in `geometry_ops/tests.rs`, by
     // `compile_geometry_op_nurbs_non_finite_weight_and_knot_drop_the_op` and
     // `compile_geometry_op_nurbs_reports_every_non_finite_knot_in_one_build`.
-    let vals = eval_all_args_to_values(args, values, functions, meta_map);
+    let vals = eval_all_args_to_values(args, env);
 
     // ── Phase 1: STRUCTURE ────────────────────────────────────────────────
     // Bare read of degree/n_points only — today's read, today's wording,
@@ -5152,18 +4565,14 @@ fn curve_nurbs_curve(
 fn profile_rectangle(
     kind: &reify_compiler::ProfileKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     let [width, height] = required_positive_profile_dimensions(
         ["width", "height"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::RectangleProfile { width, height })
@@ -5172,9 +4581,7 @@ fn profile_rectangle(
 fn profile_circle(
     kind: &reify_compiler::ProfileKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // One gated slot, so the group form is called at `N == 1` — nothing to
@@ -5185,9 +4592,7 @@ fn profile_circle(
         ["radius"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::CircleProfile { radius })
@@ -5196,9 +4601,7 @@ fn profile_circle(
 fn profile_polygon(
     kind: &reify_compiler::ProfileKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // Per-arg triage (task 5661's R2 residual) lives in ONE place — the shared
@@ -5230,7 +4633,7 @@ fn profile_polygon(
     // 5664's degenerate-ring diagnostic below renders it; the literal above is
     // deliberately NOT switched over with it, so the Contract C wording stays
     // byte-stable independently of `Display`.)
-    let vals = eval_all_args_to_values(args, values, functions, meta_map);
+    let vals = eval_all_args_to_values(args, env);
     let coords = accept_variadic_length_args(
         "polygon",
         args,
@@ -5296,9 +4699,7 @@ fn profile_polygon(
 fn profile_ellipse(
     kind: &reify_compiler::ProfileKind,
     args: &[(String, reify_ir::CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<reify_ir::GeometryOp, String> {
     // Named in semi_major-then-semi_minor order: the LENGTH gate reports every
@@ -5308,9 +4709,7 @@ fn profile_ellipse(
         ["semi_major", "semi_minor"],
         kind,
         args,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
     )?;
     Ok(reify_ir::GeometryOp::EllipseProfile {
@@ -5671,9 +5070,7 @@ const MAX_DEVIATION_TESSELLATION_TOLERANCE_M: f64 = 0.0001;
 pub(crate) fn try_eval_geometry_query(
     expr: &reify_ir::CompiledExpr,
     named_steps: &HashMap<String, KernelHandle>,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     kernel: &dyn reify_ir::GeometryKernel,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<reify_ir::Value> {
@@ -5738,10 +5135,7 @@ pub(crate) fn try_eval_geometry_query(
     // Rewrite each geometry-query leaf to a Literal of its dispatched Value, then
     // recompute the enclosing expression with the standard pure evaluator.
     let rewritten = rewrite_geometry_queries(expr, named_steps, kernel, diagnostics);
-    Some(reify_expr::eval_expr(
-        &rewritten,
-        &eval_ctx_with_meta(values, functions, meta_map),
-    ))
+    Some(env.eval(&rewritten))
 }
 
 // ── feature(geometry) accessor dispatch (task 4830, P3α) ────────────────────
@@ -5773,8 +5167,8 @@ pub(crate) fn project_handle_to_feature(
 
     let Some((realization_ref, handle_id)) = resolved else {
         // Fail-closed (OQ#2): the argument did not resolve to a realized
-        // `Value::GeometryHandle`. Mirrors `route_capability`'s construction
-        // (geometry_ops.rs:118-127), reusing P0 β's code rather than adding a
+        // `Value::GeometryHandle`. Mirrors the diagnostic construction in
+        // `realized_world::route_capability`, reusing P0 β's code rather than adding a
         // dedicated variant. The caller maps `None` → the cell's compiled
         // default `Value::Undef`.
         diagnostics.push(
@@ -7812,16 +7206,11 @@ pub(crate) fn try_eval_resolve_selector(
             )? {
                 reify_ir::Value::List(elems) => {
                     let idx = resolve_index_usize(index, values)?;
-                    match elems.get(idx) {
-                        Some(v) => Some(v.clone()),
-                        None => {
-                            diagnostics.push(Diagnostic::warning(format!(
-                                "selector index {idx} out of bounds (len {}); cell left at Undef",
-                                elems.len()
-                            )));
-                            Some(reify_ir::Value::Undef)
-                        }
-                    }
+                    Some(crate::realized_world::index_selected_element(
+                        elems,
+                        idx,
+                        diagnostics,
+                    ))
                 }
                 // resolve_selector_to_list downgraded to Undef (kernel error) —
                 // propagate so the cell is visibly degraded rather than skipped.
@@ -7858,25 +7247,6 @@ pub(crate) fn try_eval_resolve_selector(
                 // owned by the pure eval_expr path — skip.
                 _ => return None,
             };
-            // Shared helper: unwrap a 1-element list, or push a Warning and return
-            // Undef for any other cardinality. Extracted to avoid duplicating the
-            // cardinality contract and warning message across the selector-value path
-            // and the relational-selector fallback below — a single edit point for
-            // future changes to either (#4873 amendment).
-            let unwrap_single_list =
-                |mut elems: Vec<reify_ir::Value>,
-                 diags: &mut Vec<Diagnostic>|
-                 -> Option<reify_ir::Value> {
-                    if elems.len() == 1 {
-                        Some(elems.remove(0))
-                    } else {
-                        diags.push(Diagnostic::warning(format!(
-                            "single(...) expected exactly 1 element, got {}; cell left at Undef",
-                            elems.len()
-                        )));
-                        Some(reify_ir::Value::Undef)
-                    }
-                };
             match resolve_selector_to_list(
                 selector_expr,
                 named_steps,
@@ -7886,7 +7256,9 @@ pub(crate) fn try_eval_resolve_selector(
                 realized_reprs,
                 diagnostics,
             ) {
-                Some(reify_ir::Value::List(elems)) => unwrap_single_list(elems, diagnostics),
+                Some(reify_ir::Value::List(elems)) => Some(
+                    crate::realized_world::unwrap_single_list(elems, diagnostics),
+                ),
                 // resolve_selector_to_list downgraded to Undef (kernel error) —
                 // propagate so the cell is visibly degraded rather than skipped.
                 Some(other) => Some(other),
@@ -7904,7 +7276,9 @@ pub(crate) fn try_eval_resolve_selector(
                     kernel,
                     diagnostics,
                 ) {
-                    Some(reify_ir::Value::List(elems)) => unwrap_single_list(elems, diagnostics),
+                    Some(reify_ir::Value::List(elems)) => Some(
+                        crate::realized_world::unwrap_single_list(elems, diagnostics),
+                    ),
                     // Topology selector resolved to a non-List value or None —
                     // propagate unchanged (non-List) or fall through to pure eval (None).
                     other => other,
@@ -7916,13 +7290,17 @@ pub(crate) fn try_eval_resolve_selector(
 }
 
 /// Feature → datum projection member names (geometric-relations ε): the four
-/// projections a realized feature's trait bundle carries. LOCKSTEP with the
-/// compiler typing table (`datum_projection.rs` `Type::Geometry`/`Selector` arm)
-/// — these are exactly the members `datum_projection_result_type` resolves for a
-/// feature receiver. Used to gate [`try_eval_feature_datum_projection`] so it
-/// only intercepts feature→datum projection `MethodCall`s, leaving β's pure
-/// datum→datum projections (and any other method call) to the pure eval path.
-const FEATURE_DATUM_PROJECTION_MEMBERS: [&str; 4] = ["axis", "plane", "point", "dir"];
+/// projections a realized feature's trait bundle carries, spelled once by
+/// [`DatumMember`]. LOCKSTEP with the compiler typing table
+/// (`datum_projection.rs` `Type::Geometry`/`Selector` arm) — these are exactly
+/// the members `datum_projection_result_type` resolves for a feature receiver.
+/// Used by [`is_feature_datum_projection_call`] to recognise feature→datum
+/// projection `MethodCall`s, leaving β's pure datum→datum projections (and any
+/// other method call) to the pure eval path.
+const FEATURE_DATUM_PROJECTION_MEMBERS: [&str; 4] = {
+    let [axis, plane, point, dir] = DatumMember::ALL;
+    [axis.as_str(), plane.as_str(), point.as_str(), dir.as_str()]
+};
 
 /// `true` iff `expr` is a feature→datum projection `MethodCall` — the
 /// geometric-relations ε `feature.axis`/`.plane`/`.point`/`.dir` family that
@@ -7969,15 +7347,13 @@ pub(crate) fn is_feature_datum_projection_call(expr: &reify_ir::CompiledExpr) ->
 /// HERE, mirroring the `ResolveSelector` coercion in
 /// [`try_eval_resolve_selector`].
 ///
-/// Resolves the receiver to its feature handle, builds the deduplicated
-/// [`feature_datum_bundle`](crate::feature_datum::feature_datum_bundle) from the
-/// analytic ∪ construction-history union (the recovered [`SweptKind`] history is
-/// looked up in `swept_kinds` by the feature handle), and refines it to the
-/// requested projection via
-/// [`feature_datum_projection`](crate::feature_datum::feature_datum_projection):
-/// a unique datum is returned as its `Value`, a zero/many group emits a
-/// select-a-subfeature [`DiagnosticCode::FeatureDatumAmbiguous`] error and yields
-/// `Value::Undef`.
+/// Resolves the receiver to its realized feature handle (or its hydrated
+/// selector) and asks `world` for the datum through
+/// [`resolve_realized`](crate::realized_world::resolve_realized), the walk's one
+/// resolver: a unique datum is returned as its `Value`, a zero/many group yields
+/// `Value::Undef` with a select-a-subfeature
+/// [`DiagnosticCode::FeatureDatumAmbiguous`] error, reported once per walk.
+/// What the world reported is moved into `diagnostics`.
 ///
 /// Returns `None` (skip — leave the cell for the pure eval path) when the expr is
 /// not a feature→datum projection `MethodCall`, or when its receiver is a β
@@ -7993,8 +7369,7 @@ pub(crate) fn is_feature_datum_projection_call(expr: &reify_ir::CompiledExpr) ->
 pub(crate) fn try_eval_feature_datum_projection(
     expr: &reify_ir::CompiledExpr,
     values: &reify_ir::ValueMap,
-    kernel: &mut dyn reify_ir::GeometryKernel,
-    swept_kinds: &crate::sweep_classifier::SweptKindTable,
+    world: &RealizedWorld<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<reify_ir::Value> {
     let (object, member) = match &expr.kind {
@@ -8002,9 +7377,7 @@ pub(crate) fn try_eval_feature_datum_projection(
             object,
             method,
             args,
-        } if args.is_empty() && FEATURE_DATUM_PROJECTION_MEMBERS.contains(&method.as_str()) => {
-            (object.as_ref(), method.as_str())
-        }
+        } if args.is_empty() => (object.as_ref(), DatumMember::from_method(method)?),
         _ => return None,
     };
 
@@ -8012,8 +7385,12 @@ pub(crate) fn try_eval_feature_datum_projection(
     // backed by a realized `Value::GeometryHandle` cell is wired end-to-end; a β
     // datum receiver (`Axis`/…) does not resolve here, so we return None and the
     // pure `eval_datum_projection` path handles it.
-    let handle = match resolve_selector_target(object, values) {
-        Some(target) => target.kernel_handle,
+    let receiver = match resolve_selector_target(object, values) {
+        Some(target) => reify_ir::Value::GeometryHandle {
+            realization_ref: target.realization_ref,
+            upstream_values_hash: target.upstream_values_hash,
+            kernel_handle: target.kernel_handle,
+        },
         None => {
             // The receiver did not resolve to a realized geometry handle. Check
             // whether the receiver cell holds a hydrated `Value::Selector` (the
@@ -8032,11 +7409,10 @@ pub(crate) fn try_eval_feature_datum_projection(
                     _ => None,
                 };
                 if let Some(sv) = maybe_sv {
-                    return Some(eval_selector_feature_datum(
-                        &sv,
+                    return Some(ask_feature_datum(
                         member,
-                        kernel,
-                        swept_kinds,
+                        reify_ir::Value::Selector(sv),
+                        world,
                         diagnostics,
                     ));
                 }
@@ -8045,9 +7421,10 @@ pub(crate) fn try_eval_feature_datum_projection(
                 // leaving the cell a silent `Value::Undef`.
                 diagnostics.push(
                     Diagnostic::error(format!(
-                        "feature→datum projection '.{member}' over a topology selector \
+                        "feature→datum projection '.{}' over a topology selector \
                          requires a resolved selector; select a single sub-feature \
-                         (e.g. `single(...)`) or project from the realized feature instead"
+                         (e.g. `single(...)`) or project from the realized feature instead",
+                        member.as_str()
                     ))
                     .with_code(reify_core::DiagnosticCode::FeatureDatumAmbiguous),
                 );
@@ -8060,86 +7437,27 @@ pub(crate) fn try_eval_feature_datum_projection(
         }
     };
 
-    let Some(handle_id) = handle else {
-        return Some(reify_ir::Value::Undef);
-    };
-    let history = swept_kinds.lookup(handle_id);
-    let bundle = crate::feature_datum::feature_datum_bundle(handle_id, kernel, history);
-    Some(crate::feature_datum::feature_datum_projection(
-        &bundle,
-        member,
-        diagnostics,
-    ))
+    Some(ask_feature_datum(member, receiver, world, diagnostics))
 }
 
-/// Resolve a hydrated `Value::Selector` to its sub-handle ids via
-/// [`crate::topology_selectors::resolve`], build a per-handle
-/// [`crate::feature_datum::FeatureDatumBundle`] for each, union the four groups
-/// across all handles, re-dedup the union at the confusion-floor tolerance
-/// (so coaxial/coplanar/coincident datums from different sub-handles collapse to
-/// one), and finally project via [`crate::feature_datum::feature_datum_projection`]
-/// — the same select-one-or-diagnose refinement the `GeometryHandle` arm uses.
-///
-/// On `topology_selectors::resolve` returning `Err`, pushes a `Severity::Warning`
-/// and returns `Value::Undef` (mirroring `try_eval_resolve_selector` @3471-3476).
-///
-/// Called from `try_eval_feature_datum_projection` in the `None` branch of
-/// `resolve_selector_target` when a hydrated `Value::Selector` cell is present.
-fn eval_selector_feature_datum(
-    sv: &reify_ir::value::SelectorValue,
-    member: &str,
-    kernel: &mut dyn reify_ir::GeometryKernel,
-    swept_kinds: &crate::sweep_classifier::SweptKindTable,
+/// `world`'s answer to the datum `member` of `receiver`, `Undef` when it has
+/// none, with what the world reported moved into `diagnostics`.
+fn ask_feature_datum(
+    member: DatumMember,
+    receiver: reify_ir::Value,
+    world: &RealizedWorld<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> reify_ir::Value {
-    // (a) Resolve the selector to a list of sub-handle ids.
-    let ids = match crate::topology_selectors::resolve(sv, kernel, diagnostics) {
-        Ok(ids) => ids,
-        Err(err) => {
-            diagnostics.push(Diagnostic::warning(format!(
-                "feature→datum projection over selector: kernel error resolving selector: \
-                 {err}; cell left at Undef"
-            )));
-            return reify_ir::Value::Undef;
-        }
-    };
-
-    // (b) Union per-handle FeatureDatumBundles into one combined bundle.
-    let mut combined = crate::feature_datum::FeatureDatumBundle::default();
-    for id in ids {
-        let b = crate::feature_datum::feature_datum_bundle(id, kernel, swept_kinds.lookup(id));
-        combined.axes.extend(b.axes);
-        combined.planes.extend(b.planes);
-        combined.points.extend(b.points);
-        combined.directions.extend(b.directions);
+    let answer = crate::realized_world::resolve_realized(
+        &RealizedQueryKind::FeatureDatum(member),
+        &[receiver],
+        world,
+    );
+    diagnostics.extend(world.take_diagnostics());
+    match answer {
+        RealizedAnswer::Value(value) => value,
+        RealizedAnswer::AwaitingRealization | RealizedAnswer::Failed(_) => reify_ir::Value::Undef,
     }
-
-    // (c) Re-dedup each group at the confusion-floor tolerance so N coaxial /
-    // coplanar / coincident sub-handle datums collapse to one.
-    //
-    // V1 DESIGN NOTE — floor-only tolerance (deliberate):
-    // `dedup_tolerance(0.0, 0.0)` uses the geometric confusion floor with no
-    // per-sub-shape local modelling tolerance added.  The `Datum` carrier that
-    // flows through `feature_datum_bundle` does not retain each sub-shape's
-    // local lin_tol, so we cannot fold per-handle tolerances here without a
-    // Datum API change.  For clean analytic primitives (all local tols at the
-    // floor) this is equivalent to `max(local_tols)`, making it correct for the
-    // v1 target.  A coarse/imprecise sub-shape whose local tol exceeds the
-    // floor could in theory yield a spurious FeatureDatumAmbiguous where the
-    // single-GeometryHandle arm would merge; that narrowing is accepted as a v1
-    // limitation and documented here so future readers do not mistake it for a
-    // bug.  Threading per-handle lin_tol into the cross-handle re-dedup (e.g.
-    // fold the max of per-handle bundle lin_tols) would fix it at the cost of
-    // a `FeatureDatumBundle::lin_tol` field — left to a follow-up if coarse
-    // models are encountered in practice.
-    let tol = crate::feature_datum::dedup_tolerance(0.0, 0.0);
-    combined.axes = crate::feature_datum::dedup_datums(combined.axes, tol);
-    combined.planes = crate::feature_datum::dedup_datums(combined.planes, tol);
-    combined.points = crate::feature_datum::dedup_datums(combined.points, tol);
-    combined.directions = crate::feature_datum::dedup_datums(combined.directions, tol);
-
-    // (d) Project: unique → datum Value; zero/many → FeatureDatumAmbiguous + Undef.
-    crate::feature_datum::feature_datum_projection(&combined, member, diagnostics)
 }
 
 /// Reconstruct a `SelectorValue` from a single compiled arg expression.
@@ -8283,22 +7601,14 @@ fn eval_named_leaf_selector_ctor(
     )
 }
 
-/// Reconstruct the `Value::Selector` denoted by `selector_expr`, resolve it via
-/// `topology_selectors::resolve`, and wrap the canonical-order handle ids as a
-/// `Value::List` of `Value::GeometryHandle` sub-handles. Shared by the
-/// `ResolveSelector` and `IndexAccess`-over-selector arms of
+/// Reconstruct the `Value::Selector` denoted by `selector_expr` and resolve it
+/// to its sub-handle list via
+/// [`resolve_selector_value_to_list`](crate::realized_world::resolve_selector_value_to_list).
+/// Shared by the `ResolveSelector` and `IndexAccess`-over-selector arms of
 /// [`try_eval_resolve_selector`].
 ///
 /// Returns `None` when the inner expr is not a selector we can reconstruct (so
-/// the caller skips the cell); `Some(Value::Undef)` + a Warning when `resolve()`
-/// fails at the kernel.
-///
-/// NOTE (sub-handle indexing): the resolved ids are enumerated by FILTERED
-/// position, so a predicate leaf's `[i]` does not preserve the parent's canonical
-/// TopExp index. For the call-site-transparent shapes in scope here — `All`-leaf
-/// indexing (`faces(b)[i]`, filtered == canonical) and single-element
-/// `single(predicate(...))` — filtered position equals the intended element.
-/// Canonical-index recovery for multi-element predicate `[i]` is a follow-up.
+/// the caller skips the cell).
 pub(crate) fn resolve_selector_to_list(
     selector_expr: &reify_ir::CompiledExpr,
     named_steps: &HashMap<String, KernelHandle>,
@@ -8308,191 +7618,14 @@ pub(crate) fn resolve_selector_to_list(
     realized_reprs: &HashMap<reify_core::identity::RealizationNodeId, reify_ir::ReprKind>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<reify_ir::Value> {
-    // (1) Obtain the Value::Selector via the shared helper (task 4119 δ, step-6).
     let sv = reconstruct_selector_value(selector_expr, named_steps, values, kernel, diagnostics)?;
-
-    // (2) Parent identity for sub-handle hashing: the (first) leaf target.
-    let target = first_leaf_target(&sv)?;
-    let sub_kind = match sv.kind {
-        reify_core::ty::SelectorKind::Face => crate::topology_selectors::SubKind::Face,
-        reify_core::ty::SelectorKind::Edge => crate::topology_selectors::SubKind::Edge,
-        reify_core::ty::SelectorKind::Body => crate::topology_selectors::SubKind::Solid,
-        // Vertex sub-handles use the 0x04 domain byte (task 4368).
-        reify_core::ty::SelectorKind::Vertex => crate::topology_selectors::SubKind::Vertex,
-    };
-    let parent_rr = target.realization_ref.clone();
-    let parent_hash = target.upstream_values_hash;
-
-    // (2b) Fail-closed capability gate (task #4812, P0β): if the selector has a
-    // gated capability (region_query_capability returns Some) AND the body's
-    // realized repr is known (present in realized_reprs), route through
-    // route_capability. On Unsupported the gate already pushed a structured
-    // QueryNotSupportedOnRepr Error — return Undef immediately without calling
-    // the kernel. Named selectors return None from region_query_capability and
-    // are un-gated (PRD §7). Unknown repr (absent from map) skips the gate
-    // (fail-open: preserves today's behavior for symbolic/unrealized handles).
-    //
-    // P0β scope note (composite selectors): the gate keys on the FIRST-LEAF
-    // target only (via `first_leaf_target` above, mirrored by
-    // `region_query_capability`'s left-most walk). A Union/Intersect over
-    // operands realized as different reprs is therefore gated on the first
-    // leaf's repr alone — later operands with a non-supporting repr (e.g.
-    // Sdf) would pass the gate and reach the kernel, where they fall back to
-    // today's generic-error path. Full per-leaf gating for composite
-    // mixed-repr selectors is out of scope for P0β (task #4812); the
-    // foundational single-leaf signal covers the common single-body case.
-    if let Some(cap) = crate::topology_selectors::region_query_capability(&sv)
-        && let Some(&repr) = realized_reprs.get(&target.realization_ref)
-    {
-        let display = crate::topology_selectors::region_selector_display_name(&sv);
-        if route_capability(cap, repr, &display, diagnostics) == CapabilityRoute::Unsupported {
-            return Some(reify_ir::Value::Undef);
-        }
-    }
-
-    // (3) Resolve via the single executor — the kernel-bearing query happens HERE,
-    // not at construction (K2/BT7). `resolve_with_attributes` is the
-    // table-threaded twin of `resolve` (task 4536): a `ByRole` leaf (e.g.
-    // `mid_surface(body)`) filters the realized body's `TopologyAttributeTable`,
-    // while every other leaf/composite behaves exactly as `resolve`.
-    match crate::topology_selectors::resolve_with_attributes(&sv, kernel, table, diagnostics) {
-        Ok(ids) => {
-            // task 4536: an attribute-role leaf (e.g. `mid_surface(body)`) that
-            // matched NO entities means NO body in this design recorded that role
-            // — the threaded table is build-global, so this is a per-DESIGN, not
-            // a per-body, statement (see the SCOPE note on the `ByRole` arm in
-            // topology_selectors.rs). The contract is `Value::Undef` + a
-            // diagnostic in that case, NOT a silent empty list. Generic empty
-            // selections (a `faces_by_area` window with no match, a ByRole leaf
-            // nested in a 4119 composite, …) keep returning an empty
-            // `Value::List`.
-            if ids.is_empty()
-                && let Some(role) = selector_is_attribute_role_leaf(&sv)
-            {
-                // Role-GENERIC wording: phrased in terms of the matched `role`
-                // (not a hardcoded "mid-surface"), because
-                // `selector_is_attribute_role_leaf` admits ANY ByRole leaf, and
-                // as a per-DESIGN claim ("no body in this design"), because the
-                // build-global table spans every body in the build.
-                diagnostics.push(Diagnostic::warning(format!(
-                    "topology-attribute selector matched no entities with role \
-                     {role:?}; no body in this design carries a {role:?} \
-                     attribute; result undefined"
-                )));
-                return Some(reify_ir::Value::Undef);
-            }
-            // Task 4831 (P3β / PRD §3 D3 sub-case b): a provenance leaf
-            // (`created_by_feature`/`split_by_feature`) that matched NO faces
-            // means no recorded construction history names the queried
-            // feature (e.g. imported geometry, or a feature that created/
-            // split nothing) — same "never a silent empty" contract as the
-            // ByRole branch above, sibling predicate since provenance leaves
-            // carry a FeatureId, not a Role. Non-BRep reprs are already
-            // fail-closed upstream by `region_query_capability` => BRepOnly
-            // (step-4) via the `route_capability` gate above, so the two
-            // branches are mutually exclusive — exactly one diagnostic fires.
-            if ids.is_empty()
-                && let Some(fid) = selector_is_provenance_leaf(&sv)
-            {
-                diagnostics.push(Diagnostic::warning(format!(
-                    "feature-provenance selector matched no faces for feature \
-                     {fid}; result undefined"
-                )));
-                return Some(reify_ir::Value::Undef);
-            }
-            let elements = ids
-                .into_iter()
-                .enumerate()
-                .map(|(i, id)| {
-                    crate::topology_selectors::make_sub_handle(
-                        &parent_rr,
-                        &parent_hash,
-                        sub_kind,
-                        i as u32,
-                        id,
-                    )
-                })
-                .collect();
-            Some(reify_ir::Value::List(elements))
-        }
-        Err(err) => {
-            diagnostics.push(Diagnostic::warning(format!(
-                "resolve_selector: kernel error resolving selector: {err}; cell left at Undef"
-            )));
-            Some(reify_ir::Value::Undef)
-        }
-    }
-}
-
-/// First `Leaf` target reached by a left-most walk of the selector tree — the
-/// parent solid handle used for sub-handle identity. The 7 re-typed constructors
-/// only build `Leaf` nodes; composites walk to their first child for robustness.
-fn first_leaf_target(
-    sv: &reify_ir::value::SelectorValue,
-) -> Option<&reify_ir::value::GeometryHandleRef> {
-    fn walk(node: &reify_ir::value::SelectorNode) -> Option<&reify_ir::value::GeometryHandleRef> {
-        match node {
-            reify_ir::value::SelectorNode::Leaf { target, .. } => Some(target),
-            reify_ir::value::SelectorNode::Union(children)
-            | reify_ir::value::SelectorNode::Intersect(children) => {
-                children.first().and_then(|c| walk(&c.node))
-            }
-            reify_ir::value::SelectorNode::Difference(a, _) => walk(&a.node),
-        }
-    }
-    walk(&sv.node)
-}
-
-/// Returns `Some(role)` iff `sv` is a single `ByRole(role)` leaf — i.e. a
-/// `mid_surface(body)`-style attribute-role selector (task 4536).
-///
-/// Used by [`resolve_selector_to_list`] to distinguish a genuinely-empty role
-/// match (no body in this design carries the matched role → the contract is
-/// `Value::Undef` + a diagnostic) from a generic empty selection (e.g. a
-/// `faces_by_area` window matching nothing → an empty `Value::List`). Composite
-/// selectors (`Union`/`Intersect`/`Difference`) and every other leaf query
-/// return `None`, so a ByRole leaf nested inside a 4119 composition still
-/// follows the generic empty-list path rather than collapsing the whole
-/// composition to `Undef`.
-///
-/// Role-GENERIC: returns whatever [`reify_ir::Role`] the leaf carries, not just
-/// `MidSurfaceFace`. The empty→`Undef` contract it gates is per-DESIGN (the
-/// `ByRole` resolution table is build-global), NOT per-body — see the SCOPE
-/// note on the `ByRole` arm in `topology_selectors.rs`.
-fn selector_is_attribute_role_leaf(sv: &reify_ir::value::SelectorValue) -> Option<reify_ir::Role> {
-    match &sv.node {
-        reify_ir::value::SelectorNode::Leaf {
-            query: reify_ir::value::LeafQuery::ByRole(role),
-            ..
-        } => Some(*role),
-        _ => None,
-    }
-}
-
-/// Returns `Some(&fid)` iff `sv` is a single `CreatedByFeature(fid)` or
-/// `SplitByFeature(fid)` leaf (task 4831, P3β / PRD §3 D3 sub-case b).
-///
-/// Sibling to [`selector_is_attribute_role_leaf`]: provenance leaves carry a
-/// [`reify_ir::FeatureId`], not a [`reify_ir::Role`], so they need their own
-/// predicate to gate the same "never a silent empty" empty→`Undef` contract
-/// in [`resolve_selector_to_list`]. Composite selectors
-/// (`Union`/`Intersect`/`Difference`) and every other leaf query return
-/// `None`, so a provenance leaf nested inside a 4119 composition still
-/// follows the generic empty-list path rather than collapsing the whole
-/// composition to `Undef` — same non-collapsing discipline as the ByRole
-/// sibling.
-fn selector_is_provenance_leaf(
-    sv: &reify_ir::value::SelectorValue,
-) -> Option<&reify_ir::FeatureId> {
-    match &sv.node {
-        reify_ir::value::SelectorNode::Leaf {
-            query:
-                reify_ir::value::LeafQuery::CreatedByFeature(fid)
-                | reify_ir::value::LeafQuery::SplitByFeature(fid),
-            ..
-        } => Some(fid),
-        _ => None,
-    }
+    crate::realized_world::resolve_selector_value_to_list(
+        &sv,
+        kernel,
+        table,
+        realized_reprs,
+        diagnostics,
+    )
 }
 
 /// Resolve an `IndexAccess` index expr to a `usize`. Accepts an `Int` literal or
@@ -10159,7 +9292,7 @@ fn resolve_point3_length_arg(
 /// User-defined-function-call / meta-block args in these positions evaluate to
 /// `Value::Undef` → quiet `None`, consistent with the degradation contract: the
 /// selector/kinematic/ad-hoc dispatch fns that own these args do not carry
-/// `functions`/`meta_map` (only `compile_geometry_op` does), so the local
+/// an `OpEnv` (only `compile_geometry_op_in`'s per-op functions do), so the local
 /// `EvalContext::new(values, &[])` is faithful to PRD decision 10's load-bearing
 /// intent ("evaluate the arg expr against the `ValueMap`"). See task ε design
 /// decision 1.
@@ -11677,16 +10810,14 @@ fn quaternion_from_z_to_axis(nx: f64, ny: f64, nz: f64) -> reify_ir::Value {
 // G-allow: same-file caller only (walk_placed_realizations, reached from engine_build.rs via surface_subtree); audit counts cross-file refs
 pub(crate) fn eval_sub_pose(
     pose: Option<&reify_ir::CompiledExpr>,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> reify_ir::Value {
     let Some(expr) = pose else {
         return identity_pose_transform();
     };
 
-    let value = reify_expr::eval_expr(expr, &eval_ctx_with_meta(values, functions, meta_map));
+    let value = env.eval(expr);
     match value {
         reify_ir::Value::Transform { .. } => value,
         reify_ir::Value::Frame { origin, basis } => {
@@ -12353,9 +11484,7 @@ pub(crate) fn walk_placed_realizations<V>(
     handle_row_override: Option<&[Option<KernelHandle>]>,
     geometry_kernels: &mut BTreeMap<String, Box<dyn GeometryKernel>>,
     default_kernel_name: &str,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     diagnostics: &mut Vec<Diagnostic>,
     // Optional short-circuit filter (T7 amendment, suggestion 3).
     //
@@ -12479,9 +11608,9 @@ pub(crate) fn walk_placed_realizations<V>(
         // `values` (keyed by `auto_pose_cell`). Read it back via the auto arm;
         // every other sub evaluates its concrete `at <pose>` (or identity) as before.
         let sub_pose = if sub.auto_pose.is_some() {
-            eval_auto_sub_pose(&template.name, &sub.name, values, diagnostics)
+            eval_auto_sub_pose(&template.name, &sub.name, env.values, diagnostics)
         } else {
-            eval_sub_pose(sub.pose.as_ref(), values, functions, meta_map, diagnostics)
+            eval_sub_pose(sub.pose.as_ref(), env, diagnostics)
         };
         // Composed through `compose_pose_pair`, not `compose_pose_chain`: the
         // latter takes `&[reify_ir::Value]`, and the two-element array literal
@@ -12521,9 +11650,9 @@ pub(crate) fn walk_placed_realizations<V>(
                 &module.templates[child_idx],
                 geometry_kernels,
                 default_kernel_name,
-                values,
-                functions,
-                meta_map,
+                env.values,
+                env.functions,
+                env.meta_map,
                 diagnostics,
             ))
         } else {
@@ -12541,9 +11670,7 @@ pub(crate) fn walk_placed_realizations<V>(
             child_override_row.as_deref(),
             geometry_kernels,
             default_kernel_name,
-            values,
-            functions,
-            meta_map,
+            env,
             diagnostics,
             pre_filter,
             visit_realization,
@@ -12646,9 +11773,7 @@ pub(crate) fn surface_export_bodies(
     terminal_handles: &[Vec<Option<KernelHandle>>],
     geometry_kernels: &mut BTreeMap<String, Box<dyn GeometryKernel>>,
     default_kernel_name: &str,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     // T7 robustness fix (esc-3905-277): per-template non-final realization
     // indices. A realization at (t, r) with `skip[t].contains(&r)` is a redundant
     // intra-template intermediate let (its geometry is inlined into the template's
@@ -12681,9 +11806,7 @@ pub(crate) fn surface_export_bodies(
         None, // handle_row_override: roots are never overridden subs
         geometry_kernels,
         default_kernel_name,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
         Some(combined_filter),
         &mut |_kernel, placed, entity_path, default_visible, _t, _r, _diag| {
@@ -12756,9 +11879,7 @@ pub(crate) fn surface_subtree(
     tessellation_budgets: &[Vec<f64>],
     // T5 step-10: parent value / function / meta context for evaluating each
     // sub's `at` pose via `eval_sub_pose`.
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    meta_map: &HashMap<String, HashMap<String, String>>,
+    env: &OpEnv<'_>,
     meshes: &mut Vec<crate::MeshSurface>,
     diagnostics: &mut Vec<Diagnostic>,
     // Determinacy β (task 4198): when `true`, call
@@ -12798,9 +11919,7 @@ pub(crate) fn surface_subtree(
         None, // handle_row_override: roots are never overridden subs
         geometry_kernels,
         default_kernel_name,
-        values,
-        functions,
-        meta_map,
+        env,
         diagnostics,
         Some(&not_query_only),
         &mut |kernel, placed, entity_path, default_visible, t, r, diag| {

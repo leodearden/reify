@@ -182,6 +182,23 @@ pub(crate) fn build_source_with_occt(source: &str, what: &str) -> Option<reify_e
     build_compiled_with_occt(&compiled, what)
 }
 
+/// Asserts that `entity.member` in `result` holds a handle the kernel
+/// produced: a `Value::GeometryHandle` whose `kernel_handle` is `Some`.
+#[track_caller]
+pub(crate) fn assert_realized(result: &reify_eval::BuildResult, entity: &str, member: &str) {
+    let value = result.values.get(&ValueCellId::new(entity, member));
+    assert!(
+        matches!(
+            value,
+            Some(Value::GeometryHandle {
+                kernel_handle: Some(_),
+                ..
+            })
+        ),
+        "{entity}.{member} must hold a realized handle, got {value:?}"
+    );
+}
+
 /// Asserts that `struct_name.cell_name` in `result` is `Value::Bool(expected)`.
 ///
 /// Hoisted here (task #6269 amendment) because every real-OCCT pin in this

@@ -1,0 +1,6 @@
+structure def Plate { param t : Length = 3mm }
+structure def Asm {
+    sub p : Plate {
+        meta { note = "x" }
+    }
+}
