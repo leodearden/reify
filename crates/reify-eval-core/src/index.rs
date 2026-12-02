@@ -113,7 +113,9 @@ pub(crate) struct Entry {
 
 impl Entry {
     /// An answer no body produced: it has no declaration, declared no
-    /// children and read nothing.
+    /// children and read nothing. Every other answer is built from it, so
+    /// that its place in its index, which only filing gives, is never set
+    /// by whoever makes the answer.
     pub fn settled(outcome: Outcome<Erased>, content: Content, dependence: Dependence) -> Self {
         Self {
             outcome,

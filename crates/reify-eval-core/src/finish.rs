@@ -76,16 +76,12 @@ pub(crate) fn filed(
         }
     }
     Entry {
-        outcome,
         declaration: Some(declaration),
-        content,
         children_declared: children,
-        dependence,
         reads: reads.into(),
-        seq: 0,
-        height: 0,
         opened_view,
         under_declared_child,
+        ..Entry::settled(outcome, content, dependence)
     }
 }
 

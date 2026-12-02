@@ -105,16 +105,12 @@ impl Lookup {
     pub fn found(self, outcome: Outcome<Erased>, content: Content) -> Entry {
         let opened_view = self.is_checking();
         Entry {
-            outcome,
             declaration: Some(self.declared.declaration),
-            content,
             children_declared: self.children.into_steps(),
-            dependence: self.dependence,
             reads: self.reads.into(),
-            seq: 0,
-            height: 0,
             opened_view,
             under_declared_child: self.declared.under_declared_child,
+            ..Entry::settled(outcome, content, self.dependence)
         }
     }
 

@@ -89,11 +89,15 @@ impl Change {
 
 impl Walk {
     /// The walk over the index `index`, just inherited, from the places
-    /// `changed`: the inputs in `inputs`, which the edit changed, and the
-    /// nodes and declarations of the entries left out.
-    pub fn start(inputs: Arc<BTreeSet<InputKey>>, changed: &[Read], index: &Index) -> Self {
+    /// `changed_places`: the inputs in `changed_inputs`, which the edit
+    /// changed, and the nodes and declarations of the entries left out.
+    pub fn start(
+        changed_inputs: Arc<BTreeSet<InputKey>>,
+        changed_places: &[Read],
+        index: &Index,
+    ) -> Self {
         let mut walk = Walk {
-            changed: inputs,
+            changed: changed_inputs,
             dirty: BTreeSet::new(),
             queue: BTreeSet::new(),
             deferred: BTreeSet::new(),
@@ -101,7 +105,7 @@ impl Walk {
             current: None,
             working: BTreeSet::new(),
         };
-        for read in changed {
+        for read in changed_places {
             if let Read::Node(path) = read {
                 walk.altered.insert(*path);
             }
