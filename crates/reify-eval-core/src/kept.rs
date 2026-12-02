@@ -35,32 +35,41 @@ fn same(one: &Limits, other: &Limits) -> bool {
     one.depth() == other.depth() && one.children_per_node() == other.children_per_node()
 }
 
+/// What a new snapshot's index took over from the one it was edited from:
+/// the places that changed, and how many inherited entries left it unkept
+/// or left out.
+pub(crate) struct TakenOver {
+    pub changed: Vec<Read>,
+    pub removed: u64,
+}
+
 /// Takes over what the snapshot `edited` names kept, in the index of
 /// `state`, just inherited from it, where the new snapshot's own demand is
 /// already a keeper. Each of `source_demand`, a keeper that was a live
 /// request's on the source, is taken away, and an entry that leaves
 /// unkept is dropped; then each kept entry no snapshot inherits is
-/// removed. Gives the places that changed: each input the edit changed,
-/// and the node and the declaration of each entry left out, which
-/// whatever read it answers afresh.
+/// removed. The places that changed are each input the edit changed, and
+/// the node and the declaration of each entry left out, which whatever
+/// read it answers afresh.
 pub(crate) fn take_over(
     indexes: &mut Indexes,
     state: StateId,
     edited: &Edited,
     source_demand: Vec<NodeKey>,
     paths: &PathTable,
-) -> Vec<Read> {
+) -> TakenOver {
+    let mut removed = 0;
     for demanded in source_demand {
         let key = NodeKey {
             state,
             path: demanded.path,
         };
-        indexes.release(key, paths);
+        removed += indexes.release_keeper(key, paths);
     }
     let mut changed: Vec<Read> = edited.changed.iter().cloned().map(Read::Input).collect();
     for path in indexes.of(state).left_out() {
-        indexes.remove_unconfirmed(NodeKey { state, path }, paths);
+        removed += indexes.remove_unconfirmed(NodeKey { state, path }, paths);
         changed.extend([Read::Node(path), Read::Declaration(path)]);
     }
-    changed
+    TakenOver { changed, removed }
 }

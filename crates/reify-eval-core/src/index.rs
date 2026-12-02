@@ -199,7 +199,9 @@ struct Kept {
     /// How many keep each path: the live demands on it, and the kept
     /// entries whose reads name it, or its declaration.
     keepers: OrdMap<PathId, usize>,
-    /// The kept entries.
+    /// The kept entries: each kept path's entry exactly as the index's
+    /// own entries hold it. Only `Index::put`, `amend`, `keep` and
+    /// `unkeep` write either copy, and each writes both alike.
     entries: OrdMap<PathId, Entry>,
     /// Which kept entries read each place.
     readers: OrdMap<Read, OrdSet<PathId>>,
@@ -355,11 +357,13 @@ impl Index {
     }
 
     /// Takes a keeper from `path`, letting its entry go, with what only that
-    /// kept, if it was its last.
-    fn remove_keeper(&mut self, path: PathId, paths: &PathTable) {
+    /// kept, if it was its last. How many inherited entries not yet
+    /// confirmed left the index so.
+    fn remove_keeper(&mut self, path: PathId, paths: &PathTable) -> u64 {
         if self.opened.is_some() {
-            return;
+            return 0;
         }
+        let mut removed = 0;
         let mut released = vec![path];
         while let Some(path) = released.pop() {
             let keepers = self
@@ -372,20 +376,21 @@ impl Index {
                 continue;
             }
             self.kept.keepers.remove(&path);
-            released.extend(self.unkeep(path, paths));
+            let (unkept, left) = self.unkeep(path, paths);
+            removed += u64::from(left);
+            released.extend(unkept);
         }
+        removed
     }
 
     /// Lets the entry at `path` go from the kept entries, forgetting it as
-    /// a reader, and gives the paths its reads kept, each to lose a keeper.
-    /// An inherited entry not yet confirmed leaves the index with it, since
-    /// it was never given as an answer.
-    fn unkeep(&mut self, path: PathId, paths: &PathTable) -> Vec<PathId> {
-        if !self.is_settled(path) {
-            self.entries.remove(&path);
-        }
+    /// a reader. An inherited entry not yet confirmed leaves the index with
+    /// it, since it was never given as an answer. Gives the paths its reads
+    /// kept, each to lose a keeper, and whether it left the index.
+    fn unkeep(&mut self, path: PathId, paths: &PathTable) -> (Vec<PathId>, bool) {
+        let left = !self.is_settled(path) && self.entries.remove(&path).is_some();
         let Some(entry) = self.kept.entries.remove(&path) else {
-            return Vec::new();
+            return (Vec::new(), left);
         };
         self.kept.left_out.remove(&path);
         let mut released = Vec::new();
@@ -393,17 +398,20 @@ impl Index {
             self.forget_reader(&read, path);
             released.extend(kept_path(&read));
         }
-        released
+        (released, left)
     }
 
     /// Removes the inherited entry at `path`, not yet confirmed and never
     /// to be: left out of what a new snapshot inherits, or passed over. The
-    /// paths its reads kept lose a keeper each.
-    fn remove_unconfirmed(&mut self, path: PathId, paths: &PathTable) {
-        for released in self.unkeep(path, paths) {
-            self.remove_keeper(released, paths);
+    /// paths its reads kept lose a keeper each. How many inherited entries
+    /// not yet confirmed left the index: it, and those only it kept.
+    fn remove_unconfirmed(&mut self, path: PathId, paths: &PathTable) -> u64 {
+        let (released, left) = self.unkeep(path, paths);
+        let mut removed = u64::from(left);
+        for released in released {
+            removed += self.remove_keeper(released, paths);
         }
-        self.entries.remove(&path);
+        removed
     }
 
     /// Keeps the entry filed at `path`, if any, and links it as a reader of
@@ -459,16 +467,14 @@ impl Index {
                 .chain(self.kept_readers(&Read::Declaration(read)))
                 .collect();
             for reader in readers {
-                let Some(entry) = self.entries.get_mut(&reader) else {
-                    continue;
-                };
-                if entry.height > height || !entry.is_inheritable() {
+                let rises = self
+                    .entries
+                    .get(&reader)
+                    .is_some_and(|entry| entry.height <= height && entry.is_inheritable());
+                if !rises {
                     continue;
                 }
-                entry.height = height + 1;
-                if let Some(kept) = self.kept.entries.get_mut(&reader) {
-                    kept.height = height + 1;
-                }
+                self.amend(reader, |entry| entry.height = height + 1);
                 raised += 1;
                 risen.push(reader);
             }
@@ -476,33 +482,53 @@ impl Index {
         raised
     }
 
+    /// Files `entry` at `path` in place of what was filed there, in the
+    /// kept entries too if the path is kept. The kept entry it replaced,
+    /// if any.
+    fn put(&mut self, path: PathId, entry: Entry) -> Option<Entry> {
+        let replaced = if self.kept.keepers.contains_key(&path) {
+            self.kept.entries.insert(path, entry.clone())
+        } else {
+            None
+        };
+        self.entries.insert(path, entry);
+        replaced
+    }
+
+    /// Changes the entry filed at `path` by `change`, the kept one alike.
+    fn amend(&mut self, path: PathId, change: impl Fn(&mut Entry)) {
+        for entries in [&mut self.entries, &mut self.kept.entries] {
+            if let Some(entry) = entries.get_mut(&path) {
+                change(entry);
+            }
+        }
+    }
+
     /// Files `entry` at `path`, in place of what was filed there, if
     /// anything, one above what it read; it counts as answered from then
     /// on. A path that is kept keeps the new entry: what it reads is kept
     /// before what the kept one read is let go, so that what both read
     /// stays kept throughout. Each kept entry that read it and is not
-    /// above it is raised, as `raise_readers` says. How many entries were
-    /// raised.
+    /// above it is raised, as `raise_readers` says. How many other entries
+    /// filing it touched: those raised, and the inherited entries not yet
+    /// confirmed that only what the kept one read kept, which leave.
     fn file(&mut self, path: PathId, mut entry: Entry, paths: &PathTable) -> u64 {
         if let Some(settled) = &mut self.settled {
             settled.insert(path);
         }
         entry.height = self.height_of(path, &entry, paths);
-        self.entries.insert(path, entry);
+        let kept = self.kept.keepers.contains_key(&path);
+        let new_reads: Vec<_> = read_keys(path, &entry, paths).collect();
+        let inheritable = entry.is_inheritable();
+        let old = self.put(path, entry);
         if self.opened.is_some() {
             return 0;
         }
-        let raised = self.raise_readers(path);
-        if !self.kept.keepers.contains_key(&path) {
-            return raised;
+        let mut touched = self.raise_readers(path);
+        if !kept {
+            return touched;
         }
-        let entry = self
-            .entries
-            .get(&path)
-            .expect("an entry just filed is there");
-        let new_reads: Vec<_> = read_keys(path, entry, paths).collect();
-        let old = self.kept.entries.insert(path, entry.clone());
-        if entry.is_inheritable() {
+        if inheritable {
             self.kept.left_out.remove(&path);
         } else {
             self.kept.left_out.insert(path);
@@ -518,17 +544,17 @@ impl Index {
             }
         }
         let Some(old) = old else {
-            return raised;
+            return touched;
         };
         for read in read_keys(path, &old, paths).collect::<Vec<_>>() {
             if !new_reads.contains(&read) {
                 self.forget_reader(&read, path);
             }
             if let Some(kept) = kept_path(&read) {
-                self.remove_keeper(kept, paths);
+                touched += self.remove_keeper(kept, paths);
             }
         }
-        raised
+        touched
     }
 }
 
@@ -670,8 +696,10 @@ impl Indexes {
     }
 
     /// Files the final answer at `path` in the index of `state`, next in
-    /// the order answers are filed, one above what it read. How many kept
-    /// entries that read it were raised above it.
+    /// the order answers are filed, one above what it read. How many other
+    /// entries filing it touched: kept entries that read it, raised above
+    /// it, and inherited entries not yet confirmed that leave the index
+    /// with what the answer it replaced read.
     ///
     /// # Panics
     ///
@@ -710,30 +738,23 @@ impl Indexes {
         self.of_mut(key.state).add_keeper(key.path, paths);
     }
 
-    /// Takes a keeper from the path at `key`, which a request that has
-    /// ended demanded.
+    /// Takes a keeper from the path at `key`: the demand of a request that
+    /// has ended, or of a live request on the snapshot a new one was
+    /// edited from, which the new one took over (`kept::take_over`). With
+    /// what only it kept, an inherited entry not yet confirmed leaves the
+    /// index. How many left.
     ///
     /// # Panics
     ///
     /// If the index of `key`'s state was never opened or has been dropped.
-    pub fn release_demand(&mut self, key: NodeKey, paths: &PathTable) {
-        self.of_mut(key.state).remove_keeper(key.path, paths);
-    }
-
-    /// Takes a keeper from the path at `key`; with what only it kept, an
-    /// inherited entry not yet confirmed leaves the index.
-    ///
-    /// # Panics
-    ///
-    /// If the index of `key`'s state was never opened or has been dropped.
-    pub fn release(&mut self, key: NodeKey, paths: &PathTable) {
-        self.of_mut(key.state).remove_keeper(key.path, paths);
+    pub fn release_keeper(&mut self, key: NodeKey, paths: &PathTable) -> u64 {
+        self.of_mut(key.state).remove_keeper(key.path, paths)
     }
 
     /// Makes the inherited entry at `key`, whose reads were all found as
     /// they were, count as answered: `entry`, as it was inherited. One that
-    /// left the index meanwhile is filed again. How many kept entries that
-    /// read it were raised above it, as filing does.
+    /// left the index meanwhile is filed again. How many other entries that
+    /// touched, as filing says.
     ///
     /// # Panics
     ///
@@ -750,13 +771,15 @@ impl Indexes {
     }
 
     /// Removes the inherited entry at `key`, never confirmed: one left out
-    /// of what a new snapshot inherits, or passed over.
+    /// of what a new snapshot inherits, or passed over. How many inherited
+    /// entries not yet confirmed left the index: it, and those only it
+    /// kept.
     ///
     /// # Panics
     ///
     /// If the index of `key`'s state was never opened or has been dropped.
-    pub fn remove_unconfirmed(&mut self, key: NodeKey, paths: &PathTable) {
-        self.of_mut(key.state).remove_unconfirmed(key.path, paths);
+    pub fn remove_unconfirmed(&mut self, key: NodeKey, paths: &PathTable) -> u64 {
+        self.of_mut(key.state).remove_unconfirmed(key.path, paths)
     }
 
     /// Makes every entry of the index of `state` count as answered: each

@@ -43,12 +43,16 @@ impl Counters {
     /// after an edit; each inherited entry a confirmation reads, once
     /// however that reading ends, among them each child whose declaration
     /// is compared and each reader looked at to decide whether an entry is
-    /// re-checked; each inherited entry passed over and removed; and each
-    /// kept entry raised above an answer it read that was filed lying
-    /// higher than it, which moves it in the order a confirmation takes
-    /// entries in. Confirming an inherited entry files no new answer, so
-    /// it counts only as the read. Telling a request an answer, and keeping
-    /// count of what is kept and of who read what, touch no entry.
+    /// re-checked; each inherited entry removed from its index before it
+    /// was confirmed, whether passed over, left out of what a new snapshot
+    /// inherits, or let go once nothing keeps it, as a demand is released
+    /// or an answer filed again stops reading it; and each kept entry
+    /// raised above an answer it read that was filed lying higher than it,
+    /// which moves it in the order a confirmation takes entries in.
+    /// Confirming an inherited entry files no new answer, so it counts only
+    /// as the read. Telling a request an answer, and keeping count of what
+    /// is kept and of who read what, touch no entry: an answer no longer
+    /// kept stays in its index.
     pub fn index_entries_touched(&self) -> u64 {
         self.index_entries_touched
     }

@@ -227,10 +227,11 @@ impl Executor {
     /// of each place that changed are dirty.
     fn start_walk(&mut self, state: StateId, edited: &Edited) {
         let source_demand = self.requests.demands_on(edited.from);
-        let changed = kept::take_over(&mut self.indexes, state, edited, source_demand, &self.paths);
+        let taken = kept::take_over(&mut self.indexes, state, edited, source_demand, &self.paths);
+        self.counters.count_index_entries_touched(taken.removed);
         let walk = Walk::start(
             Arc::clone(&edited.changed),
-            &changed,
+            &taken.changed,
             self.indexes.of(state),
         );
         self.walks.insert(state.snapshot, walk);
@@ -252,7 +253,8 @@ impl Executor {
     /// demanded (contract 4.4).
     fn release(&mut self, demanded: BTreeSet<NodeKey>) {
         for key in demanded {
-            self.indexes.release_demand(key, &self.paths);
+            let removed = self.indexes.release_keeper(key, &self.paths);
+            self.counters.count_index_entries_touched(removed);
         }
     }
 
@@ -501,14 +503,14 @@ impl Executor {
                         &mut self.requests,
                         waiting,
                     );
-                    self.counters.count_index_entries_touched(answered.raised);
+                    self.counters.count_index_entries_touched(answered.touched);
                     self.walk_settled(key, change);
                     self.pass_on(key, answer, answered, &mut queue);
                 }
                 Work::Confirmed(key, entry) => {
                     let answer = Answer::Final(entry.outcome.clone());
-                    let raised = self.indexes.confirm(key, entry, &self.paths);
-                    self.counters.count_index_entries_touched(raised);
+                    let touched = self.indexes.confirm(key, entry, &self.paths);
+                    self.counters.count_index_entries_touched(touched);
                     let waiting = finish::Waiting {
                         resolving: &mut self.resolving,
                         deferring: &mut self.deferring,
@@ -1061,9 +1063,10 @@ impl Executor {
             .remove(&snapshot)
             .expect("a confirmation going on");
         for path in walk.passed_over(self.indexes.of(state)) {
-            self.counters.count_index_entry_touched();
-            self.indexes
+            let removed = self
+                .indexes
                 .remove_unconfirmed(NodeKey { state, path }, &self.paths);
+            self.counters.count_index_entries_touched(removed);
         }
         self.indexes.end_confirming(state);
         let wanted: Vec<_> = self
