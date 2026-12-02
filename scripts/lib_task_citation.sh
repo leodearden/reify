@@ -58,7 +58,8 @@
 # parameters. No git invocation, no caller global (REPO_DIR, BRANCH_PREFIX_RE
 # and friends are passed in, never read), no argv parsing, no `set -e` /
 # `pipefail` side effect on a sourcing script, no stdout beyond the documented
-# result. That is what makes this file safe to `source` from anywhere.
+# result, and nothing on stderr but the one-line diagnostic of a failed grep.
+# That is what makes this file safe to `source` from anywhere.
 #
 # The converse of that contract is the reason for the feeding idiom below: this
 # file does not set `pipefail`, but every consumer does, so a pipeline's status
@@ -75,7 +76,7 @@
 #
 # Exports exactly three functions:
 #   task_citation_regex_escape  <string>                       -> escaped (stdout)
-#   task_citation_message_cites <message> <id> <escaped_prefix> -> exit 0/1
+#   task_citation_message_cites <message> <id> <escaped_prefix> -> exit 0 cites / 1 does not cite / 2 verdict unknown (stderr names the failing grep)
 #   task_citation_peer_ids      <message> <escaped_prefix>      -> ids (stdout)
 
 # Source guard — prevent double-sourcing when two consumers meet in one shell.
@@ -101,9 +102,30 @@ task_citation_regex_escape() {
     printf '%s' "$1" | sed -e 's/[^a-zA-Z0-9_]/\\&/g'
 }
 
+# _task_citation_grep <what> <text> <grep-args...>
+# Runs `grep <grep-args...>` over <text> and maps grep's status onto this
+# library's: 0 match, 1 no match, and 2 for any status above 1 (grep's own
+# error, a failed spawn, a signal), after one stderr line naming <what> and
+# grep's status. grep's stdout passes through untouched, so a `-o` caller gets
+# its matches. Every grep in this file goes through here, so none of them can
+# read "grep never answered" as "no match".
+_task_citation_grep() {
+    local what="$1" text="$2" rc=0
+    shift 2
+    grep "$@" <<<"$text" || rc=$?
+    [ "$rc" -gt 1 ] || return "$rc"
+    printf 'lib_task_citation: grep exited %s in %s; the citation verdict is unknown\n' \
+        "$rc" "$what" >&2
+    return 2
+}
+
 # task_citation_message_cites <message> <id> <escaped_prefix>
-# True iff <message> cites task <id> under the grammar documented above.
-# <escaped_prefix> must already have been through task_citation_regex_escape.
+# Exit 0 if <message> cites task <id> under the grammar documented above, 1 if
+# it does not, and 2 if a grep failed so the verdict is unknown; the first arm
+# whose grep fails decides, and stderr names it. Callers must branch on
+# 0 / 1 / other, never on truthiness: a bare `if` reads "unknown" as "does not
+# cite". <escaped_prefix> must already have been through
+# task_citation_regex_escape.
 #
 # This function is the single ARBITER of the grammar: task_citation_peer_ids
 # below offers it a provably complete candidate set and defers every verdict
@@ -115,10 +137,11 @@ task_citation_regex_escape() {
 # `[A-Za-z]` also matches letters such as 'é', so the id boundary would
 # otherwise depend on the caller's environment.
 task_citation_message_cites() {
-    local msg="$1" id="$2" prefix_re="$3" line subject="" kind_ref
-    if grep -qE "^Merge ${prefix_re}${id} into " <<<"$msg"; then
-        return 0
-    fi
+    local msg="$1" id="$2" prefix_re="$3" line subject="" kind_ref rc
+    rc=0
+    _task_citation_grep "the merge arm (id $id)" "$msg" \
+        -qE "^Merge ${prefix_re}${id} into " || rc=$?
+    [ "$rc" -eq 1 ] || return "$rc"
     while IFS= read -r line; do
         if [ -z "${line//[[:space:]]/}" ]; then
             [ -z "$subject" ] || break
@@ -129,13 +152,12 @@ task_citation_message_cites() {
     kind_ref="\(${id}[):]"
     [ -z "$prefix_re" ] \
         || kind_ref="$kind_ref|.*[^A-Za-z0-9_]${prefix_re}${id}([^A-Za-z0-9_]|\$)"
-    if LC_ALL=C grep -qE "^${_TASK_CITATION_KINDS}(${kind_ref})" <<<"$subject"; then
-        return 0
-    fi
-    if grep -qE "(^|[^0-9])#${id}([^0-9]|\$)" <<<"$msg"; then
-        return 0
-    fi
-    return 1
+    rc=0
+    LC_ALL=C _task_citation_grep "the conventional-commit arm (id $id)" "$subject" \
+        -qE "^${_TASK_CITATION_KINDS}(${kind_ref})" || rc=$?
+    [ "$rc" -eq 1 ] || return "$rc"
+    _task_citation_grep "the '#<id>' arm (id $id)" "$msg" \
+        -qE "(^|[^0-9])#${id}([^0-9]|\$)"
 }
 
 # task_citation_peer_ids <message> <escaped_prefix>
