@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use reify_eval_core::{
-    Answer, Binding, Budget, Builder, Core, Cx, Declaration, Erased, Event, Hash128, Input,
-    InputKey, Kind, KindId, Limit, Outcome, Path, Produced, Ref, Request, Snapshot, Step,
+    Answer, Binding, Budget, Builder, Core, Cx, Declaration, Erased, Event, Failure, Hash128,
+    Input, InputKey, Kind, KindId, Limit, Outcome, Path, Produced, Ref, Request, Snapshot, Step,
     Substitution, Turn,
 };
 
@@ -1084,11 +1084,12 @@ fn told_typed(
         .collect()
 }
 
-/// PRD 12.2, μ₁: a node whose run declared children, everything under
-/// such a child, a node that opened a view and a node on a ring are not
-/// inherited, and whatever read one is re-checked by answering it afresh:
-/// with every one of them kept, an edit to what each read gives a fresh
-/// core's answers.
+/// PRD 12.2, μ₁: with every node this leaf does not inherit kept (a node
+/// whose run declared children, everything under such a child, a node that
+/// opened a view and a node on a ring), an edit to what each read gives a
+/// fresh core's answers. Each would be answered again here even if it were
+/// inherited, since what it read changed; the two tests after this one
+/// show that each is not inherited.
 #[test]
 fn nodes_this_leaf_does_not_inherit_are_answered_afresh() {
     let mut core = toy::with_every_kind().build();
@@ -1116,4 +1117,109 @@ fn nodes_this_leaf_does_not_inherit_are_answered_afresh() {
         Answer::Final(Outcome::of(10)),
         "call is a + its child a"
     );
+}
+
+/// How many paths the first request on S2 resolves demanding `demand`, on
+/// a core that first answered `demand` on S1. S1 has the inputs of
+/// `not_inherited_here` and an input "unrelated" that nothing reads; S2 is
+/// S1 with only "unrelated" changed. With `keep`, S1's request is still
+/// live when S2's is made, so S2 inherits what is kept; otherwise it was
+/// ended first, and S2 inherits nothing. Both ways the store holds what
+/// S1's request filed.
+fn resolved_after_an_unrelated_edit(demand: &[Path], keep: bool) -> u64 {
+    let mut core = toy::with_every_kind().build();
+    let (mut inputs, _) = not_inherited_here();
+    inputs.push(toy::named("unrelated", 1_i64));
+    let s1 = core.snapshot(inputs);
+    let (first, _) = toy::evaluate_to_idle(&mut core, &s1, &refs(demand));
+    let first = if keep {
+        Some(first)
+    } else {
+        core.end(first);
+        None
+    };
+    let s2 = edited(&s1, [toy::named("unrelated", 2_i64)]);
+    let before = core.counters().paths_resolved();
+    let (second, _) = toy::evaluate_to_idle(&mut core, &s2, &refs(demand));
+    let resolved = core.counters().paths_resolved() - before;
+    core.end(second);
+    if let Some(first) = first {
+        core.end(first);
+    }
+    resolved
+}
+
+/// PRD 12.2, μ₁: each node this leaf does not inherit is resolved again in
+/// S2 although nothing it read changed. Demanded alone, kept, and edited
+/// only where none of them reads, each costs S2 the resolutions it costs a
+/// snapshot that inherited nothing: neither it nor what only it kept, its
+/// scope R among them, comes across. An inherited node would cost none, as
+/// `an_edit_to_an_input_no_kept_answer_read_costs_no_work` shows for nodes
+/// that may be inherited.
+#[test]
+fn nodes_this_leaf_does_not_inherit_are_resolved_again_when_nothing_they_read_changed() {
+    let r = |name: &str| toy::below("R", &[name]);
+    let made = toy::call_step(&[2], None);
+    let cases = [
+        ("a run that declared a child, and its child", r("call")),
+        (
+            "everything under a child a run declared",
+            r("maker").child(made).child(Step::named("leaf")),
+        ),
+        ("a view-opener", r("solve")),
+        ("a node on a ring", r("ringa")),
+    ];
+    for (what, demanded) in cases {
+        let demand = [demanded];
+        let inheriting = resolved_after_an_unrelated_edit(&demand, true);
+        let inheriting_nothing = resolved_after_an_unrelated_edit(&demand, false);
+        assert!(inheriting_nothing > 0, "{what}: S2 resolves it");
+        assert_eq!(inheriting, inheriting_nothing, "{what} is not inherited");
+    }
+}
+
+/// R's members: the ring ringa, ringb, each a cell over the other and the
+/// input one; or, `broken`, ringb a cell over one alone.
+fn ring_members(broken: bool) -> Members {
+    let over_ring = |other: &str| toy::cell_over([toy::sibling(&[other]), toy::input("one")]);
+    let ringb = match broken {
+        true => toy::cell(&["one"]),
+        false => over_ring("ringa"),
+    };
+    toy::members([("ringa", over_ring("ringb")), ("ringb", ringb)])
+}
+
+fn ring(broken: bool) -> Vec<(InputKey, Input)> {
+    let mut inputs = vec![toy::named("one", 1_i64)];
+    inputs.extend(toy::root_scope("R", ring_members(broken)));
+    inputs
+}
+
+/// PRD 12.2, μ₁, and contract 7.7: "cycle" is a fact about paths found on
+/// the waits, and reads nothing a confirmation could check it against, so
+/// a node on a ring is not inherited. With ringa kept, an edit that
+/// declares ringb over the input alone breaks the ring, and ringa is
+/// answered afresh: ringb + one, a fresh core's answer, not S1's "cycle".
+#[test]
+fn a_kept_ring_broken_by_an_edit_is_answered_afresh() {
+    let mut core = toy::with_scope().build();
+    let ringa = toy::below("R", &["ringa"]);
+    let s1 = core.snapshot(ring(false));
+    let (first, events) = toy::evaluate_to_idle(&mut core, &s1, &[&ringa]);
+    let answer = toy::the_answer(&events, &first, &ringa);
+    assert_eq!(
+        toy::failed(answer),
+        Failure::Cycle,
+        "S1's ringa is on the ring"
+    );
+
+    let [members, _] = toy::root_scope("R", ring_members(true));
+    let s2 = edited(&s1, [members]);
+    let (second, answer) = live_i64(&mut core, &s2, &ringa);
+    core.end(first);
+    core.end(second);
+
+    assert_eq!(answer, Answer::Final(Outcome::of(2)), "ringb is one, 1");
+    let fresh = fresh_i64(toy::with_scope(), ring(true), std::slice::from_ref(&ringa));
+    assert_eq!(fresh, [2], "a fresh core's answer");
 }
