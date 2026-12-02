@@ -446,7 +446,7 @@ fn a_member_below_a_run_declared_child_answers_alike(
         }
         assert_eq!(
             i64s(&mut core, &snapshot, &[&p]),
-            [declarer.clone()],
+            std::slice::from_ref(&declarer),
             "m asked before: {asked_before}"
         );
         let answers = toy::answers_to(&mut core, &snapshot, &[&m, &c]);

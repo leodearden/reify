@@ -43,7 +43,7 @@ use crate::record::{Answers, Reading};
 use crate::recorder;
 use crate::rederive::{self, Verdict};
 use crate::requests::{Request, Requests};
-use crate::resolve::{Target, declaration_of, declared_content, root_declaration};
+use crate::resolve::{DeclaredBelow, Target, declared_below, declared_content, root_declaration};
 use crate::resource::Resources;
 use crate::rested_on::{Read, RestedOn};
 use crate::serve;
@@ -567,34 +567,62 @@ impl Executor {
 
     /// Works out what the path at `key` is: a root from its snapshot input,
     /// read with the typed read a body uses (decision D11); any other path
-    /// from its parent's final answer, whose dependence on substitutions
-    /// its declaration has, and which is under a child a running body
-    /// declared if the parent is at or under one.
+    /// as `declared_below` gives it, a child a running body or lookup
+    /// declared just as `declare` works it out.
     fn resolve(&mut self, key: NodeKey) -> Option<Work> {
         let index = self.indexes.of(key.state);
-        let (declaration, dependence, under_declared_child) = match self.paths.parent(key.path) {
+        let declared = match self.paths.parent(key.path) {
             None => {
                 let root = self
                     .paths
                     .as_root(key.path)
                     .expect("a path with no parent is a root");
-                (root_declaration(root, index), Dependence::NONE, false)
+                let declaration = root_declaration(root, index);
+                Declared {
+                    read: declared_content(&declaration),
+                    declaration,
+                    dependence: Dependence::NONE,
+                    under_declared_child: false,
+                }
             }
             Some((parent, step)) => {
-                let entry = index
-                    .entry(parent)
-                    .expect("a path is worked out once its parent is answered");
-                let declaration = declaration_of(step, entry, &self.kinds);
-                (declaration, entry.dependence, entry.under_declared_child)
+                match declared_below(key.path, parent, step, index, &self.kinds) {
+                    Some(DeclaredBelow::ByRun(declared)) => {
+                        return self.work_out_declared_by_run(key, declared);
+                    }
+                    Some(DeclaredBelow::ByParent(declared)) => declared,
+                    None => unreachable!(
+                        "a path no run declared is worked out once its parent is answered"
+                    ),
+                }
             }
         };
-        let declared = Declared {
-            read: declared_content(&declaration),
+        recorder::resolved(key, &self.indexes, &self.paths, &mut self.tasks);
+        self.work_out(key, declared)
+    }
+
+    /// Works out the child at `key` as a running body or lookup declared
+    /// it, `declared`, telling the record of the opener of its view where
+    /// that run is not known to depend on the view's substitution.
+    fn work_out_declared_by_run(&mut self, key: NodeKey, declared: Declared) -> Option<Work> {
+        if !declared
+            .dependence
+            .is_own(self.indexes.of(key.state).level())
+        {
+            recorder::declared_by_independent_run(key, &self.indexes, &mut self.tasks);
+        }
+        let Declared {
             declaration,
             dependence,
+            read,
+            under_declared_child,
+        } = declared;
+        let declared = Declared {
+            declaration: Outcome::Value(declaration),
+            dependence,
+            read,
             under_declared_child,
         };
-        recorder::resolved(key, &self.indexes, &self.paths, &mut self.tasks);
         self.work_out(key, declared)
     }
 
@@ -681,16 +709,18 @@ impl Executor {
 
     /// Works out the child at `path`, which the reader at `reader`, its
     /// parent, declared `declaration` and awaits, a child a running body
-    /// declared; the declaration depends
-    /// on each substitution what the reader read so far did. The reader's
-    /// own declaration, `declarer`, is filed first, so that the child's
-    /// passed bindings can be read through it while the reader runs, and
-    /// after it is dropped. A path already answered, or already a lookup, a
-    /// body or deferring, is left as it is; a path waiting on its parent is taken
-    /// over, its wait on the parent ended, since the parent's run is what
-    /// declares it. Taking it over can leave the reader with nothing
-    /// waiting on it: the reader is then dropped with whatever only it kept
-    /// (contract 10), before the child is worked out for whoever needs it.
+    /// declared; the declaration depends on each substitution what the
+    /// reader read so far did. The reader's own declaration, `declarer`, is
+    /// filed first, so that the child's passed bindings can be read through
+    /// it while the reader runs, and after it is dropped; then what the
+    /// child is declared as, so that `resolve` works it out so if it is
+    /// asked for once the reader's run has ended (contract 7.1). A path
+    /// already answered, or already a lookup, a body or deferring, is left
+    /// as it is; a path waiting on its parent is taken over, its wait on
+    /// the parent ended, since the parent's run is what declares it. Taking
+    /// it over can leave the reader with nothing waiting on it: the reader
+    /// is then dropped with whatever only it kept (contract 10), before the
+    /// child is worked out for whoever needs it.
     fn declare(
         &mut self,
         reader: NodeKey,
@@ -704,6 +734,14 @@ impl Executor {
             state: reader.state,
             path,
         };
+        let declared = Declared {
+            read: Content::of_declaration(&declaration),
+            declaration,
+            dependence: self.dependence_so_far(reader),
+            under_declared_child: true,
+        };
+        self.indexes
+            .file_declared_by_run(key.state, key.path, &declared);
         let running = self.lookups.contains_key(&key) || self.tasks.contains_key(&key);
         if self.answered(key) || running || self.deferring.contains_key(&key) {
             return;
@@ -713,20 +751,10 @@ impl Executor {
         if took_over {
             self.waits.forget(key);
         }
-        let dependence = self.dependence_so_far(reader);
-        if !dependence.is_own(self.indexes.of(reader.state).level()) {
-            recorder::declared_by_independent_run(key, &self.indexes, &mut self.tasks);
-        }
-        let declared = Declared {
-            read: Content::of_declaration(&declaration),
-            declaration: Outcome::Value(declaration),
-            dependence,
-            under_declared_child: true,
-        };
         if took_over && self.unwanted(reader) {
             self.drop_unwanted_work();
         }
-        if let Some(work) = self.work_out(key, declared) {
+        if let Some(work) = self.work_out_declared_by_run(key, declared) {
             self.work(work);
         }
     }

@@ -253,6 +253,11 @@ pub(crate) struct Index {
     /// when it first declares one: a child's passed binding is read
     /// through it while its declarer may still be running.
     declarers: OrdMap<PathId, Arc<Declaration>>,
+    /// What each child a running body or lookup declared was declared as,
+    /// filed when it is first declared: it is worked out so however its
+    /// declarer's run ends (contract 7.1). A new snapshot does not inherit
+    /// it.
+    declared_by_run: OrdMap<PathId, Declared>,
     /// A view's opener and substitution; none for a snapshot.
     opened: Option<Opened>,
     /// What a snapshot's live requests keep; nothing in a view's.
@@ -330,6 +335,12 @@ impl Index {
             .get(&path)
             .or_else(filed)
             .map(|declaration| &**declaration)
+    }
+
+    /// What the child at `path` was declared as by the running body or
+    /// lookup that first declared it; none where no run declared it.
+    pub fn declared_by_run(&self, path: PathId) -> Option<&Declared> {
+        self.declared_by_run.get(&path)
     }
 
     /// The kept entries that read `read`, by path.
@@ -584,6 +595,7 @@ impl Indexes {
                 level: Dependence::NONE,
                 entries: OrdMap::new(),
                 declarers: OrdMap::new(),
+                declared_by_run: OrdMap::new(),
                 opened: None,
                 kept: Kept::default(),
                 settled: None,
@@ -607,6 +619,7 @@ impl Indexes {
             level: Dependence::NONE,
             entries: source.kept.entries.clone(),
             declarers: OrdMap::new(),
+            declared_by_run: OrdMap::new(),
             opened: None,
             kept: source.kept.clone(),
             settled: Some(BTreeSet::new()),
@@ -644,6 +657,7 @@ impl Indexes {
             level,
             entries: OrdMap::new(),
             declarers: OrdMap::new(),
+            declared_by_run: OrdMap::new(),
             opened: Some(Opened {
                 opener,
                 parent,
@@ -814,6 +828,20 @@ impl Indexes {
             .declarers
             .entry(path)
             .or_insert_with(|| Arc::clone(declaration));
+    }
+
+    /// Files `declared` as what the child at `path` in the index of `state`
+    /// was declared as by the running body or lookup that declares it:
+    /// within a state a child keeps the first declaration filed.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `state` was never opened or has been dropped.
+    pub fn file_declared_by_run(&mut self, state: StateId, path: PathId, declared: &Declared) {
+        self.of_mut(state)
+            .declared_by_run
+            .entry(path)
+            .or_insert_with(|| declared.clone());
     }
 
     /// Drops the index of each state on a snapshot `live` says is not live,
