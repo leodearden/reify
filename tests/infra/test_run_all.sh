@@ -2289,6 +2289,27 @@ else
     assert "T25c: the partial FAILED line names test_pool_boom.sh (got: $(sed 's/^/  | /' "$T25_OUT"))" false
 fi
 
+# 25p: the member still running when TERM lands is named, and ONLY it: the exact
+# whole line proves it is hang, whose attempt was in flight, and not boom, whose
+# attempt had ended (boom is already on the FAILED lines above).
+if grep -qxF '=== IN-FLIGHT/HUNG: test_pool_hang.sh ===' "$T25_OUT"; then
+    assert "T25p: the mid-run SIGTERM output names the member still running: '=== IN-FLIGHT/HUNG: test_pool_hang.sh ==='" true
+else
+    assert "T25p: the mid-run SIGTERM output names the member still running: '=== IN-FLIGHT/HUNG: test_pool_hang.sh ===' (got: $(sed 's/^/  | /' "$T25_OUT"))" false
+fi
+
+# 25q: the in-flight line comes before both classifier lines, so it never shifts
+# a line dark-factory's `^FAILED\s` attribution reads. A missing line is a failure.
+t25q_inflight_line="$(grep -n -m1 -F '=== IN-FLIGHT/HUNG:' "$T25_OUT" | cut -d: -f1)" || t25q_inflight_line=""
+t25q_banner_line="$(grep -n -m1 -E '^=== FAILED: .*\(partial\) ===$' "$T25_OUT" | cut -d: -f1)" || t25q_banner_line=""
+t25q_failed_line="$(grep -n -m1 -E '^FAILED .*\(partial\)$' "$T25_OUT" | cut -d: -f1)" || t25q_failed_line=""
+if [ -n "$t25q_inflight_line" ] && [ -n "$t25q_banner_line" ] && [ -n "$t25q_failed_line" ] \
+    && [ "$t25q_inflight_line" -lt "$t25q_banner_line" ] && [ "$t25q_inflight_line" -lt "$t25q_failed_line" ]; then
+    assert "T25q: the IN-FLIGHT/HUNG line precedes both '(partial)' FAILED lines" true
+else
+    assert "T25q: the IN-FLIGHT/HUNG line precedes both '(partial)' FAILED lines (IN-FLIGHT/HUNG at line '${t25q_inflight_line}', FAILED banner at '${t25q_banner_line}', FAILED at '${t25q_failed_line}'; got: $(sed 's/^/  | /' "$T25_OUT"))" false
+fi
+
 # 25i: the channel closes the interrupted run with the same names T25c reads
 # off the text line. A list field matches by its JSON spelling.
 t25i_closes="$(_events_count "$T25_CHANNEL" run_finish interrupted=true 'failed=["test_pool_boom.sh"]')" || t25i_closes=reader-failed
@@ -2346,6 +2367,12 @@ else
     assert "T25g: GREEN regression -- normal path emits no (partial) marker (got: $t25b_out)" false
 fi
 
+if [[ "$t25b_out" != *"IN-FLIGHT/HUNG"* ]]; then
+    assert "T25r: GREEN regression -- normal path emits no IN-FLIGHT/HUNG line" true
+else
+    assert "T25r: GREEN regression -- normal path emits no IN-FLIGHT/HUNG line (got: $t25b_out)" false
+fi
+
 assert "T25h: GREEN regression -- normal path exits 0" \
     test "$t25b_rc" -eq 0
 
@@ -2378,7 +2405,8 @@ _TMPDIRS+=("$TMPDIR_T25S")
 
 T25S_HANG_DIR="$TMPDIR_T25S/hang"
 mkdir -p "$T25S_HANG_DIR"
-# TMPDIR points at a test-owned dir for hygiene only: no assertion reads it.
+# TMPDIR points at a test-owned dir: T25t reads it, to confirm run_all.sh leaves
+# nothing behind in it when the deferred TERM trap ends the run.
 mkdir "$TMPDIR_T25S/tmp"
 
 MANIFEST_T25S="$TMPDIR_T25S/classification.manifest"
@@ -2458,6 +2486,23 @@ fi
 
 assert "T25o: run_all.sh exits 143 (the handler re-raises SIGTERM) after a SIGTERM during a capture-mode serial member (got rc $t25s_rc)" \
     test "$t25s_rc" -eq 143
+
+# 25s: the capture-mode member the deferred trap cut short is named, on
+# run_all's own stdout (not in the member's capture file).
+if grep -qxF '=== IN-FLIGHT/HUNG: test_serial_hang.sh ===' "$T25S_OUT"; then
+    assert "T25s: SIGTERM during a capture-mode serial member names it on run_all's own stdout: '=== IN-FLIGHT/HUNG: test_serial_hang.sh ==='" true
+else
+    assert "T25s: SIGTERM during a capture-mode serial member names it on run_all's own stdout: '=== IN-FLIGHT/HUNG: test_serial_hang.sh ===' (got: $t25s_dump)" false
+fi
+
+# 25t: run_all.sh removes its own scratch before it dies of the re-raised TERM.
+# The deferred trap runs only after the member, and the removal of that member's
+# private TMPDIR, has finished, so the test-owned TMPDIR must hold no entry.
+if [ -z "$(find "$TMPDIR_T25S/tmp" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    assert "T25t: the test-owned TMPDIR holds no entry after run_all.sh dies of SIGTERM during a capture-mode serial member" true
+else
+    assert "T25t: the test-owned TMPDIR holds no entry after run_all.sh dies of SIGTERM during a capture-mode serial member (left: $(ls -A "$TMPDIR_T25S/tmp" 2>&1 | tr '\n' ' '))" false
+fi
 
 assert "T25 (continued) control: the capture-mode member_start record for test_serial_hang.sh was observed before SIGTERM fired -- boom's Phase-1 failure was already on record" \
     test "$t25s_serial_started" -eq 1
