@@ -2421,3 +2421,24 @@ fn a_failed_repoint_leaves_the_slot_empty() {
         "a failed re-point must leave the slot empty, so the previous file is no longer watched"
     );
 }
+
+#[test]
+fn a_repoint_at_a_path_naming_no_file_leaves_the_slot_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = written_and_canonical(dir.path(), "a.ri");
+    let slot = Mutex::new(None::<FileWatcher>);
+
+    if !repoint_or_skip(&slot, &a) {
+        return;
+    }
+    let result = crate::watcher::repoint_watcher(&slot, std::path::Path::new("/"), |_| {});
+
+    assert!(
+        result.is_err(),
+        "a path with no parent directory and no file name names nothing to watch"
+    );
+    assert!(
+        slot.lock().unwrap().is_none(),
+        "a re-point at a path naming no file must leave the slot empty, so the previous file is no longer watched"
+    );
+}
