@@ -81,6 +81,11 @@ pub(crate) fn inputs(
     inputs.into_iter().collect()
 }
 
+/// Sets `key` to `input` in `inputs`.
+fn insert_once(inputs: &mut Inputs, key: InputKey, input: Input) {
+    inputs.insert(key, input);
+}
+
 /// The changes that make `previous` into `next`: each input of `next` that
 /// `previous` lacks, or holds unequal, is set, and each key of `previous`
 /// that `next` lacks is removed. They come in the keys' order.
@@ -103,11 +108,11 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use reify_eval_core::{Input, InputKey};
-    use reify_eval_source::DefinitionList;
+    use reify_eval_source::{DefinitionList, MemberTable};
 
-    use super::{Inputs, changes, inputs};
+    use super::{Inputs, changes, inputs, insert_once};
     use crate::Settings;
-    use crate::content::content_of;
+    use crate::content::{content_of, member_table_content};
     use crate::member_kinds::MemberKinds;
     use crate::test_support::{compiled, in_entry, member_of};
     use crate::{declarations, unit_key};
@@ -246,5 +251,30 @@ mod tests {
                 (unit_key::of(&peg, unit_of("Peg", "area")), None),
             ])
         );
+    }
+
+    fn empty_table() -> Input {
+        let table = MemberTable::default();
+        let content = member_table_content(&table);
+        Input::of(table, content)
+    }
+
+    #[test]
+    #[should_panic(expected = "instances.member-table[A]")]
+    fn an_input_key_set_twice_is_refused_naming_the_key() {
+        let mut inputs = Inputs::new();
+        let key = declarations::member_table_key(&in_entry("A"));
+        insert_once(&mut inputs, key.clone(), empty_table());
+        insert_once(&mut inputs, key, empty_table());
+    }
+
+    #[test]
+    fn inputs_under_distinct_keys_each_land() {
+        let mut inputs = Inputs::new();
+        for name in ["A", "B"] {
+            let key = declarations::member_table_key(&in_entry(name));
+            insert_once(&mut inputs, key, empty_table());
+        }
+        assert_eq!(inputs.len(), 2);
     }
 }
