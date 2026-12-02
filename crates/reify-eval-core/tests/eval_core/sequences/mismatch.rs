@@ -79,7 +79,7 @@ pub enum Mismatch {
     /// work moving it between the two, was `ended` by the core, or
     /// answered, when the budget does not allow it: ended within `needed`,
     /// the most a correct core may charge, or, as the first request on its
-    /// snapshot, answered past `least`.
+    /// snapshot that inherited nothing, answered past `least`.
     Budget {
         event: usize,
         snapshot: usize,

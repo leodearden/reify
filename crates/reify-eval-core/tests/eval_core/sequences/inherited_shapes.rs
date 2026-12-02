@@ -48,6 +48,33 @@ pub fn shapes(earlier: Side<'_>, later: Side<'_>) -> BTreeSet<Shape> {
     reached
 }
 
+/// Every input the answers at `demanded` read in `reference`, directly
+/// or through what they read.
+pub fn inputs_read(reference: &mut Reference, demanded: &[ModelPath]) -> BTreeSet<Key> {
+    for path in demanded {
+        let _judged_by_the_case_check = reference.answer(path);
+    }
+    let places = with_demand(read_from(reference, demanded), demanded);
+    let read = places
+        .iter()
+        .flat_map(|place| reference.inputs_read_by(place));
+    read.cloned().collect()
+}
+
+/// Each of `paths` whose work in `reference` reaches a place, with the
+/// first it reaches, in the order of the paths.
+pub fn readers(reference: &mut Reference, paths: &[ModelPath]) -> Vec<(ModelPath, ModelPath)> {
+    let distinct: BTreeSet<&ModelPath> = paths.iter().collect();
+    let mut readers = Vec::new();
+    for path in distinct {
+        let _judged_by_the_case_check = reference.answer(path);
+        if let Some(first) = reference.reached_by(path).first() {
+            readers.push((path.clone(), first.path().clone()));
+        }
+    }
+    readers
+}
+
 /// The keys whose input differs between `earlier` and `later`, set,
 /// changed or removed.
 fn changed_keys(earlier: &Inputs, later: &Inputs) -> BTreeSet<Key> {
@@ -207,6 +234,28 @@ mod tests {
         changes.push((depth_limit(), Some(bound(5))));
         let reach = left_then_edited(Then::Leave, changes);
         assert_eq!(reach.count(Shape::Inherited), 0, "{reach:?}");
+    }
+
+    /// G0 at seed 126 of REIFY_EVAL_CORE_SEQUENCES=2000, shrunk: the
+    /// first request on snapshot 2, given a budget of 8 paths, inherits
+    /// what the live request on snapshot 1 keeps, so it resolves fewer
+    /// paths than a fresh reference needs and is answered within the
+    /// budget. The budget check must judge it as a request that shares its
+    /// resolutions, not as one that must be ended.
+    #[rustfmt::skip]
+    #[test]
+    fn g0_case_from_seed_126() {
+        let case = Case {
+            inputs: inputs([
+            ]),
+            events: vec![
+                HostEvent::Edit { from: 0, changes: vec![(root("r0"), Some(declaration(scope("s18")))), (named("s18"), Some(members([(step("m2"), cell([declarer([step("m1"), index(0)])])), (step("m4"), cell([declarer([step("m3")])]))])))] },
+                HostEvent::Evaluate { on: 1, paths: vec![path("r0", [])], budget: None, then: Then::Leave },
+                HostEvent::Edit { from: 1, changes: vec![(named("pk6"), Some(calls_value([])))] },
+                HostEvent::Evaluate { on: 2, paths: vec![path("r0", [step("m4")]), path("r0", []), path("r0", [step("m2"), reify_eval_core::Step::new(reify_eval_core::Space::Named("toy.solve"), reify_eval_core::StepKey::Name("nest".into())), step("elems"), index(0)])], budget: Some(8), then: Then::End },
+            ],
+        };
+        if let Err(mismatch) = check(&case, &toy_core) { panic!("{mismatch}") }
     }
 
     /// g goes to 250, which moves h to 2: the change does not stop at h,

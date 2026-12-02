@@ -569,17 +569,19 @@ impl Session {
     /// is idle, did: the core ends a request only when its demand needs
     /// more paths resolved than its budget allows, and, for the first
     /// request on its snapshot, whose resolutions no other request shares,
-    /// always then. What the demand needs is at least what a fresh
-    /// reference resolves answering it, give or take its trials: a solve
-    /// found in the store resolves only the view that checks what its
-    /// trials rested on, and one whose check misses resolves that view and
-    /// then its trials, so the trials' resolutions, and those of the solves
-    /// they deferred to the snapshot, are not surely charged and may be
-    /// charged once more. A call dropped once nothing waits on
-    /// it and needed again in the same request is resolved again, and
-    /// whether that need comes after the drop depends on the order of the
-    /// core's work: so the demand needs at most that and one more for each
-    /// arrival at such a call after its first.
+    /// always then, unless it inherited: what the snapshot it was edited
+    /// from keeps is confirmed, not resolved again (contract 4.4), so it
+    /// shares resolutions as a later request does. What the demand needs
+    /// is at least what a fresh reference resolves answering it, give or
+    /// take its trials: a solve found in the store resolves only the view
+    /// that checks what its trials rested on, and one whose check misses
+    /// resolves that view and then its trials, so the trials' resolutions,
+    /// and those of the solves they deferred to the snapshot, are not
+    /// surely charged and may be charged once more. A call dropped once
+    /// nothing waits on it and needed again in the same request is
+    /// resolved again, and whether that need comes after the drop depends
+    /// on the order of the core's work: so the demand needs at most that
+    /// and one more for each arrival at such a call after its first.
     fn within_budget(&mut self, at: usize, request: RequestId) -> Result<(), Mismatch> {
         let opened = &self.requests[&request];
         let Some(budget) = opened.budget else {
@@ -600,7 +602,8 @@ impl Session {
         let charged = charged(&fresh, &demanded);
         let needed = count(charged.most + in_trials);
         let least = count(charged.least.saturating_sub(in_trials));
-        let allowed = match (opened.first_on_snapshot, ended) {
+        let shares_nothing = opened.first_on_snapshot && opened.inheriting.is_none();
+        let allowed = match (shares_nothing, ended) {
             (_, true) => budget < needed,
             (true, false) => budget >= least,
             (false, false) => true,
