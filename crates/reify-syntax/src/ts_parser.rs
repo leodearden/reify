@@ -81,12 +81,19 @@ pub fn parse_with_prelude_enums<'a>(
         lowering.push_error(message, span);
     }
 
+    let backstop = fault_backstop(root, &lowering.errors.borrow());
+    lowering.errors.get_mut().extend(backstop);
+    let errors = lowering.errors.into_inner();
+    let safety_half =
+        "INV-SF-7 parse-is-value-faithful (safety half): a CST fault yielded no ParseError";
+    debug_assert!(!root.has_error() || !errors.is_empty(), "{safety_half}");
+
     let content_hash = ContentHash::of_str(source);
 
     ParsedModule {
         path: module_path,
         declarations: lowering.declarations,
-        errors: lowering.errors.into_inner(),
+        errors,
         content_hash,
         pragmas: lowering.module_pragmas,
         declared_module_path: lowering.declared_module_path,
