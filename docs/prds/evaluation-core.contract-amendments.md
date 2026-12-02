@@ -22,6 +22,8 @@ Nothing else in 7.7 or in section 10 changes. An earlier form of this amendment 
 
 Not proposed now. It is point 9 of PRD section 13.1 and is left to leaf μ₂. An earlier form proposed re-checking "every child that the earlier answer recorded declaring"; the critic of the PRD showed that misses a child that appears at a path already answered "absent" while its parent's content is unchanged.
 
+Leaf μ₂ (#10565) has since built a rule and proposes it in contract 7.1, with a sentence in 4.4, pending Leo's ruling; the contract's amendment log gives the text and the tests that force it. It re-checks the path at each step where a declarer's new record of its children and the inherited one differ, whatever became of the declarer's content and whether its answer came from a run or from the store, so it covers the child that appears at a path already answered "absent".
+
 ## 10. The same step declared twice in one run (7.1)
 
 **Proposed, added after "at a step it chooses":** "Within one run, declaring a step again with the same declaration names the same child. Declaring it with a different declaration ends the run with a failure."
