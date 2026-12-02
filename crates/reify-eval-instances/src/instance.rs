@@ -9,9 +9,15 @@
 //! A name declared at or below an else branch or a match arm, or declared
 //! more than once where any declaration is guarded, answers no-kind-supplied
 //! under a guard: those are θ₂'s (#10648). Otherwise the name's last
-//! declaration decides, which is the definition's own where it re-declares
-//! an inherited member, and its row of the table of member kinds gives the
-//! kind that evaluates it; an empty row answers no-kind-supplied. A cell
+//! declaration decides, and its row of the table of member kinds gives the
+//! kind that evaluates it; an empty row answers no-kind-supplied. The member
+//! table lists a name once where the definition re-declares an inherited
+//! member, and where several traits' declarations of a cell fold into one
+//! (PRD 5.2, spec 8.8). Any other name declared more than once with no guard
+//! reaches here once per declaration: one body's repeated name, or traits'
+//! declarations the table does not fold, such as two `sub`s or `fn`s of one
+//! name, a `let` with no written type, or cells of different forms or types.
+//! Its last declaration decides it until rule E (θ₂, #10648). A cell
 //! is declared with the unit of the argument its declarer wrote for it,
 //! where one was written, keyed by the writer's definition; else with its
 //! own unit, keyed by the instance's definition; else with none. A guarded

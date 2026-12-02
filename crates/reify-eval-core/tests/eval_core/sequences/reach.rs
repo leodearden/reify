@@ -150,6 +150,26 @@ shapes! {
     /// took in nothing that depended on the trial's supposition, and was
     /// given an answer that is not a failure.
     InnerSolveDeferred,
+    /// The first request on a snapshot edited from one that a live request
+    /// is on, where every live request there has been told an answer at
+    /// each path it demanded, and the two snapshots hold equal limit
+    /// settings: what the new snapshot inherits is taken then (contract
+    /// 4.4).
+    Inherited,
+    /// After an `Inherited` request is answered in full, a node read by an
+    /// answer demanded in both snapshots, which reads a changed input
+    /// itself or through what it reads, answers the same in both: the
+    /// change stops there, and what read it is confirmed without running.
+    InheritedChangeStoppedAtUnchanged,
+    /// After an `Inherited` request is answered in full, a node kept in the
+    /// snapshot edited from, answered again in the new one, whose reads
+    /// there omit a place it read before: a reader whose earlier read
+    /// changed left a branch, which must not be brought up to date for it
+    /// (PRD 13.1 point 1).
+    InheritedReaderLeftBranch,
+    /// A final answer the debug mode re-derived from its snapshot's index
+    /// (check 3 of PRD 5.5), so a run shows check 3 ran.
+    AnswerRederived,
 }
 
 /// What a run reached.

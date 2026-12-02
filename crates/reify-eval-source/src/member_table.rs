@@ -9,8 +9,7 @@ use reify_ast::{
     TypeExpr, TypeExprKind,
 };
 use reify_compiler::{
-    CompilationScope, CompiledSourceUnit, CompiledTrait, DefaultKind, RequirementKind,
-    SourceUnitNames, TopologyTemplate,
+    CompilationScope, CompiledSourceUnit, CompiledTrait, SourceUnitNames, TopologyTemplate,
 };
 use reify_core::{
     DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathName, SourceSpan, Type,
@@ -21,7 +20,7 @@ use crate::braces_let_types::{self, BracesLetTypes, LetTyping};
 use crate::definition_scope::DefinitionNames;
 use crate::group::{self, held_branches};
 use crate::guard::{self, BracesGuards, Guard};
-use crate::inherited_members::inherited_members;
+use crate::inherited_members::{inherited_members, trait_cell_type};
 use crate::local_scope::LocalScope;
 use crate::member_kind::{self, MemberKind};
 use crate::module_context::{ModuleContext, ModuleSet, identifier};
@@ -127,7 +126,10 @@ pub enum MemberOrigin {
     /// In the definition's own body.
     Own,
     /// In the body of this trait, which the definition conforms to; the
-    /// definition's own body declares no member of that name.
+    /// definition's own body declares no member of that name. For a cell
+    /// several traits declare alike, the trait whose declaration supplies
+    /// its value (a refining trait over one it refines, else the first in
+    /// bound order), else the first that declares it.
     Inherited(DefinitionName),
 }
 
@@ -966,32 +968,6 @@ fn template_cell_type<'t>(template: &'t TopologyTemplate, name: &str) -> Option<
                 .and_then(|group| group.arms.first())
                 .map(|arm| &arm.arm_type)
         })
-}
-
-/// The type the trait `declared` gives its `param` or typed `let` `name`,
-/// whether it requires the member or provides a default.
-fn trait_cell_type<'t>(declared: &'t CompiledTrait, name: &str) -> Option<&'t Type> {
-    let required = declared
-        .required_members
-        .iter()
-        .filter(|requirement| requirement.name == name)
-        .find_map(|requirement| match &requirement.kind {
-            RequirementKind::Param(ty) | RequirementKind::Let(ty) => Some(ty),
-            RequirementKind::Sub(_) | RequirementKind::Fn(_) | RequirementKind::AssocType(_) => {
-                None
-            }
-        });
-    required.or_else(|| {
-        declared
-            .defaults
-            .iter()
-            .filter(|default| default.name.as_deref() == Some(name))
-            .find_map(|default| match &default.kind {
-                DefaultKind::Param { cell_type, .. } => Some(cell_type),
-                DefaultKind::Let { cell_type, .. } => cell_type.as_ref(),
-                DefaultKind::Constraint(_) | DefaultKind::Fn(_) | DefaultKind::AssocType(_) => None,
-            })
-    })
 }
 
 /// Each definition the type `written`, written in a body of the module

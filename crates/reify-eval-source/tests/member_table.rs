@@ -744,6 +744,189 @@ structure def Plank : Weighted + Toleranced {
 }
 
 #[test]
+fn a_cell_two_traits_declare_alike_is_listed_once_with_the_default_in_either_order() {
+    let output = accepted(
+        "
+trait A { param x : Real = 1.0   constraint x > 0 }
+trait C { param x : Real   constraint x < 2 }
+structure def S : A + C {}
+structure def T : C + A {}
+trait P { param q : Real = 1.0 }
+trait Q { param q : Real = 2.0 }
+structure def R : P + Q {}
+",
+    );
+    let a = inherited_from(entry_definition("A"));
+    let c = inherited_from(entry_definition("C"));
+    let s = table(&output, "S");
+    let t = table(&output, "T");
+    assert_eq!(
+        provenance(s),
+        vec![
+            (Some("x"), MemberKind::Cell, a.clone()),
+            (None, MemberKind::Constraint, a.clone()),
+            (None, MemberKind::Constraint, c.clone()),
+        ],
+        "one `x`, from A, which supplies the default; both traits' constraints apply"
+    );
+    assert_eq!(
+        provenance(t),
+        vec![
+            (Some("x"), MemberKind::Cell, a.clone()),
+            (None, MemberKind::Constraint, c),
+            (None, MemberKind::Constraint, a),
+        ],
+        "one `x`, at its first declaration's place, lowered from A's, which supplies the default"
+    );
+    assert!(
+        member(s, "x").unit.is_some(),
+        "S's `x` has A's default: {s:#?}"
+    );
+    assert!(
+        member(t, "x").unit.is_some(),
+        "T's `x` has A's default: {t:#?}"
+    );
+    assert_eq!(
+        provenance(table(&output, "R")),
+        vec![(
+            Some("q"),
+            MemberKind::Cell,
+            inherited_from(entry_definition("P"))
+        )],
+        "of two defaults of one type, the first in bound order supplies it"
+    );
+    assert_eq!(
+        error_codes(&output),
+        Vec::new(),
+        "a default meeting another trait's requirement is not an error: {:#?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn a_refining_traits_value_overrides_the_refined_traits_in_the_member_table() {
+    let output = accepted(
+        "
+trait Base { param x : Real = 1.0   let y : Real = 1.0 }
+trait Child : Base { param x : Real = 2.0   let y : Real = 2.0 }
+structure def S : Child {}
+trait Mid : Base {}
+trait Leaf : Mid { param x : Real = 3.0 }
+structure def L : Leaf {}
+trait Req : Base { param x : Real }
+structure def R : Req {}
+structure def B : Base + Child {}
+trait Other { param x : Real = 5.0 }
+structure def U : Other + Child {}
+structure def W : Child + Other {}
+",
+    );
+    let from = |name: &str| inherited_from(entry_definition(name));
+    assert_eq!(
+        provenance(table(&output, "S")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Child")),
+            (Some("y"), MemberKind::Cell, from("Child")),
+        ],
+        "a refining trait's default and let override its parent's, at the parent's place"
+    );
+    assert_eq!(
+        provenance(table(&output, "L")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Leaf")),
+            (Some("y"), MemberKind::Cell, from("Base")),
+        ],
+        "a refinement through another trait overrides too"
+    );
+    let r = table(&output, "R");
+    assert_eq!(
+        provenance(r),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Base")),
+            (Some("y"), MemberKind::Cell, from("Base")),
+        ],
+        "a refinement that only requires the cell keeps its parent's default"
+    );
+    assert!(
+        member(r, "x").unit.is_some(),
+        "R's `x` has Base's default: {r:#?}"
+    );
+    assert_eq!(
+        provenance(table(&output, "B")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Child")),
+            (Some("y"), MemberKind::Cell, from("Child")),
+        ],
+        "a refining trait overrides a parent the bounds reached first"
+    );
+    assert_eq!(
+        provenance(table(&output, "U")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Other")),
+            (Some("y"), MemberKind::Cell, from("Child")),
+        ],
+        "a trait the refining one does not refine keeps the value, first in bound order"
+    );
+    assert_eq!(
+        provenance(table(&output, "W")),
+        vec![
+            (Some("x"), MemberKind::Cell, from("Child")),
+            (Some("y"), MemberKind::Cell, from("Child")),
+        ],
+        "between siblings the first in bound order keeps the value"
+    );
+    assert_eq!(
+        error_codes(&output),
+        Vec::new(),
+        "a refinement overriding its parent's default is not an error: {:#?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn trait_cells_of_one_name_that_differ_in_type_form_or_guard_are_each_listed() {
+    let output = accepted(
+        "
+trait D { param z : Real = 1.0 }
+trait E { param z : Length }
+structure def V : D + E {}
+trait G { param w : Real }
+trait H { let w : Real = 2.0 }
+structure def W : G + H {}
+trait K { param on : Bool = true   param g : Real = 1.0 where on }
+trait M { param g : Real }
+structure def N : M + K {}
+",
+    );
+    let from = |name: &str| inherited_from(entry_definition(name));
+    assert_eq!(
+        provenance(table(&output, "V")),
+        vec![
+            (Some("z"), MemberKind::Cell, from("D")),
+            (Some("z"), MemberKind::Cell, from("E")),
+        ],
+        "cells of different types are not one member"
+    );
+    assert_eq!(
+        provenance(table(&output, "W")),
+        vec![
+            (Some("w"), MemberKind::Cell, from("G")),
+            (Some("w"), MemberKind::Cell, from("H")),
+        ],
+        "a `param` and a `let` are not one member"
+    );
+    assert_eq!(
+        provenance(table(&output, "N")),
+        vec![
+            (Some("g"), MemberKind::Cell, from("M")),
+            (Some("on"), MemberKind::Cell, from("K")),
+            (Some("g"), MemberKind::Cell, from("K")),
+        ],
+        "a cell declared under its own guard is rule E's, not merged"
+    );
+}
+
+#[test]
 fn a_hidden_trait_member_reports_nothing() {
     const SPACED: &str = "trait Spaced { let w = nonesuch + 1 }\n";
     let listed = accepted(&format!(

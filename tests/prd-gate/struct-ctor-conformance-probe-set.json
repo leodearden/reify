@@ -95,6 +95,83 @@
       }
     },
     {
+      "capability": "v0.3-alpha migration before-image for 'A `Direction` parameter takes a `Direction` (already rejected at v0.2-alpha)': v0.2-alpha already rejected this file too; its release note did not list the rejection, so the v0.3-alpha note records it. The exact error line is docs/releases/v0.3-alpha.md's (its single home), asserted there by tests/infra/test_migration_note_v0_3.sh, so this probe asserts only the exit code — enough to back CTOR_CONFORMANCE_REJECTION_FIXTURES without a second copy of the expectation",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/migration_v0_3_direction_default_before.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1
+        }
+      }
+    },
+    {
+      "capability": "v0.3-alpha migration before-image for '`Frame3` and `MaterialFrame` are replaced by `Frame`': v0.2-alpha accepted this file; reify check now rejects it. The exact error line is docs/releases/v0.3-alpha.md's (its single home), asserted there by tests/infra/test_migration_note_v0_3.sh, so this probe asserts only the exit code — enough to back CTOR_CONFORMANCE_REJECTION_FIXTURES without a second copy of the expectation",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/migration_v0_3_frames_before.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1
+        }
+      }
+    },
+    {
+      "capability": "v0.3-alpha migration before-image for 'A joint axis is a `Direction` (already rejected at v0.2-alpha)': v0.2-alpha already rejected this file too; its release note did not list the rejection, so the v0.3-alpha note records it. The exact error line is docs/releases/v0.3-alpha.md's (its single home), asserted there by tests/infra/test_migration_note_v0_3.sh, so this probe asserts only the exit code — enough to back CTOR_CONFORMANCE_REJECTION_FIXTURES without a second copy of the expectation",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/migration_v0_3_joint_axis_before.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1
+        }
+      }
+    },
+    {
+      "capability": "v0.3-alpha migration before-image for 'Load, forcing and build directions are `Direction`s': v0.2-alpha accepted this file; reify check now rejects it. The exact error line is docs/releases/v0.3-alpha.md's (its single home), asserted there by tests/infra/test_migration_note_v0_3.sh, so this probe asserts only the exit code — enough to back CTOR_CONFORMANCE_REJECTION_FIXTURES without a second copy of the expectation",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/migration_v0_3_load_directions_before.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1
+        }
+      }
+    },
+    {
+      "capability": "v0.3-alpha migration before-image for 'FEA load magnitudes carry their unit': v0.2-alpha accepted this file; reify check now rejects it. The exact error line is docs/releases/v0.3-alpha.md's (its single home), asserted there by tests/infra/test_migration_note_v0_3.sh, so this probe asserts only the exit code — enough to back CTOR_CONFORMANCE_REJECTION_FIXTURES without a second copy of the expectation",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/migration_v0_3_load_magnitudes_before.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1
+        }
+      }
+    },
+    {
+      "capability": "v0.3-alpha migration before-image for '`MassProperties` has no `origin`' (E_CTOR_UNKNOWN_FIELD): v0.2-alpha accepted this file; reify check now rejects it. The exact error line is docs/releases/v0.3-alpha.md's (its single home), asserted there by tests/infra/test_migration_note_v0_3.sh, so this probe asserts only the exit code — enough to back CTOR_CONFORMANCE_REJECTION_FIXTURES without a second copy of the expectation",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/migration_v0_3_mass_properties_origin_before.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1
+        }
+      }
+    },
+    {
+      "capability": "v0.3-alpha migration before-image for '`PressureLoad.direction` is a `PressureDirection`': v0.2-alpha accepted this file; reify check now rejects it. The exact error line is docs/releases/v0.3-alpha.md's (its single home), asserted there by tests/infra/test_migration_note_v0_3.sh, so this probe asserts only the exit code — enough to back CTOR_CONFORMANCE_REJECTION_FIXTURES without a second copy of the expectation",
+      "probe_kind": "check",
+      "fixture": "tests/prd-gate/fixtures/migration_v0_3_pressure_direction_before.ri",
+      "expected": {
+        "observation": "present",
+        "match": {
+          "exit_code": 1
+        }
+      }
+    },
+    {
       "capability": "direction-typing PRD (docs/prds/v0_6/direction-typing.md) §6 B6, task 9651. PRE (every commit before δ #9637 made a Direction slot exact-identity: the ctor accepted any value at Revolute's axis and the joint reader decoded it). POST: Revolute(axis: vec3(0, 1, 0)) is a ctor ArgTypeMismatch naming Direction, with the dir(x, y, z) hint; reify check exits 1",
       "probe_kind": "check",
       "fixture": "tests/prd-gate/fixtures/direction_b06_revolute_axis_rejected.ri",

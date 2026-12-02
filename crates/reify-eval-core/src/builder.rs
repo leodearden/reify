@@ -11,6 +11,7 @@ pub struct Builder {
     kinds: Kinds,
     store: Store,
     rested_on_alternatives: Option<usize>,
+    debug_mode: bool,
 }
 
 impl Builder {
@@ -41,8 +42,23 @@ impl Builder {
         self
     }
 
+    /// Builds the core in the debug mode (contract 4.4, PRD 5.5 check 3):
+    /// every final answer it tells is re-derived from its snapshot's index,
+    /// by following the store from the node's recipe, and one that does not
+    /// agree is told as `Event::Disagreed` after it. Off unless asked for; it
+    /// moves no counter but `Counters::answers_rederived`.
+    pub fn debug_mode(mut self) -> Self {
+        self.debug_mode = true;
+        self
+    }
+
     pub fn build(self) -> Core {
-        let executor = Executor::new(self.kinds, self.store, self.rested_on_alternatives);
+        let executor = Executor::new(
+            self.kinds,
+            self.store,
+            self.rested_on_alternatives,
+            self.debug_mode,
+        );
         Core::new(executor)
     }
 }

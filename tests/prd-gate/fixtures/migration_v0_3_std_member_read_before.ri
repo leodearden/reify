@@ -1,0 +1,6 @@
+import std.materials.fea
+
+structure def Plate {
+    let steel = Steel_AISI_1045()
+    let red = steel.appearance.color.r
+}

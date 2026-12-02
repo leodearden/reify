@@ -18,8 +18,8 @@ use reify_expr::{
 use reify_ir::realized_query::{DatumMember, RealizedQueryKind, SelectorCoercion};
 use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
 use reify_ir::{
-    CompiledExpr, CompiledExprKind, CtorGeometryLet, DeterminacyState, PersistentMap,
-    ResolvedFunction, UndefCause, UnitVec3, Value, ValueMap,
+    CompiledExpr, CompiledExprKind, CompiledMatchArm, CompiledPattern, CtorGeometryLet,
+    DeterminacyState, PersistentMap, ResolvedFunction, UndefCause, UnitVec3, Value, ValueMap,
 };
 use reify_test_support::builders::{
     compiled_function, conditional_expr, lambda_expr, list_expr, std_call, user_fn_call,
@@ -312,32 +312,122 @@ fn a_failed_answer_leaves_the_datum_undef_with_the_worlds_cause() {
 
 // ── Where the world is not asked ────────────────────────────────────────────
 
-#[test]
-fn the_unselected_branch_of_an_if_never_asks_the_world() {
-    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
-    let values = store(&[("cyl", handle())]);
-    let diagnostics: RefCell<Vec<Diagnostic>> = RefCell::new(Vec::new());
+fn bore_ref() -> CompiledExpr {
+    read(cell("bore"), Type::Geometry)
+}
+
+/// Evaluate `expr` over a store holding the handles `cyl` and `bore`, with
+/// `world`, a diagnostics sink and an undef-cause sink attached, returning
+/// the value and what each sink recorded.
+fn eval_watched(
+    expr: &CompiledExpr,
+    world: &StubWorld,
+) -> (Value, Vec<Diagnostic>, Vec<UndefCause>) {
+    let values = store(&[("cyl", handle()), ("bore", handle())]);
+    let diagnostics = RefCell::new(Vec::new());
     let causes = RefCell::new(Vec::new());
     let ctx = EvalContext::new(&values, &[])
         .with_runtime_diagnostics(&diagnostics)
         .with_undef_cause_sink(&causes)
-        .with_realized_queries(&world);
+        .with_realized_queries(world);
+    let got = eval_expr(expr, &ctx);
+    (got, diagnostics.into_inner(), causes.into_inner())
+}
+
+const SIDE: &str = "Side";
+
+fn side(variant: &str) -> CompiledExpr {
+    literal(
+        Value::enum_unit(SIDE, variant),
+        Type::Enum(SIDE.to_string()),
+    )
+}
+
+/// `match discriminant { [variant] => body, … }` over `Side`.
+fn match_on(discriminant: CompiledExpr, arms: Vec<(&str, CompiledExpr)>) -> CompiledExpr {
+    let result_type = arms[0].1.result_type.clone();
+    let arms = arms
+        .into_iter()
+        .map(|(variant, body)| CompiledMatchArm {
+            patterns: vec![CompiledPattern::variant(variant)],
+            body,
+        })
+        .collect();
+    CompiledExpr::match_expr(discriminant, arms, result_type)
+}
+
+#[test]
+fn the_unselected_branch_of_an_if_never_asks_the_world() {
+    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
     let expr = conditional_expr(
         literal(Value::Bool(false), Type::Bool),
         project(cyl_ref(), "axis", Type::Axis),
         literal(axis_value(), Type::Axis),
     );
 
-    let got = eval_expr(&expr, &ctx);
+    let (got, diagnostics, causes) = eval_watched(&expr, &world);
 
     assert_eq!(got, axis_value());
     assert_eq!(world.calls(), vec![]);
-    assert!(
-        diagnostics.borrow().is_empty(),
-        "{:?}",
-        diagnostics.borrow()
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+#[test]
+fn an_undef_condition_asks_the_world_for_neither_branch() {
+    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
+    let expr = conditional_expr(
+        literal(Value::Undef, Type::Bool),
+        project(cyl_ref(), "axis", Type::Axis),
+        project(bore_ref(), "axis", Type::Axis),
     );
-    assert!(causes.borrow().is_empty(), "{:?}", causes.borrow());
+
+    let (got, diagnostics, causes) = eval_watched(&expr, &world);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert_eq!(world.calls(), vec![]);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+/// The arm that asks the world comes first, so an evaluator that ran each
+/// arm's body before testing its pattern would ask it.
+#[test]
+fn the_unselected_arm_of_a_match_never_asks_the_world() {
+    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
+    let expr = match_on(
+        side("Rim"),
+        vec![
+            ("Hub", project(cyl_ref(), "axis", Type::Axis)),
+            ("Rim", literal(axis_value(), Type::Axis)),
+        ],
+    );
+
+    let (got, diagnostics, causes) = eval_watched(&expr, &world);
+
+    assert_eq!(got, axis_value());
+    assert_eq!(world.calls(), vec![]);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+#[test]
+fn an_undef_discriminant_asks_the_world_for_no_arm() {
+    let world = StubWorld::answering(RealizedAnswer::Value(axis_value()));
+    let expr = match_on(
+        literal(Value::Undef, Type::Enum(SIDE.to_string())),
+        vec![
+            ("Hub", project(cyl_ref(), "axis", Type::Axis)),
+            ("Rim", project(bore_ref(), "axis", Type::Axis)),
+        ],
+    );
+
+    let (got, diagnostics, causes) = eval_watched(&expr, &world);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert_eq!(world.calls(), vec![]);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(causes.is_empty(), "{causes:?}");
 }
 
 #[test]
@@ -617,6 +707,81 @@ fn a_world_awaiting_realization_passes_the_selector_through() {
     assert_eq!(got, face_selector());
     assert_eq!(world.calls().len(), 1, "{:?}", world.calls());
     assert!(causes.is_empty(), "{causes:?}");
+}
+
+/// `single`'s own contract failure is the one cause recorded; its span is a
+/// placeholder, so only the code is matched.
+fn is_one_op_contract_failure(causes: &[UndefCause]) -> bool {
+    matches!(
+        causes,
+        [UndefCause::OpContractFailed {
+            code: DiagnosticCode::OpContractViolation,
+            ..
+        }]
+    )
+}
+
+/// `single(selector)` as the compiler emits it: `coerce_list_helper_args`
+/// wraps the selector argument in `ResolveSelector`.
+fn single_of_sel() -> CompiledExpr {
+    std_call("single", vec![resolve(sel_ref())], Type::Geometry)
+}
+
+#[test]
+fn with_no_world_single_of_a_selector_is_undef_with_an_op_contract_failure() {
+    let expr = single_of_sel();
+
+    let (got, causes) = eval_over_sel(&expr, face_selector(), None);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert!(is_one_op_contract_failure(&causes), "{causes:?}");
+}
+
+#[test]
+fn a_world_awaiting_realization_leaves_single_of_a_selector_undef_with_an_op_contract_failure() {
+    let world = StubWorld::answering(RealizedAnswer::AwaitingRealization);
+    let expr = single_of_sel();
+
+    let (got, causes) = eval_over_sel(&expr, face_selector(), Some(&world));
+
+    assert!(got.is_undef(), "{got:?}");
+    assert!(is_one_op_contract_failure(&causes), "{causes:?}");
+    assert_eq!(
+        world.calls(),
+        vec![
+            (
+                selector_geometry(SelectorCoercion::List),
+                vec![face_selector()]
+            ),
+            (
+                selector_geometry(SelectorCoercion::Single),
+                vec![face_selector()]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn with_no_world_an_index_into_a_selector_is_undef_and_records_no_cause() {
+    let expr =
+        CompiledExpr::index_access(sel_ref(), literal(Value::Int(0), Type::Int), Type::Geometry);
+
+    let (got, causes) = eval_over_sel(&expr, face_selector(), None);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert!(causes.is_empty(), "{causes:?}");
+}
+
+/// The datum's receiver is already undef, so the datum probe is never reached
+/// and no `AwaitingRealization` is recorded.
+#[test]
+fn with_no_world_a_datum_read_through_single_carries_singles_cause() {
+    let expr = project(single_of_sel(), "plane", Type::Plane);
+
+    let (got, causes) = eval_over_sel(&expr, face_selector(), None);
+
+    assert!(got.is_undef(), "{got:?}");
+    assert!(is_one_op_contract_failure(&causes), "{causes:?}");
 }
 
 #[test]

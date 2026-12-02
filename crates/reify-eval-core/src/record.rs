@@ -13,7 +13,7 @@ use crate::content::Content;
 use crate::declaration::Declaration;
 use crate::declared_children::{Conflict, DeclaredChildren};
 use crate::dependence::Dependence;
-use crate::index::{Index, StateId};
+use crate::index::{Index, Place, StateId};
 use crate::mailbox::Viewed;
 use crate::outcome::{Erased, Outcome};
 use crate::path_table::PathId;
@@ -88,6 +88,32 @@ impl Answers {
                 depended: dependence.is_own(self.level),
                 through,
             })
+    }
+
+    /// The places the items read, in order, each with the content read
+    /// there: for each item, the declaration of each declarer its ref
+    /// walked through, then the place it named, if that has a name. `own`
+    /// is the index of the reader's own state, which these answer and
+    /// which holds each declarer's declaration.
+    pub fn places<'a>(&'a self, own: &'a Index) -> impl Iterator<Item = (Place, Content)> + 'a {
+        let declaration = |declarer: PathId| {
+            let declaration = own
+                .declaration(declarer)
+                .expect("a declarer read through has its declaration filed");
+            Content::of_declaration(declaration)
+        };
+        self.items().flat_map(move |item| {
+            let through = item.through.iter().map(move |declarer| {
+                (
+                    Place::Read(Read::Declaration(*declarer)),
+                    declaration(*declarer),
+                )
+            });
+            let named = item
+                .read
+                .map(|read| (Place::Read(read.clone()), item.content));
+            through.chain(named)
+        })
     }
 
     pub fn wanted(&self) -> &Arc<[Wanted]> {

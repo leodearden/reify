@@ -29,7 +29,7 @@ use reify_ir::{ExportFormat, OpaqueState, UndefCause, Value};
 use reify_test_support::{errors_only, make_simple_engine, parse_and_compile_with_stdlib};
 
 use crate::fixture_scaffolding::{
-    build_source_with_occt, compile_and_build_with_occt, read_and_compile_fixture,
+    assert_realized, build_source_with_occt, compile_and_build_with_occt, read_and_compile_fixture,
 };
 
 const CYLINDER: &str = "revolve(rectangle(20mm, 10mm), point3(-10mm, 0mm, 0mm), \
@@ -56,22 +56,6 @@ fn pattern_with(lets: &str, axis: &str) -> String {
     let r = circular_pattern(g, {axis}, 4, 90deg)
 }}"
     )
-}
-
-/// `entity.member` holds a handle the kernel produced.
-#[track_caller]
-fn assert_realized(result: &BuildResult, entity: &str, member: &str) {
-    let value = result.values.get(&ValueCellId::new(entity, member));
-    assert!(
-        matches!(
-            value,
-            Some(Value::GeometryHandle {
-                kernel_handle: Some(_),
-                ..
-            })
-        ),
-        "{entity}.{member} must hold a realized handle, got {value:?}"
-    );
 }
 
 /// The build reported no error and realized `P.r`.
@@ -153,6 +137,32 @@ fn an_inline_plane_datum_of_a_single_face_selection_feeds_mirror() {
     };
 
     assert_r_built(&result);
+}
+
+/// A selector bound to a `List<Geometry>` fn parameter resolves inside the
+/// callee. `P.n == 6` is the assertion that decides it: unresolved, `fs.count`
+/// on the selector is undef. The mirror half shows only that a face returned
+/// from a callee can feed an op; it would build without the parameter
+/// resolving, since `fs[0]` on a selector resolves through the index coercion.
+#[test]
+fn a_selector_bound_to_a_list_of_geometry_fn_param_resolves_inside_the_callee() {
+    let source = "fn count_of(fs : List<Geometry>) -> Int { fs.count }
+fn first_of(fs : List<Geometry>) -> Geometry { fs[0] }
+structure P {
+    let b = box(10mm, 20mm, 30mm)
+    let n = count_of(faces(b))
+    let r = mirror(b, first_of(faces_by_normal(b, dir(1, 0, 0), 1deg)).plane)
+}";
+    let Some(result) = build_source_with_occt(source, "selector at a List<Geometry> fn param")
+    else {
+        return;
+    };
+
+    assert_r_built(&result);
+    assert_eq!(
+        result.values.get(&ValueCellId::new("P", "n")),
+        Some(&Value::Int(6))
+    );
 }
 
 /// B17: the default `Inner` instance builds; the param-overridden `Outer.a`

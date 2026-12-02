@@ -1,7 +1,7 @@
 //! A snapshot: the inputs one evaluation sees (contract 3). Two snapshots
 //! with the same inputs are the same snapshot (contract 3.1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use imbl::OrdMap;
@@ -89,10 +89,22 @@ impl SnapshotTokens {
     }
 }
 
+/// What a snapshot an edit made was edited from (contract 4.4): that
+/// snapshot, and the inputs whose content the edit changed. It is kept
+/// beside the snapshot's id, never in it, and holds no token of the
+/// source, which may be pruned.
+#[derive(Clone)]
+pub(crate) struct Edited {
+    pub from: SnapshotId,
+    pub changed: Arc<BTreeSet<InputKey>>,
+}
+
 #[derive(Clone)]
 pub struct Snapshot {
     id: SnapshotId,
     inputs: OrdMap<InputKey, Input>,
+    /// What it was edited from; none for a snapshot the core made.
+    edited: Option<Edited>,
     /// Shared by every value of this snapshot, so that holding one keeps
     /// the snapshot held.
     _token: Arc<()>,
@@ -110,15 +122,20 @@ impl Snapshot {
             core,
             inputs: InputsContent::of(&inputs),
         };
-        Self::with_id(id, inputs, tokens)
+        Self::with_id(id, inputs, None, tokens)
     }
 
     /// The snapshot of the same core with these inputs, with each `Some` in
     /// `changed` set and each `None` removed (contract 2.4): a new snapshot
-    /// unless the inputs come out equal. This snapshot is unchanged.
+    /// unless the inputs come out equal. This snapshot is unchanged. The new
+    /// one records that it was edited from this one, and which inputs the
+    /// edit changed in content, which is what it may inherit (contract
+    /// 4.4).
     pub fn edit(&self, changed: impl IntoIterator<Item = (InputKey, Option<Input>)>) -> Snapshot {
         let (mut inputs, mut content) = (self.inputs.clone(), self.id.inputs);
+        let mut edited_keys = BTreeSet::new();
         for (key, input) in changed {
+            edited_keys.insert(key.clone());
             if let Some(replaced) = inputs.get(&key) {
                 content = content.without(&key, replaced);
             }
@@ -136,7 +153,16 @@ impl Snapshot {
             core: self.id.core,
             inputs: content,
         };
-        Self::with_id(id, inputs, &self.tokens)
+        edited_keys.retain(|key| {
+            let content_of =
+                |inputs: &OrdMap<InputKey, Input>| inputs.get(key).map(Content::of_input);
+            content_of(&self.inputs) != content_of(&inputs)
+        });
+        let edited = Edited {
+            from: self.id,
+            changed: Arc::new(edited_keys),
+        };
+        Self::with_id(id, inputs, Some(edited), &self.tokens)
     }
 
     pub fn id(&self) -> SnapshotId {
@@ -147,14 +173,21 @@ impl Snapshot {
         &self.inputs
     }
 
+    /// What it was edited from, if an edit made it.
+    pub(crate) fn edited(&self) -> Option<&Edited> {
+        self.edited.as_ref()
+    }
+
     fn with_id(
         id: SnapshotId,
         inputs: OrdMap<InputKey, Input>,
+        edited: Option<Edited>,
         tokens: &Arc<SnapshotTokens>,
     ) -> Self {
         Self {
             id,
             inputs,
+            edited,
             _token: tokens.token(id),
             tokens: Arc::clone(tokens),
         }
