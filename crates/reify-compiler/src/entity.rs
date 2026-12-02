@@ -3,6 +3,7 @@ use crate::compile_builder::hash::hash_pragma;
 use crate::compile_builder::sketch_unsupported;
 use crate::geometry_query_hoist::{
     DesugaredMembers, InstantiationHoists, desugar_inline_geometry_query_args,
+    label_unhoisted_queries_at_instantiation,
 };
 use crate::member_cell_decls::{
     build_auto_let_value_cell_decl, build_param_value_cell_decl, fixup_option_none_for_let,
@@ -5866,7 +5867,8 @@ pub(crate) fn trait_satisfies(
 ///   * Per predicate: substitute params with the named args
 ///     ([`instantiate_constraint_predicates`]), take the desugar's hoisted
 ///     rewrite of those predicates from `hoists` when it has one (task 10037),
-///     compile the result, build a `CompiledConstraint` whose label
+///     compile the result, labelling any inline query it refuses at this
+///     instantiation, build a `CompiledConstraint` whose label
 ///     follows the format `<name>#<inst_idx>[<pred_idx>]`, and either push
 ///     it onto `constraints` directly or route it through
 ///     `compile_per_decl_constraint_guard` if `ci.where_clause.is_some()`.
@@ -6053,7 +6055,9 @@ pub(crate) fn expand_constraint_inst(
         .unwrap_or(instantiated.as_slice());
     let num_predicates = predicates.len();
     for (pred_idx, predicate) in predicates.iter().enumerate() {
+        let first_fresh = diagnostics.len();
         let compiled_expr = compile_expr(predicate, scope, enum_defs, functions, diagnostics);
+        label_unhoisted_queries_at_instantiation(&mut diagnostics[first_fresh..], ci.span);
 
         let id = ConstraintNodeId::new(entity_name, *constraint_index);
         let base_label = format!("{}#{}[{}]", ci.name, inst_idx, pred_idx);

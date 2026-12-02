@@ -198,6 +198,25 @@ pub(crate) fn unhoisted_query_error(
     )
 }
 
+/// Add a label at `instantiation` to every [`unhoisted_query_error`] among
+/// `fresh`, the diagnostics compiling one instantiated constraint-def predicate
+/// produced. The query's own label sits in the def body, which every
+/// instantiation shares, so only this one names the call whose arguments were
+/// refused.
+pub(crate) fn label_unhoisted_queries_at_instantiation(
+    fresh: &mut [Diagnostic],
+    instantiation: SourceSpan,
+) {
+    for diagnostic in fresh
+        .iter_mut()
+        .filter(|d| d.code == Some(DiagnosticCode::InlineGeometryQueryNotHoisted))
+    {
+        diagnostic
+            .labels
+            .push(DiagnosticLabel::new(instantiation, "instantiated here"));
+    }
+}
+
 /// Apply `f` to each DIRECT child expression of `expr` (read-only). Structural
 /// enumeration; the mutable mirror is [`for_each_child_mut`] — keep the two arms
 /// in lockstep. Modelled on `compile_builder::dot_chain_lint::walk_expr_depth`
