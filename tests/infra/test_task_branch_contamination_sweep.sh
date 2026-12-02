@@ -1581,6 +1581,8 @@ grep_stub_install "$GREP_STUB_DIR"
 
 # run_helper_grep_stub <needle> <args...> — run_helper with the grep stub first
 # on the SUT's PATH only, failing every grep whose arguments contain <needle>.
+# A caller's `GREP_STUB_ONCE_FILE=<path> run_helper_grep_stub …` reaches the
+# stub too, and then fails only the first of them.
 run_helper_grep_stub() {
     local needle="$1" rc=0
     shift
@@ -1635,5 +1637,40 @@ run_helper_grep_stub "$V_HASH_ARM_NEEDLE" --audit --db "$D_DB" --repo "$D_REPO"
 assert "V3: --audit under a citation grep error exits 0 (R3)" test "$RC" -eq 0
 _assert_summary "V3: the branch is counted unknown"       unknown 1
 _assert_summary "V3: ...and not as suspect: an UNKNOWN row carries no signature" suspect 0
+
+# V4 — the own-id check's error arm on its own. Under V1-V3 every matching grep
+# fails, so the peer harvest after the own-id check fails as well and would
+# degrade the row by itself. Here only the FIRST merge-arm grep fails: the
+# own-id check on the newest subject, "chore: carries work for #901". Every
+# later grep answers truthfully, so the row degrades only if that one unknown
+# verdict is honoured. Read as "does not cite", the census would go on to
+# harvest #901 and report the commit as a peer commit.
+V_MERGE_ARM_NEEDLE='^Merge '
+
+# _stub_fails_once — called twice with its needle under one once-file, the
+# stub exits 2 the first time and runs the real grep (a match: 0) the second.
+_stub_fails_once() {
+    local once="$GREP_STUB_DIR/once-control" first=0 second=0
+    rm -f "$once"
+    GREP_STUB_ONCE_FILE="$once" GREP_STUB_FAIL_ON=zz \
+        "$GREP_STUB_DIR/grep" -q zz <<<zz 2>/dev/null || first=$?
+    GREP_STUB_ONCE_FILE="$once" GREP_STUB_FAIL_ON=zz \
+        "$GREP_STUB_DIR/grep" -q zz <<<zz 2>/dev/null || second=$?
+    [ "$first" -eq 2 ] && [ "$second" -eq 0 ] && return 0
+    printf 'first=%s second=%s (want 2, then 0)\n' "$first" "$second"
+    return 1
+}
+
+assert "V4a: control — the once-stub fails its first matching call and passes the next to grep" \
+    _stub_fails_once
+
+V_ONCE_FILE="$GREP_STUB_DIR/once-v4"
+GREP_STUB_ONCE_FILE="$V_ONCE_FILE" run_helper_grep_stub "$V_MERGE_ARM_NEEDLE" \
+    --task "$D_TASK" --db "$D_DB" --repo "$D_REPO"
+assert "V4b: control — the stub fired on a merge-arm grep" test -e "$V_ONCE_FILE"
+assert "V4: an own-id grep error alone still exits 0 (R3)" test "$RC" -eq 0
+_assert_field "V4: scope is UNKNOWN"                   "$D_TASK" scope        UNKNOWN
+_assert_field "V4: signature is not a verdict"         "$D_TASK" signature    "-"
+_assert_field "V4: peer_commits unmeasured"            "$D_TASK" peer_commits "-"
 
 test_summary

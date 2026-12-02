@@ -8,6 +8,12 @@
 # other call execs the real grep with its arguments unchanged. Both variables
 # are read per call, so a caller picks the failing grep per invocation.
 #
+# FAIL-ONCE. With GREP_STUB_ONCE_FILE set as well, only the FIRST matching call
+# fails: it creates that file (exclusively, so two racing calls cannot both
+# fail), and every later matching call, finding the file there, execs the real
+# grep. The file left behind shows the stub fired. That lets a caller fail one
+# early grep and have the identical greps after it answer truthfully.
+#
 # Consumers: tests/infra/test_lib_task_citation.sh,
 # tests/infra/test_warm_lane_degenerate_ref.sh and
 # tests/infra/test_task_branch_contamination_sweep.sh.
@@ -44,6 +50,9 @@ if [ -n "${GREP_STUB_FAIL_ON:-}" ]; then
     for arg in "$@"; do
         case "$arg" in
             *"$GREP_STUB_FAIL_ON"*)
+                if [ -n "${GREP_STUB_ONCE_FILE:-}" ]; then
+                    ( set -o noclobber; : >"$GREP_STUB_ONCE_FILE" ) 2>/dev/null || break
+                fi
                 rc="${GREP_STUB_RC:-2}"
                 printf 'grep-stub: forced exit %s\n' "$rc" >&2
                 exit "$rc"
