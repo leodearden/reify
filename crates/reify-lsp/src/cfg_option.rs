@@ -1,5 +1,51 @@
 //! The `cfg` key of the LSP's `initializationOptions`, mirroring `reify --cfg`.
 
+use reify_compiler::cfg::{CfgArgError, CfgSet};
+use serde_json::Value;
+
+const CFG_KEY: &str = "cfg";
+
+/// Why an `initializationOptions.cfg` value was refused as a whole.
+#[derive(Debug, PartialEq)]
+pub(crate) enum CfgOptionError {
+    NotAList,
+    NotAString { index: usize },
+    Arg(CfgArgError),
+}
+
+impl std::fmt::Display for CfgOptionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CfgOptionError::NotAList => write!(
+                f,
+                "expected a list of `key=value` or `flag` strings, as `reify --cfg` takes them"
+            ),
+            CfgOptionError::NotAString { index } => write!(f, "entry {index} is not a string"),
+            CfgOptionError::Arg(error) => error.fmt(f),
+        }
+    }
+}
+
+/// The session cfg `options` select: the host default when there is no
+/// `cfg` key (or it is `null`), else the list of `reify --cfg` values it
+/// holds, applied by [`CfgSet::from_args`]. All or nothing: a refused value
+/// never yields a partially applied cfg.
+pub(crate) fn cfg_from_initialization_options(
+    options: Option<&Value>,
+) -> Result<CfgSet, CfgOptionError> {
+    let entries = match options.and_then(|options| options.get(CFG_KEY)) {
+        None | Some(Value::Null) => return Ok(CfgSet::host_default()),
+        Some(Value::Array(entries)) => entries,
+        Some(_) => return Err(CfgOptionError::NotAList),
+    };
+    let args = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| entry.as_str().ok_or(CfgOptionError::NotAString { index }))
+        .collect::<Result<Vec<&str>, _>>()?;
+    CfgSet::from_args(args).map_err(CfgOptionError::Arg)
+}
+
 #[cfg(test)]
 mod tests {
     use reify_compiler::cfg::{CfgArgError, CfgSet};
