@@ -716,11 +716,14 @@ if [ "${REIFY_PTODO_RATCHET_REQUIRED:-0}" = "1" ] && [ "$RATCHET_SKIP" != "0" ];
     # command that just ran, and an operator who follows it re-runs that same
     # build and gets a second identical refusal while every `git commit` on
     # main stays blocked.  Since #7691 rc 125 here means that build FAILED, or
-    # $REIFY_AUDIT_BIN is not cargo's own artifact; in both cases the verdict
-    # that refused the binary is the guard's mtime check, which is what the
-    # rc-125 remedy names.  Every other skip cause (guard rc 75,
-    # ptodo-baseline-gen absent or unavailable) IS a missing/unbuilt artifact,
-    # and the generic remedy is correct for those.
+    # $REIFY_AUDIT_BIN is not cargo's own artifact.  The rc-125 remedy below
+    # fits only the second case, and only for a binary with no build record,
+    # which the guard judges by mtime alone; a binary with a build record is
+    # judged by that record instead.  It does not fit a failed build: there
+    # the binary's content really is older than HEAD, and the cause is the
+    # cargo error the guard already printed above this refusal.  Every other
+    # skip cause (guard rc 75, ptodo-baseline-gen absent or unavailable) IS a
+    # missing/unbuilt artifact, and the generic remedy is correct for those.
     if [ "$_guard_rc" -eq 125 ]; then
         _ratchet_remedy="the freshness guard already ran 'cargo build --release -p reify-audit' and the binary is STILL judged stale, so its mtime — not its content — is what fails the check: force a real relink with 'cargo clean -p reify-audit && cargo build --release -p reify-audit', or, once you have confirmed target/release/{reify-audit,ptodo-baseline-gen} were built from this HEAD, 'touch' them forward"
     else

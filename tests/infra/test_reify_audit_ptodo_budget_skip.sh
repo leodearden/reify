@@ -303,8 +303,8 @@ assert "exit 1 came from the ratchet-required refusal (diagnostic present)" \
 #      of the rebuild path: reify_audit_guard has already run `cargo build
 #      --release -p reify-audit` and the binary is still judged stale, so the
 #      generic "build a fresh detector" advice is the command that just ran — an
-#      operator who follows it gets a no-op and a second identical refusal while
-#      every `git commit` on main stays blocked.  The rc-125 arm names the mtime
+#      operator who follows it re-runs that same build and gets a second
+#      identical refusal while every `git commit` on main stays blocked.  The rc-125 arm names the mtime
 #      as the thing that failed the check; this pin is what stops the two arms
 #      collapsing back into one generic sentence.
 assert "the rc-125 refusal names the MTIME as the cause, not a rebuild that already ran" \
