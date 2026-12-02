@@ -91,5 +91,10 @@ curated-prehydrate | prehydrate_inline_curated_selector_args|CURATED_SELECTOR_AR
 value-resolving-pass | ^ *(pub(\(crate\))? )?fn post_process_ | crates/reify-eval/src/engine_build.rs | 14 | α #10154
 # shape-recognizer: realized-world-evaluation PRD §5.8; each top-level-shape recognizer folds into the one resolver, so the count only falls.
 shape-recognizer | ^ *(pub(\(crate\))? )?fn try_eval_ | crates/reify-eval/src/geometry_ops.rs | 11 | α #10154
-# raw-print-plan-capture: verify.sh plans are captured with plan_capture_lib.sh's capture_print_plan and certified by plan_capture_complete; a piped '--print-plan | grep' has no completeness oracle. θ3 #9107 lowers this to 0.
+# raw-print-plan-capture: verify.sh plans are captured with plan_capture_lib.sh's
+# capture_print_plan and certified by plan_capture_complete; a piped
+# '--print-plan | grep' has no completeness oracle. θ3 #9107 lowers this to 0.
+# The ERE counts only a capture piped to grep on the same line. An unpiped
+# "$(... --print-plan ...)" capture lacks the oracle too and this row cannot
+# see it, so a 0 here does not mean that no raw capture is left.
 raw-print-plan-capture | --print-plan[^|]*[|] *grep | tests/infra/test_*.sh | 52 | θ2 #9106
