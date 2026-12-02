@@ -24,6 +24,7 @@ mod solver;
 mod solvespace;
 // Test-only: every item in it is `#[cfg(test)]`; its module doc says why.
 mod test_support;
+mod trial;
 pub mod trust_region;
 
 pub use classifier::ConstraintClassifier;
