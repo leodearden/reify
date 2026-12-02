@@ -14,6 +14,8 @@ vi.mock('../debug', async () => (await import('./appHarness/moduleMocks')).debug
 vi.mock('../stores/sidecarPersistence', async () => (await import('./appHarness/moduleMocks')).sidecarPersistenceMock());
 vi.mock('../stores/viewPersistence', async (importOriginal) => (await import('./appHarness/moduleMocks')).viewPersistenceMock(await importOriginal()));
 
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import App from '../App';
 import * as bridge from '../bridge';
 import './appHarness/harness';
@@ -102,6 +104,61 @@ describe('App Claude error handling', () => {
       expect(toastEl).toBeTruthy();
       expect(toastEl.dataset.type).toBe('error');
       expect(toastEl.textContent).toContain('Abort failed: abort failed');
+    });
+  });
+});
+
+// The turn id a backend puts on the sidecar line: the one it was handed, else one it minted itself.
+function backendTurnId(args: unknown): string {
+  const handed = (args as { id?: unknown } | undefined)?.id;
+  return typeof handed === 'string' ? handed : 'msg-0';
+}
+
+describe('App chat turn id', () => {
+  it('a tool-calling turn shows its tool card and completes', async () => {
+    const actual = await vi.importActual<typeof import('../bridge')>('../bridge');
+    vi.mocked(bridge.claudeSendMessage).mockImplementation(actual.claudeSendMessage);
+    vi.mocked(bridge.subscribeToClaudeEvents).mockImplementation(actual.subscribeToClaudeEvents);
+
+    let wireId: string | undefined;
+    const defaultInvoke = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== 'claude_send_message') return defaultInvoke(cmd, args);
+      wireId = backendTurnId(args);
+      return Promise.resolve(undefined);
+    });
+
+    const handlers = new Map<string, (event: { payload: unknown }) => void>();
+    vi.mocked(listen).mockImplementation((name: string, handler: (event: { payload: unknown }) => void) => {
+      handlers.set(name, handler);
+      return Promise.resolve(() => {});
+    });
+    const emit = (name: string, payload: Record<string, unknown>) => handlers.get(name)!({ payload });
+
+    render(() => <App />);
+    await waitFor(() => expect(screen.getByTestId('app-layout')).toBeTruthy());
+    await waitFor(() => expect(handlers.has('claude-done')).toBe(true));
+
+    fireEvent.input(screen.getByTestId('chat-input'), { target: { value: 'tweak the source' } });
+    fireEvent.click(screen.getByTestId('send-button'));
+    await waitFor(() => expect(wireId).toBeDefined());
+
+    const id = wireId!;
+    emit('claude-thinking-delta', { id, content: 'Let me look' });
+    emit('claude-tool-call', { id, tool_name: 'reify_update_source', tool_input: { content: 'old' }, tool_use_id: 'tu-1' });
+    emit('claude-tool-result', { id, tool_name: 'reify_update_source', result: 'new' });
+    emit('claude-text-delta', { id, content: 'Done.' });
+    emit('claude-done', { id });
+
+    await waitFor(() => {
+      const cards = screen.queryAllByTestId('tool-call-card');
+      expect(cards).toHaveLength(1);
+      expect(cards[0].textContent).toContain('View diff');
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('streaming-cursor')).toBeNull();
+      expect(screen.getByTestId('thinking-block')).toBeTruthy();
+      expect(screen.queryByTestId('thinking-indicator')).toBeNull();
     });
   });
 });
