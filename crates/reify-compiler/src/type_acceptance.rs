@@ -187,14 +187,14 @@ fn scalar_family_or_unexamined(param: &Type, arg: &Type) -> ArgVerdict<'static> 
 }
 
 /// The quantity-slot rule of crates/reify-core/src/ty.rs ("Point / Vector quantity-slot
-/// convention"): param side strict, arg side tolerant (owner #9568 for the arg side).
+/// convention").
 fn quantity_verdict<'t>(param: &'t Type, arg: &'t Type) -> ArgVerdict<'t> {
     let (Some(param_q), Some(arg_q)) = (quantity_slot(param), quantity_slot(arg)) else {
         return ArgVerdict::Accept;
     };
     match (
-        param_quantity_slot_dimension(param_q),
-        arg_quantity_slot_dimension(arg_q),
+        quantity_slot_dimension(param_q),
+        quantity_slot_dimension(arg_q),
     ) {
         (Some(param_dim), Some(arg_dim)) if param_dim != arg_dim => {
             ArgVerdict::QuantityConflict { param_q, arg_q }
@@ -232,20 +232,12 @@ fn scalar_param_arg_defers_at_scalar_slot(param_type: &Type, arg_ty: &Type) -> b
     matches!(param_type, Type::Scalar { .. }) && matches!(arg_ty, Type::ScalarParam(_))
 }
 
-/// Arg side of the quantity rule, tolerant: a dimensionless `Scalar` names no dimension
-/// (crates/reify-core/src/ty.rs, "Point / Vector quantity-slot convention").
-fn arg_quantity_slot_dimension(quantity: &Type) -> Option<DimensionVector> {
-    match quantity {
-        Type::Scalar { dimension } if !dimension.is_dimensionless() => Some(*dimension),
-        _ => None,
-    }
-}
-
-/// Param side of the quantity rule, strict: every `Scalar` names its dimension
-/// (crates/reify-core/src/ty.rs, "Point / Vector quantity-slot convention").
-fn param_quantity_slot_dimension(quantity: &Type) -> Option<DimensionVector> {
+/// The dimension a quantity slot names, on either side; a `ScalarParam` names none
+/// (D4-5). Rule: crates/reify-core/src/ty.rs, "Point / Vector quantity-slot convention".
+fn quantity_slot_dimension(quantity: &Type) -> Option<DimensionVector> {
     match quantity {
         Type::Scalar { dimension } => Some(*dimension),
+        Type::Int => Some(DimensionVector::DIMENSIONLESS),
         _ => None,
     }
 }
@@ -486,7 +478,7 @@ mod tests {
 
     #[test]
     fn vector_checks_arity_and_quantity_slot() {
-        let (length, mass, real) = (length(), mass(), real());
+        let (length, mass, real, int) = (length(), mass(), real(), Type::Int);
         let reject = ArgVerdict::Reject(ParamFamily::Vector);
         assert_rows(&[
             (
@@ -523,10 +515,49 @@ mod tests {
                 reject,
             ),
             (
-                "arg side tolerates a dimensionless slot",
+                "dimensionless arg at a dimensioned slot",
                 Type::vec3(length.clone()),
                 Type::vec3(real.clone()),
+                ArgVerdict::QuantityConflict {
+                    param_q: &length,
+                    arg_q: &real,
+                },
+            ),
+            (
+                "Int-quantity arg at a dimensioned slot",
+                Type::vec3(length.clone()),
+                Type::vec3(int.clone()),
+                ArgVerdict::QuantityConflict {
+                    param_q: &length,
+                    arg_q: &int,
+                },
+            ),
+            (
+                "dimensionless arg at a dimensionless slot",
+                Type::vec3(real.clone()),
+                Type::vec3(real.clone()),
                 ArgVerdict::Accept,
+            ),
+            (
+                "Int arg at a dimensionless slot",
+                Type::vec3(real.clone()),
+                Type::vec3(int.clone()),
+                ArgVerdict::Accept,
+            ),
+            (
+                "scalar-param quantity arg",
+                Type::vec3(length.clone()),
+                Type::vec3(Type::ScalarParam("Q".to_string())),
+                ArgVerdict::Accept,
+            ),
+            (
+                "Int-quantity param: one predicate serves both sides",
+                Type::vec3(int.clone()),
+                Type::vec3(length.clone()),
+                ArgVerdict::QuantityConflict {
+                    param_q: &int,
+                    arg_q: &length,
+                },
             ),
             (
                 "quantity conflict",
@@ -557,7 +588,7 @@ mod tests {
 
     #[test]
     fn point_checks_arity_and_quantity_slot_and_accepts_numeric_placeholders() {
-        let (length, mass) = (length(), mass());
+        let (length, mass, real) = (length(), mass(), real());
         let p3 = || Type::point3(length.clone());
         let reject = ArgVerdict::Reject(ParamFamily::Point);
         assert_rows(&[
@@ -586,12 +617,21 @@ mod tests {
                     arg_q: &mass,
                 },
             ),
+            (
+                "dimensionless point at a dimensioned slot",
+                p3(),
+                Type::point3(real.clone()),
+                ArgVerdict::QuantityConflict {
+                    param_q: &length,
+                    arg_q: &real,
+                },
+            ),
         ]);
     }
 
     #[test]
     fn matrix_and_tensor_accept_nominal_shapes_numeric_lists_and_scalars() {
-        let (length, mass) = (length(), mass());
+        let (length, mass, real) = (length(), mass(), real());
         let m33 = || Type::matrix(3, 3, length.clone());
         let reject = ArgVerdict::Reject(ParamFamily::MatrixTensor);
         assert_rows(&[
@@ -618,9 +658,18 @@ mod tests {
                 },
             ),
             (
+                "dimensionless tensor at a dimensioned matrix",
+                m33(),
+                Type::tensor(2, 3, real.clone()),
+                ArgVerdict::QuantityConflict {
+                    param_q: &length,
+                    arg_q: &real,
+                },
+            ),
+            (
                 "numeric nested list",
                 m33(),
-                list(list(real())),
+                list(list(real.clone())),
                 ArgVerdict::Unverifiable,
             ),
             ("string list", m33(), list(Type::String), reject),

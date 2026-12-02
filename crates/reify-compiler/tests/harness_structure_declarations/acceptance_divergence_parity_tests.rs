@@ -1,7 +1,7 @@
 //! Pins the conformance verdict of every acceptance-divergence row at a struct-ctor
-//! site and at a trait-carrying fn-call site, with one expected diagnostic list per
-//! row asserted at both sites. Spec: docs/prds/v0_6/compiler-declaration-passes.md
-//! §6 B11.
+//! site and at a trait-carrying fn-call site, and of the quantity-slot rows at a
+//! param-default site too, with one expected diagnostic list per row asserted at
+//! each site. Spec: docs/prds/v0_6/compiler-declaration-passes.md §6 B11.
 
 use reify_compiler::CompiledModule;
 use reify_core::diagnostics::DiagnosticCode;
@@ -31,8 +31,8 @@ enum FnSlot {
     Value,
 }
 
-/// One divergence fixture, rendered as a struct-ctor site and as a fn-call site
-/// whose param and struct field are both named `m`.
+/// One divergence fixture, rendered as a struct-ctor site, a fn-call site and a
+/// param-default site whose param and struct field are all named `m`.
 #[derive(Clone, Copy)]
 struct Probe {
     name: &'static str,
@@ -96,8 +96,33 @@ impl Probe {
         )
     }
 
+    fn default_src(&self) -> String {
+        let Probe {
+            name,
+            decls,
+            root_members,
+            param,
+            arg,
+            ..
+        } = self;
+        assert!(
+            root_members.is_empty(),
+            "{name}: the default site has no Root to carry root_members"
+        );
+        format!(
+            "module test.{name}_default\n{decls}\n\
+             structure def Holder {{ param m : {param} = {arg} }}\n"
+        )
+    }
+
     fn assert_verdict(&self, expected: &[(DiagnosticCode, &str)]) {
         assert_row(&self.ctor_src(), &self.fn_src(), expected);
+    }
+
+    /// [`Probe::assert_verdict`] plus the param-default site.
+    fn assert_verdict_at_every_site(&self, expected: &[(DiagnosticCode, &str)]) {
+        self.assert_verdict(expected);
+        assert_site("default", &self.default_src(), expected);
     }
 }
 
@@ -155,8 +180,20 @@ fn vector_rejects_other_arity() {
 }
 
 #[test]
-fn vector_quantity_slot_tolerates_dimensionless_arg_and_rejects_other_dimension() {
-    Probe::new("vector_dimensionless", "Vector3<Length>", "vec3(1, 2, 3)").assert_verdict(SILENT);
+fn vector_quantity_slot_rejects_dimensionless_and_other_dimension_args() {
+    Probe::new("vector_int", "Vector3<Length>", "vec3(1, 2, 3)").assert_verdict_at_every_site(&[(
+        DiagnosticCode::ArgTypeMismatch,
+        "argument 'm' has quantity 'Int' but param 'm' requires quantity 'Scalar[m]' \
+         (the compared shape 'Vector3<Int>' is otherwise accepted at 'Vector3<Scalar[m]>'; \
+         only the quantity slot disagrees)",
+    )]);
+    Probe::new("vector_real", "Vector3<Length>", "vec3(1.0, 2.0, 3.0)")
+        .assert_verdict_at_every_site(&[(
+            DiagnosticCode::ArgTypeMismatch,
+            "argument 'm' has quantity 'Real' but param 'm' requires quantity 'Scalar[m]' \
+             (the compared shape 'Vector3<Real>' is otherwise accepted at \
+             'Vector3<Scalar[m]>'; only the quantity slot disagrees)",
+        )]);
     Probe::new("vector_mass", "Vector3<Length>", "vec3(1kg, 2kg, 3kg)").assert_verdict(&[(
         DiagnosticCode::ArgTypeMismatch,
         "argument 'm' has quantity 'Scalar[kg]' but param 'm' requires quantity 'Scalar[m]' \
@@ -173,6 +210,17 @@ fn point_quantity_slot_rejects_other_dimension() {
          (the compared shape 'Point3<Scalar[kg]>' is otherwise accepted at \
          'Point3<Scalar[m]>'; only the quantity slot disagrees)",
     )]);
+}
+
+#[test]
+fn point_quantity_slot_rejects_dimensionless_arg() {
+    Probe::new("point_dimensionless", "Point3<Length>", "point3(0, 0, 1)")
+        .assert_verdict_at_every_site(&[(
+            DiagnosticCode::ArgTypeMismatch,
+            "argument 'm' has quantity 'Int' but param 'm' requires quantity 'Scalar[m]' \
+             (the compared shape 'Point3<Int>' is otherwise accepted at \
+             'Point3<Scalar[m]>'; only the quantity slot disagrees)",
+        )]);
 }
 
 #[test]
@@ -193,6 +241,21 @@ fn matrix_quantity_slot_rejects_other_dimension() {
         "argument 'm' has quantity 'Scalar[m]' but param 'm' requires quantity \
          'Scalar[m^2·kg]' (the compared shape 'Tensor2x3<Scalar[m]>' is otherwise accepted \
          at 'Matrix3x3<Scalar[m^2·kg]>'; only the quantity slot disagrees)",
+    )]);
+}
+
+#[test]
+fn matrix_quantity_slot_rejects_dimensionless_arg() {
+    Probe::new(
+        "matrix_real",
+        "Matrix<2, 2, Length>",
+        "matrix([[1.0, 0.0], [0.0, 1.0]])",
+    )
+    .assert_verdict_at_every_site(&[(
+        DiagnosticCode::ArgTypeMismatch,
+        "argument 'm' has quantity 'Real' but param 'm' requires quantity 'Scalar[m]' \
+         (the compared shape 'Tensor2x2<Real>' is otherwise accepted at \
+         'Matrix2x2<Scalar[m]>'; only the quantity slot disagrees)",
     )]);
 }
 
