@@ -470,6 +470,21 @@ impl Session {
     /// session's own record: from the snapshot it was edited from, when a
     /// live request is on that one, each live request there was answered
     /// in full, and the two hold equal limit settings.
+    ///
+    /// The core has one more condition, which the record cannot see: the
+    /// source's own inherited entries must all be confirmed. A source
+    /// whose confirmation still runs, or was abandoned when its last live
+    /// request ended mid-way, gives nothing. Whether a confirmation ended
+    /// is not readable from what the requests were told: a request may be
+    /// unanswered because a fresh node is still being worked out, after
+    /// the confirmation ended. So this model can name an inheritance the
+    /// core did not make, and never misses one it made. That direction is
+    /// the one `within_budget` can stand. A missed inheritance would hold
+    /// a request that shared resolutions to a fresh evaluation's least,
+    /// and fail it. A wrongly named one only skips that check for the
+    /// request, and may count an inheritance shape the core did not
+    /// reach, and that only where the source itself inherited and its
+    /// confirmation did not end.
     fn inheriting(&self, on: usize) -> Option<Inheriting> {
         let from = self.edited_from[on]?;
         let source = self.snapshots[from].id();
