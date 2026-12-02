@@ -46,8 +46,11 @@ of θ (D8) — deferred until "`RealizationNodeData` result hashing exists." It 
   baseline empties the cache on every edit, so it misses *every* realization; "the two regimes
   agree on hit/miss" is therefore false by construction whenever selective eviction hits anything,
   and is not the criterion. Instead the selective regime must **MISS** realization R iff R was not
-  cache-resident before the edit (new, newly active, unnamed, or no demanded tolerance) or the
-  baseline's served canonical shape for R changed across the edit; otherwise it must **HIT**. The
+  cache-resident before the edit (non-terminal, unnamed, no demanded tolerance, or new) or the
+  baseline's served canonical shape for R changed across the edit; otherwise it must **HIT**. Only
+  an entity's terminal realization is cached, so a non-terminal named intermediate (e.g.
+  `Row.base` in `pattern_consumers_of_the_edited_body_are_evicted`) MISSes even when its inputs did
+  not move. The
   baseline's own all-MISS behaviour is a separate premise lock, and each scenario pins a
   non-empty expected-HIT set so the oracle cannot pass vacuously. Equivalence is asserted on
   the *content* of the served geometry (canonical shape), NOT on `GeometryHandleId`: that id is a
@@ -212,11 +215,11 @@ The unified-DAG red-team scoped this out of θ (D8) because the incremental mach
 |---|---|---|
 | Param edit feeds body A only (producer + consumer) | multi-body model; A's realization reads the edited param, B's does not | B's cache entry survives (hit, 0 dispatch); A's evicted + re-executed; both handles == wholesale-flush baseline |
 | No-realization edit | edited param feeds only a display/annotation cell | `changed_realizations == ∅`; zero eviction; `last_dispatch_count() == 0` next build |
-| Guard flip (`if cond { … }`) | edit toggles a guard activating/deactivating a realization | newly-active realization executes; deactivated one not served; no stale handle from the prior branch |
+| Guard flip (`if cond { … }`) | edit toggles a guard activating/deactivating a realization | newly-active realization executes; deactivated one not served; no stale handle from the prior branch. On main, guards do not yet gate realization, so activation and deactivation are not exercised by the realized corpus; tracked by #8450 |
 | Collection grow (`forall`/count change) | edit raises a collection count, re-emitting realizations | new members execute; pre-existing members with unchanged inputs hit; structural re-elaboration leaves no orphaned stale entry (composes with 4530's rebuild invariant) |
 | `edit_source` recompile | source edit changes one body's op, leaves another's identical | changed body evicted; identical body's entry survives (via old-graph/new-graph input-cone diff); covers D7 (no 4713 dependency) |
 | Tolerance interplay | unaffected realization cached at `tol=1e-6`; affected one shares `entity`-adjacent buckets | partial-order lookup on survivors unchanged; only changed `(entity_id,*)` family removed |
-| Differential equivalence (the gate) | run the full staleness corpus under wholesale-flush AND selective eviction | every served realization is **content-equivalent** across regimes (canonical shape of the served geometry), AND the selective regime's per-realization cache hit/miss matches the **baseline-as-oracle** rule: **MISS** R iff R was not cache-resident before the edit (new, newly active, unnamed, no demanded tolerance) or the baseline's served canonical shape for R changed across the edit, else **HIT**. The baseline's own all-MISS behaviour (it flushes the cache on every edit via the public `Engine::clear_realization_cache()`) is a separate premise lock, and each scenario pins a non-empty expected-HIT set so the oracle cannot pass vacuously. NOT literal cross-regime hit/miss agreement (false by construction: the baseline misses everything), and NOT `GeometryHandleId` byte-equality — the id is a content-blind session counter, so it necessarily diverges once the two regimes execute different realization counts. Realized in `crates/reify-eval/tests/harness_cache/selective_eviction_staleness_differential.rs` (module doc "Hit/miss (ii)"; task #6925) |
+| Differential equivalence (the gate) | run the full staleness corpus under wholesale-flush AND selective eviction | every served realization is **content-equivalent** across regimes (canonical shape of the served geometry), AND the selective regime's per-realization cache hit/miss matches the **baseline-as-oracle** rule: **MISS** R iff R was not cache-resident before the edit (as defined in §2) or the baseline's served canonical shape for R changed across the edit, else **HIT**. The baseline's own all-MISS behaviour (it flushes the cache on every edit via the public `Engine::clear_realization_cache()`) is a separate premise lock, and each scenario pins a non-empty expected-HIT set so the oracle cannot pass vacuously. NOT literal cross-regime hit/miss agreement (false by construction: the baseline misses everything), and NOT `GeometryHandleId` byte-equality — the id is a content-blind session counter, so it necessarily diverges once the two regimes execute different realization counts. Realized in `crates/reify-eval/tests/harness_cache/selective_eviction_staleness_differential.rs` (module doc "Hit/miss (ii)"; task #6925) |
 
 The δ task names the differential corpus + these boundary cases; the γ task names the superseded
 contract-lock tests; ε names the two dispatch-count e2es — closing G2's loop.
