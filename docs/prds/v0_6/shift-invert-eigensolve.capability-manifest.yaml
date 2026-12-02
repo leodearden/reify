@@ -272,13 +272,17 @@ tasks:
       in the very files being edited, each registered in the compute_targets dispatch
       table. Converting the three helpers is a port of a live shape, not a new seam.
       Returning Value::Undef instead was considered and rejected - Undef is the silent-failure
-      sentinel INV-SF-1 exists to eradicate.'
+      sentinel INV-SF-1 exists to eradicate. CORRECTED 2026-12-02 by #10972: #5498
+      folded solver_buckling_fns.ri into solver_buckling.ri (9894c72938), so delivered_check.paths
+      now names crates/reify-compiler/stdlib/solver_buckling.ri, home of pub fn critical_load;
+      pattern and expect unchanged, and the pattern was absent from the old file and
+      is absent from the new one, so the check stays RED until this leaf lands.'
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: solver::critical_load
       paths:
-      - crates/reify-compiler/stdlib/solver_buckling_fns.ri
+      - crates/reify-compiler/stdlib/solver_buckling.ri
       expect: present
   - name: both-result-structs-are-frozen-and-the-assertions-move-with-them
     binding: G3 substrate + blast radius, measured 2026-09-03. BucklingResult is asserted
