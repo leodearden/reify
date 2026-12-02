@@ -1,15 +1,14 @@
 //! Shared input-cracking helpers for the Tensegrity-consuming compute
 //! trampolines (`form_find.rs`, `tensegrity_load.rs`, `membrane_load.rs`).
 //!
-//! Each cracks a `Tensegrity` `Value::StructureInstance` into node coordinates +
-//! member connectivity (plus, for `membrane_load.rs`, surface triples),
-//! range-checking every index so the kernel never indexes out of bounds. Those
-//! helpers were near-verbatim copies that differed only in their
-//! `E_*Infeasible` diagnostic mnemonic (and an independently-drifted
-//! `crack_index_pairs` parameter order); centralising them here — the same
+//! [`crack_tensegrity`] takes a `Tensegrity`'s topology from reify-stdlib's one
+//! decoder (`reify_stdlib::tensegrity_topology`, which the viewport accessors
+//! also use) and renders a refusal as the caller's located `E_*Infeasible`
+//! message; [`crack_node_index`] gives anchors and supports that decoder's one
+//! node-index range check. Centralising the crackers here — the same
 //! single-definition-site discipline as the result builders in [`super`]
 //! (`point3_length` / `scalar_list`) — keeps each caller's located error wording
-//! while removing the copy, so the next Tensegrity-consuming trampoline reuses
+//! while removing the copies, so the next Tensegrity-consuming trampoline reuses
 //! rather than re-clones. The same treatment folds the unit-checking scalar
 //! crackers in here alongside them: [`crack_dimensioned_scalar`] was a verbatim
 //! pair across `tensegrity_load.rs` and `membrane_load.rs`, and [`crack_loads`]
@@ -51,24 +50,15 @@
 
 use reify_core::DimensionVector;
 use reify_ir::Value;
-
-/// Extract an f64 from a `Scalar` (any dimension) or a bare `Real`.
-///
-/// `point3(1m, …)` lowers each component to `Scalar{LENGTH}`; `[1.0, …]` lowers
-/// to `Real`. Returns `None` for any other `Value` — the caller turns that into
-/// a located error — so this helper carries no diagnostic mnemonic itself.
-pub(crate) fn scalar_f64(v: &Value) -> Option<f64> {
-    match v {
-        Value::Scalar { si_value, .. } => Some(*si_value),
-        Value::Real(r) => Some(*r),
-        _ => None,
-    }
-}
+use reify_solver_elastic::MemberKind;
+use reify_stdlib::tensegrity_topology::{
+    IndexRowFault, MemberGroup, NodeIndexOutOfRange, NodesFault, TensegrityNode,
+    TensegrityTopology, TopologyDecodeError, node_index,
+};
 
 /// Crack a single dimensioned `Scalar` into an f64, requiring its unit to equal
 /// `expected`. A bare `Real` is still accepted — the dimensionless ergonomic
-/// escape hatch [`scalar_f64`] already allowed (so `[1.0, …]`-style literals keep
-/// working) — but a *dimensioned* `Scalar` whose unit disagrees (e.g. an Area
+/// escape hatch (so `[1.0, …]`-style literals keep working) — but a *dimensioned* `Scalar` whose unit disagrees (e.g. an Area
 /// passed where a Pressure is expected: the classic `youngs_modulus` ↔ `area`
 /// argument swap, or a Length where a Force is expected) is rejected with a
 /// located error rather than silently solving a physically wrong problem. This
@@ -325,145 +315,127 @@ pub(crate) fn crack_loads(v: &Value, code: &str, hint: &str) -> Result<Vec<[f64;
     Ok(out)
 }
 
-/// Range-check a signed node index against `0..n`, returning a located
-/// `"{code}: {ctx} index N is out of range 0..n"` error. A negative index — or
-/// one at/after the node count — is rejected here rather than wrapping to a huge
-/// `usize` and indexing out of bounds in the kernel.
-pub(crate) fn check_index(idx: i64, n: usize, ctx: &str, code: &str) -> Result<usize, String> {
-    if idx < 0 || idx as usize >= n {
-        return Err(format!("{code}: {ctx} index {idx} is out of range 0..{n}"));
-    }
-    Ok(idx as usize)
+/// A `Tensegrity` in the kernel's terms: SI node coordinates, members in
+/// struts-then-cables order with their matching [`MemberKind`], and surface
+/// triangles (empty on a line-only tensegrity).
+#[derive(Debug, PartialEq)]
+pub(crate) struct KernelTopology {
+    pub(crate) nodes: Vec<[f64; 3]>,
+    pub(crate) members: Vec<(usize, usize)>,
+    pub(crate) kinds: Vec<MemberKind>,
+    pub(crate) surfaces: Vec<(usize, usize, usize)>,
 }
 
-/// Crack `Tensegrity.nodes` (a `List<Point>`) into `[f64; 3]` SI coordinates.
-///
-/// Both `Value::Point` and `Value::Vector` 3-tuples are accepted — a node is a
-/// coordinate triple either way.
-pub(crate) fn crack_nodes(v: Option<&Value>, code: &str) -> Result<Vec<[f64; 3]>, String> {
-    let list = match v {
-        Some(Value::List(ns)) => ns,
-        other => {
-            return Err(format!(
-                "{code}: Tensegrity.nodes must be a list of points, got {other:?}"
-            ));
-        }
-    };
-    let mut out = Vec::with_capacity(list.len());
-    for (i, node) in list.iter().enumerate() {
-        match node {
-            Value::Point(c) | Value::Vector(c) if c.len() == 3 => {
-                let bad = || format!("{code}: Tensegrity.nodes[{i}] has a non-numeric coordinate");
-                out.push([
-                    scalar_f64(&c[0]).ok_or_else(bad)?,
-                    scalar_f64(&c[1]).ok_or_else(bad)?,
-                    scalar_f64(&c[2]).ok_or_else(bad)?,
-                ]);
-            }
-            other => {
-                return Err(format!(
-                    "{code}: Tensegrity.nodes[{i}] must be a 3-component point, got {other:?}"
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Crack a `List<List<Int>>` connectivity field (`field` is the field name, e.g.
-/// `"struts"` / `"cables"`) into index pairs, range-checking each endpoint
-/// against the node count `n` so an out-of-range member index is a located
-/// trampoline-level error rather than a generic kernel `DimensionMismatch`.
-pub(crate) fn crack_index_pairs(
-    v: Option<&Value>,
-    field: &str,
-    n: usize,
+/// Decode a `Tensegrity` through reify-stdlib's one decoder. A refusal is the
+/// located `"{code}: …"` message; `consumer` names the trampoline when the value
+/// is not a `Tensegrity` at all.
+pub(crate) fn crack_tensegrity(
+    v: &Value,
+    consumer: &str,
     code: &str,
-) -> Result<Vec<(usize, usize)>, String> {
-    let list = match v {
-        Some(Value::List(pairs)) => pairs,
-        other => {
-            return Err(format!(
-                "{code}: Tensegrity.{field} must be a list of index pairs, got {other:?}"
-            ));
-        }
-    };
-    let mut out = Vec::with_capacity(list.len());
-    for (i, pair) in list.iter().enumerate() {
-        let (from, to) = match pair {
-            Value::List(idx) if idx.len() == 2 => match (&idx[0], &idx[1]) {
-                (Value::Int(a), Value::Int(b)) => (*a, *b),
-                _ => {
-                    return Err(format!(
-                        "{code}: Tensegrity.{field}[{i}] must be two integer indices"
-                    ));
-                }
-            },
-            _ => {
-                return Err(format!(
-                    "{code}: Tensegrity.{field}[{i}] must be a 2-element index list"
-                ));
-            }
-        };
-        out.push((
-            check_index(from, n, &format!("Tensegrity.{field}[{i}] start"), code)?,
-            check_index(to, n, &format!("Tensegrity.{field}[{i}] end"), code)?,
-        ));
-    }
-    Ok(out)
+) -> Result<KernelTopology, String> {
+    let topology = TensegrityTopology::from_value(v)
+        .map_err(|error| describe_decode_error(&error, consumer, code))?;
+    let (members, kinds) = topology
+        .members()
+        .iter()
+        .map(|&(from, to, group)| ((from, to), member_kind(group)))
+        .unzip();
+    Ok(KernelTopology {
+        nodes: topology.nodes().iter().map(TensegrityNode::si).collect(),
+        members,
+        kinds,
+        surfaces: topology.surfaces().to_vec(),
+    })
 }
 
-/// Crack a `List<List<Int>>` surface-connectivity field (`field` is the field
-/// name, e.g. `"surfaces"`) into triangle corner index-triples, range-checking
-/// each of the three corners against the node count `n` so an out-of-range
-/// surface index is a located trampoline-level error rather than an out-of-bounds
-/// kernel panic. Each inner list must hold exactly three integer indices.
-///
-/// Unlike [`crack_index_pairs`], a MISSING field — `None`, or a present-but-Undef
-/// value — yields an EMPTY `Vec` rather than an error. This honours the task-α
-/// `tensegrity_surfaces` accessor contract: `surfaces` is legitimately absent for
-/// a line-only (cable/strut) tensegrity, so the line-only form-find path must see
-/// an empty triangle list, not an infeasibility diagnostic.
-pub(crate) fn crack_index_triples(
-    v: Option<&Value>,
-    field: &str,
-    n: usize,
+/// Range-check a node index (an anchor or a support) with the decoder's
+/// [`node_index`], locating a refusal as `"{code}: {ctx} index …"`.
+pub(crate) fn crack_node_index(
+    index: i64,
+    node_count: usize,
+    ctx: &str,
     code: &str,
-) -> Result<Vec<(usize, usize, usize)>, String> {
-    let list = match v {
-        // Missing or Undef ⇒ no surfaces (line-only path): empty, not an error.
-        None | Some(Value::Undef) => return Ok(Vec::new()),
-        Some(Value::List(tris)) => tris,
-        other => {
-            return Err(format!(
-                "{code}: Tensegrity.{field} must be a list of index triples, got {other:?}"
-            ));
-        }
-    };
-    let mut out = Vec::with_capacity(list.len());
-    for (i, tri) in list.iter().enumerate() {
-        let (a, b, c) = match tri {
-            Value::List(idx) if idx.len() == 3 => match (&idx[0], &idx[1], &idx[2]) {
-                (Value::Int(a), Value::Int(b), Value::Int(c)) => (*a, *b, *c),
-                _ => {
-                    return Err(format!(
-                        "{code}: Tensegrity.{field}[{i}] must be three integer indices"
-                    ));
-                }
-            },
-            _ => {
-                return Err(format!(
-                    "{code}: Tensegrity.{field}[{i}] must be a 3-element index list"
-                ));
-            }
-        };
-        out.push((
-            check_index(a, n, &format!("Tensegrity.{field}[{i}].0"), code)?,
-            check_index(b, n, &format!("Tensegrity.{field}[{i}].1"), code)?,
-            check_index(c, n, &format!("Tensegrity.{field}[{i}].2"), code)?,
-        ));
+) -> Result<usize, String> {
+    node_index(index, node_count).map_err(|error| describe_out_of_range(ctx, &error, code))
+}
+
+fn member_kind(group: MemberGroup) -> MemberKind {
+    match group {
+        MemberGroup::Strut => MemberKind::Strut,
+        MemberGroup::Cable => MemberKind::Cable,
     }
-    Ok(out)
+}
+
+fn describe_decode_error(error: &TopologyDecodeError, consumer: &str, code: &str) -> String {
+    match error {
+        TopologyDecodeError::NotATensegrity { got } => {
+            format!("{code}: {consumer} expected a Tensegrity structure, got {got:?}")
+        }
+        TopologyDecodeError::Nodes(fault) => describe_nodes_fault(fault, code),
+        TopologyDecodeError::Members { group, fault } => {
+            describe_member_fault(group.field(), fault, code)
+        }
+        TopologyDecodeError::Surfaces(fault) => describe_surface_fault(fault, code),
+    }
+}
+
+fn describe_nodes_fault(fault: &NodesFault, code: &str) -> String {
+    match fault {
+        NodesFault::NotAList { got } => {
+            format!("{code}: Tensegrity.nodes must be a list of points, got {got:?}")
+        }
+        NodesFault::NotAPoint { entry, got } => {
+            format!("{code}: Tensegrity.nodes[{entry}] must be a 3-component point, got {got:?}")
+        }
+        NodesFault::NonNumericCoordinate { entry } => {
+            format!("{code}: Tensegrity.nodes[{entry}] has a non-numeric coordinate")
+        }
+    }
+}
+
+fn describe_member_fault(field: &str, fault: &IndexRowFault, code: &str) -> String {
+    match fault {
+        IndexRowFault::NotAList { got } => {
+            format!("{code}: Tensegrity.{field} must be a list of index pairs, got {got:?}")
+        }
+        IndexRowFault::WrongArity { entry } => {
+            format!("{code}: Tensegrity.{field}[{entry}] must be a 2-element index list")
+        }
+        IndexRowFault::NonIntegerIndex { entry } => {
+            format!("{code}: Tensegrity.{field}[{entry}] must be two integer indices")
+        }
+        IndexRowFault::OutOfRange { entry, slot, error } => {
+            let endpoint = if *slot == 0 { "start" } else { "end" };
+            describe_out_of_range(
+                &format!("Tensegrity.{field}[{entry}] {endpoint}"),
+                error,
+                code,
+            )
+        }
+    }
+}
+
+fn describe_surface_fault(fault: &IndexRowFault, code: &str) -> String {
+    match fault {
+        IndexRowFault::NotAList { got } => {
+            format!("{code}: Tensegrity.surfaces must be a list of index triples, got {got:?}")
+        }
+        IndexRowFault::WrongArity { entry } => {
+            format!("{code}: Tensegrity.surfaces[{entry}] must be a 3-element index list")
+        }
+        IndexRowFault::NonIntegerIndex { entry } => {
+            format!("{code}: Tensegrity.surfaces[{entry}] must be three integer indices")
+        }
+        IndexRowFault::OutOfRange { entry, slot, error } => {
+            describe_out_of_range(&format!("Tensegrity.surfaces[{entry}].{slot}"), error, code)
+        }
+    }
+}
+
+fn describe_out_of_range(ctx: &str, error: &NodeIndexOutOfRange, code: &str) -> String {
+    let NodeIndexOutOfRange { index, node_count } = error;
+    format!("{code}: {ctx} index {index} is out of range 0..{node_count}")
 }
 
 #[cfg(test)]
@@ -488,8 +460,7 @@ mod tests {
 
     /// A bare `Real` is accepted whatever the expected dimension — the
     /// dimensionless ergonomic escape hatch (`[1.0, …]`-style literals keep
-    /// working) that both trampolines rely on and that [`scalar_f64`] already
-    /// allowed. Deliberately NOT pinned: which dimension was expected, because a
+    /// working) that both trampolines rely on. Deliberately NOT pinned: which dimension was expected, because a
     /// `Real` carries none.
     #[test]
     fn crack_dimensioned_scalar_accepts_bare_real() {
@@ -1108,7 +1079,12 @@ mod tests {
 
     #[test]
     fn crack_tensegrity_splits_members_into_pairs_and_kernel_kinds() {
-        let t = tensegrity(three_points(), &[[0, 2]], &[[0, 1], [1, 2]], Some(&[[0, 1, 2]]));
+        let t = tensegrity(
+            three_points(),
+            &[[0, 2]],
+            &[[0, 1], [1, 2]],
+            Some(&[[0, 1, 2]]),
+        );
         assert_eq!(
             crack_tensegrity(&t, "form_find", FF_CODE),
             Ok(KernelTopology {
@@ -1137,7 +1113,9 @@ mod tests {
         ] {
             assert_eq!(
                 crack_tensegrity(&Value::Real(1.0), consumer, code),
-                Err(format!("{code}: {consumer} expected a Tensegrity structure, got Real(1.0)"))
+                Err(format!(
+                    "{code}: {consumer} expected a Tensegrity structure, got Real(1.0)"
+                ))
             );
         }
     }
@@ -1165,7 +1143,9 @@ mod tests {
                 &[],
                 None
             )),
-            format!("E_FormFindInfeasible: Tensegrity.nodes[1] must be a 3-component point, got {flat:?}")
+            format!(
+                "E_FormFindInfeasible: Tensegrity.nodes[1] must be a 3-component point, got {flat:?}"
+            )
         );
         assert_eq!(
             form_find_error(&tensegrity(

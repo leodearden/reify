@@ -23,6 +23,9 @@ type Trampoline = fn(
     &CancellationHandle,
 ) -> ComputeOutcome;
 
+/// Builds a load trampoline's inputs from a structure and its supports.
+type LoadInputs = fn(Value, &[i64]) -> Vec<Value>;
+
 const FF: &str = "E_FormFindInfeasible";
 const TL: &str = "E_TensegrityLoadInfeasible";
 const ML: &str = "E_MembraneLoadInfeasible";
@@ -276,7 +279,7 @@ fn form_find_free_reports_a_non_tensegrity_in_form_find_wording() {
 #[test]
 fn load_trampolines_report_structure_member_and_support_faults() {
     let out_of_range_strut = tensegrity(three_points(), &[[0, 5]], &[], None);
-    let cases: [(Trampoline, fn(Value, &[i64]) -> Vec<Value>, &str, &str); 2] = [
+    let cases: [(Trampoline, LoadInputs, &str, &str); 2] = [
         (
             solve_tensegrity_load_trampoline,
             tensegrity_load_inputs,
