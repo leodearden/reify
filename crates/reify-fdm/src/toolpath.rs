@@ -291,7 +291,7 @@ pub fn parse_prusaslicer_gcode(src: &str) -> Result<Toolpath, ToolpathParseError
 
     let beads = sweep.beads;
     let layers = assemble_layers(&beads);
-    let (in_layer_adjacency, inter_layer_adjacency) = compute_adjacency(&beads);
+    let (in_layer_adjacency, inter_layer_adjacency) = compute_adjacency(&beads, AdjacencyRule::DEFAULT);
     Ok(Toolpath {
         beads,
         layers,
@@ -592,44 +592,78 @@ fn assemble_layers(beads: &[Bead]) -> Vec<Layer> {
 /// A list of `(lo, hi)` adjacent bead-index pairs.
 type AdjacencyPairs = Vec<(usize, usize)>;
 
-/// In-layer (lateral) distance threshold below which two beads count as
-/// adjacent: the sum of their half-widths (the centerline-to-centerline
-/// distance at which the beads just touch) plus a slack of half the mean width,
-/// admitting the sub-width gap that typical extrusion overlap leaves between
-/// neighbouring beads.
-fn adjacency_threshold(w_a: f64, w_b: f64) -> f64 {
-    let half_sum = 0.5 * (w_a + w_b); // touching distance
-    let slack = 0.25 * (w_a + w_b); // half the mean width = 0.25·(w_a + w_b)
-    half_sum + slack
+/// The adjacency criterion: how far apart two bead centerlines may be and
+/// still count as touching.
+///
+/// Every quantity is derived from one coefficient,
+/// [`threshold_coefficient`](Self::threshold_coefficient) `c = TOUCHING + slack`,
+/// so the thresholds and the spatial hash's inflation radius cannot drift apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AdjacencyRule {
+    /// Separation admitted beyond touching, as a multiple of the summed bead
+    /// dimension: it absorbs the sub-width gap that typical extrusion overlap
+    /// leaves between neighbouring beads.
+    slack: f64,
 }
 
-/// Inter-layer (vertical) distance threshold. Beads on consecutive layers abut
-/// across the layer interface, where the governing dimension is layer **height**
-/// (not extrusion width): two vertically stacked beads just touch when their
-/// centerlines are `0.5·(h_a + h_b)` apart. Mirroring [`adjacency_threshold`],
-/// a `0.25·(h_a + h_b)` slack admits the overlap a slicer leaves between layers.
-///
-/// We take the **larger** of the height- and width-derived thresholds so that
-/// neither failure direction drops a genuine bond: a tall-layer vertical bond
-/// (`height > 0.75·width` — the reviewer-flagged false negative, lost by a
-/// width-only threshold) nor a laterally-overlapping offset bond between
-/// consecutive layers (lost by a height-only threshold). Erring toward
-/// connectivity is the safe direction for the downstream θ constitutive graph,
-/// where a missing bond is worse than a spurious weak one.
-fn inter_layer_threshold(a: &Bead, b: &Bead) -> f64 {
-    let half_sum = 0.5 * (a.height + b.height); // vertical touching distance
-    let slack = 0.25 * (a.height + b.height);
-    (half_sum + slack).max(adjacency_threshold(a.width, b.width))
+impl AdjacencyRule {
+    /// Centerline distance at which two beads just touch, as a multiple of the
+    /// summed bead dimension (the sum of their half-dimensions).
+    const TOUCHING: f64 = 0.5;
+
+    /// Slack of half the mean dimension (`0.25·(d_a + d_b)`).
+    const DEFAULT: AdjacencyRule = AdjacencyRule { slack: 0.25 };
+
+    fn threshold_coefficient(self) -> f64 {
+        Self::TOUCHING + self.slack
+    }
+
+    /// In-layer (lateral) distance threshold below which two beads count as
+    /// adjacent: the width-derived touching distance plus slack.
+    fn in_layer_threshold(self, a: &Bead, b: &Bead) -> f64 {
+        self.threshold_coefficient() * (a.width + b.width)
+    }
+
+    /// Inter-layer (vertical) distance threshold. Beads on consecutive layers
+    /// abut across the layer interface, where the governing dimension is layer
+    /// **height** (not extrusion width): two vertically stacked beads just touch
+    /// when their centerlines are `TOUCHING·(h_a + h_b)` apart. Mirroring
+    /// [`in_layer_threshold`](Self::in_layer_threshold), the same slack admits
+    /// the overlap a slicer leaves between layers.
+    ///
+    /// We take the **larger** of the height- and width-derived thresholds so
+    /// that neither failure direction drops a genuine bond: a tall-layer
+    /// vertical bond (`h_a + h_b > w_a + w_b` — the reviewer-flagged false
+    /// negative, lost by a width-only threshold) nor a laterally-overlapping
+    /// offset bond between consecutive layers (lost by a height-only
+    /// threshold). Erring toward connectivity is the safe direction for the
+    /// downstream θ constitutive graph, where a missing bond is worse than a
+    /// spurious weak one.
+    fn inter_layer_threshold(self, a: &Bead, b: &Bead) -> f64 {
+        let vertical = self.threshold_coefficient() * (a.height + b.height);
+        vertical.max(self.in_layer_threshold(a, b))
+    }
+
+    /// Radius by which the spatial hash inflates a bead's XY footprint.
+    ///
+    /// Keystone of the hash's completeness: `r_a + r_b = c·(max(w_a,h_a) +
+    /// max(w_b,h_b)) >= c·max(w_a+w_b, h_a+h_b)`, which is at least either
+    /// threshold. So whenever two beads are within a threshold of each other,
+    /// their inflated footprints overlap.
+    fn inflation_radius(self, bead: &Bead) -> f64 {
+        self.threshold_coefficient() * bead.width.max(bead.height)
+    }
 }
 
 /// Compute `(in_layer, inter_layer)` adjacency over all beads (task #4858 —
 /// layer-bucketed 2-D spatial hash, sub-quadratic in bead count).
 ///
 /// For each pair, the minimum 3-D polyline-segment distance is compared against
-/// a touching-distance threshold: same-`layer_index` pairs use the width-derived
-/// [`adjacency_threshold`] (lateral abutment) and feed the in-layer list;
-/// `|Δlayer_index| == 1` pairs use the height-aware [`inter_layer_threshold`]
-/// (vertical abutment) and feed the inter-layer list.  All other layer
+/// a touching-distance threshold taken from `rule`: same-`layer_index` pairs use
+/// the width-derived [`AdjacencyRule::in_layer_threshold`] (lateral abutment) and
+/// feed the in-layer list; `|Δlayer_index| == 1` pairs use the height-aware
+/// [`AdjacencyRule::inter_layer_threshold`] (vertical abutment) and feed the
+/// inter-layer list.  All other layer
 /// separations are skipped.  Both lists are `(lo, hi)`-ordered, sorted, and
 /// de-duplicated.
 ///
@@ -639,7 +673,7 @@ fn inter_layer_threshold(a: &Bead, b: &Bead) -> f64 {
 /// 2. **Build** a per-layer 2-D XY spatial hash (cell size ≈ 2× the max
 ///    per-bead inflation radius).  Each bead is inserted **per-segment**: the
 ///    tight XY bbox of each centerline segment, inflated by
-///    `r_i = 0.75·max(width_i, height_i) + ε`, is rasterised into the hash.
+///    `r_i` ([`AdjacencyRule::inflation_radius`] + ε), is rasterised into the hash.
 ///    Rasterising per-segment (not per whole-bead bbox) prevents a long
 ///    perimeter bead (e.g. one polyline tracing a 100 mm part perimeter) from
 ///    being inserted into O(area/cell²) cells and re-introducing near-O(B)
@@ -654,8 +688,9 @@ fn inter_layer_threshold(a: &Bead, b: &Bead) -> f64 {
 ///
 /// # Correctness (output bit-identical to the former O(B²) loop)
 ///
-/// The inflation satisfies `r_a + r_b ≥ threshold(a,b)` for both thresholds
-/// (same-layer `0.75·(w_a+w_b)`; inter-layer `max(0.75·(h_a+h_b), 0.75·(w_a+w_b))`).
+/// The inflation satisfies `r_a + r_b ≥ threshold(a,b)` for both thresholds, by
+/// the keystone stated on [`AdjacencyRule::inflation_radius`] (every quantity
+/// derives from [`AdjacencyRule::threshold_coefficient`], whatever the slack).
 /// Hence whenever `min_polyline_distance(a,b) ≤ threshold(a,b)` the inflated
 /// XY bboxes overlap (the XY distance ≤ 2-D distance ≤ threshold ≤ r_a+r_b),
 /// so every true adjacency is enumerated as a candidate (completeness).  The
@@ -665,8 +700,8 @@ fn inter_layer_threshold(a: &Bead, b: &Bead) -> f64 {
 /// formal differential pin.
 ///
 /// Delegates to [`compute_adjacency_with_stats`], discarding the stats.
-fn compute_adjacency(beads: &[Bead]) -> (AdjacencyPairs, AdjacencyPairs) {
-    let (in_layer, inter_layer, _stats) = compute_adjacency_with_stats(beads);
+fn compute_adjacency(beads: &[Bead], rule: AdjacencyRule) -> (AdjacencyPairs, AdjacencyPairs) {
+    let (in_layer, inter_layer, _stats) = compute_adjacency_with_stats(beads, rule);
     (in_layer, inter_layer)
 }
 
@@ -697,6 +732,7 @@ struct AdjacencyStats {
 /// visible to the in-crate `#[cfg(test)] mod tests` via `use super::*`.
 fn compute_adjacency_with_stats(
     beads: &[Bead],
+    rule: AdjacencyRule,
 ) -> (AdjacencyPairs, AdjacencyPairs, AdjacencyStats) {
     use std::collections::HashMap;
 
@@ -713,16 +749,17 @@ fn compute_adjacency_with_stats(
 
     // ── 1. Compute per-bead inflation radius and global cell size ─────────────
     //
-    // r_i = 0.75·max(width_i, height_i) + ε.  This satisfies the completeness
-    // keystone: r_a + r_b ≥ threshold(a,b) for both same-layer and inter-layer
-    // thresholds, so any truly adjacent pair's inflated XY bboxes overlap and
+    // r_i = `AdjacencyRule::inflation_radius` + ε.  That radius satisfies the
+    // completeness keystone r_a + r_b ≥ threshold(a,b) for both thresholds (see
+    // its rustdoc), so any truly adjacent pair's inflated XY bboxes overlap and
     // the pair is enumerated as a candidate.  The ε absorbs the exact-touch
     // (distance == threshold) floating-point boundary case.
     const INFLATION_EPS: f64 = 1e-9;
-    let max_r: f64 = beads
+    let radii: Vec<f64> = beads
         .iter()
-        .map(|b| 0.75 * b.width.max(b.height))
-        .fold(0.0_f64, f64::max);
+        .map(|b| rule.inflation_radius(b) + INFLATION_EPS)
+        .collect();
+    let max_r: f64 = radii.iter().copied().fold(0.0_f64, f64::max);
     // Cell size: 2× the max inflation radius.  Floored to 1e-3 (1 μm) so that
     // degenerate zero-width / zero-height input (all thresholds 0, adjacency
     // requires exact contact) remains numerically valid without rasterising each
@@ -747,7 +784,7 @@ fn compute_adjacency_with_stats(
     // to 1e-9; dividing moderate coordinates (≥2 mm) by 1e-9 exceeds i32 range.
     let mut layer_maps: HashMap<usize, HashMap<(i64, i64), Vec<usize>>> = HashMap::new();
     for (bi, bead) in beads.iter().enumerate() {
-        let r_i = 0.75 * bead.width.max(bead.height) + INFLATION_EPS;
+        let r_i = radii[bi];
         let layer_map = layer_maps.entry(bead.layer_index).or_default();
         // Rasterise per segment: each window of 2 consecutive centerline points
         // defines one segment whose tight XY bbox is inflated and gridded.
@@ -836,7 +873,7 @@ fn compute_adjacency_with_stats(
         let b = &beads[j];
         let d = min_polyline_distance(&a.centerline, &b.centerline);
         stats.distance_probes += 1;
-        if d <= adjacency_threshold(a.width, b.width) {
+        if d <= rule.in_layer_threshold(a, b) {
             in_layer.push((i, j)); // i < j guaranteed by (lo, hi) normalisation
         }
     }
@@ -855,9 +892,9 @@ fn compute_adjacency_with_stats(
         let d = min_polyline_distance(&a.centerline, &b.centerline);
         stats.distance_probes += 1;
         let threshold = if same_layer {
-            adjacency_threshold(a.width, b.width)
+            rule.in_layer_threshold(a, b)
         } else {
-            inter_layer_threshold(a, b)
+            rule.inter_layer_threshold(a, b)
         };
         if d <= threshold {
             if same_layer {
@@ -1617,7 +1654,7 @@ G1 X10 Y0 E1.0
             "stacked beads are 0.5 mm apart"
         );
         assert!(
-            adjacency_threshold(0.2, 0.2) < 0.5,
+            AdjacencyRule::DEFAULT.in_layer_threshold(&tp.beads[0], &tp.beads[1]) < 0.5,
             "the width-only threshold WOULD have dropped this bond"
         );
         assert_eq!(
@@ -2022,7 +2059,7 @@ G1 X30 Y10 E1.0
         }
 
         // ── case 11: zero-width / zero-height beads at large coordinates ──────
-        // Degenerate beads (width=0, height=0): adjacency_threshold = 0,
+        // Degenerate beads (width=0, height=0): in-layer threshold = 0,
         // adjacency iff min_polyline_distance == 0 (exact contact).
         // cell_size is floored to 1e-3 (1 μm); coordinates at x=10-16 mm yield
         // cx indices ≈10000-16000, well within i64 range.  This case pins
