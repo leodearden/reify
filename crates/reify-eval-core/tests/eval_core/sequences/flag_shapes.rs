@@ -1,4 +1,105 @@
-//! The census of dependence flags.
+//! The census of dependence flags (contract 6), from what the reference
+//! interpreter found answering a snapshot's probe: the kinds of read
+//! through a view whose flag check 1 compared, the probe's log carrying
+//! each. A read of a trial is classed by the meaning-based rule of
+//! `dependence`: whether its place depended on the trial's own
+//! substitution, and through what. A probe met inside a trial that ran
+//! trials there has its own reads classed by whether they depended on its
+//! own substitution or only on the one it is inside.
+
+use std::collections::BTreeSet;
+
+use super::dependence::{Trace, declaration_depended, depended};
+use super::design::{ModelPath, ToyKind};
+use super::expected::{Expect, Expected};
+use super::reach::Shape;
+use super::reference::{Reference, Trial};
+
+/// The shapes of flag that the reads of the trials of the probe at
+/// `probe`, answered in `reference`, reached.
+pub fn shapes(reference: &Reference, probe: &ModelPath) -> BTreeSet<Shape> {
+    reference
+        .trials(probe)
+        .iter()
+        .flat_map(trial_shapes)
+        .collect()
+}
+
+/// The shapes of flag that the reads of `trial` reached.
+fn trial_shapes(trial: &Trial) -> BTreeSet<Shape> {
+    let worked = trial.reference();
+    let seeds = trial.own_seeds();
+    let own = depended(worked, &seeds);
+    let mut reached = BTreeSet::new();
+    for place in trial.demand() {
+        let answer = answer_at(trial, place);
+        let declaration = declaration_depended(worked, &own, &seeds, place);
+        match answer.map(|answer| &answer.outcome) {
+            Some(Expect::Failure(_)) => reached.insert(Shape::ViewReadFailure),
+            Some(Expect::Absent) => reached.insert(Shape::ViewReadAbsent),
+            _ => false,
+        };
+        if worked.declares_node(place) && !own.contains(place) {
+            reached.insert(Shape::ViewReadDidNotDepend);
+        }
+        if let Some((call, _)) = worked.declaring_run(place)
+            && own.contains(call)
+        {
+            reached.insert(match declaration {
+                true => Shape::ViewReadChildDeclaredAfterRunDepended,
+                false => Shape::ViewReadChildDeclaredBeforeRunDepended,
+            });
+        }
+        let through_passed = worked.read_through_by(place).next().is_some();
+        if own.contains(place) && through_passed && !declaration {
+            reached.insert(Shape::ViewReadArgumentOnTrial);
+        }
+        if deferred_and_answered(trial, place) {
+            reached.insert(Shape::ViewReadDeferredOpener);
+        }
+        if answer.is_some_and(|answer| answer.node == Some(ToyKind::Probe)) {
+            reached.extend(inner_shapes(worked, place));
+        }
+    }
+    reached
+}
+
+/// What `trial` answered at `place`, if it answered there.
+fn answer_at<'a>(trial: &'a Trial, place: &ModelPath) -> Option<&'a Expected> {
+    trial
+        .answers()
+        .find_map(|(path, answer)| (path == place).then_some(answer))
+}
+
+/// Whether `trial` deferred the opener at `place` and it was answered
+/// with no failure.
+fn deferred_and_answered(trial: &Trial, place: &ModelPath) -> bool {
+    trial.deferrals().iter().any(|deferral| {
+        let answered = deferral.answer.as_ref();
+        deferral.path == *place
+            && answered.is_some_and(|answer| !matches!(answer.outcome, Expect::Failure(_)))
+    })
+}
+
+/// The shapes of flag that the reads of the trials the probe at `inner`
+/// ran in `outer`, the reference of the trial it was met in, reached:
+/// none if that trial deferred it.
+fn inner_shapes(outer: &Reference, inner: &ModelPath) -> BTreeSet<Shape> {
+    let mut reached = BTreeSet::new();
+    for trial in outer.trials(inner) {
+        let worked = trial.reference();
+        let own = depended(worked, &trial.own_seeds());
+        let any = depended(worked, &trial.any_seeds());
+        for place in trial.demand() {
+            if own.contains(place) {
+                reached.insert(Shape::NestedViewReadDependedOnOwn);
+            } else if any.contains(place) {
+                reached.insert(Shape::NestedViewReadDependedOnlyOnOuter);
+            }
+        }
+    }
+    reached
+}
 
 mod tests {
     use std::collections::BTreeSet;

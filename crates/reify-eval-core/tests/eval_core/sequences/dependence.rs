@@ -113,6 +113,22 @@ pub fn depended<T: Trace>(trace: &T, seeds: &Seeds) -> BTreeSet<ModelPath> {
     }
 }
 
+/// Whether the declaration of `path` depended on the substitution,
+/// `depended` being what depended on it in `trace` and `seeds` where it
+/// started.
+pub fn declaration_depended<T: Trace>(
+    trace: &T,
+    depended: &BTreeSet<ModelPath>,
+    seeds: &Seeds,
+    path: &ModelPath,
+) -> bool {
+    let on = On {
+        depended,
+        openers: &seeds.openers,
+    };
+    on.declaration(trace, path)
+}
+
 /// How many places the run of the call at `call` had reached when it first
 /// depended on the substitution, `depended` being what depended on it in
 /// `trace` and `seeds` where it started: none if the call's declaration
