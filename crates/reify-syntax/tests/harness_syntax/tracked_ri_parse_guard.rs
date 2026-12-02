@@ -552,6 +552,23 @@ fn declared_cst_fault_holds_only_while_the_cst_is_faulty() {
     );
 }
 
+/// Built directly: `parse` can no longer produce a faulty CST with no errors.
+#[test]
+fn declared_cst_fault_needs_a_parse_error_too() {
+    let declared = Expectation::MustError(MustErrorKind::CstFault);
+    let silent = Observed {
+        cst_fault: Some(faulty_site()),
+        errors: vec![],
+    };
+    assert_eq!(
+        violation(declared, &silent),
+        Some(Violation::DeclaredCstFaultSilent(faulty_site()))
+    );
+    assert_eq!(violation(declared, &observe(FAULTY)), None);
+    let message = Violation::DeclaredCstFaultSilent(faulty_site()).to_string();
+    assert!(message.contains("INV-SF-7"), "{message}");
+}
+
 #[test]
 fn declared_errors_only_needs_a_clean_cst_and_errors() {
     let declared = Expectation::MustError(MustErrorKind::ErrorsOnly);
