@@ -29,16 +29,21 @@
 //! alternating between the two. With nested on as well, the same level
 //! holds a group whose solve's trials meet solves of their own, one that
 //! follows them and one they defer, and with cycles on at times a pair of
-//! solves reading each other's unknowns (`nested_draws`). A feature that
-//! is off draws nothing from the rng, so a later leaf's feature leaves this
-//! feature set's stream unchanged; the solve feature draws only from a
-//! stream of its own and names its inputs apart, so with it on the other
-//! features draw as they do with it off. With inherit on, the drawn events
-//! are followed by the edit a trailing Drive is owed and then the
-//! inheriting triple: an Evaluate left live on the latest snapshot, an
-//! Edit from it changing inputs its demanded answers read, and an Evaluate
-//! or a Drive on the edit demanding what the first did, so the new
-//! snapshot inherits what the first request keeps (contract 4.4). The
+//! solves reading each other's unknowns (`nested_draws`). With toggled
+//! child on, every case declares under a root of its own a call whose run
+//! declares a child adding nothing to its sum while a flag of its own
+//! reads true; every unbudgeted evaluation demands the call and that
+//! child's path, and an edit at times flips the flag (`child_draws`). A
+//! feature that is off draws nothing from the rng, so a later leaf's
+//! feature leaves this feature set's stream unchanged; the solve, nested
+//! and toggled child features draw only from streams of their own and name
+//! their inputs apart, so with one on the other features draw as they do
+//! with it off. With inherit on, the drawn events are followed by the edit
+//! a trailing Drive is owed and then the inheriting triple: an Evaluate
+//! left live on the latest snapshot, an Edit from it changing inputs its
+//! demanded answers read, and an Evaluate or a Drive on the edit demanding
+//! what the first did, so the new snapshot inherits what the first request
+//! keeps (contract 4.4); its edit flips the toggled child's flag. The
 //! triple is drawn after every other event, so the drawn events are those
 //! of the same features with inherit off.
 
@@ -49,6 +54,7 @@ use std::ops::RangeInclusive;
 use reify_eval_core::{Limit, Step};
 
 use super::case::{Case, HostEvent, Then, edited};
+use super::child_draws::ChildDraws;
 use super::design::{
     Bind, Decl, Inputs, Key, ModelPath, Site, ToyKind, Val, bound, call, call_step, calls_value,
     cell, collection, constant, declaration, declarer, divided, flag, guard, index, input, int,
@@ -104,6 +110,9 @@ pub struct Features {
     /// pairs of solves that read each other's unknowns through their
     /// views.
     pub nested: bool,
+    /// A call whose run declares a child adding nothing to its sum while
+    /// a flag reads true, so it answers alike either way.
+    pub toggled_child: bool,
     /// The inheriting triple after the drawn events.
     pub inherit: bool,
 }
@@ -123,6 +132,7 @@ impl Features {
             call: false,
             solve: false,
             nested: false,
+            toggled_child: false,
             inherit: false,
         }
     }
@@ -138,6 +148,7 @@ impl Features {
             call: true,
             solve: true,
             nested: true,
+            toggled_child: true,
             inherit: true,
             ..Self::structure()
         }
@@ -161,6 +172,7 @@ pub fn generate(seed: u64, features: Features, events: usize) -> Case {
         named: 0,
         solve: SolveDraws::new(seed, features.cycles, features.call),
         nested: NestedDraws::new(seed, features.cycles),
+        child: ChildDraws::new(seed),
     };
     let inputs = generator.design();
     let events = generator.events(&inputs, events);
@@ -266,6 +278,8 @@ struct Generator {
     solve: SolveDraws,
     /// The nested feature's draws, from a stream of their own.
     nested: NestedDraws,
+    /// The toggled child feature's draws, from a stream of their own.
+    child: ChildDraws,
 }
 
 impl Generator {
@@ -304,6 +318,9 @@ impl Generator {
         }
         if self.features.solve {
             self.solve.sibling_instances(&mut needed);
+        }
+        if self.features.toggled_child {
+            self.child.declare(&mut needed);
         }
         self.paths.push(path("nowhere", []));
         if self.features.limits {
@@ -782,6 +799,7 @@ impl Generator {
                         let budget = self.budget();
                         if budget.is_none() {
                             paths.extend(self.solve.instance_demand());
+                            paths.extend(self.child.demand());
                         }
                         HostEvent::Evaluate {
                             on,
@@ -848,10 +866,12 @@ impl Generator {
         kept.extend(self.solve.demand());
         kept.extend(self.nested.demand());
         kept.extend(self.solve.instance_demand());
+        kept.extend(self.child.demand());
         let mut changes = self.read_changes(&snapshots[on], &mut reference, &edited_through);
         changes.extend(removed);
         changes.extend(self.solve.edit(&snapshots[on]));
         changes.extend(self.nested.edit(&snapshots[on]));
+        changes.extend(self.child.flip(&snapshots[on]));
         let mut paths = kept.clone();
         if self.rng.chance(1, 2) {
             paths.extend(self.demand());
@@ -900,9 +920,10 @@ impl Generator {
         Some(((*self.rng.choose(&own)).clone(), None))
     }
 
-    /// Whether the solve or the nested feature made the input `name`.
+    /// Whether the solve, the nested or the toggled child feature made the
+    /// input `name`.
     fn feature_owns(&self, name: &str) -> bool {
-        self.solve.owns(name) || self.nested.owns(name)
+        self.solve.owns(name) || self.nested.owns(name) || ChildDraws::owns(name)
     }
 
     /// One or two changes to int or flag inputs of `current` that the
@@ -994,6 +1015,7 @@ impl Generator {
         }
         changes.extend(self.solve.edit(current));
         changes.extend(self.nested.edit(current));
+        changes.extend(self.child.edit(current));
         HostEvent::Edit { from, changes }
     }
 
@@ -1033,10 +1055,7 @@ impl Generator {
             Change::Remove => {
                 let present: Vec<_> = current
                     .keys()
-                    .filter(|key| {
-                        let owned = |name: &str| self.solve.owns(name) || self.nested.owns(name);
-                        matches!(key, Key::Named(name) if !owned(name))
-                    })
+                    .filter(|key| matches!(key, Key::Named(name) if !self.feature_owns(name)))
                     .collect();
                 match present.is_empty() {
                     true => Vec::new(),
@@ -1180,6 +1199,7 @@ mod tests {
     use reify_eval_core::Failure;
 
     use super::super::case::{Case, HostEvent, Then};
+    use super::super::child_draws::ChildDraws;
     use super::super::design::{Bind, Decl, Key, ModelPath, PartType, ToyKind, Val};
     use super::super::expected::{Expect, Invalid};
     use super::super::reference::{Reference, first_invalid};
@@ -1277,6 +1297,7 @@ mod tests {
             call: true,
             solve: true,
             nested: true,
+            toggled_child: true,
             inherit: true,
         };
         assert_eq!(Features::every(), every);
@@ -1285,6 +1306,7 @@ mod tests {
         assert!(!Features::structure().budgets);
         assert!(!Features::structure().call);
         assert!(!Features::structure().solve);
+        assert!(!Features::structure().toggled_child);
         assert!(!Features::structure().inherit);
         for seed in GATE_SEEDS {
             let case = generate(seed, every, GATE_EVENTS);
@@ -1292,7 +1314,8 @@ mod tests {
         }
     }
 
-    /// Whether `features` lets a design hold a declaration of `kind`.
+    /// Whether `features` lets a design hold a declaration of `kind`: the
+    /// toggled child declares a call.
     fn allows(features: Features, kind: ToyKind) -> bool {
         match kind {
             ToyKind::Cell => true,
@@ -1300,7 +1323,7 @@ mod tests {
             ToyKind::Guard => features.guard,
             ToyKind::Collection => features.collection,
             ToyKind::Shape | ToyKind::Measure => features.kernel,
-            ToyKind::Call => features.call,
+            ToyKind::Call => features.call || features.toggled_child,
             ToyKind::Solve | ToyKind::Solved(_) => features.solve,
         }
     }
@@ -1319,6 +1342,7 @@ mod tests {
             call: false,
             solve: false,
             nested: false,
+            toggled_child: false,
             inherit: false,
         };
         let every = Features::every();
@@ -1327,6 +1351,7 @@ mod tests {
             Features::structure(),
             Features {
                 divide: false,
+                toggled_child: false,
                 ..every
             },
             Features {
@@ -1335,10 +1360,15 @@ mod tests {
             },
             Features {
                 call: false,
+                toggled_child: false,
                 ..every
             },
             Features {
                 solve: false,
+                ..every
+            },
+            Features {
+                toggled_child: false,
                 ..every
             },
         ];
@@ -1353,6 +1383,14 @@ mod tests {
                     features.solve || !problems,
                     "seed {seed}, {features:?}: a problem"
                 );
+                let child_root = case
+                    .inputs
+                    .keys()
+                    .any(|key| matches!(key, Key::Root(name) if ChildDraws::is_root(name)));
+                assert!(
+                    features.toggled_child || !child_root,
+                    "seed {seed}, {features:?}: the toggled child's root"
+                );
                 for decl in decls(&case) {
                     assert!(
                         allows(features, decl.kind),
@@ -1360,7 +1398,7 @@ mod tests {
                     );
                     let divides = decl.bindings.contains_key("divisor");
                     assert!(
-                        features.divide || !divides,
+                        features.divide || features.toggled_child || !divides,
                         "seed {seed}, {features:?}: {decl:?}"
                     );
                 }

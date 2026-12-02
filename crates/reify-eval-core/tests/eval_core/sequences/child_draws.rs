@@ -1,6 +1,6 @@
-//! The generator's child feature (leaf μ₂): a call, under a root of its
-//! own, whose run declares a child while a flag input of its own reads
-//! true, the child adding nothing to the call's sum, so that the call
+//! The generator's toggled child feature (leaf μ₂): a call, under a root
+//! of its own, whose run declares a child while a flag input of its own
+//! reads true, the child adding nothing to the call's sum, so that the call
 //! answers alike whether or not it declares it (contract 7.1). It is drawn
 //! from a stream of its own and names its inputs apart, so that turning the
 //! feature on leaves every other feature's draws as they were.
@@ -14,18 +14,14 @@
 //! triple's edit flips it again (the store path of catalogue test
 //! `child_of_a_parent_answered_from_the_store_is_absent_when_not_declared`).
 
-use std::collections::BTreeSet;
-
-use reify_eval_core::Step;
-
 use super::design::{
     Inputs, Key, ModelPath, Val, call, call_step, calls_value, cell, declaration, declarer,
     divided, flag, input, int, members, named, path, root, scope, site, step, when,
 };
 use super::rng::XorShift64Star;
 
-/// The seed of the stream the child feature draws from, mixed with the
-/// case's.
+/// The seed of the stream the toggled child feature draws from, mixed with
+/// the case's.
 const CHILD_STREAM: u64 = 0xC41D_D2A3_5EED_C41D;
 
 /// The root the call is declared under.
@@ -39,7 +35,7 @@ const FLAG: &str = "children.flag";
 const ARGUMENT: &str = "children.a";
 const DIVISOR: &str = "children.big";
 
-/// The draws of the child feature for one case.
+/// The draws of the toggled child feature for one case.
 pub struct ChildDraws {
     rng: XorShift64Star,
     /// The paths each unbudgeted evaluation demands, once declared.
@@ -47,7 +43,7 @@ pub struct ChildDraws {
 }
 
 impl ChildDraws {
-    /// The child feature's draws for the case `seed` gives.
+    /// The toggled child feature's draws for the case `seed` gives.
     pub fn new(seed: u64) -> Self {
         Self {
             rng: XorShift64Star::new(seed ^ CHILD_STREAM),
@@ -112,10 +108,89 @@ impl ChildDraws {
     pub fn is_root(root: &str) -> bool {
         root == CHILD_ROOT
     }
+}
 
-    /// The steps of the feature's own declarations, for a census of what
-    /// the generator itself drew.
-    pub fn steps() -> BTreeSet<Step> {
-        [step("k"), step("reader")].into_iter().collect()
+#[cfg(test)]
+mod tests {
+    use super::super::case::{Case, HostEvent};
+    use super::super::design::{Key, ModelPath};
+    use super::super::generator::{Features, GATE_EVENTS, GATE_SEEDS, generate};
+    use super::ChildDraws;
+
+    /// Whether `key` is not one the feature made.
+    fn outside_key(key: &Key) -> bool {
+        match key {
+            Key::Named(name) => !ChildDraws::owns(name),
+            Key::Root(name) => !ChildDraws::is_root(name),
+            Key::Limit(_) => true,
+        }
+    }
+
+    /// `paths` without those under the feature's root.
+    fn outside_paths(paths: &[ModelPath]) -> Vec<ModelPath> {
+        let outside = paths.iter().filter(|path| !ChildDraws::is_root(&path.root));
+        outside.cloned().collect()
+    }
+
+    /// `case` with what the feature drew taken out: its root, its inputs
+    /// and every change to one, and each demanded path under its root.
+    fn without_toggled_child(case: &Case) -> Case {
+        let inputs = case.inputs.iter().filter(|(key, _)| outside_key(key));
+        let events = case.events.iter().map(|event| match event.clone() {
+            HostEvent::Edit { from, changes } => HostEvent::Edit {
+                from,
+                changes: changes
+                    .into_iter()
+                    .filter(|(key, _)| outside_key(key))
+                    .collect(),
+            },
+            HostEvent::Evaluate {
+                on,
+                paths,
+                budget,
+                then,
+            } => HostEvent::Evaluate {
+                on,
+                paths: outside_paths(&paths),
+                budget,
+                then,
+            },
+            HostEvent::Drive {
+                on,
+                paths,
+                turns,
+                then,
+            } => HostEvent::Drive {
+                on,
+                paths: outside_paths(&paths),
+                turns,
+                then,
+            },
+        });
+        Case {
+            inputs: inputs
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            events: events.collect(),
+        }
+    }
+
+    /// The feature draws from a stream of its own and names its inputs
+    /// apart, so a case drawn with it on, its draws taken out, is the case
+    /// drawn with it off: turning it on shifts no other feature's draws.
+    #[test]
+    fn with_toggled_child_on_the_other_features_draw_as_they_do_with_it_off() {
+        let child_off = Features {
+            toggled_child: false,
+            ..Features::every()
+        };
+        for seed in GATE_SEEDS {
+            let case = generate(seed, Features::every(), GATE_EVENTS);
+            assert_eq!(
+                without_toggled_child(&case),
+                generate(seed, child_off, GATE_EVENTS),
+                "seed {seed}"
+            );
+        }
     }
 }

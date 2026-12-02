@@ -4,6 +4,7 @@
 
 mod case;
 mod charge;
+mod child_draws;
 mod design;
 mod expected;
 mod faulty;
