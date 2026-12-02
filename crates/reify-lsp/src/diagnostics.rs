@@ -1842,6 +1842,84 @@ structure S {
         );
     }
 
+    /// One structure holding a plain constraint that evaluates false (the
+    /// unlabelled arm of the checker-message skip set) and a `forall` failing
+    /// for every element (its labelled arm). No non-boolean constraint: the
+    /// checker's line for one is outside the skip set by design.
+    const VIOLATED_PLAIN_AND_FORALL_SRC: &str = "structure S {\n    param w : Length = 10mm\n    constraint w > 20mm\n    forall v in [1, 2]: constraint v > 100\n}";
+
+    /// Every Violated constraint is published exactly once, uncoded, at its
+    /// span: the span-aware emission stands in for the checker's own
+    /// ConstraintViolated-coded line, which the skip set drops for both the
+    /// id-named and the label-named message shape.
+    ///
+    /// Characterization guard for the check and placement stages: a split
+    /// that loses the skip set double-publishes `constraint {id} violated`,
+    /// and one that loses the placement drops the diagnostic or leaves it at
+    /// `Range::default()`. Only the labelled arm is count-pinned elsewhere
+    /// (`forall_per_element_constraint_violation_surfaces_element_index`).
+    #[test]
+    fn each_violated_constraint_is_published_once_at_its_span() {
+        let result = compute_diagnostics_with_state(
+            &mut EvalState::new(),
+            VIOLATED_PLAIN_AND_FORALL_SRC,
+            &test_uri(),
+        );
+        let violated: Vec<_> = result
+            .check_result
+            .as_ref()
+            .expect("an evaluated document must carry its CheckResult")
+            .constraint_results
+            .iter()
+            .filter(|entry| entry.satisfaction == Satisfaction::Violated)
+            .collect();
+
+        assert!(
+            violated.iter().any(|entry| entry.label.is_none()),
+            "fixture must violate an unlabelled constraint; got: {violated:#?}"
+        );
+        assert!(
+            violated.iter().any(|entry| entry
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("forall@"))),
+            "fixture must violate a labelled forall constraint; got: {violated:#?}"
+        );
+
+        for entry in violated {
+            let subject = entry.label.clone().unwrap_or_else(|| entry.id.to_string());
+            let naming_subject: Vec<_> = result
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.severity == Some(DiagnosticSeverity::ERROR) && d.message.contains(&subject)
+                })
+                .collect();
+            assert_eq!(
+                naming_subject.len(),
+                1,
+                "exactly one ERROR must name violated constraint `{subject}`; got: {:#?}",
+                result.diagnostics
+            );
+            let published = naming_subject[0];
+            assert_eq!(
+                published.message,
+                constraint_violated_message(entry),
+                "the one ERROR for `{subject}` must be the span-aware message"
+            );
+            assert_eq!(
+                published.code, None,
+                "the one ERROR for `{subject}` must be the uncoded span-aware emission, \
+                 not the checker's coded line"
+            );
+            assert_ne!(
+                published.range,
+                lsp_types::Range::default(),
+                "the ERROR for `{subject}` must sit at its constraint's span"
+            );
+        }
+    }
+
     // --- step-5 regression lock: eval diagnostics never use constraint-violation format ---
 
     /// Regression lock — circular let-binding emitter: `eval()` must never emit diagnostics
