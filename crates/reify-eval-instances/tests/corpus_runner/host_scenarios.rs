@@ -915,3 +915,26 @@ fn a_definition_declared_twice_loads_its_first_declaration_only() {
     );
     assert_value("A.t", &ask(&mut host, &loaded, "A.t"), "1 mm");
 }
+
+/// Reproduces defect `explore:20261201T132751:2`: a constraint whose
+/// expression is not a `Bool` panicked in its verdict, and the host
+/// answered `Pending`.
+#[test]
+fn a_constraint_not_typed_bool_answers_a_failure_never_a_panic() {
+    let definitions = compiled_with(
+        "structure def A { param w : Length = 1mm  constraint w }\n",
+        &[DiagnosticCode::ConstraintExpressionNotBool],
+    );
+    let mut host = Host::new();
+    let loaded = host.load(
+        &definitions,
+        &MemberKinds::built(),
+        &[in_entry("A")],
+        &Settings::default(),
+    );
+    let answer = ask(&mut host, &loaded, "A/constraint[0]");
+    assert!(
+        matches!(answer, HostAnswer::Failed(AnswerFailure::Instance(_))),
+        "a constraint with no unit answers a failure, not {answer:?}"
+    );
+}
