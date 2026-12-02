@@ -29,6 +29,9 @@ pub enum Family {
     /// The geometric-relation vocabulary (geometric-relations γ #4383, η #4387,
     /// tangent #5540).
     Relation,
+    /// The representation-tolerance constraint verb (determinacy γ #4199),
+    /// ruled onto τ8 by #7035.
+    RepresentationTolerance,
 }
 
 /// How a builtin is bound to an implementation — PRD §3 decision 4.
@@ -292,7 +295,12 @@ mod tests {
     /// Every declared family exists and is distinguishable from every other.
     #[test]
     fn family_variants_are_pairwise_distinct() {
-        let all = [Family::Parse, Family::Analysis, Family::Relation];
+        let all = [
+            Family::Parse,
+            Family::Analysis,
+            Family::Relation,
+            Family::RepresentationTolerance,
+        ];
         for (i, a) in all.iter().enumerate() {
             for b in all.iter().skip(i + 1) {
                 assert_ne!(a, b, "Family variants must be pairwise distinct");
