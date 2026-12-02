@@ -1320,39 +1320,13 @@ fn build_modal_topology_value() -> Value {
 /// field emits this value until `.part` converges on the analysed body's
 /// `GeometryHandleRef` join key; that convergence is owned by #7097.
 /// `StructureTypeId(u32::MAX)` is the registry-free sentinel, mirroring the
-/// other degenerate builders in this file.
+/// result builders in this file.
 fn placeholder_part() -> Value {
     Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: StructureTypeId(u32::MAX),
         type_name: "Part".to_string(),
         version: 1,
         fields: PersistentMap::default(),
-    }))
-}
-
-/// Build a degenerate `ModalResult` `Value::StructureInstance`: an empty `modes`
-/// list and zeroed matrix norms — the result returned when the modal solve is
-/// short-circuited (no mass matrix). Shaped to the α structure-def (6 fields,
-/// `modal_analysis.ri`); the trait-typed `damping` field is left `Value::Undef`
-/// (the tet-result convention for unpopulated fields, cf. buckling's
-/// `pre_stress`), and `StructureTypeId(u32::MAX)` is the registry-free sentinel.
-fn degenerate_modal_result() -> Value {
-    let fields: PersistentMap<String, Value> = [
-        ("part".to_string(), placeholder_part()),
-        ("modes".to_string(), Value::List(Vec::new())),
-        ("boundary_conditions".to_string(), Value::List(Vec::new())),
-        ("damping".to_string(), Value::Undef),
-        ("mass_matrix_norm".to_string(), Value::Real(0.0)),
-        ("stiffness_matrix_norm".to_string(), Value::Real(0.0)),
-        ("topology".to_string(), Value::Undef),
-    ]
-    .into_iter()
-    .collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "ModalResult".to_string(),
-        version: 1,
-        fields,
     }))
 }
 
@@ -2519,37 +2493,12 @@ pub fn solve_mechanism_modal_trampoline(
 // Trampolines (modal::transient_response, modal::displacement_at) — task ι
 // ---------------------------------------------------------------------------
 
-/// Build a degenerate `DisplacementTimeHistory` `Value::StructureInstance`: an
-/// empty `t_samples` list and empty `mode_coords`, echoing a degenerate (empty)
-/// `ModalResult`. This is the result returned when the transient solve is
-/// short-circuited (the step-14 empty-forcing guard) and by the step-10 stub
-/// before the full mode-superposition solve lands (step-12). Shaped to the ι
-/// structure-def (4 fields, `modal_analysis.ri`); `StructureTypeId(u32::MAX)` is
-/// the registry-free sentinel, mirroring [`degenerate_modal_result`].
-fn degenerate_displacement_history() -> Value {
-    let fields: PersistentMap<String, Value> = [
-        ("part".to_string(), placeholder_part()),
-        ("modal_result".to_string(), degenerate_modal_result()),
-        ("t_samples".to_string(), Value::List(Vec::new())),
-        ("mode_coords".to_string(), Value::List(Vec::new())),
-    ]
-    .into_iter()
-    .collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "DisplacementTimeHistory".to_string(),
-        version: 1,
-        fields,
-    }))
-}
-
-/// Build the degenerate short-circuit outcome for a `ForcingTimeHistory` that
-/// carries no usable sources (`sources` empty or absent): an
-/// `E_TransientForcingMissing` `Error` diagnostic plus a degenerate (empty
-/// `t_samples` / `mode_coords`) `DisplacementTimeHistory` — no transient was
-/// integrated. The transient twin of [`no_mass_matrix_outcome`]; message-based
-/// diagnostic (`code: None`) per design_decision #6, and no warm state is
-/// donated (ι owns fn+dispatch; caching is λ's job).
+/// Build the failed outcome for a `ForcingTimeHistory` that carries no usable
+/// sources (`sources` empty or absent): an `E_TransientForcingMissing` `Error`
+/// diagnostic — no transient was integrated. The transient twin of
+/// [`no_mass_matrix_outcome`]; message-based diagnostic (`code: None`) per
+/// design_decision #6, and no warm state is donated (ι owns fn+dispatch;
+/// caching is λ's job).
 ///
 /// The `ForcingTimeHistory` ctor's `sources.count > 0` constraint
 /// (`modal_analysis.ri`) catches the common case at construction, so an e2e
@@ -2559,46 +2508,60 @@ fn forcing_missing_outcome() -> ComputeOutcome {
     let diagnostic = Diagnostic::error(
         "E_TransientForcingMissing: the forcing time-history carries no sources \
          (`sources` empty or absent), so there is no load to project onto the \
-         modes and the mode-superposition transient is undefined; returning an \
-         empty displacement history.",
+         modes and the mode-superposition transient is undefined.",
     );
-    ComputeOutcome::Completed {
-        result: degenerate_displacement_history(),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: vec![diagnostic],
-        structured_detail: vec![],
-    }
+    modal_failure(vec![diagnostic])
 }
 
-/// Build the degenerate short-circuit outcome for a `modal_result` input that
-/// carries no usable modes (`modal_result` absent / `Value::Undef`, or a
-/// `ModalResult` struct whose `modes` list is empty / absent): an
-/// `E_TransientModalResultMissing` `Error` diagnostic plus a degenerate (empty
-/// `t_samples` / `mode_coords`) `DisplacementTimeHistory` — no transient was
-/// integrated. Mirrors [`forcing_missing_outcome`]; message-based diagnostic
-/// (`code: None`) per design_decision #6, and no warm state is donated.
+/// Build the failed outcome for an Undef `modal_result` input (absent inputs
+/// read as Undef): an `E_TransientModalResultMissing` `Error` diagnostic — no
+/// transient was integrated. Mirrors [`forcing_missing_outcome`]; message-based
+/// diagnostic (`code: None`) per design_decision #6, and no warm state is
+/// donated.
 ///
-/// This guard closes the third silent-failure path in `run_transient_response`:
-/// without it, the per-mode loop runs zero times and the trampoline returns a
-/// structurally-valid but all-zero result that masks an upstream failed
-/// `modal::free_vibration` node. Placed before the empty-forcing guard so that
-/// a failed modal-analysis node (the root cause) is surfaced first.
+/// An Undef input has no modes to superpose: without this guard the per-mode
+/// loop would run zero times into a structurally valid but all-zero result.
+/// Placed before the empty-forcing guard so the missing input is surfaced
+/// first. A defined `modal_result` without modes is malformed input instead,
+/// refused by [`decode_modal_result_modes`].
 fn modal_result_missing_outcome() -> ComputeOutcome {
     let diagnostic = Diagnostic::error(
-        "E_TransientModalResultMissing: the modal result carries no modes \
-         (`modal_result` absent/Undef or its `modes` list empty), so there are \
-         no mode shapes to project the forcing onto and the mode-superposition \
-         transient is undefined; returning an empty displacement history. This \
-         typically indicates the upstream modal analysis (modal::free_vibration) \
-         failed or was not yet evaluated.",
+        "E_TransientModalResultMissing: the `modal_result` input is Undef, so \
+         there are no modes to superpose and the mode-superposition transient \
+         is undefined.",
     );
-    ComputeOutcome::Completed {
-        result: degenerate_displacement_history(),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: vec![diagnostic],
-        structured_detail: vec![],
+    modal_failure(vec![diagnostic])
+}
+
+/// The stdlib structure [`decode_modal_result_modes`] decodes, named in its
+/// decode diagnostics.
+const MODAL_RESULT: &str = "ModalResult";
+
+/// The modes a transient superposes over: `ModalResult.modes`, a non-empty
+/// list. A non-structure, an absent `modes`, or a `modes` that is not a
+/// non-empty list is malformed input; an Undef `modes` is unresolved.
+fn decode_modal_result_modes(modal_result: &Value) -> Result<&[Value], InputDecodeError> {
+    const MODES: &str = "modes";
+    let data = structure_fields(modal_result, MODAL_RESULT)?;
+    match required_value(data, MODAL_RESULT, MODES)? {
+        Value::List(modes) if !modes.is_empty() => Ok(modes),
+        Value::Undef => Err(InputDecodeError::new(
+            MODAL_RESULT,
+            Some(MODES),
+            DecodeFailure::Unresolved,
+        )),
+        Value::List(_) => Err(InputDecodeError::wrong_shape(
+            MODAL_RESULT,
+            Some(MODES),
+            "at least one Mode",
+            "an empty list".to_string(),
+        )),
+        other => Err(InputDecodeError::wrong_shape(
+            MODAL_RESULT,
+            Some(MODES),
+            "a list of Mode",
+            format!("{other:?}"),
+        )),
     }
 }
 
@@ -2640,14 +2603,12 @@ fn read_mode_shape(mode: &Value) -> Result<Vec<[f64; 3]>, InputDecodeError> {
     }
 }
 
-/// Per-mode node shapes Φᵢ of a `ModalResult` (one `Vec<[f64; 3]>` per mode).
+/// Per-mode node shapes Φᵢ of a `ModalResult`'s `modes` (one `Vec<[f64; 3]>`
+/// per mode).
 /// Shared by [`solve_transient_response_trampoline`] (forcing projection) and
 /// [`displacement_at_trampoline`] (reconstruction) — both form Φᵢ[node]·dir.
-fn extract_mode_shapes(modal_result: &Value) -> Result<Vec<Vec<[f64; 3]>>, InputDecodeError> {
-    modal_result_modes(modal_result)
-        .iter()
-        .map(read_mode_shape)
-        .collect()
+fn extract_mode_shapes(modes: &[Value]) -> Result<Vec<Vec<[f64; 3]>>, InputDecodeError> {
+    modes.iter().map(read_mode_shape).collect()
 }
 
 /// One `Mode`'s `(frequency_hz, damping_ratio)`: `frequency : Frequency` and
@@ -2993,8 +2954,9 @@ fn read_time_window(value_inputs: &[Value]) -> Result<(f64, f64, f64), InputDeco
 /// setup was reused; the public trampoline takes only `.outcome`.
 ///
 /// Cache behaviour (mirrors `run_modal_analysis` / task κ):
-/// - Empty-forcing guard and degenerate-grid guard short-circuit WITHOUT
-///   donating a cache (those paths cannot form a valid `TransientCache`).
+/// - The input guards (Undef modal result, malformed modes, empty forcing,
+///   degenerate grid) fail WITHOUT donating a cache (those paths cannot form a
+///   valid `TransientCache`).
 /// - A cold call (no prior, or a key MISS) builds the grid + prepared
 ///   integrators fresh and donates them.
 /// - A warm hit (key HIT) reuses the cached `grid + prepared` and re-runs
@@ -3036,19 +2998,25 @@ pub(crate) fn run_transient_response(
         Err(err) => return TransientTrampolineRun::decode_failed(err),
     };
 
-    // ── (1) missing-modal-result guard ───────────────────────────────────────
-    // modal_result is the primary positional input: Undef / non-ModalResult /
-    // ModalResult with empty modes all yield &[] from modal_result_modes, which
-    // would silently produce a zero-displacement history by summing over zero
-    // modes. Fire this guard first (even when forcing is also empty) so the
-    // diagnostic points at the root cause — the upstream modal solve — rather
-    // than the secondary empty-forcing symptom. Mirrors forcing_missing_outcome.
-    if modal_result_modes(&modal_result).is_empty() {
+    // ── (1) Undef-modal-result guard ─────────────────────────────────────────
+    // modal_result is the primary positional input, and an Undef one has no
+    // modes to superpose. Fire this guard first (even when forcing is also
+    // empty) so the diagnostic points at the missing input rather than the
+    // secondary empty-forcing symptom. Mirrors forcing_missing_outcome.
+    if matches!(modal_result, Value::Undef) {
         return TransientTrampolineRun {
             outcome: modal_result_missing_outcome(),
             reused_setup: false,
         };
     }
+
+    // ── (1b) the modes to superpose: a non-empty list, else malformed ────────
+    // A defined ModalResult with no modes would otherwise sum over zero modes
+    // into a silent all-zero history.
+    let modes = match decode_modal_result_modes(&modal_result) {
+        Ok(modes) => modes,
+        Err(err) => return TransientTrampolineRun::decode_failed(err),
+    };
 
     // ── (2) empty-forcing guard (no cache — mirrors density guard) ────────────
     let sources = extract_forcing_sources(&forcing);
@@ -3064,8 +3032,7 @@ pub(crate) fn run_transient_response(
     // forcing projection, not the cached coefficients; the echoed modal_result
     // supplies them, so a key match over (freq, zeta, dt, t_range) fully certifies
     // the cached payload — mode shapes are explicitly excluded from the key).
-    let modes = modal_result_modes(&modal_result);
-    let shapes = match extract_mode_shapes(&modal_result) {
+    let shapes = match extract_mode_shapes(modes) {
         Ok(shapes) => shapes,
         Err(err) => return TransientTrampolineRun::decode_failed(err),
     };
@@ -3096,17 +3063,10 @@ pub(crate) fn run_transient_response(
                     "E_TransientTimeGridDegenerate: the transient time parameters are \
                      degenerate (t_start = {t_start}, t_end = {t_end}, dt = {dt}); a \
                      uniform time grid requires dt > 0 and t_end ≥ t_start, so no \
-                     timesteps were generated and an empty displacement history is \
-                     returned.",
+                     timesteps were generated.",
                 ));
                 return TransientTrampolineRun {
-                    outcome: ComputeOutcome::Completed {
-                        result: degenerate_displacement_history(),
-                        new_warm_state: None,
-                        cost_per_byte: None,
-                        diagnostics: vec![diagnostic],
-                        structured_detail: vec![],
-                    },
+                    outcome: modal_failure(vec![diagnostic]),
                     reused_setup: false,
                 };
             }
@@ -3229,13 +3189,8 @@ pub(crate) fn run_transient_response(
     } else {
         None
     };
-    let outcome = ComputeOutcome::Completed {
-        result,
-        new_warm_state: Some(state),
-        cost_per_byte,
-        diagnostics: Vec::new(),
-        structured_detail: vec![],
-    };
+    let outcome =
+        ComputeOutcome::completed_with_warm_state(result, Vec::new(), state, cost_per_byte);
     TransientTrampolineRun {
         outcome,
         reused_setup,
@@ -3324,7 +3279,7 @@ fn reconstruct_displacement_at(
     // field a `Selector` location resolves against. Borrowed off the history.
     let modal_result = field_ref(history, "modal_result");
     let shapes = match modal_result {
-        Some(mr) => extract_mode_shapes(mr)?,
+        Some(mr) => extract_mode_shapes(modal_result_modes(mr))?,
         None => Vec::new(),
     };
     let mode0_shape: &[[f64; 3]] = shapes.first().map(Vec::as_slice).unwrap_or(&[]);
@@ -3363,23 +3318,20 @@ fn reconstruct_displacement_at(
     Ok(reconstruct_series(&coeffs, &mode_coords))
 }
 
-/// Wrap a reconstructed displacement series in a `ComputeOutcome::Completed`
+/// Wrap a reconstructed displacement series in a Completed [`ComputeOutcome`]
 /// carrying a `Value::List` of LENGTH-dimensioned `Value::Scalar`s in SI metres
 /// (PRD §5.2) — the non-struct result shape unique to `displacement_at`, and the
 /// runtime counterpart of the `-> List<Length>` declaration at
 /// `stdlib/modal_analysis.ri` (#6094). No warm state / diagnostics (ι donates
 /// neither).
 fn displacement_series_outcome(series: Vec<f64>) -> ComputeOutcome {
-    ComputeOutcome::Completed {
-        result: Value::List(crate::compute_targets::scalar_list(
+    ComputeOutcome::completed(
+        Value::List(crate::compute_targets::scalar_list(
             &series,
             DimensionVector::LENGTH,
         )),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: Vec::new(),
-        structured_detail: vec![],
-    }
+        Vec::new(),
+    )
 }
 
 /// Read the per-material hysteretic loss factor η off a material value.
@@ -4384,7 +4336,7 @@ mod tests {
         ModalCoreResult, ModalDampingPlan, ModalMesh, ModalTrampolineRun, TransientCache,
         assemble_mechanism_km,
         assemble_modal_km, build_beam_mesh, build_dirichlet_bcs,
-        degenerate_displacement_history, degenerate_modal_result, displacement_at_trampoline,
+        displacement_at_trampoline,
         eigensolve_modal, require_mass_density,
         extract_loss_factor, face_company, face_realization,
         frobenius_norm,
@@ -11584,7 +11536,7 @@ mod tests {
     #[test]
     fn echo_part_field_is_part_instance() {
         // placeholder_part() must return a zero-field opaque Part StructureInstance.
-        // The two non-degenerate runtime paths (run_modal_analysis, run_transient_response)
+        // The runtime result builders (run_modal_analysis, run_transient_response)
         // call placeholder_part() directly, so a regression there would also break
         // this assertion via the shared helper — no separate integration test needed.
         let part_val = placeholder_part();
@@ -11601,54 +11553,6 @@ mod tests {
                 );
             }
             other => panic!("placeholder_part() must be StructureInstance; got {other:?}"),
-        }
-
-        // degenerate_modal_result().fields["part"] must be a Part StructureInstance.
-        let modal_result = degenerate_modal_result();
-        match &modal_result {
-            Value::StructureInstance(si) => {
-                let part = si
-                    .fields
-                    .get("part")
-                    .expect("degenerate_modal_result must have a 'part' field");
-                match part {
-                    Value::StructureInstance(p) => {
-                        assert_eq!(p.type_name, "Part");
-                        assert!(p.fields.is_empty());
-                    }
-                    other => {
-                        panic!(
-                            "degenerate_modal_result.part must be Part StructureInstance; got {other:?}"
-                        )
-                    }
-                }
-            }
-            other => panic!("degenerate_modal_result() must be StructureInstance; got {other:?}"),
-        }
-
-        // degenerate_displacement_history().fields["part"] must also be Part.
-        let dth = degenerate_displacement_history();
-        match &dth {
-            Value::StructureInstance(si) => {
-                let part = si
-                    .fields
-                    .get("part")
-                    .expect("degenerate_displacement_history must have a 'part' field");
-                match part {
-                    Value::StructureInstance(p) => {
-                        assert_eq!(p.type_name, "Part");
-                        assert!(p.fields.is_empty());
-                    }
-                    other => {
-                        panic!(
-                            "degenerate_displacement_history.part must be Part StructureInstance; got {other:?}"
-                        )
-                    }
-                }
-            }
-            other => {
-                panic!("degenerate_displacement_history() must be StructureInstance; got {other:?}")
-            }
         }
     }
 

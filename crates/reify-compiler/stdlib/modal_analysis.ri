@@ -1127,8 +1127,8 @@ pub fn mode_frequency(
 // Returns a `DisplacementTimeHistory` (declared above) carrying the per-mode
 // modal-coordinate series; query a physical location/direction with
 // `displacement_at` below. An empty
-// `forcing.sources` yields a degenerate empty history plus an
-// `E_TransientForcingMissing` Error from the trampoline (ForcingTimeHistory's
+// `forcing.sources` fails with an `E_TransientForcingMissing` Error from the
+// trampoline, so the result cell is Undef (ForcingTimeHistory's
 // `sources.count > 0` ctor constraint catches the common case at construction).
 //
 // Placeholder body: dispatch replaces the body once the trampoline is
