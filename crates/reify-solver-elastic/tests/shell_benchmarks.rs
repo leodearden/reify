@@ -1789,56 +1789,77 @@ fn flat_plate_cantilever_under_tip_load_displaces_in_load_direction() {
 
 // ─── unit test: pinched_cylinder_octant_symmetry_bcs helper ─────────────────
 
-/// Unit test for `pinched_cylinder_octant_symmetry_bcs` on a 1×1 mesh.
+/// Unit test for `pinched_cylinder_octant_symmetry_bcs` on a hand-built
+/// six-node mesh.
 ///
-/// Uses a hand-crafted 4-node mesh (the four corner nodes of a 1/8 octant
-/// with R=1, L=2) to verify the **exact** set of (node, DOF) pairs returned,
-/// independent of `cylinder_octant_mesh`.  This gives the helper its own
-/// coverage so that a future edit cannot silently inflate `n(t)` in the
-/// locking test by dropping a BC.
+/// Uses hand-crafted nodes (the four corners of a 1/8 octant with R=1, L=2,
+/// plus one mid-arc node on the z=0 plane and one on the diaphragm) to verify
+/// the **exact** set of (node, DOF) pairs returned, independent of
+/// `cylinder_octant_mesh`. This gives the helper its own coverage so that a
+/// future edit cannot silently inflate `n(t)` in the locking test by dropping a
+/// BC.
+///
+/// The mid-arc nodes carry the two rules the corners cannot exercise: the
+/// MacNeal-Harder rigid diaphragm pins the IN-PLANE translations (u_x, u_y) of
+/// every diaphragm node and leaves the axial u_z free, and the z=0 mirror pins
+/// θ_x and θ_y at EVERY z=0 node (mirror symmetry of the rotation
+/// pseudo-vector), not only at the axis-aligned corners.
+///
+/// The previous expectation of this test pinned the axial u_z at the diaphragm
+/// instead and gave a mid-arc z=0 node only u_z. That encoded the axial-diaphragm
+/// defect: the end ring was free to ovalize, so flat MITC3+ overshot the
+/// reference at 16×16.
 ///
 /// # Node layout
 ///
 /// ```text
-///   node  position        planes
-///   ────  ─────────────   ─────────────────────
-///     0   (1, 0, 0)       y=0  z=0
-///     1   (0, 1, 0)       x=0  z=0
-///     2   (1, 0, 1)       y=0  diaphragm (z=L/2=1)
-///     3   (0, 1, 1)       x=0  diaphragm (z=L/2=1)
+///   node  position              planes
+///   ────  ───────────────────   ─────────────────────
+///     0   (1, 0, 0)             y=0  z=0
+///     1   (0, 1, 0)             x=0  z=0
+///     2   (1, 0, 1)             y=0  diaphragm (z=L/2=1)
+///     3   (0, 1, 1)             x=0  diaphragm (z=L/2=1)
+///     4   (cos45°, sin45°, 0)   z=0 only
+///     5   (cos45°, sin45°, 1)   diaphragm only
 /// ```
 ///
 /// # Expected pinned DOFs (after sort+dedup, all value=0)
 ///
-/// | Node | Planes       | DOFs pinned (offset = node×6)             |
-/// |------|--------------|-------------------------------------------|
-/// |  0   | y=0, z=0     | 1(u_y) 2(u_z) 3(θ_x) 4(θ_y) 5(θ_z)     |
-/// |  1   | x=0, z=0     | 6(u_x) 8(u_z) 9(θ_x) 10(θ_y) 11(θ_z)   |
-/// |  2   | diaphragm,y=0| 13(u_y) 14(u_z) 15(θ_x) 17(θ_z)         |
-/// |  3   | diaphragm,x=0| 18(u_x) 20(u_z) 22(θ_y) 23(θ_z)         |
+/// | Node | Planes        | DOFs pinned (offset = node×6)                  |
+/// |------|---------------|------------------------------------------------|
+/// |  0   | y=0, z=0      | 1(u_y) 2(u_z) 3(θ_x) 4(θ_y) 5(θ_z)           |
+/// |  1   | x=0, z=0      | 6(u_x) 8(u_z) 9(θ_x) 10(θ_y) 11(θ_z)         |
+/// |  2   | diaphragm,y=0 | 12(u_x) 13(u_y) 15(θ_x) 17(θ_z)               |
+/// |  3   | diaphragm,x=0 | 18(u_x) 19(u_y) 22(θ_y) 23(θ_z)               |
+/// |  4   | z=0           | 26(u_z) 27(θ_x) 28(θ_y)                       |
+/// |  5   | diaphragm     | 30(u_x) 31(u_y) 35(θ_z)                       |
 ///
-/// Node 2 gets `dof(5)=θ_z` from both the diaphragm group and the y=0 group
-/// — a duplicate that `solve_shell_system` deduplicates.  The unit test
+/// Node 2 gets u_y and θ_z from both the diaphragm group and the y=0 group, and
+/// node 3 gets u_x and θ_z from both the diaphragm group and the x=0 group —
+/// duplicates that `solve_shell_system` deduplicates. The unit test
 /// deduplicates before asserting so the result is canonical.
 ///
 /// Node 0 does NOT get u_x pinned (DOF 0 is free): the x=0 plane does not
 /// cover node 0, which sits at x=1 (the y=0 arc endpoint).
 #[test]
-fn pinched_cylinder_octant_symmetry_bcs_pins_exact_dofs_on_1x1_mesh() {
-    // Four corner nodes of the 1/8 octant (R=1, L=2).
+fn pinched_cylinder_octant_symmetry_bcs_pins_rigid_diaphragm_and_mirror_dofs() {
+    // Four corner nodes of the 1/8 octant (R=1, L=2) plus two mid-arc nodes.
     // Constructed manually so this test is independent of `cylinder_octant_mesh`.
+    let mid = std::f64::consts::FRAC_PI_4;
     let nodes: Vec<[f64; 3]> = vec![
-        [1.0, 0.0, 0.0], // node 0: y=0, z=0
-        [0.0, 1.0, 0.0], // node 1: x=0, z=0
-        [1.0, 0.0, 1.0], // node 2: y=0, diaphragm (z=L/2)
-        [0.0, 1.0, 1.0], // node 3: x=0, diaphragm (z=L/2)
+        [1.0, 0.0, 0.0],             // node 0: y=0, z=0
+        [0.0, 1.0, 0.0],             // node 1: x=0, z=0
+        [1.0, 0.0, 1.0],             // node 2: y=0, diaphragm (z=L/2)
+        [0.0, 1.0, 1.0],             // node 3: x=0, diaphragm (z=L/2)
+        [mid.cos(), mid.sin(), 0.0], // node 4: z=0 only
+        [mid.cos(), mid.sin(), 1.0], // node 5: diaphragm only
     ];
     let l = 2.0_f64;
-    let tol = 0.01_f64; // well below min spacing = 1.0
+    let tol = 0.01_f64; // well below min spacing (~0.77)
 
     let mut bcs = pinched_cylinder_octant_symmetry_bcs(&nodes, l, tol);
-    // Sort + dedup: corner nodes appear in multiple BC groups; canonical form
-    // matches what `solve_shell_system` produces before calling
+    // Sort + dedup: nodes on several planes appear in multiple BC groups;
+    // canonical form matches what `solve_shell_system` produces before calling
     // `apply_dirichlet_row_elimination`.
     bcs.sort_by_key(|bc| bc.dof);
     bcs.dedup_by_key(|bc| bc.dof);
@@ -1858,8 +1879,10 @@ fn pinched_cylinder_octant_symmetry_bcs_pins_exact_dofs_on_1x1_mesh() {
     let expected: Vec<usize> = vec![
         1, 2, 3, 4, 5, // node 0: y=0 + z=0 (u_y, u_z, θ_x, θ_y, θ_z)
         6, 8, 9, 10, 11, // node 1: x=0 + z=0 (u_x, u_z, θ_x, θ_y, θ_z)
-        13, 14, 15, 17, // node 2: diaphragm + y=0 (u_y, u_z, θ_x, θ_z)
-        18, 20, 22, 23, // node 3: diaphragm + x=0 (u_x, u_z, θ_y, θ_z)
+        12, 13, 15, 17, // node 2: diaphragm + y=0 (u_x, u_y, θ_x, θ_z)
+        18, 19, 22, 23, // node 3: diaphragm + x=0 (u_x, u_y, θ_y, θ_z)
+        26, 27, 28, // node 4: z=0 mirror (u_z, θ_x, θ_y)
+        30, 31, 35, // node 5: diaphragm (u_x, u_y, θ_z)
     ];
 
     assert_eq!(
