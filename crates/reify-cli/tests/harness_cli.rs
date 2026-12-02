@@ -92,6 +92,8 @@ mod cli_eval_datum_units;
 mod cli_eval_dir_builtin;
 #[path = "harness_cli/cli_eval_direction_display.rs"]
 mod cli_eval_direction_display;
+#[path = "harness_cli/cli_eval_extrude_infinite_clip.rs"]
+mod cli_eval_extrude_infinite_clip;
 #[path = "harness_cli/cli_eval_fallback_recovery.rs"]
 mod cli_eval_fallback_recovery;
 #[path = "harness_cli/cli_eval_generic_enum.rs"]
