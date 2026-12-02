@@ -442,9 +442,12 @@ impl Index {
         read.max().unwrap_or(0) + 1
     }
 
-    /// Raises each kept entry that read the node at `path`, or its
-    /// declaration, and is not above it, to one above it, and so on to
-    /// what read those, so that every kept entry lies above what it read.
+    /// Raises each kept entry a new snapshot may inherit that read the node
+    /// at `path`, or its declaration, and is not above it, to one above it,
+    /// and so on to what read those, so that every such entry lies above
+    /// what it read. One a new snapshot does not inherit has no place in
+    /// the order a confirmation takes entries in, and is passed by: a run
+    /// that declared a child and read it, and that child, read one another.
     /// How many entries it raised.
     fn raise_readers(&mut self, path: PathId) -> u64 {
         let mut raised = 0;
@@ -459,7 +462,7 @@ impl Index {
                 let Some(entry) = self.entries.get_mut(&reader) else {
                     continue;
                 };
-                if entry.height > height {
+                if entry.height > height || !entry.is_inheritable() {
                     continue;
                 }
                 entry.height = height + 1;

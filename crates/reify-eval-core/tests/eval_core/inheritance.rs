@@ -12,7 +12,7 @@ use reify_eval_core::{
     Substitution, Turn,
 };
 
-use crate::toy::{self, Cell, Contented, Members, Scope};
+use crate::toy::{self, Calls, Cell, Contented, Members, Scope};
 
 /// `snapshot` with each input of `changed` set.
 fn edited(snapshot: &Snapshot, changed: impl IntoIterator<Item = (InputKey, Input)>) -> Snapshot {
@@ -483,6 +483,43 @@ fn reader_first_rule_holds_after_an_answer_comes_to_read_deeper() {
     );
     core.end(second);
     core.end(third);
+}
+
+/// Root scope "root" whose member m0 is a call with one child, at call step
+/// [1, 7], that is itself a call with one child cell. Each call reads the
+/// child it declared, and each child's own declaration is a read of the
+/// call that declared it, so the two inner nodes read one another.
+fn a_call_declaring_a_call() -> Vec<(InputKey, Input)> {
+    let inner = Calls(vec![toy::site(&[1, 7], false, -1, toy::cell(&["i3"]))]);
+    let child = toy::call([toy::input("i3")], toy::input("inner.calls"));
+    let outer = Calls(vec![toy::site(&[1, 7], false, -2, child)]);
+    let mut inputs = vec![
+        toy::named("i3", 9_i64),
+        toy::named("inner.calls", inner),
+        toy::named("outer.calls", outer),
+    ];
+    let m0 = toy::call([], toy::input("outer.calls"));
+    inputs.extend(toy::root_scope("root", toy::members([("m0", m0)])));
+    inputs
+}
+
+/// G0 at seed 101 of REIFY_EVAL_CORE_SEQUENCES=2000, shrunk and restated
+/// with the toy kinds: with m0's child demanded, and so kept, filing m0
+/// raises its kept readers, and the child and its own child read one
+/// another. Neither is inherited by a new snapshot, so neither has a place
+/// in the order a confirmation takes entries in, and the raise passes them
+/// by. The core comes to idle with both answers told.
+#[test]
+fn filing_a_call_whose_child_declares_a_child_comes_to_an_end() {
+    let mut core = toy::with_calls().build();
+    let m0 = toy::member("m0");
+    let child = m0.child(toy::call_step(&[1, 7], None));
+    let snapshot = core.snapshot(a_call_declaring_a_call());
+    let (request, events) = toy::evaluate_to_idle(&mut core, &snapshot, &[&m0, &child]);
+    for at in [&m0, &child] {
+        toy::value_of::<i64>(toy::answer_at(&events, &request, at));
+    }
+    core.end(request);
 }
 
 /// How many index entries a fresh evaluation of a root scope with `parts`
