@@ -523,6 +523,20 @@ mod tests {
         at_slot: Expected,
     }
 
+    impl Representative {
+        /// In `difference(plate, difference(plate, <operand>))`: the inner
+        /// `difference` is inlined, so an accepted operand's lowering is
+        /// `InlineOps`, and an error has the same reporter as at the boolean.
+        fn nested_in_a_boolean(&self) -> Expected {
+            match &self.at_boolean {
+                Expected::Lowered(_) | Expected::InlineOps => Expected::InlineOps,
+                Expected::Coded(code) => Expected::Coded(*code),
+                Expected::LegacyGeneric => Expected::LegacyGeneric,
+                Expected::LegacyReporter(fragment) => Expected::LegacyReporter(fragment),
+            }
+        }
+    }
+
     fn representative(class: GeometryOperandClass) -> Representative {
         use Expected::*;
         use GeometryOperandClass as C;
@@ -702,6 +716,19 @@ structure def Test {{
             return Err(at(format!("silent Step fallback in {ops:?}")));
         }
 
+        // Never mislabelled: only an operand with no static verdict may be
+        // rejected without a type, so no other class may draw that form.
+        let untyped_rejection = errors.iter().any(|d| {
+            d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)
+                && !d.message.contains(", found ")
+        });
+        if untyped_rejection && class != GeometryOperandClass::Legacy {
+            return Err(at(format!(
+                "untyped not-geometry rejection; errors {:?}",
+                error_messages()
+            )));
+        }
+
         let consumer_operand = ops.last().and_then(operand_ref);
         let ok = match expected {
             Expected::Lowered(want) => errors.is_empty() && consumer_operand == Some(want),
@@ -731,7 +758,7 @@ structure def Test {{
     /// Registry cross-check, class coverage (task #5425, PRD
     /// uniform-member-access C2): every operand class reaches BOTH consumers —
     /// a boolean operand and a slot — and has a non-generic, non-silent
-    /// outcome at each.
+    /// outcome at each, also when it sits inside a nested boolean operand.
     #[test]
     fn every_operand_class_has_a_non_silent_outcome_at_both_consumers() {
         let failures: Vec<String> = GeometryOperandClass::iter()
@@ -749,6 +776,12 @@ structure def Test {{
                         rep.operand,
                         "translate({X}, 0mm, 0mm, 0mm)",
                         &rep.at_slot,
+                    ),
+                    check_site(
+                        class,
+                        rep.operand,
+                        "difference(plate, difference(plate, {X}))",
+                        &rep.nested_in_a_boolean(),
                     ),
                 ]
             })

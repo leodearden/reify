@@ -551,3 +551,77 @@ fn nested_sub_member_as_slot_operand_is_unsupported() {
     let module = compile_source(&translate_source("m.c.body"));
     single_error_with_code(&module, DiagnosticCode::GeometryOperandUnsupported);
 }
+
+// ──────────────── an operand whose failure has its own reporter ────────────────
+//
+// A Geometry-typed operand whose nested lowering failed is already reported: by
+// the nested consumer, by the declaring let, or by the value-level compile. The
+// enclosing consumer must not add a "not a geometry expression" rejection: the
+// operand is Geometry, and the real defect is reported elsewhere.
+
+/// No Error carries `GeometryOperandNotGeometry`, typed or untyped. (The
+/// code-less [`assert_no_generic_sentence`] cannot see a coded rejection.)
+#[track_caller]
+fn assert_no_not_geometry_rejection(module: &CompiledModule) {
+    assert!(
+        errors_with_code(module, DiagnosticCode::GeometryOperandNotGeometry).is_empty(),
+        "no operand here is non-Geometry, got: {:?}",
+        messages(module)
+    );
+}
+
+#[track_caller]
+fn assert_single_error(module: &CompiledModule) {
+    assert_eq!(
+        errors(module).len(),
+        1,
+        "expected exactly one Error, got: {:?}",
+        messages(module)
+    );
+}
+
+/// The declaring let owns the over-cap Error (esc-5385-3). RED: the enclosing
+/// `difference` added an untyped rejection of the `union_all` operand.
+#[test]
+fn over_cap_geometry_list_fold_operand_is_reported_once() {
+    let module = compile_source(&boolean_source(
+        "union_all(holes)",
+        "let holes = generate(300, |i| box(1mm, 1mm, 1mm))",
+    ));
+    assert_single_error(&module);
+    single_error_with_code(&module, DiagnosticCode::GeometryListTooManyElements);
+    assert_no_not_geometry_rejection(&module);
+}
+
+/// RED: the outer `difference` added an untyped rejection of the inner one.
+#[test]
+fn rejected_member_inside_a_nested_boolean_is_reported_once() {
+    let module = compile_boolean("difference(plate, c.nope)");
+    assert_single_error(&module);
+    single_error_with_code(&module, DiagnosticCode::StructureMemberNotFound);
+    assert_no_not_geometry_rejection(&module);
+}
+
+/// RED: `union` added an untyped rejection of the geometry let `inner`.
+#[test]
+fn geometry_let_whose_initializer_was_rejected_is_reported_once() {
+    let module = compile_source(&consumer_source(
+        "union(plate, inner)",
+        "let inner = difference(box(2mm, 2mm, 2mm), c.nope)",
+    ));
+    assert_single_error(&module);
+    single_error_with_code(&module, DiagnosticCode::StructureMemberNotFound);
+    assert_no_not_geometry_rejection(&module);
+}
+
+/// RED: the fold added an untyped rejection of its third operand.
+#[test]
+fn rejected_member_inside_a_fold_operand_is_reported_once() {
+    let module = compile_source(&consumer_source(
+        "union_all(plate, plate, difference(plate, c.nope))",
+        "",
+    ));
+    assert_single_error(&module);
+    single_error_with_code(&module, DiagnosticCode::StructureMemberNotFound);
+    assert_no_not_geometry_rejection(&module);
+}
