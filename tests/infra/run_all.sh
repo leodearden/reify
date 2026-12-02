@@ -1351,23 +1351,28 @@ _ra_partial_failed_names() {
 # Prints, one per line, the name of every run that has started but has no rc
 # file yet: the start record (_ra_started_file) exists and its rc file does
 # not. _ra_on_term uses it to name the member a TERM cut short, which the
-# `.rc` scan above cannot see because a running member has no rc file. A
-# pool worker still queued for its slot has written no start record, so it is
-# not named.
+# `.rc` scan above cannot see because a running member has no rc file. It
+# reads both live workdirs, the pool branch's (_H2_WORKDIR) and the serial
+# branches' (_RA_SERIAL_WORKDIR: legacy, subset, host-infra). The record
+# carries the name, so the index-keyed pool files and the name-keyed serial
+# files are read alike. A pool worker still queued for its slot has written
+# no start record, so it is not named.
 #
 # Fail-open for the same reason as _ra_partial_failed_names: it runs from
 # inside the TERM handler, so a missing workdir or an unreadable record just
 # yields whatever was gathered so far, and it always returns 0.
 # ---------------------------------------------------------------------------
 _ra_inflight_names() {
-    [ -n "${_H2_WORKDIR:-}" ] && [ -d "${_H2_WORKDIR:-}" ] || return 0
-    local _f _name
-    for _f in "$_H2_WORKDIR"/*.started; do
-        [ -f "$_f" ] || continue
-        [ -e "${_f%.started}" ] && continue
-        _name=""
-        IFS= read -r _name < "$_f" 2>/dev/null || true
-        [ -n "$_name" ] && printf '%s\n' "$_name"
+    local _wd _f _name
+    for _wd in "${_H2_WORKDIR:-}" "${_RA_SERIAL_WORKDIR:-}"; do
+        [ -n "$_wd" ] && [ -d "$_wd" ] || continue
+        for _f in "$_wd"/*.started; do
+            [ -f "$_f" ] || continue
+            [ -e "${_f%.started}" ] && continue
+            _name=""
+            IFS= read -r _name < "$_f" 2>/dev/null || true
+            [ -n "$_name" ] && printf '%s\n' "$_name"
+        done
     done
     return 0
 }
