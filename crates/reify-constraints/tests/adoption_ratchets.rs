@@ -37,7 +37,7 @@ const RATCHETS: &[Ratchet] = &[
     // strictness, not operand orientation. A skip matches an item's header,
     // visibility included, in every file under src/, so each names one item:
     // solver/residual.rs's order_holds and comparison_violation, and
-    // solver.rs's LeafProbe::settled_edge. A textual proxy: a
+    // solver/derive.rs's LeafProbe::settled_edge. A textual proxy: a
     // `BinOp::Gt | BinOp::Ge =>` spelling escapes it.
     Ratchet {
         name: "ge-gt-orientation-arms",
