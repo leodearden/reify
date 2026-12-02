@@ -1024,29 +1024,35 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
         doc: "Returns the centre point of a bounding box.",
         sort_group: "09-bbox",
     },
-    // --- 10-field: field operations (not yet fully implemented) ---
+    // --- 10-field: field operations ---
     BuiltinFunctionInfo {
         name: "sample",
-        signature: "sample(field, point: Point) -> Real",
-        doc: "Evaluates a scalar field at the given point. *(Not yet implemented.)*",
+        signature: "sample(field: Field<D, C>, at: D) -> C",
+        doc: "Evaluates a field at the given point, returning the field's codomain value.",
         sort_group: "10-field",
     },
     BuiltinFunctionInfo {
         name: "gradient",
-        signature: "gradient(field, point: Point) -> Vector",
-        doc: "Gradient of a scalar field at the given point. *(Not yet implemented.)*",
+        signature: "gradient(field: Field<Point<N, Length>, Scalar<Q>>) -> Field<Point<N, Length>, Vector<N, Q/Length>>",
+        doc: "Gradient of a scalar field, as a field. Takes the field only; sample the result with `sample`. Vector-valued fields are rejected.",
         sort_group: "10-field",
     },
     BuiltinFunctionInfo {
         name: "divergence",
-        signature: "divergence(field, point: Point) -> Real",
-        doc: "Divergence of a vector field at the given point. *(Not yet implemented.)*",
+        signature: "divergence(field: Field<Point<N, Length>, Vector<N, Q>>) -> Field<Point<N, Length>, Scalar<Q/Length>>",
+        doc: "Divergence of a vector field, as a scalar field. Takes the field only; sample the result with `sample`.",
         sort_group: "10-field",
     },
     BuiltinFunctionInfo {
         name: "curl",
-        signature: "curl(field, point: Point) -> Vector",
-        doc: "Curl of a vector field at the given point. *(Not yet implemented.)*",
+        signature: "curl(field: Field<Point3<Length>, Vector3<Q>>) -> Field<Point3<Length>, Vector3<Q/Length>>",
+        doc: "Curl of a 3D vector field, as a vector field. Takes the field only; sample the result with `sample`.",
+        sort_group: "10-field",
+    },
+    BuiltinFunctionInfo {
+        name: "laplacian",
+        signature: "laplacian(field: Field<Point<N, Length>, Scalar<Q>>) -> Field<Point<N, Length>, Scalar<Q/Length^2>>",
+        doc: "Laplacian of a scalar field, as a scalar field. Takes the field only; sample the result with `sample`.",
         sort_group: "10-field",
     },
     // --- 11-determinacy: constraint-system query functions ---
@@ -2899,6 +2905,104 @@ type Speed = Length
                 1,
                 "{name}: the served signature `{signature}` must name exactly the \
                  one parameter `{name}({sample})` evaluates with"
+            );
+        }
+    }
+
+    /// Number of top-level parameters in a served signature, ignoring commas
+    /// nested inside `<..>` generics.
+    fn served_param_count(signature: &str) -> usize {
+        let (_, rest) = signature
+            .split_once('(')
+            .unwrap_or_else(|| panic!("signature has no parameter list: {signature}"));
+        let mut depth = 0usize;
+        let mut count = 0usize;
+        let mut in_param = false;
+        for ch in rest.chars() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                ')' if depth == 0 => break,
+                ',' if depth == 0 => in_param = false,
+                c if !c.is_whitespace() && !in_param => {
+                    in_param = true;
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        count
+    }
+
+    /// The differential operators take the field alone and return a field,
+    /// and `sample` takes a field and a point; none is "not yet implemented".
+    /// Arity is pinned against the evaluator (`reify-expr` dispatches each
+    /// differential operator only with one argument, `sample` with two) and
+    /// the return shape against the compiler's type for the call.
+    #[test]
+    fn field_operator_completion_rows_agree_with_the_compiler() {
+        let items = compute_completions(
+            reify_test_support::bracket_source(),
+            &test_uri(),
+            Position::new(1, 0),
+        );
+        let rows = [
+            ("gradient", "Field<Point3<Length>, Real>", "gradient(f)", 1),
+            (
+                "divergence",
+                "Field<Point3<Length>, Vector3<Real>>",
+                "divergence(f)",
+                1,
+            ),
+            (
+                "curl",
+                "Field<Point3<Length>, Vector3<Real>>",
+                "curl(f)",
+                1,
+            ),
+            (
+                "laplacian",
+                "Field<Point3<Length>, Real>",
+                "laplacian(f)",
+                1,
+            ),
+            (
+                "sample",
+                "Field<Point3<Length>, Real>",
+                "sample(f, point3(0mm, 0mm, 0mm))",
+                2,
+            ),
+        ];
+
+        for (name, field_type, call, arity) in rows {
+            let item = find_builtin_item(&items, name);
+            let signature = served_signature(&items, name);
+            let documentation = format!("{:?}", item.documentation);
+            assert!(
+                !documentation.contains("Not yet implemented"),
+                "{name}: the served documentation must not claim it is unimplemented: {documentation}"
+            );
+            assert_eq!(
+                served_param_count(&signature),
+                arity,
+                "{name}: the served signature `{signature}` must name the {arity} \
+                 argument(s) the evaluator dispatches on"
+            );
+
+            let source =
+                format!("structure def S {{\n    param f : {field_type}\n    let r = {call}\n}}\n");
+            let compiled = reify_test_support::compile_source_with_stdlib(&source);
+            let compiler_type = reify_test_support::get_value_cell(&compiled, "r")
+                .cell_type
+                .to_string();
+            let served_returns_field = signature
+                .rsplit_once("->")
+                .is_some_and(|(_, ret)| ret.trim().starts_with("Field<"));
+            assert_eq!(
+                served_returns_field,
+                compiler_type.starts_with("Field<"),
+                "{name}: the served signature `{signature}` and the compiler type \
+                 `{compiler_type}` for `{call}` must agree on returning a field"
             );
         }
     }
