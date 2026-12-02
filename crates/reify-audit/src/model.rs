@@ -61,6 +61,59 @@ pub enum EvidenceRef {
     RunsDb { table: String, key: String },
 }
 
+/// What a finding is about: a task, a file or directory, or the whole run.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Subject {
+    /// A task, by id.
+    Task(String),
+    /// A file or directory, relative to `project_root`.
+    Path(String),
+    /// The whole run.
+    Run,
+}
+
+impl Subject {
+    /// The subject as one string: the task id, the path, or `""` for the run.
+    pub fn key(&self) -> &str {
+        match self {
+            Subject::Task(key) | Subject::Path(key) => key,
+            Subject::Run => "",
+        }
+    }
+
+    /// The order findings about different subjects are listed in: paths
+    /// first, lexically; then tasks, numeric ids by value and any other id
+    /// after them, lexically; then the run.
+    pub fn sort_key(&self) -> SubjectSortKey {
+        SubjectSortKey(match self {
+            Subject::Path(path) => SubjectRank::Path(path.clone()),
+            Subject::Task(id) => SubjectRank::Task(match id.parse::<i64>() {
+                Ok(number) => TaskIdRank::Numeric(number),
+                Err(_) => TaskIdRank::Other(id.clone()),
+            }),
+            Subject::Run => SubjectRank::Run,
+        })
+    }
+}
+
+/// [`Subject::sort_key`]'s value; only its order is public.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SubjectSortKey(SubjectRank);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SubjectRank {
+    Path(String),
+    Task(TaskIdRank),
+    Run,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TaskIdRank {
+    Numeric(i64),
+    Other(String),
+}
+
 /// A single forensic finding emitted by a detector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {

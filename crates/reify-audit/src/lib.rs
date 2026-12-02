@@ -96,7 +96,9 @@ pub use jcodemunch_ops::{
 #[cfg(any(test, feature = "test-support"))]
 pub use jcodemunch_ops::MockJCodemunchOps;
 pub use kind::Pattern;
-pub use model::{AuditContext, DoneProvenance, EvidenceRef, Finding, Severity, TaskMetadata};
+pub use model::{
+    AuditContext, DoneProvenance, EvidenceRef, Finding, Severity, Subject, TaskMetadata,
+};
 
 // -----------------------------------------------------------------------
 // Shared path predicate
