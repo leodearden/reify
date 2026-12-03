@@ -3117,17 +3117,16 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_census_against_a_populated_baseline_is_a_single_high_finding() {
-        // The mirror of the malformed-baseline branch, on the OTHER input.
-        // `RealGitOps::ls_files()` fails soft to `vec![]` on any git failure
-        // (lib.rs `run_or_warn`), and an empty census makes every committed row
-        // an exit-neutral Medium OrphanRow — the ratchet would report "all
-        // clear" from a run that scanned nothing at all.
+    fn pdiag_census_empty_fires_when_tracked_paths_include_no_swept_file() {
+        // The mirror of the malformed-baseline branch, on the OTHER input. A
+        // census that reached no swept file makes every committed row an
+        // exit-neutral Medium OrphanRow — the ratchet would report "all clear"
+        // from a run that scanned nothing it could judge.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut fx = Fixture::new(tmp.path());
         let gone = "crates/reify-stdlib/src/dfm.rs";
-        // No tracked files whatsoever: the degenerate enumeration.
-        fx.baseline(&format!("{GEOM} 2\n{gone} 1\n"));
+        fx.write("README.md", "# not a swept file\n")
+            .baseline(&format!("{GEOM} 2\n{gone} 1\n"));
         let findings = fx.run();
         assert_eq!(
             findings.len(),
@@ -3146,6 +3145,13 @@ mod tests {
         for needle in [BASELINE_PATH, BASELINE_GEN_BIN, "2 row(s)"] {
             assert!(f.summary().contains(needle), "{needle} missing from {:?}", f.summary());
         }
+        // The tree was enumerated — a failed `git ls-files` never reaches the
+        // detector — so the finding must not send the reader to debug git.
+        assert!(
+            !f.summary().contains("git ls-files"),
+            "a census over a listed tree is not a git failure: {:?}",
+            f.summary()
+        );
     }
 
     #[test]
@@ -3182,12 +3188,12 @@ mod tests {
 
     #[test]
     fn an_empty_census_against_an_empty_baseline_stays_silent() {
-        // Nothing tracked AND nothing baselined: there is no row whose
+        // No swept file AND nothing baselined: there is no row whose
         // enforcement just went unverified, so the guard must not manufacture
         // a finding. Hermetic fixture trees rely on this staying quiet.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut fx = Fixture::new(tmp.path());
-        fx.baseline("");
+        fx.write("README.md", "# not a swept file\n").baseline("");
         assert_eq!(fx.run(), Vec::new());
     }
 
@@ -3195,11 +3201,12 @@ mod tests {
     fn a_malformed_baseline_outranks_an_empty_census() {
         // Both inputs are broken at once. The parse error is the more
         // actionable of the two — it names a line — and reporting the census
-        // guard instead would send the reader looking at `git` when the file
-        // in front of them will not parse.
+        // guard instead would send the reader looking at the tree when the
+        // file in front of them will not parse.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut fx = Fixture::new(tmp.path());
-        fx.baseline("this row has three fields\n");
+        fx.write("README.md", "# not a swept file\n")
+            .baseline("this row has three fields\n");
         let findings = fx.run();
         assert_eq!(findings.len(), 1, "expected exactly one finding, got {findings:?}");
         assert!(
@@ -3207,6 +3214,34 @@ mod tests {
             "expected the parse error, got {:?}",
             findings[0].summary()
         );
+    }
+
+    #[test]
+    fn pdiag_reads_the_enumeration_it_is_handed() {
+        // The dispatcher enumerates once and hands the listing over; the
+        // detector must census THAT listing, never re-ask `ctx.git()`. The
+        // context's git fails `ls_files` outright, so any re-enumeration
+        // would lose the seeded code-less site.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut fx = Fixture::new(tmp.path());
+        fx.write(GEOM, &codeless_src(1)).baseline("");
+
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        let jc = crate::MockJCodemunchOps::new();
+        let mut git = crate::MockGitOps::new();
+        git.fail(crate::GitMethod::LsFiles);
+        let ctx = AuditContext::new(fx.root().to_path_buf(), &conn, &git, &jc);
+        let tracked =
+            crate::TrackedFiles::new(vec![GEOM.to_string()]).expect("a non-empty listing");
+
+        assert_eq!(live_counts(&ctx, &tracked), BTreeMap::from([(GEOM.to_string(), 1)]));
+        assert_eq!(census_summary(&ctx, &tracked).0, 1, "the handed swept file was swept");
+        let keys: Vec<(String, Severity)> = check(&ctx, &tracked)
+            .into_iter()
+            .map(|f| (f.subject_key().to_string(), f.severity()))
+            .collect();
+        assert_eq!(keys, vec![(GEOM.to_string(), Severity::High)]);
+        assert_eq!(git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
     }
 
     #[test]
