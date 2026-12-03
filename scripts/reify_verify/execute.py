@@ -17,13 +17,21 @@ environment:
   lane and fails as a rendered step does, naming the join.
 
 Only step.kind and the step's record route a step; no text of its render
-does. On every way out the node lane, if still unjoined, and a step still
-running are torn down (teardown), lane first; then a held slot is released
-or a holder still acquiring abandoned, and a nextest config the plan
-generated is removed, though a caller's never is. Importing this module
-installs no handler and creates nothing.
+does.
+
+run installs TERM, INT and HUP handlers before planning (SignalGate). The
+first signal raises Signalled wherever the run is, and the run returns
+128+N; a signal arriving while a step, the lane or the holder is spawned
+waits until that child is registered, so every child is known to the
+cleanup. The cleanup runs once on every way out, signals then doing
+nothing: the node lane, if still unjoined, and a step still running are torn
+down (teardown), lane first; then a held slot is released or a holder still
+acquiring abandoned, and a nextest config the plan generated is removed,
+though a caller's never is. Any other exception is raised again after it.
+Importing this module installs no handler and creates nothing.
 """
 
+import signal
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -33,6 +41,7 @@ from reify_verify import build, render, stepproc, teardown
 from reify_verify.diagnostics import emit
 from reify_verify.holder import Holder
 from reify_verify.invocation import Invocation
+from reify_verify.nextest import NextestConfig
 from reify_verify.plan import (
     NodeLaneJoin,
     NodeLaneStart,
@@ -46,44 +55,135 @@ from reify_verify.plan import (
 from reify_verify.policy import ROLE_TABLE
 
 RENDERED_KINDS = (StepKind.CARGO, StepKind.TOOL, StepKind.BUILTIN)
+HANDLED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 ACQUIRE_FAILED = "verify.sh: FAILED (exit {status}): test-run semaphore acquire"
+INTERNAL_ERROR = 1
 
 
 def run(invocation: Invocation, env: dict[str, str], repo_root: Path, started_at: float) -> int:
-    """The exit status of running the invocation's plan; started_at is when verify started."""
+    """The exit status of running the invocation's plan; started_at is when verify started.
+
+    The cleanup's first statement closes the gate with a plain store, which
+    runs no signal handler before it, so no signal can cut the cleanup short.
+    """
+    gate = SignalGate.install()
+    state = RunState()
+    status = INTERNAL_ERROR
+    try:
+        status = _plan_and_run(invocation, env, repo_root, gate, state)
+    except Signalled as signalled:
+        status = signalled.status
+    finally:
+        gate.closed = True
+        state.clean_up()
+    return status
+
+
+class Signalled(BaseException):
+    """The TERM, INT or HUP that ends the run; a BaseException, so no `except Exception` swallows it."""
+
+    def __init__(self, signum: int):
+        super().__init__(signal.Signals(signum).name)
+        self.status = stepproc.SIGNALLED + signum
+
+
+class SignalGate:
+    """The run's TERM, INT and HUP handler: the first signal raises Signalled, and the gate closes.
+
+    Inside `with gate:` a signal is only recorded, and leaving the block
+    raises it, so a child spawned and registered there is never lost. Once
+    closed, by a Signalled or by the run's cleanup, a signal does nothing; the
+    handler stays a Python handler rather than SIG_IGN, which a child would
+    inherit.
+    """
+
+    def __init__(self):
+        self.closed = False
+        self._deferring = False
+        self._pending: int | None = None
+
+    @classmethod
+    def install(cls) -> "SignalGate":
+        gate = cls()
+        for signum in HANDLED_SIGNALS:
+            signal.signal(signum, gate._handle)
+        return gate
+
+    def __enter__(self) -> "SignalGate":
+        self._deferring = True
+        return self
+
+    def __exit__(self, *_exc) -> bool:
+        self._deferring = False
+        self._raise_pending()
+        return False
+
+    def _handle(self, signum: int, _frame) -> None:
+        if self.closed:
+            return
+        if self._pending is None:
+            self._pending = signum
+        if not self._deferring:
+            self._raise_pending()
+
+    def _raise_pending(self) -> None:
+        if self._pending is not None and not self.closed:
+            self.closed = True
+            raise Signalled(self._pending)
+
+
+class RunState:
+    """What a run's cleanup must undo: the nextest config its plan generated, and its live processes."""
+
+    def __init__(self):
+        self.config: NextestConfig | None = None
+        self.live: Live | None = None
+
+    def clean_up(self):
+        """Tear down and release the live processes, then remove a generated nextest config."""
+        if self.live is not None:
+            self.live.close()
+        if self.config is not None:
+            self.config.discard()
+
+
+def _plan_and_run(
+    invocation: Invocation, env: dict[str, str], repo_root: Path, gate: SignalGate, state: RunState
+) -> int:
     planned = build.plan_or_refused(invocation, env, repo_root)
     if isinstance(planned, Refused):
         emit(planned.lines)
         return planned.exit_code
-    processes = Processes(planned.step_env.steps, repo_root)
-    slot = RunSlot(ROLE_TABLE[invocation.role].admission_exempt, planned.step_env.steps, repo_root)
-    try:
-        return _run_plan(planned, processes, slot)
-    finally:
-        processes.tear_down()
-        slot.close()
-        if planned.nextest_config is not None:
-            planned.nextest_config.discard()
+    state.config = planned.nextest_config
+    state.live = Live(gate, planned.step_env.steps, repo_root, ROLE_TABLE[invocation.role].admission_exempt)
+    return _run_plan(planned, state.live)
 
 
-class Processes:
-    """The processes a run started and has not yet waited for: the node lane and the step running now."""
+class Live:
+    """The run's live-process registry: the node lane and the step running now, which it has not yet waited
+    for, and its test-run slot's holder. Each child is spawned inside the gate, so it is registered before
+    any signal is raised."""
 
-    def __init__(self, env: Mapping[str, str], repo_root: Path):
+    def __init__(self, gate: SignalGate, env: Mapping[str, str], repo_root: Path, exempt: bool):
+        self._gate = gate
         self._env = env
         self._repo_root = repo_root
+        self._exempt = exempt
         self._lane: subprocess.Popen | None = None
         self._step: subprocess.Popen | None = None
+        self._holder: Holder | None = None
 
     def run_step(self, text: str) -> int:
         """The returncode of `text`, run as a step to its end."""
-        self._step = stepproc.spawn(text, self._env, self._repo_root)
+        with self._gate:
+            self._step = stepproc.spawn(text, self._env, self._repo_root)
         returncode = self._step.wait()
         self._step = None
         return returncode
 
     def start_lane(self, text: str):
-        self._lane = stepproc.spawn(text, self._env, self._repo_root, stdin=subprocess.DEVNULL)
+        with self._gate:
+            self._lane = stepproc.spawn(text, self._env, self._repo_root, stdin=subprocess.DEVNULL)
 
     def join_lane(self) -> int:
         """The lane's returncode, once it ends."""
@@ -93,42 +193,35 @@ class Processes:
         self._lane = None
         return returncode
 
-    def tear_down(self):
-        """Tear down the unjoined lane's session and the running step's, lane first."""
-        live = [proc for proc in (self._lane, self._step) if proc is not None]
-        teardown.tear_down([proc.pid for proc in live], self._env)
-        for proc in live:
-            proc.poll()
-        self._lane = self._step = None
-
-
-class RunSlot:
-    """The run's test-run slot: no holder, or the one a SENTINEL acquire started."""
-
-    def __init__(self, exempt: bool, env: Mapping[str, str], repo_root: Path):
-        self._exempt = exempt
-        self._env = env
-        self._repo_root = repo_root
-        self._holder: Holder | None = None
-
     def acquire(self) -> int:
-        self._holder = Holder.spawn(self._exempt, self._env, self._repo_root)
+        """0 once a holder holds the slot; else the holder's status, reported as FAILED."""
+        with self._gate:
+            self._holder = Holder.spawn(self._exempt, self._env, self._repo_root)
         status = self._holder.acquired()
         if status != 0:
             emit((ACQUIRE_FAILED.format(status=status),))
         return status
 
     def release(self) -> int:
-        self.close()
+        self._finish_holder()
         return 0
 
     def close(self):
+        """Tear down the unjoined lane's session and the running step's, lane first; then finish the holder."""
+        running = [proc for proc in (self._lane, self._step) if proc is not None]
+        teardown.tear_down([proc.pid for proc in running], self._env)
+        for proc in running:
+            proc.poll()
+        self._lane = self._step = None
+        self._finish_holder()
+
+    def _finish_holder(self):
         if self._holder is not None:
             self._holder.finish()
             self._holder = None
 
 
-def _run_plan(planned: build.Planned, processes: Processes, slot: RunSlot) -> int:
+def _run_plan(planned: build.Planned, live: Live) -> int:
     plan = planned.plan
     emit(planned.diagnostics)
     _print(render.retry_marker_lines(plan.retry_marker))
@@ -136,34 +229,34 @@ def _run_plan(planned: build.Planned, processes: Processes, slot: RunSlot) -> in
         emit((_nothing_to_verify(plan),))
         return 0
     for step in plan.steps:
-        status = _run_step(step, processes, slot)
+        status = _run_step(step, live)
         if status != 0:
             return status
     emit((_all_checks_passed(plan),))
     return 0
 
 
-def _run_step(step: Step, processes: Processes, slot: RunSlot) -> int:
+def _run_step(step: Step, live: Live) -> int:
     if step.kind is StepKind.SENTINEL:
-        return _run_sentinel(step, slot)
+        return _run_sentinel(step, live)
     text = render.render_step(step)
     emit((f"verify.sh: + {text}",))
     if step.kind is StepKind.MAIN_SHELL:
-        return _run_main_shell(step, text, processes)
+        return _run_main_shell(step, text, live)
     if step.kind not in RENDERED_KINDS:
         raise TypeError(f"execute: no dispatch for a {step.kind.value} step")
-    returncode = processes.run_step(text)
+    returncode = live.run_step(text)
     emit(tuple(filter(None, (stepproc.signal_report(returncode),))))
     return _status(returncode, text)
 
 
-def _run_main_shell(step: Step, text: str, processes: Processes) -> int:
+def _run_main_shell(step: Step, text: str, live: Live) -> int:
     match step.command:
         case NodeLaneStart():
-            processes.start_lane(render.node_lane_command(step.command))
+            live.start_lane(render.node_lane_command(step.command))
             return 0
         case NodeLaneJoin():
-            return _status(processes.join_lane(), text)
+            return _status(live.join_lane(), text)
     raise TypeError(f"execute: a main_shell step carries {type(step.command).__name__}")
 
 
@@ -175,12 +268,12 @@ def _status(returncode: int, text: str) -> int:
     return status
 
 
-def _run_sentinel(step: Step, slot: RunSlot) -> int:
+def _run_sentinel(step: Step, live: Live) -> int:
     match step.command:
         case SemaphoreAcquire():
-            return slot.acquire()
+            return live.acquire()
         case SemaphoreRelease():
-            return slot.release()
+            return live.release()
     raise TypeError(f"execute: a sentinel step carries {type(step.command).__name__}")
 
 
