@@ -66,12 +66,16 @@ pub(crate) fn effective_bounds(param: &AutoParam) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::f64::consts::TAU;
 
-    use reify_core::{DimensionVector, Type, ValueCellId};
-    use reify_ir::AutoParam;
+    use reify_core::{ConstraintNodeId, DiagnosticCode, DimensionVector, Type, ValueCellId};
+    use reify_ir::{AutoParam, Completeness, SolveResult, Value};
 
-    use super::{StrictBound, effective_bounds};
+    use super::{
+        BoundSource, DomainTable, Endpoint, FiniteDomain, FiniteDomainError, IntRangeRefusal,
+        Integrality, ParamDomain, Sides, StrictBound, effective_bounds,
+    };
 
     const EVERY_POLICY: [StrictBound; 3] = [
         StrictBound::Kept,
@@ -88,6 +92,56 @@ mod tests {
         }
     }
 
+    fn named_auto(name: &str) -> AutoParam {
+        AutoParam {
+            id: ValueCellId::new("Part", name),
+            ..auto(Type::length(), None)
+        }
+    }
+
+    fn constraint(index: u32) -> ConstraintNodeId {
+        ConstraintNodeId::new("Part", index)
+    }
+
+    fn closed(value: f64, index: u32) -> Endpoint {
+        Endpoint::Closed {
+            value,
+            source: BoundSource::Constraint(constraint(index)),
+        }
+    }
+
+    fn open(value: f64, index: u32) -> Endpoint {
+        Endpoint::Open {
+            value,
+            source: BoundSource::Constraint(constraint(index)),
+        }
+    }
+
+    fn sides(lo: Option<Endpoint>, hi: Option<Endpoint>) -> Sides {
+        let mut sides = Sides::default();
+        if let Some(lo) = lo {
+            sides.tighten_lo(lo);
+        }
+        if let Some(hi) = hi {
+            sides.tighten_hi(hi);
+        }
+        sides
+    }
+
+    fn domain(param_type: Type, lo: Option<Endpoint>, hi: Option<Endpoint>) -> ParamDomain {
+        ParamDomain::new(&auto(param_type, None), sides(lo, hi)).expect("sides do not cross")
+    }
+
+    fn real_domain(lo: Option<Endpoint>, hi: Option<Endpoint>) -> ParamDomain {
+        domain(Type::dimensionless_scalar(), lo, hi)
+    }
+
+    fn int_domain(lo: Option<Endpoint>, hi: Option<Endpoint>) -> ParamDomain {
+        domain(Type::Int, lo, hi)
+    }
+
+    // ---- StrictBound ----
+
     #[test]
     fn an_absent_side_contributes_nothing_under_every_policy() {
         for policy in EVERY_POLICY {
@@ -96,10 +150,10 @@ mod tests {
     }
 
     #[test]
-    fn a_non_strict_side_contributes_its_own_value_under_every_policy() {
+    fn a_closed_side_contributes_its_own_value_under_every_policy() {
         for policy in EVERY_POLICY {
             assert_eq!(
-                policy.side_value(Some((2.5, false)), f64::next_up),
+                policy.side_value(Some(&closed(2.5, 0)), f64::next_up),
                 Some(2.5),
                 "{policy:?}"
             );
@@ -107,22 +161,27 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_side_is_kept_dropped_or_stepped_inside_by_policy() {
-        let strict = Some((2.5, true));
+    fn an_open_side_is_kept_dropped_or_stepped_inside_by_policy() {
+        let strict = open(2.5, 0);
         assert_eq!(
-            StrictBound::Kept.side_value(strict, f64::next_up),
+            StrictBound::Kept.side_value(Some(&strict), f64::next_up),
             Some(2.5)
         );
-        assert_eq!(StrictBound::Dropped.side_value(strict, f64::next_up), None);
         assert_eq!(
-            StrictBound::SteppedInside.side_value(strict, f64::next_up),
+            StrictBound::Dropped.side_value(Some(&strict), f64::next_up),
+            None
+        );
+        assert_eq!(
+            StrictBound::SteppedInside.side_value(Some(&strict), f64::next_up),
             Some(2.5_f64.next_up())
         );
         assert_eq!(
-            StrictBound::SteppedInside.side_value(strict, f64::next_down),
+            StrictBound::SteppedInside.side_value(Some(&strict), f64::next_down),
             Some(2.5_f64.next_down())
         );
     }
+
+    // ---- the dimension-default box ----
 
     #[test]
     fn an_unbounded_param_takes_its_dimension_default_box() {
@@ -144,5 +203,358 @@ mod tests {
             effective_bounds(&auto(Type::length(), Some((0.25, 0.5)))),
             (0.25, 0.5)
         );
+    }
+
+    // ---- Sides: the merge and its tie rule ----
+
+    #[test]
+    fn sides_keep_the_tightest_value_per_side() {
+        let mut merged = Sides::default();
+        for (value, index) in [(1.0, 0), (7.5, 1), (3.0, 2)] {
+            merged.tighten_lo(closed(value, index));
+        }
+        for (value, index) in [(100.0, 3), (42.0, 4), (50.0, 5)] {
+            merged.tighten_hi(closed(value, index));
+        }
+        assert_eq!(
+            merged.lo(),
+            Some(&closed(7.5, 1)),
+            "the largest low side wins"
+        );
+        assert_eq!(
+            merged.hi(),
+            Some(&closed(42.0, 4)),
+            "the smallest high side wins"
+        );
+    }
+
+    /// `{p > c}` is a proper subset of `{p ≥ c}`, so on an exact value tie the
+    /// open side is the tighter one, in either insertion order; a closed
+    /// candidate never displaces an open side of the same value.
+    #[test]
+    fn sides_let_an_open_endpoint_win_an_exact_tie_in_either_order() {
+        let mut open_first = Sides::default();
+        open_first.tighten_lo(open(1.0, 0));
+        open_first.tighten_lo(closed(1.0, 1));
+        open_first.tighten_hi(open(4.0, 2));
+        open_first.tighten_hi(closed(4.0, 3));
+        assert_eq!(open_first.lo(), Some(&open(1.0, 0)));
+        assert_eq!(open_first.hi(), Some(&open(4.0, 2)));
+
+        let mut closed_first = Sides::default();
+        closed_first.tighten_lo(closed(1.0, 1));
+        closed_first.tighten_lo(open(1.0, 0));
+        closed_first.tighten_hi(closed(4.0, 3));
+        closed_first.tighten_hi(open(4.0, 2));
+        assert_eq!(closed_first.lo(), Some(&open(1.0, 0)));
+        assert_eq!(closed_first.hi(), Some(&open(4.0, 2)));
+    }
+
+    #[test]
+    fn sides_keep_the_first_source_on_a_tie_of_the_same_kind() {
+        let mut merged = Sides::default();
+        merged.tighten_lo(closed(1.0, 0));
+        merged.tighten_lo(closed(1.0, 1));
+        assert_eq!(merged.lo(), Some(&closed(1.0, 0)));
+    }
+
+    // ---- ParamDomain::new: the refutation rule and integrality ----
+
+    #[test]
+    fn crossing_sides_refute_naming_the_upper_side_source() {
+        let refuted = ParamDomain::new(
+            &auto(Type::length(), None),
+            sides(Some(closed(0.005, 1)), Some(closed(0.003, 2))),
+        )
+        .expect_err("lo 5mm above hi 3mm is a proof of emptiness");
+        assert_eq!(refuted.narrowing(), &constraint(2));
+
+        let SolveResult::Infeasible { diagnostics } = refuted.into_solve_result() else {
+            panic!("a refutation must surface as SolveResult::Infeasible");
+        };
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, Some(DiagnosticCode::ConstraintRefuted));
+        assert_eq!(
+            diagnostics[0].message,
+            Completeness::Refuted {
+                narrowing: constraint(2)
+            }
+            .describe()
+        );
+    }
+
+    #[test]
+    fn equal_sides_are_a_degenerate_domain_not_a_refutation() {
+        for (lo, hi) in [
+            (closed(5.0, 0), closed(5.0, 1)),
+            (open(5.0, 0), open(5.0, 1)),
+        ] {
+            assert!(
+                ParamDomain::new(
+                    &auto(Type::dimensionless_scalar(), None),
+                    sides(Some(lo.clone()), Some(hi.clone()))
+                )
+                .is_ok(),
+                "{lo:?} / {hi:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn integrality_follows_the_declared_type() {
+        assert_eq!(int_domain(None, None).integrality(), Integrality::Integer);
+        assert_eq!(real_domain(None, None).integrality(), Integrality::Real);
+        assert_eq!(
+            domain(Type::length(), None, None).integrality(),
+            Integrality::Real
+        );
+    }
+
+    #[test]
+    fn a_new_domain_carries_its_sides_and_no_finite_set() {
+        let built = real_domain(Some(closed(1.0, 0)), Some(open(4.0, 1)));
+        assert_eq!(built.lo(), Some(&closed(1.0, 0)));
+        assert_eq!(built.hi(), Some(&open(4.0, 1)));
+        assert_eq!(built.finite(), None);
+    }
+
+    // ---- seed_box: StrictBound::Kept ----
+
+    #[test]
+    fn seed_box_of_two_sides_is_their_values_open_ones_kept() {
+        assert_eq!(
+            real_domain(Some(closed(1.0, 0)), Some(closed(100.0, 1))).seed_box(),
+            Some((1.0, 100.0))
+        );
+        assert_eq!(
+            real_domain(Some(open(1.0, 0)), Some(open(4.0, 1))).seed_box(),
+            Some((1.0, 4.0))
+        );
+    }
+
+    #[test]
+    fn seed_box_of_one_side_takes_the_base_box_on_the_other() {
+        assert_eq!(
+            real_domain(Some(closed(1.0, 0)), None).seed_box(),
+            Some((1.0, 1e6))
+        );
+        assert_eq!(
+            real_domain(None, Some(open(5.0, 0))).seed_box(),
+            Some((-1e6, 5.0))
+        );
+    }
+
+    #[test]
+    fn seed_box_without_sides_or_with_an_empty_composition_is_none() {
+        assert_eq!(real_domain(None, None).seed_box(), None, "no side");
+        assert_eq!(
+            real_domain(Some(closed(5.0, 0)), Some(closed(5.0, 1))).seed_box(),
+            None,
+            "the point box x >= 5 ∧ x <= 5 is not lo < hi"
+        );
+        assert_eq!(
+            real_domain(Some(closed(2e6, 0)), None).seed_box(),
+            None,
+            "a low side above the base box's high end composes empty"
+        );
+    }
+
+    // ---- clamp_box(StrictBound) ----
+
+    #[test]
+    fn clamp_box_applies_the_policy_to_an_open_side() {
+        let base = (-1e6, 1e6);
+        let low = real_domain(Some(open(1.0, 0)), None);
+        assert_eq!(low.clamp_box(StrictBound::Kept), (1.0, base.1));
+        assert_eq!(low.clamp_box(StrictBound::Dropped), base);
+        assert_eq!(
+            low.clamp_box(StrictBound::SteppedInside),
+            (1.0_f64.next_up(), base.1)
+        );
+
+        let high = real_domain(None, Some(open(5.0, 0)));
+        assert_eq!(high.clamp_box(StrictBound::Kept), (base.0, 5.0));
+        assert_eq!(high.clamp_box(StrictBound::Dropped), base);
+        assert_eq!(
+            high.clamp_box(StrictBound::SteppedInside),
+            (base.0, 5.0_f64.next_down())
+        );
+    }
+
+    #[test]
+    fn clamp_box_uses_a_closed_side_under_every_policy() {
+        let bracket = real_domain(Some(closed(1.0, 0)), Some(closed(4.0, 1)));
+        for policy in EVERY_POLICY {
+            assert_eq!(bracket.clamp_box(policy), (1.0, 4.0), "{policy:?}");
+        }
+        for policy in EVERY_POLICY {
+            assert_eq!(
+                real_domain(None, None).clamp_box(policy),
+                (-1e6, 1e6),
+                "no side → the base box under {policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_box_falls_back_to_the_base_box_wholesale_when_empty_after_the_policy() {
+        let one_ulp = real_domain(Some(open(1.0, 0)), Some(open(1.0_f64.next_up(), 1)));
+        assert_eq!(
+            one_ulp.clamp_box(StrictBound::Kept),
+            (1.0, 1.0_f64.next_up()),
+            "the raw one-ulp box is non-empty, so Kept uses it"
+        );
+        assert_eq!(
+            one_ulp.clamp_box(StrictBound::SteppedInside),
+            (-1e6, 1e6),
+            "a box that inverts only after stepping inside falls back wholesale"
+        );
+    }
+
+    // ---- int_range: the one strict-to-integer rule ----
+
+    #[test]
+    fn int_range_rounds_each_side_inward() {
+        assert_eq!(
+            int_domain(Some(closed(2.0, 0)), Some(closed(6.0, 1))).int_range(),
+            Ok((2, 6))
+        );
+        assert_eq!(
+            int_domain(Some(open(1.0, 0)), Some(open(7.0, 1))).int_range(),
+            Ok((2, 6)),
+            "Open(c) is floor(c) + 1 below and ceil(c) − 1 above"
+        );
+        assert_eq!(
+            int_domain(Some(closed(2.5, 0)), Some(closed(6.5, 1))).int_range(),
+            Ok((3, 6))
+        );
+    }
+
+    #[test]
+    fn int_range_refuses_what_it_cannot_enumerate() {
+        assert_eq!(
+            int_domain(Some(open(2.0, 0)), Some(open(3.0, 1))).int_range(),
+            Err(IntRangeRefusal::Empty),
+            "2 < n < 3 holds no integer"
+        );
+        for (lo, hi) in [
+            (Some(closed(2.0, 0)), None),
+            (None, Some(closed(6.0, 1))),
+            (None, None),
+        ] {
+            assert_eq!(
+                int_domain(lo, hi).int_range(),
+                Err(IntRangeRefusal::Unbounded)
+            );
+        }
+        assert_eq!(
+            real_domain(Some(closed(2.0, 0)), Some(closed(6.0, 1))).int_range(),
+            Err(IntRangeRefusal::NotInteger)
+        );
+        assert_eq!(
+            int_domain(Some(closed(0.0, 0)), Some(closed(1e19, 1))).int_range(),
+            Err(IntRangeRefusal::OutOfI64)
+        );
+        assert_eq!(
+            int_domain(Some(closed(f64::NEG_INFINITY, 0)), Some(closed(6.0, 1))).int_range(),
+            Err(IntRangeRefusal::NonFinite)
+        );
+    }
+
+    // ---- FiniteDomain ----
+
+    #[test]
+    fn a_finite_domain_is_non_empty_defined_and_deduplicated_in_order() {
+        assert_eq!(FiniteDomain::new(vec![]), Err(FiniteDomainError::Empty));
+        assert_eq!(
+            FiniteDomain::new(vec![Value::Int(1), Value::Undef]),
+            Err(FiniteDomainError::UndefMember)
+        );
+        let members = [3, 1, 3, 2, 1].map(Value::Int).to_vec();
+        assert_eq!(
+            FiniteDomain::new(members).expect("valid").members(),
+            [3, 1, 2].map(Value::Int).as_slice()
+        );
+    }
+
+    // ---- DomainTable ----
+
+    #[test]
+    fn the_table_projects_one_box_per_auto_in_auto_order() {
+        let autos = [named_auto("a"), named_auto("b")];
+        let table = DomainTable::new(
+            &autos,
+            vec![
+                sides(Some(open(0.001, 0)), Some(closed(0.004, 1))),
+                Sides::default(),
+            ],
+            HashSet::new(),
+        )
+        .expect("no crossing");
+        let base = (1e-6, 10.0);
+        assert_eq!(table.seed_boxes(), vec![(0.001, 0.004), base]);
+        assert_eq!(
+            table.clamp_boxes(StrictBound::Dropped),
+            vec![(base.0, 0.004), base]
+        );
+        assert_eq!(table.default_boxes(), vec![base, base]);
+        assert_eq!(
+            table.get(0).and_then(ParamDomain::lo),
+            Some(&open(0.001, 0))
+        );
+        assert!(table.get(2).is_none(), "one entry per auto");
+    }
+
+    #[test]
+    fn the_table_refutes_on_the_first_crossing_auto() {
+        let autos = [named_auto("a"), named_auto("b")];
+        let refuted = DomainTable::new(
+            &autos,
+            vec![
+                Sides::default(),
+                sides(Some(closed(0.005, 3)), Some(closed(0.003, 4))),
+            ],
+            HashSet::new(),
+        )
+        .expect_err("auto b's sides cross");
+        assert_eq!(refuted.narrowing(), &constraint(4));
+    }
+
+    /// The γ / #6692 determinedness evidence: a side no constraint bounded
+    /// reports the base-box value the solve falls back to there; a two-sided
+    /// auto and a blind-spot auto (abstention) report nothing. Strictness and
+    /// the `free` filter are the caller's.
+    #[test]
+    fn default_bounded_sides_report_missing_sides_and_abstain_for_blind_spots() {
+        let autos = [
+            "two_sided",
+            "missing_hi",
+            "missing_lo",
+            "unbounded",
+            "blind",
+        ]
+        .map(named_auto);
+        let table = DomainTable::new(
+            &autos,
+            vec![
+                sides(Some(open(0.001, 0)), Some(open(0.004, 1))),
+                sides(Some(open(0.001, 2)), None),
+                sides(None, Some(closed(0.004, 3))),
+                Sides::default(),
+                Sides::default(),
+            ],
+            HashSet::from([4]),
+        )
+        .expect("no crossing");
+
+        assert_eq!(
+            table.default_bounded_sides(),
+            vec![
+                (1, (None, Some(10.0))),
+                (2, (Some(1e-6), None)),
+                (3, (Some(1e-6), Some(10.0))),
+            ]
+        );
+        assert_eq!(table.blind_spots(), &HashSet::from([4]));
     }
 }
