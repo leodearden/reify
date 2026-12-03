@@ -1150,8 +1150,9 @@ class Comparison(NamedTuple):
     seed: int
 
 
-BOOTSTRAP_LEVEL = 0.95
-BOOTSTRAP_LOW, BOOTSTRAP_HIGH = Fraction(1, 40), Fraction(39, 40)
+BOOTSTRAP_LEVEL = Fraction(19, 20)
+BOOTSTRAP_LOW = (1 - BOOTSTRAP_LEVEL) / 2
+BOOTSTRAP_HIGH = 1 - BOOTSTRAP_LOW
 
 
 def resampled_median_diff(a_values, b_values, rng):
@@ -1203,7 +1204,7 @@ def compare_windows(cells, comparison, min_samples):
     return {
         "a": comparison.a,
         "b": comparison.b,
-        "bootstrap": {"reps": comparison.reps, "seed": comparison.seed, "level": BOOTSTRAP_LEVEL},
+        "bootstrap": {"reps": comparison.reps, "seed": comparison.seed, "level": float(BOOTSTRAP_LEVEL)},
         "strata": strata,
     }
 
@@ -1311,8 +1312,9 @@ def cmd_sccache_report(args):
 
 
 def cmd_phase_report(args):
-    for conflict in phase_report_conflicts(args):
-        args.usage_error(conflict)
+    conflicts = list(phase_report_conflicts(args))
+    if conflicts:
+        args.usage_error("; ".join(conflicts))
     population = {"role": args.role, "action": args.action, "verdict": args.verdict}
     comparison = None if args.compare is None else Comparison(*args.compare, args.bootstrap_reps, args.seed)
     report = phase_report(args.ledger_dir, population, args.stratify, args.min_samples, args.window, comparison)
@@ -1368,7 +1370,7 @@ def build_parser():
     report = sub.add_parser("sccache-report", help="sccache counter deltas bucketed by concurrency (read-only)")
     report.add_argument("--ledger-dir", required=True)
     report.add_argument("--min-samples", type=int, default=10)
-    report.set_defaults(func=cmd_sccache_report)
+    report.set_defaults(func=cmd_sccache_report, fail_open=False)
 
     phases = sub.add_parser("phase-report", help="run and phase walls per start week and concurrency stratum (read-only)")
     phases.add_argument("--ledger-dir", required=True)
@@ -1384,7 +1386,7 @@ def build_parser():
     phases.add_argument("--compare", nargs=2, metavar=("A", "B"), help="bootstrap window B against window A")
     phases.add_argument("--bootstrap-reps", type=int, default=2000)
     phases.add_argument("--seed", type=int, default=0)
-    phases.set_defaults(func=cmd_phase_report, usage_error=phases.error)
+    phases.set_defaults(func=cmd_phase_report, usage_error=phases.error, fail_open=False)
 
     seed = sub.add_parser("seed-stamp", help="atomically (re)write <lane_dir>.seed-stamp.json after a seed")
     seed.add_argument("--lane-dir", required=True)
@@ -1434,8 +1436,10 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         args.func(args)
-    except Exception as exc:  # fail-open: an instrument never changes a verify outcome
-        record_instrument_error(args, exc)
+    except Exception as exc:
+        if not getattr(args, "fail_open", True):
+            raise  # a read-only reader's readout must never pass for an empty success
+        record_instrument_error(args, exc)  # fail-open: an instrument never changes a verify outcome
     return 0
 
 

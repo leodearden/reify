@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -1011,6 +1012,13 @@ class SccacheReportTests(unittest.TestCase):
         buckets = self.report("--min-samples", "2")["buckets"]
         self.assertEqual([b["conclusive"] for b in buckets], [True, False, True])
 
+    def test_malformed_steps_fail_loudly(self):
+        self.ledger_file.write_text(json.dumps({"schema": "reify.verify-run/1", "run_id": "c", "steps": 5}) + "\n")
+        proc = run_tool("sccache-report", "--ledger-dir", str(self.ledger))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("TypeError", proc.stderr)
+
     def test_empty_ledger(self):
         empty = Path(tempfile.mkdtemp(prefix="vl-ledger-"))
         self.addCleanup(shutil.rmtree, empty, True)
@@ -1105,9 +1113,9 @@ class PhaseReportTests(unittest.TestCase):
             extra_lines=['{"schema": "reify.verify-run/1", "run_id": "trunc'],
         )
 
-    def report(self, *extra):
+    def report(self, *extra, env=None):
         before = {path.name: path.read_bytes() for path in self.ledger.iterdir()}
-        proc = run_tool("phase-report", "--ledger-dir", str(self.ledger), *extra)
+        proc = run_tool("phase-report", "--ledger-dir", str(self.ledger), *extra, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr, "")
         self.assertEqual({path.name: path.read_bytes() for path in self.ledger.iterdir()}, before)
@@ -1206,6 +1214,32 @@ class PhaseReportTests(unittest.TestCase):
         report = self.report()
         self.assertEqual(report["groups"], [])
         self.assertEqual(report["discarded"], {})
+
+    def test_week_label_is_the_utc_iso_year_and_week(self):
+        labels = {
+            at_utc(2027, 1, 1, 0, 30): "2026-W53",
+            at_utc(2026, 11, 22, 23, 30): "2026-W47",
+            at_utc(2026, 11, 23, 0, 30): "2026-W48",
+        }
+        walls = {label: 1000 + k for k, label in enumerate(labels.values())}
+        self.write_ledger([
+            run_record(epoch, walls[label], [phase_step("debug_nextest", 900, runs=(0, 0))])
+            for epoch, label in labels.items()
+        ])
+        for tz in ("UTC0", "XST-14", "XWT+12"):
+            with self.subTest(tz=tz):
+                report = self.report(env=hermetic_env(TZ=tz))
+                self.assertEqual(
+                    {group["group"]: group["strata"][0]["wall_secs"]["median"] for group in report["groups"]},
+                    walls,
+                )
+
+    def test_malformed_steps_fail_loudly(self):
+        self.write_ledger([run_record(self.WEEK1, 2000, 5)])
+        proc = run_tool("phase-report", "--ledger-dir", str(self.ledger))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("TypeError", proc.stderr)
 
     def window_ledger(self):
         t0, t1, t2 = at_utc(2026, 11, 16), at_utc(2026, 11, 23), at_utc(2026, 11, 30)
@@ -1374,6 +1408,49 @@ class PhaseReportTests(unittest.TestCase):
         self.assertEqual(stratum["wall_secs"]["median_diff"], -600)
         self.assertEqual(stratum["phases"]["debug_nextest"]["median_diff"], -600)
         self.assertIsNone(stratum["phases"]["release_nextest"])
+
+    SPREAD_A = (3000, 3150, 3300, 3450, 3600, 3750, 3900, 4050, 4200, 4350, 4500)
+    SPREAD_B = (2000, 2080, 2160, 2240, 2320, 2400, 2480, 2560, 2640, 2720)
+
+    def spread_wall(self, *extra, compare=("w100", "w300")):
+        self.write_ledger(self.arm(self.ARM_A, 2, self.SPREAD_A) + self.arm(self.ARM_B, 2, self.SPREAD_B))
+        report = self.report(*self.AB_WINDOWS, "--compare", *compare, "--min-samples", "5", *extra)
+        (stratum,) = report["comparison"]["strata"]
+        return stratum["wall_secs"]
+
+    def test_compare_interval_lies_strictly_inside_the_span_of_differences(self):
+        wall = self.spread_wall()
+        self.assertEqual(wall["median_diff"], statistics.median(self.SPREAD_B) - statistics.median(self.SPREAD_A))
+        self.assertLess(wall["low"], wall["high"])
+        self.assertLessEqual(min(self.SPREAD_B) - max(self.SPREAD_A), wall["low"])
+        self.assertLessEqual(wall["high"], max(self.SPREAD_B) - min(self.SPREAD_A))
+        self.assertLess(wall["high"], 0)
+
+    def test_compare_seed_moves_the_interval_but_not_the_estimate(self):
+        walls = [self.spread_wall("--seed", str(seed)) for seed in range(5)]
+        self.assertEqual({wall["median_diff"] for wall in walls}, {walls[0]["median_diff"]})
+        self.assertGreater(len({(wall["low"], wall["high"]) for wall in walls}), 1)
+
+    def test_compare_reversed_negates_the_estimate(self):
+        forward = self.spread_wall()
+        backward = self.spread_wall(compare=("w300", "w100"))
+        self.assertEqual(backward["median_diff"], -forward["median_diff"])
+        self.assertLess(0, backward["low"])
+
+    def test_compare_bootstrap_reps_below_one_exits_2(self):
+        self.standard_ledger()
+        self.assert_usage_error(
+            *self.AB_WINDOWS, "--compare", "w100", "w300", "--bootstrap-reps", "0", mentions=("--bootstrap-reps",)
+        )
+
+    def test_every_conflict_is_reported_at_once(self):
+        self.standard_ledger()
+        self.assert_usage_error(
+            "--window", "same=2026-11-01T00:00:00/2026-11-05T00:00:00",
+            "--window", "same=2026-11-10T00:00:00/2026-11-15T00:00:00",
+            "--compare", "same", "other", "--bootstrap-reps", "0",
+            mentions=("duplicate window label 'same'", "'other'", "--bootstrap-reps"),
+        )
 
     def test_compare_undefined_label_exits_2(self):
         self.standard_ledger()
