@@ -1,3 +1,86 @@
+//! Picks a command's front-end engine and evaluation from whether the module carries geometry.
+
+use std::sync::Arc;
+
+use reify_compiler::CompiledModule;
+use reify_constraints::SimpleConstraintChecker;
+use reify_core::Diagnostic;
+use reify_eval::{Engine, LoadedProgram, SolverPosture};
+use reify_ir::ValueMap;
+
+use crate::module_capabilities::module_has_geometry;
+
+/// What [`geometry_routed_front_end`] produced: the values and diagnostics of
+/// the evaluation, the engine that ran it (still live for later passes), the
+/// module it loaded, and whether that module was realized rather than only
+/// evaluated.
+pub(crate) struct FrontEnd {
+    pub(crate) values: ValueMap,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) engine: Engine,
+    pub(crate) evaluated: Arc<CompiledModule>,
+    pub(crate) realized: bool,
+}
+
+fn kernel_backed_engine(posture: SolverPosture) -> Engine {
+    Engine::with_registered_kernel(posture, Box::new(SimpleConstraintChecker))
+}
+
+fn kernel_less_engine(posture: SolverPosture) -> Engine {
+    Engine::new(posture, Box::new(SimpleConstraintChecker), None)
+}
+
+/// Loads `program` on the engine `engine_for` builds, then evaluates it: a
+/// module with geometry ([`module_has_geometry`]) is loaded on a kernel-backed
+/// engine and run through [`Engine::realize_for_check`]; any other module is
+/// loaded on a kernel-less engine and run through [`Engine::eval`].
+///
+/// Geometry is realized because geometry-query value cells (`mass`,
+/// `centroid`, …) are resolved only by
+/// `run_post_processes`/`post_process_geometry_queries`, which run on the
+/// realizing path; under `eval` they stay `undef`.
+///
+/// The realization is `realize_for_check`, not `build()` (esc-5748-6, task
+/// 5318): `build()` also runs the Phase-B product-export walk, and the commands
+/// routed here write no artifact, so that walk's export-only diagnostics would
+/// be false errors, and a false exit code. The two differ in that walk and in
+/// nothing else (both delegate to `build_with_geometry_output`), so every value
+/// cell `build()` resolves still resolves.
+///
+/// `engine_for` is handed the constructor this routing picked and owns all of
+/// the engine's configuration: solver posture, persistent cache, compute
+/// trampolines and undef-cause capture. It runs before `load`, so that
+/// configuration governs the evaluation. The routing adds none of its own,
+/// which is what lets `reify eval` (persisted results served, cache attached)
+/// and `reify check` (fresh, no cache) share it.
+pub(crate) fn geometry_routed_front_end(
+    program: LoadedProgram,
+    engine_for: impl FnOnce(fn(SolverPosture) -> Engine) -> Engine,
+) -> FrontEnd {
+    let realized = module_has_geometry(program.evaluated());
+    let construct: fn(SolverPosture) -> Engine = if realized {
+        kernel_backed_engine
+    } else {
+        kernel_less_engine
+    };
+    let mut engine = engine_for(construct);
+    let evaluated = engine.load(program);
+    let (values, diagnostics) = if realized {
+        let result = engine.realize_for_check(&evaluated);
+        (result.values, result.diagnostics)
+    } else {
+        let result = engine.eval(&evaluated);
+        (result.values, result.diagnostics)
+    };
+    FrontEnd {
+        values,
+        diagnostics,
+        engine,
+        evaluated,
+        realized,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -111,7 +194,10 @@ structure def Plain {
     fn routed_engine_is_the_factory_engine_with_nothing_added() {
         let dir = TempDir::new().expect("a temp dir must be creatable");
         let sources = [
-            ("plain route, `Plain` source", written_program(&dir, "plain", PLAIN_SOURCE)),
+            (
+                "plain route, `Plain` source",
+                written_program(&dir, "plain", PLAIN_SOURCE),
+            ),
             (
                 "geometry route, geometry_query_violated.ri",
                 program_at(Path::new(GEOMETRY_FIXTURE)),

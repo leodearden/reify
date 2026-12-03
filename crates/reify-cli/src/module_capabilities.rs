@@ -15,8 +15,8 @@
 ///   typed [`reify_core::Type::Geometry`]. This clause is intentionally
 ///   conservative/defensive: a module with only (b) true (e.g. a structure
 ///   that exposes a `Solid`-typed parameter without a realization op) is
-///   still routed through `with_registered_kernel + build()`. In that
-///   sub-case `build()` will skip the geometry pipeline (no ops → no
+///   still routed through `with_registered_kernel + realize_for_check()`. In
+///   that sub-case the realization skips the geometry pipeline (no ops → no
 ///   handles) and geometry-query cells stay `undef`, but the routing is
 ///   harmless: the kernel block is a no-op without ops and the broader gate
 ///   future-proofs detection for geometry-forwarding structures.
@@ -25,12 +25,12 @@
 /// `box(...)` realization op + the `geometry : Solid` cell) and absent for
 /// all existing non-geometry eval fixtures.
 ///
-/// Used by `cmd_eval` to decide whether to route through the kernel-backed
-/// `Engine::with_registered_kernel + build()` path (so that geometry-query
-/// value cells such as `mass`/`centroid` are resolved by
-/// `run_post_processes`/`post_process_geometry_queries`) or to stay on the
-/// existing lightweight `Engine::new(None) + eval()` path for plain numeric
-/// modules.
+/// Used by [`geometry_routed_front_end`](crate::geometry_routing::geometry_routed_front_end),
+/// which serves `cmd_eval` and `cmd_check --purpose`, to decide whether to
+/// realize the module on a kernel-backed engine (so that geometry-query value
+/// cells such as `mass`/`centroid` are resolved by
+/// `run_post_processes`/`post_process_geometry_queries`) or to evaluate it on a
+/// kernel-less one; and by `cmd_check`'s no-purpose kernel gate.
 pub(crate) fn module_has_geometry(module: &reify_compiler::CompiledModule) -> bool {
     module.templates.iter().any(|t| {
         t.realizations.iter().any(|r| !r.operations.is_empty())

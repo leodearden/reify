@@ -11,6 +11,7 @@ use crate::check_verdict::{
     merge_build_diagnostics, merge_post_build_verdicts, strip_diagnostics_reproduced_by,
 };
 use crate::constraint_report::{finish_check, report_achieved_deviations, report_eval_output};
+use crate::geometry_routing::{FrontEnd, geometry_routed_front_end};
 use crate::help::CHECK_USAGE;
 use crate::module_capabilities::{
     module_has_dfm_rule, module_has_geometric_conforms, module_has_geometry,
@@ -146,9 +147,9 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
         //     on the build()/tessellate() path. Without it those cells stay
         //     `undef` and every constraint reading one degrades to
         //     Indeterminate — a check that is silent about geometry it never
-        //     realized. `cmd_eval` already routes this way (its
-        //     `module_has_geometry` branch is the precedent); this makes
-        //     `check` agree. Same predicate, no new detection logic.
+        //     realized. `cmd_eval` already routes this way (through
+        //     [`geometry_routed_front_end`], which is the precedent); this
+        //     makes `check` agree. Same predicate, no new detection logic.
         //
         // amend (reviewer suggestion: robustness_routing) — these were
         // previously two mutually-exclusive `else if` arms with geometric
@@ -233,11 +234,10 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
                 // available here, and `merge_post_build_verdicts` below adopts
                 // them where check() had nothing better. See that helper.
                 //
-                // `realize_for_check`, NOT `build()` (esc-5748-6): `build()`
-                // also runs the Phase-B product-export walk, whose EXPORT-ONLY
+                // `realize_for_check`, NOT `build()` (esc-5748-6; the reason is
+                // in [`geometry_routed_front_end`]'s doc): the export walk's
                 // diagnostics were harmless while the whole `BuildResult` was
-                // discarded but are false errors now that the merge is live —
-                // `check` exports nothing.
+                // discarded, but are false errors now that the merge is live.
                 //
                 // COST, recorded not paid down (task 5748 → #5973): adding
                 // `has_geometry` to this gate means a plain geometry module —
@@ -390,41 +390,27 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
             }
         }
 
-        let checker = SimpleConstraintChecker;
-        // D1 item 2 (task 5748): a geometry-bearing module goes through
-        // `build()` here, exactly as `cmd_eval` already does (cmd/eval.rs, its
-        // `module_has_geometry`-gated branch). Without it this branch realizes
+        // D1 item 2 (task 5748): a geometry-bearing module is realized here,
+        // as under `reify eval`; [`geometry_routed_front_end`] does the routing
+        // and its doc gives the reasons. Without it this branch realizes
         // nothing, so `compile_geometry_op` diagnostics are never even PRODUCED
         // and geometry-query value cells stay `undef`.
         //
-        // `Engine::with_registered_kernel` (engine_admin.rs) attaches a
-        // GEOMETRY kernel; both arms take the solver and the compute
-        // trampolines from `configured_check_build_engine`, with no persistent
-        // cache, exactly as the no-purpose path does.
+        // The engine comes from `configured_check_build_engine` — the solver
+        // and the compute trampolines, with no persistent cache — exactly as on
+        // the no-purpose path.
         //
         // The engine must outlive the branch: `activate_purpose` /
         // `activate_purpose_with_bindings` / `is_purpose_active` /
         // `check_constraints_with_values` / `run_gdt_check_passes` are all
         // called on it below.
-        let used_build = module_has_geometry(program.evaluated());
-        let (values, front_end_diagnostics, mut engine, evaluated) = if used_build {
-            let mut engine = configured_check_build_engine(|posture| {
-                reify_eval::Engine::with_registered_kernel(posture, Box::new(checker))
-            });
-            // `realize_for_check`, not `build()` — same esc-5748-6 reason as
-            // sub-path (b) above: `check` writes no artifact, so the Phase-B
-            // export walk's diagnostics would be user-visible false errors.
-            let evaluated = engine.load(program);
-            let r = engine.realize_for_check(&evaluated);
-            (r.values, r.diagnostics, engine, evaluated)
-        } else {
-            let mut engine = configured_check_build_engine(|posture| {
-                reify_eval::Engine::new(posture, Box::new(checker), None)
-            });
-            let evaluated = engine.load(program);
-            let r = engine.eval(&evaluated);
-            (r.values, r.diagnostics, engine, evaluated)
-        };
+        let FrontEnd {
+            values,
+            diagnostics: front_end_diagnostics,
+            mut engine,
+            evaluated,
+            realized,
+        } = geometry_routed_front_end(program, configured_check_build_engine);
 
         // Activate each purpose in flag order; one check_constraints_with_values
         // call after the loop collects results for ALL injected constraints.
@@ -497,7 +483,7 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
 
         // GD&T legality pass (task 4589): runs over post-eval values identically
         // to the non-purpose branch.  Computed HERE, ahead of the diagnostic
-        // assembly, because the `used_build` arm needs it to identify the
+        // assembly, because the `realized` arm needs it to identify the
         // realization's redundant copy of the same pass (see
         // `strip_diagnostics_reproduced_by`).  Folded in below, before
         // `report_eval_output`, so the error prints to stderr alongside the
@@ -505,7 +491,7 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
         let gdt_diagnostics = engine.run_gdt_check_passes(&evaluated, &values);
 
         // Front-end diagnostics first, then check diagnostics — chronological order.
-        let mut diagnostics = if used_build {
+        let mut diagnostics = if realized {
             // D2 (task 5748) for sub-path (c). The realization re-runs the eval
             // front-end internally, so its list BOTH carries internal
             // duplicates (measured on `tests/fixtures/mirror_bare_origin.ri`:
@@ -555,7 +541,7 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
         // BOTH arms append the legality pass's output the same plain way, so
         // multiplicity is whatever this one authoritative run produced —
         // one line per callout, two distinct callouts of the same
-        // characteristic included. The `used_build` arm's realization carried a
+        // characteristic included. The `realized` arm's realization carried a
         // second copy of the same pass (`realize_for_check` →
         // `build_with_geometry_output` seeds its diagnostic list from
         // `Engine::check`, which ends by extending with `run_gdt_check_passes`);
