@@ -334,10 +334,33 @@ mod tests {
     }
 
     /// A type-list predicate ("Bool and Int are discrete") would send this
-    /// component to CP-SAT, which cannot enumerate an unbounded Int and would
-    /// turn today's DimensionalSolver answer into a new failure.
+    /// component to CP-SAT, which cannot enumerate an Int bounded on one side
+    /// only and would turn today's DimensionalSolver answer into a new failure.
     #[test]
     fn a_bool_beside_an_unenumerable_int_falls_through_rather_than_failing_in_cpsat() {
+        let int_ref = || value_ref_typed(ENTITY, "n", Type::Int);
+        let p = problem(
+            vec![bool_auto("flag"), engine_int_auto("n")],
+            vec![
+                eq(bool_ref("flag"), literal(Value::Bool(true))),
+                ge(int_ref(), literal(Value::Int(2))),
+            ],
+            None,
+        );
+
+        assert_cpsat_cannot_answer(&p);
+        assert_same_outcome(DiscreteFirstFallback.solve(&p), DimensionalSolver.solve(&p));
+        assert_same_outcome(
+            DiscreteFirstFallback.solve_with_dispatch(&p, None),
+            DimensionalSolver.solve(&p),
+        );
+    }
+
+    /// An engine-shaped Int auto that the component's constraints bound on
+    /// both sides is enumerable, so a Bool beside it leaves the component
+    /// all-discrete and CP-SAT answers it with an exact `Value::Int`.
+    #[test]
+    fn a_bool_beside_a_constraint_bounded_int_is_answered_by_cpsat() {
         let int_ref = || value_ref_typed(ENTITY, "n", Type::Int);
         let p = problem(
             vec![bool_auto("flag"), engine_int_auto("n")],
@@ -349,11 +372,18 @@ mod tests {
             None,
         );
 
-        assert_cpsat_cannot_answer(&p);
-        assert_same_outcome(DiscreteFirstFallback.solve(&p), DimensionalSolver.solve(&p));
+        let solved = DiscreteFirstFallback.solve(&p);
+        match &solved {
+            SolveResult::Solved { values, .. } => match values.get(&vcid(ENTITY, "n")) {
+                Some(Value::Int(n)) => assert!((2..=4).contains(n), "n = {n}"),
+                other => panic!("expected an exact Int for n; got {other:?}"),
+            },
+            other => panic!("expected Solved; got {other:?}"),
+        }
+        assert_same_outcome(solved, CpSatSolver.solve(&p));
         assert_same_outcome(
             DiscreteFirstFallback.solve_with_dispatch(&p, None),
-            DimensionalSolver.solve(&p),
+            CpSatSolver.solve(&p),
         );
     }
 }

@@ -711,3 +711,113 @@ fn registry_integration_logical_solver() {
         other => panic!("expected Solved, got {:?}", other),
     }
 }
+
+// ---------------------------------------------------------------------------
+// #9267: an Int auto bounded only by constraints reads its range from the
+// domain table — the engine shape, with no explicit box.
+// ---------------------------------------------------------------------------
+
+/// One engine-shaped (`bounds: None`) Int auto `Part.n` under `constraints`,
+/// numbered in order.
+fn engine_int_problem(constraints: Vec<reify_ir::CompiledExpr>) -> ResolutionProblem {
+    ResolutionProblem {
+        dependent_cells: Vec::new(),
+        auto_params: vec![AutoParam {
+            id: vcid("Part", "n"),
+            param_type: Type::Int,
+            bounds: None,
+            free: false,
+        }],
+        constraints: constraints
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| (cnid("Part", i as u32), c))
+            .collect(),
+        current_values: ValueMap::new(),
+        objective: None,
+        functions: vec![].into(),
+    }
+}
+
+fn n_ref() -> reify_ir::CompiledExpr {
+    value_ref_typed("Part", "n", Type::Int)
+}
+
+/// Every enumerated value of `Part.n`, in enumeration order, from a complete
+/// enumeration.
+fn enumerated_n(problem: &ResolutionProblem) -> Vec<i64> {
+    match CpSatSolver.solve_all(problem, 100) {
+        reify_constraints::SolveAllResult::Enumerated {
+            solutions,
+            complete: true,
+        } => solutions
+            .iter()
+            .map(|solution| match solution.get(&vcid("Part", "n")) {
+                Some(Value::Int(n)) => *n,
+                other => panic!("expected an Int for n, got {other:?}"),
+            })
+            .collect(),
+        other => panic!("expected a complete enumeration, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_int_auto_bounded_only_by_constraints_is_solved_and_enumerated() {
+    let problem = engine_int_problem(vec![
+        ge(n_ref(), literal(Value::Int(2))),
+        le(n_ref(), literal(Value::Int(6))),
+    ]);
+    match CpSatSolver.solve(&problem) {
+        SolveResult::Solved { values, .. } => match values.get(&vcid("Part", "n")) {
+            Some(Value::Int(n)) => assert!((2..=6).contains(n), "n = {n}"),
+            other => panic!("expected an Int for n, got {other:?}"),
+        },
+        other => panic!("expected Solved, got {other:?}"),
+    }
+    assert_eq!(enumerated_n(&problem), vec![2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn strict_constraints_exclude_their_own_value_from_the_int_range() {
+    let problem = engine_int_problem(vec![
+        gt(n_ref(), literal(Value::Int(1))),
+        lt(n_ref(), literal(Value::Int(7))),
+    ]);
+    assert_eq!(enumerated_n(&problem), vec![2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn a_contradictory_int_bracket_is_refuted_before_any_search() {
+    let problem = engine_int_problem(vec![
+        ge(n_ref(), literal(Value::Int(5))),
+        le(n_ref(), literal(Value::Int(3))),
+    ]);
+    match CpSatSolver.solve(&problem) {
+        SolveResult::Infeasible { diagnostics } => assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::ConstraintRefuted)),
+            "{diagnostics:?}"
+        ),
+        other => panic!("expected a ConstraintRefuted Infeasible, got {other:?}"),
+    }
+    match CpSatSolver.solve_all(&problem, 100) {
+        reify_constraints::SolveAllResult::Enumerated {
+            solutions,
+            complete: true,
+        } => assert!(solutions.is_empty(), "{solutions:?}"),
+        other => panic!("expected a complete, empty enumeration, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_one_sided_int_auto_stays_non_enumerable() {
+    let problem = engine_int_problem(vec![ge(n_ref(), literal(Value::Int(2)))]);
+    match CpSatSolver.solve(&problem) {
+        SolveResult::NoProgress { reason } => assert!(
+            reason.contains("integer auto param Part.n has no bounds; cannot enumerate domain"),
+            "{reason}"
+        ),
+        other => panic!("expected NoProgress, got {other:?}"),
+    }
+}

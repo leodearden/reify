@@ -1141,6 +1141,63 @@ mod tests {
         );
     }
 
+    /// An engine-shaped (`bounds: None`) `Int` auto that its component's
+    /// constraints bound on both sides is enumerable, so routing contributes
+    /// nothing for it, exactly as for the explicitly bounded auto above; bound
+    /// on one side only, it stays `Dimensional`.
+    ///
+    /// Asked of `domain_of_auto` directly because no component makes the
+    /// answer visible: a constraint that bounds `n` reads it syntactically, so
+    /// the classifier already calls that constraint numeric and a component
+    /// holding it is never `Logical`; and a bound written inside the `Bool`
+    /// cell's body is not one the domain derivation reads.
+    #[test]
+    fn an_engine_int_auto_bounded_on_both_sides_by_its_constraints_is_enumerable() {
+        let n = ValueCellId::new("S", "n");
+        let auto = AutoParam {
+            id: n.clone(),
+            param_type: Type::Int,
+            bounds: None,
+            free: true,
+        };
+        let int_cmp = |index: u32, op: BinOp, bound: i64| {
+            (
+                ConstraintNodeId::new("S", index),
+                CompiledExpr::binop(
+                    op,
+                    CompiledExpr::value_ref(n.clone(), Type::Int),
+                    CompiledExpr::literal(Value::Int(bound), Type::Int),
+                    Type::Bool,
+                ),
+            )
+        };
+        let routing_of = |constraints: Vec<(ConstraintNodeId, CompiledExpr)>| {
+            let problem = reify_ir::ResolutionProblem {
+                auto_params: vec![auto.clone()],
+                constraints,
+                current_values: reify_ir::ValueMap::new(),
+                objective: None,
+                functions: Vec::new().into(),
+                dependent_cells: Vec::new(),
+            };
+            let table = crate::solver::derive_domains(&problem, None)
+                .expect("fixture integrity: the bounds are satisfiable");
+            domain_of_auto(&auto, &problem.constraints, || table.get(0))
+        };
+
+        assert_eq!(
+            routing_of(vec![int_cmp(0, BinOp::Ge, 0), int_cmp(1, BinOp::Le, 3)]),
+            None,
+            "0 <= n <= 3 is a four-value domain CP-SAT enumerates, so `n` must \
+             leave a `Logical` component alone",
+        );
+        assert_eq!(
+            routing_of(vec![int_cmp(0, BinOp::Ge, 0)]),
+            Some(ConstraintDomain::Dimensional),
+            "n >= 0 alone is no enumerable domain",
+        );
+    }
+
     /// A `Type::String` auto behind a `Bool` cell must route to the FALLBACK.
     ///
     /// `String` falls under `build_variable_domain`'s `other =>` catch-all
