@@ -109,6 +109,8 @@ pub use boolean_parallelism::{
 };
 #[cfg(has_occt)]
 mod step_document;
+#[cfg(has_occt)]
+mod topological_weld;
 #[cfg(all(has_occt, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub use step_document::xstep_cascade_unit_for_test;
@@ -1392,6 +1394,20 @@ impl OcctKernel {
 
     pub fn tessellate(&self, handle: GeometryHandleId, tolerance: f64) -> Result<Mesh, TessError> {
         query::tessellate(&self.store, handle, tolerance)
+    }
+
+    /// [`GeometryKernel::tessellate_with_topology`](reify_ir::GeometryKernel::tessellate_with_topology)
+    /// for this kernel: OCCT reads the triangulations and edge polygons,
+    /// `topological_weld` joins them.
+    pub fn tessellate_with_topology(
+        &self,
+        handle: GeometryHandleId,
+        tolerance: f64,
+    ) -> Result<reify_ir::TessellatedBody, GeometryError> {
+        let shape = self.store.get(handle)?;
+        let raw = ffi::ffi::tessellate_shape_with_topology(shape, tolerance)
+            .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
+        topological_weld::tessellated_body(raw)
     }
 
     /// Sampled max facet-chord deviation (SI metres) of `mesh` from the exact
