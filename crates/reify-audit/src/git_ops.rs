@@ -1214,6 +1214,8 @@ pub struct MockGitOps {
     rename_target_for_path: HashMap<(String, String), String>,
     /// Methods that fail whatever they are asked; see [`MockGitOps::fail`].
     failing: HashSet<GitMethod>,
+    /// How many times `ls_files` was called; see [`MockGitOps::ls_files_calls`].
+    ls_files_calls: AtomicUsize,
 }
 
 /// A [`GitOps`] method, named so a test can make every call of it fail.
@@ -1240,6 +1242,12 @@ impl MockGitOps {
     // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
     pub fn fail(&mut self, method: GitMethod) {
         self.failing.insert(method);
+    }
+
+    /// How many times [`GitOps::ls_files`] has been called on this mock.
+    // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
+    pub fn ls_files_calls(&self) -> usize {
+        self.ls_files_calls.load(Ordering::Relaxed)
     }
 
     /// `Err` with the injected failure when `method` was made to [`fail`](MockGitOps::fail).
@@ -1467,6 +1475,7 @@ impl GitOps for MockGitOps {
     }
 
     fn ls_files(&self) -> Result<TrackedFiles, EnumerationError> {
+        self.ls_files_calls.fetch_add(1, Ordering::Relaxed);
         self.injected(GitMethod::LsFiles)
             .map_err(EnumerationError::Git)?;
         TrackedFiles::new(self.ls_files.clone())

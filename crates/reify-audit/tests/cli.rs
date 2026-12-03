@@ -971,6 +971,9 @@ mod cli {
     fn task_spot_check_finds_phantom_done_when_running_all_detectors() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
+        // A tree PTODO and PDSSENTINEL can enumerate, so the all-detector run
+        // reports on the task rather than on an unenumerable root.
+        common::index_fixture::init_git_repo_with_one_commit(dir);
 
         let tasks = vec![
             task_fixture("3242", "done", Some("merged"), Some("deadbeef")),
@@ -1142,6 +1145,8 @@ mod cli {
     fn default_sweep_over_more_than_fifty_tasks_does_not_panic() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
+        // A tree the sweep's PTODO and PDSSENTINEL can enumerate.
+        common::index_fixture::init_git_repo_with_one_commit(dir);
         let tasks: Vec<serde_json::Value> = (0..51)
             .map(|i| task_fixture_with_files(&format!("3000{i:02}"), "pending", None, None, &[]))
             .collect();
