@@ -14,7 +14,9 @@ run_all.sh discovers `test_*.sh` only; the gate runs this file through its
 thin wrapper tests/infra/test_verify_executor_contract.sh.
 """
 
+import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -28,19 +30,26 @@ INFRA_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA_DIR))
 from executor_harness import (  # noqa: E402
     EXECUTED_KINDS,
+    SEMAPHORE_LIB,
     apply_overlay,
     cargo_knob,
     discard_farm,
     executed_renders,
     forbidden_lines,
+    hold_slot,
     json_plan,
     last_line,
+    launch_py,
     plan_steps,
+    plant_release_artifacts,
     run_many_py,
+    run_py,
     stubbed,
     tool_knob,
 )
-from scope_record_harness import discard_clone, the_clone  # noqa: E402
+from proc_strays import kill_strays, strays  # noqa: E402
+from scope_record_harness import Clone, discard_clone, the_clone  # noqa: E402
+from selective_infra_leaf_fixture import build_task_branch_fixture  # noqa: E402
 from verify_ledger_env import hermetic_env  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -52,6 +61,10 @@ EMPTY_PLAN = ("typecheck", "--scope", "staged")
 FAILING_TOOL = "scripts/check-manifold-deps.sh"
 LAST_STEP_TOOL = "scripts/tree-sitter-freshness.sh check"
 EVENT_LOG = "events.log"
+TEST_ALL = ("test", "--scope", "all")
+SLOT_EVENTS = "slot-events.log"
+ATTEMPT_SIDECAR = "attempt.json"
+PROBE_MEMBER = "tests/infra/test_verify_zz_probe.sh"
 
 
 def tearDownModule():
@@ -322,6 +335,199 @@ class TestExecutorCore(unittest.TestCase):
             last_line(outcome.stderr),
             "verify.sh: nothing to verify (action=typecheck scope=staged) — no commands in plan.",
         )
+
+
+def _slot_events(inputs: Path):
+    return {"REIFY_SLOT_EVENT_LOG": str(inputs / SLOT_EVENTS)}
+
+
+def _attempt_sidecar(inputs: Path):
+    return {"REIFY_VERIFY_ATTEMPT_SIDECAR": str(inputs / ATTEMPT_SIDECAR)}
+
+
+def _leaf_probe(inputs: Path):
+    return {
+        **_event_log(inputs),
+        "PROBE_RECORD": str(inputs / "probe-record"),
+    }
+
+
+@dataclass(frozen=True)
+class RegionSeen:
+    """What a test-plan run left on disk, read before its scratch dir is deleted."""
+
+    bash_env_ran: bool
+    attempt: str | None
+    generated_configs: tuple[str, ...]
+
+
+def _region_seen(side) -> RegionSeen:
+    sidecar = side.inputs / ATTEMPT_SIDECAR
+    return RegionSeen(
+        bash_env_ran=(side.inputs / "bash-env-ran").exists(),
+        attempt=sidecar.read_text(encoding="utf-8") if sidecar.exists() else None,
+        generated_configs=tuple(sorted(p.name for p in (side.root / "tmp").glob("reify-nextest-occt.*"))),
+    )
+
+
+def _await_readable(fd: int, what: str, also: int | None = None):
+    """Block until `fd` is readable; fail if `also` (a pidfd) becomes readable first, or after the hang guard."""
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    if also is not None:
+        poller.register(also, select.POLLIN)
+    ready = dict(poller.poll(HANG_GUARD_SECS * 1000))
+    if fd not in ready:
+        raise AssertionError(f"{what}: {'the run ended first' if ready else 'hang guard expired'}")
+
+
+class TestTestRegion(unittest.TestCase):
+    """SENTINEL steps run through the semaphore holder, never in verify itself (PRD D10 SENTINEL, §10 ε signal)."""
+
+    SCENARIOS = {
+        "pass": stubbed("test passes", *TEST_ALL),
+        "nextest 124": stubbed("cargo nextest run exits 124", *TEST_ALL, **{cargo_knob("nextest"): "124"}),
+        "bash env": stubbed("BASH_ENV set", *TEST_ALL, setup=_bash_env),
+        "merge": stubbed("merge-role test", *TEST_ALL, DF_VERIFY_ROLE="merge", setup=_attempt_sidecar),
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        clone = the_clone()
+        cls.addClassCleanup(clone.reset)
+        cls.clone = clone
+        plant_release_artifacts(clone)
+        apply_overlay([cls.SCENARIOS["pass"], cls.SCENARIOS["merge"]])
+        runs = run_many_py(cls.SCENARIOS.values(), _region_seen)
+        cls.runs = dict(zip(cls.SCENARIOS, runs))
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="executor-region-")
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name)
+        self.addCleanup(kill_strays, str(self.scratch))
+
+    def outcome(self, name):
+        return self.runs[name][0].outcome
+
+    def seen(self, name) -> RegionSeen:
+        return self.runs[name][1]
+
+    def launch(self, scenario):
+        launched = launch_py(scenario, self.scratch)
+        self.addCleanup(launched.close)
+        return launched
+
+    def holders(self) -> list[int]:
+        needle = f"{self.clone.root}/{SEMAPHORE_LIB}"
+        return [pid for pid, cmdline in strays(needle) if "--hold" in cmdline.split()]
+
+    def test_a_failing_nextest_run_exits_with_its_status(self):
+        outcome = self.outcome("nextest 124")
+        self.assertEqual(outcome.returncode, 124, outcome.stderr)
+        last = last_line(outcome.stderr)
+        self.assertTrue(last.startswith("verify.sh: FAILED (exit 124): "), last)
+        self.assertIn("cargo nextest run --workspace", last)
+
+    def test_a_passing_test_run_prints_no_held_line(self):
+        outcome = self.outcome("pass")
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(last_line(outcome.stderr), "verify.sh: all checks passed (action=test profile=debug scope=all).")
+        self.assertNotIn("held", outcome.stdout.splitlines())
+
+    def test_slot_rows_carry_the_holders_pid_not_verifys(self):
+        launched = self.launch(stubbed("slot events", *TEST_ALL, setup=_slot_events))
+        outcome = launched.finish()
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        log = launched.inputs / SLOT_EVENTS
+        acquired, released = event_rows(log, "ACQUIRE"), event_rows(log, "RELEASE")
+        self.assertEqual(len(acquired), 1, log.read_text(encoding="utf-8") if log.exists() else "no slot event log")
+        self.assertEqual(released, acquired)
+        self.assertNotEqual(acquired[0], launched.proc.pid)
+
+    def test_a_held_slot_refuses_with_tempfail(self):
+        lock = self.scratch / "contended.lock"
+        with hold_slot(lock):
+            side = run_py(
+                stubbed(
+                    "slot held by a contender",
+                    *TEST_ALL,
+                    REIFY_TEST_SEMAPHORE_LOCK=str(lock),
+                    REIFY_TEST_SEMAPHORE_WAIT="0",
+                )
+            )
+        self.assertEqual(side.outcome.returncode, 75, side.outcome.stderr)
+        self.assertEqual(last_line(side.outcome.stderr), "verify.sh: FAILED (exit 75): test-run semaphore acquire")
+
+    def test_sigkill_of_verify_still_releases_the_slot(self):
+        fifo = self.scratch / "nextest.fifo"
+        os.mkfifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        launched = self.launch(
+            stubbed(
+                "SIGKILL while a region step blocks",
+                *TEST_ALL,
+                setup=_slot_events,
+                **{cargo_knob("nextest", "FIFO"): str(fifo)},
+            )
+        )
+        verify = os.pidfd_open(launched.proc.pid)
+        self.addCleanup(os.close, verify)
+        _await_readable(reader, "the region step's handshake", also=verify)
+        self.assertEqual(len(os.read(reader, 4096).split()), 3)
+        holders = self.holders()
+        self.assertEqual(len(holders), 1, f"holders found: {holders}")
+        holder = os.pidfd_open(holders[0])
+        self.addCleanup(os.close, holder)
+        launched.proc.kill()
+        launched.proc.wait()
+        _await_readable(holder, "the holder's exit")
+        self.assertEqual(event_rows(launched.inputs / SLOT_EVENTS, "RELEASE"), holders)
+
+    def test_bash_env_is_never_read(self):
+        self.assertEqual(self.outcome("bash env").returncode, 0, self.outcome("bash env").stderr)
+        self.assertFalse(self.seen("bash env").bash_env_ran)
+
+    def test_a_merge_run_writes_the_attempt_sidecar(self):
+        outcome = self.outcome("merge")
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        attempt = self.seen("merge").attempt
+        self.assertIsNotNone(attempt, "no attempt sidecar written")
+        stamp = json.loads(attempt)
+        self.assertEqual(sorted(stamp), ["profiles", "timestamp", "tree_oid"])
+        self.assertEqual(stamp["profiles"], "debug release")
+
+    def test_no_generated_nextest_config_is_left(self):
+        for name in self.SCENARIOS:
+            with self.subTest(scenario=name):
+                self.assertEqual(self.seen(name).generated_configs, ())
+
+    def test_no_line_matches_a_d8_forbidden_pattern(self):
+        for name in self.SCENARIOS:
+            with self.subTest(scenario=name):
+                self.assertEqual(forbidden_lines(self.outcome(name)), [])
+
+    def test_the_event_log_reaches_steps_but_not_the_selective_infra_leaf(self):
+        fixture = self.scratch / "fixture"
+        fixture.mkdir()
+        build_task_branch_fixture(fixture)
+        tree = Clone(fixture)
+        scenario = stubbed("selective-infra leaf", "test", "--scope", "branch", DF_VERIFY_ROLE="task", setup=_leaf_probe)
+        apply_overlay([scenario], tree)
+        probe = fixture / PROBE_MEMBER
+        probe.parent.mkdir(parents=True)
+        probe.write_text('printf \'%s\\n\' "${REIFY_VERIFY_EVENT_LOG-<unset>}" > "$PROBE_RECORD"\n', encoding="utf-8")
+        seen = []
+        side = run_py(scenario, tree, lambda ran: seen.append(_leaf_seen(ran)))
+        self.assertEqual(side.outcome.returncode, 0, side.outcome.stderr)
+        probe_record, env_record, event_log = seen[0]
+        self.assertEqual(probe_record, "<unset>\n")
+        self.assertIn(f"cargo REIFY_VERIFY_EVENT_LOG={event_log}", env_record.splitlines())
+
+
+def _leaf_seen(side) -> tuple[str, str, str]:
+    return _read(side.inputs / "probe-record"), _read(side.inputs / "env-record"), str(side.inputs / EVENT_LOG)
 
 
 if __name__ == "__main__":

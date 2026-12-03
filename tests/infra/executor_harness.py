@@ -14,9 +14,11 @@ so a ledger or TMPDIR one side writes is never the other's input: the root
 holds a private TMPDIR, semaphore lock, ledger dir, sweep ledger, PSI
 dispatch file and stub log. Inputs both sides read (a pressure file, say)
 come from the scenario's setup, under one directory shared by both sides.
-verify.py alone runs through run_py the same way. Admission stays
-off unless a scenario turns it on, both jobserver FIFO knobs point at a
-non-FIFO, and the nextest probe never sleeps.
+verify.py alone runs through run_py the same way, or through launch_py,
+which returns the running process for a test that must signal it or know its
+pid. Admission stays off unless a scenario turns it on, both jobserver FIFO
+knobs point at a non-FIFO, and the nextest probe never sleeps. hold_slot
+holds a lock's one test-run slot from outside, for contention.
 
 compare() is byte-for-byte on the exit code, stdout and stderr once both
 sides are normalised: pids, each side's scratch root, generated temp names
@@ -29,9 +31,11 @@ each repo script a TOOL step runs with the same kind of stub, so no executed
 step does real work.
 """
 
+import contextlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
@@ -42,9 +46,19 @@ from pathlib import Path
 INFRA_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA_DIR))
 from plan_parity_harness import JOBSERVER_FIFO_KNOBS, SYSTEM_BIN_DIRS, write_stub  # noqa: E402
-from scope_record_harness import Clone, Outcome, base_env, run_command, the_clone  # noqa: E402,F401
+from scope_record_harness import (  # noqa: E402,F401
+    HANG_GUARD_SECS,
+    Clone,
+    Outcome,
+    base_env,
+    run_command,
+    the_clone,
+)
 
+REPO_ROOT = INFRA_DIR.parents[1]
 PYTHON = "/usr/bin/python3"
+SEMAPHORE_LIB = "scripts/lib_test_semaphore.sh"
+RELEASE_ARTIFACTS = ("target/release/reify-audit",)
 CONCURRENT_SCENARIOS = 8
 SIDES = ("bash", "py")
 ADMISSION_OFF = {"REIFY_PSI_GATE_DISABLE": "1", "REIFY_COMPILE_GATE_DISABLE": "1"}
@@ -128,12 +142,26 @@ def _command(side: str, clone: Clone, cwd: Path, argv: tuple[str, ...]) -> list[
     return [PYTHON, "-I", "-B", os.path.relpath(clone.root / "scripts" / "verify.py", cwd), *argv]
 
 
+def _cwd(clone: Clone, scenario: Scenario) -> Path:
+    return clone.root / scenario.cwd if scenario.cwd else clone.root
+
+
 def _run_side(clone: Clone, scenario: Scenario, side: str, scratch: Path, overrides) -> Side:
     root = scratch / side
     env = scenario_env(root, overrides)
-    cwd = clone.root / scenario.cwd if scenario.cwd else clone.root
+    cwd = _cwd(clone, scenario)
     raw = run_command(_command(side, clone, cwd, scenario.argv), env, cwd)
     return Side(normalised(raw, root), root, scratch / "inputs")
+
+
+def _set_up(scenario: Scenario, scratch: Path) -> dict:
+    """Create `scratch`'s shared inputs dir, run the scenario's setup in it; the env overrides."""
+    inputs = scratch / "inputs"
+    inputs.mkdir()
+    overrides = dict(scenario.env)
+    if scenario.setup is not None:
+        overrides.update(scenario.setup(inputs) or {})
+    return overrides
 
 
 def _run_sides(scenario: Scenario, sides: tuple[str, ...], clone: Clone, keep) -> tuple[Side, ...]:
@@ -144,11 +172,7 @@ def _run_sides(scenario: Scenario, sides: tuple[str, ...], clone: Clone, keep) -
     """
     with tempfile.TemporaryDirectory(prefix="executor-parity-") as scratch_name:
         scratch = Path(scratch_name)
-        inputs = scratch / "inputs"
-        inputs.mkdir()
-        overrides = dict(scenario.env)
-        if scenario.setup is not None:
-            overrides.update(scenario.setup(inputs) or {})
+        overrides = _set_up(scenario, scratch)
         ran = tuple(_run_side(clone, scenario, side, scratch, overrides) for side in sides)
         if keep is not None:
             keep(*ran)
@@ -180,6 +204,81 @@ def run_many(scenarios, clone: Clone | None = None) -> list[tuple[Scenario, Pair
     with ThreadPoolExecutor(max_workers=CONCURRENT_SCENARIOS) as pool:
         pairs = list(pool.map(lambda s: run_both(s, clone), scenarios))
     return list(zip(scenarios, pairs))
+
+
+@dataclass(frozen=True)
+class Launched:
+    """verify.py started on a scenario and not yet waited for: fds 1-2 are pipes, and it leads its own session."""
+
+    proc: subprocess.Popen
+    root: Path
+    inputs: Path
+
+    def finish(self) -> Outcome:
+        """Drain both streams to EOF and reap; the outcome, normalised."""
+        stdout, stderr = self.proc.communicate(timeout=HANG_GUARD_SECS)
+        raw = Outcome(self.proc.returncode, stdout.decode("utf-8"), stderr.decode("utf-8"))
+        return normalised(raw, self.root)
+
+    def close(self):
+        """SIGKILL it if it still runs, reap it and close its pipes, reading neither."""
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        self.proc.stdout.close()
+        self.proc.stderr.close()
+
+
+def launch_py(scenario: Scenario, scratch: Path, clone: Clone | None = None) -> Launched:
+    """Start verify.py on `scenario` as run_py would run it, under `scratch`, which the caller owns."""
+    clone = the_clone() if clone is None else clone
+    overrides = _set_up(scenario, scratch)
+    root = scratch / "py"
+    cwd = _cwd(clone, scenario)
+    proc = subprocess.Popen(
+        _command("py", clone, cwd, scenario.argv),
+        cwd=cwd,
+        env=scenario_env(root, overrides),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    return Launched(proc, root, scratch / "inputs")
+
+
+@contextlib.contextmanager
+def hold_slot(lock: Path) -> Iterator[subprocess.Popen]:
+    """A contender `bash scripts/lib_test_semaphore.sh --hold`, of the real tree, holding `lock`'s one slot.
+
+    Entered once the contender prints `held`; it is SIGKILLed on exit.
+    """
+    env = base_env(DF_VERIFY_ROLE="task", REIFY_TEST_SEMAPHORE_LOCK=str(lock))
+    contender = subprocess.Popen(
+        ["bash", str(REPO_ROOT / SEMAPHORE_LIB), "--hold"],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        if contender.stdout.readline() != b"held\n":
+            raise AssertionError(f"premise: the contender holds {lock}")
+        yield contender
+    finally:
+        contender.kill()
+        contender.wait()
+        contender.stdin.close()
+        contender.stdout.close()
+
+
+def plant_release_artifacts(clone: Clone | None = None):
+    """Create, empty, each release artifact a plan asserts after its (stubbed) pre-build; clone.reset() removes them."""
+    clone = the_clone() if clone is None else clone
+    for path in RELEASE_ARTIFACTS:
+        (clone.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (clone.root / path).touch()
 
 
 def run_many_py(scenarios, inspect: Callable[[Side], object], clone: Clone | None = None) -> list[tuple[Side, object]]:

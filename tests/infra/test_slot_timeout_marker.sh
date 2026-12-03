@@ -1426,6 +1426,7 @@ D_ROSTER=(
     test_verify_env_ambient_isolation.sh
     test_verify_events.sh
     test_verify_executor_contract.sh
+    test_verify_executor_parity.sh
     test_verify_policy.sh
     test_verify_semaphore_e2e.sh
 )
@@ -1599,6 +1600,17 @@ D_ROSTER=(
 #   (capture_output=True). CLEAN on the DESCRIPTION channel: the contended
 #   case's failure message carries the exit code only, never that run's
 #   captured stderr. Kept static-only: its value is the protocol, not
+#   contention.
+#   test_verify_executor_parity.sh (task 9101) -- bucket pool; direct route
+#   through its `.py` sibling, whose TestRegionParity runs bash verify.sh and
+#   verify.py with REIFY_TEST_SEMAPHORE_WAIT=0 against a private lock a
+#   contender holds, forcing a REAL deadline (exit 75) on every green run.
+#   Both sides run through scope_record_harness.run_command, so that funnel
+#   is the site. Measured CLEAN on the SITE channel: G scores 2 sites / 0
+#   unredirected in scope_record_harness.py -- run_command and the staged-
+#   index reader, both capture_output=True. CLEAN on the DESCRIPTION
+#   channel: a parity failure names the first differing line, which on a
+#   green run is never printed. Kept static-only: its value is parity, not
 #   contention.
 #   test_verify_policy.sh (task 9101) -- bucket pool; direct route through
 #   its `.py` sibling, whose TestSemaphoreExemption runs lib_test_semaphore.sh
@@ -3209,6 +3221,10 @@ G_MEMBERS=(
     # --hold` runs through Watched's Popen and one subprocess.run, which are
     # therefore the sites -- see G_SCAN below.
     test_verify_executor_contract.sh
+    # DIRECT route via its `.py` sibling (task 9101): its contended verify runs
+    # go through scope_record_harness.run_command, a subprocess.run, which is
+    # therefore the site -- see G_SCAN below.
+    test_verify_executor_parity.sh
     # DIRECT route via its `.py` sibling (task 9101): lib_test_semaphore.sh
     # runs through the module's single _run funnel, a subprocess.run, which is
     # therefore the site -- see G_SCAN below.
@@ -3238,6 +3254,7 @@ G_SITE=(
     'subprocess\.run\('
     '"\$(SEM|OCCT|LIB)"'
     'subprocess\.Popen\('
+    'subprocess\.(run|Popen)\('
     'subprocess\.(run|Popen)\('
     'subprocess\.(run|Popen)\('
     'subprocess\.(run|Popen)\('
@@ -3299,6 +3316,7 @@ G_SCAN=(
     test_verify_env_ambient_isolation.py
     test_verify_events.py
     test_verify_executor_contract.py
+    scope_record_harness.py
     test_verify_policy.py
     ''
 )

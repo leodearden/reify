@@ -15,6 +15,7 @@ thin wrapper tests/infra/test_verify_executor_parity.sh.
 
 import dataclasses
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -28,6 +29,8 @@ from executor_harness import (  # noqa: E402
     check_divergence,
     compare,
     discard_farm,
+    hold_slot,
+    run_both,
     run_many,
     stubbed,
     tool_knob,
@@ -36,6 +39,7 @@ from scope_record_harness import discard_clone, the_clone  # noqa: E402
 
 ROLES = (None, "merge", "offline", "background")
 TYPECHECK_ALL = ("typecheck", "--scope", "all")
+TEST_ALL = ("test", "--scope", "all")
 
 
 def tearDownModule():
@@ -61,6 +65,20 @@ def _pressure_file(avg10: str):
 def _missing_pressure(inputs: Path):
     missing = str(inputs / "no-such-pressure-file")
     return {"REIFY_PSI_GATE_PROC_PATH": missing, "REIFY_COMPILE_GATE_PROC_PATH": missing}
+
+
+def assert_pairs(case: unittest.TestCase, runs, cases):
+    """Each pair's bash side exits as its case expects, and both sides compare equal."""
+    for (scenario, pair), (_, bash_exit) in zip(runs, cases):
+        with case.subTest(scenario=scenario.label):
+            case.assertEqual(
+                pair.bash.outcome.returncode,
+                bash_exit,
+                f"premise: bash's exit code\n{pair.bash.outcome.stderr}",
+            )
+            difference = compare(pair.bash.outcome, pair.py.outcome)
+            if difference is not None:
+                case.fail(difference)
 
 
 class TestAdmissionParity(unittest.TestCase):
@@ -104,17 +122,7 @@ class TestAdmissionParity(unittest.TestCase):
 
     def test_gates(self):
         cases = list(self.scenarios())
-        runs = run_many(scenario for scenario, _ in cases)
-        for (scenario, pair), (_, bash_exit) in zip(runs, cases):
-            with self.subTest(scenario=scenario.label):
-                self.assertEqual(
-                    pair.bash.outcome.returncode,
-                    bash_exit,
-                    f"premise: bash's exit code\n{pair.bash.outcome.stderr}",
-                )
-                difference = compare(pair.bash.outcome, pair.py.outcome)
-                if difference is not None:
-                    self.fail(difference)
+        assert_pairs(self, run_many(scenario for scenario, _ in cases), cases)
 
 
 class TestCoreParity(unittest.TestCase):
@@ -144,17 +152,7 @@ class TestCoreParity(unittest.TestCase):
                 143,
             ),
         )
-        runs = run_many(scenario for scenario, _ in cases)
-        for (scenario, pair), (_, bash_exit) in zip(runs, cases):
-            with self.subTest(scenario=scenario.label):
-                self.assertEqual(
-                    pair.bash.outcome.returncode,
-                    bash_exit,
-                    f"premise: bash's exit code\n{pair.bash.outcome.stderr}",
-                )
-                difference = compare(pair.bash.outcome, pair.py.outcome)
-                if difference is not None:
-                    self.fail(difference)
+        assert_pairs(self, run_many(scenario for scenario, _ in cases), cases)
 
     def test_merge_head_from_a_foreign_cwd(self):
         merge_head = self.clone.merge_head()
@@ -173,6 +171,36 @@ class TestCoreParity(unittest.TestCase):
         )
         if failure is not None:
             self.fail(failure)
+
+
+class TestRegionParity(unittest.TestCase):
+    """The test-run semaphore region: the holder's lines, a region step's status and a refused slot, as bash's (PRD D10 SENTINEL)."""
+
+    @classmethod
+    def setUpClass(cls):
+        clone = the_clone()
+        cls.addClassCleanup(clone.reset)
+        apply_overlay([stubbed("test", *TEST_ALL)])
+
+    def test_region(self):
+        cases = (
+            (stubbed("test passes", *TEST_ALL), 0),
+            (stubbed("cargo nextest run exits 124", *TEST_ALL, **{cargo_knob("nextest"): "124"}), 124),
+        )
+        assert_pairs(self, run_many(scenario for scenario, _ in cases), cases)
+
+    def test_a_held_slot(self):
+        with tempfile.TemporaryDirectory(prefix="executor-parity-lock-") as scratch:
+            lock = Path(scratch) / "contended.lock"
+            scenario = stubbed(
+                "slot held by a contender",
+                *TEST_ALL,
+                REIFY_TEST_SEMAPHORE_LOCK=str(lock),
+                REIFY_TEST_SEMAPHORE_WAIT="0",
+            )
+            with hold_slot(lock):
+                pair = run_both(scenario)
+        assert_pairs(self, [(scenario, pair)], [(scenario, 75)])
 
 
 if __name__ == "__main__":
