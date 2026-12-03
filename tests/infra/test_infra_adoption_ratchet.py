@@ -273,7 +273,7 @@ class RealManifest(TempRoot):
             r'''_plan_segs() { printf '%s\n' "$1" | grep -v '^#' || true; }''',
             '    env DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all '
             "--print-plan 2>/dev/null || true",
-            r'''assert "W3: all plan capture is complete" plan_capture_complete "$_PLAN_W3_FULL"''',
+            '''assert "W3: verify.sh all --print-plan still emits 'verify.sh psi-gate'" \\''',
         ):
             with self.subTest(shape):
                 self.assertIsNone(pattern.search(shape))
