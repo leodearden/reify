@@ -572,10 +572,22 @@ fn describe_free(e: FreeFormError) -> Cow<'static, str> {
         FreeFormError::SearchDidNotConverge { defect: None } => {
             "search did not converge — the combined fixed point's force-density matrix \
              is a valid free-standing form, but its geometry did not reach equilibrium \
-             before the iteration budget or stall guard ended the search; try an \
-             initial node placement closer to the expected form"
+             before the iteration budget ran out; try an initial node placement closer \
+             to the expected form"
                 .into()
         }
+        FreeFormError::GeometryRelaxationStalled {
+            surface_to_line_ratio,
+        } => format!(
+            "geometry relaxation stalled — the densities make the combined force-density \
+             matrix a valid free-standing form, but the node geometry stopped moving short \
+             of equilibrium, so the solve stopped early; the largest surface stress is \
+             {surface_to_line_ratio:.3}× the smallest line force density, and when that \
+             ratio is large the membrane dominates the line prestress and stalls the \
+             relaxation this way: lower the surface stresses relative to the seed ratios, \
+             or start from a node placement closer to the expected form"
+        )
+        .into(),
         FreeFormError::SingularRecovery => {
             "singular recovery — null-space coordinate recovery failed to produce a \
              3-D realisation; try a less degenerate initial node placement"
