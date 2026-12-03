@@ -344,13 +344,14 @@ TASKS_EOF
 # known-fail task's files, so P5's rescue questions (log --grep, ls-tree) are
 # ANSWERED "no". In a root git cannot answer in, P5 reports the phantom-done
 # only as an uncorroborated Low, which exits 0 and would fail 4b for the wrong
-# reason. The inherited GIT_* variables are dropped so a hook environment
-# cannot redirect these commands at another repository.
-if ! env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
-        bash -c 'git -C "$1" init -q --initial-branch=main \
-            && git -C "$1" -c user.name=smoke-predone -c user.email=smoke-predone@automation.reify.invalid \
-                -c commit.gpgsign=false commit -q --allow-empty -m "smoke fixture"' \
-        -- "$SMOKE_TMPDIR"; then
+# reason. The repository-redirect variables are scrubbed so a hook environment
+# cannot point these commands at another repository.
+# shellcheck source=scripts/lib_git_env_scrub.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib_git_env_scrub.sh"
+if ! { reify_git_env_scrub git -C "$SMOKE_TMPDIR" init -q --initial-branch=main \
+        && reify_git_env_scrub git -C "$SMOKE_TMPDIR" \
+            -c user.name=smoke-predone -c user.email=smoke-predone@automation.reify.invalid \
+            -c commit.gpgsign=false commit -q --allow-empty -m "smoke fixture"; }; then
     echo "FAIL (4-setup): could not make $SMOKE_TMPDIR a one-commit git repo." >&2
     exit 1
 fi
