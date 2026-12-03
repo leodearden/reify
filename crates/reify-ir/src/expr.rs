@@ -494,12 +494,15 @@ struct TagEntry {
 /// Each constructor seeds its hash with its tag so structurally-different
 /// expression kinds cannot collide on identical sub-hashes.
 ///
-/// Bytes `[20]`–`[23]` are reserved by `CachedResult::content_hash` in
-/// `reify-eval/src/cache.rs` (a distinct hash domain; sharing bytes would
-/// confuse future readers). Next new `CompiledExpr` variant: use `[30]`.
+/// The bytes form a `CompiledExpr`-only hash domain. `Value::content_hash` and
+/// reify-eval's `CachedResult::content_hash` choose their bytes independently,
+/// and their hashes are never compared with a `CompiledExpr` hash, so reusing a
+/// byte across domains is harmless. Within this domain every byte must be
+/// distinct, which the const assertion over `COMPILED_EXPR_TAGS` enforces.
 ///
 /// Declaring a tag here emits its public `TAG_*` constant and registers it in
-/// `COMPILED_EXPR_TAGS`, which the const assertion below checks for repeats.
+/// `COMPILED_EXPR_TAGS`. A new tag is declared inside the macro invocation
+/// with any unused byte.
 macro_rules! compiled_expr_tags {
     ( $( $(#[$attr:meta])* $name:ident = $byte:literal; )* ) => {
         $( $(#[$attr])* pub const $name: u8 = $byte; )*
@@ -534,18 +537,13 @@ compiled_expr_tags! {
     TAG_DETERMINACY_PREDICATE = 17;
     TAG_RANGE_CONSTRUCTOR = 18;
     TAG_AD_HOC_SELECTOR = 19;
-    /// task 3540: compile-time structure-instance constructor node. Tags 20–23
-    /// were free (TAG_MATCH jumped to 24); 20 is the next sequential slot.
+    /// task 3540: compile-time structure-instance constructor node.
     TAG_STRUCTURE_INSTANCE_CTOR = 20;
     TAG_MATCH = 24;
     TAG_PURPOSE_REFLECTIVE_AGGREGATION = 25;
     TAG_REFLECTIVE_CELL_LIST = 26;
     TAG_CROSS_SUB_GEOMETRY_REF = 27;
     /// task 4118 (γ): compiler-inserted Selector→`List<Geometry>` coercion node.
-    /// Uses `[28]` per the header note above — bytes `[20]`–`[23]` are
-    /// convention-reserved for `CachedResult::content_hash`'s distinct domain, so
-    /// the next free `CompiledExpr` tag after `TAG_CROSS_SUB_GEOMETRY_REF` (27) is
-    /// 28. (The plan's draft cited 21; superseded by the in-code reservation.)
     TAG_RESOLVE_SELECTOR = 28;
     /// task 7456: runtime data-carrying enum variant constructor.
     TAG_VARIANT_CTOR = 29;
@@ -2185,54 +2183,6 @@ mod tests {
         );
     }
 
-    /// Regression guard: Match must not share any occupied tag byte.
-    ///
-    /// This test reconstructs the hash that Match *would* produce using each
-    /// tag byte from [0] through [23] (all CompiledExpr tags [0..=19] plus the
-    /// [20..=23] range reserved for `CachedResult` in `reify-eval`) and asserts
-    /// that the actual `match_expr` hash is different from every one of them.
-    ///
-    /// This guards against two classes of regression:
-    /// - Accidentally reverting to [6] (the pre-fix UserFunctionCall collision).
-    /// - Accidentally picking any other already-occupied tag byte for Match.
-    ///
-    /// The test fails against the pre-fix code (where Match used [6]) and passes
-    /// once Match is assigned tag [24].
-    #[test]
-    fn match_expr_does_not_share_tag_byte_with_user_function_call() {
-        let disc = CompiledExpr::literal(Value::Int(0), Type::Int);
-        let body = CompiledExpr::literal(Value::Int(1), Type::Int);
-
-        // Capture sub-hashes before the values are moved into the constructor.
-        let disc_hash = disc.content_hash;
-        let body_hash = body.content_hash;
-        let pattern_hash = ContentHash::of_str("p");
-
-        let arm = CompiledMatchArm {
-            patterns: vec![CompiledPattern::variant("p")],
-            body,
-        };
-        let match_expr = CompiledExpr::match_expr(disc, vec![arm], Type::Int);
-
-        // For every tag byte in [0..=23], reconstruct the hash using the same
-        // combine formula as `match_expr` and assert the actual hash differs.
-        // ContentHash is Copy, so disc_hash/body_hash/pattern_hash can be reused
-        // across loop iterations.
-        for tag in 0u8..=23 {
-            let hypothetical = ContentHash::of(&[tag])
-                .combine(disc_hash)
-                .combine(pattern_hash)
-                .combine(body_hash);
-            assert_ne!(
-                match_expr.content_hash, hypothetical,
-                "Match hash must not equal the hash produced by tag byte [{}] \
-                 (Match must use a unique tag to avoid collisions with existing \
-                 CompiledExpr or CachedResult variants)",
-                tag
-            );
-        }
-    }
-
     // --- S5 RED: INV-6 byte-stability guards (GREEN immediately — hash_token already correct) ---
 
     /// INV-6 byte-stability: `CompiledPattern::Variant{name}` hash_token must
@@ -2402,7 +2352,11 @@ mod tests {
 
     #[test]
     fn first_reused_tag_returns_none_for_distinct_bytes() {
-        assert_eq!(first_reused_tag(&[]), None, "an empty registry has no repeat");
+        assert_eq!(
+            first_reused_tag(&[]),
+            None,
+            "an empty registry has no repeat"
+        );
         let distinct = tag_entries(&[(0, "A = 0"), (1, "B = 1"), (7, "C = 7")]);
         assert_eq!(first_reused_tag(&distinct), None);
     }
