@@ -1057,7 +1057,8 @@ _MJS_AGENT_CALLS_MARK = "SCENARIO_AGENT_CALLS:"
 _MJS_ERROR_MARK = "SCENARIO_ERROR:"
 
 
-def _mjs_scenario_source(leaves_js: str, responses_js: str) -> str:
+def _mjs_scenario_source(leaves_js: str, responses_js: str,
+                         compacting_pipeline: bool = False) -> str:
     """Build a Node ESM harness that runs the FULL .mjs body under a mock of
     Workflow's injected globals and ONLY those, with a PARAMETERIZED agent.
 
@@ -1066,6 +1067,10 @@ def _mjs_scenario_source(leaves_js: str, responses_js: str) -> str:
         responses_js: a JS expression evaluating to an object mapping a
                       lower-cased phase name to either a value or a
                       (prompt, opts) => value function.
+        compacting_pipeline: when true, the mock pipeline() OMITS an item
+                      whose stage threw instead of nulling it in place: a
+                      hypothetical compacting runtime that breaks the
+                      one-result-per-item contract.
 
     The harness records every phase the .mjs actually invokes, so a test can
     assert on stages that were SKIPPED as well as on the returned verdict.
@@ -1118,16 +1123,18 @@ globalThis.agent = async (prompt, opts = {{}}) => {{
 // the .mjs itself passed to log(), so a future assertion over it (an exact
 // line count, an "the .mjs logged nothing on this path" check) can't be
 // tripped up by text this harness injected.
+const COMPACTING_PIPELINE = {"true" if compacting_pipeline else "false"};
 globalThis.pipeline = async (items, ...stages) => {{
     const results = [];
-    for (const item of items) {{
+    for (const [index, item] of items.entries()) {{
         let val = item;
         try {{
             for (const stage of stages) {{
-                val = await stage(val, item, results.length);
+                val = await stage(val, item, index);
             }}
         }} catch (e) {{
-            globalThis.__PIPELINE_ERRORS.push(`pipeline[${{results.length}}] failed: ` + e.message);
+            globalThis.__PIPELINE_ERRORS.push(`pipeline[${{index}}] failed: ` + e.message);
+            if (COMPACTING_PIPELINE) continue;
             val = null;
         }}
         results.push(val);
@@ -1199,14 +1206,66 @@ class _MjsScenarioMixin:
                   malformed: [], fixture_absent: [], executed: 0, total: 0 },
 }"""
 
-    def _run_scenario(self, leaves_js: str, responses_js: str):
+    # One zero-premise leaf, driven with UNENUMERATED_RESPONSES.
+    UNENUMERATED_LEAF_LABEL = "zero-premise leaf (delta)"
+    UNENUMERATED_LEAF_JS = '[{ signal: "zero-premise leaf (delta)" }]'
+
+    # One leaf whose Synthesize agent returns null (agent death): the
+    # fail-closed fallback fires with no harness output at all.
+    NULL_SYNTHESIZE_LEAVES = '[{ signal: "null-synthesize leaf (zeta)" }]'
+    NULL_SYNTHESIZE_RESPONSES = """{
+    enumerate: { premises: [{
+        text: "revolute rejects non-axis arg",
+        assertion_kind: "rejection",
+        fixture: "tests/prd-gate/fixtures/revolute_silent_accept.ri",
+        match: { exit_code: 1 },
+        capability: "arg-vs-param rejection (mock)",
+    }] },
+    prove: { prover: [{
+        capability: "arg-vs-param rejection (mock)",
+        probe_kind: "check", verdict: "PASS",
+        command: ["reify", "check", "f.ri"], exit_code: 1,
+        stdout: "", stderr: "type mismatch",
+    }], adversary: [] },
+    adversary: { prover: [], adversary: [] },
+    synthesize: null,
+}"""
+
+    # Two leaves: the first verifies, the second's Enumerator throws, so the
+    # pipeline drops it.
+    PIPELINE_DROPPED_LEAVES = '[{ signal: "ok leaf (eta)" }, { signal: "doomed leaf (theta)" }]'
+    PIPELINE_DROPPED_RESPONSES = """{
+    enumerate: (prompt) => {
+        if (prompt.includes("doomed")) { throw new Error("enumerator exploded"); }
+        return { premises: [{
+            text: "revolute rejects non-axis arg",
+            assertion_kind: "rejection",
+            fixture: "tests/prd-gate/fixtures/revolute_silent_accept.ri",
+            match: { exit_code: 1 },
+            capability: "arg-vs-param rejection (mock)",
+        }] };
+    },
+    prove: { prover: [{
+        capability: "arg-vs-param rejection (mock)",
+        probe_kind: "check", verdict: "PASS",
+        command: ["reify", "check", "f.ri"], exit_code: 1,
+        stdout: "", stderr: "type mismatch",
+    }], adversary: [] },
+    adversary: { prover: [], adversary: [] },
+    synthesize: { blocks: false, blocking: [], report: "",
+                  malformed: [], fixture_absent: [], executed: 1, total: 1 },
+}"""
+
+    def _run_scenario(self, leaves_js: str, responses_js: str,
+                      compacting_pipeline: bool = False):
         """Run the .mjs under the scenario harness; return (verdict, phases).
 
         Cached per (leaves_js, responses_js) via _run_node_module: a scenario is
         deterministic, so a class asserting five things about one scenario runs
         it once, not five times.
         """
-        rc, out, err = _run_node_module(_mjs_scenario_source(leaves_js, responses_js))
+        rc, out, err = _run_node_module(
+            _mjs_scenario_source(leaves_js, responses_js, compacting_pipeline))
         self.assertEqual(
             rc, 0, f"node exited {rc}; stderr: {err!r}; stdout: {out!r}")
         res_lines = [ln for ln in out.splitlines()
@@ -1219,7 +1278,8 @@ class _MjsScenarioMixin:
         phases = json.loads(ph_lines[-1][len(_MJS_PHASES_MARK):])
         return verdict, phases
 
-    def _run_scenario_logs(self, leaves_js: str, responses_js: str):
+    def _run_scenario_logs(self, leaves_js: str, responses_js: str,
+                           compacting_pipeline: bool = False):
         """Return the captured globalThis.log() lines for a scenario.
 
         Kept separate from _run_scenario rather than widening its (verdict,
@@ -1229,7 +1289,8 @@ class _MjsScenarioMixin:
         with the same (leaves_js, responses_js) already passed to
         _run_scenario in the same test costs no extra node spawn.
         """
-        rc, out, err = _run_node_module(_mjs_scenario_source(leaves_js, responses_js))
+        rc, out, err = _run_node_module(
+            _mjs_scenario_source(leaves_js, responses_js, compacting_pipeline))
         self.assertEqual(
             rc, 0, f"node exited {rc}; stderr: {err!r}; stdout: {out!r}")
         log_lines = [ln for ln in out.splitlines()
@@ -1237,7 +1298,8 @@ class _MjsScenarioMixin:
         self.assertTrue(log_lines, f"no logs marker; stdout: {out!r}")
         return json.loads(log_lines[-1][len(_MJS_LOGS_MARK):])
 
-    def _run_scenario_pipeline_errors(self, leaves_js: str, responses_js: str):
+    def _run_scenario_pipeline_errors(self, leaves_js: str, responses_js: str,
+                                      compacting_pipeline: bool = False):
         """Return the harness mock pipeline()'s own caught-error records.
 
         This is a HARNESS self-check channel, not SUT output (task #7369
@@ -1247,7 +1309,8 @@ class _MjsScenarioMixin:
         record of exactly what prd-decompose-verify.mjs passed to log().
         Cached the same way as _run_scenario_logs (see its docstring).
         """
-        rc, out, err = _run_node_module(_mjs_scenario_source(leaves_js, responses_js))
+        rc, out, err = _run_node_module(
+            _mjs_scenario_source(leaves_js, responses_js, compacting_pipeline))
         self.assertEqual(
             rc, 0, f"node exited {rc}; stderr: {err!r}; stdout: {out!r}")
         error_lines = [ln for ln in out.splitlines()
@@ -1255,12 +1318,14 @@ class _MjsScenarioMixin:
         self.assertTrue(error_lines, f"no pipeline-errors marker; stdout: {out!r}")
         return json.loads(error_lines[-1][len(_MJS_PIPELINE_ERRORS_MARK):])
 
-    def _run_scenario_agent_calls(self, leaves_js: str, responses_js: str):
+    def _run_scenario_agent_calls(self, leaves_js: str, responses_js: str,
+                                  compacting_pipeline: bool = False):
         """Return every agent() call as {phase, prompt, schema}, in call order.
 
         Cached the same way as _run_scenario_logs (see its docstring).
         """
-        rc, out, err = _run_node_module(_mjs_scenario_source(leaves_js, responses_js))
+        rc, out, err = _run_node_module(
+            _mjs_scenario_source(leaves_js, responses_js, compacting_pipeline))
         self.assertEqual(
             rc, 0, f"node exited {rc}; stderr: {err!r}; stdout: {out!r}")
         call_lines = [ln for ln in out.splitlines()
@@ -1268,13 +1333,15 @@ class _MjsScenarioMixin:
         self.assertTrue(call_lines, f"no agent-calls marker; stdout: {out!r}")
         return json.loads(call_lines[-1][len(_MJS_AGENT_CALLS_MARK):])
 
-    def _run_scenario_error(self, leaves_js: str, responses_js: str):
+    def _run_scenario_error(self, leaves_js: str, responses_js: str,
+                            compacting_pipeline: bool = False):
         """Run a scenario whose workflow body must THROW; return (message,
         phases, logs), where logs are the log() lines written before the throw.
 
         Cached the same way as _run_scenario_logs (see its docstring).
         """
-        rc, out, err = _run_node_module(_mjs_scenario_source(leaves_js, responses_js))
+        rc, out, err = _run_node_module(
+            _mjs_scenario_source(leaves_js, responses_js, compacting_pipeline))
         self.assertEqual(
             rc, 1, f"the workflow did not throw; node exited {rc}; stdout: {out!r}")
         error_lines = [ln for ln in out.splitlines() if ln.startswith(_MJS_ERROR_MARK)]
@@ -1309,11 +1376,8 @@ class TestMjsUnenumeratedLeaf(unittest.TestCase, _MjsScenarioMixin):
     GREEN in task #7257 step-12.
     """
 
-    _LABEL = "zero-premise leaf (delta)"
-    _LEAF_JS = '[{ signal: "zero-premise leaf (delta)" }]'
-
     def _unenumerated(self):
-        return self._run_scenario(self._LEAF_JS, self.UNENUMERATED_RESPONSES)
+        return self._run_scenario(self.UNENUMERATED_LEAF_JS, self.UNENUMERATED_RESPONSES)
 
     # ── (1)(2) the per-leaf disposition ──────────────────────────────────────
 
@@ -1364,14 +1428,14 @@ class TestMjsUnenumeratedLeaf(unittest.TestCase, _MjsScenarioMixin):
         verdict, _ = self._unenumerated()
         self.assertIn("unenumerated_leaves", verdict,
                       f"batch verdict has no unenumerated_leaves; keys {sorted(verdict)}")
-        self.assertEqual(verdict["unenumerated_leaves"], [self._LABEL])
+        self.assertEqual(verdict["unenumerated_leaves"], [self.UNENUMERATED_LEAF_LABEL])
 
     @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
     def test_summary_names_the_leaf_and_the_probed_count(self):
         """The one-line summary must not read as a pass."""
         verdict, _ = self._unenumerated()
         summary = verdict["summary"]
-        self.assertIn(self._LABEL, summary,
+        self.assertIn(self.UNENUMERATED_LEAF_LABEL, summary,
                       f"summary must name the never-probed leaf; got {summary!r}")
         self.assertIn("0 of 1", summary,
                       f"summary must state the probed count; got {summary!r}")
@@ -1471,32 +1535,6 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
                   report: "MALFORMED (no executed-probe evidence ...)",
                   malformed: ["arg-vs-param rejection (mock)"],
                   fixture_absent: [], executed: 0, total: 1 },
-}"""
-
-    # ── scenario D: the Synthesize agent returns null (agent death) ─────────
-    #
-    # The fail-closed fallback fires: the leaf BLOCKS with no harness output at
-    # all.  Nothing was probed, so `leaves_probed` must stay 0 — deriving it
-    # from the disposition counted this leaf as probed, overstating coverage on
-    # exactly the failure path a reader consults the counter to check.
-
-    _D_LEAVES = '[{ signal: "null-synthesize leaf (zeta)" }]'
-    _D_RESPONSES = """{
-    enumerate: { premises: [{
-        text: "revolute rejects non-axis arg",
-        assertion_kind: "rejection",
-        fixture: "tests/prd-gate/fixtures/revolute_silent_accept.ri",
-        match: { exit_code: 1 },
-        capability: "arg-vs-param rejection (mock)",
-    }] },
-    prove: { prover: [{
-        capability: "arg-vs-param rejection (mock)",
-        probe_kind: "check", verdict: "PASS",
-        command: ["reify", "check", "f.ri"], exit_code: 1,
-        stdout: "", stderr: "type mismatch",
-    }], adversary: [] },
-    adversary: { prover: [], adversary: [] },
-    synthesize: null,
 }"""
 
     def _assert_consumer_contract(self, verdict):
@@ -1614,7 +1652,7 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
         so `executed` is 0 by construction.  Counting it as probed inflated the
         coverage number precisely when the pipeline was broken.
         """
-        verdict, _ = self._run_scenario(self._D_LEAVES, self._D_RESPONSES)
+        verdict, _ = self._run_scenario(self.NULL_SYNTHESIZE_LEAVES, self.NULL_SYNTHESIZE_RESPONSES)
         self._assert_consumer_contract(verdict)
         self.assertTrue(verdict["blocks"], "a dropped synthesize must fail closed")
         self.assertEqual(verdict.get("disposition"), "BLOCKS")
@@ -1625,36 +1663,13 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
     @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
     def test_null_synthesize_leaf_reports_zero_executed(self):
         """The fallback verdict states its own (empty) basis."""
-        verdict, _ = self._run_scenario(self._D_LEAVES, self._D_RESPONSES)
+        verdict, _ = self._run_scenario(self.NULL_SYNTHESIZE_LEAVES, self.NULL_SYNTHESIZE_RESPONSES)
         leaf = verdict["leaf_verdicts"][0]
         self.assertEqual(leaf.get("executed"), 0)
         self.assertEqual(leaf.get("total"), 0)
         self.assertEqual(leaf.get("blocking"), ["null-synthesize leaf (zeta)"])
 
     # ── (E) a leaf the pipeline itself dropped is named in `blocking` (#7369) ─
-
-    _E_LEAVES = '[{ signal: "ok leaf (eta)" }, { signal: "doomed leaf (theta)" }]'
-    _E_RESPONSES = """{
-    enumerate: (prompt) => {
-        if (prompt.includes("doomed")) { throw new Error("enumerator exploded"); }
-        return { premises: [{
-            text: "revolute rejects non-axis arg",
-            assertion_kind: "rejection",
-            fixture: "tests/prd-gate/fixtures/revolute_silent_accept.ri",
-            match: { exit_code: 1 },
-            capability: "arg-vs-param rejection (mock)",
-        }] };
-    },
-    prove: { prover: [{
-        capability: "arg-vs-param rejection (mock)",
-        probe_kind: "check", verdict: "PASS",
-        command: ["reify", "check", "f.ri"], exit_code: 1,
-        stdout: "", stderr: "type mismatch",
-    }], adversary: [] },
-    adversary: { prover: [], adversary: [] },
-    synthesize: { blocks: false, blocking: [], report: "",
-                  malformed: [], fixture_absent: [], executed: 1, total: 1 },
-}"""
 
     @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
     def test_pipeline_dropped_leaf_is_named_in_batch_level_blocking(self):
@@ -1663,7 +1678,7 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
         computing the label and then discarding it was behaviorally a no-op,
         observable only by the pure-unit test on the helper itself.
         """
-        verdict, _ = self._run_scenario(self._E_LEAVES, self._E_RESPONSES)
+        verdict, _ = self._run_scenario(self.PIPELINE_DROPPED_LEAVES, self.PIPELINE_DROPPED_RESPONSES)
         self._assert_consumer_contract(verdict)
         self.assertTrue(verdict["blocks"], "a pipeline-dropped leaf must fail closed")
         self.assertEqual(verdict.get("disposition"), "BLOCKS")
@@ -1682,7 +1697,7 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
         Only "ok leaf (eta)" (leaves[0]) actually ran a probe, so
         leaves_probed must stay 1 even though leaves_total is now 2.
         """
-        verdict, _ = self._run_scenario(self._E_LEAVES, self._E_RESPONSES)
+        verdict, _ = self._run_scenario(self.PIPELINE_DROPPED_LEAVES, self.PIPELINE_DROPPED_RESPONSES)
         self.assertEqual(verdict.get("leaves_total"), 2,
                          "leaves_total must count the whole submitted batch, dropped or not")
         self.assertEqual(verdict.get("leaves_probed"), 1,
@@ -1703,7 +1718,7 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
         2) rather than __LOG_LINES — the latter is reserved for the .mjs's own
         log() output and must never carry harness-injected text.
         """
-        errors = self._run_scenario_pipeline_errors(self._E_LEAVES, self._E_RESPONSES)
+        errors = self._run_scenario_pipeline_errors(self.PIPELINE_DROPPED_LEAVES, self.PIPELINE_DROPPED_RESPONSES)
         combined = "\n".join(errors)
         self.assertIn(
             "pipeline[1] failed: enumerator exploded", combined,
@@ -1742,6 +1757,219 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
             set(verdict), set(populated),
             "zero-leaf return must expose the same keys as the aggregation tail",
         )
+
+
+# ---------------------------------------------------------------------------
+# B10 (PRD §6): the workflow's return, pinned before η moved the aggregation
+# into `pdv aggregate`
+# ---------------------------------------------------------------------------
+
+class TestMjsWorkflowReturnPinned(unittest.TestCase, _MjsScenarioMixin):
+    """D8: the workflow's 13-key return keeps its keys and their meanings.
+
+    Each expected value is a literal, recorded by running its scenario against
+    the .mjs as it stood before task #8655 moved every disposition, counter,
+    dropped-leaf label and summary into `prd-decompose-verify.py aggregate`.
+    A pin computed from the old code at test time would vanish with it.
+
+    Scoped per R14 M7 (§5.4): the 12 top-level keys other than leaf_verdicts
+    exactly, and each leaf_verdicts element on its named subset.
+    """
+
+    _RETURN_KEYS = frozenset({
+        "blocks", "blocking", "leaf_verdicts", "summary", "disposition",
+        "leaves_total", "leaves_probed", "leaves_unenumerated", "leaves_not_verified",
+        "unenumerated_leaves", "not_verified_leaves", "malformed_records",
+        "fixture_absent_records",
+    })
+    _LEAF_VERDICT_KEYS = ("leafLabel", "blocks", "blocking", "report", "malformed",
+                          "fixture_absent", "executed", "total", "disposition")
+
+    _CLEAN_LEAF_JS = '[{ signal: "clean leaf (iota)" }]'
+
+    # The verified leaf the pipeline-dropped scenario keeps, in both its forms.
+    _OK_LEAF_VERDICT = {
+        "leafLabel": "ok leaf (eta)", "blocks": False, "blocking": [], "report": "",
+        "malformed": [], "fixture_absent": [], "executed": 1, "total": 1,
+        "disposition": "VERIFIED",
+    }
+
+    # (name, leaves_js, responses_js, compacting_pipeline, expected)
+    _SCENARIOS = (
+        ("zero leaves", "[]", _MjsScenarioMixin.VERIFIED_RESPONSES, False, {
+            "blocks": False,
+            "blocking": [],
+            "summary": "No leaves to verify.",
+            "disposition": "PASS",
+            "leaves_total": 0,
+            "leaves_probed": 0,
+            "leaves_unenumerated": 0,
+            "leaves_not_verified": 0,
+            "unenumerated_leaves": [],
+            "not_verified_leaves": [],
+            "malformed_records": 0,
+            "fixture_absent_records": 0,
+            "leaf_verdicts": [],
+        }),
+        ("one pipeline-dropped leaf",
+         _MjsScenarioMixin.PIPELINE_DROPPED_LEAVES,
+         _MjsScenarioMixin.PIPELINE_DROPPED_RESPONSES, False, {
+            "blocks": True,
+            "blocking": ["<dropped-leaf:1:doomed leaf (theta)>"],
+            "summary": "γ BLOCKS — 1 premise(s)/leaf(ves) failed or dropped "
+                       "(1 leaf(ves) dropped by pipeline errors)",
+            "disposition": "BLOCKS",
+            "leaves_total": 2,
+            "leaves_probed": 1,
+            "leaves_unenumerated": 0,
+            "leaves_not_verified": 0,
+            "unenumerated_leaves": [],
+            "not_verified_leaves": [],
+            "malformed_records": 0,
+            "fixture_absent_records": 0,
+            "leaf_verdicts": [_OK_LEAF_VERDICT],
+        }),
+        ("one unenumerated leaf",
+         _MjsScenarioMixin.UNENUMERATED_LEAF_JS,
+         _MjsScenarioMixin.UNENUMERATED_RESPONSES, False, {
+            "blocks": False,
+            "blocking": [],
+            "summary": "γ INCOMPLETE — 0 of 1 leaf(ves) had a probe executed; nothing was "
+                       "falsified, but the unprobed remainder is NOT verified and this is "
+                       "NOT a pass. Never probed: zero-premise leaf (delta)",
+            "disposition": "INCOMPLETE",
+            "leaves_total": 1,
+            "leaves_probed": 0,
+            "leaves_unenumerated": 1,
+            "leaves_not_verified": 0,
+            "unenumerated_leaves": ["zero-premise leaf (delta)"],
+            "not_verified_leaves": [],
+            "malformed_records": 0,
+            "fixture_absent_records": 0,
+            "leaf_verdicts": [{
+                "leafLabel": "zero-premise leaf (delta)",
+                "blocks": False,
+                "blocking": [],
+                "report": "zero-premise leaf (delta) — Enumerator returned zero premises; "
+                          "NO probe was executed for this leaf. This is NOT a verified pass.",
+                "malformed": [],
+                "fixture_absent": [],
+                "executed": 0,
+                "total": 0,
+                "disposition": "UNENUMERATED",
+            }],
+        }),
+        ("one synthesize-null leaf",
+         _MjsScenarioMixin.NULL_SYNTHESIZE_LEAVES,
+         _MjsScenarioMixin.NULL_SYNTHESIZE_RESPONSES, False, {
+            "blocks": True,
+            "blocking": ["null-synthesize leaf (zeta)"],
+            "summary": "γ BLOCKS — 1 premise(s)/leaf(ves) failed or dropped",
+            "disposition": "BLOCKS",
+            "leaves_total": 1,
+            "leaves_probed": 0,
+            "leaves_unenumerated": 0,
+            "leaves_not_verified": 0,
+            "unenumerated_leaves": [],
+            "not_verified_leaves": [],
+            "malformed_records": 0,
+            "fixture_absent_records": 0,
+            "leaf_verdicts": [{
+                "leafLabel": "null-synthesize leaf (zeta)",
+                "blocks": True,
+                "blocking": ["null-synthesize leaf (zeta)"],
+                "report": "synthesize agent returned null for leaf: null-synthesize leaf (zeta)",
+                "malformed": [],
+                "fixture_absent": [],
+                "executed": 0,
+                "total": 0,
+                "disposition": "BLOCKS",
+            }],
+        }),
+        # A compacting runtime omits the dropped leaf: leaf_verdicts comes back
+        # one shorter than leaves, the short-array contract violation.
+        ("short leaf_verdicts contract violation",
+         _MjsScenarioMixin.PIPELINE_DROPPED_LEAVES,
+         _MjsScenarioMixin.PIPELINE_DROPPED_RESPONSES, True, {
+            "blocks": True,
+            "blocking": ["<dropped-leaf:contract-violation:1>"],
+            "summary": "γ BLOCKS — 1 premise(s)/leaf(ves) failed or dropped "
+                       "(1 leaf(ves) dropped by pipeline errors)",
+            "disposition": "BLOCKS",
+            "leaves_total": 2,
+            "leaves_probed": 1,
+            "leaves_unenumerated": 0,
+            "leaves_not_verified": 0,
+            "unenumerated_leaves": [],
+            "not_verified_leaves": [],
+            "malformed_records": 0,
+            "fixture_absent_records": 0,
+            "leaf_verdicts": [_OK_LEAF_VERDICT],
+        }),
+        ("one clean leaf", _CLEAN_LEAF_JS, _MjsScenarioMixin.VERIFIED_RESPONSES, False, {
+            "blocks": False,
+            "blocking": [],
+            "summary": "γ PASS — all 1 leaf(ves) verified (1 probed)",
+            "disposition": "PASS",
+            "leaves_total": 1,
+            "leaves_probed": 1,
+            "leaves_unenumerated": 0,
+            "leaves_not_verified": 0,
+            "unenumerated_leaves": [],
+            "not_verified_leaves": [],
+            "malformed_records": 0,
+            "fixture_absent_records": 0,
+            "leaf_verdicts": [{
+                "leafLabel": "clean leaf (iota)",
+                "blocks": False,
+                "blocking": [],
+                "report": "",
+                "malformed": [],
+                "fixture_absent": [],
+                "executed": 1,
+                "total": 1,
+                "disposition": "VERIFIED",
+            }],
+        }),
+    )
+
+    def _assert_return_is_pinned(self, verdict, expected):
+        self.assertEqual(set(verdict), self._RETURN_KEYS)
+        self.assertEqual(
+            {key: value for key, value in verdict.items() if key != "leaf_verdicts"},
+            {key: value for key, value in expected.items() if key != "leaf_verdicts"})
+        self.assertEqual(len(verdict["leaf_verdicts"]), len(expected["leaf_verdicts"]))
+        for got, pinned in zip(verdict["leaf_verdicts"], expected["leaf_verdicts"]):
+            self.assertEqual({key: got.get(key) for key in self._LEAF_VERDICT_KEYS}, pinned)
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_each_pinned_scenario_returns_its_pinned_value(self):
+        for name, leaves_js, responses_js, compacting, expected in self._SCENARIOS:
+            with self.subTest(scenario=name):
+                verdict, _ = self._run_scenario(
+                    leaves_js, responses_js, compacting_pipeline=compacting)
+                self._assert_return_is_pinned(verdict, expected)
+
+    # R14 m8: every leafLabelFor branch, through the public seam.  Each leaf's
+    # Enumerator throws, so each is dropped and named by its label.
+    _LABEL_LEAVES_JS = '[{ signal: "sig-a" }, { text: "txt-b" }, {}, null, "plain"]'
+    _ENUMERATOR_THROWS = '{ enumerate: () => { throw new Error("enumerator exploded"); } }'
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_dropped_leaves_are_named_by_every_label_rule(self):
+        verdict, _ = self._run_scenario(self._LABEL_LEAVES_JS, self._ENUMERATOR_THROWS)
+        self.assertEqual(verdict["blocking"], [
+            "<dropped-leaf:0:sig-a>",
+            "<dropped-leaf:1:txt-b>",
+            "<dropped-leaf:2:leaf-2>",
+            "<dropped-leaf:3:leaf-3>",
+            "<dropped-leaf:4:plain>",
+        ])
+        self.assertEqual(verdict["disposition"], "BLOCKS")
+        self.assertEqual(
+            verdict["summary"],
+            "γ BLOCKS — 5 premise(s)/leaf(ves) failed or dropped "
+            "(5 leaf(ves) dropped by pipeline errors)")
 
 
 # ---------------------------------------------------------------------------
