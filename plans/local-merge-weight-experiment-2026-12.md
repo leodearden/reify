@@ -233,3 +233,217 @@ W36-W40 either [7112 §3, §4]:
   its test parallelism, not by its CPU share.
 
 The ledger era agrees in shape: the largest recent movement (`infra_pool`, §1(b)) did not depend on agent load.
+
+## 2. Pre-registered A/B
+
+This section is fixed before any toggle. It is committed on main, through the merge queue, before Leo's go is
+asked for (§Decision), so the windows, outcomes and decision rule precede the data.
+
+### Mechanism and projected entitlement
+
+The lever sets `cpu.weight` on each new reify merge-role scope (DF `verify.py::_resolve_scope_cpu_weight`, read
+at scope spawn). In the live layout (§0 item 2) it divides only `df-reify.slice`. Share of a fully contended
+`df-reify.slice` that the merge scope is entitled to:
+
+| siblings counted | weight 100 (arm A) | weight 300 (arm B) |
+|---|---|---|
+| service 100, governed slice 100, one task scope 33 (counting the governed slice) | 100/333 = 30.0% | 300/533 = 56.3% |
+| service 100, one task scope 33 (the governed slice held 0 processes at the read, so it is not runnable) | 100/233 = 42.9% | 300/433 = 69.3% |
+| service 100, two task scopes 33 | 100/266 = 37.6% | 300/466 = 64.4% |
+
+In cores, at 7112's measured 07:20Z demand, a merge wanting 8 or more cores is entitled to about 1.50 cores at
+equal weight beside the daemon, and about 2.10 when the daemon sits at a third of the merge's weight [7112 §2,
+§5]. Weight 300 against the daemon's 100 is that same 3:1 ratio, so the projected gain at that demand is about
+0.6 cores. The test leg uses 4-6 cores uncontended [7112 §4].
+
+Caveats. A weight is proportional only among RUNNABLE siblings, and the kernel spreads a group's weight over the
+CPUs in proportion to its load on each [7112 §2, citing the cross-project weights study's `mechanisms.md` M2].
+Under oversubscription the split decays toward parity; this task's planning cited reify task 9698's measurement
+for that, which this study did not re-read. And a weight lifts only a phase that is CPU-starved: 7112 found the merge scope
+demand-limited before 9985, and §1(b) found the largest recent rise (`infra_pool`) present with no agent cargo.
+
+Projected effect, from §1(b): the CPU-bound `debug_nextest` lost 3-6 minutes after 9985 where reify's own work
+competed. A full recovery of that is the most the lever is expected to buy on the test leg; the weights study's
+model gave 2-5 minutes [7112 §5].
+
+### Arms and their length
+
+- **Arms:** A = 100 (today), B = 300. Order **A1-B-A2**, to bound drift: A1 and A2 bracket B.
+- **Length: two weeks per arm, six weeks in all.** Sized from the ledger:
+  - per-week passing local merge test legs, W42-W49: stratum 2 held 6-42 (median 14), stratum 3 held 4-28
+    (median 10). Two-week arms reach 10 per arm in both strata in every past two-week pair; one-week arms miss
+    stratum 3 in four of eight weeks and stratum 2 in one;
+  - bootstrap 95% intervals (`--min-samples 10`, seed 0) on adjacent past windows at weight 100. One-week arms
+    (W44→W45, W45→W46, W46→W47, W47→W48): stratum-2 wall width 18.9-22.3 min. Two-week arms, on the two pairs tried:
+    10-19→11-02 against 11-02→11-16 (both flat era) gave wall width 20.4 (stratum 2) and 27.2 (stratum 3), and
+    `debug_nextest` width 8.3 and 9.3; 10-26→11-09 against 11-09→11-23 (the second window spans the 3394 move)
+    gave wall 14.3 and 18.1, and `debug_nextest` 4.8 and 6.8;
+  - **drift at constant weight is as large as the effect sought.** The flat-era pair (10-19→11-02 against
+    11-02→11-16), with no weight or layout change, differs by -13.4 [-25.5, -5.1] min in stratum-2 wall and -6.7 [-11.0, -2.7] in
+    `debug_nextest`. W47→W48 (across the 9985 reinstall) differs by +28.3 [+17.0, +39.2];
+  - **minimum detectable effect** (half an interval width): about 7-14 minutes on the test-leg wall and about
+    2.5-4.5 minutes on `debug_nextest`, against a projected 3-6 minutes. Longer arms help little: doubling the arm
+    narrowed the interval on one pair and not on the other, because drift inside a window widens it. So the design
+    can confirm only an effect larger than projected, and a null result will not show the lever useless.
+- **Windows are relative to T0**, the time Leo's `reload_config` returns with the key applied (§Toggle):
+  - A1 = [T0 − 14 d, T0) at weight 100, already in the ledger when the toggle happens. T0 is chosen without
+    running `phase-report` over the A1 window, so A1 cannot be picked for a favourable baseline;
+  - B = [T0, T0 + 14 d) at 300;
+  - A2 = [T0 + 14 d + R, T0 + 28 d + R) at 100, where R is the time the rollback reload returns minus
+    (T0 + 14 d). A record belongs to the window holding its `started_at`.
+
+### Population and outcomes
+
+- **Population:** the workstation ledger, `role` merge, `action` test, `verdict` pass. The lint leg (`--action
+  lint`) is secondary.
+- **Primary outcome:** the test-leg wall `median_diff` per `other_verify_runs` stratum (D10), for B − A1 and for
+  B − A2. The zero bucket is listed first and is expected to be inconclusive: it held one leg in seven weeks.
+  **Decisive strata: 2 and 3**, the only ones expected to reach `--min-samples 10` per arm.
+- **Secondary outcomes:**
+  - the CPU-bound phases: `debug_nextest` (and its pre-exec / exec split), `release_nextest`,
+    `gui_feature_nextest`; `clippy` in the lint leg;
+  - the same comparisons under `--stratify agent-cargo` (agent cargo is the lever's actual competitor after 9985);
+  - the drift gauge A2 − A1, for wall and `debug_nextest`.
+
+### Decision rule (fixed now)
+
+Adopt 300 only if all of these hold:
+
+1. in each decisive stratum, BOTH B − A1 and B − A2 have a wall `median_diff` at or below **−5 minutes**, with the
+   95% interval excluding 0;
+2. the drift gauge A2 − A1 has a wall interval that includes 0 in each decisive stratum; otherwise the run is
+   **inconclusive**, whatever B shows;
+3. the cost guardrails below held for the whole B arm.
+
+Anything else is no-adopt, and the weight stays at 100. A secondary outcome never adopts on its own, but a
+`debug_nextest` B − A1 and B − A2 both at or below −3 minutes with intervals excluding 0 is reported as "the lever
+reaches the CPU-bound phase", to inform DF 9984.
+
+### Cost side, read in the same windows
+
+- **Reify local task-verify legs:** `phase-report --role task --action test` and `--action lint`, same windows,
+  same `--compare`. Since 2026-11-16 (`verify_task_host_policy: remote_all`) these are the task legs that ran on
+  the workstation; ledger counts W42-W49 were 48-219 test legs per week.
+- **Reify agent CPU stall:** dark-factory `data/load-samples.db` (DF 10456): metric `own_cpu_some10` (cpu.pressure
+  some avg10) for the leaf `orchestrator-reify.service`, and `consumer_cpu_usec` per consumer. Once DF 10463 lands,
+  `scripts/resource_report.py costs` per verify role and leg. This study could not read the database: an
+  `immutable=1` open reported `database disk image is malformed` against the live WAL, and `mode=ro` needs to write
+  a `-shm` file outside this worktree. The readout must run where it can read it.
+- **Reify landings per day:** runs.db `merge_finalized` events with `state` `done`, per UTC day. W44: 109 in 7
+  days, 15.6 per day.
+- **Other projects' local merge walls, as a null check:** each project's `data/orchestrator/runs.db`
+  `merge_verify` events with `runner` local. Expected unchanged, because the weight is intra-slice.
+
+### Rollback triggers (during B)
+
+Roll back to 100 at once (same procedure as §Toggle) if either holds, read daily from day 3 of B:
+
+- reify local task test-leg p50 in stratum 1 or 2 (once that stratum has at least 10 B-arm legs) more than **25%**
+  above the same stratum's A1 p50;
+- reify landings per day, as a 3-day mean, below **15.6** (the W44 rate, the existing `max_concurrent_tasks`
+  tripwire in `dark-factory-orchestrator.yaml`).
+
+A rollback ends B early. The readout then reports B as truncated, and the decision rule's condition 3 fails.
+
+### Confounds
+
+- Freeze every other verify-pipeline config edit (any key `bash scripts/verify-pipeline-guard.sh
+  requires-full-gate` flags, and every `verify_*` yaml key) from T0 − 14 d to the end of A2. Log every orchestrator
+  deploy or restart, and every change to `scripts/verify.sh` or `tests/infra/run_all.sh`'s membership, with its
+  time, in the readout. The infra suite moved by 15-19 minutes inside two weeks with no config change (§1(b)), so
+  this log is what makes a step change attributable.
+- The laptop is unaffected: its `*-laptop.yaml` files set no weights (DF cross-project-weights-study critic A1;
+  not re-read here). Merges the laptop runs are outside the workstation ledger anyway.
+- DF's S16 config-shape PRD may move `verify_cgroup_cpu_weight_*` into a submodel. Re-check the key spelling
+  against DF `orchestrator/src/orchestrator/config.py` and its `RELOADABLE_FIELDS` before toggling (today:
+  `verify_cgroup_cpu_weight_merge`, `Field(default=100, ge=1, le=10000)`, reloadable).
+- A DF 9984 change to intra-slice weights during the run invalidates it.
+
+### Readout
+
+At T0 + 28 d + R, from a checkout that has this tool:
+
+```bash
+LD=/home/leo/src/reify/data/verify-logs
+W="--window A1=<T0-14d>/<T0> --window B=<T0>/<T0+14d> --window A2=<T0+14d+R>/<T0+28d+R> --min-samples 10 --seed 0"
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" $W --compare A1 B
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" $W --compare A2 B   # gives B - A2
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" $W --compare A1 A2  # the drift gauge, A2 - A1
+# repeat each with --stratify agent-cargo, with --action lint, and with --role task --action test / lint
+```
+
+Ready-to-file readout task (file it when the toggle happens, with a delayed milestone of T0 + 28 d + R, the total
+arm length plus the rollback latency):
+
+> **8827 readout: local merge weight A/B (A1 100 / B 300 / A2 100).** Run the three `phase-report --compare`
+> commands of `plans/local-merge-weight-experiment-2026-12.md` §2 Readout with the recorded T0 and R, under both
+> strata, for merge test and lint legs and for task test and lint legs. Read the cost side (load-samples.db
+> `own_cpu_some10` for `orchestrator-reify.service`, landings per day, other projects' local merge walls). Apply
+> the §2 decision rule as written, report the zero bucket first, list the deploy/restart/suite-change log, and
+> recommend keep-300 or revert-to-100. Do not change the rule after seeing the data. Files:
+> `plans/local-merge-weight-experiment-2026-12.md` (append §4 Readout).
+
+## 3. Recommendation
+
+**Do not run 8827's override as a standalone A/B now. Fold the question into DF 9984.**
+
+Why, from §1 and 7112:
+
+- the effect the lever can buy is small: at most the 3-6 minutes of CPU-bound `debug_nextest` lost after 9985,
+  about 0.6 cores at 7112's demand point, on the local share only (local merge verifies were 33-37% of reify's merge
+  verifies in W48-W49, from runs.db);
+- the measurement cannot resolve it: the minimum detectable effect on the test-leg wall is 7-14 minutes, and
+  adjacent two-week windows at constant weight already differ by 13 minutes (§2);
+- the largest recent loss (`infra_pool`, +15-19 minutes since the flat era) appears with no agent cargo, so no
+  weight recovers it (§1(b));
+- 7112's own recommendation is the same change made for every project at once: the daemon unit below the merge
+  scope inside each project slice, owned by DF 9984, with DF 10456/10463 as its data.
+
+The two routes, with what each costs:
+
+| route | what it does | cost |
+|---|---|---|
+| **(1) run 8827: reify yaml `verify_cgroup_cpu_weight_merge: 300`** | the reify-side test of 7112's "daemon below merge" finding | six weeks of a frozen verify-pipeline config; up to 46% less CPU for reify's agents and task verifies whenever a merge contends for `df-reify.slice` (service share 100/233 → 100/433 of the slice); a readout task; and a result that can confirm only an effect larger than the projected one (detectable 7-14 min against a projected 3-6) |
+| **(2) fold into DF 9984 (recommended)** | one re-derivation of the intra-slice split for every project, from 10456 per-consumer stall data | no reify-side config freeze; 9984 is pending and low priority, so nothing lands soon; 9984 should use `phase-report --window/--compare` as its reify readout |
+
+**The full remedy for the local merge wall is not a weight.** Within the ledger era the wall moved with the merge
+gate's own content: `debug_nextest` fell 8-15 minutes and `release_nextest` 6-13 over W42-W47, and `infra_pool` rose 15-19 minutes in
+W48-W49 with no agent load (§1(b)), which matches 7112's flat-era reading. Its real cost is an investigation of the
+infra suite's serial phase (which members grew after W47), and that needs the ledger's `members[].phase` field,
+null since W45, restored to attribute the growth. Neither is in this task's scope.
+
+## Toggle (for Leo only)
+
+Only after a go (§Decision), and only after this file is on main:
+
+1. Re-check the key spelling (§2 Confounds).
+2. Add one line to `dark-factory-orchestrator.yaml`, directly below `verify_use_cgroup_scope: true`:
+
+   ```yaml
+   # 8827 A/B arm B (Leo go <date>): merge scopes 300 inside df-reify.slice; plans/local-merge-weight-experiment-2026-12.md
+   verify_cgroup_cpu_weight_merge: 300
+   ```
+
+3. Commit it first: through the merge queue on a task branch, or, when `mcp__escalation__get_merge_queue` shows
+   `depth: 0`, as a hook-gated docs commit on main (CLAUDE.md, Landing on main). Never `--no-verify`.
+4. Call `mcp__escalation__reload_config` (no arguments). Read the returned `applied` and `restart_required`
+   dispositions, not the top-level `reloaded` flag: the key must be `applied`. Record that return time as T0.
+5. Confirm on the next merge leg that the merge scope reads 300 and task scopes stay 33:
+
+   ```bash
+   for f in /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/df.slice/df-reify.slice/df-verify-reify-*.scope/cpu.weight; do echo "$f $(cat "$f")"; done
+   ```
+6. File the readout task (§2 Readout) with its delayed milestone.
+7. Rollback, at T0 + 14 d or on a §2 trigger: the same edit back to 100 (or delete the line), the same commit path,
+   the same `reload_config` check; record its return time to derive R.
+
+## Decision
+
+Leo is asked for one of:
+
+- **go**, with a T0 (A1 is the 14 days before it, which the ledger already holds), accepting the cost in route (1);
+- **no-go**, leaving the weight at 100;
+- **fold into DF 9984** (recommended, §3): close the 8827 experiment arm unrun, and have 9984 cite this study and
+  use `phase-report --window/--compare` as its reify readout.
+
+The go-request reaches Leo as a decision gate spawned from task 8827, so it fires only after this study is on main.
