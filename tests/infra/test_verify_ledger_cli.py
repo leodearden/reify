@@ -1207,6 +1207,91 @@ class PhaseReportTests(unittest.TestCase):
         self.assertEqual(report["groups"], [])
         self.assertEqual(report["discarded"], {})
 
+    def window_ledger(self):
+        t0, t1, t2 = at_utc(2026, 11, 16), at_utc(2026, 11, 23), at_utc(2026, 11, 30)
+        self.write_ledger([
+            run_record(t0 + 3600, 1000, [phase_step("debug_nextest", 900, runs=(0, 0))]),
+            run_record(t1, 2000, [phase_step("debug_nextest", 1900, runs=(0, 0))]),
+            run_record(t1 + 3 * 86400, 2400, [phase_step("debug_nextest", 2300, runs=(0, 0))]),
+            run_record(t2, 3000, [phase_step("debug_nextest", 2900, runs=(0, 0))]),
+            run_record(t0 - 1, 4000, [phase_step("debug_nextest", 3900, runs=(0, 0))]),
+        ])
+
+    def test_windows_group_by_start_in_cli_order(self):
+        self.window_ledger()
+        report = self.report(
+            "--window", "late=2026-11-23T02:00:00+02:00/2026-11-30T00:00:00",
+            "--window", "early=2026-11-16T00:00:00/2026-11-23T00:00:00",
+            "--window", "idle=2026-12-01T00:00:00/2026-12-02T00:00:00",
+        )
+        self.assertEqual([group["group"] for group in report["groups"]], ["late", "early", "idle"])
+        late, early, idle = report["groups"]
+        self.assertEqual(
+            [(s["stratum"], s["samples"], s["wall_secs"]["median"]) for s in late["strata"]], [(0, 2, 2200)]
+        )
+        self.assertEqual(
+            [(s["stratum"], s["samples"], s["wall_secs"]["median"]) for s in early["strata"]], [(0, 1, 1000)]
+        )
+        self.assertEqual(idle["strata"], [])
+        self.assertEqual(report["discarded"], {"outside-windows": 2})
+
+    def assert_usage_error(self, *args, mentions=()):
+        proc = run_tool("phase-report", "--ledger-dir", str(self.ledger), *args)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertNotIn("unrecognized arguments", proc.stderr)
+        for needle in mentions:
+            self.assertIn(needle, proc.stderr)
+        return proc.stderr
+
+    def test_overlapping_windows_name_both_labels_and_ranges(self):
+        self.standard_ledger()
+        self.assert_usage_error(
+            "--window", "alpha=2026-11-01T00:00:00/2026-11-10T00:00:00",
+            "--window", "beta=2026-11-05T00:00:00/2026-11-15T00:00:00",
+            mentions=("overlap", "alpha", "beta", "2026-11-01", "2026-11-10", "2026-11-05", "2026-11-15"),
+        )
+
+    def test_malformed_window_specs_exit_2(self):
+        self.standard_ledger()
+        for spec in (
+            "2026-11-01T00:00:00/2026-11-10T00:00:00",
+            "a=2026-11-01T00:00:00",
+            "a=notadate/2026-11-10T00:00:00",
+            "a=2026-11-01T00:00:00/never",
+            "=2026-11-01T00:00:00/2026-11-10T00:00:00",
+            "a=2026-11-10T00:00:00/2026-11-01T00:00:00",
+        ):
+            with self.subTest(spec=spec):
+                self.assert_usage_error("--window", spec, mentions=(spec,))
+
+    def test_duplicate_window_label_exits_2(self):
+        self.standard_ledger()
+        self.assert_usage_error(
+            "--window", "same=2026-11-01T00:00:00/2026-11-05T00:00:00",
+            "--window", "same=2026-11-10T00:00:00/2026-11-15T00:00:00",
+            mentions=("duplicate", "same"),
+        )
+
+    def test_agent_cargo_stratum_is_independent_of_verify_runs(self):
+        self.write_ledger([
+            run_record(self.WEEK1, 3000, [
+                phase_step("debug_nextest", 2000, runs=(1, 1), cargo=(0, 3)),
+                phase_step("release_nextest", 800, runs=(2, 0), cargo=(1, 1)),
+            ]),
+            run_record(self.WEEK1 + 60, 1000, [phase_step("debug_nextest", 900, runs=(0, 0), cargo=(1, 0))]),
+        ])
+
+        def strata(report):
+            return [(s["stratum"], s["wall_secs"]["median"]) for s in report["groups"][0]["strata"]]
+
+        by_runs = self.report()
+        self.assertEqual(by_runs["stratify"], "verify-runs")
+        self.assertEqual(strata(by_runs), [(0, 1000), (2, 3000)])
+        by_cargo = self.report("--stratify", "agent-cargo")
+        self.assertEqual(by_cargo["stratify"], "agent-cargo")
+        self.assertEqual(strata(by_cargo), [(1, 1000), (3, 3000)])
+
 
 def load_events(journal):
     path = Path(journal.dir) / "journal.jsonl"
