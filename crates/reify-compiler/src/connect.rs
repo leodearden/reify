@@ -104,10 +104,10 @@ pub(crate) fn is_forward_compatible(
 /// **connector type is forward-declared** (parent structure compiled before
 /// the connector's structure).
 ///
-/// During `compile_connection`, `ctx.scope.template_registry` only contains
-/// the templates declared above (via `name_env::overlay_local_templates`):
-/// the local templates of every kind compiled so far, over the prelude ctor
-/// view. `phase_entities` walks declarations in source order, so a connector
+/// During `compile_connection`, `ctx.scope.template_registry` holds the
+/// prelude ctor view overlaid with only the local templates declared above (via
+/// `name_env::overlay_local_templates`): the local templates of every kind
+/// compiled so far. `phase_entities` walks declarations in source order, so a connector
 /// type declared later is not there yet. When the connector type is
 /// forward-declared, the lookup returns `None` — but this is NOT a "no such
 /// param" error: the connector structure may well have that param once
@@ -146,10 +146,12 @@ pub(crate) struct ConnectAccumulator<'a> {
     pub(crate) connector_index: &'a mut u32,
     /// The parent structure's value cells. For each connect param bound to
     /// `auto`/`auto(free)` whose connector type is already in the template
-    /// registry, `compile_connection` pushes one scoped `ValueCellKind::Auto { free }`
-    /// cell with id `ValueCellId("<entity>.__connector_N", "<param>")` (a duplicate
-    /// param warns and the first assignment wins). A forward-declared connector
-    /// type goes to `pending_connect_auto_params` instead.
+    /// registry and declares that param, `compile_connection` pushes one scoped
+    /// `ValueCellKind::Auto { free }` cell with id
+    /// `ValueCellId("<entity>.__connector_N", "<param>")` (a duplicate param warns
+    /// and the first assignment wins; a param the connector type does not declare
+    /// is an error and pushes nothing). A forward-declared connector type goes to
+    /// `pending_connect_auto_params` instead.
     pub(crate) value_cells: &'a mut Vec<ValueCellDecl>,
     /// Sink for deferred connect-param `auto` registrations raised when the
     /// connector type is forward-declared. Drained by the post-pass
