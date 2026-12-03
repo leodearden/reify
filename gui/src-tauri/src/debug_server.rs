@@ -2538,8 +2538,7 @@ async fn handle_reify_set_parameter(
 /// [`EngineSession::update_source`] DELIBERATELY IGNORES the caller's `path`
 /// whenever a prior `load_file` set `self.file_path`: it derives
 /// `module_name` from the session's own entry path and commits with
-/// `FilePathUpdate::Preserve` (engine.rs, task 3370). That is right for the
-/// editor, which only ever edits the active buffer — but this surface takes
+/// `FilePathUpdate::Preserve` (engine.rs, task 3370). This surface takes
 /// `file_path` from an AI client, and on a multi-file project
 /// (the file-backed compile resolves imports) `reify_update_source(file_path =
 /// "…/lib.ri")` would silently overwrite the ACTIVE buffer with lib.ri's text
@@ -2549,13 +2548,15 @@ async fn handle_reify_set_parameter(
 /// to the ACTIVE path on disk — destroying the user's canonical document.
 ///
 /// So the mismatch is REFUSED here rather than redirected, keeping the
-/// single-file model the tool actually implements honest. Multi-file editing
-/// is §11 out of scope: Claude edits a non-active file with its own native
-/// Write/Edit tools and the FS-watcher reloads it.
+/// single-file model the tool actually implements honest. The editor/watcher
+/// door refuses it too, with the same predicate
+/// ([`crate::commands::reload_for_watch_impl`] returns `Err`), so no GUI entry
+/// point evaluates an edit for a file that is not the entry. Multi-file editing
+/// is §11 out of scope.
 ///
 /// # Why the guard runs OUTSIDE the engine lock
 ///
-/// [`update_source_target_matches_active`] can do up to two
+/// [`crate::commands::update_source_target_matches_active`] can do up to two
 /// `std::fs::canonicalize` syscalls, and #5193 established that the engine
 /// mutex must not be held across filesystem I/O — it is the very constraint
 /// point (d) of [`write_on_engine_and_refresh_baseline`] cites for keeping
@@ -2584,7 +2585,7 @@ pub async fn reify_update_source_on_engine_and_refresh_baseline(
     // Refuse BEFORE the seam, so a mismatched call mutates nothing and never
     // reaches the baseline refresh — the same no-half-advance shape a compile
     // rejection already has.
-    if !update_source_target_matches_active(active.as_deref(), path) {
+    if !crate::commands::update_source_target_matches_active(active.as_deref(), path) {
         let active = active
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -2602,61 +2603,10 @@ pub async fn reify_update_source_on_engine_and_refresh_baseline(
     .await
 }
 
-/// Does the caller's `requested` path name the session's `active` file?
-///
-/// Pure (bar the `canonicalize` probe): the same headless-testability
-/// contract as [`filter_diagnostics_for_file`], so the discrimination is
-/// pinned directly over path literals.
-///
-/// Accepts three spellings of the SAME file and nothing else:
-///  * the active path verbatim;
-///  * the stem-only `"<stem>.ri"` module key — the spelling
-///    `EngineSession::get_diagnostics` stamps and therefore the one an AI
-///    client is most likely to echo back — via
-///    [`crate::engine::source_key_matches_path`], which lives beside the
-///    `module_key` that MINTS it so the two can never drift. That predicate is
-///    ASYMMETRIC and is called here `(requested, active)`: the caller's
-///    spelling is its LOOSE side (a real path or the stem-only key), the
-///    session's entry path its STRICT side (the one whose stem is taken). That
-///    is the same argument order `filter_diagnostics_for_file` uses, and both
-///    directions are pinned by `source_key_matches_path_is_directional`;
-///  * any other on-disk spelling (relative, `..`, symlink) that
-///    `canonicalize`s to the active file.
-///
-/// `active == None` means no prior `load_file`, i.e. the `load_from_source`
-/// single-file flow where `update_source` DOES honour the caller's path.
-/// There is nothing to redirect, so anything is accepted.
-///
-/// **Call this with NO engine lock held.** The `canonicalize` fallback is
-/// filesystem I/O, and #5193 forbids holding the engine mutex across it; the
-/// sole caller reads `canonical_file_path()` in a short lock of its own and
-/// then evaluates this outside it.
-pub(crate) fn update_source_target_matches_active(
-    active: Option<&std::path::Path>,
-    requested: &str,
-) -> bool {
-    let Some(active) = active else {
-        return true;
-    };
-    let active_str = active.to_string_lossy();
-    if crate::engine::source_key_matches_path(requested, &active_str) {
-        return true;
-    }
-    // Fall back to the filesystem only for the spellings the string
-    // comparison cannot see through. Both sides must resolve, or this is a
-    // `false` — never an accidental accept.
-    match (
-        std::fs::canonicalize(requested),
-        std::fs::canonicalize(active),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// Which spelling of the updated file goes ON THE WIRE to the frontend?
 ///
-/// The push-side counterpart of [`update_source_target_matches_active`]: that
+/// The push-side counterpart of
+/// [`crate::commands::update_source_target_matches_active`]: that
 /// function decides WHETHER the caller's spelling names the active file, this
 /// one decides WHICH spelling the `apply_gui_state` push carries. The guard's
 /// deliberate tolerance of non-canonical spellings — the stem-only module key
