@@ -11,7 +11,7 @@
 //!
 //! Run with: `cargo test -p reify-audit real_git_ops`
 
-use reify_audit::{EnumerationError, GitOps, RealGitOps};
+use reify_audit::{EnumerationError, GitError, GitOps, RealGitOps};
 use tempfile::TempDir;
 
 mod common;
@@ -780,11 +780,11 @@ fn changed_paths_in_commit_reports_both_sides_of_a_rename() {
 }
 
 // -----------------------------------------------------------------------
-// The fallible gitignore seam: "not ignored" vs "could not tell"
+// The gitignore question: "not ignored" vs "could not tell"
 // -----------------------------------------------------------------------
 
-/// Pin that a gitignore probe git never answered is reported as `Err`, on the
-/// latched call as much as on the first.
+/// Pin that a gitignore probe git never answered is reported as a
+/// [`GitError`], on the latched call as much as on the first.
 ///
 /// A non-git tempdir is the fixture the two `cli.rs` breadcrumb tests already
 /// rely on: `git check-ignore` exits 128 there, which is neither 0 (ignored)
@@ -799,36 +799,25 @@ fn changed_paths_in_commit_reports_both_sides_of_a_rename() {
 /// arm the gate's advisory channel while every later file read as
 /// "answered: not ignored" — the exact fail-safe inversion this closes, one
 /// call later.
-///
-/// The third pair pins that the infallible seam is unchanged: every existing
-/// caller still sees `false`, and both `cli.rs` breadcrumb tests keep their
-/// exactly-one-breadcrumb expectation.
 #[test]
-fn try_is_gitignored_reports_an_unanswered_probe_as_err() {
+fn is_gitignored_reports_an_unanswered_probe_as_err() {
     let dir: TempDir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
 
     // Deliberately NOT a git repo, and one instance so the latch is live.
     let git = RealGitOps::new(root);
 
+    let first: Result<bool, GitError> = git.is_gitignored("some/path.rs");
     assert!(
-        git.try_is_gitignored("some/path.rs").is_err(),
-        "git did not answer, so the fallible seam must say so rather than \
-         collapsing to Ok(false)",
+        first.is_err(),
+        "git did not answer, so the question must say so rather than \
+         collapsing to Ok(false); got {first:?}",
     );
+    let latched: Result<bool, GitError> = git.is_gitignored("other/path.rs");
     assert!(
-        git.try_is_gitignored("other/path.rs").is_err(),
+        latched.is_err(),
         "the latched short-circuit suppresses the repeated BREADCRUMB only — it \
-         must never downgrade an unanswered question to Ok(false)",
-    );
-
-    assert!(
-        !git.is_gitignored("some/path.rs"),
-        "the infallible seam keeps its fail-safe `false`, unchanged",
-    );
-    assert!(
-        !git.is_gitignored("other/path.rs"),
-        "the infallible seam keeps its fail-safe `false`, unchanged",
+         must never downgrade an unanswered question to Ok(false); got {latched:?}",
     );
 }
 
@@ -850,15 +839,13 @@ fn try_is_gitignored_reports_an_unanswered_probe_as_err() {
 /// so it would still fail if the suppression were reintroduced by some other
 /// mechanism.
 ///
-/// Asserted through the FALLIBLE seam because that is where `Ok(false)` and
-/// `Err` are distinguishable — the distinction the pre-done gate acts on. The
-/// infallible seam's `false`/`true` follows from these two by its
-/// `unwrap_or(false)` default, so it needs no test of its own.
+/// Asserted as `Ok(false)`, not merely as not-ignored: `Ok(false)` versus
+/// `Err` is the distinction the pre-done gate acts on.
 ///
 /// Must be a real-git test: a mock returns whatever the fixture seeded, so it
 /// is structurally incapable of catching a defect in git's argv.
 #[test]
-fn try_is_gitignored_answers_for_a_leading_dash_path() {
+fn is_gitignored_answers_for_a_leading_dash_path() {
     let dir: TempDir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
 
@@ -870,14 +857,14 @@ fn try_is_gitignored_answers_for_a_leading_dash_path() {
     let git = RealGitOps::new(root);
 
     assert_eq!(
-        git.try_is_gitignored("--weird-file"),
+        git.is_gitignored("--weird-file"),
         Ok(false),
         "a declared entry beginning with `-` must reach git as a PATH — git RAN \
          and answered \"not ignored\", rather than exiting 129 on an unknown \
          option",
     );
     assert_eq!(
-        git.try_is_gitignored("ignored.txt"),
+        git.is_gitignored("ignored.txt"),
         Ok(true),
         "a genuinely-gitignored path must still be answered AFTER a \
          leading-dash entry was probed — otherwise the first entry latched the \
@@ -970,9 +957,9 @@ fn assert_history_answers_match(plain: &RealGitOps, other: &RealGitOps, fx: &His
     }
     for pattern in ["12", "123", "45", "999", "1.2"] {
         assert_eq!(
-            other.try_log_grep("main", pattern),
-            plain.try_log_grep("main", pattern),
-            "try_log_grep(main, {pattern}) must list the same commits in the same order",
+            other.log_grep("main", pattern),
+            plain.log_grep("main", pattern),
+            "log_grep(main, {pattern}) must list the same commits in the same order",
         );
     }
     let mut commits = fx.main_shas.clone();
@@ -1012,7 +999,7 @@ fn history_snapshot_answers_like_per_call_git() {
         "fixture premise: the merge's first-parent delta is the feature's two files",
     );
     assert_eq!(
-        plain.try_log_grep("main", "45").map(|hits| hits.len()),
+        plain.log_grep("main", "45").map(|hits| hits.len()),
         Ok(2),
         "fixture premise: 45 is named by the merge subject and one body only",
     );
@@ -1045,7 +1032,7 @@ fn history_snapshot_is_point_in_time() {
     let merge_paths = RealGitOps::new(root).changed_paths_in_commit(&merge);
 
     let snap = RealGitOps::new(root).with_history_snapshot("main");
-    assert_eq!(snap.try_log_grep("main", "77"), Ok(vec![]));
+    assert_eq!(snap.log_grep("main", "77"), Ok(vec![]));
     assert_eq!(snap.changed_paths_in_commit(&merge), merge_paths);
     snap.fail_next_spawns(16);
     assert_eq!(
@@ -1054,7 +1041,7 @@ fn history_snapshot_is_point_in_time() {
         "a loaded snapshot answers changed paths without forking",
     );
     assert_eq!(
-        snap.try_log_grep("main", "45").map(|hits| hits.len()),
+        snap.log_grep("main", "45").map(|hits| hits.len()),
         Ok(2),
         "a loaded snapshot answers a literal grep without forking",
     );
@@ -1065,14 +1052,14 @@ fn history_snapshot_is_point_in_time() {
     let fresh = RealGitOps::new(root);
     assert!(
         fresh
-            .try_log_grep("main", "77")
+            .log_grep("main", "77")
             .expect("fresh grep runs")
             .iter()
             .any(|c| c.sha == late),
         "fixture premise: a fresh instance sees the late commit",
     );
     assert_eq!(
-        snap.try_log_grep("main", "77"),
+        snap.log_grep("main", "77"),
         Ok(vec![]),
         "the snapshot answers from the history it read, not from the moved main",
     );
@@ -1108,7 +1095,7 @@ fn history_snapshot_dumps_read_one_tip() {
     let merge = git_stdout(root, &["rev-parse", "main^1"]);
 
     let snap = RealGitOps::new(root).with_history_snapshot("main");
-    assert_eq!(snap.try_log_grep("main", "77"), Ok(vec![]));
+    assert_eq!(snap.log_grep("main", "77"), Ok(vec![]));
     let late = land_late_commit(root);
     assert_eq!(
         snap.changed_paths_in_commit(&merge),
@@ -1164,7 +1151,7 @@ fn history_snapshot_load_failures_fall_back() {
     let late = land_late_commit(root);
     for (name, snap) in [("no_tip", &no_tip), ("no_messages", &no_messages)] {
         assert!(
-            snap.try_log_grep("main", "77")
+            snap.log_grep("main", "77")
                 .expect("the per-call grep runs")
                 .iter()
                 .any(|c| c.sha == late),
@@ -1211,49 +1198,50 @@ fn gitignore_fixture(root: &std::path::Path) -> Vec<String> {
 /// Pin that one batched probe gives, path by path and in order, the answer a
 /// per-path probe gives.
 #[test]
-fn try_is_gitignored_each_answers_like_per_path_probes() {
+fn is_gitignored_each_answers_like_per_path_probes() {
     let dir: TempDir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     let paths = gitignore_fixture(root);
 
     let per_path = RealGitOps::new(root);
-    let expected: Vec<Result<bool, String>> =
-        paths.iter().map(|p| per_path.try_is_gitignored(p)).collect();
+    let expected: Result<Vec<bool>, GitError> =
+        paths.iter().map(|p| per_path.is_gitignored(p)).collect();
     assert_eq!(
         expected,
-        [false, false, true, false, false, false, true, true].map(Ok).to_vec(),
+        Ok(vec![false, false, true, false, false, false, true, true]),
         "fixture premise: the per-path answers",
     );
-    assert_eq!(RealGitOps::new(root).try_is_gitignored_each(&paths), expected);
+    assert_eq!(RealGitOps::new(root).is_gitignored_each(&paths), expected);
 }
 
-/// Pin that a batch git refuses as a whole still answers path by path exactly
-/// as one probe per path does, latched breadcrumb budget included: every
-/// answer before the rejected path, then `Err` from it on.
+/// Pin that a batch git refuses as a whole is one unanswered question: the
+/// whole call is `Err`. Answering the paths one at a time instead is the
+/// caller's policy, not the batch's.
 #[test]
-fn try_is_gitignored_each_falls_back_when_git_rejects_a_path() {
+fn is_gitignored_each_reports_a_batch_git_rejects_as_err() {
     let dir: TempDir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     let mut paths = gitignore_fixture(root);
     paths.insert(3, "../outside".to_string());
 
     let per_path = RealGitOps::new(root);
-    let expected: Vec<Result<bool, String>> =
-        paths.iter().map(|p| per_path.try_is_gitignored(p)).collect();
+    let answers: Vec<Result<bool, GitError>> =
+        paths.iter().map(|p| per_path.is_gitignored(p)).collect();
     assert!(
-        expected[3].is_err() && expected[2] == Ok(true),
-        "fixture premise: git answers before the rejected path and not at it; got {expected:?}",
+        answers[3].is_err() && answers[2] == Ok(true),
+        "fixture premise: git answers before the rejected path and not at it; got {answers:?}",
     );
-    assert_eq!(RealGitOps::new(root).try_is_gitignored_each(&paths), expected);
+    let batch: Result<Vec<bool>, GitError> = RealGitOps::new(root).is_gitignored_each(&paths);
+    assert!(batch.is_err(), "a rejected batch is unanswered; got {batch:?}");
 }
 
 /// Pin that no paths ask nothing.
 #[test]
-fn try_is_gitignored_each_of_no_paths_is_empty() {
+fn is_gitignored_each_of_no_paths_is_empty() {
     let dir: TempDir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     gitignore_fixture(root);
-    assert_eq!(RealGitOps::new(root).try_is_gitignored_each(&[]), vec![]);
+    assert_eq!(RealGitOps::new(root).is_gitignored_each(&[]), Ok(vec![]));
 }
 
 // -----------------------------------------------------------------------

@@ -21,7 +21,8 @@ use crate::common::schema::{seed_db, insert_event, insert_task_completed_event};
 use reify_audit::kind::{Kind, PtodoKind, UnexaminedScope};
 use reify_audit::{
     AuditContext, ChangedSymbol, DeclSuppression, DoneProvenance, EvidenceRef, Finding, GitCommit,
-    MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TaskMetadata, p5_phantom_done,
+    GitMethod, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TaskMetadata,
+    p5_phantom_done,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -701,6 +702,56 @@ mod tests {
             !entries.iter().any(|p| p == "real/file.rs"),
             "real/file.rs is NOT gitignored — should not appear; got {:?}",
             entries
+        );
+    }
+
+    /// A sweep's one batched gitignore probe is a prefetch, not the answer:
+    /// when git refuses the batch, each declared path is still asked on its
+    /// own, so a gitignored entry still earns its Medium.
+    #[test]
+    fn a_sweep_whose_batched_gitignore_probe_fails_still_answers_each_path() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "6001");
+
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths(
+            "main",
+            "abc123",
+            vec![
+                "tree-sitter-reify/src/parser.c".to_string(),
+                "real/file.rs".to_string(),
+            ],
+        );
+        git.set_log_grep("main", "6001", vec![]);
+        git.fail(GitMethod::IsGitignoredEach);
+        git.set_is_gitignored("tree-sitter-reify/src/parser.c", true);
+
+        let mut meta = pre_done_meta(
+            "6001",
+            "done",
+            &["tree-sitter-reify/src/parser.c", "real/file.rs"],
+        );
+        meta.done_provenance = Some(DoneProvenance {
+            kind: Some("merged".to_string()),
+            commit: Some("abc123".to_string()),
+            note: None,
+        });
+        let task_metadata = HashMap::from([("6001".to_string(), meta)]);
+
+        let jc = MockJCodemunchOps::new();
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
+
+        let findings = p5_phantom_done::check(&ctx);
+        assert_eq!(findings.len(), 1, "expected the gitignore Medium alone; got {findings:?}");
+        let f = &findings[0];
+        assert_eq!(f.pattern(), Pattern::P5MetadataFilesGitignored);
+        assert_eq!(f.severity(), Severity::Medium);
+        assert_eq!(
+            f.evidence(),
+            &[EvidenceRef::MetadataFiles {
+                entries: vec!["tree-sitter-reify/src/parser.c".to_string()],
+            }],
         );
     }
 

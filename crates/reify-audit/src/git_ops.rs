@@ -1549,6 +1549,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failed_mock_question_is_a_git_error_even_when_seeded() {
+        let mut git = MockGitOps::new();
+        git.set_log_grep("main", "1", vec![]);
+        git.set_is_gitignored("a.rs", true);
+        git.set_path_tracked_on("main", "a.rs", true);
+        for method in [
+            GitMethod::LogGrep,
+            GitMethod::IsGitignored,
+            GitMethod::IsGitignoredEach,
+            GitMethod::PathTrackedOn,
+        ] {
+            git.fail(method);
+        }
+        assert!(git.log_grep("main", "1").is_err());
+        assert!(git.is_gitignored("a.rs").is_err());
+        assert!(git.is_gitignored_each(&owned(&["a.rs"])).is_err());
+        assert!(git.path_tracked_on("main", "a.rs").is_err());
+    }
+
+    #[test]
+    fn a_failed_batch_leaves_the_per_path_question_answering() {
+        let mut git = MockGitOps::new();
+        git.set_is_gitignored("a.rs", true);
+        git.fail(GitMethod::IsGitignoredEach);
+        assert!(git.is_gitignored_each(&owned(&["a.rs"])).is_err());
+        assert_eq!(git.is_gitignored("a.rs"), Ok(true));
+    }
+
     /// A history snapshot must not cost `RealGitOps` its `Sync`: the CLI's
     /// one instance is shared by every detector.
     #[test]

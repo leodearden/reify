@@ -1423,7 +1423,7 @@ mod cli {
     }
 
     /// End-to-end regression for the same defect
-    /// `real_git_ops::try_is_gitignored_answers_for_a_leading_dash_path` pins
+    /// `real_git_ops::is_gitignored_answers_for_a_leading_dash_path` pins
     /// at the seam: a `metadata.files` entry beginning with `-` must not
     /// silence the gitignore filter for the rest of the run.
     ///
