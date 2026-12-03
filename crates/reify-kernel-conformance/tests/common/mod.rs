@@ -153,12 +153,11 @@ pub fn occt_fillet() -> reify_ir::Mesh {
 #[cfg(has_occt)]
 pub type FixtureFn = fn() -> reify_ir::Mesh;
 
-/// Enumerate the four validate(0.0)-clean real fixtures for the
-/// producer×fixture matrix — every non-sphere arm in this crate iterates
-/// this same set. `sphere` is deliberately excluded (see `occt_sphere`'s
-/// doc comment: real OCCT sphere tessellation fails `NonDegenerate`,
-/// tracked by #5164) and is instead exercised only by its own dedicated
-/// `#[ignore]`d arm.
+/// Enumerate the four real fixtures for the producer×fixture matrix — every
+/// non-sphere arm in this crate iterates this same set. `sphere` is not in
+/// it: it is exercised only by its own dedicated arm,
+/// `occt_sphere_ingests_and_revalidates_through_manifold` (see `occt_sphere`'s
+/// doc comment).
 #[cfg(has_occt)]
 pub fn fixtures() -> Vec<(&'static str, FixtureFn)> {
     vec![

@@ -1017,8 +1017,8 @@ fn main() {
             });
 
             // Install the fea-case-changed emitter so the frontend FeaCasePickerDropdown
-            // receives the active case set whenever a MultiCaseResult is observed at commit
-            // time. The emitter is a no-op until task 3026 lands solve_load_cases.
+            // receives the active case set whenever a MultiCaseResult (from
+            // `solve_load_cases`) is observed at commit time.
             let fea_case_emitter = Arc::new(TauriFeaCaseEmitter {
                 app: app.handle().clone(),
             });
