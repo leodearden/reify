@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@solidjs/testing-library';
 import { DiagnosticsPanel } from '../panels/DiagnosticsPanel';
 import type { DiagnosticInfo } from '../types';
-import type { DiagnosticEntry } from '../panels/DiagnosticsPanel';
+import type { DiagnosticEntry } from '../panels/diagnosticsView';
 import { loadDiagnosticsLineWrap } from '../hooks/diagnosticsPanelPersistence';
 import styles from '../panels/DiagnosticsPanel.module.css';
 
