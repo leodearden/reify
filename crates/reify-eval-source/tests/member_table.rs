@@ -9,8 +9,8 @@ use reify_core::{
     Severity, Type,
 };
 use reify_eval_source::{
-    ArgumentScope, CollectionMember, DeclaredType, Guard, Member, MemberKind, MemberOrigin,
-    MemberTable, ReferenceRoot, SourceOutput, Visibility, compile_entry,
+    ArgumentScope, CollectionMember, DeclaredType, ForallOver, Guard, Member, MemberKind,
+    MemberOrigin, MemberTable, ReferenceRoot, SourceOutput, Visibility, compile_entry,
 };
 
 fn name(text: &str) -> PathName {
@@ -1503,11 +1503,12 @@ structure def Asm {
     }
 }
 
-/// A forall block over a collection path has a `Bool` unit whose variable
-/// reads the element the block ranges over; one over values has no unit
-/// (the range forall is not built).
+/// A forall block has a `Bool` unit whose variable reads what the block
+/// ranges over: over a collection path, the element (its members are read
+/// below it); over a range of `Int`, the value itself, the range being a
+/// unit of its own.
 #[test]
-fn a_forall_block_over_a_collection_has_a_unit_about_its_element() {
+fn a_forall_block_has_a_unit_about_its_element_or_value() {
     let output = accepted(COLLECTIONS);
     let asm = definition(&output, "Asm");
     let [over_vents, over_range] = of_kind(&asm.members, MemberKind::ForallConstraint)[..] else {
@@ -1517,7 +1518,7 @@ fn a_forall_block_over_a_collection_has_a_unit_about_its_element() {
     assert_eq!(
         over_vents.collection,
         Some(CollectionMember::Forall {
-            over: Some(vec![PathStep::Member(name("vents"))])
+            over: Some(ForallOver::Collection(vec![PathStep::Member(name("vents"))]))
         })
     );
     assert_eq!(
@@ -1529,11 +1530,27 @@ fn a_forall_block_over_a_collection_has_a_unit_about_its_element() {
         .get(over_vents.unit.expect("the block has a unit"));
     assert_eq!(unit.tree.result_type, Type::Bool);
 
+    let Some(CollectionMember::Forall {
+        over: Some(ForallOver::Values(range)),
+    }) = &over_range.collection
+    else {
+        panic!("the block over `0..3` ranges over values: {over_range:#?}");
+    };
     assert_eq!(
-        over_range.collection,
-        Some(CollectionMember::Forall { over: None })
+        asm.units.get(*range).tree.result_type,
+        Type::Range(Box::new(Type::Int))
     );
-    assert_eq!(over_range.unit, None);
+    assert_eq!(
+        reads(asm, over_range),
+        vec![
+            (ReferenceRoot::Element, vec![]),
+            (ReferenceRoot::Instance, vec![PathStep::Member(name("n"))]),
+        ]
+    );
+    let body = asm
+        .units
+        .get(over_range.unit.expect("the block has a unit"));
+    assert_eq!(body.tree.result_type, Type::Bool);
 }
 
 #[test]
