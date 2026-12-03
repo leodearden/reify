@@ -419,6 +419,19 @@ mod tests {
     }
 
     #[test]
+    fn flexure_diagnose_prb_out_of_range_cites_the_five_degree_bound() {
+        let args = yielding_args();
+        let result = crate::eval_builtin("prb_cantilever_beam", &args);
+        let diags = flexure_diagnose("prb_cantilever_beam", &args, &result);
+        let oor = find(&diags, DiagnosticCode::FlexurePrbOutOfRange);
+        assert!(
+            oor.message.contains("±5°"),
+            "out-of-range message cites the ±5° PRB bound: {}",
+            oor.message
+        );
+    }
+
+    #[test]
     fn flexure_diagnose_yielding_cantilever_emits_yielding_and_prb_out_of_range() {
         let args = yielding_args();
         let result = crate::eval_builtin("prb_cantilever_beam", &args);
@@ -440,8 +453,10 @@ mod tests {
 
         // (b) W_FlexurePrbOutOfRange (Warning). Beyond code + severity, assert
         // only the single genuinely contractual substring: the bookmarked PRD
-        // escalation path the user must follow next. The ±5°-bound / "nonlinear
-        // FEA" narrative wording is deliberately left unasserted (brittle prose).
+        // escalation path the user must follow next. The "nonlinear FEA"
+        // narrative wording is deliberately left unasserted (brittle prose); the
+        // cited ±5° bound has its own pin,
+        // `flexure_diagnose_prb_out_of_range_cites_the_five_degree_bound`.
         let oor = find(&diags, DiagnosticCode::FlexurePrbOutOfRange);
         assert_eq!(
             oor.severity,
