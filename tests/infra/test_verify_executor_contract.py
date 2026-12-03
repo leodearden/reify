@@ -30,7 +30,6 @@ INFRA_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA_DIR))
 from executor_harness import (  # noqa: E402
     EXECUTED_KINDS,
-    SEMAPHORE_LIB,
     apply_overlay,
     cargo_knob,
     discard_farm,
@@ -419,7 +418,7 @@ class TestTestRegion(unittest.TestCase):
         return launched
 
     def holders(self) -> list[int]:
-        needle = f"{self.clone.root}/{SEMAPHORE_LIB}"
+        needle = str(self.clone.root / SEMAPHORE_LIB.relative_to(REPO_ROOT))
         return [pid for pid, cmdline in strays(needle) if "--hold" in cmdline.split()]
 
     def test_a_failing_nextest_run_exits_with_its_status(self):
@@ -477,7 +476,7 @@ class TestTestRegion(unittest.TestCase):
         _await_readable(reader, "the region step's handshake", also=verify)
         self.assertEqual(len(os.read(reader, 4096).split()), 3)
         holders = self.holders()
-        self.assertEqual(len(holders), 1, f"holders found: {holders}")
+        self.assertEqual(len(holders), 1, f"holders found: {holders}; semaphore processes: {strays(SEMAPHORE_LIB.name)}")
         holder = os.pidfd_open(holders[0])
         self.addCleanup(os.close, holder)
         launched.proc.kill()

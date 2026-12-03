@@ -21,14 +21,14 @@ knobs point at a non-FIFO, and the nextest probe never sleeps. hold_slot
 holds a lock's one test-run slot from outside, for contention.
 
 compare() is byte-for-byte on the exit code, stdout and stderr once both
-sides are normalised: pids, each side's scratch root, generated temp names
-and timestamps are replaced by placeholders.
+sides are normalised: pids, each side's scratch root, generated temp names,
+timestamps and the seconds a slot acquire waited are replaced by placeholders.
 
 A scenario that executes steps runs on the stub farm (stubbed()): PATH is a
 stub directory, then /usr/bin and /bin, and HOME has no ~/.cargo/env. Every
 stub is driven by STUB_* knobs (see _stub_body), and apply_overlay replaces
-each repo script a TOOL step runs with the same kind of stub, so no executed
-step does real work.
+each repo script an executed step runs with the same kind of stub, so no
+executed step does real work or changes the clone another run reads.
 """
 
 import contextlib
@@ -304,10 +304,11 @@ _TEMP_NAMES = (
 )
 _ISO_TIME = re.compile(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?")
 _EPOCH = re.compile(r"\b1[0-9]{9}(?:[0-9]{9}|\.[0-9]+)?\b")
+_SLOT_WAIT = re.compile(r"(acquired test slot \(slot [0-9]+/[0-9]+\) after )[0-9]+s")
 
 
 def normalise_text(text: str, root: Path | None = None) -> str:
-    """`text` with pids, `root`, generated temp names and timestamps replaced by placeholders."""
+    """`text` with pids, `root`, generated temp names, timestamps and slot waits replaced by placeholders."""
     if root is not None:
         text = text.replace(str(root), "<scratch>")
     text = _PID.sub("pid=<pid>", text)
@@ -315,6 +316,7 @@ def normalise_text(text: str, root: Path | None = None) -> str:
     for pattern, placeholder in _TEMP_NAMES:
         text = pattern.sub(placeholder, text)
     text = _ISO_TIME.sub("<iso-time>", text)
+    text = _SLOT_WAIT.sub(r"\g<1><secs>s", text)
     return _EPOCH.sub("<epoch>", text)
 
 
@@ -535,8 +537,13 @@ def _planning_input(path: str) -> bool:
 
 
 def overlay_paths(records: list[dict]) -> set[str]:
-    """Every repo script a TOOL step runs, and NODE_RUNNER, less the planning inputs."""
-    named = {path for step in plan_steps(records) if step["kind"] == "tool" for path in _script_paths(step["command"])}
+    """Every repo script an executed step runs, and NODE_RUNNER, less the planning inputs."""
+    named = {
+        path
+        for step in plan_steps(records)
+        if step["kind"] in EXECUTED_KINDS
+        for path in _script_paths(step["command"])
+    }
     return {path for path in named | {NODE_RUNNER} if not _planning_input(path)}
 
 
