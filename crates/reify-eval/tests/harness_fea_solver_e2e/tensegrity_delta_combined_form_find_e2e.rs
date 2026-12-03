@@ -382,7 +382,7 @@ fn trampoline_membrane_dominated_prism_fails_naming_the_geometry_stall() {
     const NEEDLES: [&str; 3] = [
         "E_FormFindInfeasible",
         "geometry relaxation stalled",
-        "1000",
+        "1000.000",
     ];
     let value_inputs = vec![
         tall_triplex_tensegrity(Some(&TRIPLEX_CAPS)),

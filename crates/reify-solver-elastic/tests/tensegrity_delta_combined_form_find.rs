@@ -567,9 +567,8 @@ fn combined_group_ratios_converges_across_sigma_and_perturbation() {
 
 /// Past [`combined_group_ratios_converges_across_sigma_and_perturbation`]'s
 /// envelope the membrane dominates the line prestress, and the geometry
-/// relaxation stalls. Every cell here was measured to end at the stall guard,
-/// on a valid form, after 38–55 iterations; at σ = 1000 that holds from every
-/// guess, the exact triplex included. The solve must report the stall with
+/// relaxation stalls. Every cell here ends at the stall guard on a valid
+/// form; at σ = 1000 that holds from every guess, the exact triplex included. The solve must report the stall with
 /// its surface-to-line ratio, which is σ because the reference horizontals
 /// hold q = 1. A solver change that makes a cell converge must move it into
 /// that table.

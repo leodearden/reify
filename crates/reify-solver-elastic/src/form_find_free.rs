@@ -2392,4 +2392,12 @@ mod tests {
             FreeFormError::SearchDidNotConverge { defect: None },
         );
     }
+
+    #[test]
+    fn surface_to_line_ratio_is_the_largest_stress_over_the_smallest_density() {
+        assert_eq!(
+            surface_to_line_ratio(&[0.2, 3.0, 0.5], &[-2.0, 1.5, 4.0]),
+            2.0,
+        );
+    }
 }
