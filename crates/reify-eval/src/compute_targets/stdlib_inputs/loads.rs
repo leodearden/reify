@@ -15,15 +15,16 @@
 //! [`InputDecodeError::into_failed`] turns into the quiet `Failed`, as an
 //! unresolved `supports` list is.
 //!
-//! An unknown load kind and a non-structure item are omitted too: those
-//! skips, and the per-solver kind sets, are γ3 #5802's.
+//! A defined item that is not a structure, or whose kind no stdlib load
+//! declares, fails the whole decode: a load is never dropped for being
+//! unrecognised.
 
 use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use super::{
     DecodeFailure, InputDecodeError, Target, VariantPayload, closed_set_member,
     decode_optional_target, read_direction, required_direction, required_field,
-    required_variant_and_payload, spellings_of,
+    required_variant_and_payload, spellings_of, structure_fields,
 };
 use crate::arg_acceptance::{acceleration_spec, force_spec, pressure_spec};
 
@@ -33,6 +34,25 @@ const LOAD: &str = "Load";
 const POINT_LOAD: &str = "PointLoad";
 const PRESSURE_LOAD: &str = "PressureLoad";
 const GRAVITY: &str = "Gravity";
+
+/// Every load kind the stdlib declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadKind {
+    Point,
+    Pressure,
+    Gravity,
+    Traction,
+    BodyForce,
+}
+
+/// The `.ri` name of each [`LoadKind`]: the one statement of that set.
+const LOAD_KINDS: [(&str, LoadKind); 5] = [
+    (POINT_LOAD, LoadKind::Point),
+    (PRESSURE_LOAD, LoadKind::Pressure),
+    (GRAVITY, LoadKind::Gravity),
+    ("TractionLoad", LoadKind::Traction),
+    ("BodyForce", LoadKind::BodyForce),
+];
 
 /// One declared load.
 #[derive(Debug, Clone, PartialEq)]
@@ -111,30 +131,22 @@ pub(crate) fn decode_loads(value: &Value) -> Result<Vec<LoadSpec>, InputDecodeEr
     };
     items
         .iter()
-        .filter_map(|item| match decode_load(item) {
-            Ok(load) => load.map(Ok),
-            Err(err) if err.is_unresolved() => None,
-            Err(err) => Some(Err(err)),
-        })
+        .map(decode_load)
+        .filter(|load| !matches!(load, Err(err) if err.is_unresolved()))
         .collect()
 }
 
-/// One item: `None` for an item that is no load this decoder knows.
-fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
-    let data = match item {
-        Value::StructureInstance(data) => data,
-        Value::Undef => {
-            return Err(InputDecodeError::new(LOAD, None, DecodeFailure::Unresolved));
-        }
-        _ => return Ok(None),
-    };
-    let load = match data.type_name.as_str() {
-        POINT_LOAD => LoadSpec::Point(PointLoadSpec {
+/// One item: an `Undef` item, or one with an unresolved position, is
+/// `Unresolved`.
+fn decode_load(item: &Value) -> Result<LoadSpec, InputDecodeError> {
+    let data = structure_fields(item, LOAD)?;
+    Ok(match load_kind(&data.type_name)? {
+        LoadKind::Point => LoadSpec::Point(PointLoadSpec {
             force: required_field(data, POINT_LOAD, "force", &force_spec())?,
             direction: required_direction(data, POINT_LOAD, "direction")?,
             target: point_load_target(data)?,
         }),
-        PRESSURE_LOAD => LoadSpec::Pressure(PressureLoadSpec {
+        LoadKind::Pressure => LoadSpec::Pressure(PressureLoadSpec {
             magnitude: required_field(data, PRESSURE_LOAD, "magnitude", &pressure_spec())?,
             face: resolved_or_unresolved(
                 decode_optional_target(data, PRESSURE_LOAD, "face")?,
@@ -143,22 +155,34 @@ fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
             )?,
             direction: pressure_direction(data)?,
         }),
-        GRAVITY => LoadSpec::Gravity(GravitySpec {
+        LoadKind::Gravity => LoadSpec::Gravity(GravitySpec {
             magnitude: required_field(data, GRAVITY, "magnitude", &acceleration_spec())?,
             direction: required_direction(data, GRAVITY, "direction")?,
         }),
-        kind @ ("TractionLoad" | "BodyForce") => {
-            return Err(InputDecodeError::new(
-                LOAD,
-                None,
-                DecodeFailure::UnsupportedKind {
-                    kind: kind.to_string(),
-                },
-            ));
+        LoadKind::Traction | LoadKind::BodyForce => {
+            return Err(unsupported_kind(&data.type_name));
         }
-        _ => return Ok(None),
-    };
-    Ok(Some(load))
+    })
+}
+
+/// The kind a load's `type_name` names: a name no stdlib load declares is
+/// an `UnsupportedKind`.
+fn load_kind(type_name: &str) -> Result<LoadKind, InputDecodeError> {
+    LOAD_KINDS
+        .iter()
+        .find(|(spelling, _)| *spelling == type_name)
+        .map(|(_, kind)| *kind)
+        .ok_or_else(|| unsupported_kind(type_name))
+}
+
+fn unsupported_kind(type_name: &str) -> InputDecodeError {
+    InputDecodeError::new(
+        LOAD,
+        None,
+        DecodeFailure::UnsupportedKind {
+            kind: type_name.to_string(),
+        },
+    )
 }
 
 /// A `PointLoad`'s undeclared `target`, read only as the resolved handle
