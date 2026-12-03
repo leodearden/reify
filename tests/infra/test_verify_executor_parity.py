@@ -14,6 +14,8 @@ thin wrapper tests/infra/test_verify_executor_parity.sh.
 """
 
 import dataclasses
+import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -22,22 +24,30 @@ from pathlib import Path
 INFRA_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA_DIR))
 from executor_harness import (  # noqa: E402
+    HANG_GUARD_SECS,
+    SIDES,
     ExpectedDivergence,
     Scenario,
     apply_overlay,
+    await_handshake,
     cargo_knob,
     check_divergence,
     compare,
     discard_farm,
     hold_slot,
+    kill_pids,
     last_line,
+    launch,
+    open_fifo,
     program_knob,
     run_both,
     run_many,
+    session_members,
     stubbed,
     tool_knob,
 )
-from scope_record_harness import discard_clone, the_clone  # noqa: E402
+from proc_strays import kill_strays  # noqa: E402
+from scope_record_harness import Outcome, discard_clone, the_clone  # noqa: E402
 
 ROLES = (None, "merge", "offline", "background")
 TYPECHECK_ALL = ("typecheck", "--scope", "all")
@@ -231,6 +241,58 @@ class TestLaneAndBuiltinParity(unittest.TestCase):
         bash_builtin = runs[-1][1].bash.outcome.stderr
         self.assertIn("reify-audit", last_line(bash_builtin), f"premise: bash fails at the #4624 assertion\n{bash_builtin}")
         assert_pairs(self, runs, cases)
+
+
+class TestSignalParity(unittest.TestCase):
+    """TERM while a `timeout`-wrapped region step blocks: the same exit code and lines as bash's (PRD D10 Signals).
+
+    Survivors are asserted on python's side only: bash's reaper signals the
+    step's own process group, which misses the group GNU timeout makes for
+    itself and the stub (the hole PRD D10 Teardown names).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        clone = the_clone()
+        cls.addClassCleanup(clone.reset)
+        apply_overlay([stubbed("test", *TEST_ALL)])
+
+    def term_mid_step(self, side: str) -> tuple[Outcome, list[int]]:
+        """`side`'s outcome when TERM'd while its nextest step blocks, and that step's session members it left."""
+        with tempfile.TemporaryDirectory(prefix="executor-parity-signal-") as scratch_name:
+            scratch = Path(scratch_name)
+            fifo = scratch / "nextest.fifo"
+            reader = open_fifo(fifo)
+            launched = launch(
+                stubbed(
+                    "TERM while a region step blocks",
+                    *TEST_ALL,
+                    REIFY_REAPER_GRACE_SECS="1",
+                    **{cargo_knob("nextest", "FIFO"): str(fifo)},
+                ),
+                scratch,
+                side,
+            )
+            try:
+                stub = await_handshake(reader, launched, f"{side}'s nextest step handshake")
+                launched.proc.send_signal(signal.SIGTERM)
+                launched.proc.wait(timeout=HANG_GUARD_SECS)
+                survivors = session_members(stub.sid)
+                kill_pids(survivors)
+                kill_strays(str(scratch))
+                return launched.finish(), survivors
+            finally:
+                launched.close()
+                kill_strays(str(scratch))
+                os.close(reader)
+
+    def test_term_mid_step(self):
+        (bash, _), (py, py_survivors) = (self.term_mid_step(side) for side in SIDES)
+        self.assertEqual(bash.returncode, 143, f"premise: bash's exit code\n{bash.stderr}")
+        difference = compare(bash, py)
+        if difference is not None:
+            self.fail(difference)
+        self.assertEqual(py_survivors, [], "python left members of the step's session")
 
 
 if __name__ == "__main__":

@@ -14,9 +14,10 @@ so a ledger or TMPDIR one side writes is never the other's input: the root
 holds a private TMPDIR, semaphore lock, ledger dir, sweep ledger, PSI
 dispatch file and stub log. Inputs both sides read (a pressure file, say)
 come from the scenario's setup, under one directory shared by both sides.
-verify.py alone runs through run_py the same way, or through launch_py,
-which returns the running process for a test that must signal it or know its
-pid. Admission stays off unless a scenario turns it on, both jobserver FIFO
+verify.py alone runs through run_py the same way. launch starts one side and
+returns the running process, for a test that must signal it or know its pid;
+await_handshake reads the `<pid> <sid> <pgid>` a stub blocked on a FIFO wrote,
+and session_members finds what is left of a session. Admission stays off unless a scenario turns it on, both jobserver FIFO
 knobs point at a non-FIFO, and the nextest probe never sleeps. hold_slot
 holds a lock's one test-run slot from outside, for contention.
 
@@ -35,6 +36,9 @@ import contextlib
 import json
 import os
 import re
+import select
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -229,17 +233,19 @@ class Launched:
         self.proc.stderr.close()
 
 
-def launch_py(scenario: Scenario, scratch: Path, clone: Clone | None = None, stdin=subprocess.DEVNULL) -> Launched:
-    """Start verify.py on `scenario` as run_py would run it, under `scratch`, which the caller owns.
+def launch(
+    scenario: Scenario, scratch: Path, side: str = "py", clone: Clone | None = None, stdin=subprocess.DEVNULL
+) -> Launched:
+    """Start one side on `scenario` as run_both would run it, under `scratch`, which the caller owns.
 
     `stdin` is verify's stdin: /dev/null unless the caller gives a file or fd.
     """
     clone = the_clone() if clone is None else clone
     overrides = _set_up(scenario, scratch)
-    root = scratch / "py"
+    root = scratch / side
     cwd = _cwd(clone, scenario)
     proc = subprocess.Popen(
-        _command("py", clone, cwd, scenario.argv),
+        _command(side, clone, cwd, scenario.argv),
         cwd=cwd,
         env=scenario_env(root, overrides),
         stdin=stdin,
@@ -248,6 +254,89 @@ def launch_py(scenario: Scenario, scratch: Path, clone: Clone | None = None, std
         start_new_session=True,
     )
     return Launched(proc, root, scratch / "inputs")
+
+
+@dataclass(frozen=True)
+class Handshake:
+    """What a stub blocked on its FIFO knob wrote: its pid, session and process group."""
+
+    pid: int
+    sid: int
+    pgid: int
+
+
+def open_fifo(path: Path) -> int:
+    """Make a FIFO at `path`; a non-blocking read end of it, which the caller closes.
+
+    Holding the read end lets a stub's write open without blocking. A stub
+    then blocks reopening the FIFO to read until something writes to it.
+    """
+    os.mkfifo(path)
+    return os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+
+
+def await_readable(fd: int, what: str, also: int | None = None):
+    """Block until `fd` is readable; fail if `also` (a pidfd) becomes readable first, or after the hang guard."""
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    if also is not None:
+        poller.register(also, select.POLLIN)
+    ready = dict(poller.poll(HANG_GUARD_SECS * 1000))
+    if fd not in ready:
+        raise AssertionError(f"{what}: {'the run ended first' if ready else 'hang guard expired'}")
+
+
+def await_handshake(reader: int, launched: Launched, what: str) -> Handshake:
+    """The handshake a stub writes to the FIFO `reader` reads; fails if `launched` ends first."""
+    verify = os.pidfd_open(launched.proc.pid)
+    try:
+        await_readable(reader, what, also=verify)
+    finally:
+        os.close(verify)
+    return Handshake(*map(int, os.read(reader, 4096).split()))
+
+
+def proc_stat(pid: int) -> tuple[str, int, int, int] | None:
+    """(state, ppid, pgrp, session) from /proc/<pid>/stat; None once it is gone.
+
+    The fields are read past comm's last `)`, since comm may hold one.
+    """
+    try:
+        stat = Path("/proc", str(pid), "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    state, ppid, pgrp, session = stat[stat.rindex(")") + 2:].split()[:4]
+    return state, int(ppid), int(pgrp), int(session)
+
+
+def session_members(sid: int) -> list[int]:
+    """The live (not zombie) pids whose session is `sid`."""
+    members = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        stat = proc_stat(int(entry))
+        if stat is not None and stat[3] == sid and stat[0] != "Z":
+            members.append(int(entry))
+    return members
+
+
+def child_of(ancestor: int, pid: int) -> int:
+    """The child of `ancestor` that `pid` descends from (or is)."""
+    while True:
+        stat = proc_stat(pid)
+        if stat is None or stat[1] in (0, 1):
+            raise AssertionError(f"premise: {pid} descends from {ancestor}")
+        if stat[1] == ancestor:
+            return pid
+        pid = stat[1]
+
+
+def kill_pids(pids):
+    """SIGKILL each pid; one already gone is skipped."""
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
 
 
 @contextlib.contextmanager
@@ -399,6 +488,8 @@ def _stub_body(label: str, key: str) -> str:
     STUB_ANNOUNCE: write `stub: <label> <argv>` to stderr.
     STUB_ENV_FILE / STUB_ENV_NAMES: append `<label> NAME=value` (or
     `<label> NAME unset`) for each name.
+    STUB_<key>_EXEC: exec this program with the stub's argv, before the
+    knobs below.
     STUB_<key>_STDIN_FILE: read one line of stdin, then append `<label>
     stdin=data` or `<label> stdin=eof` to this file.
     STUB_<key>_FIFO: write `<pid> <sid> <pgid>` to this FIFO, then block
@@ -408,7 +499,7 @@ def _stub_body(label: str, key: str) -> str:
     `key` is shell text, so a stub can compute it from its argv.
     """
     return (
-        f"label={label}\n"
+        f"label={shlex.quote(label)}\n"
         f"key={key}\n"
         '[ -z "${STUB_LOG:-}" ] || printf \'%s %s\\n\' "$label" "$*" >> "$STUB_LOG"\n'
         '[ -z "${STUB_ANNOUNCE:-}" ] || printf \'stub: %s %s\\n\' "$label" "$*" >&2\n'
@@ -421,6 +512,8 @@ def _stub_body(label: str, key: str) -> str:
         "        fi\n"
         "    done\n"
         "fi\n"
+        'eval "_exec=\\${STUB_${key}_EXEC:-}"\n'
+        '[ -z "$_exec" ] || exec "$_exec" "$@"\n'
         'eval "_stdin_file=\\${STUB_${key}_STDIN_FILE:-}"\n'
         'if [ -n "$_stdin_file" ]; then\n'
         "    if IFS= read -r _line; then _seen=data; else _seen=eof; fi\n"
@@ -461,8 +554,13 @@ def tool_knob(path: str, what: str = "RC") -> str:
 
 
 def program_knob(program: str, what: str = "RC") -> str:
-    """The knob of a STUB_PROGRAMS stub other than cargo (RC, SIGNAL or FIFO)."""
+    """The knob of a STUB_PROGRAMS stub other than cargo, or of a write_program_stub stub (RC, SIGNAL or FIFO)."""
     return f"STUB_{_knob_word(program)}_{what}"
+
+
+def write_program_stub(path: Path, program: str):
+    """A stub at `path`, labelled by its file name and driven by program_knob(program, ...)."""
+    write_stub(path, _stub_body(path.name, _knob_word(program)))
 
 
 @dataclass(frozen=True)

@@ -16,7 +16,6 @@ thin wrapper tests/infra/test_verify_executor_contract.sh.
 
 import json
 import os
-import select
 import shutil
 import signal
 import subprocess
@@ -31,22 +30,31 @@ INFRA_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA_DIR))
 from executor_harness import (  # noqa: E402
     EXECUTED_KINDS,
+    Handshake,
+    Launched,
     apply_overlay,
+    await_handshake,
+    await_readable,
     cargo_knob,
+    child_of,
     discard_farm,
     executed_renders,
     forbidden_lines,
     hold_slot,
     json_plan,
+    kill_pids,
     last_line,
-    launch_py,
+    launch,
+    open_fifo,
     plan_steps,
     plant_release_artifacts,
     program_knob,
     run_many_py,
     run_py,
+    session_members,
     stubbed,
     tool_knob,
+    write_program_stub,
 )
 from proc_strays import kill_strays, strays  # noqa: E402
 from scope_record_harness import Clone, discard_clone, the_clone  # noqa: E402
@@ -373,17 +381,6 @@ def _region_seen(side) -> RegionSeen:
     )
 
 
-def _await_readable(fd: int, what: str, also: int | None = None):
-    """Block until `fd` is readable; fail if `also` (a pidfd) becomes readable first, or after the hang guard."""
-    poller = select.poll()
-    poller.register(fd, select.POLLIN)
-    if also is not None:
-        poller.register(also, select.POLLIN)
-    ready = dict(poller.poll(HANG_GUARD_SECS * 1000))
-    if fd not in ready:
-        raise AssertionError(f"{what}: {'the run ended first' if ready else 'hang guard expired'}")
-
-
 class TestTestRegion(unittest.TestCase):
     """SENTINEL steps run through the semaphore holder, never in verify itself (PRD D10 SENTINEL, §10 ε signal)."""
 
@@ -417,7 +414,7 @@ class TestTestRegion(unittest.TestCase):
         return self.runs[name][1]
 
     def launch(self, scenario):
-        launched = launch_py(scenario, self.scratch)
+        launched = launch(scenario, self.scratch)
         self.addCleanup(launched.close)
         return launched
 
@@ -477,7 +474,7 @@ class TestTestRegion(unittest.TestCase):
         )
         verify = os.pidfd_open(launched.proc.pid)
         self.addCleanup(os.close, verify)
-        _await_readable(reader, "the region step's handshake", also=verify)
+        await_readable(reader, "the region step's handshake", also=verify)
         self.assertEqual(len(os.read(reader, 4096).split()), 3)
         holders = self.holders()
         self.assertEqual(len(holders), 1, f"holders found: {holders}; semaphore processes: {strays(SEMAPHORE_LIB.name)}")
@@ -485,7 +482,7 @@ class TestTestRegion(unittest.TestCase):
         self.addCleanup(os.close, holder)
         launched.proc.kill()
         launched.proc.wait()
-        _await_readable(holder, "the holder's exit")
+        await_readable(holder, "the holder's exit")
         self.assertEqual(event_rows(launched.inputs / SLOT_EVENTS, "RELEASE"), holders)
 
     def test_bash_env_is_never_read(self):
@@ -533,22 +530,6 @@ def _leaf_seen(side) -> tuple[str, str, str]:
     return _read(side.inputs / "probe-record"), _read(side.inputs / "env-record"), str(side.inputs / EVENT_LOG)
 
 
-def session_members(sid: int) -> list[int]:
-    """The live (not zombie) pids whose /proc/<pid>/stat session field is `sid`."""
-    members = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            stat = Path("/proc", entry, "stat").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        state, _ppid, _pgrp, session = stat[stat.rindex(")") + 2:].split()[:4]
-        if int(session) == sid and state != "Z":
-            members.append(int(entry))
-    return members
-
-
 def _stdin_record(inputs: Path):
     return {program_knob("npm", "STDIN_FILE"): str(inputs / "stdin-record")}
 
@@ -583,7 +564,7 @@ class TestNodeLane(unittest.TestCase):
         return self.runs[name][0].outcome
 
     def launch(self, scenario, **kwargs):
-        launched = launch_py(scenario, self.scratch, **kwargs)
+        launched = launch(scenario, self.scratch, **kwargs)
         self.addCleanup(launched.close)
         return launched
 
@@ -623,9 +604,9 @@ class TestNodeLane(unittest.TestCase):
         )
         verify = os.pidfd_open(launched.proc.pid)
         self.addCleanup(os.close, verify)
-        _await_readable(lane_reader, "the lane's handshake", also=verify)
+        await_readable(lane_reader, "the lane's handshake", also=verify)
         _pid, sid, _pgid = map(int, os.read(lane_reader, 4096).split())
-        _await_readable(clippy_reader, "clippy's handshake", also=verify)
+        await_readable(clippy_reader, "clippy's handshake", also=verify)
         os.read(clippy_reader, 4096)
         go = os.open(clippy_fifo, os.O_WRONLY | os.O_NONBLOCK)
         self.addCleanup(os.close, go)
@@ -648,6 +629,98 @@ class TestNodeLane(unittest.TestCase):
         record = _read(launched.inputs / "stdin-record").splitlines()
         self.assertTrue(record, "no npm stub recorded its stdin")
         self.assertEqual(set(record), {"npm stdin=eof"})
+
+
+def generated_configs(root: Path) -> tuple[str, ...]:
+    return tuple(sorted(p.name for p in (root / "tmp").glob("reify-nextest-occt.*")))
+
+
+class TestSignals(unittest.TestCase):
+    """TERM, INT and HUP end a run 128+N once its steps' sessions are torn down, its slot released and its
+    nextest config removed (PRD D10 Signals, Teardown).
+
+    The vehicle blocks in the plan's first `cargo nextest run`, which runs under
+    the plan's `timeout --kill-after=60`. GNU timeout puts itself and the stub
+    in a process group of its own inside the step's session, so a teardown that
+    signals only the step's own group misses the stub.
+    """
+
+    EXITS = {signal.SIGTERM: 143, signal.SIGINT: 130, signal.SIGHUP: 129}
+    NEXTEST_FIFO = cargo_knob("nextest", "FIFO")
+
+    @classmethod
+    def setUpClass(cls):
+        clone = the_clone()
+        cls.addClassCleanup(clone.reset)
+        apply_overlay([stubbed("test", *TEST_ALL)])
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="executor-signals-")
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name)
+        self.addCleanup(kill_strays, str(self.scratch))
+
+    def blocked(self, label: str, fifo_knob: str = NEXTEST_FIFO, **env: str) -> tuple[Launched, Handshake]:
+        """verify.py on TEST_ALL, launched and blocked in its nextest step; the blocked stub's handshake."""
+        fifo = self.scratch / "step.fifo"
+        reader = open_fifo(fifo)
+        self.addCleanup(os.close, reader)
+        scenario = stubbed(
+            label, *TEST_ALL, setup=_slot_events, REIFY_REAPER_GRACE_SECS="1", **{fifo_knob: str(fifo)}, **env
+        )
+        launched = launch(scenario, self.scratch)
+        self.addCleanup(launched.close)
+        return launched, await_handshake(reader, launched, "the nextest step's handshake")
+
+    def end(self, launched: Launched, signum: int, sid: int) -> tuple[int, list[int]]:
+        """Send `signum` to verify and wait for it: its returncode, and the members of session `sid` it left,
+        which are then killed, with every other stray of the scratch dir."""
+        launched.proc.send_signal(signum)
+        returncode = launched.proc.wait(timeout=HANG_GUARD_SECS)
+        survivors = session_members(sid)
+        kill_pids(survivors)
+        kill_strays(str(self.scratch))
+        return returncode, survivors
+
+    def assert_cleaned_up(self, signum: int):
+        launched, stub = self.blocked(f"{signal.Signals(signum).name} while a step blocks")
+        self.assertNotEqual(stub.pgid, stub.sid, "premise: timeout made a process group of its own")
+        returncode, survivors = self.end(launched, signum, stub.sid)
+        outcome = launched.finish()
+        self.assertEqual(returncode, self.EXITS[signum], outcome.stderr)
+        self.assertEqual(survivors, [], f"the step's session {stub.sid} outlived verify")
+        self.assertEqual(len(event_rows(launched.inputs / SLOT_EVENTS, "RELEASE")), 1)
+        self.assertEqual(generated_configs(launched.root), ())
+
+    def test_term_exits_143(self):
+        self.assert_cleaned_up(signal.SIGTERM)
+
+    def test_int_exits_130(self):
+        self.assert_cleaned_up(signal.SIGINT)
+
+    def test_hup_exits_129(self):
+        self.assert_cleaned_up(signal.SIGHUP)
+
+    def test_a_program_whose_name_holds_a_paren_is_torn_down(self):
+        program = self.scratch / "x) 1 2"
+        write_program_stub(program, "blocker")
+        launched, stub = self.blocked(
+            "a program named `x) 1 2` blocks",
+            fifo_knob=program_knob("blocker", "FIFO"),
+            **{cargo_knob("nextest", "EXEC"): str(program)},
+        )
+        self.assertEqual(Path("/proc", str(stub.pid), "comm").read_text(encoding="utf-8"), "x) 1 2\n")
+        returncode, survivors = self.end(launched, signal.SIGTERM, stub.sid)
+        self.assertEqual(returncode, 143, launched.finish().stderr)
+        self.assertEqual(survivors, [], f"the step's session {stub.sid} outlived verify")
+
+    def test_with_the_reaper_disabled_a_step_stays_in_verifys_group(self):
+        launched, stub = self.blocked("TERM with the reaper disabled", REIFY_PROC_REAPER_DISABLE="1")
+        verify = launched.proc.pid
+        step = child_of(verify, stub.pid)
+        self.assertEqual(os.getpgid(step), os.getpgid(verify))
+        returncode, _ = self.end(launched, signal.SIGTERM, verify)
+        self.assertEqual(returncode, 143, launched.finish().stderr)
 
 
 if __name__ == "__main__":

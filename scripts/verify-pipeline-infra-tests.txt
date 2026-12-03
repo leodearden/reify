@@ -1182,6 +1182,7 @@ tests/infra/scope_record_harness.py    tests/infra/test_verify_executor_parity.s
 tests/infra/plan_parity_harness.py    tests/infra/test_verify_executor_parity.sh
 tests/infra/tree_under_test.py    tests/infra/test_verify_executor_parity.sh
 tests/infra/verify_ledger_env.py    tests/infra/test_verify_executor_parity.sh
+tests/infra/proc_strays.py    tests/infra/test_verify_executor_parity.sh
 # The executor's package modules (S18 ε #9101): the glob rows, as for every package module above.
 scripts/reify_verify/admission.py    tests/infra/test_verify_*.sh
 scripts/reify_verify/admission.py    tests/infra/test_verify_policy.sh
