@@ -13,6 +13,10 @@ comment is invisible to the AST, so prose that names the patterns counts
 nothing.  The count is syntactic and best-effort: a pattern split across a
 placeholder or a runtime concatenation is not seen.  Runner:
 tests/infra/test_prd_decompose_verify.sh.
+
+Not a tests/infra/adoption-ratchet.manifest row: that engine searches line by
+line and skips only lines led by '#', so a docstring naming a pattern would
+count, and a harness string spreading one across lines would not.
 """
 
 import ast
