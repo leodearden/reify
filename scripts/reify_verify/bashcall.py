@@ -13,14 +13,19 @@ under the nounset and pipefail a `$(...)` inherits from verify.sh's options.
 ask reports a function that never ran as a NotCalled, never as a status.
 stream is the one call whose output is not captured: fds 0-2 are verify's, and
 it runs under verify.sh's own errexit, nounset and pipefail, as a function
-verify.sh calls directly does.
+verify.sh calls directly does. Its bash leads a session of its own, and a
+TERM, INT or HUP verify receives while it runs is sent to that session, as
+the signal would end a function running in verify.sh itself; the call then
+reports an Interrupted.
 
 A data file that cannot be read raises DataFileUnreadable whatever the cause.
 Each reader turns that into its own conservative value and a stderr warning.
 """
 
+import contextlib
 import os
 import re
+import signal
 import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -59,6 +64,7 @@ _ENV_AROUND_SOURCE = (
     f'env -0 || exit; printf "\\0"; . "$1" >&2 || exit; env -0 || exit; printf "{_ENV_AROUND_SOURCE_END}\\0"'
 )
 _DROPPED_ENV = ("BASH_ENV", "ENV")
+FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 class PlannerInput(ABC):
@@ -178,6 +184,13 @@ class NotCalled:
     result: CallResult
 
 
+@dataclass(frozen=True)
+class Interrupted:
+    """verify received `signum` while a streamed call ran; its session was sent the signal, and its bash has exited."""
+
+    signum: int
+
+
 class DataFileUnreadable(Exception):
     def __init__(self, file: DataFile, reason: str):
         super().__init__(f"{file.path} is unreadable ({reason})")
@@ -239,14 +252,17 @@ def stream(
     args: Sequence[str],
     repo_root: Path,
     env: Mapping[str, str],
-) -> int | NotCalled:
-    """The function's status, its stdin, stdout and stderr verify's own, so its lines stream live.
+) -> int | NotCalled | Interrupted:
+    """The function's returncode, its stdin, stdout and stderr verify's own, so its lines stream live.
 
     After the lib is sourced, each of `params` is assigned as a global, so a
     lib's own load-time assignment cannot shadow it; names must be shell
     identifiers and values travel as argv. The calling record goes to a pipe
     of its own, closed before the call, so a function that never ran is still
-    a NotCalled, whose result carries the shell's status and no output.
+    a NotCalled, whose result carries the shell's status and no output. A
+    TERM, INT or HUP verify receives meanwhile ends the call as an
+    Interrupted, whether or not the function had started; verify's own
+    handlers are back once it returns.
     """
     bad = [name for name in params if not _SHELL_NAME.fullmatch(name)]
     if bad:
@@ -259,18 +275,62 @@ def stream(
         *args,
     ]
     try:
-        try:
-            proc = subprocess.Popen(argv, cwd=repo_root, env=_seam_env(env), pass_fds=(record_write,))
-        except OSError as err:
+        with _forwarding() as forwarder:
+            try:
+                proc = subprocess.Popen(
+                    argv, cwd=repo_root, env=_seam_env(env), pass_fds=(record_write,), start_new_session=True
+                )
+            except OSError as err:
+                os.close(record_write)
+                return NotCalled(childproc.CallResult(childproc.NOT_FOUND, "", f"cannot run bash: {err}\n"))
             os.close(record_write)
-            return NotCalled(childproc.CallResult(childproc.NOT_FOUND, "", f"cannot run bash: {err}\n"))
-        os.close(record_write)
-        status = proc.wait()
+            forwarder.attach(proc.pid)
+            status = proc.wait()
         with os.fdopen(record_read, "rb", closefd=False) as record:
             called = record.read() == _CALLING_RECORD.encode("ascii")
     finally:
         os.close(record_read)
+    if forwarder.received is not None:
+        return Interrupted(forwarder.received)
     return status if called else NotCalled(childproc.CallResult(status, "", ""))
+
+
+class _Forwarder:
+    """The handler that sends each FORWARDED_SIGNALS signal verify receives to the session of the attached pid.
+
+    A signal that arrives before a session is attached is sent once one is.
+    """
+
+    def __init__(self):
+        self.received: int | None = None
+        self._session: int | None = None
+
+    def __call__(self, signum: int, _frame) -> None:
+        if self.received is None:
+            self.received = signum
+        self._send(signum)
+
+    def attach(self, session: int) -> None:
+        self._session = session
+        if self.received is not None:
+            self._send(self.received)
+
+    def _send(self, signum: int) -> None:
+        if self._session is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self._session, signum)
+
+
+@contextlib.contextmanager
+def _forwarding():
+    """A _Forwarder installed for FORWARDED_SIGNALS; the previous handlers come back on exit."""
+    forwarder = _Forwarder()
+    previous = {signum: signal.signal(signum, forwarder) for signum in FORWARDED_SIGNALS}
+    try:
+        yield forwarder
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def run_script(call: ScriptCall, args: Sequence[str], repo_root: Path, env: Mapping[str, str]) -> CallResult:

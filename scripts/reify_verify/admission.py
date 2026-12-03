@@ -5,15 +5,17 @@ compile_gate() assigns, plus _ca_exempt from the role table, and makes one
 cpu_admit call under the raw env with DF_VERIFY_ROLE normalised. cpu_admit's
 lines and clock markers stream on verify's own stderr. Nothing of scope, cwd,
 MERGE_HEAD or the step environment is read, and --print-plan is ignored: the
-gate always runs, as bash's early dispatch does.
+gate always runs, as bash's early dispatch does. A TERM, INT or HUP verify
+receives during the call ends cpu_admit too, and the gate's status is 128+N,
+so no poll loop outlives verify.
 """
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from reify_verify import bashcall, build, knobs
-from reify_verify.bashcall import BashCall, NotCalled
+from reify_verify import bashcall, build, knobs, stepproc
+from reify_verify.bashcall import BashCall, Interrupted, NotCalled
 from reify_verify.diagnostics import ERROR
 from reify_verify.invocation import Action, Invocation
 from reify_verify.plan import Refused
@@ -83,7 +85,8 @@ def run(invocation: Invocation, env: Mapping[str, str], repo_root: Path) -> tupl
     """(exit status, diagnostic lines to print) of the invocation's gate.
 
     A missing load-time lib refuses as verify.sh's load would; a cpu_admit
-    that never ran is an error with status 1.
+    that never ran is an error with status 1, and one a signal killed exits
+    128+N, as bash's `$?` reports it.
     """
     gate = GATES[invocation.action]
     missing = build.load_time_refusal(repo_root)
@@ -92,7 +95,10 @@ def run(invocation: Invocation, env: Mapping[str, str], repo_root: Path) -> tupl
     params = gate.params(env)
     params["_ca_exempt"] = "1" if ROLE_TABLE[invocation.role].admission_exempt else "0"
     call_env = {**env, "DF_VERIFY_ROLE": invocation.role.value}
-    outcome = bashcall.stream(CPU_ADMIT, params, (gate.mode,), repo_root, call_env)
-    if isinstance(outcome, NotCalled):
-        return 1, (f"{ERROR}{CPU_ADMIT} never ran (bash exited {outcome.result.returncode})",)
-    return outcome, ()
+    match bashcall.stream(CPU_ADMIT, params, (gate.mode,), repo_root, call_env):
+        case Interrupted(signum=signum):
+            return stepproc.SIGNALLED + signum, ()
+        case NotCalled(result=result):
+            return 1, (f"{ERROR}{CPU_ADMIT} never ran (bash exited {result.returncode})",)
+        case returncode:
+            return stepproc.shell_status(returncode), ()

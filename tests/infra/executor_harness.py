@@ -20,7 +20,8 @@ the same way; with merged=True a side's two streams are one capture, as
 dark-factory's confirm consumer reads them. launch starts one side and
 returns the running process, for a test that must signal it or know its pid;
 await_handshake reads the `<pid> <sid> <pgid>` a stub blocked on a FIFO wrote,
-and session_members finds what is left of a session. Admission stays off unless a scenario turns it on, both jobserver FIFO
+and session_members finds what is left of a session; await_stderr_line
+reads a running side's stderr up to a line it names. Admission stays off unless a scenario turns it on, both jobserver FIFO
 knobs point at a non-FIFO, and the nextest probe never sleeps. hold_slot
 holds a lock's one test-run slot from outside, for contention.
 
@@ -85,7 +86,6 @@ PLANNING_INPUTS = frozenset(
     }
 )
 _LIB_NAME = re.compile(r"(^lib_.*|.*-lib)\.sh$")
-EXECUTED_KINDS = ("cargo", "tool", "builtin")
 SWEEP_LEDGER = "background-sweeps.jsonl"
 LEDGER_DIR = "verify-ledger"
 STUB_ENV_FILE = "stub-env.log"
@@ -364,6 +364,23 @@ def await_readable(fd: int, what: str, also: int | None = None):
         raise AssertionError(f"{what}: {'the run ended first' if ready else 'hang guard expired'}")
 
 
+def await_stderr_line(launched: Launched, prefix: str) -> str:
+    """The first line of `launched`'s stderr that starts with `prefix`, read as it streams; fails if
+    verify's stderr ends first, or after the hang guard. What this reads is not in finish()'s outcome."""
+    fd = launched.proc.stderr.fileno()
+    read = b""
+    while True:
+        complete = read.decode("utf-8", errors="replace").split("\n")[:-1]
+        found = next((line for line in complete if line.startswith(prefix)), None)
+        if found is not None:
+            return found
+        await_readable(fd, f"a stderr line starting {prefix!r}")
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            raise AssertionError(f"verify's stderr ended before a line starting {prefix!r}:\n{read.decode()}")
+        read += chunk
+
+
 def await_handshake(reader: int, launched: Launched, what: str) -> Handshake:
     """The handshake a stub writes to the FIFO `reader` reads; fails if `launched` ends first."""
     verify = os.pidfd_open(launched.proc.pid)
@@ -572,6 +589,8 @@ def _stub_body(label: str, key: str) -> str:
     knobs below.
     STUB_<key>_STDIN_FILE: read one line of stdin, then append `<label>
     stdin=data` or `<label> stdin=eof` to this file.
+    STUB_<key>_IGNORE_TERM: ignore SIGTERM from here on, so only a KILL ends a
+    stub blocked below.
     STUB_<key>_FIFO: write `<pid> <sid> <pgid>` to this FIFO, then block
     reading a line back from it.
     STUB_<key>_SIGNAL: kill itself with this signal.
@@ -599,6 +618,8 @@ def _stub_body(label: str, key: str) -> str:
         "    if IFS= read -r _line; then _seen=data; else _seen=eof; fi\n"
         '    printf \'%s stdin=%s\\n\' "$label" "$_seen" >> "$_stdin_file"\n'
         "fi\n"
+        'eval "_ignore_term=\\${STUB_${key}_IGNORE_TERM:-}"\n'
+        "[ -z \"$_ignore_term\" ] || trap '' TERM\n"
         'eval "_fifo=\\${STUB_${key}_FIFO:-}"\n'
         'if [ -n "$_fifo" ]; then\n'
         "    set -- $(sed 's/^.*) //' /proc/$$/stat)\n"
@@ -620,7 +641,7 @@ def _knob_word(text: str) -> str:
 
 
 def cargo_knob(subcommand: str, what: str = "RC") -> str:
-    """The knob of the cargo stub's `subcommand` (RC, SIGNAL or FIFO)."""
+    """The knob of the cargo stub's `subcommand` (RC, SIGNAL, FIFO, IGNORE_TERM, EXEC or STDIN_FILE)."""
     return f"STUB_CARGO_{_knob_word(subcommand)}_{what}"
 
 
@@ -703,9 +724,14 @@ def plan_steps(records: list[dict]) -> list[dict]:
     return [record for record in records if record["record"] == "step"]
 
 
+def executed_steps(records: list[dict]) -> list[dict]:
+    """The steps the executor echoes and runs through bash: those whose `executes` is `render`, in plan order."""
+    return [step for step in plan_steps(records) if step["executes"] == "render"]
+
+
 def executed_renders(records: list[dict]) -> list[str]:
     """The render of each step the executor echoes and runs, in plan order."""
-    return [step["render"] for step in plan_steps(records) if step["kind"] in EXECUTED_KINDS]
+    return [step["render"] for step in executed_steps(records)]
 
 
 def _script_paths(command) -> Iterator[str]:
@@ -728,8 +754,7 @@ def overlay_paths(records: list[dict]) -> set[str]:
     """Every repo script an executed step runs, and NODE_RUNNER, less the planning inputs."""
     named = {
         path
-        for step in plan_steps(records)
-        if step["kind"] in EXECUTED_KINDS
+        for step in executed_steps(records)
         for path in _script_paths(step["command"])
     }
     return {path for path in named | {NODE_RUNNER} if not _planning_input(path)}

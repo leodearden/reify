@@ -325,8 +325,10 @@ def _check_confirm_failed(action: Action | None, env: dict[str, str]) -> None:
 
 
 def main(argv: list[str]) -> int:
+    """verify's exit status. Each stdout line reaches fd 1 as it is written, as bash's echo writes it, so
+    a merged capture keeps it in order with the lines children write to fd 2 straight after."""
     started_at = time.time()
-    sys.stdout.reconfigure(write_through=True, encoding="utf-8")
+    sys.stdout.reconfigure(line_buffering=True, write_through=True, encoding="utf-8")
     env = dict(os.environ)
     try:
         invocation = parse_invocation(argv, env)
@@ -362,7 +364,8 @@ def _dispatch(invocation: Invocation, env: dict[str, str], started_at: float) ->
 
 
 def _admit(invocation: Invocation, env: dict[str, str]) -> int:
-    """The gate runs whatever the plan format, and ^C ends it as it ends bash's untrapped gate."""
+    """The gate runs whatever the plan format. ^C outside its cpu_admit call ends verify as it ends bash's
+    untrapped gate; during the call, admission forwards it to cpu_admit."""
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     status, diagnostics = admission.run(invocation, env, REPO_ROOT)
     _diagnose(diagnostics)

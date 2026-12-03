@@ -16,6 +16,8 @@ thin wrapper tests/infra/test_verify_executor_contract.sh.
 
 import json
 import os
+import re
+import select
 import shutil
 import signal
 import subprocess
@@ -32,18 +34,20 @@ from executor_harness import (  # noqa: E402
     CONFIRM_JUNIT,
     CONFIRM_LOG,
     CONFIRM_SUMMARY,
-    EXECUTED_KINDS,
     STILL_FAILING,
     Handshake,
     Launched,
+    Scenario,
     apply_overlay,
     await_handshake,
     await_readable,
+    await_stderr_line,
     cargo_knob,
     child_of,
     confirm_state,
     discard_farm,
     executed_renders,
+    executed_steps,
     forbidden_lines,
     head_tree,
     hold_slot,
@@ -85,6 +89,11 @@ LANE_JOIN = 'wait "$_VERIFY_NODE_BG_PID"'
 CONFIRM_DEBUG = ("test", "--profile", "debug", "--confirm-failed")
 OFFLINE = {"DF_VERIFY_ROLE": "offline"}
 OTHER_TREE = "1" * 40
+GENERATED_CONFIG = "<scratch>/tmp/reify-nextest-occt.<tmp>"
+SLOT_STARVATION = "@@REIFY_CLOCK_STOP@@ reason=test_slot_starvation "
+PSI_PRESSURE = "@@REIFY_CLOCK_STOP@@ reason=psi_pressure "
+RETRY_MARKER = "@@REIFY_RETRY_SCOPE=failed_only@@ "
+RETRY_TREE = "executor-contract-retry-tree"
 
 
 def tearDownModule():
@@ -149,6 +158,21 @@ class Watched:
             self.proc.stdout.close()
             self.proc.stderr.close()
         return self._result
+
+
+def names_generated_config(outcome) -> bool:
+    """Whether a `cargo nextest run` echo of the run names a config generated under its private TMPDIR."""
+    return any(
+        line.startswith("verify.sh: + ") and "cargo nextest run" in line and GENERATED_CONFIG in line
+        for line in outcome.stderr.splitlines()
+    )
+
+
+def ignores_term(pid: int) -> bool:
+    """Whether the process ignores SIGTERM, read from its /proc status SigIgn mask."""
+    status = Path("/proc", str(pid), "status").read_text(encoding="utf-8")
+    mask = next(line.split()[1] for line in status.splitlines() if line.startswith("SigIgn:"))
+    return bool(int(mask, 16) & (1 << (signal.SIGTERM - 1)))
 
 
 def event_rows(path, verb):
@@ -218,7 +242,6 @@ class Seen:
     env_record: str
     event_log: str
     bash_env_ran: bool
-    generated_configs: tuple[str, ...]
 
 
 def _read(path: Path) -> str:
@@ -231,7 +254,6 @@ def _seen(side) -> Seen:
         env_record=_read(side.inputs / "env-record"),
         event_log=str(side.inputs / EVENT_LOG),
         bash_env_ran=(side.inputs / "bash-env-ran").exists(),
-        generated_configs=tuple(sorted(p.name for p in (side.root / "tmp").glob("reify-nextest-occt.*"))),
     )
 
 
@@ -268,7 +290,7 @@ class TestExecutorCore(unittest.TestCase):
         cls.addClassCleanup(clone.reset)
         cls.stubbed_paths = apply_overlay([cls.SCENARIOS["pass"]])
         records = json_plan(cls.SCENARIOS["pass"])
-        cls.steps = [step for step in plan_steps(records) if step["kind"] in EXECUTED_KINDS]
+        cls.steps = executed_steps(records)
         cls.renders = executed_renders(records)
         cls.cargo_check = next(step["render"] for step in cls.steps if step["kind"] == "cargo")
         cls.failing_tool = next(
@@ -342,11 +364,6 @@ class TestExecutorCore(unittest.TestCase):
             with self.subTest(scenario=name):
                 self.assertEqual(forbidden_lines(self.outcome(name)), [])
 
-    def test_no_generated_nextest_config_is_left(self):
-        for name in self.SCENARIOS:
-            with self.subTest(scenario=name):
-                self.assertEqual(self.seen(name).generated_configs, ())
-
     def test_an_empty_plan_has_nothing_to_verify(self):
         self.assertEqual(self.empty_plan_steps, [], "premise: the plan is empty")
         outcome = self.outcome("empty")
@@ -363,6 +380,29 @@ def _slot_events(inputs: Path):
 
 def _attempt_sidecar(inputs: Path):
     return {"REIFY_VERIFY_ATTEMPT_SIDECAR": str(inputs / ATTEMPT_SIDECAR)}
+
+
+def _eligible_retry(inputs: Path):
+    """A failed_only retry whose sidecar pins the tree it retries, over a filter file of one id."""
+    sidecar, filter_file = inputs / ATTEMPT_SIDECAR, inputs / "retry-filter.txt"
+    sidecar.write_text(f'{{"tree_oid":"{RETRY_TREE}"}}\n', encoding="utf-8")
+    filter_file.write_text("reify_doc::tests::alpha\n", encoding="utf-8")
+    return {
+        "REIFY_VERIFY_RETRY_SCOPE": "failed_only",
+        "REIFY_VERIFY_ATTEMPT_SIDECAR": str(sidecar),
+        "REIFY_VERIFY_RETRY_TREE_OID": RETRY_TREE,
+        "REIFY_VERIFY_RETRY_NEXTEST_FILTER_FILE": str(filter_file),
+    }
+
+
+def _cpu_pressure(inputs: Path):
+    """A /proc/pressure/cpu-shaped file at avg10=99, as the compile gate's pressure source."""
+    pressure = inputs / "cpu-pressure"
+    pressure.write_text(
+        "some avg10=99.00 avg60=99.00 avg300=99.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        encoding="utf-8",
+    )
+    return {"REIFY_COMPILE_GATE_PROC_PATH": str(pressure)}
 
 
 def _leaf_probe(inputs: Path):
@@ -399,6 +439,7 @@ class TestTestRegion(unittest.TestCase):
         "bash env": stubbed("BASH_ENV set", *TEST_ALL, setup=_bash_env),
         "merge": stubbed("merge-role test", *TEST_ALL, DF_VERIFY_ROLE="merge", setup=_attempt_sidecar),
     }
+    RETRY = stubbed("a failed_only retry", *TEST_ALL, DF_VERIFY_ROLE="merge", setup=_eligible_retry)
 
     @classmethod
     def setUpClass(cls):
@@ -406,7 +447,7 @@ class TestTestRegion(unittest.TestCase):
         cls.addClassCleanup(clone.reset)
         cls.clone = clone
         plant_release_artifacts(clone)
-        apply_overlay([cls.SCENARIOS["pass"], cls.SCENARIOS["merge"]])
+        apply_overlay([cls.SCENARIOS["pass"], cls.SCENARIOS["merge"], cls.RETRY])
         runs = run_many_py(cls.SCENARIOS.values(), _region_seen)
         cls.runs = dict(zip(cls.SCENARIOS, runs))
 
@@ -510,12 +551,23 @@ class TestTestRegion(unittest.TestCase):
     def test_no_generated_nextest_config_is_left(self):
         for name in self.SCENARIOS:
             with self.subTest(scenario=name):
+                self.assertTrue(names_generated_config(self.outcome(name)), self.outcome(name).stderr)
                 self.assertEqual(self.seen(name).generated_configs, ())
 
     def test_no_line_matches_a_d8_forbidden_pattern(self):
         for name in self.SCENARIOS:
             with self.subTest(scenario=name):
                 self.assertEqual(forbidden_lines(self.outcome(name)), [])
+
+    def test_the_retry_marker_precedes_the_first_echo_in_one_capture(self):
+        outcome = run_py(self.RETRY, merged=True).outcome
+        self.assertEqual(outcome.returncode, 0, outcome.stdout)
+        lines = outcome.stdout.splitlines()
+        markers = [n for n, line in enumerate(lines) if line.startswith(RETRY_MARKER)]
+        echoes = [n for n, line in enumerate(lines) if line.startswith("verify.sh: + ")]
+        self.assertEqual(len(markers), 1, outcome.stdout)
+        self.assertTrue(echoes, outcome.stdout)
+        self.assertLess(markers[0], echoes[0], outcome.stdout)
 
     def test_the_event_log_reaches_steps_but_not_the_selective_infra_leaf(self):
         fixture = self.scratch / "fixture"
@@ -675,7 +727,7 @@ class TestSignals(unittest.TestCase):
         reader = open_fifo(fifo)
         self.addCleanup(os.close, reader)
         scenario = stubbed(
-            label, *TEST_ALL, setup=_slot_events, REIFY_REAPER_GRACE_SECS="1", **{fifo_knob: str(fifo)}, **env
+            label, *TEST_ALL, setup=_slot_events, **{"REIFY_REAPER_GRACE_SECS": "1", fifo_knob: str(fifo), **env}
         )
         launched = launch(scenario, self.scratch)
         self.addCleanup(launched.close)
@@ -699,6 +751,7 @@ class TestSignals(unittest.TestCase):
         self.assertEqual(returncode, self.EXITS[signum], outcome.stderr)
         self.assertEqual(survivors, [], f"the step's session {stub.sid} outlived verify")
         self.assertEqual(len(event_rows(launched.inputs / SLOT_EVENTS, "RELEASE")), 1)
+        self.assertTrue(names_generated_config(outcome), outcome.stderr)
         self.assertEqual(generated_configs(launched.root), ())
 
     def test_term_exits_143(self):
@@ -722,6 +775,67 @@ class TestSignals(unittest.TestCase):
         returncode, survivors = self.end(launched, signal.SIGTERM, stub.sid)
         self.assertEqual(returncode, 143, launched.finish().stderr)
         self.assertEqual(survivors, [], f"the step's session {stub.sid} outlived verify")
+
+    def test_a_step_that_ignores_term_is_killed_after_the_grace(self):
+        launched, stub = self.blocked(
+            "a step that ignores TERM", REIFY_REAPER_GRACE_SECS="0", **{cargo_knob("nextest", "IGNORE_TERM"): "1"}
+        )
+        self.assertTrue(ignores_term(stub.pid), "premise: the blocked stub ignores TERM")
+        returncode, survivors = self.end(launched, signal.SIGTERM, stub.sid)
+        self.assertEqual(returncode, 143, launched.finish().stderr)
+        self.assertEqual(survivors, [], f"the step's session {stub.sid} outlived verify")
+
+    def test_term_while_the_holder_still_acquires_abandons_it(self):
+        lock = self.scratch / "contended.lock"
+        with hold_slot(lock):
+            launched = launch(
+                stubbed(
+                    "TERM while the slot is contended",
+                    *TEST_ALL,
+                    setup=_slot_events,
+                    REIFY_TEST_SEMAPHORE_LOCK=str(lock),
+                    REIFY_TEST_SEMAPHORE_WAIT="unlimited",
+                ),
+                self.scratch,
+            )
+            self.addCleanup(launched.close)
+            marker = await_stderr_line(launched, SLOT_STARVATION)
+            holder_pid = int(re.search(r"\bpid=([0-9]+)", marker).group(1))
+            self.assertIn(b"--hold", Path("/proc", str(holder_pid), "cmdline").read_bytes().split(b"\0"))
+            self.assertNotEqual(generated_configs(launched.root), (), "premise: the plan generated a nextest config")
+            holder = os.pidfd_open(holder_pid)
+            self.addCleanup(os.close, holder)
+            launched.proc.send_signal(signal.SIGTERM)
+            returncode = launched.proc.wait(timeout=HANG_GUARD_SECS)
+            holder_gone = select.select([holder], [], [], 0)[0] == [holder]
+        kill_strays(str(self.scratch))
+        self.assertEqual(returncode, 143, launched.finish().stderr)
+        self.assertTrue(holder_gone, f"the holder {holder_pid} outlived verify")
+        self.assertEqual(event_rows(launched.inputs / SLOT_EVENTS, "RELEASE"), [])
+        self.assertEqual(generated_configs(launched.root), ())
+
+    def test_term_during_a_held_compile_gate_ends_cpu_admit_too(self):
+        launched = launch(
+            Scenario(
+                "compile-gate held at avg10=99",
+                ("compile-gate",),
+                env={
+                    "DF_VERIFY_ROLE": "task",
+                    "REIFY_COMPILE_GATE_DISABLE": None,
+                    "REIFY_COMPILE_GATE_MEM_PROC_PATH": "/nonexistent/executor-contract/memory-pressure",
+                },
+                setup=_cpu_pressure,
+            ),
+            self.scratch,
+        )
+        self.addCleanup(launched.close)
+        await_stderr_line(launched, PSI_PRESSURE)
+        launched.proc.send_signal(signal.SIGTERM)
+        returncode = launched.proc.wait(timeout=HANG_GUARD_SECS)
+        survivors = strays(str(self.scratch))
+        kill_strays(str(self.scratch))
+        self.assertEqual(returncode, 143, launched.finish().stderr)
+        self.assertEqual(survivors, [], "cpu_admit outlived verify")
 
     def test_with_the_reaper_disabled_a_step_stays_in_verifys_group(self):
         launched, stub = self.blocked("TERM with the reaper disabled", REIFY_PROC_REAPER_DISABLE="1")

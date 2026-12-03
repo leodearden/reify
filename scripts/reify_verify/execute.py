@@ -21,9 +21,10 @@ does.
 
 run installs TERM, INT and HUP handlers before planning (SignalGate). The
 first signal raises Signalled wherever the run is, and the run returns
-128+N; a signal arriving while a step, the lane or the holder is spawned
-waits until that child is registered, so every child is known to the
-cleanup. The cleanup runs once on every way out, signals then doing
+128+N; a signal arriving while the plan is made, or while a step, the lane
+or the holder is spawned, waits until the nextest config the plan generated
+or that child is registered, so the cleanup knows each of them. Planning
+takes seconds, so a signal is never deferred for long. The cleanup runs once on every way out, signals then doing
 nothing: the node lane, if still unjoined, and a step still running are torn
 down (teardown), lane first; then a held slot is released or a holder still
 acquiring abandoned; then the run records are written, the background
@@ -48,6 +49,7 @@ from reify_verify.invocation import Invocation
 from reify_verify.journal import Journal, NoJournal, RunFacts, open_journal
 from reify_verify.nextest import NextestConfig
 from reify_verify.plan import (
+    Execution,
     NodeLaneJoin,
     NodeLaneStart,
     Plan,
@@ -60,7 +62,6 @@ from reify_verify.plan import (
 from reify_verify.policy import ROLE_TABLE
 from reify_verify.sweep import BackgroundVerdict, background_verdict
 
-RENDERED_KINDS = (StepKind.CARGO, StepKind.TOOL, StepKind.BUILTIN)
 HANDLED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 ACQUIRE_FAILED = "verify.sh: FAILED (exit {status}): test-run semaphore acquire"
 INTERNAL_ERROR = 1
@@ -171,12 +172,14 @@ def _plan_and_run(
     gate: SignalGate,
     state: RunState,
 ) -> int:
-    planned = build.plan_or_refused(invocation, env, repo_root)
+    with gate:
+        planned = build.plan_or_refused(invocation, env, repo_root)
+        if not isinstance(planned, Refused):
+            state.config = planned.nextest_config
     if isinstance(planned, Refused):
         emit(planned.lines)
         return planned.exit_code
     steps_env = planned.step_env.steps
-    state.config = planned.nextest_config
     state.verdict = background_verdict(planned.plan.header, steps_env, repo_root)
     with gate:
         state.journal = open_journal(
@@ -290,7 +293,7 @@ def _run_step(step: Step, live: Live, env: Mapping[str, str]) -> int:
     emit((f"verify.sh: + {text}",))
     if step.kind is StepKind.MAIN_SHELL:
         return _run_main_shell(step, text, live, env)
-    if step.kind not in RENDERED_KINDS:
+    if step.kind.execution is not Execution.RENDER:
         raise TypeError(f"execute: no dispatch for a {step.kind.value} step")
     returncode = live.run_step(text, env)
     emit(tuple(filter(None, (stepproc.signal_report(returncode),))))
