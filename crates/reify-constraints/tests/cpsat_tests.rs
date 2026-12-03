@@ -739,6 +739,37 @@ fn strict_constraints_exclude_their_own_value_from_the_int_range() {
     assert_eq!(enumerated_n(&problem), vec![2, 3, 4, 5, 6]);
 }
 
+/// An Int auto's range must hold every feasible integer. `sqrt(n) < 3` holds at
+/// n = 0, the edge sqrt's domain sets, so 0 stays in the range: the `<=` twin
+/// is the control showing the evaluator accepts n = 0.
+#[test]
+fn a_domain_edge_of_a_strict_leaf_keeps_its_integer_in_the_int_range() {
+    let root = || reify_test_support::std_call("sqrt", vec![n_ref()], Type::dimensionless_scalar());
+    let bracket = |leaf| {
+        engine_int_problem(vec![
+            leaf,
+            le(n_ref(), literal(Value::Int(1))),
+            ge(n_ref(), literal(Value::Int(-5))),
+        ])
+    };
+    let strict = bracket(lt(root(), literal(Value::Int(3))));
+    assert_eq!(enumerated_n(&strict), vec![0, 1]);
+    match CpSatSolver.solve(&strict) {
+        SolveResult::Solved {
+            values,
+            unique: false,
+            ..
+        } => match values.get(&vcid("Part", "n")) {
+            Some(Value::Int(n)) => assert!((0..=1).contains(n), "n = {n}"),
+            other => panic!("expected an Int for n, got {other:?}"),
+        },
+        other => panic!("expected a non-unique Solved, got {other:?}"),
+    }
+
+    let control = bracket(le(root(), literal(Value::Int(3))));
+    assert_eq!(enumerated_n(&control), vec![0, 1]);
+}
+
 #[test]
 fn a_contradictory_int_bracket_is_refuted_before_any_search() {
     let problem = engine_int_problem(vec![

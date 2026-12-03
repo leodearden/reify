@@ -2944,6 +2944,89 @@ mod tests {
         assert_eq!(domain.int_range(), Ok((2, 6)));
     }
 
+    /// An Int auto's range must hold every feasible integer, so a side at an
+    /// integer is open only where the evaluator rejects the strict leaf there.
+    /// Probed: `sqrt(n) < 3` holds at 0 and fails at 9, while `n > 1` and
+    /// `n < 7` fail at their own integers. Unprobed (two autos): the side at
+    /// an integer is closed, since CP-SAT re-checks every leaf.
+    #[test]
+    fn derive_domains_keeps_an_int_autos_open_side_only_where_the_strict_leaf_fails() {
+        use reify_core::Type;
+        use reify_ir::{BinOp, CompiledExpr, Value};
+        let n = reify_core::ValueCellId::new("Derive", "n");
+        let m = reify_core::ValueCellId::new("Derive", "m");
+        let root = || {
+            reify_test_support::std_call(
+                "sqrt",
+                vec![CompiledExpr::value_ref(n.clone(), Type::Int)],
+                Type::dimensionless_scalar(),
+            )
+        };
+        let domain_of = |autos: Vec<reify_ir::AutoParam>, exprs| {
+            let problem = seed_problem(autos, exprs, ValueMap::new());
+            super::derive_domains(&problem, None)
+                .expect("not refuted")
+                .get(0)
+                .expect("one entry per auto")
+                .clone()
+        };
+
+        let rooted = domain_of(
+            vec![engine_int_auto(n.clone())],
+            vec![CompiledExpr::binop(
+                BinOp::Lt,
+                root(),
+                CompiledExpr::literal(Value::Int(3), Type::Int),
+                Type::Bool,
+            )],
+        );
+        assert_eq!(
+            (rooted.lo(), rooted.hi()),
+            (Some(&closed(0.0, 0)), Some(&open(9.0, 0))),
+            "`sqrt(n) < 3` holds at n = 0 and fails at n = 9"
+        );
+        assert_eq!(rooted.int_range(), Ok((0, 8)));
+
+        let compared = domain_of(
+            vec![engine_int_auto(n.clone())],
+            vec![int_cmp(BinOp::Gt, &n, 1), int_cmp(BinOp::Lt, &n, 7)],
+        );
+        assert_eq!(
+            (compared.lo(), compared.hi()),
+            (Some(&open(1.0, 0)), Some(&open(7.0, 1))),
+            "`n > 1` fails at 1 and `n < 7` at 7"
+        );
+        assert_eq!(compared.int_range(), Ok((2, 6)));
+
+        let coupled = CompiledExpr::binop(
+            BinOp::Lt,
+            CompiledExpr::binop(
+                BinOp::Add,
+                root(),
+                CompiledExpr::binop(
+                    BinOp::Mul,
+                    real_ref(&m),
+                    real_ref(&m),
+                    Type::dimensionless_scalar(),
+                ),
+                Type::dimensionless_scalar(),
+            ),
+            real_lit(3.0),
+            Type::Bool,
+        );
+        let unprobed = domain_of(
+            vec![engine_int_auto(n.clone()), real_auto_param(m.clone())],
+            vec![coupled],
+        );
+        assert_eq!(
+            unprobed.lo(),
+            Some(&closed(0.0, 0)),
+            "`sqrt(n) + m*m < 3` cannot be probed at one auto's edge, so the \
+             integer side stays closed"
+        );
+        assert_eq!(unprobed.int_range().map(|(lo, _)| lo), Ok(0));
+    }
+
     /// The #6655 contraction proof, now the producer's first phase.
     #[test]
     fn derive_domains_refutes_a_contradictory_pair() {
