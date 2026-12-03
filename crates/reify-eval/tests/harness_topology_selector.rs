@@ -15,6 +15,10 @@
 //! had put this harness at 21470 lines, over CAP_LINES = 20000; rule (a)'s remedy is a
 //! split, not a cap bump. That subsystem now lives in `harness_cache`, beside the helper's
 //! other consumers (task #7033).
+#[path = "harness_topology_selector/edge_class_selectors.rs"]
+mod edge_class_selectors;
+#[path = "harness_topology_selector/edge_class_selectors_e2e.rs"]
+mod edge_class_selectors_e2e;
 #[path = "harness_topology_selector/rounded_box_curated_fillet_e2e.rs"]
 mod rounded_box_curated_fillet_e2e;
 #[path = "harness_topology_selector/selector_boundary_gate.rs"]

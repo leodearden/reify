@@ -13422,6 +13422,53 @@ mod tests {
             assert!(SelectorValue::leaf(SelectorKind::Edge, t3, LeafQuery::Named("rim".into())).is_ok());
         }
 
+        // ── Task 5202: BoundaryOfFacesByNormal (top_edges / bottom_edges) ─────
+
+        // K1 leaf↔query: BoundaryOfFacesByNormal requires Edge.
+        #[test]
+        fn k1_leaf_boundary_of_faces_by_normal_requires_edge() {
+            let q = LeafQuery::BoundaryOfFacesByNormal { dir: [0., 0., 1.], tol_rad: 0.01 };
+            assert_eq!(q.required_kind(), Some(SelectorKind::Edge));
+            assert_eq!(
+                SelectorValue::leaf(SelectorKind::Face, ghr("B", 0, [0u8; 32], 1), q.clone()),
+                Err(SelectorError::KindMismatch {
+                    expected: SelectorKind::Edge,
+                    found: SelectorKind::Face,
+                })
+            );
+            assert!(SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).is_ok());
+        }
+
+        // content_hash: the payload (dir, tol) and the variant tag both count —
+        // ByParallel shares the payload layout, so equal payloads must still
+        // hash apart through the tag byte alone.
+        #[test]
+        fn boundary_of_faces_by_normal_content_hash_distinguishes_payload_and_variant() {
+            let edge_leaf = |q: LeafQuery| {
+                SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).unwrap()
+            };
+            let up = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., 1.],
+                tol_rad: 0.01,
+            });
+            let down = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., -1.],
+                tol_rad: 0.01,
+            });
+            let up_wider = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., 1.],
+                tol_rad: 0.02,
+            });
+            let parallel = edge_leaf(LeafQuery::ByParallel { axis: [0., 0., 1.], tol_rad: 0.01 });
+            assert_ne!(up.content_hash(), down.content_hash(), "+Z and -Z must hash apart");
+            assert_ne!(up.content_hash(), up_wider.content_hash(), "tol must enter the hash");
+            assert_ne!(
+                up.content_hash(),
+                parallel.content_hash(),
+                "BoundaryOfFacesByNormal must not hash equal to ByParallel on the same payload"
+            );
+        }
+
         // ── Task 4536: ByRole(Role) attribute-role leaf query (step-5 RED) ─────
         // RED (compile-failure) until step-6 adds the LeafQuery::ByRole variant.
 
