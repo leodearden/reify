@@ -1,8 +1,10 @@
 //! The gate: each family walked at every setting of how many alternative
 //! records the store keeps, with every count of what the walk reached
 //! above zero wherever the family and the setting let a stored result be
-//! found. REIFY_EVAL_CORE_STORE_VALIDITY=N walks sessions of up to N asks
-//! in place of the gate's, at every setting.
+//! found; then walked once more with each request left live until the
+//! next, every record kept, with something told from what a snapshot
+//! inherited. REIFY_EVAL_CORE_STORE_VALIDITY=N walks sessions of up to N
+//! asks in place of the gate's, at every setting.
 
 use std::env::{self, VarError};
 
@@ -15,6 +17,7 @@ use super::families::{
     sibling_instances_of_one_source, slots_reading_their_arguments,
 };
 use super::family::Family;
+use super::inheriting;
 use super::walk::walk;
 use crate::toy;
 
@@ -102,8 +105,9 @@ fn is_as_expected(unreached: &[&str], holds: Holds, alternatives: Alternatives) 
     }
 }
 
-/// Walks `family` at each setting, failing on a mismatch or on a count
-/// the walk should have reached and did not.
+/// Walks `family` at each setting, and then with each request left live
+/// until the next, failing on a mismatch or on a count the walk should
+/// have reached and did not.
 fn walked(family: &Family, holds: Holds) {
     let Extent {
         longest,
@@ -126,6 +130,23 @@ fn walked(family: &Family, holds: Holds) {
             family.name
         );
     }
+    walked_inheriting(family, longest);
+}
+
+/// Walks `family` with each request left live until the next, every
+/// record kept, failing on a mismatch or on a count left at zero.
+fn walked_inheriting(family: &Family, longest: u32) {
+    let make_core = |store| toy_core(None, store);
+    let setting = "each request left live until the next";
+    let reached = inheriting::walk(family, &make_core, longest)
+        .unwrap_or_else(|mismatch| panic!("with {setting}: {mismatch}"));
+    println!("{}, {setting}: {reached}", family.name);
+    let unreached = reached.unreached();
+    assert!(
+        unreached.is_empty(),
+        "{}, {setting}: the walk left these counts at zero: {unreached:?}",
+        family.name
+    );
 }
 
 #[test]

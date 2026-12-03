@@ -1,8 +1,10 @@
-//! Paths asked of one core in turn, each alone in a request: what the
-//! core told at each, and how many bodies it ran to tell it.
+//! Paths asked of one core, each alone in a request: what the core told
+//! at each, how many bodies it ran to tell it, and how often it probed
+//! the store.
 
 use reify_eval_core::{
-    Budget, Core, Demand, Event, Input, InputKey, Kind, Path, RequestError, RequestId,
+    Budget, Core, Demand, Event, Input, InputKey, Kind, Path, Request, RequestError, RequestId,
+    Snapshot,
 };
 
 use crate::sequences::seen::Seen;
@@ -25,14 +27,29 @@ pub struct Probed {
     pub body_runs: u64,
     /// How many of those were bodies of the toy solve.
     pub solve_runs: u64,
+    /// How many times it probed the store for what is filed at a key.
+    pub store_lookups: u64,
 }
 
-/// How many bodies of the toy kinds `core` has started, and how many of
-/// the toy solve.
-fn body_runs(core: &Core) -> (u64, u64) {
-    let runs = |(kind, _): &(_, toy::Register)| core.counters().body_runs(*kind);
-    let all = toy::TOY_KINDS.iter().map(runs).sum();
-    (all, core.counters().body_runs(toy::Solve::ID))
+/// What `core` has done so far: the bodies of the toy kinds started, those
+/// of the toy solve, and the store probed.
+#[derive(Clone, Copy)]
+struct Work {
+    body_runs: u64,
+    solve_runs: u64,
+    store_lookups: u64,
+}
+
+impl Work {
+    fn of(core: &Core) -> Self {
+        let counters = core.counters();
+        let runs = |(kind, _): &(_, toy::Register)| counters.body_runs(*kind);
+        Self {
+            body_runs: toy::TOY_KINDS.iter().map(runs).sum(),
+            solve_runs: counters.body_runs(toy::Solve::ID),
+            store_lookups: counters.store_lookups(),
+        }
+    }
 }
 
 /// What `request` was told at `path` among `events`.
@@ -55,6 +72,24 @@ fn told(events: Vec<Event>, request: RequestId, path: &Path) -> Told {
     told
 }
 
+/// Asks `core` for `path` alone in a request on `snapshot`, run to rest:
+/// what it came to, and the request, left live.
+pub fn asked(core: &mut Core, snapshot: &Snapshot, path: &Path) -> (Probed, Request) {
+    let before = Work::of(core);
+    let demand = Demand::of([path.clone()]);
+    let request = core.evaluate(snapshot, demand, Budget::unlimited());
+    core.run();
+    let told = told(core.take_events(), request.id(), path);
+    let after = Work::of(core);
+    let probed = Probed {
+        told,
+        body_runs: after.body_runs - before.body_runs,
+        solve_runs: after.solve_runs - before.solve_runs,
+        store_lookups: after.store_lookups - before.store_lookups,
+    };
+    (probed, request)
+}
+
 /// Asks `core` for each of `paths` in turn on one snapshot of `inputs`,
 /// each alone in a request run to rest and then ended.
 pub fn asked_in_turn(
@@ -65,18 +100,9 @@ pub fn asked_in_turn(
     let snapshot = core.snapshot(inputs);
     let mut probed = Vec::new();
     for path in paths {
-        let (all_before, solves_before) = body_runs(&core);
-        let demand = Demand::of([(*path).clone()]);
-        let request = core.evaluate(&snapshot, demand, Budget::unlimited());
-        core.run();
-        let told = told(core.take_events(), request.id(), path);
+        let (told, request) = asked(&mut core, &snapshot, path);
         core.end(request);
-        let (all, solves) = body_runs(&core);
-        probed.push(Probed {
-            told,
-            body_runs: all - all_before,
-            solve_runs: solves - solves_before,
-        });
+        probed.push(told);
     }
     core.drain();
     probed
