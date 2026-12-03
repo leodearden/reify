@@ -17,8 +17,8 @@ mod pdcheck {
 use common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
 use reify_audit::kind::{Kind, PdeliveredCheckKind};
 use reify_audit::{
-    AuditContext, EnumerationError, EvidenceRef, Finding, GitCommit, GitOps, MockGitOps,
-    MockJCodemunchOps, Pattern, Severity, Subject, TrackedFiles,
+    AuditContext, EnumerationError, EvidenceRef, Finding, GitCommit, GitMethod, GitOps,
+    MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TrackedFiles,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +33,12 @@ const LIVE: &str = "crates/reify-ir/src/arg_acceptance.rs";
 
 fn tracked(paths: &[&str]) -> HashSet<String> {
     paths.iter().map(|s| s.to_string()).collect()
+}
+
+/// The listing `check` is handed.
+fn listing(paths: &[&str]) -> TrackedFiles {
+    TrackedFiles::new(paths.iter().map(|s| s.to_string()).collect())
+        .expect("a fixture tracks at least one file")
 }
 
 fn mock_commit(sha: &str, subject: &str) -> GitCommit {
@@ -567,7 +573,6 @@ fn the_git_seam_is_called_once_per_distinct_path() {
 fn check_degrades_to_zero_findings_when_tasks_db_absent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut git = MockGitOps::new();
-    git.set_ls_files(vec![LIVE.to_string()]);
     // Git knows the dead path's history, so nothing but the absent DB can
     // explain an empty result.
     git.set_last_commit_for_path(DEAD, mock_commit("abc123", "relocate arg_acceptance"));
@@ -576,7 +581,7 @@ fn check_degrades_to_zero_findings_when_tasks_db_absent() {
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(dir.path().to_path_buf(), &conn, &git, &jc);
 
-    let findings = reify_audit::pdcheck::check(&ctx);
+    let findings = reify_audit::pdcheck::check(&ctx, &listing(&[LIVE]));
     assert!(
         findings.is_empty(),
         "an absent task DB must degrade fail-soft, not fabricate findings; got {findings:?}"
@@ -600,7 +605,6 @@ fn check_resolves_the_lane_against_the_default_db_path() {
     );
 
     let mut git = MockGitOps::new();
-    git.set_ls_files(vec![LIVE.to_string()]);
     git.set_last_commit_for_path(DEAD, mock_commit("abc123", "relocate arg_acceptance"));
     git.set_rename_target_for_path(DEAD, "abc123", LIVE);
 
@@ -608,10 +612,50 @@ fn check_resolves_the_lane_against_the_default_db_path() {
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(dir.path().to_path_buf(), &conn, &git, &jc);
 
-    let findings = reify_audit::pdcheck::check(&ctx);
+    let findings = reify_audit::pdcheck::check(&ctx, &listing(&[LIVE]));
     assert_eq!(findings.len(), 1, "expected the seeded row to be flagged; got {findings:?}");
     assert_eq!(findings[0].severity(), Severity::High);
     assert!(findings[0].summary().starts_with("delivered-check-unsatisfiable-path:"));
+}
+
+/// `check` resolves paths against the listing it is handed and never
+/// enumerates the tree itself: with the context's `git ls-files` failing, the
+/// rename target is still advertised, which it is only when the listing it was
+/// handed tracks it.
+#[test]
+fn pdcheck_reads_the_enumeration_it_is_handed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    common::schema::seed_tasks_db_at_with_metadata(
+        &dir.path().join(".taskmaster/tasks/tasks.db"),
+        &[(
+            "master",
+            5778,
+            "deferred",
+            &one_grep_row("angle-spec-absent-today", "present", &[DEAD]),
+        )],
+    );
+
+    let mut git = MockGitOps::new();
+    git.fail(GitMethod::LsFiles);
+    git.set_last_commit_for_path(DEAD, mock_commit("abc123", "relocate arg_acceptance"));
+    git.set_rename_target_for_path(DEAD, "abc123", LIVE);
+
+    let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+    let jc = MockJCodemunchOps::new();
+    let ctx = AuditContext::new(dir.path().to_path_buf(), &conn, &git, &jc);
+
+    let findings = reify_audit::pdcheck::check(&ctx, &listing(&[LIVE]));
+
+    assert_eq!(findings.len(), 1, "expected the seeded row to be flagged; got {findings:?}");
+    assert!(
+        findings[0]
+            .evidence()
+            .iter()
+            .any(|e| matches!(e, EvidenceRef::File { path } if path == LIVE)),
+        "the handed listing tracks the rename target, so it is advertised: {:?}",
+        findings[0].evidence()
+    );
+    assert_eq!(git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
 }
 
 }

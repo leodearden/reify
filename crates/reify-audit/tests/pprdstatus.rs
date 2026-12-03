@@ -1,8 +1,8 @@
 //! Behaviour tests for PPRDSTATUS, driven only through the public
 //! `reify_audit::pprdstatus::check` entry point.
 //!
-//! Each case builds a tempdir project root holding the PRD text, a
-//! `MockGitOps` tracked-file list, and a `task_metadata` corpus whose leaves
+//! Each case builds a tempdir project root holding the PRD text, the
+//! [`TrackedFiles`] handed to `check`, and a `task_metadata` corpus whose leaves
 //! carry `prd`. Lane assertions filter on their summary prefix, so one lane's
 //! findings cannot perturb the other's counts.
 //!
@@ -17,8 +17,8 @@ mod common;
 
 use common::fixtures::legacy_meta;
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, MockGitOps, MockJCodemunchOps, Pattern, Severity,
-    TaskMetadata,
+    AuditContext, EvidenceRef, Finding, GitMethod, MockGitOps, MockJCodemunchOps, Pattern,
+    Severity, TaskMetadata, TrackedFiles,
 };
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -89,13 +89,18 @@ impl Project {
     }
 
     fn check(&self) -> Vec<Finding> {
-        let mut git = MockGitOps::new();
-        git.set_ls_files(self.tracked.clone());
+        self.check_with(&MockGitOps::new())
+    }
+
+    /// [`Project::check`] over a caller-built `git`.
+    fn check_with(&self, git: &MockGitOps) -> Vec<Finding> {
+        let tracked =
+            TrackedFiles::new(self.tracked.clone()).expect("a fixture tracks at least one file");
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jcodemunch = MockJCodemunchOps::new();
-        let ctx = AuditContext::new(self.root.path().to_path_buf(), &conn, &git, &jcodemunch)
+        let ctx = AuditContext::new(self.root.path().to_path_buf(), &conn, git, &jcodemunch)
             .with_tasks(self.tasks.clone());
-        reify_audit::pprdstatus::check(&ctx)
+        reify_audit::pprdstatus::check(&ctx, &tracked)
     }
 }
 
@@ -154,6 +159,27 @@ fn all_leaves_done_under_a_live_header_is_one_stale_header_finding() {
         "{:?}",
         finding.evidence()
     );
+}
+
+/// The detector reads the listing it is handed and never enumerates the tree
+/// itself: with the context's `git ls-files` failing, the handed listing's
+/// stale header is still reported.
+#[test]
+fn pprdstatus_reads_the_enumeration_it_is_handed() {
+    let project = Project::new()
+        .tracked_file(KERNEL_SEAM_CONTRACTS, PRE_FIX)
+        .leaves(KERNEL_SEAM_CONTRACTS, &kernel_seam_leaf_ids(), "done");
+    let mut git = MockGitOps::new();
+    git.fail(GitMethod::LsFiles);
+
+    let findings = with_prefix(project.check_with(&git), STALE_STATUS_HEADER);
+
+    assert_eq!(
+        findings.iter().map(|f| f.subject_key()).collect::<Vec<_>>(),
+        vec![KERNEL_SEAM_CONTRACTS],
+        "{findings:#?}"
+    );
+    assert_eq!(git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
 }
 
 #[test]
