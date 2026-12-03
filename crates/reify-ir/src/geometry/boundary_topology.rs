@@ -213,7 +213,7 @@ impl BoundaryTopology {
 
     /// The faces of the triangles touching each node of `mesh`. Out-of-range
     /// mesh indices are `Mesh::validate`'s concern and are skipped.
-    pub(crate) fn faces_touching_each_node(&self, mesh: &Mesh) -> NodeFaceIncidence {
+    fn faces_touching_each_node(&self, mesh: &Mesh) -> NodeFaceIncidence {
         let nodes = node_count(mesh) as usize;
         let incidences = mesh
             .indices
@@ -438,7 +438,7 @@ fn check_faces_own_triangles(
 /// Sorted distinct face ordinals of the triangles touching each mesh node,
 /// as one buffer with per-node offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NodeFaceIncidence {
+struct NodeFaceIncidence {
     /// Node `n`'s faces are `faces[offsets[n]..offsets[n + 1]]`.
     offsets: Vec<usize>,
     faces: Vec<u32>,
@@ -447,7 +447,7 @@ pub(crate) struct NodeFaceIncidence {
 impl NodeFaceIncidence {
     /// Sorted distinct face ordinals of the triangles touching `node`; empty
     /// for a node the mesh this was built from does not have.
-    pub(crate) fn faces_of(&self, node: u32) -> &[u32] {
+    fn faces_of(&self, node: u32) -> &[u32] {
         let node = node as usize;
         match (self.offsets.get(node), self.offsets.get(node + 1)) {
             (Some(&start), Some(&end)) => &self.faces[start..end],
