@@ -11,12 +11,13 @@ import os
 import re
 import signal
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from reify_verify import admission, bashcall, build, knobs, queries, render
-from reify_verify.diagnostics import ERROR
+from reify_verify import admission, bashcall, build, execute, knobs, queries, render
+from reify_verify.diagnostics import ERROR, emit
 from reify_verify.invocation import Action, Invocation, PlanFormat, Query, Scope
 from reify_verify.plan import Refused
 from reify_verify.policy import ProfileSelection, UnknownRoleError, parse_role
@@ -326,6 +327,7 @@ def _check_confirm_failed(action: Action | None, env: dict[str, str]) -> None:
 
 
 def main(argv: list[str]) -> int:
+    started_at = time.time()
     sys.stdout.reconfigure(write_through=True, encoding="utf-8")
     env = dict(os.environ)
     try:
@@ -336,10 +338,10 @@ def main(argv: list[str]) -> int:
     except CliError as err:
         _diagnose(err.lines)
         return err.exit_code
-    return _dispatch(invocation, env)
+    return _dispatch(invocation, env, started_at)
 
 
-def _dispatch(invocation: Invocation, env: dict[str, str]) -> int:
+def _dispatch(invocation: Invocation, env: dict[str, str], started_at: float) -> int:
     match REPORTS.get(invocation.query):
         case ActionReport(report=report):
             try:
@@ -354,18 +356,17 @@ def _dispatch(invocation: Invocation, env: dict[str, str]) -> int:
             return _emit(report(REPO_ROOT))
     if invocation.action in admission.GATES:
         return _admit(invocation, env)
-    plan_format = invocation.plan_format
-    if plan_format is not None and not invocation.confirm_failed:
-        return _print_plan(invocation, plan_format, env)
-    action = invocation.action.value if invocation.action else ""
-    _diagnose(
-        (
-            f"{ERROR}scripts/verify.py does not run action "
-            f"'{action}' yet; scripts/verify.sh remains the gate "
-            f"until the S18 cutover ({PRD})",
+    if invocation.confirm_failed:
+        _diagnose(
+            (
+                f"{ERROR}scripts/verify.py does not run --confirm-failed yet; "
+                f"scripts/verify.sh remains the gate until the S18 cutover ({PRD})",
+            )
         )
-    )
-    return EX_UNAVAILABLE
+        return EX_UNAVAILABLE
+    if invocation.plan_format is not None:
+        return _print_plan(invocation, invocation.plan_format, env)
+    return execute.run(invocation, env, REPO_ROOT, started_at)
 
 
 def _admit(invocation: Invocation, env: dict[str, str]) -> int:
@@ -377,12 +378,7 @@ def _admit(invocation: Invocation, env: dict[str, str]) -> int:
 
 
 def _print_plan(invocation: Invocation, plan_format: PlanFormat, env: dict[str, str]) -> int:
-    try:
-        outcome = build.plan_invocation(invocation, env, REPO_ROOT)
-    except bashcall.BashCallError as err:
-        _diagnose((f"{ERROR}{err}",))
-        return 1
-    match outcome:
+    match build.plan_or_refused(invocation, env, REPO_ROOT):
         case Refused(lines=lines, exit_code=exit_code):
             _diagnose(lines)
             return exit_code
@@ -403,5 +399,4 @@ def _print(lines: tuple[str, ...]) -> None:
 
 
 def _diagnose(lines: tuple[str, ...]) -> None:
-    for line in lines:
-        os.write(2, f"{line}\n".encode("utf-8"))
+    emit(lines)

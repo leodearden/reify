@@ -344,21 +344,6 @@ class TestUsage(unittest.TestCase):
         )
 
 
-class TestNotPortedActions(unittest.TestCase):
-    """α never reports success for an action it does not run."""
-
-    def test_actions_refuse(self):
-        env = base_env()
-        for argv in (["lint"], ["test"]):
-            with self.subTest(argv=argv):
-                py = run_py(argv, env)
-                self.assertNotEqual(py.returncode, 0)
-                self.assertEqual(py.stdout, "")
-                lines = py.stderr.splitlines()
-                self.assertEqual(len(lines), 1, py.stderr)
-                self.assertTrue(lines[0].startswith(ERROR_PREFIX), lines[0])
-
-
 class TestKnobRegistry(unittest.TestCase):
     """`--print-knobs` record shape, the six duration knobs against bash's walls,
     one sampled knob per other parser, and the doc. It does not check that the

@@ -1181,6 +1181,10 @@ tests/infra/verify_ledger_env.py    tests/infra/test_verify_executor_parity.sh
 # The executor's package modules (S18 ε #9101): the glob rows, as for every package module above.
 scripts/reify_verify/admission.py    tests/infra/test_verify_*.sh
 scripts/reify_verify/admission.py    tests/infra/test_verify_policy.sh
+scripts/reify_verify/stepproc.py    tests/infra/test_verify_*.sh
+scripts/reify_verify/stepproc.py    tests/infra/test_verify_policy.sh
+scripts/reify_verify/execute.py    tests/infra/test_verify_*.sh
+scripts/reify_verify/execute.py    tests/infra/test_verify_policy.sh
 # Task 10341: the PRD-gate substrate guard is sourced by two wrappers and tested directly by a third.
 scripts/prd-gate-substrate-guard.sh    tests/infra/test_prd_gate_substrate_guard.sh
 scripts/prd-gate-substrate-guard.sh    tests/infra/test_prd_gate_corpus.sh

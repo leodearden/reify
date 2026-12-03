@@ -76,7 +76,7 @@ JSON_VERSION = 1
 
 def render_text(plan: Plan) -> tuple[str, ...]:
     return (
-        *_retry_marker(plan.retry_marker),
+        *retry_marker_lines(plan.retry_marker),
         *_header(plan),
         ENVIRONMENT_MARKER,
         *map(_env_text, plan.environment),
@@ -342,7 +342,8 @@ def render_env_line(line: EnvLine) -> str:
     raise TypeError(f"render_env_line: not an EnvLine: {line!r}")
 
 
-def _retry_marker(marker: RetryMarker | None) -> tuple[str, ...]:
+def retry_marker_lines(marker: RetryMarker | None) -> tuple[str, ...]:
+    """The failed_only retry's marker line, which the text plan and an executed run both print first."""
     if marker is None:
         return ()
     return (
