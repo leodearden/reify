@@ -2030,18 +2030,18 @@ fn real_repo_smoke_findings_are_well_formed_and_deterministic() {
     // Guard against a vacuous pass: an empty index (a vendored/exported tree
     // with no git work-tree) would make every loop in check() a no-op and the
     // assertions below meaningless.
-    let tracked = ctx.git().ls_files();
-    assert!(
-        !tracked.is_empty(),
-        "ls_files() returned an empty file list — the test is likely running \
-         outside a git work-tree. Fail rather than pass vacuously."
-    );
+    let tracked = ctx.git().ls_files().unwrap_or_else(|e| {
+        panic!(
+            "{e} — the test is likely running outside a git work-tree. Fail rather \
+             than pass vacuously."
+        )
+    });
     for required in [
         "crates/reify-compiler/src/units.rs",
         "crates/reify-mcp/src/tools/chunks/stdlib.md",
     ] {
         assert!(
-            tracked.iter().any(|p| p == required),
+            tracked.contains(required),
             "{required} must be tracked — it is a PDOCCOVER input, and without \
              it the corresponding lane silently scans nothing"
         );

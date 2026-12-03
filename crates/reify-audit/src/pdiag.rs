@@ -1392,7 +1392,7 @@ fn counts_of(sites: &BTreeMap<String, Vec<usize>>) -> BTreeMap<String, u32> {
 fn census(ctx: &AuditContext) -> Census {
     let mut swept = 0usize;
     let mut sites: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for path in ctx.git().ls_files() {
+    for path in ctx.git().ls_files().map(|t| t.paths().to_vec()).unwrap_or_default() {
         if !is_swept_path(&path) {
             continue;
         }

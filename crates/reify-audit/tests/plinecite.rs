@@ -702,8 +702,7 @@ fn committed_ledger_is_tracked_and_in_generated_form() {
     assert!(
         RealGitOps::new(root.clone())
             .ls_files()
-            .iter()
-            .any(|path| path == LEDGER),
+            .is_ok_and(|tracked| tracked.contains(LEDGER)),
         "{LEDGER} must be git-tracked — an untracked ledger is inert"
     );
     let content = std::fs::read_to_string(root.join(LEDGER))

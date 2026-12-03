@@ -184,9 +184,7 @@ pub(crate) fn scan_content(content: &str) -> Vec<(usize, String)> {
 /// Unreadable files are skipped fail-safe (no finding, no panic).
 pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let mut paths: Vec<String> = ctx
-        .git()
-        .ls_files()
+    let mut paths: Vec<String> = ctx.git().ls_files().map(|t| t.paths().to_vec()).unwrap_or_default()
         .into_iter()
         .filter(|p| in_scope(p))
         .collect();

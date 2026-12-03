@@ -17,8 +17,8 @@ mod pdcheck {
 use common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
 use reify_audit::kind::{Kind, PdeliveredCheckKind};
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, GitCommit, GitOps, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity, Subject,
+    AuditContext, EnumerationError, EvidenceRef, Finding, GitCommit, GitOps, MockGitOps,
+    MockJCodemunchOps, Pattern, Severity, Subject, TrackedFiles,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -137,7 +137,7 @@ impl GitOps for CountingGitOps {
     fn is_ancestor(&self, commit: &str, branch: &str) -> bool {
         self.inner.is_ancestor(commit, branch)
     }
-    fn ls_files(&self) -> Vec<String> {
+    fn ls_files(&self) -> Result<TrackedFiles, EnumerationError> {
         self.inner.ls_files()
     }
     fn rename_target_for_path(&self, path: &str, sha: &str) -> Option<String> {

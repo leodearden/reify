@@ -1987,7 +1987,7 @@ pub fn check_with_stats(ctx: &AuditContext) -> (Vec<Finding>, ScanStats) {
 
     // Collect ls_files() once: the Vec drives the structural sweep; the HashSet
     // is reused by the ζ inverse-lane membership test without a second git call.
-    let tracked_files: Vec<String> = ctx.git().ls_files();
+    let tracked_files: Vec<String> = ctx.git().ls_files().map(|t| t.paths().to_vec()).unwrap_or_default();
     let tracked_set: HashSet<String> = tracked_files.iter().cloned().collect();
 
     for path in &tracked_files {

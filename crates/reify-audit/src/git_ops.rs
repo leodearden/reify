@@ -20,6 +20,70 @@ pub struct GitCommit {
     pub subject: String,
 }
 
+/// A git question git did not answer: the command that ran (its arguments,
+/// space-joined, without the leading `git`) and why it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitError {
+    pub command: String,
+    pub stderr: String,
+}
+
+impl std::fmt::Display for GitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git {} failed: {}", self.command, self.stderr)
+    }
+}
+
+impl std::error::Error for GitError {}
+
+/// Why there is no [`TrackedFiles`] to hand a detector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnumerationError {
+    /// `git ls-files` itself failed.
+    Git(GitError),
+    /// `git ls-files` ran and listed nothing.
+    Empty,
+}
+
+impl std::fmt::Display for EnumerationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnumerationError::Git(e) => e.fmt(f),
+            EnumerationError::Empty => f.write_str("git ls-files listed no tracked file"),
+        }
+    }
+}
+
+impl std::error::Error for EnumerationError {}
+
+/// The tracked files of the working tree, as `git ls-files` listed them:
+/// root-relative, in listing order, and never none.
+#[derive(Debug, Clone)]
+pub struct TrackedFiles {
+    paths: Vec<String>,
+    members: HashSet<String>,
+}
+
+impl TrackedFiles {
+    /// The listing `paths`, or [`EnumerationError::Empty`] when it lists
+    /// nothing: an empty listing is a tree nothing can be checked against.
+    pub fn new(paths: Vec<String>) -> Result<Self, EnumerationError> {
+        if paths.is_empty() {
+            return Err(EnumerationError::Empty);
+        }
+        let members = paths.iter().cloned().collect();
+        Ok(TrackedFiles { paths, members })
+    }
+
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.members.contains(path)
+    }
+}
+
 /// `git log --format=...` template used by [`RealGitOps::log_grep`] and
 /// referenced from the [`GitOps::log_grep`] trait doc so a second
 /// implementation (e.g. a future async / git2-based variant) follows the
@@ -204,13 +268,13 @@ pub trait GitOps {
     fn is_ancestor(&self, commit: &str, branch: &str) -> bool;
 
     /// Equivalent of `git -C <root> ls-files`: every tracked file path,
-    /// root-relative, one per line. Used by the PTODO structural lane to
-    /// enumerate the working-tree files it scans (content is then read
-    /// directly via `std::fs`, not through this seam). Fail-safe: returns an
-    /// empty vec on any git error (missing repo, spawn failure) — the
-    /// structural lane treats "no tracked files" and "git failed" identically
-    /// (it simply finds nothing to scan).
-    fn ls_files(&self) -> Vec<String>;
+    /// root-relative, in git's listing order. The tree-enumerating detectors
+    /// scan these paths and read their content from the working tree.
+    ///
+    /// Never fails soft: a git failure is [`EnumerationError::Git`] and a
+    /// listing of nothing is [`EnumerationError::Empty`], so no caller can
+    /// mistake a tree it could not see for a clean one.
+    fn ls_files(&self) -> Result<TrackedFiles, EnumerationError>;
 
     /// Equivalent of `git log -1 --format=<LOG_GREP_FORMAT> -- <path>`:
     /// returns `Some(GitCommit)` if the path has any git history (including
@@ -356,6 +420,14 @@ fn per_path_added_lines<G: GitOps + ?Sized>(
         .iter()
         .flat_map(|p| git.diff_added_lines_in_commit(commit, p))
         .collect()
+}
+
+/// The [`GitError`] for `git <args…>` failing with `stderr`.
+fn git_error(args: &[&str], stderr: impl Into<String>) -> GitError {
+    GitError {
+        command: args.join(" "),
+        stderr: stderr.into(),
+    }
 }
 
 /// Parse the `+` lines from a unified diff (`git diff` stdout) into
@@ -521,7 +593,11 @@ impl RealGitOps {
         parse: impl FnOnce(Vec<u8>) -> Result<T, String>,
     ) -> Option<T> {
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-        self.run_raw(&argv).and_then(parse).map_or_else(
+        let loaded = self
+            .run_raw(&argv)
+            .map_err(|e| e.to_string())
+            .and_then(parse);
+        loaded.map_or_else(
             |e| {
                 eprintln!(
                     "reify-audit: git history snapshot of {branch} ({part}) unavailable in {}: \
@@ -611,34 +687,38 @@ impl RealGitOps {
         Err(last_err.expect("at least one attempt was made"))
     }
 
-    /// Run a git command and return its stdout as `Ok(String)`, or an error
-    /// description as `Err(String)`. Three failure modes:
+    /// Run a git command and return its stdout, or the [`GitError`] saying
+    /// why it did not answer. Three failure modes, each a `stderr` text:
     ///   1. `Command::output()` failed (spawn error, all retries exhausted) →
-    ///      Err("git invocation failed: …")
-    ///   2. Non-zero exit status → Err("git exited N: <stderr>")
-    ///   3. Non-UTF-8 stdout → Err("git output not valid UTF-8")
+    ///      "spawn failed: …"
+    ///   2. Non-zero exit status → git's trimmed stderr, or "exited with
+    ///      status N" when it printed none
+    ///   3. Non-UTF-8 stdout → "output not valid UTF-8"
     ///
     /// Transient OS-level spawn failures (EAGAIN / ENOMEM) are retried
     /// transparently by `spawn_with_retry`.  The happy path (first `Ok`)
-    /// pays zero added latency.  After retry exhaustion the error propagates
-    /// through `run_or_warn` → `None` → callers return `vec![]`, degrading
-    /// exactly as before.
-    fn run(&self, args: &[&str]) -> Result<String, String> {
-        String::from_utf8(self.run_raw(args)?).map_err(|_| "git output not valid UTF-8".to_string())
+    /// pays zero added latency.
+    fn run(&self, args: &[&str]) -> Result<String, GitError> {
+        String::from_utf8(self.run_raw(args)?)
+            .map_err(|_| git_error(args, "output not valid UTF-8"))
     }
 
     /// [`RealGitOps::run`] without the UTF-8 decode: failure modes 1 and 2
     /// only, and stdout as raw bytes.
-    fn run_raw(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        let out = self.spawn_with_retry(args)
-            .map_err(|e| format!("git invocation failed: {}", e))?;
+    fn run_raw(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
+        let out = self
+            .spawn_with_retry(args)
+            .map_err(|e| git_error(args, format!("spawn failed: {e}")))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!(
-                "git exited {:?}: {}",
-                out.status.code(),
-                stderr.trim()
-            ));
+            let stderr = match stderr.trim() {
+                "" => match out.status.code() {
+                    Some(code) => format!("exited with status {code}"),
+                    None => "killed by a signal".to_string(),
+                },
+                trimmed => trimmed.to_string(),
+            };
+            return Err(git_error(args, stderr));
         }
         Ok(out.stdout)
     }
@@ -663,7 +743,11 @@ impl RealGitOps {
     /// Errors on a failed rev-parse (not a repo, unborn HEAD) and on an empty
     /// sha, which no healthy invocation produces.
     pub fn head_sha(&self) -> Result<String, String> {
-        let sha = self.run(&["rev-parse", "HEAD"])?.trim().to_string();
+        let sha = self
+            .run(&["rev-parse", "HEAD"])
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_string();
         if sha.is_empty() {
             return Err(format!(
                 "`git rev-parse HEAD` produced no sha in {}",
@@ -674,20 +758,19 @@ impl RealGitOps {
     }
 
     /// Run a git command, emitting a `reify-audit:` breadcrumb on failure and
-    /// PRESERVING the error description for callers that must distinguish
-    /// "git answered no" from "git failed".
+    /// PRESERVING the error for callers that must distinguish "git answered
+    /// no" from "git failed".
     ///
     /// `label` is the human-readable git subcommand used in the breadcrumb
     /// (e.g. `"log --grep"`, `"diff --name-only"`, `"diff"`).
-    fn run_warned(&self, label: &str, args: &[&str]) -> Result<String, String> {
-        self.run(args).map_err(|e| {
+    fn run_warned(&self, label: &str, args: &[&str]) -> Result<String, GitError> {
+        self.run(args).inspect_err(|e| {
             eprintln!(
                 "reify-audit: git {} failed in {}: {}",
                 label,
                 self.project_root.display(),
-                e
+                e.stderr
             );
-            e
         })
     }
 
@@ -754,12 +837,14 @@ impl GitOps for RealGitOps {
                 })
                 .collect());
         }
-        let stdout = self.run_warned("log --grep", &[
-            "log",
-            branch,
-            &format!("--grep={}", pattern),
-            &format!("--format={}", LOG_GREP_FORMAT),
-        ])?;
+        let stdout = self
+            .run_warned("log --grep", &[
+                "log",
+                branch,
+                &format!("--grep={}", pattern),
+                &format!("--format={}", LOG_GREP_FORMAT),
+            ])
+            .map_err(|e| e.to_string())?;
         Ok(stdout
             .lines()
             .filter_map(|l| {
@@ -940,6 +1025,7 @@ impl GitOps for RealGitOps {
     fn try_path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, String> {
         self.run_warned("ls-tree", &["ls-tree", branch, "--", path])
             .map(|stdout| !stdout.trim().is_empty())
+            .map_err(|e| e.to_string())
     }
 
     fn is_ancestor(&self, commit: &str, branch: &str) -> bool {
@@ -1023,6 +1109,7 @@ impl GitOps for RealGitOps {
         args.extend(paths.iter().map(String::as_str));
         self.run_warned("diff --no-renames (commit)", &args)
             .map(|stdout| parse_added_lines(&stdout))
+            .map_err(|e| e.to_string())
     }
 
     fn file_lines_on(&self, reference: &str, path: &str) -> Vec<(usize, String)> {
@@ -1038,15 +1125,17 @@ impl GitOps for RealGitOps {
             .collect()
     }
 
-    fn ls_files(&self) -> Vec<String> {
-        let Some(stdout) = self.run_or_warn("ls-files", &["ls-files"]) else {
-            return vec![];
-        };
-        stdout
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|s| s.to_string())
-            .collect()
+    fn ls_files(&self) -> Result<TrackedFiles, EnumerationError> {
+        let stdout = self
+            .run_warned("ls-files", &["ls-files"])
+            .map_err(EnumerationError::Git)?;
+        TrackedFiles::new(
+            stdout
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
     }
 
     fn last_commit_for_path(&self, path: &str) -> Option<GitCommit> {
@@ -1123,10 +1212,47 @@ pub struct MockGitOps {
     ls_files: Vec<String>,
     last_commit_for_path: HashMap<String, GitCommit>,
     rename_target_for_path: HashMap<(String, String), String>,
+    /// Methods that fail whatever they are asked; see [`MockGitOps::fail`].
+    failing: HashSet<GitMethod>,
+}
+
+/// A [`GitOps`] method, named so a test can make every call of it fail.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitMethod {
+    LsFiles,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl GitMethod {
+    /// The git subcommand the method runs, as a [`GitError::command`] names it.
+    fn command(self) -> &'static str {
+        match self {
+            GitMethod::LsFiles => "ls-files",
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl MockGitOps {
+    /// Make every call of `method` fail with a [`GitError`] naming its
+    /// command, whatever answers are seeded for it.
+    // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
+    pub fn fail(&mut self, method: GitMethod) {
+        self.failing.insert(method);
+    }
+
+    /// `Err` with the injected failure when `method` was made to [`fail`](MockGitOps::fail).
+    fn injected(&self, method: GitMethod) -> Result<(), GitError> {
+        if self.failing.contains(&method) {
+            return Err(GitError {
+                command: method.command().to_string(),
+                stderr: "injected failure".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
     pub fn new() -> Self {
         Self::default()
@@ -1340,8 +1466,10 @@ impl GitOps for MockGitOps {
             .unwrap_or(false)
     }
 
-    fn ls_files(&self) -> Vec<String> {
-        self.ls_files.clone()
+    fn ls_files(&self) -> Result<TrackedFiles, EnumerationError> {
+        self.injected(GitMethod::LsFiles)
+            .map_err(EnumerationError::Git)?;
+        TrackedFiles::new(self.ls_files.clone())
     }
 
     fn last_commit_for_path(&self, path: &str) -> Option<GitCommit> {
@@ -1368,7 +1496,10 @@ mod tests {
 
     #[test]
     fn an_empty_listing_is_not_a_tracked_tree() {
-        assert_eq!(TrackedFiles::new(vec![]).err(), Some(EnumerationError::Empty));
+        assert_eq!(
+            TrackedFiles::new(vec![]).err(),
+            Some(EnumerationError::Empty)
+        );
     }
 
     #[test]
@@ -1381,7 +1512,10 @@ mod tests {
 
     #[test]
     fn an_unseeded_mock_enumerates_nothing() {
-        assert_eq!(MockGitOps::new().ls_files().err(), Some(EnumerationError::Empty));
+        assert_eq!(
+            MockGitOps::new().ls_files().err(),
+            Some(EnumerationError::Empty)
+        );
     }
 
     #[test]

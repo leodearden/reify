@@ -424,12 +424,10 @@ fn real_manifests(root: &Path, tracked: &[String]) -> Vec<(String, String)> {
 #[test]
 fn real_manifest_cite_floor_guard() {
     let root = repo_root();
-    let tracked = RealGitOps::new(root.clone()).ls_files();
-    assert!(
-        !tracked.is_empty(),
-        "ls_files() is empty — not a git work-tree; fail rather than pass vacuously"
-    );
-    let manifests = real_manifests(&root, &tracked);
+    let tracked = RealGitOps::new(root.clone())
+        .ls_files()
+        .unwrap_or_else(|e| panic!("{e} — not a git work-tree; fail rather than pass vacuously"));
+    let manifests = real_manifests(&root, tracked.paths());
 
     let mut segments = 0;
     let mut citing = 0;

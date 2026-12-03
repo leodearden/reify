@@ -1290,7 +1290,7 @@ fn is_chunk_path(path: &str) -> bool {
 /// The committed ledger is deliberately NOT an input: both lanes are blind to
 /// it, and only [`audit`] reads it, via [`committed_rows`].
 fn load_inputs(ctx: &AuditContext<'_>) -> Inputs {
-    let mut tracked: Vec<String> = ctx.git().ls_files();
+    let mut tracked: Vec<String> = ctx.git().ls_files().map(|t| t.paths().to_vec()).unwrap_or_default();
     tracked.sort();
 
     let registries = if tracked.iter().any(|p| p == UNITS_PATH) {

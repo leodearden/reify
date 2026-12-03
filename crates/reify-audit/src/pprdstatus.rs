@@ -179,8 +179,7 @@ struct PrdDoc {
 
 /// Every tracked, readable PRD, keyed and so sorted by path.
 fn tracked_prds(ctx: &AuditContext) -> BTreeMap<String, PrdDoc> {
-    ctx.git()
-        .ls_files()
+    ctx.git().ls_files().map(|t| t.paths().to_vec()).unwrap_or_default()
         .into_iter()
         .filter(|path| is_prd_path(path))
         .filter_map(|path| {
