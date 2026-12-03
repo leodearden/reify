@@ -723,10 +723,6 @@ pub(crate) async fn init_and_open(bridge: &crate::lsp_bridge::LspBridge, uri: &s
 }
 
 // ── update_source multi-file fixture, shared by the commands and engine tests ─
-//
-// Promoted here from `engine_tests.rs` by task #10939 (prerequisite pre-1) so the
-// command-level entry-file refusal tests in `commands_tests.rs` can drive the SAME
-// two-file project. Pure move, no behaviour change.
 
 /// Multi-file project fixture used by `update_source` regression tests.
 ///

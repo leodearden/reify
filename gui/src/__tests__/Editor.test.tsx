@@ -197,7 +197,7 @@ describe('Editor doc change handling', () => {
   it('a typing sync the backend refuses for a non-entry tab raises no toast', async () => {
     const store = setupStore();
     const onError = vi.fn();
-    const refusal = `${file1.path} is not the entry file of the open design (/project/main.ri); only edits to the entry file are evaluated`;
+    const refusal = 'backend refused the edit';
     // A clean LSP start, so the only thing that could reach onError is the sync.
     mockInvoke.mockImplementation(async (_cmd: string, args: any) =>
       args?.method === 'initialize' ? JSON.stringify({ capabilities: {} }) : (undefined as any),

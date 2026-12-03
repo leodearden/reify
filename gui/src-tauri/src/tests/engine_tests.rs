@@ -14868,7 +14868,7 @@ fn staleness_api_record_reload_error_appends_diagnostic() {
     let good_mesh_count = good_state.meshes.len();
     let good_value_count = good_state.values.len();
 
-    // Inject a reload error (simulates what commands::update_source_impl will do on Err).
+    // Inject a reload error (simulates what commands::reload_recording_failure does on Err).
     session.record_reload_error("boom".to_string());
 
     assert!(session.is_stale(), "session must be stale after record_reload_error");

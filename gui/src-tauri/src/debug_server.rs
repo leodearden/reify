@@ -2538,8 +2538,7 @@ async fn handle_reify_set_parameter(
 /// [`EngineSession::update_source`] DELIBERATELY IGNORES the caller's `path`
 /// whenever a prior `load_file` set `self.file_path`: it derives
 /// `module_name` from the session's own entry path and commits with
-/// `FilePathUpdate::Preserve` (engine.rs, task 3370). That is right for the
-/// editor, which only ever edits the active buffer — but this surface takes
+/// `FilePathUpdate::Preserve` (engine.rs, task 3370). This surface takes
 /// `file_path` from an AI client, and on a multi-file project
 /// (the file-backed compile resolves imports) `reify_update_source(file_path =
 /// "…/lib.ri")` would silently overwrite the ACTIVE buffer with lib.ri's text
@@ -2549,9 +2548,11 @@ async fn handle_reify_set_parameter(
 /// to the ACTIVE path on disk — destroying the user's canonical document.
 ///
 /// So the mismatch is REFUSED here rather than redirected, keeping the
-/// single-file model the tool actually implements honest. Multi-file editing
-/// is §11 out of scope: Claude edits a non-active file with its own native
-/// Write/Edit tools and the FS-watcher reloads it.
+/// single-file model the tool actually implements honest. The editor/watcher
+/// door refuses it too, with the same predicate
+/// ([`crate::commands::reload_for_watch_impl`] returns `Err`), so no GUI entry
+/// point evaluates an edit for a file that is not the entry. Multi-file editing
+/// is §11 out of scope.
 ///
 /// # Why the guard runs OUTSIDE the engine lock
 ///

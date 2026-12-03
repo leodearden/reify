@@ -260,13 +260,15 @@ pub fn sync_demand_impl(
     crate::engine_lock::with_engine_lock(engine, |s| s.sync_demand(visible_realizations))
 }
 
-/// Update source code and return updated state.
+/// Test seam over the two halves of [`reload_for_watch_impl`]: the entry-file
+/// guard, then [`reload_recording_failure`] with its `Err` for a failed reload
+/// left visible rather than replaced by the last-good state.
 ///
-/// A `path` that does not name the session's loaded file is refused before
-/// anything is touched: nothing is recorded or published, and the `Err` names
-/// both files. A session with no loaded file accepts any path. Otherwise this
-/// is `reload_recording_failure`.
-pub fn update_source_impl(
+/// Production edits never come through here. They enter at
+/// [`editor_source_edit`] and [`disk_reload_edit`], both of which reach
+/// [`reload_for_watch_impl`].
+#[cfg(test)]
+pub(crate) fn update_source_impl(
     engine: &Mutex<EngineSession>,
     path: &str,
     content: &str,
@@ -688,13 +690,16 @@ pub fn demand_dispatch_json(session: &mut EngineSession) -> Result<serde_json::V
     }))
 }
 
-/// Reload source for the file watcher, always returning a `GuiState` to emit.
+/// Reload source for the editor or the file watcher, returning a `GuiState` to
+/// emit for any edit it accepts.
 ///
-/// This is the watcher's entry point for hot-reload.  Unlike `update_source_impl`,
-/// which returns `Err` on failure, this function **never fails silently**:
+/// The door both the editor's buffer sync ([`editor_source_edit`]) and the
+/// watcher's reload ([`disk_reload_edit`]) pass through.  Unlike
+/// `reload_recording_failure`, which returns `Err` on a failed reload, this
+/// function **never fails silently**:
 ///
-/// * On success: returns `Ok(fresh GuiState)` identical to `update_source_impl`'s
-///   output.
+/// * On success: returns `Ok(fresh GuiState)` identical to
+///   `reload_recording_failure`'s output.
 /// * On failure (compile error or check()-panic): records staleness via
 ///   `reload_recording_failure`, then falls back to `get_initial_state_impl`
 ///   which returns the retained last-good `GuiState` now carrying the
@@ -743,8 +748,9 @@ pub fn editor_source_edit(
 ///
 /// The FS-watcher's entry point, and the reason it is not
 /// `reload_for_watch_impl` itself: the OTHER caller of that function is the
-/// editor's `update_source` command, which owes the frontend a `GuiState`
-/// whatever it finds and so has no use for a skip.
+/// editor's `update_source` command, which owes the frontend an answer for
+/// every edit (a `GuiState`, or the `Err` refusing an edit for a file that is
+/// not the entry) and so has no use for a skip.
 ///
 /// The watcher, by contrast, sees its own tail. Every durable parameter write
 /// (`EngineSession::apply_param_to_source`) rewrites the `.ri`, the watcher
