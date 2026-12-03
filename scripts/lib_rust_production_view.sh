@@ -71,6 +71,14 @@
 #   scripts/check-nan-safe-ordering.sh               RUST_PRODUCTION_VIEW_AWK
 #   scripts/check-compute-trampoline-registration.sh RUST_PRODUCTION_VIEW_AWK
 #   scripts/audit-orphan-producers.sh                RUST_LEXER_AWK
+#   scripts/assert-module-scc.py                     RUST_LEXER_AWK (via bash -c from
+#                                                    Python; module-SCC ratchet, INV-ARCH-1)
+#
+# LOCALE CONTRACT. The lexer must run under a UTF-8 locale, so a consumer never
+# pins it to LC_ALL=C. In byte mode awk splits a non-ASCII char literal and its
+# quotes read as lifetimes: `['é','{']` lexes to `['','']` under C.UTF-8 but to
+# `['é''{']` under LC_ALL=C, leaking the `{` into the production view that
+# brace counting runs over.
 
 # Both texts are assembled through quoted heredocs rather than single-quoted
 # assignments so the lexer can contain apostrophes (it must reason about `'` to

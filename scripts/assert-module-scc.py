@@ -272,7 +272,7 @@ def lex_crate(files: Sequence[Path]) -> dict[Path, Source]:
         result = subprocess.run(
             ["bash", "-c", LEXER_SPAWN, "bash", str(LEXER_LIB), LEXER_DRIVER,
              *map(str, files)],
-            capture_output=True, env={**os.environ, "LC_ALL": "C"},
+            capture_output=True,
         )
     except OSError as error:
         raise InputError(f"{LEXER_LIB.name}: could not start the lexer: {error}") from None
