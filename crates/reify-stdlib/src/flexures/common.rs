@@ -104,9 +104,9 @@ pub(super) enum InputFault {
     /// Positive geometry that admits no pseudo-rigid-body joint — the
     /// `E_FlexureGeometryInvalid` regime ([`slender_beam`], [`notch_ligament`]).
     Degenerate(GeometryViolation),
-    /// Any other refusal: arity, non-positive / non-finite geometry, a bad axis
-    /// or count, a material that is not a structure or has no positive
-    /// `youngs_modulus`.
+    /// Any other refusal: arity, non-positive / non-finite geometry, a present
+    /// non-finite `neutral` or `declared_range`, a bad axis or count, a
+    /// material that is not a structure or has no positive `youngs_modulus`.
     Invalid,
 }
 
@@ -164,10 +164,13 @@ pub(super) fn length_arg(v: &Value, arg: &str) -> Result<f64, InputFault> {
 
 /// An ANGLE argument in radians with [`crate::helpers::trig_input`]'s accept
 /// set: a bare number still reads as radians (retiring that is PRD 3's), and
-/// any other present value must be an ANGLE.
+/// any other present value must be an ANGLE. A non-finite bare number is
+/// [`InputFault::Invalid`].
 fn angle_arg(v: &Value, arg: &str) -> Result<Option<f64>, InputFault> {
     match v {
-        Value::Real(_) | Value::Int(_) => Ok(crate::helpers::trig_input(v)),
+        Value::Real(_) | Value::Int(_) => crate::helpers::trig_input(v)
+            .map(Some)
+            .ok_or(InputFault::Invalid),
         other => positional(other, &angle_spec(), arg),
     }
 }
@@ -220,9 +223,10 @@ pub(super) enum RangeKind {
     Length,
 }
 
-/// An optional trailing motion argument `arg` of `kind`: absent, `none`,
-/// unresolved or non-finite ⇒ `Ok(None)` (the ctor's documented default); a
-/// present value of the wrong dimension or kind is refused rather than read as
+/// An optional trailing motion argument `arg` of `kind`: absent, `none` or
+/// unresolved ⇒ `Ok(None)` (the ctor's documented default); a present
+/// non-finite value is [`InputFault::Invalid`], matching [`length_arg`]; a
+/// present value of the wrong dimension or kind is refused. Neither is read as
 /// that default.
 fn optional_motion(v: Option<&Value>, kind: &RangeKind, arg: &str) -> Result<Option<f64>, InputFault> {
     let si = match v {
@@ -233,11 +237,14 @@ fn optional_motion(v: Option<&Value>, kind: &RangeKind, arg: &str) -> Result<Opt
             RangeKind::Length => positional(other, &length_spec(), arg)?,
         },
     };
-    Ok(si.filter(|si| si.is_finite()))
+    match si {
+        Some(si) if !si.is_finite() => Err(InputFault::Invalid),
+        si => Ok(si),
+    }
 }
 
 /// The optional trailing `neutral` offset of `kind` in SI (radians or metres),
-/// defaulting to `0.0`.
+/// defaulting to `0.0` when absent, `none` or unresolved.
 pub(super) fn neutral(v: Option<&Value>, kind: &RangeKind) -> Result<f64, InputFault> {
     Ok(optional_motion(v, kind, "neutral")?.unwrap_or(0.0))
 }
