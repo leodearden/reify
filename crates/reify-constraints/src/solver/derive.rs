@@ -46,8 +46,8 @@ use std::collections::{HashMap, HashSet};
 use reify_core::diagnostics::{BoundSide, UnboundedSide, unbounded_auto_clause};
 use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
 use reify_ir::{
-    AutoParam, BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, ResolutionProblem,
-    SolveResult, Value, ValueMap, dimension_of,
+    AutoParam, BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, ResolutionProblem, Value,
+    ValueMap, dimension_of,
 };
 
 use super::residual::{FEASIBILITY_THRESHOLD, order_holds};
@@ -83,8 +83,8 @@ const SEED_NUDGE_ABS: f64 = 1e-6;
 ///
 /// 1. the current value, when present and numeric;
 /// 2. the midpoint of an explicit [`AutoParam::bounds`];
-/// 3. the **constraint-derived** box (task #5618) — midpoint when both sides were
-///    derived, otherwise nudged inward from the single derived bound by
+/// 3. the auto's SEED box from `table` (task #5618) — midpoint when both sides
+///    were derived, otherwise nudged inward from the single derived bound by
 ///    `max(SEED_NUDGE_REL × |bound|, SEED_NUDGE_ABS)`, clamped into the box;
 /// 4. the fixed `0.01` fallback.
 ///
@@ -94,42 +94,26 @@ const SEED_NUDGE_ABS: f64 = 1e-6;
 /// Nelder-Mead approach the feasible region from the wrong side and report a false
 /// `RobustnessFloorInfeasible`. Strict comparisons DO contribute here
 /// ([`StrictBound::Kept`]): a start point may sit anywhere, unlike a clamp target.
-pub(super) fn extract_initial_point(
-    problem: &ResolutionProblem,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<f64> {
-    // Derived once per problem, from the ORIGINAL constraints (the synthesised
-    // robustness floor does not exist yet at seed time).
-    let intervals = derive_param_intervals(
-        &problem.auto_params,
-        &problem.constraints,
-        &problem.dependent_cells,
-        &problem.current_values,
-        &problem.functions,
-        dispatch,
-    );
-
+///
+/// `table` is derived from the ORIGINAL constraints: the synthesised robustness
+/// floor does not exist yet at seed time.
+pub(super) fn extract_initial_point(problem: &ResolutionProblem, table: &DomainTable) -> Vec<f64> {
     problem
         .auto_params
         .iter()
-        .enumerate()
-        .map(|(i, param)| {
-            // Try current value first
+        .zip(table.domains())
+        .map(|(param, domain)| {
             if let Some(val) = problem.current_values.get(&param.id)
                 && let Some(f) = val.as_f64()
             {
                 return f;
             }
-            // Fall back to bounds midpoint
             if let Some((lo, hi)) = param.bounds {
                 return (lo + hi) / 2.0;
             }
-            // Fall back to the constraint-derived box (task #5618).
-            if let Some((box_lo, box_hi)) =
-                compose_interval(param, &intervals[i], StrictBound::Kept)
-            {
+            if let Some((box_lo, box_hi)) = domain.seed_box() {
                 let nudge = |v: f64| (SEED_NUDGE_REL * v.abs()).max(SEED_NUDGE_ABS);
-                match (intervals[i].lo(), intervals[i].hi()) {
+                match (domain.lo(), domain.hi()) {
                     (Some(_), Some(_)) => return (box_lo + box_hi) / 2.0,
                     (Some(lo), None) => {
                         return (box_lo + nudge(lo.value())).clamp(box_lo, box_hi);
@@ -140,7 +124,6 @@ pub(super) fn extract_initial_point(
                     (None, None) => {}
                 }
             }
-            // Default based on dimension
             0.01
         })
         .collect()
@@ -157,10 +140,9 @@ pub(super) fn extract_initial_point(
 ///
 /// COST: `auto_reads` is a pure function of `(dependent_cells, auto_params)`,
 /// neither of which changes across a resolution — yet it is rebuilt at every
-/// entry-point call, which over one resolution is [`refuted_before_solve`] +
-/// `extract_initial_point` + [`derived_seed_box`] + one per
-/// `solve_core_with_sd_tolerance` across the multistart points + two in
-/// `verify_uniqueness`. A model with NO dependent
+/// entry-point call, which over one resolution is one [`derive_domains`] per
+/// solve entry + one per `solve_core_with_sd_tolerance` across the multistart
+/// points + the walks `verify_uniqueness` still makes. A model with NO dependent
 /// cells pays nothing (`dependent_cell_auto_reads` early-returns an empty
 /// map), and otherwise the reachability DFS is dwarfed by the Nelder-Mead fold
 /// it precedes — so this is priced, not overlooked. Hoisting it to once per
@@ -287,8 +269,8 @@ impl<'a> DerivationCtx<'a> {
 ///
 /// This rejection is applied UNIFORMLY, though the four consumers do not all
 /// need it. Only the CLAMP box and `verify_uniqueness`' bracketing predicate
-/// require a genuine INVARIANT bound; `extract_initial_point`,
-/// [`derived_seed_box`]/`multistart_points` and the perturbation anchors need
+/// require a genuine INVARIANT bound; `extract_initial_point`, the seed boxes
+/// of `multistart_points` and the perturbation anchors need
 /// only a plausible SEED, for which a trial snapshot of a derived cell would be
 /// harmless — and better than the fallback.
 ///
@@ -383,18 +365,6 @@ fn refute_by_contraction(
         hc4::Contraction::Empty { relation } => Err(Refuted::new(sources[relation].clone())),
         _ => Ok(()),
     }
-}
-
-/// The pre-solve refutation as the solve outcome it is reported as:
-/// [`derive_domains`]' refutation, if any, rendered by
-/// [`Refuted::into_solve_result`].
-pub(super) fn refuted_before_solve(
-    problem: &ResolutionProblem,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Option<SolveResult> {
-    derive_domains(problem, dispatch)
-        .err()
-        .map(Refuted::into_solve_result)
 }
 
 /// What one per-leaf walk over a constraint set yields: each auto's merged
@@ -764,56 +734,6 @@ pub(super) fn resolve_bounds(
         .collect()
 }
 
-/// The #5618 constraint-derived SEED box for every `problem.auto_params`
-/// entry: composes each param's [`derive_param_intervals`] interval with its
-/// [`effective_bounds`] via [`resolve_bounds`], under [`StrictBound::Kept`]
-/// since a seed point may sit anywhere a start vector can legally begin —
-/// unlike a CLAMP target ([`StrictBound::Dropped`] /
-/// [`StrictBound::SteppedInside`]), which must never be a value a strict
-/// comparison rejects.
-///
-/// Used by `multistart_points` (the multistart corner/midpoint anchors);
-/// `verify_uniqueness` (the perturbation anchor) produces the SAME box, but
-/// derives its intervals itself — it needs them raw for its γ branch too — and
-/// composes them through this function's [`seed_box_from_intervals`] half. Per
-/// task #5711 the two boxes must not diverge: a future change to which
-/// constraint set feeds the derivation, or to the [`StrictBound`] choice, has
-/// exactly one place to land for both call sites.
-pub(super) fn derived_seed_box(
-    problem: &ResolutionProblem,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<(f64, f64)> {
-    seed_box_from_intervals(
-        &problem.auto_params,
-        &derive_param_intervals(
-            &problem.auto_params,
-            &problem.constraints,
-            &problem.dependent_cells,
-            &problem.current_values,
-            &problem.functions,
-            dispatch,
-        ),
-    )
-}
-
-/// The COMPOSE half of [`derived_seed_box`], split out for a caller that has
-/// already derived the intervals and needs them for a second purpose (today:
-/// `verify_uniqueness`, whose γ branch reads the RAW `None`s that composing
-/// through [`resolve_bounds`] would erase).
-///
-/// The split exists so that caller can derive ONCE instead of twice while the
-/// [`StrictBound::Kept`] decision — the thing that actually distinguishes a
-/// SEED box from a CLAMP box, and the divergence [`derived_seed_box`]'s doc
-/// warns about — still lives in exactly one place. Deriving separately at each
-/// call site is what would let the two boxes drift; re-COMPOSING from the same
-/// intervals through this one function cannot.
-pub(super) fn seed_box_from_intervals(
-    auto_params: &[AutoParam],
-    intervals: &[Sides],
-) -> Vec<(f64, f64)> {
-    resolve_bounds(auto_params, intervals, StrictBound::Kept)
-}
-
 /// Auto-param indices that appear in at least one constraint conjunct the bound
 /// derivation could NOT read as a bound on them (task #5711, esc-5711-3): the
 /// blind spots of [`derive_sides`], whose doc states the rule and its reach.
@@ -1057,14 +977,14 @@ pub(super) enum Determinedness {
 /// the abstaining half.
 ///
 /// Bound STRICTNESS is deliberately irrelevant — a `>`/`<` bound supplies its
-/// side just as a `>=`/`<=` one does, mirroring [`derived_seed_box`]'s
+/// side just as a `>=`/`<=` one does, mirroring the SEED box's
 /// [`StrictBound::Kept`]. The question here is "did the user's constraints
 /// supply this side", not "is it a legal clamp target".
 ///
 /// Takes `intervals` rather than deriving them, so the caller can pass
 /// [`derive_param_intervals`]' RAW output: composing through [`resolve_bounds`]
-/// (as [`derived_seed_box`] does) substitutes [`effective_bounds`] for a missing
-/// side and would erase exactly the `None`s this function keys on.
+/// (as a seed box does) substitutes [`effective_bounds`] for a missing side and
+/// would erase exactly the `None`s this function keys on.
 fn default_bounded_strict_autos(
     auto_params: &[AutoParam],
     intervals: &[Sides],
@@ -1442,7 +1362,7 @@ mod tests {
         use super::default_bounded_strict_autos;
 
         let params = vec![bracketed_test_param("t", false)];
-        // BOTH sides strict (`>` / `<`) — mirroring `derived_seed_box`'s
+        // BOTH sides strict (`>` / `<`) — mirroring the seed box's
         // `StrictBound::Kept`. The question this function answers is "did
         // the USER's constraints supply this side", NOT "is it a legal clamp
         // target", so bound strictness is irrelevant.
@@ -1809,8 +1729,7 @@ mod tests {
     /// `Solved` γ model can newly fail — the evidence list can only SHRINK.
     ///
     /// SCOPE: that argument covers the γ branch ONLY. The non-γ path reuses the
-    /// same `intervals` through `seed_box_from_intervals` to build its
-    /// PERTURBATION ANCHORS, and a widened box there re-anchors the confirming
+    /// derivation's seed boxes to build its PERTURBATION ANCHORS, and a widened box there re-anchors the confirming
     /// re-solve, which can land on a different local optimum and so move a
     /// verdict in EITHER direction. Nothing here pins that; it is latent for
     /// the same reason the rest of this task is (the corpus survey found no

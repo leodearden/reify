@@ -5,7 +5,7 @@ mod residual;
 
 use std::collections::HashMap;
 
-use crate::domain::{Sides, StrictBound, effective_bounds};
+use crate::domain::{DomainTable, Sides, StrictBound, effective_bounds};
 use crate::inequality::for_each_inequality_leaf;
 use crate::predicates::{centrality_gate, robustness_floor_applies, signed_term_contribution};
 use crate::trial::{TrialModel, build_scoring_values, build_trial_values, ctx_with};
@@ -13,9 +13,8 @@ use argmin::core::{CostFunction, Error as ArgminError, Executor, State, Terminat
 use argmin::solver::neldermead::NelderMead;
 pub(crate) use derive::derive_domains;
 use derive::{
-    DefaultBoundedParam, Determinedness, default_bounded_after_abstention,
-    derive_param_intervals, derived_seed_box, extract_initial_point, refuted_before_solve,
-    resolve_bounds, seed_box_from_intervals,
+    DefaultBoundedParam, Determinedness, default_bounded_after_abstention, derive_param_intervals,
+    extract_initial_point, resolve_bounds,
 };
 use reify_core::{
     ConstraintNodeId, DiagnosticCode, DimensionVector, Type, ValueCellId, hash::ContentHash,
@@ -408,7 +407,22 @@ fn constraints_witness(
         constraints: target.to_vec(),
         ..problem.clone()
     };
-    let seed = extract_initial_point(&feasibility_problem, dispatch);
+    // Seeded from the target's own sides, never refuted: a floored target is
+    // the solver's construct, not the model's.
+    let target_sides = derive_param_intervals(
+        &feasibility_problem.auto_params,
+        target,
+        &feasibility_problem.dependent_cells,
+        &feasibility_problem.current_values,
+        &feasibility_problem.functions,
+        dispatch,
+    );
+    let seed_table = DomainTable::new(
+        &feasibility_problem.auto_params,
+        target_sides,
+        std::collections::HashSet::new(),
+    );
+    let seed = extract_initial_point(&feasibility_problem, &seed_table);
     let (result, _) = solve_core_with_sd_tolerance(
         &feasibility_problem,
         &seed,
@@ -967,29 +981,26 @@ fn build_simplex(initial: &[f64], bounds: &[(f64, f64)]) -> Vec<Vec<f64>> {
 /// best-of-one. [`StrictBound::Kept`]: these are SEED points, and a start point
 /// may sit anywhere — unlike a clamp target (see [`resolve_bounds`]).
 ///
-/// The derived box comes from `problem.constraints`, i.e. WITHOUT the synthesised
-/// robustness floor, which does not exist yet at seed time — `solve_core` re-derives
-/// its own clamp box from `effective_constraints` once the floor is added.
+/// The seed boxes are `table`'s, derived from `problem.constraints`, i.e.
+/// WITHOUT the synthesised robustness floor, which does not exist yet at seed
+/// time — `solve_core` re-derives its own clamp box from
+/// `effective_constraints` once the floor is added.
 ///
 /// K is unchanged at `2 * (dim + 1)`, as are start #0 and the dominance contract.
 ///
-/// Pure function of `problem` — no RNG, clock, or seed (§3.2 determinism
-/// contract; BT5). Two calls on the same `problem` return identical vectors.
-fn multistart_points(
-    problem: &ResolutionProblem,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<Vec<f64>> {
+/// Pure function of `problem` and `table` — no RNG, clock, or seed (§3.2
+/// determinism contract; BT5). Two calls on the same inputs return identical
+/// vectors.
+fn multistart_points(problem: &ResolutionProblem, table: &DomainTable) -> Vec<Vec<f64>> {
     let dim = problem.auto_params.len();
     let mut points = Vec::with_capacity(2 * (dim + 1));
 
     // Start #0: the historical single-start seed (dominance anchor).
-    points.push(extract_initial_point(problem, dispatch));
+    points.push(extract_initial_point(problem, table));
 
-    // Constraint-derived seed box, one entry per auto param (task #5618).
-    // #5711: `verify_uniqueness` builds the same box through this function's
-    // shared `seed_box_from_intervals` half, so the composition cannot
-    // silently diverge between the two call sites.
-    let bounds = derived_seed_box(problem, dispatch);
+    // Constraint-derived seed box, one entry per auto param (task #5618) —
+    // the same projection `verify_uniqueness` anchors its perturbation on.
+    let bounds = table.seed_boxes();
 
     // Per-axis midpoint — shared by the all-midpoint point and as the
     // "other axes" value for every corner anchor below.
@@ -1195,7 +1206,7 @@ fn solve_core_with_sd_tolerance(
     //
     // The `StrictBound` choice is per-REGIME, and the derivation itself is
     // shared: deriving separately per arm is what would let the two clamp boxes
-    // drift apart, exactly as `derived_seed_box`'s doc warns for the seed pair.
+    // drift apart.
     let derived_clamp_box = |policy: StrictBound| {
         resolve_bounds(
             &problem.auto_params,
@@ -2342,33 +2353,31 @@ fn score_solution(
 /// below.)
 fn verify_uniqueness(
     problem: &ResolutionProblem,
+    table: &DomainTable,
     solved_values: &HashMap<ValueCellId, Value>,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> Determinedness {
-    // Derive the constraint intervals ONCE for this call (review suggestion 1).
-    // Two consumers below need them and they used to be derived separately for
-    // each: `derive_param_intervals` walks every constraint and calls
-    // `constant_operand_value` -> `reify_expr::eval_expr` on each candidate far
-    // operand, which on a dispatch-backed model is real evaluation work. It is a
-    // pure function of `problem` + `dispatch`, so hoisting it changes no verdict.
-    let intervals = derive_param_intervals(
-        &problem.auto_params,
-        &problem.constraints,
-        &problem.dependent_cells,
-        &problem.current_values,
-        &problem.functions,
-        dispatch,
-    );
+    // The RAW per-auto sides, for the γ and #6692 branches below; at most one
+    // of them runs.
+    let intervals = || {
+        derive_param_intervals(
+            &problem.auto_params,
+            &problem.constraints,
+            &problem.dependent_cells,
+            &problem.current_values,
+            &problem.functions,
+            dispatch,
+        )
+    };
 
     // Build perturbed initial point: reflect each param to the opposite
     // end of its bounds range from the solution.  #5711 step-5: this is now
-    // the #5618 constraint-derived SEED box (the same box `multistart_points`
-    // gets from `derived_seed_box`, composed here through that function's
-    // shared `seed_box_from_intervals` half; `StrictBound::Kept` since an
+    // the #5618 constraint-derived SEED box (`table.seed_boxes()`, the same
+    // projection `multistart_points` reads; `StrictBound::Kept` since an
     // anchor is a seed point, not a clamp target) rather than the
     // unconstrained effective_bounds box — see the header note above for the
     // measured mechanism this fixes.
-    let bounds = seed_box_from_intervals(&problem.auto_params, &intervals);
+    let bounds = table.seed_boxes();
     let (perturbed, missing) =
         build_perturbation_anchors(&problem.auto_params, solved_values, &bounds);
     if !missing.is_empty() {
@@ -2391,10 +2400,9 @@ fn verify_uniqueness(
     // keeps `solutions_agree`'s loud-not-silent contract, and BEFORE the
     // re-solve, so the inapplicable solve never runs.
     //
-    // The RAW `intervals` derived above are used here, NOT the composed
-    // `bounds`: `seed_box_from_intervals` substitutes a solver-internal default
-    // for a missing side and would erase exactly the `None` this predicate keys
-    // on.
+    // The RAW `intervals` are used here, NOT the composed `bounds`: a seed box
+    // substitutes a solver-internal default for a missing side and would erase
+    // exactly the `None` this predicate keys on.
     if problem
         .objective
         .as_ref()
@@ -2407,7 +2415,7 @@ fn verify_uniqueness(
         // The common case, where the raw derivation already brackets every
         // strict auto, skips that evidence set entirely (review suggestion 1).
         let default_bounded =
-            default_bounded_after_abstention(problem, &intervals, dispatch, |_| true);
+            default_bounded_after_abstention(problem, &intervals(), dispatch, |_| true);
         // debug!, deliberately NOT warn!: solver_tracing.rs's
         // `normal_solve_emits_zero_warns` expectation and step-4's exact-WARN-count
         // assertion must both stay untouched by this branch.
@@ -2430,7 +2438,7 @@ fn verify_uniqueness(
     // calls it unique. An explicit objective governs its own solve and is left
     // to the perturbation path (#5975 owns the unbounded-objective case).
     if problem.objective.is_none() {
-        let corner_picks = centrality_corner_picks(problem, solved_values, &intervals, dispatch);
+        let corner_picks = centrality_corner_picks(problem, solved_values, &intervals(), dispatch);
         // debug!, NOT warn!: solver_tracing.rs pins this module's warn counts.
         tracing::debug!(
             corner_picks = corner_picks.len(),
@@ -2576,13 +2584,14 @@ fn best_found_reason(iter_limited: bool) -> reify_ir::BestFoundReason {
 /// directly, without a re-solve).
 fn finalise_uniqueness(
     problem: &ResolutionProblem,
+    table: &DomainTable,
     values: HashMap<ValueCellId, Value>,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> SolveResult {
     // Check if any param requires uniqueness verification (strict auto)
     let has_strict = problem.auto_params.iter().any(|p| !p.free);
     if has_strict {
-        match verify_uniqueness(problem, &values, dispatch) {
+        match verify_uniqueness(problem, table, &values, dispatch) {
             Determinedness::Determined => SolveResult::Solved {
                 values,
                 unique: true,
@@ -2727,11 +2736,21 @@ impl DimensionalSolver {
             );
         }
 
-        if let Some(refuted) = refuted_before_solve(problem, dispatch) {
-            return (refuted, SolveMeta::default());
+        match derive_domains(problem, dispatch) {
+            Ok(table) => self.solve_with_table(problem, &table, dispatch),
+            Err(refuted) => (refuted.into_solve_result(), SolveMeta::default()),
         }
+    }
 
-        let initial = extract_initial_point(problem, dispatch);
+    /// [`DimensionalSolver::solve_with_meta`] over `problem`'s already-derived
+    /// domain `table`, for a problem with at least one auto param.
+    fn solve_with_table(
+        &self,
+        problem: &ResolutionProblem,
+        table: &DomainTable,
+        dispatch: Option<&dyn reify_ir::ComputeDispatch>,
+    ) -> (SolveResult, SolveMeta) {
+        let initial = extract_initial_point(problem, table);
 
         // γ cost_robustness_tradeoff dispatch (task #4791, PRD §2.4/§8.1): a
         // `minimize cost_robustness_tradeoff(<money-expr>, λ)` objective REPLACES
@@ -2751,7 +2770,9 @@ impl DimensionalSolver {
         };
 
         let final_result = match result {
-            SolveResult::Solved { values, .. } => finalise_uniqueness(problem, values, dispatch),
+            SolveResult::Solved { values, .. } => {
+                finalise_uniqueness(problem, table, values, dispatch)
+            }
             other => other, // Infeasible, NoProgress pass through unchanged
         };
         (final_result, meta)
@@ -2829,11 +2850,15 @@ impl DimensionalSolver {
             return rank_single(problem, result, meta, dispatch);
         }
 
-        if let Some(refuted) =
-            refuted_before_solve(problem, dispatch).and_then(SolveResult::into_ranked_pass_through)
-        {
-            return refuted;
-        }
+        let table = match derive_domains(problem, dispatch) {
+            Ok(table) => table,
+            Err(refuted) => {
+                return refuted
+                    .into_solve_result()
+                    .into_ranked_pass_through()
+                    .expect("a refutation is reported as Infeasible, never Solved");
+            }
+        };
 
         // ---- best-of-K multistart (dim>=2 + objective, §5.3/§11 Q4) ----
         //
@@ -2851,7 +2876,7 @@ impl DimensionalSolver {
         // seeded per-cluster global solver for larger clusters is out of
         // scope, §10), on the expectation that real merged clusters stay in
         // the single-digit-to-low-tens dimension range.
-        let starts = multistart_points(problem, dispatch);
+        let starts = multistart_points(problem, &table);
         let mut scored: Vec<(usize, HashMap<ValueCellId, Value>, f64, bool)> = Vec::new();
 
         for (start_index, start) in starts.iter().enumerate() {
@@ -2875,7 +2900,7 @@ impl DimensionalSolver {
         // the shared pass-through, exactly like every other Infeasible/
         // NoProgress arm in this module.
         if scored.is_empty() {
-            let (result, meta) = self.solve_with_meta(problem, dispatch);
+            let (result, meta) = self.solve_with_table(problem, &table, dispatch);
             return rank_single(problem, result, meta, dispatch);
         }
 
@@ -2931,7 +2956,7 @@ impl DimensionalSolver {
         // consumer that iterates `candidates[1..]` expecting genuinely
         // different solutions must dedupe by resolved-value fingerprint
         // (e.g. within `UNIQUENESS_REL_TOL`) itself first.
-        match finalise_uniqueness(problem, winner_values, dispatch) {
+        match finalise_uniqueness(problem, &table, winner_values, dispatch) {
             SolveResult::Solved { values, unique } => {
                 let mut candidates = Vec::with_capacity(scored.len() + 1);
                 candidates.push(RankedCandidate {
@@ -3045,7 +3070,7 @@ mod tests {
 
         let (subscriber, capture) = warn_capturing_subscriber();
         let verdict = tracing::subscriber::with_default(subscriber, || {
-            verify_uniqueness(problem, solved_values, None)
+            verify_uniqueness(problem, &domain_table_of(problem), solved_values, None)
         });
 
         let msgs = capture.messages();
@@ -3194,7 +3219,7 @@ mod tests {
         let debug_count = std::sync::Arc::clone(&counters[&tracing::Level::DEBUG]);
 
         let verdict = tracing::subscriber::with_default(subscriber, || {
-            verify_uniqueness(&problem, &solved_values, None)
+            verify_uniqueness(&problem, &domain_table_of(&problem), &solved_values, None)
         });
 
         assert!(
@@ -3272,7 +3297,7 @@ mod tests {
         let debug_count = std::sync::Arc::clone(&counters[&tracing::Level::DEBUG]);
 
         let verdict = tracing::subscriber::with_default(subscriber, || {
-            verify_uniqueness(&problem, &solved_values, None)
+            verify_uniqueness(&problem, &domain_table_of(&problem), &solved_values, None)
         });
 
         assert!(
@@ -6570,7 +6595,7 @@ mod tests {
         // step-5 (explicit IncumbentSuboptimal suppression warning).
         let (subscriber, capture) = warn_capturing_subscriber();
         let verdict = tracing::subscriber::with_default(subscriber, || {
-            verify_uniqueness(&problem, &solved, None)
+            verify_uniqueness(&problem, &domain_table_of(&problem), &solved, None)
         });
         assert!(
             matches!(verdict, super::Determinedness::Determined),
