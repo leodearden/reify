@@ -1154,10 +1154,52 @@ pub(super) fn default_bounded_after_abstention(
 mod tests {
     use reify_ir::{ResolutionProblem, TAG_CONDITIONAL, ValueMap};
 
+    use crate::domain::{BoundSource, Endpoint, Sides};
     use crate::test_support::{
         CountingDispatch, as_constraints, cmp_ref_lit, fea_binding_problem, real_auto_param,
         real_lit, real_ref, trial_model,
     };
+
+    /// The constraint `as_constraints` labels the `index`-th expression with.
+    fn derive_source(index: u32) -> BoundSource {
+        BoundSource::Constraint(reify_core::ConstraintNodeId::new("Derive", index))
+    }
+
+    /// A closed (`>=`/`<=`) side set by the `index`-th `as_constraints` row.
+    fn closed(value: f64, index: u32) -> Endpoint {
+        Endpoint::Closed {
+            value,
+            source: derive_source(index),
+        }
+    }
+
+    /// An open (`>`/`<`) side set by the `index`-th `as_constraints` row.
+    fn open(value: f64, index: u32) -> Endpoint {
+        Endpoint::Open {
+            value,
+            source: derive_source(index),
+        }
+    }
+
+    /// Hand-built evidence for the determinedness tests: `lo` / `hi` as
+    /// `(value, open)`, each sourced from constraint 0.
+    fn sides_of(lo: Option<(f64, bool)>, hi: Option<(f64, bool)>) -> Sides {
+        let endpoint = |(value, is_open): (f64, bool)| {
+            if is_open {
+                open(value, 0)
+            } else {
+                closed(value, 0)
+            }
+        };
+        let mut sides = Sides::default();
+        if let Some(lo) = lo {
+            sides.tighten_lo(endpoint(lo));
+        }
+        if let Some(hi) = hi {
+            sides.tighten_hi(endpoint(hi));
+        }
+        sides
+    }
 
     // ---- default_bounded_strict_autos tests (task #5711, amendment 2) ----
     //
@@ -1184,7 +1226,7 @@ mod tests {
     // assertions quote.
     //
     // The function is PURE: no solve, no I/O, no mutation. These fixtures
-    // therefore build `DerivedInterval` values directly rather than routing
+    // therefore build `Sides` values directly rather than routing
     // through `derive_param_intervals`.
 
     /// A strict (`free: false`) auto param named `Part::<name>` with the
@@ -1205,16 +1247,15 @@ mod tests {
     fn default_bounded_strict_autos_two_sided_is_empty() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         let params = vec![bracketed_test_param("t", false)];
         // `1mm < t < 4mm` — both sides supplied by the user's constraints.
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
-        iv.push_hi(0.004, true);
+        let iv = sides_of(Some((0.001, true)), Some((0.004, true)));
 
         assert!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::new()).is_empty(),
+            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new())
+                .is_empty(),
             "a strict auto bracketed on BOTH sides is constraint-determined, so there \
              is no default-bounds evidence to report"
         );
@@ -1224,16 +1265,16 @@ mod tests {
     fn default_bounded_strict_autos_missing_hi_reports_the_upper_default() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         let params = vec![bracketed_test_param("t", false)];
         // The one-sided `t > 1mm` shape (tests/prd-gate/fixtures/
         // cost_robustness_tradeoff_form.ri): the upper side would come from
         // `default_bounds_for(Length)`, not from the model.
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
+        let iv = sides_of(Some((0.001, true)), None);
 
-        let evidence = default_bounded_strict_autos(&params, &[iv], &HashSet::new());
+        let evidence =
+            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new());
         assert_eq!(evidence.len(), 1, "expected one reported param, got {evidence:?}");
         assert_eq!(evidence[0].id.to_string(), "Part.t");
         assert_eq!(
@@ -1248,13 +1289,13 @@ mod tests {
     fn default_bounded_strict_autos_missing_lo_reports_the_lower_default() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         let params = vec![bracketed_test_param("t", false)];
-        let mut iv = DerivedInterval::default();
-        iv.push_hi(0.004, true);
+        let iv = sides_of(None, Some((0.004, true)));
 
-        let evidence = default_bounded_strict_autos(&params, &[iv], &HashSet::new());
+        let evidence =
+            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new());
         assert_eq!(evidence.len(), 1, "expected one reported param, got {evidence:?}");
         assert_eq!(
             (evidence[0].default_lo, evidence[0].default_hi),
@@ -1268,15 +1309,11 @@ mod tests {
     fn default_bounded_strict_autos_unbounded_reports_both_defaults() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         let params = vec![bracketed_test_param("t", false)];
 
-        let evidence = default_bounded_strict_autos(
-            &params,
-            &[DerivedInterval::default()],
-            &HashSet::new(),
-        );
+        let evidence = default_bounded_strict_autos(&params, &[Sides::default()], &HashSet::new());
         assert_eq!(evidence.len(), 1, "expected one reported param, got {evidence:?}");
         assert_eq!(
             (evidence[0].default_lo, evidence[0].default_hi),
@@ -1293,11 +1330,10 @@ mod tests {
     fn default_bounded_param_clause_renders_both_sides_with_units() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         let params = vec![bracketed_test_param("t", false)];
-        let evidence =
-            default_bounded_strict_autos(&params, &[DerivedInterval::default()], &HashSet::new());
+        let evidence = default_bounded_strict_autos(&params, &[Sides::default()], &HashSet::new());
         assert_eq!(
             evidence.len(),
             1,
@@ -1314,24 +1350,18 @@ mod tests {
     fn default_bounded_strict_autos_free_params_are_exempt() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         // A bracketed STRICT param alongside an entirely unbracketed FREE one.
         let params = vec![
             bracketed_test_param("t", false),
             bracketed_test_param("u", true),
         ];
-        let mut bracketed = DerivedInterval::default();
-        bracketed.push_lo(0.001, true);
-        bracketed.push_hi(0.004, true);
+        let bracketed = sides_of(Some((0.001, true)), Some((0.004, true)));
 
         assert!(
-            default_bounded_strict_autos(
-                &params,
-                &[bracketed, DerivedInterval::default()],
-                &HashSet::new()
-            )
-            .is_empty(),
+            default_bounded_strict_autos(&params, &[bracketed, Sides::default()], &HashSet::new())
+                .is_empty(),
             "free params carry no §11.6 obligation (finalise_uniqueness only calls \
              verify_uniqueness when at least one param is strict), so an unbracketed free \
              param must not appear in the evidence"
@@ -1342,7 +1372,7 @@ mod tests {
     fn default_bounded_strict_autos_no_strict_params_is_vacuously_empty() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         let params = vec![
             bracketed_test_param("t", true),
@@ -1352,7 +1382,7 @@ mod tests {
         assert!(
             default_bounded_strict_autos(
                 &params,
-                &[DerivedInterval::default(), DerivedInterval::default()],
+                &[Sides::default(), Sides::default()],
                 &HashSet::new()
             )
             .is_empty(),
@@ -1365,18 +1395,17 @@ mod tests {
     fn default_bounded_strict_autos_index_beyond_intervals_is_reported() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         // Two params, ONE interval — a length mismatch is a bug in the caller.
         let params = vec![
             bracketed_test_param("t", false),
             bracketed_test_param("u", false),
         ];
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
-        iv.push_hi(0.004, true);
+        let iv = sides_of(Some((0.001, true)), Some((0.004, true)));
 
-        let evidence = default_bounded_strict_autos(&params, &[iv], &HashSet::new());
+        let evidence =
+            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new());
         assert_eq!(
             evidence.len(),
             1,
@@ -1405,24 +1434,23 @@ mod tests {
     fn default_bounded_strict_autos_abstention_outranks_missing_interval() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         // Two params, ONE interval: index 1 has no entry at all.
         let params = vec![
             bracketed_test_param("t", false),
             bracketed_test_param("u", false),
         ];
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
-        iv.push_hi(0.004, true);
+        let iv = sides_of(Some((0.001, true)), Some((0.004, true)));
 
         assert!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::from([1])).is_empty(),
+            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::from([1]))
+                .is_empty(),
             "abstention must outrank a missing `intervals` entry — the `underivable` \
              filter runs before the `intervals.get(i)` lookup"
         );
         assert_eq!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::new()).len(),
+            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new()).len(),
             1,
             "without that abstention the SAME missing entry must be REPORTED \
              (the loud-not-silent half)"
@@ -1433,22 +1461,16 @@ mod tests {
     fn default_bounded_strict_autos_strict_bounds_still_count() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         let params = vec![bracketed_test_param("t", false)];
         // BOTH sides strict (`>` / `<`) — mirroring `derived_seed_box`'s
         // `StrictBound::Kept`. The question this function answers is "did
         // the USER's constraints supply this side", NOT "is it a legal clamp
         // target", so bound strictness is irrelevant.
-        let strict_both = DerivedInterval {
-            lo: Some((0.001, true)),
-            hi: Some((0.004, true)),
-        };
+        let strict_both = sides_of(Some((0.001, true)), Some((0.004, true)));
         // …and the non-strict (`>=` / `<=`) pair must agree.
-        let non_strict_both = DerivedInterval {
-            lo: Some((0.001, false)),
-            hi: Some((0.004, false)),
-        };
+        let non_strict_both = sides_of(Some((0.001, false)), Some((0.004, false)));
 
         assert!(
             default_bounded_strict_autos(&params, &[strict_both], &HashSet::new()).is_empty(),
@@ -1724,20 +1746,20 @@ mod tests {
     fn default_bounded_strict_autos_abstains_for_underivable_param() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         let params = vec![bracketed_test_param("t", false)];
         // Lower side readable (`t > 1mm`); upper side opaque.
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
+        let iv = sides_of(Some((0.001, true)), None);
 
         assert!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::from([0])).is_empty(),
+            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::from([0]))
+                .is_empty(),
             "a missing side traceable to a constraint the derivation could not READ must \
              abstain, not report non-determinedness"
         );
         assert_eq!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::new()).len(),
+            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new()).len(),
             1,
             "with no unreadable-constraint evidence the SAME interval must still report \
              default-bounds-determined"
@@ -1751,17 +1773,19 @@ mod tests {
     fn default_bounded_strict_autos_abstention_does_not_leak_across_params() {
         use std::collections::HashSet;
 
-        use super::{DerivedInterval, default_bounded_strict_autos};
+        use super::default_bounded_strict_autos;
 
         let params = vec![
             bracketed_test_param("t", false),
             bracketed_test_param("u", false),
         ];
-        let mut one_sided = DerivedInterval::default();
-        one_sided.push_lo(0.001, true);
+        let one_sided = sides_of(Some((0.001, true)), None);
 
-        let evidence =
-            default_bounded_strict_autos(&params, &[one_sided, one_sided], &HashSet::from([0]));
+        let evidence = default_bounded_strict_autos(
+            &params,
+            &[one_sided.clone(), one_sided],
+            &HashSet::from([0]),
+        );
         assert_eq!(
             evidence.iter().map(|e| e.id.to_string()).collect::<Vec<_>>(),
             vec!["Part.u".to_string()],
@@ -1781,7 +1805,7 @@ mod tests {
     ///
     /// Unlike its neighbours above this routes through the REAL
     /// `derive_param_intervals` / `params_in_underivable_constraints` rather
-    /// than hand-built `DerivedInterval`s: what changed is which intervals and
+    /// than hand-built `Sides`: what changed is which sides and
     /// which abstention set those two produce for this model, and a hand-built
     /// pair would pin the prediction instead of the behaviour.
     ///
@@ -1880,8 +1904,8 @@ mod tests {
         );
 
         assert_eq!(
-            (intervals[0].lo, intervals[0].hi),
-            (None, None),
+            intervals[0],
+            Sides::default(),
             "`a >= side` with `side = 3*c` must leave BOTH sides of `a` underived; \
              before #6146 the lower side held this trial's 0.0075"
         );
@@ -1935,10 +1959,7 @@ mod tests {
 
     /// Convenience: derive intervals for a single dimensionless auto param with
     /// an empty `current_values` map and no user functions.
-    fn derive_one(
-        id: &reify_core::ValueCellId,
-        exprs: Vec<reify_ir::CompiledExpr>,
-    ) -> super::DerivedInterval {
+    fn derive_one(id: &reify_core::ValueCellId, exprs: Vec<reify_ir::CompiledExpr>) -> Sides {
         let params = vec![real_auto_param(id.clone())];
         let constraints = as_constraints(exprs);
         let values = ValueMap::new();
@@ -1967,7 +1988,7 @@ mod tests {
         autos: &[(&reify_core::ValueCellId, f64)],
         cells: &[(reify_core::ValueCellId, reify_ir::CompiledExpr)],
         exprs: Vec<reify_ir::CompiledExpr>,
-    ) -> Vec<super::DerivedInterval> {
+    ) -> Vec<Sides> {
         use reify_core::DimensionVector;
         let params: Vec<reify_ir::AutoParam> = autos
             .iter()
@@ -2035,7 +2056,8 @@ mod tests {
             vec![cmp_ref_ref(BinOp::Ge, &a, &side)],
         );
         assert_eq!(
-            ivs[0].lo, None,
+            ivs[0].lo(),
+            None,
             "`a >= side` with `side = 3*c` must derive NO lower bound for `a`: \
              `side` is a VARYING quantity (it moves with auto `c`), and this \
              trial's materialised 7.5 is a snapshot of it, not a constant. \
@@ -2066,7 +2088,8 @@ mod tests {
             vec![cmp_ref_ref(BinOp::Ge, &a, &side)],
         );
         assert_eq!(
-            ivs[0].lo, None,
+            ivs[0].lo(),
+            None,
             "`a >= side` with `side = 3*mid` and `mid = 2*c` must derive NO \
              lower bound: `side` names no auto DIRECTLY, so a one-hop check \
              would pass it and still clamp `a` against a quantity varying with \
@@ -2094,8 +2117,8 @@ mod tests {
             vec![cmp_ref_ref(BinOp::Ge, &a, &yield_limit)],
         );
         assert_eq!(
-            ivs[0].lo,
-            Some((310.0, false)),
+            ivs[0].lo(),
+            Some(&closed(310.0, 0)),
             "`a >= yield_limit` with `yield_limit` a constant-only derived cell \
              must STILL derive 310.0: nothing about it varies with the solve, \
              so it is a genuine bound. Rejecting every dependent cell would \
@@ -2140,8 +2163,8 @@ mod tests {
             vec![CompiledExpr::binop(BinOp::Ge, real_ref(&a), far, Type::Bool)],
         );
         assert_eq!(
-            ivs[0].lo,
-            Some((3.0, false)),
+            ivs[0].lo(),
+            Some(&closed(3.0, 0)),
             "`a >= (if up then 5.0 else 3.0)` must derive the branch hull's low end \
              3.0, never this trial's taken-branch snapshot 5.0: the branch taken \
              varies with auto `up`"
@@ -2189,7 +2212,8 @@ mod tests {
             vec![cmp_ref_ref(BinOp::Ge, &a, &p)],
         );
         assert_eq!(
-            ivs[0].lo, None,
+            ivs[0].lo(),
+            None,
             "`a >= p` with `p = q + c` and `q = p` must derive NO lower bound: \
              `p` is cycle-tainted, so `dependent_cell_auto_reads` reports it \
              Unfoldable, and this guard must read that as varying. Reading it \
@@ -2211,14 +2235,14 @@ mod tests {
             ],
         );
         assert_eq!(
-            iv.lo,
-            Some((1.0, false)),
-            "`q >= 1.0` must derive a non-strict lower bound of 1.0"
+            iv.lo(),
+            Some(&closed(1.0, 0)),
+            "`q >= 1.0` must derive a closed lower side of 1.0"
         );
         assert_eq!(
-            iv.hi,
-            Some((100.0, false)),
-            "`q <= 100.0` must derive a non-strict upper bound of 100.0"
+            iv.hi(),
+            Some(&closed(100.0, 1)),
+            "`q <= 100.0` must derive a closed upper side of 100.0"
         );
     }
 
@@ -2233,14 +2257,14 @@ mod tests {
         let ge = CompiledExpr::binop(BinOp::Ge, real_lit(100.0), real_ref(&q), Type::Bool);
         let iv = derive_one(&q, vec![le, ge]);
         assert_eq!(
-            iv.lo,
-            Some((1.0, false)),
-            "`1.0 <= q` must derive a non-strict lower bound of 1.0"
+            iv.lo(),
+            Some(&closed(1.0, 0)),
+            "`1.0 <= q` must derive a closed lower side of 1.0"
         );
         assert_eq!(
-            iv.hi,
-            Some((100.0, false)),
-            "`100.0 >= q` must derive a non-strict upper bound of 100.0"
+            iv.hi(),
+            Some(&closed(100.0, 1)),
+            "`100.0 >= q` must derive a closed upper side of 100.0"
         );
     }
 
@@ -2257,30 +2281,30 @@ mod tests {
             vec![cmp_sub_lit(BinOp::Ge, real_ref(&q), real_lit(1.0), 0.02)],
         );
         let lo = lower
-            .lo
+            .lo()
             .expect("`q - 1.0 >= 0.02` must derive a lower bound");
         assert!(
-            (lo.0 - 1.02).abs() < 1e-12,
+            (lo.value() - 1.02).abs() < 1e-12,
             "`q - 1.0 >= 0.02` must derive lo = 1.02, got {}",
-            lo.0
+            lo.value()
         );
-        assert!(!lo.1, "a `Ge`-sourced bound must be non-strict");
-        assert_eq!(lower.hi, None, "no upper bound in this constraint set");
+        assert!(!lo.is_open(), "a `Ge`-sourced side must be closed");
+        assert_eq!(lower.hi(), None, "no upper bound in this constraint set");
 
         let upper = derive_one(
             &q,
             vec![cmp_sub_lit(BinOp::Ge, real_lit(100.0), real_ref(&q), 2.0)],
         );
         let hi = upper
-            .hi
+            .hi()
             .expect("`100.0 - q >= 2.0` must derive an upper bound");
         assert!(
-            (hi.0 - 98.0).abs() < 1e-12,
+            (hi.value() - 98.0).abs() < 1e-12,
             "`100.0 - q >= 2.0` must derive hi = 98.0, got {}",
-            hi.0
+            hi.value()
         );
-        assert!(!hi.1, "a `Ge`-sourced bound must be non-strict");
-        assert_eq!(upper.lo, None, "no lower bound in this constraint set");
+        assert!(!hi.is_open(), "a `Ge`-sourced side must be closed");
+        assert_eq!(upper.lo(), None, "no lower bound in this constraint set");
     }
 
     /// (c) A strict `q > 1.0` derives lo = 1.0 flagged strict, and each
@@ -2301,9 +2325,9 @@ mod tests {
         let lower = as_constraints(vec![cmp_ref_lit(BinOp::Gt, &q, 1.0)]);
         let intervals = super::derive_param_intervals(&params, &lower, &[], &values, &[], None);
         assert_eq!(
-            intervals[0].lo,
-            Some((1.0, true)),
-            "`q > 1.0` must derive lo = 1.0 flagged STRICT"
+            intervals[0].lo(),
+            Some(&open(1.0, 0)),
+            "`q > 1.0` must derive an OPEN lo = 1.0"
         );
         for (policy, expected, why) in [
             (
@@ -2332,9 +2356,9 @@ mod tests {
         let upper = as_constraints(vec![cmp_ref_lit(BinOp::Lt, &q, 5.0)]);
         let intervals = super::derive_param_intervals(&params, &upper, &[], &values, &[], None);
         assert_eq!(
-            intervals[0].hi,
-            Some((5.0, true)),
-            "`q < 5.0` must derive hi = 5.0 flagged STRICT"
+            intervals[0].hi(),
+            Some(&open(5.0, 0)),
+            "`q < 5.0` must derive an OPEN hi = 5.0"
         );
         for (policy, expected, why) in [
             (
@@ -2376,13 +2400,13 @@ mod tests {
             ],
         );
         assert_eq!(
-            iv.lo,
-            Some((7.5, false)),
+            iv.lo(),
+            Some(&closed(7.5, 1)),
             "the tightest (largest) lower bound must win"
         );
         assert_eq!(
-            iv.hi,
-            Some((42.0, false)),
+            iv.hi(),
+            Some(&closed(42.0, 3)),
             "the tightest (smallest) upper bound must win"
         );
     }
@@ -2397,15 +2421,19 @@ mod tests {
         for (strict_op, non_strict_op) in [(BinOp::Gt, BinOp::Ge), (BinOp::Lt, BinOp::Le)] {
             let strict = || cmp_ref_lit(strict_op, &q, 1.0);
             let non_strict = || cmp_ref_lit(non_strict_op, &q, 1.0);
-            for (order, exprs) in [
-                ("strict first", vec![strict(), non_strict()]),
-                ("non-strict first", vec![non_strict(), strict()]),
+            for (order, exprs, strict_index) in [
+                ("strict first", vec![strict(), non_strict()], 0),
+                ("non-strict first", vec![non_strict(), strict()], 1),
             ] {
                 let iv = derive_one(&q, exprs);
-                let side = if strict_op == BinOp::Gt { iv.lo } else { iv.hi };
+                let side = if strict_op == BinOp::Gt {
+                    iv.lo()
+                } else {
+                    iv.hi()
+                };
                 assert_eq!(
                     side,
-                    Some((1.0, true)),
+                    Some(&open(1.0, strict_index)),
                     "`q {strict_op:?} 1.0` ∧ `q {non_strict_op:?} 1.0` ({order}): the strict \
                      bound must win the tie"
                 );
@@ -2451,12 +2479,12 @@ mod tests {
 
         assert_eq!(
             intervals[0],
-            super::DerivedInterval::default(),
+            Sides::default(),
             "none of the skipped shapes may contribute a bound for q"
         );
         assert_eq!(
             intervals[1],
-            super::DerivedInterval::default(),
+            Sides::default(),
             "none of the skipped shapes may contribute a bound for p"
         );
     }
@@ -2482,8 +2510,8 @@ mod tests {
                 3.0,
             )],
         );
-        assert_eq!(scaled.lo, Some((1.5, true)), "`2*q > 3` ⇒ q > 1.5");
-        assert_eq!(scaled.hi, None);
+        assert_eq!(scaled.lo(), Some(&open(1.5, 0)), "`2*q > 3` ⇒ q > 1.5");
+        assert_eq!(scaled.hi(), None);
 
         let squared = derive_one(
             &q,
@@ -2494,16 +2522,16 @@ mod tests {
             )],
         );
         assert_eq!(
-            (squared.lo, squared.hi),
-            (Some((-2.0, false)), Some((2.0, false))),
+            (squared.lo(), squared.hi()),
+            (Some(&closed(-2.0, 0)), Some(&closed(2.0, 0))),
             "`q*q <= 4` ⇒ -2 <= q <= 2"
         );
 
         let root = reify_test_support::std_call("sqrt", vec![real_ref(&q)], real());
         let rooted = derive_one(&q, vec![cmp(BinOp::Le, root, 3.0)]);
         assert_eq!(
-            (rooted.lo, rooted.hi),
-            (Some((0.0, false)), Some((9.0, false))),
+            (rooted.lo(), rooted.hi()),
+            (Some(&closed(0.0, 0)), Some(&closed(9.0, 0))),
             "`sqrt(q) <= 3` ⇒ 0 <= q <= 9 (the low side is sqrt's domain)"
         );
 
@@ -2515,7 +2543,7 @@ mod tests {
                 1.0,
             )],
         );
-        assert_eq!(halved.lo, Some((2.0, false)), "`q / 2 >= 1` ⇒ q >= 2");
+        assert_eq!(halved.lo(), Some(&closed(2.0, 0)), "`q / 2 >= 1` ⇒ q >= 2");
     }
 
     /// A side an operator's DOMAIN sets, not the comparison, is strict only
@@ -2538,15 +2566,15 @@ mod tests {
 
         let below = derive_one(&q, vec![cmp(BinOp::Lt, root(), 3.0)]);
         assert_eq!(
-            (below.lo, below.hi),
-            (Some((0.0, false)), Some((9.0, true))),
+            (below.lo(), below.hi()),
+            (Some(&closed(0.0, 0)), Some(&open(9.0, 0))),
             "`sqrt(q) < 3` ⇒ 0 <= q < 9: sqrt(0) < 3 holds, sqrt(9) < 3 does not"
         );
 
         let above = derive_one(&q, vec![cmp(BinOp::Gt, root(), 0.0)]);
         assert_eq!(
-            above.lo,
-            Some((0.0, true)),
+            above.lo(),
+            Some(&open(0.0, 0)),
             "`sqrt(q) > 0` ⇒ q > 0: sqrt(0) > 0 fails, so the domain edge stays strict"
         );
 
@@ -2562,8 +2590,8 @@ mod tests {
         );
         let ivs = derive_with_dependent_cells(&[], &[(&q, 1.0), (&p, 1.0)], &[], vec![coupled]);
         assert_eq!(
-            ivs[0].lo,
-            Some((0.0, true)),
+            ivs[0].lo(),
+            Some(&open(0.0, 0)),
             "`sqrt(q) + p*p < 3` over two autos keeps the leaf's strictness"
         );
     }
@@ -2583,13 +2611,13 @@ mod tests {
         );
         let iv = derive_one(&q, vec![conj]);
         assert_eq!(
-            iv.lo,
-            Some((1.0, false)),
+            iv.lo(),
+            Some(&closed(1.0, 0)),
             "And recursion must collect the lower bound from the left branch"
         );
         assert_eq!(
-            iv.hi,
-            Some((100.0, false)),
+            iv.hi(),
+            Some(&closed(100.0, 0)),
             "And recursion must collect the upper bound from the right branch"
         );
     }
@@ -3082,6 +3110,216 @@ mod tests {
         assert!(
             (-1e6..=-950_000.0).contains(&seed),
             "the nudged seed must be clamped inside [-1e6, -950000], got {seed}"
+        );
+    }
+
+    // ---- derive_domains: the single producer of the domain table (#9267) ----
+
+    /// An Int auto in the engine-builder shape: no explicit box, strict.
+    fn engine_int_auto(id: reify_core::ValueCellId) -> reify_ir::AutoParam {
+        reify_ir::AutoParam {
+            id,
+            param_type: reify_core::Type::Int,
+            bounds: None,
+            free: false,
+        }
+    }
+
+    /// `<id> OP <v>` as an Int comparison.
+    fn int_cmp(
+        op: reify_ir::BinOp,
+        id: &reify_core::ValueCellId,
+        v: i64,
+    ) -> reify_ir::CompiledExpr {
+        use reify_core::Type;
+        use reify_ir::{CompiledExpr, Value};
+        CompiledExpr::binop(
+            op,
+            CompiledExpr::value_ref(id.clone(), Type::Int),
+            CompiledExpr::literal(Value::Int(v), Type::Int),
+            Type::Bool,
+        )
+    }
+
+    #[test]
+    fn derive_domains_reads_an_int_auto_bounded_only_by_constraints() {
+        use crate::domain::Integrality;
+        use reify_ir::BinOp;
+        let n = reify_core::ValueCellId::new("Derive", "n");
+        let problem = seed_problem(
+            vec![engine_int_auto(n.clone())],
+            vec![int_cmp(BinOp::Ge, &n, 2), int_cmp(BinOp::Le, &n, 6)],
+            ValueMap::new(),
+        );
+        let table = super::derive_domains(&problem, None).expect("2 <= n <= 6 is satisfiable");
+        let domain = table.get(0).expect("one entry per auto");
+        assert_eq!(domain.lo(), Some(&closed(2.0, 0)));
+        assert_eq!(domain.hi(), Some(&closed(6.0, 1)));
+        assert_eq!(domain.integrality(), Integrality::Integer);
+        assert_eq!(domain.int_range(), Ok((2, 6)));
+    }
+
+    /// The #6655 contraction proof, now the producer's first phase.
+    #[test]
+    fn derive_domains_refutes_a_contradictory_pair() {
+        use reify_core::DiagnosticCode;
+        use reify_ir::{BinOp, SolveResult};
+        let x = reify_core::ValueCellId::new("Derive", "x");
+        let problem = seed_problem(
+            vec![length_auto(x.clone())],
+            vec![
+                length_cmp(BinOp::Ge, &x, 0.005),
+                length_cmp(BinOp::Le, &x, 0.003),
+            ],
+            ValueMap::new(),
+        );
+        let refuted = super::derive_domains(&problem, None)
+            .expect_err("x >= 5mm ∧ x <= 3mm holds at no point");
+        let SolveResult::Infeasible { diagnostics } = refuted.into_solve_result() else {
+            panic!("a refutation is reported as Infeasible");
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::ConstraintRefuted)),
+            "{diagnostics:?}"
+        );
+    }
+
+    /// The blind spots come out of the same walk as the sides: an auto a leaf
+    /// MENTIONS but bounds on neither side. `==` reads as no order relation; a
+    /// coupled leaf bounds neither of its autos on its own; `Or` compiles to no
+    /// relation; a dispatch-backed call is opaque to HC4.
+    #[test]
+    fn derive_domains_marks_the_autos_a_leaf_mentions_but_cannot_bound() {
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicUsize;
+
+        use reify_core::{DimensionVector, Type};
+        use reify_ir::{BinOp, CompiledExpr, Value};
+
+        let x = reify_core::ValueCellId::new("Derive", "x");
+        let y = reify_core::ValueCellId::new("Derive", "y");
+        let blind_spots = |problem: &ResolutionProblem| -> HashSet<usize> {
+            super::derive_domains(problem, None)
+                .expect("not refuted")
+                .blind_spots()
+                .clone()
+        };
+
+        let pinned = seed_problem(
+            vec![length_auto(x.clone())],
+            vec![length_cmp(BinOp::Eq, &x, 0.010)],
+            ValueMap::new(),
+        );
+        assert_eq!(blind_spots(&pinned), HashSet::from([0]), "x == 10mm");
+
+        let five_mm = CompiledExpr::literal(
+            Value::Scalar {
+                si_value: 0.005,
+                dimension: DimensionVector::LENGTH,
+            },
+            Type::length(),
+        );
+        let y_below_five_minus_x = CompiledExpr::binop(
+            BinOp::Lt,
+            CompiledExpr::value_ref(y.clone(), Type::length()),
+            CompiledExpr::binop(
+                BinOp::Sub,
+                five_mm,
+                CompiledExpr::value_ref(x.clone(), Type::length()),
+                Type::length(),
+            ),
+            Type::Bool,
+        );
+        let coupled = seed_problem(
+            vec![length_auto(x.clone()), length_auto(y.clone())],
+            vec![CompiledExpr::binop(
+                BinOp::And,
+                length_cmp(BinOp::Gt, &x, 0.001),
+                y_below_five_minus_x,
+                Type::Bool,
+            )],
+            ValueMap::new(),
+        );
+        assert_eq!(
+            blind_spots(&coupled),
+            HashSet::from([0, 1]),
+            "`y < 5mm - x` mentions both autos and bounds neither on its own, so \
+             both abstain — x's readable `x > 1mm` sibling does not launder it"
+        );
+        let coupled_x = super::derive_domains(&coupled, None).expect("not refuted");
+        assert_eq!(
+            coupled_x.get(0).and_then(crate::domain::ParamDomain::lo),
+            Some(&open(0.001, 0)),
+            "the readable conjunct still bounds x"
+        );
+
+        let disjunction = seed_problem(
+            vec![real_auto_param(x.clone())],
+            vec![CompiledExpr::binop(
+                BinOp::Or,
+                cmp_ref_lit(BinOp::Ge, &x, 1.0),
+                cmp_ref_lit(BinOp::Le, &x, 4.0),
+                Type::Bool,
+            )],
+            ValueMap::new(),
+        );
+        assert_eq!(blind_spots(&disjunction), HashSet::from([0]), "`Or`");
+
+        let (_t, fea) = fea_binding_problem();
+        let mock = CountingDispatch {
+            calls: AtomicUsize::new(0),
+            k: 1.0,
+        };
+        assert_eq!(
+            super::derive_domains(&fea, Some(&mock))
+                .expect("not refuted")
+                .blind_spots(),
+            &HashSet::from([0]),
+            "`stress(t) < LIMIT` is opaque even with a dispatch attached"
+        );
+    }
+
+    /// The endpoint variant records strictness: a strict leaf an `Open` side,
+    /// a non-strict one `Closed`, and a side an operator's DOMAIN sets
+    /// (`sqrt(q) < 3` ⇒ q >= 0) `Closed`.
+    #[test]
+    fn derive_domains_records_strictness_in_the_endpoint_variant() {
+        use reify_core::Type;
+        use reify_ir::BinOp;
+        let q = reify_core::ValueCellId::new("Derive", "q");
+        let problem = seed_problem(
+            vec![real_auto_param(q.clone())],
+            vec![
+                cmp_ref_lit(BinOp::Gt, &q, 1.0),
+                cmp_ref_lit(BinOp::Le, &q, 100.0),
+            ],
+            ValueMap::new(),
+        );
+        let table = super::derive_domains(&problem, None).expect("not refuted");
+        let domain = table.get(0).expect("one entry per auto");
+        assert_eq!(domain.lo(), Some(&open(1.0, 0)));
+        assert_eq!(domain.hi(), Some(&closed(100.0, 1)));
+
+        let root =
+            reify_test_support::std_call("sqrt", vec![real_ref(&q)], Type::dimensionless_scalar());
+        let rooted = seed_problem(
+            vec![real_auto_param(q.clone())],
+            vec![reify_ir::CompiledExpr::binop(
+                BinOp::Lt,
+                root,
+                real_lit(3.0),
+                Type::Bool,
+            )],
+            ValueMap::new(),
+        );
+        let table = super::derive_domains(&rooted, None).expect("not refuted");
+        let domain = table.get(0).expect("one entry per auto");
+        assert_eq!(
+            (domain.lo(), domain.hi()),
+            (Some(&closed(0.0, 0)), Some(&open(9.0, 0))),
+            "`sqrt(q) < 3` ⇒ 0 <= q < 9: the domain edge holds, 9 does not"
         );
     }
 }
