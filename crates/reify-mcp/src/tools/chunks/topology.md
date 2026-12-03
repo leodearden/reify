@@ -79,6 +79,11 @@ that argument.
 | `extremal_by_centroid` | `extremal_by_centroid(solid, axis, sense, tol)` | `Selector(Face)` | kernel-free mint |
 | `created_by_feature` | `created_by_feature(solid, f)` | `Selector(Face)` | kernel-free mint; `f` comes from `feature(g)` |
 | `split_by_feature` | `split_by_feature(solid, f)` | `Selector(Face)` | kernel-free mint; matches a split at ANY history position |
+| `top_edges` | `top_edges(solid)` / `top_edges(solid, tol)` | `Selector(Edge)` | kernel-free mint; `tol` is an optional **Angle**, default 1°; the edges bounding every +Z-facing face (a pocket floor counts) |
+| `bottom_edges` | `bottom_edges(solid)` / `bottom_edges(solid, tol)` | `Selector(Edge)` | kernel-free mint; `tol` is an optional **Angle**, default 1°; the edges bounding every −Z-facing face |
+| `vertical_edges` | `vertical_edges(solid)` / `vertical_edges(solid, tol)` | `Selector(Edge)` | kernel-free mint; `tol` is an optional **Angle**, default 1°; sugar for `edges_parallel_to(solid, dir(0, 0, 1), tol)` |
+| `concave_edges` | `concave_edges(solid)` / `concave_edges(solid, tol)` | `Selector(Edge)` | kernel-free mint; `tol` is an optional **Angle**, default 1°; edges whose two faces meet at a reflex (inside) angle; an edge flatter than `tol` is neither class; solid parents only |
+| `convex_edges` | `convex_edges(solid)` / `convex_edges(solid, tol)` | `Selector(Edge)` | kernel-free mint; `tol` is an optional **Angle**, default 1°; edges whose two faces meet at a salient (outside) angle; an edge flatter than `tol` is neither class; solid parents only |
 | `adjacent_faces` | `adjacent_faces(solid, face)` | `List<Geometry>` | kernel-bearing — needs a realized handle |
 | `shared_edges` | `shared_edges(face1, face2)` | `List<Geometry>` | kernel-bearing |
 | `siblings_of_face` | `siblings_of_face(parent, face)` | `List<Geometry>` | kernel-bearing (every face of `parent` except `face`) |

@@ -182,6 +182,9 @@ pub(crate) fn is_selector_expr(
                 | "edges_by_curve_kind"
                 | "extremal_by_bbox"
                 | "extremal_by_centroid" => true,
+                // ── Edge-class sugar (task 5202) ────────────────────────────────────
+                "top_edges" | "bottom_edges" | "vertical_edges" | "concave_edges"
+                | "convex_edges" => true,
                 // ── Selector composition (recursive) ────────────────────────────────
                 // "union" and "difference" are also CSG names, so we recurse to check
                 // that at least one operand is itself a selector expr before committing.
@@ -4889,6 +4892,12 @@ mod tests {
             ("edges_by_curve_kind", 2),
             ("extremal_by_bbox", 4),
             ("extremal_by_centroid", 4),
+            // Task 5202 edge-class sugar.
+            ("top_edges", 1),
+            ("bottom_edges", 1),
+            ("vertical_edges", 2),
+            ("concave_edges", 1),
+            ("convex_edges", 2),
         ] {
             let call = make_call_with_arity(name, arity);
             assert!(

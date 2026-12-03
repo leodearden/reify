@@ -523,6 +523,14 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
             const { &[direction_arg(1, "axis"), angle_arg(2, "tol")] }
         }
 
+        // ── Edge-class sugar (task 5202): NAME(solid[, tol]) ─────────────────
+        // The optional arg1 tol → ANGLE; the 1-arg form has no slot.
+        "top_edges" | "bottom_edges" | "vertical_edges" | "concave_edges" | "convex_edges"
+            if arg_count == 2 =>
+        {
+            const { &[angle_arg(1, "tol")] }
+        }
+
         // ── angle(a, b): the angle between two Directions (θ-b) ─────────────
         // Arity 3 is the relation verb `angle(x, y, metric)`, policed by
         // `relation_signatures`, and stays slot-free — hence the guard.
@@ -4237,6 +4245,12 @@ mod tests {
         "edges_at_height",
         "extremal_by_bbox",
         "extremal_by_centroid",
+        // The task-5202 edge-class sugar: the same unobserved selector family.
+        "top_edges",
+        "bottom_edges",
+        "vertical_edges",
+        "concave_edges",
+        "convex_edges",
         // The task-3994 list combinator, the table's lone `Int` count slot.
         "generate",
         // The two Euler builtins (task #6082), the table's only

@@ -60,7 +60,9 @@ fn both_arities_compile_clean_and_are_typed_edge_selectors() {
 fn a_length_at_the_tol_slot_is_one_angle_mismatch() {
     for name in EDGE_CLASS_SELECTORS {
         let line = format!("let bad = {name}(b, 5mm)");
-        let errors = errors_of(&compile_source_with_stdlib(&box_source(&[line.clone()])));
+        let errors = errors_of(&compile_source_with_stdlib(&box_source(
+            std::slice::from_ref(&line),
+        )));
         assert_eq!(
             errors.len(),
             1,
