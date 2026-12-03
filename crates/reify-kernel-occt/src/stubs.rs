@@ -7,9 +7,10 @@
 //! operation through them returns an error.
 //!
 //! Their other inherent methods are conveniences with no parity claim. The
-//! real types carry methods these lack, including `OcctKernelHandle`'s
-//! `call` / `ChannelDied` transport, so a caller of one fails to compile in an
-//! OCCT-free build: loudly, not silently.
+//! real crate has public items these lack, such as
+//! `OcctKernelHandle::make_compound` and `OcctKernelHandle::query_many` and
+//! the crate-root `ChannelDied` re-export, so a caller of one fails to compile
+//! in an OCCT-free build: loudly, not silently.
 //!
 //! No gate compiles this configuration (the INV-GEO-4 note in
 //! `docs/invariants.md`).
