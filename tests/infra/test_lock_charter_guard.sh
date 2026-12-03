@@ -300,6 +300,7 @@ rs
 scss
 service
 sh
+sql
 stderr
 step
 stl
@@ -694,16 +695,20 @@ fi
 # complementary, not redundant: Cycle 4 owns the accidental-edit direction,
 # Cycle 10 owns the missing-entry direction.
 #
-# SUBSET, not equality, and measured to be binding here rather than merely
-# inherited from Cycle 9: the sweep finds 37 extensions while _EXTS carries 60,
-# and the 23-entry gap is legitimate because this is a SHARED α/γ vector —
-#   cc cjs csv cts cxx diff example example-systemd-config gitattributes
-#   gitmodules hh hpp jsonl jsx log mts python-version scss step stl svg
-#   template typed
-# have no reify file behind them today.  An equality assertion would be RED
-# permanently and would fight the shared nature of the list.  Over-coverage is
-# the safe direction — an entry with no reify file costs nothing, a missing
-# entry costs a rejected charter.
+# SUBSET, not equality, and binding here rather than merely inherited from
+# Cycle 9: _EXTS carries entries no tracked reify file uses, and that gap is
+# legitimate because this is a SHARED α/γ vector — some entries are evidenced
+# only by dark-factory's corpus, and some widenings land ahead of the reify file
+# that needs them.  An equality assertion would be RED permanently and would
+# fight the shared nature of the list.  Over-coverage is the safe direction — an
+# entry with no reify file costs nothing, a missing entry costs a rejected
+# charter.
+#
+# The gap is DERIVED, not stated, for the reason the backstop below gives for
+# not stating a path count: both sides move, so a stated count or name list is
+# stale by the next landing, as this paragraph's own once were.  To print
+# today's gap, run `LC_ALL=C comm -13` with this block's `_tracked_exts` sweep
+# as the first input and `--list-extensions` as the second.
 #
 # HONEST SCOPE LIMIT — this alarm would NOT have caught the `csv` drift that
 # motivated #6067, and must not be read as closing that gap.  reify tracks zero
@@ -731,7 +736,7 @@ fi
 # a line pin rots as soon as anything is inserted above it — an earlier draft of
 # this very comment cited `:232` and was stale before it landed, because the
 # _EXTS header hunk it shipped alongside pushed the line down to 239.  Measured on
-# today's corpus: last-dot yields 36 clean real extensions and zero junk;
+# the corpus at #6068: last-dot yields 36 clean real extensions and zero junk;
 # first-dot yields 73 tokens, 38 of which still contain a dot, off the corpus's
 # dotted-basename family (split.structure-Board.md, split.enum-Grade.md,
 # foo.module.css, bar.e2e.test.ts, d.ts).  Faithfulness to the predicate is what
@@ -769,8 +774,8 @@ fi
 #     Cycle 9 above (α's _EXTLESS PLUS γ's EXTENSIONLESS_FILENAMES copies), and
 #     Cycle 9's own assertion will normally RED beside this one.
 #
-# Green on arrival (37 swept ⊂ the 60 pinned) — by construction, since a RED on
-# arrival would mean the allowlist was already broken.  Per G6 it was shown to
+# Green on arrival at #6068 (36 swept ⊂ the 59 pinned) — by construction, since
+# a RED on arrival would mean the allowlist was already broken.  Per G6 it was shown to
 # FIRE rather than assumed to: deleting `ri` from _EXTS in a scratch copy of the
 # guard (59 -> 58 entries) turns this block from 41 passed / 0 failed to
 # 38 passed / 3 failed — the block's two halves reporting the same drift from
