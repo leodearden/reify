@@ -13,20 +13,34 @@ run_all.sh discovers `test_*.sh` only; the gate runs this file through its
 thin wrapper tests/infra/test_verify_executor_parity.sh.
 """
 
+import dataclasses
 import sys
 import unittest
 from pathlib import Path
 
 INFRA_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA_DIR))
-from executor_harness import Scenario, compare, run_many  # noqa: E402
-from scope_record_harness import discard_clone  # noqa: E402
+from executor_harness import (  # noqa: E402
+    ExpectedDivergence,
+    Scenario,
+    apply_overlay,
+    cargo_knob,
+    check_divergence,
+    compare,
+    discard_farm,
+    run_many,
+    stubbed,
+    tool_knob,
+)
+from scope_record_harness import discard_clone, the_clone  # noqa: E402
 
 ROLES = (None, "merge", "offline", "background")
+TYPECHECK_ALL = ("typecheck", "--scope", "all")
 
 
 def tearDownModule():
     discard_clone()
+    discard_farm()
 
 
 def _pressure_file(avg10: str):
@@ -101,6 +115,64 @@ class TestAdmissionParity(unittest.TestCase):
                 difference = compare(pair.bash.outcome, pair.py.outcome)
                 if difference is not None:
                     self.fail(difference)
+
+
+class TestCoreParity(unittest.TestCase):
+    """CARGO and TOOL steps on the stub farm: the same echo, stop and exit status as bash (PRD D10).
+
+    A step's own exit status is verify's, signal deaths included: PRD §2.4
+    defect 1 is AGREEMENT, since #10313 fixed bash.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        clone = the_clone()
+        cls.addClassCleanup(clone.reset)
+        cls.clone = clone
+        apply_overlay([stubbed("typecheck", *TYPECHECK_ALL)])
+
+    def test_steps(self):
+        cases = (
+            (stubbed("typecheck passes", *TYPECHECK_ALL), 0),
+            (stubbed("cargo check exits 124", *TYPECHECK_ALL, **{cargo_knob("check"): "124"}), 124),
+            (
+                stubbed("a TOOL step exits 7", *TYPECHECK_ALL, **{tool_knob("scripts/check-manifold-deps.sh"): "7"}),
+                7,
+            ),
+            (
+                stubbed("cargo check dies of SIGTERM", *TYPECHECK_ALL, **{cargo_knob("check", "SIGNAL"): "TERM"}),
+                143,
+            ),
+        )
+        runs = run_many(scenario for scenario, _ in cases)
+        for (scenario, pair), (_, bash_exit) in zip(runs, cases):
+            with self.subTest(scenario=scenario.label):
+                self.assertEqual(
+                    pair.bash.outcome.returncode,
+                    bash_exit,
+                    f"premise: bash's exit code\n{pair.bash.outcome.stderr}",
+                )
+                difference = compare(pair.bash.outcome, pair.py.outcome)
+                if difference is not None:
+                    self.fail(difference)
+
+    def test_merge_head_from_a_foreign_cwd(self):
+        merge_head = self.clone.merge_head()
+        merge_head.write_text(f"{self.clone.base}\n", encoding="utf-8")
+        self.addCleanup(merge_head.unlink, missing_ok=True)
+        scenario = stubbed("MERGE_HEAD present, run from scripts/", "typecheck", "--scope", "staged", cwd="scripts")
+        failure = check_divergence(
+            ExpectedDivergence(
+                "merge-head-from-foreign-cwd",
+                "PRD D8 listed divergences: the defect 4 fix (§2.4 — the MERGE_HEAD force was "
+                "evaluated against the caller's cwd); python prints the MERGE_HEAD notice and runs "
+                "scope=all, as bash does only from the repo root",
+                scenario,
+                reference=dataclasses.replace(scenario, cwd=None),
+            )
+        )
+        if failure is not None:
+            self.fail(failure)
 
 
 if __name__ == "__main__":

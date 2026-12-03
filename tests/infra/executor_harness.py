@@ -11,35 +11,56 @@ helpers rather than keeping copies of its own.
 Every scenario runs `bash scripts/verify.sh`, then `/usr/bin/python3 -I -B
 scripts/verify.py`, in the shared clone. Each side gets its own scratch root,
 so a ledger or TMPDIR one side writes is never the other's input: the root
-holds a private TMPDIR, semaphore lock, ledger dir, sweep ledger and PSI
-dispatch file. Inputs both sides read (a pressure file, say) come from the
-scenario's setup, under one directory shared by both sides. Admission stays
+holds a private TMPDIR, semaphore lock, ledger dir, sweep ledger, PSI
+dispatch file and stub log. Inputs both sides read (a pressure file, say)
+come from the scenario's setup, under one directory shared by both sides.
+verify.py alone runs through run_py the same way. Admission stays
 off unless a scenario turns it on, both jobserver FIFO knobs point at a
 non-FIFO, and the nextest probe never sleeps.
 
 compare() is byte-for-byte on the exit code, stdout and stderr once both
 sides are normalised: pids, each side's scratch root, generated temp names
 and timestamps are replaced by placeholders.
+
+A scenario that executes steps runs on the stub farm (stubbed()): PATH is a
+stub directory, then /usr/bin and /bin, and HOME has no ~/.cargo/env. Every
+stub is driven by STUB_* knobs (see _stub_body), and apply_overlay replaces
+each repo script a TOOL step runs with the same kind of stub, so no executed
+step does real work.
 """
 
+import json
 import os
 import re
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 INFRA_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA_DIR))
-from plan_parity_harness import JOBSERVER_FIFO_KNOBS  # noqa: E402
+from plan_parity_harness import JOBSERVER_FIFO_KNOBS, SYSTEM_BIN_DIRS, write_stub  # noqa: E402
 from scope_record_harness import Clone, Outcome, base_env, run_command, the_clone  # noqa: E402,F401
 
 PYTHON = "/usr/bin/python3"
 CONCURRENT_SCENARIOS = 8
 SIDES = ("bash", "py")
 ADMISSION_OFF = {"REIFY_PSI_GATE_DISABLE": "1", "REIFY_COMPILE_GATE_DISABLE": "1"}
+STUB_PROGRAMS = ("cargo", "npm", "npx", "sccache")
+NODE_RUNNER = "scripts/gui-vitest-run.sh"
+PLANNING_INPUTS = frozenset(
+    {
+        "scripts/verify.sh",
+        "scripts/gen-nextest-config.sh",
+        "scripts/verify-ledger.py",
+        "scripts/confirm-failed-manifest.sh",
+        "scripts/cpu-admit.sh",
+    }
+)
+_LIB_NAME = re.compile(r"(^lib_.*|.*-lib)\.sh$")
+EXECUTED_KINDS = ("cargo", "tool", "builtin")
 
 Setup = Callable[[Path], Mapping[str, str | None] | None]
 
@@ -63,10 +84,11 @@ class Scenario:
 
 @dataclass(frozen=True)
 class Side:
-    """One side's run: its outcome, normalised, and the scratch root it wrote under."""
+    """One side's run: its outcome, normalised, the scratch root it wrote under and the shared inputs."""
 
     outcome: Outcome
     root: Path
+    inputs: Path
 
 
 @dataclass(frozen=True)
@@ -86,6 +108,7 @@ def scenario_env(root: Path, overrides: Mapping[str, str | None]) -> dict:
         REIFY_VERIFY_LEDGER_DIR=str(root / "verify-ledger"),
         REIFY_BACKGROUND_SWEEP_LEDGER=str(root / "background-sweeps.jsonl"),
         REIFY_PSI_GATE_DISPATCH_FILE=str(root / "psi-dispatch"),
+        STUB_LOG=str(root / "stub.log"),
         REIFY_NEXTEST_PROBE_RETRY_SLEEP="0",
         **ADMISSION_OFF,
         **{knob: str(unpinned / knob.lower()) for knob in JOBSERVER_FIFO_KNOBS},
@@ -110,7 +133,26 @@ def _run_side(clone: Clone, scenario: Scenario, side: str, scratch: Path, overri
     env = scenario_env(root, overrides)
     cwd = clone.root / scenario.cwd if scenario.cwd else clone.root
     raw = run_command(_command(side, clone, cwd, scenario.argv), env, cwd)
-    return Side(normalised(raw, root), root)
+    return Side(normalised(raw, root), root, scratch / "inputs")
+
+
+def _run_sides(scenario: Scenario, sides: tuple[str, ...], clone: Clone, keep) -> tuple[Side, ...]:
+    """Run `scenario` once per side, in order, under one scratch dir deleted on return.
+
+    `keep`, when given, is called with the sides first, while their files are
+    still on disk.
+    """
+    with tempfile.TemporaryDirectory(prefix="executor-parity-") as scratch_name:
+        scratch = Path(scratch_name)
+        inputs = scratch / "inputs"
+        inputs.mkdir()
+        overrides = dict(scenario.env)
+        if scenario.setup is not None:
+            overrides.update(scenario.setup(inputs) or {})
+        ran = tuple(_run_side(clone, scenario, side, scratch, overrides) for side in sides)
+        if keep is not None:
+            keep(*ran)
+        return ran
 
 
 def run_both(scenario: Scenario, clone: Clone | None = None, keep: Callable[[Pair], None] | None = None) -> Pair:
@@ -120,17 +162,15 @@ def run_both(scenario: Scenario, clone: Clone | None = None, keep: Callable[[Pai
     with the pair first, while each side's files are still on disk.
     """
     clone = the_clone() if clone is None else clone
-    with tempfile.TemporaryDirectory(prefix="executor-parity-") as scratch_name:
-        scratch = Path(scratch_name)
-        inputs = scratch / "inputs"
-        inputs.mkdir()
-        overrides = dict(scenario.env)
-        if scenario.setup is not None:
-            overrides.update(scenario.setup(inputs) or {})
-        pair = Pair(*(_run_side(clone, scenario, side, scratch, overrides) for side in SIDES))
-        if keep is not None:
-            keep(pair)
-        return pair
+    on_disk = None if keep is None else (lambda bash, py: keep(Pair(bash, py)))
+    return Pair(*_run_sides(scenario, SIDES, clone, on_disk))
+
+
+def run_py(scenario: Scenario, clone: Clone | None = None, keep: Callable[[Side], None] | None = None) -> Side:
+    """Run `scenario` through verify.py alone, in the shared clone; `keep` as run_both's."""
+    clone = the_clone() if clone is None else clone
+    (side,) = _run_sides(scenario, ("py",), clone, keep)
+    return side
 
 
 def run_many(scenarios, clone: Clone | None = None) -> list[tuple[Scenario, Pair]]:
@@ -140,6 +180,21 @@ def run_many(scenarios, clone: Clone | None = None) -> list[tuple[Scenario, Pair
     with ThreadPoolExecutor(max_workers=CONCURRENT_SCENARIOS) as pool:
         pairs = list(pool.map(lambda s: run_both(s, clone), scenarios))
     return list(zip(scenarios, pairs))
+
+
+def run_many_py(scenarios, inspect: Callable[[Side], object], clone: Clone | None = None) -> list[tuple[Side, object]]:
+    """run_py over independent scenarios, concurrently: each Side, with what `inspect` read
+    from its files while they were still on disk."""
+    scenarios = list(scenarios)
+    clone = the_clone() if clone is None else clone
+
+    def one(scenario):
+        seen = []
+        side = run_py(scenario, clone, lambda ran: seen.append(inspect(ran)))
+        return side, seen[0]
+
+    with ThreadPoolExecutor(max_workers=CONCURRENT_SCENARIOS) as pool:
+        return list(pool.map(one, scenarios))
 
 
 _PID = re.compile(r"\bpid=[0-9]+")
@@ -231,3 +286,192 @@ def check_divergence(expected: ExpectedDivergence, clone: Clone | None = None) -
 
 def with_env(scenario: Scenario, **env: str | None) -> Scenario:
     return replace(scenario, env={**scenario.env, **env})
+
+
+def _stub_body(label: str, key: str) -> str:
+    """A stub that logs, then exits as its STUB_<key>_* knobs say.
+
+    STUB_LOG: append `<label> <argv>` to this file.
+    STUB_ANNOUNCE: write `stub: <label> <argv>` to stderr.
+    STUB_ENV_FILE / STUB_ENV_NAMES: append `<label> NAME=value` (or
+    `<label> NAME unset`) for each name.
+    STUB_<key>_FIFO: write `<pid> <sid> <pgid>` to this FIFO, then block
+    reading a line back from it.
+    STUB_<key>_SIGNAL: kill itself with this signal.
+    STUB_<key>_RC: exit with this status (default 0).
+    `key` is shell text, so a stub can compute it from its argv.
+    """
+    return (
+        f"label={label}\n"
+        f"key={key}\n"
+        '[ -z "${STUB_LOG:-}" ] || printf \'%s %s\\n\' "$label" "$*" >> "$STUB_LOG"\n'
+        '[ -z "${STUB_ANNOUNCE:-}" ] || printf \'stub: %s %s\\n\' "$label" "$*" >&2\n'
+        'if [ -n "${STUB_ENV_FILE:-}" ]; then\n'
+        "    for _name in ${STUB_ENV_NAMES:-}; do\n"
+        '        if _value=$(printenv "$_name"); then\n'
+        '            printf \'%s %s=%s\\n\' "$label" "$_name" "$_value" >> "$STUB_ENV_FILE"\n'
+        "        else\n"
+        '            printf \'%s %s unset\\n\' "$label" "$_name" >> "$STUB_ENV_FILE"\n'
+        "        fi\n"
+        "    done\n"
+        "fi\n"
+        'eval "_fifo=\\${STUB_${key}_FIFO:-}"\n'
+        'if [ -n "$_fifo" ]; then\n'
+        "    set -- $(sed 's/^.*) //' /proc/$$/stat)\n"
+        '    printf \'%s %s %s\\n\' "$$" "$4" "$3" > "$_fifo"\n'
+        '    read -r _ < "$_fifo" || true\n'
+        "fi\n"
+        'eval "_signal=\\${STUB_${key}_SIGNAL:-}"\n'
+        '[ -z "$_signal" ] || kill -s "$_signal" $$\n'
+        'eval "exit \\${STUB_${key}_RC:-0}"\n'
+    )
+
+
+_CARGO_PROBE = 'if [ "${1:-}" = nextest ] && [ "${2:-}" = --version ]; then exit 0; fi\n'
+_CARGO_KEY = "CARGO_$(printf '%s' \"${1:-}\" | tr 'a-z-' 'A-Z_')"
+
+
+def _knob_word(text: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "_", text.upper())
+
+
+def cargo_knob(subcommand: str, what: str = "RC") -> str:
+    """The knob of the cargo stub's `subcommand` (RC, SIGNAL or FIFO)."""
+    return f"STUB_CARGO_{_knob_word(subcommand)}_{what}"
+
+
+def _tool_key(path: str) -> str:
+    return f"TOOL_{_knob_word(Path(path).stem)}"
+
+
+def tool_knob(path: str, what: str = "RC") -> str:
+    """The knob of the overlay stub replacing the repo script `path` (RC, SIGNAL or FIFO)."""
+    return f"STUB_{_tool_key(path)}_{what}"
+
+
+def program_knob(program: str, what: str = "RC") -> str:
+    """The knob of a STUB_PROGRAMS stub other than cargo (RC, SIGNAL or FIFO)."""
+    return f"STUB_{_knob_word(program)}_{what}"
+
+
+@dataclass(frozen=True)
+class StubFarm:
+    """A PATH directory of STUB_PROGRAMS stubs, and a HOME holding no ~/.cargo/env."""
+
+    bin: Path
+    home: Path
+
+    @property
+    def env(self) -> dict[str, str]:
+        return {"PATH": os.pathsep.join((str(self.bin), *map(str, SYSTEM_BIN_DIRS))), "HOME": str(self.home)}
+
+    @classmethod
+    def build(cls, dest: Path) -> "StubFarm":
+        farm = cls(dest / "bin", dest / "home")
+        farm.bin.mkdir(parents=True)
+        farm.home.mkdir()
+        write_stub(farm.bin / "cargo", _CARGO_PROBE + _stub_body("cargo", _CARGO_KEY))
+        for program in STUB_PROGRAMS[1:]:
+            write_stub(farm.bin / program, _stub_body(program, _knob_word(program)))
+        return farm
+
+
+_FARM_SCRATCH = None
+_FARM = None
+
+
+def the_farm() -> StubFarm:
+    """The process's one stub farm, built on first use."""
+    global _FARM_SCRATCH, _FARM
+    if _FARM is None:
+        _FARM_SCRATCH = tempfile.TemporaryDirectory(prefix="executor-stub-farm-")
+        _FARM = StubFarm.build(Path(_FARM_SCRATCH.name))
+    return _FARM
+
+
+def discard_farm():
+    global _FARM_SCRATCH, _FARM
+    if _FARM_SCRATCH is not None:
+        _FARM_SCRATCH.cleanup()
+    _FARM_SCRATCH = None
+    _FARM = None
+
+
+def stubbed(label: str, *argv: str, setup: Setup | None = None, cwd: str | None = None, **env: str | None) -> Scenario:
+    """A scenario run on the stub farm, `env` over the farm's PATH and HOME."""
+    return Scenario(label, argv, env={**the_farm().env, **env}, setup=setup, cwd=cwd)
+
+
+def json_plan(scenario: Scenario, clone: Clone | None = None) -> list[dict]:
+    """verify.py's --print-plan=json records for `scenario`, planned as run_py would run it."""
+    side = run_py(replace(scenario, argv=(*scenario.argv, "--print-plan=json")), clone)
+    if side.outcome.returncode != 0:
+        raise AssertionError(f"premise: {scenario.label} plans\n{side.outcome.stderr}")
+    return [json.loads(line) for line in side.outcome.stdout.splitlines()]
+
+
+def plan_steps(records: list[dict]) -> list[dict]:
+    return [record for record in records if record["record"] == "step"]
+
+
+def executed_renders(records: list[dict]) -> list[str]:
+    """The render of each step the executor echoes and runs, in plan order."""
+    return [step["render"] for step in plan_steps(records) if step["kind"] in EXECUTED_KINDS]
+
+
+def _script_paths(command) -> Iterator[str]:
+    match command:
+        case {"type": "Script", "path": str() as path}:
+            yield path
+        case dict():
+            for value in command.values():
+                yield from _script_paths(value)
+        case list():
+            for item in command:
+                yield from _script_paths(item)
+
+
+def _planning_input(path: str) -> bool:
+    return path in PLANNING_INPUTS or _LIB_NAME.match(Path(path).name) is not None
+
+
+def overlay_paths(records: list[dict]) -> set[str]:
+    """Every repo script a TOOL step runs, and NODE_RUNNER, less the planning inputs."""
+    named = {path for step in plan_steps(records) if step["kind"] == "tool" for path in _script_paths(step["command"])}
+    return {path for path in named | {NODE_RUNNER} if not _planning_input(path)}
+
+
+def apply_overlay(scenarios, clone: Clone | None = None) -> tuple[str, ...]:
+    """Replace, in the clone, every overlay path of `scenarios`' plans by a stub; clone.reset() undoes it.
+
+    Only a file that exists is replaced, since a guarded step tests its
+    file's existence. Returns the replaced paths, sorted.
+    """
+    clone = the_clone() if clone is None else clone
+    paths = set()
+    for scenario in scenarios:
+        paths |= overlay_paths(json_plan(scenario, clone))
+    replaced = sorted(path for path in paths if (clone.root / path).is_file())
+    for path in replaced:
+        write_stub(clone.root / path, _stub_body(path, _tool_key(path)))
+    return tuple(replaced)
+
+
+def last_line(text: str) -> str:
+    lines = text.splitlines()
+    return lines[-1] if lines else ""
+
+
+D8_FORBIDDEN = (
+    re.compile(r"^FAILED "),
+    re.compile(r" FAILED$"),
+    re.compile(r"^error: could not find"),
+    re.compile(r"^flock:"),
+    re.compile(r"tree-sitter generate"),
+)
+
+
+def forbidden_lines(outcome: Outcome) -> list[str]:
+    """The lines of either stream matching one of PRD D8's forbidden patterns."""
+    lines = (*outcome.stdout.splitlines(), *outcome.stderr.splitlines())
+    return [line for line in lines if any(pattern.search(line) for pattern in D8_FORBIDDEN)]
