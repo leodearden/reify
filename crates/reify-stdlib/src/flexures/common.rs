@@ -31,7 +31,9 @@ pub(super) const FIXED_GUIDED_GAMMA: f64 = 12.0;
 
 /// Fallback transverse-displacement validity limit as a fraction of beam length,
 /// used when the material carries no `yield_stress`. The PRB transverse
-/// small-deflection model degrades past ~0.1·L.
+/// small-deflection model degrades past ~0.1·L. Used by the fixed-guided
+/// fallback in [`fixed_guided_delta_max`] and the single-cantilever
+/// `prismatic::prb_prismatic_blade` fallback.
 pub(super) const SMALL_DEFLECTION_FRACTION: f64 = 0.1;
 
 /// Relative tolerance for the `FlexureCompliance.at_yield` stress check
