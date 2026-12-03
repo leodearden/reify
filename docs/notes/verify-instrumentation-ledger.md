@@ -66,6 +66,10 @@ record, or a missing `meta.json` after a failed run-begin. verify.sh deletes
 the journal right after finalize, so a failed finalize reports there along
 with the journal errors its unwritten record would have carried.
 
+The read-only readers, `sccache-report` and `phase-report`, are not
+instruments and fail loudly: an error exits non-zero with a traceback, never 0
+with an empty readout.
+
 Any verify started in a sandboxed agent's process tree runs inside the agent's
 landlock write-set. That covers two routes: a verify the agent starts by hand
 in its lane and, where the agent's write-set lets it make one, the
@@ -327,6 +331,10 @@ population.
   for the wall and each phase, with a seeded percentile bootstrap 95% interval
   (`--bootstrap-reps`, default 2000; `--seed`, default 0). A stratum or phase
   below `--min-samples` in either arm reports `null`.
+- **Discards** are counted under `discarded`: `malformed-record` (a line that
+  is not a JSON object), `untimed` (a population record whose `started_at` or
+  `wall_secs` is not a number), `outside-windows` and `no-concurrency`.
+  Records outside the population are not counted.
 
 ### Seed → first build
 
