@@ -150,7 +150,6 @@ fn base_problem(t_id: &ValueCellId, objective: Option<ObjectiveSet>) -> Resoluti
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            bounds: None,
             free: true,
         }],
         constraints: vec![
@@ -275,15 +274,14 @@ fn lambda_half_strictly_between_anchors() {
 // ── γ seed-invariance at a BOUNDARY optimum (task #6465 item 1) ───────────
 //
 // A blend whose argmin sits AT a constraint boundary was MEASURED to return
-// the SEED rather than the boundary, on the PRODUCTION `AutoParam` shape
-// (`bounds: None`). The three anchor tests above missed it while `base_problem`
+// the SEED rather than the boundary, on the PRODUCTION `AutoParam` shape. The three anchor tests above missed it while `base_problem`
 // handed the solver an explicit mm-scale box; production autos get
 // `default_bounds_for(Length) = [1µm, 10m]` instead, and a floor-free
 // penalty solve whose optimum sits infinitesimally past a strict bound drifts
 // outside it, trips `solve_core_with_sd_tolerance`'s initially-feasible
 // fallback, and reports the initial point verbatim.
 
-/// `base_problem`'s constraints on the PRODUCTION auto shape (`bounds: None`),
+/// `base_problem`'s constraints on the PRODUCTION auto shape,
 /// minimising `cost_robustness_tradeoff(cost, lambda)`, with the Nelder-Mead
 /// SEED under the caller's control.
 ///
@@ -318,7 +316,6 @@ fn seeded_free_problem(
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            bounds: None,
             free: true,
         }],
         constraints: vec![
@@ -332,7 +329,7 @@ fn seeded_free_problem(
 }
 
 /// Both ANCHOR λ values resolve the same point from every seed, on the
-/// production `bounds: None` shape — and at λ=1 that point is the TRUE lower
+/// production shape — and at λ=1 that point is the TRUE lower
 /// constraint boundary (1mm), PRD §8.1's floor-free λ=1 contract.
 ///
 /// Assertion (b) is what stops (a) being satisfiable by a solver that is merely
@@ -384,9 +381,8 @@ fn gamma_anchor_lambdas_are_seed_invariant_without_explicit_bounds() {
                 assert!(
                     (t_si - 0.001).abs() < ANCHOR_TOL_M,
                     "λ=1 must reach the TRUE constraint boundary (1mm, floor-free — PRD \
-                     §8.1) on the production `bounds: None` shape, not just the \
-                     explicit-bounds shape `lambda_one_reaches_true_boundary_floor_free` \
-                     covers; seed {seed:?} resolved t = {t_si:.6e} m"
+                     §8.1) on the production shape from every seed, not just the \
+                     one `lambda_one_reaches_true_boundary_floor_free` covers; seed {seed:?} resolved t = {t_si:.6e} m"
                 );
                 assert!(
                     *t_si > 0.001,
@@ -401,7 +397,7 @@ fn gamma_anchor_lambdas_are_seed_invariant_without_explicit_bounds() {
 
 /// The mirror of the λ=1 lower-boundary contract: a monotone DECREASING cost
 /// (`5 USD × (1mm / t)`) drives λ=1 to the strict UPPER bound `t < 4mm`, on the
-/// production `bounds: None` shape. It must land at that boundary and still
+/// production shape. It must land at that boundary and still
 /// satisfy the model's own strict comparison — the nearest representable value
 /// BELOW 4mm, never 4mm itself, which `reify check` would report violated.
 #[test]
@@ -483,9 +479,8 @@ fn lambda_one_with_a_redundant_non_strict_twin_still_satisfies_the_strict_bound(
 
 /// `base_problem`'s shape with the two differences that matter for
 /// `verify_uniqueness`: `free: false` (so `finalise_uniqueness` actually runs
-/// the uniqueness check) and `bounds: None` (the PRODUCTION shape — no `.ri`
-/// surface ever sets `AutoParam.bounds`; `engine_eval.rs` always emits `None`,
-/// which is exactly why the pre-#5711 `effective_bounds` anchor sat at 9m for a
+/// the uniqueness check), in the PRODUCTION shape — which is exactly why the
+/// pre-#5711 dimension-default anchor sat at 9m for a
 /// mm-scale part).
 ///
 /// `upper` supplies the optional `t < upper` constraint: `Some(0.004)` gives the
@@ -500,7 +495,6 @@ fn strict_problem(t_id: &ValueCellId, lambda: f64, upper: Option<f64>) -> Resolu
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            bounds: None,
             free: false,
         }],
         constraints,
@@ -841,7 +835,6 @@ fn strict_problem_with(
             .map(|id| AutoParam {
                 id: id.clone(),
                 param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-                bounds: None,
                 free: false,
             })
             .collect(),

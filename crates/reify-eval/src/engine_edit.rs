@@ -1791,7 +1791,6 @@ impl Engine {
                     entry.0.push(AutoParam {
                         id: node.id.clone(),
                         param_type: node.cell_type.clone(),
-                        bounds: None,
                         free: node.kind.is_auto_free(),
                     });
                     entry.1.insert(node.id.clone());
@@ -4182,7 +4181,6 @@ impl Engine {
                     entry.0.push(AutoParam {
                         id: node.id.clone(),
                         param_type: node.cell_type.clone(),
-                        bounds: None,
                         free: node.kind.is_auto_free(),
                     });
                     entry.1.insert(node.id.clone());

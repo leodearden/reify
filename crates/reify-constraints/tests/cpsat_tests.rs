@@ -32,19 +32,16 @@ fn boolean_sat_3_params() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: c_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -88,7 +85,6 @@ fn boolean_infeasible_contradiction() {
         auto_params: vec![AutoParam {
             id: a_id.clone(),
             param_type: Type::Bool,
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), constraint_expr)],
@@ -137,13 +133,11 @@ fn implication_if_a_then_b() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -185,13 +179,11 @@ fn implication_forced_a_true_implies_b_true() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -242,25 +234,21 @@ fn cardinality_at_most_2_of_4() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: c_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: d_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -337,7 +325,6 @@ fn enum_constraint_excludes_one_variant() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::Enum("Material".into()),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), c1), (cnid("Part", 1), c2)],
@@ -399,13 +386,11 @@ fn integer_constraint_sum_equals_10() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::Int,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::Int,
-                bounds: None,
                 free: false,
             },
         ],
@@ -483,19 +468,16 @@ fn all_different_3_ints() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::Int,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::Int,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: z_id.clone(),
                 param_type: Type::Int,
-                bounds: None,
                 free: false,
             },
         ],
@@ -583,7 +565,6 @@ fn make_int_problem_with_bounds(lo: Value, hi: Value) -> ResolutionProblem {
         auto_params: vec![AutoParam {
             id: vcid("Part", "x"),
             param_type: Type::Int,
-            bounds: None,
             free: false,
         }],
         constraints: int_range_rows("x", lo, hi, 0),
@@ -661,13 +642,11 @@ fn registry_integration_logical_solver() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -692,7 +671,7 @@ fn registry_integration_logical_solver() {
 // domain table — the engine shape, with no explicit box.
 // ---------------------------------------------------------------------------
 
-/// One engine-shaped (`bounds: None`) Int auto `Part.n` under `constraints`,
+/// One engine-shaped Int auto `Part.n` under `constraints`,
 /// numbered in order.
 fn engine_int_problem(constraints: Vec<reify_ir::CompiledExpr>) -> ResolutionProblem {
     ResolutionProblem {
@@ -700,7 +679,6 @@ fn engine_int_problem(constraints: Vec<reify_ir::CompiledExpr>) -> ResolutionPro
         auto_params: vec![AutoParam {
             id: vcid("Part", "n"),
             param_type: Type::Int,
-            bounds: None,
             free: false,
         }],
         constraints: constraints

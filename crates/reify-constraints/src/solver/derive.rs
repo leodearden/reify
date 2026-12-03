@@ -90,14 +90,12 @@ const SEED_NUDGE_ABS: f64 = 1e-6;
 /// Per auto param, the first applicable of:
 ///
 /// 1. the current value, when present and numeric;
-/// 2. the midpoint of an explicit [`AutoParam::bounds`];
-/// 3. the auto's SEED box from `table` (task #5618) — midpoint when both sides
+/// 2. the auto's SEED box from `table` (task #5618) — midpoint when both sides
 ///    were derived, otherwise nudged inward from the single derived bound by
 ///    `max(SEED_NUDGE_REL × |bound|, SEED_NUDGE_ABS)`, clamped into the box;
-/// 4. the fixed `0.01` fallback.
+/// 3. the fixed `0.01` fallback.
 ///
-/// Arm 3 exists because no `.ri` surface sets an explicit box, so arm 2 never
-/// fires in production, and an auto bracketed away from 0 (`q >= 1 ∧ q <= 100`)
+/// Arm 2 exists because an auto bracketed away from 0 (`q >= 1 ∧ q <= 100`)
 /// used to seed at `0.01` — outside the synthesised robustness floor's window,
 /// which made Nelder-Mead approach the feasible region from the wrong side and
 /// report a false `RobustnessFloorInfeasible`. Strict comparisons DO contribute here
@@ -116,9 +114,6 @@ pub(super) fn extract_initial_point(problem: &ResolutionProblem, table: &DomainT
                 && let Some(f) = val.as_f64()
             {
                 return f;
-            }
-            if let Some((lo, hi)) = param.bounds {
-                return (lo + hi) / 2.0;
             }
             if let Some((box_lo, box_hi)) = domain.seed_box() {
                 let nudge = |v: f64| (SEED_NUDGE_REL * v.abs()).max(SEED_NUDGE_ABS);
@@ -330,8 +325,8 @@ fn constant_operand_value(expr: &CompiledExpr, ctx: &DerivationCtx<'_>) -> Optio
 /// contraction — so they make a degenerate domain, not a proof
 /// (`x >= 1mm ∧ x <= 1mm − 1e-13` is solved, and must not be refuted).
 ///
-/// Explicit `AutoParam.bounds` and `default_bounds_for` are not part of either
-/// proof: a box they empty has no constraint to name.
+/// The dimension-default box (`default_bounds_for`) is not part of either
+/// proof: a box it empties has no constraint to name.
 pub(crate) fn derive_domains(
     problem: &ResolutionProblem,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
@@ -980,21 +975,17 @@ mod tests {
     // WHICH side was found missing and WHICH bound the solve would fall back
     // to, not just that something was wrong.
     //
-    // `default_bounds_for(Length)` is `(1e-6, 10.0)` and every fixture here uses
-    // the production `bounds: None` shape, so those are the two numbers the
-    // assertions quote. Each fixture's evidence comes from the domain table
+    // `default_bounds_for(Length)` is `(1e-6, 10.0)`, the base box of every
+    // fixture here, so those are the two numbers the assertions quote. Each fixture's evidence comes from the domain table
     // `derive_domains` builds for its constraints, as a solve's does.
 
-    /// A strict (`free: false`) auto param named `Part::<name>` with the
-    /// PRODUCTION `bounds: None` shape (the module doc records that no `.ri`
-    /// surface ever sets `AutoParam.bounds`).
+    /// An auto param named `Part::<name>`, strict unless `free`.
     fn bracketed_test_param(name: &str, free: bool) -> reify_ir::AutoParam {
         use reify_core::{Type, ValueCellId};
         use reify_ir::AutoParam;
         AutoParam {
             id: ValueCellId::new("Part", name),
             param_type: Type::length(),
-            bounds: None,
             free,
         }
     }
@@ -1530,13 +1521,11 @@ mod tests {
             AutoParam {
                 id: a.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: c.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ];
@@ -1617,10 +1606,9 @@ mod tests {
     // Constraint-derived bounds (task #5618) — `derive_param_intervals` /
     // clamp-box unit tests.
     //
-    // `AutoParam.bounds` is always `None` in production (all three construction
-    // sites in reify-eval hardcode it), so `effective_bounds` always degrades to
-    // `default_bounds_for` — `(-1e6, 1e6)` for a dimensionless Real. These two
-    // helpers recover a usable box from the inequality constraints instead.
+    // An auto's base box is `default_bounds_for` — `(-1e6, 1e6)` for a
+    // dimensionless Real. These helpers recover a usable box from the
+    // inequality constraints instead.
     // ─────────────────────────────────────────────────────────────────────────
 
     /// `<a> - <b> OP <v>` — the slack shape emitted by `synthesise_floor_constraints`.
@@ -1999,7 +1987,7 @@ mod tests {
         let q = reify_core::ValueCellId::new("Derive", "q");
         let params = vec![real_auto_param(q.clone())];
         let values = ValueMap::new();
-        let (default_lo, default_hi) = crate::domain::effective_bounds(&params[0]);
+        let (default_lo, default_hi) = crate::domain::default_bounds_for(&params[0].param_type);
 
         let lower = as_constraints(vec![cmp_ref_lit(BinOp::Gt, &q, 1.0)]);
         let intervals = super::derive_param_intervals(&params, &lower, &[], &values, &[], None);
@@ -2308,7 +2296,7 @@ mod tests {
         use reify_ir::BinOp;
         let q = reify_core::ValueCellId::new("Derive", "q");
         let params = vec![real_auto_param(q.clone())];
-        let (default_lo, default_hi) = crate::domain::effective_bounds(&params[0]);
+        let (default_lo, default_hi) = crate::domain::default_bounds_for(&params[0].param_type);
         let values = ValueMap::new();
 
         // Lower only.
@@ -2348,7 +2336,7 @@ mod tests {
         use reify_ir::BinOp;
         let q = reify_core::ValueCellId::new("Derive", "q");
         let params = vec![real_auto_param(q.clone())];
-        let (default_lo, default_hi) = crate::domain::effective_bounds(&params[0]);
+        let (default_lo, default_hi) = crate::domain::default_bounds_for(&params[0].param_type);
         let values = ValueMap::new();
 
         // Inverted: q >= 50.0 AND q <= 10.0.
@@ -2532,13 +2520,12 @@ mod tests {
 
     // ---- extract_initial_point derived seeding (task #5618, step-3/step-4) ----
 
-    /// Length auto param with `bounds: None` — the production shape.
+    /// Length auto param.
     fn length_auto(id: reify_core::ValueCellId) -> reify_ir::AutoParam {
         use reify_core::Type;
         reify_ir::AutoParam {
             id,
             param_type: Type::length(),
-            bounds: None,
             free: true,
         }
     }
@@ -2919,7 +2906,6 @@ mod tests {
         reify_ir::AutoParam {
             id,
             param_type: reify_core::Type::Int,
-            bounds: None,
             free: false,
         }
     }

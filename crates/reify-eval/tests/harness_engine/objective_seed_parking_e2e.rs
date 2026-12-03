@@ -50,7 +50,7 @@
 //!
 //! | shape | clamp wall inside the constraint region? | outcome |
 //! |---|---|---|
-//! | P1–P4, P7 (**production**, `bounds: None`) | no | parks at the seed, bit-exactly |
+//! | P1–P4, P7 (**production** shape) | no | parks at the seed, bit-exactly |
 //! | P6 (the shape of `optimize_with_feasible_initial_point`, `solver_integration.rs:498`) | yes (5mm–100mm) | real progress to the 5mm floor |
 //!
 //! # Candidate (c) needs no probe of its own

@@ -48,8 +48,9 @@ impl StrictBound {
     }
 }
 
-/// Get default bounds based on dimension type when AutoParam.bounds is None.
-fn default_bounds_for(ty: &Type) -> (f64, f64) {
+/// The base box of an auto of type `ty`: the bound a solve falls back to on a
+/// side no constraint bounds.
+pub(crate) fn default_bounds_for(ty: &Type) -> (f64, f64) {
     let dim = dimension_of(ty);
     if dim == DimensionVector::LENGTH {
         (1e-6, 10.0) // 1 micron to 10 meters
@@ -58,13 +59,6 @@ fn default_bounds_for(ty: &Type) -> (f64, f64) {
     } else {
         (-1e6, 1e6) // dimensionless or other
     }
-}
-
-/// Get effective bounds for an AutoParam, falling back to dimension-based defaults.
-pub(crate) fn effective_bounds(param: &AutoParam) -> (f64, f64) {
-    param
-        .bounds
-        .unwrap_or_else(|| default_bounds_for(&param.param_type))
 }
 
 /// What set one side of a domain.
@@ -93,6 +87,7 @@ impl Endpoint {
         matches!(self, Endpoint::Open { .. })
     }
 
+    #[expect(dead_code, reason = "read once a second bound source exists")] // debt: task 5470
     pub(crate) fn source(&self) -> &BoundSource {
         match self {
             Endpoint::Closed { source, .. } | Endpoint::Open { source, .. } => source,
@@ -130,6 +125,7 @@ pub(crate) enum FiniteDomainError {
     UndefMember,
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "the explicit value-set slot; populated by the discrete domain channel"))] // debt: task 5470
 impl FiniteDomain {
     pub(crate) fn new(members: Vec<Value>) -> Result<Self, FiniteDomainError> {
         if members.iter().any(|member| matches!(member, Value::Undef)) {
@@ -214,6 +210,7 @@ impl Refuted {
         Self { narrowing }
     }
 
+    #[cfg(test)]
     pub(crate) fn narrowing(&self) -> &ConstraintNodeId {
         &self.narrowing
     }
@@ -274,7 +271,7 @@ impl ParamDomain {
             hi,
             integrality: Integrality::of(&param.param_type),
             finite: None,
-            base: effective_bounds(param),
+            base: default_bounds_for(&param.param_type),
         }
     }
 
@@ -286,10 +283,12 @@ impl ParamDomain {
         self.hi.as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn integrality(&self) -> Integrality {
         self.integrality
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "the explicit value-set slot; populated by the discrete domain channel"))] // debt: task 5470
     pub(crate) fn finite(&self) -> Option<&FiniteDomain> {
         self.finite.as_ref()
     }
@@ -356,13 +355,17 @@ impl ParamDomain {
 
     /// The base-box value standing in for each MISSING side — the bound a
     /// solve over this domain falls back to where no source bounded it.
-    pub(crate) fn default_bounded_sides(&self) -> (Option<f64>, Option<f64>) {
+    pub(crate) fn default_bounded_sides(&self) -> DefaultBoundedSides {
         (
             self.lo.is_none().then_some(self.base.0),
             self.hi.is_none().then_some(self.base.1),
         )
     }
 }
+
+/// The base-box value standing in for each side no source bounded, `(lo, hi)`;
+/// see [`ParamDomain::default_bounded_sides`].
+pub(crate) type DefaultBoundedSides = (Option<f64>, Option<f64>);
 
 /// One [`ParamDomain`] per auto param, in auto order, plus the derivation's
 /// blind spots: the autos some constraint mentions but the derivation could
@@ -408,6 +411,7 @@ impl DomainTable {
     }
 
     /// The autos the derivation could not read a bound from (abstention).
+    #[cfg(test)]
     pub(crate) fn blind_spots(&self) -> &HashSet<usize> {
         &self.blind_spots
     }
@@ -485,7 +489,7 @@ impl DomainTable {
     /// The autos with a side no source bounded, each with
     /// [`ParamDomain::default_bounded_sides`]. A two-sided auto is omitted,
     /// and so is a blind spot: its missing side is no evidence (abstention).
-    pub(crate) fn default_bounded_sides(&self) -> Vec<(usize, (Option<f64>, Option<f64>))> {
+    pub(crate) fn default_bounded_sides(&self) -> Vec<(usize, DefaultBoundedSides)> {
         self.domains
             .iter()
             .enumerate()
@@ -506,7 +510,7 @@ mod tests {
 
     use super::{
         BoundSource, DomainTable, Endpoint, FiniteDomain, FiniteDomainError, IntRangeRefusal,
-        Integrality, ParamDomain, Refuted, Sides, StrictBound, effective_bounds,
+        Integrality, ParamDomain, Refuted, Sides, StrictBound, default_bounds_for,
     };
 
     const EVERY_POLICY: [StrictBound; 3] = [
@@ -519,7 +523,6 @@ mod tests {
         AutoParam {
             id: ValueCellId::new("Part", "p"),
             param_type,
-            bounds: None,
             free: false,
         }
     }
@@ -617,16 +620,16 @@ mod tests {
 
     #[test]
     fn an_unbounded_param_takes_its_dimension_default_box() {
-        assert_eq!(effective_bounds(&auto(Type::length())), (1e-6, 10.0));
-        assert_eq!(effective_bounds(&auto(Type::angle())), (-TAU, TAU));
+        assert_eq!(default_bounds_for(&Type::length()), (1e-6, 10.0));
+        assert_eq!(default_bounds_for(&Type::angle()), (-TAU, TAU));
         assert_eq!(
-            effective_bounds(&auto(Type::dimensionless_scalar())),
+            default_bounds_for(&Type::dimensionless_scalar()),
             (-1e6, 1e6)
         );
         let mass = Type::Scalar {
             dimension: DimensionVector::MASS,
         };
-        assert_eq!(effective_bounds(&auto(mass)), (-1e6, 1e6));
+        assert_eq!(default_bounds_for(&mass), (-1e6, 1e6));
     }
 
     // ---- Sides: the merge and its tie rule ----

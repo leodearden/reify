@@ -221,7 +221,6 @@ fn probe_problem(
         auto_params: vec![AutoParam {
             id: x_id,
             param_type: Type::length(),
-            bounds: None,
             free: true,
         }],
         constraints: constraints

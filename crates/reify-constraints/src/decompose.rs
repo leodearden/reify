@@ -663,10 +663,10 @@ pub(crate) fn decompose_into_components_with_reads(
         // the let-indirected models this feature exists to make solvable.
         let mut members = Vec::new();
         let mut objective_only = Vec::new();
-        for pi in 0..n_params {
+        for (pi, &read) in read_by_a_constraint.iter().enumerate() {
             if uf.find(pi) == root {
                 members.push(pi);
-                if !read_by_a_constraint[pi] {
+                if !read {
                     objective_only.push(pi);
                 }
             }
@@ -758,7 +758,6 @@ mod tests {
         AutoParam {
             id: ValueCellId::new(entity, member),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }
     }
@@ -1053,7 +1052,6 @@ mod tests {
         let params = vec![AutoParam {
             id: ValueCellId::new("S", "a"),
             param_type: Type::Bool,
-            bounds: None,
             free: true,
         }];
         let constraints = vec![(
@@ -1127,7 +1125,6 @@ mod tests {
             AutoParam {
                 id: ValueCellId::new("S", "n"),
                 param_type: Type::Int,
-                bounds: None,
                 free: true,
             },
             CompiledExpr::binop(
@@ -1148,7 +1145,7 @@ mod tests {
         );
     }
 
-    /// An engine-shaped (`bounds: None`) `Int` auto that its component's
+    /// An engine-shaped `Int` auto that its component's
     /// constraints bound on both sides is enumerable, so routing contributes
     /// nothing for it; bound on one side only, it stays `Dimensional`. This is
     /// the POSITIVE discriminator for `domain_of_auto`'s `can_enumerate` probe,
@@ -1167,7 +1164,6 @@ mod tests {
         let auto = AutoParam {
             id: n.clone(),
             param_type: Type::Int,
-            bounds: None,
             free: true,
         };
         let int_cmp = |index: u32, op: BinOp, bound: i64| {
@@ -1222,7 +1218,6 @@ mod tests {
             AutoParam {
                 id: ValueCellId::new("S", "name"),
                 param_type: Type::String,
-                bounds: None,
                 free: true,
             },
             CompiledExpr::binop(
@@ -1261,7 +1256,6 @@ mod tests {
             AutoParam {
                 id: ValueCellId::new("S", "fit"),
                 param_type: Type::Enum("Fit".to_string()),
-                bounds: None,
                 free: true,
             },
             CompiledExpr::binop(BinOp::Eq, enum_ref(), enum_ref(), Type::Bool),
@@ -1310,7 +1304,6 @@ mod tests {
         let params = vec![AutoParam {
             id: ValueCellId::new("S", "name"),
             param_type: Type::String,
-            bounds: None,
             free: true,
         }];
         let constraints = vec![(
@@ -1389,7 +1382,6 @@ mod tests {
         let params = vec![AutoParam {
             id: fit.clone(),
             param_type: fit_ty(),
-            bounds: None,
             free: true,
         }];
         let names_a_variant = CompiledExpr::binop(
@@ -1458,7 +1450,6 @@ mod tests {
         let params = vec![AutoParam {
             id: ValueCellId::new("S", "solid"),
             param_type: Type::Geometry,
-            bounds: None,
             free: true,
         }];
         let constraints = vec![(

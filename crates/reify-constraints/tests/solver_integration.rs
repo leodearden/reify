@@ -60,7 +60,6 @@ fn single_param_feasibility_via_trait_object() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -104,7 +103,6 @@ fn maximize_objective() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -190,7 +188,6 @@ fn false_negative_small_violation() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: with_length_boxes(
@@ -241,13 +238,11 @@ fn false_negative_multiple_small_violations() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -314,13 +309,11 @@ fn false_negative_mixed_scale() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::dimensionless_scalar(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -370,7 +363,6 @@ fn bounds_dont_hide_infeasibility() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: with_length_boxes(
@@ -419,7 +411,6 @@ fn compound_and_constraint() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: true, // not testing uniqueness — range constraint is inherently underdetermined
         }],
         constraints: vec![(cnid("Part", 0), compound)],
@@ -465,7 +456,6 @@ fn minimize_undef_objective_returns_no_progress() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), gt_expr), (cnid("Part", 1), lt_expr)],
@@ -504,7 +494,6 @@ fn maximize_undef_objective_returns_no_progress() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), gt_expr), (cnid("Part", 1), lt_expr)],
@@ -539,7 +528,6 @@ fn nelder_mead_tolerance_config_does_not_degenerate() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: true, // not testing uniqueness — range constraint is inherently underdetermined
         }],
         constraints: vec![(cnid("Box", 0), gt_expr), (cnid("Box", 1), lt_expr)],
@@ -593,7 +581,6 @@ fn optimize_with_feasible_initial_point() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: with_length_boxes(
@@ -651,7 +638,6 @@ fn maximize_with_feasible_initial_point() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: with_length_boxes(
@@ -721,7 +707,6 @@ fn warm_start_falls_back_to_initial_when_optimizer_drifts_infeasible() {
             id: x_id.clone(),
             param_type: Type::length(),
             // Default Length box — optimizer CAN explore below 5mm
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), gt_expr), (cnid("Part", 1), lt_expr)],
@@ -773,7 +758,6 @@ fn infeasible_with_objective_still_detected() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: with_length_boxes(
@@ -836,7 +820,6 @@ fn warm_start_optimizes_when_possible() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: with_length_boxes(
@@ -913,7 +896,6 @@ fn warm_start_scales_iterations_with_dimension() {
         .map(|pid| AutoParam {
             id: pid.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         })
         .collect();
@@ -1016,7 +998,6 @@ fn warm_start_budget_exhaustion_stays_feasible() {
             .map(|id| AutoParam {
                 id: id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             })
             .collect(),
@@ -1103,19 +1084,16 @@ fn warm_start_feasible_no_objective_early_exit() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true, // not testing uniqueness — range constraints are underdetermined
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: z_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -1177,7 +1155,6 @@ fn infeasible_initial_not_rescued_by_fallback() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: with_length_boxes(
@@ -1255,19 +1232,16 @@ fn multi_param_warm_start_with_objective() {
             AutoParam {
                 id: p0_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: p1_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: p2_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -1360,13 +1334,11 @@ fn partial_feasibility_infeasible_when_unreachable() {
             AutoParam {
                 id: p0_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: p1_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -1442,13 +1414,11 @@ fn partial_feasibility_solved_when_close_to_boundary() {
             AutoParam {
                 id: p0_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true, // not testing uniqueness — range constraints are underdetermined
             },
             AutoParam {
                 id: p1_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -1495,7 +1465,6 @@ fn warm_start_window_problem(objective: Option<ObjectiveSet>) -> ResolutionProbl
         auto_params: vec![AutoParam {
             id: vcid("Part", "x"),
             param_type: Type::length(),
-            bounds: None,
             free: true,
         }],
         constraints: with_length_boxes(
@@ -1619,19 +1588,16 @@ fn warm_start_fallback_returns_exact_initial_values() {
             AutoParam {
                 id: p0_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: p1_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: p2_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -1688,7 +1654,6 @@ fn strict_auto_unique_solution_returns_unique_true() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), gt_expr), (cnid("Part", 1), lt_expr)],
@@ -1731,7 +1696,6 @@ fn free_auto_skips_uniqueness_returns_unique_false() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: true,
         }],
         constraints: vec![(cnid("Part", 0), gt_expr), (cnid("Part", 1), lt_expr)],
@@ -1784,13 +1748,11 @@ fn strict_auto_non_unique_returns_infeasible() {
             AutoParam {
                 id: x_id,
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id,
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -1839,13 +1801,11 @@ fn free_auto_resolves_underdetermined_system() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -1891,7 +1851,6 @@ fn infeasible_diagnostic_carries_constraint_unsatisfiable_code() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: with_length_boxes(
@@ -1946,7 +1905,7 @@ fn infeasible_residual_diagnostic_carries_constraint_unsatisfiable_code() {
     let x_ref2 = value_ref("Part", "x");
 
     // No bounds-cap: x == 1mm AND (x == 2mm OR x == 3mm) — contradictory, residual-only
-    // Infeasible. bounds: None falls back to default_bounds_for(Type::length()), which is wide
+    // Infeasible. The base box is default_bounds_for(Type::length()), which is wide
     // enough that the bounds-cap path is not exercised here.
     let c1 = eq(x_ref, literal(mm(1.0)));
     let c2 = or(
@@ -1959,7 +1918,6 @@ fn infeasible_residual_diagnostic_carries_constraint_unsatisfiable_code() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), c1), (cnid("Part", 1), c2)],
@@ -2007,7 +1965,6 @@ fn strict_length_auto(entity: &str, member: &str) -> AutoParam {
     AutoParam {
         id: vcid(entity, member),
         param_type: Type::length(),
-        bounds: None,
         free: false,
     }
 }
@@ -2637,13 +2594,11 @@ fn multi_term_weighted_sum_objective() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -2700,7 +2655,6 @@ fn maximize_via_objectiveset_i2() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -2777,7 +2731,6 @@ fn weighted_objective_weight_factor_applied() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![],
@@ -2838,7 +2791,6 @@ fn solve_ranked_override_objective_score_is_some() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             // free: true — skips uniqueness heuristic so the test isn't fragile
             // against the perturbation-based check firing on inequality-only problems.
             // The B1 assertion is about objective_score/optimality, not uniqueness.
@@ -2896,7 +2848,6 @@ fn solve_ranked_override_no_objective_feasibility_only() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             // free: true — consistent with B1; uniqueness not relevant to B2's assertions.
             free: true,
         }],
@@ -2986,13 +2937,11 @@ fn two_param_interior_quadratic_problem()
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -3205,13 +3154,11 @@ fn solve_ranked_multistart_ties_broken_by_ascending_start_index() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -3339,13 +3286,11 @@ fn solve_ranked_multistart_escapes_worse_local_optimum() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -3470,13 +3415,11 @@ fn solve_ranked_multistart_maximize_sense_picks_maximizing_point() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -3591,7 +3534,6 @@ fn solve_ranked_gate_dim1_objective_single_candidate() {
         auto_params: vec![AutoParam {
             id: thickness_id,
             param_type: Type::length(),
-            bounds: None,
             free: true,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -3638,13 +3580,11 @@ fn solve_ranked_gate_dim2_no_objective_feasibility_only() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -3718,13 +3658,11 @@ fn solve_ranked_gate_dim2_cost_robustness_tradeoff_single_candidate() {
             AutoParam {
                 id: t_id,
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id,
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -3798,13 +3736,11 @@ fn solve_ranked_multistart_inherits_money_robustness_floor() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id,
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -3911,7 +3847,6 @@ fn solve_ranked_multistart_k_scales_linearly_with_dim_high_dim_regression() {
         .map(|id| AutoParam {
             id: id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: true,
         })
         .collect();
@@ -4003,13 +3938,11 @@ fn solve_ranked_multistart_winner_non_unique_demotes_to_infeasible() {
             AutoParam {
                 id: x_id,
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id,
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -4084,13 +4017,11 @@ fn solve_ranked_multistart_all_starts_infeasible_falls_back_to_infeasible() {
             AutoParam {
                 id: x_id,
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id,
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -4162,7 +4093,6 @@ fn dimensional_solver_ranked_reports_not_attempted_and_preserves_solve() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: true,
         }],
         constraints: vec![

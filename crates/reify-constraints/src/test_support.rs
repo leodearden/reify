@@ -25,15 +25,14 @@ pub(crate) fn trial_model<'a>(
     }
 }
 
-/// Dimensionless (`Real`) auto param with `bounds: None` — the production
-/// shape, where `effective_bounds` degrades to `(-1e6, 1e6)`.
+/// Dimensionless (`Real`) auto param, whose base box is the dimensionless
+/// default `(-1e6, 1e6)`.
 #[cfg(test)]
 pub(crate) fn real_auto_param(id: reify_core::ValueCellId) -> reify_ir::AutoParam {
     use reify_core::Type;
     reify_ir::AutoParam {
         id,
         param_type: Type::dimensionless_scalar(),
-        bounds: None,
         free: true,
     }
 }
@@ -136,7 +135,6 @@ pub(crate) fn joint_drive_dependent_cell_fixture() -> (
     let auto_params = vec![AutoParam {
         id: q_id.clone(),
         param_type: Type::dimensionless_scalar(),
-        bounds: None,
         free: true,
     }];
 
@@ -271,7 +269,6 @@ pub(crate) fn fea_binding_problem() -> (reify_core::ValueCellId, ResolutionProbl
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![

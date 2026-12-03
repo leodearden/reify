@@ -1,8 +1,8 @@
 //! Eval-level e2e tests: a MONOTONE `cost_robustness_tradeoff` cost reaches the
 //! constraint BOUNDARY at λ=1 on the production `.ri` auto shape.
 //!
-//! `.ri`-compiled auto params carry `bounds: None`, so the solver's own default
-//! box is `[1µm, 10m]`; the γ regime derives its clamp box from the constraints,
+//! A `.ri`-compiled auto param's base box is the solver's own default
+//! `[1µm, 10m]`; the γ regime derives its clamp box from the constraints,
 //! because the boundary is PRD `docs/prds/v0_6/continuous-cost-minimisation.md`
 //! §8.1's contracted λ=1 answer. For a STRICT bound that infimum is not
 //! attained, so the box stops one representable value inside it (task #7883).

@@ -1374,7 +1374,6 @@ mod objective_consumption_tests {
         AutoParam {
             id: ValueCellId::new(entity, member),
             param_type: Type::dimensionless_scalar(),
-            bounds: None,
             free: false,
         }
     }

@@ -98,7 +98,6 @@ fn consolidated_debug_event_on_max_iters_reached() {
             .map(|id| AutoParam {
                 id: id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             })
             .collect(),
@@ -142,7 +141,6 @@ fn normal_solve_emits_zero_warns() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],

@@ -179,7 +179,6 @@ fn length_auto_param(id: ValueCellId) -> AutoParam {
         param_type: Type::Scalar {
             dimension: DimensionVector::LENGTH,
         },
-        bounds: None,
         free: false,
     }
 }
@@ -226,7 +225,6 @@ fn real_auto_param(id: ValueCellId, free: bool) -> AutoParam {
     AutoParam {
         id,
         param_type: Type::Scalar { dimension: DimensionVector::DIMENSIONLESS },
-        bounds: None,
         free,
     }
 }
@@ -298,7 +296,7 @@ fn money_times_real_sum(q_ids: &[ValueCellId]) -> CompiledExpr {
 
 /// Builds the #5618 headline problem: one auto param bracketed away from 0 by an
 /// inequality pair, under a Money `Minimize` objective, with NO current value and
-/// NO explicit `AutoParam.bounds` (the production shape).
+/// nothing but its constraints to bound it (the production shape).
 ///
 /// The constraint node ids take their entity from the first auto param, so they
 /// cannot name an entity the fixture's `ValueCellId`s do not carry.  That was
@@ -390,7 +388,6 @@ fn money_objective_floor_holds_value_off_boundary() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            bounds: None,
             free: true,
         }],
         // Box [1mm, 1.5mm]: seed = midpoint = 1.25mm (initially feasible under floor).
@@ -494,8 +491,8 @@ fn non_money_objective_unchanged() {
     let problem = ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: a_id.clone(), param_type: Type::Scalar { dimension: length_dim }, bounds: None, free: false },
-            AutoParam { id: b_id.clone(), param_type: Type::Scalar { dimension: length_dim }, bounds: None, free: false },
+            AutoParam { id: a_id.clone(), param_type: Type::Scalar { dimension: length_dim }, free: false },
+            AutoParam { id: b_id.clone(), param_type: Type::Scalar { dimension: length_dim }, free: false },
         ],
         constraints: vec![
             (constraint_id("NonMoneyObjTest", 0), a_lt),
@@ -653,9 +650,8 @@ fn non_money_infeasible_is_refuted_not_floor_infeasible() {
 // task #5618 — a Money-objective auto bracketed away from 0 must not report a
 // false RobustnessFloorInfeasible.
 //
-// Mechanism of the defect: `AutoParam.bounds` is always `None` in production, so
-// `effective_bounds` degraded to `default_bounds_for` = `(-1e6, 1e6)` for a
-// dimensionless Real.  `extract_initial_point` then fell all the way through to the
+// Mechanism of the defect: the box an auto fell back to was its dimension default,
+// `default_bounds_for` = `(-1e6, 1e6)` for a dimensionless Real.  `extract_initial_point` then fell all the way through to the
 // fixed `0.01`, which is OUTSIDE the window `synthesise_floor_constraints` carves
 // out of `q ∈ [1, 100]` (`q - 1 ≥ 0.02` ∧ `100 - q ≥ 2%·q_seed`), and `build_simplex`
 // stepped by `(1e6 − −1e6)·0.1 = 2e5` off the same useless box.  Nelder-Mead
@@ -807,7 +803,7 @@ fn bracketed_money_length_auto_solves_inside_floored_window() {
 // ─────────────────────────────────────────────────────────────────────────────
 // task #5618 step-7 — solution QUALITY, and the two remaining seed consumers
 // (`build_perturbation_anchors` and `multistart_points`), which step-6 left on
-// the useless `effective_bounds` default box.
+// the useless dimension-default box.
 //
 // Steps 5-6 removed the false `Infeasible`.  These three pin that the answer is
 // also GOOD: the exact argmin rather than the seed, a strict auto that survives
@@ -822,7 +818,7 @@ fn bracketed_money_length_auto_solves_inside_floored_window() {
 ///
 /// This is the assertion that distinguishes the full fix from a seed-only fix.
 /// The architect's runtime probe measured exactly two outcomes by injecting
-/// candidate boxes into `AutoParam.bounds`: the raw constraint box `(1, 100)` gives
+/// candidate boxes into the since-deleted `AutoParam.bounds`: the raw constraint box `(1, 100)` gives
 /// `Solved` at **q = 50.5** (its own midpoint seed, returned via the drift
 /// fallback — 50× off the argmin), while the floored box `(1.02, 98)` gives
 /// `Solved` at **q = 1.02**, the exact argmin.  A test that only asserted

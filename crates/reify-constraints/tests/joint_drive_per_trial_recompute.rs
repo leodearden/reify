@@ -120,13 +120,11 @@ fn multistart_joint_drive_problem() -> (ResolutionProblem, ValueCellId, ValueCel
             AutoParam {
                 id: a_id.clone(),
                 param_type: dimensionless(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: dimensionless(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -409,7 +407,6 @@ fn tradeoff_joint_drive_problem(lambda: f64) -> (ResolutionProblem, ValueCellId)
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: length_ty(),
-            bounds: None,
             free: true,
         }],
         constraints: vec![
@@ -588,7 +585,6 @@ fn registry_joint_drive_problem() -> (ResolutionProblem, ValueCellId) {
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: dimensionless(),
-            bounds: None,
             free: true,
         }],
         constraints: with_lo_hi_boxes(
@@ -721,7 +717,6 @@ fn lexicographic_joint_drive_problem() -> (ResolutionProblem, ValueCellId, Value
     let auto = |id: &ValueCellId| AutoParam {
         id: id.clone(),
         param_type: dimensionless(),
-        bounds: None,
         free: true,
     };
 
@@ -892,7 +887,6 @@ fn cross_component_joint_drive_problem() -> (ResolutionProblem, ValueCellId, Val
     let auto = |id: &ValueCellId| AutoParam {
         id: id.clone(),
         param_type: dimensionless(),
-        bounds: None,
         free: true,
     };
 
@@ -1107,7 +1101,6 @@ fn two_component_dependent_cell_problem() -> TwoComponentFixture {
     let auto = |id: &ValueCellId| AutoParam {
         id: id.clone(),
         param_type: dimensionless(),
-        bounds: None,
         free: true,
     };
     let ge_lo = |e: CompiledExpr| CompiledExpr::binop(BinOp::Ge, e, lit(LO), Type::Bool);
@@ -1341,7 +1334,6 @@ fn single_component_joint_drive_problem() -> (ResolutionProblem, ValueCellId, Va
     let auto = |id: &ValueCellId| AutoParam {
         id: id.clone(),
         param_type: dimensionless(),
-        bounds: None,
         free: true,
     };
 

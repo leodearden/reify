@@ -251,7 +251,6 @@ fn bounded_free_auto(member: &str) -> AutoParam {
     AutoParam {
         id: id(member),
         param_type: Type::length(),
-        bounds: None,
         free: true,
     }
 }

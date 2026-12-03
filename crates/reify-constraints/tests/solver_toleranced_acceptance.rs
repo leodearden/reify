@@ -38,7 +38,6 @@ fn auto(member: &str, ty: &Type) -> AutoParam {
     AutoParam {
         id: vcid(ENTITY, member),
         param_type: ty.clone(),
-        bounds: None,
         free: false,
     }
 }
@@ -369,7 +368,6 @@ fn drift_fallback_returns_a_seed_that_passes_acceptance() {
         auto_params: vec![AutoParam {
             id: vcid(ENTITY, "x"),
             param_type: length.clone(),
-            bounds: None,
             free: true,
         }],
         constraints: numbered(vec![le(x(), literal(mm(20.0))), near_miss]),

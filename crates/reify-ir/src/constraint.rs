@@ -304,10 +304,9 @@ pub struct ObjectiveProvenance {
 pub struct AutoParam {
     /// The value cell this auto param corresponds to.
     pub id: ValueCellId,
-    /// The declared type of the parameter.
+    /// The declared type of the parameter. Its feasible domain is not carried
+    /// here: the solver derives it from the problem's constraints.
     pub param_type: Type,
-    /// Optional lower and upper bounds for numeric resolution.
-    pub bounds: Option<(f64, f64)>,
     /// Whether this is an `auto(free)` parameter that skips uniqueness verification.
     /// When `true`, the solver skips the perturbation-based uniqueness check and
     /// returns `SolveResult::Solved { unique: false }` directly.
@@ -775,7 +774,6 @@ mod tests {
         let strict = AutoParam {
             id: ValueCellId::new("Bracket", "width"),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         };
         assert!(!strict.free);
@@ -783,7 +781,6 @@ mod tests {
         let free = AutoParam {
             id: ValueCellId::new("Bracket", "height"),
             param_type: Type::length(),
-            bounds: None,
             free: true,
         };
         assert!(free.free);
@@ -829,7 +826,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: ValueCellId::new("Bracket", "width"),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("Bracket", 0), make_literal_expr())],

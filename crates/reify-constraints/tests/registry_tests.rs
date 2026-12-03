@@ -5,9 +5,6 @@ use reify_test_support::*;
 use reify_core::{ContentHash, DimensionVector, Type};
 use reify_ir::{AutoParam, BinOp, CompiledExpr, CompiledExprKind, ConstraintSolver, ObjectiveCombination, ObjectiveSense, ObjectiveSet, ObjectiveTerm, RankedSolveResult, ResolutionProblem, ResolvedFunction, SolveResult, Value, ValueMap};
 
-/// Basic dispatch: SolverRegistry with DimensionalSolver as fallback
-/// produces same results as DimensionalSolver alone for a simple problem.
-
 /// The box `lo <= Part.x <= hi` (metres) written the way a model states one: two
 /// length constraints, numbered `first` and `first + 1`, which the domain
 /// derivation reads as the auto's sides.
@@ -22,6 +19,8 @@ fn x_box_rows(
     ]
 }
 
+/// Basic dispatch: SolverRegistry with DimensionalSolver as fallback
+/// produces same results as DimensionalSolver alone for a simple problem.
 #[test]
 fn registry_matches_dimensional_solver_simple_feasibility() {
     let dim_solver = DimensionalSolver;
@@ -39,7 +38,6 @@ fn registry_matches_dimensional_solver_simple_feasibility() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -87,13 +85,11 @@ fn registry_solves_independent_subproblems() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true, // not testing uniqueness — range constraint is underdetermined
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -135,7 +131,6 @@ fn registry_uses_fallback_for_all_domains() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: true, // not testing uniqueness — range constraint is underdetermined
         }],
         constraints: vec![(cnid("Part", 0), c1), (cnid("Part", 1), c2)],
@@ -175,13 +170,11 @@ fn cross_domain_shared_param_solved_via_fallback() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true, // not testing uniqueness — range constraints are underdetermined
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -228,7 +221,6 @@ fn registry_backward_compat_compound_constraint() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: true, // not testing uniqueness — compound range constraint is underdetermined
         }],
         constraints: vec![(cnid("Part", 0), compound)],
@@ -275,7 +267,6 @@ fn registry_compat_infeasible_bounds() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: [
@@ -326,7 +317,6 @@ fn registry_compat_false_negative_small_violation() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), constraint)],
@@ -359,7 +349,6 @@ fn registry_compat_maximize_objective() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -425,7 +414,6 @@ fn solve_ranked_values_are_byte_identical_to_solve() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -545,13 +533,11 @@ fn objective_spanning_independent_components_merges_them() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -651,13 +637,11 @@ fn two_param_interior_quadratic_problem_via_registry()
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -695,7 +679,6 @@ fn two_param_objective_plus_independent_component()
     problem.auto_params.push(AutoParam {
         id: z_id.clone(),
         param_type: Type::length(),
-        bounds: None,
         free: true,
     });
     problem
@@ -990,7 +973,6 @@ fn solve_ranked_registry_dim1_objective_returns_exactly_one_candidate() {
         auto_params: vec![AutoParam {
             id: x_id,
             param_type: Type::length(),
-            bounds: None,
             free: true,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -1037,7 +1019,6 @@ fn solve_ranked_registry_infeasible_maps_through_unchanged() {
         auto_params: vec![AutoParam {
             id: x_id,
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: [
@@ -1154,13 +1135,11 @@ fn pt_pt_distance_problem() -> (reify_core::ValueCellId, reify_core::ValueCellId
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -1273,7 +1252,6 @@ fn bool_balance_problem(free: bool, objective: Option<ObjectiveSense>) -> Resolu
             .map(|i| AutoParam {
                 id: up_id(i),
                 param_type: Type::Bool,
-                bounds: None,
                 free,
             })
             .collect(),
@@ -1342,7 +1320,6 @@ fn strict_bool_problem(members: &[&str], constraints: Vec<CompiledExpr>) -> Reso
             .map(|m| AutoParam {
                 id: vcid("L", m),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             })
             .collect(),
@@ -1575,19 +1552,16 @@ fn registry_mixed_dimensional_and_geometric() {
             AutoParam {
                 id: thickness_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -1650,13 +1624,11 @@ fn registry_merges_unique_flag() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -1779,8 +1751,8 @@ fn lexicographic_stages_by_descending_priority() {
     let problem = ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: x_id.clone(), param_type: Type::length(), bounds: None, free: true },
-            AutoParam { id: y_id.clone(), param_type: Type::length(), bounds: None, free: true },
+            AutoParam { id: x_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: y_id.clone(), param_type: Type::length(), free: true },
         ],
         constraints: vec![(cnid("Lex", 0), c1), (cnid("Lex", 1), c2)],
         current_values: ValueMap::new(),
@@ -1896,13 +1868,11 @@ fn lexicographic_freezes_earlier_rank_as_epsilon_band() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             },
         ],
@@ -2022,9 +1992,9 @@ fn lexicographic_ties_fold_as_weighted_sum_within_rank() {
     let problem = ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: x_id.clone(), param_type: Type::length(), bounds: None, free: true },
-            AutoParam { id: y_id.clone(), param_type: Type::length(), bounds: None, free: true },
-            AutoParam { id: z_id.clone(), param_type: Type::length(), bounds: None, free: true },
+            AutoParam { id: x_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: y_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: z_id.clone(), param_type: Type::length(), free: true },
         ],
         constraints: vec![(cnid("LexTie", 0), c1), (cnid("LexTie", 1), c2), (cnid("LexTie", 2), c3)],
         current_values: ValueMap::new(),
@@ -2111,8 +2081,8 @@ fn lexicographic_single_rank_degenerates_to_weighted_sum() {
     let make_problem = |obj: ObjectiveSet| ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: x_id.clone(), param_type: Type::length(), bounds: None, free: true },
-            AutoParam { id: y_id.clone(), param_type: Type::length(), bounds: None, free: true },
+            AutoParam { id: x_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: y_id.clone(), param_type: Type::length(), free: true },
         ],
         constraints: vec![
             (cnid("LexDegen", 0), c1.clone()),
@@ -2214,8 +2184,8 @@ fn lexicographic_preserves_rank1_within_epsilon_and_improves_rank2() {
     let make_problem = |obj: ObjectiveSet| ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: x_id.clone(), param_type: Type::length(), bounds: None, free: true },
-            AutoParam { id: y_id.clone(), param_type: Type::length(), bounds: None, free: true },
+            AutoParam { id: x_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: y_id.clone(), param_type: Type::length(), free: true },
         ],
         constraints: vec![
             (cnid("B5", 0), c_xmax.clone()),
@@ -2366,7 +2336,6 @@ fn fea_binding_problem() -> (reify_core::ValueCellId, ResolutionProblem) {
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![

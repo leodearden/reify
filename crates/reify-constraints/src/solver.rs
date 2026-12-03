@@ -5,7 +5,7 @@ mod residual;
 
 use std::collections::HashMap;
 
-use crate::domain::{DomainTable, StrictBound, effective_bounds};
+use crate::domain::{DomainTable, StrictBound};
 use crate::inequality::for_each_inequality_leaf;
 use crate::predicates::{centrality_gate, robustness_floor_applies, signed_term_contribution};
 use crate::trial::{TrialModel, build_scoring_values, build_trial_values, ctx_with};
@@ -649,8 +649,7 @@ fn centrality_corner_picks(
 ///
 /// Returns `None` (first-feasible behaviour) unless [`centrality_gate`] holds —
 /// at least one auto, every auto `Type::Scalar` (PRD η, B7: discrete scopes stay
-/// first-feasible), and some inequality slack — and every auto param has finite
-/// effective bounds (a degenerate problem would panic the optimiser's clamp path).
+/// first-feasible), and some inequality slack.
 ///
 /// **Normalisation**: all slacks are used at raw SI scale (UNIFORM — same divisor for
 /// the whole scope). With uniform scale the argmax of `min(slack_0, …, slack_n-1)` is
@@ -671,16 +670,6 @@ pub fn build_centrality_objective(
         constraints.iter().map(|(_, e)| e),
     ) {
         return None;
-    }
-
-    // Solver-only check: skip synthesis for any problem with non-finite (NaN,
-    // ±Inf) effective bounds.  Such problems are already degenerate; synthesis
-    // would proceed to the optimiser, whose `val.clamp(lo, hi)` panics on NaN bounds.
-    for param in auto_params {
-        let (lo, hi) = effective_bounds(param);
-        if !lo.is_finite() || !hi.is_finite() {
-            return None;
-        }
     }
 
     // The gate guarantees at least one inequality slack.
@@ -749,7 +738,7 @@ struct ConstraintCostFunction<'a> {
     constraints: &'a [(ConstraintNodeId, CompiledExpr)],
     objective: Option<&'a ObjectiveSet>,
     /// Clamp box, one entry per `trial.auto_params` entry, projected from the
-    /// solve's [`DomainTable`] (task #5618). Was `effective_bounds(param)`
+    /// solve's [`DomainTable`] (task #5618). Was the dimension-default box
     /// computed inline, which for a dimensionless Real is the useless
     /// `(-1e6, 1e6)`.
     bounds: &'a [(f64, f64)],
@@ -946,7 +935,7 @@ impl CostFunction for ConstraintCostFunction<'_> {
 /// (one per dimension), each offset by a fraction of the parameter range.
 ///
 /// `bounds` is the caller's resolved box (one entry per dimension). Task #5618
-/// changed this from `effective_bounds(&params[i])`: for a dimensionless Real that
+/// changed this from the dimension-default box: for a dimensionless Real that
 /// box is `(-1e6, 1e6)`, so the step was `2e5` — Nelder-Mead's first reflection
 /// left the feasible region entirely. A constraint-derived box gives a
 /// box-proportional step instead.
@@ -983,10 +972,8 @@ fn build_simplex(initial: &[f64], bounds: &[(f64, f64)]) -> Vec<Vec<f64>> {
 ///     axis `i` at its seed box's low bound and one with axis `i` at its high
 ///     bound, every other axis held at its own midpoint.
 ///
-/// Task #5618 changed starts #1..K-1 from [`effective_bounds`] to the
-/// CONSTRAINT-DERIVED box. `AutoParam.bounds` is always `None` in production, so
-/// `effective_bounds` degraded to `default_bounds_for` — for a dimensionless Real
-/// that is `(-1e6, 1e6)`, and every corner anchor landed ~10⁶ away from a bracket
+/// Task #5618 changed starts #1..K-1 from the dimension-default box to the
+/// CONSTRAINT-DERIVED box. For a dimensionless Real the default is `(-1e6, 1e6)`, and every corner anchor landed ~10⁶ away from a bracket
 /// like `q ∈ [1, 100]`. Only start #0 (which [`extract_initial_point`] already
 /// derives) could reach the feasible region, so best-of-K silently degenerated to
 /// best-of-one. [`StrictBound::Kept`]: these are SEED points, and a start point
@@ -1058,7 +1045,7 @@ enum SolveRegime {
     /// - MARGIN: synthesises the α robustness floor (task #4789) when the
     ///   objective is Money-dimensioned.
     /// - CLAMP: the constraint-derived box under [`StrictBound::Dropped`] when
-    ///   that synthesis fired, else `effective_bounds` — see the gate comment
+    ///   that synthesis fired, else the base box — see the gate comment
     ///   at the `bounds` binding for why a floor-free solve keeps the raw
     ///   default box (esc-5618-1).
     RobustnessFloor,
@@ -1082,7 +1069,7 @@ enum SolveRegime {
     /// - MARGIN: none — its `target` constraint set already carries whatever
     ///   floor the caller wants witnessed, so synthesising a second one would
     ///   floor the floor.
-    /// - CLAMP: `effective_bounds`. The probe's whole job is to report where a
+    /// - CLAMP: the base box. The probe's whole job is to report where a
     ///   search actually lands, and a derived clamp box would let it answer
     ///   from the derivation instead — which this function's own doc rules out
     ///   ("the return is deliberately a WITNESS ... never an inference from a
@@ -1249,8 +1236,7 @@ fn solve_core_with_sd_tolerance(
         // boundary. For a strict `>` bound that infimum is not attained, so the
         // nearest representable value inside it is the boundary answer that
         // satisfies the model — `reify check` compares exactly (task #7883).
-        // Dropping the side instead is not an option here: on the production
-        // `bounds: None` shape `effective_bounds` is only
+        // Dropping the side instead is not an option here: the base box is only
         // `default_bounds_for(Length) = [1µm, 10m]`, so without this box nothing
         // snaps the penalty minimiser's finite undershoot past the strict bound
         // back: the strict-bound row fails acceptance, the
@@ -1416,7 +1402,7 @@ fn solve_core_with_sd_tolerance(
     };
 
     // Clamp final solution into the resolved box (task #5618: the floored
-    // constraint-derived box, not `effective_bounds`).
+    // constraint-derived box, not the base box).
     let clamped: Vec<f64> = best_param
         .iter()
         .enumerate()
@@ -2102,8 +2088,8 @@ fn classify_uniqueness(
 /// missing list.
 ///
 /// `bounds` is the CALLER's resolved box, one entry per auto param, and must be at
-/// least `auto_params.len()` long. Task #5618 changed this from
-/// `effective_bounds(param)`: reflection lands at `lo + 0.9·(hi − lo)`, so on the
+/// least `auto_params.len()` long. Task #5618 changed this from the
+/// dimension-default box: reflection lands at `lo + 0.9·(hi − lo)`, so on the
 /// dimensionless default box `(-1e6, 1e6)` a strict auto bracketed to `q ∈ [1, 100]`
 /// re-solved from ~±8×10⁵ and could not reconverge — reporting
 /// `ConstraintNonUnique` for a problem that has exactly one solution.
@@ -2194,7 +2180,7 @@ fn score_solution(
 /// PARAMETER values — and applied it unconditionally, including to problems
 /// governed by test (2). That single mismatch produced both of #5711's
 /// motivating bugs: a latent false-negative (the old anchor, built from
-/// unconstrained `effective_bounds`, landed far outside the feasible region
+/// unconstrained dimension-default box, landed far outside the feasible region
 /// for an inequality-bracketed auto, the re-solve failed to converge, and
 /// the `_ =>` arm below silently defaulted to "unique"), and a false-positive
 /// risk once the anchor could reach the feasible region (a drift-fallback or
@@ -2265,7 +2251,7 @@ fn score_solution(
 /// A blend whose argmin sits ON a constraint boundary is seed-invariant: the
 /// [`SolveRegime::TradeoffBlend`] clamp box stops one representable value inside
 /// strict bounds, so λ=1 resolves the boundary from every seed on the production
-/// `bounds: None` shape
+/// shape
 /// (`gamma_anchor_lambdas_are_seed_invariant_without_explicit_bounds`).
 ///
 /// What grounds this branch is the FLAT blend: where the blend is flat over a
@@ -2374,7 +2360,7 @@ fn verify_uniqueness(
     // the #5618 constraint-derived SEED box (`table.seed_boxes()`, the same
     // projection `multistart_points` reads; `StrictBound::Kept` since an
     // anchor is a seed point, not a clamp target) rather than the
-    // unconstrained effective_bounds box — see the header note above for the
+    // unconstrained dimension-default box — see the header note above for the
     // measured mechanism this fixes.
     let bounds = table.seed_boxes();
     let (perturbed, missing) =
@@ -3020,7 +3006,6 @@ mod tests {
         let params = vec![AutoParam {
             id: id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }];
         (id, params)
@@ -3163,13 +3148,11 @@ mod tests {
                 AutoParam {
                     id: param_x.clone(),
                     param_type: Type::length(),
-                    bounds: None,
                     free: false,
                 },
                 AutoParam {
                     id: param_y.clone(),
                     param_type: Type::length(),
-                    bounds: None,
                     free: false,
                 },
             ],
@@ -3225,7 +3208,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: param_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![],
@@ -3302,7 +3284,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: param_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![],
@@ -3448,13 +3429,11 @@ mod tests {
             AutoParam {
                 id: param_x,
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: param_y,
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ];
@@ -3523,8 +3502,7 @@ mod tests {
     /// uniqueness re-solve anchors inside the constraint-derived box.
     ///
     /// `verify_uniqueness` reflects to `lo + 0.9·(hi − lo)` of the param's box.  On a
-    /// dimensionless auto with `bounds: None` that box is `effective_bounds` =
-    /// `(-1e6, 1e6)`, so the anchor is ~8×10⁵ — nowhere near a `q ∈ [1, 100]`
+    /// dimensionless auto that box is, by default, `(-1e6, 1e6)`, so the anchor is ~8×10⁵ — nowhere near a `q ∈ [1, 100]`
     /// bracket, and the re-solve has no chance of reconverging on the same answer.
     /// Passing the derived seed box `[1, 100]` puts the anchor at 90.1 instead.
     #[test]
@@ -3544,7 +3522,7 @@ mod tests {
             },
         );
 
-        // The CALLER's box, not `effective_bounds(&params[0])` = (-1e6, 1e6).
+        // The CALLER's box, not the dimensionless default (-1e6, 1e6).
         let bounds = vec![(1.0, 100.0)];
         let (perturbed, missing) = build_perturbation_anchors(&params, &solved_values, &bounds);
 
@@ -3805,13 +3783,11 @@ mod tests {
             AutoParam {
                 id: param_x.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: param_y.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ];
@@ -4076,7 +4052,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: thickness_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![
@@ -4140,7 +4115,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![
@@ -4216,7 +4190,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: thickness_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![
@@ -4545,13 +4518,11 @@ mod tests {
                 AutoParam {
                     id: width_id.clone(),
                     param_type: Type::length(),
-                    bounds: None,
                     free: true,
                 },
                 AutoParam {
                     id: height_id.clone(),
                     param_type: Type::length(),
-                    bounds: None,
                     free: true,
                 },
             ],
@@ -4616,7 +4587,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             }],
             constraints: [
@@ -4679,7 +4649,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None, // No explicit bounds
                 free: true,
             }],
             constraints: vec![
@@ -4727,7 +4696,6 @@ mod tests {
         let auto_params = vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }];
         let constraints = vec![(ConstraintNodeId::new("Part", 0), constraint)];
@@ -4738,8 +4706,7 @@ mod tests {
             constraints: &constraints,
             objective: None,
             // Task #5618: the clamp box is now supplied by the caller (a
-            // domain-table projection) rather than read from `AutoParam.bounds`
-            // inline.
+            // domain-table projection) rather than computed inline.
             bounds: &[(0.0, 0.010)],
         };
 
@@ -4798,7 +4765,6 @@ mod tests {
         let auto_params = vec![AutoParam {
             id: x_id,
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }];
         let constraints = vec![(ConstraintNodeId::new("Part", 0), constraint)];
@@ -4941,7 +4907,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             }],
             constraints: vec![(ConstraintNodeId::new("Part", 0), gt_expr)],
@@ -5031,13 +4996,11 @@ mod tests {
                 AutoParam {
                     id: x_id,
                     param_type: Type::length(),
-                    bounds: None,
                     free: false,
                 },
                 AutoParam {
                     id: y_id,
                     param_type: Type::length(),
-                    bounds: None,
                     free: false,
                 },
             ],
@@ -5086,18 +5049,18 @@ mod tests {
     }
 
     #[test]
-    fn multistart_points_all_starts_within_effective_bounds() {
-        use super::{effective_bounds, multistart_points};
+    fn multistart_points_all_starts_within_seed_boxes() {
+        use super::multistart_points;
 
         let problem = two_param_multistart_problem();
-        let points = multistart_points(&problem, &domain_table_of(&problem));
+        let table = domain_table_of(&problem);
+        let boxes = table.seed_boxes();
+        let points = multistart_points(&problem, &table);
         for (start_idx, point) in points.iter().enumerate() {
-            for (axis, (&coord, param)) in point.iter().zip(problem.auto_params.iter()).enumerate()
-            {
-                let (lo, hi) = effective_bounds(param);
+            for (axis, (&coord, &(lo, hi))) in point.iter().zip(boxes.iter()).enumerate() {
                 assert!(
                     coord >= lo && coord <= hi,
-                    "start {start_idx} axis {axis}: coordinate {coord} outside effective bounds [{lo}, {hi}]"
+                    "start {start_idx} axis {axis}: coordinate {coord} outside seed box [{lo}, {hi}]"
                 );
             }
         }
@@ -5120,13 +5083,14 @@ mod tests {
 
     #[test]
     fn multistart_points_includes_midpoint_and_per_axis_corner_anchors() {
-        use super::{effective_bounds, multistart_points};
+        use super::multistart_points;
 
         let problem = two_param_multistart_problem();
-        let points = multistart_points(&problem, &domain_table_of(&problem));
+        let table = domain_table_of(&problem);
+        let points = multistart_points(&problem, &table);
 
-        let (lo_x, hi_x) = effective_bounds(&problem.auto_params[0]);
-        let (lo_y, hi_y) = effective_bounds(&problem.auto_params[1]);
+        let boxes = table.seed_boxes();
+        let ((lo_x, hi_x), (lo_y, hi_y)) = (boxes[0], boxes[1]);
         let mid_x = (lo_x + hi_x) / 2.0;
         let mid_y = (lo_y + hi_y) / 2.0;
 
@@ -5226,7 +5190,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: vcid("Part", "t"),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: as_constraints(vec![
@@ -5290,7 +5253,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: [
@@ -5349,7 +5311,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: true,
             }],
             constraints: vec![(cnid("Part", 0), gt_expr), (cnid("Part", 1), lt_expr)],
@@ -5392,13 +5353,11 @@ mod tests {
             AutoParam {
                 id: length_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: angle_id.clone(),
                 param_type: Type::angle(),
-                bounds: None,
                 free: false,
             },
         ];
@@ -5468,7 +5427,6 @@ mod tests {
         let params = vec![AutoParam {
             id: id.clone(),
             param_type: Type::dimensionless_scalar(),
-            bounds: None,
             free: false,
         }];
         let x = [3.125];
@@ -5506,7 +5464,6 @@ mod tests {
         let params = vec![AutoParam {
             id: ValueCellId::new("Part", "length"),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }];
         // x has 2 elements but params has 1 — should panic
@@ -5561,7 +5518,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("Part", 0), gt_expr)],
@@ -5667,7 +5623,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("Part", 0), gt_expr)],
@@ -5876,7 +5831,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("Part", 0), le_expr)],
@@ -5981,7 +5935,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 // not testing uniqueness — MEASURED (#5711 pre-1): the
                 // objective is the constant 1e8 across the whole feasible
                 // region [0.001, 0.020] (plus the 0.020..0.022 buffer), so
@@ -6065,7 +6018,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None, // use default bounds (1µm–10m)
                 free: false,
             }],
             constraints: vec![
@@ -6124,7 +6076,6 @@ mod tests {
         let auto_params = vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::Int, // discrete — not Scalar
-            bounds: None,
             free: true,
         }];
         let constraints = vec![
@@ -6167,7 +6118,6 @@ mod tests {
         let auto_params = vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }];
         let constraints = vec![(ConstraintNodeId::new("EqScope", 0), eq_expr)];
@@ -6232,7 +6182,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None, // default bounds (1µm–10m)
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("MovedAuto", 0), eq_expr)],
@@ -6331,13 +6280,11 @@ mod tests {
                 AutoParam {
                     id: x_id.clone(),
                     param_type: Type::length(),
-                    bounds: None,
                     free: false, // strict; determined by x == 10mm constraint
                 },
                 AutoParam {
                     id: y_id.clone(),
                     param_type: Type::length(),
-                    bounds: None,
                     free: false, // strict but NO determining constraint in this problem
                 },
             ],
@@ -6374,10 +6321,8 @@ mod tests {
     }
 
     /// §11.6 "flat region → not uniquely optimal" (task #5711): a strict auto
-    /// bracketed by a plain inequality pair (`x > 5mm AND x < 6mm`), with
-    /// `bounds: None` (the production shape — the "Constraint-derived parameter
-    /// bounds" section header above records that no `.ri` surface ever sets
-    /// `AutoParam.bounds`), and an objective that is
+    /// bracketed by a plain inequality pair (`x > 5mm AND x < 6mm`), and an
+    /// objective that is
     /// FLAT within the bracket (`minimize(if x <= 6.2mm then 1e8 else x)` —
     /// the exact cost-cliff shape of `defined_objective_at_fallback_returns_solved`,
     /// scaled to this bracket) must report `ConstraintNonUnique`:
@@ -6402,8 +6347,7 @@ mod tests {
     /// `Solved { values: {x: 0.0055}, unique: true }` — the main solve drifts
     /// infeasible chasing the cost cliff and falls back to the initial
     /// 5.5mm; `verify_uniqueness`'s perturbation anchor is still built from
-    /// `effective_bounds`, which degrades to `default_bounds_for` —
-    /// `(1e-6, 10.0)` for `LENGTH`, since `bounds: None` here — landing at
+    /// the dimension-default box — `(1e-6, 10.0)` for `LENGTH` — landing at
     /// `0.9 * 10.0 \u{2248} 9.0` (9 metres), wildly outside the 1mm bracket.
     /// `solve_core`'s re-solve from there does NOT converge (confirmed via a
     /// DEBUG-capturing subscriber: the exact message
@@ -6499,7 +6443,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![
@@ -6526,9 +6469,9 @@ mod tests {
             }
             other => panic!(
                 "expected Infeasible/ConstraintNonUnique for x \u{2208} (5mm, 6mm) \
-                 [bounds: None] with a flat-within-bracket objective, got {:?}. If Solved, \
+                 with a flat-within-bracket objective, got {:?}. If Solved, \
                  verify_uniqueness's perturbation anchor is still landing outside the \
-                 feasible region under `effective_bounds` (pre-#5711 step-5) rather than the \
+                 feasible region under the dimension-default box (pre-#5711 step-5) rather than the \
                  #5618 constraint-derived box.",
                 other
             ),
@@ -6566,7 +6509,8 @@ mod tests {
     /// RED today (MEASURED, task #5711 pre-step-5 — not guessed): calling
     /// `super::verify_uniqueness` on this exact problem/incumbent under a
     /// WARN-capturing subscriber shows it reaches its `true` verdict via the
-    /// inert `_ =>` arm — the `effective_bounds` anchor (`0.09`, i.e. 90mm)
+    /// inert `_ =>` arm — the anchor from the fixture's then-explicit
+    /// `(0, 100mm)` box (`0.09`, i.e. 90mm)
     /// is so far outside the 1mm bracket that `solve_core`'s re-solve from
     /// there lands at `Infeasible` (measured max residual `5.00e-7` — just
     /// outside `FEASIBILITY_THRESHOLD`), so ZERO WARN events fire;
@@ -6613,7 +6557,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             }],
             constraints: vec![(cnid("Part", 0), gt_expr), (cnid("Part", 1), lt_expr)],

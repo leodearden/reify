@@ -180,12 +180,9 @@ fn domain_spec(
     match &param.param_type {
         Type::Bool => Ok(DomainSpec::Bool),
         Type::Int => {
-            let (lo, hi) = match param.bounds {
-                Some(explicit) => explicit_int_range(param, explicit)?,
-                None => domain
-                    .int_range()
-                    .map_err(|refusal| int_range_refusal_reason(param, domain, refusal))?,
-            };
+            let (lo, hi) = domain
+                .int_range()
+                .map_err(|refusal| int_range_refusal_reason(param, domain, refusal))?;
             // Checked arithmetic: a span near the i64 extremes overflows.
             let size = hi
                 .checked_sub(lo)
@@ -230,25 +227,6 @@ fn domain_spec(
             other, param.id
         )),
     }
-}
-
-/// The integer range of an explicit `AutoParam.bounds` box, truncated toward
-/// zero.
-fn explicit_int_range(param: &AutoParam, (lo, hi): (f64, f64)) -> Result<(i64, i64), String> {
-    if !lo.is_finite() || !hi.is_finite() {
-        return Err(format!(
-            "integer auto param {} has non-finite bounds [{}, {}]",
-            param.id, lo, hi
-        ));
-    }
-    let i64_range = (i64::MIN as f64)..=(i64::MAX as f64);
-    if !i64_range.contains(&lo) || !i64_range.contains(&hi) {
-        return Err(format!(
-            "integer auto param {} bounds [{}, {}] exceed i64 range",
-            param.id, lo, hi
-        ));
-    }
-    Ok((lo as i64, hi as i64))
 }
 
 /// Why an Int auto's feasible domain gives CP-SAT no range to enumerate, in the
@@ -1617,7 +1595,6 @@ mod cpsat_test_fixtures {
         AutoParam {
             id: ValueCellId::new("S", member),
             param_type: Type::Bool,
-            bounds: None,
             free: true,
         }
     }
@@ -1637,7 +1614,6 @@ mod cpsat_test_fixtures {
         AutoParam {
             id: ValueCellId::new("S", member),
             param_type: Type::Bool,
-            bounds: None,
             free: false,
         }
     }
@@ -1799,7 +1775,6 @@ mod cpsat_test_fixtures {
         AutoParam {
             id: ValueCellId::new("S", member),
             param_type: Type::Int,
-            bounds: None,
             free: true,
         }
     }

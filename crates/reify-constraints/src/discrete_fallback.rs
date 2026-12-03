@@ -84,7 +84,6 @@ mod tests {
         AutoParam {
             id: vcid(ENTITY, member),
             param_type,
-            bounds: None,
             free: true,
         }
     }
