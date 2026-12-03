@@ -793,7 +793,7 @@ const DETECTORS: &[Detector] = &[
     Detector { token: pattern_flag::PDEAD,       in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Corpus(|ctx| pdead_dead_code::check(ctx).into()),                            jcodemunch: JcodemunchUse::Required { unexamined: None } },
     Detector { token: pattern_flag::PUNTESTED,   in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Corpus(|ctx| puntested::check(ctx).into()),                                  jcodemunch: JcodemunchUse::Required { unexamined: None } },
     Detector { token: pattern_flag::PLAYER,      in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Corpus(|ctx| player::check(ctx).into()),                                     jcodemunch: JcodemunchUse::Required { unexamined: None } },
-    Detector { token: pattern_flag::PTODO,       in_default_sweep: true,  refuses_empty_task_corpus: false, reads_tasks_db: true,  check: Check::Tree(Pattern::PTodo, |ctx, _| ptodo::check_with_stats(ctx).into()),                 jcodemunch: JcodemunchUse::Never },
+    Detector { token: pattern_flag::PTODO,       in_default_sweep: true,  refuses_empty_task_corpus: false, reads_tasks_db: true,  check: Check::Tree(Pattern::PTodo, |ctx, tracked| ptodo::check_with_stats(ctx, tracked).into()), jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::PDSSENTINEL, in_default_sweep: true,  refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDsSentinel, |ctx, tracked| pdssentinel::check(ctx, tracked).into()), jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::PDIAG,       in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDiag, |ctx, _| pdiag::check(ctx).into()),                           jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::PDOCCOVER,   in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDocCover, |ctx, _| pdoccover::check(ctx).into()),                   jcodemunch: JcodemunchUse::Never },
@@ -2652,10 +2652,7 @@ mod tests {
             let findings = run("PTODO,PCITE,PDSSENTINEL", &ctx);
 
             assert!(unexamined(&findings).is_empty(), "{findings:#?}");
-            // The dispatcher's one enumeration, plus one per row that still
-            // lists the tree itself through its transitional shim (PTODO,
-            // until it takes the dispatcher's listing).
-            assert_eq!(git.ls_files_calls(), 1 + 1);
+            assert_eq!(git.ls_files_calls(), 1);
         }
     }
 }

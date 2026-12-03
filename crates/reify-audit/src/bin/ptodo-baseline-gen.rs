@@ -59,6 +59,15 @@
 //!
 //! The human-readable `N fingerprint(s) emitted` line is kept alongside it as
 //! the operator-facing diagnostic; nothing keys on that one.
+//!
+//! ## Exit codes
+//!
+//! `0` when a baseline was rendered, even an empty one. `2` on `-h`/`--help`
+//! or a bad argument: neither renders a baseline, and the documented redirect
+//! has already truncated its target, so neither may report success. `3` when
+//! `git ls-files` cannot enumerate the tree (not a git work-tree, a git
+//! failure, or nothing tracked): nothing reaches stdout and no
+//! `@@PTODO_SCAN@@` line is emitted, because no scan ran.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -66,7 +75,7 @@ use std::path::PathBuf;
 // `NoopJCodemunchOps` is the library's: `ptodo::check` never touches the
 // jcodemunch seam, but `AuditContext` requires the field.
 use reify_audit::kind::Kind;
-use reify_audit::{AuditContext, Finding, NoopJCodemunchOps, RealGitOps, Subject};
+use reify_audit::{AuditContext, Finding, GitOps, NoopJCodemunchOps, RealGitOps, Subject};
 
 fn main() {
     // Minimal arg parse: `--project-root <path>` (default "."). A bare first
@@ -87,7 +96,9 @@ fn main() {
                      For the committed baseline, run DB-absent: REIFY_PTODO_TASKS_DB=/dev/null/tasks.db.\n\
                      Emits sorted, deduplicated `path :: kind :: text` fingerprints to stdout."
                 );
-                return;
+                // Exit 2, NOT 0: help renders no baseline, and the documented
+                // redirect has already truncated its target.
+                std::process::exit(2);
             }
             other if !other.starts_with('-') => project_root = other.to_string(),
             other => {
@@ -99,6 +110,13 @@ fn main() {
 
     let root = PathBuf::from(&project_root);
     let git = RealGitOps::new(root.clone());
+    let tracked = git.ls_files().unwrap_or_else(|e| {
+        eprintln!(
+            "ptodo-baseline-gen: cannot enumerate the tree: {e} — no baseline rendered; \
+             run inside a git work-tree whose `git ls-files` lists the tree"
+        );
+        std::process::exit(3);
+    });
     // `ptodo::check` opens its own tasks DB via `tasks_db_path(project_root)`
     // (honoring REIFY_PTODO_TASKS_DB); `conn`/`task_metadata` here are inert
     // placeholders the PTODO lanes never read.
@@ -107,7 +125,7 @@ fn main() {
     let jc = NoopJCodemunchOps;
     let ctx = AuditContext::new(root, &conn, &git, &jc);
 
-    let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx);
+    let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx, &tracked);
 
     // Keep only source-marker findings: swept source path (same boundary as
     // `baseline_is_well_formed`) AND not a G-allow advisory finding.
