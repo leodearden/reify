@@ -78,8 +78,8 @@
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, InputKey, Kind, KindId, Produced, Ref, Step};
 use reify_eval_source::{
-    ArgumentScope, CollectionMember, DeclaredType, Guard, KeyedEntry, Member, MemberKind,
-    MemberTable,
+    ArgumentScope, CollectionMember, DeclaredType, ForallOver, Guard, KeyedEntry, Member,
+    MemberKind, MemberTable,
 };
 
 use crate::content::content_of;
@@ -721,7 +721,9 @@ fn constraint_evaluation(
 /// one with a step no kind declares.
 fn ranges_over(member: &Member) -> Option<Vec<Step>> {
     match &member.collection {
-        Some(CollectionMember::Forall { over: Some(over) }) => step_map::core_steps(over).ok(),
+        Some(CollectionMember::Forall {
+            over: Some(ForallOver::Collection(steps)),
+        }) => step_map::core_steps(steps).ok(),
         _ => None,
     }
 }

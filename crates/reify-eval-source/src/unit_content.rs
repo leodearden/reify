@@ -17,7 +17,7 @@ use reify_ir::{CompiledExpr, CompiledExprKind, CompiledFunction};
 
 use crate::module_context::{ModuleContext, ModuleSet};
 use crate::reference_table::{
-    InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable, Roots,
+    ElementOf, InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable, Roots,
 };
 
 /// The version of the built-in code a unit's operators and built-in
@@ -293,7 +293,10 @@ impl<'m> InstanceReads<'m> {
                 let definition = match &reference.root {
                     ReferenceRoot::Instance => roots.instance,
                     ReferenceRoot::Writer => roots.writer?,
-                    ReferenceRoot::Element => roots.element?,
+                    ReferenceRoot::Element => match roots.element? {
+                        ElementOf::Instance(definition) => definition,
+                        ElementOf::Value(_) => return None,
+                    },
                     ReferenceRoot::Binder(_) => return None,
                 };
                 Some((reference.id.clone(), template_of(definition, modules)))

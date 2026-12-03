@@ -16,7 +16,7 @@ use reify_core::{
     DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathKey, PathName, PathStep,
     SourceSpan, Type,
 };
-use reify_ir::CompiledExprKind;
+use reify_ir::{CompiledExpr, CompiledExprKind};
 
 use crate::braces::{self, WrittenLet};
 use crate::braces_let_types::{self, BracesLetTypes, LetTyping};
@@ -31,6 +31,7 @@ use crate::local_scope::LocalScope;
 use crate::member_kind::{self, MemberKind};
 use crate::module_context::{ModuleContext, ModuleSet, identifier};
 use crate::recursion::SubEdge;
+use crate::reference_table::ElementOf;
 use crate::unit::{
     self, Argument, PendingUnit, Reader, UnitFrame, UnitScope, UnitSink, WrittenInstance,
 };
@@ -170,10 +171,19 @@ pub enum CollectionMember {
     /// A count constraint, the source of the count cell of the list
     /// collection `collection`.
     Count { collection: PathName },
-    /// A forall block, over the collection the member steps `over` reach
-    /// from the instance; `None` when what it ranges over is not such a
-    /// collection, which is not built.
-    Forall { over: Option<Vec<PathStep>> },
+    /// A forall block, over what `over` says; `None` when what it ranges
+    /// over is neither a collection of the table named alone nor a range of
+    /// `Int` or a list, which is not built.
+    Forall { over: Option<ForallOver> },
+}
+
+/// What a forall block ranges over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForallOver {
+    /// The collection the member steps reach from the instance.
+    Collection(Vec<PathStep>),
+    /// The values of this unit: a range of `Int`, or a list.
+    Values(UnitId),
 }
 
 /// One entry of a keyed collection.
@@ -693,35 +703,46 @@ impl Lowering<'_> {
     }
 
     /// The forall block `block`: what it ranges over, and the unit of its
-    /// constraint, a `Bool` about one element, which the block's variable
-    /// names. It ranges over a collection when what it is written over is a
-    /// collection of the table, named alone; only then, and for a constraint
-    /// written with no guard of its own, is the unit built. A block written
-    /// in braces ranges over no collection of the table, as a count
-    /// constraint written there counts none.
+    /// constraint, a `Bool` about one element or value, which the block's
+    /// variable names. It ranges over a collection when what it is written
+    /// over is a collection of the table, named alone, and over values when
+    /// that is a range of `Int` or a list, whose unit is built first; only
+    /// then, and for a constraint written with no guard of its own, is the
+    /// constraint's unit built. A block written in braces ranges over
+    /// nothing, as a count constraint written there counts none.
     fn forall(
         &mut self,
         block: &ForallConstraintDecl,
         written: &WrittenIn<'_, '_>,
         own: Option<&UnitScope<'_, '_>>,
     ) -> (Option<CollectionMember>, Option<UnitId>) {
-        let over = own
+        let ranged = own
             .filter(|_| written.braces.is_none())
-            .and_then(|own| self.ranged_over(&block.collection, own));
-        let unit = match (&over, &block.body) {
-            (Some(over), ForallConstraintBody::Constraint(constraint))
+            .and_then(|own| self.ranged(&block.collection, own));
+        let unit = match (&ranged, &block.body) {
+            (Some(ranged), ForallConstraintBody::Constraint(constraint))
                 if constraint.where_clause.is_none() =>
             {
+                let (stands_at, element) = match ranged {
+                    Ranged::Collection(over) => (
+                        ElementStanding::Instance(&over.written),
+                        ElementOf::Instance(over.element.clone()),
+                    ),
+                    Ranged::Values { value, .. } => (
+                        ElementStanding::Value(value),
+                        ElementOf::Value(value.clone()),
+                    ),
+                };
                 let binder = ElementBinder {
                     name: &block.variable,
-                    stands_at: ElementStanding::Instance(&over.written),
+                    stands_at,
                 };
                 let local = LocalScope {
                     element: Some(binder),
                     ..own_scope(self.scope, written)
                 };
                 let frame = UnitFrame {
-                    element: Some(over.element.clone()),
+                    element: Some(element),
                     ..self.own_frame(written)
                 };
                 let scope = UnitScope {
@@ -739,14 +760,35 @@ impl Lowering<'_> {
             }
             _ => None,
         };
-        let over = over.map(|over| vec![PathStep::Member(identifier(&over.collection))]);
+        let over = ranged.map(|ranged| match ranged {
+            Ranged::Collection(over) => {
+                ForallOver::Collection(vec![PathStep::Member(identifier(&over.collection))])
+            }
+            Ranged::Values { unit, .. } => ForallOver::Values(unit),
+        });
         (Some(CollectionMember::Forall { over }), unit)
     }
 
-    /// The collection of the table that `collection`, compiled in `own`,
-    /// names alone.
-    fn ranged_over(&mut self, collection: &Expr, own: &UnitScope<'_, '_>) -> Option<RangedOver> {
+    /// What a forall block written over `collection`, compiled once in
+    /// `own`, ranges over: a collection of the table named alone, or the
+    /// values of a range of `Int` or a list, whose compile becomes a unit.
+    fn ranged(&mut self, collection: &Expr, own: &UnitScope<'_, '_>) -> Option<Ranged> {
         let compiled = own.local.compile(collection, None, self.diagnostics);
+        if let Some(over) = self.ranged_over(&compiled) {
+            return Some(Ranged::Collection(over));
+        }
+        let value = value_type(&compiled.expr)?;
+        let unit = own.push(
+            compiled,
+            Reader::ForallRange,
+            collection.span,
+            &mut self.units,
+        );
+        Some(Ranged::Values { unit, value })
+    }
+
+    /// The collection of the table that `compiled` names alone.
+    fn ranged_over(&self, compiled: &CompiledSourceUnit) -> Option<RangedOver> {
         let [reference] = compiled.references.as_slice() else {
             return None;
         };
@@ -1273,6 +1315,32 @@ fn definitions_named(
             definitions_named(return_type, names, into);
         }
         TypeExprKind::IntegerLiteral(_) | TypeExprKind::Auto { .. } => {}
+    }
+}
+
+/// What a forall block ranges over, as the lowering finds it.
+enum Ranged {
+    /// A collection of the table, named alone.
+    Collection(RangedOver),
+    /// The values of the unit `unit`, each of type `value`.
+    Values { unit: UnitId, value: Type },
+}
+
+/// The type of each value a forall block's compiled range `range` holds,
+/// when the block ranges over its values: a range written with two `Int`
+/// bounds, or a list.
+fn value_type(range: &CompiledExpr) -> Option<Type> {
+    match (&range.kind, &range.result_type) {
+        (
+            CompiledExprKind::RangeConstructor {
+                lower: Some(lower),
+                upper: Some(upper),
+                ..
+            },
+            _,
+        ) if lower.result_type == Type::Int && upper.result_type == Type::Int => Some(Type::Int),
+        (_, Type::List(value)) => Some((**value).clone()),
+        _ => None,
     }
 }
 

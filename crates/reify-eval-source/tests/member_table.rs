@@ -1515,10 +1515,11 @@ fn a_forall_block_has_a_unit_about_its_element_or_value() {
         panic!("`Asm` writes two forall blocks: {:#?}", asm.members);
     };
 
+    let vents = vec![PathStep::Member(name("vents"))];
     assert_eq!(
         over_vents.collection,
         Some(CollectionMember::Forall {
-            over: Some(ForallOver::Collection(vec![PathStep::Member(name("vents"))]))
+            over: Some(ForallOver::Collection(vents))
         })
     );
     assert_eq!(

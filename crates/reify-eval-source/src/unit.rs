@@ -17,7 +17,7 @@ use crate::definition_scope::DefinitionNames;
 use crate::guard::{BracesGuards, Guard};
 use crate::local_scope::LocalScope;
 use crate::module_context::identifier;
-use crate::reference_table::ReferenceTable;
+use crate::reference_table::{ElementOf, ReferenceTable};
 use crate::unit_content::UnitContent;
 use crate::unit_id::UnitId;
 
@@ -126,6 +126,8 @@ pub(crate) enum Reader {
     Constraint,
     /// The count a count constraint gives the list collection of this name.
     Count(String),
+    /// What a forall block ranges over, a range or a list of values.
+    ForallRange,
     /// The condition of a guard: of the member or argument this reader names,
     /// or of a form that names nothing, a `where` block say, when `None`.
     Guard(Option<Box<Reader>>),
@@ -141,6 +143,10 @@ impl Reader {
             Reader::Argument { parameter, of } => format!("the argument `{parameter}` of `{of}`"),
             Reader::Constraint => format!("a constraint of `{}`", instance.name().as_str()),
             Reader::Count(collection) => format!("the count of `{collection}`"),
+            Reader::ForallRange => format!(
+                "what a forall block of `{}` ranges over",
+                instance.name().as_str()
+            ),
             Reader::Guard(Some(guarded)) => format!("the guard of {}", guarded.words(instance)),
             Reader::Guard(None) => format!("a guard of `{}`", instance.name().as_str()),
             Reader::InBraces { sub, reader } => match &**reader {
@@ -178,9 +184,9 @@ pub(crate) struct UnitFrame {
     /// The type of each `let` of the braces the unit is written in; empty
     /// for a unit written outside braces.
     pub(crate) braces_lets: BTreeMap<String, Type>,
-    /// The definition of the element a forall block ranges over, when the
-    /// unit is the block's and its variable names that element.
-    pub(crate) element: Option<DefinitionName>,
+    /// What a forall block's variable names, when the unit is the block's
+    /// constraint.
+    pub(crate) element: Option<ElementOf>,
 }
 
 /// The units one definition's table lowering compiles, each given the id of
@@ -235,7 +241,9 @@ impl UnitScope<'_, '_> {
         self.push(compiled, reader, expr.span, sink)
     }
 
-    fn push(
+    /// The unit of `compiled`, the expression at `span` already compiled in
+    /// this scope, which is not compiled again.
+    pub(crate) fn push(
         &self,
         compiled: CompiledSourceUnit,
         reader: Reader,

@@ -163,9 +163,19 @@ pub(crate) struct Roots<'r> {
     pub(crate) text: Option<&'r ModuleName>,
     /// The type of each `let` of the braces the unit is written in.
     pub(crate) braces_lets: &'r BTreeMap<String, Type>,
-    /// The definition of the element a forall block's variable names, in
-    /// the unit of the block's constraint.
-    pub(crate) element: Option<&'r DefinitionName>,
+    /// What a forall block's variable names, in the unit of the block's
+    /// constraint.
+    pub(crate) element: Option<&'r ElementOf>,
+}
+
+/// What a forall block's variable names.
+#[derive(Debug, Clone)]
+pub(crate) enum ElementOf {
+    /// An element of the collection it ranges over, an instance of this
+    /// definition.
+    Instance(DefinitionName),
+    /// One of the values it ranges over, of this type.
+    Value(Type),
 }
 
 /// Where a unit's reads that it may not make are reported: the unit, in
@@ -323,7 +333,10 @@ fn walked<'w, 'd, T: Tables>(
                     roots.instance.name().as_str()
                 )
             });
-            walk.standing = Standing::Instance(element.clone());
+            walk.standing = match element {
+                ElementOf::Instance(definition) => Standing::Instance(definition.clone()),
+                ElementOf::Value(ty) => tables.value(roots.text, ty),
+            };
             walk.outside = true;
             ReferenceRoot::Element
         }
