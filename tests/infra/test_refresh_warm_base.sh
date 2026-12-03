@@ -31,6 +31,7 @@
 #   F — --check-frag defrag signal: verdict token + extent count, read-only
 #   G — basecommit provenance: per-gen .basecommit stamp == --landed-commit, reaped with its gen
 #   H — buildroot provenance: per-gen .buildroot stamp == realpath(advancing worktree root)
+#   REAP — a retired generation leaves no sidecar: refresh creates each gen's reader .lock before the swap; the GC reaps .lock/.basecommit/.buildroot and the pin ref of retired gens whose dir is already gone, unless a reader holds the lock; a reap that fails for another reason warns with its exit status
 #   I — WIP refusal: advancing worktree with tracked WIP is refused; wording advises committing, never stashing
 #   LAND — landed-ness guard: a --landed-commit that is not an ancestor of refs/heads/main (or a repo without it, or an ancestry check git cannot evaluate) is refused before any copy; main's tip and its strict ancestors are accepted
 #   DEPS — debug/deps faithful copy: every hash variant in the advancing debug/deps reaches the new gen, incl. same-mtime registry variants (#8366)
@@ -811,6 +812,144 @@ assert "H3: live gen .buildroot present" test -f "${H3_GEN2}.buildroot"
 assert "H3: retired gen.1 dir GONE (reaped by GC)" test ! -d "$H3_GEN1"
 assert "H3: retired gen.1 .buildroot GONE (reaped with its gen — no orphan)" \
     test ! -f "${H3_GEN1}.buildroot"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block REAP — a retired generation leaves no sidecar (task 9183)
+#
+# Every <base>.gen.<N>.lock/.basecommit/.buildroot lives exactly as long as its
+# gen. Refresh creates the gen's reader lock before the swap, so a reader never
+# has to; the Step-6 GC finds a retired gen through its sidecars as well as its
+# dir, so the leftovers of a gen whose dir is already gone (an interrupted reap,
+# a reader that re-created the lock) are reaped too. A held lock still defers.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block REAP: a retired generation leaves no sidecar ---"
+
+# _reap_case <tag>: a fresh lane and base for one case. Sets REAP_TMP, REAP_LANE,
+# REAP_ADV, REAP_HEAD and REAP_BASE.
+_reap_case() {
+    REAP_TMP="$(mktemp -d "/tmp/test-refresh-warm-base-reap-$1-XXXXXX")"
+    _TMPDIRS+=("$REAP_TMP")
+    REAP_LANE="$(mk_git_advancing "$REAP_TMP")"
+    REAP_ADV="$REAP_LANE/advancing"
+    REAP_HEAD="$(git -C "$REAP_LANE" rev-parse HEAD)"
+    echo "content" > "$REAP_ADV/file.txt"
+    REAP_BASE="$REAP_TMP/base"
+}
+
+_reap_refresh() {
+    reset_calls
+    REIFY_TEST_REFLINK_OK=1 run_helper "$REAP_ADV" "$REAP_BASE" --landed-commit "$REAP_HEAD"
+}
+
+# _none_exist <path>...: true when no path exists (a dangling symlink counts).
+_none_exist() {
+    local p
+    for p in "$@"; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            echo "still present: $p"
+            return 1
+        fi
+    done
+}
+
+# REAP1: a refresh creates the reader lock of the gen it promotes.
+_reap_case reap1
+_reap_refresh
+assert "REAP1: refresh exits 0" test "$RC" -eq 0
+REAP1_GEN="$(readlink "$REAP_BASE")"
+assert "REAP1: the live gen's .lock exists as a regular file after refresh" test -f "${REAP1_GEN}.lock"
+assert "REAP1: beside its .basecommit" test -f "${REAP1_GEN}.basecommit"
+assert "REAP1: and its .buildroot" test -f "${REAP1_GEN}.buildroot"
+
+# REAP2: leftovers of gens whose dir is gone are reaped (the live-pool shape:
+# lock-only orphans, and a gen with all three sidecars but no dir). A decoy whose
+# gen "number" is not numeric is not a gen sidecar and survives.
+_reap_case reap2
+: > "${REAP_BASE}.gen.3.lock"
+: > "${REAP_BASE}.gen.125.lock"
+printf '%s' "$REAP_HEAD" > "${REAP_BASE}.gen.125.basecommit"
+printf '%s' "$REAP_LANE" > "${REAP_BASE}.gen.125.buildroot"
+printf '%s' "$REAP_HEAD" > "${REAP_BASE}.gen.7.basecommit"
+: > "${REAP_BASE}.gen.x.lock"
+_reap_refresh
+assert "REAP2: refresh exits 0" test "$RC" -eq 0
+assert "REAP2: every orphaned sidecar of a dirless numeric gen is reaped" \
+    _none_exist "${REAP_BASE}.gen.3.lock" \
+        "${REAP_BASE}.gen.125.lock" "${REAP_BASE}.gen.125.basecommit" "${REAP_BASE}.gen.125.buildroot" \
+        "${REAP_BASE}.gen.7.basecommit"
+assert "REAP2: the non-numeric decoy ${REAP_BASE##*/}.gen.x.lock survives" test -e "${REAP_BASE}.gen.x.lock"
+
+# REAP3: a held lock defers the reap of a dirless gen's sidecars; once released,
+# the next refresh reaps them.
+_reap_case reap3
+: > "${REAP_BASE}.gen.4.lock"
+printf '%s' "$REAP_HEAD" > "${REAP_BASE}.gen.4.basecommit"
+exec {REAP3_FD}<>"${REAP_BASE}.gen.4.lock"
+flock -s "$REAP3_FD"
+_reap_refresh
+assert "REAP3: refresh with the reader holding gen.4's lock exits 0" test "$RC" -eq 0
+assert "REAP3: a held lock defers the reap — gen.4.lock survives" test -e "${REAP_BASE}.gen.4.lock"
+assert "REAP3: a held lock defers the reap — gen.4.basecommit survives" test -e "${REAP_BASE}.gen.4.basecommit"
+flock -u "$REAP3_FD"
+exec {REAP3_FD}<&-
+_reap_refresh
+assert "REAP3: refresh after the reader released exits 0" test "$RC" -eq 0
+assert "REAP3: once released, gen.4's lock and .basecommit are reaped" \
+    _none_exist "${REAP_BASE}.gen.4.lock" "${REAP_BASE}.gen.4.basecommit"
+
+# REAP4: an interrupted reap — the gen dir is gone but its sidecars and pin ref
+# remain. The next refresh reaps them, pin ref included.
+_reap_case reap4
+_reap_refresh
+assert "REAP4: refresh #1 exits 0" test "$RC" -eq 0
+REAP4_GEN1="$(readlink "$REAP_BASE")"
+touch "${REAP4_GEN1}.lock"
+exec {REAP4_FD}<>"${REAP4_GEN1}.lock"
+flock -s "$REAP4_FD"
+echo "content2" > "$REAP_ADV/file2.txt"
+_reap_refresh
+assert "REAP4: refresh #2 (reader holds gen.1) exits 0" test "$RC" -eq 0
+REAP4_GEN2="$(readlink "$REAP_BASE")"
+assert "REAP4: control — the kept gen.1 keeps its .lock" test -e "${REAP4_GEN1}.lock"
+assert "REAP4: control — the kept gen.1 keeps its .basecommit" test -f "${REAP4_GEN1}.basecommit"
+assert "REAP4: control — the kept gen.1 keeps its .buildroot" test -f "${REAP4_GEN1}.buildroot"
+assert "REAP4: control — the live gen keeps its .basecommit" test -f "${REAP4_GEN2}.basecommit"
+assert "REAP4: control — the live gen keeps its .buildroot" test -f "${REAP4_GEN2}.buildroot"
+flock -u "$REAP4_FD"
+exec {REAP4_FD}<&-
+rm -rf "$REAP4_GEN1"
+echo "content3" > "$REAP_ADV/file3.txt"
+_reap_refresh
+assert "REAP4: refresh #3 exits 0" test "$RC" -eq 0
+REAP4_LIVE="$(readlink "$REAP_BASE")"
+assert "REAP4: the dirless gen.1's .lock, .basecommit and .buildroot are reaped" \
+    _none_exist "${REAP4_GEN1}.lock" "${REAP4_GEN1}.basecommit" "${REAP4_GEN1}.buildroot"
+REAP4_REFS="$(git -C "$REAP_LANE" for-each-ref --format='%(refname)' refs/reify/warm-base/)"
+assert "REAP4: exactly one pin ref remains, the live gen's (the orphan's pin ref is deleted)" \
+    bash -c '[ "$(printf "%s\n" "$1" | grep -c .)" -eq 1 ] && [ "${1##*/}" = "$2" ]' \
+        _ "$REAP4_REFS" "${REAP4_LIVE##*.gen.}"
+
+# REAP5: a reap that fails for any reason but a held lock says so — a warning
+# naming the exit status, never "reader in-flight" — and the gen keeps its dir
+# and sidecars for the next refresh. The lock is a self-referencing symlink,
+# which no open can follow (ELOOP, as root too).
+_reap_case reap5
+_reap_refresh
+assert "REAP5: refresh #1 exits 0" test "$RC" -eq 0
+REAP5_GEN1="$(readlink "$REAP_BASE")"
+rm -f "${REAP5_GEN1}.lock"
+ln -s "${REAP5_GEN1##*/}.lock" "${REAP5_GEN1}.lock"
+echo "content2" > "$REAP_ADV/file2.txt"
+_reap_refresh
+assert "REAP5: refresh #2 exits 0 (a failed reap does not fail the refresh)" test "$RC" -eq 0
+assert "REAP5: stderr warns that gen.1 could not be reaped, naming the exit status" \
+    bash -c 'printf "%s\n" "$1" | grep -F "[warn]" | grep -F "could not reap" | grep -F "$2" | grep -qE "exit [0-9]+"' \
+        _ "$ERR_OUT" "$REAP5_GEN1"
+assert "REAP5: stderr does not claim a reader holds gen.1" \
+    bash -c '! printf "%s\n" "$1" | grep -F "reader in-flight" | grep -qF "$2"' _ "$ERR_OUT" "$REAP5_GEN1"
+assert "REAP5: the unreaped gen.1 keeps its dir" test -d "$REAP5_GEN1"
+assert "REAP5: and its .basecommit" test -f "${REAP5_GEN1}.basecommit"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block I — the provenance WIP refusal message (task 5981)
