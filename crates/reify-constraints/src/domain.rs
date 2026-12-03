@@ -1,12 +1,19 @@
-//! An auto param's domain policy below the solver: how a composed box treats a
-//! strict derived side, and the dimension-default box.
+//! An auto param's feasible domain, below the solver: the per-auto carrier
+//! every consumer reads ([`ParamDomain`], one per auto in a [`DomainTable`]),
+//! the policy a composed box applies to an open side ([`StrictBound`]), and
+//! the dimension-default box.
+//!
+//! The table has one producer, `solver::derive_domains`; this module holds the
+//! types, their invariants and the projections each consumer reads, and
+//! imports nothing from the solver layer.
 
-use reify_core::{DimensionVector, Type};
-use reify_ir::{AutoParam, dimension_of};
+use std::collections::HashSet;
 
-/// What a composed box does with a derived side whose tightest bound is STRICT
-/// (`>`/`<`). One variant per consumer named in solver/derive's module doc; a
-/// non-strict side is used at its own value under every variant.
+use reify_core::{ConstraintNodeId, Diagnostic, DiagnosticCode, DimensionVector, Type};
+use reify_ir::{AutoParam, Completeness, SolveResult, Value, dimension_of};
+
+/// What a composed box does with a side that is OPEN (`>`/`<`). One variant
+/// per consumer; a closed side is used at its own value under every variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StrictBound {
     /// SEED boxes: the bound's own value — a start point may sit on it.
@@ -28,19 +35,15 @@ pub(crate) enum StrictBound {
 }
 
 impl StrictBound {
-    /// The value one derived side contributes to a composed box, or `None` when
-    /// the side is dropped. `inward` moves a value one representable step into
+    /// The value one side contributes to a composed box, or `None` when the
+    /// side is dropped. `inward` moves a value one representable step into
     /// the interval from this side.
-    pub(crate) fn side_value(
-        self,
-        side: Option<(f64, bool)>,
-        inward: fn(f64) -> f64,
-    ) -> Option<f64> {
-        let (value, strict) = side?;
-        match (strict, self) {
-            (false, _) | (true, StrictBound::Kept) => Some(value),
-            (true, StrictBound::Dropped) => None,
-            (true, StrictBound::SteppedInside) => Some(inward(value)),
+    pub(crate) fn side_value(self, side: Option<&Endpoint>, inward: fn(f64) -> f64) -> Option<f64> {
+        match (side?, self) {
+            (Endpoint::Closed { value, .. }, _)
+            | (Endpoint::Open { value, .. }, StrictBound::Kept) => Some(*value),
+            (Endpoint::Open { .. }, StrictBound::Dropped) => None,
+            (Endpoint::Open { value, .. }, StrictBound::SteppedInside) => Some(inward(*value)),
         }
     }
 }
@@ -62,6 +65,396 @@ pub(crate) fn effective_bounds(param: &AutoParam) -> (f64, f64) {
     param
         .bounds
         .unwrap_or_else(|| default_bounds_for(&param.param_type))
+}
+
+/// What set one side of a domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BoundSource {
+    /// A constraint of the model, read by the derivation.
+    Constraint(ConstraintNodeId),
+}
+
+impl BoundSource {
+    /// The constraint a refutation built on this side names.
+    fn narrowing(&self) -> ConstraintNodeId {
+        match self {
+            BoundSource::Constraint(id) => id.clone(),
+        }
+    }
+}
+
+/// One side of a domain: closed (`>=`/`<=`) or open (`>`/`<`), with the source
+/// that set it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Endpoint {
+    Closed { value: f64, source: BoundSource },
+    Open { value: f64, source: BoundSource },
+}
+
+impl Endpoint {
+    pub(crate) fn value(&self) -> f64 {
+        match self {
+            Endpoint::Closed { value, .. } | Endpoint::Open { value, .. } => *value,
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(self, Endpoint::Open { .. })
+    }
+
+    pub(crate) fn source(&self) -> &BoundSource {
+        match self {
+            Endpoint::Closed { source, .. } | Endpoint::Open { source, .. } => source,
+        }
+    }
+}
+
+/// Whether an auto ranges over the reals or the integers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Integrality {
+    Real,
+    Integer,
+}
+
+impl Integrality {
+    fn of(ty: &Type) -> Self {
+        match ty {
+            Type::Int => Integrality::Integer,
+            _ => Integrality::Real,
+        }
+    }
+}
+
+/// An explicit set of the values an auto may take: non-empty, free of
+/// `Value::Undef`, and free of duplicates, in first-occurrence order.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FiniteDomain {
+    members: Vec<Value>,
+}
+
+/// Why a value list is not a [`FiniteDomain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FiniteDomainError {
+    Empty,
+    UndefMember,
+}
+
+impl FiniteDomain {
+    pub(crate) fn new(members: Vec<Value>) -> Result<Self, FiniteDomainError> {
+        if members.iter().any(|member| matches!(member, Value::Undef)) {
+            return Err(FiniteDomainError::UndefMember);
+        }
+        let mut unique: Vec<Value> = Vec::with_capacity(members.len());
+        for member in members {
+            if !unique.contains(&member) {
+                unique.push(member);
+            }
+        }
+        if unique.is_empty() {
+            return Err(FiniteDomainError::Empty);
+        }
+        Ok(Self { members: unique })
+    }
+
+    pub(crate) fn members(&self) -> &[Value] {
+        &self.members
+    }
+}
+
+/// The sides one auto has gathered so far: the accumulator every source of
+/// sides is merged through, and the one home of the tie rule.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Sides {
+    lo: Option<Endpoint>,
+    hi: Option<Endpoint>,
+}
+
+impl Sides {
+    /// Keep the tighter (larger) low side. On an exact value tie an open
+    /// candidate replaces a closed side and never the reverse: `{p > c}` is a
+    /// proper subset of `{p ≥ c}`.
+    pub(crate) fn tighten_lo(&mut self, candidate: Endpoint) {
+        if Self::tightens(self.lo.as_ref(), &candidate, |new, cur| new > cur) {
+            self.lo = Some(candidate);
+        }
+    }
+
+    /// Keep the tighter (smaller) high side, under the same tie rule as
+    /// [`Sides::tighten_lo`].
+    pub(crate) fn tighten_hi(&mut self, candidate: Endpoint) {
+        if Self::tightens(self.hi.as_ref(), &candidate, |new, cur| new < cur) {
+            self.hi = Some(candidate);
+        }
+    }
+
+    fn tightens(
+        current: Option<&Endpoint>,
+        candidate: &Endpoint,
+        inside: fn(f64, f64) -> bool,
+    ) -> bool {
+        current.is_none_or(|current| {
+            inside(candidate.value(), current.value())
+                || (candidate.value() == current.value()
+                    && candidate.is_open()
+                    && !current.is_open())
+        })
+    }
+
+    pub(crate) fn lo(&self) -> Option<&Endpoint> {
+        self.lo.as_ref()
+    }
+
+    pub(crate) fn hi(&self) -> Option<&Endpoint> {
+        self.hi.as_ref()
+    }
+}
+
+/// A proof that no point satisfies the constraints: the constraint whose
+/// narrowing emptied an auto's domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Refuted {
+    narrowing: ConstraintNodeId,
+}
+
+impl Refuted {
+    pub(crate) fn new(narrowing: ConstraintNodeId) -> Self {
+        Self { narrowing }
+    }
+
+    pub(crate) fn narrowing(&self) -> &ConstraintNodeId {
+        &self.narrowing
+    }
+
+    /// The solve outcome a refutation is reported as: `Infeasible`, carrying
+    /// one `ConstraintRefuted` error naming the narrowing constraint.
+    pub(crate) fn into_solve_result(self) -> SolveResult {
+        let narrowing = self.narrowing;
+        SolveResult::Infeasible {
+            diagnostics: vec![
+                Diagnostic::error(Completeness::Refuted { narrowing }.describe())
+                    .with_code(DiagnosticCode::ConstraintRefuted),
+            ],
+        }
+    }
+}
+
+/// Why [`ParamDomain::int_range`] has no integer range to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntRangeRefusal {
+    /// The auto is not integer-valued.
+    NotInteger,
+    /// A side is missing.
+    Unbounded,
+    /// A side is not a finite number.
+    NonFinite,
+    /// A side lies outside the `i64` range.
+    OutOfI64,
+    /// No integer lies between the sides.
+    Empty,
+}
+
+/// One auto's feasible domain: its sides, each with the source that set it,
+/// whether it is integer-valued, an optional explicit value set, and the base
+/// box a missing side falls back to.
+///
+/// INVARIANT: the low side's value is not above the high side's, enforced by
+/// [`ParamDomain::new`], the only constructor. Equal sides are a degenerate
+/// domain, not a refutation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ParamDomain {
+    lo: Option<Endpoint>,
+    hi: Option<Endpoint>,
+    integrality: Integrality,
+    finite: Option<FiniteDomain>,
+    base: (f64, f64),
+}
+
+impl ParamDomain {
+    /// The domain of `param` bounded by `sides`, or the refutation naming the
+    /// high side's source when the sides cross.
+    pub(crate) fn new(param: &AutoParam, sides: Sides) -> Result<Self, Refuted> {
+        let Sides { lo, hi } = sides;
+        if let (Some(low), Some(high)) = (&lo, &hi)
+            && low.value() > high.value()
+        {
+            return Err(Refuted::new(high.source().narrowing()));
+        }
+        Ok(Self {
+            lo,
+            hi,
+            integrality: Integrality::of(&param.param_type),
+            finite: None,
+            base: effective_bounds(param),
+        })
+    }
+
+    pub(crate) fn lo(&self) -> Option<&Endpoint> {
+        self.lo.as_ref()
+    }
+
+    pub(crate) fn hi(&self) -> Option<&Endpoint> {
+        self.hi.as_ref()
+    }
+
+    pub(crate) fn integrality(&self) -> Integrality {
+        self.integrality
+    }
+
+    pub(crate) fn finite(&self) -> Option<&FiniteDomain> {
+        self.finite.as_ref()
+    }
+
+    /// The SEED box ([`StrictBound::Kept`]): the sides, each missing one taken
+    /// from the base box. `None` when no side is known or the composition is
+    /// not a finite `lo < hi` box.
+    pub(crate) fn seed_box(&self) -> Option<(f64, f64)> {
+        if self.lo.is_none() && self.hi.is_none() {
+            return None;
+        }
+        self.composed(StrictBound::Kept)
+    }
+
+    /// The CLAMP box under `policy`, falling back to the base box WHOLESALE
+    /// when the composition is not a finite `lo < hi` box.
+    pub(crate) fn clamp_box(&self, policy: StrictBound) -> (f64, f64) {
+        self.composed(policy).unwrap_or(self.base)
+    }
+
+    /// Each side mapped through `policy`, intersected with the base box.
+    fn composed(&self, policy: StrictBound) -> Option<(f64, f64)> {
+        let (base_lo, base_hi) = self.base;
+        let lo = policy
+            .side_value(self.lo.as_ref(), f64::next_up)
+            .map_or(base_lo, |v| v.max(base_lo));
+        let hi = policy
+            .side_value(self.hi.as_ref(), f64::next_down)
+            .map_or(base_hi, |v| v.min(base_hi));
+        (lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi))
+    }
+
+    /// The inclusive integer range between the sides: a closed side rounds
+    /// inward (`ceil` below, `floor` above), an open side `c` excludes `c`
+    /// (`floor(c) + 1` below, `ceil(c) − 1` above). Uncapped: how large a
+    /// range a consumer accepts is the consumer's budget.
+    pub(crate) fn int_range(&self) -> Result<(i64, i64), IntRangeRefusal> {
+        if self.integrality != Integrality::Integer {
+            return Err(IntRangeRefusal::NotInteger);
+        }
+        let (Some(lo), Some(hi)) = (&self.lo, &self.hi) else {
+            return Err(IntRangeRefusal::Unbounded);
+        };
+        let lo = match lo {
+            Endpoint::Closed { value, .. } => value.ceil(),
+            Endpoint::Open { value, .. } => value.floor() + 1.0,
+        };
+        let hi = match hi {
+            Endpoint::Closed { value, .. } => value.floor(),
+            Endpoint::Open { value, .. } => value.ceil() - 1.0,
+        };
+        if !lo.is_finite() || !hi.is_finite() {
+            return Err(IntRangeRefusal::NonFinite);
+        }
+        let i64_range = (i64::MIN as f64)..=(i64::MAX as f64);
+        if !i64_range.contains(&lo) || !i64_range.contains(&hi) {
+            return Err(IntRangeRefusal::OutOfI64);
+        }
+        if lo > hi {
+            return Err(IntRangeRefusal::Empty);
+        }
+        Ok((lo as i64, hi as i64))
+    }
+
+    /// The base-box value standing in for each MISSING side — the bound a
+    /// solve over this domain falls back to where no source bounded it.
+    pub(crate) fn default_bounded_sides(&self) -> (Option<f64>, Option<f64>) {
+        (
+            self.lo.is_none().then_some(self.base.0),
+            self.hi.is_none().then_some(self.base.1),
+        )
+    }
+}
+
+/// One [`ParamDomain`] per auto param, in auto order, plus the derivation's
+/// blind spots: the autos some constraint mentions but the derivation could
+/// not read as a bound on them (esc-5711-3). A missing side of a blind-spot
+/// auto is no evidence that the model left it unbounded.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DomainTable {
+    domains: Vec<ParamDomain>,
+    blind_spots: HashSet<usize>,
+}
+
+impl DomainTable {
+    /// One domain per entry of `autos`, from the sides gathered for it; the
+    /// first auto whose sides cross refutes the whole table.
+    ///
+    /// # Panics
+    ///
+    /// When `sides` does not hold exactly one entry per auto.
+    pub(crate) fn new(
+        autos: &[AutoParam],
+        sides: Vec<Sides>,
+        blind_spots: HashSet<usize>,
+    ) -> Result<Self, Refuted> {
+        assert_eq!(
+            autos.len(),
+            sides.len(),
+            "a domain table holds one entry per auto param"
+        );
+        let domains = autos
+            .iter()
+            .zip(sides)
+            .map(|(param, sides)| ParamDomain::new(param, sides))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            domains,
+            blind_spots,
+        })
+    }
+
+    /// The domain of the auto at index `i`.
+    pub(crate) fn get(&self, i: usize) -> Option<&ParamDomain> {
+        self.domains.get(i)
+    }
+
+    /// The autos the derivation could not read a bound from (abstention).
+    pub(crate) fn blind_spots(&self) -> &HashSet<usize> {
+        &self.blind_spots
+    }
+
+    /// Every auto's [`ParamDomain::seed_box`], its base box where it has none.
+    pub(crate) fn seed_boxes(&self) -> Vec<(f64, f64)> {
+        self.domains
+            .iter()
+            .map(|domain| domain.seed_box().unwrap_or(domain.base))
+            .collect()
+    }
+
+    /// Every auto's [`ParamDomain::clamp_box`] under `policy`.
+    pub(crate) fn clamp_boxes(&self, policy: StrictBound) -> Vec<(f64, f64)> {
+        self.domains
+            .iter()
+            .map(|domain| domain.clamp_box(policy))
+            .collect()
+    }
+
+    /// Every auto's base box, ignoring its sides.
+    pub(crate) fn default_boxes(&self) -> Vec<(f64, f64)> {
+        self.domains.iter().map(|domain| domain.base).collect()
+    }
+
+    /// The autos with a side no source bounded, each with
+    /// [`ParamDomain::default_bounded_sides`]. A two-sided auto is omitted,
+    /// and so is a blind spot: its missing side is no evidence (abstention).
+    pub(crate) fn default_bounded_sides(&self) -> Vec<(usize, (Option<f64>, Option<f64>))> {
+        self.domains
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.blind_spots.contains(i))
+            .map(|(i, domain)| (i, domain.default_bounded_sides()))
+            .filter(|(_, (lo, hi))| lo.is_some() || hi.is_some())
+            .collect()
+    }
 }
 
 #[cfg(test)]

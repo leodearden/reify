@@ -631,12 +631,13 @@ fn compose_interval(
     policy: StrictBound,
 ) -> Option<(f64, f64)> {
     let (base_lo, base_hi) = effective_bounds(param);
-    let lo = policy
-        .side_value(interval.lo, f64::next_up)
-        .map_or(base_lo, |v| v.max(base_lo));
-    let hi = policy
-        .side_value(interval.hi, f64::next_down)
-        .map_or(base_hi, |v| v.min(base_hi));
+    let side_value = |side: Option<(f64, bool)>, inward: fn(f64) -> f64| match (side?, policy) {
+        ((value, false), _) | ((value, true), StrictBound::Kept) => Some(value),
+        ((_, true), StrictBound::Dropped) => None,
+        ((value, true), StrictBound::SteppedInside) => Some(inward(value)),
+    };
+    let lo = side_value(interval.lo, f64::next_up).map_or(base_lo, |v| v.max(base_lo));
+    let hi = side_value(interval.hi, f64::next_down).map_or(base_hi, |v| v.min(base_hi));
     (lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi))
 }
 
