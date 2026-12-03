@@ -65,7 +65,7 @@ One sequence of host calls is one schedule: `Executor::turn` runs every ready bo
 
 ## Coverage record
 
-Last confirmed against the code at main `5441597e93` (2026-12-03). The check describes these, in `crates/reify-eval-core/src/`:
+Last confirmed against the code at main `c6dfa7c4f9` (2026-12-03). The check describes these, in `crates/reify-eval-core/src/`:
 
 | File | What |
 |---|---|
@@ -78,21 +78,22 @@ Last confirmed against the code at main `5441597e93` (2026-12-03). The check des
 | `finish.rs` | `filed` |
 | `kept.rs` | `inherits`, `take_over` |
 | `confirm.rs` | `Walk` (which inherited entries are dirty, re-checked or deferred), `Confirmer::check` |
+| `confirming.rs` | `Confirming`: `start`, `step`, `walk_on`, `settled`, `dropped` |
 | `index.rs`, `requests.rs`, `snapshot.rs` | what is kept and inherited: `Indexes::inherit`, `Entry::is_inheritable`, a request's demand, `Snapshot::edit`'s record of what it changed |
-| `executor.rs` | `step_lookup`, `follow`, `step_check`, `open_check`, `next_record`, `found`, `miss`, `finish`, `withdraw`, `open_view` (what a substitution's refs walked through), `work_out_declared_by_run`, `selected_store`; `evaluate` and `end` as they inherit and let go, `start_walk`, `recheck`, `step_confirmer`, `answer_again`, `walk_on_snapshot`, `end_walk` |
+| `executor.rs` | `step_lookup`, `follow`, `step_check`, `open_check`, `next_record`, `found`, `miss`, `finish`, `withdraw`, `open_view` (what a substitution's refs walked through), `work_out_declared_by_run`, `selected_store`; `evaluate` and `end` as they inherit and let go, `recheck`, `step_confirmer`, `answer_again`, `walk_on_snapshot`, which drive `Confirming` |
 | `builder.rs`, `host.rs` | `Builder::rested_on_alternatives`, `Builder::on_store`, `Core::selected_store` |
 
 To see whether the covered code moved since the sync commit:
 
 ```
-git diff --stat 5441597e93 -- crates/reify-eval-core/src/{store,key,lookup,rested_on,recorder,record,dependence,finish,kept,confirm,index,requests,snapshot,executor,builder,host}.rs
+git diff --stat c6dfa7c4f9 -- crates/reify-eval-core/src/{store,key,lookup,rested_on,recorder,record,dependence,finish,kept,confirm,confirming,index,requests,snapshot,executor,builder,host}.rs
 ```
 
 If it prints anything, read the diff against this record before trusting a pass. Move the sync commit forward only after you have confirmed, at the new commit, that the families still reach the code that changed: the check passes, the counts are above zero, and for a change to a rule the mutant for that rule below still fails. Use `/maintain-formal-verification-skill` to do that as a pass of its own.
 
 ## Shown to fail
 
-Each of these was applied to the source as a scratch change at the sync commit, the command above was run, and the change was dropped. A family is said to catch a variant by a wrong answer unless the row says it was by its counts. The rows down to the one for #10563's level were applied before the inheriting walk was added, and the store walk's counts were the same after it, line for line; the last four rows were applied with it.
+Each of these was applied to the source as a scratch change, the command above was run, and the change was dropped. A family is said to catch a variant by a wrong answer unless the row says it was by its counts. The rows down to the one for #10563's level were applied at main `5441597e93`, before the inheriting walk was added; the store walk's counts were the same after it, line for line, and every line those rows break is unchanged at the sync commit, where #10933 changed `executor.rs` only in the calls that drive the confirmation. The last four rows were applied at the sync commit, after #10933 moved the confirmation's state into `confirming.rs`.
 
 | Broken variant | Caught by |
 |---|---|
@@ -110,7 +111,7 @@ Each of these was applied to the source as a scratch change at the sync commit, 
 | `Recording::declared_by_independent_run` or `recorder::declared_by_independent_run` does nothing, or `Recording::answered` needs an unpinned read as well as an independent declarer before it refuses | independent-call family: the solve is filed and found after an edit to the call's sites |
 | `Dependence::is_own` always false, or `Answers::items` never marks an item depended (the level of #10563, which decides what depended on a view's own substitution) | by counts only, and no answer differs: with each, the two-depths family tells nothing from the store; with the first, the independent-call family's solve is filed and found; with the second, the limits family finds no stored solve. Counting every read as not depended makes a record pin more, so it changes what is reused and not what is answered |
 | `confirm::Walk::dirty_readers` dirties nothing | inheriting walk, guard family, after one ask: root/b asked on y = 2, then on y = 5 edited from it, answers 3 where a fresh core answers 6; also the call's-child, roots and sibling-instances families |
-| `Executor::step_confirmer` takes a read that differs as one that is the same | inheriting walk: the guard, call's-child, roots and sibling-instances families |
+| `Confirming::step` takes a read that differs as one that is the same | inheriting walk: the guard, call's-child, roots and sibling-instances families |
 | `kept::take_over` does not count an entry left out of what is inherited as a place that changed | inheriting walk: the call's-child, roots and sibling-instances families |
 | `kept::inherits` inherits across limit settings | inheriting walk, limits family, after one ask: root/inner/solve asked with the children setting set, then on a snapshot with it unset, answers `TooManyChildren` where a fresh core solves at 3; also the guard family |
 
@@ -123,7 +124,7 @@ Each of these was applied to the source as a scratch change at the sync commit, 
 - **The record's hash and member order.** `Member::encode` or `Frame::encode` doing nothing; `Recording::next` constant; `named` with `>=`. Whether any of these can change an answer was not established.
 - **What the check does not observe.** Fields of an index entry (`reads`, `children_declared`, `opened_view`, `under_declared_child`, `touched`), `Lookup::children`, `Lookup::check_view`, `Chain::has_read_through_view`, `Store::clear`. The check compares answers; the whole binary catches some of these and not others.
 - **Faults the oracle shares.** A fault that changes what a core on an empty store answers too, such as the children-limit failure not being applied.
-- **Code no walk reaches** (shown at main `5441597e93`; see "Not covered"). `Executor::open_view` not calling `recorder::opened_inside`, so that a view opened inside a view leaves the enclosing openers' records fileable, passes this check and fails one test of `tests/eval_core/nested_views.rs`.
+- **Code no walk reaches** (shown at main `5441597e93`, unchanged since; see "Not covered"). `Executor::open_view` not calling `recorder::opened_inside`, so that a view opened inside a view leaves the enclosing openers' records fileable, passes this check and fails one test of `tests/eval_core/nested_views.rs`.
 
 To repeat the measurement: `cargo mutants --in-place -p reify-eval-core -d . -F '<file or function regex>' --test-package reify-eval-core --cargo-test-arg=--test --cargo-test-arg=eval_core -- store_validity`, in a worktree with a warm `target/`. Check the `--list` count first: the name filters do not exclude the tool's "delete field" mutants. A run that is killed can leave one source file mutated; `git checkout -- crates` restores it.
 
