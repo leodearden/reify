@@ -2362,7 +2362,11 @@ fn pdoccover_reads_the_enumeration_it_is_handed() {
         vec!["alpha_op", "delta_op", "gamma_op"],
         "the handed listing's undocumented names must be reported; got {findings:?}"
     );
-    assert_eq!(h.git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
+    assert_eq!(
+        h.git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
+    );
 }
 
 /// A file that is TRACKED but unreadable (listed in the index, absent from the

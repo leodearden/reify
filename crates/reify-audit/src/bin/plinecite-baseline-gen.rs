@@ -17,8 +17,8 @@
 //! `plinecite::check` settles; the bytes are
 //! `plinecite_baseline::render_baseline`. Argv, the stdout/stderr split and
 //! the exit-code contract are the shared `ratchet_ledger::regenerator`
-//! driver's. Its refusal (exit `3`, nothing on stdout) here means no tracked
-//! file is in scope, which is also what any git failure degrades to.
+//! driver's. Its refusal (exit `3`, nothing on stdout) here also covers a
+//! tree with no tracked file in scope.
 
 use std::process::ExitCode;
 

@@ -505,7 +505,11 @@ fn plinecite_reads_the_enumeration_it_is_handed() {
         "the handed listing's cite must be reported; got {findings:#?}"
     );
     assert_eq!(findings[0].subject_key(), STDLIB);
-    assert_eq!(harness.git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
+    assert_eq!(
+        harness.git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
+    );
 }
 
 #[test]
