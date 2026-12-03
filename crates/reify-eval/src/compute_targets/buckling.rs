@@ -1321,33 +1321,109 @@ mod tests {
         crate::compute_targets::stdlib_inputs::test_support::point_load(force, down())
     }
 
-    /// Pressure and Gravity contribute nothing: honouring them is #7081's,
-    /// refusing them on buckling #5802's.
     #[test]
-    fn total_point_load_sums_bare_and_force_dimensioned_point_loads_only() {
+    fn total_point_load_sums_point_load_forces() {
         let loads = Value::List(vec![
             point_load(scalar(600.0, DimensionVector::FORCE)),
             point_load(scalar(400.0, DimensionVector::FORCE)),
-            gravity_load(scalar(9.8, DimensionVector::ACCELERATION), down()),
-            pressure_load(
-                scalar(5.0e6, DimensionVector::PRESSURE),
-                named_target("x_max"),
-                normal_pressure_direction(),
-            ),
         ]);
-        assert_eq!(
-            super::total_point_load(&loads),
-            Ok(1000.0),
-            "only PointLoad forces sum"
-        );
+        assert_eq!(super::total_point_load(&loads), Ok(1000.0));
     }
 
+    /// `solve_buckling_trampoline` on `buckling_inputs` with `loads` at [4]
+    /// and declared-default options at [6], so any failure is the loads'.
+    fn buckling_outcome(loads: Vec<Value>) -> ComputeOutcome {
+        let mut inputs = buckling_inputs();
+        inputs[4] = Value::List(loads);
+        inputs[6] = reify_test_support::stdlib_defaults::stdlib_default_instance("BucklingOptions");
+        super::solve_buckling_trampoline(
+            &inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    /// Buckling does not honour a PressureLoad or a Gravity load yet, so it
+    /// refuses each, alone or beside a PointLoad it does honour, naming the
+    /// live owner, never summing it as zero force.
     #[test]
-    fn total_point_load_keeps_the_unit_sentinel_for_an_empty_or_zero_total() {
-        assert_eq!(super::total_point_load(&Value::List(vec![])), Ok(1.0));
-        assert_eq!(
-            super::total_point_load(&Value::List(vec![point_load(scalar(0.0, DimensionVector::FORCE))])),
-            Ok(1.0)
+    fn buckling_refuses_a_load_kind_it_cannot_honour_naming_its_owner() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        use crate::compute_targets::stdlib_inputs::{HonourOwner, LoadPath, decode_loads};
+        let refused = [
+            (
+                "Gravity",
+                gravity_load(scalar(9.8, DimensionVector::ACCELERATION), down()),
+            ),
+            (
+                "PressureLoad",
+                pressure_load(
+                    scalar(5.0e6, DimensionVector::PRESSURE),
+                    named_target("x_max"),
+                    normal_pressure_direction(),
+                ),
+            ),
+        ];
+        for (kind, load) in refused {
+            let alone = vec![load.clone()];
+            let beside_a_point_load = vec![point_load(scalar(1000.0, DimensionVector::FORCE)), load];
+            for loads in [alone, beside_a_point_load] {
+                let decoded = decode_loads(&Value::List(loads.clone()), LoadPath::BucklingColumn);
+                assert!(
+                    matches!(
+                        &decoded,
+                        Err(InputDecodeError {
+                            failure: DecodeFailure::UnsupportedKind {
+                                owner: Some(HonourOwner { task: 7081, .. }),
+                                ..
+                            },
+                            ..
+                        })
+                    ),
+                    "{kind} must be refused naming #7081, got {decoded:?}"
+                );
+                let outcome = buckling_outcome(loads);
+                let diagnostic = assert_one_coded_error(
+                    &outcome,
+                    reify_core::DiagnosticCode::FeaLoadKindUnsupported,
+                    kind,
+                );
+                assert!(
+                    diagnostic.message.contains("#7081"),
+                    "{kind}: the message cites the owner: {:?}",
+                    diagnostic.message
+                );
+            }
+        }
+    }
+
+    /// λ scales the applied load, so a zero reference load has no meaningful
+    /// λ: an empty `loads` list, or a zero total, is refused rather than
+    /// solved against a phantom load.
+    #[test]
+    fn buckling_refuses_a_zero_reference_load() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        for loads in [
+            vec![],
+            vec![point_load(scalar(0.0, DimensionVector::FORCE))],
+        ] {
+            assert_one_coded_error(
+                &buckling_outcome(loads),
+                reify_core::DiagnosticCode::ComputeInputMalformed,
+                "loads",
+            );
+        }
+    }
+
+    /// Decision 2: an unresolved load is omitted quietly, and with every load
+    /// omitted the solve fails with no diagnostic rather than erroring on a
+    /// transient.
+    #[test]
+    fn buckling_with_every_load_unresolved_fails_quietly() {
+        crate::compute_targets::stdlib_inputs::test_support::assert_quiet_failure(
+            &buckling_outcome(vec![point_load(Value::Undef)]),
         );
     }
 
@@ -1374,10 +1450,15 @@ mod tests {
             None,
             &CancellationHandle::new(),
         );
-        assert_one_coded_error(
+        let diagnostic = assert_one_coded_error(
             &outcome,
             reify_core::DiagnosticCode::FeaLoadKindUnsupported,
             "TractionLoad",
+        );
+        assert!(
+            diagnostic.message.contains("#5800"),
+            "the message cites the owner: {:?}",
+            diagnostic.message
         );
     }
 

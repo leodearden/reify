@@ -35,6 +35,36 @@ structure ElasticTractionRefused {
 }
 "#;
 
+/// `examples/buckling_column_smoke.ri`'s column, material, support and
+/// options, loaded only by a `Gravity` load, which buckling does not honour
+/// yet.
+const BUCKLING_GRAVITY: &str = r#"module buckling_gravity_refused
+
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.buckling
+import std.solver.elastic
+import std.units
+
+structure BucklingGravityRefused {
+    param length : Length = 800mm
+    param width  : Length = 20mm
+    param height : Length = 20mm
+
+    let material = Steel_AISI_1045()
+    let weight   = Gravity(magnitude: STANDARD_GRAVITY())
+    let base_support = FixedSupport(target: face(body, "base"))
+    let lc = LoadCase(name: "buckling_gravity", loads: [weight], supports: [base_support])
+    let mi = FEAMaterialInput(material: material)
+
+    let result = solve_buckling(
+        mi.material, length, width, height, lc.loads, lc.supports, BucklingOptions()
+    )
+    let body = box(length, width, height)
+}
+"#;
+
 /// `reify eval` of `source`, written as `<stem>.ri` into a fresh tempdir: the
 /// stem must equal the scene's `module` line.
 fn eval_scene(stem: &str, source: &str) -> (ExitStatus, String, String) {
@@ -77,4 +107,20 @@ fn eval_refuses_a_traction_load_naming_its_owner() {
         &["TractionLoad", "#5800"],
         eval_scene("elastic_traction_refused", ELASTIC_TRACTION),
     );
+}
+
+#[test]
+fn eval_refuses_a_gravity_load_on_buckling_naming_its_owner() {
+    let (status, stdout, stderr) = eval_scene("buckling_gravity_refused", BUCKLING_GRAVITY);
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "reify eval must exit 1\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    for name in ["Gravity", "#7081"] {
+        assert!(
+            stderr.contains(name),
+            "stderr must name {name}\nstderr: {stderr}"
+        );
+    }
 }
