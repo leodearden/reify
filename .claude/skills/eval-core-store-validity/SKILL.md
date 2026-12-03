@@ -1,6 +1,6 @@
 ---
 name: eval-core-store-validity
-description: "Check a change to the store, lookup or rested-on record code of the new evaluation core (crates/reify-eval-core) against store validity: a stored result is found only where a fresh computation would give it. Use when a change touches src/store.rs, key.rs, lookup.rs, rested_on.rs, recorder.rs, record.rs, finish.rs, the lookup, record-check, finish or withdraw paths of executor.rs, or tests/eval_core/store_validity/; when that test fails; or when asked whether the core can serve a stale answer after an edit. NOT for: the old engine (crates/reify-eval), the instance layer, schedules, or results that are not deterministic."
+description: "Check a change to the store, lookup or rested-on record code of the new evaluation core (crates/reify-eval-core) against store validity: a stored result is found only where a fresh computation would give it. Use when a change touches src/store.rs, key.rs, lookup.rs, rested_on.rs, recorder.rs, record.rs, dependence.rs, finish.rs, the lookup, record-check, finish, withdraw or view-opening paths of executor.rs, or tests/eval_core/store_validity/; when that test fails; or when asked whether the core can serve a stale answer after an edit. NOT for: what a new snapshot inherits (confirm.rs, kept.rs; tests/eval_core/inheritance.rs), a view inside a view (tests/eval_core/nested_views.rs), the old engine (crates/reify-eval), the instance layer, schedules, or results that are not deterministic."
 ---
 
 # Store validity of the evaluation core
@@ -17,7 +17,7 @@ The check is a bounded exhaustive test of the real crate, with its toy kinds, th
 cargo test -p reify-eval-core --test eval_core store_validity -- --nocapture
 ```
 
-About 13 s after the build, in the dev profile. `cargo` is the trampoline on PATH (see `CLAUDE.md`, "Canonical build path"). `--nocapture` prints one line per family and setting with what the walk reached.
+About 13 s after the build on an idle host (about 30 s at a load average of 140), in the dev profile. `cargo` is the trampoline on PATH (see `CLAUDE.md`, "Canonical build path"). `--nocapture` prints one line per family and setting with what the walk reached.
 
 The wider walk, for a change to the covered code that you want checked harder (about 4 minutes at 3; not in the gate):
 
@@ -56,46 +56,47 @@ One sequence of host calls is one schedule: `Executor::turn` runs every ready bo
 
 ## Coverage record
 
-Last confirmed against the code at main `dfebfaecc8` (2026-12-01). The check describes these, in `crates/reify-eval-core/src/`:
+Last confirmed against the code at main `5441597e93` (2026-12-03). The check describes these, in `crates/reify-eval-core/src/`:
 
 | File | What |
 |---|---|
 | `store.rs` | `Store`, `StoredResult`, what `selected` keeps |
 | `key.rs` | `Key::then`, `Key::through_view` |
-| `lookup.rs` | `Lookup`, `Check`, `CheckStep` |
-| `rested_on.rs` | `Frame::holds`, `RestedOn`, `Recording::answered`, `Recording::dropped`, `Recording::finish` |
+| `lookup.rs` | `Lookup`, `Check`, `CheckStep`; the entry `Lookup::found` makes |
+| `rested_on.rs` | `Frame::holds`, `Member::read_from`, `RestedOn`, `Recording::answered`, `Recording::dropped`, `Recording::rested_on`, `Recording::declared_by_independent_run`, `Recording::finish` |
 | `recorder.rs`, `record.rs` | what a run's reads become |
+| `dependence.rs` | `Dependence::is_own`, for a view opened in a snapshot only |
 | `finish.rs` | `filed` |
-| `executor.rs` | `step_lookup`, `step_check`, `open_check`, `next_record`, `found`, `miss`, `finish`, `withdraw`, `selected_store` |
+| `executor.rs` | `step_lookup`, `follow`, `step_check`, `open_check`, `next_record`, `found`, `miss`, `finish`, `withdraw`, `open_view` (what a substitution's refs walked through), `work_out_declared_by_run`, `selected_store` |
 | `builder.rs`, `host.rs` | `Builder::rested_on_alternatives`, `Builder::on_store`, `Core::selected_store` |
 
 To see whether the covered code moved since the sync commit:
 
 ```
-git diff --stat dfebfaecc8 -- crates/reify-eval-core/src/{store,key,lookup,rested_on,recorder,record,finish,executor,builder,host}.rs
+git diff --stat 5441597e93 -- crates/reify-eval-core/src/{store,key,lookup,rested_on,recorder,record,dependence,finish,executor,builder,host}.rs
 ```
 
 If it prints anything, read the diff against this record before trusting a pass. Move the sync commit forward only after you have confirmed, at the new commit, that the families still reach the code that changed: the check passes, the counts are above zero, and for a change to a rule the mutant for that rule below still fails. Use `/maintain-formal-verification-skill` to do that as a pass of its own.
 
 ## Shown to fail
 
-Each of these was applied to the source as a scratch change at the sync commit, the command above was run, and the change was dropped.
-The last four rows were applied the same way on task/10821 (#10821), not at the sync commit.
+Each of these was applied to the source as a scratch change at the sync commit, the command above was run, and the change was dropped. A family is said to catch a variant by a wrong answer unless the row says it was by its counts.
 
 | Broken variant | Caught by |
 |---|---|
-| `git revert -n 733c26f4be` (the fix of task 10879: a node dropped after it depended counts as answered for its opener's record) | call's-child family, in one ask |
+| `Executor::withdraw` does not call `recorder::dropped` (what the fix of task 10879, `733c26f4be`, added: a node dropped after it depended counts as answered for its opener's record) | call's-child family, in one ask |
 | `step_check`: a member's content is not compared with the recorded one | call's-child and plain-cells families |
-| `step_check`: a declaration member is not compared | sibling-instances family |
-| `Recording::answered`: only a node's first read becomes a member | three solve families |
-| `Frame::holds`: the depth setting is not compared | limits family |
-| `Key::then`: the contents read do not enter the key | every family |
+| `step_check`: a declaration member is not compared | sibling-instances, roots and slots families |
+| `Recording::answered`: only a node's first read becomes a member | the call's-child, plain-cells, sibling-instances and roots families |
+| `Frame::holds`: the depth setting is not compared | limits and two-depths families |
+| `Key::then`: the contents read do not enter the key | every family: six by a wrong answer, the limits, slots and two-depths families by their counts |
 | `recorder::reads`: a root declarer's declaration is not noted, and the read is not refused either | roots family, in one ask: r1's record for k1 is found under r1 bound to k2 |
 | `Member::read_from`: a declaration member's `root` flag is ignored | roots family, in one ask: r1's record is found at q's member x, declared as r1 is |
 | `recorder::read_through_view`: the declarations the opener's own read through its view walked through are not noted | slots family, in one ask, where the solve's constraint is the argument: slot1's record is found at slot2 |
 | `Executor::open_view`: the declarations its substitution's refs walked through are not noted | slots family, in one ask, where the solve's unknown is the argument: slot1's record is found at slot2 |
 | `Frame::holds`: `depth + most` as `depth - most` or `depth * most`, or its `&&` as `||` | two-depths family: root/a's record under depth setting 3 is found at root/deep/a |
 | `Recording::declared_by_independent_run` or `recorder::declared_by_independent_run` does nothing, or `Recording::answered` needs an unpinned read as well as an independent declarer before it refuses | independent-call family: the solve is filed and found after an edit to the call's sites |
+| `Dependence::is_own` always false, or `Answers::items` never marks an item depended (the level of #10563, which decides what depended on a view's own substitution) | by counts only, and no answer differs: with each, the two-depths family tells nothing from the store; with the first, the independent-call family's solve is filed and found; with the second, the limits family finds no stored solve. Counting every read as not depended makes a record pin more, so it changes what is reused and not what is answered |
 
 **Not caught.** On 2026-12-02 cargo-mutants (27.1.0, `--in-place`) was run over `store.rs`, `key.rs`, `lookup.rs`, `rested_on.rs`, `recorder.rs`, `record.rs`, `finish.rs` and the lookup and record-check functions of `executor.rs` at main `932eb278e5`, against this check alone and then, for what it missed, against the crate's whole test binary. Of 226 mutants this check caught 109, 9 hung a lookup, 56 did not compile and 52 were missed; the whole binary caught 21 of those 52. The two families added afterwards catch 6 more. What is still not caught by this check, as its known blind spots:
 
@@ -106,6 +107,7 @@ The last four rows were applied the same way on task/10821 (#10821), not at the 
 - **The record's hash and member order.** `Member::encode` or `Frame::encode` doing nothing; `Recording::next` constant; `named` with `>=`. Whether any of these can change an answer was not established.
 - **What the check does not observe.** Fields of an index entry (`reads`, `children_declared`, `opened_view`, `under_declared_child`, `touched`), `Lookup::children`, `Lookup::check_view`, `Chain::has_read_through_view`, `Store::clear`. The check compares answers; the whole binary catches some of these and not others.
 - **Faults the oracle shares.** A fault that changes what a core on an empty store answers too, such as the children-limit failure not being applied.
+- **Code the walk never reaches** (both shown at main `5441597e93`; see "Not covered"). `confirm::Walk::dirty_readers` dirtying nothing passes this check and fails six tests of `tests/eval_core/inheritance.rs`. `Executor::open_view` not calling `recorder::opened_inside`, so that a view opened inside a view leaves the enclosing openers' records fileable, passes this check and fails one test of `tests/eval_core/nested_views.rs`.
 
 To repeat the measurement: `cargo mutants --in-place -p reify-eval-core -d . -F '<file or function regex>' --test-package reify-eval-core --cargo-test-arg=--test --cargo-test-arg=eval_core -- store_validity`, in a worktree with a warm `target/`. Check the `--list` count first: the name filters do not exclude the tool's "delete field" mutants. A run that is killed can leave one source file mutated; `git checkout -- crates` restores it.
 
@@ -132,8 +134,10 @@ Real fault or fault in the check:
 
 - Schedules: which ready body runs first, drops at chosen points, requests left live, budgets. One host sequence is one schedule today.
 - Results that are not deterministic. Every result is deterministic until task #10571 lands; the second sentence of the property (the one live result per key) cannot fail before then, and the check will need a seeded oracle after.
-- Trimming, and what a new snapshot inherits from the one it was edited from (neither is built).
-- A view inside a view, guards and collections under a trial, more than one unknown.
+- Trimming (not built).
+- What a new snapshot inherits from the one it was edited from (#10564, contract 4.4). A snapshot inherits only from one with a live request on it (`kept::inherits`), and a session here ends each ask's request before it makes the next snapshot, so nothing is ever inherited. A view-opener's entry is never inherited (`Entry::is_inheritable`), so after an edit a stored solve is always looked up again; what inheritance serves is plain entries, confirmed outward from what changed (`confirm.rs`). Its checks are `tests/eval_core/inheritance.rs` and the sequences G0, which runs in the debug mode.
+- A view inside a view (#10563): a view-opener evaluated under a trial either answers as its node does in the state the outer view was opened in (`Executor::defer`) or opens its view inside, which leaves every enclosing opener's record unfileable (`recorder::opened_inside`). No family evaluates a view-opener under a trial. Its checks are `tests/eval_core/nested_views.rs` and the sequences G0.
+- Guards and collections under a trial, more than one unknown.
 - Sessions longer than the bound, snapshots outside the families, and two edits apart except where a family's product of values gives them.
 - The instance layer (`crates/reify-eval-instances`) and everything above it.
 - Kind versions: a store made under another version of a kind (task #10882 holds the known gap).
