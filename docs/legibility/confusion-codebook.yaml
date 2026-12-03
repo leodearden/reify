@@ -1742,6 +1742,20 @@ entries:
     manifested_phase: unknown
     note: A sleep-chained poll (sleep 240 followed by tail on background run logs) was blocked by the guard, which directed the agent to Monitor or run_in_background.
     evidence_quote: 'Blocked: sleep 240 followed by: tail -3 /tmp/review9293_lib.log tail -12 /tmp/review9293_ratchet.log.'
+  - date: '2026-12-02'
+    project: reify
+    session: 047216d7-6cea-4cc6-9a1c-a253cf78a039/subagents/agent-ad7ebc60558d48719
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A sleep-chain poll of background task output (sleep 900 then cat summary.txt) is blocked by the sandbox guard, which says to use Monitor or run_in_background instead.
+    evidence_quote: 'Blocked: sleep 900 followed by: cat /tmp/claude-1000/eval-core-miri/summary.txt. To wait for a condition, use Monitor with an until-loop'
+  - date: '2026-12-02'
+    project: reify
+    session: 1df25dcf-dfaf-4c0a-934b-9faf2d51de46
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent chained `sleep 60` with `cat` to poll a background task's output file, and the anti-chaining sleep guard blocked the call.
+    evidence_quote: 'Blocked: sleep 60 followed by: cat /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-18/1df25dcf-dfaf-4c0a-934b-9faf2d51de46/tasks/bayn5wko2.output'
 - id: entry-cand-20260728-5
   title: grep with 2>/dev/null conflates 'no matches' with a real path/argument error
   severity: medium
@@ -3317,6 +3331,13 @@ entries:
     manifested_phase: unknown
     note: The agent chained sleep+tail to poll a background task's output file rather than using Monitor or run_in_background, as the guard message directs.
     evidence_quote: 'To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true.'
+  - date: '2026-12-02'
+    project: reify
+    session: 87244293-c6a1-42e7-a180-d5431d8f8024
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent used sleep+tail to poll a background task's output file rather than Monitor or run_in_background, which the guard message explicitly recommends.
+    evidence_quote: 'To wait for a command you started, use run_in_background: true.'
 - id: entry-cand-20260725-2
   title: Heredoc commit message with literal parentheses breaks under eval-wrapped bash execution
   severity: medium
@@ -4142,6 +4163,13 @@ entries:
     manifested_phase: unknown
     note: The agent chained sleep 60 with tail on a background task's output file, and the sandbox guard blocked the command. The digest's guard message points to Monitor or run_in_background as the required alternative.
     evidence_quote: sleep 60; tail -5 /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-19/43bcc46d-ff45-4d5f-bd36-1fc4d62ea62c/tasks/bk3wd5jrt.output
+  - date: '2026-12-02'
+    project: reify
+    session: 87244293-c6a1-42e7-a180-d5431d8f8024
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent chained sleep 60 with cat and tail on a background task's output file, and the sandbox guard blocked the chain.
+    evidence_quote: 'Blocked: sleep 60 followed by: cat /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-46/87244293-c6a1-42e7-a180-d5431d8f8024/tasks/bn9lrm09j.output tail -20.'
   last_seen_runs:
   - census-reify-20261022
 - id: entry-cand-20260723-4
@@ -9244,6 +9272,20 @@ entries:
     manifested_phase: unknown
     note: The iteration log expected at .task/iterations.jsonl is missing, which fits the 'iterations.jsonl missing at expected path' mechanism. The digest shows the .task/ path rather than task-meta, so this match is partial and the phase is not supported by the evidence.
     evidence_quote: 'wc: .task/iterations.jsonl: No such file or directory'
+  - date: '2026-12-02'
+    project: reify
+    session: f2409448-4e76-4528-9138-bb38640a9231
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent ran `tail -c 3000 .task/iterations.jsonl` in the warm-lane worktree, and the digest records 'no such file or directory' for that record, so the per-lane iterations.jsonl was missing at the expected path.
+    evidence_quote: 'tail -c 3000 .task/iterations.jsonl 2>&1", "description": "Inspect branch commits and iteration log"}) -> [exit 1] Exit code 1 ... (record 223) no such file or directory'
+  - date: '2026-12-02'
+    project: reify
+    session: 16671306-c5e4-4fc4-8a0d-bde6c3a7ea42
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent's grep of the per-lane iterations.jsonl at its expected .task/ location fails with exit 2. The symlink there points into .task-meta/task-5425, and the grep reports the file as missing. The digest does not show the phase.
+    evidence_quote: 'grep: .task/iterations.jsonl: No such file or directory'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261106
@@ -10126,6 +10168,13 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: At turn 208 the Grep tool rejected a look-behind pattern (?!\.) with 'look-around ... not supported'. At turn 212 the agent acknowledged the assumption of PCRE support as its own mistake and switched to a broader match. Phase is not supported by the digest, so both phases are unknown.
+  - date: '2026-12-02'
+    project: reify
+    session: 2ba91155-a5d2-4808-bb7f-8b78fa0603c1
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent issued a Grep pattern using a look-behind assertion, (?<!fn ), and the ripgrep backend rejected it because look-around is unsupported without PCRE2. This is the assumed-full-PCRE-support mechanism the entry names. The digest does not establish a phase.
+    evidence_quote: 'error: look-around, including look-ahead and look-behind, is not supported'
 - id: entry-cand-20260724-6
   title: Foreground build reproduction killed by harness timeout before yielding the real error
   severity: medium
@@ -10602,6 +10651,13 @@ entries:
     manifested_phase: unknown
     note: The agent called pen_Write, a tool name absent from its toolset, and got 'No such tool available'. This is the hallucinated-tool-name mechanism the entry describes.
     evidence_quote: '<tool_use_error>Error: No such tool available: pen_Write</tool_use_error>'
+  - date: '2026-12-02'
+    project: reify
+    session: 179c1a20-1330-4f2e-93f8-6284e0271e7e/subagents/agent-a672e4ec82945af1a
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent called a nonexistent tool name, mcp__what_ToolSearch, where the harness provides ToolSearch. This is the hallucinated-tool-name mechanism the entry title describes, though the specific name differs from the entry's read_file/grep_search examples.
+    evidence_quote: 'Error: No such tool available: mcp__what_ToolSearch'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261030
@@ -12059,6 +12115,13 @@ entries:
     manifested_phase: unknown
     note: A pkill -f pattern ('s8.py /tmp/so-final2' and 'run_all.sh /tmp/so-final2') appears in the same Bash command line that runs it, so the killer's own argv matches and the shell exits 144.
     evidence_quote: '(record 285) Bash({"command": "ps -eo pid,ppid,cmd | awk ''$3==\"sh\" && $4==\"run_all.sh\" && $5==\"/tmp/so-final2\"{print $1}''; pkill -f \"s8.py /tmp/so-final2\"; pkill -f \"run_all.sh /tmp/so-final2\"; sleep 1; ps -e...) -> [exit 144] Exit code 144'
+  - date: '2026-12-02'
+    project: reify
+    session: 047216d7-6cea-4cc6-9a1c-a253cf78a039/subagents/agent-ad7ebc60558d48719
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A pkill -f pattern ('cargo-miri' / 'cargo miri') is issued from a Bash command line that contains the same text, so the shell kills itself and exits 144.
+    evidence_quote: pkill -f 'cargo-miri' ; pkill -f 'cargo miri'; sleep 2; cat > /tmp/claude-1000/eval-core-miri/run.sh <<'EOF' ... -> [exit 144] Exit code 144
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/reify
@@ -12512,6 +12575,13 @@ entries:
     evidence_quote: 'Bash({"command": "which cargo; cat ~/.config/reify-canon/host.toml 2>/dev/null | head; ls target/.reify-build-root 2>/dev/null && cat target/.reify-build-root", "description": "Check cargo trampoline and c...) -> [exit 2] Exit code 2
 
       /home/leo/.cargo/bin/cargo'
+  - date: '2026-12-02'
+    project: reify
+    session: 5a726e74-13a7-416e-a688-74a37b40b15d
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A `;`-chained command reported exit 1 from its final subcommand (`cat` on a missing file, stderr suppressed) even though the earlier `ls` had already found the built binaries. The digest does not show the originating phase.
+    evidence_quote: 'Bash({"command": "ls -la target/debug/reify target/release/reify 2>&1 | head; cat target/.reify-build-root 2>/dev/null", "description": "Check for a built reify binary"}) -> [exit 1] Exit code 1'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261106
@@ -13449,6 +13519,15 @@ entries:
     manifested_phase: unknown
     note: Read of the warm-lane .task/plan.json fails as not found, and a Glob of the matching .task-meta task directory's reviews subdirectory also fails as not found. Both are bootstrap artifacts that are absent.
     evidence_quote: 'Read({"file_path": "/home/leo/src/warm-lanes/worktrees/_iact-store-validity-check/.task/plan.json"}) -> File does not exist. ... Glob({"path": "/home/leo/src/warm-lanes/worktrees/.task-meta/task-store-validity-check/reviews", "pattern": "*"}) -> Directory does not exist'
+  - date: '2026-12-02'
+    project: reify
+    session: 1db27425-1164-4890-b720-fa0e2b5b347c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Both task-meta artifacts the lane expects, plan.json and iterations.jsonl, are reported missing at .task/ during the agent's first check of the task state. Phase is not supported by the digest, so both are marked unknown.
+    evidence_quote: 'cat: .task/plan.json: No such file or directory
+
+      wc: .task/iterations.jsonl: No such file or directory'
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/reify
