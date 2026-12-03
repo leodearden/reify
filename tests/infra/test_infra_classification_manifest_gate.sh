@@ -39,6 +39,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 # Source the shared classification library — classification_declared_union /
 # classification_discovered_set already exist and are used here to build
@@ -138,9 +140,10 @@ assert "gate output NAMES the offending undeclared file ('$_DROPPED')" \
 
 # ---------------------------------------------------------------------------
 # (e) plan-shape: verify.sh emits the gate EARLY, before the expensive poles.
-# Hermetic --print-plan oracle + `grep -n` relative-index technique
-# (test_verify_failfast_order.sh:29-58; never runs cargo/npm). RED until
-# step-4 wires build_plan().
+# Hermetic --print-plan oracle, each RAW dump captured and certified complete by
+# plan_capture_lib.sh's capture_print_plan, + `grep -n` relative-index technique
+# (as in test_verify_failfast_order.sh's top-of-file plan captures; never runs
+# cargo/npm).
 #
 # Two plan captures are needed because the two "expensive pole" anchors live in
 # different tiers: the role=task `all --scope all` plan carries the psi-gate and
@@ -162,8 +165,16 @@ echo ""
 echo "--- (e) verify.sh emits the gate early, before the expensive poles (plan-shape) ---"
 
 GATE_LINE='./scripts/check-infra-classification-manifest.sh'
-TASK_ALL_PLAN="$(bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan | grep -v '^#')"
-MERGE_ALL_PLAN="$(DF_VERIFY_ROLE=merge bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan | grep -v '^#')"
+TASK_ALL_PLAN_FULL=""
+MERGE_ALL_PLAN_FULL=""
+capture_print_plan TASK_ALL_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan || true
+capture_print_plan MERGE_ALL_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env DF_VERIFY_ROLE=merge bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan || true
+assert "task all plan: capture is complete" plan_capture_complete "$TASK_ALL_PLAN_FULL"
+assert "merge all plan: capture is complete" plan_capture_complete "$MERGE_ALL_PLAN_FULL"
+TASK_ALL_PLAN="$(plan_strip_comments "$TASK_ALL_PLAN_FULL")"
+MERGE_ALL_PLAN="$(plan_strip_comments "$MERGE_ALL_PLAN_FULL")"
 export GATE_LINE TASK_ALL_PLAN MERGE_ALL_PLAN
 
 assert "task all plan: contains the gate line ($GATE_LINE)" \

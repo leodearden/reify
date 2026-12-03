@@ -42,6 +42,8 @@ source "$SCRIPT_DIR/test_helpers.sh"
 # silently stops testing contention at all.
 [ -f "$SCRIPT_DIR/slot_holder_handshake_lib.sh" ] || { echo "ERROR: slot_holder_handshake_lib.sh not found at $SCRIPT_DIR/slot_holder_handshake_lib.sh"; exit 1; }
 source "$SCRIPT_DIR/slot_holder_handshake_lib.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== run_all.sh unit tests ==="
 
@@ -186,11 +188,28 @@ echo "--- Test 5: verify.sh plan wiring — run_all.sh gated to the merge tier -
 # the merge-role plan; (b) is the drift guard confirming it is now ABSENT
 # from the role=task --include-infra plan (moved, not duplicated). Mirrors
 # test_verify_failfast_order.sh Test 6(a)/(e).
+#
+# Each RAW dump is captured and certified complete by plan_capture_lib.sh's
+# capture_print_plan before either check reads it, so (b)'s negation cannot
+# pass on an empty or truncated capture.
+T5_MERGE_TEST_PLAN_FULL=""
+T5_TASK_INFRA_TEST_PLAN_FULL=""
+capture_print_plan T5_MERGE_TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env DF_VERIFY_ROLE=merge bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+capture_print_plan T5_TASK_INFRA_TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" test --scope all --include-infra --print-plan || true
+assert "verify.sh test plan (role=merge): capture is complete" \
+    plan_capture_complete "$T5_MERGE_TEST_PLAN_FULL"
+assert "verify.sh test plan (role=task, --include-infra): capture is complete" \
+    plan_capture_complete "$T5_TASK_INFRA_TEST_PLAN_FULL"
+T5_MERGE_TEST_PLAN="$(plan_strip_comments "$T5_MERGE_TEST_PLAN_FULL")"
+T5_TASK_INFRA_TEST_PLAN="$(plan_strip_comments "$T5_TASK_INFRA_TEST_PLAN_FULL")"
+
 assert "verify.sh test plan (role=merge): references tests/infra/run_all.sh" \
-    bash -c "DF_VERIFY_ROLE=merge bash '$REPO_ROOT/scripts/verify.sh' test --scope all --print-plan | grep -v '^#' | grep -q 'tests/infra/run_all\.sh'"
+    bash -c 'printf "%s\n" "$1" | grep -q "tests/infra/run_all\.sh"' _ "$T5_MERGE_TEST_PLAN"
 
 assert "verify.sh test plan (role=task, --include-infra): LACKS tests/infra/run_all.sh (wholesale suite moved to merge tier, task 5125)" \
-    bash -c "! bash '$REPO_ROOT/scripts/verify.sh' test --scope all --include-infra --print-plan | grep -v '^#' | grep -q 'tests/infra/run_all\.sh'"
+    bash -c '! printf "%s\n" "$1" | grep -q "tests/infra/run_all\.sh"' _ "$T5_TASK_INFRA_TEST_PLAN"
 
 # -- Test 6: structural self-checks (meta-assertions) ---------------------------
 echo ""
