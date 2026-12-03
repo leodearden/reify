@@ -95,7 +95,7 @@ def records(side: Side) -> Records:
     return Records(
         sweep=_lines(side.sweep_ledger),
         runs=tuple(json.loads(line) for line in _lines(side.run_ledger)),
-        stub_env=normalise_text("\n".join(_lines(side.stub_env)), side.root),
+        stub_env="\n".join(_lines(side.stub_env)),
         journals=tuple(sorted(path.name for path in (side.root / "tmp").glob(JOURNAL_GLOB))),
         main_checkout_ledger=(side.inputs / MAIN_CHECKOUT / "data" / "verify-logs").exists(),
     )
@@ -315,7 +315,8 @@ class TestInstrumentationLedgerParity(unittest.TestCase):
                 for side in SIDES:
                     run_id = self.record(name, side)["run_id"]
                     self.assertRegex(run_id, RUN_ID, f"{side}'s run id")
-                    seen[side] = self.seen(name, side).stub_env.replace(run_id, "<run-id>")
+                    stub_env = self.seen(name, side).stub_env.replace(run_id, "<run-id>")
+                    seen[side] = normalise_text(stub_env, getattr(self.pair(name), side).root)
                 self.assertIn("cargo REIFY_VERIFY_RUN_ID=<run-id>", seen["bash"].splitlines(), "premise: bash's cargo stub")
                 self.assertEqual(seen["py"], seen["bash"])
 
