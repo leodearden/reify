@@ -35,9 +35,11 @@
 //! evaluated under its guards; one at or below an alternative answers
 //! no-kind-supplied under a guard, and one whose row is empty, or that has
 //! no unit, no-kind-supplied; each keeps its `k`, so a later kind numbers
-//! nothing anew. A forall block is numbered among them and evaluated by the
-//! forall-block kind where it ranges over a collection path; over anything
-//! else it answers no-kind-supplied.
+//! nothing anew. A forall block is numbered among them. It is evaluated by
+//! the forall-block kind where it ranges over a collection (below the
+//! instance, or, written in braces, below the writer), by the forall-values
+//! kind where it ranges over a range of `Int` or a list of values, and
+//! otherwise answers no-kind-supplied.
 //!
 //! A collection is declared as a sub of its elements' definition is, with
 //! its count cell, for a list, or its entries, for a keyed one, each entry
@@ -63,9 +65,9 @@
 //! writer's definition, and read a bare name at the instance and `self` at
 //! the writer. Arguments are given only to the definition's members.
 //! Something written in braces that the second output built no unit for
-//! answers the failure naming it. The second output tells a count
-//! constraint, a collection and a forall block over a collection apart
-//! only in a definition's own table, so braces declare none of them.
+//! answers the failure naming it. Braces declare no count cell and no
+//! collection: a count written there is an ordinary constraint. They do
+//! declare forall blocks, numbered among the braces' constraints.
 //!
 //! Every instance declares `summary` and `arguments`, the built-in verdict
 //! on its arguments, which is given the parameters its declarer wrote an
