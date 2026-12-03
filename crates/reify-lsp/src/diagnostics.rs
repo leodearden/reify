@@ -380,7 +380,6 @@ struct Evaluated {
 /// the later stages have run — see the final statement of
 /// [`compute_diagnostics_with_state`].
 fn eval_stage(state: &mut EvalState, document: CompiledDocument) -> Evaluated {
-    let mut log_messages: Vec<LogLine> = Vec::new();
     state.version_counter += 1;
 
     // Use the incremental eval_cached path only when content is unchanged AND
@@ -394,27 +393,31 @@ fn eval_stage(state: &mut EvalState, document: CompiledDocument) -> Evaluated {
         .unwrap_or(false)
         && state.is_engine_initialized();
 
+    // Observability: if the key *did* match but the engine was uninitialized,
+    // that is the specific invariant violation the engine-init guard (above) was
+    // added to catch — last_eval_cache_key was set without a preceding eval().
+    // Log a warning in debug builds so the decoupling is not silent. Not a
+    // debug_assert!: the state is reachable, if only through a panic inside
+    // eval after the engine replacement below followed by the server's Mutex
+    // poison recovery, and the right response is to handle it correctly
+    // (which we do below) and warn.
+    let log_messages: Vec<LogLine> = Vec::new();
+    #[cfg(debug_assertions)]
+    let log_messages: Vec<LogLine> = if state.last_eval_cache_key == Some(document.eval_cache_key())
+        && !state.is_engine_initialized()
+    {
+        vec![LogLine {
+            typ: lsp_types::MessageType::WARNING,
+            message: "[reify-lsp] WARNING: eval-cache key matched but engine was uninitialized \
+                      — last_eval_cache_key was set without a preceding eval(); \
+                      cold-start forced to prevent silent diagnostic loss (engine-init guard)"
+                .to_string(),
+        }]
+    } else {
+        log_messages
+    };
+
     if !content_unchanged {
-        // Observability: if the key *did* match but the engine was uninitialized,
-        // that is the specific invariant violation the engine-init guard (above) was
-        // added to catch — last_eval_cache_key was set without a preceding eval().
-        // Log a warning in debug builds so the decoupling is not silent. Not a
-        // debug_assert!: the state is reachable, if only through a panic inside
-        // eval after the engine replacement below followed by the server's Mutex
-        // poison recovery, and the right response is to handle it correctly
-        // (which we do below) and warn.
-        if cfg!(debug_assertions)
-            && state.last_eval_cache_key == Some(document.eval_cache_key())
-            && !state.is_engine_initialized()
-        {
-            log_messages.push(LogLine {
-                typ: lsp_types::MessageType::WARNING,
-                message: "[reify-lsp] WARNING: eval-cache key matched but engine was uninitialized \
-                          — last_eval_cache_key was set without a preceding eval(); \
-                          cold-start forced to prevent silent diagnostic loss (engine-init guard)"
-                    .to_string(),
-            });
-        }
         let checker = SimpleConstraintChecker;
         state.engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     }
