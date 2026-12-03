@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use reify_constraints::DimensionalSolver;
 use reify_test_support::*;
-use reify_core::{DimensionVector, Type};
-use reify_ir::{AutoParam, BinOp, ConstraintSolver, ObjectiveSense, ObjectiveSet, ResolutionProblem, SolveResult, Value, ValueMap};
+use reify_core::Type;
+use reify_ir::{AutoParam, BinOp, ConstraintSolver, ObjectiveSense, ObjectiveSet, ResolutionProblem, SolveResult, ValueMap};
 
 /// Build a tracing subscriber that counts DEBUG and WARN level events from
 /// `reify_constraints` targets.

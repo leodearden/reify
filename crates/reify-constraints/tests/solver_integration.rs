@@ -108,7 +108,15 @@ fn maximize_objective() {
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
-        current_values: ValueMap::new(),
+        // Start outside the region, at 50.5mm, as the explicit box this fixture
+        // was written against seeded it. Walking in, the solve stops short of
+        // the bound by the penalty offset and lands in the Infeasible arm below
+        // until #6678 retires that offset.
+        current_values: {
+            let mut start = ValueMap::new();
+            start.insert(thickness_id.clone(), mm(50.5));
+            start
+        },
         objective: Some(objective),
         functions: vec![].into(),
     };
@@ -154,10 +162,15 @@ fn send_sync_verification() {
     assert!(matches!(result, SolveResult::Solved { .. }));
 }
 
-/// False negative: auto param x has bounds [0.0, 1.9999999], constraint x > 2.0.
+/// False negative: box constraints cap x at [0.0, 1.9999999], constraint x > 2.0.
 /// The best possible value is 1.9999999, violated by 1e-7.
 /// Old squared penalty: (1e-7)^2 = 1e-14 < FEASIBILITY_THRESHOLD → false "Solved".
 /// Must return NOT Solved.
+///
+/// The constraint reads `x` through the cell `let dx = x`, which the domain
+/// derivation cannot read (it varies with the solve): written directly, the
+/// box and the constraint cross and the solve is refuted before the residual
+/// check this pins ever runs.
 #[test]
 fn false_negative_small_violation() {
     let solver = DimensionalSolver;
@@ -165,22 +178,26 @@ fn false_negative_small_violation() {
     let x_id = vcid("Part", "x");
     let x_ref = value_ref("Part", "x");
 
-    // constraint: x > 2.0m
-    let constraint = gt(x_ref, literal(meters(2.0)));
+    // constraint: dx > 2.0m, with `let dx = x`
+    let constraint = gt(value_ref("Part", "dx"), literal(meters(2.0)));
 
     // Current value already at the max bound
     let mut current = ValueMap::new();
     current.insert(x_id.clone(), meters(1.9999999));
 
     let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
+        dependent_cells: vec![(vcid("Part", "dx"), x_ref)],
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
             bounds: None,
             free: false,
         }],
-        constraints: vec![(cnid("Part", 0), constraint)],
+        constraints: with_length_boxes(
+            vec![(cnid("Part", 0), constraint)],
+            "Part",
+            &[("x", (0.0, 1.9999999))],
+        ),
         current_values: current,
         objective: None,
         functions: vec![].into(),
@@ -195,7 +212,13 @@ fn false_negative_small_violation() {
 
 /// False negative with multiple small violations: x > 2.0 and y > 1.0,
 /// each violated by 1e-7. Sum of squares = 2e-14 < threshold.
-/// Must return NOT Solved.
+/// Must return NOT Solved. Box constraints cap x at 1.9999999 and y at
+/// 0.9999999.
+///
+/// The constraint reads `x` through the cell `let dx = x` (and `y` through `let dy = y`), which the domain
+/// derivation cannot read (it varies with the solve): written directly, the
+/// box and the constraint cross and the solve is refuted before the residual
+/// check this pins ever runs.
 #[test]
 fn false_negative_multiple_small_violations() {
     let solver = DimensionalSolver;
@@ -205,15 +228,15 @@ fn false_negative_multiple_small_violations() {
     let x_ref = value_ref("Part", "x");
     let y_ref = value_ref("Part", "y");
 
-    let c1 = gt(x_ref, literal(meters(2.0)));
-    let c2 = gt(y_ref, literal(meters(1.0)));
+    let c1 = gt(value_ref("Part", "dx"), literal(meters(2.0)));
+    let c2 = gt(value_ref("Part", "dy"), literal(meters(1.0)));
 
     let mut current = ValueMap::new();
     current.insert(x_id.clone(), meters(1.9999999));
     current.insert(y_id.clone(), meters(0.9999999));
 
     let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
+        dependent_cells: vec![(vcid("Part", "dx"), x_ref), (vcid("Part", "dy"), y_ref)],
         auto_params: vec![
             AutoParam {
                 id: x_id.clone(),
@@ -228,7 +251,11 @@ fn false_negative_multiple_small_violations() {
                 free: false,
             },
         ],
-        constraints: vec![(cnid("Part", 0), c1), (cnid("Part", 1), c2)],
+        constraints: with_length_boxes(
+            vec![(cnid("Part", 0), c1), (cnid("Part", 1), c2)],
+            "Part",
+            &[("x", (0.0, 1.9999999)), ("y", (0.0, 0.9999999))],
+        ),
         current_values: current,
         objective: None,
         functions: vec![].into(),
@@ -243,7 +270,10 @@ fn false_negative_multiple_small_violations() {
 
 /// False negative with mixed physical scales: x (length, ~2mm) and
 /// y (dimensionless, ~100). Each violated by ~1e-7 absolute in their domain.
-/// Must return NOT Solved.
+/// Must return NOT Solved. Box constraints cap x at 0.001999999 m and y at
+/// 99.9999999; each constraint reads its auto through a cell (`let dx = x`,
+/// `let dy = y`) the domain derivation cannot read, so the residual check —
+/// not a pre-solve refutation — is what this pins.
 #[test]
 fn false_negative_mixed_scale() {
     let solver = DimensionalSolver;
@@ -253,12 +283,12 @@ fn false_negative_mixed_scale() {
     let x_ref = value_ref("Part", "x");
     let y_ref = value_ref("Part", "y");
 
-    // x > 2mm (constraint in SI meters = 0.002, x bounded to max 0.001999999)
-    let c1 = gt(x_ref, literal(mm(2.0)));
+    // dx > 2mm (constraint in SI meters = 0.002, x boxed to max 0.001999999)
+    let c1 = gt(value_ref("Part", "dx"), literal(mm(2.0)));
 
-    // y > 100 (dimensionless, y bounded to max 99.9999999)
+    // dy > 100 (dimensionless, y boxed to max 99.9999999)
     let c2 = gt(
-        y_ref,
+        value_ref_typed("Part", "dy", Type::dimensionless_scalar()),
         literal(Value::Scalar {
             si_value: 100.0,
             dimension: DimensionVector::DIMENSIONLESS,
@@ -276,7 +306,10 @@ fn false_negative_mixed_scale() {
     );
 
     let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
+        dependent_cells: vec![
+            (vcid("Part", "dx"), x_ref),
+            (vcid("Part", "dy"), y_ref.clone()),
+        ],
         auto_params: vec![
             AutoParam {
                 id: x_id.clone(),
@@ -291,7 +324,22 @@ fn false_negative_mixed_scale() {
                 free: false,
             },
         ],
-        constraints: vec![(cnid("Part", 0), c1), (cnid("Part", 1), c2)],
+        constraints: {
+            let dimensionless = |v: f64| {
+                literal(Value::Scalar {
+                    si_value: v,
+                    dimension: DimensionVector::DIMENSIONLESS,
+                })
+            };
+            let mut rows = with_length_boxes(
+                vec![(cnid("Part", 0), c1), (cnid("Part", 1), c2)],
+                "Part",
+                &[("x", (0.0, 0.001999999))],
+            );
+            rows.push((cnid("Part", 4), ge(y_ref.clone(), dimensionless(0.0))));
+            rows.push((cnid("Part", 5), le(y_ref, dimensionless(99.9999999))));
+            rows
+        },
         current_values: current,
         objective: None,
         functions: vec![].into(),
@@ -644,7 +692,7 @@ fn maximize_with_feasible_initial_point() {
 /// feasible point rather than returning Infeasible.
 ///
 /// Setup: tight constraints (x > 5mm AND x < 6mm), current = 5.5mm (feasible),
-/// minimize(x) objective, but param bounds [0, 100mm] let the optimizer explore
+/// minimize(x) objective, but the default Length box lets the optimizer explore
 /// well below the constraint floor. With 1000 warm-start iterations
 /// (budget = 500 * (1+1) = 1000 for 1 param), the penalty-based optimizer
 /// may converge to a point below 5mm.
@@ -672,7 +720,7 @@ fn warm_start_falls_back_to_initial_when_optimizer_drifts_infeasible() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            // Wide bounds [0, 100mm] — optimizer CAN explore below 5mm
+            // Default Length box — optimizer CAN explore below 5mm
             bounds: None,
             free: false,
         }],
@@ -909,7 +957,7 @@ fn warm_start_scales_iterations_with_dimension() {
 }
 
 /// Budget-exhaustion scenario: 12-param problem with tight constraints
-/// (each param 10mm-12mm window), wide auto param bounds (0-100mm), all
+/// (each param 10mm-12mm window), the wide default Length box, all
 /// params start feasible at 11mm, minimize(sum) objective. With 12 params
 /// the iteration budget is min(500 * 13, 5000) = 5000 — Nelder-Mead in
 /// 12 dimensions with tight 2mm windows cannot converge in 5000 iterations.
@@ -1103,6 +1151,10 @@ fn warm_start_feasible_no_objective_early_exit() {
 /// apply when the initial point was never verified feasible.
 ///
 /// Regression guard: ensures the fallback is gated on initially_feasible=true.
+///
+/// Box constraints cap x at [0, 10mm]; the constraint reads x through the cell
+/// `let d = x`, which the domain derivation cannot read, so the conflict
+/// reaches the solver rather than being refuted before it runs.
 #[test]
 fn infeasible_initial_not_rescued_by_fallback() {
     let solver = DimensionalSolver;
@@ -1110,8 +1162,8 @@ fn infeasible_initial_not_rescued_by_fallback() {
     let x_id = vcid("Part", "x");
     let x_ref = value_ref("Part", "x");
 
-    // constraint: x > 15mm — impossible with bounds [0, 10mm]
-    let constraint = gt(x_ref.clone(), literal(mm(15.0)));
+    // constraint: d > 15mm with `let d = x` — impossible within the box [0, 10mm]
+    let constraint = gt(value_ref("Part", "d"), literal(mm(15.0)));
 
     // Minimize x — objective present, but initial is not feasible
     let objective = ObjectiveSet::single(ObjectiveSense::Minimize, x_ref);
@@ -1121,14 +1173,18 @@ fn infeasible_initial_not_rescued_by_fallback() {
     current.insert(x_id.clone(), mm(5.0));
 
     let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
+        dependent_cells: vec![(vcid("Part", "d"), value_ref("Part", "x"))],
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
             bounds: None,
             free: false,
         }],
-        constraints: vec![(cnid("Part", 0), constraint)],
+        constraints: with_length_boxes(
+            vec![(cnid("Part", 0), constraint)],
+            "Part",
+            &[("x", (0.0, 0.010))],
+        ),
         current_values: current,
         objective: Some(objective),
         functions: vec![].into(),
@@ -1152,8 +1208,8 @@ fn infeasible_initial_not_rescued_by_fallback() {
     }
 }
 
-/// Multi-param warm-start with objective: 3 auto params (p0, p1, p2) with wide
-/// bounds [1mm, 100mm], constraints 5mm < pN < 50mm for each, all starting at
+/// Multi-param warm-start with objective: 3 auto params (p0, p1, p2) in the wide
+/// default Length box, constraints 5mm < pN < 50mm for each, all starting at
 /// 30mm (feasible). Objective: Minimize(p0 + p1 + p2). This exercises
 /// build_simplex with 4 vertices (3+1), build_trial_values with a 3-element
 /// param vector, and the returned values map with 3 entries.
@@ -1256,8 +1312,10 @@ fn multi_param_warm_start_with_objective() {
 
 /// Partial-feasibility with unreachable constraint: p0 starts feasible
 /// (satisfies 5mm < p0 < 50mm) but p1 starts infeasible (violates p1 > 20mm
-/// because p1=10mm). Crucially, p1 bounds are [1mm, 15mm] — the optimizer
-/// CANNOT reach p1 > 20mm. Since max_constraint_residual checks ALL
+/// because p1=10mm). Crucially, p1's box constraints are [1mm, 15mm] — the
+/// optimizer CANNOT reach p1 > 20mm. p1's constraints read it through the cell
+/// `let q1 = p1`, which the domain derivation cannot read, so the conflict
+/// reaches the solver rather than being refuted before it runs. Since max_constraint_residual checks ALL
 /// constraints, this partially-feasible point is treated as infeasible
 /// (initially_feasible = false) and with no feasible region reachable, the
 /// solver must return Infeasible.
@@ -1273,13 +1331,18 @@ fn partial_feasibility_infeasible_when_unreachable() {
     let p1_ref = value_ref("Part", "p1");
 
     // p0 constraints: 5mm < p0 < 50mm
-    // p1 constraints: 20mm < p1 < 50mm
-    let constraints = vec![
-        (cnid("Part", 0), gt(p0_ref.clone(), literal(mm(5.0)))),
-        (cnid("Part", 1), lt(p0_ref.clone(), literal(mm(50.0)))),
-        (cnid("Part", 2), gt(p1_ref.clone(), literal(mm(20.0)))),
-        (cnid("Part", 3), lt(p1_ref.clone(), literal(mm(50.0)))),
-    ];
+    // p1 constraints: 20mm < q1 < 50mm, with `let q1 = p1`
+    let q1_ref = value_ref("Part", "q1");
+    let constraints = with_length_boxes(
+        vec![
+            (cnid("Part", 0), gt(p0_ref.clone(), literal(mm(5.0)))),
+            (cnid("Part", 1), lt(p0_ref.clone(), literal(mm(50.0)))),
+            (cnid("Part", 2), gt(q1_ref.clone(), literal(mm(20.0)))),
+            (cnid("Part", 3), lt(q1_ref, literal(mm(50.0)))),
+        ],
+        "Part",
+        &[("p1", (0.001, 0.015))],
+    );
 
     // Minimize(p0 + p1)
     let sum_expr = binop(BinOp::Add, p0_ref, p1_ref);
@@ -1292,7 +1355,7 @@ fn partial_feasibility_infeasible_when_unreachable() {
     current.insert(p1_id.clone(), mm(10.0));
 
     let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
+        dependent_cells: vec![(vcid("Part", "q1"), value_ref("Part", "p1"))],
         auto_params: vec![
             AutoParam {
                 id: p0_id.clone(),
@@ -1512,7 +1575,7 @@ fn warm_start_budget_requires_objective_invariant() {
 
 /// Multi-param fallback: 3 params with tight constraints (each 10-11mm window),
 /// all start feasible at 10.5mm. Minimize(p0+p1+p2) pushes the optimizer below
-/// the constraint floor (10mm). With wide bounds [0, 100mm], the optimizer
+/// the constraint floor (10mm). With the wide default Length box, the optimizer
 /// explores infeasible territory and the solver falls back to initial values.
 ///
 /// Asserts: EACH returned value exactly matches its initial value (10.5mm),
@@ -1616,7 +1679,7 @@ fn strict_auto_unique_solution_returns_unique_true() {
     let x_ref = value_ref("Part", "width");
 
     // Tight constraints: x > 49mm AND x < 51mm
-    // With bounds midpoint at 0.0505 m, the initial point is already feasible.
+    // The derived seed, the bracket's 50mm midpoint, is already feasible.
     let gt_expr = gt(x_ref.clone(), literal(mm(49.0)));
     let lt_expr = lt(x_ref, literal(mm(51.0)));
 
@@ -1699,8 +1762,12 @@ fn free_auto_skips_uniqueness_returns_unique_false() {
 fn strict_auto_non_unique_returns_infeasible() {
     // Underdetermined problem: 2 params, 2 simple inequality constraints.
     // x > 10mm AND y > 10mm — many valid solutions exist.
-    // With strict auto (free: false), the solver should detect non-uniqueness
-    // via perturbation and return Infeasible with an appropriate diagnostic.
+    // With strict auto (free: false) and no constraint bounding either from
+    // above, the solver refuses the solve as non-unique (the default-bounded
+    // detector) and returns Infeasible with an appropriate diagnostic. Boxed
+    // on both sides the problem is determined (centrality picks the centre);
+    // the perturbation path is pinned by
+    // `solve_ranked_multistart_winner_non_unique_demotes_to_infeasible`.
     let solver = DimensionalSolver;
 
     let x_id = vcid("Part", "width");
@@ -2637,7 +2704,15 @@ fn maximize_via_objectiveset_i2() {
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
-        current_values: ValueMap::new(),
+        // Start outside the region, at 50.5mm, as the explicit box this fixture
+        // was written against seeded it. Walking in, the solve stops short of
+        // the bound by the penalty offset and lands in the Infeasible arm below
+        // until #6678 retires that offset.
+        current_values: {
+            let mut start = ValueMap::new();
+            start.insert(thickness_id.clone(), mm(50.5));
+            start
+        },
         objective: Some(objective),
         functions: vec![].into(),
     };
@@ -2878,12 +2953,12 @@ fn solve_ranked_override_no_objective_feasibility_only() {
 // best-of-K over `multistart_points`.
 
 /// Shared dim=2 interior-optimum fixture: minimize (x - 30mm)^2 + (y - 70mm)^2,
-/// x,y in [1mm, 100mm]. No comparison constraints — feasibility is governed
-/// entirely by the box bounds, so every one of the K = 2*(2+1) = 6 multistart
+/// x,y in [1mm, 100mm]. No constraints but the box rows — feasibility is
+/// governed entirely by the box, so every one of the K = 2*(2+1) = 6 multistart
 /// points (the historical seed, the all-midpoint point, and the four
 /// per-axis low/high corner anchors) is trivially feasible, matching the
 /// design's "all K starts feasible" fixture requirement. The seed
-/// (`current_values`) is chosen off the bounds-midpoint (50.5mm) and every
+/// (`current_values`) is chosen off the box midpoint (50.5mm) and every
 /// corner anchor (1mm / 100mm) so all 6 multistart points are pairwise
 /// distinct.
 fn two_param_interior_quadratic_problem()
@@ -2921,7 +2996,7 @@ fn two_param_interior_quadratic_problem()
                 free: true,
             },
         ],
-        constraints: vec![],
+        constraints: with_length_boxes(vec![], "Part", &[("x", (0.001, 0.1)), ("y", (0.001, 0.1))]),
         current_values: current,
         objective: Some(objective),
         functions: vec![].into(),
@@ -3092,7 +3167,7 @@ fn solve_ranked_multistart_dominates_single_start_solve() {
 /// of x and y) so every K=6 candidate ties EXACTLY: `eval_objective_set`
 /// never reads the solved value map for a pure literal, and — because the
 /// cost landscape is then perfectly flat everywhere inside the
-/// (unconstrained) box bounds — Nelder-Mead's simplex-standard-deviation
+/// box constraints — Nelder-Mead's simplex-standard-deviation
 /// termination check fires before the executor's first `next_iter()` call
 /// (verified against `argmin::core::Executor::run`, which checks
 /// `terminate()` before every iteration, including the first), so each
@@ -3274,11 +3349,7 @@ fn solve_ranked_multistart_escapes_worse_local_optimum() {
                 free: true,
             },
         ],
-        constraints: with_length_boxes(
-            vec![],
-            "Part",
-            &[("x", (0.1, 10.0)), ("y", (0.1, 10.0))],
-        ),
+        constraints: with_length_boxes(vec![], "Part", &[("x", (0.1, 10.0)), ("y", (0.1, 10.0))]),
         current_values: current,
         objective: Some(objective),
         functions: vec![].into(),
@@ -3409,7 +3480,7 @@ fn solve_ranked_multistart_maximize_sense_picks_maximizing_point() {
                 free: true,
             },
         ],
-        constraints: vec![],
+        constraints: with_length_boxes(vec![], "Part", &[("x", (0.001, 0.1)), ("y", (0.001, 0.1))]),
         current_values: current,
         objective: Some(objective),
         functions: vec![].into(),
@@ -3714,7 +3785,7 @@ fn solve_ranked_multistart_inherits_money_robustness_floor() {
     let x_id = vcid("MultistartFloor", "x");
     let y_id = vcid("MultistartFloor", "y");
 
-    // x > 1mm (only constraint; the floor synthesises a 20 micron margin on it)
+    // x > 1mm (the floor synthesises a 20 micron margin on it)
     let gt_x = gt(value_ref("MultistartFloor", "x"), literal(mm(1.0)));
 
     // Money objective: minimize 5 USD * (x / 1mm), monotone increasing in x --
@@ -3726,8 +3797,6 @@ fn solve_ranked_multistart_inherits_money_robustness_floor() {
         auto_params: vec![
             AutoParam {
                 id: x_id.clone(),
-                // Bounds [1mm, 1.5mm]: seed = midpoint = 1.25mm (initially
-                // feasible under the floor), mirrors robustness_floor.rs.
                 param_type: Type::length(),
                 bounds: None,
                 free: true,
@@ -3739,7 +3808,13 @@ fn solve_ranked_multistart_inherits_money_robustness_floor() {
                 free: true,
             },
         ],
-        constraints: vec![(cnid("MultistartFloor", 0), gt_x)],
+        // Box [1mm, 1.5mm] on x: seed = midpoint = 1.25mm (initially feasible
+        // under the floor), mirrors robustness_floor.rs.
+        constraints: with_length_boxes(
+            vec![(cnid("MultistartFloor", 0), gt_x)],
+            "MultistartFloor",
+            &[("x", (0.001, 0.0015)), ("y", (0.001, 0.1))],
+        ),
         current_values: ValueMap::new(),
         objective: Some(objective),
         functions: vec![].into(),
@@ -3883,7 +3958,7 @@ fn solve_ranked_multistart_k_scales_linearly_with_dim_high_dim_regression() {
 /// only exercises `finalise_uniqueness` via `solve_with_meta` (its fixture uses
 /// `objective: None`, so `solve_ranked` never enters the best-of-K branch at all).
 /// This is the multistart-branch analogue -- same underdetermined `x>10mm AND
-/// y>10mm`, `free: false`, `bounds (0.001, 0.1)` system, but with a CONSTANT
+/// y>10mm`, `free: false` system boxed by `[1mm, 100mm]` constraints, but with a CONSTANT
 /// objective (independent of x/y, like
 /// `solve_ranked_multistart_ties_broken_by_ascending_start_index`) added so the
 /// problem is `multistart_eligible` (dim=2, `objective.is_some()`) without
@@ -3891,15 +3966,15 @@ fn solve_ranked_multistart_k_scales_linearly_with_dim_high_dim_regression() {
 /// constraint system is preserved through the multistart winner.
 ///
 /// With `current_values` empty, the seed (start #0, `extract_initial_point`) and
-/// the all-midpoint point (start #1) are both exactly the bounds midpoint
-/// (50.5mm), which is already feasible; per the ties-broken-by-index test's
+/// the all-midpoint point (start #1) are both exactly the derived box's
+/// midpoint, which is already feasible; per the ties-broken-by-index test's
 /// documented finding, a flat feasible cost landscape makes Nelder-Mead
 /// terminate immediately at each feasible start's own coordinates. The constant
 /// objective ties every feasible candidate's score exactly, so start #0 (the
 /// seed) wins the tie-break and becomes the winner passed to
-/// `finalise_uniqueness`. Its perturbed re-solve (anchored at 10.9mm, per
-/// `build_perturbation_anchors`'s midpoint-tie branch) lands at a materially
-/// different feasible point (10.9mm != 50.5mm) under the same flat-landscape
+/// `finalise_uniqueness`. Its perturbed re-solve (anchored a tenth of the way
+/// into the box, per `build_perturbation_anchors`'s midpoint-tie branch) lands
+/// at a materially different feasible point under the same flat-landscape
 /// dynamics, so `verify_uniqueness` reports non-agreement and the winner is
 /// demoted to `Infeasible`/`ConstraintNonUnique` -- discarding the K-1 feasible
 /// alternatives rather than silently reporting them as `BestFound`.
@@ -3938,7 +4013,11 @@ fn solve_ranked_multistart_winner_non_unique_demotes_to_infeasible() {
                 free: false,
             },
         ],
-        constraints: vec![(cnid("Part", 0), gt_x), (cnid("Part", 1), gt_y)],
+        constraints: with_length_boxes(
+            vec![(cnid("Part", 0), gt_x), (cnid("Part", 1), gt_y)],
+            "Part",
+            &[("width", (0.001, 0.1)), ("height", (0.001, 0.1))],
+        ),
         current_values: ValueMap::new(),
         objective: Some(objective),
         functions: vec![].into(),

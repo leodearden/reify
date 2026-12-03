@@ -369,8 +369,9 @@ fn bracketed_money_problem(
 /// floor diagnostic.
 ///
 /// Uses `free: true` to bypass the uniqueness check (floor behaviour is the
-/// concern, not determinism). Explicit bounds `[1mm, 1.5mm]` place the seed
-/// at 1.25mm (initially feasible under the floor).
+/// concern, not determinism). Box constraints `[1mm, 1.5mm]` place the seed
+/// at 1.25mm, their derived midpoint (initially feasible under the floor, which
+/// is synthesised over the box rows too).
 #[test]
 fn money_objective_floor_holds_value_off_boundary() {
     let x_id = ValueCellId::new("CostMinFloor", "x");
@@ -389,13 +390,23 @@ fn money_objective_floor_holds_value_off_boundary() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            // Bounds [1mm, 1.5mm]: seed = midpoint = 1.25mm (initially feasible under floor).
-            // Without floor: optimizer converges to x=1mm (feasible, Gt residual≈0) → on boundary.
-            // With floor:    x=1mm infeasible (floor residual=0.02mm) → fallback to seed 1.25mm.
             bounds: None,
             free: true,
         }],
-        constraints: vec![(constraint_id("CostMinFloor", 0), constraint)],
+        // Box [1mm, 1.5mm]: seed = midpoint = 1.25mm (initially feasible under floor).
+        // Without floor: optimizer converges to x=1mm (feasible, Gt residual≈0) → on boundary.
+        // With floor:    x=1mm infeasible (floor residual=0.02mm) → fallback to seed 1.25mm.
+        constraints: vec![
+            (constraint_id("CostMinFloor", 0), constraint),
+            (
+                constraint_id("CostMinFloor", 1),
+                length_cmp(BinOp::Ge, &x_id, 0.001),
+            ),
+            (
+                constraint_id("CostMinFloor", 2),
+                length_cmp(BinOp::Le, &x_id, 0.0015),
+            ),
+        ],
         current_values: ValueMap::new(),
         objective: Some(objective),
         functions: vec![].into(),
@@ -415,7 +426,7 @@ fn money_objective_floor_holds_value_off_boundary() {
             );
             // Must be near the floor region (< 1.3mm = 0.00130m), not at an arbitrary
             // far-from-boundary value.  1.25mm (seed fallback) < 1.30mm ✓.
-            // This is tighter than the explicit bounds ceiling (1.5mm) and excludes
+            // This is tighter than the box ceiling (1.5mm) and excludes
             // seeds that would accidentally pass without the floor having any effect.
             assert!(
                 x_si < 0.00130,

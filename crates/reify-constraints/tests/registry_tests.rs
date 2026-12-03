@@ -7,6 +7,21 @@ use reify_ir::{AutoParam, BinOp, CompiledExpr, CompiledExprKind, ConstraintSolve
 
 /// Basic dispatch: SolverRegistry with DimensionalSolver as fallback
 /// produces same results as DimensionalSolver alone for a simple problem.
+
+/// The box `lo <= Part.x <= hi` (metres) written the way a model states one: two
+/// length constraints, numbered `first` and `first + 1`, which the domain
+/// derivation reads as the auto's sides.
+fn x_box_rows(
+    (lo, hi): (f64, f64),
+    first: u32,
+) -> Vec<(reify_core::ConstraintNodeId, CompiledExpr)> {
+    let x = || value_ref("Part", "x");
+    vec![
+        (cnid("Part", first), ge(x(), literal(Value::length(lo)))),
+        (cnid("Part", first + 1), le(x(), literal(Value::length(hi)))),
+    ]
+}
+
 #[test]
 fn registry_matches_dimensional_solver_simple_feasibility() {
     let dim_solver = DimensionalSolver;
@@ -240,7 +255,7 @@ fn registry_backward_compat_compound_constraint() {
 // These mirror scenarios from solver_integration.rs to verify
 // SolverRegistry produces identical behavior to DimensionalSolver.
 
-/// Infeasible problem: bounds [0, 10mm], constraint x > 15mm.
+/// Infeasible problem: box constraints [0, 10mm], constraint x > 15mm.
 /// SolverRegistry must report Infeasible just like DimensionalSolver.
 #[test]
 fn registry_compat_infeasible_bounds() {
@@ -263,7 +278,11 @@ fn registry_compat_infeasible_bounds() {
             bounds: None,
             free: false,
         }],
-        constraints: vec![(cnid("Part", 0), constraint)],
+        constraints: [
+            vec![(cnid("Part", 0), constraint)],
+            x_box_rows((0.0, 0.010), 1),
+        ]
+        .concat(),
         current_values: ValueMap::new(),
         objective: None,
         functions: vec![].into(),
@@ -344,7 +363,15 @@ fn registry_compat_maximize_objective() {
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
-        current_values: ValueMap::new(),
+        // Start outside the region, at 50.5mm, as the explicit box this fixture
+        // was written against seeded it. Walking in, the solve stops short of
+        // the bound by the penalty offset and lands in the Infeasible arm below
+        // until #6678 retires that offset.
+        current_values: {
+            let mut start = ValueMap::new();
+            start.insert(thickness_id.clone(), mm(50.5));
+            start
+        },
         objective: Some(objective),
         functions: vec![].into(),
     };
@@ -534,7 +561,16 @@ fn objective_spanning_independent_components_merges_them() {
             (cnid("Part", 2), c3),
             (cnid("Part", 3), c4),
         ],
-        current_values: ValueMap::new(),
+        // Start outside the region, at 50.5mm, as the explicit box this fixture
+        // was written against seeded it. Walking in, the solve stops short of
+        // the bound by the penalty offset and lands in the Infeasible arm below
+        // until #6678 retires that offset.
+        current_values: {
+            let mut start = ValueMap::new();
+            start.insert(a_id.clone(), mm(50.5));
+            start.insert(b_id.clone(), mm(50.5));
+            start
+        },
         objective: Some(objective),
         functions: vec![].into(),
     };
@@ -1004,7 +1040,11 @@ fn solve_ranked_registry_infeasible_maps_through_unchanged() {
             bounds: None,
             free: false,
         }],
-        constraints: vec![(cnid("Part", 0), constraint)],
+        constraints: [
+            vec![(cnid("Part", 0), constraint)],
+            x_box_rows((0.0, 0.010), 1),
+        ]
+        .concat(),
         current_values: ValueMap::new(),
         objective: None,
         functions: vec![].into(),
@@ -2166,8 +2206,8 @@ fn lexicographic_preserves_rank1_within_epsilon_and_improves_rank2() {
         cost_robustness_lambda: None,
     };
 
-    // No initial values: midpoint of (0.0, 0.1) = 50mm violates all three
-    // constraints, so the solver uses the full iteration budget (MAX_ITERS)
+    // Initial values x = y = 50mm violate all three constraints, so the
+    // solver uses the full iteration budget (MAX_ITERS)
     // rather than the warm-start budget. Feasible-initial points trigger a
     // reduced-iteration warm-start that can collapse the Nelder-Mead simplex
     // before it explores the constraint boundary at x=3mm.
@@ -2182,7 +2222,12 @@ fn lexicographic_preserves_rank1_within_epsilon_and_improves_rank2() {
             (cnid("B5", 1), c_ymax.clone()),
             (cnid("B5", 2), c_budget.clone()),
         ],
-        current_values: ValueMap::new(),
+        current_values: {
+            let mut start = ValueMap::new();
+            start.insert(x_id.clone(), mm(50.0));
+            start.insert(y_id.clone(), mm(50.0));
+            start
+        },
         objective: Some(obj),
         functions: vec![].into(),
     };
@@ -2326,7 +2371,10 @@ fn fea_binding_problem() -> (reify_core::ValueCellId, ResolutionProblem) {
         }],
         constraints: vec![
             (ConstraintNodeId::new("Bracket", 0), lt_expr),
-            (ConstraintNodeId::new("Bracket", 1), box_row(BinOp::Ge, 0.001)),
+            (
+                ConstraintNodeId::new("Bracket", 1),
+                box_row(BinOp::Ge, 0.001),
+            ),
             (ConstraintNodeId::new("Bracket", 2), box_row(BinOp::Le, 1.0)),
         ],
         current_values: ValueMap::new(),

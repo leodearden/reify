@@ -139,11 +139,11 @@ fn constraint_id(entity: &str, index: u32) -> reify_core::ConstraintNodeId {
 }
 
 /// Shared two-sided-inequality problem skeleton: `1mm < t < 4mm` (Chebyshev
-/// centre = 2.5mm), with `AutoParam` bounds `[1mm, 5mm]` deliberately wider /
-/// asymmetric relative to the constraint interval. The bounds-midpoint seed
-/// (3mm) therefore coincides with NEITHER the λ=1 target (1mm) NOR the λ=0
-/// target (2.5mm) — a passing assertion can only come from the solver
-/// actually reaching the target, never from a seed/target coincidence.
+/// centre = 2.5mm), seeded through `current_values` at 3mm, deliberately off
+/// the constraint interval's centre. The seed therefore coincides with NEITHER
+/// the λ=1 target (1mm) NOR the λ=0 target (2.5mm) — a passing assertion can
+/// only come from the solver actually reaching the target, never from a
+/// seed/target coincidence.
 fn base_problem(t_id: &ValueCellId, objective: Option<ObjectiveSet>) -> ResolutionProblem {
     ResolutionProblem {
         dependent_cells: Vec::new(),
@@ -157,7 +157,11 @@ fn base_problem(t_id: &ValueCellId, objective: Option<ObjectiveSet>) -> Resoluti
             (constraint_id("CostRobustnessTradeoff", 0), gt_expr(t_id, 0.001)),
             (constraint_id("CostRobustnessTradeoff", 1), lt_expr(t_id, 0.004)),
         ],
-        current_values: ValueMap::new(),
+        current_values: {
+            let mut seed = ValueMap::new();
+            seed.insert(t_id.clone(), Value::length(0.003));
+            seed
+        },
         objective,
         functions: vec![].into(),
     }
@@ -272,9 +276,8 @@ fn lambda_half_strictly_between_anchors() {
 //
 // A blend whose argmin sits AT a constraint boundary was MEASURED to return
 // the SEED rather than the boundary, on the PRODUCTION `AutoParam` shape
-// (`bounds: None`). The three anchor tests above miss this because
-// `base_problem` hands the solver explicit `bounds: Some((1mm, 5mm))`, which
-// makes `effective_bounds` a mm-scale box; production autos get
+// (`bounds: None`). The three anchor tests above missed it while `base_problem`
+// handed the solver an explicit mm-scale box; production autos get
 // `default_bounds_for(Length) = [1µm, 10m]` instead, and a floor-free
 // penalty solve whose optimum sits infinitesimally past a strict bound drifts
 // outside it, trips `solve_core_with_sd_tolerance`'s initially-feasible

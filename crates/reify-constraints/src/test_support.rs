@@ -276,7 +276,10 @@ pub(crate) fn fea_binding_problem() -> (reify_core::ValueCellId, ResolutionProbl
         }],
         constraints: vec![
             (ConstraintNodeId::new("Bracket", 0), lt_expr),
-            (ConstraintNodeId::new("Bracket", 1), box_row(BinOp::Ge, 0.001)),
+            (
+                ConstraintNodeId::new("Bracket", 1),
+                box_row(BinOp::Ge, 0.001),
+            ),
             (ConstraintNodeId::new("Bracket", 2), box_row(BinOp::Le, 1.0)),
         ],
         current_values: ValueMap::new(),
