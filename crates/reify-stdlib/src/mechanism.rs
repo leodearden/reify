@@ -571,8 +571,8 @@ fn append_body(
     //
     // v0.1 uses structural `Value` equality — the docs §13.2 spec says
     // "by referential identity" but Reify's Value model only exposes
-    // structural equality, and the spec wording has not yet been
-    // reconciled with it.
+    // structural equality. Reconciling the spec wording with it is
+    // owned by #11080.
     //
     // Performance: this is an O(n) linear scan, making a chain of n
     // body() calls O(n²). Deliberately accepted for v0.1 — mechanisms
@@ -2180,8 +2180,8 @@ mod tests {
     /// v0.1 detects duplicates by **structural** `Value` equality —
     /// the docs §13.2 spec says "by referential identity" but Reify's
     /// Value model only exposes structural equality (a clone is
-    /// `Value::Eq` to its source). The spec wording has not yet been
-    /// reconciled with this behaviour.
+    /// `Value::Eq` to its source). Reconciling the spec wording with
+    /// this behaviour is owned by #11080.
     #[test]
     fn duplicate_solid_emits_error() {
         let j_a = eval_builtin("prismatic", &[axis_x_unit(), length_range_0_to_1m()]);
