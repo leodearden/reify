@@ -24,7 +24,7 @@
 mod common;
 
 use common::schema::seed_tasks_db_at;
-use reify_audit::{AuditContext, MockGitOps, MockJCodemunchOps, Severity};
+use reify_audit::{AuditContext, MockGitOps, MockJCodemunchOps, Severity, TrackedFiles};
 use rusqlite::Connection;
 use std::path::Path;
 
@@ -133,20 +133,21 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
         ],
     );
 
-    let mut git = MockGitOps::new();
-    git.set_ls_files(vec![
+    let git = MockGitOps::new();
+    let tracked = TrackedFiles::new(vec![
         "tots_done.rs".to_string(),
         "unannotated.rs".to_string(),
         "gamma.rs".to_string(),
         "live.rs".to_string(),
         "unknown.rs".to_string(),
-    ]);
+    ])
+    .expect("the fixture tracks five files");
 
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-    let findings = reify_audit::ptodo::check(&ctx);
+    let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
     // Collect g-allow-orphaned findings only.
     let orphaned: Vec<_> = findings
@@ -235,7 +236,7 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
 #[test]
 #[ignore = "on-demand liveness check; owned by the DF 5796 cadenced sweep — run with --ignored in the main checkout"]
 fn g_allow_repo_wide_hard_gate_live() {
-    use reify_audit::{AuditContext, MockJCodemunchOps, RealGitOps};
+    use reify_audit::{AuditContext, GitOps, MockJCodemunchOps, RealGitOps};
     use rusqlite::Connection;
 
     let ws_root = reify_test_support::workspace_root::workspace_root().to_path_buf();
@@ -243,15 +244,21 @@ fn g_allow_repo_wide_hard_gate_live() {
     let db_path = reify_audit::ptodo::tasks_db_path(&ws_root);
 
     let git = RealGitOps::new(ws_root.clone());
+    let tracked = git.ls_files().unwrap_or_else(|e| {
+        panic!(
+            "{e} under {} (git unavailable, or not a git checkout), so a \
+             zero-orphan result would be vacuous",
+            ws_root.display()
+        )
+    });
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(ws_root.clone(), &conn, &git, &jc);
 
-    let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx);
+    let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx, &tracked);
 
-    // Both run proofs come from the scan itself. `RealGitOps::ls_files` fails
-    // soft to an empty list, so a probe for git or `.git` would only stand in
-    // for this count.
+    // The enumeration cannot be empty, but every listed file can still be
+    // unreadable or unswept; the scan's own count is the run proof.
     assert!(
         stats.files_scanned > 0,
         "the scan read no tracked files under {} (git unavailable, or not a git \
