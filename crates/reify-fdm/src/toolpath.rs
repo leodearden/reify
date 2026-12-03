@@ -723,12 +723,22 @@ struct AdjacencyStats {
     candidate_pairs: usize,
 }
 
+/// Relative allowance for the floating-point rounding separating `r_a + r_b`
+/// from the threshold it mathematically reaches (each side is a handful of
+/// `f64` operations, and at large magnitudes `INFLATION_EPS` is below one ulp).
+const KEYSTONE_ROUNDING_TOLERANCE: f64 = 8.0 * f64::EPSILON;
+
 /// Probe-time guard of the spatial hash's completeness keystone: a probed pair
 /// shares a hash cell only because its inflated footprints overlap, which
 /// reaches every pair within `threshold` only if `r_a + r_b >= threshold`.
+///
+/// Checked up to [`KEYSTONE_ROUNDING_TOLERANCE`]. A non-finite `threshold` (a
+/// bead-dimension sum that overflowed) is not checked: every pair is within it
+/// and no finite radius covers it, so there is no keystone to hold.
 fn debug_assert_hash_covers(i: usize, j: usize, radii: &[f64], threshold: f64) {
     debug_assert!(
-        radii[i] + radii[j] >= threshold,
+        !threshold.is_finite()
+            || radii[i] + radii[j] >= threshold - threshold.abs() * KEYSTONE_ROUNDING_TOLERANCE,
         "spatial-hash completeness keystone r_a + r_b >= threshold violated for \
          beads ({i}, {j}): r_a = {}, r_b = {}, threshold = {threshold}",
         radii[i],
@@ -2195,6 +2205,49 @@ G1 X30 Y10 E1.0
             assert_eq!(inter_ref, vec![(0, 1)], "d ≈ 1.393 ≤ threshold 1.5");
             assert_matches_reference("raised-slack-tall-layer", &beads, rule);
         }
+    }
+
+    /// Finite bead widths whose sum overflows leave the in-layer threshold
+    /// `+inf`: every same-layer pair is within it, and no finite radius can be
+    /// asserted to cover it, so the probe-time keystone guard must stay silent
+    /// and the pair must still be reported adjacent.
+    #[test]
+    fn adjacency_probe_tolerates_an_overflowing_width_sum() {
+        let beads = vec![
+            row_bead(1e308, 0.2, 0, 0.0, 0.2),
+            row_bead(1e308, 0.2, 0, 1.0, 0.2),
+        ];
+        let (in_ref, _) = compute_adjacency_reference(&beads, AdjacencyRule::DEFAULT);
+        assert_eq!(
+            in_ref,
+            vec![(0, 1)],
+            "an infinite threshold admits any pair"
+        );
+        assert_matches_reference("overflowing-width-sum", &beads, AdjacencyRule::DEFAULT);
+    }
+
+    /// At large magnitudes the `INFLATION_EPS` absorbed by each radius is below
+    /// one ulp, so `r_a + r_b` may round a few ulps under the threshold it
+    /// mathematically reaches: that rounding is not a violated keystone.
+    #[test]
+    fn adjacency_probe_tolerates_float_rounding_in_the_keystone() {
+        // Measured: with these widths and the default rule,
+        // `r_a + r_b < threshold` by ~1.4e-16 relative (see the assertion).
+        let (wa, wb) = (1.958787270229119e10, 1.7400679471117176e10);
+        let beads = vec![
+            row_bead(wa, 0.2, 0, 0.0, 0.2),
+            row_bead(wb, 0.2, 0, 1.0, 0.2),
+        ];
+        let radii: Vec<f64> = beads
+            .iter()
+            .map(|b| AdjacencyRule::DEFAULT.inflation_radius(b) + 1e-9)
+            .collect();
+        let threshold = AdjacencyRule::DEFAULT.in_layer_threshold(&beads[0], &beads[1]);
+        assert!(
+            radii[0] + radii[1] < threshold,
+            "fixture no longer exercises the rounding shortfall"
+        );
+        assert_matches_reference("keystone-rounding", &beads, AdjacencyRule::DEFAULT);
     }
 
     /// Complexity-scaling test: `distance_probes` must grow sub-quadratically
