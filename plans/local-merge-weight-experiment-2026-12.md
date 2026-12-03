@@ -159,6 +159,14 @@ the `slice` window.
 - **Inside `infra_pool`, the serial sub-phase grew most.** From the records' `run_all` summaries (passing merge
   test legs, weekly medians): serial 10.1-11.2 min through W46, 13.0 in W47, 19.5 in W48, 17.9 in W49; the pool
   sub-phase 10.0-12.5 (19.0 in W43) → 15.1 / 15.4. Members per run 224 → 246 / 252, summed member-minutes 165 → 174 / 165.
+  The member rows carry no phase (see below), so a member is attributed to the serial phase when its start falls
+  inside that phase's window. Serial members per run went from 7 (W42-W47) to 12 (W48-W49). Mean serial minutes per
+  run, W45-W47 against W48-W49: five members new to the serial phase (`test_canon_cache_host.sh` 0 → 2.05,
+  `test_live_refs_namespace.sh` 0.10 → 0.73, `test_canon_run_host.sh` 0 → 0.32, `test_canon_interactive.sh`
+  0 → 0.22, and one more under 0.1) add about 3.3 minutes; two existing ones slowed by about 4
+  (`test_tree_sitter_pipeline.sh` 4.61 → 6.95, `test_verify_nextest_absent_suites.sh` 6.32 → 7.97). About 4
+  minutes of the step's median wall in W48-W49 also falls outside the three `run_all` phases, against under 1 minute
+  before (a difference of medians, so approximate).
 
 Hypothesis: the W48-W49 `infra_pool` rise is mostly a change in the infra suite itself (more members, a heavier
 serial phase), not CPU starvation, because it appears in full with zero agent cargo. A merge-scope weight would
@@ -168,9 +176,9 @@ Hypothesis: the small `debug_nextest` rise where reify's own verifies and agents
 entitlement loss 7112 projected (§0 item 3). It is the part a merge weight could recover: about 3-6 minutes of
 the test leg.
 
-The ledger cannot separate serial from pool members after W44: the `members[].phase` field is null in every record from W45 on
-(and in part of W44). The serial/pool split above therefore comes from `run_all.summary.phases`, not from the
-member list.
+The ledger's member rows have carried no `phase` field since W45 (W42-W44 rows have one): run_all.sh's
+`member_finish` event record holds no phase, and `run_all_member()` does not derive one. The attribution above
+therefore uses the phase windows in `run_all.summary.phases`.
 
 **Lint legs** (n=457) are about 5% of a gate. Their medians are 1.5-5.8 min in strata 0-2 in every week.
 Stratum 3 is bimodal: 13.9-19.2 min in W42-W44, W46 and W48, against 3.8-4.5 min in W45, W47 and W49, with
@@ -408,9 +416,10 @@ The two routes, with what each costs:
 
 **The full remedy for the local merge wall is not a weight.** Within the ledger era the wall moved with the merge
 gate's own content: `debug_nextest` fell 8-15 minutes and `release_nextest` 6-13 over W42-W47, and `infra_pool` rose 15-19 minutes in
-W48-W49 with no agent load (§1(b)), which matches 7112's flat-era reading. Its real cost is an investigation of the
-infra suite's serial phase (which members grew after W47), and that needs the ledger's `members[].phase` field,
-null since W45, restored to attribute the growth. Neither is in this task's scope.
+W48-W49 with no agent load (§1(b)), which matches 7112's flat-era reading. Its real cost is infra-suite work on the
+serial phase: since W48 it holds five more members (the canonical-build-path `test_canon_*` tests among them, about
+3.3 minutes) and two slower ones (about 4 minutes), with about 4 more minutes outside the `run_all` phases (§1(b)).
+That is outside this task's scope.
 
 ## Toggle (for Leo only)
 
