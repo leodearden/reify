@@ -960,8 +960,8 @@ pub(crate) fn solve_tots(
 
     // Track best feasible point found so far.
     let mut best_params = current.clone();
-    let mut best_eval = current_eval.clone();
-    let mut best_is_feasible = is_feasible(&best_eval, &best_params);
+    let mut best_objective = current_eval.objective;
+    let mut best_is_feasible = is_feasible(&current_eval, &current);
 
     let grad = objective_gradient(n_vars);
     // prev_x stores x_{i-1} (the point BEFORE the step taken last iteration).
@@ -1113,9 +1113,9 @@ pub(crate) fn solve_tots(
 
         // Track best feasible solution.
         let new_is_feasible = is_feasible(&new_eval, &new_params);
-        if new_is_feasible && (!best_is_feasible || new_eval.objective < best_eval.objective) {
+        if new_is_feasible && (!best_is_feasible || new_eval.objective < best_objective) {
             best_params = new_params.clone();
-            best_eval = new_eval.clone();
+            best_objective = new_eval.objective;
             best_is_feasible = true;
         }
 
