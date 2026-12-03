@@ -144,6 +144,8 @@ impl Classifier<'_, '_> {
                 {
                     GeometryOperand::GeometryLet { name: name.clone() }
                 } else {
+                    // TODO(#5997): a name bound to an unresolved call reads the
+                    // call's first-argument type guess here, not Type::Error.
                     by_static_type(self.static_type(arg))
                 }
             }
