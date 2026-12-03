@@ -24,8 +24,7 @@ use crate::marlin;
 /// Matches [`crate::parse_marlin`]: 1-indexed physical-line numbers
 /// (blank/comment lines counted), short-circuit on first failure.
 /// Malformed KEY=VALUE tokens are surfaced as
-/// [`ParseErrorKind::InvalidParameter`] with `letter: '='` — a semantic
-/// approximation; the offending raw token is preserved in `value`.
+/// [`ParseErrorKind::MalformedKeyValue`] carrying the raw token.
 pub fn parse_klipper(src: &str) -> Result<Vec<GcodeCommand>, ParseError> {
     let mut out = Vec::new();
     for (idx, raw) in src.split('\n').enumerate() {
@@ -94,25 +93,13 @@ fn parse_klipper_line(line_no: usize, line: &str) -> Result<GcodeCommand, ParseE
 /// - **Empty key (`=200`) is REJECTED** — meaningless because there is
 ///   no symbol the consumer can dispatch on; surfacing it as a parse
 ///   error catches a real malformed-input bug.
-/// - **No `=` at all** — same `InvalidParameter` treatment as empty
+/// - **No `=` at all** — rejected as `MalformedKeyValue`, like empty
 ///   key; the token is structurally not a KV pair.
 ///
 /// # Error reporting
 ///
-/// Malformed-token errors are reported via
-/// [`ParseErrorKind::InvalidParameter`] with `letter: '='` and the raw
-/// token preserved in `value`. This is a **semantic approximation** —
-/// the leading `letter` doesn't make perfect sense for a `KEY=VALUE`
-/// token, but it preserves the raw text in `value` so diagnostics still
-/// carry the offending input.
-///
-/// There is no dedicated `MalformedDirectiveParam` variant in
-/// `error.rs` because that module is shared with the Marlin dialect
-/// (touched by every dialect's scope-lock) and is out of scope for
-/// task ν. When error-rendering needs to distinguish KV-malformation
-/// from axis-letter malformation, the fix is to add a dedicated variant
-/// in `error.rs` rather than to reinterpret the `letter: '='` sentinel
-/// here.
+/// Both rejections surface as [`ParseErrorKind::MalformedKeyValue`]
+/// carrying the raw offending token.
 fn parse_kv_params<'a>(
     line_no: usize,
     tokens: impl Iterator<Item = &'a str>,
@@ -120,29 +107,21 @@ fn parse_kv_params<'a>(
     let mut out = Vec::new();
     for tok in tokens {
         // `split_once('=')` splits at the FIRST `=` — see split contract
-        // above. The value substring is allowed to be empty (KEY= is
-        // accepted) or contain further `=` chars (K=A=B parses to the
-        // pair `("K", "A=B")`).
-        let Some((key, value)) = tok.split_once('=') else {
-            return Err(ParseError {
-                line: line_no,
-                kind: ParseErrorKind::InvalidParameter {
-                    letter: '=',
-                    value: tok.to_string(),
-                },
-            });
-        };
-        // Empty key (`=value`) is rejected — see split contract above.
-        if key.is_empty() {
-            return Err(ParseError {
-                line: line_no,
-                kind: ParseErrorKind::InvalidParameter {
-                    letter: '=',
-                    value: tok.to_string(),
-                },
-            });
+        // above. An empty value or further `=` chars in the value are
+        // kept; a missing `=` or an empty key is rejected.
+        match tok.split_once('=') {
+            Some((key, value)) if !key.is_empty() => {
+                out.push((key.to_string(), value.to_string()));
+            }
+            _ => {
+                return Err(ParseError {
+                    line: line_no,
+                    kind: ParseErrorKind::MalformedKeyValue {
+                        token: tok.to_string(),
+                    },
+                });
+            }
         }
-        out.push((key.to_string(), value.to_string()));
     }
     Ok(out)
 }
