@@ -48,10 +48,15 @@
 #   _ca_mem_proc_path      memory PSI source (default /proc/pressure/memory)
 #   _ca_mem_full_threshold memfull avg10 ceiling (empty = memory dimension OFF)
 #   _ca_mem_some_threshold memsome avg10 ceiling (empty = memsome dimension OFF)
+#   _ca_exempt             explicit admission exemption: "1" exempts, "0" does not,
+#                          whatever DF_VERIFY_ROLE says; empty/unset keeps the role
+#                          comparison (C-A3).  Any other value returns 64.
 #
 # BEHAVIOR (PRD §4.1 C-A1..C-A5):
 #   C-A1 work-conserving: pass immediately when avg10 < _ca_threshold.
 #   C-A3 merge bypass: DF_VERIFY_ROLE=merge → immediate pass (touches dispatch if set).
+#        An explicit _ca_exempt wins over the role; the bypass line names the
+#        role the caller runs under.
 #   C-A4 fail-open: unreadable _ca_proc_path → pass + warn.
 #   C-A5 pressure-reactive only: no fixed-count semaphore (lib_test_semaphore.sh
 #        stays scoped to the verify test×test region; _ca_window/_ca_dispatch are
@@ -196,6 +201,20 @@ cpu_admit() {
             ;;
     esac
 
+    # Exemption: an explicit _ca_exempt wins; empty/unset leaves it to the role.
+    local _exempt
+    case "${_ca_exempt:-}" in
+        1) _exempt=1 ;;
+        0) _exempt=0 ;;
+        "")
+            if [ "${DF_VERIFY_ROLE:-task}" = "merge" ]; then _exempt=1; else _exempt=0; fi
+            ;;
+        *)
+            echo "${_ca_log_prefix:-cpu-admit}: ERROR — invalid _ca_exempt '${_ca_exempt}' (want 0|1)" >&2
+            return 64
+            ;;
+    esac
+
     # Clamp POLL to a sane minimum: sleep 0 (or an invalid value) causes a
     # tight busy-spin hammering date + cpu_admit_read_avg10 for up to MAX_WAIT.
     # NOTE: Previously only compile_gate clamped POLL; psi_gate did not.
@@ -217,15 +236,15 @@ cpu_admit() {
         return 0
     fi
 
-    # (2) Merge bypass: skip wait + touch dispatch (if set) so the next task backs off.
-    # DF_VERIFY_ROLE=merge bypass is enforced here; callers (psi_gate/compile_gate)
+    # (2) Exempt bypass: skip wait + touch dispatch (if set) so the next task backs off.
+    # The DF_VERIFY_ROLE=merge bypass is enforced here; callers (psi_gate/compile_gate)
     # document this delegation with a comment referencing DF_VERIFY_ROLE=merge.
-    if [ "${DF_VERIFY_ROLE:-task}" = "merge" ]; then
+    if [ "$_exempt" = "1" ]; then
         if [ -n "${_ca_dispatch:-}" ]; then
             touch "$_ca_dispatch"
-            echo "${_ca_log_prefix:-cpu-admit}: ${_gate_tag}bypass (role=merge) — timestamp bumped" >&2
+            echo "${_ca_log_prefix:-cpu-admit}: ${_gate_tag}bypass (role=${DF_VERIFY_ROLE:-task}) — timestamp bumped" >&2
         else
-            echo "${_ca_log_prefix:-cpu-admit}: ${_gate_tag}bypass (role=merge)" >&2
+            echo "${_ca_log_prefix:-cpu-admit}: ${_gate_tag}bypass (role=${DF_VERIFY_ROLE:-task})" >&2
         fi
         return 0
     fi
@@ -440,6 +459,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     _ca_log_prefix="cpu-admit"
     _ca_gate_name=""
     _ca_failopen_txt="fail-open"
+    # No ambient flag exempts the standalone CLI: only the role decides here.
+    _ca_exempt=""
     _ca_mem_proc_path="${REIFY_CPU_ADMIT_MEM_PROC_PATH:-/proc/pressure/memory}"
     # Unset-only operator (no colon) is DELIBERATE: unset -> default-ON at 10;
     # an explicit REIFY_CPU_ADMIT_MEM_FULL_THRESHOLD="" must be preserved as
