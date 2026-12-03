@@ -132,14 +132,20 @@ fn point_verdict<'t>(param: &'t Type, arg: &'t Type) -> ArgVerdict<'t> {
 }
 
 fn matrix_tensor_verdict<'t>(param: &'t Type, arg: &'t Type) -> ArgVerdict<'t> {
-    match arg {
-        Type::Matrix { .. } | Type::Tensor { .. } | Type::Vector { .. } => {
+    match (param, arg) {
+        (_, Type::Matrix { .. } | Type::Tensor { .. } | Type::Vector { .. }) => {
             quantity_verdict(param, arg)
         }
         // Nested-list erasure: Unverifiable until #9570 (PRD esc-8739-2 amendment).
-        Type::List(_) if list_bottoms_out_numeric(arg) => ArgVerdict::Unverifiable,
-        // Spec §4.9 Matrix/Tensor row lists "a scalar"; #8317 narrows it to a rank-0 match.
-        _ if is_numeric_placeholder_leaf(arg) => ArgVerdict::Accept,
+        (_, Type::List(_)) if list_bottoms_out_numeric(arg) => ArgVerdict::Unverifiable,
+        // Spec §4.9 `Tensor<0, N, Q>` row: a rank-0 tensor is one scalar, so a scalar arg is
+        // compared as its quantity slot (type_compat Rules 2a/2b).
+        (
+            Type::Tensor {
+                rank: 0, quantity, ..
+            },
+            _,
+        ) if is_numeric_placeholder_leaf(arg) => quantity_pair_verdict(quantity, arg),
         _ => ArgVerdict::Reject(ParamFamily::MatrixTensor),
     }
 }
@@ -189,9 +195,14 @@ fn scalar_family_or_unexamined(param: &Type, arg: &Type) -> ArgVerdict<'static> 
 /// The quantity-slot rule of crates/reify-core/src/ty.rs ("Point / Vector quantity-slot
 /// convention").
 fn quantity_verdict<'t>(param: &'t Type, arg: &'t Type) -> ArgVerdict<'t> {
-    let (Some(param_q), Some(arg_q)) = (quantity_slot(param), quantity_slot(arg)) else {
-        return ArgVerdict::Accept;
-    };
+    match (quantity_slot(param), quantity_slot(arg)) {
+        (Some(param_q), Some(arg_q)) => quantity_pair_verdict(param_q, arg_q),
+        _ => ArgVerdict::Accept,
+    }
+}
+
+/// [`quantity_verdict`]'s rule for two quantity slots already in hand.
+fn quantity_pair_verdict<'t>(param_q: &'t Type, arg_q: &'t Type) -> ArgVerdict<'t> {
     match (
         quantity_slot_dimension(param_q),
         quantity_slot_dimension(arg_q),
@@ -220,8 +231,9 @@ fn arg_type_is_unverifiable(arg_ty: &Type) -> bool {
     )
 }
 
-/// The scalar-family args the Point and Matrix/Tensor arms tolerate (#8121, #8317): `Int`,
-/// any `Scalar` whatever its dimension, and a dimension-generic `ScalarParam`.
+/// The scalar-family arg types: `Int`, any `Scalar` whatever its dimension, and a
+/// dimension-generic `ScalarParam`. The Point arm tolerates them (#8121); the Matrix/Tensor
+/// arm admits them only at a rank-0 Tensor.
 fn is_numeric_placeholder_leaf(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Scalar { .. } | Type::ScalarParam(_))
 }
