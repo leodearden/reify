@@ -123,8 +123,9 @@ pub fn write_entry<V: PersistentlyCacheable>(
         engine_version_hash: engine_bytes,
         input_hash: input_bytes,
         solve_time_ms: value.solve_time_ms(),
-        // byte_size is the UNCOMPRESSED body byte count (per CacheEntryHeader
-        // doc, lines 195-196 / 210-211), supplied by uncompressed_byte_size()
+        // byte_size is the UNCOMPRESSED body byte count (per the `byte_size`
+        // field doc on `CacheEntryHeader` in persistent_cache/layout.rs),
+        // supplied by uncompressed_byte_size()
         // — NOT the compressed length, which would make the field redundant
         // with `file_size - ENTRY_HEADER_ENCODED_LEN`.
         byte_size: value.uncompressed_byte_size(),
@@ -760,7 +761,8 @@ mod tests {
     }
 
     /// Pins that `CacheEntryHeader.byte_size` holds the *uncompressed* body byte
-    /// count, as documented in lines 195-196 and 210-211 of this file.
+    /// count, as documented by the `byte_size` field doc on `CacheEntryHeader`
+    /// (persistent_cache/layout.rs).
     ///
     /// The current `write_entry` impl stores `body_buf.len()` which is the
     /// zstd-COMPRESSED length — this test must FAIL until step-18 fixes the impl
@@ -806,8 +808,9 @@ mod tests {
         assert_eq!(
             header.byte_size,
             decompressed.len() as u64,
-            "byte_size must be the uncompressed body byte count per CacheEntryHeader doc \
-             (lines 195-196 / 210-211) — got {got}, expected {expected} (decompressed length). \
+            "byte_size must be the uncompressed body byte count per the `byte_size` field doc \
+             on `CacheEntryHeader` (persistent_cache/layout.rs) — got {got}, expected {expected} \
+             (decompressed length). \
              If the impl stores body_buf.len() (compressed size) instead, this fails.",
             got = header.byte_size,
             expected = decompressed.len() as u64,

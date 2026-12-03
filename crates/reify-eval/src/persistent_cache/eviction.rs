@@ -967,7 +967,7 @@ mod tests {
     /// Step-1 RED: verify that `evict_over_cap` tolerates `NotFound` in the
     /// candidate-walker loop when a concurrent reify-process has removed a
     /// candidate's `.bin` between the `read_dir` scan and the `File::open` at
-    /// line 1390.  The `.meta` is left in place to exercise the primary race
+    /// `evict_over_cap`'s race site #2.  The `.meta` is left in place to exercise the primary race
     /// window: `read_sidecar_mtime` succeeds (sidecar present) but the
     /// subsequent `File::open(&file_path)?` returns `NotFound`.
     ///
