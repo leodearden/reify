@@ -37,6 +37,7 @@ mod cmd;
 mod constraint_report;
 mod dev;
 mod diagnostic_line;
+mod geometry_routing;
 mod help;
 mod module_capabilities;
 mod sigpipe;
