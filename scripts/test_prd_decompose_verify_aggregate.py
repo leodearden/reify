@@ -292,6 +292,7 @@ class TestAggregateCli(unittest.TestCase):
     _VALID = _synthesized("a")
     _NO_EXECUTED = {"label": "a", "status": "synthesized",
                     "verdict": {"blocks": False, "blocking": [], "total": 1}}
+    _COUNTERS = _VALID["verdict"]
 
     # (case, batch, words stderr must name)
     _MALFORMED = (
@@ -313,6 +314,29 @@ class TestAggregateCli(unittest.TestCase):
         ("leaf_results longer than leaves",
          _batch(["a"], [_VALID, _VALID, _VALID]),
          ("leaf_results", "leaves", "3", "1")),
+        # A result's status decides which of verdict and reason it carries.
+        ("a synthesized result without a verdict",
+         _batch(["a"], [{"label": "a", "status": "synthesized"}]),
+         ("leaf_results[0]", "synthesized", "verdict")),
+        ("an unenumerated result carrying a verdict",
+         _batch(["a"], [{**_unenumerated("a"), "verdict": _COUNTERS}]),
+         ("leaf_results[0]", "unenumerated", "verdict")),
+        ("an unenumerated result carrying a reason",
+         _batch(["a"], [{**_unenumerated("a"), "reason": "why"}]),
+         ("leaf_results[0]", "unenumerated", "reason")),
+        # No key is ignored, so no report can ride through unread (PRD D7).
+        ("a report on a leaf result",
+         _batch(["a"], [{**_VALID, "report": "EVIDENCE"}]),
+         ("leaf_results[0].report",)),
+        ("a report on a synthesized verdict",
+         _batch(["a"], [{**_VALID, "verdict": {**_COUNTERS, "report": "EVIDENCE"}}]),
+         ("leaf_results[0].verdict.report",)),
+        ("an unknown key on a leaf",
+         {"leaves": [{"label": "a", "signal": "s"}], "leaf_results": [_VALID]},
+         ("leaves[0].signal",)),
+        ("an unknown top-level key",
+         {**_batch(["a"], [_VALID]), "stray": 1},
+         ("stray",)),
     )
 
     def test_a_malformed_batch_is_refused_naming_where(self):

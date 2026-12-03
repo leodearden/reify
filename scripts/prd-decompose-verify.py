@@ -761,7 +761,12 @@ def synthesize_batch(role_results: Dict[str, List[Dict[str, Any]]]) -> BatchVerd
 # ---------------------------------------------------------------------------
 #
 # Every refusal names the JSON path and the value it found there, e.g.
-# `leaf_results[1].verdict.executed must be an integer, got True`.
+# `leaf_results[1].verdict.executed must be an integer, got True`.  No key is
+# ignored: each object refuses one it does not read, so nothing (a report, say:
+# PRD D7) rides through the aggregate input unread.
+
+_AGGREGATE_INPUT_FIELDS = ("leaves", "leaf_results")
+_LEAF_FIELDS = ("label",)
 
 def _is_integer(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
@@ -773,9 +778,17 @@ def _expect(value: Any, path: str, is_kind, kind: str) -> Any:
     return value
 
 
+def _field_names(dataclass_type: type) -> Tuple[str, ...]:
+    return tuple(field.name for field in dataclasses.fields(dataclass_type))
+
+
+def _member_path(path: str, key: str) -> str:
+    return f"{path}.{key}" if path else key
+
+
 def _member(obj: Dict[str, Any], key: str, path: str) -> Tuple[Any, str]:
     """obj[key] and its JSON path, refusing its absence."""
-    member_path = f"{path}.{key}" if path else key
+    member_path = _member_path(path, key)
     if key not in obj:
         raise ValueError(f"{member_path} is missing")
     return obj[key], member_path
@@ -789,6 +802,15 @@ def _elements(value: Any, path: str):
 
 def _object(value: Any, path: str) -> Dict[str, Any]:
     return _expect(value, path, lambda v: isinstance(v, dict), "an object")
+
+
+def _closed(obj: Dict[str, Any], path: str, fields: Tuple[str, ...]) -> Dict[str, Any]:
+    """obj, refusing a key outside `fields`."""
+    for key in obj:
+        if key not in fields:
+            raise ValueError(f"{_member_path(path, key)} is not a field here; "
+                             f"the fields are {', '.join(fields)}")
+    return obj
 
 
 def _string_field(obj: Dict[str, Any], key: str, path: str) -> str:
@@ -820,7 +842,7 @@ def _status_field(obj: Dict[str, Any], path: str) -> LeafResultStatus:
 
 
 def _leaf_verdict_counters(value: Any, path: str) -> LeafVerdictCounters:
-    verdict = _object(value, path)
+    verdict = _closed(_object(value, path), path, _field_names(LeafVerdictCounters))
     return LeafVerdictCounters(
         blocks=_boolean_field(verdict, "blocks", path),
         blocking=_strings_field(verdict, "blocking", path),
@@ -834,7 +856,8 @@ def _leaf_verdict_counters(value: Any, path: str) -> LeafVerdictCounters:
 def _leaf_result(value: Any, path: str) -> Optional[LeafResult]:
     if value is None:
         return None
-    result = _expect(value, path, lambda v: isinstance(v, dict), "an object or null")
+    result = _closed(_expect(value, path, lambda v: isinstance(v, dict), "an object or null"),
+                     path, _field_names(LeafResult))
     label = _string_field(result, "label", path)
     status = _status_field(result, path)
     verdict = (_leaf_verdict_counters(*_member(result, "verdict", path))
@@ -849,14 +872,17 @@ def _leaf_result(value: Any, path: str) -> Optional[LeafResult]:
 def parse_aggregate_input(data: Any) -> AggregateInput:
     """PRD §5.4's aggregate input as typed values.
 
-    Raises ValueError naming the offending JSON path and value.
+    Raises ValueError naming the offending JSON path and value, or the path of
+    a key outside its object's fields.
     """
-    batch = _object(data, "the aggregate input")
+    batch = _closed(_object(data, "the aggregate input"), "", _AGGREGATE_INPUT_FIELDS)
     leaves = _elements(*_member(batch, "leaves", ""))
     results = _elements(*_member(batch, "leaf_results", ""))
     return AggregateInput(
-        leaf_labels=tuple(_string_field(_object(leaf, leaf_path), "label", leaf_path)
-                          for leaf_path, leaf in leaves),
+        leaf_labels=tuple(
+            _string_field(_closed(_object(leaf, leaf_path), leaf_path, _LEAF_FIELDS),
+                          "label", leaf_path)
+            for leaf_path, leaf in leaves),
         leaf_results=tuple(_leaf_result(result, result_path)
                            for result_path, result in results),
     )
@@ -1098,7 +1124,7 @@ def _every_field_required(dataclass_type: type, properties: Dict[str, Any]) -> D
     """A serialised `dataclass_type`: its fields, every one required, typed by `properties`."""
     return {
         "type": "object",
-        "required": [f.name for f in dataclasses.fields(dataclass_type)],
+        "required": list(_field_names(dataclass_type)),
         "properties": properties,
     }
 
