@@ -106,7 +106,9 @@ impl Confirming {
     }
 
     /// How `answered`, the answer at `key`, differs from the entry
-    /// inherited there, if that is not confirmed yet.
+    /// inherited there, if that is not confirmed yet. Ask it before the
+    /// answer is filed in the index: filing settles the path, and this
+    /// then finds no change.
     pub fn change(&self, key: NodeKey, answered: &Entry, indexes: &Indexes) -> Change {
         if !self.is_unconfirmed(key, indexes) {
             return Change::NONE;

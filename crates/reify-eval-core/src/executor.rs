@@ -864,9 +864,7 @@ impl Executor {
         self.queue(key);
     }
 
-    /// Starts re-checking the entry inherited at `key`, not yet confirmed:
-    /// for the confirmation of its snapshot, as the entry it works on, if
-    /// `current`, otherwise for whoever needs it. The entry is touched.
+    /// Starts the re-check at `key` (`Confirming::recheck`) and queues it.
     fn recheck(&mut self, key: NodeKey, current: bool) {
         self.confirming
             .recheck(key, current, &self.indexes, &mut self.counters);
