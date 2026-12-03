@@ -150,9 +150,8 @@ fn check_accepts_the_migrated_sweep_examples() {
     }
 }
 
-/// `sweep_degenerate.ri` is a parse/compile fixture: its profiles are Length
-/// params, not geometry, so every structure's build fails whatever the sweep
-/// spelling. Only the absence of a `revolve_full` error is this leaf's to pin.
+/// `sweep_degenerate.ri` is a parse/compile fixture. Only the absence of a
+/// `revolve_full` error is this leaf's to pin.
 #[test]
 fn check_of_sweep_degenerate_reports_no_revolve_full_error() {
     let stderr =

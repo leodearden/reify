@@ -2,7 +2,6 @@ import std.dynamics
 import std.flexures
 import std.materials.fea
 import std.modal.analysis
-import std.modal.mechanism.fns
 
 // Printer Z-axis compliant-mount worked example (flexures task μ, #3873)
 //

@@ -12,8 +12,8 @@
 //! `pub type Vec3 = Vector3<Length>` in trajectory.ri.
 //!
 //! TWO-WAY BOUNDARY TEST RESTORED (task #4622, S5):
-//!   - POSITIVE: `AxisHolder(axis: vec3(0.0, 0.0, 1.0))` → ZERO errors
-//!     (dimensionless vec3 arg accepted for Vector3<Length> param via loose-quantity rule)
+//!   - POSITIVE: `AxisHolder(axis: vec3(0mm, 0mm, 1mm))` → ZERO errors
+//!     (a Length-quantity vec3 arg is accepted for a Vector3<Length> param)
 //!   - REJECTION: `AxisHolder(axis: 1.0)` → exactly ONE TypeNotConformingToVector error
 //!     (bare scalar rejected for Vector3<Length> param)
 //!
@@ -263,7 +263,7 @@ fn fea_multi_case_loads_with_no_errors() {
 // for StructureRef params.
 //
 // POSITIVE (RED-until-S6 for the gate wiring, but GREEN for the arg check):
-//   `vec3(0.0, 0.0, 1.0)` is dimensionless → zero errors (loose-quantity rule).
+//   `vec3(0mm, 0mm, 1mm)` is a vector-shaped Length arg → zero errors.
 //
 // REJECTION (RED-until-S6):
 //   `1.0` is a bare Real → exactly one TypeNotConformingToVector error.
@@ -271,8 +271,8 @@ fn fea_multi_case_loads_with_no_errors() {
 //   Type::Vector params; after S6 the gate adds `|| matches!(&vc.cell_type, Type::Vector { .. })`
 //   and the rejection fires correctly.
 
-/// POSITIVE leg of the two-way boundary: a `vec3` arg is accepted for a
-/// `Vector3<Length>` param (loose-quantity: dimensionless vec3 is valid).
+/// POSITIVE leg of the two-way boundary: a vector-shaped `vec3` arg of the
+/// param's own quantity is accepted for a `Vector3<Length>` param.
 ///
 /// Must produce ZERO Severity::Error diagnostics.
 #[test]
@@ -281,7 +281,7 @@ fn axis_holder_accepts_vec3_arg() {
     param axis : Vector3<Length>
 }
 structure def PosRig {
-    let h = AxisHolder(axis: vec3(0.0, 0.0, 1.0))
+    let h = AxisHolder(axis: vec3(0mm, 0mm, 1mm))
 }"#;
     let compiled = parse_and_compile(source);
     let errors: Vec<_> = compiled
@@ -291,7 +291,7 @@ structure def PosRig {
         .collect();
     assert!(
         errors.is_empty(),
-        "vec3(0,0,1) arg for Vector3<Length> param must compile with ZERO errors; \
+        "vec3(0mm, 0mm, 1mm) arg for Vector3<Length> param must compile with ZERO errors; \
          got: {:#?}",
         errors
     );

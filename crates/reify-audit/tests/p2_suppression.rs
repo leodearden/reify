@@ -55,7 +55,7 @@ mod p2_suppression {
     fn finding_paths(findings: &[Finding]) -> Vec<String> {
         let mut paths: Vec<String> = findings
             .iter()
-            .flat_map(|f| &f.evidence)
+            .flat_map(|f| f.evidence())
             .filter_map(|e| match e {
                 EvidenceRef::File { path } => Some(path.clone()),
                 _ => None,
@@ -66,11 +66,11 @@ mod p2_suppression {
     }
 
     /// The summary of the one finding attributed to `task_id`.
-    fn summary_of<'a>(findings: &'a [Finding], task_id: &str) -> &'a str {
+    fn summary_of(findings: &[Finding], task_id: &str) -> String {
         findings
             .iter()
-            .find(|f| f.task_id == task_id)
-            .map(|f| f.summary.as_str())
+            .find(|f| f.subject_key() == task_id)
+            .map(Finding::summary)
             .unwrap_or_else(|| panic!("no finding for task {task_id}: {findings:?}"))
     }
 
@@ -139,7 +139,7 @@ mod p2_suppression {
                 vec![path.to_string()],
                 "got {findings:?}"
             );
-            let summary = &findings[0].summary;
+            let summary = &findings[0].summary();
             assert!(
                 summary.contains("line 1400"),
                 "unescaped line must be reported: {summary}"
@@ -245,7 +245,7 @@ mod p2_suppression {
                 vec![kept.to_string()],
                 "got {findings:?}"
             );
-            let summary = &findings[0].summary;
+            let summary = &findings[0].summary();
             assert!(
                 summary.contains("line 20"),
                 "marker still on main must be reported: {summary}"

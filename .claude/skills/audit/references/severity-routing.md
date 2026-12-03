@@ -15,9 +15,9 @@ One row per `reify-audit --pattern` token, the CLI vocabulary defined in `reify_
 | `P5` | `P5PhantomDone`, `P5MetadataFilesGitignored`, `P5TestsAssertEmpty`, `P5LivePathStranded`, `P5LivePathUnexamined` | yes | task id; empty string for the run-level unexamined finding | §2 P5 note; §2 unexamined-task note |
 | `PTODO` | `PTodo` | yes | repo path for the structural and liveness lanes, which include every High kind; task id for the inverse lane (`task-cites-deleted-path` / `task-cites-renamed-path`) | §2 PTODO |
 | `PDSSENTINEL` | `PDsSentinel` | yes | repo path | §2 PDSSENTINEL |
-| `PDEAD` | `PDeadCode`, `PDeadCodeUnexamined` | no | empty string | §2 P-* note; §2 corpus-level unexamined note |
-| `PUNTESTED` | `PUntested`, `PUntestedUnexamined` | no | empty string | §2 P-* note; §2 corpus-level unexamined note |
-| `PLAYER` | `PLayerViolation`, `PLayerViolationUnexamined` | no | empty string | §2 P-* note; §2 corpus-level unexamined note |
+| `PDEAD` | `PDeadCode`, `PDeadCodeUnexamined` | no | the symbol's file path; empty string for the corpus-level unexamined finding | §2 P-* note; §2 corpus-level unexamined note |
+| `PUNTESTED` | `PUntested`, `PUntestedUnexamined` | no | the symbol's file path; empty string for the corpus-level unexamined finding | §2 P-* note; §2 corpus-level unexamined note |
+| `PLAYER` | `PLayerViolation`, `PLayerViolationUnexamined` | no | the importing path (the violation's `from`: a file, or a crate directory); empty string for the corpus-level unexamined finding | §2 P-* note; §2 corpus-level unexamined note |
 | `PDIAG` | `PDiag` | no | repo path: the swept file, or `crates/reify-audit/pdiag-baseline.txt` for baseline/census faults | §2 PDIAG |
 | `PDOCCOVER` | `PDocCover` | no | repo path: `crates/reify-compiler/src/units.rs`, `crates/reify-audit/pdoccover-baseline.txt`, or a `crates/reify-mcp/src/tools/chunks/*.md` | §2 PDOCCOVER (batched) |
 | `PDCHECK` | `PDeliveredCheckPath` | no | task id: the owning non-terminal task | §2 PDCHECK |

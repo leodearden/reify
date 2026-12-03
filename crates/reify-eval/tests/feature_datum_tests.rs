@@ -29,8 +29,8 @@
 //! contract via the table that genuinely holds that geometry.
 
 use reify_core::{DiagnosticCode, Severity};
-use reify_eval::SweptKind;
 use reify_eval::feature_datum::{Datum, feature_datum_bundle, feature_datum_projection};
+use reify_eval::{ExtrudeSpan, SweptKind};
 use reify_ir::{GeometryHandleId, Value};
 use reify_test_support::MockGeometryKernel;
 
@@ -243,6 +243,7 @@ fn extruded_solid_bundle_includes_extrude_direction_trait() {
     let history = SweptKind::Extrude {
         axis: [0.0, 0.0, 1.0],
         length: Value::length(0.01),
+        span: ExtrudeSpan::OneSided,
         profile: GeometryHandleId(0),
     };
 
@@ -455,6 +456,7 @@ fn degenerate_sweep_direction_is_no_datum_and_projects_a_coded_error() {
             SweptKind::Extrude {
                 axis: [0.0, 0.0, 0.0],
                 length: Value::length(0.01),
+                span: ExtrudeSpan::OneSided,
                 profile: GeometryHandleId(0),
             },
         ),

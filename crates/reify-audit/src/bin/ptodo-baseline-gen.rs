@@ -2,14 +2,14 @@
 //! `crates/reify-audit/ptodo-baseline.txt` (task δ §6.6).
 //!
 //! It runs `ptodo::check` over the real working tree and maps every
-//! source-marker finding through `ptodo::fingerprint` — the exact derivation
+//! source-marker finding through `Finding::fingerprint` — the exact derivation
 //! the ε ratchet check uses — then sorts and deduplicates. Using ONE Rust
 //! derivation for both baseline generation and the live ratchet comparison is
 //! what makes the drift PRD §6.6 warns about structurally impossible. (The
 //! previous doc-only `sed` recipe re-implemented the derivation by hand —
 //! stripping `line N:` unconditionally, not folding internal whitespace, and
 //! sorting under the default locale — and could silently disagree with
-//! `fingerprint()`. This binary replaces it.)
+//! `Finding::fingerprint()`. This binary replaces it.)
 //!
 //! Usage:
 //! ```text
@@ -65,7 +65,8 @@ use std::path::PathBuf;
 
 // `NoopJCodemunchOps` is the library's: `ptodo::check` never touches the
 // jcodemunch seam, but `AuditContext` requires the field.
-use reify_audit::{AuditContext, NoopJCodemunchOps, RealGitOps};
+use reify_audit::kind::Kind;
+use reify_audit::{AuditContext, Finding, NoopJCodemunchOps, RealGitOps, Subject};
 
 fn main() {
     // Minimal arg parse: `--project-root <path>` (default "."). A bare first
@@ -111,22 +112,26 @@ fn main() {
     // Keep only source-marker findings: swept source path (same boundary as
     // `baseline_is_well_formed`) AND not a G-allow advisory finding.
     //
-    // ζ inverse findings are keyed by TASK ID (not a swept path) and are
-    // excluded by the `is_swept_ext` filter.
+    // ζ inverse findings are about a TASK, not a path, so the subject filter
+    // excludes them.
     //
     // G-allow advisory findings (g-allow-orphaned / g-allow-unknown-id) are
-    // path-keyed (swept .rs files) so they pass the `is_swept_ext` filter, but
-    // their kind strings ("g-allow-*") are outside `ptodo::STRUCTURAL_KINDS`,
-    // which `baseline_is_well_formed` enforces — including them would make a
+    // about swept .rs files, so they pass the subject filter, but their kind
+    // tokens ("g-allow-*") are outside `ptodo::STRUCTURAL_KINDS`, which
+    // `baseline_is_well_formed` enforces — including them would make a
     // future regen fail the kind check. Exclude them explicitly here, mirroring
     // the ζ exclusion. (A DB-absent run emits none anyway.)
     let fingerprints: BTreeSet<String> = findings
         .iter()
         .filter(|f| {
-            reify_audit::ptodo::is_swept_ext(&f.task_id)
-                && !reify_audit::ptodo::is_g_allow_finding(f)
+            let on_swept_path = matches!(
+                f.subject(),
+                Subject::Path(path) if reify_audit::ptodo::is_swept_ext(path)
+            );
+            let g_allow = matches!(f.kind(), Kind::PTodo(kind) if kind.is_g_allow());
+            on_swept_path && !g_allow
         })
-        .map(reify_audit::ptodo::fingerprint)
+        .map(Finding::fingerprint)
         .collect();
 
     let mut out = String::new();

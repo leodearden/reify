@@ -66,6 +66,9 @@
 //! - `solving_chunk_smoke` (#6702) — every ```` ```reify ```` fence of the
 //!   `solving` chunk resolves on a solving engine, and the chunk's sub-instance
 //!   caveat still holds.
+//! - `construction_boundary_chunk_smoke` (#5767) — the codes the units,
+//!   parameters and structures chunks attach to each construction-boundary
+//!   rejection are the ones the compiler reports, line by line.
 
 #[path = "harness_doc_chunks/angle_crossings_diagnostics_smoke.rs"]
 mod angle_crossings_diagnostics_smoke;
@@ -85,6 +88,8 @@ mod chunk_io;
 mod chunk_markdown;
 #[path = "harness_doc_chunks/chunk_prose.rs"]
 mod chunk_prose;
+#[path = "harness_doc_chunks/construction_boundary_chunk_smoke.rs"]
+mod construction_boundary_chunk_smoke;
 #[path = "harness_doc_chunks/doc_forms.rs"]
 mod doc_forms;
 #[path = "harness_doc_chunks/enums_chunk_option_smoke.rs"]

@@ -871,7 +871,7 @@ fn inverse_dynamics_signature_uses_mechanism_and_motion_trajectory() {
 fn inverse_dynamics_at_snapshot_signature_uses_mechanism_and_snapshot() {
     // NOTE: the q_dot/q_ddot arm just below intentionally pins `List<dimensionless
     // scalar>`, not a `JointValue`-named type — `JointValue` is `pub type JointValue
-    // = Real` (trajectory.ri, "no live owner" TODO), a placeholder the kinematic-
+    // = Real` (kinematic.ri :: JointValue, "no live owner" TODO), a placeholder the kinematic-
     // completion PRD is expected to retarget (see the `joint-value-type` notes
     // above `TrajectorySample` in dynamics.ri). If that retarget lands, this exact-
     // equality arm fails for that unrelated reason, not because Mechanism/Snapshot

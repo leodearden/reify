@@ -4,15 +4,15 @@
 //! store. The first difference is the walk's result, so it is one of the
 //! shortest there is.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use reify_eval_core::{Core, Path, Store};
 
 use super::family::{Ask, Family, State, shown};
-use super::probe::{Probed, Told, asked_in_turn};
+use super::fresh::FreshAnswers;
+use super::probe::{Told, asked_in_turn};
 use super::reached::{Compared, Reached};
-use super::session::Session;
+use super::session::{Ending, Session};
 
 /// A path a core on a session's store answers otherwise than a core on an
 /// empty store.
@@ -61,42 +61,19 @@ impl fmt::Display for Mismatch {
     }
 }
 
-/// What a core on an empty store tells at each compared path of a state.
-struct Fresh {
-    /// Each path asked alone of a core of its own: the answers compared.
-    alone: Vec<Told>,
-    /// The paths asked in turn of one core, as the core on a session's
-    /// store is asked: the body runs its are held against.
-    in_turn: Vec<Probed>,
-}
-
 /// One family walked on cores `make_core` builds.
 struct Walk<'a> {
     family: &'a Family,
     make_core: &'a dyn Fn(Store) -> Core,
     /// Every path compared, in the order a core is asked for them.
     paths: Vec<&'a Path>,
-    fresh: BTreeMap<State, Fresh>,
+    fresh: FreshAnswers<'a>,
     reached: Reached,
 }
 
 impl Walk<'_> {
     fn core_on(&self, store: Store) -> Core {
         (self.make_core)(store)
-    }
-
-    fn fresh(&mut self, state: &State) {
-        if self.fresh.contains_key(state) {
-            return;
-        }
-        let inputs = || self.family.inputs(state);
-        let empty = || self.core_on(Store::default());
-        let alone = |path| asked_in_turn(empty(), inputs(), &[path]).remove(0).told;
-        let fresh = Fresh {
-            alone: self.paths.iter().copied().map(alone).collect(),
-            in_turn: asked_in_turn(empty(), inputs(), &self.paths),
-        };
-        self.fresh.insert(state.clone(), fresh);
     }
 
     /// The paths asked before the one at `at`, unless a core on the
@@ -119,16 +96,17 @@ impl Walk<'_> {
     /// Compares every path of every state after the session of `asks`.
     fn compare_after(&mut self, asks: &[Ask]) -> Result<(), Box<Mismatch>> {
         let family = self.family;
-        let session = Session::held(family, self.core_on(Store::default()), asks);
+        let core = self.core_on(Store::default());
+        let session = Session::held(family, core, Ending::AtRest, asks);
         self.reached.session();
         for state in family.states() {
-            self.fresh(&state);
             let (store, stored_solves) = session.store();
             let on_the_store =
                 asked_in_turn(self.core_on(store), family.inputs(&state), &self.paths);
             for (at, on_the_store) in on_the_store.iter().enumerate() {
-                let fresh = &self.fresh[&state];
+                let fresh = self.fresh.of(&state);
                 if on_the_store.told != fresh.alone[at] {
+                    let on_an_empty_store = fresh.alone[at].clone();
                     let told = &on_the_store.told;
                     return Err(Box::new(Mismatch {
                         family: family.name,
@@ -137,7 +115,7 @@ impl Walk<'_> {
                         asked_before: self.asked_before(&session, &state, at, told),
                         path: shown(self.paths[at]),
                         on_the_store: told.clone(),
-                        on_an_empty_store: fresh.alone[at].clone(),
+                        on_an_empty_store,
                     }));
                 }
                 self.reached.compared(&Compared {
@@ -157,7 +135,7 @@ impl Walk<'_> {
 
 /// Every session of `length` asks among `choices`, in the order of a
 /// counter whose digits are the asks.
-fn sessions(choices: &[Ask], length: u32) -> impl Iterator<Item = Vec<Ask>> + '_ {
+pub fn sessions(choices: &[Ask], length: u32) -> impl Iterator<Item = Vec<Ask>> + '_ {
     let count = choices.len().pow(length);
     (0..count).map(move |mut number| {
         let mut asks = Vec::new();
@@ -180,7 +158,7 @@ pub fn walk(
         family,
         make_core,
         paths: family.compared().collect(),
-        fresh: BTreeMap::new(),
+        fresh: FreshAnswers::new(family, make_core),
         reached: Reached::default(),
     };
     let choices = family.asks();

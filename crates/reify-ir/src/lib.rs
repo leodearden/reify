@@ -68,6 +68,9 @@ pub use direction_decode::{
     DecodeDirectionError, NotARotation, basis_quaternion, decode_direction, frame_basis,
 };
 pub use boundary_attachment::{BoundaryAssociation, NodeAttachment};
+pub use geometry::boundary_topology::{
+    BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyBuildError, TopologyInvariant,
+};
 pub use constraint::{
     AutoParam, ComputeDispatch, ComputeDispatchFailure, ComputeDispatchOutcome,
     ConstraintChecker, ConstraintDiagnostics, ConstraintDomain,

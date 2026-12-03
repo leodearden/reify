@@ -20,6 +20,8 @@
 //                            shift_frequency, tol, max_iters,
 //                            reference_direction, element_order)
 //   - `modal_analysis`     — free-vibration eigensolve (`@optimized`)
+//   - `mechanism_modal_analysis`
+//                          — lumped mechanism eigensolve (`@optimized`)
 //   - `first_frequency` / `mode_frequency`
 //                          — result-interpretation helpers
 //   - `transient_response` — modal-superposition transient solve (`@optimized`)
@@ -33,6 +35,7 @@
 // `trait Support` comes from `import std.fea.types`, so `List<Support>`
 // resolves on both
 // `ModalResult.boundary_conditions` and `ModalOptions.boundary_conditions`.
+// `Mechanism` comes from `import std.kinematic`.
 //
 // Encoding notes:
 //   1. Number-literal grammar is `\d+(\.\d+)?` (no scientific notation).
@@ -78,6 +81,7 @@
 module std.modal.analysis
 
 import std.fea.types
+import std.kinematic
 import std.materials.fea
 import std.si_units
 import std.solver.elastic
@@ -996,6 +1000,82 @@ pub fn modal_analysis(
     width    : Length,
     height   : Length,
     options  : ModalOptions = ModalOptions()
+) -> ModalResult {
+    ModalResult()
+}
+
+// ── mechanism_modal_analysis ─────────────────────────────────────────────────
+
+// `@optimized("modal::mechanism_modal")` causes the engine to insert a
+// ComputeNode with target == "modal::mechanism_modal" rather than body-inlining.
+// The trampoline lives at crates/reify-eval/src/modal_ops.rs.
+//
+// Model: lumped generalized-coordinate eigensolve — one generalized DOF per
+// spanning-tree body.  Diagonal M[i,i] = body_i scalar mass (via
+// `resolve_body_mass` + `MassProperties::from_value`).  Diagonal K[i,i] =
+// spring_rate of body_i's inbound `at` flexure joint (zero for rigid joints).
+// K is assembled via `reify_solver_elastic::add_joint_stiffness` (the same
+// primitive `joint_stiffness_modal_frequency.rs` uses).  First-mode eigenvalue
+// λ₀ = k/m (closed-form exact for a diagonal system), returned as
+// f = √λ₀/(2π) Hz.
+//
+// Mirrors the Mechanism-param precedent from `inverse_dynamics` in dynamics.ri:
+//   @optimized("dynamics::inverse_dynamics")
+//   pub fn inverse_dynamics(mechanism: Mechanism, ...) -> ...
+// and the placeholder-ctor body pattern from `modal_analysis` above:
+//   ModalResult() placeholder body — dispatch replaces the body once the
+//   trampoline is registered (task 4271 step-6), so ModalResult() is never
+//   evaluated from a body-inline path.
+//
+// Parameters:
+//   `mechanism : Mechanism`   — the flexure-jointed kinematic assembly; each
+//                               spanning-tree body must carry a MassProperties
+//                               solid (via `point_mass`/`mass_properties`).
+//   `options : ModalOptions`  — the same ModalOptions declared in this module
+//                               (n_modes, tol, max_iters, shift_frequency,
+//                               damping, boundary_conditions).
+//                               For a lumped generalized-coordinate model the
+//                               BCs and reference_direction fields are unused
+//                               (no 3D FEA mesh), so
+//                               `ModalResult.boundary_conditions` is `undef`,
+//                               not an echo of the caller's list. The same
+//                               ModalOptions type is accepted for API
+//                               consistency. A non-zero shift_frequency is not
+//                               yet honored here: it warns
+//                               `W_ModalOptionUnsupported` and the solve
+//                               returns the lowest modes (owner #7263).
+//
+// Return type: `ModalResult` — same 6-field structure as `modal_analysis`;
+// modes are ordered ascending by frequency.  Each Mode carries `.frequency`
+// and `.damping_ratio`, the Rayleigh ratio ζ_i = (α + β·ω_i²)/(2·ω_i) read
+// from the `ModalOptions.damping` descriptor the caller supplied — the same
+// formula the FEA `modal_analysis` path uses (task #6875).  ζ_i is 0 for
+// `NoDamping`, for an absent `damping` field, and for a rigid-joint ω = 0
+// mode.  `.shape` and `.participation_mass` are `undef`, not an empty list or
+// zero: the lumped generalized-coordinate model has one scalar DOF per body,
+// so it has no per-node mode shape and no spatial direction to project a
+// participation mass onto.  `.mass_matrix_norm` / `.stiffness_matrix_norm` are
+// the Frobenius norms of the lumped diagonal M / K over the physical DOFs only.
+//
+// Rigid-joint note: a body whose inbound `at` joint has no `spring_rate`
+// (a rigid joint) contributes K[i,i] = 0 to the stiffness matrix.  That DOF
+// yields eigenvalue λ = 0 and frequency f = 0 Hz in the result; if it is the
+// lowest-frequency DOF, `first_frequency` returns 0 Hz rather than the lowest
+// flexural mode.  A `W_MechanismModalRigidBodyMode` diagnostic is emitted for
+// each such mode.  Ensure every load-bearing body is attached via a flexure
+// joint with a non-zero `spring_rate` to obtain a meaningful first frequency.
+//
+// Unsupported-damping note: only `RayleighDamping` and `NoDamping` are honored
+// on this path.  A `DampingDescriptor` refinement this lumped model does not
+// implement emits a `W_MechanismModalUnsupportedDamping` diagnostic naming the
+// offending descriptor type, rather than silently reporting it as undamped.
+// The solve still completes (the frequencies are unaffected), every
+// `.damping_ratio` is 0, and `ModalResult.damping` echoes the descriptor you
+// supplied — so the dropped damping intent is visible rather than swallowed.
+@optimized("modal::mechanism_modal")
+pub fn mechanism_modal_analysis(
+    mechanism : Mechanism,
+    options   : ModalOptions = ModalOptions()
 ) -> ModalResult {
     ModalResult()
 }

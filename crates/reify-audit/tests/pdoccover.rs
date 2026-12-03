@@ -76,20 +76,16 @@ const FIX_UNITS: &str = "crates/reify-compiler/src/units.rs";
 const FIX_CHUNK: &str = "crates/reify-mcp/src/tools/chunks/geometry.md";
 const FIX_BASELINE: &str = "crates/reify-audit/pdoccover-baseline.txt";
 
-/// The summary body after a `<category>: ` prefix, up to the first space —
-/// i.e. the offending name a finding is about.
+/// The detail up to the first space — i.e. the offending name a finding is
+/// about.
 fn finding_name(f: &Finding) -> &str {
-    let after = f
-        .summary
-        .split_once(": ")
-        .map(|(_, rest)| rest)
-        .unwrap_or(&f.summary);
-    after.split_whitespace().next().unwrap_or(after)
+    let detail = f.detail();
+    detail.split_whitespace().next().unwrap_or(detail)
 }
 
-/// The `<category>` prefix of a finding summary.
-fn finding_category(f: &Finding) -> &str {
-    f.summary.split_once(':').map(|(c, _)| c).unwrap_or("")
+/// The finding's category: its kind's token.
+fn finding_category(f: &Finding) -> &'static str {
+    f.kind().token()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -155,35 +151,35 @@ fn omission_lane_reports_only_the_bare_name() {
 
     let f = &findings[0];
     assert_eq!(
-        f.pattern,
+        f.pattern(),
         Pattern::PDocCover,
         "finding must carry the PDocCover pattern; got {:?}",
-        f.pattern
+        f.pattern()
     );
     assert_eq!(
-        f.severity,
+        f.severity(),
         Severity::High,
         "every PDOCCOVER finding rides at High severity; got {:?}",
-        f.severity
+        f.severity()
     );
     assert!(
-        f.summary.starts_with("undocumented-name:"),
+        f.summary().starts_with("undocumented-name:"),
         "summary must carry the stable `undocumented-name:` category prefix; \
          got {:?}",
-        f.summary
+        f.summary()
     );
     assert_eq!(
         finding_name(f),
         "delta_op",
         "the offender must be `delta_op`; got summary {:?}",
-        f.summary
+        f.summary()
     );
     assert!(
-        f.evidence
+        f.evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::File { path } if path == FIX_UNITS)),
         "evidence must point at the registry source {FIX_UNITS:?}; got {:?}",
-        f.evidence
+        f.evidence()
     );
 }
 
@@ -269,7 +265,7 @@ fn omission_lane_tolerates_an_absent_baseline_file() {
     assert!(
         findings
             .iter()
-            .all(|f| f.summary.starts_with("undocumented-name:")),
+            .all(|f| f.summary().starts_with("undocumented-name:")),
         "both findings are omission offenders; got {findings:?}"
     );
 }
@@ -376,8 +372,8 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
     // Re-running over the same tree must reproduce the list byte-for-byte.
     let again = reify_audit::pdoccover::check(&ctx);
     assert_eq!(
-        again.iter().map(|f| f.summary.clone()).collect::<Vec<_>>(),
-        findings.iter().map(|f| f.summary.clone()).collect::<Vec<_>>(),
+        again.iter().map(Finding::summary).collect::<Vec<_>>(),
+        findings.iter().map(Finding::summary).collect::<Vec<_>>(),
         "two runs over an unchanged tree must produce identical output"
     );
 }
@@ -455,24 +451,24 @@ fn fabrication_lane_reports_names_that_exist_nowhere() {
         .find(|f| finding_name(f) == "offset_surface")
         .expect("offset_surface finding");
     assert!(
-        fab.summary.starts_with("fabricated-name:"),
+        fab.summary().starts_with("fabricated-name:"),
         "got {:?}",
-        fab.summary
+        fab.summary()
     );
-    assert_eq!(fab.severity, Severity::High, "got {:?}", fab.severity);
+    assert_eq!(fab.severity(), Severity::High, "got {:?}", fab.severity());
     assert!(
-        fab.summary.contains(&format!("{FIX_STDLIB_CHUNK}:5")),
+        fab.summary().contains(&format!("{FIX_STDLIB_CHUNK}:5")),
         "the summary must locate the claim precisely — chunk path AND line, so \
          the fix is one jump away; got {:?}",
-        fab.summary
+        fab.summary()
     );
     assert!(
-        fab.evidence
+        fab.evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::File { path } if path == FIX_STDLIB_CHUNK)),
         "evidence must point at the CHUNK (the file that lies), not at the \
          compiler; got {:?}",
-        fab.evidence
+        fab.evidence()
     );
 
     // (d) the reasonless chunk-side marker
@@ -481,18 +477,18 @@ fn fabrication_lane_reports_names_that_exist_nowhere() {
         .find(|f| finding_name(f) == "sketchy_op")
         .expect("sketchy_op finding");
     assert!(
-        bad_marker.summary.starts_with("allow-missing-reason:"),
+        bad_marker.summary().starts_with("allow-missing-reason:"),
         "a reasonless chunk-side marker suppresses nothing and is itself the \
          finding; got {:?}",
-        bad_marker.summary
+        bad_marker.summary()
     );
     assert!(
         bad_marker
-            .evidence
+            .evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::File { path } if path == FIX_STDLIB_CHUNK)),
         "got {:?}",
-        bad_marker.evidence
+        bad_marker.evidence()
     );
 }
 
@@ -614,10 +610,10 @@ fn reasonless_marker_on_a_filtered_line_still_subsumes_the_fabrication() {
          charge one mistake twice. Got {findings:?}"
     );
     assert!(
-        findings[0].summary.contains(&format!("{FIX_STDLIB_CHUNK}:3")),
+        findings[0].summary().contains(&format!("{FIX_STDLIB_CHUNK}:3")),
         "the summary must cite the MARKER's line (3), not the plain mention's \
          (4) — line 3 is the one the reader has to edit; got {:?}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -689,11 +685,11 @@ fn reasonless_marker_costs_exactly_one_finding_per_marker_line() {
         for (finding, line) in findings.iter().zip(&marker_lines) {
             assert!(
                 finding
-                    .summary
+                    .summary()
                     .contains(&format!("{FIX_STDLIB_CHUNK}:{line}")),
                 "[{label}] each finding must cite its OWN marker line \
                  ({line}) — that is the line the reader has to edit; got {:?}",
-                finding.summary
+                finding.summary()
             );
         }
     }
@@ -756,9 +752,9 @@ fn reasonless_marker_subsumes_a_fabrication_it_names_only_as_a_receiver() {
          in the false-negative direction. Got {findings:?}"
     );
     assert!(
-        findings[0].summary.contains(&format!("{FIX_STDLIB_CHUNK}:3")),
+        findings[0].summary().contains(&format!("{FIX_STDLIB_CHUNK}:3")),
         "the reported line is the MARKER's (3), not the claim's (4); got {:?}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -820,12 +816,12 @@ fn reasonless_marker_wins_over_fabrication_in_either_line_order() {
         );
         assert!(
             findings[0]
-                .summary
+                .summary()
                 .contains(&format!("{FIX_STDLIB_CHUNK}:{marker_line}")),
             "[{label}] the reported line must be the MARKER's ({marker_line}), \
              not the plain mention's ({plain_line}) — that is the line the \
              reader has to edit. Got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
 }
@@ -874,10 +870,10 @@ let x = offset_surface(s, 1mm)
         findings
     );
     assert!(
-        findings[0].summary.contains(&format!("{FIX_STDLIB_CHUNK}:1")),
+        findings[0].summary().contains(&format!("{FIX_STDLIB_CHUNK}:1")),
         "the finding must report the FIRST occurrence, so the reported line is \
          stable as later mentions come and go; got {:?}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -922,25 +918,25 @@ fn baselined_name_that_is_documented_is_a_stale_baseline_entry() {
     );
     let f = &findings[0];
     assert!(
-        f.summary.starts_with("stale-baseline-entry:"),
+        f.summary().starts_with("stale-baseline-entry:"),
         "a documented name that is still baselined must be reported under the \
          `stale-baseline-entry:` category; got {:?}",
-        f.summary
+        f.summary()
     );
-    assert_eq!(finding_name(f), "alpha_op", "got summary {:?}", f.summary);
+    assert_eq!(finding_name(f), "alpha_op", "got summary {:?}", f.summary());
     assert_eq!(
-        f.severity,
+        f.severity(),
         Severity::High,
         "ratchet-honesty findings ride at High like the rest; got {:?}",
-        f.severity
+        f.severity()
     );
     assert!(
-        f.evidence
+        f.evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::File { path } if path == FIX_BASELINE)),
         "evidence must point at the baseline file {FIX_BASELINE:?} — the file \
          that needs the edit; got {:?}",
-        f.evidence
+        f.evidence()
     );
 }
 
@@ -973,20 +969,20 @@ fn allow_marked_name_that_is_documented_is_a_stale_allow_entry() {
     );
     let f = &findings[0];
     assert!(
-        f.summary.starts_with("stale-allow-entry:"),
+        f.summary().starts_with("stale-allow-entry:"),
         "a documented name that still carries `pdoccover:allow` must be \
          reported under the `stale-allow-entry:` category; got {:?}",
-        f.summary
+        f.summary()
     );
-    assert_eq!(finding_name(f), "alpha_op", "got summary {:?}", f.summary);
-    assert_eq!(f.severity, Severity::High, "got {:?}", f.severity);
+    assert_eq!(finding_name(f), "alpha_op", "got summary {:?}", f.summary());
+    assert_eq!(f.severity(), Severity::High, "got {:?}", f.severity());
     assert!(
-        f.evidence
+        f.evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::File { path } if path == FIX_UNITS)),
         "evidence must point at the registry source {FIX_UNITS:?}, where the \
          marker lives; got {:?}",
-        f.evidence
+        f.evidence()
     );
 }
 
@@ -1034,13 +1030,13 @@ fn reasonless_allow_marker_is_reported_and_confers_no_exemption() {
     assert!(
         !findings
             .iter()
-            .any(|f| f.summary.starts_with("undocumented-name:")),
+            .any(|f| f.summary().starts_with("undocumented-name:")),
         "the `allow-missing-reason:` finding SUBSUMES the undocumented report \
          for the same name — a duplicate would make one defect cost two \
          findings and inflate the ratchet count. Got {findings:?}"
     );
     assert!(
-        findings.iter().all(|f| f.severity == Severity::High),
+        findings.iter().all(|f| f.severity() == Severity::High),
         "got {findings:?}"
     );
 }
@@ -1076,14 +1072,14 @@ fn legacy_unprefixed_doccover_allow_confers_no_exemption() {
     );
     let f = &findings[0];
     assert!(
-        f.summary.starts_with("undocumented-name:"),
+        f.summary().starts_with("undocumented-name:"),
         "an undocumented name carrying only the legacy unprefixed \
          `doccover:allow` must surface as `undocumented-name:` — not be \
          exempted, and not be reported as a malformed prefixed marker. \
          Got {:?}",
-        f.summary
+        f.summary()
     );
-    assert_eq!(finding_name(f), "theta_op", "got summary {:?}", f.summary);
+    assert_eq!(finding_name(f), "theta_op", "got summary {:?}", f.summary());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1119,7 +1115,7 @@ fn category_name_pairs(findings: &[Finding]) -> Vec<(&str, &str)> {
 }
 
 fn cites_baseline(f: &Finding) -> bool {
-    f.evidence
+    f.evidence()
         .iter()
         .any(|e| matches!(e, EvidenceRef::File { path } if path == BASELINE_PATH))
 }
@@ -1163,7 +1159,7 @@ fn a_path_name_row_whose_mention_is_gone_is_stale() {
     assert!(
         cites_baseline(&findings[0]),
         "evidence must point at {BASELINE_PATH}, the file to edit; got {:?}",
-        findings[0].evidence
+        findings[0].evidence()
     );
 }
 
@@ -1192,11 +1188,11 @@ fn a_path_name_row_absorbs_only_its_own_chunk() {
     let fabrication = &findings[0];
     assert!(
         fabrication
-            .evidence
+            .evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::File { path } if path == FIX_STDLIB_CHUNK)),
         "the fabrication is the stdlib chunk's; got {:?}",
-        fabrication.evidence
+        fabrication.evidence()
     );
 }
 
@@ -1240,7 +1236,7 @@ fn a_bare_row_for_a_name_no_registry_declares_is_stale() {
     assert!(
         cites_baseline(&findings[0]),
         "got {:?}",
-        findings[0].evidence
+        findings[0].evidence()
     );
 }
 
@@ -1827,7 +1823,7 @@ fn live_debt_equals_the_debt_findings_of_an_unbaselined_run() {
     let fabrications: Vec<BaselineRow> = findings
         .iter()
         .filter(|f| finding_category(f) == "fabricated-name")
-        .map(|f| fabricated(&f.task_id, finding_name(f)))
+        .map(|f| fabricated(f.subject_key(), finding_name(f)))
         .collect();
     assert!(
         !omissions.is_empty() && !fabrications.is_empty(),
@@ -1968,25 +1964,25 @@ fn check_and_baseline_ledger_refuse_the_same_degenerate_trees() {
         let findings = reify_audit::pdoccover::check(&ctx);
         assert_eq!(findings.len(), 1, "tracked {tracked:?}: got {findings:?}");
         let f = &findings[0];
-        assert_eq!(f.severity, Severity::High, "tracked {tracked:?}");
-        assert_eq!(f.pattern, Pattern::PDocCover, "tracked {tracked:?}");
+        assert_eq!(f.severity(), Severity::High, "tracked {tracked:?}");
+        assert_eq!(f.pattern(), Pattern::PDocCover, "tracked {tracked:?}");
         assert_eq!(
             finding_category(f),
             category,
             "tracked {tracked:?}: {:?}",
-            f.summary
+            f.summary()
         );
         assert_eq!(
-            f.evidence,
+            f.evidence(),
             vec![EvidenceRef::File {
                 path: input.to_string()
             }],
             "tracked {tracked:?}"
         );
         assert!(
-            f.summary.contains(&refusal.to_string()),
+            f.summary().contains(&refusal.to_string()),
             "the finding carries the same explanation the generator prints; got {:?}",
-            f.summary
+            f.summary()
         );
     }
 }
@@ -2080,7 +2076,7 @@ fn real_repo_smoke_findings_are_well_formed_and_deterministic() {
 
     let undocumented = findings
         .iter()
-        .filter(|f| f.summary.starts_with("undocumented-name:"))
+        .filter(|f| f.summary().starts_with("undocumented-name:"))
         .count();
     let baselined = repo_root.join(BASELINE_PATH).exists();
     assert!(
@@ -2098,18 +2094,18 @@ fn real_repo_smoke_findings_are_well_formed_and_deterministic() {
     // (ii) Every finding is well-formed.
     for f in &findings {
         assert_eq!(
-            f.pattern,
+            f.pattern(),
             Pattern::PDocCover,
             "every finding must carry Pattern::PDocCover; got {:?} for {:?}",
-            f.pattern,
-            f.summary
+            f.pattern(),
+            f.summary()
         );
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::High,
             "every PDOCCOVER finding rides at High; got {:?} for {:?}",
-            f.severity,
-            f.summary
+            f.severity(),
+            f.summary()
         );
         let category = finding_category(f);
         assert!(
@@ -2117,16 +2113,16 @@ fn real_repo_smoke_findings_are_well_formed_and_deterministic() {
             "finding carries unknown category prefix {category:?}; expected one \
              of {KNOWN_CATEGORIES:?}. A new category needs a row in the module \
              header's contract table. Summary: {:?}",
-            f.summary
+            f.summary()
         );
         assert!(
             !finding_name(f).is_empty(),
             "finding must name the offending symbol after its category prefix; \
              got {:?}",
-            f.summary
+            f.summary()
         );
         let files: Vec<&String> = f
-            .evidence
+            .evidence()
             .iter()
             .filter_map(|e| match e {
                 EvidenceRef::File { path } => Some(path),
@@ -2134,11 +2130,11 @@ fn real_repo_smoke_findings_are_well_formed_and_deterministic() {
             })
             .collect();
         assert_eq!(
-            f.evidence.len(),
+            f.evidence().len(),
             1,
             "each finding carries exactly one evidence ref; got {:?} for {:?}",
-            f.evidence,
-            f.summary
+            f.evidence(),
+            f.summary()
         );
         assert_eq!(
             files.len(),
@@ -2146,13 +2142,13 @@ fn real_repo_smoke_findings_are_well_formed_and_deterministic() {
             "that evidence ref must be an EvidenceRef::File — PDOCCOVER is a \
              working-tree detector with no commit, runs-db or task-metadata \
              evidence to offer; got {:?} for {:?}",
-            f.evidence,
-            f.summary
+            f.evidence(),
+            f.summary()
         );
         assert!(
             !files[0].is_empty(),
             "evidence path must be non-empty for {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -2160,8 +2156,8 @@ fn real_repo_smoke_findings_are_well_formed_and_deterministic() {
     // Sort order is the reporting contract: /audit diffs consecutive runs, and
     // an unstable order would show spurious churn on every sweep.
     let again = reify_audit::pdoccover::check(&ctx);
-    let first: Vec<&str> = findings.iter().map(|f| f.summary.as_str()).collect();
-    let second: Vec<&str> = again.iter().map(|f| f.summary.as_str()).collect();
+    let first: Vec<String> = findings.iter().map(|f| f.summary()).collect();
+    let second: Vec<String> = again.iter().map(|f| f.summary()).collect();
     assert_eq!(
         first, second,
         "two consecutive check() runs over an unchanged tree must produce a \
@@ -2218,7 +2214,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
          census name; got {:?}",
         findings
             .iter()
-            .map(|f| f.summary.as_str())
+            .map(|f| f.summary())
             .collect::<Vec<_>>()
     );
 
@@ -2274,7 +2270,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
         let ctx = h.ctx(root);
         let findings = reify_audit::pdoccover::check(&ctx);
 
-        let summaries: Vec<&str> = findings.iter().map(|f| f.summary.as_str()).collect();
+        let summaries: Vec<String> = findings.iter().map(|f| f.summary()).collect();
         assert_eq!(
             findings.len(),
             1,
@@ -2293,7 +2289,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
         // Provenance is FIRST-declaration-wins, so the reported line does not
         // depend on which registry happens to carry the marker.
         assert!(
-            findings[0].summary.contains(&format!("{UNITS_PATH}:2")),
+            findings[0].summary().contains(&format!("{UNITS_PATH}:2")),
             "[{label}] the finding must cite the FIRST declaration \
              ({UNITS_PATH}:2); got {summaries:?}"
         );

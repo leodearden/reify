@@ -1173,6 +1173,7 @@ fn emit_arg_type_mismatch(param_type: &Type, arg_ty: &Type, ctx: &mut WalkCtx<'_
 }
 
 /// The fix hint an [`emit_arg_type_mismatch`] rejection appends, if any.
+/// [`emit_quantity_conflict`] asks it too, for a rank-0 `Tensor`'s quantity slot.
 ///
 /// Gated per family, never appended unconditionally: the emitter is shared with
 /// the `Bool` / `Int` / `String` / dimensionless `Real` families task 5465
@@ -1368,6 +1369,9 @@ fn emit_wrapper_shape_mismatch(param_type: &Type, arg_type: &Type, ctx: &mut Wal
 
 /// Emit [`DiagnosticCode::ArgTypeMismatch`] for an [`ArgVerdict::QuantityConflict`]. The
 /// message names "the compared shape": under wrapper recursion that is the inner type.
+///
+/// A rank-0 `Tensor` is a single scalar slot, so there the message appends the hint
+/// [`arg_type_mismatch_hint`] gives that scalar slot.
 fn emit_quantity_conflict(
     param_type: &Type,
     arg_ty: &Type,
@@ -1375,21 +1379,27 @@ fn emit_quantity_conflict(
     arg_quantity: &Type,
     ctx: &mut WalkCtx<'_>,
 ) {
+    let mut message = format!(
+        "argument '{}' has quantity '{}' but param '{}' requires quantity '{}' \
+         (the compared shape '{}' is otherwise accepted at '{}'; only the quantity \
+         slot disagrees)",
+        ctx.arg_name, arg_quantity, ctx.arg_name, param_quantity, arg_ty, param_type,
+    );
+    let hint = match param_type {
+        Type::Tensor { rank: 0, .. } => arg_type_mismatch_hint(param_quantity, arg_ty),
+        _ => None,
+    };
+    if let Some(hint) = hint {
+        message.push_str("; ");
+        message.push_str(&hint);
+    }
     ctx.diagnostics.push(
-        diag_at(
-            ctx.severity,
-            format!(
-                "argument '{}' has quantity '{}' but param '{}' requires quantity '{}' \
-                 (the compared shape '{}' is otherwise accepted at '{}'; only the quantity \
-                 slot disagrees)",
-                ctx.arg_name, arg_quantity, ctx.arg_name, param_quantity, arg_ty, param_type,
-            ),
-        )
-        .with_code(DiagnosticCode::ArgTypeMismatch)
-        .with_label(DiagnosticLabel::new(
-            ctx.span,
-            format!("quantity mismatch: expected '{param_quantity}', got '{arg_quantity}'"),
-        )),
+        diag_at(ctx.severity, message)
+            .with_code(DiagnosticCode::ArgTypeMismatch)
+            .with_label(DiagnosticLabel::new(
+                ctx.span,
+                format!("quantity mismatch: expected '{param_quantity}', got '{arg_quantity}'"),
+            )),
     );
 }
 
@@ -3797,17 +3807,13 @@ mod tests {
         );
     }
 
-    /// (b) A dimensionless `Vector{n:3}` arg against `Vector3<Length>` param →
-    /// ZERO diagnostics (locks the loose-quantity positive leg: a dimensionless
-    /// vec3 is accepted for a Length-quantity param).
-    ///
-    /// RED until S4 adds the arm (before S4 the `_` arm silently produces 0;
-    /// after S4 the arm explicitly accepts vector-shaped args → still 0, but now
-    /// for the right structural reason). The positive-leg stays green before AND
-    /// after S4; what changes is the REJECTION leg in test (a).
+    /// (b) A dimensionless `Vector{n:3}` arg at a `Vector3<Length>` param is one
+    /// `ArgTypeMismatch`: V2 (task 9568, Leo, esc-8739-2). Rule and rationale:
+    /// the "Point / Vector quantity-slot convention" section of
+    /// `crates/reify-core/src/ty.rs`.
     #[test]
-    fn vector_param_accepts_dimensionless_vector_arg() {
-        assert_quantity_slot_clean(
+    fn vector_param_rejects_dimensionless_vector_arg() {
+        assert_quantity_slot_conflict(
             Type::vec3(Type::Scalar {
                 dimension: DimensionVector::LENGTH,
             }),
@@ -3817,9 +3823,10 @@ mod tests {
                 quantity: Box::new(Type::dimensionless_scalar()),
             },
             "axis",
-            "a dimensionless Vector3 arg must be accepted for a Vector3<Length> param — the \
-             ARG side of the rule is TOLERANT, so a dimensionless slot names no dimension \
-             (loose-quantity convention).",
+            "Scalar[m]",
+            "Real",
+            "a dimensionless Vector3 arg at a Vector3<Length> param must be REJECTED: a \
+             dimensionless slot names DIMENSIONLESS on the arg side too (task 9568, V2).",
         );
     }
 
@@ -3883,17 +3890,13 @@ mod tests {
         );
     }
 
-    /// Loose-quantity positive leg of the `Type::Point` arm (task 5465,
-    /// family 1): a DIMENSIONLESS `Point{n:3}` arg is accepted for a
-    /// `Point3<Length>` param.
-    ///
-    /// Pins the ty.rs "Point / Vector quantity-slot convention" — the resolver
-    /// always wraps `Q` in `Type::Scalar` while `Value::Point::infer_type` may
-    /// yield a dimensionless or `Int` quantity, and the looseness is
-    /// intentional. Sibling of `vector_param_accepts_dimensionless_vector_arg`.
+    /// The `Type::Point` arm's sibling of
+    /// `vector_param_rejects_dimensionless_vector_arg`: a DIMENSIONLESS
+    /// `Point{n:3}` arg at a `Point3<Length>` param is one `ArgTypeMismatch`
+    /// (task 9568, V2).
     #[test]
-    fn point_param_accepts_dimensionless_point_arg() {
-        assert_quantity_slot_clean(
+    fn point_param_rejects_dimensionless_point_arg() {
+        assert_quantity_slot_conflict(
             Type::point3(Type::Scalar {
                 dimension: DimensionVector::LENGTH,
             }),
@@ -3902,9 +3905,10 @@ mod tests {
                 quantity: Box::new(Type::dimensionless_scalar()),
             },
             "origin",
-            "a dimensionless Point3 arg must be accepted for a Point3<Length> param — the \
-             ARG side of the rule is TOLERANT, so a dimensionless slot names no dimension \
-             (loose-quantity convention).",
+            "Scalar[m]",
+            "Real",
+            "a dimensionless Point3 arg at a Point3<Length> param must be REJECTED: a \
+             dimensionless slot names DIMENSIONLESS on the arg side too (task 9568, V2).",
         );
     }
 
@@ -3936,10 +3940,8 @@ mod tests {
     /// `CompiledExpr` at all. It is pinned by its own fixture,
     /// `point3_cross_dimension_via_let_at_dimensioned_point_param_errors_arg_type_mismatch`.
     ///
-    /// The complement of `point_param_accepts_dimensionless_point_arg` directly
-    /// above: that one pins the TOLERANT half (either side declines to name a
-    /// concrete dimension ⇒ silent), this one pins the STRICT half (both name one
-    /// and they differ ⇒ reject).
+    /// `point_param_rejects_dimensionless_point_arg` directly above pins the
+    /// dimensionless arg; this one pins two concrete dimensions that differ.
     #[test]
     fn point_param_rejects_cross_dimension_point_arg() {
         assert_quantity_slot_conflict(
@@ -4156,10 +4158,9 @@ mod tests {
             },
             "axis",
             "a Vector3<Length> arg at a dimension-GENERIC Vector3<Scalar<Q>> param must stay \
-             CLEAN — a ScalarParam slot names no concrete dimension, so \
-             param_quantity_slot_dimension yields None and there is nothing to conflict with \
-             (task 5766; task 6159's param-side tightening covers a dimensionless Scalar only, \
-             not a ScalarParam).",
+             CLEAN — a ScalarParam slot names no dimension on either side (D4-5), so there is \
+             nothing to conflict with (task 5766; task 9568's V2 covers Scalar and Int, not a \
+             ScalarParam).",
         );
     }
 
@@ -4169,7 +4170,7 @@ mod tests {
     /// Pinned separately from (a-i) because a rule that compared only one side
     /// against `None` would pass (a-i) and fail here. Together they pin that
     /// [`crate::type_acceptance::quantity_verdict`] requires BOTH sides to name a dimension —
-    /// which is also how the `is_numeric_placeholder_leaf` unknown-ness fence
+    /// which is also how the `is_numeric_scalar_leaf` unknown-ness fence
     /// (D4-5) survives at these arms.
     #[test]
     fn dimensioned_quantity_param_accepts_generic_vector_arg() {
@@ -4191,12 +4192,9 @@ mod tests {
     /// THE PARAM-SIDE RULING (task 6159): a DIMENSIONLESS param slot REJECTS a
     /// concretely-dimensioned arg.
     ///
-    /// This is where the ruling's asymmetry is pinned from the strict side.
-    /// (a-i)/(a-ii) hold the rule tolerant when either side declines to name a
-    /// dimension via `ScalarParam`, and
-    /// `vector_param_accepts_dimensionless_vector_arg` holds the ARG side
-    /// tolerant when it is a dimensionless `Scalar`. The PARAM side is not the
-    /// same kind of thing: `.ri` REQUIRES the quantity type-arg
+    /// The mirror of `vector_param_rejects_dimensionless_vector_arg` (task 9568,
+    /// V2); (a-i)/(a-ii) keep the rule silent when either side names a
+    /// `ScalarParam`. On the param side `.ri` REQUIRES the quantity type-arg
     /// (`type_resolution.rs`'s `Vector3`/`Matrix`/`Tensor` arities), so a param's
     /// slot is always a WRITTEN DECLARATION and never `infer_type()` output —
     /// there is no absent spelling that could silently default to dimensionless.
@@ -4224,8 +4222,8 @@ mod tests {
             "Scalar[m]",
             "a Vector3<Length> arg at a DIMENSIONLESS Vector3<Dimensionless> param must be \
              REJECTED (task 6159) — a param's quantity slot is a written declaration, never an \
-             erasure, so `Dimensionless` there asserts unit-lessness. The ARG-side tolerance \
-             leg is deliberately untouched (`vector_param_accepts_dimensionless_vector_arg`).",
+             erasure, so `Dimensionless` there asserts unit-lessness. Its arg-side mirror is \
+             `vector_param_rejects_dimensionless_vector_arg` (task 9568).",
         );
         // The ONE whole-message pin for `emit_quantity_conflict`'s rendering
         // — see `assert_quantity_slot_conflict`'s doc for why it is here and only
@@ -4258,13 +4256,12 @@ mod tests {
     /// `crates/reify-core/src/ty.rs` asserts a consequence specific to THIS arm:
     /// a dimensioned `matrix(…)` at a `Matrix<M, N, Dimensionless>` param is
     /// rejected, where before only a dimensioned param slot could trip it. That
-    /// claim is only true if this arm actually reaches the STRICT param-side
-    /// predicate — the arm's one other quantity fixture
+    /// claim is only true if this arm actually compares a dimensionless PARAM
+    /// slot — the arm's one other quantity fixture
     /// (`matrix_builtin_cross_dimension_at_inertia_param_errors_…` in
-    /// `struct_ctor_field_conformance_tests.rs`) is concrete×concrete and was
-    /// already green under task 5766's symmetric rule, so it cannot tell the two
-    /// predicates apart. Without this probe, routing the arm through the
-    /// TOLERANT predicate on both sides would leave every other test green.
+    /// `struct_ctor_field_conformance_tests.rs`) is concrete×concrete, so it
+    /// cannot tell a dimensionless slot that names DIMENSIONLESS from one that
+    /// names nothing.
     #[test]
     fn dimensionless_quantity_matrix_param_rejects_dimensioned_tensor_arg() {
         assert_quantity_slot_conflict(
@@ -4331,15 +4328,13 @@ mod tests {
         );
     }
 
-    /// FENCE (b), task 5766: an `Int` quantity slot stays CLEAN.
+    /// FENCE (b): an `Int` quantity slot names DIMENSIONLESS (task 9568, V2).
     ///
-    /// Pins the ty.rs convention's statement that `Value::Vector::infer_type()`
-    /// may yield a `Type::Int` quantity for a unit-less component vector — the
-    /// shape `vec3(0, 1, 0)` takes. `Type::Int` names no dimension, so the rule
-    /// is silent for the same structural reason as the dimensionless leg.
+    /// `vec3(0, 1, 0)` types as `Vector3<Int>`, so an `Int` slot that named
+    /// nothing would leave the headline cell of V2 silent at the `Vector` arm.
     #[test]
-    fn int_quantity_vector_arg_at_dimensioned_param_stays_clean() {
-        assert_quantity_slot_clean(
+    fn int_quantity_vector_arg_at_dimensioned_param_rejects() {
+        assert_quantity_slot_conflict(
             Type::vec3(Type::Scalar {
                 dimension: DimensionVector::LENGTH,
             }),
@@ -4348,48 +4343,27 @@ mod tests {
                 quantity: Box::new(Type::Int),
             },
             "axis",
-            "a Vector3<Int> arg at a Vector3<Length> param must stay CLEAN — the ty.rs \
-             quantity-slot convention records that Value::Vector::infer_type() may yield an \
-             Int quantity, and Int names no dimension (task 5766).",
+            "Scalar[m]",
+            "Int",
+            "a Vector3<Int> arg at a Vector3<Length> param must be REJECTED: an Int quantity \
+             slot names DIMENSIONLESS (task 9568, V2).",
         );
     }
 
-    /// FENCE (b-param), task 6159: an `Int` PARAM quantity slot stays CLEAN.
+    /// FENCE (b-param): the PARAM-side mirror of fence (b) directly above. It pins
+    /// that ONE predicate names a quantity slot's dimension on both sides
+    /// (task 9568), so an `Int` param slot names DIMENSIONLESS too.
     ///
-    /// The PARAM-side half of fence (b) directly above, which puts `Type::Int` in
-    /// the ARG slot and so constrains [`crate::type_acceptance::arg_quantity_slot_dimension`] only.
-    /// `crates/reify-core/src/ty.rs` rules that on the param side "`Type::Int`
-    /// and `Type::ScalarParam` still name nothing", and only the `ScalarParam`
-    /// half of that was pinned param-side (fence (a-i),
-    /// `dimensioned_quantity_param_accepts_generic_vector_arg`). Without this
-    /// probe, adding `Type::Int => Some(DimensionVector::DIMENSIONLESS)` to
-    /// [`crate::type_acceptance::param_quantity_slot_dimension`] leaves every other test in both files
-    /// green.
-    ///
-    /// This is a fence on the PREDICATE's shape, not on a reachable source cell:
-    /// `Vector3<Int>` is NOT writable in `.ri`. `resolve_parameterized_builtin_type`'s
-    /// `"Vector3" if type_args.len() == 1` arm routes a concrete type-arg through
-    /// `resolve_type_alias_expr_to_dimension` → `resolve_dimension_type`, which
-    /// accepts `NAMED_DIMENSIONS` plus `"Dimensionless"` / `"Real"` only — `Int`
-    /// is in neither, so `param v : Vector3<Int>` is a resolution error and never
-    /// yields a `Type::Int` param quantity. (The `resolve_type_name` `"Int"` →
-    /// `Type::Int` mapping applies to a BARE type position, `param n : Int`, not
-    /// to a dimension slot.) `Type::Int` quantity slots arise on the ARG side
-    /// only, via `math_fn_result_type`'s `vec3`/`point3` arm — which is what
-    /// fence (b) directly above covers. That survives task 5889's narrowing of
-    /// that arm because its heterogeneity check compares DIMENSIONS, not
-    /// `Type`s: `Int` and `Real` are both dimensionless, so they agree and the
-    /// `Type::Int` slot is kept rather than degraded away. Pinned by
-    /// `vec_result_type_int_and_real_elements_agree_and_keep_int_quantity`
-    /// (`math_signatures.rs`).
-    ///
-    /// Note what this does NOT say: the param-side strictness ruling is about a
-    /// dimensionless `Type::Scalar` ONLY. `Int` is a different type, not a
-    /// dimensionless spelling of `Scalar`, so it stays outside the tightening on
-    /// BOTH sides.
+    /// A fence on the predicate's shape, not on a reachable source cell:
+    /// `param v : Vector3<Int>` is a resolution error (`resolve_dimension_type`
+    /// accepts named dimensions plus `Dimensionless` / `Real` only), so a
+    /// `Type::Int` quantity slot arises on the ARG side only, via
+    /// `math_fn_result_type`'s `vec3`/`point3` arm. Task 5889's narrowing keeps it
+    /// there because `Int` and `Real` agree on dimension
+    /// (`vec_result_type_int_and_real_elements_agree_and_keep_int_quantity`).
     #[test]
-    fn int_quantity_vector_param_accepts_dimensioned_vector_arg() {
-        assert_quantity_slot_clean(
+    fn int_quantity_vector_param_rejects_dimensioned_vector_arg() {
+        assert_quantity_slot_conflict(
             Type::Vector {
                 n: 3,
                 quantity: Box::new(Type::Int),
@@ -4398,10 +4372,11 @@ mod tests {
                 dimension: DimensionVector::LENGTH,
             }),
             "axis",
-            "a Vector3<Length> arg at a Vector3<Int> PARAM must stay CLEAN — a Type::Int param \
-             quantity slot names no dimension (task 6159), because the STRICT param-side \
-             predicate is strict about a dimensionless Scalar ONLY. Widening it to Int would \
-             make this cell reject.",
+            "Int",
+            "Scalar[m]",
+            "a Vector3<Length> arg at a Vector3<Int> PARAM must be REJECTED: the one quantity \
+             predicate names DIMENSIONLESS for an Int slot on the param side as on the arg side \
+             (task 9568).",
         );
     }
 
@@ -4473,10 +4448,9 @@ mod tests {
     /// REJECTS a conflicting dimension.
     ///
     /// `matrix_param_accepts_matrix_arg_without_arity_check` below builds a
-    /// DIMENSIONLESS `Matrix` arg, so it exercises only
-    /// [`crate::type_acceptance::arg_quantity_slot_dimension`]'s `None` return; the family's one `.ri`-level
-    /// tightening fixture routes through a `Type::Tensor` arg. This is the
-    /// `Type::Matrix`-arg reject leg.
+    /// same-dimension `Matrix` arg, so it exercises only the accept leg; the
+    /// family's one `.ri`-level tightening fixture routes through a `Type::Tensor`
+    /// arg. This is the `Type::Matrix`-arg reject leg.
     ///
     /// Note the deliberate arity AGREEMENT here (`Matrix<3,3>` at `Matrix<3,3>`):
     /// the arm applies no arity check, so the quantity slot is the only thing
@@ -4647,7 +4621,9 @@ mod tests {
             Type::Matrix {
                 m: 2,
                 n: 2,
-                quantity: Box::new(Type::dimensionless_scalar()),
+                quantity: Box::new(Type::Scalar {
+                    dimension: DimensionVector::LENGTH,
+                }),
             },
         );
         let param_type = Type::Matrix {
@@ -4674,7 +4650,7 @@ mod tests {
             diagnostics.len(),
             0,
             "a Matrix-typed arg must be accepted at a Matrix param (nominal family self-accept, \
-             loose quantity, NO arity check), got {}: {:?}",
+             NO arity check), got {}: {:?}",
             diagnostics.len(),
             diagnostics,
         );

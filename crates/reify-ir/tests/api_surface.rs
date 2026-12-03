@@ -41,6 +41,18 @@ use reify_ir::boundary_attachment::{
     BoundaryAssociation as BoundaryAssociationMod, NodeAttachment as NodeAttachmentMod,
 };
 
+// ── boundary_topology (flat form) ────────────────────────────────────────────
+use reify_ir::{
+    BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyBuildError, TopologyInvariant,
+};
+
+// ── boundary_topology (module-path form, under geometry) ─────────────────────
+use reify_ir::geometry::boundary_topology::{
+    BoundaryTopology as BoundaryTopologyMod, EdgeKind as EdgeKindMod, EdgePath as EdgePathMod,
+    TessellatedBody as TessellatedBodyMod, TopologyBuildError as TopologyBuildErrorMod,
+    TopologyInvariant as TopologyInvariantMod,
+};
+
 // ── constraint (flat form) ───────────────────────────────────────────────────
 use reify_ir::{
     AutoParam, ConstraintChecker, ConstraintDiagnostics, ConstraintDomain, ConstraintInput,
@@ -342,6 +354,22 @@ fn boundary_attachment_types_in_scope() {
     let _: fn() -> Option<NodeAttachment> = || None;
     let _: fn() -> Option<BoundaryAssociationMod> = || None;
     let _: fn() -> Option<NodeAttachmentMod> = || None;
+}
+
+#[test]
+fn boundary_topology_types_in_scope() {
+    let _: fn() -> Option<BoundaryTopology> = || None;
+    let _: fn() -> Option<EdgeKind> = || None;
+    let _: fn() -> Option<EdgePath> = || None;
+    let _: fn() -> Option<TessellatedBody> = || None;
+    let _: fn() -> Option<TopologyInvariant> = || None;
+    let _: fn() -> Option<TopologyBuildError> = || None;
+    let _: fn() -> Option<BoundaryTopologyMod> = || None;
+    let _: fn() -> Option<EdgeKindMod> = || None;
+    let _: fn() -> Option<EdgePathMod> = || None;
+    let _: fn() -> Option<TessellatedBodyMod> = || None;
+    let _: fn() -> Option<TopologyInvariantMod> = || None;
+    let _: fn() -> Option<TopologyBuildErrorMod> = || None;
 }
 
 #[test]

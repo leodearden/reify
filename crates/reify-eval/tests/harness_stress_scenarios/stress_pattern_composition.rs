@@ -135,7 +135,10 @@ fn count_one_single_instance() {
         !template.realizations[0].operations.is_empty(),
         "PatternCountOne realization should have at least one operation"
     );
-    let op = &template.realizations[0].operations[0];
+    let op = template.realizations[0]
+        .operations
+        .last()
+        .expect("realization should end in the pattern op");
     assert!(
         matches!(
             op,
@@ -144,7 +147,7 @@ fn count_one_single_instance() {
                 ..
             }
         ),
-        "PatternCountOne realization should be Pattern(Linear2D), got {:?}",
+        "PatternCountOne realization should end in Pattern(Linear2D), got {:?}",
         op
     );
 }
@@ -164,7 +167,10 @@ fn grid_10x10_compiles() {
         "PatternGrid10x10 should have 1 realization (the linear_pattern_2d call), got {}",
         template.realizations.len()
     );
-    let op = &template.realizations[0].operations[0];
+    let op = template.realizations[0]
+        .operations
+        .last()
+        .expect("realization should end in the pattern op");
     assert!(
         matches!(
             op,
@@ -173,7 +179,7 @@ fn grid_10x10_compiles() {
                 ..
             }
         ),
-        "PatternGrid10x10 realization should be Pattern(Linear2D), got {:?}",
+        "PatternGrid10x10 realization should end in Pattern(Linear2D), got {:?}",
         op
     );
 }

@@ -861,12 +861,14 @@ const App: Component = () => {
   // visible realizations (effective visibility), the displayed property cells,
   // and the constraint-panel constraints.
   //
-  // OBSERVATIONAL ONLY: the backend records a would-prune measurement (surfaced
-  // on the next set_parameter response's GuiState.demand_prune_measurement) and
-  // NEVER changes evaluation. The sync is best-effort (engineStore swallows IPC
-  // errors) and gated to the idle phase so mid-evaluation mesh streaming does not
-  // fire a burst of redundant observational syncs; the post-eval idle transition
-  // pushes the finalized realization/cell/constraint sets.
+  // OBSERVATIONAL ONLY: the backend records a would-prune measurement onto the
+  // next edit's state as GuiState.demand_prune_measurement, a full-reload-only
+  // field this frontend never reads (inspect it through the MCP engine_state
+  // tool or a get_initial_state reply), and NEVER changes evaluation. The sync
+  // is best-effort (engineStore swallows IPC errors) and gated to the idle phase
+  // so mid-evaluation mesh streaming does not fire a burst of redundant
+  // observational syncs; the post-eval idle transition pushes the finalized
+  // realization/cell/constraint sets.
   createEffect(() => {
     // Track the reactive dependencies synchronously (reads inside the async
     // syncObservedDemand call are NOT tracked by this effect).

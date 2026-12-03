@@ -45,7 +45,12 @@
 //! what the first did, so the new snapshot inherits what the first request
 //! keeps (contract 4.4); its edit flips the toggled child's flag. The
 //! triple is drawn after every other event, so the drawn events are those
-//! of the same features with inherit off.
+//! of the same features with inherit off. With probe on, every case also
+//! declares, under a root of its own, a probe whose reads reach each kind
+//! of dependence flag (`probe_draws`); demands and edits, the inheriting
+//! triple's included, may reach it. It draws from a stream of its own and
+//! names its inputs apart, so with it on the other features draw as they
+//! do with it off.
 
 use std::collections::BTreeMap;
 use std::iter;
@@ -62,6 +67,7 @@ use super::design::{
 };
 use super::inherited_shapes::{inputs_read, readers};
 use super::nested_draws::NestedDraws;
+use super::probe_draws::{Parts, ProbeDraws};
 use super::reference::Reference;
 use super::rng::XorShift64Star;
 use super::solve_draws::{SolveDraws, is_group_step, is_instances_root};
@@ -115,6 +121,8 @@ pub struct Features {
     pub toggled_child: bool,
     /// The inheriting triple after the drawn events.
     pub inherit: bool,
+    /// The probe root, whose probe's reads reach each kind of flag.
+    pub probe: bool,
 }
 
 impl Features {
@@ -134,6 +142,7 @@ impl Features {
             nested: false,
             toggled_child: false,
             inherit: false,
+            probe: false,
         }
     }
 
@@ -150,6 +159,7 @@ impl Features {
             nested: true,
             toggled_child: true,
             inherit: true,
+            probe: true,
             ..Self::structure()
         }
     }
@@ -173,6 +183,14 @@ pub fn generate(seed: u64, features: Features, events: usize) -> Case {
         solve: SolveDraws::new(seed, features.cycles, features.call),
         nested: NestedDraws::new(seed, features.cycles),
         child: ChildDraws::new(seed),
+        probe: ProbeDraws::new(
+            seed,
+            Parts {
+                call: features.call,
+                divide: features.divide,
+                nested: features.nested,
+            },
+        ),
     };
     let inputs = generator.design();
     let events = generator.events(&inputs, events);
@@ -280,6 +298,8 @@ struct Generator {
     nested: NestedDraws,
     /// The toggled child feature's draws, from a stream of their own.
     child: ChildDraws,
+    /// The probe feature's draws, from a stream of their own.
+    probe: ProbeDraws,
 }
 
 impl Generator {
@@ -321,6 +341,9 @@ impl Generator {
         }
         if self.features.toggled_child {
             self.child.declare(&mut needed);
+        }
+        if self.features.probe {
+            self.probe.root(&mut needed);
         }
         self.paths.push(path("nowhere", []));
         if self.features.limits {
@@ -368,6 +391,7 @@ impl Generator {
             ToyKind::Shape | ToyKind::Measure => unreachable!("a root is never on the kernel"),
             ToyKind::Call => unreachable!("no call is drawn here"),
             ToyKind::Solve | ToyKind::Solved(_) => unreachable!("no solve is drawn here"),
+            ToyKind::Probe => unreachable!("no probe is drawn here"),
         }
     }
 
@@ -407,6 +431,7 @@ impl Generator {
             ToyKind::Call => self.member_call(&at, level, earlier, needed),
             ToyKind::Shape | ToyKind::Measure => unreachable!("the kernel takes a cell's place"),
             ToyKind::Solve | ToyKind::Solved(_) => unreachable!("no solve is drawn here"),
+            ToyKind::Probe => unreachable!("no probe is drawn here"),
         }
     }
 
@@ -844,9 +869,10 @@ impl Generator {
     /// place reads, and at times removes an input the reader reads itself,
     /// which reads absent and stops a cell at that term, so the reader may
     /// leave a place it read; or else it changes inputs the drawn paths
-    /// read. It also makes the solve feature's changes. Each Evaluate also
-    /// demands the solve of a sibling instance, as every unbudgeted one
-    /// does. The solve feature's draws come from its own streams, and its
+    /// read. It also makes the solve, nested, toggled child and probe
+    /// features' changes, and keeps what their demands draw. Each Evaluate
+    /// also demands the solve of a sibling instance, as every unbudgeted
+    /// one does. The solve feature's draws come from its own streams, and its
     /// nodes, which no other node reads, do not bias the edit, so with it
     /// on the generator's own stream draws as it does with it off.
     fn inheriting(&mut self, snapshots: &[Inputs]) -> [HostEvent; INHERITING_EVENTS] {
@@ -865,6 +891,7 @@ impl Generator {
         let mut kept = drawn;
         kept.extend(self.solve.demand());
         kept.extend(self.nested.demand());
+        kept.extend(self.probe.demand());
         kept.extend(self.solve.instance_demand());
         kept.extend(self.child.demand());
         let mut changes = self.read_changes(&snapshots[on], &mut reference, &edited_through);
@@ -872,6 +899,7 @@ impl Generator {
         changes.extend(self.solve.edit(&snapshots[on]));
         changes.extend(self.nested.edit(&snapshots[on]));
         changes.extend(self.child.flip(&snapshots[on]));
+        changes.extend(self.probe.edit(&snapshots[on]));
         let mut paths = kept.clone();
         if self.rng.chance(1, 2) {
             paths.extend(self.demand());
@@ -920,10 +948,13 @@ impl Generator {
         Some(((*self.rng.choose(&own)).clone(), None))
     }
 
-    /// Whether the solve, the nested or the toggled child feature made the
-    /// input `name`.
+    /// Whether the solve, the nested, the toggled child or the probe
+    /// feature made the input `name`.
     fn feature_owns(&self, name: &str) -> bool {
-        self.solve.owns(name) || self.nested.owns(name) || ChildDraws::owns(name)
+        self.solve.owns(name)
+            || self.nested.owns(name)
+            || ChildDraws::owns(name)
+            || self.probe.owns(name)
     }
 
     /// One or two changes to int or flag inputs of `current` that the
@@ -990,12 +1021,13 @@ impl Generator {
         Some(self.rng.below(12) as u64)
     }
 
-    /// Up to four paths the design declares, and, with solve on, at times
-    /// a solve or a solved part.
+    /// Up to four paths the design declares, and, with solve, nested or
+    /// probe on, at times a path of what those features drew.
     fn demand(&mut self) -> Vec<ModelPath> {
         let mut paths = self.drawn_paths();
         paths.extend(self.solve.demand());
         paths.extend(self.nested.demand());
+        paths.extend(self.probe.demand());
         paths
     }
 
@@ -1007,7 +1039,8 @@ impl Generator {
             .collect()
     }
 
-    /// One or two changes, and, with solve on, at times a new problem.
+    /// One or two changes, and, with solve, nested or probe on, at times
+    /// changes to what those features drew.
     fn edit(&mut self, from: usize, current: &Inputs) -> HostEvent {
         let mut changes = Vec::new();
         for _ in 0..1 + self.rng.below(2) {
@@ -1016,6 +1049,7 @@ impl Generator {
         changes.extend(self.solve.edit(current));
         changes.extend(self.nested.edit(current));
         changes.extend(self.child.edit(current));
+        changes.extend(self.probe.edit(current));
         HostEvent::Edit { from, changes }
     }
 
@@ -1299,6 +1333,7 @@ mod tests {
             nested: true,
             toggled_child: true,
             inherit: true,
+            probe: true,
         };
         assert_eq!(Features::every(), every);
         assert!(!Features::structure().cycles);
@@ -1308,6 +1343,7 @@ mod tests {
         assert!(!Features::structure().solve);
         assert!(!Features::structure().toggled_child);
         assert!(!Features::structure().inherit);
+        assert!(!Features::structure().probe);
         for seed in GATE_SEEDS {
             let case = generate(seed, every, GATE_EVENTS);
             assert_eq!(gate_case(seed), case, "seed {seed}");
@@ -1325,6 +1361,7 @@ mod tests {
             ToyKind::Shape | ToyKind::Measure => features.kernel,
             ToyKind::Call => features.call || features.toggled_child,
             ToyKind::Solve | ToyKind::Solved(_) => features.solve,
+            ToyKind::Probe => features.probe,
         }
     }
 
@@ -1344,6 +1381,7 @@ mod tests {
             nested: false,
             toggled_child: false,
             inherit: false,
+            probe: false,
         };
         let every = Features::every();
         let some_off = [
@@ -1371,6 +1409,10 @@ mod tests {
                 toggled_child: false,
                 ..every
             },
+            Features {
+                probe: false,
+                ..every
+            },
         ];
         for features in some_off {
             for seed in GATE_SEEDS {
@@ -1380,7 +1422,7 @@ mod tests {
                     .into_iter()
                     .any(|(_, value)| matches!(value, Val::Problem(_)));
                 assert!(
-                    features.solve || !problems,
+                    features.solve || features.probe || !problems,
                     "seed {seed}, {features:?}: a problem"
                 );
                 let child_root = case
@@ -1657,7 +1699,7 @@ mod tests {
     }
 
     #[test]
-    fn with_nested_off_every_solve_the_gate_seeds_draw_is_one_view_deep() {
+    fn with_nested_off_every_view_opener_the_gate_seeds_draw_is_one_view_deep() {
         let nested_off = Features {
             nested: false,
             ..Features::every()
@@ -1674,12 +1716,12 @@ mod tests {
                 }
                 for trial in reference.every_trial() {
                     trials += 1;
-                    let solve = trial
-                        .answers()
-                        .find(|(_, answer)| answer.node == Some(ToyKind::Solve));
+                    let opener = trial.answers().find(|(_, answer)| {
+                        matches!(answer.node, Some(ToyKind::Solve | ToyKind::Probe))
+                    });
                     assert!(
-                        solve.is_none(),
-                        "seed {seed}, snapshot {snapshot}: a trial answered {solve:?}"
+                        opener.is_none(),
+                        "seed {seed}, snapshot {snapshot}: a trial answered {opener:?}"
                     );
                 }
             }
@@ -1867,6 +1909,7 @@ mod tests {
             ToyKind::Solve,
             ToyKind::Solved(PartType::Int),
             ToyKind::Solved(PartType::Flag),
+            ToyKind::Probe,
         ];
         assert_eq!(kinds, BTreeSet::from(all));
         let counts = [

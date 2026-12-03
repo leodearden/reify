@@ -92,7 +92,7 @@ fn p1_findings(tasks: Vec<TaskMetadata>) -> Vec<Finding> {
 fn a_pending_consumer_guards_a_producer_tagged_under_either_prd_key() {
     for prd_key in ["prd", "prd_path"] {
         let unguarded = p1_findings(load_live(json!([wire_producer(prd_key)])));
-        let patterns: Vec<Pattern> = unguarded.iter().map(|f| f.pattern).collect();
+        let patterns: Vec<Pattern> = unguarded.iter().map(|f| f.pattern()).collect();
         assert_eq!(
             patterns,
             vec![Pattern::P1ProducerOrphan],

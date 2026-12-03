@@ -1,12 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import type { DiagnosticEntry } from '../panels/DiagnosticsPanel';
 import {
   diagnosticKey,
   groupDiagnostics,
   filterDiagnostics,
   diagnosticSourceLocation,
 } from '../panels/diagnosticsView';
-import type { DiagnosticSource } from '../panels/diagnosticsView';
+import type { DiagnosticEntry, DiagnosticSource } from '../panels/diagnosticsView';
 
 // ────────────────────────────────────────────────────────────
 // Helpers

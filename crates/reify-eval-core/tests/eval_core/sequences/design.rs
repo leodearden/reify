@@ -11,6 +11,7 @@ use reify_eval_core::{
     Binding, Declaration, Input, InputKey, Kind, KindId, Limit, Path, Ref, Root, Step,
 };
 
+use crate::probe::Probe;
 use crate::toy;
 pub use crate::toy::call_step;
 
@@ -25,6 +26,7 @@ pub enum ToyKind {
     Call,
     Solve,
     Solved(PartType),
+    Probe,
 }
 
 /// The type a solved node reads its part of a solution as.
@@ -186,6 +188,7 @@ impl ToyKind {
             ToyKind::Solve => toy::Solve::ID,
             ToyKind::Solved(PartType::Int) => toy::Solved::<i64>::ID,
             ToyKind::Solved(PartType::Flag) => toy::Solved::<bool>::ID,
+            ToyKind::Probe => Probe::ID,
         }
     }
 }
@@ -406,7 +409,27 @@ pub fn solve(
     unknowns: impl IntoIterator<Item = Bind>,
     constraints: impl IntoIterator<Item = Bind>,
 ) -> Decl {
-    let mut solve = decl(ToyKind::Solve, [("problem", problem)]);
+    solve_shaped(ToyKind::Solve, problem, unknowns, constraints)
+}
+
+/// A probe of the problem `problem` names, bound as a solve is.
+pub fn probe(
+    problem: Bind,
+    unknowns: impl IntoIterator<Item = Bind>,
+    constraints: impl IntoIterator<Item = Bind>,
+) -> Decl {
+    solve_shaped(ToyKind::Probe, problem, unknowns, constraints)
+}
+
+/// A declaration of `kind` bound as a solve is: "problem", the unknowns
+/// "u0", "u1", … and the constraints "c0", "c1", … in order.
+fn solve_shaped(
+    kind: ToyKind,
+    problem: Bind,
+    unknowns: impl IntoIterator<Item = Bind>,
+    constraints: impl IntoIterator<Item = Bind>,
+) -> Decl {
+    let mut solve = decl(kind, [("problem", problem)]);
     let unknowns = unknowns
         .into_iter()
         .enumerate()

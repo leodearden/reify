@@ -76,6 +76,7 @@ fn open_through_debug_funnel(
         crate::debug_server::open_source_into_engine_and_refresh_baseline(
             engine,
             &last_state,
+            &|_: &Path| {},
             path,
         ),
     )

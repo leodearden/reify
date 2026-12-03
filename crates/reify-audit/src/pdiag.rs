@@ -198,7 +198,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::comment_lex::{self, BlockDepth};
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::{Kind, PdiagKind};
+use crate::{AuditContext, Finding, Severity};
 
 /// One `Diagnostic::error(...)` / `Diagnostic::warning(...)` construction site.
 ///
@@ -1152,38 +1153,31 @@ impl RatchetVerdict {
         let severity = self.severity();
         let path = self.path().to_string();
         let at = format_site_lines(lines);
-        let summary = match &self {
-            Self::Exceeded { path, live, baseline } => format!(
-                "pdiag-ratchet: {path} has {live} code-less Diagnostic::error/warning site(s){at}, \
+        let (kind, detail) = match &self {
+            Self::Exceeded { path, live, baseline } => (PdiagKind::Ratchet, format!(
+                "{path} has {live} code-less Diagnostic::error/warning site(s){at}, \
                  baseline allows {baseline} — attach a DiagnosticCode (see {SEVERITY_POLICY_DOC}) \
                  or add a trailing `// {PDIAG_ALLOW} — reason`"
-            ),
-            Self::NewFile { path, live } => format!(
-                "pdiag-ratchet: {path} is new to the baseline and has {live} code-less \
+            )),
+            Self::NewFile { path, live } => (PdiagKind::Ratchet, format!(
+                "{path} is new to the baseline and has {live} code-less \
                  Diagnostic::error/warning site(s){at} — attach a DiagnosticCode (see \
                  {SEVERITY_POLICY_DOC}) or add a trailing `// {PDIAG_ALLOW} — reason`; \
                  if this file was MOVED or RENAMED, regenerate instead \
                  ({SEVERITY_POLICY_DOC} §3(d))"
-            ),
-            Self::Stale { path, live, baseline } => format!(
-                "pdiag-baseline-stale: {path} is down to {live} code-less site(s) from a baseline \
+            )),
+            Self::Stale { path, live, baseline } => (PdiagKind::BaselineStale, format!(
+                "{path} is down to {live} code-less site(s) from a baseline \
                  of {baseline} — exit-neutral; tighten the ratchet with `{BASELINE_GEN_BIN}`"
-            ),
-            Self::OrphanRow { path, baseline } => format!(
-                "pdiag-baseline-stale: {path} has no code-less sites left but still holds a \
+            )),
+            Self::OrphanRow { path, baseline } => (PdiagKind::BaselineStale, format!(
+                "{path} has no code-less sites left but still holds a \
                  baseline row allowing {baseline} — exit-neutral; drop the row with \
                  `{BASELINE_GEN_BIN}`"
-            ),
+            )),
         };
-        Finding {
-            pattern: Pattern::PDiag,
-            severity,
-            // Structural detectors key `task_id` by path (`ptodo.rs::check`) —
-            // there is no task to attribute a source-shape finding to.
-            task_id: path.clone(),
-            summary,
-            evidence: vec![EvidenceRef::File { path }],
-        }
+        // About the file: there is no task to attribute a source-shape finding to.
+        Finding::at_path(Kind::PDiag(kind), severity, path, detail)
     }
 }
 
@@ -1227,18 +1221,16 @@ fn ratchet(
 /// failure mode `scripts/check-infra-classification-manifest.sh` was written
 /// to forbid, so the corrupt manifest is itself the finding.
 fn malformed_baseline_finding(err: &str) -> Finding {
-    Finding {
-        pattern: Pattern::PDiag,
-        severity: Severity::High,
-        // Path-keyed like every other PDIAG finding (`ptodo.rs::check`).
-        task_id: BASELINE_PATH.to_string(),
-        summary: format!(
-            "pdiag-baseline-unreadable: {BASELINE_PATH} does not parse — {err}. The ratchet \
+    Finding::at_path(
+        Kind::PDiag(PdiagKind::BaselineUnreadable),
+        Severity::High,
+        BASELINE_PATH,
+        format!(
+            "{BASELINE_PATH} does not parse — {err}. The ratchet \
              cannot run against a manifest it cannot read, so this is a hard gate rather \
              than a silent pass; regenerate with `{BASELINE_GEN_BIN}`"
         ),
-        evidence: vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }],
-    }
+    )
 }
 
 /// The finding a DEGENERATE census produces — the enumeration reached zero
@@ -1258,22 +1250,20 @@ fn malformed_baseline_finding(err: &str) -> Finding {
 /// tree that legitimately tracks nothing has no rows to orphan and nothing to
 /// be wrong about, and a false RED there would be its own kind of noise.
 fn empty_census_finding(rows: usize) -> Finding {
-    Finding {
-        pattern: Pattern::PDiag,
-        severity: Severity::High,
-        // Path-keyed like every other PDIAG finding — the manifest is the
-        // artifact whose enforcement just became unverifiable.
-        task_id: BASELINE_PATH.to_string(),
-        summary: format!(
-            "pdiag-census-empty: git enumeration returned no swept files, yet {BASELINE_PATH} \
+    // About the manifest: the artifact whose enforcement just became unverifiable.
+    Finding::at_path(
+        Kind::PDiag(PdiagKind::CensusEmpty),
+        Severity::High,
+        BASELINE_PATH,
+        format!(
+            "git enumeration returned no swept files, yet {BASELINE_PATH} \
              holds {rows} row(s). The ratchet cannot compare a manifest against a census it \
              never took, so this is a hard gate rather than {rows} silent orphan-row \
              advisories and a clean exit. Check that the run is inside the git worktree and \
              that `git ls-files` succeeds there; regenerate with `{BASELINE_GEN_BIN}` only \
              once enumeration works again"
         ),
-        evidence: vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }],
-    }
+    )
 }
 
 /// Census the working tree: `swept path -> code-less site count`, for every
@@ -1285,7 +1275,7 @@ fn empty_census_finding(rows: usize) -> Finding {
 /// it verbatim as that manifest. Keeping generation and enforcement on the same
 /// scan is what makes a regenerated baseline necessarily agreeable to the
 /// ratchet that checks it — the PRD §6.6 invariant, mirroring how
-/// `ptodo-baseline-gen` calls `ptodo::fingerprint` rather than re-deriving.
+/// `ptodo-baseline-gen` calls `Finding::fingerprint` rather than re-deriving.
 ///
 /// The generator cannot be built on [`check`] instead: a file sitting exactly
 /// at its baseline row produces no finding at all, and the four verdict
@@ -1593,7 +1583,7 @@ pub mod test_support {
         /// `(task_id, severity)` per finding, in emission order.
         // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
         pub fn keys(&self) -> Vec<(String, Severity)> {
-            self.run().into_iter().map(|f| (f.task_id, f.severity)).collect()
+            self.run().into_iter().map(|f| (f.subject_key().to_string(), f.severity())).collect()
         }
 
         fn put(&self, path: &str, bytes: &[u8]) {
@@ -1637,6 +1627,7 @@ pub mod test_support {
 mod tests {
     use super::test_support::{Fixture, codeless_src};
     use super::*;
+    use crate::{EvidenceRef, Pattern};
 
     /// Terse view of a scan: one `(line, coded)` pair per site, in scan order.
     fn sites(content: &str) -> Vec<(usize, bool)> {
@@ -2857,15 +2848,15 @@ mod tests {
             RatchetVerdict::NewFile { path: GEOM.to_string(), live: 2 },
         ] {
             let finding = high.into_finding(&[118, 204]);
-            assert_eq!(finding.severity, Severity::High);
-            assert_eq!(finding.pattern, Pattern::PDiag);
-            assert_eq!(finding.task_id, GEOM);
-            assert_eq!(finding.evidence, vec![EvidenceRef::File { path: GEOM.to_string() }]);
+            assert_eq!(finding.severity(), Severity::High);
+            assert_eq!(finding.pattern(), Pattern::PDiag);
+            assert_eq!(finding.subject_key(), GEOM);
+            assert_eq!(finding.evidence(), vec![EvidenceRef::File { path: GEOM.to_string() }]);
             for needle in [GEOM, SEVERITY_POLICY_DOC, PDIAG_ALLOW, "at lines 118, 204"] {
                 assert!(
-                    finding.summary.contains(needle),
+                    finding.summary().contains(needle),
                     "{needle} missing from {:?}",
-                    finding.summary
+                    finding.summary()
                 );
             }
         }
@@ -2905,21 +2896,21 @@ mod tests {
             RatchetVerdict::OrphanRow { path: GEOM.to_string(), baseline: 3 },
         ] {
             let finding = medium.into_finding(&[118, 204]);
-            assert_eq!(finding.severity, Severity::Medium);
-            assert_eq!(finding.task_id, GEOM);
+            assert_eq!(finding.severity(), Severity::Medium);
+            assert_eq!(finding.subject_key(), GEOM);
             for needle in [GEOM, BASELINE_GEN_BIN] {
                 assert!(
-                    finding.summary.contains(needle),
+                    finding.summary().contains(needle),
                     "{needle} missing from {:?}",
-                    finding.summary
+                    finding.summary()
                 );
             }
             // The slack verdicts are cleared by REGENERATING, not by editing a
             // site, so listing lines there would be a pointer to nowhere.
             assert!(
-                !finding.summary.contains("at line"),
+                !finding.summary().contains("at line"),
                 "a Medium advisory must not list site lines: {:?}",
-                finding.summary
+                finding.summary()
             );
         }
     }
@@ -2962,10 +2953,10 @@ mod tests {
         let findings = fx.run();
         assert_eq!(findings.len(), 1, "expected exactly one finding, got {findings:?}");
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PDiag);
-        assert_eq!(f.severity, Severity::High);
-        assert_eq!(f.task_id, GEOM);
-        assert_eq!(f.evidence, vec![EvidenceRef::File { path: GEOM.to_string() }]);
+        assert_eq!(f.pattern(), Pattern::PDiag);
+        assert_eq!(f.severity(), Severity::High);
+        assert_eq!(f.subject_key(), GEOM);
+        assert_eq!(f.evidence(), vec![EvidenceRef::File { path: GEOM.to_string() }]);
     }
 
     #[test]
@@ -2997,11 +2988,11 @@ mod tests {
             fx.write(GEOM, src).baseline(&baseline);
             let findings = fx.run();
             assert_eq!(findings.len(), 1, "expected exactly one finding, got {findings:?}");
-            assert_eq!(findings[0].severity, Severity::High);
+            assert_eq!(findings[0].severity(), Severity::High);
             assert!(
-                findings[0].summary.contains(needle),
+                findings[0].summary().contains(needle),
                 "{needle:?} missing from {:?}",
-                findings[0].summary
+                findings[0].summary()
             );
         }
     }
@@ -3109,19 +3100,19 @@ mod tests {
         let findings = fx.run();
         assert_eq!(findings.len(), 1, "expected exactly one finding, got {findings:?}");
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PDiag);
-        assert_eq!(f.severity, Severity::High);
-        assert_eq!(f.evidence, vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }]);
+        assert_eq!(f.pattern(), Pattern::PDiag);
+        assert_eq!(f.severity(), Severity::High);
+        assert_eq!(f.evidence(), vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }]);
         for needle in [BASELINE_PATH, BASELINE_GEN_BIN] {
-            assert!(f.summary.contains(needle), "{needle} missing from {:?}", f.summary);
+            assert!(f.summary().contains(needle), "{needle} missing from {:?}", f.summary());
         }
         // The parse error itself must survive into the summary — a bare "the
         // baseline is malformed" would leave the reader to bisect the file.
         let err = parse_baseline("this row has three fields\n").unwrap_err();
         assert!(
-            f.summary.contains(&err),
+            f.summary().contains(&err),
             "parse error {err:?} missing from {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -3145,15 +3136,15 @@ mod tests {
              orphaned row; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PDiag);
-        assert_eq!(f.severity, Severity::High);
-        assert_eq!(f.task_id, BASELINE_PATH);
-        assert_eq!(f.evidence, vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }]);
+        assert_eq!(f.pattern(), Pattern::PDiag);
+        assert_eq!(f.severity(), Severity::High);
+        assert_eq!(f.subject_key(), BASELINE_PATH);
+        assert_eq!(f.evidence(), vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }]);
         // Names the manifest, the row count it could not verify, and the way
         // back — a bare "census empty" would leave the reader guessing whether
         // the tree or the tool is at fault.
         for needle in [BASELINE_PATH, BASELINE_GEN_BIN, "2 row(s)"] {
-            assert!(f.summary.contains(needle), "{needle} missing from {:?}", f.summary);
+            assert!(f.summary().contains(needle), "{needle} missing from {:?}", f.summary());
         }
     }
 
@@ -3170,8 +3161,8 @@ mod tests {
             .baseline(&format!("{GEOM} 2\n"));
         let findings = fx.run();
         assert_eq!(findings.len(), 1, "expected the census guard, got {findings:?}");
-        assert_eq!(findings[0].severity, Severity::High);
-        assert!(findings[0].summary.contains("pdiag-census-empty"));
+        assert_eq!(findings[0].severity(), Severity::High);
+        assert!(findings[0].summary().contains("pdiag-census-empty"));
     }
 
     #[test]
@@ -3212,9 +3203,9 @@ mod tests {
         let findings = fx.run();
         assert_eq!(findings.len(), 1, "expected exactly one finding, got {findings:?}");
         assert!(
-            findings[0].summary.contains("pdiag-baseline-unreadable"),
+            findings[0].summary().contains("pdiag-baseline-unreadable"),
             "expected the parse error, got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
 
@@ -3232,7 +3223,7 @@ mod tests {
             .write(a, &codeless_src(1))
             .write(b, &codeless_src(1))
             .baseline("");
-        let paths: Vec<String> = fx.run().into_iter().map(|f| f.task_id).collect();
+        let paths: Vec<String> = fx.run().iter().map(|f| f.subject_key().to_string()).collect();
         assert_eq!(paths, vec![a, b, c]);
     }
 

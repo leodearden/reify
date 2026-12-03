@@ -1264,10 +1264,12 @@ structure def Fixture {
 | `Real` (dimensionless scalar) | `Int` | legal |
 | dimensioned scalar, e.g. `Length` | a quantity of the same dimension (`5mm`) | legal |
 | dimensioned scalar | a bare `Int`/`Real`, or a quantity of another dimension | illegal; the message adds a hint such as "pass a dimensioned Length literal such as `1m`" |
-| `VectorN<Q>` | a vector of arity `N`, or a rank-1 tensor | legal. A dimensionless vector is accepted at any `Q` (`vec3(1, 2, 3)` at `Vector3<Length>`); a dimensioned vector must match `Q` (`vec3(1kg, 2kg, 3kg)` at `Vector3<Length>` is illegal) |
+| `VectorN<Q>` | a vector of arity `N`, or a rank-1 tensor | legal when its quantity matches `Q`: `vec3(1kg, 2kg, 3kg)` at `Vector3<Length>` is illegal. A dimensionless vector (`vec3(0, 1, 0)`, `vec3(0.0, 1.0, 0.0)`) is legal only at `Q = Dimensionless` / `Real`; at `Vector3<Length>` it is illegal: write dimensioned components (`vec3(0mm, 1mm, 0mm)`) for a position or displacement, or declare a `Direction` field and pass `dir(x, y, z)` |
 | `VectorN<Q>` | another arity, or a non-vector | illegal |
 | `PointN<Q>` | a point | same arity and quantity rule as `VectorN<Q>`: a `point2(...)` at `Point3<Length>` is illegal |
-| `Matrix<M, N, Q>` / `Tensor<R, N, Q>` | a matrix, a tensor, a vector, a scalar, or a numeric nested list literal (`[[1, 0], [0, 1]]`) | legal; element counts are not checked |
+| `Matrix<M, N, Q>` / `Tensor<R, N, Q>` | a matrix, a tensor, a vector, or a numeric nested list literal (`[[1, 0], [0, 1]]`) | legal; element counts are not checked. A matrix, tensor or vector argument's quantity must match `Q` as for `VectorN<Q>`: `matrix([[1.0, 0.0], [0.0, 1.0]])` at `Matrix<2, 2, Length>` is illegal |
+| `Matrix<M, N, Q>`, or `Tensor<R, N, Q>` with `R ≥ 1` | a scalar: a bare number, a quantity of any dimension, or a dimension-generic `Scalar<Q>` | illegal: a scalar is a rank-0 value. `5kg` at `Matrix<3, 3, MomentOfInertia>` and `5Pa` at `Tensor<2, 3, Pressure>` are illegal |
+| `Tensor<0, N, Q>` | a scalar | legal when its quantity matches `Q`, since a rank-0 tensor is a single scalar value (§3.3.1 "Tensor conversion"): `5m` at `Tensor<0, 3, Length>` is legal and `5kg` is illegal; a bare number is legal only at a dimensionless `Q`; a dimension-generic `Scalar<Q>` is legal, since its dimension is decided only at instantiation |
 | `Field<D, C>` | a field value or a lambda | legal; anything else is illegal |
 | enum `E` | a value of `E` (generic arguments are not compared) | legal |
 | enum `E` | a value of another enum, or a non-enum | illegal |
@@ -1308,7 +1310,7 @@ structure def Assembly {
 
 | LSP code | Mnemonic | Raised when | Message shape |
 |---|---|---|---|
-| `ArgTypeMismatch` | `E_ARG_TYPE_MISMATCH` | a concrete type mismatch | `argument 'f' has type 'A' but param 'f' requires type 'B'`. A selector field reads `requires selector type 'B'`; a pose adds `; a coordinate pose is not a region target; select a face/edge/vertex instead`; a dimensioned scalar adds the literal hint; a `Vector3` at a `Direction` field adds `; write dir(x, y, z)`; a vector whose quantity alone disagrees reads `argument 'f' has quantity 'A' but param 'f' requires quantity 'B' (...)` |
+| `ArgTypeMismatch` | `E_ARG_TYPE_MISMATCH` | a concrete type mismatch | `argument 'f' has type 'A' but param 'f' requires type 'B'`. A selector field reads `requires selector type 'B'`; a pose adds `; a coordinate pose is not a region target; select a face/edge/vertex instead`; a dimensioned scalar adds the literal hint; a `Vector3` at a `Direction` field adds `; write dir(x, y, z)`; a vector whose quantity alone disagrees, or a scalar at a `Tensor<0, N, Q>` field whose quantity disagrees, reads `argument 'f' has quantity 'A' but param 'f' requires quantity 'B' (...)`; at a `Tensor<0, N, Q>` field with a dimensioned `Q` it adds the literal hint |
 | `SelectorKindMismatch` | `E_SELECTOR_KIND_MISMATCH` | a wrong-kind selector | `argument 'f' has selector kind 'EdgeSelector' but param 'f' requires selector kind 'FaceSelector'` |
 | `TypeNotConformingToTrait` | — | trait non-conformance, or a collection-shape mismatch | `type 'X' does not conform to trait 'Tr' required by param 'f'`, or `type 'X' does not match wrapper shape required by param 'f' (expected 'List<T>')` |
 | `TypeNotConformingToStructureRef` | — | a structure-typed field given another type | `argument 'f' has type 'A' but param 'f' requires structure type 'S'` |

@@ -28,16 +28,17 @@
 //                                       (lazy accessors over EndEffectorTrack, η; PRD §6.2)
 //   - fn simulate_trajectory            (forward-pass simulator, π; PRD §6.1)
 //
-// Dependencies: it imports `std.modal.analysis` for `ModalResult` / `Mode`
+// Dependencies: it imports `std.kinematic` for `JointValue`, and
+// `std.modal.analysis` for `ModalResult` / `Mode`
 // (`EndEffectorTrack.modal_result`, the TOTS shapers' `modes`, and
 // `simulate_trajectory`'s `modal`). Every other type it references is a
 // primitive, a builtin type, the `Time` dimension from `std.units`, or a name
 // declared in this file.
 //
 // Encoding notes:
-//   1. `JointValue` is declared as a `pub type JointValue = Real` alias at
-//      the top of the file so call sites read `List<JointValue>` exactly
-//      matching the PRD §4.1 declaration. The kinematic-constraints
+//   1. `JointValue` is the `pub type JointValue = Real` alias declared in
+//      `kinematic.ri :: JointValue`, so call sites read `List<JointValue>`
+//      exactly matching the PRD §4.1 declaration. The kinematic-constraints
 //      completion PRD (sibling, not yet landed) will replace the underlying
 //      `Real` with a proper kinematic-scalar type; that single alias line
 //      retargets every consumer in this file without touching any
@@ -66,23 +67,12 @@
 
 module std.trajectory
 
+import std.kinematic
 import std.modal.analysis
 import std.si_units
 import std.units
 
 // ── Type aliases ──────────────────────────────────────────────────────────
-
-// JointValue: per-joint scalar — position / velocity / acceleration depending
-// on the call-site. Currently aliased to `Real` as the kinematic-completion
-// PRD (which owns the proper kinematic-scalar type) has not landed yet.
-// Same placeholder-with-TODO convention; the analogous `LoadCase.loads`
-// placeholder was since tightened to `List<Load>` (task ζ/4444). Retargeting this line
-// when the kinematic PRD lands propagates the type tightening to every
-// consumer in this file without touching any structure_def body.
-//
-// TODO(joint-value-type): retarget to the kinematic-completion PRD's // ptodo:allow type-placeholder; no live owner (future type-system PRD)
-// `JointValue` (likely `Scalar<...>` or a struct) when that PRD lands.
-pub type JointValue = Real
 
 // Pose3: 3-D rigid-body pose (position + orientation) at a single location
 // and time instant. Aliased to the core `Transform3` rigid-transform type

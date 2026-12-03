@@ -727,14 +727,19 @@ impl Kind for Solve {
     }
 }
 
+/// What a toy solve's view supposes for `candidate`: the unknowns "u0",
+/// "u1", … to be its parts, one each.
+pub fn supposing(candidate: &[Part]) -> Substitution {
+    Substitution::of(candidate.iter().enumerate().map(|(index, part)| {
+        let unknown = Ref::binding(format!("u{index}"));
+        (unknown, Outcome::of(part.input()))
+    }))
+}
+
 /// Whether each of a solve's `constraints` holds under a view supposing
 /// its unknowns to be `candidate`'s parts: the trial a toy solve runs.
 pub async fn holds(cx: &Cx, candidate: &[Part], constraints: u64) -> bool {
-    let unknowns = candidate.iter().enumerate().map(|(index, part)| {
-        let unknown = Ref::binding(format!("u{index}"));
-        (unknown, Outcome::of(part.input()))
-    });
-    let view = cx.suppose(Substitution::of(unknowns));
+    let view = cx.suppose(supposing(candidate));
     for index in 0..constraints {
         let constraint = Ref::binding(format!("c{index}"));
         let held = match view.read::<i64>(&constraint).await.outcome {
@@ -757,7 +762,18 @@ pub fn solve(
     unknowns: impl IntoIterator<Item = Binding>,
     constraints: impl IntoIterator<Item = Binding>,
 ) -> Declaration {
-    let solve = Declaration::new(Solve::ID).bind("problem", problem);
+    solve_shaped(Solve::ID, problem, unknowns, constraints)
+}
+
+/// A declaration of `kind` bound as a toy solve is: "problem", the unknowns
+/// "u0", "u1", … and the constraints "c0", "c1", … in order.
+pub fn solve_shaped(
+    kind: KindId,
+    problem: Binding,
+    unknowns: impl IntoIterator<Item = Binding>,
+    constraints: impl IntoIterator<Item = Binding>,
+) -> Declaration {
+    let solve = Declaration::new(kind).bind("problem", problem);
     let solve = (0..)
         .zip(unknowns)
         .fold(solve, |solve, (index, unknown): (u32, _)| {

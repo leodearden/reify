@@ -38,6 +38,7 @@ class Query(Enum):
     KNOBS = "--print-knobs"
     ROLE_POLICY = "--print-role-policy"
     SCOPE = "--print-scope"
+    GATES = "--print-gates"
 
 
 @dataclass(frozen=True)

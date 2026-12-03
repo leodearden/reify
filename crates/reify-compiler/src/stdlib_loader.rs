@@ -156,10 +156,6 @@ pub fn stdlib_sources() -> Vec<(&'static str, String)> {
             include_str!("../stdlib/dynamics.ri").to_owned(),
         ),
         (
-            "std.modal.mechanism.fns",
-            include_str!("../stdlib/modal_mechanism_fns.ri").to_owned(),
-        ),
-        (
             "std.stackup",
             include_str!("../stdlib/stackup.ri").to_owned(),
         ),

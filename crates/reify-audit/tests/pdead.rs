@@ -16,9 +16,10 @@
 
 mod pdead {
 
+use reify_audit::kind::Kind;
 use reify_audit::{
     AuditContext, DeadSymbol, EvidenceRef, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity, pdead_dead_code,
+    Severity, Subject, pdead_dead_code,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -50,9 +51,9 @@ mod tests {
     ///
     /// Seeds three DeadSymbols at confidence 0.3, 0.5, 0.9. The seam's
     /// `>= 0.5` filter drops the 0.3 one; check() must yield exactly TWO
-    /// findings with pattern==PDeadCode, severity==Low, each citing its
-    /// symbol's file via EvidenceRef::File. Also pins that at least one
-    /// summary contains name, line number, "confidence", and a signal string.
+    /// findings with pattern==PDeadCode, severity==Low, each about its
+    /// symbol's file. Also pins that at least one summary contains name, line
+    /// number, "confidence", and a signal string.
     #[test]
     fn confidence_filter_and_finding_shape() {
         let conn = Connection::open_in_memory().expect("open in-memory sqlite");
@@ -86,42 +87,23 @@ mod tests {
         );
 
         for f in &findings {
-            assert_eq!(f.pattern, Pattern::PDeadCode, "pattern must be PDeadCode");
-            assert_eq!(f.severity, Severity::Low, "severity must be Low");
-            // PDEAD is repo-wide: task_id must be empty (contract for downstream consumers).
-            assert!(f.task_id.is_empty(), "PDEAD findings must have empty task_id; got {:?}", f.task_id);
+            assert_eq!(f.pattern(), Pattern::PDeadCode, "pattern must be PDeadCode");
+            assert_eq!(f.severity(), Severity::Low, "severity must be Low");
         }
 
-        // Each finding cites its symbol's file via EvidenceRef::File.
-        let files_in_evidence: Vec<&str> = findings
-            .iter()
-            .flat_map(|f| {
-                f.evidence.iter().filter_map(|e| {
-                    if let EvidenceRef::File { path } = e { Some(path.as_str()) } else { None }
-                })
-            })
-            .collect();
-
-        assert!(
-            files_in_evidence.contains(&"crates/reify-x/src/b.rs"),
-            "finding for sym-b must cite its file; evidence files: {:?}",
-            files_in_evidence
-        );
-        assert!(
-            files_in_evidence.contains(&"crates/reify-x/src/c.rs"),
-            "finding for sym-c must cite its file; evidence files: {:?}",
-            files_in_evidence
+        // Each finding is about its symbol's file.
+        let subjects: Vec<&str> = findings.iter().map(|f| f.subject_key()).collect();
+        assert_eq!(
+            subjects,
+            ["crates/reify-x/src/b.rs", "crates/reify-x/src/c.rs"],
+            "each finding is about its own symbol's file"
         );
 
         // At least one summary surfaces name/line/confidence/signals.
         let summary_b = findings
             .iter()
-            .find(|f| {
-                f.evidence.iter().any(|e| {
-                    matches!(e, EvidenceRef::File { path } if path == "crates/reify-x/src/b.rs")
-                })
-            })
-            .map(|f| f.summary.clone())
+            .find(|f| f.subject_key() == "crates/reify-x/src/b.rs")
+            .map(|f| f.summary())
             .expect("finding for b.rs must exist");
 
         assert!(
@@ -139,6 +121,49 @@ mod tests {
         assert!(
             summary_b.contains("no_callers"),
             "summary must contain at least one signal; got: {summary_b}"
+        );
+    }
+
+    /// A dead symbol's finding is about its file, and its primary evidence
+    /// is the symbol's own line and name there, so two dead symbols in one
+    /// file are told apart without reading the summary. The summary is the
+    /// same text as before the finding was located.
+    #[test]
+    fn a_dead_symbol_finding_is_located_at_its_file_line_and_name() {
+        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        let git = MockGitOps::new();
+        let mut jc = MockJCodemunchOps::new();
+        jc.set_dead_code(vec![dead_sym(
+            "sym-b",
+            "boundary_fn",
+            "function",
+            "crates/reify-x/src/b.rs",
+            20,
+            0.9,
+            vec!["no_callers"],
+        )]);
+
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc);
+
+        let findings = pdead_dead_code::check(&ctx);
+        assert_eq!(findings.len(), 1, "got {findings:?}");
+        let f = &findings[0];
+        assert_eq!(f.subject_key(), "crates/reify-x/src/b.rs");
+        assert_eq!(f.kind(), Kind::PDeadCode);
+        assert_eq!(f.subject(), &Subject::Path("crates/reify-x/src/b.rs".to_string()));
+        assert_eq!(
+            f.evidence()[0],
+            EvidenceRef::FileLine {
+                path: "crates/reify-x/src/b.rs".to_string(),
+                line: 20,
+                symbol: Some("boundary_fn".to_string()),
+            },
+        );
+        assert_eq!(f.line(), Some(20));
+        assert_eq!(
+            f.summary(),
+            "function `boundary_fn` in crates/reify-x/src/b.rs:20 — confidence 0.90; \
+             signals: no_callers",
         );
     }
 
@@ -192,12 +217,11 @@ mod tests {
             findings
         );
 
-        assert!(
-            findings[0].evidence.iter().any(|e| {
-                matches!(e, EvidenceRef::File { path } if path == "crates/reify-x/src/live.rs")
-            }),
-            "surviving finding must cite live.rs; got {:?}",
-            findings[0].evidence
+        assert_eq!(
+            findings[0].subject_key(),
+            "crates/reify-x/src/live.rs",
+            "the surviving finding must be about live.rs; got {:?}",
+            findings[0]
         );
     }
 
@@ -223,15 +247,17 @@ mod tests {
             "a failed query must yield exactly one finding; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PDeadCodeUnexamined, "got {f:?}");
-        assert_eq!(f.severity, Severity::Low, "Low keeps the exit code neutral");
-        assert_eq!(f.task_id, "", "PDEAD is repo-wide; got {f:?}");
+        assert_eq!(f.pattern(), Pattern::PDeadCodeUnexamined, "got {f:?}");
+        assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
+        assert_eq!(f.subject_key(), "", "the failed query is about the whole run; got {f:?}");
+        assert_eq!(f.kind(), Kind::PDeadCodeUnexamined);
+        assert_eq!(f.subject(), &Subject::Run);
         for needle in ["get_dead_code_v2", TIMEOUT] {
             assert!(
-                f.summary.contains(needle),
+                f.summary().contains(needle),
                 "the summary must carry {needle:?} (the failed tool and the \
                  failure); got {:?}",
-                f.summary
+                f.summary()
             );
         }
     }

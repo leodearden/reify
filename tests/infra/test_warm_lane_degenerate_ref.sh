@@ -25,6 +25,7 @@
 #   step-11 — fleet-audit status-oracle (advisory filter)
 #   esc-7244-16 — K1-K4: the conventional-commit citation form, reify's usual
 #            landed tip
+#   task #7614 — E0-E4: a citation grep error is never `degenerate`; it exits 6
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -40,6 +41,12 @@ SCRIPT="$REPO_ROOT/scripts/warm-lane-degenerate-ref-check.sh"
 }
 # shellcheck source=tests/infra/test_helpers.sh
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/grep_stub_fixture_lib.sh" ] || {
+    echo "ERROR: grep_stub_fixture_lib.sh not found at $SCRIPT_DIR/grep_stub_fixture_lib.sh"
+    exit 1
+}
+# shellcheck source=tests/infra/grep_stub_fixture_lib.sh
+source "$SCRIPT_DIR/grep_stub_fixture_lib.sh"
 
 echo "=== scripts/warm-lane-degenerate-ref-check.sh hermetic tests (task 5006) ==="
 
@@ -641,5 +648,73 @@ assert "O2: 9206 (oracle prints empty) row status is 'unknown'" \
 assert "O2: summary flagged=2 (both unknown treated as non-terminal)" \
     bash -c 'printf "%s\n" "$1" | grep -qxF "audit: degenerate=2 live=0 landed=0 absent=0 total=2 flagged=2"' \
     _ "$OUT"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# task #7614 — a citation grep error is never `degenerate`
+#
+# `landed` rests on the greps in scripts/lib_task_citation.sh. When one of
+# them fails, the tip's citation verdict is unknown, and reading that as "does
+# not cite" reports a LANDED tip `degenerate`: exit 0, the one exit
+# dark-factory's GitOps.warm_lane_ref_is_degenerate reads as prune-safe. The
+# script must exit 6 instead, printing nothing on stdout, and an audit must
+# abort with 6 rather than print a summary that reads as complete.
+#
+# E0 — control: the landed tip with no stub exits 4, `landed <sha>`
+# E1 — the merge arm's grep fails: exit 6, never 0
+# E2 — ...stdout is empty and stderr is not
+# E3 — --audit under the same stub: exit 6, and no `audit:` summary line
+# E4 — control: the stub on PATH with a needle nothing carries changes
+#      nothing, the script's own --task validation grep included (exit 4)
+# ─────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- task 7614: a citation grep error is never degenerate ---"
+
+GREP_STUB_DIR="$(mktemp -d /tmp/test-warm-lane-degen-ref-grepstub-XXXXXX)"
+_TMPDIRS+=("$GREP_STUB_DIR")
+grep_stub_install "$GREP_STUB_DIR"
+
+# run_helper_grep_stub <needle> <args...>
+# run_helper with the grep stub first on the SUT's PATH only, failing every
+# grep whose arguments contain <needle>. Sets OUT, ERR_OUT and RC.
+run_helper_grep_stub() {
+    local needle="$1" rc=0
+    shift
+    > "$ERR_FILE"
+    OUT="$(PATH="$GREP_STUB_DIR:$PATH" GREP_STUB_FAIL_ON="$needle" \
+        bash "$SCRIPT" "$@" 2>"$ERR_FILE")" || rc=$?
+    ERR_OUT="$(cat "$ERR_FILE")"
+    RC=$rc
+}
+
+# '^Merge ' is in the library's merge-arm ERE and in no other grep argument.
+E_MERGE_ARM_NEEDLE='^Merge '
+
+E_TMP="$(mktemp -d /tmp/test-warm-lane-degen-ref-grep-err-XXXXXX)"
+_TMPDIRS+=("$E_TMP")
+E_REPO="$E_TMP/repo"
+build_fixture "$E_REPO"
+fixture_branch_at_self_merge "$E_REPO" 61
+E_TIP="$(git -C "$E_REPO" rev-parse refs/heads/task/61)"
+
+run_helper --task 61 --repo "$E_REPO"
+assert "E0: control — the landed 'Merge task/61 into main' tip exits 4 with no stub" \
+    test "$RC" -eq 4
+assert "E0: control — stdout is 'landed <tip sha>'" \
+    bash -c '[ "$1" = "landed $2" ]' _ "$OUT" "$E_TIP"
+
+run_helper_grep_stub "$E_MERGE_ARM_NEEDLE" --task 61 --repo "$E_REPO"
+assert "E1: a merge-arm grep error exits 6 (verdict unavailable), never 0 (degenerate)" \
+    test "$RC" -eq 6
+assert "E2: stdout is empty — no class line to misread" test -z "$OUT"
+assert "E2: stderr explains the failure" test -n "$ERR_OUT"
+
+run_helper_grep_stub "$E_MERGE_ARM_NEEDLE" --audit --repo "$E_REPO"
+assert "E3: --audit under a merge-arm grep error exits 6" test "$RC" -eq 6
+assert "E3: --audit prints no 'audit:' summary line for an aborted sweep" \
+    bash -c '! printf "%s\n" "$1" | grep -q "^audit:"' _ "$OUT"
+
+run_helper_grep_stub 'NO-SUCH-NEEDLE' --task 61 --repo "$E_REPO"
+assert "E4: control — the stub on PATH with an unmatched needle still exits 4" \
+    test "$RC" -eq 4
 
 test_summary

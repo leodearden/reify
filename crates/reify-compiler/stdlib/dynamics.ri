@@ -22,8 +22,8 @@
 //   - structure def TrajectorySample      (t, values, vels, accels)
 //   - structure def MotionTrajectory      (mechanism, samples)
 //
-// Dependencies: the `import` lines below — `std.kinematic` (Mechanism /
-// Snapshot) and `std.trajectory` (JointValue).
+// Dependencies: the `import` line below — `std.kinematic` (Mechanism /
+// Snapshot / JointValue).
 //
 // Encoding notes:
 //   1. `JointForceValue` is a marker trait + refining structures. This is
@@ -52,7 +52,6 @@
 module std.dynamics
 
 import std.kinematic
-import std.trajectory
 
 // ── MassProperties ────────────────────────────────────────────────────────
 
@@ -234,8 +233,8 @@ structure def JointForce {
 // the β/η evaluator once it sees all samples together.
 //
 // TODO(joint-value-type): `List<JointValue>` retargets to the kinematic- // ptodo:allow type-placeholder awaiting future type-system PRD
-// completion PRD's proper `JointValue` type when that PRD lands (see the
-// type alias note at the top of this file).
+// completion PRD's proper `JointValue` type when that PRD lands (see
+// `kinematic.ri :: JointValue`).
 structure def TrajectorySample {
     param t : Time
     param values : List<JointValue>

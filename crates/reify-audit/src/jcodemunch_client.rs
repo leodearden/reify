@@ -676,8 +676,11 @@ fn dead_symbols_from_wire(decoded: &Value) -> Vec<DeadSymbol> {
 
 /// Adapter: MUNCH-decoded value → `Vec<UntestedSymbol>`.
 ///
-/// Reads the `symbols` table; maps `symbol_id/name/file/confidence` by column
-/// name; derives `reached = (wire reason != "unreached")`.
+/// Reads the `symbols` table; maps `symbol_id/name/file/line/confidence` by
+/// column name; derives `reached = (wire reason != "unreached")`.
+///
+/// `line` is OPTIONAL and defaults to the `0` "not reported" sentinel, by the
+/// same rule and for the same reason as [`dead_symbols_from_wire`].
 fn untested_symbols_from_wire(decoded: &Value) -> Vec<UntestedSymbol> {
     let rows = match decoded.get("symbols").and_then(|v| v.as_array()) {
         Some(a) => a,
@@ -688,6 +691,7 @@ fn untested_symbols_from_wire(decoded: &Value) -> Vec<UntestedSymbol> {
             let symbol_id = row.get("symbol_id")?.as_str()?.to_string();
             let name = row.get("name")?.as_str()?.to_string();
             let file = row.get("file")?.as_str()?.to_string();
+            let line = row_u64(row, "line").unwrap_or(0) as usize;
             let confidence = row_f64(row, "confidence")?;
             let reason = row.get("reason").and_then(|r| r.as_str()).unwrap_or("");
             let reached = reason != "unreached";
@@ -695,6 +699,7 @@ fn untested_symbols_from_wire(decoded: &Value) -> Vec<UntestedSymbol> {
                 symbol_id,
                 name,
                 file,
+                line,
                 reached,
                 confidence,
             })
@@ -1879,8 +1884,10 @@ mod tests {
         assert_eq!(row0.symbol_id, "analysis/phase_a_match.py::blob#function");
         assert_eq!(row0.name, "blob");
         assert_eq!(row0.file, "analysis/phase_a_match.py");
+        assert_eq!(row0.line, 7, "the `line` column is decoded, not dropped");
         assert!((row0.confidence - 1.0).abs() < 1e-9);
         assert!(!row0.reached, "reached should be false (reason=unreached)");
+        assert_eq!(symbols[1].line, 149);
     }
 
     // ------------------------------------------------------------------
@@ -2114,6 +2121,34 @@ mod tests {
         );
     }
 
+    /// PUNTESTED's half of
+    /// [`dead_symbols_from_wire_keeps_a_symbol_whose_line_column_is_absent`]:
+    /// a wire without the `line` column costs the symbol its location, never
+    /// the symbol.
+    #[test]
+    fn untested_symbols_from_wire_keeps_a_symbol_whose_line_column_is_absent() {
+        let munch = concat!(
+            "#MUNCH/1 tool=get_untested_symbols enc=gen1\n",
+            "\n",
+            "x=1 __stypes= __tables=t:symbols:symbol_id|name|kind|file|confidence|reason:\
+             str|str|str|str|float|str\n",
+            "t,a.rs::widget#function,widget,function,a.rs,0.93,unreached\n",
+        );
+        let v = munch_decode(munch).expect("decode line-less symbols munch");
+        let symbols = untested_symbols_from_wire(&v);
+        assert_eq!(
+            symbols.len(),
+            1,
+            "an absent `line` column must not delete the untested symbol; got {symbols:?}"
+        );
+        assert_eq!(symbols[0].name, "widget");
+        assert_eq!(symbols[0].file, "a.rs");
+        assert_eq!(
+            symbols[0].line, 0,
+            "an unreported line decodes to the same 0 sentinel `DeadSymbol` uses"
+        );
+    }
+
     /// Companion to
     /// [`changed_symbols_from_wire_tolerates_a_string_encoded_line_under_a_typeless_spec`]
     /// for the FLOAT half of the same second-order defect. Both captured
@@ -2173,6 +2208,7 @@ mod tests {
         assert_eq!(symbols[0].symbol_id, "a.rs::widget#function");
         assert_eq!(symbols[0].name, "widget");
         assert_eq!(symbols[0].file, "a.rs");
+        assert_eq!(symbols[0].line, 99, "the int column must stay intact too");
         assert!(
             !symbols[0].reached,
             "reason \"unreached\" must derive reached == false"

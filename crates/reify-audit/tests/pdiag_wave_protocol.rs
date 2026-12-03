@@ -61,7 +61,7 @@ fn wave_tree(codeless: usize, coded: usize, row: Option<u32>) -> Vec<Finding> {
 /// gate?" is exactly "is `highs()` non-empty?" — do not widen this to all
 /// severities, or the two Medium advisories silently become failures.
 fn highs(findings: &[Finding]) -> Vec<&Finding> {
-    findings.iter().filter(|f| f.severity == Severity::High).collect()
+    findings.iter().filter(|f| f.severity() == Severity::High).collect()
 }
 
 #[test]
@@ -105,14 +105,14 @@ fn a_row_shrunk_further_than_its_sites_were_coded_is_a_high() {
     // must not be confused with some other High also naming it. The summary
     // needle pins WHICH verdict fired, mirroring pdiag.rs's own
     // `live_count_over_the_baseline_row_is_one_high_finding`.
-    assert_eq!(high[0].pattern, Pattern::PDiag);
-    assert_eq!(high[0].task_id, WAVE_SECTION);
-    assert_eq!(high[0].evidence, vec![EvidenceRef::File { path: WAVE_SECTION.to_string() }]);
+    assert_eq!(high[0].pattern(), Pattern::PDiag);
+    assert_eq!(high[0].subject_key(), WAVE_SECTION);
+    assert_eq!(high[0].evidence(), vec![EvidenceRef::File { path: WAVE_SECTION.to_string() }]);
     assert!(
-        high[0].summary.contains(&format!("has {live} code-less"))
-            && high[0].summary.contains(&format!("baseline allows {baseline}")),
+        high[0].summary().contains(&format!("has {live} code-less"))
+            && high[0].summary().contains(&format!("baseline allows {baseline}")),
         "expected an Exceeded verdict naming live={live}/baseline={baseline}, got {:?}",
-        high[0].summary
+        high[0].summary()
     );
 }
 
@@ -131,14 +131,14 @@ fn a_wave_introducing_a_new_section_file_is_a_newfile_high() {
     let findings = wave_tree(live, k, None);
     let high = highs(&findings);
     assert_eq!(high.len(), 1, "expected exactly one High, got {findings:?}");
-    assert_eq!(high[0].pattern, Pattern::PDiag);
-    assert_eq!(high[0].task_id, WAVE_SECTION);
-    assert_eq!(high[0].evidence, vec![EvidenceRef::File { path: WAVE_SECTION.to_string() }]);
+    assert_eq!(high[0].pattern(), Pattern::PDiag);
+    assert_eq!(high[0].subject_key(), WAVE_SECTION);
+    assert_eq!(high[0].evidence(), vec![EvidenceRef::File { path: WAVE_SECTION.to_string() }]);
     assert!(
-        high[0].summary.contains("is new to the baseline")
-            && high[0].summary.contains(&format!("has {live} code-less")),
+        high[0].summary().contains("is new to the baseline")
+            && high[0].summary().contains(&format!("has {live} code-less")),
         "expected a NewFile verdict naming live={live}, got {:?}",
-        high[0].summary
+        high[0].summary()
     );
 }
 
@@ -157,11 +157,11 @@ fn a_fully_coded_file_must_drop_its_row_rather_than_write_zero() {
     // Medium ride alongside it undetected, silently passing the one claim
     // this test exists to pin.
     assert_eq!(zero_row.len(), 1, "expected exactly one finding total, got {zero_row:?}");
-    assert_eq!(zero_row[0].severity, Severity::High);
+    assert_eq!(zero_row[0].severity(), Severity::High);
     assert!(
-        zero_row[0].summary.contains("pdiag-baseline-unreadable"),
+        zero_row[0].summary().contains("pdiag-baseline-unreadable"),
         "expected the malformed-baseline finding, not a ratchet verdict, got {:?}",
-        zero_row[0].summary
+        zero_row[0].summary()
     );
 
     // The correct fork: DELETE the row instead. Confirmed here rather than
@@ -213,5 +213,5 @@ fn accepted_delta_b_coding_without_shrinking_the_row_is_exit_neutral() {
     let findings = wave_tree(n - k, k, Some(n as u32));
     assert!(highs(&findings).is_empty(), "the gate must stay green, got {findings:?}");
     assert_eq!(findings.len(), 1, "expected exactly one Medium advisory, got {findings:?}");
-    assert_eq!(findings[0].severity, Severity::Medium);
+    assert_eq!(findings[0].severity(), Severity::Medium);
 }

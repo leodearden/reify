@@ -178,7 +178,7 @@ pub use structural_classifier::{
     ParameterClass, classify_cell, realization_graph_shape_hash, stage_a_eligible,
 };
 pub mod sweep_classifier;
-pub use sweep_classifier::{SweptKind, SweptKindTable, classify_swept_body};
+pub use sweep_classifier::{ExtrudeSpan, SweptKind, SweptKindTable, classify_swept_body};
 pub mod selector_vocabulary_v2;
 pub use selector_vocabulary_v2::{
     Axis, ExtremalSense, adjacent_to_face, ancestor_faces_of_edge, complement, created_by_feature,

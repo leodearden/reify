@@ -82,6 +82,8 @@ std::unique_ptr<OcctShape> shape_vec_at(const OcctShapeVec& vec, size_t idx);
 struct Point3;
 struct BBox;
 struct TessResult;
+/// Returned by `tessellate_shape_with_topology`; defined by the cxx bridge (ffi.rs).
+struct TopologyTessResult;
 struct ExportStepResult;
 /// Returned by `export_step_with_injected_fault_for_test` (#6344); defined by
 /// the cxx bridge (ffi.rs).
@@ -1782,6 +1784,13 @@ std::unique_ptr<OcctShape> deserialize_brep(const std::string& data);
 // --- Tessellation ---
 
 TessResult tessellate_shape(const OcctShape& shape, double tolerance);
+
+/// Meshes `shape` once and reads, in `face_map()` / `edge_map()` /
+/// `MapShapes(VERTEX|SOLID)` ordinal order, every face's unwelded
+/// triangulation and every edge occurrence's polygon on that same
+/// triangulation. A null triangulation or polygon is reported in the result,
+/// not skipped; the Rust topological weld types it.
+TopologyTessResult tessellate_shape_with_topology(const OcctShape& shape, double tolerance);
 
 /// Sampled max facet-chord deviation (SI metres) of `mesh` from the exact
 /// BRep `shape` (task 4198, Determinacy β).

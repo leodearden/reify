@@ -155,6 +155,8 @@ Approach **B** (single guard leaf — **not** B+H): the FEA seam is a G5 load-be
   message. `face` is selector-typed today (4370) → pose-vs-set message immediately once the chokepoint lands.
   *Modules:* committed fixtures only, under `crates/reify-stdlib/tests/` **or** `tests/prd-gate/fixtures/`
   (architect's call — `metadata.files = []`, footprint acquired at edit time after the chokepoint's δ lands).
+  **Resolved (task 4833):** the fixture is `tests/prd-gate/fixtures/fea_region_target_pose_rejected.ri`,
+  asserted by its `check` probes in `tests/prd-gate/struct-ctor-conformance-probe-set.json`.
   *User-observable signal (leaf, CLI diagnostic):* the committed fixture makes `reify check` emit the
   pose-vs-set diagnostic on a `Frame`-targeted load **and** support — where today it exits 0 / "All
   constraints satisfied." with no diagnostic — and the migrated region-target examples still check clean.
@@ -197,6 +199,8 @@ soft ordering preference for the kind-specific message, not a hard dep).
    re-running the §3 probe against post-4370 `main` at dispatch.
 3. **Fixture home.** `crates/reify-stdlib/tests/` (unit-adjacent) vs `tests/prd-gate/fixtures/` (the
    prd-gate corpus the brief's phantom `r3b` implied) — architect's call at edit time.
+   **Resolved (task 4833):** `tests/prd-gate/fixtures/fea_region_target_pose_rejected.ri`, asserted by
+   `tests/prd-gate/struct-ctor-conformance-probe-set.json`.
 4. **Future coordinate-load surface (D2).** If/when a consumer appears, the parseable target form
    (`frame3(…)` vs a reopened `@point` grammar production) and the `frame→FE-node` resolution
    semantics (nearest vs coincident node) are that PRD's questions, not P4's.

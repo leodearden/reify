@@ -21,7 +21,7 @@ plan_invocation joins the diagnostics in stage order:
 The steps come from EMITTERS, in bash's phase order. Each emitter declares
 the gate paths its steps may name, and build_steps refuses a step whose
 gate_path its emitter did not declare, so the declarations stay the complete
-list a later --print-gates reads (PRD D12).
+list --print-gates reads (PRD D12).
 """
 
 import os
@@ -42,7 +42,7 @@ from reify_verify import (
     selection,
     testregion,
 )
-from reify_verify.bashcall import BashCall, BashExport
+from reify_verify.bashcall import BashCall, BashExport, PlannerInput
 from reify_verify.diagnostics import ERROR, WARNING, error_prefix
 from reify_verify.environment import (
     NextestAvailable,
@@ -120,11 +120,15 @@ LIB_SLOT_ACQUIRE = RequiredLibNotFound("lib_slot_acquire.sh")
 
 
 @dataclass(frozen=True)
-class LoadTimeLib:
+class LoadTimeLib(PlannerInput):
     """A file verify.sh's load needs, and the bash guard that finds it missing first."""
 
     path: str
     guard: NotFoundNextTo | RequiredLibNotFound = VERIFY_SH
+
+    @property
+    def repo_path(self) -> str:
+        return self.path
 
     def refusal(self, repo_root: Path) -> Refused:
         return Refused((self.guard.line(self.path, repo_root),), self.guard.exit_code)

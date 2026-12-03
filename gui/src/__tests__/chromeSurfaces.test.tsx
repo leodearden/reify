@@ -33,7 +33,7 @@ import { createLauncherStore } from '../stores/launcherStore';
 import { MenuBar } from '../panels/MenuBar';
 import { FileTabs } from '../editor/FileTabs';
 import { DiagnosticsPanel } from '../panels/DiagnosticsPanel';
-import type { DiagnosticEntry } from '../panels/DiagnosticsPanel';
+import type { DiagnosticEntry } from '../panels/diagnosticsView';
 import { createEditorStore } from '../stores/editorStore';
 import type { FileData } from '../types';
 

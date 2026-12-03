@@ -54,6 +54,13 @@ class ActionReport:
     report: Callable[[Invocation, Mapping[str, str], Path], queries.QueryOutput]
 
 
+@dataclass(frozen=True)
+class TreeReport:
+    """A query that stands alone and reads only the planner's own declarations under the repo root."""
+
+    report: Callable[[Path], queries.QueryOutput]
+
+
 PROJECTIONS = {
     PlanFormat.TEXT: render.render_text,
     PlanFormat.JSON: render.render_json,
@@ -63,6 +70,7 @@ REPORTS = {
     Query.KNOBS: ActionFreeReport(queries.knob_report),
     Query.ROLE_POLICY: ActionFreeReport(queries.role_policy_report),
     Query.SCOPE: ActionReport(queries.scope_report),
+    Query.GATES: TreeReport(queries.gates_report),
 }
 
 
@@ -143,6 +151,11 @@ USAGE = (
         Query.SCOPE.value,
         "With a gate action: print the scope decision, the",
         "narrowing and the infra selection as one JSON line.",
+    ),
+    *_option(
+        Query.GATES.value,
+        "Print every step gate path an emitter declares and the",
+        "planner's direct inputs, sorted, one repo path per line.",
     ),
     *_option("-h|--help", "Show this usage."),
 )
@@ -336,6 +349,8 @@ def _dispatch(invocation: Invocation, env: dict[str, str]) -> int:
             return _emit(output)
         case ActionFreeReport(report=report):
             return _emit(report(env))
+        case TreeReport(report=report):
+            return _emit(report(REPO_ROOT))
     plan_format = invocation.plan_format
     if plan_format is not None and not invocation.confirm_failed:
         return _print_plan(invocation, plan_format, env)

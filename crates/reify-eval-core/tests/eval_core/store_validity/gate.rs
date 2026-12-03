@@ -1,19 +1,23 @@
 //! The gate: each family walked at every setting of how many alternative
 //! records the store keeps, with every count of what the walk reached
 //! above zero wherever the family and the setting let a stored result be
-//! found. REIFY_EVAL_CORE_STORE_VALIDITY=N walks sessions of up to N asks
-//! in place of the gate's, at every setting.
+//! found; then walked once more with each request left live until the
+//! next, every record kept, with something told from what a snapshot
+//! inherited. REIFY_EVAL_CORE_STORE_VALIDITY=N walks sessions of up to N
+//! asks in place of the gate's, at every setting.
 
 use std::env::{self, VarError};
 
 use reify_eval_core::{Core, Store};
 
 use super::families::{
-    a_constraint_over_a_call_s_child, a_solve_over_plain_cells, cells_behind_a_guard,
+    a_constraint_over_a_call_s_child, a_constraint_over_a_child_an_independent_call_declared,
+    a_solve_over_a_call_s_child_at_two_depths, a_solve_over_plain_cells, cells_behind_a_guard,
     limits_on_a_call_and_its_child_under_a_trial, roots_of_one_source_binding_k,
     sibling_instances_of_one_source, slots_reading_their_arguments,
 };
 use super::family::Family;
+use super::inheriting;
 use super::walk::walk;
 use crate::toy;
 
@@ -70,6 +74,8 @@ fn toy_core(alternatives: Alternatives, store: Store) -> Core {
 #[derive(Clone, Copy, PartialEq)]
 enum Holds {
     NoSolve,
+    /// A solve whose result the core files nowhere.
+    ASolveNeverFiled,
     ASolve,
     ASolveAtEachOfTwoPlaces,
 }
@@ -92,15 +98,16 @@ const OF_SOLVES: [&str; 4] = [
 /// may then need a solve run.
 fn is_as_expected(unreached: &[&str], holds: Holds, alternatives: Alternatives) -> bool {
     match (holds, alternatives) {
-        (Holds::NoSolve, _) => unreached == OF_SOLVES,
+        (Holds::NoSolve | Holds::ASolveNeverFiled, _) => unreached == OF_SOLVES,
         (_, Some(0)) => OF_SOLVES.iter().all(|count| unreached.contains(count)),
         (Holds::ASolve, _) => unreached == [ANOTHER_PLACE],
         (Holds::ASolveAtEachOfTwoPlaces, _) => unreached.is_empty(),
     }
 }
 
-/// Walks `family` at each setting, failing on a mismatch or on a count
-/// the walk should have reached and did not.
+/// Walks `family` at each setting, and then with each request left live
+/// until the next, failing on a mismatch or on a count the walk should
+/// have reached and did not.
 fn walked(family: &Family, holds: Holds) {
     let Extent {
         longest,
@@ -123,6 +130,23 @@ fn walked(family: &Family, holds: Holds) {
             family.name
         );
     }
+    walked_inheriting(family, longest);
+}
+
+/// Walks `family` with each request left live until the next, every
+/// record kept, failing on a mismatch or on a count left at zero.
+fn walked_inheriting(family: &Family, longest: u32) {
+    let make_core = |store| toy_core(None, store);
+    let setting = "each request left live until the next";
+    let reached = inheriting::walk(family, &make_core, longest)
+        .unwrap_or_else(|mismatch| panic!("with {setting}: {mismatch}"));
+    println!("{}, {setting}: {reached}", family.name);
+    let unreached = reached.unreached();
+    assert!(
+        unreached.is_empty(),
+        "{}, {setting}: the walk left these counts at zero: {unreached:?}",
+        family.name
+    );
 }
 
 #[test]
@@ -148,6 +172,22 @@ fn a_solve_stored_under_limit_settings_is_found_only_where_a_fresh_run_gives_it(
     walked(
         &limits_on_a_call_and_its_child_under_a_trial(),
         Holds::ASolve,
+    );
+}
+
+#[test]
+fn a_solve_stored_at_one_depth_is_found_at_another_only_where_a_fresh_run_gives_it() {
+    walked(
+        &a_solve_over_a_call_s_child_at_two_depths(),
+        Holds::ASolveAtEachOfTwoPlaces,
+    );
+}
+
+#[test]
+fn a_solve_over_a_child_an_independent_call_declared_is_never_found_in_the_store() {
+    walked(
+        &a_constraint_over_a_child_an_independent_call_declared(),
+        Holds::ASolveNeverFiled,
     );
 }
 

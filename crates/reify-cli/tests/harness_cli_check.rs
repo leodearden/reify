@@ -40,6 +40,8 @@ mod cli_check_parametric_vec3;
 mod cli_check_purpose_application;
 #[path = "harness_cli_check/cli_check_qualified_ref_positions.rs"]
 mod cli_check_qualified_ref_positions;
+#[path = "harness_cli_check/cli_check_quantity_slot_dimensionless_arg.rs"]
+mod cli_check_quantity_slot_dimensionless_arg;
 #[path = "harness_cli_check/cli_check_relate_family_exit.rs"]
 mod cli_check_relate_family_exit;
 #[path = "harness_cli_check/cli_check_result_prelude.rs"]

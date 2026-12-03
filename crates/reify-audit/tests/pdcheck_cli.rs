@@ -154,7 +154,7 @@ fn pattern_pdcheck_reports_a_seeded_unsatisfiable_row_and_exits_one() {
         "the dispatch arm must route to the PDCHECK lane, not another detector: {finding:#}"
     );
     assert_eq!(finding["severity"].as_str(), Some("High"));
-    assert_eq!(finding["task_id"].as_str(), Some("5778"));
+    assert_eq!(finding["subject_key"].as_str(), Some("5778"));
     assert!(
         finding["summary"]
             .as_str()

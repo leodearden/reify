@@ -71,6 +71,8 @@ mod field_op_typing_tests;
 mod fn_body_prelude_resolution_tests;
 #[path = "harness_type_checking/frame_at_direction_slot_tests.rs"]
 mod frame_at_direction_slot_tests;
+#[path = "harness_type_checking/geometry_position_acceptance_tests.rs"]
+mod geometry_position_acceptance_tests;
 #[path = "harness_type_checking/implies_type_check_tests.rs"]
 mod implies_type_check_tests;
 #[path = "harness_type_checking/joint_flexure_direction_slot_tests.rs"]

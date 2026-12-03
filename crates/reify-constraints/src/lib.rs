@@ -9,10 +9,13 @@ mod cpsat;
 mod decompose;
 mod dependent_reads;
 mod discrete_fallback;
+mod domain;
 mod dual_jacobian;
 pub mod hc4;
+mod inequality;
 pub mod interval;
 pub mod linalg;
+mod predicates;
 pub mod relate_solve;
 mod registry;
 pub mod scaling;
@@ -20,11 +23,18 @@ pub mod sketch;
 mod slvs_sys;
 mod solver;
 mod solvespace;
+// Test-only: every item in it is `#[cfg(test)]`; its module doc says why.
+mod test_support;
+mod trial;
 pub mod trust_region;
 
 pub use classifier::ConstraintClassifier;
 pub use cpsat::{CpSatSolver, SolveAllResult};
 pub use decompose::{SubProblem, decompose_into_components};
+pub use predicates::{
+    centrality_gate, has_inequality_slack, objective_is_money, robustness_floor_applies,
+    signed_term_contribution,
+};
 pub use registry::{ObjectiveConsumption, SolverRegistry, objective_consumption};
 // Constrained-2D-sketch solver substrate (docs/prds/v0_6/constrained-2d-sketch.md
 // §7 C5).  The typed data model is re-exported at the crate root so consumers
@@ -43,12 +53,13 @@ pub use sketch::{
 // reify-expr; `JacobianModel` keeps its `Seeds` private, so no seed type
 // crosses this boundary.
 pub use dual_jacobian::{Jacobian, JacobianError, JacobianModel, residual_jacobian};
-pub use solver::{DimensionalSolver, TrialModel};
+pub use solver::DimensionalSolver;
 // γ cost_robustness_tradeoff (task #4791): re-exported so integration tests can
 // compute the λ=0 Chebyshev-centre reference independently of the tradeoff blend
 // dispatch under test (see `cost_robustness_tradeoff_blend.rs`).
 pub use solver::build_centrality_objective;
 pub use solvespace::{SolveSpaceSolver, solve_sketch};
+pub use trial::TrialModel;
 
 use std::ops::ControlFlow;
 use std::sync::OnceLock;

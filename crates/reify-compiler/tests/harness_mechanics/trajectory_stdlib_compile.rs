@@ -362,7 +362,7 @@ fn spline_kind_enum_has_cubic_and_quintic_variants() {
 ///   - `vels   : Option<List<JointValue>>`      (optional per-joint q̇)
 ///   - `accels : Option<List<JointValue>>`      (optional per-joint q̈)
 ///
-/// `JointValue` is the module-level alias for `Real` (see header §1), so
+/// `JointValue` is the `Real` alias declared in `kinematic.ri :: JointValue`, so
 /// `List<JointValue>` compiles to `Type::List(Box::new(Type::dimensionless_scalar()))`.
 /// `Time` resolves to `Type::Scalar { dimension: DimensionVector::TIME }`
 /// via the same dimensional-type path that `lead_time : Time` in
@@ -848,8 +848,8 @@ fn piecewise_polynomial_profile_constrains_waypoints_nonempty() {
 /// in `fn_signature_type_resolution_tests.rs` (using `MaterialSpec`).
 /// `t : Time` resolves to `Type::Scalar { dimension: DimensionVector::TIME }` —
 /// already in use for `Waypoint.t` (trajectory_stdlib_compile.rs, step-9).
-/// Return type `List<JointValue>` = `List<Real>` via the module-level alias
-/// (trajectory.ri header §1).
+/// Return type `List<JointValue>` = `List<Real>` via the imported alias
+/// (`kinematic.ri :: JointValue`).
 ///
 /// Param declaration order is part of the contract — pinned here in the same
 /// way step-9 pins `Waypoint`'s (t, values, vels, accels) order.

@@ -176,7 +176,7 @@ structure def PrinterPrintEnvelope {
     // ConstraintInfeasible: input_shape returns Undef, track_tots comes back
     // empty, and peak_tots becomes exactly 0 — with exit 0 and ZERO diagnostics.
     // The cause is that this file's Waypoint.values are dimensionless JointValue
-    // (`pub type JointValue = Real` in trajectory.ri; `SweepDim.range`'s note
+    // (`pub type JointValue = Real` in kinematic.ri; `SweepDim.range`'s note
     // "JointValue = Real = dimensionless" in kinematic.ri) running
     // 0 -> 50 -> 200 -> 0 in the `wp0`..`wp3` Waypoint lets above, which
     // demands ~200 units/s; against a 0.3 m/s limit that is

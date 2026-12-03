@@ -143,7 +143,7 @@
 //!
 //! ## Finding categories
 //!
-//! All ride at [`Severity::High`] under the single [`Pattern::PDocCover`]
+//! All ride at [`Severity::High`] under the single [`Pattern::PDocCover`](crate::Pattern::PDocCover)
 //! variant, carried as a stable summary prefix (PTODO's `kind`-as-prefix
 //! convention, `lib.rs` §PTodo):
 //!
@@ -242,7 +242,8 @@ use crate::ratchet_ledger::{Ledger, committed_rows};
 use crate::scan_util::{
     allow_marker_body, contains_word, find_word_boundary_token, is_identifier_shaped, is_word_byte,
 };
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::{Kind, PdocCoverKind};
+use crate::{AuditContext, Finding, Severity};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1335,7 +1336,7 @@ fn load_oracle_sources(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<(String, 
 // Finding emission
 // -----------------------------------------------------------------------
 
-/// A finding plus its `(category, name, path)` sort key.
+/// A finding plus its `(kind token, name, path)` sort key.
 ///
 /// The key is carried alongside rather than re-parsed out of the summary so
 /// the ordering contract cannot silently drift if a summary is ever reworded.
@@ -1343,27 +1344,24 @@ fn load_oracle_sources(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<(String, 
 /// both lanes — an `allow-missing-reason` in `units.rs` and another in a chunk
 /// are two distinct defects in two distinct files.
 struct Keyed {
-    category: &'static str,
+    kind: PdocCoverKind,
     name: String,
     path: String,
     finding: Finding,
 }
 
-/// Build one PDOCCOVER finding. `detail` is appended after `<category>: <name>`.
-fn keyed(category: &'static str, name: &str, path: &str, detail: String) -> Keyed {
+/// Build one PDOCCOVER finding. `detail` is appended after `<kind token>: <name>`.
+fn keyed(kind: PdocCoverKind, name: &str, path: &str, detail: String) -> Keyed {
     Keyed {
-        category,
+        kind,
         name: name.to_string(),
         path: path.to_string(),
-        finding: Finding {
-            pattern: Pattern::PDocCover,
-            severity: Severity::High,
-            task_id: path.to_string(),
-            summary: format!("{category}: {name} {detail}"),
-            evidence: vec![EvidenceRef::File {
-                path: path.to_string(),
-            }],
-        },
+        finding: Finding::at_path(
+            Kind::PDocCover(kind),
+            Severity::High,
+            path,
+            format!("{name} {detail}"),
+        ),
     }
 }
 
@@ -1452,7 +1450,7 @@ fn omission_findings(inputs: &Inputs) -> LaneResults {
         match disposition {
             Disposition::Clean | Disposition::Allowed => {}
             Disposition::AllowMissingReason => out.findings.push(keyed(
-                "allow-missing-reason",
+                PdocCoverKind::AllowMissingReason,
                 name,
                 UNITS_PATH,
                 format!(
@@ -1462,7 +1460,7 @@ fn omission_findings(inputs: &Inputs) -> LaneResults {
                 ),
             )),
             Disposition::StaleAllow(reason) => out.findings.push(keyed(
-                "stale-allow-entry",
+                PdocCoverKind::StaleAllowEntry,
                 name,
                 UNITS_PATH,
                 format!(
@@ -1474,7 +1472,7 @@ fn omission_findings(inputs: &Inputs) -> LaneResults {
                 out.debt.insert(
                     BaselineRow::Undocumented(c.name.clone()),
                     keyed(
-                        "undocumented-name",
+                        PdocCoverKind::UndocumentedName,
                         name,
                         UNITS_PATH,
                         format!(
@@ -1609,7 +1607,7 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> LaneResults 
         // does not fix the reported order.
         for (marker_line, name) in &reasonless_lines {
             out.findings.push(keyed(
-                "allow-missing-reason",
+                PdocCoverKind::AllowMissingReason,
                 name,
                 path,
                 format!(
@@ -1635,7 +1633,7 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> LaneResults 
             };
             out.debt.entry(row).or_insert_with(|| {
                 keyed(
-                    "fabricated-name",
+                    PdocCoverKind::FabricatedName,
                     &name,
                     path,
                     format!(
@@ -1717,18 +1715,18 @@ fn audit(ctx: &AuditContext<'_>) -> Result<Audit, DegenerateInputs> {
 /// [`check`]'s whole answer for a degenerate tree: one finding naming the
 /// empty input, instead of verdicts settled against inputs it never read.
 fn degenerate_inputs_finding(degenerate: DegenerateInputs) -> Keyed {
-    let (category, input) = match degenerate {
-        DegenerateInputs::EmptyCensus => ("census-empty", UNITS_PATH),
-        DegenerateInputs::NoChunks => ("no-chunks", CHUNKS_PREFIX),
+    let (kind, input) = match degenerate {
+        DegenerateInputs::EmptyCensus => (PdocCoverKind::CensusEmpty, UNITS_PATH),
+        DegenerateInputs::NoChunks => (PdocCoverKind::NoChunks, CHUNKS_PREFIX),
     };
-    keyed(category, input, input, format!("— {degenerate}"))
+    keyed(kind, input, input, format!("— {degenerate}"))
 }
 
 /// The finding for a committed row that absorbs nothing, named by the row's
 /// own text so the line to delete is the one quoted.
 fn stale_baseline_entry(row: &BaselineRow) -> Keyed {
     keyed(
-        "stale-baseline-entry",
+        PdocCoverKind::StaleBaselineEntry,
         &row.to_string(),
         BASELINE_PATH,
         format!(
@@ -1768,8 +1766,9 @@ pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
     findings.extend(ledger.new_debt().iter().filter_map(|row| debt.remove(row)));
     findings.extend(ledger.stale().iter().map(stale_baseline_entry));
     findings.sort_by(|a, b| {
-        a.category
-            .cmp(b.category)
+        a.kind
+            .token()
+            .cmp(b.kind.token())
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.path.cmp(&b.path))
     });
