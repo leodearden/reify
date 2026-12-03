@@ -968,3 +968,29 @@ async fn extract_vertices_async_through_handle_channel_returns_eight_handles() {
     );
     assert_distinct_valid(&vertices, gh.id);
 }
+
+// --- channel death ---
+
+#[test]
+fn channel_died_converts_to_each_handle_error_types_channel_death_variant() {
+    use reify_ir::{ExportError, GeometryError, QueryError, TessError};
+    use reify_kernel_occt::ChannelDied;
+
+    let died = ChannelDied.to_string();
+    assert!(
+        matches!(GeometryError::from(ChannelDied), GeometryError::OperationFailed(m) if m == died),
+        "GeometryError::from(ChannelDied) must be OperationFailed carrying ChannelDied's text"
+    );
+    assert!(
+        matches!(QueryError::from(ChannelDied), QueryError::QueryFailed(m) if m == died),
+        "QueryError::from(ChannelDied) must be QueryFailed carrying ChannelDied's text"
+    );
+    assert!(
+        matches!(ExportError::from(ChannelDied), ExportError::IoError(m) if m == died),
+        "ExportError::from(ChannelDied) must be IoError carrying ChannelDied's text"
+    );
+    assert!(
+        matches!(TessError::from(ChannelDied), TessError::TessellationFailed(m) if m == died),
+        "TessError::from(ChannelDied) must be TessellationFailed carrying ChannelDied's text"
+    );
+}
