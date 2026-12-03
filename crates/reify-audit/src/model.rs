@@ -577,17 +577,14 @@ impl<'a> AuditContext<'a> {
     /// Contents of tracked file `path` (root-relative), or `None` when it
     /// cannot be read.
     ///
-    /// The tracked-file read for PTODO, PDSSENTINEL and PDOCCOVER. Only
+    /// The tracked-file read for PTODO, PDSSENTINEL, PDOCCOVER and PDIAG. Only
     /// ENUMERATION is a git seam — those detectors take path membership from
-    /// `git.ls_files()` and then read the working tree directly through here,
-    /// so a path that is tracked but absent, unreadable, a directory, or not
-    /// valid UTF-8 is SKIPPED fail-safe: no finding, no panic. That matters
-    /// because the callers are scanners run over the whole repo, where one
-    /// unreadable file must not be able to take the detector — or the verify
-    /// gate it runs in — down.
-    ///
-    /// Not every such read in the crate: `pdiag.rs` hand-rolls two more, and
-    /// converging them is #7740.
+    /// the listing the dispatcher hands them and then read the working tree
+    /// directly through here, so a path that is tracked but absent,
+    /// unreadable, a directory, or not valid UTF-8 is SKIPPED fail-safe: no
+    /// finding, no panic. That matters because the callers are scanners run
+    /// over the whole repo, where one unreadable file must not be able to take
+    /// the detector — or the verify gate it runs in — down.
     pub(crate) fn read_relative(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(self.project_root.join(path)).ok()
     }
