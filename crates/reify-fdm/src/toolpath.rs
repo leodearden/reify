@@ -673,7 +673,7 @@ impl AdjacencyRule {
 /// 2. **Build** a per-layer 2-D XY spatial hash (cell size ≈ 2× the max
 ///    per-bead inflation radius).  Each bead is inserted **per-segment**: the
 ///    tight XY bbox of each centerline segment, inflated by
-///    `r_i` ([`AdjacencyRule::inflation_radius`] + ε), is rasterised into the hash.
+///    `r_i` ([`hash_radius`]), is rasterised into the hash.
 ///    Rasterising per-segment (not per whole-bead bbox) prevents a long
 ///    perimeter bead (e.g. one polyline tracing a 100 mm part perimeter) from
 ///    being inserted into O(area/cell²) cells and re-introducing near-O(B)
@@ -683,8 +683,10 @@ impl AdjacencyRule {
 ///    overflow.
 /// 3. **Enumerate** candidate pairs from beads sharing ≥1 cell within layer L
 ///    (same-layer) or between L and L+1 (inter-layer).
-/// 4. **Probe** each unique candidate pair with [`min_polyline_distance`] using
-///    the verbatim threshold logic; push accepted pairs to the output lists.
+/// 4. **Probe** each unique candidate pair with [`min_polyline_distance`],
+///    accepting it when `d <= threshold` for the threshold `rule` gives that
+///    pair (the same accept decision as the former O(B²) loop); push accepted
+///    pairs to the output lists.
 ///
 /// # Correctness (output bit-identical to the former O(B²) loop)
 ///
@@ -723,10 +725,20 @@ struct AdjacencyStats {
     candidate_pairs: usize,
 }
 
+/// Absolute margin added to every hash radius so that the exact-touch
+/// (`distance == threshold`) floating-point boundary case still shares a cell.
+const INFLATION_EPS: f64 = 1e-9;
+
 /// Relative allowance for the floating-point rounding separating `r_a + r_b`
 /// from the threshold it mathematically reaches (each side is a handful of
-/// `f64` operations, and at large magnitudes `INFLATION_EPS` is below one ulp).
+/// `f64` operations, and at large magnitudes [`INFLATION_EPS`] is below one ulp).
 const KEYSTONE_ROUNDING_TOLERANCE: f64 = 8.0 * f64::EPSILON;
+
+/// Radius by which the spatial hash inflates `bead`'s XY footprint: the rule's
+/// [`AdjacencyRule::inflation_radius`] plus [`INFLATION_EPS`].
+fn hash_radius(rule: AdjacencyRule, bead: &Bead) -> f64 {
+    rule.inflation_radius(bead) + INFLATION_EPS
+}
 
 /// Probe-time guard of the spatial hash's completeness keystone: a probed pair
 /// shares a hash cell only because its inflated footprints overlap, which
@@ -772,16 +784,12 @@ fn compute_adjacency_with_stats(
 
     // ── 1. Compute per-bead inflation radius and global cell size ─────────────
     //
-    // r_i = `AdjacencyRule::inflation_radius` + ε.  That radius satisfies the
-    // completeness keystone r_a + r_b ≥ threshold(a,b) for both thresholds (see
-    // its rustdoc), so any truly adjacent pair's inflated XY bboxes overlap and
-    // the pair is enumerated as a candidate.  The ε absorbs the exact-touch
-    // (distance == threshold) floating-point boundary case.
-    const INFLATION_EPS: f64 = 1e-9;
-    let radii: Vec<f64> = beads
-        .iter()
-        .map(|b| rule.inflation_radius(b) + INFLATION_EPS)
-        .collect();
+    // r_i = `hash_radius`, i.e. `AdjacencyRule::inflation_radius` + ε.  That
+    // radius satisfies the completeness keystone r_a + r_b ≥ threshold(a,b) for
+    // both thresholds (see its rustdoc), so any truly adjacent pair's inflated XY
+    // bboxes overlap and the pair is enumerated as a candidate.  The ε absorbs
+    // the exact-touch (distance == threshold) floating-point boundary case.
+    let radii: Vec<f64> = beads.iter().map(|b| hash_radius(rule, b)).collect();
     let max_r: f64 = radii.iter().copied().fold(0.0_f64, f64::max);
     // Cell size: 2× the max inflation radius.  Floored to 1e-3 (1 μm) so that
     // degenerate zero-width / zero-height input (all thresholds 0, adjacency
@@ -882,11 +890,12 @@ fn compute_adjacency_with_stats(
     inter_layer_cands.dedup();
     stats.candidate_pairs = same_layer_cands.len() + inter_layer_cands.len();
 
-    // ── 4. Per-candidate distance probe (verbatim reference per-pair body) ─────
+    // ── 4. Per-candidate distance probe ───────────────────────────────────────
     //
-    // The spatial hash changes which pairs are examined (sound over-approximation);
-    // the per-pair decision + sort + dedup below are byte-for-byte the original
-    // double-loop's body → bit-identical output.
+    // The spatial hash changes which pairs are examined (sound over-approximation).
+    // Each probe applies the reference's accept decision (the same `AdjacencyRule`
+    // threshold and the same `d <= threshold` test), so with the sort + dedup below
+    // the output is bit-identical to `compute_adjacency_reference`.
 
     for (i, j) in same_layer_cands {
         // Same-layer by construction: lateral threshold governs.
@@ -2226,7 +2235,7 @@ G1 X30 Y10 E1.0
         assert_matches_reference("overflowing-width-sum", &beads, AdjacencyRule::DEFAULT);
     }
 
-    /// At large magnitudes the `INFLATION_EPS` absorbed by each radius is below
+    /// At large magnitudes the [`INFLATION_EPS`] absorbed by each radius is below
     /// one ulp, so `r_a + r_b` may round a few ulps under the threshold it
     /// mathematically reaches: that rounding is not a violated keystone.
     #[test]
@@ -2240,7 +2249,7 @@ G1 X30 Y10 E1.0
         ];
         let radii: Vec<f64> = beads
             .iter()
-            .map(|b| AdjacencyRule::DEFAULT.inflation_radius(b) + 1e-9)
+            .map(|b| hash_radius(AdjacencyRule::DEFAULT, b))
             .collect();
         let threshold = AdjacencyRule::DEFAULT.in_layer_threshold(&beads[0], &beads[1]);
         assert!(
