@@ -759,6 +759,14 @@ def _confirm_log(side) -> str:
     return _read(side.confirm_log)
 
 
+def _failing_cargo_env(inputs: Path):
+    """A HOME whose ~/.cargo/env fails when sourced."""
+    cargo_env = inputs / "home" / ".cargo" / "env"
+    cargo_env.parent.mkdir(parents=True)
+    cargo_env.write_text("return 7\n", encoding="utf-8")
+    return {"HOME": str(inputs / "home")}
+
+
 class TestConfirmPurity(unittest.TestCase):
     """--confirm-failed prints the still-failing ids and nothing else; every step and diagnostic reaches only
     its private log, and a step's failure is a result, never the end of the run (PRD D10 Confirm, §5 B6 K1)."""
@@ -774,6 +782,7 @@ class TestConfirmPurity(unittest.TestCase):
             REIFY_NEXTEST_TEST_THREADS="2",
             setup=confirm_state(),
         ),
+        "cargo env fails": stubbed("~/.cargo/env fails", *CONFIRM_DEBUG, **OFFLINE, setup=_failing_cargo_env),
     }
     TREE_DRIFT = stubbed(
         "a sidecar recorded for another tree", *CONFIRM_DEBUG, **OFFLINE, setup=confirm_state(tree_oid=OTHER_TREE)
@@ -824,6 +833,13 @@ class TestConfirmPurity(unittest.TestCase):
         )
         refusals = [line for line in self.log("generator refuses").splitlines() if line.startswith("gen-nextest-config.sh: ERROR")]
         self.assertEqual(len(refusals), 1, self.log("generator refuses"))
+
+    def test_a_failing_env_seam_exits_1_with_its_line_in_the_log_alone(self):
+        self.assertEqual(self.merged("cargo env fails"), (1, ""), self.log("cargo env fails"))
+        errors = [line for line in self.log("cargo env fails").splitlines() if line.startswith("verify.sh: ERROR — ")]
+        self.assertEqual(len(errors), 1, self.log("cargo env fails"))
+        self.assertIn("$HOME/.cargo/env", errors[0])
+        self.assertNotIn("internal", errors[0])
 
 
 if __name__ == "__main__":

@@ -189,7 +189,12 @@ def plan_or_refused(
     try:
         return plan_invocation(invocation, env, repo_root)
     except bashcall.BashCallError as err:
-        return Refused((f"{ERROR}{err}",), 1)
+        return seam_refusal(err)
+
+
+def seam_refusal(err: bashcall.BashCallError) -> Refused:
+    """The refusal verify prints for a planning seam that failed."""
+    return Refused((f"{ERROR}{err}",), 1)
 
 
 def plan_invocation(

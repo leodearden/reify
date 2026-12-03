@@ -7,8 +7,10 @@ planner's and the generator's diagnostics, and each step's output. Only the
 answer reaches the caller, through the fds saved before the log took theirs:
 the ids, sorted, on stdout, and exit 100; nothing, and exit 0; or one
 `verify.sh: ERROR — confirm refused: …` line on stderr, and exit 64, a line
-the consumer already discards. An exception gives the fds back first, so its
-internal-error line reaches the caller too.
+the consumer already discards. A seam that fails while the run's env is built
+leaves the line verify prints for a planning seam in the log alone, and exit
+1, as bash's load-time failure does. An exception gives the fds back first,
+so its internal-error line reaches the caller too.
 
 For each profile with a recorded manifest, the sidecar beside it must pin
 HEAD's tree. The runner then plans the profile's own test run, steered to
@@ -104,6 +106,9 @@ def run(invocation: Invocation, env: Mapping[str, str], repo_root: Path) -> int:
     log = knobs.resolve(knobs.CONFIRM_LOG, env).value or f"{repo_root}/{DEFAULT_LOG}"
     with _private_log(str(log)) as caller:
         confirm_run = _start(invocation, env, repo_root, caller.log)
+        if isinstance(confirm_run, Refused):
+            emit(confirm_run.lines)
+            return confirm_run.exit_code
         return _report(_answer(confirm_run), caller, confirm_run)
 
 
@@ -133,8 +138,13 @@ def _open_log(path: str) -> tuple[str, int]:
         return os.devnull, os.open(os.devnull, os.O_WRONLY | os.O_APPEND)
 
 
-def _start(invocation: Invocation, env: Mapping[str, str], repo_root: Path, log: str) -> ConfirmRun:
-    step_env = environment.build(invocation.role, ROLE_TABLE[invocation.role], env, repo_root)
+def _start(invocation: Invocation, env: Mapping[str, str], repo_root: Path, log: str) -> ConfirmRun | Refused:
+    """What every profile's confirmation shares; plan_or_refused's refusal, for the log, when a seam
+    building the run's env fails, as bash's load-time failure leaves its line in the log alone."""
+    try:
+        step_env = environment.build(invocation.role, ROLE_TABLE[invocation.role], env, repo_root)
+    except bashcall.BashCallError as err:
+        return build.seam_refusal(err)
     emit(step_env.warnings)
     run_env = {
         name: value
