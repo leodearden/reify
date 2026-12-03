@@ -430,24 +430,32 @@ pub(crate) fn not_geometry_diagnostic(
     found: &Type,
     scope: &CompilationScope,
 ) -> Diagnostic {
-    not_a_geometry_expression(slot, &format!(", found {found}"))
-        .with_candidates(geometry_member_names(found, scope))
-        .with_code(DiagnosticCode::GeometryOperandNotGeometry)
+    not_a_geometry_expression(
+        slot,
+        &format!(", found {found}"),
+        DiagnosticCode::GeometryOperandNotGeometry,
+    )
+    .with_candidates(geometry_member_names(found, scope))
 }
 
 /// An operand that did not lower as geometry and whose type is not
 /// statically known. When a consumer may report a failed lowering this way:
 /// [`GeometryOperand::has_no_static_verdict`].
 pub(crate) fn untyped_not_geometry_diagnostic(slot: &GeometrySlot<'_>) -> Diagnostic {
-    not_a_geometry_expression(slot, "").with_code(DiagnosticCode::GeometryOperandUntyped)
+    not_a_geometry_expression(slot, "", DiagnosticCode::GeometryOperandUntyped)
 }
 
-fn not_a_geometry_expression(slot: &GeometrySlot<'_>, found_suffix: &str) -> Diagnostic {
+fn not_a_geometry_expression(
+    slot: &GeometrySlot<'_>,
+    found_suffix: &str,
+    code: DiagnosticCode,
+) -> Diagnostic {
     Diagnostic::error(format!(
         "{} must be a geometry expression{found_suffix}",
         slot.describe()
     ))
     .with_label(DiagnosticLabel::new(slot.span, "not a geometry expression"))
+    .with_code(code)
 }
 
 /// A Geometry-typed operand with no geometry-position lowering yet.
