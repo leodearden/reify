@@ -1557,6 +1557,75 @@ mod tests {
     }
 
     #[test]
+    fn every_remaining_failed_mock_question_is_a_git_error_even_when_seeded() {
+        let mut git = MockGitOps::new();
+        let lines = vec![(1, "x".to_string())];
+        let commit = super::GitCommit {
+            sha: "c".to_string(),
+            subject: "s".to_string(),
+        };
+        git.set_diff_changed_paths("main", "c", owned(&["a.rs"]));
+        git.set_changed_paths_in_commit("c", owned(&["a.rs"]));
+        git.set_diff_added_lines("main", "c", "a.rs", lines.clone());
+        git.set_diff_added_lines_in_commit("c", "a.rs", lines.clone());
+        git.set_added_lines_in_commit_superset("c", Ok(lines.clone()));
+        git.set_file_lines_on("main", "a.rs", lines);
+        git.set_is_ancestor("c", "main", true);
+        git.set_last_commit_for_path("a.rs", commit);
+        git.set_rename_target_for_path("a.rs", "c", "b.rs");
+        for method in [
+            GitMethod::DiffChangedPaths,
+            GitMethod::ChangedPathsInCommit,
+            GitMethod::DiffAddedLines,
+            GitMethod::DiffAddedLinesInCommit,
+            GitMethod::AddedLinesInCommitSuperset,
+            GitMethod::FileLinesOn,
+            GitMethod::IsAncestor,
+            GitMethod::LastCommitForPath,
+            GitMethod::RenameTargetForPath,
+        ] {
+            git.fail(method);
+        }
+        assert!(git.diff_changed_paths("main", "c").is_err());
+        assert!(git.changed_paths_in_commit("c").is_err());
+        assert!(git.diff_added_lines("main", "c", "a.rs").is_err());
+        assert!(git.diff_added_lines_in_commit("c", "a.rs").is_err());
+        assert!(git.added_lines_in_commit_superset("c", &owned(&["a.rs"])).is_err());
+        assert!(git.file_lines_on("main", "a.rs").is_err());
+        assert!(git.is_ancestor("c", "main").is_err());
+        assert!(git.last_commit_for_path("a.rs").is_err());
+        assert!(git.rename_target_for_path("a.rs", "c").is_err());
+    }
+
+    #[test]
+    fn unseeded_mock_questions_answer_nothing_rather_than_fail() {
+        let git = MockGitOps::new();
+        assert_eq!(git.diff_changed_paths("main", "c"), Ok(vec![]));
+        assert_eq!(git.changed_paths_in_commit("c"), Ok(vec![]));
+        assert_eq!(git.diff_added_lines("main", "c", "a.rs"), Ok(vec![]));
+        assert_eq!(git.diff_added_lines_in_commit("c", "a.rs"), Ok(vec![]));
+        assert_eq!(
+            git.added_lines_in_commit_superset("c", &owned(&["a.rs"])),
+            Ok(vec![])
+        );
+        assert_eq!(git.file_lines_on("main", "a.rs"), Ok(vec![]));
+        assert_eq!(git.is_ancestor("c", "main"), Ok(false));
+        assert_eq!(git.last_commit_for_path("a.rs"), Ok(None));
+        assert_eq!(git.rename_target_for_path("a.rs", "c"), Ok(None));
+    }
+
+    #[test]
+    fn a_failed_per_path_diff_fails_an_unseeded_superset() {
+        let mut git = MockGitOps::new();
+        git.set_diff_added_lines_in_commit("c", "a.rs", vec![(1, "x".to_string())]);
+        git.fail(GitMethod::DiffAddedLinesInCommit);
+        assert!(
+            git.added_lines_in_commit_superset("c", &owned(&["a.rs"])).is_err(),
+            "the per-path union cannot answer for a per-path diff git did not give",
+        );
+    }
+
+    #[test]
     fn a_failed_batch_leaves_the_per_path_question_answering() {
         let mut git = MockGitOps::new();
         git.set_is_gitignored("a.rs", true);
