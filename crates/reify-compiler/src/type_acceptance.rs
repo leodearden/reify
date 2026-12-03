@@ -630,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn matrix_and_tensor_accept_nominal_shapes_numeric_lists_and_scalars() {
+    fn matrix_and_tensor_accept_nominal_shapes_and_numeric_lists() {
         let (length, mass, real) = (length(), mass(), real());
         let m33 = || Type::matrix(3, 3, length.clone());
         let reject = ArgVerdict::Reject(ParamFamily::MatrixTensor);
@@ -673,12 +673,6 @@ mod tests {
                 ArgVerdict::Unverifiable,
             ),
             ("string list", m33(), list(Type::String), reject),
-            (
-                "scalar of any dimension",
-                m33(),
-                mass.clone(),
-                ArgVerdict::Accept,
-            ),
             ("string arg", m33(), Type::String, reject),
             (
                 "point arg: a quantity slot is not a nominal shape",
@@ -686,11 +680,89 @@ mod tests {
                 Type::point3(length.clone()),
                 reject,
             ),
+        ]);
+    }
+
+    #[test]
+    fn scalar_family_arg_is_legal_only_at_a_rank0_tensor_matching_its_quantity() {
+        let (length, mass, real, int) = (length(), mass(), real(), Type::Int);
+        let scalar_param = || Type::ScalarParam("Q".to_string());
+        let m33 = || Type::matrix(3, 3, length.clone());
+        let t0 = |quantity: &Type| Type::tensor(0, 3, quantity.clone());
+        let reject = ArgVerdict::Reject(ParamFamily::MatrixTensor);
+        assert_rows(&[
+            (
+                "matrix <- scalar of the slot's own dimension",
+                m33(),
+                length.clone(),
+                reject,
+            ),
+            (
+                "matrix <- scalar of another dimension",
+                m33(),
+                mass.clone(),
+                reject,
+            ),
+            ("matrix <- int", m33(), int.clone(), reject),
+            (
+                "matrix <- scalar param: a scalar is rank 0 whatever Q becomes",
+                m33(),
+                scalar_param(),
+                reject,
+            ),
+            (
+                "rank-2 tensor <- matching scalar",
+                Type::tensor(2, 3, length.clone()),
+                length.clone(),
+                reject,
+            ),
+            (
+                "rank-1 tensor <- matching scalar",
+                Type::tensor(1, 3, length.clone()),
+                length.clone(),
+                reject,
+            ),
             (
                 "rank-0 tensor <- matching scalar",
-                Type::tensor(0, 3, length.clone()),
+                t0(&length),
                 length.clone(),
                 ArgVerdict::Accept,
+            ),
+            (
+                "rank-0 tensor <- scalar of another dimension",
+                t0(&length),
+                mass.clone(),
+                ArgVerdict::QuantityConflict {
+                    param_q: &length,
+                    arg_q: &mass,
+                },
+            ),
+            (
+                "rank-0 tensor <- int at a dimensioned quantity",
+                t0(&length),
+                int.clone(),
+                ArgVerdict::QuantityConflict {
+                    param_q: &length,
+                    arg_q: &int,
+                },
+            ),
+            (
+                "rank-0 tensor <- int at a dimensionless quantity",
+                t0(&real),
+                int.clone(),
+                ArgVerdict::Accept,
+            ),
+            (
+                "rank-0 tensor <- scalar param: names no dimension (D4-5)",
+                t0(&length),
+                scalar_param(),
+                ArgVerdict::Accept,
+            ),
+            (
+                "rank-0 tensor <- string",
+                t0(&length),
+                Type::String,
+                reject,
             ),
         ]);
     }
