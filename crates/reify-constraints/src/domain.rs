@@ -63,3 +63,86 @@ pub(crate) fn effective_bounds(param: &AutoParam) -> (f64, f64) {
         .bounds
         .unwrap_or_else(|| default_bounds_for(&param.param_type))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::TAU;
+
+    use reify_core::{DimensionVector, Type, ValueCellId};
+    use reify_ir::AutoParam;
+
+    use super::{StrictBound, effective_bounds};
+
+    const EVERY_POLICY: [StrictBound; 3] = [
+        StrictBound::Kept,
+        StrictBound::Dropped,
+        StrictBound::SteppedInside,
+    ];
+
+    fn auto(param_type: Type, bounds: Option<(f64, f64)>) -> AutoParam {
+        AutoParam {
+            id: ValueCellId::new("Part", "p"),
+            param_type,
+            bounds,
+            free: false,
+        }
+    }
+
+    #[test]
+    fn an_absent_side_contributes_nothing_under_every_policy() {
+        for policy in EVERY_POLICY {
+            assert_eq!(policy.side_value(None, f64::next_up), None, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_strict_side_contributes_its_own_value_under_every_policy() {
+        for policy in EVERY_POLICY {
+            assert_eq!(
+                policy.side_value(Some((2.5, false)), f64::next_up),
+                Some(2.5),
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_strict_side_is_kept_dropped_or_stepped_inside_by_policy() {
+        let strict = Some((2.5, true));
+        assert_eq!(
+            StrictBound::Kept.side_value(strict, f64::next_up),
+            Some(2.5)
+        );
+        assert_eq!(StrictBound::Dropped.side_value(strict, f64::next_up), None);
+        assert_eq!(
+            StrictBound::SteppedInside.side_value(strict, f64::next_up),
+            Some(2.5_f64.next_up())
+        );
+        assert_eq!(
+            StrictBound::SteppedInside.side_value(strict, f64::next_down),
+            Some(2.5_f64.next_down())
+        );
+    }
+
+    #[test]
+    fn an_unbounded_param_takes_its_dimension_default_box() {
+        assert_eq!(effective_bounds(&auto(Type::length(), None)), (1e-6, 10.0));
+        assert_eq!(effective_bounds(&auto(Type::angle(), None)), (-TAU, TAU));
+        assert_eq!(
+            effective_bounds(&auto(Type::dimensionless_scalar(), None)),
+            (-1e6, 1e6)
+        );
+        let mass = Type::Scalar {
+            dimension: DimensionVector::MASS,
+        };
+        assert_eq!(effective_bounds(&auto(mass, None)), (-1e6, 1e6));
+    }
+
+    #[test]
+    fn an_explicit_box_wins_over_the_dimension_default() {
+        assert_eq!(
+            effective_bounds(&auto(Type::length(), Some((0.25, 0.5)))),
+            (0.25, 0.5)
+        );
+    }
+}
