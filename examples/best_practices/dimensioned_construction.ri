@@ -33,7 +33,9 @@ import std.si_units
 //     fn rapid_speed() -> Velocity { 300mm/s }              // rejected inside a fn
 //
 // Write the compositional form instead, `300.0 * 1mm / 1s`: the same value
-// with the same type, which `max_speed == rapid` below asserts EXACTLY.
+// with the same type, which `max_speed == rapid` below asserts. `==` on
+// quantities is not bitwise: here it is toleranced at one part in 10^9, which
+// absorbs float rounding but not a wrong unit.
 //
 // EVERYTHING ELSE ABOUT THE RULE HAS ONE OWNER, and is deliberately NOT
 // restated here: the units chunk, section "The Construction Boundary" (topic
@@ -48,8 +50,8 @@ import std.si_units
 //   `Material`'s `Pressure` and `Density` slots at those magnitudes.
 //
 //   COMPOSITIONAL == LITERAL. The `fn` spellings equal the structure literals
-//   exactly, so moving a constant into a `fn` changes its spelling, not its
-//   value.
+//   under `==`, to one part in 10^9, so moving a constant into a `fn` changes
+//   its spelling, not its value.
 //
 //   DIMENSIONED ARITHMETIC COMPOSES. The stopping distance v^2 / (2a) of a
 //   Velocity and an Acceleration is a Length; the `: Length` annotation
@@ -78,7 +80,7 @@ structure def DimensionedConstruction {
     // Velocity^2 / Acceleration -> Length.
     let stop_distance : Length = max_speed * max_speed / (2 * max_accel)
 
-    // Exact: the compositional spelling is the same value.
+    // `==`, to one part in 10^9: the compositional spelling is the same value.
     constraint max_speed == rapid
     constraint max_accel == peak
 
