@@ -3300,6 +3300,43 @@ mod cli {
             "the Exceeded summary must cite the remediation doc; got: {summary:?}"
         );
     }
+
+    /// A root `git ls-files` cannot enumerate is not a clean PCITE run: the
+    /// dispatcher records PCITE as unexamined, High, so the exit code says the
+    /// run checked nothing.
+    #[test]
+    fn pcite_on_a_non_repo_root_reports_one_high_unexamined_finding() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let dir = tmp.path();
+        let tasks_file = write_tasks_json(dir, &[]);
+        let runs_db = write_empty_runs_db(dir);
+
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
+            .args([
+                "--pattern",
+                "PCITE",
+                "--no-jcodemunch",
+                "--tasks-file",
+                tasks_file.to_str().unwrap(),
+                "--runs-db",
+                runs_db.to_str().unwrap(),
+                "--project-root",
+                dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke reify-audit --pattern PCITE");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
+        let findings = parse_findings_from_stderr(&stderr);
+        assert_eq!(findings.len(), 1, "stderr:\n{stderr}");
+        let finding = &findings[0];
+        assert_eq!(finding["pattern"], "PManifestCite", "{finding:#}");
+        assert_eq!(finding["kind"], "unexamined", "{finding:#}");
+        assert_eq!(finding["severity"], "High", "{finding:#}");
+        assert_eq!(finding["subject"], "run", "{finding:#}");
+    }
 }
 
 mod http_loader {

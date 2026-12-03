@@ -2443,4 +2443,155 @@ mod tests {
             "--help must list --print-repo-id; got:\n{usage}"
         );
     }
+
+    // -------------------------------------------------------------------
+    // The dispatcher owns the tree enumeration (task #8810, PRD B7)
+    // -------------------------------------------------------------------
+
+    mod dispatch_enumeration {
+        use super::*;
+        use reify_audit::kind::Pattern;
+        use reify_audit::{
+            ChangedSymbol, DeclSuppression, DoneProvenance, GitMethod, MockGitOps,
+            MockJCodemunchOps,
+        };
+        use std::collections::BTreeSet;
+
+        const NOW: i64 = 1_700_000_000;
+        const DAY: i64 = 86_400;
+        const ROOT: &str = "/nonexistent/reify-audit-dispatch";
+
+        /// A task done 15 days ago, past P1's grace window.
+        fn done_task(id: &str) -> TaskMetadata {
+            TaskMetadata {
+                task_id: id.to_string(),
+                status: "done".to_string(),
+                files: vec![],
+                done_provenance: Some(DoneProvenance {
+                    kind: Some("merged".to_string()),
+                    commit: Some(format!("sha_{id}")),
+                    note: None,
+                }),
+                title: "Wire foo into bar".to_string(),
+                prd: Some("docs/x.md".to_string()),
+                consumer_ref: None,
+                audit_foundation: None,
+                done_at: Some(NOW - 15 * DAY),
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
+            }
+        }
+
+        /// A jcodemunch seam on which task `id` introduced one public symbol
+        /// nothing references: a P1 producer-orphan.
+        fn orphan_producer(id: &str) -> MockJCodemunchOps {
+            let sha = format!("sha_{id}");
+            let mut jc = MockJCodemunchOps::new();
+            jc.set_changed_symbols(
+                &format!("{sha}^1"),
+                &sha,
+                vec![ChangedSymbol {
+                    name: "new_widget".to_string(),
+                    file: "crates/reify-x/src/widget.rs".to_string(),
+                    line: 42,
+                    suppression: Some(DeclSuppression::default()),
+                }],
+            );
+            jc.set_find_references("crates/reify-x/src/widget.rs", "new_widget", vec![]);
+            jc
+        }
+
+        fn run(pattern: &str, ctx: &AuditContext<'_>) -> Vec<Finding> {
+            dispatch(selected_detectors(Some(pattern)), ctx, false, None)
+                .expect("no --require-tasks-db refusal")
+        }
+
+        fn unexamined(findings: &[Finding]) -> Vec<&Finding> {
+            findings
+                .iter()
+                .filter(|f| matches!(f.kind(), Kind::Unexamined { .. }))
+                .collect()
+        }
+
+        #[test]
+        fn a_failed_enumeration_records_each_tree_row_unexamined_and_runs_the_rest() {
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+            let mut git = MockGitOps::new();
+            git.fail(GitMethod::LsFiles);
+            let jc = orphan_producer("7001");
+            let ctx = AuditContext::new(PathBuf::from(ROOT), &conn, &git, &jc)
+                .with_tasks(HashMap::from([("7001".to_string(), done_task("7001"))]))
+                .at_time(NOW);
+
+            let findings = run("P1,PTODO,PCITE,PPRDSTATUS", &ctx);
+
+            let records = unexamined(&findings);
+            let patterns: BTreeSet<Pattern> = records.iter().map(|f| f.pattern()).collect();
+            assert_eq!(records.len(), 3, "{findings:#?}");
+            assert_eq!(
+                patterns,
+                BTreeSet::from([Pattern::PTodo, Pattern::PManifestCite, Pattern::PPrdStatus]),
+            );
+            for (record, token) in records.iter().zip(["PTODO", "PCITE", "PPRDSTATUS"]) {
+                assert_eq!(record.severity(), Severity::High, "{record:?}");
+                assert_eq!(record.subject(), &reify_audit::Subject::Run, "{record:?}");
+                assert!(
+                    record.detail().contains(token) && record.detail().contains("ls-files"),
+                    "the detail must name the detector and the enumeration's cause: {record:?}"
+                );
+            }
+            assert!(
+                findings.iter().any(|f| f.kind() == Kind::P1ProducerOrphan),
+                "P1 needs no enumeration, so it must still run: {findings:#?}"
+            );
+            assert_eq!(high_severity_exit_code(&findings), 3);
+        }
+
+        #[test]
+        fn the_empty_corpus_skip_precedes_the_enumeration_rule() {
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+            let mut git = MockGitOps::new();
+            git.fail(GitMethod::LsFiles);
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from(ROOT), &conn, &git, &jc);
+
+            let findings = run("PCITE,PPRDSTATUS", &ctx);
+
+            let patterns: Vec<Pattern> = unexamined(&findings).iter().map(|f| f.pattern()).collect();
+            assert_eq!(patterns, [Pattern::PManifestCite], "{findings:#?}");
+        }
+
+        #[test]
+        fn a_run_set_without_a_tree_row_never_enumerates() {
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+            let mut git = MockGitOps::new();
+            git.fail(GitMethod::LsFiles);
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from(ROOT), &conn, &git, &jc);
+
+            let findings = run("P1,P5", &ctx);
+
+            assert!(unexamined(&findings).is_empty(), "{findings:#?}");
+            assert_eq!(git.ls_files_calls(), 0);
+        }
+
+        #[test]
+        fn tree_rows_share_one_enumeration() {
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+            let mut git = MockGitOps::new();
+            git.set_ls_files(vec!["a.rs".to_string()]);
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from(ROOT), &conn, &git, &jc);
+
+            let findings = run("PTODO,PCITE,PDSSENTINEL", &ctx);
+
+            assert!(unexamined(&findings).is_empty(), "{findings:#?}");
+            // The dispatcher's one enumeration, plus one per row that still
+            // lists the tree itself through its transitional shim (PTODO,
+            // PCITE and PDSSENTINEL, until they take the dispatcher's listing).
+            assert_eq!(git.ls_files_calls(), 1 + 3);
+        }
+    }
 }
