@@ -115,7 +115,7 @@ impl BlockValues {
 impl Kind for ForallValuesKind {
     type Out = BlockValues;
     const ID: KindId = kind_ids::FORALL_VALUES;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     async fn run(cx: &Cx) -> Produced<BlockValues> {
         if let Err(answered) = guards::hold(cx, Self::ID).await {

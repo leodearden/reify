@@ -85,7 +85,7 @@ use reify_eval_source::{
 use crate::content::content_of;
 use crate::core_seam;
 use crate::declarations::{
-    self, ARGUMENTS, AT_ROOT, AtRoot, BRACES, CellSource, Collection, CollectionBy,
+    self, ARGUMENTS, AT_ROOT, AtRoot, BRACES, CellSource, Collection, CollectionAt, CollectionBy,
     ConstraintSource, DEFINITION, Given, Instantiation, MEMBER_KINDS, SummaryReads, TABLE,
     WrittenEntry,
 };
@@ -179,12 +179,18 @@ enum Evaluation {
 enum ConstraintEvaluation {
     /// By the constraint kind, from `source`.
     Constraint(ConstraintSource),
-    /// By the forall-block kind, from the body at `body`, over the
-    /// collection at the core steps `over`.
-    ForallBlock { body: InputKey, over: Vec<Step> },
-    /// By the forall-values kind, from the body at `body`, over the values
-    /// of the unit at `values`.
-    ForallValues { body: InputKey, values: InputKey },
+    /// By the forall-block kind, from the body `body` names, over the
+    /// collection at `over`.
+    ForallBlock {
+        body: ConstraintSource,
+        over: CollectionAt,
+    },
+    /// By the forall-values kind, from the body `body` names, over the
+    /// values of the unit at `values`.
+    ForallValues {
+        body: ConstraintSource,
+        values: InputKey,
+    },
     /// By no kind: the constraint answers this failure.
     Failure(InstanceFailure),
 }
@@ -192,7 +198,7 @@ enum ConstraintEvaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -717,12 +723,12 @@ fn constraint_evaluation(
             Some(CollectionMember::Forall {
                 over: Some(ForallOver::Values(values)),
             }) => ConstraintEvaluation::ForallValues {
-                body: site.unit(unit),
+                body: site.constraint(unit),
                 values: site.unit(*values),
             },
             _ => match ranges_over(member) {
                 Some(over) => ConstraintEvaluation::ForallBlock {
-                    body: site.unit(unit),
+                    body: site.constraint(unit),
                     over,
                 },
                 None => ConstraintEvaluation::Failure(no_kind_supplied(member, false)),
@@ -732,20 +738,21 @@ fn constraint_evaluation(
     }
 }
 
-/// The core steps, below its instance, of the collection the forall block
-/// `member` ranges over; none where it ranges over no collection path, one
-/// of its writer's, or one with a step no kind declares.
-fn ranges_over(member: &Member) -> Option<Vec<Step>> {
-    match &member.collection {
-        Some(CollectionMember::Forall {
-            over:
-                Some(ForallOver::Collection {
-                    root: CollectionRoot::Instance,
-                    steps,
-                }),
-        }) => step_map::core_steps(steps).ok(),
-        _ => None,
-    }
+/// Where the collection the forall block `member` ranges over is, below its
+/// instance or its writer; none where it ranges over no collection path, or
+/// one with a step no kind declares.
+fn ranges_over(member: &Member) -> Option<CollectionAt> {
+    let Some(CollectionMember::Forall {
+        over: Some(ForallOver::Collection { root, steps }),
+    }) = &member.collection
+    else {
+        return None;
+    };
+    let steps = step_map::core_steps(steps).ok()?;
+    Some(match root {
+        CollectionRoot::Instance => CollectionAt::Instance(steps),
+        CollectionRoot::Writer => CollectionAt::Writer(steps),
+    })
 }
 
 /// The count cell of each list collection the count constraints of

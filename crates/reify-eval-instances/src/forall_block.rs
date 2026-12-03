@@ -38,7 +38,7 @@ impl BlockElements {
 impl Kind for ForallBlockKind {
     type Out = BlockElements;
     const ID: KindId = kind_ids::FORALL_BLOCK;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     async fn run(cx: &Cx) -> Produced<BlockElements> {
         if let Err(answered) = guards::hold(cx, Self::ID).await {

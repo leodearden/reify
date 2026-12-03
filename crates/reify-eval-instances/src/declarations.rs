@@ -26,12 +26,15 @@
 //! declares, given the definition table, member table, table of member
 //! kinds and writer its collection was, and, for a keyed one, what its
 //! entry wrote, bound as a sub's arguments and braces are. A forall block
-//! binds its body, its own instance and the collection it ranges over; each
+//! binds its body and its own instance as a constraint does, the writer
+//! passed on included where it is written in braces, and the collection it
+//! ranges over, below its instance or passed through its writer; each
 //! constraint it declares is the constraint kind's, binding its block's
-//! body and instance, and the element it is about. A forall block over a
-//! range or a list of values binds its body, its own instance and the unit
-//! of what it ranges over; each constraint it declares binds its block's
-//! body and instance, and its value as a constant element.
+//! body, instance and writer, and the element it is about. A forall block
+//! over a range or a list of values binds its body, instance and writer
+//! likewise, and the unit of what it ranges over; each constraint it
+//! declares binds its block's body, instance and writer, and its value as a
+//! constant element.
 
 use reify_core::{DefinitionName, PathKey, PathName};
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref, Step};
@@ -199,7 +202,7 @@ pub(crate) fn cell(source: &CellSource) -> Declaration {
     }
 }
 
-/// Where a constraint's verdict comes from.
+/// Where a constraint's verdict, or a forall block's body, comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum ConstraintSource {
     /// The unit at `unit`, its names read at the constraint's own instance.
@@ -212,7 +215,12 @@ pub(crate) enum ConstraintSource {
 
 /// A constraint of the instance that declares it, as `source` says.
 pub(crate) fn constraint(source: &ConstraintSource) -> Declaration {
-    let declaration = Declaration::new(kind_ids::CONSTRAINT);
+    of_source(Declaration::new(kind_ids::CONSTRAINT), source)
+}
+
+/// `declaration` evaluating the unit `source` names, its names read as
+/// `source` says.
+fn of_source(declaration: Declaration, source: &ConstraintSource) -> Declaration {
     match source {
         ConstraintSource::Own { unit } => own_unit(declaration, unit),
         ConstraintSource::Braces { unit } => {
@@ -364,45 +372,70 @@ fn written(
     }
 }
 
+/// Where the collection a forall block ranges over is, as core steps.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CollectionAt {
+    /// Below the instance that declares the block.
+    Instance(Vec<Step>),
+    /// Below that instance's writer.
+    Writer(Vec<Step>),
+}
+
+impl CollectionAt {
+    fn binding(&self) -> Binding {
+        match self {
+            CollectionAt::Instance(steps) => Binding::Declarer(steps.clone()),
+            CollectionAt::Writer(steps) => Binding::Passed(
+                steps
+                    .iter()
+                    .fold(Ref::binding(WRITER), |at, step| at.step(step.clone())),
+            ),
+        }
+    }
+}
+
 /// A forall block of the instance that declares it, whose body is the unit
-/// at `body`, ranging over the collection at the core steps `over` below
-/// that instance.
-pub(crate) fn forall_block(body: &InputKey, over: &[Step]) -> Declaration {
-    own_unit(Declaration::new(kind_ids::FORALL_BLOCK), body)
-        .bind(COLLECTION, Binding::Declarer(over.to_vec()))
+/// `body` names, ranging over the collection at `over`.
+pub(crate) fn forall_block(body: &ConstraintSource, over: &CollectionAt) -> Declaration {
+    of_source(Declaration::new(kind_ids::FORALL_BLOCK), body).bind(COLLECTION, over.binding())
 }
 
 /// The constraint a forall block declares about the element at `element`
 /// of its collection: its block's body, its names read at its block's
-/// instance, and its variable the element.
+/// instance and writer, and its variable the element.
 pub(crate) fn element_constraint(element: &Step) -> Declaration {
-    Declaration::new(kind_ids::CONSTRAINT)
-        .bind(UNIT, Binding::Passed(Ref::binding(UNIT)))
-        .bind(INSTANCE, Binding::Passed(Ref::binding(INSTANCE)))
-        .bind(
-            ELEMENT,
-            Binding::Passed(Ref::binding(COLLECTION).step(element.clone())),
-        )
+    block_constraint().bind(
+        ELEMENT,
+        Binding::Passed(Ref::binding(COLLECTION).step(element.clone())),
+    )
 }
 
 /// A forall block over the values of the unit at `values`, whose body is
-/// the unit at `body`, its names read at its own instance.
-pub(crate) fn forall_values(body: &InputKey, values: &InputKey) -> Declaration {
-    own_unit(Declaration::new(kind_ids::FORALL_VALUES), body)
+/// the unit `body` names.
+pub(crate) fn forall_values(body: &ConstraintSource, values: &InputKey) -> Declaration {
+    of_source(Declaration::new(kind_ids::FORALL_VALUES), body)
         .bind(VALUES, Binding::Input(values.clone()))
 }
 
 /// The constraint a forall block over values declares about `value`: its
-/// block's body, its names read at its block's instance, and its variable
-/// the value, a constant.
+/// block's body, its names read at its block's instance and writer, and its
+/// variable the value, a constant.
 pub(crate) fn value_constraint(value: &CellResult) -> Declaration {
+    block_constraint().bind(
+        ELEMENT,
+        Binding::Constant(Input::of(value.clone(), value.content())),
+    )
+}
+
+/// A constraint a forall block declares, before its element: the block's
+/// body, instance and writer passed on. A block not written in braces binds
+/// no writer, so on its constraints the writer names nothing, which a unit
+/// written outside braces never reads.
+fn block_constraint() -> Declaration {
     Declaration::new(kind_ids::CONSTRAINT)
         .bind(UNIT, Binding::Passed(Ref::binding(UNIT)))
         .bind(INSTANCE, Binding::Passed(Ref::binding(INSTANCE)))
-        .bind(
-            ELEMENT,
-            Binding::Constant(Input::of(value.clone(), value.content())),
-        )
+        .bind(WRITER, Binding::Passed(Ref::binding(WRITER)))
 }
 
 /// `declaration` under the guard cells at `guards`, steps of its declarer,
