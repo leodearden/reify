@@ -339,7 +339,6 @@ mod tests {
 
     #[test]
     fn kleene_op_try_from_binop_maps_exactly_the_connectives() {
-        use reify_ir::BinOp;
         assert_eq!(KleeneOp::try_from(BinOp::And), Ok(KleeneOp::And));
         assert_eq!(KleeneOp::try_from(BinOp::Or), Ok(KleeneOp::Or));
         assert_eq!(KleeneOp::try_from(BinOp::Implies), Ok(KleeneOp::Implies));
