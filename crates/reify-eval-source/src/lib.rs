@@ -42,8 +42,8 @@ pub use definition_list::{Definition, DefinitionList, Marks};
 pub use guard::Guard;
 pub use member_kind::MemberKind;
 pub use member_table::{
-    CollectionMember, DeclaredType, ForallOver, KeyedEntry, Member, MemberOrigin, MemberTable,
-    Visibility,
+    CollectionMember, CollectionRoot, DeclaredType, ForallOver, KeyedEntry, Member, MemberOrigin,
+    MemberTable, Visibility,
 };
 pub use reference_table::{InstanceQuery, Reference, ReferenceRead, ReferenceRoot, ReferenceTable};
 pub use refusal::SourceRefusal;

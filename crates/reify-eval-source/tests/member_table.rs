@@ -1450,8 +1450,7 @@ structure def Asm {
 /// its path names by the braces' rule: a bare name is the sub's definition's
 /// member, `self` the writer.
 #[test]
-fn in_a_subs_braces_a_count_stays_a_constraint_and_a_forall_ranges_over_the_collection_its_path_names()
-{
+fn in_braces_a_count_stays_a_constraint_and_a_forall_ranges_over_its_paths_collection() {
     let output = accepted(
         r#"
 structure def Vent { param w : Length = 2mm }

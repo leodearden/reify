@@ -172,18 +172,31 @@ pub enum CollectionMember {
     /// collection `collection`.
     Count { collection: PathName },
     /// A forall block, over what `over` says; `None` when what it ranges
-    /// over is neither a collection of the table named alone nor a range of
-    /// `Int` or a list, which is not built.
+    /// over is neither a collection named alone nor a range of `Int` or a
+    /// list, which is not built.
     Forall { over: Option<ForallOver> },
 }
 
 /// What a forall block ranges over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForallOver {
-    /// The collection the member steps reach from the instance.
-    Collection(Vec<PathStep>),
+    /// The collection the member steps reach from `root`.
+    Collection {
+        root: CollectionRoot,
+        steps: Vec<PathStep>,
+    },
     /// The values of this unit: a range of `Int`, or a list.
     Values(UnitId),
+}
+
+/// The instance a forall block's collection steps start from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CollectionRoot {
+    /// The instance that declares the block: in braces, the sub's or the
+    /// entry's element.
+    Instance,
+    /// The writer of the braces the block is written in.
+    Writer,
 }
 
 /// One entry of a keyed collection.
@@ -304,9 +317,9 @@ pub(crate) fn lower_definition<'p, 'm>(
     let names = DefinitionNames::own(template, module);
     let scope = names.scope();
     let mut collections = TableCollections::default();
-    collections.gather(definition.members, module);
+    collections.gather(definition.members);
     for member in &inherited {
-        collections.gather([member.decl], member.declared_in);
+        collections.gather([member.decl]);
     }
     let mut lowering = Lowering {
         definition: definition.name,
@@ -503,7 +516,7 @@ struct Lowering<'l> {
     scope: &'l CompilationScope<'l>,
     /// Where the definitions a sub's braces are about are declared.
     modules: &'l ModuleSet<'l, 'l>,
-    /// What a count constraint and a forall block are recognised against.
+    /// What a count constraint is recognised against.
     collections: TableCollections,
     units: UnitSink,
     /// The `k` the next guard lowered takes.
@@ -575,7 +588,7 @@ impl Lowering<'_> {
         let (collection, unit) = match (decl, counted) {
             _ if rejected => (None, None),
             (_, Some((collection, count))) => self.count(collection, count, own),
-            (MemberDecl::ForallConstraint(block), None) => self.forall(block, written, own),
+            (MemberDecl::ForallConstraint(block), None) => self.forall(block, own),
             (MemberDecl::Sub(sub), None) => (self.collection(sub, written, own), None),
             _ => {
                 let unit = own.and_then(|own| {
@@ -705,20 +718,21 @@ impl Lowering<'_> {
     /// The forall block `block`: what it ranges over, and the unit of its
     /// constraint, a `Bool` about one element or value, which the block's
     /// variable names. It ranges over a collection when what it is written
-    /// over is a collection of the table, named alone, and over values when
-    /// that is a range of `Int` or a list, whose unit is built first; only
-    /// then, and for a constraint written with no guard of its own, is the
-    /// constraint's unit built. A block written in braces ranges over
-    /// nothing, as a count constraint written there counts none.
+    /// over is a collection named alone, and over values when that is a
+    /// range of `Int` or a list, whose unit is built first; only then, and
+    /// for a constraint written with no guard of its own, is the
+    /// constraint's unit built, in `own` with the variable added. Written in
+    /// braces, its names follow the braces' rule, so the collection is the
+    /// braces' instance's or the writer's.
     fn forall(
         &mut self,
         block: &ForallConstraintDecl,
-        written: &WrittenIn<'_, '_>,
         own: Option<&UnitScope<'_, '_>>,
     ) -> (Option<CollectionMember>, Option<UnitId>) {
-        let ranged = own
-            .filter(|_| written.braces.is_none())
-            .and_then(|own| self.ranged(&block.collection, own));
+        let Some(own) = own else {
+            return (Some(CollectionMember::Forall { over: None }), None);
+        };
+        let ranged = self.ranged(&block.collection, own);
         let unit = match (&ranged, &block.body) {
             (Some(ranged), ForallConstraintBody::Constraint(constraint))
                 if constraint.where_clause.is_none() =>
@@ -739,15 +753,15 @@ impl Lowering<'_> {
                 };
                 let local = LocalScope {
                     element: Some(binder),
-                    ..own_scope(self.scope, written)
+                    ..own.local
                 };
                 let frame = UnitFrame {
                     element: Some(element),
-                    ..self.own_frame(written)
+                    ..own.frame.clone()
                 };
                 let scope = UnitScope {
                     local,
-                    definitions: self.names,
+                    definitions: own.definitions,
                     frame,
                 };
                 Some(scope.unit(
@@ -761,20 +775,21 @@ impl Lowering<'_> {
             _ => None,
         };
         let over = ranged.map(|ranged| match ranged {
-            Ranged::Collection(over) => {
-                ForallOver::Collection(vec![PathStep::Member(identifier(&over.collection))])
-            }
+            Ranged::Collection(over) => ForallOver::Collection {
+                root: over.root,
+                steps: vec![PathStep::Member(identifier(&over.collection))],
+            },
             Ranged::Values { unit, .. } => ForallOver::Values(unit),
         });
         (Some(CollectionMember::Forall { over }), unit)
     }
 
     /// What a forall block written over `collection`, compiled once in
-    /// `own`, ranges over: a collection of the table named alone, or the
-    /// values of a range of `Int` or a list, whose compile becomes a unit.
+    /// `own`, ranges over: a collection named alone, or the values of a
+    /// range of `Int` or a list, whose compile becomes a unit.
     fn ranged(&mut self, collection: &Expr, own: &UnitScope<'_, '_>) -> Option<Ranged> {
         let compiled = own.local.compile(collection, None, self.diagnostics);
-        if let Some(over) = self.ranged_over(&compiled) {
+        if let Some(over) = ranged_over(&compiled, own) {
             return Some(Ranged::Collection(over));
         }
         let value = value_type(&compiled.expr)?;
@@ -785,35 +800,6 @@ impl Lowering<'_> {
             &mut self.units,
         );
         Some(Ranged::Values { unit, value })
-    }
-
-    /// The collection of the table that `compiled` names alone.
-    fn ranged_over(&self, compiled: &CompiledSourceUnit) -> Option<RangedOver> {
-        let [reference] = compiled.references.as_slice() else {
-            return None;
-        };
-        let read_alone =
-            matches!(&compiled.expr.kind, CompiledExprKind::ValueRef(id) if *id == reference.id);
-        let (true, ReferenceRoot::Own, ReferenceRead::Value, [SourceStep::Member(name)]) = (
-            read_alone,
-            &reference.root,
-            &reference.read,
-            reference.steps.as_slice(),
-        ) else {
-            return None;
-        };
-        let element = self.collections.named(name)?.element.clone()?;
-        let (Type::List(written) | Type::Keyed(written)) = &compiled.expr.result_type else {
-            return None;
-        };
-        let Type::StructureRef(written) = &**written else {
-            return None;
-        };
-        Some(RangedOver {
-            collection: name.clone(),
-            element,
-            written: written.clone(),
-        })
     }
 
     /// The guard `decl` writes: numbered next among the definition's guards,
@@ -1320,7 +1306,7 @@ fn definitions_named(
 
 /// What a forall block ranges over, as the lowering finds it.
 enum Ranged {
-    /// A collection of the table, named alone.
+    /// A collection, named alone.
     Collection(RangedOver),
     /// The values of the unit `unit`, each of type `value`.
     Values { unit: UnitId, value: Type },
@@ -1344,8 +1330,51 @@ fn value_type(range: &CompiledExpr) -> Option<Type> {
     }
 }
 
+/// The collection that `compiled`, a forall block's collection compiled in
+/// `own`, names alone: where the compile resolved the name, read as a value,
+/// to a list or keyed collection of the instance `own`'s names are about, or
+/// of the writer of the braces they are written in, as the scope that root
+/// resolves in declares it.
+fn ranged_over(compiled: &CompiledSourceUnit, own: &UnitScope<'_, '_>) -> Option<RangedOver> {
+    let [reference] = compiled.references.as_slice() else {
+        return None;
+    };
+    let read_alone =
+        matches!(&compiled.expr.kind, CompiledExprKind::ValueRef(id) if *id == reference.id);
+    let (true, ReferenceRead::Value, [SourceStep::Member(name)]) =
+        (read_alone, &reference.read, reference.steps.as_slice())
+    else {
+        return None;
+    };
+    let (root, declaring) = match (&reference.root, own.local.names) {
+        (ReferenceRoot::Own, _) => (CollectionRoot::Instance, own.local.scope),
+        (ReferenceRoot::Writer, SourceUnitNames::Braces { writer, .. }) => {
+            (CollectionRoot::Writer, writer)
+        }
+        _ => return None,
+    };
+    if !declaring.collection_sub_names.contains(name)
+        && !declaring.keyed_sub_keys.contains_key(name)
+    {
+        return None;
+    }
+    let (Type::List(written) | Type::Keyed(written)) = &compiled.expr.result_type else {
+        return None;
+    };
+    let Type::StructureRef(written) = &**written else {
+        return None;
+    };
+    Some(RangedOver {
+        root,
+        collection: name.clone(),
+        element: own.definitions.constructed(written)?,
+        written: written.clone(),
+    })
+}
+
 /// The collection a forall block ranges over, named alone.
 struct RangedOver {
+    root: CollectionRoot,
     collection: String,
     /// The definition of its elements.
     element: DefinitionName,

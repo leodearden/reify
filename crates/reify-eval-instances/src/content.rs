@@ -4,10 +4,10 @@
 //!
 //! A member table's content is hashed field by field: `Member`, `Argument`,
 //! `Guard`, `DeclaredType`, `MemberOrigin`, `Visibility`, `ArgumentScope`,
-//! `CollectionMember`, `ForallOver` and `KeyedEntry` are destructured with
-//! no `..` and matched with no `_`, so a field or variant the second output
-//! adds is a compile error here rather than a content that silently stops
-//! covering it. A unit is hashed as its id: its tree and its
+//! `CollectionMember`, `ForallOver`, `CollectionRoot` and `KeyedEntry` are
+//! destructured with no `..` and matched with no `_`, so a field or variant
+//! the second output adds is a compile error here rather than a content that
+//! silently stops covering it. A unit is hashed as its id: its tree and its
 //! content are not the table's. The arguments a sub's declarer wrote, and
 //! the members it wrote in the sub's braces, are hashed the same way.
 
@@ -15,8 +15,8 @@ use std::hash::{Hash, Hasher};
 
 use reify_eval_core::Hash128;
 use reify_eval_source::{
-    Argument, ArgumentScope, CollectionMember, DeclaredType, ForallOver, Guard, KeyedEntry, Member,
-    MemberOrigin, MemberTable, UnitId, Visibility,
+    Argument, ArgumentScope, CollectionMember, CollectionRoot, DeclaredType, ForallOver, Guard,
+    KeyedEntry, Member, MemberOrigin, MemberTable, UnitId, Visibility,
 };
 use xxhash_rust::xxh3::Xxh3;
 
@@ -149,8 +149,12 @@ fn hash_collection<H: Hasher>(collection: Option<&CollectionMember>, state: &mut
 fn hash_forall_over<H: Hasher>(over: Option<&ForallOver>, state: &mut H) {
     match over {
         None => state.write_u8(0),
-        Some(ForallOver::Collection(steps)) => {
+        Some(ForallOver::Collection { root, steps }) => {
             state.write_u8(1);
+            state.write_u8(match root {
+                CollectionRoot::Instance => 0,
+                CollectionRoot::Writer => 1,
+            });
             steps.hash(state);
         }
         Some(ForallOver::Values(unit)) => {
