@@ -6,7 +6,9 @@
 //! one-directional: live ≤ baseline. A new instance needs a visible baseline
 //! edit in the same diff; there is no allow-comment escape hatch. Later leaves
 //! (γ2, ε, θ, δ) add rows here; ι's rows (viii)–(x) home each lib.rs
-//! partition's OCCT calls in history.rs, query.rs and execute.rs. Equal
+//! partition's OCCT calls in history.rs, query.rs and execute.rs, and θ's row
+//! (xi) homes every channel send in handle.rs's `call` / `call_async` / `job`
+//! transport. Equal
 //! validation messages across entry points are a behavioural property, guarded
 //! by `op_args_entry_point_parity.rs`, not a row here. γ2's rows (iv)–(vi) share one homed-uses mechanism: named
 //! identifiers used only inside their home fns, every home seen using one.
@@ -1416,6 +1418,30 @@ fn row_x_solid_primitive_builders_only_in_execute() {
     assert_homed_row(&ROW_X);
 }
 
+// ── row (xi): channel sends only in the handle transport ────────────────────
+
+// The request sends live in `call` / `call_async`; the reply send lives once,
+// in the `job` builder they share. `blocking_send` and `try_send` are counted
+// too, so a sync send cannot slip past a literal `.send(` match.
+const ROW_XI: HomedRow = HomedRow {
+    id: "xi",
+    idents: &["send", "blocking_send", "try_send"],
+    receivers: None,
+    homes: &[
+        ("handle.rs", "call"),
+        ("handle.rs", "call_async"),
+        ("handle.rs", "job"),
+    ],
+    baseline: 0,
+    remedy: "route the request through OcctKernelHandle::call / call_async (one closure over \
+             &mut OcctKernel); the reply is sent only by the job builder they share",
+};
+
+#[test]
+fn row_xi_channel_sends_only_in_the_handle_transport() {
+    assert_homed_row(&ROW_XI);
+}
+
 // ── self-tests: scanner ─────────────────────────────────────────────────────
 
 /// A synthetic source written as an indented raw string, minus its leading
@@ -2526,4 +2552,115 @@ pub(crate) fn execute(store: &mut ShapeStore, op: &GeometryOp) -> R {
     let scan = homed_scan(&ROW_X, "src/execute.rs", homed);
     assert!(scan.live.is_empty(), "{scan:?}");
     assert_eq!(unseen_homes(&ROW_X, &scan.homes_seen), Vec::<String>::new());
+}
+
+// ── self-tests: row (xi) ────────────────────────────────────────────────────
+
+#[test]
+fn row_xi_flags_a_spawn_loop_reply_arm() {
+    let src = snippet(
+        r#"
+pub fn spawn() -> Self {
+    let thread = std::thread::spawn(move || {
+        while let Some(request) = rx.blocking_recv() {
+            match request {
+                OcctRequest::Query { query, reply } => { let _ = reply.send(kernel.query(&query)); }
+            }
+        }
+    });
+}
+"#,
+    );
+    assert_eq!(homed_live_lines(&ROW_XI, "src/handle.rs", src), vec![5]);
+}
+
+#[test]
+fn row_xi_flags_a_per_method_blocking_send() {
+    let src = snippet(
+        r#"
+pub fn tessellate(&self, handle: GeometryHandleId, tolerance: f64) -> Result<Mesh, TessError> {
+    let (reply, answer) = oneshot::channel();
+    let req = OcctRequest::Tessellate { handle, tolerance, reply };
+    self.tx.blocking_send(req).map_err(|_| died())?;
+    answer.blocking_recv().map_err(|_| died())?
+}
+"#,
+    );
+    assert_eq!(homed_live_lines(&ROW_XI, "src/handle.rs", src), vec![4]);
+}
+
+#[test]
+fn row_xi_clears_the_three_transport_homes() {
+    let src = snippet(
+        r#"
+fn job<R: Send + 'static>(
+    f: impl FnOnce(&mut OcctKernel) -> R + Send + 'static,
+) -> (Job, oneshot::Receiver<R>) {
+    let (reply, answer) = oneshot::channel();
+    let job: Job = Box::new(move |kernel| {
+        let _ = reply.send(f(kernel));
+    });
+    (job, answer)
+}
+
+impl OcctKernelHandle {
+    pub(crate) fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut OcctKernel) -> R + Send + 'static,
+    ) -> Result<R, ChannelDied> {
+        let (job, answer) = job(f);
+        self.tx.blocking_send(job).map_err(|_| ChannelDied)?;
+        answer.blocking_recv().map_err(|_| ChannelDied)
+    }
+
+    pub(crate) async fn call_async<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut OcctKernel) -> R + Send + 'static,
+    ) -> Result<R, ChannelDied> {
+        let (job, answer) = job(f);
+        self.tx.send(job).await.map_err(|_| ChannelDied)?;
+        answer.await.map_err(|_| ChannelDied)
+    }
+}
+"#,
+    );
+    let scan = homed_scan(&ROW_XI, "src/handle.rs", src);
+    assert!(scan.live.is_empty(), "{scan:?}");
+    assert_eq!(
+        unseen_homes(&ROW_XI, &scan.homes_seen),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn row_xi_ignores_bounds_types_declarations_comments_strings_and_test_code() {
+    let src = snippet(
+        r#"
+struct Actor {
+    tx: mpsc::Sender<Job>,
+    reply: oneshot::Sender<R>,
+}
+
+impl Mailbox {
+    fn send(&self) {}
+}
+
+fn spawn<R: Send + 'static>(f: impl FnOnce() -> R + Send) {
+    // reply.send(f());
+    let label = "tx.blocking_send(job)";
+}
+
+#[cfg(test)]
+mod tests {
+    fn probe() {
+        tx.try_send(1);
+        reply.send(2);
+    }
+}
+"#,
+    );
+    assert_eq!(
+        homed_live_lines(&ROW_XI, "src/handle.rs", src),
+        Vec::<usize>::new()
+    );
 }
