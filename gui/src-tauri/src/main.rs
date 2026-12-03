@@ -36,7 +36,7 @@ use reify_gui::launch_mode::{Mode, ModeState, SetModeError};
 use reify_gui::lsp_bridge::LspBridge;
 use reify_gui::recent_files::RecentEntry;
 use reify_gui::types::{EvalGeneration, EvaluationStatus};
-use reify_gui::watcher::{FileEvent, FileWatcher};
+use reify_gui::watcher::FileEvent;
 use reify_lsp::server::{LogLine, NotificationSink};
 use tower_lsp::lsp_types::{Diagnostic, Url};
 
@@ -273,17 +273,12 @@ impl SolverProgressSink for TauriSolverProgressEmitter {
     }
 }
 
-/// Create a FileWatcher for the given file: a change queues a reload of it and
+/// The file watcher's event handler: a change queues a reload of the file and
 /// hands the editor the new content; a removal tells the editor.
-fn create_watcher(
-    app_handle: &tauri::AppHandle,
-    file_path: &std::path::Path,
-) -> Option<FileWatcher> {
-    let parent = file_path.parent()?;
-    let target = Some(PathBuf::from(file_path.file_name()?));
+fn file_event_handler(app_handle: &tauri::AppHandle) -> impl Fn(FileEvent) + Send + 'static {
     let handle = app_handle.clone();
 
-    match FileWatcher::new(parent, target, move |file_event| {
+    move |file_event| {
         match file_event {
             FileEvent::Changed(changed_path) => {
                 if let Ok(content) = std::fs::read_to_string(&changed_path) {
@@ -322,23 +317,14 @@ fn create_watcher(
                     .ok();
             }
         }
-    }) {
-        Ok(watcher) => {
-            eprintln!("Watching {} for changes", file_path.display());
-            Some(watcher)
-        }
-        Err(e) => {
-            eprintln!("Warning: failed to start file watcher: {}", e);
-            None
-        }
     }
 }
 
 /// Point the file watcher at `file`, replacing the previous one.
 fn watch_file(app: &tauri::AppHandle, state: &AppState, file: &Path) {
-    let watcher = create_watcher(app, file);
-    if let Ok(mut watcher_guard) = state.watcher.lock() {
-        *watcher_guard = watcher;
+    match reify_gui::watcher::repoint_watcher(&state.watcher, file, file_event_handler(app)) {
+        Ok(()) => eprintln!("Watching {} for changes", file.display()),
+        Err(e) => eprintln!("Warning: failed to start file watcher: {}", e),
     }
 }
 
@@ -529,13 +515,9 @@ async fn open_file_engine(
     path: String,
 ) -> Result<PublishedState, String> {
     let engine = Arc::clone(&state.engine);
-    let opened = evals
-        .submit(reify_gui::commands::open_file_evaluation(
-            engine,
-            path.clone(),
-        ))
-        .await?;
-    watch_file(&app, &state, Path::new(&path));
+    let (canonical, open) = reify_gui::commands::open_file_evaluation(engine, path);
+    let opened = evals.submit(open).await?;
+    watch_file(&app, &state, &canonical);
     Ok(opened)
 }
 
@@ -1152,6 +1134,15 @@ fn main() {
             let debug_bridge = Arc::new(reify_gui::debug::DebugBridge::new(app.handle().clone()));
             app.manage(debug_bridge.clone());
 
+            // A design the debug server opens is the one the file watcher follows.
+            let debug_watch_file: reify_gui::debug_server::WatchFile = {
+                let handle = app.handle().clone();
+                Arc::new(move |file: &Path| {
+                    let state: tauri::State<'_, AppState> = handle.state();
+                    watch_file(&handle, &state, file)
+                })
+            };
+
             // The one debug server: started here under REIFY_DEBUG=1, or later by
             // set_mode("debug"). Bound in setup() because its deps only exist here;
             // no command dispatches before setup() returns, so nothing sees the gap.
@@ -1168,6 +1159,7 @@ fn main() {
                         Arc::clone(&debug_bridge),
                         Arc::clone(&last_state),
                         Arc::clone(&evals),
+                        Arc::clone(&debug_watch_file),
                     );
                     tauri::async_runtime::spawn(async move {
                         if let Err(e) = serve.await {

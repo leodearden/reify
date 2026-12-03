@@ -722,6 +722,17 @@ pub(crate) async fn init_and_open(bridge: &crate::lsp_bridge::LspBridge, uri: &s
     .expect("didOpen");
 }
 
+// ── File-watcher resource exhaustion, shared by the watcher and debug tests ──
+
+/// Whether a `FileWatcher` construction error means the host ran out of
+/// inotify instances or watches. Tests skip rather than fail on such an error.
+pub(crate) fn is_watch_resource_exhaustion(error: &str) -> bool {
+    error.contains("Too many open files")
+        || error.contains("OS file watch limit reached")
+        || error.contains("watch limit reached")
+        || error.contains("No space left on device")
+}
+
 // ── Unparseable source, shared by the commands and engine tests ──────────────
 
 /// A source that fails to parse.
