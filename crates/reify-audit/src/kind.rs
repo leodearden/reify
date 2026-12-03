@@ -707,6 +707,16 @@ mod tests {
     /// Every kind with its expected `(pattern, token, locus, layout)`. The
     /// tokens are the summary prefixes the detectors emit, byte for byte.
     fn table() -> Vec<(Kind, Pattern, &'static str, Locus, Layout)> {
+        let mut rows = detector_rows();
+        rows.extend(Pattern::ALL.iter().map(|&pattern| {
+            (Kind::Unexamined { pattern }, pattern, "unexamined", Locus::Run, PREFIXED)
+        }));
+        rows
+    }
+
+    /// [`table`]'s rows a detector emits: all but the dispatcher's
+    /// [`Kind::Unexamined`] row of each pattern.
+    fn detector_rows() -> Vec<(Kind, Pattern, &'static str, Locus, Layout)> {
         use Locus::{Line, Path, Run, Task};
         use Pattern as P;
         vec![
@@ -1108,7 +1118,7 @@ mod tests {
     #[test]
     fn each_detector_all_is_exactly_its_own_rows() {
         fn rows_of(pattern: Pattern) -> HashSet<Kind> {
-            table()
+            detector_rows()
                 .into_iter()
                 .filter(|row| row.1 == pattern)
                 .map(|row| row.0)

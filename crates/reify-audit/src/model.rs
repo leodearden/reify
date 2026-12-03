@@ -1252,7 +1252,7 @@ mod tests {
     /// The JSON a finding serialises to carries its typed fields beside the
     /// legacy ones, and deserialising it checks the typed fields agree.
     mod wire {
-        use crate::kind::{Kind, PdiagKind, PtodoKind, UnexaminedScope};
+        use crate::kind::{Kind, Pattern, PdiagKind, PtodoKind, UnexaminedScope};
         use crate::model::{EvidenceRef, Finding, Severity};
         use serde_json::{Value, json};
         use std::collections::BTreeSet;
@@ -1347,6 +1347,28 @@ mod tests {
                 let back: Finding = serde_json::from_value(to_value(&finding)).expect("deserialise");
                 assert_eq!(back, finding);
             }
+        }
+
+        /// The dispatcher's record of a detector that examined nothing is a
+        /// run-level kind of the detector's own pattern, and the wire reads it
+        /// back.
+        #[test]
+        fn an_unexamined_detector_round_trips_as_a_run_level_finding() {
+            let finding = Finding::run_level(
+                Kind::Unexamined { pattern: Pattern::PManifestCite },
+                Severity::High,
+                "PCITE examined nothing this run: git ls-files failed: not a git repository",
+            );
+            let value = to_value(&finding);
+            assert_eq!(value["kind"], "unexamined");
+            assert_eq!(value["pattern"], "PManifestCite");
+            assert_eq!(value["subject"], json!("run"));
+            assert!(
+                value["summary"].as_str().is_some_and(|s| s.starts_with("unexamined: ")),
+                "{value}"
+            );
+            let back: Finding = serde_json::from_value(value).expect("deserialise");
+            assert_eq!(back, finding);
         }
 
         #[test]
