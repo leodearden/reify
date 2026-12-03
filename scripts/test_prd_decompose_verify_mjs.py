@@ -1623,6 +1623,56 @@ class TestMjsAggregateRelayFailsClosed(unittest.TestCase, _MjsScenarioMixin):
 
 
 # ---------------------------------------------------------------------------
+# D7: each leaf's report is zipped back onto its own disposition row
+# ---------------------------------------------------------------------------
+
+class TestMjsReportsZipOntoTheirOwnLeaves(unittest.TestCase, _MjsScenarioMixin):
+    """Leaf 0 is dropped, so every held leaf sits one index behind its leaf, and
+    the held leaves mix both report kinds.  Each Synthesize report names the
+    leaf it was written for, read off its prompt's LEAF: line."""
+
+    _LEAVES_JS = ('[{ signal: "zipdrop leaf (alpha)" }, { signal: "kept leaf (beta)" }, '
+                  '{ signal: "zipnone leaf (gamma)" }, { signal: "kept leaf (delta)" }]')
+    _RESPONSES_JS = """{
+    enumerate: (prompt) => {
+        if (prompt.includes("zipdrop")) { throw new Error("enumerator exploded"); }
+        if (prompt.includes("zipnone")) { return { premises: [] }; }
+        return { premises: [{
+            text: "revolute rejects non-axis arg",
+            assertion_kind: "rejection",
+            fixture: "tests/prd-gate/fixtures/revolute_silent_accept.ri",
+            match: { exit_code: 1 },
+            capability: "arg-vs-param rejection (mock)",
+        }] };
+    },
+    prove: { prover: [{
+        capability: "arg-vs-param rejection (mock)",
+        probe_kind: "check", verdict: "PASS",
+        command: ["reify", "check", "f.ri"], exit_code: 1,
+        stdout: "", stderr: "type mismatch",
+    }], adversary: [] },
+    adversary: { prover: [], adversary: [] },
+    synthesize: (prompt) => ({
+        blocks: false, blocking: [], malformed: [], fixture_absent: [], executed: 1, total: 1,
+        report: "Synthesize report for " + prompt.match(/^LEAF: (.*)$/m)[1],
+    }),
+}"""
+    _HELD = ["kept leaf (beta)", "zipnone leaf (gamma)", "kept leaf (delta)"]
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_each_report_names_its_own_leaf(self):
+        verdict, _ = self._run_scenario(self._LEAVES_JS, self._RESPONSES_JS)
+        self.assertEqual(verdict["blocking"], ["<dropped-leaf:0:zipdrop leaf (alpha)>"])
+        rows = verdict["leaf_verdicts"]
+        self.assertEqual([row["leafLabel"] for row in rows], self._HELD)
+        for row in rows:
+            with self.subTest(leaf=row["leafLabel"]):
+                self.assertEqual(
+                    [label for label in self._HELD if label in row["report"]],
+                    [row["leafLabel"]], row["report"])
+
+
+# ---------------------------------------------------------------------------
 # S22 γ: the relay schema carries α's typed probe outcome (PRD §5.1)
 # ---------------------------------------------------------------------------
 
