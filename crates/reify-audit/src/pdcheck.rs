@@ -305,7 +305,7 @@ fn build_finding(id: i64, row: &DeliveredCheckRow, verdict: Verdict, dead: &[Dea
             paths = row.paths.join(", "),
         ),
     );
-    evidence.into_iter().fold(finding, Finding::with_evidence)
+    finding.with_all_evidence(evidence)
 }
 
 /// [`crate::AuditContext`] entry point.

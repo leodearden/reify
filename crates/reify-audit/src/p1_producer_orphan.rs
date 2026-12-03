@@ -274,7 +274,7 @@ fn symbols_unexamined(
             first_failure = skipped.first_failure,
         ),
     );
-    Some(skipped.evidence.into_iter().fold(finding, Finding::with_evidence))
+    Some(finding.with_all_evidence(skipped.evidence))
 }
 
 /// The finding for a run in which P1 had no usable jcodemunch session at all,

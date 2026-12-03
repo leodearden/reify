@@ -1171,23 +1171,21 @@ fn pre_done_refusal(
         }
     };
 
-    evidence.into_iter().fold(
-        Finding::for_task(
-            Kind::P5PhantomDone,
-            severity,
-            &meta.task_id,
-            format!(
-                "{}pre-done gate: {} declared metadata.files entr{} neither tracked on main \
-                 nor covered by a task-referencing commit's own delta — refusing the \
-                 done-flip for task {}",
-                prefix,
-                still_absent.len(),
-                if still_absent.len() == 1 { "y is" } else { "ies are" },
-                meta.task_id
-            ),
+    Finding::for_task(
+        Kind::P5PhantomDone,
+        severity,
+        &meta.task_id,
+        format!(
+            "{}pre-done gate: {} declared metadata.files entr{} neither tracked on main \
+             nor covered by a task-referencing commit's own delta — refusing the \
+             done-flip for task {}",
+            prefix,
+            still_absent.len(),
+            if still_absent.len() == 1 { "y is" } else { "ies are" },
+            meta.task_id
         ),
-        Finding::with_evidence,
     )
+    .with_all_evidence(evidence)
 }
 
 /// How many task-referencing commits the pre-done landing scan will inspect.
@@ -1363,7 +1361,7 @@ fn check_one(
                                 meta.task_id
                             ),
                         });
-                        return Some(evidence.into_iter().fold(
+                        return Some(
                             Finding::for_task(
                                 Kind::P5PhantomDone,
                                 Severity::Low,
@@ -1374,9 +1372,9 @@ fn check_one(
                                      stale/rebuilt provenance or reaped branch (task {})",
                                     meta.task_id
                                 ),
-                            ),
-                            Finding::with_evidence,
-                        ));
+                            )
+                            .with_all_evidence(evidence),
+                        );
                     }
                 }
 
@@ -1540,16 +1538,16 @@ fn check_one(
             evidence.push(EvidenceRef::MetadataFiles {
                 entries: missing.clone(),
             });
-            return Some(evidence.into_iter().fold(
+            return Some(
                 Finding::for_task(
                     Kind::P5PhantomDone,
                     Severity::Low,
                     &meta.task_id,
                     "convergent fast-forward: claimed commit not reachable but sibling commit(s) \
                      on main cover every missing metadata.files entry",
-                ),
-                Finding::with_evidence,
-            ));
+                )
+                .with_all_evidence(evidence),
+            );
         }
 
         // Pure-reachability fallback: coverage check failed (still_missing
@@ -1579,7 +1577,7 @@ fn check_one(
         evidence.push(EvidenceRef::MetadataFiles {
             entries: still_missing.clone(),
         });
-        return Some(evidence.into_iter().fold(
+        return Some(
             Finding::for_task(
                 Kind::P5PhantomDone,
                 Severity::Low,
@@ -1591,9 +1589,9 @@ fn check_one(
                     still_missing.len(),
                     meta.task_id
                 ),
-            ),
-            Finding::with_evidence,
-        ));
+            )
+            .with_all_evidence(evidence),
+        );
     }
 
     // Deliverable-presence rescue. If every metadata.files entry resolves to a
@@ -1897,7 +1895,7 @@ fn live_path_symbols_unexamined(
     lookups: &CallerLookups,
 ) -> Option<Finding> {
     let skipped = lookups.skipped()?;
-    Some(skipped.evidence.into_iter().fold(
+    Some(
         Finding::for_task(
             Kind::P5LivePathUnexamined(UnexaminedScope::Task),
             Severity::Low,
@@ -1911,9 +1909,9 @@ fn live_path_symbols_unexamined(
                 names = skipped.names,
                 first_failure = skipped.first_failure,
             ),
-        ),
-        Finding::with_evidence,
-    ))
+        )
+        .with_all_evidence(skipped.evidence),
+    )
 }
 
 /// The finding for a sweep in which H2 had no usable jcodemunch session at

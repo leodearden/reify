@@ -187,6 +187,13 @@ impl Finding {
         self
     }
 
+    /// The finding with every entry of `evidence` appended, in order, after
+    /// what it already cites.
+    pub fn with_all_evidence(mut self, evidence: impl IntoIterator<Item = EvidenceRef>) -> Self {
+        self.evidence.extend(evidence);
+        self
+    }
+
     pub fn kind(&self) -> Kind {
         self.kind
     }
@@ -218,8 +225,12 @@ impl Finding {
         &self.evidence
     }
 
-    /// The line a line-located finding is about.
+    /// The line a line-located finding is about; `None` for a finding of any
+    /// other locus, whatever lines its evidence cites.
     pub fn line(&self) -> Option<usize> {
+        if self.kind.locus() != Locus::Line {
+            return None;
+        }
         match self.evidence.first() {
             Some(EvidenceRef::FileLine { line, .. }) => Some(*line),
             _ => None,
@@ -341,7 +352,8 @@ fn wire_kind(
     named.iter().copied().find(|kind| kind.locus() == locus).ok_or_else(|| {
         let loci: Vec<Locus> = named.iter().map(|kind| kind.locus()).collect();
         format!(
-            "kind {token:?} of pattern {pattern:?} has locus {loci:?}, but the subject              {subject:?} places the finding at {locus:?}"
+            "kind {token:?} of pattern {pattern:?} has locus {loci:?}, but the subject \
+             {subject:?} places the finding at {locus:?}"
         )
     })
 }
@@ -902,11 +914,33 @@ mod tests {
         }
 
         #[test]
+        fn with_all_evidence_appends_every_entry_in_order() {
+            let a = file("a.rs");
+            let b = EvidenceRef::RunsDb {
+                table: "runs".to_string(),
+                key: "task_id=7".to_string(),
+            };
+            let task = phantom_done_for_task_7().with_all_evidence([a.clone(), b.clone()]);
+            assert_eq!(task.evidence(), [a.clone(), b.clone()]);
+            let line = untracked_at_line_12().with_all_evidence(vec![a.clone(), b.clone()]);
+            assert_eq!(line.evidence(), [file_line("a.rs", 12, None), a, b]);
+        }
+
+        #[test]
         fn line_reads_the_file_line_and_is_none_elsewhere() {
             assert_eq!(untracked_at_line_12().line(), Some(12));
             assert_eq!(ratchet_at_path().line(), None);
             assert_eq!(phantom_done_for_task_7().line(), None);
             assert_eq!(task_unexamined_run_level().line(), None);
+
+            let task_citing_a_line = Finding::for_task(
+                Kind::P1TaskUnexamined(UnexaminedScope::Task),
+                Severity::Low,
+                "7",
+                "skipped",
+            )
+            .with_evidence(file_line("crates/x/src/a.rs", 4, Some("helper")));
+            assert_eq!(task_citing_a_line.line(), None);
         }
 
         #[test]
@@ -1329,6 +1363,10 @@ mod tests {
             value["subject"] = json!("run");
             let error = rejection(value);
             assert!(error.contains("g-allow-orphaned") && error.contains("run"), "{error}");
+            assert!(
+                error.contains("but the subject run places the finding at run"),
+                "{error}"
+            );
         }
 
         #[test]
