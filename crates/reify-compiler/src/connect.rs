@@ -772,19 +772,23 @@ pub(crate) fn compile_connection(
         // look up the param's declared type from the connector template's value_cells
         // and push a scoped ValueCellDecl into the parent's value_cells under
         // `ValueCellId("<entity>.__connector_N", "<param>")`.
-        // The 3806/γ generic eval precedence guards (graph.rs ~429, unfold.rs ~308)
+        // The 3806/γ generic eval precedence guards (reify-eval's
+        // `InsertPolicy::KeepExisting` in `graph/cell_contributions.rs`, and the
+        // `DeterminacyState::Auto` skip in `unfold::elaborate_child_params_only`)
         // fire for ANY parent-owned scoped Auto cell, so no eval changes are needed.
         //
-        // Duplicate-id guard (amend, task 3810): mirrors the sub paren-form Case-3
-        // guard at entity.rs (~2145) and the body-form spec_param_overrides guard
-        // (entity.rs ~2249): if the same param appears twice in the connect block
+        // Duplicate-id guard (amend, task 3810): mirrors the duplicate-auto guards
+        // of the sub paren-form auto-args loop and the body-form
+        // `spec_param_overrides` loop in `entity::compile_entity`: if the same
+        // param appears twice in the connect block
         // (e.g. `gain = auto\n gain = auto`), emit a warning and first-wins.
         for (param_name, param_expr) in params {
             let Some(free) = extract_auto_free(param_expr) else {
                 continue;
             };
-            // Three-case lookup (task 4903), mirroring the sub paren-form auto
-            // args lookup in entity.rs (~2726-2790):
+            // Three-case lookup (task 4903), mirroring the sub paren-form
+            // auto-args lookup in `entity::compile_entity`, which defers its
+            // Case 1 through `PendingSubOverrideAuto`:
             //
             // Case 1 — connector type not yet in the (incremental)
             //   template_registry: forward-declared. Defer to the post-pass
