@@ -70,11 +70,11 @@ pub struct FlatPlateShellSolve {
 ///
 /// - The `x == 0` root edge is fully clamped via
 ///   [`build_support_bcs`]`(.., Fixed, Shell)` (6 DOF/node).
-/// - The drilling rotation θ_z is pinned to 0 at every non-root node: on a flat
-///   patch every element shares the normal e₃ = (0,0,1), so the local θ_z DOF
-///   coincides with the global one and MITC3 carries zero stiffness for it —
-///   without the pin `K` is rank-deficient and the solve produces NaN (see the
-///   `shell_benchmarks.rs` flat-plate sanity test for the same treatment).
+/// - The drilling rotation θ_z is pinned to 0 at every non-root node. On a flat
+///   plate the element's drilling stabilization couples θ_z only to the
+///   in-plane displacements, so under the transverse load the pin leaves the
+///   response unchanged (the `shell_benchmarks.rs` flat-plate sanity test solves
+///   with and without it and gets the same u_z).
 /// - The transverse `-Z` `tip_force` is applied as a consistent traction over
 ///   the last element column (a one-cell-wide patch at the free tip), not a
 ///   pure edge-line load. The patch's root bending moment is
@@ -158,9 +158,10 @@ pub fn solve_flat_plate_shell(
     let root_nodes: Vec<usize> = (0..ny1).map(|iy| node(0, iy)).collect();
     let (mut bcs, _compat) =
         build_support_bcs(&root_nodes, SupportKind::Fixed, SupportBodyKind::Shell);
-    // Pin θ_z (drilling) at every non-root node. Root nodes already have all 6
-    // DOFs (incl. θ_z) clamped, so adding θ_z there would be a duplicate DOF
-    // (apply_dirichlet_row_elimination panics on duplicates in debug builds).
+    // Pin θ_z (drilling) at every non-root node; on this flat plate under a
+    // transverse load it does not change the response. Root nodes already have
+    // all 6 DOFs (incl. θ_z) clamped, so adding θ_z there would be a duplicate
+    // DOF (apply_dirichlet_row_elimination panics on duplicates in debug builds).
     let is_root = |n: usize| n.is_multiple_of(nx1); // ix == 0
     for n in 0..n_nodes {
         if !is_root(n) {

@@ -2,7 +2,7 @@
 //! Hughes-Brezzi penalty tying each element's rotation about its own facet
 //! normal to the membrane in-plane rotation, so no shell kernel leaves that
 //! rotation without stiffness. The measured rationale for the penalty law is
-//! the task 10999 §Updates bullet of `docs/prds/v0_4/structural-analysis-shells.md`.
+//! the 2026-12-03 §Updates bullet of `docs/prds/v0_4/structural-analysis-shells.md`.
 
 use crate::constitutive::IsotropicElastic;
 use crate::elements::mitc3_plus::Mitc3Plus;
