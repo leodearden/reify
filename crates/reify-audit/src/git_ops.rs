@@ -112,8 +112,9 @@ pub trait GitOps {
     /// `git diff --name-only --no-renames <from>..<to>`. Returns the set of
     /// paths changed between the two refs. Renames are reported as
     /// delete + add (both sides), for the reason given on
-    /// [`GitOps::changed_paths_in_commit`].
-    fn diff_changed_paths(&self, from: &str, to: &str) -> Vec<String>;
+    /// [`GitOps::changed_paths_in_commit`]. `Err` means git did not answer (an
+    /// unknown ref, a non-repo), which is not evidence that nothing changed.
+    fn diff_changed_paths(&self, from: &str, to: &str) -> Result<Vec<String>, GitError>;
 
     /// Returns the paths changed by commit `commit` itself, i.e.
     /// `git diff --name-only <commit>^1..<commit>`. For a standard `--no-ff`
@@ -124,8 +125,9 @@ pub trait GitOps {
     /// git's default of collapsing a detected rename to the destination alone.
     /// That is load-bearing: a corroboration leg must be able to see the old
     /// path, or a task declaring its pre-rename deliverable is refused for work
-    /// that did land. Fail-safe: returns an empty vec on any git error —
-    /// unreachable or recycled SHA, a root commit with no `^1`, or a non-repo.
+    /// that did land. `Err` means git did not answer — an unreachable or
+    /// recycled SHA, a root commit with no `^1`, or a non-repo — which is not a
+    /// commit that changed nothing.
     ///
     /// The `--name-only` sibling of [`GitOps::diff_added_lines_in_commit`], and
     /// it exists for the same reason. `diff_changed_paths(main, X)` is
@@ -135,7 +137,7 @@ pub trait GitOps {
     /// what comes back is the reverse-delta of whatever landed after `X`. A
     /// leg built on it can therefore never corroborate a landed task. Post-merge
     /// the correct question is "what did this commit change".
-    fn changed_paths_in_commit(&self, commit: &str) -> Vec<String>;
+    fn changed_paths_in_commit(&self, commit: &str) -> Result<Vec<String>, GitError>;
 
     /// `git check-ignore -- <path>` — `Ok(true)` iff `path` is gitignored
     /// (or matches a negated rule that re-ignores), `Ok(false)` iff git ran
@@ -162,60 +164,67 @@ pub trait GitOps {
     /// `(new_side_line_no, content)` pairs — one entry per `+` line in the
     /// unified diff, with the leading `+` stripped. Line numbers track the
     /// new-file side (the `+c` field of each `@@ -a,b +c,d @@` hunk header).
-    /// Returns an empty vec when the branch does not exist or the path has no
-    /// added lines.
-    fn diff_added_lines(&self, from: &str, to: &str, path: &str) -> Vec<(usize, String)>;
+    /// `Ok(vec![])` means the path has no added lines; `Err` means git did not
+    /// answer (e.g. the branch does not exist).
+    fn diff_added_lines(
+        &self,
+        from: &str,
+        to: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError>;
 
     /// Returns the added lines introduced by commit `commit` into `path`, i.e.
     /// `git diff <commit>^1..<commit> -- <path>`. For a standard `--no-ff` merge
     /// commit M (first parent M^1 = pre-merge main tip, result = M), this yields
-    /// exactly the task's net delta on the given path. Fail-safe: returns an empty
-    /// vec on any git error, including an unreachable or recycled commit SHA.
+    /// exactly the task's net delta on the given path. `Err` means git did not
+    /// answer, e.g. for an unreachable or recycled commit SHA.
     ///
     /// Used by P2's reaped-branch recall path: when `done_provenance.commit` is
     /// set and reachable from `main`, the task's `task/N` branch has typically
     /// been reaped by the orchestrator — but the merge commit M survives on
     /// `main`, so `git diff M^1..M` recovers the exact task delta.
-    fn diff_added_lines_in_commit(&self, commit: &str, path: &str) -> Vec<(usize, String)>;
+    fn diff_added_lines_in_commit(
+        &self,
+        commit: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError>;
 
     /// A superset of the `+` lines that [`GitOps::diff_added_lines_in_commit`]
     /// returns for `commit` and each `p` in `paths`, as `(line_no, content)`
     /// pairs, or `Err` when git did not answer. A caller asking "could any
     /// per-path diff add a line like this" asks once. Line numbers are not
-    /// comparable with the per-path answers'.
+    /// comparable with the per-path answers'. No paths ask nothing: `Ok(vec![])`.
     ///
-    /// The default concatenates the per-path answers.
     /// [`RealGitOps`] makes one `git diff --no-renames <commit>^1..<commit> --
     /// <paths…>`: a single-pathspec diff can pair a rename only within that
     /// pathspec, and `--no-renames` renders any such pair as a whole-file add,
     /// so every per-path `+` line is among its lines.
-    fn try_added_lines_in_commit_superset(
+    fn added_lines_in_commit_superset(
         &self,
         commit: &str,
         paths: &[String],
-    ) -> Result<Vec<(usize, String)>, String> {
-        Ok(per_path_added_lines(self, commit, paths))
-    }
+    ) -> Result<Vec<(usize, String)>, GitError>;
 
     /// Returns all lines of `path` at `reference` (e.g. `"main"`, `"HEAD"`) as
     /// `(1-based_line_no, content)` pairs, equivalent to `git show
-    /// <reference>:<path>` split on `\n`. Fail-safe: returns an empty vec when
-    /// the path is missing on that ref or any git error occurs. Trailing
-    /// newlines produce no spurious empty entry (a file ending with `\n` returns
-    /// the same line count as its logical line count).
+    /// <reference>:<path>` split on `\n`. `Err` means git did not show it: the
+    /// path is missing on that ref, or git failed. Trailing newlines produce no
+    /// spurious empty entry (a file ending with `\n` returns the same line count
+    /// as its logical line count).
     ///
     /// Used by P2's recycled-commit fallback: when `done_provenance.commit` is
     /// set but NOT reachable from `main` (gc'd / recycled SHA), the full-file
     /// content scan on `main` serves as a last-resort recall path.
-    fn file_lines_on(&self, reference: &str, path: &str) -> Vec<(usize, String)>;
+    fn file_lines_on(&self, reference: &str, path: &str) -> Result<Vec<(usize, String)>, GitError>;
 
-    /// Returns `true` iff `commit` is a valid ancestor of `branch` (reachable
-    /// from it), equivalent to `git merge-base --is-ancestor <commit> <branch>`
-    /// (exit 0 = ancestor, exit 1 = not). Used by P5's scope-extension to
-    /// corroborate a merged task whose runs.db task_completed event is missing.
-    /// Fail-safe: returns `false` on any git error or spawn failure (exit 128
-    /// from an unknown commit correctly maps to "not an ancestor").
-    fn is_ancestor(&self, commit: &str, branch: &str) -> bool;
+    /// `Ok(true)` iff `commit` is an ancestor of `branch` (reachable from it),
+    /// `Ok(false)` iff git answered that it is not, equivalent to `git
+    /// merge-base --is-ancestor <commit> <branch>` (exit 0 = ancestor, exit 1 =
+    /// not). Used by P5's scope-extension to corroborate a merged task whose
+    /// runs.db task_completed event is missing. `Err` means git did not answer:
+    /// a spawn failure, a non-repo, or an object git does not know (exit 128),
+    /// which is why an unknown commit is `Err` rather than `Ok(false)`.
+    fn is_ancestor(&self, commit: &str, branch: &str) -> Result<bool, GitError>;
 
     /// Equivalent of `git -C <root> ls-files`: every tracked file path,
     /// root-relative, in git's listing order. The tree-enumerating detectors
@@ -227,22 +236,16 @@ pub trait GitOps {
     fn ls_files(&self) -> Result<TrackedFiles, EnumerationError>;
 
     /// Equivalent of `git log -1 --format=<LOG_GREP_FORMAT> -- <path>`:
-    /// returns `Some(GitCommit)` if the path has any git history (including
-    /// paths that were deleted — the `--` ensures the path is treated as a
-    /// pathspec even after deletion), or `None` when the path never existed in
-    /// the repository OR when any git error occurs.
-    ///
-    /// Fail-safe semantics: a git invocation failure (spawn error, non-zero
-    /// exit, non-UTF-8 output) returns `None` rather than propagating an
-    /// error, so the caller (ζ inverse lane) can treat "no history" and
-    /// "git unavailable" identically — a git failure can never manufacture a
-    /// false-positive `task-cites-deleted-path` / `task-cites-renamed-path`
-    /// finding.
+    /// `Ok(Some(GitCommit))` if the path has any git history (including paths
+    /// that were deleted — the `--` ensures the path is treated as a pathspec
+    /// even after deletion), `Ok(None)` when git answered that the path never
+    /// existed in the repository. `Err` means git did not answer (spawn error,
+    /// non-zero exit, non-UTF-8 output), which is not evidence of either.
     ///
     /// Implementation note: uses [`LOG_GREP_FORMAT`] (`%H%x09%s`) and the
     /// same `splitn(2, '\t')` parse as [`log_grep`], keeping the two seam
     /// methods consistent.
-    fn last_commit_for_path(&self, path: &str) -> Option<GitCommit>;
+    fn last_commit_for_path(&self, path: &str) -> Result<Option<GitCommit>, GitError>;
 
     /// Equivalent of `git show -M --name-status --format= <sha>`: given a
     /// commit that touched `path`, returns `Some(new_path)` iff that commit
@@ -252,26 +255,23 @@ pub trait GitOps {
     /// on the commit [`last_commit_for_path`](GitOps::last_commit_for_path)
     /// already resolved.
     ///
-    /// Fail-safe semantics — every one of these returns `None`, and `None`
-    /// means the caller keeps the unchanged `task-cites-deleted-path`
-    /// classification:
+    /// `Ok(None)` when git answered and the commit renamed nothing away from
+    /// `path`:
     ///   1. No `R` line whose old side equals `path` (a genuine delete prints
     ///      only `D\t<path>`; a modification prints `M\t<path>`).
     ///   2. A **merge** commit: `git show` defaults to `--cc`, which prints no
     ///      diff for a merge at all (measured), so a rename landed directly in
     ///      a merge degrades to the deleted kind rather than being mislabelled.
-    ///   3. Any git error — spawn failure, non-zero exit (e.g. `fatal: bad
-    ///      object` from an unreachable/recycled sha).
-    ///   4. Non-UTF-8 output.
     ///
-    /// So a git failure can never manufacture a false `task-cites-renamed-path`
-    /// finding; it can only ever cause a MISSED reclassification.
+    /// `Err` means git did not answer — a spawn failure, a non-zero exit (e.g.
+    /// `fatal: bad object` from an unreachable/recycled sha), or non-UTF-8
+    /// output.
     ///
     /// Implementation note: `-M` is passed explicitly rather than relying on
     /// git's `diff.renames` default, because a user or global
     /// `diff.renames=false` would otherwise silently disable detection. Copies
     /// (`C` status) are deliberately not resolved — only `-M` is passed.
-    fn rename_target_for_path(&self, path: &str, sha: &str) -> Option<String>;
+    fn rename_target_for_path(&self, path: &str, sha: &str) -> Result<Option<String>, GitError>;
 }
 
 /// Production [`GitOps`] impl that shells out to `git`. Untested by the
@@ -360,16 +360,19 @@ pub struct RealGitOps {
 
 /// The `+` lines of every [`GitOps::diff_added_lines_in_commit`] of `commit`
 /// over `paths`, concatenated in order: the exact union, and so a valid answer
-/// to [`GitOps::try_added_lines_in_commit_superset`] for any implementation.
+/// to [`GitOps::added_lines_in_commit_superset`]. `Err` when any per-path diff
+/// went unanswered.
+#[cfg(any(test, feature = "test-support"))]
 fn per_path_added_lines<G: GitOps + ?Sized>(
     git: &G,
     commit: &str,
     paths: &[String],
-) -> Vec<(usize, String)> {
-    paths
-        .iter()
-        .flat_map(|p| git.diff_added_lines_in_commit(commit, p))
-        .collect()
+) -> Result<Vec<(usize, String)>, GitError> {
+    let mut lines = Vec::new();
+    for p in paths {
+        lines.extend(git.diff_added_lines_in_commit(commit, p)?);
+    }
+    Ok(lines)
 }
 
 /// The [`GitError`] for `git <args…>` failing with `stderr`.
@@ -780,13 +783,15 @@ impl RealGitOps {
             Err(_) => Err(git_error(&ARGS, "the path writer panicked")),
         }
     }
+}
 
-    /// [`RealGitOps::run_warned`] with the error discarded, so callers can
-    /// `else { return vec![]; }` in one line. The breadcrumb is identical —
-    /// only the recoverable error string is dropped.
-    fn run_or_warn(&self, label: &str, args: &[&str]) -> Option<String> {
-        self.run_warned(label, args).ok()
-    }
+/// The non-empty lines of `stdout`, one path each.
+fn listed_paths(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 impl GitOps for RealGitOps {
@@ -823,11 +828,11 @@ impl GitOps for RealGitOps {
             .collect())
     }
 
-    fn diff_changed_paths(&self, from: &str, to: &str) -> Vec<String> {
+    fn diff_changed_paths(&self, from: &str, to: &str) -> Result<Vec<String>, GitError> {
         // `--no-renames`: see `changed_paths_in_commit` below for the full
         // rationale. This seam has the identical exposure — it is the arm
         // `changed_paths_for_claim` takes for the un-landed branch-tip case.
-        let Some(stdout) = self.run_or_warn(
+        let stdout = self.run_warned(
             "diff --name-only",
             &[
                 "diff",
@@ -835,25 +840,17 @@ impl GitOps for RealGitOps {
                 "--no-renames",
                 &format!("{}..{}", from, to),
             ],
-        ) else {
-            return vec![];
-        };
-        stdout
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|s| s.to_string())
-            .collect()
+        )?;
+        Ok(listed_paths(&stdout))
     }
 
-    fn changed_paths_in_commit(&self, commit: &str) -> Vec<String> {
+    fn changed_paths_in_commit(&self, commit: &str) -> Result<Vec<String>, GitError> {
         if let Some(paths) = self
             .snapshot_changes()
             .and_then(|changes| changes.changed_paths(commit))
         {
-            return paths.to_vec();
+            return Ok(paths.to_vec());
         }
-        // Goes through run_or_warn (not Command::output directly) so the
-        // single-RealGitOps-instance breadcrumb dedup stays intact.
         //
         // `--no-renames` is load-bearing, not cosmetic. `diff.renames` has
         // defaulted to true since git 2.9 and this repo sets no override, so a
@@ -868,7 +865,7 @@ impl GitOps for RealGitOps {
         //
         // Scope boundary: `diff_added_lines_in_commit` deliberately does NOT
         // take this flag — see its own comment.
-        let Some(stdout) = self.run_or_warn(
+        let stdout = self.run_warned(
             "diff --name-only",
             &[
                 "diff",
@@ -876,14 +873,8 @@ impl GitOps for RealGitOps {
                 "--no-renames",
                 &format!("{}^1..{}", commit, commit),
             ],
-        ) else {
-            return vec![];
-        };
-        stdout
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|s| s.to_string())
-            .collect()
+        )?;
+        Ok(listed_paths(&stdout))
     }
 
     fn is_gitignored(&self, path: &str) -> Result<bool, GitError> {
@@ -993,47 +984,50 @@ impl GitOps for RealGitOps {
             .map(|stdout| !stdout.trim().is_empty())
     }
 
-    fn is_ancestor(&self, commit: &str, branch: &str) -> bool {
+    fn is_ancestor(&self, commit: &str, branch: &str) -> Result<bool, GitError> {
         if self
             .snapshot_messages(branch)
             .is_some_and(|messages| messages.contains(commit))
         {
-            return true;
+            return Ok(true);
         }
-        // Use .output() (not .status()) so git's stderr ("fatal: not a git
-        // repository", "fatal: Not a valid commit name", etc.) is captured and
-        // does not leak to our process's stderr / corrupt JSON output.
-        // exit 0 = ancestor; exit 1 = not an ancestor; exit 128 = bad object
-        // or not-a-repo — all non-zero cases correctly map to false (fail-safe).
-        //
-        // Intentionally calls Command::output() directly rather than going
-        // through spawn_with_retry: is_ancestor() already fails-safe (returns
-        // false) on any error.  Residual transient risk: a spawn failure
-        // returns false (not-ancestor) when the commit IS actually an ancestor,
-        // which may affect orphan-detection in the over-conservative direction
-        // (exit 0→1 via a spurious finding) — caught by re-running.
-        // The shell-layer run_audit retry in the PTODO infra test provides
-        // defense-in-depth.
-        match reify_git_env::command(&self.project_root)
-            .args(["merge-base", "--is-ancestor", commit, branch])
-            .output()
-        {
-            Ok(out) => out.status.code() == Some(0),
-            Err(_) => false,
+        // exit 0 = ancestor; exit 1 = not an ancestor; anything else (128 for
+        // a bad object or a non-repo) is git not answering. Its stderr is
+        // captured, never leaked into our own stderr, and no breadcrumb is
+        // written: an unknown commit is a routine question in a sweep.
+        let args = ["merge-base", "--is-ancestor", commit, branch];
+        let out = self
+            .spawn_with_retry(&args)
+            .map_err(|e| git_error(&args, format!("spawn failed: {e}")))?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            code => Err(git_error(
+                &args,
+                format!(
+                    "exited {code:?}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            )),
         }
     }
 
-    fn diff_added_lines(&self, from: &str, to: &str, path: &str) -> Vec<(usize, String)> {
-        let Some(stdout) = self.run_or_warn(
-            "diff",
-            &["diff", &format!("{}..{}", from, to), "--", path],
-        ) else {
-            return vec![];
-        };
-        parse_added_lines(&stdout)
+    fn diff_added_lines(
+        &self,
+        from: &str,
+        to: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError> {
+        let stdout =
+            self.run_warned("diff", &["diff", &format!("{}..{}", from, to), "--", path])?;
+        Ok(parse_added_lines(&stdout))
     }
 
-    fn diff_added_lines_in_commit(&self, commit: &str, path: &str) -> Vec<(usize, String)> {
+    fn diff_added_lines_in_commit(
+        &self,
+        commit: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError> {
         // `<commit>^1..<commit>` is the first-parent diff of the merge commit:
         //   - M^1 = pre-merge main tip
         //   - M   = merged result
@@ -1045,20 +1039,15 @@ impl GitOps for RealGitOps {
         // here would re-render a pure move as a whole-file add — a behaviour
         // change with no defect behind it. Do not "finish the job".
         let range = format!("{}^1..{}", commit, commit);
-        let Some(stdout) = self.run_or_warn(
-            "diff (commit)",
-            &["diff", &range, "--", path],
-        ) else {
-            return vec![];
-        };
-        parse_added_lines(&stdout)
+        let stdout = self.run_warned("diff (commit)", &["diff", &range, "--", path])?;
+        Ok(parse_added_lines(&stdout))
     }
 
-    fn try_added_lines_in_commit_superset(
+    fn added_lines_in_commit_superset(
         &self,
         commit: &str,
         paths: &[String],
-    ) -> Result<Vec<(usize, String)>, String> {
+    ) -> Result<Vec<(usize, String)>, GitError> {
         // No paths would be an unrestricted diff; the contract is the union of
         // no per-path diffs, which is empty.
         if paths.is_empty() {
@@ -1074,67 +1063,57 @@ impl GitOps for RealGitOps {
         args.extend(paths.iter().map(String::as_str));
         self.run_warned("diff --no-renames (commit)", &args)
             .map(|stdout| parse_added_lines(&stdout))
-            .map_err(|e| e.to_string())
     }
 
-    fn file_lines_on(&self, reference: &str, path: &str) -> Vec<(usize, String)> {
+    fn file_lines_on(&self, reference: &str, path: &str) -> Result<Vec<(usize, String)>, GitError> {
         // `git show <reference>:<path>` prints the file at that ref.
         let spec = format!("{}:{}", reference, path);
-        let Some(stdout) = self.run_or_warn("show", &["show", &spec]) else {
-            return vec![];
-        };
-        stdout
+        let stdout = self.run_warned("show", &["show", &spec])?;
+        Ok(stdout
             .lines()
             .enumerate()
             .map(|(i, l)| (i + 1, l.to_string()))
-            .collect()
+            .collect())
     }
 
     fn ls_files(&self) -> Result<TrackedFiles, EnumerationError> {
         let stdout = self
             .run_warned("ls-files", &["ls-files"])
             .map_err(EnumerationError::Git)?;
-        TrackedFiles::new(
-            stdout
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect(),
-        )
+        TrackedFiles::new(listed_paths(&stdout))
     }
 
-    fn last_commit_for_path(&self, path: &str) -> Option<GitCommit> {
+    fn last_commit_for_path(&self, path: &str) -> Result<Option<GitCommit>, GitError> {
         // `git log -1 --format=<F> -- <path>` returns the most recent commit
         // touching `path` (including deletions). The `--` separator ensures
         // the path is treated as a pathspec even for files no longer present.
-        // run_or_warn returns None on any git failure → fail-safe (no false positive).
-        let stdout = self.run_or_warn(
+        let stdout = self.run_warned(
             "log -1 (path)",
             &["log", "-1", &format!("--format={}", LOG_GREP_FORMAT), "--", path],
         )?;
         let line = stdout.trim();
         if line.is_empty() {
-            // Path never existed (or `git log` returned nothing) → not deleted.
-            return None;
+            // Path never existed → no history.
+            return Ok(None);
         }
-        let mut parts = line.splitn(2, '\t');
-        let sha = parts.next()?.to_string();
-        let subject = parts.next().unwrap_or("").to_string();
-        Some(GitCommit { sha, subject })
+        let (sha, subject) = line.split_once('\t').unwrap_or((line, ""));
+        Ok(Some(GitCommit {
+            sha: sha.to_string(),
+            subject: subject.to_string(),
+        }))
     }
 
-    fn rename_target_for_path(&self, path: &str, sha: &str) -> Option<String> {
+    fn rename_target_for_path(&self, path: &str, sha: &str) -> Result<Option<String>, GitError> {
         // `git show -M --name-status --format= <sha>` prints one status line
         // per path the commit touched, with rename detection ON. `--format=`
         // suppresses the commit header so only status lines remain, and `-M`
         // is explicit so a user/global `diff.renames=false` cannot silently
-        // disable detection. run_or_warn returns None on any git failure →
-        // fail-safe (the caller keeps `task-cites-deleted-path`).
-        let stdout = self.run_or_warn(
+        // disable detection.
+        let stdout = self.run_warned(
             "show -M --name-status",
             &["show", "-M", "--name-status", "--format=", sha],
         )?;
-        parse_rename_target(&stdout, path)
+        Ok(parse_rename_target(&stdout, path))
     }
 }
 
@@ -1160,9 +1139,8 @@ pub struct MockGitOps {
     is_gitignored_errors: HashMap<String, String>,
     diff_added_lines: HashMap<(String, String, String), Vec<(usize, String)>>,
     diff_added_lines_in_commit: HashMap<(String, String), Vec<(usize, String)>>,
-    /// Canned `try_added_lines_in_commit_superset` answers keyed by commit; an
-    /// unseeded commit answers the per-path concatenation, as the trait
-    /// default does.
+    /// Canned `added_lines_in_commit_superset` answers keyed by commit; an
+    /// unseeded commit answers the per-path concatenation.
     added_lines_in_commit_superset: HashMap<String, Result<Vec<(usize, String)>, String>>,
     file_lines_on: HashMap<(String, String), Vec<(usize, String)>>,
     path_tracked_on: HashMap<(String, String), bool>,
@@ -1187,10 +1165,19 @@ pub struct MockGitOps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GitMethod {
     LogGrep,
+    DiffChangedPaths,
+    ChangedPathsInCommit,
     IsGitignored,
     IsGitignoredEach,
     PathTrackedOn,
+    DiffAddedLines,
+    DiffAddedLinesInCommit,
+    AddedLinesInCommitSuperset,
+    FileLinesOn,
+    IsAncestor,
     LsFiles,
+    LastCommitForPath,
+    RenameTargetForPath,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1207,10 +1194,19 @@ impl GitMethod {
     fn command(self) -> &'static str {
         match self {
             GitMethod::LogGrep => "log --grep",
+            GitMethod::DiffChangedPaths => "diff --name-only",
+            GitMethod::ChangedPathsInCommit => "diff --name-only (commit)",
             GitMethod::IsGitignored => "check-ignore",
             GitMethod::IsGitignoredEach => "check-ignore --stdin",
             GitMethod::PathTrackedOn => "ls-tree",
+            GitMethod::DiffAddedLines => "diff",
+            GitMethod::DiffAddedLinesInCommit => "diff (commit)",
+            GitMethod::AddedLinesInCommitSuperset => "diff --no-renames (commit)",
+            GitMethod::FileLinesOn => "show",
+            GitMethod::IsAncestor => "merge-base --is-ancestor",
             GitMethod::LsFiles => "ls-files",
+            GitMethod::LastCommitForPath => "log -1 (path)",
+            GitMethod::RenameTargetForPath => "show -M --name-status",
         }
     }
 }
@@ -1328,8 +1324,8 @@ impl MockGitOps {
             .insert((commit.to_string(), path.to_string()), added);
     }
 
-    /// Answer `try_added_lines_in_commit_superset(commit, _)` with
-    /// `answer`, whatever the paths.
+    /// Answer `added_lines_in_commit_superset(commit, _)` with `answer`,
+    /// whatever the paths; an `Err` text is the failing command's stderr.
     // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
     pub fn set_added_lines_in_commit_superset(
         &mut self,
@@ -1384,18 +1380,22 @@ impl GitOps for MockGitOps {
         Ok(self.log_grep.get(&key).cloned().unwrap_or_default())
     }
 
-    fn diff_changed_paths(&self, from: &str, to: &str) -> Vec<String> {
-        self.diff_changed_paths
+    fn diff_changed_paths(&self, from: &str, to: &str) -> Result<Vec<String>, GitError> {
+        self.injected(GitMethod::DiffChangedPaths)?;
+        Ok(self
+            .diff_changed_paths
             .get(&(from.to_string(), to.to_string()))
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
-    fn changed_paths_in_commit(&self, commit: &str) -> Vec<String> {
-        self.changed_paths_in_commit
+    fn changed_paths_in_commit(&self, commit: &str) -> Result<Vec<String>, GitError> {
+        self.injected(GitMethod::ChangedPathsInCommit)?;
+        Ok(self
+            .changed_paths_in_commit
             .get(commit)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     fn is_gitignored(&self, path: &str) -> Result<bool, GitError> {
@@ -1413,36 +1413,54 @@ impl GitOps for MockGitOps {
         paths.iter().map(|p| self.is_gitignored(p)).collect()
     }
 
-    fn diff_added_lines(&self, from: &str, to: &str, path: &str) -> Vec<(usize, String)> {
-        self.diff_added_lines
+    fn diff_added_lines(
+        &self,
+        from: &str,
+        to: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError> {
+        self.injected(GitMethod::DiffAddedLines)?;
+        Ok(self
+            .diff_added_lines
             .get(&(from.to_string(), to.to_string(), path.to_string()))
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
-    fn diff_added_lines_in_commit(&self, commit: &str, path: &str) -> Vec<(usize, String)> {
-        self.diff_added_lines_in_commit
+    fn diff_added_lines_in_commit(
+        &self,
+        commit: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError> {
+        self.injected(GitMethod::DiffAddedLinesInCommit)?;
+        Ok(self
+            .diff_added_lines_in_commit
             .get(&(commit.to_string(), path.to_string()))
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
-    fn try_added_lines_in_commit_superset(
+    fn added_lines_in_commit_superset(
         &self,
         commit: &str,
         paths: &[String],
-    ) -> Result<Vec<(usize, String)>, String> {
+    ) -> Result<Vec<(usize, String)>, GitError> {
+        self.injected(GitMethod::AddedLinesInCommitSuperset)?;
         match self.added_lines_in_commit_superset.get(commit) {
-            Some(answer) => answer.clone(),
-            None => Ok(per_path_added_lines(self, commit, paths)),
+            Some(answer) => answer
+                .clone()
+                .map_err(|e| GitMethod::AddedLinesInCommitSuperset.error(&e)),
+            None => per_path_added_lines(self, commit, paths),
         }
     }
 
-    fn file_lines_on(&self, reference: &str, path: &str) -> Vec<(usize, String)> {
-        self.file_lines_on
+    fn file_lines_on(&self, reference: &str, path: &str) -> Result<Vec<(usize, String)>, GitError> {
+        self.injected(GitMethod::FileLinesOn)?;
+        Ok(self
+            .file_lines_on
             .get(&(reference.to_string(), path.to_string()))
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     fn path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, GitError> {
@@ -1454,11 +1472,13 @@ impl GitOps for MockGitOps {
         Ok(self.path_tracked_on.get(&key).copied().unwrap_or(false))
     }
 
-    fn is_ancestor(&self, commit: &str, branch: &str) -> bool {
-        self.is_ancestor
+    fn is_ancestor(&self, commit: &str, branch: &str) -> Result<bool, GitError> {
+        self.injected(GitMethod::IsAncestor)?;
+        Ok(self
+            .is_ancestor
             .get(&(commit.to_string(), branch.to_string()))
             .copied()
-            .unwrap_or(false)
+            .unwrap_or(false))
     }
 
     fn ls_files(&self) -> Result<TrackedFiles, EnumerationError> {
@@ -1468,14 +1488,17 @@ impl GitOps for MockGitOps {
         TrackedFiles::new(self.ls_files.clone())
     }
 
-    fn last_commit_for_path(&self, path: &str) -> Option<GitCommit> {
-        self.last_commit_for_path.get(path).cloned()
+    fn last_commit_for_path(&self, path: &str) -> Result<Option<GitCommit>, GitError> {
+        self.injected(GitMethod::LastCommitForPath)?;
+        Ok(self.last_commit_for_path.get(path).cloned())
     }
 
-    fn rename_target_for_path(&self, path: &str, sha: &str) -> Option<String> {
-        self.rename_target_for_path
+    fn rename_target_for_path(&self, path: &str, sha: &str) -> Result<Option<String>, GitError> {
+        self.injected(GitMethod::RenameTargetForPath)?;
+        Ok(self
+            .rename_target_for_path
             .get(&(path.to_string(), sha.to_string()))
-            .cloned()
+            .cloned())
     }
 }
 
@@ -1590,7 +1613,10 @@ mod tests {
         assert!(git.changed_paths_in_commit("c").is_err());
         assert!(git.diff_added_lines("main", "c", "a.rs").is_err());
         assert!(git.diff_added_lines_in_commit("c", "a.rs").is_err());
-        assert!(git.added_lines_in_commit_superset("c", &owned(&["a.rs"])).is_err());
+        assert!(
+            git.added_lines_in_commit_superset("c", &owned(&["a.rs"]))
+                .is_err()
+        );
         assert!(git.file_lines_on("main", "a.rs").is_err());
         assert!(git.is_ancestor("c", "main").is_err());
         assert!(git.last_commit_for_path("a.rs").is_err());
@@ -1620,7 +1646,8 @@ mod tests {
         git.set_diff_added_lines_in_commit("c", "a.rs", vec![(1, "x".to_string())]);
         git.fail(GitMethod::DiffAddedLinesInCommit);
         assert!(
-            git.added_lines_in_commit_superset("c", &owned(&["a.rs"])).is_err(),
+            git.added_lines_in_commit_superset("c", &owned(&["a.rs"]))
+                .is_err(),
             "the per-path union cannot answer for a per-path diff git did not give",
         );
     }

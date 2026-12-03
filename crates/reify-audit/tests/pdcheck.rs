@@ -111,7 +111,7 @@ impl CountingGitOps {
 }
 
 impl GitOps for CountingGitOps {
-    fn last_commit_for_path(&self, path: &str) -> Option<GitCommit> {
+    fn last_commit_for_path(&self, path: &str) -> Result<Option<GitCommit>, GitError> {
         self.last_commit_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.last_commit_for_path(path)
     }
@@ -119,10 +119,10 @@ impl GitOps for CountingGitOps {
     fn log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, GitError> {
         self.inner.log_grep(branch, pattern)
     }
-    fn diff_changed_paths(&self, from: &str, to: &str) -> Vec<String> {
+    fn diff_changed_paths(&self, from: &str, to: &str) -> Result<Vec<String>, GitError> {
         self.inner.diff_changed_paths(from, to)
     }
-    fn changed_paths_in_commit(&self, commit: &str) -> Vec<String> {
+    fn changed_paths_in_commit(&self, commit: &str) -> Result<Vec<String>, GitError> {
         self.inner.changed_paths_in_commit(commit)
     }
     fn is_gitignored(&self, path: &str) -> Result<bool, GitError> {
@@ -134,22 +134,38 @@ impl GitOps for CountingGitOps {
     fn path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, GitError> {
         self.inner.path_tracked_on(branch, path)
     }
-    fn diff_added_lines(&self, from: &str, to: &str, path: &str) -> Vec<(usize, String)> {
+    fn diff_added_lines(
+        &self,
+        from: &str,
+        to: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError> {
         self.inner.diff_added_lines(from, to, path)
     }
-    fn diff_added_lines_in_commit(&self, commit: &str, path: &str) -> Vec<(usize, String)> {
+    fn diff_added_lines_in_commit(
+        &self,
+        commit: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError> {
         self.inner.diff_added_lines_in_commit(commit, path)
     }
-    fn file_lines_on(&self, reference: &str, path: &str) -> Vec<(usize, String)> {
+    fn added_lines_in_commit_superset(
+        &self,
+        commit: &str,
+        paths: &[String],
+    ) -> Result<Vec<(usize, String)>, GitError> {
+        self.inner.added_lines_in_commit_superset(commit, paths)
+    }
+    fn file_lines_on(&self, reference: &str, path: &str) -> Result<Vec<(usize, String)>, GitError> {
         self.inner.file_lines_on(reference, path)
     }
-    fn is_ancestor(&self, commit: &str, branch: &str) -> bool {
+    fn is_ancestor(&self, commit: &str, branch: &str) -> Result<bool, GitError> {
         self.inner.is_ancestor(commit, branch)
     }
     fn ls_files(&self) -> Result<TrackedFiles, EnumerationError> {
         self.inner.ls_files()
     }
-    fn rename_target_for_path(&self, path: &str, sha: &str) -> Option<String> {
+    fn rename_target_for_path(&self, path: &str, sha: &str) -> Result<Option<String>, GitError> {
         self.inner.rename_target_for_path(path, sha)
     }
 }

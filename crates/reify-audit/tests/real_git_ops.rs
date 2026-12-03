@@ -446,10 +446,8 @@ fn rename_target_for_path_real_repo() {
 
     // (b): a bogus sha makes git exit non-zero (`fatal: bad object`), which is
     // git not answering, never a renamed classification.
-    let bogus: Result<Option<String>, GitError> = git.rename_target_for_path(
-        "old.rs",
-        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
-    );
+    let bogus: Result<Option<String>, GitError> =
+        git.rename_target_for_path("old.rs", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
     assert!(
         bogus.is_err(),
         "a bogus sha must be a git error; got {:?}",
@@ -1342,10 +1340,8 @@ fn no_renames_union_is_a_superset_of_each_per_path_diff() {
     );
     assert!(per_path_total >= 3, "fixture premise: the per-path diffs add lines");
 
-    let unknown: Result<Vec<(usize, String)>, GitError> = git.added_lines_in_commit_superset(
-        "0123456789abcdef0123456789abcdef01234567",
-        &paths,
-    );
+    let unknown: Result<Vec<(usize, String)>, GitError> =
+        git.added_lines_in_commit_superset("0123456789abcdef0123456789abcdef01234567", &paths);
     assert!(
         unknown.is_err(),
         "an unknown commit is an unanswered question, not an empty diff",

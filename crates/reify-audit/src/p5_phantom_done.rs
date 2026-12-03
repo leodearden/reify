@@ -473,10 +473,11 @@ fn check_task(
 /// Skipped when `done_provenance.commit` is absent (no commit to diff).
 ///
 /// Prefiltered: one superset of the added lines over all the task's test paths
-/// ([`crate::GitOps::try_added_lines_in_commit_superset`]) holds every
+/// ([`crate::GitOps::added_lines_in_commit_superset`]) holds every
 /// line any per-path diff adds, so when none of its lines declares a fn that
 /// [`arms_h1`], no per-path walk can fire and none is run. A failed superset
-/// query answers nothing, and the per-path walk decides as before.
+/// query answers nothing, and the per-path walk decides as before; a per-path
+/// diff git did not give has no lines to fire on.
 ///
 /// # Known limitation
 ///
@@ -503,7 +504,7 @@ fn check_tests_assert_empty(ctx: &AuditContext, meta: &TaskMetadata) -> Vec<Find
     }
     if let Ok(union) = ctx
         .git()
-        .try_added_lines_in_commit_superset(commit, &test_paths)
+        .added_lines_in_commit_superset(commit, &test_paths)
         && !union
             .iter()
             .any(|(_, line)| extract_fn_name(line).is_some_and(|name| arms_h1(&name)))
@@ -513,7 +514,10 @@ fn check_tests_assert_empty(ctx: &AuditContext, meta: &TaskMetadata) -> Vec<Find
 
     let mut findings = Vec::new();
     for path in &test_paths {
-        let added = ctx.git().diff_added_lines_in_commit(commit, path);
+        let added = ctx
+            .git()
+            .diff_added_lines_in_commit(commit, path)
+            .unwrap_or_default();
         // Walk added lines tracking the current fn name.
         // State machine: once we see an anchored fn declaration, we record the
         // lowercased fn name until the next declaration, accumulating the fn's
@@ -802,11 +806,13 @@ impl AncestryCache {
         self.0.insert(commit.to_string(), is_ancestor);
     }
 
+    /// An unanswered fork reads as not-an-ancestor: the claimed commit being
+    /// unreachable is the premise of a High, not a degraded read of one.
     fn is_ancestor_of_main(&mut self, ctx: &AuditContext, commit: &str) -> bool {
         if let Some(&known) = self.0.get(commit) {
             return known;
         }
-        let answer = ctx.git().is_ancestor(commit, MAIN_BASE);
+        let answer = ctx.git().is_ancestor(commit, MAIN_BASE) == Ok(true);
         self.0.insert(commit.to_string(), answer);
         answer
     }
@@ -826,12 +832,13 @@ impl AncestryCache {
 ///
 /// The ancestry answer goes through `ancestry` ([`AncestryCache`]) so a SHA
 /// tested by an earlier leg of the same `check_one` costs a map lookup rather
-/// than a second `git merge-base` fork.
+/// than a second `git merge-base` fork. `Err` is the diff git did not give;
+/// each caller states what that means for its own verdict.
 fn changed_paths_for_claim(
     ctx: &AuditContext,
     commit: &str,
     ancestry: &mut AncestryCache,
-) -> Vec<String> {
+) -> Result<Vec<String>, GitError> {
     if ancestry.is_ancestor_of_main(ctx, commit) {
         ctx.git().changed_paths_in_commit(commit)
     } else {
@@ -871,38 +878,27 @@ fn changed_paths_for_claim(
 /// # Refuse only on evidence actually gathered
 ///
 /// A refusal here is a High that BLOCKS a state transition, so an
-/// infrastructure hiccup must not read as a genuine phantom-done. Five guards
+/// infrastructure hiccup must not read as a genuine phantom-done. Six guards
 /// ensure that: [`main_base_resolves`] probes the repo once before any
 /// refusal; a sibling scan truncated at [`PRE_DONE_SIBLING_SCAN_CAP`] is
-/// treated as incomplete; and on the three legs the refusal actually RESTS on
+/// treated as incomplete; and on the four legs the refusal actually RESTS on
 /// ([`crate::GitOps::is_gitignored`], which builds `declared`;
-/// [`crate::GitOps::path_tracked_on`]; and [`try_task_referencing_commits`])
-/// a per-call git failure is recorded as an unanswered question rather than
-/// read as evidence. Every one of them still EMITS the finding, but as an
-/// advisory `Low` that cannot block the flip. The sweep's High verdicts follow
-/// the same rule through [`phantom_done_or_uncorroborated`].
+/// [`crate::GitOps::path_tracked_on`]; [`try_task_referencing_commits`]; and
+/// each sibling's delta through [`changed_paths_for_claim`]) a per-call git
+/// failure is recorded as an unanswered question rather than read as evidence.
+/// Every one of them still EMITS the finding, but as an advisory `Low` that
+/// cannot block the flip. The sweep's High verdicts follow the same rule
+/// through [`phantom_done_or_uncorroborated`].
 ///
 /// The whole-repo [`main_base_resolves`] probe alone was not sufficient: it
 /// cannot distinguish a per-call failure from a genuine observation, so with
 /// `main` still resolving, one transient `ls-tree` error plus an empty
 /// `log_grep` produced a blocking High against a legitimate done-flip.
 ///
-/// # Known residual
-///
-/// The per-sibling delta seams reached through [`changed_paths_for_claim`]
-/// (`changed_paths_in_commit` / `diff_changed_paths` / `is_ancestor`) still
-/// fail-safe to empty/false, so a git failure there can leave an entry in
-/// `still_absent` that a healthy read would have cleared. That is the same
-/// failure direction and is deliberately left open here: those seams are on
-/// the RESCUE leg, which can only clear a refusal, never create one, and
-/// widening them means four more fallible trait methods threaded through the
-/// sweep's two call sites as well.
-///
-/// The gitignore filter is NOT in that residual, and reading it as a mere
-/// pre-pass was the bug: subtracting the ignored subset is what CONSTRUCTS
-/// `declared`, so a failed probe silently supplied the first half of a
-/// blocking refusal. It is consulted through [`probe_gitignored`] for that
-/// reason.
+/// The gitignore filter is not a mere pre-pass: subtracting the ignored subset
+/// is what CONSTRUCTS `declared`, so a failed probe would silently supply the
+/// first half of a blocking refusal. It is consulted through
+/// [`probe_gitignored`] for that reason.
 ///
 /// `probe` is the task's `git check-ignore` pass, run once by [`check_task`],
 /// so this leg costs no forks of its own.
@@ -1037,7 +1033,11 @@ fn check_pre_done_landing(
             );
             break;
         }
-        let covered = changed_paths_for_claim(ctx, &c.sha, &mut ancestry);
+        let covered = changed_paths_for_claim(ctx, &c.sha, &mut ancestry).unwrap_or_else(|_| {
+            degraded
+                .get_or_insert_with(|| format!("git degraded: diff errored for sibling {}", c.sha));
+            Vec::new()
+        });
         let before = still_absent.len();
         // Prefix-aware, mirroring `path_tracked_on`'s directory handling
         // (`git ls-tree main -- <dir>` resolves a directory entry). A declared
@@ -1119,13 +1119,13 @@ fn covers_path(changed: &str, declared: &str) -> bool {
 
 /// One-fork probe that `MAIN_BASE` resolves in this repository:
 /// `git merge-base --is-ancestor main main` is exit-0 iff `main` names a
-/// commit, and exit-128 (mapped to `false` by [`crate::GitOps::is_ancestor`]'s
-/// fail-safe) when the ref, the repo, or `git` itself is unavailable.
+/// commit, and an `Err` from [`crate::GitOps::is_ancestor`] when the ref, the
+/// repo, or `git` itself is unavailable.
 ///
 /// Used only on the pre-done refusal road — see the "refuse only on evidence
 /// actually gathered" section of [`check_pre_done_landing`].
 fn main_base_resolves(ctx: &AuditContext) -> bool {
-    ctx.git().is_ancestor(MAIN_BASE, MAIN_BASE)
+    matches!(ctx.git().is_ancestor(MAIN_BASE, MAIN_BASE), Ok(true))
 }
 
 /// Build the pre-done refusal finding.
@@ -1473,8 +1473,10 @@ fn check_one(
     // kind="found_on_main" with no `commit` field (the work was discovered
     // on main rather than merged through), the primary check yields
     // "everything missing" and the sibling-rescue path takes over.
+    // A diff git did not give covers nothing: the claim is uncorroborated,
+    // which is this leg's premise rather than a degraded read of it.
     let primary_covered = match prov.commit.as_deref() {
-        Some(commit) => changed_paths_for_claim(ctx, commit, &mut ancestry),
+        Some(commit) => changed_paths_for_claim(ctx, commit, &mut ancestry).unwrap_or_default(),
         None => Vec::new(),
     };
     let missing = files_missing_from(&meta.files, &primary_covered);
@@ -1531,7 +1533,9 @@ fn check_one(
             // directly: log_grep(main, …) only ever returns ancestors of main, but
             // stating that as an unwritten invariant at this call site would make
             // the code silently wrong the day a caller passes a non-ancestor.
-            let diff = changed_paths_for_claim(ctx, &c.sha, &mut ancestry);
+            // A sibling diff git did not give covers nothing; with siblings
+            // present every outcome below is Low, so it degrades no High.
+            let diff = changed_paths_for_claim(ctx, &c.sha, &mut ancestry).unwrap_or_default();
             // Only cite siblings that contribute to closing the missing set.
             if diff.iter().any(|p| missing.contains(p)) {
                 contributing.push(c);

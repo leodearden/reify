@@ -2272,6 +2272,71 @@ mod tests {
         );
     }
 
+    /// A sibling diff git did not give must not manufacture a blocking
+    /// refusal: that sibling may be the very landing commit the rescue leg
+    /// looks for. The control differs only in that git ANSWERS the sibling's
+    /// diff, with a delta that does not cover the declared entry, and must
+    /// still refuse at High.
+    #[test]
+    fn pre_done_gate_sibling_diff_failure_downgrades_to_advisory_low() {
+        let gate = |fail_diff: bool| {
+            let conn = seed_db();
+            let mut git = MockGitOps::new();
+            git.set_is_ancestor("main", "main", true);
+            git.set_path_tracked_on("main", "crates/reify-x/src/gone.rs", false);
+            git.set_log_grep(
+                "main",
+                "6345SDIFF",
+                vec![GitCommit {
+                    sha: "sdiffmerge".to_string(),
+                    subject: "Merge task/6345SDIFF into main".to_string(),
+                }],
+            );
+            git.set_changed_paths_in_commit(
+                "sdiffmerge",
+                vec!["crates/reify-x/src/unrelated.rs".to_string()],
+            );
+            if fail_diff {
+                git.fail(GitMethod::ChangedPathsInCommit);
+            }
+            let mut task_metadata = HashMap::new();
+            task_metadata.insert(
+                "6345SDIFF".to_string(),
+                pre_done_meta("6345SDIFF", "review", &["crates/reify-x/src/gone.rs"]),
+            );
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+                .with_tasks(task_metadata);
+            p5_phantom_done::check_pre_done(&ctx, "6345SDIFF")
+        };
+
+        let findings = gate(true);
+        assert_eq!(findings.len(), 1, "expected one finding; got {:?}", findings);
+        assert_eq!(
+            findings[0].severity(),
+            Severity::Low,
+            "a sibling whose diff git did not give was never inspected, so the \
+             refusal rests on evidence this leg did not gather; got {:?}",
+            findings[0]
+        );
+        assert!(
+            findings[0].summary().contains("[advisory")
+                && findings[0].summary().contains("diff errored for sibling sdiffmerge"),
+            "the failing sibling must be named in the summary; got {:?}",
+            findings[0].summary()
+        );
+
+        let findings = gate(false);
+        assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
+        assert_eq!(
+            findings[0].severity(),
+            Severity::High,
+            "a sibling diff git answered without the declared entry is evidence \
+             and must still refuse; got {:?}",
+            findings[0]
+        );
+    }
+
     /// A truncated sibling scan must not refuse: the corroborating commit may
     /// simply have been the one past the cap.
     ///
