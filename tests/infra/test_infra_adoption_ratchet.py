@@ -248,6 +248,9 @@ class RealManifest(TempRoot):
     def test_raw_capture_row_scans_every_infra_shell_member(self):
         self.assertEqual(self.raw_capture_row().path_glob, "tests/infra/test_*.sh")
 
+    def test_raw_capture_row_holds_infra_members_at_zero(self):
+        self.assertEqual(self.raw_capture_row().ceiling, 0)
+
     def test_raw_capture_row_matches_every_historical_raw_capture(self):
         pattern = self.raw_capture_row().pattern
         for shape in (
@@ -268,6 +271,9 @@ class RealManifest(TempRoot):
             "--print-plan || true",
             r'''LINT_PLAN_SEGS="$(plan_strip_comments "$LINT_PLAN_FULL")"''',
             r'''_plan_segs() { printf '%s\n' "$1" | grep -v '^#' || true; }''',
+            '    env DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all '
+            "--print-plan 2>/dev/null || true",
+            r'''assert "W3: all plan capture is complete" plan_capture_complete "$_PLAN_W3_FULL"''',
         ):
             with self.subTest(shape):
                 self.assertIsNone(pattern.search(shape))
