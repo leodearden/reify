@@ -467,8 +467,9 @@ token_kinds! {
     }
 }
 
-/// The kind of a finding: exactly one variant per [`Pattern`], carrying the
-/// detector's own kind where a pattern has several.
+/// The kind of a finding: one variant per [`Pattern`], carrying the
+/// detector's own kind where a pattern has several, plus
+/// [`Kind::Unexamined`], the one variant every pattern shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     P5PhantomDone,
@@ -494,6 +495,9 @@ pub enum Kind {
     PPrdStatus(PprdStatusKind),
     PLineCite(PlineCiteKind),
     POldCoreHold(PoldCoreKind),
+    /// The dispatcher could not run this pattern's detector (e.g. a failed
+    /// tree enumeration); the detail names the cause.
+    Unexamined { pattern: Pattern },
 }
 
 impl Kind {
@@ -504,9 +508,17 @@ impl Kind {
             .flat_map(|&pattern| Kind::of_pattern(pattern))
     }
 
-    /// The kinds of `pattern`. Exhaustive over [`Pattern`], so a new pattern
-    /// cannot be left out of [`Kind::all`].
+    /// The kinds of `pattern`: its detector's, then [`Kind::Unexamined`].
+    /// Exhaustive over [`Pattern`], so a new pattern cannot be left out of
+    /// [`Kind::all`].
     fn of_pattern(pattern: Pattern) -> Vec<Kind> {
+        let mut kinds = Kind::of_detector(pattern);
+        kinds.push(Kind::Unexamined { pattern });
+        kinds
+    }
+
+    /// The kinds `pattern`'s detector emits.
+    fn of_detector(pattern: Pattern) -> Vec<Kind> {
         fn each<T: Copy>(all: &[T], wrap: fn(T) -> Kind) -> Vec<Kind> {
             all.iter().copied().map(wrap).collect()
         }
@@ -564,6 +576,7 @@ impl Kind {
             Kind::PPrdStatus(_) => Pattern::PPrdStatus,
             Kind::PLineCite(_) => Pattern::PLineCite,
             Kind::POldCoreHold(_) => Pattern::POldCoreHold,
+            Kind::Unexamined { pattern } => pattern,
         }
     }
 
@@ -594,6 +607,7 @@ impl Kind {
             Kind::PPrdStatus(kind) => kind.token(),
             Kind::PLineCite(kind) => kind.token(),
             Kind::POldCoreHold(kind) => kind.token(),
+            Kind::Unexamined { .. } => "unexamined",
         }
     }
 
@@ -612,7 +626,8 @@ impl Kind {
             },
             Kind::PDeadCodeUnexamined
             | Kind::PUntestedUnexamined
-            | Kind::PLayerViolationUnexamined => Run,
+            | Kind::PLayerViolationUnexamined
+            | Kind::Unexamined { .. } => Run,
             Kind::PDeadCode | Kind::PUntested | Kind::PDsSentinel => Line,
             Kind::PLayerViolation => Path,
             Kind::PTodo(kind) => match kind {
@@ -687,7 +702,8 @@ impl Kind {
             | Kind::PManifestCite(_)
             | Kind::PPrdStatus(_)
             | Kind::PLineCite(_)
-            | Kind::POldCoreHold(_) => PREFIXED,
+            | Kind::POldCoreHold(_)
+            | Kind::Unexamined { .. } => PREFIXED,
             Kind::PDsSentinel => PREFIXED_LINE,
             Kind::PTodo(_) => Layout::Prefixed {
                 line: matches!(self.locus(), Locus::Line),
