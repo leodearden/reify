@@ -142,8 +142,12 @@ pub(crate) struct ConnectAccumulator<'a> {
     pub(crate) connections: &'a mut Vec<CompiledConnection>,
     pub(crate) sub_components: &'a mut Vec<SubComponentDecl>,
     pub(crate) connector_index: &'a mut u32,
-    /// Sink for scoped `Auto` value cells emitted when a connect param is `auto`/`auto(free)`.
-    /// Unused by `compile_connection` until task ε wires the connect-param producer (step-6).
+    /// The parent structure's value cells. For each connect param bound to
+    /// `auto`/`auto(free)` whose connector type is already in the template
+    /// registry, `compile_connection` pushes one scoped `ValueCellKind::Auto { free }`
+    /// cell with id `ValueCellId("<entity>.__connector_N", "<param>")` (a duplicate
+    /// param warns and the first assignment wins). A forward-declared connector
+    /// type goes to `pending_connect_auto_params` instead.
     pub(crate) value_cells: &'a mut Vec<ValueCellDecl>,
     /// Sink for deferred connect-param `auto` registrations raised when the
     /// connector type is forward-declared. Drained by the post-pass
