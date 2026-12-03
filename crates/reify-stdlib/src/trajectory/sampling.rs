@@ -2,7 +2,7 @@
 //!
 //! Implements the bridge from a parametric piecewise-polynomial profile
 //! ([`super::spline::MultiJointSpline`]) to a sample-based
-//! `MotionTrajectory` (a `Vec<TrajectorySample>` with per-sample
+//! `MotionTrajectory` (a `Vec<RateSample>` with per-sample
 //! (q̇, q̈) for every joint).
 //!
 //! PRD: docs/prds/v0_3/trajectory-input-shaping.md §4.2, §11 Phase 1 γ.
@@ -19,11 +19,13 @@ use super::spline::MultiJointSpline;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-/// A single time-stamped sample of a multi-joint trajectory.
+/// A single time-stamped sample of a multi-joint trajectory's joint rates.
 ///
-/// Each of `vels` and `accels` has length == joint count.
+/// Each of `vels` and `accels` has length == joint count. Positions are not
+/// sampled: `simulate::simulate_trajectory_core`, the consumer, runs its
+/// forward pass on a fixed-transform link chain that never reads q.
 #[derive(Debug, Clone)]
-pub(crate) struct TrajectorySample {
+pub(crate) struct RateSample {
     /// Sample time on the profile's own (absolute) time axis, seconds.
     pub(crate) t: f64,
     /// Joint velocities q̇ at time t.
@@ -33,10 +35,10 @@ pub(crate) struct TrajectorySample {
 }
 
 /// A discretised motion trajectory: a time-ordered sequence of
-/// [`TrajectorySample`]s produced by [`to_trajectory_samples`].
+/// [`RateSample`]s produced by [`to_trajectory_samples`].
 #[derive(Debug, Clone)]
 pub(crate) struct MotionTrajectory {
-    pub(crate) samples: Vec<TrajectorySample>,
+    pub(crate) samples: Vec<RateSample>,
 }
 
 impl MotionTrajectory {
@@ -88,7 +90,7 @@ pub(crate) fn to_trajectory_samples(
     let min_gap = dt * 1e-6;
 
     // Always emit the profile start.
-    let mut samples: Vec<TrajectorySample> = vec![sample_at(spline, t_start)];
+    let mut samples: Vec<RateSample> = vec![sample_at(spline, t_start)];
 
     // Emit t_start + dt, t_start + 2*dt, … while strictly below t_end - min_gap.
     let mut i: usize = 1;
@@ -108,9 +110,9 @@ pub(crate) fn to_trajectory_samples(
     Some(MotionTrajectory { samples })
 }
 
-/// Build a single [`TrajectorySample`] from `spline` at time `t`.
-fn sample_at(spline: &MultiJointSpline, t: f64) -> TrajectorySample {
-    TrajectorySample {
+/// Build a single [`RateSample`] from `spline` at time `t`.
+fn sample_at(spline: &MultiJointSpline, t: f64) -> RateSample {
+    RateSample {
         t,
         vels: spline.eval_dot(t),
         accels: spline.eval_ddot(t),
