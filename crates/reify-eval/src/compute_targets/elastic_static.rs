@@ -9177,6 +9177,53 @@ mod tests {
         );
     }
 
+    /// Row B2 at the reader: a hand-built PointLoad whose force is a bare
+    /// number is refused, so the solve never runs at a force it cannot read.
+    /// An unresolved force is still omitted quietly (decision 2).
+    #[test]
+    fn trampoline_refuses_a_bare_point_load_force_instead_of_solving_at_zero() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, down, point_load,
+        };
+        for bare in [Value::Real(1000.0), Value::Int(1000)] {
+            let mut value_inputs = shell9_valid_inputs();
+            value_inputs[4] = Value::List(vec![point_load(bare.clone(), down())]);
+            let outcome = solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            );
+            assert_one_coded_error(
+                &outcome,
+                DiagnosticCode::DimensionedArgRejected,
+                "PointLoad.force",
+            );
+        }
+
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[4] = Value::List(vec![
+            point_load(Value::Undef, down()),
+            point_load(scalar(1000.0, DimensionVector::FORCE), down()),
+        ]);
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let ComputeOutcome::Completed { diagnostics, .. } = &outcome else {
+            panic!("an Undef force beside a dimensioned one must solve, got {outcome:?}");
+        };
+        assert!(
+            !diagnostics.iter().any(|d| d.severity == reify_core::Severity::Error
+                || d.code == Some(DiagnosticCode::DimensionedArgRejected)),
+            "an unresolved force is omitted quietly, got {diagnostics:?}"
+        );
+    }
+
     /// A box size of another dimension is refused, never read as metres.
     #[test]
     fn trampoline_fails_a_wrong_dimension_box_size_with_the_dimensioned_arg_code() {

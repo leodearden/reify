@@ -381,32 +381,66 @@ mod tests {
         );
     }
 
+    /// The magnitude a decoded load carries, whatever its kind.
+    fn magnitude_of(load: &LoadSpec) -> f64 {
+        match load {
+            LoadSpec::Point(point) => point.force,
+            LoadSpec::Pressure(pressure) => pressure.magnitude,
+            LoadSpec::Gravity(gravity) => gravity.magnitude,
+        }
+    }
+
+    /// Row B2: a bare number at a dimensioned magnitude is refused, naming
+    /// its field and the dimension it needed, while the dimensioned spelling
+    /// of the same number reads its SI value.
     #[test]
-    fn a_magnitude_scalar_and_the_legacy_bare_spellings_read_alike() {
-        for force in [newtons(250.0), Value::Real(250.0), Value::Int(250)] {
+    fn a_bare_magnitude_is_rejected_naming_its_field() {
+        type LoadWithMagnitude = fn(Value) -> Value;
+        let loads: [(&str, &str, LoadWithMagnitude, Value); 3] = [
+            (
+                "PointLoad.force",
+                "Force",
+                |magnitude| point_load(magnitude, down()),
+                newtons(250.0),
+            ),
+            (
+                "PressureLoad.magnitude",
+                "Pressure",
+                |magnitude| {
+                    pressure_load(
+                        magnitude,
+                        named_target("x_min"),
+                        normal_pressure_direction(),
+                    )
+                },
+                pascals(250.0),
+            ),
+            (
+                "Gravity.magnitude",
+                "Acceleration",
+                |magnitude| gravity_load(magnitude, down()),
+                scalar(250.0, DimensionVector::ACCELERATION),
+            ),
+        ];
+        for (path, expected, load, dimensioned) in loads {
+            for bare in [Value::Real(250.0), Value::Int(250)] {
+                let err = decode_err(load(bare.clone()));
+                assert_rejected_at(&err, path);
+                let DecodeFailure::Rejected(FieldRejection { rejection, .. }) = &err.failure else {
+                    unreachable!("assert_rejected_at checked the variant");
+                };
+                assert_eq!(rejection.expected, expected, "{path}: {bare:?}");
+                assert_one_coded_error(
+                    &err.into_failed(TARGET),
+                    DiagnosticCode::DimensionedArgRejected,
+                    path,
+                );
+            }
+            let decoded = decode(vec![load(dimensioned)]).expect("a dimensioned magnitude reads");
             assert_eq!(
-                decode(vec![point_load(force.clone(), down())]),
-                Ok(vec![point(250.0, [0.0, 0.0, -1.0])]),
-                "{force:?}"
-            );
-        }
-        for magnitude in [pascals(3.0), Value::Real(3.0), Value::Int(3)] {
-            assert!(
-                matches!(
-                    decode(vec![pressure_load(magnitude.clone(), named_target("x_min"), normal_pressure_direction())])
-                        .as_deref(),
-                    Ok([LoadSpec::Pressure(PressureLoadSpec { magnitude: m, .. })]) if *m == 3.0
-                ),
-                "{magnitude:?}"
-            );
-        }
-        for magnitude in [g(), Value::Real(9.81)] {
-            assert!(
-                matches!(
-                    decode(vec![gravity_load(magnitude.clone(), down())]).as_deref(),
-                    Ok([LoadSpec::Gravity(GravitySpec { magnitude: m, .. })]) if *m == 9.81
-                ),
-                "{magnitude:?}"
+                decoded.iter().map(magnitude_of).collect::<Vec<_>>(),
+                [250.0],
+                "{path}"
             );
         }
     }
