@@ -109,7 +109,7 @@ export const DiagnosticsPanel: Component<DiagnosticsPanelProps> = (props) => {
     }
   }
 
-  function sourceChipClass(source: 'compile' | 'tessellation'): string {
+  function sourceChipClass(source: DiagnosticSource): string {
     switch (source) {
       case 'compile': return styles.compileChip;
       case 'tessellation': return styles.tessellationChip;
