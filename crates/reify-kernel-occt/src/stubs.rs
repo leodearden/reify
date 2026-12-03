@@ -1,8 +1,18 @@
-//! Stub types for when OCCT libraries are not available at build time.
+//! OCCT-free stand-ins for `OcctKernel` and `OcctKernelHandle`, compiled only
+//! under `not(has_occt)`.
 //!
-//! These provide the same public API surface as the real OcctKernel and
-//! OcctKernelHandle, but all operations return errors. This allows
-//! downstream crates to compile and fail gracefully at runtime.
+//! They mirror what code compiled without OCCT reaches: `OCCT_AVAILABLE`
+//! (lib.rs; `false` here), `OcctKernelHandle::spawn`, the `GeometryKernel`
+//! impl on `OcctKernelHandle` and the `WarmStartable` impls. Every geometry
+//! operation through them returns an error.
+//!
+//! Their other inherent methods are conveniences with no parity claim. The
+//! real types carry methods these lack, including `OcctKernelHandle`'s
+//! `call` / `ChannelDied` transport, so a caller of one fails to compile in an
+//! OCCT-free build: loudly, not silently.
+//!
+//! No gate compiles this configuration (the INV-GEO-4 note in
+//! `docs/invariants.md`).
 
 use crate::{
     BooleanOpHistoryRecords, Curvature, LocalFeatureOpHistoryRecords, LoftOpHistoryRecords,
