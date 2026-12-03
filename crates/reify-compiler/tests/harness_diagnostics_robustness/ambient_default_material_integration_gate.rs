@@ -154,10 +154,10 @@ structure def Bracket : Physical {{
 /// `ambient_defaults.rs::purpose_entry_wins_over_file_entry_innermost`
 /// (referenced here, NOT duplicated).
 ///
-/// **Positive-eval direction** — "a structure governed by the purpose evaluates
-/// to aluminum" — is DEFERRED to #4639 and is NOT asserted here per the task
-/// DISPOSITION: unsatisfiable on v1 (grammar forbids structures in purpose
-/// bodies; B/DD6 declines purpose-scoped injection into file-level structures).
+/// **Positive-eval direction** — "a structure defined in the purpose evaluates
+/// to aluminum" — is NOT asserted here: this source defines no structure inside
+/// the purpose. #4639 landed it, and
+/// `crates/reify-eval/tests/structure_in_purpose_ambient_eval.rs` pins it.
 #[test]
 fn row_4_purpose_file_coexistence_no_cross_scope_dup() {
     let source = format!(

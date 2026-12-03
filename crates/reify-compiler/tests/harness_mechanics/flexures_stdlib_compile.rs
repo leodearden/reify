@@ -606,16 +606,14 @@ fn flexure_compliance_constrains_yield_margin_upper_bound() {
 /// to the `__flexure_compliance_get` Rust intrinsic, which reads the reserved
 /// hidden field `__flexure_compliance` set by PRB ctors (γ / δ / ε / ζ / η /
 /// θ) on the joint Map and returns it, or — for a non-joint arg — a Rust-built
-/// sentinel default record. The joint parameter is now typed `Length` (λ
-/// retargeted the β `Real` placeholder so the accessor overload-matches a
-/// PRB-ctor joint, whose native-builtin return type is inferred as its first
-/// LENGTH arg) until KCC-ζ (task 3845) lands the per-kind joint structures so
-/// we can retarget to `DrivingJoint` / `Joint`.
+/// sentinel default record. The joint parameter is typed against the nominal
+/// `FlexureJoint` marker (task #5476); the λ-era `Length` placeholder is
+/// retired — see the HISTORY note in the test body.
 ///
 /// Test pins two contracts:
 ///
-///   (a) Signature shape — the function is `pub`, takes one `joint : Length`
-///       parameter (λ retarget; see above), and returns
+///   (a) Signature shape — the function is `pub`, takes one `joint : FlexureJoint`
+///       parameter (see above), and returns
 ///       `Type::StructureRef("FlexureCompliance")`.
 ///       The structure-ref return type pins the type-resolution path that
 ///       `fn_signature_type_resolution_tests.rs::
