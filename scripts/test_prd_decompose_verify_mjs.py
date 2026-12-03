@@ -1592,6 +1592,15 @@ class TestMjsAggregateRelayFailsClosed(unittest.TestCase, _MjsScenarioMixin):
         self._assert_fails_closed(verdict, leaves_total=1)
 
     @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_a_throwing_relay_blocks_and_names_the_error(self):
+        """agent() throws once a turn budget is spent: a verdict still comes back."""
+        verdict, _ = self._run_scenario(
+            self._ONE_LEAF,
+            self._relayed_by('() => { throw new Error("budget exhausted"); }'))
+        self._assert_fails_closed(verdict, leaves_total=1)
+        self.assertIn("threw: budget exhausted", verdict["summary"])
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
     def test_a_misaligned_relay_blocks(self):
         tampers = (
             ("a dropped row", "v.leaf_dispositions.pop()"),

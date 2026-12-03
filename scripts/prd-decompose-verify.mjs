@@ -589,6 +589,23 @@ function alignedVerdict(relayed, held, leavesTotal) {
         leavesTotal);
 }
 
+// Run the Aggregate agent and return the verdict to trust.  agent() throws
+// once a turn budget is spent, so a throw is a relay failure too: it blocks
+// rather than rejecting the whole workflow.
+async function relayedVerdict(aggregateInput, held) {
+    const leavesTotal = aggregateInput.leaves.length;
+    let relayed;
+    try {
+        relayed = await agent( // eslint-disable-line no-undef
+            aggregatePrompt(aggregateInput),
+            { label: "aggregate", phase: "Aggregate", schema: AGGREGATE_SCHEMA, model: "haiku", effort: "low" }
+        );
+    } catch (e) {
+        return relayFailedVerdict(`threw: ${e?.message ?? String(e)}`, leavesTotal);
+    }
+    return alignedVerdict(relayed, held, leavesTotal);
+}
+
 // The workflow's return: the verdict less its rows, plus each row as a
 // leaf_verdicts element with its leaf's own report zipped back (§5.4).
 function workflowReturn(verdict, held) {
@@ -867,11 +884,7 @@ REQUIRED by the schema — report 0/0, because nothing was adjudicated):
         leaves: leaves.map((leaf, idx) => ({ label: leafLabelFor(leaf, idx) })),
         leaf_results: outcomes.map(outcome => (outcome ? outcome.leafResult : null)),
     };
-    const relayed = await agent( // eslint-disable-line no-undef
-        aggregatePrompt(aggregateInput),
-        { label: "aggregate", phase: "Aggregate", schema: AGGREGATE_SCHEMA, model: "haiku", effort: "low" }
-    );
-    const verdict = alignedVerdict(relayed, held, leaves.length);
+    const verdict = await relayedVerdict(aggregateInput, held);
 
     for (const row of verdict.leaf_dispositions) {
         log(`${row.label}: ${row.disposition}` // eslint-disable-line no-undef
