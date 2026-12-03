@@ -1034,7 +1034,7 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunctionInfo] = &[
     BuiltinFunctionInfo {
         name: "gradient",
         signature: "gradient(field: Field<Point<N, Length>, Scalar<Q>>) -> Field<Point<N, Length>, Vector<N, Q/Length>>",
-        doc: "Gradient of a scalar field, as a field. Takes the field only; sample the result with `sample`. Vector-valued fields are rejected.",
+        doc: "Gradient of a scalar field, as a field. Takes the field only; sample the result with `sample`. A vector-valued field is not supported: the call is accepted, but sampling its gradient gives undef.",
         sort_group: "10-field",
     },
     BuiltinFunctionInfo {
@@ -2932,10 +2932,7 @@ type Speed = Length
 
         for (name, sample) in rows {
             let signature = served_signature(&items, name);
-            let served_return = signature
-                .rsplit_once("->")
-                .map(|(_, ret)| ret.trim())
-                .unwrap_or_else(|| panic!("{name}: signature has no return type: {signature}"));
+            let served_return = served_return(&signature);
             let served_params = served_param_names(&signature);
 
             let source = format!("structure def S {{\n    let d = {name}({sample})\n}}\n");
@@ -3122,10 +3119,6 @@ type Speed = Length
     /// observable: were the compiler to fall back to the operand's type, the
     /// result dimension would no longer be the operand's divided by a Length
     /// power. Parameter and codomain spellings are not compared.
-    ///
-    /// `sample` returns the codomain of its field argument: the compiler's
-    /// codomain for the call must equal the field's, and the served return
-    /// must be the codomain slot of the served first parameter's `Field<D, C>`.
     #[test]
     fn differential_operator_completion_rows_claim_the_compiler_codomain() {
         let items = compute_completions(
@@ -3175,7 +3168,22 @@ type Speed = Length
                 result.cell_type
             );
         }
+    }
 
+    /// `sample` returns the codomain of its field argument.
+    ///
+    /// The compiler's type for `sample(f, ..)` must equal the codomain of
+    /// `f`'s field type, and the served return must be the codomain slot of
+    /// the served first parameter's `Field<D, C>`. The first is a premise
+    /// about the compiler that reads no served row; the second is the served
+    /// row agreeing with itself.
+    #[test]
+    fn sample_completion_row_returns_its_field_codomain() {
+        let items = compute_completions(
+            reify_test_support::bracket_source(),
+            &test_uri(),
+            Position::new(1, 0),
+        );
         let signature = served_signature(&items, "sample");
         let source = "structure def S {\n    param f : Field<Point3<Length>, Length>\n    \
                       let r = sample(f, point3(0mm, 0mm, 0mm))\n}\n";
@@ -3308,13 +3316,8 @@ type Speed = Length
         // `bbox` is the 2-point CONSTRUCTOR. Its entry used to declare the
         // one-argument `bbox(solid)`, which is `bounding_box`'s signature.
         let bbox_sig = builtin_signature("bbox");
-        let params = bbox_sig
-            .split_once('(')
-            .and_then(|(_, rest)| rest.rsplit_once(')'))
-            .map(|(params, _)| params)
-            .unwrap_or_else(|| panic!("bbox signature must be a call form; got: {bbox_sig}"));
         assert_eq!(
-            params.split(',').count(),
+            served_params(bbox_sig).len(),
             2,
             "bbox takes two corner points; the 1-arg form is `bounding_box`. got: {bbox_sig}"
         );
