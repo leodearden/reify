@@ -90,14 +90,24 @@ enum AppliedKind {
 /// Applying TractionLoad and BodyForce on every solver path is owned by #5800.
 const TRACTION_AND_BODY_FORCE_OWNER: u32 = 5800;
 
+/// Honouring PressureLoad and Gravity on the buckling column is owned by #7081.
+const BUCKLING_PRESSURE_AND_GRAVITY_OWNER: u32 = 7081;
+
 /// Which load kinds each solver path honours: a kind `path` does not honour
 /// yet is refused, naming the live task that owns honouring it there.
 fn honoured_kind(path: LoadPath, kind: LoadKind) -> Result<AppliedKind, HonourOwner> {
     let owned_by = |task| Err(HonourOwner { on: path.on(), task });
     match (kind, path) {
         (LoadKind::Point, _) => Ok(AppliedKind::Point),
-        (LoadKind::Pressure, _) => Ok(AppliedKind::Pressure),
-        (LoadKind::Gravity, _) => Ok(AppliedKind::Gravity),
+        (LoadKind::Pressure | LoadKind::Gravity, LoadPath::BucklingColumn) => {
+            owned_by(BUCKLING_PRESSURE_AND_GRAVITY_OWNER)
+        }
+        (LoadKind::Pressure, LoadPath::ElasticBox | LoadPath::ElasticRealized) => {
+            Ok(AppliedKind::Pressure)
+        }
+        (LoadKind::Gravity, LoadPath::ElasticBox | LoadPath::ElasticRealized) => {
+            Ok(AppliedKind::Gravity)
+        }
         (LoadKind::Traction | LoadKind::BodyForce, _) => owned_by(TRACTION_AND_BODY_FORCE_OWNER),
     }
 }

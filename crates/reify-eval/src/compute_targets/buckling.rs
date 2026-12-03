@@ -18,11 +18,11 @@
 //!
 //! # Cache-hit contract (§3 + Final-gate)
 //!
-//! `solver::buckling` is deliberately NOT added to `significance_filter::is_opted_in`
-//! (that, plus BucklingResult-shape comparison, is task θ/3457). The cache-hit
-//! signal relies on the generic Final-gate in `engine_eval.rs` (~:2808-2860)
-//! which short-circuits re-dispatch when all inputs AND the output VC are
-//! already `Freshness::Final` from a prior `Engine::eval()` call.
+//! `solver::buckling` is on the `significance_filter::is_opted_in` allowlist,
+//! so a re-dispatched result is compared under that filter's per-field policy
+//! before it invalidates downstream cells. The generic Final-gate in
+//! `engine_eval.rs` short-circuits re-dispatch when all inputs AND the output
+//! VC are already `Freshness::Final` from a prior `Engine::eval()` call.
 //!
 //! # Field-population contract for `pre_stress` (task 4084/α)
 //!
@@ -74,7 +74,10 @@
 //! # reference_load param for critical_load
 //!
 //! The kernel returns a dimensionless multiplier λ (λ × F_applied = P_cr).
-//! The `critical_load(result, reference_load)` helper in solver_buckling.ri
+//! F_applied is the sum of the `PointLoad` forces in `loads`
+//! ([`reference_load`]); a load kind the buckling column does not honour, or
+//! a zero total, is refused, never replaced by a stand-in load. The
+//! `critical_load(result, reference_load)` helper in solver_buckling.ri
 //! takes an explicit `reference_load: Force` param — see design decision DD-1
 //! in .task/plan.json and the non-blocking escalate_info filed at task 3454.
 
@@ -93,8 +96,8 @@ use reify_solver_elastic::{
 };
 
 use super::stdlib_inputs::{
-    BucklingMode, BucklingOptions, DecodeStdlibInput, InputDecodeError, LoadPath, LoadSpec,
-    decode_loads, read_positional,
+    BucklingMode, BucklingOptions, DecodeFailure, DecodeStdlibInput, InputDecodeError, LoadPath,
+    LoadSpec, decode_loads, read_positional,
 };
 use crate::arg_acceptance::length_spec;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
@@ -108,7 +111,8 @@ use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 /// [1] length    : Length             (Value::Scalar { dimension: LENGTH })
 /// [2] width     : Length             (Value::Scalar { dimension: LENGTH })
 /// [3] height    : Length             (Value::Scalar { dimension: LENGTH })
-/// [4] loads     : List<…>            (Value::List; PointLoad forces are summed)
+/// [4] loads     : List<…>            (Value::List; PointLoad forces are summed;
+///                                     another kind, or a zero total, is refused)
 /// [5] supports  : List<…>            (Value::List of FixedSupport StructureInstances)
 /// [6] options   : BucklingOptions    (Value::StructureInstance)
 /// ```
@@ -660,35 +664,41 @@ fn read_buckling_inputs(value_inputs: &[Value]) -> Result<BucklingInputs, InputD
         length: read_positional(&value_inputs[1], "length", &length_spec())?,
         width: read_positional(&value_inputs[2], "width", &length_spec())?,
         height: read_positional(&value_inputs[3], "height", &length_spec())?,
-        total_load: total_point_load(&value_inputs[4])?,
+        total_load: reference_load(&value_inputs[4])?,
     })
 }
 
-/// Sum the `force` of every `PointLoad` the `loads` list decodes to; other
-/// load kinds do not contribute. Falls back to 1.0 N when the total is zero.
-fn total_point_load(val: &Value) -> Result<f64, InputDecodeError> {
-    let total: f64 = decode_loads(val, LoadPath::BucklingColumn)?
+/// The load λ scales: the sum of the `PointLoad` forces the `loads` list
+/// decodes to on the buckling column, which refuses every other kind. A zero
+/// total has no meaningful λ, so it is refused. A list whose every load was
+/// omitted as unresolved is `Unresolved`: the quiet failure of decision 2.
+fn reference_load(val: &Value) -> Result<f64, InputDecodeError> {
+    let loads = decode_loads(val, LoadPath::BucklingColumn)?;
+    let total: f64 = loads
         .iter()
         .map(|load| match load {
             LoadSpec::Point(point) => point.force,
-            LoadSpec::Pressure(_) | LoadSpec::Gravity(_) => 0.0,
+            LoadSpec::Pressure(_) | LoadSpec::Gravity(_) => unreachable!(
+                "the BucklingColumn row of stdlib_inputs::loads::honoured_kind refuses \
+                 PressureLoad and Gravity; a row that honours one must apply it here"
+            ),
         })
         .sum();
-    // Guard: fall back to 1.0 N when no load magnitude was extracted.
-    //
-    // This is intentionally chosen as a non-zero sentinel, NOT an arbitrary
-    // default.  The kernel returns a dimensionless multiplier λ such that
-    // P_cr = λ × F_applied.  With F_applied = 1 N, the eigenvalue itself equals
-    // P_cr in Newtons — the same convention used by euler_column_pin_pin.rs.
-    //
-    // Risk: a genuinely zero or mis-shaped load list (e.g., structs with no
-    // "force" field) silently receives this sentinel rather than surfacing an
-    // error.  The critical_load helper in solver_buckling.ri requires the caller
-    // to supply an explicit reference_load precisely because the trampoline does
-    // not store the applied load in the result — so incorrect load extraction
-    // will produce a plausible-but-wrong critical load rather than a crash.
-    // Diagnostic emission for this case is deferred to task θ/3457.
-    Ok(if total == 0.0 { 1.0 } else { total })
+    if total != 0.0 {
+        return Ok(total);
+    }
+    let every_load_unresolved =
+        loads.is_empty() && matches!(val, Value::List(items) if !items.is_empty());
+    Err(if every_load_unresolved {
+        InputDecodeError::new("loads", None, DecodeFailure::Unresolved)
+    } else {
+        InputDecodeError::wrong_shape(
+            "loads",
+            None,
+            "a non-zero total PointLoad force",
+            "0 N".to_string(),
+        )
+    })
 }
 
 // ── Persistent-cache value bridge (task #3459 step-4) ────────────────────────
@@ -1322,12 +1332,12 @@ mod tests {
     }
 
     #[test]
-    fn total_point_load_sums_point_load_forces() {
+    fn reference_load_sums_point_load_forces() {
         let loads = Value::List(vec![
             point_load(scalar(600.0, DimensionVector::FORCE)),
             point_load(scalar(400.0, DimensionVector::FORCE)),
         ]);
-        assert_eq!(super::total_point_load(&loads), Ok(1000.0));
+        assert_eq!(super::reference_load(&loads), Ok(1000.0));
     }
 
     /// `solve_buckling_trampoline` on `buckling_inputs` with `loads` at [4]
@@ -1463,8 +1473,8 @@ mod tests {
     }
 
     #[test]
-    fn total_point_load_rejects_a_non_list_and_a_wrong_dimension_force() {
-        let non_list = super::total_point_load(&Value::Real(1.0));
+    fn reference_load_rejects_a_non_list_and_a_wrong_dimension_force() {
+        let non_list = super::reference_load(&Value::Real(1.0));
         assert!(
             matches!(
                 non_list,
@@ -1477,7 +1487,7 @@ mod tests {
             "a non-List loads value must be a WrongShape at loads, got {non_list:?}"
         );
         let length_force = point_load(scalar(2.0, DimensionVector::LENGTH));
-        let wrong = super::total_point_load(&Value::List(vec![length_force]));
+        let wrong = super::reference_load(&Value::List(vec![length_force]));
         assert!(
             matches!(
                 &wrong,
