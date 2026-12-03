@@ -1234,6 +1234,7 @@ class PhaseReportTests(unittest.TestCase):
         )
         self.assertEqual(idle["strata"], [])
         self.assertEqual(report["discarded"], {"outside-windows": 2})
+        self.assertNotIn("comparison", report)
 
     def assert_usage_error(self, *args, mentions=()):
         proc = run_tool("phase-report", "--ledger-dir", str(self.ledger), *args)
@@ -1291,6 +1292,96 @@ class PhaseReportTests(unittest.TestCase):
         by_cargo = self.report("--stratify", "agent-cargo")
         self.assertEqual(by_cargo["stratify"], "agent-cargo")
         self.assertEqual(strata(by_cargo), [(1, 1000), (3, 3000)])
+
+    ARM_A, ARM_B = at_utc(2026, 11, 2), at_utc(2026, 11, 9)
+    AB_WINDOWS = (
+        "--window", "w100=2026-11-02T00:00:00/2026-11-09T00:00:00",
+        "--window", "w300=2026-11-09T00:00:00/2026-11-16T00:00:00",
+    )
+
+    @staticmethod
+    def arm(start, stratum, walls, release_in=None):
+        """Records in stratum `stratum`: debug_nextest = wall - 600; release_nextest in the first `release_in`."""
+        records = []
+        for k, wall in enumerate(walls):
+            steps = [phase_step("debug_nextest", wall - 600, runs=(stratum, stratum))]
+            if release_in is not None and k < release_in:
+                steps.append(phase_step("release_nextest", 300 + k))
+            records.append(run_record(start + 3600 * stratum + 60 * k, wall, steps))
+        return records
+
+    def compare(self, *extra):
+        return self.report(*self.AB_WINDOWS, "--compare", "w100", "w300", *extra)["comparison"]
+
+    def test_compare_constant_arms_give_an_exact_interval(self):
+        self.write_ledger(self.arm(self.ARM_A, 1, [3600] * 3) + self.arm(self.ARM_B, 1, [3000] * 3))
+        comparison = self.compare("--min-samples", "3", "--bootstrap-reps", "200", "--seed", "5")
+        exact = {"median_diff": -600, "low": -600, "high": -600}
+        self.assertEqual(
+            comparison,
+            {"a": "w100", "b": "w300", "bootstrap": {"reps": 200, "seed": 5, "level": 0.95}, "strata": [
+                {"stratum": 1, "samples": {"a": 3, "b": 3}, "conclusive": True,
+                 "wall_secs": exact, "phases": {"debug_nextest": exact}},
+            ]},
+        )
+
+    def test_compare_identical_arms_give_zero(self):
+        self.write_ledger(self.arm(self.ARM_A, 2, [3600] * 4) + self.arm(self.ARM_B, 2, [3600] * 4))
+        (stratum,) = self.compare("--min-samples", "4")["strata"]
+        self.assertEqual(stratum["wall_secs"], {"median_diff": 0, "low": 0, "high": 0})
+
+    def test_compare_defaults_and_same_seed_is_deterministic(self):
+        self.write_ledger(
+            self.arm(self.ARM_A, 1, [3000, 3300, 3600, 4000, 4200])
+            + self.arm(self.ARM_B, 1, [2800, 2900, 3500, 3700, 3900])
+        )
+        args = ("phase-report", "--ledger-dir", str(self.ledger), *self.AB_WINDOWS,
+                "--compare", "w100", "w300", "--min-samples", "5")
+        first, second = run_tool(*args), run_tool(*args)
+        self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr + second.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        comparison = json.loads(first.stdout)["comparison"]
+        self.assertEqual(comparison["bootstrap"], {"reps": 2000, "seed": 0, "level": 0.95})
+        wall = comparison["strata"][0]["wall_secs"]
+        self.assertEqual(wall["median_diff"], 3500 - 3600)
+        self.assertLessEqual(wall["low"], wall["high"])
+
+    def test_compare_thin_or_one_sided_stratum_is_null(self):
+        self.write_ledger(
+            self.arm(self.ARM_A, 1, [3600] * 3) + self.arm(self.ARM_B, 1, [3000] * 3)
+            + self.arm(self.ARM_A, 2, [4000] * 3) + self.arm(self.ARM_B, 2, [3900])
+            + self.arm(self.ARM_B, 3, [5000, 5100])
+        )
+        strata = self.compare("--min-samples", "3")["strata"]
+        self.assertEqual([s["stratum"] for s in strata], [1, 2, 3])
+        self.assertTrue(strata[0]["conclusive"])
+        self.assertEqual(
+            strata[1:],
+            [
+                {"stratum": 2, "samples": {"a": 3, "b": 1}, "conclusive": False,
+                 "wall_secs": None, "phases": {"debug_nextest": None}},
+                {"stratum": 3, "samples": {"a": 0, "b": 2}, "conclusive": False,
+                 "wall_secs": None, "phases": {"debug_nextest": None}},
+            ],
+        )
+
+    def test_compare_thin_phase_is_null_while_wall_is_filled(self):
+        self.write_ledger(
+            self.arm(self.ARM_A, 1, [3600] * 3, release_in=3) + self.arm(self.ARM_B, 1, [3000] * 3, release_in=2)
+        )
+        (stratum,) = self.compare("--min-samples", "3")["strata"]
+        self.assertTrue(stratum["conclusive"])
+        self.assertEqual(stratum["wall_secs"]["median_diff"], -600)
+        self.assertEqual(stratum["phases"]["debug_nextest"]["median_diff"], -600)
+        self.assertIsNone(stratum["phases"]["release_nextest"])
+
+    def test_compare_undefined_label_exits_2(self):
+        self.standard_ledger()
+        self.assert_usage_error(*self.AB_WINDOWS, "--compare", "w100", "w999", mentions=("w999",))
+
+    def test_compare_without_windows_exits_2(self):
+        self.standard_ledger()
+        self.assert_usage_error("--compare", "w100", "w300", mentions=("--window",))
 
 
 def load_events(journal):
