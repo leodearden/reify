@@ -9,6 +9,8 @@ It handles:
   - Binding premise records to α probe-set dicts  (negative-assertion mandate)
   - Synthesizing α result records into a batch verdict
     (blocking on FAIL / UNPROVABLE / HARNESS_ERROR)
+  - Aggregating the workflow's per-leaf results into its batch verdict
+    (the .mjs relays this; it computes no disposition itself)
 
 CLI subcommands:
     print-schema                  — emit the JSON schemas pdv publishes:
@@ -25,6 +27,12 @@ CLI subcommands:
                                     block, so a batch can exit 0 having
                                     verified nothing.  Read `executed` against
                                     `total` before trusting it.
+    aggregate <leaf_results.json | -> — emit the workflow's WorkflowVerdict
+                                    from its per-leaf results (PRD §5.4):
+                                    every disposition, counter, dropped-leaf
+                                    label and the summary; exit 0 (nothing
+                                    blocks), 1 (blocks) or 64 (bad input).
+                                    Exit 0 is not a pass: read `disposition`.
 
 Reuses α (`prd-capability-check.py`) in-process via importlib — the same loader
 pattern used by `_pcc_test_support.py` — and imports α's vocabulary through that
@@ -477,7 +485,13 @@ class LeafResultStatus(StrEnum):
 
 @dataclass(frozen=True)
 class LeafDispositionRow:
-    """One leaf's disposition and counters; never its report (PRD D7)."""
+    """One leaf's disposition and counters; never its report (PRD D7).
+
+    report_kind is the status of the leaf result the row was computed from.  It
+    names which report the .mjs zips back onto the row, so the .mjs can check
+    the row belongs to the result it holds at that index; the report itself
+    never crosses the Aggregate relay.
+    """
     label: str
     disposition: LeafDisposition
     blocks: bool
@@ -486,6 +500,7 @@ class LeafDispositionRow:
     total: int
     malformed: Tuple[str, ...]
     fixture_absent: Tuple[str, ...]
+    report_kind: LeafResultStatus
 
 
 @dataclass(frozen=True)
@@ -504,6 +519,60 @@ class WorkflowVerdict:
     not_verified_leaves: Tuple[str, ...]
     malformed_records: int
     fixture_absent_records: int
+
+
+@dataclass(frozen=True)
+class LeafVerdictCounters:
+    """A synthesized leaf's BatchVerdict without its report (PRD D7)."""
+    blocks: bool
+    blocking: Tuple[str, ...]
+    executed: int
+    total: int
+    malformed: Tuple[str, ...]
+    fixture_absent: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class LeafResult:
+    """One leaf's stage-3 result: a verdict iff synthesized, a reason iff
+    its Synthesize agent failed (PRD D6)."""
+    label: str
+    status: LeafResultStatus
+    verdict: Optional[LeafVerdictCounters]
+    reason: Optional[str]
+
+    def __post_init__(self):
+        _require_iff(self.status, "verdict", self.verdict,
+                     self.status is LeafResultStatus.SYNTHESIZED)
+        _require_iff(self.status, "reason", self.reason,
+                     self.status is LeafResultStatus.SYNTHESIZE_FAILED)
+
+
+def _require_iff(status: LeafResultStatus, name: str, value: Any, required: bool) -> None:
+    if required and value is None:
+        raise ValueError(f"a leaf result with status {status.value} needs a {name}")
+    if not required and value is not None:
+        raise ValueError(
+            f"a leaf result with status {status.value} carries no {name}, got {value!r}")
+
+
+@dataclass(frozen=True)
+class AggregateInput:
+    """PRD §5.4's aggregate input: the submitted leaves' labels, in order, and
+    one result per leaf the pipeline returned, None where it dropped one.
+
+    A result has no label of its own to be named by when it is dropped, so a
+    result with no submitted leaf is refused rather than labelled here: label
+    rules have one home, the .mjs's leafLabelFor.
+    """
+    leaf_labels: Tuple[str, ...]
+    leaf_results: Tuple[Optional[LeafResult], ...]
+
+    def __post_init__(self):
+        if len(self.leaf_results) > len(self.leaf_labels):
+            raise ValueError(
+                f"leaf_results has {len(self.leaf_results)} entries but leaves has "
+                f"{len(self.leaf_labels)}: a result with no submitted leaf has no label")
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +757,251 @@ def synthesize_batch(role_results: Dict[str, List[Dict[str, Any]]]) -> BatchVerd
 
 
 # ---------------------------------------------------------------------------
+# parse_aggregate_input() — the aggregate input JSON → AggregateInput
+# ---------------------------------------------------------------------------
+#
+# Every refusal names the JSON path and the value it found there, e.g.
+# `leaf_results[1].verdict.executed must be an integer, got True`.  No key is
+# ignored: each object refuses one it does not read, so nothing (a report, say:
+# PRD D7) rides through the aggregate input unread.
+
+_AGGREGATE_INPUT_FIELDS = ("leaves", "leaf_results")
+_LEAF_FIELDS = ("label",)
+
+def _is_integer(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _expect(value: Any, path: str, is_kind, kind: str) -> Any:
+    if not is_kind(value):
+        raise ValueError(f"{path} must be {kind}, got {value!r}")
+    return value
+
+
+def _field_names(dataclass_type: type) -> Tuple[str, ...]:
+    return tuple(field.name for field in dataclasses.fields(dataclass_type))
+
+
+def _member_path(path: str, key: str) -> str:
+    return f"{path}.{key}" if path else key
+
+
+def _member(obj: Dict[str, Any], key: str, path: str) -> Tuple[Any, str]:
+    """obj[key] and its JSON path, refusing its absence."""
+    member_path = _member_path(path, key)
+    if key not in obj:
+        raise ValueError(f"{member_path} is missing")
+    return obj[key], member_path
+
+
+def _elements(value: Any, path: str):
+    """(path, element) for each element of the JSON array `value`."""
+    _expect(value, path, lambda v: isinstance(v, list), "an array")
+    return [(f"{path}[{index}]", element) for index, element in enumerate(value)]
+
+
+def _object(value: Any, path: str) -> Dict[str, Any]:
+    return _expect(value, path, lambda v: isinstance(v, dict), "an object")
+
+
+def _closed(obj: Dict[str, Any], path: str, fields: Tuple[str, ...]) -> Dict[str, Any]:
+    """obj, refusing a key outside `fields`."""
+    for key in obj:
+        if key not in fields:
+            raise ValueError(f"{_member_path(path, key)} is not a field here; "
+                             f"the fields are {', '.join(fields)}")
+    return obj
+
+
+def _string_field(obj: Dict[str, Any], key: str, path: str) -> str:
+    return _expect(*_member(obj, key, path), lambda v: isinstance(v, str), "a string")
+
+
+def _integer_field(obj: Dict[str, Any], key: str, path: str) -> int:
+    return _expect(*_member(obj, key, path), _is_integer, "an integer")
+
+
+def _boolean_field(obj: Dict[str, Any], key: str, path: str) -> bool:
+    return _expect(*_member(obj, key, path), lambda v: isinstance(v, bool), "a boolean")
+
+
+def _strings_field(obj: Dict[str, Any], key: str, path: str, *,
+                   optional: bool = False) -> Tuple[str, ...]:
+    """A list of strings; an optional one that is absent is empty."""
+    if optional and key not in obj:
+        return ()
+    return tuple(_expect(element, element_path, lambda v: isinstance(v, str), "a string")
+                 for element_path, element in _elements(*_member(obj, key, path)))
+
+
+def _status_field(obj: Dict[str, Any], path: str) -> LeafResultStatus:
+    value, status_path = _member(obj, "status", path)
+    statuses = [status.value for status in LeafResultStatus]
+    return LeafResultStatus(_expect(value, status_path, lambda v: v in statuses,
+                                    f"one of {statuses}"))
+
+
+def _leaf_verdict_counters(value: Any, path: str) -> LeafVerdictCounters:
+    verdict = _closed(_object(value, path), path, _field_names(LeafVerdictCounters))
+    return LeafVerdictCounters(
+        blocks=_boolean_field(verdict, "blocks", path),
+        blocking=_strings_field(verdict, "blocking", path),
+        executed=_integer_field(verdict, "executed", path),
+        total=_integer_field(verdict, "total", path),
+        malformed=_strings_field(verdict, "malformed", path, optional=True),
+        fixture_absent=_strings_field(verdict, "fixture_absent", path, optional=True),
+    )
+
+
+def _leaf_result(value: Any, path: str) -> Optional[LeafResult]:
+    if value is None:
+        return None
+    result = _closed(_expect(value, path, lambda v: isinstance(v, dict), "an object or null"),
+                     path, _field_names(LeafResult))
+    label = _string_field(result, "label", path)
+    status = _status_field(result, path)
+    verdict = (_leaf_verdict_counters(*_member(result, "verdict", path))
+               if "verdict" in result else None)
+    reason = _string_field(result, "reason", path) if "reason" in result else None
+    try:
+        return LeafResult(label=label, status=status, verdict=verdict, reason=reason)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def parse_aggregate_input(data: Any) -> AggregateInput:
+    """PRD §5.4's aggregate input as typed values.
+
+    Raises ValueError naming the offending JSON path and value, or the path of
+    a key outside its object's fields.
+    """
+    batch = _closed(_object(data, "the aggregate input"), "", _AGGREGATE_INPUT_FIELDS)
+    leaves = _elements(*_member(batch, "leaves", ""))
+    results = _elements(*_member(batch, "leaf_results", ""))
+    return AggregateInput(
+        leaf_labels=tuple(
+            _string_field(_closed(_object(leaf, leaf_path), leaf_path, _LEAF_FIELDS),
+                          "label", leaf_path)
+            for leaf_path, leaf in leaves),
+        leaf_results=tuple(_leaf_result(result, result_path)
+                           for result_path, result in results),
+    )
+
+
+# ---------------------------------------------------------------------------
+# aggregate() — per-leaf results → WorkflowVerdict (PRD §5.4)
+# ---------------------------------------------------------------------------
+
+def _dropped_leaf_labels(batch: AggregateInput) -> Tuple[str, ...]:
+    """A label for each leaf the pipeline dropped, in index order.
+
+    A null result is a leaf dropped at its own index, so the label carries that
+    index: two dropped leaves can share a label.  A leaf_results shorter than
+    the batch is a pipeline that broke its one-result-per-leaf contract; the
+    leaves past its end have no hole to name, so the gap is named as a count.
+    """
+    labels = [f"<dropped-leaf:{index}:{batch.leaf_labels[index]}>"
+              for index, result in enumerate(batch.leaf_results) if result is None]
+    missing = len(batch.leaf_labels) - len(batch.leaf_results)
+    if missing > 0:
+        labels.append(f"<dropped-leaf:contract-violation:{missing}>")
+    return tuple(labels)
+
+
+def _leaf_disposition_row(result: LeafResult) -> LeafDispositionRow:
+    """`blocks: False` is not verified: a synthesized leaf that executed no probe
+    is NOT_VERIFIED.  A failed Synthesize blocks, with nothing executed."""
+    if result.status is LeafResultStatus.UNENUMERATED:
+        counters = LeafVerdictCounters(blocks=False, blocking=(), executed=0, total=0,
+                                       malformed=(), fixture_absent=())
+        disposition = LeafDisposition.UNENUMERATED
+    elif result.status is LeafResultStatus.SYNTHESIZE_FAILED:
+        counters = LeafVerdictCounters(blocks=True, blocking=(result.label,), executed=0,
+                                       total=0, malformed=(), fixture_absent=())
+        disposition = LeafDisposition.BLOCKS
+    else:
+        counters = result.verdict
+        disposition = (LeafDisposition.BLOCKS if counters.blocks
+                       else LeafDisposition.NOT_VERIFIED if counters.executed == 0
+                       else LeafDisposition.VERIFIED)
+    return LeafDispositionRow(
+        label=result.label, disposition=disposition, blocks=counters.blocks,
+        blocking=counters.blocking, executed=counters.executed, total=counters.total,
+        malformed=counters.malformed, fixture_absent=counters.fixture_absent,
+        report_kind=result.status,
+    )
+
+
+def _labels_with(rows: Tuple[LeafDispositionRow, ...],
+                 disposition: LeafDisposition) -> Tuple[str, ...]:
+    return tuple(row.label for row in rows if row.disposition is disposition)
+
+
+def _summary(verdict: WorkflowVerdict) -> str:
+    """The one-line summary.  Even a PASS states how many leaves were probed.
+
+    Every leaf with no row was dropped, whether at its own index or past the
+    end of a short leaf_results.
+    """
+    if verdict.leaves_total == 0:
+        return "No leaves to verify."
+    if verdict.disposition is BatchDisposition.BLOCKS:
+        dropped = verdict.leaves_total - len(verdict.leaf_dispositions)
+        return (f"γ BLOCKS — {len(verdict.blocking)} premise(s)/leaf(ves) failed or dropped"
+                + (f" ({dropped} leaf(ves) dropped by pipeline errors)" if dropped > 0 else ""))
+    if verdict.disposition is BatchDisposition.INCOMPLETE:
+        unprobed = verdict.unenumerated_leaves + verdict.not_verified_leaves
+        return (f"γ INCOMPLETE — {verdict.leaves_probed} of {verdict.leaves_total} leaf(ves) "
+                "had a probe executed; nothing was falsified, but the unprobed remainder is "
+                "NOT verified and this is NOT a pass"
+                + (f". Never probed: {', '.join(unprobed)}" if unprobed else "")
+                + (f". {verdict.malformed_records} record(s) had no executed-probe evidence"
+                   if verdict.malformed_records > 0 else "")
+                + (f". {verdict.fixture_absent_records} probe(s) could not find their fixture"
+                   if verdict.fixture_absent_records > 0 else ""))
+    return (f"γ PASS — all {verdict.leaves_total} leaf(ves) verified "
+            f"({verdict.leaves_probed} probed)")
+
+
+def aggregate(batch: AggregateInput) -> WorkflowVerdict:
+    """The workflow's batch verdict (PRD §5.4).
+
+    Three outcomes, not two: INCOMPLETE sits between BLOCKS and PASS — nothing
+    was falsified, but something went unverified, so it is not a pass.  A leaf
+    counts as probed only when a probe executed: BLOCKS does not imply
+    evidence.  leaves_total is the submitted batch size, dropped leaves
+    included.  Zero leaves pass vacuously.
+    """
+    dropped = _dropped_leaf_labels(batch)
+    rows = tuple(_leaf_disposition_row(result)
+                 for result in batch.leaf_results if result is not None)
+    blocks = bool(dropped) or any(row.blocks for row in rows)
+    unenumerated = _labels_with(rows, LeafDisposition.UNENUMERATED)
+    not_verified = _labels_with(rows, LeafDisposition.NOT_VERIFIED)
+    malformed_records = sum(len(row.malformed) for row in rows)
+    fixture_absent_records = sum(len(row.fixture_absent) for row in rows)
+    unverified = unenumerated or not_verified or malformed_records or fixture_absent_records
+    counted = WorkflowVerdict(
+        disposition=(BatchDisposition.BLOCKS if blocks
+                     else BatchDisposition.INCOMPLETE if unverified
+                     else BatchDisposition.PASS),
+        blocks=blocks,
+        blocking=dropped + tuple(text for row in rows if row.blocks for text in row.blocking),
+        summary="",
+        leaf_dispositions=rows,
+        leaves_total=len(batch.leaf_labels),
+        leaves_probed=sum(1 for row in rows if row.executed > 0),
+        leaves_unenumerated=len(unenumerated),
+        leaves_not_verified=len(not_verified),
+        unenumerated_leaves=unenumerated,
+        not_verified_leaves=not_verified,
+        malformed_records=malformed_records,
+        fixture_absent_records=fixture_absent_records,
+    )
+    return dataclasses.replace(counted, summary=_summary(counted))
+
+
+# ---------------------------------------------------------------------------
 # published_schemas() — the JSON schemas `print-schema` emits
 # ---------------------------------------------------------------------------
 
@@ -810,7 +1124,7 @@ def _every_field_required(dataclass_type: type, properties: Dict[str, Any]) -> D
     """A serialised `dataclass_type`: its fields, every one required, typed by `properties`."""
     return {
         "type": "object",
-        "required": [f.name for f in dataclasses.fields(dataclass_type)],
+        "required": list(_field_names(dataclass_type)),
         "properties": properties,
     }
 
@@ -826,6 +1140,7 @@ def _aggregate_schema() -> Dict[str, Any]:
         "total": {"type": "integer"},
         "malformed": _string_list(),
         "fixture_absent": _string_list(),
+        "report_kind": pcc.enum_schema(LeafResultStatus),
     })
     return _every_field_required(WorkflowVerdict, {
         "disposition": pcc.enum_schema(BatchDisposition),
@@ -948,7 +1263,45 @@ def _parse_results_file(path: str) -> Dict[str, List[Dict[str, Any]]]:
 
 
 # ---------------------------------------------------------------------------
-# main() — CLI entry-point with bind / synthesize subcommands
+# _run_aggregate() — the aggregate subcommand
+# ---------------------------------------------------------------------------
+
+def _read_aggregate_input(path: str) -> AggregateInput:
+    """Read and parse the aggregate input from `path`, or stdin for `-`.
+
+    Raises:
+        OSError: if the file cannot be read.
+        ValueError: if it is not valid JSON or not a valid aggregate input.
+    """
+    if path == "-":
+        text = sys.stdin.read()
+    else:
+        with open(path) as fh:
+            text = fh.read()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"the aggregate input is not valid JSON: {exc}") from exc
+    return parse_aggregate_input(data)
+
+
+def _run_aggregate(path: str) -> int:
+    try:
+        batch = _read_aggregate_input(path)
+    except OSError as exc:
+        sys.stderr.write(f"error: cannot read the aggregate input: {exc}\n")
+        return 64
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 64
+    verdict = aggregate(batch)
+    sys.stdout.write(json.dumps(dataclasses.asdict(verdict), indent=4))
+    sys.stdout.write("\n")
+    return 1 if verdict.blocks else 0
+
+
+# ---------------------------------------------------------------------------
+# main() — CLI entry-point
 # ---------------------------------------------------------------------------
 
 def main(argv: List[str]) -> int:
@@ -958,6 +1311,7 @@ def main(argv: List[str]) -> int:
         prd-decompose-verify.py print-schema
         prd-decompose-verify.py bind      <premises.json>
         prd-decompose-verify.py synthesize <results.json>
+        prd-decompose-verify.py aggregate <leaf_results.json | ->
 
     Subcommands:
         print-schema  Emit published_schemas() as JSON to stdout.  Exit 0.
@@ -979,16 +1333,25 @@ def main(argv: List[str]) -> int:
                         executed        int   — records with probe evidence
                         total           int   — records synthesized
 
+        aggregate   Read PRD §5.4's {leaves, leaf_results} from the file, or
+                    stdin for `-`, emit the WorkflowVerdict JSON to stdout:
+                    the batch disposition (BLOCKS / INCOMPLETE / PASS), one
+                    leaf_dispositions row per non-null leaf result, the
+                    counters, the dropped-leaf labels and the summary.
+                    Exit 0 if nothing blocks, 1 if it blocks, 64 on error;
+                    a refusal names the JSON path and the value found there.
+
     Exit codes:
-        0   success (bind: OK; synthesize: nothing blocks)
-        1   synthesize: at least one evidence-backed probe blocks
+        0   success (bind: OK; synthesize / aggregate: nothing blocks)
+        1   synthesize / aggregate: something blocks
         64  usage / argument / IO / parse error  (sysexits EX_USAGE)
 
     IMPORTANT — exit 0 is NOT by itself a clean pass.  MALFORMED and
     fixture-absent records do not block, so a batch can exit 0 having verified
     nothing.  A caller that wants "verified" rather than merely "not falsified"
     must additionally require empty `malformed` and `fixture_absent` and read
-    `executed` against `total`.
+    `executed` against `total`.  For aggregate, read `disposition`: INCOMPLETE
+    exits 0 too.
     """
     parser = argparse.ArgumentParser(
         prog="prd-decompose-verify.py",
@@ -1008,6 +1371,12 @@ def main(argv: List[str]) -> int:
                             help="Synthesize α result records into a BatchVerdict.")
     syn_p.add_argument("results", metavar="RESULTS_JSON",
                        help="Path to a {prover:[...], adversary:[...]} results JSON file.")
+
+    agg_p = sub.add_parser("aggregate",
+                           help="Compute the workflow's batch verdict from its per-leaf results.")
+    agg_p.add_argument("leaf_results", metavar="LEAF_RESULTS_JSON",
+                       help="Path to a {leaves, leaf_results} JSON file (PRD §5.4), "
+                            "or - for stdin.")
 
     try:
         args = parser.parse_args(argv)
@@ -1061,6 +1430,9 @@ def main(argv: List[str]) -> int:
         sys.stdout.write(json.dumps(dataclasses.asdict(bv), indent=4))
         sys.stdout.write("\n")
         return 1 if bv.blocks else 0
+
+    if args.subcmd == "aggregate":
+        return _run_aggregate(args.leaf_results)
 
     # Should not reach here
     sys.stderr.write(f"error: unknown subcommand {args.subcmd!r}\n")
