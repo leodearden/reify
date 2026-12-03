@@ -31,7 +31,7 @@
 #   F — --check-frag defrag signal: verdict token + extent count, read-only
 #   G — basecommit provenance: per-gen .basecommit stamp == --landed-commit, reaped with its gen
 #   H — buildroot provenance: per-gen .buildroot stamp == realpath(advancing worktree root)
-#   REAP — a retired generation leaves no sidecar: refresh creates each gen's reader .lock before the swap; the GC reaps .lock/.basecommit/.buildroot and the pin ref of retired gens whose dir is already gone, unless a reader holds the lock
+#   REAP — a retired generation leaves no sidecar: refresh creates each gen's reader .lock before the swap; the GC reaps .lock/.basecommit/.buildroot and the pin ref of retired gens whose dir is already gone, unless a reader holds the lock; a reap that fails for another reason warns with its exit status
 #   I — WIP refusal: advancing worktree with tracked WIP is refused; wording advises committing, never stashing
 #   LAND — landed-ness guard: a --landed-commit that is not an ancestor of refs/heads/main (or a repo without it, or an ancestry check git cannot evaluate) is refused before any copy; main's tip and its strict ancestors are accepted
 #   DEPS — debug/deps faithful copy: every hash variant in the advancing debug/deps reaches the new gen, incl. same-mtime registry variants (#8366)
@@ -929,6 +929,27 @@ REAP4_REFS="$(git -C "$REAP_LANE" for-each-ref --format='%(refname)' refs/reify/
 assert "REAP4: exactly one pin ref remains, the live gen's (the orphan's pin ref is deleted)" \
     bash -c '[ "$(printf "%s\n" "$1" | grep -c .)" -eq 1 ] && [ "${1##*/}" = "$2" ]' \
         _ "$REAP4_REFS" "${REAP4_LIVE##*.gen.}"
+
+# REAP5: a reap that fails for any reason but a held lock says so — a warning
+# naming the exit status, never "reader in-flight" — and the gen keeps its dir
+# and sidecars for the next refresh. The lock is a self-referencing symlink,
+# which no open can follow (ELOOP, as root too).
+_reap_case reap5
+_reap_refresh
+assert "REAP5: refresh #1 exits 0" test "$RC" -eq 0
+REAP5_GEN1="$(readlink "$REAP_BASE")"
+rm -f "${REAP5_GEN1}.lock"
+ln -s "${REAP5_GEN1##*/}.lock" "${REAP5_GEN1}.lock"
+echo "content2" > "$REAP_ADV/file2.txt"
+_reap_refresh
+assert "REAP5: refresh #2 exits 0 (a failed reap does not fail the refresh)" test "$RC" -eq 0
+assert "REAP5: stderr warns that gen.1 could not be reaped, naming the exit status" \
+    bash -c 'printf "%s\n" "$1" | grep -F "[warn]" | grep -F "could not reap" | grep -F "$2" | grep -qE "exit [0-9]+"' \
+        _ "$ERR_OUT" "$REAP5_GEN1"
+assert "REAP5: stderr does not claim a reader holds gen.1" \
+    bash -c '! printf "%s\n" "$1" | grep -F "reader in-flight" | grep -qF "$2"' _ "$ERR_OUT" "$REAP5_GEN1"
+assert "REAP5: the unreaped gen.1 keeps its dir" test -d "$REAP5_GEN1"
+assert "REAP5: and its .basecommit" test -f "${REAP5_GEN1}.basecommit"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block I — the provenance WIP refusal message (task 5981)

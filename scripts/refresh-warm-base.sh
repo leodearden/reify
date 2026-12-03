@@ -132,14 +132,15 @@
 #   5. Atomic whole-tree swap: ln -sfn <base_dir>.gen.<N> <base_dir>
 #      (ln -sfn is atomic on Linux: symlink + rename under the hood).
 #   6. Reader-refcount GC: sweep every retired gen N, found through its
-#      <base_dir>.gen.<N> dir OR any of its .lock/.basecommit/.buildroot
-#      sidecars, so a gen whose dir is already gone (an interrupted reap, a
-#      reader that re-created the lock) stays visible to every later sweep.
+#      <base_dir>.gen.<N> dir OR any of its sidecars (GEN_SIDECARS), so a gen
+#      whose dir is already gone (an interrupted reap, a reader that re-created
+#      the lock) stays visible to every later sweep.
 #      Each is reaped by one mechanism: rm -rf the gen dir (a no-op when it is
 #      gone) while holding its per-gen flock -n -x <gen>.lock ACROSS the rm so no
 #      reader can sneak in mid-deletion; then remove the gen's pin ref (item 4c),
-#      its .basecommit and .buildroot, and its .lock last, so an interrupted reap
-#      always leaves a file the next sweep finds. A consuming clone MUST hold
+#      its stamps, and its .lock last, so an interrupted reap always leaves a
+#      file the next sweep finds. A reap that fails for any reason but a held
+#      lock is warned about, never logged as a reader. A consuming clone MUST hold
 #      flock -s <base_dir>.gen.<N>.lock for the duration of its cp -a walk of
 #      that gen — the flock defers the reap until the clone finishes — and opens
 #      the EXISTING lock (item 4b) without creating it. (Separates dir-entry
@@ -455,6 +456,28 @@ _gen_pin_ref() {
     printf '%s/%s/%s\n' "$GEN_PIN_REF_ROOT" "$BASE_KEY" "$1"
 }
 
+# The sidecar files <base_dir>.gen.<N><suffix> of each gen (header items 4, 4b).
+# Step 6's discovery and reap both read this one list: a sidecar Step 4b writes
+# that is missing here outlives its gen, unseen.
+readonly GEN_SIDECARS=(.basecommit .buildroot .lock)
+
+# _gen_entry_number <path>: print N when <path> is the gen dir <base_dir>.gen.<N>
+# or one of its GEN_SIDECARS; return 1 for anything else, a .partial staging dir
+# included. The one parser of the gen naming scheme.
+_gen_entry_number() {
+    local rest="${1#"${BASE_DIR}.gen."}" n suffix sidecar
+    n="${rest%%.*}"
+    case "$n" in ''|*[!0-9]*) return 1 ;; esac
+    suffix="${rest#"$n"}"
+    for sidecar in '' "${GEN_SIDECARS[@]}"; do
+        if [ "$suffix" = "$sidecar" ]; then
+            printf '%s\n' "$n"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # ── PROVENANCE GUARD (inv.9) ──────────────────────────────────────────────────
 # Required for the normal refresh path (not --check-frag).
 # Guard sequence (fail-closed — each refusal: actionable stderr, non-zero exit,
@@ -620,13 +643,13 @@ for _stale_p in "${BASE_DIR}.gen."*.partial; do
     rm -rf "$_stale_p" 2>/dev/null || true
 done
 
-# Step 1: compute the next generation index N.
-# Scan existing <base>.gen.<N> dirs (integer N only; skip .partial suffixes).
+# Step 1: compute the next generation index N, one past the highest gen DIR.
+# Sidecars do not count: every leftover belongs to a gen older than the live
+# gen, and the live gen's dir exists.
 _gen_max=0
 for _eg in "${BASE_DIR}.gen."*; do
     [ -d "$_eg" ] || continue
-    _gn="${_eg##*.gen.}"
-    case "$_gn" in *[!0-9]*) continue ;; esac
+    _gn="$(_gen_entry_number "$_eg")" || continue
     [ "$_gn" -gt "$_gen_max" ] && _gen_max="$_gn"
 done
 _next_gen=$(( _gen_max + 1 ))
@@ -743,20 +766,31 @@ ok "Base symlink updated: $BASE_DIR -> $(readlink "$BASE_DIR")"
 # reify ships the GC (rm side); DF ζ holds the shared lock during its clone walk
 # (D8 'reify ships primitives, DF wires consumers' seam).
 
-# _gc_reap_gen <gen>: reap one retired gen (header item 6). The exclusive lock is
+# _gc_reap_gen <N>: reap one retired gen (header item 6). The exclusive lock is
 # held ACROSS the rm, so no reader can pin the gen mid-deletion; a held shared
-# lock fails flock -n and defers the reap to the next refresh. flock(1) creates a
-# missing lock file itself.
+# lock fails flock -n with the distinct exit 75 and defers the reap to the next
+# refresh. Any other failure (an unopenable lock, an rm that fails) is warned
+# about and retried there too: the gen's dir or sidecars still exist, so the next
+# sweep finds it. flock(1) creates a missing lock file itself.
 _gc_reap_gen() {
-    local gen="$1" had_dir=0
+    local n="$1" gen="${BASE_DIR}.gen.$1" had_dir=0 rc=0 sidecar
+    local -r lock_held=75
     [ -d "$gen" ] && had_dir=1
-    if ! flock -n -x "${gen}.lock" rm -rf "$gen" 2>/dev/null; then
+    flock -E "$lock_held" -n -x "${gen}.lock" rm -rf "$gen" || rc=$?
+    if [ "$rc" = "$lock_held" ]; then
         info "GC: skipping retired gen (reader in-flight): $gen"
         return 0
+    elif [ "$rc" != 0 ]; then
+        warn "GC: could not reap retired gen (flock/rm exit $rc), retrying at the next refresh: $gen"
+        return 0
     fi
-    git -C "$_prov_wt" update-ref -d "$(_gen_pin_ref "${gen##*.gen.}")" 2>/dev/null || true
-    rm -f "${gen}.basecommit" "${gen}.buildroot" 2>/dev/null || true
-    rm -f "${gen}.lock" 2>/dev/null || true
+    git -C "$_prov_wt" update-ref -d "$(_gen_pin_ref "$n")" 2>/dev/null || true
+    for sidecar in "${GEN_SIDECARS[@]}"; do
+        if [ "$sidecar" != .lock ]; then
+            rm -f "${gen}${sidecar}" || warn "GC: could not remove ${gen}${sidecar}; the next refresh retries it"
+        fi
+    done
+    rm -f "${gen}.lock" || warn "GC: could not remove ${gen}.lock; the next refresh retries it"
     if [ "$had_dir" = 1 ]; then
         info "GC: reaping retired gen (no active reader): $gen"
     else
@@ -764,20 +798,16 @@ _gc_reap_gen() {
     fi
 }
 
-# Every gen number among the gen dirs and their sidecars, the live gen excepted;
-# .partial staging dirs and any other suffix are not gens.
+# Every gen number among the gen dirs and their sidecars, the live gen excepted.
 _gc_live_gen="$(readlink "$BASE_DIR")"
 declare -A _gc_gens=()
 for _gc_entry in "${BASE_DIR}.gen."*; do
-    _gc_rest="${_gc_entry#"${BASE_DIR}.gen."}"
-    _gc_n="${_gc_rest%%.*}"
-    case "$_gc_n" in ''|*[!0-9]*) continue ;; esac
-    case "${_gc_rest#"$_gc_n"}" in ''|.lock|.basecommit|.buildroot) ;; *) continue ;; esac
+    _gc_n="$(_gen_entry_number "$_gc_entry")" || continue
     [ "${BASE_DIR}.gen.${_gc_n}" = "$_gc_live_gen" ] && continue
     _gc_gens["$_gc_n"]=1
 done
 for _gc_n in "${!_gc_gens[@]}"; do
-    _gc_reap_gen "${BASE_DIR}.gen.${_gc_n}"
+    _gc_reap_gen "$_gc_n"
 done
 
 # Step 7: self-description stamps (sibling files adjacent to the symlink, as before)
