@@ -41,6 +41,12 @@ import std.solver.elastic
 //   in-process, against a control rather than a literal:
 //   `gamma2_dimensioned_b1_fixture_solves_identically_to_its_bare_respelling`
 //   (crates/reify-eval-fea-tests/tests/solve_elastic_static_e2e.rs).
+//
+// POST-γ3 (2026-12-03): the FEA load reader no longer accepts a bare
+// magnitude, so the bare respelling is refused (DimensionedArgRejected
+// naming PointLoad.force) rather than solving identically. The pin is now
+// `gamma2_dimensioned_b1_fixture_solves_and_its_bare_respelling_is_refused`
+// (same file).
 
 structure DcrSolverLoadDroppedBare {
     param length : Length = 1000mm

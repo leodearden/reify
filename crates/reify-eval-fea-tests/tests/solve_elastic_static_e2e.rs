@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use reify_core::{DimensionVector, Severity, Type, ValueCellId};
+use reify_core::{DiagnosticCode, DimensionVector, Severity, Type, ValueCellId};
 use reify_eval::{CancellationHandle, ComputeFn, ComputeOutcome, RealizationReadHandle};
 use reify_ir::{FieldSourceKind, OpaqueState, SampledGridKind, Value};
 use reify_test_support::{make_simple_engine, parse_and_compile_with_stdlib};
@@ -1681,16 +1681,15 @@ fn e2e_cantilever_gradient_curl_ri_accessor() {
     }
 }
 
-// ── task 6922 γ1: a FORCE-dimensioned PointLoad applies the bare spelling's force ──
+// ── task 6922 γ1: a FORCE-dimensioned PointLoad solves; its bare respelling is refused ──
 //
 // PRD dimension-checked-readers boundary row B1. Since γ2 (#6941) declared
-// `PointLoad.force : Force`, the source spells `force: 1000N`; the control
-// re-spells that compiled FORCE Scalar as the bare Real (newtons) the legacy
-// spelling carried, which the load reader still accepts until γ3 (#5802). The
-// two solves must come out IDENTICAL. The control is not pinned to a literal:
-// it drifts with unrelated solver changes (esc-6922-1). Both solves request
-// `deterministic: true`, so their bit-equality holds by the solver's contract,
-// not by today's mesh staying under the parallel-dispatch threshold.
+// `PointLoad.force : Force`, the source spells `force: 1000N`, and it solves.
+// The control solves the same source through [`bare_force_wrapper`], which
+// respells that compiled FORCE Scalar as the bare Real (in newtons) the legacy
+// spelling carried. The load reader no longer accepts a bare magnitude
+// (row B2 at the reader), so the control's solve is refused, coded, naming
+// the field: a bare number never reaches the solver as a force.
 
 const GAMMA1_POINT_LOAD_SOURCE: &str = r#"module gamma1_point_load_widening
 
@@ -1714,8 +1713,8 @@ structure Gamma1PointLoad {
 static FORCE_UNSPELLINGS: AtomicU32 = AtomicU32::new(0);
 
 /// The elastic-static solver with every FORCE-Scalar `PointLoad.force` in the
-/// loads list (input 4) re-spelled as the bare Real, in newtons, that the
-/// legacy spelling carries; each re-spelling counts on [`FORCE_UNSPELLINGS`].
+/// loads list (input 4) respelled as the bare Real, in newtons, that the
+/// legacy spelling carried; each respelling counts on [`FORCE_UNSPELLINGS`].
 fn bare_force_wrapper(
     value_inputs: &[Value],
     realization_inputs: &[RealizationReadHandle],
@@ -1791,44 +1790,61 @@ fn gamma1_solve(engine: &mut reify_eval::Engine, label: &str) -> (Value, i64) {
     solve_result(engine, &compiled, "Gamma1PointLoad", label)
 }
 
+/// `compiled` solved through [`bare_force_wrapper`] is refused: the eval
+/// carries exactly one Error, coded `DimensionedArgRejected` and naming
+/// `PointLoad.force`.
+fn assert_bare_respelling_is_refused(compiled: &reify_compiler::CompiledModule, label: &str) {
+    FORCE_UNSPELLINGS.store(0, Ordering::SeqCst);
+    let mut control_engine = make_simple_engine();
+    control_engine.register_compute_fn("solver::elastic_static", bare_force_wrapper as ComputeFn);
+    let eval = control_engine.eval(compiled);
+    assert!(
+        FORCE_UNSPELLINGS.load(Ordering::SeqCst) >= 1,
+        "{label}: anti-vacuity: the control must have respelled at least one PointLoad.force"
+    );
+    let errors: Vec<_> = eval
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    let [error] = errors.as_slice() else {
+        panic!("{label}: the bare respelling must raise exactly one Error, got {errors:?}");
+    };
+    assert_eq!(
+        error.code,
+        Some(DiagnosticCode::DimensionedArgRejected),
+        "{label}: {error:?}"
+    );
+    assert!(
+        error.message.contains("PointLoad.force"),
+        "{label}: the Error must name PointLoad.force: {:?}",
+        error.message
+    );
+}
+
 #[test]
-fn gamma1_force_dimensioned_point_load_solves_identically_to_the_bare_spelling() {
+fn gamma1_force_dimensioned_point_load_solves_and_its_bare_respelling_is_refused() {
     let mut dimensioned_engine = make_simple_engine();
     reify_eval::compute_targets::register_compute_fns(&mut dimensioned_engine);
     let (dimensioned_mvm, dimensioned_iterations) =
         gamma1_solve(&mut dimensioned_engine, "FORCE-dimensioned");
-
-    FORCE_UNSPELLINGS.store(0, Ordering::SeqCst);
-    let mut control_engine = make_simple_engine();
-    control_engine.register_compute_fn("solver::elastic_static", bare_force_wrapper as ComputeFn);
-    let (control_mvm, control_iterations) = gamma1_solve(&mut control_engine, "bare control");
-    assert!(
-        FORCE_UNSPELLINGS.load(Ordering::SeqCst) >= 1,
-        "anti-vacuity: the control must have re-spelled at least one PointLoad.force"
-    );
-
     let Value::Scalar {
-        si_value: control_si,
-        dimension: control_dim,
-    } = control_mvm
+        si_value: dimensioned_si,
+        dimension: dimensioned_dim,
+    } = dimensioned_mvm
     else {
-        panic!("bare control: max_von_mises must be a Scalar, got {control_mvm:?}");
+        panic!("FORCE-dimensioned: max_von_mises must be a Scalar, got {dimensioned_mvm:?}");
     };
-    assert_eq!(control_dim, DimensionVector::PRESSURE);
+    assert_eq!(dimensioned_dim, DimensionVector::PRESSURE);
     assert!(
-        control_si > 0.0 && control_iterations > 0,
-        "anti-vacuity: the bare control must actually solve, got \
-         max_von_mises {control_si} Pa, iterations {control_iterations}"
+        dimensioned_si > 0.0 && dimensioned_iterations > 0,
+        "anti-vacuity: the FORCE-dimensioned load must actually solve, got \
+         max_von_mises {dimensioned_si} Pa, iterations {dimensioned_iterations}"
     );
 
-    assert_eq!(
-        dimensioned_mvm, control_mvm,
-        "a FORCE-dimensioned PointLoad must solve to the bare control's \
-         max_von_mises (measured control: {control_si} Pa, {control_iterations} iterations)"
-    );
-    assert_eq!(
-        dimensioned_iterations, control_iterations,
-        "a FORCE-dimensioned PointLoad must take the bare control's iteration count"
+    assert_bare_respelling_is_refused(
+        &parse_and_compile_with_stdlib(GAMMA1_POINT_LOAD_SOURCE),
+        "bare control",
     );
 }
 
@@ -1837,12 +1853,11 @@ fn gamma1_force_dimensioned_point_load_solves_identically_to_the_bare_spelling()
 // PRD dimension-checked-readers boundary row B1, end to end in `.ri`: once
 // `PointLoad.force : Force`, `tests/prd-gate/fixtures/dcr_solver_load_dropped_dimensioned.ri`
 // (`force: 1000N`) compiles with no Error and solves. The control is the SAME
-// compiled module solved through [`bare_force_wrapper`], so the force reaches
-// the solver as the bare Real the bare spelling used to carry; both must solve
-// identically. The control is never pinned to a literal (esc-6922-1 drift).
+// compiled module solved through [`bare_force_wrapper`]: the force reaches the
+// load reader as a bare Real, which it refuses.
 
 #[test]
-fn gamma2_dimensioned_b1_fixture_solves_identically_to_its_bare_respelling() {
+fn gamma2_dimensioned_b1_fixture_solves_and_its_bare_respelling_is_refused() {
     let compiled = parse_and_compile_with_stdlib(include_str!(
         "../../../tests/prd-gate/fixtures/dcr_solver_load_dropped_dimensioned.ri"
     ));
@@ -1852,32 +1867,11 @@ fn gamma2_dimensioned_b1_fixture_solves_identically_to_its_bare_respelling() {
     reify_eval::compute_targets::register_compute_fns(&mut engine);
     let (dimensioned_mvm, dimensioned_iterations) =
         solve_result(&mut engine, &compiled, structure, "FORCE-dimensioned");
-
-    FORCE_UNSPELLINGS.store(0, Ordering::SeqCst);
-    let mut control_engine = make_simple_engine();
-    control_engine.register_compute_fn("solver::elastic_static", bare_force_wrapper as ComputeFn);
-    let (control_mvm, control_iterations) = solve_result(
-        &mut control_engine,
-        &compiled,
-        structure,
-        "bare re-spelling",
-    );
     assert!(
-        FORCE_UNSPELLINGS.load(Ordering::SeqCst) >= 1,
-        "anti-vacuity: the control must have re-spelled the FORCE-dimensioned tip load"
-    );
-    assert!(
-        control_iterations > 0,
-        "anti-vacuity: the control must actually solve, got {control_mvm:?} after \
-         {control_iterations} iterations"
+        dimensioned_iterations > 0,
+        "anti-vacuity: the fixture must actually solve, got {dimensioned_mvm:?} after \
+         {dimensioned_iterations} iterations"
     );
 
-    assert_eq!(
-        dimensioned_mvm, control_mvm,
-        "`force: 1000N` must solve to the max_von_mises of the same load re-spelled bare"
-    );
-    assert_eq!(
-        dimensioned_iterations, control_iterations,
-        "`force: 1000N` must take the bare re-spelling's iteration count"
-    );
+    assert_bare_respelling_is_refused(&compiled, "bare respelling");
 }

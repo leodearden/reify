@@ -117,7 +117,13 @@ fn make_length_scalar(metres: f64) -> Value {
 /// along −Z, carrying both of the fields the load decoder reads.
 fn make_point_load_list(force_n: f64) -> Value {
     let fields: PersistentMap<String, Value> = [
-        ("force".to_string(), Value::Real(force_n)),
+        (
+            "force".to_string(),
+            Value::Scalar {
+                si_value: force_n,
+                dimension: DimensionVector::FORCE,
+            },
+        ),
         (
             "direction".to_string(),
             reify_test_support::values::direction_val(0.0, 0.0, -1.0),

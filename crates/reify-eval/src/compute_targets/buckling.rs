@@ -1326,11 +1326,11 @@ mod tests {
     #[test]
     fn total_point_load_sums_bare_and_force_dimensioned_point_loads_only() {
         let loads = Value::List(vec![
-            point_load(Value::Real(600.0)),
+            point_load(scalar(600.0, DimensionVector::FORCE)),
             point_load(scalar(400.0, DimensionVector::FORCE)),
             gravity_load(scalar(9.8, DimensionVector::ACCELERATION), down()),
             pressure_load(
-                Value::Real(5.0e6),
+                scalar(5.0e6, DimensionVector::PRESSURE),
                 named_target("x_max"),
                 normal_pressure_direction(),
             ),
@@ -1338,7 +1338,7 @@ mod tests {
         assert_eq!(
             super::total_point_load(&loads),
             Ok(1000.0),
-            "only PointLoad forces sum, in either spelling"
+            "only PointLoad forces sum"
         );
     }
 
@@ -1346,7 +1346,7 @@ mod tests {
     fn total_point_load_keeps_the_unit_sentinel_for_an_empty_or_zero_total() {
         assert_eq!(super::total_point_load(&Value::List(vec![])), Ok(1.0));
         assert_eq!(
-            super::total_point_load(&Value::List(vec![point_load(Value::Real(0.0))])),
+            super::total_point_load(&Value::List(vec![point_load(scalar(0.0, DimensionVector::FORCE))])),
             Ok(1.0)
         );
     }
@@ -1358,7 +1358,7 @@ mod tests {
         use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
         let mut inputs = buckling_inputs();
         inputs[4] = Value::List(vec![
-            point_load(Value::Real(1000.0)),
+            point_load(scalar(1000.0, DimensionVector::FORCE)),
             structure(
                 "TractionLoad",
                 vec![
@@ -1422,7 +1422,7 @@ mod tests {
             len(0.8),
             len(0.02),
             len(0.02),
-            Value::List(vec![point_load(Value::Real(1000.0))]),
+            Value::List(vec![point_load(scalar(1000.0, DimensionVector::FORCE))]),
             Value::List(vec![]),
             Value::Undef,
         ]

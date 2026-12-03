@@ -6681,7 +6681,7 @@ mod tests {
         };
         let load_with_target = |face: GeometryHandleId| -> Value {
             let fields: PersistentMap<String, Value> = [
-                ("force".to_string(), Value::Real(1000.0)),
+                ("force".to_string(), scalar(1000.0, DimensionVector::FORCE)),
                 (
                     "direction".to_string(),
                     crate::compute_targets::stdlib_inputs::test_support::down(),
@@ -7056,7 +7056,7 @@ mod tests {
         };
         let load_with_target = |handles: Vec<Value>| -> Value {
             let fields: PersistentMap<String, Value> = [
-                ("force".to_string(), Value::Real(1000.0)),
+                ("force".to_string(), scalar(1000.0, DimensionVector::FORCE)),
                 (
                     "direction".to_string(),
                     crate::compute_targets::stdlib_inputs::test_support::down(),
@@ -7131,7 +7131,7 @@ mod tests {
 
         // Build a PressureLoad StructureInstance
         let pressure_fields: PersistentMap<String, Value> = [
-            ("magnitude".to_string(), Value::Real(1.0e6)),
+            ("magnitude".to_string(), scalar(1.0e6, DimensionVector::PRESSURE)),
             ("face".to_string(), named_face("x_max")),
             (
                 "direction".to_string(),
@@ -7149,7 +7149,7 @@ mod tests {
 
         // Build a PointLoad StructureInstance (should be ignored)
         let point_fields: PersistentMap<String, Value> = [
-            ("force".to_string(), Value::Real(500.0)),
+            ("force".to_string(), scalar(500.0, DimensionVector::FORCE)),
             (
                 "direction".to_string(),
                 crate::compute_targets::stdlib_inputs::test_support::down(),
@@ -7168,7 +7168,7 @@ mod tests {
 
         let specs = decode_and_collect_loads(&loads, 0.0)
             .map(|loads| loads.pressures)
-            .expect("a bare magnitude reads");
+            .expect("a dimensioned magnitude reads");
 
         assert_eq!(
             specs.len(),
@@ -8414,11 +8414,11 @@ mod tests {
         }
     }
 
-    /// `Value::List` with one `PointLoad { force: Real }` (trampoline sums force).
+    /// `Value::List` with one `PointLoad` of `force_n` newtons along −Z.
     fn shell9_make_point_loads(force_n: f64) -> Value {
         Value::List(vec![
             crate::compute_targets::stdlib_inputs::test_support::point_load(
-                Value::Real(force_n),
+                scalar(force_n, DimensionVector::FORCE),
                 crate::compute_targets::stdlib_inputs::test_support::down(),
             ),
         ])
@@ -8856,7 +8856,7 @@ mod tests {
 
         fn make_point_load_with_dir(force: f64, dir: [f64; 3]) -> Value {
             let fields: PersistentMap<String, Value> = [
-                ("force".to_string(), Value::Real(force)),
+                ("force".to_string(), scalar(force, DimensionVector::FORCE)),
                 (
                     "direction".to_string(),
                     reify_test_support::values::direction_val(dir[0], dir[1], dir[2]),
@@ -8944,7 +8944,7 @@ mod tests {
 
         fn make_point_load(force: f64) -> Value {
             let fields: PersistentMap<String, Value> = [
-                ("force".to_string(), Value::Real(force)),
+                ("force".to_string(), scalar(force, DimensionVector::FORCE)),
                 (
                     "direction".to_string(),
                     crate::compute_targets::stdlib_inputs::test_support::down(),
@@ -12197,7 +12197,7 @@ mod tests {
         let gravity = crate::compute_targets::scalar(9.80665, DimensionVector::ACCELERATION);
         for (load, path) in [
             (
-                point_load(Value::Real(1000.0), vector()),
+                point_load(scalar(1000.0, DimensionVector::FORCE), vector()),
                 "PointLoad.direction",
             ),
             (gravity_load(gravity, vector()), "Gravity.direction"),

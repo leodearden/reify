@@ -1,5 +1,10 @@
 //! The decode of a solver's `loads : List<Load>` input.
 //!
+//! Each magnitude reads only as a `Scalar` of the dimension its field
+//! declares (`PointLoad.force : Force`, `PressureLoad.magnitude :
+//! Pressure`, `Gravity.magnitude : Acceleration`): a bare number is
+//! refused, naming its field (PRD `dimension-checked-readers.md` row B2).
+//!
 //! Undef policy (PRD `dimension-checked-readers.md` decision 2 / row B6,
 //! deciding #7793 question 2): a load with ANY unresolved read position
 //! (the item, a magnitude, the direction, a pressure's face or direction, a
@@ -17,7 +22,7 @@ use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use super::{
     DecodeFailure, InputDecodeError, Target, VariantPayload, closed_set_member,
-    decode_optional_target, read_direction, required_direction, required_field_or_bare,
+    decode_optional_target, read_direction, required_direction, required_field,
     required_variant_and_payload, spellings_of,
 };
 use crate::arg_acceptance::{acceleration_spec, force_spec, pressure_spec};
@@ -125,12 +130,12 @@ fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
     };
     let load = match data.type_name.as_str() {
         POINT_LOAD => LoadSpec::Point(PointLoadSpec {
-            force: required_field_or_bare(data, POINT_LOAD, "force", &force_spec())?,
+            force: required_field(data, POINT_LOAD, "force", &force_spec())?,
             direction: required_direction(data, POINT_LOAD, "direction")?,
             target: point_load_target(data)?,
         }),
         PRESSURE_LOAD => LoadSpec::Pressure(PressureLoadSpec {
-            magnitude: required_field_or_bare(data, PRESSURE_LOAD, "magnitude", &pressure_spec())?,
+            magnitude: required_field(data, PRESSURE_LOAD, "magnitude", &pressure_spec())?,
             face: resolved_or_unresolved(
                 decode_optional_target(data, PRESSURE_LOAD, "face")?,
                 PRESSURE_LOAD,
@@ -139,7 +144,7 @@ fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
             direction: pressure_direction(data)?,
         }),
         GRAVITY => LoadSpec::Gravity(GravitySpec {
-            magnitude: required_field_or_bare(data, GRAVITY, "magnitude", &acceleration_spec())?,
+            magnitude: required_field(data, GRAVITY, "magnitude", &acceleration_spec())?,
             direction: required_direction(data, GRAVITY, "direction")?,
         }),
         kind @ ("TractionLoad" | "BodyForce") => {
