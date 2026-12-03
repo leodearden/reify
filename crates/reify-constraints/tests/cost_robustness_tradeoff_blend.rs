@@ -348,7 +348,7 @@ fn seeded_free_problem(
 /// of the bracket, so the λ=0.5 blend is identically zero on [1mm, 2.5mm]: its
 /// argmin is a SET, not a point, and no seed-invariance assertion is
 /// satisfiable there without a tie-break policy. See
-/// `default_bounded_strict_autos`' "Known, ACCEPTED gap" section.
+/// `default_bounded_strict`'s "Known, ACCEPTED gap" section.
 #[test]
 fn gamma_anchor_lambdas_are_seed_invariant_without_explicit_bounds() {
     let t_id = ValueCellId::new("CostRobustnessTradeoff", "t");
@@ -575,7 +575,7 @@ fn gamma_strict_auto_two_sided_bracket_is_solved() {
 ///
 /// This test is GREEN today and must STAY green — its already-green status is
 /// DELIBERATE, not accidental. It is the guard that stops a future maintainer
-/// "simplifying" `default_bounded_strict_autos` into a blanket
+/// "simplifying" `default_bounded_strict` into a blanket
 /// empty result for γ: that was MEASURED on the prd-gate fixture above to
 /// convert an existing loud `error: strict auto parameter resolution is not
 /// uniquely determined` into a silent `thickness = 10 m` — 10 m being
@@ -739,14 +739,13 @@ fn gamma_default_bounds_determined_diagnostic_names_the_missing_bound() {
 
 // ── γ + a bound the DERIVATION cannot read (task #5711, esc-5711-3) ───────
 //
-// `default_bounded_strict_autos` reads its evidence out of
-// `derive_param_intervals`, which recognises only three syntactic shapes
-// (`p OP c`, `p - k OP c`, `k - p OP c`) on `Ge`/`Gt`/`Le`/`Lt` with a
-// CONSTANT, auto-free far operand. Every other legitimate way to bound a
-// param — `Eq` (skipped outright), a coefficient (`2*t > 3mm`), a nonlinear
-// form, or a COUPLED bound naming another auto (`y < 5mm - x`) — derives to
-// `None`, and a `None` read as "the user did not bound this side" turns a
-// perfectly bounded γ model into a user-facing `error: strict auto parameter
+// `default_bounded_strict` reads its evidence from the domain table, whose
+// derivation reads one `Ge`/`Gt`/`Le`/`Lt` leaf at a time by HC4-revise, every
+// other auto unbounded and every far operand CONSTANT and auto-free. Other
+// legitimate ways to bound a param — `Eq` (no order relation), an `Or`, an
+// opaque call, or a COUPLED bound naming another auto (`y < 5mm - x`) — derive
+// no side, and a missing side read as "the user did not bound this side" turns
+// a perfectly bounded γ model into a user-facing `error: strict auto parameter
 // resolution is not uniquely determined`.
 //
 // A derivation BLIND SPOT must never masquerade as positive evidence of
@@ -924,7 +923,7 @@ fn gamma_strict_autos_coupled_bound_is_not_non_unique() {
     assert_not_non_unique(&problem, "coupled multi-param bound");
 }
 
-/// The KNOWN, ACCEPTED gap in `default_bounded_strict_autos`: a γ blend
+/// The KNOWN, ACCEPTED gap in `default_bounded_strict`: a γ blend
 /// that is FLAT with respect to a bracketed strict auto still reports
 /// `unique: true`.
 ///
@@ -939,7 +938,7 @@ fn gamma_strict_autos_coupled_bound_is_not_non_unique() {
 /// The non-γ path gives the OPPOSITE verdict for the analogous shape
 /// (`solver.rs`'s `flat_objective_over_inequality_bracket_reports_non_unique`,
 /// via `classify_uniqueness`'s tie arm). That divergence is accepted, not
-/// overlooked — see `default_bounded_strict_autos`' "Known, ACCEPTED gap"
+/// overlooked — see `default_bounded_strict`'s "Known, ACCEPTED gap"
 /// section for the reasoning (the widening is monotone: γ reported
 /// `ConstraintNonUnique` for EVERY strict auto before #5711 amendment 2, so no
 /// previously-`Solved` model changes verdict).
@@ -972,7 +971,7 @@ fn gamma_flat_blend_over_bracket_is_accepted_as_unique() {
                 unique,
                 "ACCEPTED GAP: the γ predicate decides §11.6 test (2) from constraint \
                  bracketing alone, so a blend that is flat in `u` still reports unique. \
-                 If this flipped deliberately, update `default_bounded_strict_autos`' \
+                 If this flipped deliberately, update `default_bounded_strict`'s \
                  \"Known, ACCEPTED gap\" section rather than just this assertion"
             );
             let u_si = values
@@ -1043,8 +1042,9 @@ fn gamma_one_sided_plus_coefficient_conjunct_stays_non_unique() {
 /// that actually LOSES safety — the half `gamma_flat_blend_over_bracket_is_
 /// accepted_as_unique` does not reach.
 ///
-/// `params_in_underivable_constraints` is deliberately general: a strict auto
-/// mentioned by ANY constraint the derivation cannot read abstains, including
+/// The blind-spot rule (`derive_sides` in `solver/derive.rs`) is deliberately
+/// general: a strict auto mentioned by ANY constraint the derivation cannot
+/// read abstains, including
 /// one whose missing side really is `default_bounds_for`'s. This is a model
 /// genuinely unbounded above that carries one such conjunct: `t > 1mm ∧
 /// (t > 0.5mm OR t > 0.6mm)`. The disjunction is REDUNDANT (implied by
@@ -1067,8 +1067,8 @@ fn gamma_one_sided_plus_coefficient_conjunct_stays_non_unique() {
 ///
 /// A CHARACTERISATION test: it asserts today's behaviour, not desired
 /// behaviour. If a future change makes this error again, that is progress —
-/// re-decide it deliberately here and in `params_in_underivable_constraints`'
-/// "ACCEPTED CONSEQUENCE" note.
+/// re-decide it deliberately here and in `derive_sides`' "ACCEPTED
+/// CONSEQUENCE" note.
 #[test]
 fn gamma_one_sided_plus_unreadable_conjunct_abstains_to_solved() {
     let t_id = ValueCellId::new("CostRobustnessTradeoff", "t");

@@ -5,7 +5,7 @@ mod residual;
 
 use std::collections::HashMap;
 
-use crate::domain::{DomainTable, Sides, StrictBound, effective_bounds};
+use crate::domain::{DomainTable, StrictBound, effective_bounds};
 use crate::inequality::for_each_inequality_leaf;
 use crate::predicates::{centrality_gate, robustness_floor_applies, signed_term_contribution};
 use crate::trial::{TrialModel, build_scoring_values, build_trial_values, ctx_with};
@@ -13,8 +13,7 @@ use argmin::core::{CostFunction, Error as ArgminError, Executor, State, Terminat
 use argmin::solver::neldermead::NelderMead;
 pub(crate) use derive::derive_domains;
 use derive::{
-    DefaultBoundedParam, Determinedness, default_bounded_after_abstention, derive_param_intervals,
-    extract_initial_point, floor_sides,
+    DefaultBoundedParam, Determinedness, default_bounded_strict, extract_initial_point, floor_sides,
 };
 use reify_core::{
     ConstraintNodeId, DiagnosticCode, DimensionVector, Type, ValueCellId, hash::ContentHash,
@@ -624,19 +623,22 @@ fn floor_infeasible_diagnostic(
 /// edge of the other. Centrality is monotone in such a param, so its argmax is
 /// that edge — an artifact of `default_bounds_for`, not a designed value.
 ///
-/// A projection of `default_bounded_strict_autos`, never a second detector.
+/// A projection of [`default_bounded_strict`], never a second detector.
 /// The on-edge filter is a trust check on the solve RESULT: a param the
 /// syntactic derivation reads as one-sided, but which a derived cell bounds on
 /// the other side (#7727), resolves off the edge and is not reported.
 fn centrality_corner_picks(
     problem: &ResolutionProblem,
+    table: &DomainTable,
     solved_values: &HashMap<ValueCellId, Value>,
-    intervals: &[Sides],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> Vec<DefaultBoundedParam> {
-    default_bounded_after_abstention(problem, intervals, dispatch, |param| {
-        param.is_one_sided() && param.solved_on_default_edge(solved_values, within_uniqueness_tol)
-    })
+    default_bounded_strict(&problem.auto_params, table)
+        .into_iter()
+        .filter(|param| {
+            param.is_one_sided()
+                && param.solved_on_default_edge(solved_values, within_uniqueness_tol)
+        })
+        .collect()
 }
 
 /// Build a default Chebyshev-centre (max-min slack) objective for a continuous scope
@@ -2249,10 +2251,10 @@ fn score_solution(
 ///
 /// When `problem.objective` carries the γ `cost_robustness_tradeoff` marker
 /// (task #4791) this function does not perturb at all: it reports
-/// `default_bounded_strict_autos`' evidence directly, before the re-solve
-/// below, with `params_in_underivable_constraints` supplying the abstention
-/// evidence that keeps a derivation blind spot (`Eq`, coefficient, nonlinear
-/// or coupled bounds) from masquerading as an unbounded side (esc-5711-3).
+/// `default_bounded_strict`'s evidence directly, before the re-solve below,
+/// with the domain table's blind spots supplying the abstention evidence that
+/// keeps a derivation blind spot (`Eq`, nonlinear or coupled bounds) from
+/// masquerading as an unbounded side (esc-5711-3).
 ///
 /// **Why the perturbation machinery is STRUCTURALLY INAPPLICABLE here.**
 /// [`solve_cost_robustness_tradeoff`] is NOT SEED-INVARIANT — its own doc
@@ -2367,19 +2369,6 @@ fn verify_uniqueness(
     solved_values: &HashMap<ValueCellId, Value>,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> Determinedness {
-    // The RAW per-auto sides, for the γ and #6692 branches below; at most one
-    // of them runs.
-    let intervals = || {
-        derive_param_intervals(
-            &problem.auto_params,
-            &problem.constraints,
-            &problem.dependent_cells,
-            &problem.current_values,
-            &problem.functions,
-            dispatch,
-        )
-    };
-
     // Build perturbed initial point: reflect each param to the opposite
     // end of its bounds range from the solution.  #5711 step-5: this is now
     // the #5618 constraint-derived SEED box (`table.seed_boxes()`, the same
@@ -2410,9 +2399,9 @@ fn verify_uniqueness(
     // keeps `solutions_agree`'s loud-not-silent contract, and BEFORE the
     // re-solve, so the inapplicable solve never runs.
     //
-    // The RAW `intervals` are used here, NOT the composed `bounds`: a seed box
+    // The table's SIDES are read here, NOT the composed `bounds`: a seed box
     // substitutes a solver-internal default for a missing side and would erase
-    // exactly the `None` this predicate keys on.
+    // exactly the absence this predicate keys on.
     if problem
         .objective
         .as_ref()
@@ -2420,12 +2409,9 @@ fn verify_uniqueness(
         .is_some()
     {
         // esc-5711-3: a param whose missing side is attributable to a
-        // constraint the derivation could not READ abstains rather than
-        // reporting non-uniqueness — see `params_in_underivable_constraints`.
-        // The common case, where the raw derivation already brackets every
-        // strict auto, skips that evidence set entirely (review suggestion 1).
-        let default_bounded =
-            default_bounded_after_abstention(problem, &intervals(), dispatch, |_| true);
+        // constraint the derivation could not READ (a blind spot of the
+        // table) abstains rather than reporting non-uniqueness.
+        let default_bounded = default_bounded_strict(&problem.auto_params, table);
         // debug!, deliberately NOT warn!: solver_tracing.rs's
         // `normal_solve_emits_zero_warns` expectation and step-4's exact-WARN-count
         // assertion must both stay untouched by this branch.
@@ -2448,7 +2434,7 @@ fn verify_uniqueness(
     // calls it unique. An explicit objective governs its own solve and is left
     // to the perturbation path (#5975 owns the unbounded-objective case).
     if problem.objective.is_none() {
-        let corner_picks = centrality_corner_picks(problem, solved_values, &intervals(), dispatch);
+        let corner_picks = centrality_corner_picks(problem, table, solved_values);
         // debug!, NOT warn!: solver_tracing.rs pins this module's warn counts.
         tracing::debug!(
             corner_picks = corner_picks.len(),

@@ -1,30 +1,36 @@
-//! Constraint-derived parameter bounds (task #5618)
+//! Constraint-derived parameter domains (tasks #5618, #9267)
 //!
-//! `AutoParam.bounds` is **always `None`** in production — all three construction
-//! sites hardcode it (`build_auto_param_list` in `reify-eval/src/engine_eval.rs`,
-//! and the inline `AutoParam` literals in `Engine::edit_param` and
-//! `Engine::edit_source` in `engine_edit.rs`) and no `.ri` surface sets it.  So
-//! `effective_bounds` always degrades to `default_bounds_for`, which for a
-//! dimensionless Real is `(-1e6, 1e6)`: useless as
-//! a seed source, as a Nelder-Mead step scale, and as a clamp target.  A Money
-//! objective over an auto bracketed away from 0 (`q >= 1 ∧ q <= 100`) therefore
-//! seeded at the fixed `0.01`, outside the synthesised robustness floor's window,
-//! and reported a false `RobustnessFloorInfeasible`.
+//! [`derive_domains`] is the ONE producer of a resolution's
+//! [`DomainTable`]: the #6655 contraction refutation first, then one per-leaf
+//! walk, each order leaf read by HC4-revise (`crate::hc4`) on its own, that
+//! records every auto's sourced sides and the derivation's blind spots
+//! together. Every consumer reads a projection of that table instead of
+//! re-mining the constraints: the seed point ([`extract_initial_point`]), the
+//! seed and clamp boxes, CP-SAT's integer ranges, and the determinedness
+//! evidence ([`default_bounded_strict`]). The one walk over a different
+//! constraint set is [`floor_sides`], over the synthesised robustness floor,
+//! which a solve merges into its table ([`DomainTable::narrowed_by`]).
 //!
-//! These helpers recover a usable box from the order constraints themselves, each
-//! leaf read by HC4-revise (`crate::hc4`) on its own.
-//! Three consumers, with different obligations — one
+//! The derivation exists because a dimension's default box is useless as a
+//! seed source, as a Nelder-Mead step scale and as a clamp target: for a
+//! dimensionless Real it is `(-1e6, 1e6)`. A Money objective over an auto
+//! bracketed away from 0 (`q >= 1 ∧ q <= 100`) therefore seeded at the fixed
+//! `0.01`, outside the synthesised robustness floor's window, and reported a
+//! false `RobustnessFloorInfeasible`.
+//!
+//! Three box projections, with different obligations — one
 //! [`StrictBound`](crate::domain::StrictBound) variant each:
 //!
-//!   - the SEED box, derived from `problem.constraints` under
+//!   - the SEED box, from the table over `problem.constraints`, under
 //!     [`StrictBound::Kept`](crate::domain::StrictBound::Kept) (a start point
 //!     may sit anywhere, so every inequality contributes);
 //!   - the CLAMP box, the table narrowed by the synthesised floor's sides
 //!     ([`DomainTable::narrowed_by`]) — i.e. INCLUDING the floor — under
 //!     [`StrictBound::Dropped`](crate::domain::StrictBound::Dropped).  A clamp
 //!     target is a value the solver will actually return, so a `Gt`-sourced
-//!     bound must never become one: clamping `x > 5mm` to exactly 5mm violates the strict comparison and
-//!     would trade a false Infeasible for a different false Infeasible.  This costs
+//!     bound must never become one: clamping `x > 5mm` to exactly 5mm violates
+//!     the strict comparison and would trade a false Infeasible for a different
+//!     false Infeasible.  This costs
 //!     nothing in the case above: `synthesise_floor_constraints` emits its slack
 //!     constraints as `Ge`, and the floored bound is strictly interior to the
 //!     original `>`/`>=` bound by construction, so the clamp still gets it.
@@ -32,8 +38,8 @@
 //!     only, with
 //!     [`StrictBound::SteppedInside`](crate::domain::StrictBound::SteppedInside).
 //!     γ is floor-free by PRD §2.4/§8.1, so there is no strictly-interior
-//!     floored bound for the rule above to fall back on — and γ does not want one: PRD §8.1's λ=1 answer IS the
-//!     boundary.  For a strict bound that infimum is not attained, so the box stops
+//!     floored bound for the rule above to fall back on — and γ does not want
+//!     one: PRD §8.1's λ=1 answer IS the boundary.  For a strict bound that infimum is not attained, so the box stops
 //!     one representable value inside it, and the λ=1 answer SATISFIES the model's
 //!     own strict comparison (`reify check` compares exactly).  This is a THIRD
 //!     named case, not a widening of the second; see `SolveRegime::TradeoffBlend`'s
@@ -56,7 +62,7 @@ use reify_ir::{
 
 use super::residual::{FEASIBILITY_THRESHOLD, order_holds};
 use crate::dependent_reads::{CellReads, DependentCellReads};
-use crate::domain::{BoundSource, DomainTable, Endpoint, Refuted, Sides, effective_bounds};
+use crate::domain::{BoundSource, DomainTable, Endpoint, Refuted, Sides};
 use crate::hc4;
 use crate::inequality::for_each_leaf_conjunct;
 use crate::interval::Interval;
@@ -90,11 +96,11 @@ const SEED_NUDGE_ABS: f64 = 1e-6;
 ///    `max(SEED_NUDGE_REL × |bound|, SEED_NUDGE_ABS)`, clamped into the box;
 /// 4. the fixed `0.01` fallback.
 ///
-/// Arm 3 exists because `AutoParam.bounds` is always `None` in production, so arm 2
-/// never fires there and an auto bracketed away from 0 (`q >= 1 ∧ q <= 100`) used to
-/// seed at `0.01` — outside the synthesised robustness floor's window, which made
-/// Nelder-Mead approach the feasible region from the wrong side and report a false
-/// `RobustnessFloorInfeasible`. Strict comparisons DO contribute here
+/// Arm 3 exists because no `.ri` surface sets an explicit box, so arm 2 never
+/// fires in production, and an auto bracketed away from 0 (`q >= 1 ∧ q <= 100`)
+/// used to seed at `0.01` — outside the synthesised robustness floor's window,
+/// which made Nelder-Mead approach the feasible region from the wrong side and
+/// report a false `RobustnessFloorInfeasible`. Strict comparisons DO contribute here
 /// ([`StrictBound::Kept`](crate::domain::StrictBound::Kept)): a start point
 /// may sit anywhere, unlike a clamp target.
 ///
@@ -139,19 +145,16 @@ pub(super) fn extract_initial_point(problem: &ResolutionProblem, table: &DomainT
 /// here rather than a parameter on every signature.
 ///
 /// Built once per walk by the derivation's entry points; every inner member
-/// takes `&DerivationCtx`.
+/// takes `&DerivationCtx`. Over one resolution that is one [`derive_domains`]
+/// per solve entry, plus one [`floor_sides`] per floored solve (each
+/// multistart start, and the floor-infeasible diagnostic).
 ///
 /// COST: `auto_reads` is a pure function of `(dependent_cells, auto_params)`,
-/// neither of which changes across a resolution — yet it is rebuilt at every
-/// entry-point call, which over one resolution is one [`derive_domains`] per
-/// solve entry + one per `solve_core_with_sd_tolerance` across the multistart
-/// points + the walks `verify_uniqueness` still makes. A model with NO dependent
-/// cells pays nothing (`dependent_cell_auto_reads` early-returns an empty
-/// map), and otherwise the reachability DFS is dwarfed by the Nelder-Mead fold
-/// it precedes — so this is priced, not overlooked. Hoisting it to once per
-/// resolution means threading a prebuilt context through all four consumers,
-/// which is task #7728 rather than part of the fix this context exists to
-/// carry.
+/// neither of which changes across a resolution, yet each walk above rebuilds
+/// it. A model with NO dependent cells pays nothing
+/// (`dependent_cell_auto_reads` early-returns an empty map), and otherwise the
+/// reachability DFS is dwarfed by the Nelder-Mead fold it precedes — so this
+/// is priced, not overlooked. Building it once per resolution is #7728.
 struct DerivationCtx<'a> {
     /// The auto params, in the order every [`Sides`] buffer is addressed by.
     autos: &'a [AutoParam],
@@ -405,7 +408,7 @@ struct Derivation {
 ///
 /// Those missing sides are derivation BLIND SPOTS, not evidence that the user
 /// left a side unbounded — the distinction the determinedness evidence
-/// ([`default_bounded_strict_autos`]) needs in order to reserve an ENTRY for
+/// ([`default_bounded_strict`]) needs in order to reserve an ENTRY for
 /// params positively confirmed unbounded.
 ///
 /// ACCEPTED CONSEQUENCE (review, robustness): because the rule is general, a γ
@@ -702,24 +705,9 @@ impl hc4::OperandClassifier for DerivationCtx<'_> {
     }
 }
 
-/// Auto-param indices that appear in at least one constraint conjunct the bound
-/// derivation could NOT read as a bound on them (task #5711, esc-5711-3): the
-/// blind spots of [`derive_sides`], whose doc states the rule and its reach.
-fn params_in_underivable_constraints(
-    auto_params: &[AutoParam],
-    constraints: &[(ConstraintNodeId, CompiledExpr)],
-    dependent_cells: &[(ValueCellId, CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> HashSet<usize> {
-    let ctx = DerivationCtx::new(auto_params, dependent_cells, values, functions, dispatch);
-    derive_sides(constraints, &ctx).blind_spots
-}
-
 /// One strict auto param whose resolved value was fixed on at least one side by
-/// a bound the MODEL never authored — [`effective_bounds`]' fallback to
-/// `default_bounds_for`.
+/// a bound the MODEL never authored — its domain's base box, standing in for a
+/// side no constraint bounded.
 ///
 /// INVARIANT: at least one of `default_lo` / `default_hi` is `Some`. Enforced at
 /// construction — [`DefaultBoundedParam::new`] returns `None` for a param the
@@ -728,11 +716,13 @@ fn params_in_underivable_constraints(
 /// discriminant: the side IS which options are `Some`, so there is nothing that
 /// can disagree with itself (heuristic 11, SPOT).
 ///
-/// The values are the bounds the SOLVE ACTUALLY USED, read from
-/// [`effective_bounds`] rather than from `default_bounds_for` directly, so a
-/// rendered message can never claim a number the solve did not work with. They
-/// are SI magnitudes of the param's own `dimension`, which travels with them so
-/// the rendered bound carries its unit (`10 m`, not a bare `10`).
+/// The values are the bounds the SOLVE ACTUALLY USED, read from the domain's
+/// base box
+/// ([`ParamDomain::default_bounded_sides`](crate::domain::ParamDomain::default_bounded_sides))
+/// rather than from `default_bounds_for` directly, so a rendered message can
+/// never claim a number the solve did not work with. They are SI magnitudes of
+/// the param's own `dimension`, which travels with them so the rendered bound
+/// carries its unit (`10 m`, not a bare `10`).
 #[derive(Debug)]
 pub(super) struct DefaultBoundedParam {
     id: ValueCellId,
@@ -742,15 +732,17 @@ pub(super) struct DefaultBoundedParam {
 }
 
 impl DefaultBoundedParam {
-    /// `Some` when `interval` leaves at least one side of `param` unbounded;
+    /// `Some` when at least one side fell back to a default
+    /// ([`ParamDomain::default_bounded_sides`](crate::domain::ParamDomain::default_bounded_sides));
     /// `None` when the user's constraints supplied both sides.
-    fn new(param: &AutoParam, interval: &Sides) -> Option<Self> {
-        let (lo, hi) = effective_bounds(param);
-        let default_lo = interval.lo().is_none().then_some(lo);
-        let default_hi = interval.hi().is_none().then_some(hi);
-        (default_lo.is_some() || default_hi.is_some()).then(|| Self {
-            id: param.id.clone(),
-            dimension: dimension_of(&param.param_type),
+    fn new(
+        id: ValueCellId,
+        dimension: DimensionVector,
+        (default_lo, default_hi): (Option<f64>, Option<f64>),
+    ) -> Option<Self> {
+        (default_lo.is_some() || default_hi.is_some()).then_some(Self {
+            id,
+            dimension,
             default_lo,
             default_hi,
         })
@@ -848,17 +840,17 @@ pub(super) enum Determinedness {
 /// - Both sides constraint-derived ⇒ NO entry. The objective's argmin is taken
 ///   over an interval the USER authored, so the resolved value is fixed by the
 ///   user's model: well-determined.
-/// - A side missing AND the param mentioned in no constraint the derivation
-///   failed to read ⇒ an ENTRY carrying that side's bound. The side is supplied
+/// - A side missing AND the param no blind spot of `table` ⇒ an ENTRY
+///   carrying that side's bound. The side is supplied
 ///   by `default_bounds_for`, a solver-internal default the user never wrote,
 ///   so the resolved value is DEFAULT-BOUNDS-determined rather than
 ///   model-determined: exactly the non-determinedness §11.6 exists to catch.
 ///   Returning the bound is what lets `finalise_uniqueness` name the
 ///   measured cause.
-/// - A side missing but the param present in `underivable` ⇒ ABSTAIN, omitting
-///   the param (esc-5711-3). The `None` there is a derivation BLIND SPOT, not
-///   evidence about the user's model. Whatever a leaf's per-leaf HC4 revise
-///   cannot read is invisible to [`derive_param_intervals`] — `Eq`, coupled,
+/// - A side missing but the param one of `table`'s blind spots ⇒ ABSTAIN,
+///   omitting the param (esc-5711-3). The missing side there is a derivation
+///   BLIND SPOT, not evidence about the user's model. Whatever a leaf's
+///   per-leaf HC4 revise cannot read is invisible to the derivation — `Eq`, coupled,
 ///   sum, `Or` and dispatch-backed predicates among them, as EXAMPLES rather
 ///   than a taxonomy (see [`derive_sides`] for the general
 ///   rule). Letting one
@@ -874,16 +866,6 @@ pub(super) enum Determinedness {
 /// interval data at all": in the coupled example above `x` has a readable
 /// lower bound and only its upper side is opaque, so an all-or-nothing
 /// abstention test would still have errored on it.
-///
-/// MONOTONE in `underivable`: growing that set can only move a param from
-/// "reported" to "abstained", never the reverse, so the returned list can only
-/// SHRINK. [`default_bounded_after_abstention`] RELIES on this — it evaluates
-/// against an empty set first and only builds the (per-conjunct, eval-heavy)
-/// evidence set if that first answer is NON-EMPTY. Keep the `underivable`
-/// filter AHEAD of the per-param evidence step; a rule that let the evidence
-/// set ADD an entry would silently break that short-circuit.
-/// `default_bounded_strict_autos_abstains_for_underivable_param` pins both
-/// directions on one fixture.
 ///
 /// # Known, ACCEPTED gap: a blend that is FLAT over the bracket
 ///
@@ -924,96 +906,27 @@ pub(super) enum Determinedness {
 /// `finalise_uniqueness` only reaches `verify_uniqueness` when at least one
 /// param is strict.
 ///
-/// PRECEDENCE for a strict param whose index has no corresponding `intervals`
-/// entry (a length mismatch — always a caller bug): ABSTENTION WINS. The
-/// `underivable` filter runs BEFORE the `intervals.get(i)` lookup, so such a
-/// param is OMITTED when it is in the abstention set, and REPORTED (both sides
-/// default-bounded — `solutions_agree`'s loud-not-silent contract, rather than
-/// silently reading as bracketed) only when it is not. That is deliberate and
-/// not merely incidental to the filter order: an index the caller never derived
-/// an interval for is evidence about the CALLER, never evidence that the user
-/// left a side unbounded, so it must not override an explicit abstention. In
-/// `verify_uniqueness`'s two-phase evaluation the loud reading is the one that
-/// governs the first (empty-`underivable`) call, which is what keeps the bug
-/// reachable at all rather than masked by an abstention that has not been
-/// computed yet. Because that user-facing reading would ask for constraints the
-/// model may already carry, the mismatch is ALSO reported to developers, as a
-/// `warn!` naming both lengths.
-/// `default_bounded_strict_autos_index_beyond_intervals_is_reported` pins the
-/// loud half and
-/// `default_bounded_strict_autos_abstention_outranks_missing_interval`
-/// the abstaining half.
-///
 /// Bound STRICTNESS is deliberately irrelevant — a `>`/`<` bound supplies its
 /// side just as a `>=`/`<=` one does, mirroring the SEED box's
 /// [`StrictBound::Kept`](crate::domain::StrictBound::Kept). The question here is
 /// "did the user's constraints supply this side", not "is it a legal clamp target".
 ///
-/// Takes `intervals` rather than deriving them, so the caller can pass
-/// [`derive_param_intervals`]' RAW output: composing a box (as a seed or clamp
-/// box does) substitutes the base box for a missing side and would erase
-/// exactly the `None`s this function keys on.
-fn default_bounded_strict_autos(
-    auto_params: &[AutoParam],
-    intervals: &[Sides],
-    underivable: &HashSet<usize>,
+/// Reads the table's sides ([`DomainTable::default_bounded_sides`]), never a
+/// composed box: a seed or clamp box substitutes the base box for a missing
+/// side and would erase exactly the absence this function keys on.
+pub(super) fn default_bounded_strict(
+    autos: &[AutoParam],
+    table: &DomainTable,
 ) -> Vec<DefaultBoundedParam> {
-    if intervals.len() != auto_params.len() {
-        tracing::warn!(
-            "default_bounded_strict_autos: caller bug — {} auto params but {} derived \
-             intervals; a param with no interval is reported as default-bounded on \
-             both sides",
-            auto_params.len(),
-            intervals.len()
-        );
-    }
-    let underived = Sides::default();
-    auto_params
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| !p.free)
-        .filter(|(i, _)| !underivable.contains(i))
-        .filter_map(|(i, p)| {
-            // A missing `intervals` entry is read as "no side derived", which is
-            // the loud half of the PRECEDENCE rule above.
-            DefaultBoundedParam::new(p, intervals.get(i).unwrap_or(&underived))
+    table
+        .default_bounded_sides()
+        .into_iter()
+        .map(|(i, sides)| (&autos[i], sides))
+        .filter(|(param, _)| !param.free)
+        .filter_map(|(param, sides)| {
+            DefaultBoundedParam::new(param.id.clone(), dimension_of(&param.param_type), sides)
         })
         .collect()
-}
-
-/// [`default_bounded_strict_autos`] restricted to the entries `keep` accepts,
-/// with the esc-5711-3 abstention ([`params_in_underivable_constraints`])
-/// applied LAZILY.
-///
-/// The abstention set re-runs `derive_from_leaf`, and through it `eval_expr`,
-/// once per leaf conjunct, so it is built only when the raw derivation already
-/// reports something. That skip is sound because the detector is MONOTONE in
-/// the abstention set and `keep` judges each entry alone: the second answer can
-/// only shrink the first, so an empty first answer is final.
-pub(super) fn default_bounded_after_abstention(
-    problem: &ResolutionProblem,
-    intervals: &[Sides],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-    keep: impl Fn(&DefaultBoundedParam) -> bool,
-) -> Vec<DefaultBoundedParam> {
-    let kept = |underivable: &HashSet<usize>| -> Vec<DefaultBoundedParam> {
-        default_bounded_strict_autos(&problem.auto_params, intervals, underivable)
-            .into_iter()
-            .filter(|param| keep(param))
-            .collect()
-    };
-    let raw = kept(&HashSet::new());
-    if raw.is_empty() {
-        return raw;
-    }
-    kept(&params_in_underivable_constraints(
-        &problem.auto_params,
-        &problem.constraints,
-        &problem.dependent_cells,
-        &problem.current_values,
-        &problem.functions,
-        dispatch,
-    ))
 }
 
 #[cfg(test)]
@@ -1274,21 +1187,40 @@ mod tests {
 
     // ---- abstention on an UNREADABLE constraint (esc-5711-3) ----
     //
-    // `derive_param_intervals` reads order relations one leaf at a time, so
-    // `Eq`, coupled and opaque bounds all derive to `None`. Those `None`s are
-    // derivation BLIND SPOTS, and
-    // reading one as "the user did not bound this side" turns a valid, bounded
-    // γ model into `error: strict auto parameter resolution is not uniquely
-    // determined`. `params_in_underivable_constraints` is the evidence source
-    // that keeps the predicate's `false` reserved for params POSITIVELY
-    // confirmed unbounded; the integration-level counterparts live in
-    // `tests/cost_robustness_tradeoff_blend.rs`.
+    // The derivation reads order relations one leaf at a time, so `Eq`,
+    // coupled and opaque bounds all derive no side. Those missing sides are
+    // derivation BLIND SPOTS, and reading one as "the user did not bound this
+    // side" turns a valid, bounded γ model into `error: strict auto parameter
+    // resolution is not uniquely determined`. The table's blind spots are the
+    // evidence that keeps the detector's entries reserved for params
+    // POSITIVELY confirmed unbounded; the integration-level counterparts live
+    // in `tests/cost_robustness_tradeoff_blend.rs`.
+
+    /// The blind spots [`super::derive_domains`] records for `params` under
+    /// `constraints`.
+    fn blind_spots_of(
+        params: &[reify_ir::AutoParam],
+        constraints: &[(reify_core::ConstraintNodeId, reify_ir::CompiledExpr)],
+    ) -> std::collections::HashSet<usize> {
+        let problem = ResolutionProblem {
+            dependent_cells: Vec::new(),
+            auto_params: params.to_vec(),
+            constraints: constraints.to_vec(),
+            current_values: ValueMap::new(),
+            objective: None,
+            functions: vec![].into(),
+        };
+        super::derive_domains(&problem, None)
+            .expect("fixture integrity: a blind-spot fixture is not refuted")
+            .blind_spots()
+            .clone()
+    }
 
     /// A readable one-sided bound flags NOTHING: `q >= 1.0` is the direct
     /// shape the derivation reads, so the missing upper side really is
     /// `default_bounds_for`'s and must keep reporting non-determinedness.
     #[test]
-    fn params_in_underivable_constraints_readable_bound_flags_nothing() {
+    fn blind_spots_readable_bound_flags_nothing() {
         use reify_ir::BinOp;
 
         let q = reify_core::ValueCellId::new("Derive", "q");
@@ -1296,15 +1228,7 @@ mod tests {
         let constraints = as_constraints(vec![cmp_ref_lit(BinOp::Ge, &q, 1.0)]);
 
         assert!(
-            super::params_in_underivable_constraints(
-                &params,
-                &constraints,
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            )
-            .is_empty(),
+            blind_spots_of(&params, &constraints).is_empty(),
             "a bound the derivation CAN read is positive evidence, not a blind spot"
         );
     }
@@ -1313,7 +1237,7 @@ mod tests {
     /// yet the canonical DSL way to determine a strict auto
     /// (`examples/auto_binding_sites.ri`). Must be flagged.
     #[test]
-    fn params_in_underivable_constraints_flags_eq() {
+    fn blind_spots_flags_eq() {
         use reify_ir::BinOp;
 
         let q = reify_core::ValueCellId::new("Derive", "q");
@@ -1321,14 +1245,7 @@ mod tests {
         let constraints = as_constraints(vec![cmp_ref_lit(BinOp::Eq, &q, 5.0)]);
 
         assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &constraints,
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
+            blind_spots_of(&params, &constraints),
             std::collections::HashSet::from([0]),
             "`Eq` determines the param but derives no interval — a blind spot, not an \
              unbounded side"
@@ -1339,7 +1256,7 @@ mod tests {
     /// `constant_operand_value` rejects it and NEITHER param gets a bound —
     /// both must be flagged.
     #[test]
-    fn params_in_underivable_constraints_flags_coupled_pair() {
+    fn blind_spots_flags_coupled_pair() {
         use reify_core::Type;
         use reify_ir::{BinOp, CompiledExpr};
 
@@ -1357,14 +1274,7 @@ mod tests {
         let constraints = as_constraints(vec![coupled]);
 
         assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &constraints,
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
+            blind_spots_of(&params, &constraints),
             std::collections::HashSet::from([0, 1]),
             "a coupled bound is unreadable for BOTH the near and the far param"
         );
@@ -1373,7 +1283,7 @@ mod tests {
     /// A COEFFICIENT bound (`2*q > 3`) is read by HC4 (task #6655) as
     /// `q > 1.5`, so it is evidence, not a blind spot.
     #[test]
-    fn params_in_underivable_constraints_reads_coefficient_form() {
+    fn blind_spots_reads_coefficient_form() {
         use reify_core::Type;
         use reify_ir::{BinOp, CompiledExpr};
 
@@ -1393,14 +1303,7 @@ mod tests {
         )]);
 
         assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &constraints,
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
+            blind_spots_of(&params, &constraints),
             std::collections::HashSet::new(),
             "`2*q > 3` bounds q below at 1.5, which HC4 reads"
         );
@@ -1410,7 +1313,7 @@ mod tests {
     /// nothing, and mixing in an unreadable conjunct flags only what that
     /// conjunct mentions opaquely.
     #[test]
-    fn params_in_underivable_constraints_splits_conjunctions() {
+    fn blind_spots_splits_conjunctions() {
         use reify_core::Type;
         use reify_ir::{BinOp, CompiledExpr};
 
@@ -1424,15 +1327,7 @@ mod tests {
         );
 
         assert!(
-            super::params_in_underivable_constraints(
-                &params,
-                &as_constraints(vec![both_readable]),
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            )
-            .is_empty(),
+            blind_spots_of(&params, &as_constraints(vec![both_readable])).is_empty(),
             "`And` must be split by `for_each_leaf_conjunct` — the same walk \
              `derive_param_intervals` drives — not treated as one opaque leaf"
         );
@@ -1445,14 +1340,7 @@ mod tests {
         );
 
         assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &as_constraints(vec![mixed]),
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
+            blind_spots_of(&params, &as_constraints(vec![mixed])),
             std::collections::HashSet::from([0]),
             "a readable conjunct must not launder an unreadable sibling that mentions the \
              same param"
@@ -1466,7 +1354,7 @@ mod tests {
     /// `q`. Pins the true reach of the abstention rather than leaving it
     /// inferred from the enumeration (review, robustness).
     #[test]
-    fn params_in_underivable_constraints_flags_or_disjunction() {
+    fn blind_spots_flags_or_disjunction() {
         use reify_core::Type;
         use reify_ir::{BinOp, CompiledExpr};
 
@@ -1480,14 +1368,7 @@ mod tests {
         );
 
         assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &as_constraints(vec![disjunction]),
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
+            blind_spots_of(&params, &as_constraints(vec![disjunction])),
             std::collections::HashSet::from([0]),
             "`Or` is skipped by the same op rule as `Eq` and must NOT be split like `And`: \
              the disjunction bounds nothing, so it is a blind spot for `q`"
@@ -1503,7 +1384,7 @@ mod tests {
     /// the derivation threads one through and a reader could otherwise assume the
     /// hook rescues the shape.
     #[test]
-    fn params_in_underivable_constraints_flags_dispatch_backed_predicate() {
+    fn blind_spots_flags_dispatch_backed_predicate() {
         use std::sync::atomic::AtomicUsize;
 
         let (_t_id, problem) = fea_binding_problem();
@@ -1513,14 +1394,10 @@ mod tests {
         };
 
         assert_eq!(
-            super::params_in_underivable_constraints(
-                &problem.auto_params,
-                &problem.constraints,
-                &problem.dependent_cells,
-                &problem.current_values,
-                &problem.functions,
-                Some(&mock),
-            ),
+            super::derive_domains(&problem, Some(&mock))
+                .expect("fixture integrity: the FEA bound is not refuted")
+                .blind_spots()
+                .clone(),
             std::collections::HashSet::from([0]),
             "`stress(t) < LIMIT` mentions `t` and bounds neither side, so it abstains — \
              a dispatch hook does not make the Call-shaped near side readable"
