@@ -24,7 +24,7 @@ const SRC: &[&str] = &["src/"];
 
 const ORIENTATION_EXEMPT_AND_TEST_ITEMS: &[&str] = &[
     TEST_ITEMS[0],
-    "fn order_holds",
+    "pub(super) fn order_holds",
     "fn comparison_violation",
     "fn settled_edge",
 ];
@@ -34,9 +34,10 @@ const RATCHETS: &[Ratchet] = &[
     // Needle `BinOp::Gt =>` matches both a combined `BinOp::Ge | BinOp::Gt =>`
     // arm and a separate `BinOp::Gt =>` arm anywhere under src/, hc4.rs and
     // interval.rs included. The three skipped fns compare f64 values or map
-    // strictness, not operand orientation. Skips match by item name in every
-    // file under src/, so each names one item: solver.rs's order_holds,
-    // comparison_violation and LeafProbe::settled_edge. A textual proxy: a
+    // strictness, not operand orientation. A skip matches an item's header,
+    // visibility included, in every file under src/, so each names one item:
+    // solver/residual.rs's order_holds and comparison_violation, and
+    // solver/derive.rs's LeafProbe::settled_edge. A textual proxy: a
     // `BinOp::Gt | BinOp::Ge =>` spelling escapes it.
     Ratchet {
         name: "ge-gt-orientation-arms",

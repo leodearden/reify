@@ -1104,7 +1104,7 @@ fn solve_lexicographic(
                 // autos, so every dependent cell in it is still at its stale base
                 // value.  A trivially feasible model then reported
                 // `ConstraintUnsatisfiable`, off by the full stale-vs-folded gap.
-                // `build_scoring_values` is the single fold authority (solver.rs) —
+                // `build_scoring_values` is the single fold authority (`crate::trial`) —
                 // this site is the reason its INVARIANT is crate-scoped, not
                 // module-scoped.
                 //
@@ -1120,7 +1120,7 @@ fn solve_lexicographic(
                     // user asked for on a model where the hook works everywhere else.
                     // Same two-sides-of-one-constraint-on-two-value-maps class as the
                     // stale-`current_values` defect this block already documents.
-                    let scored = crate::solver::build_scoring_values(
+                    let scored = crate::trial::build_scoring_values(
                         &current_values,
                         &values,
                         &base.dependent_cells,
