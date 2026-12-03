@@ -149,6 +149,16 @@ LOAD_TIME_LIBS = (
     LoadTimeLib("scripts/heavy-test-filter-lib.sh"),
     LoadTimeLib("scripts/lib_git_env_scrub.sh"),
 )
+
+
+def load_time_refusal(repo_root: Path) -> Refused | None:
+    """The refusal of the first LOAD_TIME_LIBS file missing, as its bash guard prints it; None when all are there."""
+    for lib in LOAD_TIME_LIBS:
+        if not os.path.isfile(repo_root / lib.path):
+            return lib.refusal(repo_root)
+    return None
+
+
 EMPTY_HEAVY_FILTER = (
     f"{ERROR}{HEAVY_FILTER.name} empty after sourcing {Path(HEAVY_FILTER.lib).name}"
 )
@@ -209,9 +219,9 @@ class Decided:
 
 def _start(invocation: Invocation, env: Mapping[str, str], repo_root: Path) -> Started | Refused:
     """bash's load-time checks, then the timeout knobs and the priority, under the raw env."""
-    for lib in LOAD_TIME_LIBS:
-        if not os.path.isfile(repo_root / lib.path):
-            return lib.refusal(repo_root)
+    missing = load_time_refusal(repo_root)
+    if missing is not None:
+        return missing
     heavy_filter = bashcall.read_export(HEAVY_FILTER, repo_root, env)
     if not heavy_filter:
         return Refused((EMPTY_HEAVY_FILTER,), 1)

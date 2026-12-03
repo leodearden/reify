@@ -9,12 +9,13 @@ missing or empty option value exits 64 where bash's ${2:?} exits 1.
 
 import os
 import re
+import signal
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from reify_verify import bashcall, build, knobs, queries, render
+from reify_verify import admission, bashcall, build, knobs, queries, render
 from reify_verify.diagnostics import ERROR
 from reify_verify.invocation import Action, Invocation, PlanFormat, Query, Scope
 from reify_verify.plan import Refused
@@ -351,6 +352,8 @@ def _dispatch(invocation: Invocation, env: dict[str, str]) -> int:
             return _emit(report(env))
         case TreeReport(report=report):
             return _emit(report(REPO_ROOT))
+    if invocation.action in admission.GATES:
+        return _admit(invocation, env)
     plan_format = invocation.plan_format
     if plan_format is not None and not invocation.confirm_failed:
         return _print_plan(invocation, plan_format, env)
@@ -363,6 +366,14 @@ def _dispatch(invocation: Invocation, env: dict[str, str]) -> int:
         )
     )
     return EX_UNAVAILABLE
+
+
+def _admit(invocation: Invocation, env: dict[str, str]) -> int:
+    """The gate runs whatever the plan format, and ^C ends it as it ends bash's untrapped gate."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    status, diagnostics = admission.run(invocation, env, REPO_ROOT)
+    _diagnose(diagnostics)
+    return status
 
 
 def _print_plan(invocation: Invocation, plan_format: PlanFormat, env: dict[str, str]) -> int:

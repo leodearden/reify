@@ -11,11 +11,17 @@ forks the script itself. Paths, the function name and its arguments travel as ar
 and are never interpolated into the script text. A lib is sourced and called
 under the nounset and pipefail a `$(...)` inherits from verify.sh's options.
 ask reports a function that never ran as a NotCalled, never as a status.
+stream is the one call whose output is not captured: fds 0-2 are verify's, and
+it runs under verify.sh's own errexit, nounset and pipefail, as a function
+verify.sh calls directly does.
 
 A data file that cannot be read raises DataFileUnreadable whatever the cause.
 Each reader turns that into its own conservative value and a stderr warning.
 """
 
+import os
+import re
+import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -34,6 +40,19 @@ _SOURCE_AND_CALL = (
     + '|| { builtin printf "%s: not a function of %s\\n" "$2" "$1" >&2; exit 127; }; '
     + f'builtin printf "\\0{_CALLING_RECORD}\\0" >&2; shift; "$@"'
 )
+_STREAM_SOURCE_ASSIGN_AND_CALL = (
+    "set -euo pipefail; "
+    'source "$1" || exit; '
+    'builtin declare -F -- "$2" >/dev/null '
+    '|| { builtin printf "%s: not a function of %s\\n" "$2" "$1" >&2; exit 127; }; '
+    '_bashcall_function="$2"; _bashcall_fd="$3"; _bashcall_count="$4"; shift 4; '
+    'while [ "$_bashcall_count" -gt 0 ]; do '
+    'builtin declare -g -- "$1"; shift; _bashcall_count=$((_bashcall_count - 1)); done; '
+    f'builtin printf "{_CALLING_RECORD}" >&"$_bashcall_fd"; builtin exec {{_bashcall_fd}}>&-; '
+    'set -- "$_bashcall_function" "$@"; builtin unset _bashcall_function _bashcall_fd _bashcall_count; '
+    '"$@"'
+)
+_SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
 _SOURCE_AND_PRINT = _VERIFY_LIB_OPTIONS + 'source "$1" || exit; printenv -- "$2" || exit 0'
 _ENV_AROUND_SOURCE_END = "@@source_delta:end@@"
 _ENV_AROUND_SOURCE = (
@@ -212,6 +231,46 @@ def ask(call: BashCall, args: Sequence[str], repo_root: Path, env: Mapping[str, 
     if not calling:
         return NotCalled(result)
     return CallResult(result.returncode, result.stdout, before + after)
+
+
+def stream(
+    call: BashCall,
+    params: Mapping[str, str],
+    args: Sequence[str],
+    repo_root: Path,
+    env: Mapping[str, str],
+) -> int | NotCalled:
+    """The function's status, its stdin, stdout and stderr verify's own, so its lines stream live.
+
+    After the lib is sourced, each of `params` is assigned as a global, so a
+    lib's own load-time assignment cannot shadow it; names must be shell
+    identifiers and values travel as argv. The calling record goes to a pipe
+    of its own, closed before the call, so a function that never ran is still
+    a NotCalled, whose result carries the shell's status and no output.
+    """
+    bad = [name for name in params if not _SHELL_NAME.fullmatch(name)]
+    if bad:
+        raise ValueError(f"{call}: not shell identifiers: {', '.join(bad)}")
+    record_read, record_write = os.pipe()
+    argv = [
+        "bash", "-c", _STREAM_SOURCE_ASSIGN_AND_CALL, "bashcall",
+        str(repo_root / call.lib), call.function, str(record_write), str(len(params)),
+        *(f"{name}={value}" for name, value in params.items()),
+        *args,
+    ]
+    try:
+        try:
+            proc = subprocess.Popen(argv, cwd=repo_root, env=_seam_env(env), pass_fds=(record_write,))
+        except OSError as err:
+            os.close(record_write)
+            return NotCalled(childproc.CallResult(childproc.NOT_FOUND, "", f"cannot run bash: {err}\n"))
+        os.close(record_write)
+        status = proc.wait()
+        with os.fdopen(record_read, "rb", closefd=False) as record:
+            called = record.read() == _CALLING_RECORD.encode("ascii")
+    finally:
+        os.close(record_read)
+    return status if called else NotCalled(childproc.CallResult(status, "", ""))
 
 
 def run_script(call: ScriptCall, args: Sequence[str], repo_root: Path, env: Mapping[str, str]) -> CallResult:

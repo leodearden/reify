@@ -22,6 +22,7 @@ sides are normalised: pids, each side's scratch root, generated temp names
 and timestamps are replaced by placeholders.
 """
 
+import os
 import re
 import sys
 import tempfile
@@ -97,20 +98,18 @@ def scenario_env(root: Path, overrides: Mapping[str, str | None]) -> dict:
     return env
 
 
-def _command(side: str, argv: tuple[str, ...]) -> list[str]:
+def _command(side: str, clone: Clone, cwd: Path, argv: tuple[str, ...]) -> list[str]:
+    """The side's command line, its script named relative to `cwd`."""
     if side == "bash":
-        return ["bash", "scripts/verify.sh", *argv]
-    return [PYTHON, "-I", "-B", "scripts/verify.py", *argv]
+        return ["bash", os.path.relpath(clone.root / "scripts" / "verify.sh", cwd), *argv]
+    return [PYTHON, "-I", "-B", os.path.relpath(clone.root / "scripts" / "verify.py", cwd), *argv]
 
 
 def _run_side(clone: Clone, scenario: Scenario, side: str, scratch: Path, overrides) -> Side:
     root = scratch / side
     env = scenario_env(root, overrides)
     cwd = clone.root / scenario.cwd if scenario.cwd else clone.root
-    argv = _command(side, scenario.argv)
-    if scenario.cwd:
-        argv[2 if side == "bash" else 4] = str(clone.root / argv[2 if side == "bash" else 4])
-    raw = run_command(argv, env, cwd)
+    raw = run_command(_command(side, clone, cwd, scenario.argv), env, cwd)
     return Side(normalised(raw, root), root)
 
 
