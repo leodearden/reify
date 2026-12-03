@@ -6,7 +6,9 @@ is given and the cwd is the repo root. fds 0-2 are verify's own unless the
 caller redirects one, and every other fd is closed. The step leads its own
 session, so teardown can find everything it started. Under
 REIFY_PROC_REAPER_DISABLE=1 it stays in verify's process group instead, as
-bash's break-glass arm evals the line in the main shell.
+bash's break-glass arm evals the line in the main shell, and so does a step
+whose caller asks for that: the --confirm-failed runner, which tears nothing
+down.
 
 shell_status is bash's `$?` for a returncode: a signal death is 128+N.
 signal_report is the line a non-interactive bash prints when a foreground
@@ -24,14 +26,20 @@ SIGNALLED = 128
 UNREPORTED_SIGNALS = frozenset({signal.SIGINT, signal.SIGPIPE})
 
 
-def spawn(render: str, env: Mapping[str, str], repo_root: Path, stdin: int | None = None) -> subprocess.Popen:
+def spawn(
+    render: str,
+    env: Mapping[str, str],
+    repo_root: Path,
+    stdin: int | None = None,
+    own_session: bool = True,
+) -> subprocess.Popen:
     return subprocess.Popen(
         ["bash", "-c", render],
         env=dict(env),
         cwd=repo_root,
         stdin=stdin,
         close_fds=True,
-        start_new_session=not knobs.resolve(knobs.PROC_REAPER_DISABLE, env).value,
+        start_new_session=own_session and not knobs.resolve(knobs.PROC_REAPER_DISABLE, env).value,
     )
 
 

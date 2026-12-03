@@ -16,15 +16,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from reify_verify import admission, bashcall, build, execute, knobs, queries, render
+from reify_verify import admission, bashcall, build, confirm, execute, knobs, queries, render
 from reify_verify.diagnostics import ERROR, emit
 from reify_verify.invocation import Action, Invocation, PlanFormat, Query, Scope
 from reify_verify.plan import Refused
 from reify_verify.policy import ProfileSelection, UnknownRoleError, parse_role
 
 EX_USAGE = 64
-EX_UNAVAILABLE = 69
-PRD = "docs/prds/v0_6/verify-structured-plan-and-role-table.md"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _ACTION_VALUES = frozenset(action.value for action in Action)
@@ -357,13 +355,7 @@ def _dispatch(invocation: Invocation, env: dict[str, str], started_at: float) ->
     if invocation.action in admission.GATES:
         return _admit(invocation, env)
     if invocation.confirm_failed:
-        _diagnose(
-            (
-                f"{ERROR}scripts/verify.py does not run --confirm-failed yet; "
-                f"scripts/verify.sh remains the gate until the S18 cutover ({PRD})",
-            )
-        )
-        return EX_UNAVAILABLE
+        return _confirm(invocation, env)
     if invocation.plan_format is not None:
         return _print_plan(invocation, invocation.plan_format, env)
     return execute.run(invocation, env, REPO_ROOT, started_at)
@@ -375,6 +367,13 @@ def _admit(invocation: Invocation, env: dict[str, str]) -> int:
     status, diagnostics = admission.run(invocation, env, REPO_ROOT)
     _diagnose(diagnostics)
     return status
+
+
+def _confirm(invocation: Invocation, env: dict[str, str]) -> int:
+    """The confirm runner runs whatever the plan format, as bash dispatches it before planning,
+    and ^C ends it as it ends bash's untrapped confirm path."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    return confirm.run(invocation, env, REPO_ROOT)
 
 
 def _print_plan(invocation: Invocation, plan_format: PlanFormat, env: dict[str, str]) -> int:

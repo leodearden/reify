@@ -6,9 +6,11 @@ TestRunner. Without nextest the pass falls back to cargo test. A spec's
 PassKind says which pass it is: its ledger phase, and whether it records
 failing ids for --confirm-failed.
 
-nextest_config_path is the package's only call of gen-nextest-config.sh. The
-test region calls it once per plan and hands the value to every pass, so the
-file is generated once, and only when a pass will name it.
+generate_config is the package's only call of gen-nextest-config.sh.
+nextest_config_path calls it in execute mode: the test region asks once per
+plan and hands the value to every pass, so the file is generated once, and
+only when a pass will name it. The --confirm-failed runner asks once per
+profile it re-runs.
 """
 
 from collections.abc import Mapping
@@ -79,9 +81,7 @@ def nextest_config_path(
 
     The caller's REIFY_VERIFY_NEXTEST_CONFIG wins, read from the raw env as bash
     reads it at load. Print mode names a placeholder and runs nothing. Execute
-    mode generates the file under the planning env, the CLI --test-threads
-    reaching the generator alone, as bash's per-invocation prefix: an
-    exported value would reach every nested infra suite.
+    mode generates the file.
     """
     override = knobs.resolve(knobs.NEXTEST_CONFIG, raw_env).value
     if override:
@@ -89,6 +89,18 @@ def nextest_config_path(
     if not executing:
         tmpdir = planning_env.get("TMPDIR") or "/tmp"
         return NextestConfig(f"{tmpdir}/{PLACEHOLDER_NAME}", ConfigOrigin.PLACEHOLDER)
+    return generate_config(planning_env, test_threads, repo_root)
+
+
+def generate_config(
+    planning_env: Mapping[str, str], test_threads: int | None, repo_root: Path
+) -> NextestConfig | Refused:
+    """A new config file, which the caller removes, or the generator's refusal as verify reports it.
+
+    It is generated under the planning env, the CLI --test-threads reaching
+    the generator alone, as bash's per-invocation prefix: an exported value
+    would reach every nested infra suite.
+    """
     generator_env = {**planning_env, CLI_TEST_THREADS: str(test_threads) if test_threads else ""}
     result = bashcall.run_script(GEN_NEXTEST_CONFIG, (), repo_root, generator_env)
     if result.returncode != 0:
