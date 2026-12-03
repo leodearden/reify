@@ -1,8 +1,11 @@
-//! The driver every ratchet ledger's `*-baseline-gen` binary shares. A lane
-//! supplies a [`Regenerator`] — its name, usage, ledger derivation, renderer
-//! and remedy — and this module owns the rest: the argv grammar, the
-//! shrink-only default against `--admit-new`, `--write`, and the exit-code
-//! contract.
+//! The driver `pdoccover-baseline-gen` and `plinecite-baseline-gen` share. A
+//! lane supplies a [`Regenerator`] — its name, usage, ledger derivation,
+//! renderer and remedy — and this module owns the rest: the argv grammar, the
+//! tree's enumeration, the shrink-only default against `--admit-new`,
+//! `--write`, and the exit-code contract. `ptodo-baseline-gen` and
+//! `pdiag-baseline-gen` keep their own argv but follow the same exit-code
+//! contract, and refuse a tree they cannot enumerate through the same
+//! [`enumerate_or_refuse`].
 //!
 //! Without `--write`, stdout is the ledger and nothing else; diagnostics go
 //! to stderr. With `--write`, the ledger replaces the lane's file in place,
@@ -14,13 +17,14 @@
 //! Exit codes: `0` after rendering a ledger; `2` on `-h`/`--help` or a bad
 //! argument, which render none (under a redirect the shell has already
 //! truncated the target, so no such path may report success); `3`, with
-//! NOTHING rendered, when the lane's derivation refuses its tree, when a
-//! shrink-only run finds the ledger file zero bytes long — a rendered ledger
-//! always carries its header, so zero bytes is a truncation, never debt — or
-//! when `--write` cannot replace the file.
+//! NOTHING rendered, when `git ls-files` cannot enumerate the tree, when the
+//! lane's derivation refuses its tree, when a shrink-only run finds the
+//! ledger file zero bytes long — a rendered ledger always carries its header,
+//! so zero bytes is a truncation, never debt — or when `--write` cannot
+//! replace the file.
 
 use super::Ledger;
-use crate::{AuditContext, NoopJCodemunchOps, RealGitOps};
+use crate::{AuditContext, GitOps, NoopJCodemunchOps, RealGitOps, TrackedFiles};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -37,8 +41,9 @@ pub struct Regenerator<R: Ord + Clone, E: fmt::Display> {
     pub ledger: &'static str,
     /// The lane's live and committed debt — the same derivation its `check`
     /// settles, so a regenerated ledger is by construction one the ratchet
-    /// accepts. An `Err` refuses the tree, and is reported on stderr.
-    pub derive: fn(&AuditContext<'_>) -> Result<Ledger<R>, E>,
+    /// accepts. It is handed the tree's one enumeration. An `Err` refuses the
+    /// tree, and is reported on stderr.
+    pub derive: fn(&AuditContext<'_>, &TrackedFiles) -> Result<Ledger<R>, E>,
     /// The ledger file's bytes for a set of rows.
     pub render: fn(&BTreeSet<R>) -> String,
     /// What the stderr summary says was written, e.g. `3 row(s)`.
@@ -75,13 +80,17 @@ impl<R: Ord + Clone, E: fmt::Display> Regenerator<R, E> {
             return ExitCode::from(3);
         }
         let git = RealGitOps::new(args.project_root.clone());
+        let tracked = match enumerate_or_refuse(self.name, &git, &args.project_root, self.ledger) {
+            Ok(tracked) => tracked,
+            Err(refused) => return refused,
+        };
         // A ratchet lane is structural: the task DB and jcodemunch are never
         // read, but `AuditContext` requires both seams.
         let conn = rusqlite::Connection::open_in_memory()
             .expect("in-memory sqlite connection for AuditContext placeholder");
         let ctx = AuditContext::new(args.project_root.clone(), &conn, &git, &NoopJCodemunchOps);
 
-        let ledger = match (self.derive)(&ctx) {
+        let ledger = match (self.derive)(&ctx, &tracked) {
             Ok(ledger) => ledger,
             Err(refusal) => {
                 eprintln!("{}: {refusal}", self.name);
@@ -114,6 +123,26 @@ impl<R: Ord + Clone, E: fmt::Display> Regenerator<R, E> {
         );
         ExitCode::SUCCESS
     }
+}
+
+/// The tree's one enumeration, or every baseline generator's refusal of a tree
+/// `git ls-files` cannot list: exit 3, after `name` tells stderr that nothing
+/// was rendered over `target`. Call it before anything reaches stdout, since
+/// the documented redirect has already truncated `target`.
+pub fn enumerate_or_refuse(
+    name: &str,
+    git: &impl GitOps,
+    project_root: &Path,
+    target: &str,
+) -> Result<TrackedFiles, ExitCode> {
+    git.ls_files().map_err(|e| {
+        eprintln!(
+            "{name}: cannot enumerate the tree at {}: {e} — nothing rendered over {target}; \
+             run inside a git work-tree whose `git ls-files` lists the tree",
+            project_root.display()
+        );
+        ExitCode::from(3)
+    })
 }
 
 /// A ledger that exists but holds no byte, not even its header.

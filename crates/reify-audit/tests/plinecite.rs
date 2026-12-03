@@ -1,8 +1,8 @@
 //! Integration tests for the PLINECITE hard line-cite detector
 //! (`plinecite::check`).
 //!
-//! - **Hermetic fixture trees** — a tempdir as `project_root` and a
-//!   `MockGitOps::set_ls_files` naming what is tracked; `check()` reads real
+//! - **Hermetic fixture trees** — a tempdir as `project_root` and a handed
+//!   `TrackedFiles` listing naming what is tracked; `check()` reads real
 //!   content from disk. Every verdict is pinned here, never against the real
 //!   tree.
 //! - **CLI** — the real binary over a staged fixture repo, proving the lane is
@@ -14,8 +14,8 @@
 use reify_audit::plinecite_baseline::{BASELINE_HEADER, CiteRow, parse_baseline, render_baseline};
 use reify_audit::ratchet_ledger::Ledger;
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, GitOps, MockGitOps, MockJCodemunchOps, Pattern, RealGitOps,
-    Severity,
+    AuditContext, EvidenceRef, Finding, GitMethod, GitOps, MockGitOps, MockJCodemunchOps, Pattern,
+    RealGitOps, Severity, TrackedFiles,
 };
 use rusqlite::Connection;
 use std::collections::BTreeSet;
@@ -40,16 +40,17 @@ struct Harness {
     conn: Connection,
     git: MockGitOps,
     jc: MockJCodemunchOps,
+    tracked: TrackedFiles,
 }
 
 impl Harness {
     fn new(tracked: &[&str]) -> Self {
-        let mut git = MockGitOps::new();
-        git.set_ls_files(tracked.iter().map(|p| p.to_string()).collect());
         Self {
             conn: Connection::open_in_memory().expect("in-memory sqlite"),
-            git,
+            git: MockGitOps::new(),
             jc: MockJCodemunchOps::new(),
+            tracked: TrackedFiles::new(tracked.iter().map(|p| p.to_string()).collect())
+                .expect("a listing is never empty: track an out-of-scope file instead"),
         }
     }
 
@@ -64,7 +65,8 @@ fn check_fixture(files: &[(&str, &str)], tracked: &[&str]) -> Vec<Finding> {
     for (path, content) in files {
         write_file(dir.path(), path, content);
     }
-    reify_audit::plinecite::check(&Harness::new(tracked).ctx(dir.path()))
+    let harness = Harness::new(tracked);
+    reify_audit::plinecite::check(&harness.ctx(dir.path()), &harness.tracked)
 }
 
 /// The committed ledger's path: the handle of every finding about the tree
@@ -222,7 +224,7 @@ fn a_reasonless_allow_marker_is_reported_and_exempts_nothing() {
 
 #[test]
 fn an_empty_scope_is_one_scope_empty_finding_never_a_clean_run() {
-    for tracked in [vec!["docs/notes/n.md"], vec![]] {
+    for tracked in [vec!["docs/notes/n.md"], vec!["README.md"]] {
         let findings = check_fixture(&[("docs/notes/n.md", CITING)], &tracked);
         assert_eq!(findings.len(), 1, "tracked {tracked:?}; got {findings:#?}");
         let f = &findings[0];
@@ -467,7 +469,7 @@ fn baseline_ledger_is_the_same_derivation_check_reports() {
     let harness = Harness::new(&[STDLIB, OTHER_STDLIB]);
     let ctx = harness.ctx(dir.path());
 
-    let reported: BTreeSet<CiteRow> = reify_audit::plinecite::check(&ctx)
+    let reported: BTreeSet<CiteRow> = reify_audit::plinecite::check(&ctx, &harness.tracked)
         .iter()
         .filter(|f| category(f) == "line-cite")
         .map(|f| CiteRow {
@@ -475,7 +477,7 @@ fn baseline_ledger_is_the_same_derivation_check_reports() {
             cite: name(f).to_string(),
         })
         .collect();
-    let ledger: Ledger<CiteRow> = reify_audit::plinecite::baseline_ledger(&ctx)
+    let ledger: Ledger<CiteRow> = reify_audit::plinecite::baseline_ledger(&ctx, &harness.tracked)
         .unwrap_or_else(|e| panic!("the fixture tree has an in-scope file: {e}"));
     assert_eq!(
         ledger.live, reported,
@@ -485,13 +487,39 @@ fn baseline_ledger_is_the_same_derivation_check_reports() {
     assert_eq!(reported.len(), 4, "{reported:#?}");
 }
 
+/// The dispatcher enumerates once and hands the listing over: PLINECITE must
+/// scan THAT listing, never re-ask `ctx.git()`. The context's git fails
+/// `ls_files` outright, so a detector that re-enumerated would lose the cite.
+#[test]
+fn plinecite_reads_the_enumeration_it_is_handed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(dir.path(), STDLIB, CITING);
+    let mut harness = Harness::new(&[STDLIB]);
+    harness.git.fail(GitMethod::LsFiles);
+
+    let findings = reify_audit::plinecite::check(&harness.ctx(dir.path()), &harness.tracked);
+
+    assert_eq!(
+        findings.iter().map(category).collect::<Vec<_>>(),
+        vec!["line-cite"],
+        "the handed listing's cite must be reported; got {findings:#?}"
+    );
+    assert_eq!(findings[0].subject_key(), STDLIB);
+    assert_eq!(
+        harness.git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
+    );
+}
+
 #[test]
 fn baseline_ledger_refuses_a_tree_with_nothing_in_scope() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_file(dir.path(), "docs/notes/n.md", CITING);
     let harness = Harness::new(&["docs/notes/n.md"]);
     assert!(
-        reify_audit::plinecite::baseline_ledger(&harness.ctx(dir.path())).is_err(),
+        reify_audit::plinecite::baseline_ledger(&harness.ctx(dir.path()), &harness.tracked)
+            .is_err(),
         "an empty scope must never derive a ledger that would wipe the committed one"
     );
 }
@@ -632,8 +660,11 @@ fn real_repo_plinecite_smoke() {
     let git = RealGitOps::new(root.clone());
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
+    let tracked = git
+        .ls_files()
+        .unwrap_or_else(|e| panic!("the smoke needs a tree git can list: {e}"));
     let ctx = AuditContext::new(root, &conn, &git, &jc);
-    let findings = reify_audit::plinecite::check(&ctx);
+    let findings = reify_audit::plinecite::check(&ctx, &tracked);
     let keys: Vec<(&str, &str, &str)> = findings
         .iter()
         .map(|f| (category(f), name(f), f.subject_key()))
@@ -702,8 +733,7 @@ fn committed_ledger_is_tracked_and_in_generated_form() {
     assert!(
         RealGitOps::new(root.clone())
             .ls_files()
-            .iter()
-            .any(|path| path == LEDGER),
+            .is_ok_and(|tracked| tracked.contains(LEDGER)),
         "{LEDGER} must be git-tracked — an untracked ledger is inert"
     );
     let content = std::fs::read_to_string(root.join(LEDGER))

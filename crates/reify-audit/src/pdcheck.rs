@@ -28,7 +28,7 @@
 
 use crate::task_rows::{PathHistory, metadata_array, non_terminal_master_tasks, path_present_in_tracked};
 use crate::kind::{Kind, PdeliveredCheckKind};
-use crate::{EvidenceRef, Finding, GitCommit, GitOps, Severity};
+use crate::{EvidenceRef, Finding, GitCommit, GitOps, Severity, TrackedFiles};
 use std::collections::HashSet;
 
 /// Wire spelling of the only `kind` this lane reads. `script` and `manual`
@@ -308,14 +308,15 @@ fn build_finding(id: i64, row: &DeliveredCheckRow, verdict: Verdict, dead: &[Dea
     finding.with_all_evidence(evidence)
 }
 
-/// [`crate::AuditContext`] entry point.
+/// [`crate::AuditContext`] entry point: resolves every row's paths against
+/// `tracked`.
 ///
 /// Degrades fail-soft: a missing or unreadable `.taskmaster/tasks/tasks.db` is
 /// an absent OPTIONAL substrate, so it yields zero findings behind one stderr
 /// breadcrumb naming the resolved path rather than an error exit. The exit
 /// class is untouched — 125 is reserved for genuine arg/IO misconfig.
-pub fn check(ctx: &crate::AuditContext) -> Vec<Finding> {
-    let tracked: HashSet<String> = ctx.git().ls_files().into_iter().collect();
+pub fn check(ctx: &crate::AuditContext, tracked: &TrackedFiles) -> Vec<Finding> {
+    let tracked: HashSet<String> = tracked.paths().iter().cloned().collect();
     let db_path = crate::ptodo::tasks_db_path(ctx.project_root());
     match crate::ptodo::open_tasks_db(&db_path).and_then(|conn| {
         resolve_delivered_check_paths(&conn, ctx.git(), &tracked, ctx.target_task_id())

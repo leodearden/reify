@@ -1,9 +1,9 @@
 //! Integration tests for the PCITE capability-manifest cite detector
 //! (`pcite::check`).
 //!
-//! - **Hermetic fixture trees** — a tempdir as `project_root` and a
-//!   `MockGitOps::set_ls_files` naming what is tracked; `check()` reads real
-//!   content from disk. Every verdict is pinned here, never against the real
+//! - **Hermetic fixture trees** — a tempdir as `project_root` and the
+//!   [`TrackedFiles`] handed to `check()` naming what is tracked; `check()`
+//!   reads real content from disk. Every verdict is pinned here, never against the real
 //!   tree.
 //! - **CLI** — the real binary over a staged fixture repo, proving the lane is
 //!   reachable by `--pattern PCITE` and exit-neutral (report-only).
@@ -13,8 +13,8 @@
 
 use reify_audit::pcite::{MANIFEST_ROOT, MANIFEST_SUFFIX, cited_symbols};
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, GitOps, MockGitOps, MockJCodemunchOps, Pattern, RealGitOps,
-    Severity,
+    AuditContext, EvidenceRef, Finding, GitMethod, GitOps, MockGitOps, MockJCodemunchOps, Pattern,
+    RealGitOps, Severity, TrackedFiles,
 };
 use rusqlite::Connection;
 use std::collections::BTreeSet;
@@ -39,26 +39,25 @@ struct Harness {
     conn: Connection,
     git: MockGitOps,
     jc: MockJCodemunchOps,
+    tracked: TrackedFiles,
 }
 
 impl Harness {
     fn new(tracked: &[&str]) -> Self {
-        let mut git = MockGitOps::new();
-        git.set_ls_files(tracked.iter().map(|p| p.to_string()).collect());
         Self {
             conn: Connection::open_in_memory().expect("in-memory sqlite"),
-            git,
+            git: MockGitOps::new(),
             jc: MockJCodemunchOps::new(),
+            tracked: TrackedFiles::new(tracked.iter().map(|p| p.to_string()).collect())
+                .expect("a fixture tracks at least one file"),
         }
     }
 
     fn check(&self, root: &Path) -> Vec<Finding> {
-        reify_audit::pcite::check(&AuditContext::new(
-            root.to_path_buf(),
-            &self.conn,
-            &self.git,
-            &self.jc,
-        ))
+        reify_audit::pcite::check(
+            &AuditContext::new(root.to_path_buf(), &self.conn, &self.git, &self.jc),
+            &self.tracked,
+        )
     }
 }
 
@@ -130,6 +129,31 @@ fn a_cite_no_tracked_source_contains_is_one_medium_fabricated_cite() {
         "the cited symbol and its line are structured evidence, not summary prose"
     );
     assert_eq!(f.subject_key(), MANIFEST);
+}
+
+/// The detector reads the listing it is handed and never enumerates the tree
+/// itself: with the context's `git ls-files` failing, the handed listing's
+/// fabricated cite is still reported.
+#[test]
+fn pcite_reads_the_enumeration_it_is_handed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(dir.path(), MANIFEST, &manifest(GHOST_CITE));
+    write_file(dir.path(), SOURCE, "pub fn other() {}\n");
+    let mut harness = Harness::new(&[MANIFEST, SOURCE]);
+    harness.git.fail(GitMethod::LsFiles);
+
+    let findings = harness.check(dir.path());
+
+    assert_eq!(
+        names_in(&findings, "fabricated-cite"),
+        vec!["ghost_symbol"],
+        "{findings:#?}"
+    );
+    assert_eq!(
+        harness.git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
+    );
 }
 
 #[test]
@@ -424,12 +448,10 @@ fn real_manifests(root: &Path, tracked: &[String]) -> Vec<(String, String)> {
 #[test]
 fn real_manifest_cite_floor_guard() {
     let root = repo_root();
-    let tracked = RealGitOps::new(root.clone()).ls_files();
-    assert!(
-        !tracked.is_empty(),
-        "ls_files() is empty — not a git work-tree; fail rather than pass vacuously"
-    );
-    let manifests = real_manifests(&root, &tracked);
+    let tracked = RealGitOps::new(root.clone())
+        .ls_files()
+        .unwrap_or_else(|e| panic!("{e} — not a git work-tree; fail rather than pass vacuously"));
+    let manifests = real_manifests(&root, tracked.paths());
 
     let mut segments = 0;
     let mut citing = 0;
@@ -473,8 +495,11 @@ fn real_repo_pcite_smoke() {
     let git = RealGitOps::new(root.clone());
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
+    let tracked = git
+        .ls_files()
+        .unwrap_or_else(|e| panic!("{e} — not a git work-tree; fail rather than pass vacuously"));
     let ctx = AuditContext::new(root, &conn, &git, &jc);
-    let findings = reify_audit::pcite::check(&ctx);
+    let findings = reify_audit::pcite::check(&ctx, &tracked);
     let keys: Vec<(&str, &str, &str)> = findings
         .iter()
         .map(|f| (category(f), name(f), f.subject_key()))
