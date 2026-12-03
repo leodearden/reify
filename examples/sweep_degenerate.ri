@@ -24,8 +24,9 @@ structure def ValidLoftThreeProfiles {
     param p1 : Length = 5mm
     param p2 : Length = 10mm
     param p3 : Length = 15mm
-    let s1 = extrude(circle(p1), p1)
-    let s2 = extrude(circle(p2), p2)
-    let s3 = extrude(circle(p3), p3)
-    let result = loft(s1, s2, s3)
+    let result = loft(
+        circle(p1),
+        translate(circle(p2), 0mm, 0mm, 10mm),
+        translate(circle(p3), 0mm, 0mm, 20mm)
+    )
 }

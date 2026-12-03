@@ -150,9 +150,8 @@ fn check_accepts_the_migrated_sweep_examples() {
     }
 }
 
-/// `sweep_degenerate.ri` is a parse/compile fixture whose build can fail
-/// whatever the sweep spelling (its loft trips an OCCT error). Only the
-/// absence of a `revolve_full` error is this leaf's to pin.
+/// `sweep_degenerate.ri` is a parse/compile fixture. Only the absence of a
+/// `revolve_full` error is this leaf's to pin.
 #[test]
 fn check_of_sweep_degenerate_reports_no_revolve_full_error() {
     let stderr =
