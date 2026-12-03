@@ -25,6 +25,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || {
     echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 # For nextest_available_ambient (the plan-header availability probe below).
 # Sourcing the lib installs no trap and builds no environment — only
@@ -118,8 +120,13 @@ if [ "$NEXTEST_AVAILABLE" -eq 1 ]; then
     echo "--- knob=1 (nextest available): expect \"$NOT_PATTERN\" + heavy atom injected ---"
 
     for _role in task merge; do
-        _plan="$(DF_VERIFY_ROLE="$_role" REIFY_GATE_EXCLUDE_HEAVY=1 \
-            bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#')"
+        _plan_full=""
+        capture_print_plan _plan_full "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+            env DF_VERIFY_ROLE="$_role" REIFY_GATE_EXCLUDE_HEAVY=1 \
+            bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+        assert "role=$_role, knob=1: plan capture is complete" \
+            plan_capture_complete "$_plan_full"
+        _plan="$(plan_strip_comments "$_plan_full")"
 
         assert "role=$_role, knob=1: plan contains $NOT_PATTERN" \
             bash -c 'printf "%s\n" "$1" | grep -qF -- "$2"' \
@@ -135,8 +142,13 @@ else
     echo "--- knob=1 (nextest unavailable): expect fallback cargo-test path NEVER emits $NOT_PATTERN ---"
 
     for _role in task merge; do
-        _plan="$(DF_VERIFY_ROLE="$_role" REIFY_GATE_EXCLUDE_HEAVY=1 \
-            bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#')"
+        _plan_full=""
+        capture_print_plan _plan_full "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+            env DF_VERIFY_ROLE="$_role" REIFY_GATE_EXCLUDE_HEAVY=1 \
+            bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+        assert "role=$_role, knob=1, nextest unavailable: plan capture is complete" \
+            plan_capture_complete "$_plan_full"
+        _plan="$(plan_strip_comments "$_plan_full")"
 
         assert "role=$_role, knob=1, nextest unavailable: plan has NO $NOT_PATTERN (cargo-test fallback has no -E support)" \
             bash -c '! printf "%s\n" "$1" | grep -qF -- "$2"' \
@@ -157,15 +169,25 @@ echo "--- unset/empty/0/garbage knob values: expect NO $NOT_PATTERN injected ---
 NEG_SET_VALUES=("" "0" "2" "01" " 1 " "yes" "10")
 
 for _role in task merge; do
-    _plan="$(env -u REIFY_GATE_EXCLUDE_HEAVY DF_VERIFY_ROLE="$_role" \
-        bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#')"
+    _plan_full=""
+    capture_print_plan _plan_full "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+        env -u REIFY_GATE_EXCLUDE_HEAVY DF_VERIFY_ROLE="$_role" \
+        bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+    assert "role=$_role, REIFY_GATE_EXCLUDE_HEAVY unset: plan capture is complete" \
+        plan_capture_complete "$_plan_full"
+    _plan="$(plan_strip_comments "$_plan_full")"
     assert "role=$_role, REIFY_GATE_EXCLUDE_HEAVY unset: plan has NO $NOT_PATTERN" \
         bash -c '! printf "%s\n" "$1" | grep -qF -- "$2"' \
         _ "$_plan" "$NOT_PATTERN"
 
     for _val in "${NEG_SET_VALUES[@]}"; do
-        _plan="$(DF_VERIFY_ROLE="$_role" REIFY_GATE_EXCLUDE_HEAVY="$_val" \
-            bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#')"
+        _plan_full=""
+        capture_print_plan _plan_full "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+            env DF_VERIFY_ROLE="$_role" REIFY_GATE_EXCLUDE_HEAVY="$_val" \
+            bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+        assert "role=$_role, REIFY_GATE_EXCLUDE_HEAVY='$_val': plan capture is complete" \
+            plan_capture_complete "$_plan_full"
+        _plan="$(plan_strip_comments "$_plan_full")"
         assert "role=$_role, REIFY_GATE_EXCLUDE_HEAVY='$_val': plan has NO $NOT_PATTERN" \
             bash -c '! printf "%s\n" "$1" | grep -qF -- "$2"' \
             _ "$_plan" "$NOT_PATTERN"
@@ -196,11 +218,19 @@ assert "role=background, knob=1: verify.sh exits 0 (plan generation succeeds)" \
     bash -c 'DF_VERIFY_ROLE=background REIFY_GATE_EXCLUDE_HEAVY=1 bash "$1/scripts/verify.sh" test --scope all --print-plan >/dev/null 2>&1' \
     _ "$REPO_ROOT"
 
-# Guarded with '|| true' so an as-yet-unrecognized role (RED phase, pre
-# task-5210 step-2) reports a clean assertion FAIL above instead of tripping
-# this script's own `set -eo pipefail` on the failing verify.sh exit code.
-BACKGROUND_HEAVY_PLAN="$(DF_VERIFY_ROLE=background REIFY_GATE_EXCLUDE_HEAVY=1 \
-    bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#' || true)"
+# Captured RAW and certified complete by plan_capture_lib.sh's
+# capture_print_plan. Its '|| true' keeps an exhausted capture (verify.sh
+# exiting non-zero, or a plan missing its structural markers) from tripping
+# this script's own `set -euo pipefail`: the failure surfaces instead as the
+# completeness assert below, ahead of the negative checks it would otherwise
+# satisfy vacuously.
+BACKGROUND_HEAVY_PLAN_FULL=""
+capture_print_plan BACKGROUND_HEAVY_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env DF_VERIFY_ROLE=background REIFY_GATE_EXCLUDE_HEAVY=1 \
+    bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+assert "role=background, knob=1: plan capture is complete" \
+    plan_capture_complete "$BACKGROUND_HEAVY_PLAN_FULL"
+BACKGROUND_HEAVY_PLAN="$(plan_strip_comments "$BACKGROUND_HEAVY_PLAN_FULL")"
 
 assert "role=background, knob=1: plan has NO $NOT_PATTERN (background is not a task/merge gate role)" \
     bash -c '! printf "%s\n" "$1" | grep -qF -- "$2"' \
