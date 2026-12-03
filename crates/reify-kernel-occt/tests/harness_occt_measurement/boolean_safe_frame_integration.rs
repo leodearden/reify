@@ -372,3 +372,73 @@ fn opposed_semi_infinite_operands_are_refused_at_every_boolean_entry_point() {
     let fused_all = kernel.fuse_all(&[up, down]);
     assert_refused_as_opposed("fuse_all", fused_all);
 }
+
+const SHIFT_X_M: f64 = 50.0e-3;
+
+/// The face of `body` lying in the plane `x = plane_x`, if any.
+fn face_in_plane_x(kernel: &mut OcctKernel, body: GeometryHandleId, plane_x: f64) -> Option<BBox> {
+    let in_plane =
+        |b: &BBox| (b.xmin - plane_x).abs() <= BBOX_TOL_M && (b.xmax - plane_x).abs() <= BBOX_TOL_M;
+    let faces = kernel.extract_faces(body).expect("extract_faces");
+    faces
+        .into_iter()
+        .map(|face| bbox(kernel, face))
+        .find(in_plane)
+}
+
+/// The -Z prism puts every fuse in a frame that swaps x and y. A box 50mm along +x
+/// and disjoint from the prism must come back with its +x face at x = 70mm, spanning
+/// the box's 40mm in y and z. A box left in the frame, or never entered, lands at
+/// y in [30, 70]mm instead. Only the box's faces are asserted: what a fuse keeps of
+/// the unbounded prism is #9658's defect.
+#[test]
+fn framed_fuse_returns_a_disjoint_box_to_its_world_placement() {
+    let mut kernel = OcctKernel::new();
+    let profile = disk(&mut kernel);
+    let down = prism(&mut kernel, profile, [0.0, 0.0, -1.0]);
+    let cube = box40(&mut kernel);
+    let shifted = kernel
+        .execute(&GeometryOp::Translate {
+            target: cube,
+            dx: SHIFT_X_M,
+            dy: 0.0,
+            dz: 0.0,
+        })
+        .expect("Translate")
+        .id;
+
+    let fused_all = kernel.fuse_all(&[down, shifted]).expect("fuse_all").id;
+    let union = kernel
+        .execute(&GeometryOp::Union {
+            left: down,
+            right: shifted,
+        })
+        .expect("execute(Union)")
+        .id;
+    let (fused_with_history, _) = kernel
+        .boolean_fuse_with_history(down, shifted)
+        .expect("boolean_fuse_with_history");
+
+    let far_side_x = SHIFT_X_M + HALF_SIDE_M;
+    for (entry_point, fused) in [
+        ("fuse_all", fused_all),
+        ("execute(Union)", union),
+        ("boolean_fuse_with_history", fused_with_history.id),
+    ] {
+        let face = face_in_plane_x(&mut kernel, fused, far_side_x).unwrap_or_else(|| {
+            panic!("{entry_point}: the result must have the box's face at x = {far_side_x} m")
+        });
+        for (extent, actual, expected) in [
+            ("ymin", face.ymin, -HALF_SIDE_M),
+            ("ymax", face.ymax, HALF_SIDE_M),
+            ("zmin", face.zmin, -HALF_SIDE_M),
+            ("zmax", face.zmax, HALF_SIDE_M),
+        ] {
+            assert_near_m(
+                actual,
+                expected,
+                &format!("{entry_point}: that face's {extent}"),
+            );
+        }
+    }
+}
