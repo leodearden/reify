@@ -557,8 +557,12 @@ mod tests {
     /// re-ordering, dn formula change — surfaces here.
     ///
     /// For UNIT_TRI the in-plane K rows (6n+0, 6n+1) receive contributions only
-    /// from the membrane block: bending activates {θ_x, θ_y} DOFs and shear
-    /// activates {u_z, θ_x, θ_y} DOFs — neither writes into the u_x / u_y rows.
+    /// from the membrane block and the drilling stabilization: bending activates
+    /// {θ_x, θ_y} DOFs and shear activates {u_z, θ_x, θ_y} DOFs, neither writing
+    /// into the u_x / u_y rows. The drilling term penalizes θ_z − ω, with ω the
+    /// membrane in-plane rotation, so each trial sets every node's θ_z to the ω
+    /// of its in-plane field: the drilling term is then force-free and the
+    /// in-plane rows of K·u are the membrane residual alone.
     #[test]
     fn shell_membrane_residual_locks_stiffness_and_stress_paths() {
         let mat = steel_like();
@@ -587,6 +591,15 @@ mod tests {
             let mut u = [0.0_f64; 18];
             for dof in 0..18 {
                 u[dof] = next_val();
+            }
+            // θ_z = ω = ½(∂u_y/∂x − ∂u_x/∂y) at every node, so the drilling
+            // stabilization exerts no force (the local frame is the global one).
+            let omega: f64 = 0.5
+                * (0..3)
+                    .map(|m| dn[m][0] * u[6 * m + 1] - dn[m][1] * u[6 * m])
+                    .sum::<f64>();
+            for n in 0..3 {
+                u[6 * n + 5] = omega;
             }
 
             // K · u (stiffness path)

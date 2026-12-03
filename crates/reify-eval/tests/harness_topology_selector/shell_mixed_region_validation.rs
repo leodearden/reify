@@ -439,9 +439,12 @@ fn solve_flexure_on_block(
 /// - **Boundary conditions**:
 ///   - Base clamp: all translation DOFs (axes 0,1,2) of block nodes on the
 ///     x=0 face are pinned to 0 (9 nodes × 3 DOFs = 27 BCs).
-///   - Shell drilling: the MITC3+ flat-plate element carries zero stiffness
-///     for the drilling rotation (θ_z = axis 5). Pinning it to 0 at all shell
-///     nodes prevents a rank-deficient K (matches `shell_benchmarks.rs:1538`).
+///   - Shell drilling: the drilling rotation (θ_z = axis 5) is pinned to 0 at
+///     all shell nodes, as `solve_flat_plate_shell` does. On this flat plate
+///     the MITC3+ drilling stabilization couples θ_z only to the in-plane
+///     displacements, so under the transverse load the pins leave the response
+///     unchanged. They are harmless only there: under an in-plane load or on a
+///     curved body a θ_z pin stiffens the membrane rotation, so do not copy it.
 ///
 /// - **Loads**: unit point load P=1.0 in the +z direction distributed equally
 ///   across the ny_f+1 = 3 nodes on the flexure free edge (x=Lb+Lf).
@@ -480,9 +483,8 @@ fn cantilever_config(
     }
 
     // ── Shell drilling: θ_z = 0 for all shell nodes ───────────────────────────
-    // MITC3+ on a flat plate has zero drilling stiffness (K_shell[6s+5][6s+5]=0
-    // for all s when all shell normals are parallel). Without this pin K is
-    // rank-deficient. Matches the flat-plate precedent in shell_benchmarks.rs.
+    // As `solve_flat_plate_shell` does. Harmless only because this plate is flat
+    // and its load transverse (see the doc above); not a recipe to copy.
     for js in 0..(NY_F + 1) {
         for is in 0..(NX_F + 1) {
             let s = shell_node(is, js);
@@ -621,10 +623,9 @@ fn max_stress_component(mesh: &CoupledMesh, u: &[f64], mat: &IsotropicElastic) -
 /// external loads.  The zero-force + rigid-mode unique solution is then
 /// u[6·n + a] = t_vec[a] for all nodes and axes a ∈ {0,1,2}.
 ///
-/// Additional pins required for uniqueness (same as `cantilever_config`):
-/// - Shell drilling DOF θ_z (axis 5) = 0 for every shell node.  The flat
-///   MITC3+ plate has no drilling stiffness, so the solve is otherwise
-///   rank-deficient.
+/// Additional pins (same as `cantilever_config`):
+/// - Shell drilling DOF θ_z (axis 5) = 0 for every shell node, which a rigid
+///   translation satisfies (its θ_z is 0).
 ///
 /// Orphan tet-rotation DOFs (axes 3,4,5 of all block nodes) are handled
 /// internally by `solve_flexure_on_block`.
@@ -660,8 +661,7 @@ fn rigid_translation_config(
     }
 
     // ── Shell drilling: θ_z = 0 for all shell nodes ───────────────────────────
-    // Mirrors cantilever_config — required to prevent rank deficiency on the
-    // flat MITC3+ plate.
+    // Mirrors cantilever_config; a rigid translation has θ_z = 0.
     for js in 0..(NY_F + 1) {
         for is in 0..(NX_F + 1) {
             let s = shell_node(is, js);
