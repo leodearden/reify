@@ -632,3 +632,90 @@ fn a_function_left_open_at_the_top_of_an_error_root_file_keeps_its_let_anchor() 
         module.render_errors(source),
     );
 }
+
+// ── The backstop under an ERROR root keeps the root diagnosis's budget ──────
+
+/// Mirrors `ts_parser::fault_diagnosis::MAX_DIAGNOSTICS`, which an integration test cannot
+/// name: the reports one `ERROR` node may spend before its suppression note.
+const MAX_DIAGNOSTICS: usize = 8;
+
+/// An ERROR root's debris is diagnosed once, against one budget. A fault that diagnosis
+/// left unreported because the budget was spent must stay unreported: the note says so.
+#[test]
+fn an_error_root_past_the_cap_reports_nothing_after_its_suppression_note() {
+    let source = format!(
+        "structure S {{\n  param x: Real = 1\n  constraint x > 0 ) (\n{}  let d = 1\n}}\n",
+        "    x != 3mm ( (\n".repeat(15),
+    );
+    assert_root_is_error(&source);
+
+    let module = parse(&source);
+    let rendered = module.render_errors(&source);
+    let note = module
+        .errors
+        .iter()
+        .position(|e| e.message.contains("further errors suppressed"))
+        .unwrap_or_else(|| panic!("premise: the root diagnosis hits its cap, got {rendered:#?}"));
+    assert_eq!(
+        note,
+        module.errors.len() - 1,
+        "an error follows the suppression note: {rendered:#?}",
+    );
+    assert!(
+        module.errors.len() <= MAX_DIAGNOSTICS + 1,
+        "the cap must bound the report, got {} errors: {rendered:#?}",
+        module.errors.len(),
+    );
+}
+
+/// The root diagnosis reports at most one fault per row, so the backstop must not add a
+/// second report on a row the diagnosis already covered.
+#[test]
+fn error_root_fixtures_carry_at_most_one_error_per_row() {
+    for (origin, source) in [
+        ("slc_root_error", SLC_ROOT_ERROR),
+        ("#7810 root-ERROR fixture", ROOT_ERROR_7810),
+    ] {
+        assert_root_is_error(source);
+        let module = parse(source);
+        let mut rows: Vec<usize> = module
+            .errors
+            .iter()
+            .map(|e| source[..e.span.start as usize].matches('\n').count())
+            .collect();
+        let total = rows.len();
+        rows.dedup();
+        assert_eq!(
+            rows.len(),
+            total,
+            "{origin}: a row carries more than one error: {:#?}",
+            module.render_errors(source),
+        );
+    }
+}
+
+/// Debris whose fault the root diagnosis attributed to a `let` anchor is covered by that
+/// report; re-reporting it by its CST kind names a token rather than the break.
+#[test]
+fn error_root_debris_the_diagnosis_attributed_is_not_re_reported_by_its_kind() {
+    let source = "fn g(a: Int) -> Int {\n  let b = a;\n  b\n}\nfn h(a: Int) -> Int {\n  let c = a\n  c\n}\nstructure S {\n  param x: Real = 1\n";
+    assert_root_is_error(source);
+
+    let module = parse(source);
+    let rendered = module.render_errors(source);
+    let let_c = source.find("let c").expect("fixture holds `let c`");
+    assert!(
+        module.errors.iter().any(|e| {
+            e.message == "missing ';' after `let` binding in function body"
+                && e.span.start as usize == let_c
+        }),
+        "expected the separator report anchored at `let c` (byte {let_c}), got {rendered:#?}",
+    );
+    assert!(
+        !module
+            .errors
+            .iter()
+            .any(|e| e.message.contains("variant construction field")),
+        "debris re-reported by its CST kind: {rendered:#?}",
+    );
+}
