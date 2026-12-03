@@ -45,9 +45,11 @@
 # BEST-EFFORT, deliberately not exhaustive: no macro expansion, no `cfg`
 # evaluation, and a `*/` inside a string inside a block comment is not modelled.
 #
-# POSIX awk only (substr / index / length / match, extra parameters as locals,
-# no gensub), so no consumer is silently gawk-only. Pinned by the mawk-agreement
-# cases in tests/infra/test_rust_production_view_lib.py.
+# POSIX awk syntax only (substr / index / length / match, extra parameters as
+# locals, no gensub), so the program runs under mawk too. That is a statement
+# about syntax: see the LOCALE CONTRACT for the one input mawk lexes wrongly.
+# Pinned by the mawk-agreement cases (ASCII input) in
+# tests/infra/test_rust_production_view_lib.py.
 #
 # CONSUMER CONTRACT. Two exports, each a complete awk program text to which a
 # consumer appends its own rules:
@@ -74,11 +76,16 @@
 #   scripts/assert-module-scc.py                     RUST_LEXER_AWK (via bash -c from
 #                                                    Python; module-SCC ratchet, INV-ARCH-1)
 #
-# LOCALE CONTRACT. The lexer must run under a UTF-8 locale, so a consumer never
-# pins it to LC_ALL=C. In byte mode awk splits a non-ASCII char literal and its
-# quotes read as lifetimes: `['é','{']` lexes to `['','']` under C.UTF-8 but to
-# `['é''{']` under LC_ALL=C, leaking the `{` into the production view that
-# brace counting runs over.
+# LOCALE CONTRACT. The lexer must run under a multibyte-aware awk (gawk) in a
+# UTF-8 locale, so a consumer never pins it to LC_ALL=C. In byte mode awk
+# splits a non-ASCII char literal and its quotes read as lifetimes:
+# `['é','{']` lexes to `['','']` under gawk in C.UTF-8 but to `['é''{']` under
+# gawk with LC_ALL=C, leaking the `{` into the production view that brace
+# counting runs over. mawk is always in byte mode, whatever the locale, so it
+# leaks the same way and no locale setting repairs it: a consumer whose `awk`
+# may be mawk gets a wrong view of a non-ASCII char literal. A consumer that
+# cannot trust the ambient locale pins LC_ALL=C.UTF-8 (assert-module-scc.py
+# does), never LC_ALL=C.
 
 # Both texts are assembled through quoted heredocs rather than single-quoted
 # assignments so the lexer can contain apostrophes (it must reason about `'` to

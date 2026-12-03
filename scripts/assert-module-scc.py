@@ -221,6 +221,8 @@ def validate_against_workspace(baseline: Baseline, members: Sequence[Member]) ->
 
 LEXER_LIB = Path(__file__).resolve().parent / "lib_rust_production_view.sh"
 LEXER_SPAWN = 'source "$1" && prog="$RUST_LEXER_AWK\n$2" && shift 2 && awk "$prog" "$@"'
+# The lib's LOCALE CONTRACT: a UTF-8 locale, never LC_ALL=C, whatever the caller exported.
+LEXER_LOCALE = {"LC_ALL": "C.UTF-8"}
 FILE_MARK, CODE_MARK, OPEN_MARK = "\x01", "|", "\x02"
 LEXER_DRIVER = r"""
 function _report_open(file,   state) {
@@ -272,7 +274,7 @@ def lex_crate(files: Sequence[Path]) -> dict[Path, Source]:
         result = subprocess.run(
             ["bash", "-c", LEXER_SPAWN, "bash", str(LEXER_LIB), LEXER_DRIVER,
              *map(str, files)],
-            capture_output=True,
+            capture_output=True, env={**os.environ, **LEXER_LOCALE},
         )
     except OSError as error:
         raise InputError(f"{LEXER_LIB.name}: could not start the lexer: {error}") from None
