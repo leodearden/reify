@@ -14,15 +14,6 @@
 //!
 //! Singhose, W. E., Seering, W. P., & Singer, N. C. (1996). Input shaping for
 //! vibration reduction with specified insensitivity to modeling errors. *IROS*.
-//!
-//! # Dead-code suppression
-//!
-//! The impulse-shaper types here are fully tested but not yet wired to the
-//! `eval_trajectory` dispatch layer — that marshalling is owned by ζ (task after
-//! ε).  Suppress the lint rather than adding a premature marshalling layer,
-//! mirroring the sibling `spline` (spline.rs:14) and `gcode_import`
-//! (gcode_import.rs:35) submodules.
-#![allow(dead_code)]
 
 use std::ops::RangeInclusive;
 
@@ -277,8 +268,8 @@ impl ImpulseTrain {
     }
 
     /// Sum of all impulse amplitudes (should equal 1.0 for any well-formed shaper).
-    // G-allow: impulse-shaping well-formedness helper (amplitude-sum check), task #3866 (ε, DONE); permanent internal helper called only within impulse_shaper.rs + unit tests; input_shape_value entry point is wired via `input_shape_trampoline` in trajectory_ops.rs.
-    pub fn amplitude_sum(&self) -> f64 {
+    #[cfg(test)]
+    fn amplitude_sum(&self) -> f64 {
         self.impulses.iter().map(|imp| imp.amplitude).sum()
     }
 

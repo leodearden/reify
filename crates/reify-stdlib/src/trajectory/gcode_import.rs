@@ -22,20 +22,8 @@
 //! Diagnostics: `E_GcodeParseError` reuses `reify_gcode::ParseError` verbatim;
 //! the two `W_` warnings (`DialectUnsupported`, `ShaperConflict`) are a local
 //! enum (the shared `reify-core` `DiagnosticCode` set is out of this task's
-//! scope). Eval-path diagnostic surfacing is deferred per the `mechanism.rs`
-//! precedent and asserted only at the pure-function level.
-//!
-//! # Dead-code suppression
-//!
-//! The pure lowering layer (`lower_gcode` + its result types) is built and
-//! tested here ahead of the `eval_trajectory` marshalling arm that consumes it
-//! (task ο step-12). The collected `warnings` are asserted only at the
-//! pure-function level — the `eval_builtin` path has no diagnostic sink to
-//! surface them through (deferred per the `mechanism.rs` precedent) — so in a
-//! non-test build several fields/variants are written-but-never-read. Suppress
-//! the lint module-wide rather than scattering per-item allows, mirroring the
-//! sibling `spline` submodule.
-#![allow(dead_code)]
+//! scope). Eval-path diagnostic surfacing is owned by #9281; until it lands
+//! they are asserted only at the pure-function level.
 
 use reify_core::DimensionVector;
 use reify_ir::Value;
@@ -157,15 +145,6 @@ pub(crate) struct GcodeImportResult {
 }
 
 impl GcodeImportResult {
-    /// An empty result: no segments, no parse error, no warnings.
-    fn empty() -> Self {
-        GcodeImportResult {
-            segments: Vec::new(),
-            parse_error: None,
-            warnings: Vec::new(),
-        }
-    }
-
     /// A short-circuited result carrying a parse error and no segments. The
     /// `reify_gcode::ParseError` is reused verbatim as the `E_GcodeParseError`
     /// carrier (1-indexed line + dialect-specific reason).
@@ -377,10 +356,9 @@ fn lower_commands(commands: &[GcodeCommand]) -> GcodeImportResult {
 ///   an empty list).
 ///
 /// A parse error short-circuits to [`Value::Undef`]: the `eval_builtin` path has
-/// no diagnostic sink to carry an `E_GcodeParseError` (deferred per the
-/// `mechanism.rs` precedent), so a hard parse failure can only surface as the
-/// bad-value sentinel. On a clean parse each lowered segment becomes a
-/// registry-free `GcodeMotionSegment` instance (see [`segment_to_value`]) and
+/// no diagnostic sink to carry an `E_GcodeParseError` (owned by #9281), so a
+/// hard parse failure can only surface as the bad-value sentinel. On a clean
+/// parse each lowered segment becomes a registry-free `GcodeMotionSegment` instance (see [`segment_to_value`]) and
 /// the set is returned as a `Value::List`. Collected warnings are likewise undeliverable here and are
 /// dropped (they are asserted at the pure-function level instead).
 pub(crate) fn eval_gcode_import(args: &[Value]) -> Value {

@@ -285,7 +285,6 @@ pub(super) fn profile_duration_value(profile: &Value) -> Value {
 /// `Vec<f64>` of length `3·n_nodes` — each per-node `Value::Vector` / `List`'s
 /// three components read via [`read_scalar_si`]. A non-`List` / malformed shape
 /// yields an empty vector; non-numeric components are skipped.
-#[allow(dead_code)]
 fn flatten_shape(shape: &Value) -> Vec<f64> {
     let Value::List(nodes) = shape else {
         return Vec::new();
@@ -349,7 +348,6 @@ pub(super) fn value_to_modal_model(modal: &Value) -> ModalModel {
 /// Read a body's `mass` field (a `StructureInstance` field or a `Map` entry) as
 /// `f64`. `None` if the body is neither shape, the field is absent, or the value
 /// is non-numeric — the caller then defaults to unit mass.
-#[allow(dead_code)]
 fn body_mass(body: &Value) -> Option<f64> {
     match body {
         Value::StructureInstance(d) => d.fields.get(&"mass".to_string()).and_then(read_scalar_si),
@@ -369,7 +367,6 @@ fn body_mass(body: &Value) -> Option<f64> {
 /// geometry-kernel property not exposed at the `Value` layer). The θ core
 /// handles point-mass / minimal links gracefully (its mandated tests use exactly
 /// this single-link unit-mass fixture).
-#[allow(dead_code)]
 fn placeholder_link(mass: f64) -> LinkDesc {
     LinkDesc {
         parent_to_child: SpatialTransform6::from_frame3(&Frame3::identity()),
@@ -462,7 +459,6 @@ pub(super) fn value_to_mechanism_model(
 /// `mechanism` / `modal_result` are `Real` placeholders (the kinematic-/modal-
 /// completion PRDs are not landed and nothing in η reads them). An empty track
 /// yields well-formed empty `List`s — never panics.
-#[allow(dead_code)]
 pub(super) fn track_data_to_value(track: &EndEffectorTrackData) -> Value {
     // t_samples : List<Scalar TIME>.
     let t_samples = Value::List(

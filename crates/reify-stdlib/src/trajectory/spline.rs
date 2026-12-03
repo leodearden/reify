@@ -4,14 +4,8 @@
 //! `piecewise_polynomial` / `evaluate_profile*` / `profile_duration`.
 //!
 //! This module has no `reify_types` dependency — all inputs and outputs are
-//! plain `f64` / `Vec<f64>`.  Value marshalling lives in `mod.rs`.
-//!
-//! # Dead-code suppression
-//!
-//! The spline types here are fully tested but not yet wired to `eval_trajectory`
-//! (Value marshalling is a later phase — γ/η/θ per the β PRD scope boundary).
-//! Suppress the lint rather than adding a premature marshalling layer.
-#![allow(dead_code)]
+//! plain `f64` / `Vec<f64>`.  Value marshalling (profile → spline) lives in
+//! `marshal.rs` (`value_to_multijoint_spline`).
 
 use std::ops::RangeInclusive;
 
@@ -366,12 +360,6 @@ impl CubicSpline {
     fn domain(&self) -> RangeInclusive<f64> {
         self.knots[0]..=self.knots[self.knots.len() - 1]
     }
-
-    /// Return the total duration (last knot - first knot).
-    pub(crate) fn duration(&self) -> f64 {
-        let domain = self.domain();
-        domain.end() - domain.start()
-    }
 }
 
 /// A single-joint quintic Hermite spline.
@@ -567,12 +555,6 @@ impl QuinticSpline {
     /// The absolute time span `[first knot, last knot]` the spline is fitted on.
     fn domain(&self) -> RangeInclusive<f64> {
         self.knots[0]..=self.knots[self.knots.len() - 1]
-    }
-
-    /// Return the total duration.
-    pub(crate) fn duration(&self) -> f64 {
-        let domain = self.domain();
-        domain.end() - domain.start()
     }
 }
 
@@ -832,19 +814,6 @@ mod tests {
         assert!(
             ddot_end.abs() < TOL,
             "natural BC: eval_ddot(t_N)={ddot_end}, want 0"
-        );
-    }
-
-    #[test]
-    fn cubic_spline_duration_equals_last_minus_first_knot() {
-        let ts = [0.5, 1.0, 2.5, 4.0];
-        let vs: Vec<f64> = ts.iter().map(|&t| cubic_p(t)).collect();
-        let spline = CubicSpline::fit(&ts, &vs, &BoundaryCondition::Natural)
-            .expect("fit should succeed");
-        assert!(
-            (spline.duration() - 3.5).abs() < TOL,
-            "duration: got {}, want 3.5",
-            spline.duration()
         );
     }
 

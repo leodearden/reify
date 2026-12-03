@@ -647,8 +647,6 @@ crates/reify-stdlib/src/snapshot.rs :: joints.rs:172
 crates/reify-stdlib/src/snapshot.rs :: lib.rs:475
 crates/reify-stdlib/src/snapshot.rs :: snapshot.rs:726
 crates/reify-stdlib/src/sweep.rs :: snapshot.rs:597
-crates/reify-stdlib/src/trajectory/impulse_shaper.rs :: gcode_import.rs:35
-crates/reify-stdlib/src/trajectory/impulse_shaper.rs :: spline.rs:14
 crates/reify-stdlib/src/trajectory/tots.rs :: kinematic.ri:145
 crates/reify-stdlib/src/trajectory/tots.rs :: kinematic.ri:214
 crates/reify-stdlib/src/trajectory/tots.rs :: solver_elastic.ri:660
