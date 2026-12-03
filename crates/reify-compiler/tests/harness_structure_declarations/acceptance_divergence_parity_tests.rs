@@ -280,8 +280,43 @@ fn matrix_does_not_judge_numeric_nested_list_and_rejects_string_list() {
 }
 
 #[test]
-fn matrix_accepts_scalar_leg() {
-    Probe::new("matrix_scalar", "Matrix<3, 3, Length>", "5kg").assert_verdict(SILENT);
+fn matrix_rejects_scalar_leg_and_rank0_tensor_compares_its_quantity() {
+    Probe::new("matrix_scalar", "Matrix<3, 3, Length>", "5kg").assert_verdict(&[(
+        DiagnosticCode::ArgTypeMismatch,
+        "argument 'm' has type 'Scalar[kg]' but param 'm' requires type 'Matrix3x3<Scalar[m]>'",
+    )]);
+    Probe::new("tensor0_scalar", "Tensor<0, 3, Length>", "5m").assert_verdict(SILENT);
+}
+
+/// A rank-0 tensor is one scalar slot, so its quantity conflict carries the literal hint
+/// a dimensioned `Scalar` slot's rejection carries, and only at a dimensioned quantity.
+#[test]
+fn rank0_tensor_quantity_conflict_carries_the_scalar_slot_literal_hint() {
+    Probe::new("tensor0_other_dimension", "Tensor<0, 3, Length>", "5kg")
+        .assert_verdict_at_every_site(&[(
+            DiagnosticCode::ArgTypeMismatch,
+            "argument 'm' has quantity 'Scalar[kg]' but param 'm' requires quantity \
+             'Scalar[m]' (the compared shape 'Scalar[kg]' is otherwise accepted at \
+             'Tensor0x3<Scalar[m]>'; only the quantity slot disagrees); pass a dimensioned \
+             Length literal such as `1m`",
+        )]);
+    Probe::new("tensor0_bare_number", "Tensor<0, 3, Length>", "5").assert_verdict_at_every_site(&[
+        (
+            DiagnosticCode::ArgTypeMismatch,
+            "argument 'm' has quantity 'Int' but param 'm' requires quantity 'Scalar[m]' \
+             (the compared shape 'Int' is otherwise accepted at 'Tensor0x3<Scalar[m]>'; \
+             only the quantity slot disagrees); pass a dimensioned Length literal such as \
+             `1m`",
+        ),
+    ]);
+    Probe::new("tensor0_dimensionless", "Tensor<0, 3, Real>", "5kg").assert_verdict_at_every_site(
+        &[(
+            DiagnosticCode::ArgTypeMismatch,
+            "argument 'm' has quantity 'Scalar[kg]' but param 'm' requires quantity 'Real' \
+             (the compared shape 'Scalar[kg]' is otherwise accepted at 'Tensor0x3<Real>'; \
+             only the quantity slot disagrees)",
+        )],
+    );
 }
 
 #[test]
