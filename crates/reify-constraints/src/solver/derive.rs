@@ -2743,6 +2743,13 @@ mod tests {
         }
     }
 
+    /// `extract_initial_point` over the problem's own domain table.
+    fn seed_of(problem: &ResolutionProblem) -> Vec<f64> {
+        let table = super::derive_domains(problem, None)
+            .expect("fixture integrity: a seed fixture is not refuted");
+        super::extract_initial_point(problem, &table)
+    }
+
     /// [`seed_problem`] with dependent cells, for the #6146 seed-path fixtures.
     fn seed_problem_with_cells(
         auto_params: Vec<reify_ir::AutoParam>,
@@ -2801,7 +2808,7 @@ mod tests {
         );
 
         assert_eq!(
-            super::extract_initial_point(&problem, None)[0],
+            seed_of(&problem)[0],
             0.01,
             "`a >= side` with `side = 3*c` derives neither side for `a`, so the \
              seed falls through to the fixed default — the guard is applied to \
@@ -2826,7 +2833,7 @@ mod tests {
             ],
             ValueMap::new(),
         );
-        let seed = super::extract_initial_point(&problem, None);
+        let seed = seed_of(&problem);
         assert!(
             (seed[0] - 50.5).abs() < 1e-12,
             "expected the midpoint of the derived box [1, 100] = 50.5, got {} \
@@ -2848,7 +2855,7 @@ mod tests {
             vec![length_cmp(BinOp::Gt, &t, 0.001)],
             ValueMap::new(),
         );
-        let seed = super::extract_initial_point(&problem, None);
+        let seed = seed_of(&problem);
         let expected = 0.001 + (super::SEED_NUDGE_REL * 0.001).max(super::SEED_NUDGE_ABS);
         assert!(
             (seed[0] - expected).abs() < 1e-15,
@@ -2885,7 +2892,7 @@ mod tests {
             ],
             current,
         );
-        let seed = super::extract_initial_point(&problem, None);
+        let seed = seed_of(&problem);
         assert_eq!(
             seed[0], 7.25,
             "an existing current value must still win over the derived box"
@@ -2908,7 +2915,7 @@ mod tests {
             ],
             ValueMap::new(),
         );
-        let seed = super::extract_initial_point(&problem, None);
+        let seed = seed_of(&problem);
         assert_eq!(
             seed[0], 15.0,
             "an explicit bounds midpoint must still win over the derived box"
@@ -2929,7 +2936,7 @@ mod tests {
         // Empty constraint list.
         let empty = seed_problem(vec![real_auto_param(q.clone())], vec![], ValueMap::new());
         assert_eq!(
-            super::extract_initial_point(&empty, None)[0],
+            seed_of(&empty)[0],
             0.01,
             "an unconstrained auto must still seed at exactly 0.01"
         );
@@ -2941,7 +2948,7 @@ mod tests {
             ValueMap::new(),
         );
         assert_eq!(
-            super::extract_initial_point(&eq_only, None)[0],
+            seed_of(&eq_only)[0],
             0.01,
             "an Eq-only constraint set must still seed at exactly 0.01"
         );
@@ -2963,7 +2970,7 @@ mod tests {
             )],
             ValueMap::new(),
         );
-        let seed = super::extract_initial_point(&multi, None);
+        let seed = seed_of(&multi);
         assert_eq!(
             seed,
             vec![0.01, 0.01],
@@ -3019,7 +3026,7 @@ mod tests {
             ("without it", without_crutch),
         ] {
             let problem = seed_problem(vec![strict_t.clone()], exprs, ValueMap::new());
-            let seed = super::extract_initial_point(&problem, None)[0];
+            let seed = seed_of(&problem)[0];
             assert!(
                 (seed - 0.008).abs() < 1e-15,
                 "{label}: expected the midpoint of the derived [1mm, 15mm] box, 0.008 m, \
@@ -3046,7 +3053,7 @@ mod tests {
             ],
             ValueMap::new(),
         );
-        let seed = super::extract_initial_point(&problem, None)[0];
+        let seed = seed_of(&problem)[0];
         let expected = 0.008 + (super::SEED_NUDGE_REL * 0.008).max(super::SEED_NUDGE_ABS);
         assert!(
             (seed - expected).abs() < 1e-15,
@@ -3070,7 +3077,7 @@ mod tests {
             ValueMap::new(),
         );
         let (box_lo, box_hi) = (9.5_f64, 10.0_f64);
-        let seed = super::extract_initial_point(&high, None)[0];
+        let seed = seed_of(&high)[0];
         assert!(
             (box_lo..=box_hi).contains(&seed),
             "the nudged seed must be clamped inside [{box_lo}, {box_hi}], got {seed}"
@@ -3084,7 +3091,7 @@ mod tests {
             vec![cmp_ref_lit(BinOp::Le, &q, -950_000.0)],
             ValueMap::new(),
         );
-        let seed = super::extract_initial_point(&low, None)[0];
+        let seed = seed_of(&low)[0];
         assert!(
             (-1e6..=-950_000.0).contains(&seed),
             "the nudged seed must be clamped inside [-1e6, -950000], got {seed}"

@@ -4931,6 +4931,12 @@ mod tests {
     // determinism, and corner/midpoint anchor shape before any call site wires it
     // into `solve_ranked` (step-3/4).
 
+    /// The problem's own domain table, as a solve derives it.
+    fn domain_table_of(problem: &ResolutionProblem) -> crate::domain::DomainTable {
+        super::derive_domains(problem, None)
+            .expect("fixture integrity: a multistart fixture is not refuted")
+    }
+
     /// Builds a 2-param length `ResolutionProblem` with distinct per-axis bounds and a
     /// `current_values` seed that sits off both axes' bounds-midpoints, so the seed
     /// point (start #0) is distinguishable from the all-midpoint point and every axis
@@ -4976,7 +4982,7 @@ mod tests {
         use super::multistart_points;
 
         let problem = two_param_multistart_problem();
-        let points = multistart_points(&problem, None);
+        let points = multistart_points(&problem, &domain_table_of(&problem));
         // dim = 2 → K = 2*(2+1) = 6
         assert_eq!(
             points.len(),
@@ -4998,8 +5004,9 @@ mod tests {
         use super::{extract_initial_point, multistart_points};
 
         let problem = two_param_multistart_problem();
-        let points = multistart_points(&problem, None);
-        let seed = extract_initial_point(&problem, None);
+        let table = domain_table_of(&problem);
+        let points = multistart_points(&problem, &table);
+        let seed = extract_initial_point(&problem, &table);
         assert_eq!(
             points[0], seed,
             "start #0 must be the historical extract_initial_point seed \
@@ -5012,7 +5019,7 @@ mod tests {
         use super::{effective_bounds, multistart_points};
 
         let problem = two_param_multistart_problem();
-        let points = multistart_points(&problem, None);
+        let points = multistart_points(&problem, &domain_table_of(&problem));
         for (start_idx, point) in points.iter().enumerate() {
             for (axis, (&coord, param)) in point.iter().zip(problem.auto_params.iter()).enumerate()
             {
@@ -5030,8 +5037,9 @@ mod tests {
         use super::multistart_points;
 
         let problem = two_param_multistart_problem();
-        let first = multistart_points(&problem, None);
-        let second = multistart_points(&problem, None);
+        let table = domain_table_of(&problem);
+        let first = multistart_points(&problem, &table);
+        let second = multistart_points(&problem, &table);
         assert_eq!(
             first, second,
             "multistart_points is a pure function of `problem` (no RNG/clock/seed, BT5) — \
@@ -5044,7 +5052,7 @@ mod tests {
         use super::{effective_bounds, multistart_points};
 
         let problem = two_param_multistart_problem();
-        let points = multistart_points(&problem, None);
+        let points = multistart_points(&problem, &domain_table_of(&problem));
 
         let (lo_x, hi_x) = effective_bounds(&problem.auto_params[0]);
         let (lo_y, hi_y) = effective_bounds(&problem.auto_params[1]);
@@ -5109,7 +5117,7 @@ mod tests {
             functions: vec![].into(),
         };
 
-        let points = multistart_points(&problem, None);
+        let points = multistart_points(&problem, &domain_table_of(&problem));
         assert_eq!(points.len(), 6, "K = 2*(dim+1) is unchanged by task #5618");
 
         // Derived seed boxes: [1, 100] and [2, 200]; midpoints 50.5 and 101.0.
@@ -5128,6 +5136,49 @@ mod tests {
                 "expected the {label} anchor {expect:?} from the CONSTRAINT-DERIVED box; \
                  corners at ±1e6 mean multistart is still reading `default_bounds_for`. \
                  got {points:?}"
+            );
+        }
+    }
+
+    /// A strict bracket is a SEED box at its own values (`StrictBound::Kept`):
+    /// `t > 1mm ∧ t < 4mm` seeds at the 2.5mm midpoint, and multistart's
+    /// corner anchors sit on 1mm and 4mm themselves.
+    #[test]
+    fn a_strict_bracket_seeds_and_anchors_on_its_own_values() {
+        use reify_core::Type;
+        use reify_ir::AutoParam;
+        use reify_test_support::{gt, literal, lt, mm, value_ref, vcid};
+
+        use super::{extract_initial_point, multistart_points};
+
+        let problem = ResolutionProblem {
+            dependent_cells: Vec::new(),
+            auto_params: vec![AutoParam {
+                id: vcid("Part", "t"),
+                param_type: Type::length(),
+                bounds: None,
+                free: false,
+            }],
+            constraints: as_constraints(vec![
+                gt(value_ref("Part", "t"), literal(mm(1.0))),
+                lt(value_ref("Part", "t"), literal(mm(4.0))),
+            ]),
+            current_values: ValueMap::new(),
+            objective: None,
+            functions: vec![].into(),
+        };
+        let table = domain_table_of(&problem);
+
+        let seed = extract_initial_point(&problem, &table)[0];
+        assert!(
+            (seed - 0.0025).abs() < 1e-15,
+            "expected the 2.5mm midpoint of the strict bracket, got {seed} m"
+        );
+        let points = multistart_points(&problem, &table);
+        for corner in [0.001, 0.004] {
+            assert!(
+                points.iter().any(|p| p[0] == corner),
+                "expected a corner anchor exactly on {corner} m; got {points:?}"
             );
         }
     }
