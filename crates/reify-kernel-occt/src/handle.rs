@@ -21,6 +21,42 @@ use crate::{
 use reify_ir::{AttributeHistory, ExportError, ExportFormat, ExportOptions, ExportWarning, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, Mesh, OpaqueState, QueryError, TessError, TessellatedBody, Value, WarmStartable, debug_assert_query_many_invariant};
 use tokio::sync::{mpsc, oneshot};
 
+/// The kernel thread is gone: its request channel closed or the reply was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelDied;
+
+impl std::fmt::Display for ChannelDied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("kernel thread died")
+    }
+}
+
+impl std::error::Error for ChannelDied {}
+
+impl From<ChannelDied> for GeometryError {
+    fn from(died: ChannelDied) -> Self {
+        GeometryError::OperationFailed(died.to_string())
+    }
+}
+
+impl From<ChannelDied> for QueryError {
+    fn from(died: ChannelDied) -> Self {
+        QueryError::QueryFailed(died.to_string())
+    }
+}
+
+impl From<ChannelDied> for ExportError {
+    fn from(died: ChannelDied) -> Self {
+        ExportError::IoError(died.to_string())
+    }
+}
+
+impl From<ChannelDied> for TessError {
+    fn from(died: ChannelDied) -> Self {
+        TessError::TessellationFailed(died.to_string())
+    }
+}
+
 /// Reply payload for [`OcctRequest::ExportWithOptions`]: the serialized export
 /// bytes paired with any non-fatal export warnings (e.g. an AP242→AP214
 /// fallback), or an [`ExportError`]. Factored into a `type` alias to keep the
