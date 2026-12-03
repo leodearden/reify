@@ -18,6 +18,7 @@ import fcntl
 import json
 import math
 import os
+import random
 import re
 import secrets
 import statistics
@@ -1140,18 +1141,104 @@ def summarize_group(group, strata, min_samples):
     return {"group": group, "strata": [summarize_cell(k, strata[k], min_samples) for k in sorted(strata)]}
 
 
-def phase_report(ledger_dir, population, stratify, min_samples, windows=()):
+class Comparison(NamedTuple):
+    """Window B against window A: B-minus-A medians with a seeded bootstrap interval."""
+
+    a: str
+    b: str
+    reps: int
+    seed: int
+
+
+BOOTSTRAP_LEVEL = 0.95
+BOOTSTRAP_LOW, BOOTSTRAP_HIGH = Fraction(1, 40), Fraction(39, 40)
+
+
+def resampled_median_diff(a_values, b_values, rng):
+    a_draw = rng.choices(a_values, k=len(a_values))
+    b_draw = rng.choices(b_values, k=len(b_values))
+    return statistics.median(b_draw) - statistics.median(a_draw)
+
+
+def median_diff_interval(a_values, b_values, reps, rng):
+    diffs = [resampled_median_diff(a_values, b_values, rng) for _ in range(reps)]
+    return {
+        "median_diff": statistics.median(b_values) - statistics.median(a_values),
+        "low": nearest_rank(diffs, BOOTSTRAP_LOW),
+        "high": nearest_rank(diffs, BOOTSTRAP_HIGH),
+    }
+
+
+def interval_or_none(a_values, b_values, min_samples, reps, rng):
+    if min(len(a_values), len(b_values)) < max(min_samples, 1):
+        return None
+    return median_diff_interval(a_values, b_values, reps, rng)
+
+
+def compare_stratum(stratum, cell_a, cell_b, min_samples, reps, rng):
+    phases = dict.fromkeys([*cell_a["phases"], *cell_b["phases"]])
+    wall = interval_or_none(cell_a["wall"], cell_b["wall"], min_samples, reps, rng)
+    return {
+        "stratum": stratum,
+        "samples": {"a": len(cell_a["wall"]), "b": len(cell_b["wall"])},
+        "conclusive": wall is not None,
+        "wall_secs": wall,
+        "phases": {
+            phase: interval_or_none(
+                cell_a["phases"].get(phase, []), cell_b["phases"].get(phase, []), min_samples, reps, rng
+            )
+            for phase in phases
+        },
+    }
+
+
+def compare_windows(cells, comparison, min_samples):
+    """Every stratum present in either arm, ascending; one Random per invocation."""
+    rng = random.Random(comparison.seed)
+    arm_a, arm_b = cells.get(comparison.a, {}), cells.get(comparison.b, {})
+    strata = [
+        compare_stratum(k, arm_a.get(k, new_cell()), arm_b.get(k, new_cell()), min_samples, comparison.reps, rng)
+        for k in sorted(arm_a.keys() | arm_b.keys())
+    ]
+    return {
+        "a": comparison.a,
+        "b": comparison.b,
+        "bootstrap": {"reps": comparison.reps, "seed": comparison.seed, "level": BOOTSTRAP_LEVEL},
+        "strata": strata,
+    }
+
+
+def phase_report(ledger_dir, population, stratify, min_samples, windows=(), comparison=None):
     discarded = {}
     group_of, order = grouping_axis(windows)
     cells = gather_cells(ledger_dir, population, STRATIFY_FIELDS[stratify], group_of, discarded)
-    groups = [summarize_group(group, cells.get(group, {}), min_samples) for group in order(cells)]
-    return {
+    report = {
         "filter": population,
         "stratify": stratify,
         "min_samples": min_samples,
-        "groups": groups,
+        "groups": [summarize_group(group, cells.get(group, {}), min_samples) for group in order(cells)],
         "discarded": discarded,
     }
+    if comparison is not None:
+        report["comparison"] = compare_windows(cells, comparison, min_samples)
+    return report
+
+
+def compare_conflicts(labels, windows, reps):
+    defined = [window.label for window in windows]
+    if not defined:
+        yield "--compare needs both labels defined by --window"
+    for label in labels if defined else ():
+        if label not in defined:
+            yield f"--compare label {label!r} names no --window (defined: {', '.join(defined)})"
+    if reps < 1:
+        yield f"--bootstrap-reps must be at least 1, got {reps}"
+
+
+def phase_report_conflicts(args):
+    yield from window_conflicts(args.window)
+    if args.compare is not None:
+        yield from compare_conflicts(args.compare, args.window, args.bootstrap_reps)
 
 
 # ---------------------------------------------------------------------------
@@ -1224,10 +1311,11 @@ def cmd_sccache_report(args):
 
 
 def cmd_phase_report(args):
-    for conflict in window_conflicts(args.window):
+    for conflict in phase_report_conflicts(args):
         args.usage_error(conflict)
     population = {"role": args.role, "action": args.action, "verdict": args.verdict}
-    report = phase_report(args.ledger_dir, population, args.stratify, args.min_samples, args.window)
+    comparison = None if args.compare is None else Comparison(*args.compare, args.bootstrap_reps, args.seed)
+    report = phase_report(args.ledger_dir, population, args.stratify, args.min_samples, args.window, comparison)
     sys.stdout.write(json.dumps(report, indent=2) + "\n")
 
 
@@ -1293,6 +1381,9 @@ def build_parser():
         "--window", type=parse_window, action="append", default=[], metavar="LABEL=START/END",
         help="group by this half-open window of started_at instead of ISO week (repeatable; naive times are UTC)",
     )
+    phases.add_argument("--compare", nargs=2, metavar=("A", "B"), help="bootstrap window B against window A")
+    phases.add_argument("--bootstrap-reps", type=int, default=2000)
+    phases.add_argument("--seed", type=int, default=0)
     phases.set_defaults(func=cmd_phase_report, usage_error=phases.error)
 
     seed = sub.add_parser("seed-stamp", help="atomically (re)write <lane_dir>.seed-stamp.json after a seed")
