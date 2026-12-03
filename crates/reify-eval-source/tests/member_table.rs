@@ -9,8 +9,8 @@ use reify_core::{
     Severity, Type,
 };
 use reify_eval_source::{
-    ArgumentScope, CollectionMember, DeclaredType, ForallOver, Guard, Member, MemberKind,
-    MemberOrigin, MemberTable, ReferenceRoot, SourceOutput, Visibility, compile_entry,
+    ArgumentScope, CollectionMember, CollectionRoot, DeclaredType, ForallOver, Guard, Member,
+    MemberKind, MemberOrigin, MemberTable, ReferenceRoot, SourceOutput, Visibility, compile_entry,
 };
 
 fn name(text: &str) -> PathName {
@@ -1444,12 +1444,14 @@ structure def Asm {
     );
 }
 
-/// In a sub's braces a count constraint is a constraint like any other, a
-/// forall block ranges over nothing that is built, and a collection is
-/// rejected with every other `sub`: none is recognised against the writer's
-/// collections, and the writer's count rules do not read them.
+/// In a sub's braces a count constraint is a constraint like any other, and
+/// a collection is rejected with every other `sub`, so the writer's count
+/// rules do not read them; a forall block there ranges over the collection
+/// its path names by the braces' rule: a bare name is the sub's definition's
+/// member, `self` the writer.
 #[test]
-fn collection_forms_in_a_subs_braces_are_not_recognised_against_the_writers_collections() {
+fn in_a_subs_braces_a_count_stays_a_constraint_and_a_forall_ranges_over_the_collection_its_path_names()
+{
     let output = accepted(
         r#"
 structure def Vent { param w : Length = 2mm }
@@ -1463,6 +1465,7 @@ structure def Asm {
     sub r : Rack {
         constraint xs.count == 3
         forall v in vents : constraint v.w > 1mm
+        forall u in self.xs : constraint u.w > 1mm
         sub more : List<Vent>
         sub keyed : Keyed<Vent> { "a" => { w = 1mm } }
     }
@@ -1483,20 +1486,38 @@ structure def Asm {
         vec![
             (MemberKind::Constraint, None),
             (MemberKind::ForallConstraint, None),
+            (MemberKind::ForallConstraint, None),
             (MemberKind::Collection, Some("more")),
             (MemberKind::Collection, Some("keyed")),
         ]
     );
-    let [count, forall, more, keyed] = braces.iter().collect::<Vec<_>>()[..] else {
-        panic!("the braces hold four members: {braces:#?}");
+    let [count, over_vents, over_xs, more, keyed] = braces.iter().collect::<Vec<_>>()[..] else {
+        panic!("the braces hold five members: {braces:#?}");
     };
     assert_eq!(count.collection, None);
     assert!(count.unit.is_some(), "{count:#?}");
     assert_eq!(
-        forall.collection,
-        Some(CollectionMember::Forall { over: None })
+        over_vents.collection,
+        Some(CollectionMember::Forall {
+            over: Some(ForallOver::Collection {
+                root: CollectionRoot::Instance,
+                steps: vec![PathStep::Member(name("vents"))],
+            })
+        }),
+        "a bare name in `r`'s braces is `Rack`'s member"
     );
-    assert_eq!(forall.unit, None);
+    assert!(over_vents.unit.is_some(), "{over_vents:#?}");
+    assert_eq!(
+        over_xs.collection,
+        Some(CollectionMember::Forall {
+            over: Some(ForallOver::Collection {
+                root: CollectionRoot::Writer,
+                steps: vec![PathStep::Member(name("xs"))],
+            })
+        }),
+        "`self` in `r`'s braces is the writer, `Asm`"
+    );
+    assert!(over_xs.unit.is_some(), "{over_xs:#?}");
     for rejected in [more, keyed] {
         assert!(rejected.rejected, "{rejected:#?}");
         assert_eq!(rejected.collection, None, "{rejected:#?}");
@@ -1519,7 +1540,10 @@ fn a_forall_block_has_a_unit_about_its_element_or_value() {
     assert_eq!(
         over_vents.collection,
         Some(CollectionMember::Forall {
-            over: Some(ForallOver::Collection(vents))
+            over: Some(ForallOver::Collection {
+                root: CollectionRoot::Instance,
+                steps: vents
+            })
         })
     );
     assert_eq!(

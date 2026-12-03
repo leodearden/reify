@@ -500,13 +500,12 @@ fn a_keyed_entrys_braces_are_declared_below_its_element() {
     );
 }
 
-/// A sub's braces declare no collection's count and no forall block over a
-/// collection: a constraint on a count written there is a constraint, so
-/// the sub's own count constraint still gives the count once, and a
-/// `forall` written there keeps its `k` among the braces' constraints and
-/// answers `no-kind-supplied`.
+/// A sub's braces declare no collection's count: a constraint on a count
+/// written there is a constraint, so the sub's own count constraint still
+/// gives the count once. A `forall` written there is a block over the
+/// collection its path names, keeping its `k` among the braces' constraints.
 #[test]
-fn a_count_and_a_forall_written_in_braces_are_a_constraint_and_no_block() {
+fn a_count_written_in_braces_is_a_constraint_and_a_forall_there_is_a_block() {
     let answered = answers(
         "structure def Vent { param w : Length = 2mm }\n\
          structure def Rack { sub vents : List<Vent>  constraint vents.count == 2 }\n\
@@ -524,16 +523,14 @@ fn a_count_and_a_forall_written_in_braces_are_a_constraint_and_no_block() {
             "Asm.r/braces/constraint[0][0]",
         ],
     );
-    assert_eq!(
-        answered[0],
-        no_kind_supplied(MemberKind::ForallConstraint, false)
-    );
+    assert_eq!(answered[0], HostAnswer::Present);
     assert_eq!(answered[1], HostAnswer::Verdict(VerdictAnswer::Satisfied));
     assert_value("Asm.r/count[vents]", &answered[2], "2");
     assert_value("Asm.r.vents[1].w", &answered[3], "2 mm");
     assert_eq!(
-        answered[4], answered[0],
-        "a path below it answers its failure"
+        answered[4],
+        HostAnswer::Verdict(VerdictAnswer::Satisfied),
+        "`Rack`'s `vents[0].w` is 2 mm, more than 1 mm"
     );
 }
 

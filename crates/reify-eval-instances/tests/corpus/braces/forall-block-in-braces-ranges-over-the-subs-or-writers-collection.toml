@@ -1,0 +1,25 @@
+tests = "a `forall` block written in a sub's braces ranges over the collection its path names by the braces' rule: a bare name is the sub's definition's member, `self` is the writer; its verdicts are numbered among the braces' constraints."
+rule = "PRD section 5.4 (the braces' name rule); Part 5 (a `forall` block gives one constraint per element); decision 10 (an element's identity is its position)"
+provenance = "added by ι, #10649, for the braces case λ left to whichever leaf landed second."
+needs = ["instance", "collection", "braces", "constraint", "summary"]
+answer_basis = "traced. `vents` in `Bank`'s braces is `Bank`'s `vents`: 2 elements, each w = 2 mm; `self.min_w` is `Asm`'s 1 mm, so both verdicts hold, and there is no third element. `self.ws` is `Asm`'s `ws`: 1 element, w = 2 mm, and 2 mm > 5 mm fails. A count constraint takes no k, so the two blocks are the braces' `constraint[0]` and `constraint[1]`. Violated 1."
+
+[[expect]]
+path = "Asm.bank/braces/constraint[0][0]"
+verdict = "satisfied"
+
+[[expect]]
+path = "Asm.bank/braces/constraint[0][1]"
+verdict = "satisfied"
+
+[[expect]]
+path = "Asm.bank/braces/constraint[0][2]"
+presence = "absent"
+
+[[expect]]
+path = "Asm.bank/braces/constraint[1][0]"
+verdict = "violated"
+
+[[expect]]
+path = "Asm/summary"
+summary = { violated = 1, undetermined = 0, failed = 0 }
