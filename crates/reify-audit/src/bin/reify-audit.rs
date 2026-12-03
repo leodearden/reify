@@ -2601,8 +2601,10 @@ mod tests {
             for (record, token) in records.iter().zip(["PTODO", "PCITE", "PPRDSTATUS"]) {
                 assert_eq!(record.severity(), Severity::High, "{record:?}");
                 assert_eq!(record.subject(), &reify_audit::Subject::Run, "{record:?}");
+                // The mock's injected stderr is text only the cause carries:
+                // `tree_unexamined`'s fixed suffix names `git ls-files` too.
                 assert!(
-                    record.detail().contains(token) && record.detail().contains("ls-files"),
+                    record.detail().contains(token) && record.detail().contains("injected failure"),
                     "the detail must name the detector and the enumeration's cause: {record:?}"
                 );
             }
@@ -2611,6 +2613,26 @@ mod tests {
                 "P1 needs no enumeration, so it must still run: {findings:#?}"
             );
             assert_eq!(high_severity_exit_code(&findings), 3);
+        }
+
+        #[test]
+        fn an_empty_enumeration_names_its_cause() {
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+            let git = MockGitOps::new();
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from(ROOT), &conn, &git, &jc);
+
+            let findings = run("PCITE", &ctx);
+
+            let records = unexamined(&findings);
+            assert_eq!(records.len(), 1, "{findings:#?}");
+            assert!(
+                records[0]
+                    .detail()
+                    .contains(&EnumerationError::Empty.to_string()),
+                "the detail must carry the empty enumeration's cause: {:?}",
+                records[0]
+            );
         }
 
         #[test]
@@ -2653,6 +2675,34 @@ mod tests {
 
             assert!(unexamined(&findings).is_empty(), "{findings:#?}");
             assert_eq!(git.ls_files_calls(), 1);
+        }
+
+        /// `Detector::reads_tasks_db` gates the `--require-tasks-db` fast path
+        /// ([`run_set_reads_tasks_db`]), while the `From` impl a row's check
+        /// converts through feeds the authority ([`tasks_db_requirement_unmet`]).
+        /// Nothing in the row's type ties the two together, so a row whose
+        /// check stopped reporting `tasks_db` would silently blind the
+        /// authority; this pins them to agree on every row.
+        #[test]
+        fn every_row_reports_tasks_db_iff_it_declares_reading_it() {
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+            let mut git = MockGitOps::new();
+            git.set_ls_files(vec!["a.rs".to_string()]);
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from(ROOT), &conn, &git, &jc)
+                .with_tasks(HashMap::from([("7001".to_string(), done_task("7001"))]))
+                .at_time(NOW);
+
+            assert!(DETECTORS.iter().any(Detector::reads_tasks_db));
+            for detector in DETECTORS {
+                let output = run_detector(detector, &ctx, &Enumeration::new());
+                assert_eq!(
+                    detector.reads_tasks_db(),
+                    output.tasks_db.is_some(),
+                    "{}: `reads_tasks_db` must match whether its check reports `tasks_db`",
+                    detector.token
+                );
+            }
         }
     }
 }
