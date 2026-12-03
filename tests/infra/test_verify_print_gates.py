@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
 test_verify_print_gates.py — B3, the planner's half: `scripts/verify.py
---print-gates` lists every repo path a gate verdict rests on (S18 κ, task
-9100; PRD docs/prds/v0_6/verify-structured-plan-and-role-table.md D12, D15).
-The guard's half, which reads the list, is test_verify_pipeline_guard.sh.
+--print-gates` lists every step gate path an emitter declares and the
+planner's direct inputs (S18 κ, task 9100; PRD
+docs/prds/v0_6/verify-structured-plan-and-role-table.md D12, D15). A file
+one of those inputs reads in turn is not listed. The guard's half, which
+reads the list, is test_verify_pipeline_guard.sh.
 
 Three properties, each checked in B1's shared clone of the tree under test:
 - the query's contract: sorted, unique, tracked repo paths, the package's own
   files and its entry point among them;
 - the list is derived from declarations, never a hand list: a probe module's
-  seams, the tree module it imports and an emitter that never emits all
-  appear once written into the clone;
-- the list covers the planner: across B1's grid and the S22 B14 changed paths,
+  seams, a record of a new PlannerInput kind, the tree module the probe
+  imports, a load-time lib and an emitter that never emits all appear once
+  written into the clone;
+- the list covers the planner: across B1's roles and scopes in both clone
+  states (CORPUS_PROFILE), the S22 B14 changed paths and a --narrow run,
   every step's gate_path, every typed Script path and every tracked file the
   planner process opens or hands a subprocess as an absolute path is listed.
   The planner is observed through an audit hook (AUDIT_RUNNER) around the
@@ -21,13 +25,14 @@ run_all.sh discovers `test_*.sh` only; the gate runs this file through its
 thin wrapper tests/infra/test_verify_print_gates.sh.
 """
 
+import itertools
 import json
 import os
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 INFRA_DIR = Path(__file__).resolve().parent
@@ -35,7 +40,9 @@ sys.path.insert(0, str(INFRA_DIR))
 from plan_parity_harness import (  # noqa: E402
     CHANGED_PATH_FIXTURES,
     GRID_CRATE_CHANGE,
-    grid_scenarios,
+    GRID_ROLES,
+    GRID_SCOPES,
+    Scenario,
     shared_env,
     stage_written,
 )
@@ -51,6 +58,11 @@ from scope_record_harness import (  # noqa: E402
 GATES = "--print-gates"
 JSON_PLAN = "--print-plan=json"
 GRID_ACTIONS = ("test", "lint", "typecheck", "all")
+# The corpus fixes B1's profile axis: over B1's full grid in both clone states
+# (384 audited runs, task 9100) no profile changed a run's inputs, while the
+# role did (only merge and background reach run_all.sh, only offline the
+# confirm recorder), so every role and scope stays.
+CORPUS_PROFILE = ("--profile", "both")
 STAGED_ALL = ("all", "--scope", "staged", "--include-infra", JSON_PLAN)
 STAGED_NARROW = ("test", "--scope", "staged", "--narrow", "--include-infra", JSON_PLAN)
 TAKES_NO_ACTION = "verify.sh: ERROR — query '--print-gates' takes no action (got 'lint')\n"
@@ -97,27 +109,41 @@ runpy.run_path(_VERIFY_PY, run_name="__main__")
 PROBE_TREE_MODULE = "scripts/zzz_tree_probe.py"
 PROBE_PACKAGE_MODULE = "scripts/reify_verify/zzz_probe.py"
 PROBE_SOURCED_FILE = ".zzz-probe-rc"
+PROBE_NEW_KIND_PATH = "scripts/zzz-probe-kind.sh"
 PROBE_SEAM_PATHS = (
     "scripts/zzz-probe-lib.sh",
     "scripts/zzz-probe-export.sh",
     "docs/zzz-probe-a.json",
     "docs/zzz-probe-b.json",
     "scripts/zzz-probe-script.sh",
+    PROBE_NEW_KIND_PATH,
 )
 PROBE_UNREACHED_GATE = "scripts/zzz-unreached-gate.sh"
+PROBE_LOAD_TIME_LIB = "scripts/zzz-probe-loadtime.sh"
 PROBE_MODULE_TEXT = f'''\
-from reify_verify.bashcall import BashCall, BashExport, DataFile, ScriptCall, SourcedFile
+from reify_verify.bashcall import BashCall, BashExport, DataFile, PlannerInput, ScriptCall, SourcedFile
 from zzz_tree_probe import probe
+
+
+class ProbeKind(PlannerInput):
+    @property
+    def repo_path(self):
+        return "{PROBE_NEW_KIND_PATH}"
+
 
 PROBE_LIB = BashCall("scripts/zzz-probe-lib.sh", "f")
 PROBE_EXPORT = BashExport("scripts/zzz-probe-export.sh", "V")
 PROBE_FILES = (DataFile("docs/zzz-probe-a.json"), DataFile("docs/zzz-probe-b.json"))
 PROBE_SCRIPT = ScriptCall("scripts/zzz-probe-script.sh")
 PROBE_HOME = SourcedFile("{PROBE_SOURCED_FILE}")
+PROBE_NEW_KIND = ProbeKind()
 '''
-PROBE_EMITTER_LINE = (
+# --print-gates never runs build's load-time checks, so the absent probe lib
+# cannot refuse it.
+PROBE_BUILD_TEXT = (
     f'\nEMITTERS = (*EMITTERS, Emitter("zzz probe", ("{PROBE_UNREACHED_GATE}",), '
     "lambda inputs: ()))\n"
+    f'LOAD_TIME_LIBS = (*LOAD_TIME_LIBS, LoadTimeLib("{PROBE_LOAD_TIME_LIB}"))\n'
 )
 
 
@@ -127,8 +153,7 @@ def tearDownModule():
 
 def run_verify(clone, argv) -> Outcome:
     """The clone's own verify.py, run from the clone root under B1's shared env."""
-    verify_py = clone.root / "scripts" / "verify.py"
-    return run_command([sys.executable, "-I", "-B", str(verify_py), *argv], shared_env(clone), clone.root)
+    return clone.py(argv, shared_env(clone))
 
 
 def printed_gates(clone) -> list[str]:
@@ -142,13 +167,6 @@ def tracked_files(clone) -> frozenset[str]:
 
 
 @dataclass(frozen=True)
-class CorpusScenario:
-    label: str
-    argv: tuple[str, ...]
-    env: dict
-
-
-@dataclass(frozen=True)
 class AuditedRun:
     """One scenario planned under AUDIT_RUNNER: its outcome and the raw paths it logged."""
 
@@ -157,17 +175,16 @@ class AuditedRun:
     logged: tuple[str, ...]
 
 
-def json_grid(action: str) -> list[CorpusScenario]:
-    """B1's grid for `action`, each cell printing the JSON plan."""
+def json_grid(action: str) -> list[Scenario]:
+    """`action` over B1's roles and scopes under CORPUS_PROFILE, each printing the JSON plan."""
     scenarios = []
-    for scenario in grid_scenarios(action):
-        argv = (*scenario.argv[:-1], JSON_PLAN)
-        role = scenario.env.get("DF_VERIFY_ROLE")
-        scenarios.append(CorpusScenario(f"{' '.join(argv)} role={role}", argv, dict(scenario.env)))
+    for role, scope in itertools.product(GRID_ROLES, GRID_SCOPES):
+        argv = (action, "--scope", scope, *CORPUS_PROFILE, "--include-infra", JSON_PLAN)
+        scenarios.append(Scenario(f"{' '.join(argv)} role={role}", argv, {"DF_VERIFY_ROLE": role}))
     return scenarios
 
 
-def audited_run(clone, scenario: CorpusScenario, log: Path) -> AuditedRun:
+def audited_run(clone, scenario: Scenario, log: Path) -> AuditedRun:
     verify_py = clone.root / "scripts" / "verify.py"
     outcome = run_command(
         [sys.executable, "-I", "-B", "-c", AUDIT_RUNNER, str(log), str(verify_py), *scenario.argv],
@@ -260,17 +277,19 @@ class TestPrintGatesQuery(InClone):
 
 
 class TestDeclaredPathsArePrinted(InClone):
-    """The list follows the declarations: a new seam, tree module or emitter is listed with no edit to the query."""
+    """The list follows the declarations: each kind of declaration is listed with no edit to the query."""
 
     def test_probe_declarations_are_listed(self):
         root = self.clone.root
         (root / PROBE_TREE_MODULE).write_text("def probe():\n    pass\n", encoding="utf-8")
         (root / PROBE_PACKAGE_MODULE).write_text(PROBE_MODULE_TEXT, encoding="utf-8")
-        self.clone.append("scripts/reify_verify/build.py", PROBE_EMITTER_LINE)
+        self.clone.append("scripts/reify_verify/build.py", PROBE_BUILD_TEXT)
 
         lines = printed_gates(self.clone)
 
-        expected = {PROBE_PACKAGE_MODULE, PROBE_TREE_MODULE, *PROBE_SEAM_PATHS, PROBE_UNREACHED_GATE}
+        expected = {
+            PROBE_PACKAGE_MODULE, PROBE_TREE_MODULE, *PROBE_SEAM_PATHS, PROBE_UNREACHED_GATE, PROBE_LOAD_TIME_LIB,
+        }
         self.assertEqual(sorted(expected - set(lines)), [])
         self.assertEqual(
             [line for line in lines if PROBE_SOURCED_FILE in line], [],
@@ -299,7 +318,7 @@ class TestCorpusInputsArePrinted(InClone):
 
     def grid_runs(self, state: str) -> list[AuditedRun]:
         scenarios = [
-            CorpusScenario(f"[{state}] {scenario.label}", scenario.argv, scenario.env)
+            replace(scenario, label=f"[{state}] {scenario.label}")
             for action in GRID_ACTIONS
             for scenario in json_grid(action)
         ]
@@ -310,14 +329,14 @@ class TestCorpusInputsArePrinted(InClone):
         for path in CHANGED_PATH_FIXTURES:
             self.clone.reset()
             stage_written(self.clone, path)
-            scenario = CorpusScenario(f"[{path} staged alone] {' '.join(STAGED_ALL)}", STAGED_ALL, {})
+            scenario = Scenario(f"[{path} staged alone] {' '.join(STAGED_ALL)}", STAGED_ALL)
             runs.append(audited_run(self.clone, scenario, self.next_log()))
         return runs
 
     def narrow_run(self) -> AuditedRun:
         self.clone.reset()
         self.clone.stage(GRID_CRATE_CHANGE)
-        scenario = CorpusScenario(f"[{GRID_CRATE_CHANGE} staged] {' '.join(STAGED_NARROW)}", STAGED_NARROW, {})
+        scenario = Scenario(f"[{GRID_CRATE_CHANGE} staged] {' '.join(STAGED_NARROW)}", STAGED_NARROW)
         return audited_run(self.clone, scenario, self.next_log())
 
     def corpus(self) -> list[AuditedRun]:

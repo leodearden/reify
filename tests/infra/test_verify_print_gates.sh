@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Infrastructure test for task 9100 (S18 κ): B3, the planner's half —
-# `scripts/verify.py --print-gates` lists every repo path a gate verdict rests
-# on (PRD docs/prds/v0_6/verify-structured-plan-and-role-table.md D12, D15).
+# `scripts/verify.py --print-gates` lists every step gate path an emitter
+# declares and the planner's direct inputs (PRD
+# docs/prds/v0_6/verify-structured-plan-and-role-table.md D12, D15).
 # The guard's half is test_verify_pipeline_guard.sh.
 #
 # This wrapper is the member run_all.sh actually discovers (it globs
