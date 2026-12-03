@@ -292,6 +292,7 @@ mod tests {
         let tip_force = 10.0_f64;
 
         let solve = solve_flat_plate_shell(length, width, thickness, &material, tip_force);
+        eprintln!("SCRATCH t={thickness} iters={} conv={} maxvm={:.15e} sum={:.15e}", solve.iterations, solve.converged, max_top_von_mises(&solve), solve.stresses.iter().map(|s| s.top[0][0]+s.mid[1][1]+s.bottom[0][1]).sum::<f64>());
 
         assert!(solve.converged, "flat-plate shell CG must converge");
         assert!(
@@ -358,6 +359,7 @@ mod tests {
         let tip_force = 1000.0_f64;
 
         let solve = solve_flat_plate_shell(length, width, thickness, &material, tip_force);
+        eprintln!("SCRATCH t={thickness} iters={} conv={} maxvm={:.15e} sum={:.15e}", solve.iterations, solve.converged, max_top_von_mises(&solve), solve.stresses.iter().map(|s| s.top[0][0]+s.mid[1][1]+s.bottom[0][1]).sum::<f64>());
         assert!(solve.converged, "dogfood panel CG must converge");
 
         let sigma_ref = 6.0 * tip_force * length / (width * thickness.powi(2));
