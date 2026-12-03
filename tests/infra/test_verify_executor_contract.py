@@ -29,7 +29,11 @@ from pathlib import Path
 INFRA_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA_DIR))
 from executor_harness import (  # noqa: E402
+    CONFIRM_JUNIT,
+    CONFIRM_LOG,
+    CONFIRM_SUMMARY,
     EXECUTED_KINDS,
+    STILL_FAILING,
     Handshake,
     Launched,
     apply_overlay,
@@ -37,9 +41,11 @@ from executor_harness import (  # noqa: E402
     await_readable,
     cargo_knob,
     child_of,
+    confirm_state,
     discard_farm,
     executed_renders,
     forbidden_lines,
+    head_tree,
     hold_slot,
     json_plan,
     kill_pids,
@@ -76,6 +82,9 @@ ATTEMPT_SIDECAR = "attempt.json"
 PROBE_MEMBER = "tests/infra/test_verify_zz_probe.sh"
 LINT_ALL = ("lint", "--scope", "all")
 LANE_JOIN = 'wait "$_VERIFY_NODE_BG_PID"'
+CONFIRM_DEBUG = ("test", "--profile", "debug", "--confirm-failed")
+OFFLINE = {"DF_VERIFY_ROLE": "offline"}
+OTHER_TREE = "1" * 40
 
 
 def tearDownModule():
@@ -744,6 +753,77 @@ class TestRecordSeamsAreGates(unittest.TestCase):
         for seam in self.SEAMS:
             with self.subTest(seam=seam):
                 self.assertIn(seam, listed)
+
+
+def _confirm_log(side) -> str:
+    return _read(side.confirm_log)
+
+
+class TestConfirmPurity(unittest.TestCase):
+    """--confirm-failed prints the still-failing ids and nothing else; every step and diagnostic reaches only
+    its private log, and a step's failure is a result, never the end of the run (PRD D10 Confirm, §5 B6 K1)."""
+
+    MERGED = {
+        "confirmed": stubbed("two of three recorded ids still fail", *CONFIRM_DEBUG, **OFFLINE, setup=confirm_state()),
+        "no manifest": stubbed("nothing recorded", *CONFIRM_DEBUG, **OFFLINE, setup=confirm_state(manifest=None)),
+        "generator refuses": stubbed(
+            "--test-threads above the derived pool",
+            *CONFIRM_DEBUG,
+            "--test-threads=3",
+            **OFFLINE,
+            REIFY_NEXTEST_TEST_THREADS="2",
+            setup=confirm_state(),
+        ),
+    }
+    TREE_DRIFT = stubbed(
+        "a sidecar recorded for another tree", *CONFIRM_DEBUG, **OFFLINE, setup=confirm_state(tree_oid=OTHER_TREE)
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        runs = run_many_py(cls.MERGED.values(), _confirm_log, merged=True)
+        cls.runs = dict(zip(cls.MERGED, runs))
+        cls.tree_drift = run_many_py([cls.TREE_DRIFT], _confirm_log)[0]
+
+    def merged(self, name) -> tuple[int, str]:
+        outcome = self.runs[name][0].outcome
+        return outcome.returncode, outcome.stdout
+
+    def log(self, name) -> str:
+        return self.runs[name][1]
+
+    def test_only_the_still_failing_ids_are_printed(self):
+        returncode, output = self.merged("confirmed")
+        self.assertEqual((returncode, output), (100, "".join(f"{name}\n" for name in sorted(STILL_FAILING))), self.log("confirmed"))
+
+    def test_the_log_holds_the_steps_output_and_no_echo(self):
+        lines = self.log("confirmed").splitlines()
+        self.assertIn(CONFIRM_SUMMARY, lines)
+        self.assertEqual([line for line in lines if line.startswith("verify.sh: +")], [])
+
+    def test_tree_drift_refuses_on_stderr_alone(self):
+        outcome = self.tree_drift[0].outcome
+        self.assertEqual(outcome.returncode, 64, self.tree_drift[1])
+        self.assertEqual(outcome.stdout, "")
+        self.assertEqual(
+            outcome.stderr,
+            "verify.sh: ERROR — confirm refused: tree drift — the debug manifest was recorded against tree "
+            f"{OTHER_TREE}, but HEAD's tree is now {head_tree()}\n",
+        )
+
+    def test_no_manifest_prints_nothing(self):
+        self.assertEqual(self.merged("no manifest"), (0, ""), self.log("no manifest"))
+
+    def test_a_generator_refusal_refuses_with_no_report(self):
+        returncode, output = self.merged("generator refuses")
+        self.assertEqual(returncode, 64, self.log("generator refuses"))
+        self.assertEqual(
+            output,
+            "verify.sh: ERROR — confirm refused: no report — the debug subset pass produced no JUnit report at "
+            f"<scratch>/{CONFIRM_JUNIT} (see <scratch>/{CONFIRM_LOG})\n",
+        )
+        refusals = [line for line in self.log("generator refuses").splitlines() if line.startswith("gen-nextest-config.sh: ERROR")]
+        self.assertEqual(len(refusals), 1, self.log("generator refuses"))
 
 
 if __name__ == "__main__":

@@ -11,9 +11,14 @@ task 7424 instrumentation ledger (REIFY_VERIFY_LEDGER_DIR), each private to
 its side. Independent scenarios run concurrently. This module never imports
 reify_verify.
 
-The divergence asserted positively here is PRD §2.4 defect 3: bash records a
+It also compares the --confirm-failed runner's streams and exit code, and
+the confirm manifest an offline recording run writes.
+
+The divergences asserted positively here are PRD §2.4 defect 3: bash records a
 background run whose node lane started as a pass with exit code 0, whatever
-the run's status; python records the run's true exit code.
+the run's status, and python records the run's true exit code; and D8's
+confirm entry: bash prints a knob warning on the real stderr before its
+confirm path takes fd 2, and python's reaches only the confirm log.
 
 run_all.sh discovers `test_*.sh` only; the gate runs this file through its
 thin wrapper tests/infra/test_verify_executor_parity_records.sh.
@@ -35,15 +40,19 @@ sys.path.insert(0, str(INFRA_DIR))
 from executor_harness import (  # noqa: E402
     HANG_GUARD_SECS,
     SIDES,
+    STILL_FAILING,
     SWEEP_LEDGER,
+    Outcome,
     Side,
     apply_overlay,
     await_handshake,
     cargo_knob,
     compare,
+    confirm_state,
     discard_farm,
     kill_pids,
     launch,
+    nextest_reports_two_failures,
     normalise_text,
     open_fifo,
     program_knob,
@@ -68,6 +77,9 @@ SCCACHE_STATS = (
     '"cache_misses":{"counts":{"Rust":51},"adv_counts":{}}},"version":"stub"}'
 )
 RECORD_TIMES = ("started_at", "ended_at", "wall_secs")
+CONFIRM_DEBUG = ("test", "--profile", "debug", "--confirm-failed")
+OFFLINE = {"DF_VERIFY_ROLE": "offline"}
+TIMEOUT_WARNING = "verify.sh: WARNING: invalid REIFY_VERIFY_TEST_TIMEOUT=soon; using default 60m"
 STEP_TIMES = ("began_at", "ended_at", "wall_secs")
 
 
@@ -364,6 +376,97 @@ class TestInstrumentationLedgerParity(unittest.TestCase):
             for side in SIDES:
                 with self.subTest(scenario=name, side=side):
                     self.assertEqual(self.seen(name, side).journals, ())
+
+
+@dataclass(frozen=True)
+class ConfirmRecords:
+    """What one side's confirm or recording run left, read before its scratch dir is deleted."""
+
+    log: tuple[str, ...]
+    release_manifest: tuple[str, ...]
+
+
+def confirm_records(side: Side) -> ConfirmRecords:
+    return ConfirmRecords(_lines(side.confirm_log), _lines(side.confirm_manifest("release")))
+
+
+def _without_line(line: str):
+    """The transform of bash's outcome that drops every stderr line equal to `line`."""
+
+    def transform(outcome: Outcome) -> Outcome:
+        kept = [kept for kept in outcome.stderr.splitlines(keepends=True) if kept.rstrip("\n") != line]
+        return Outcome(outcome.returncode, outcome.stdout, "".join(kept))
+
+    return transform
+
+
+class TestConfirmParity(unittest.TestCase):
+    """--confirm-failed prints what bash's prints, and a recording run writes the manifest bash's writes (PRD D10 Confirm, D8)."""
+
+    CONFIRM = {
+        "confirmed": (stubbed("two of three recorded ids still fail", *CONFIRM_DEBUG, **OFFLINE, setup=confirm_state()), 100),
+        "tree drift": (
+            stubbed("a sidecar recorded for another tree", *CONFIRM_DEBUG, **OFFLINE, setup=confirm_state(tree_oid="1" * 40)),
+            64,
+        ),
+        "no manifest": (stubbed("nothing recorded", *CONFIRM_DEBUG, **OFFLINE, setup=confirm_state(manifest=None)), 0),
+        "generator refuses": (
+            stubbed(
+                "--test-threads above the derived pool",
+                *CONFIRM_DEBUG,
+                "--test-threads=3",
+                **OFFLINE,
+                REIFY_NEXTEST_TEST_THREADS="2",
+                setup=confirm_state(),
+            ),
+            64,
+        ),
+    }
+    RECORDING = stubbed(
+        "an offline recording run whose nextest exits 100", "test", "--scope", "all", **OFFLINE, setup=nextest_reports_two_failures
+    )
+    BAD_TIMEOUT = stubbed(
+        "a malformed REIFY_VERIFY_TEST_TIMEOUT", *CONFIRM_DEBUG, **OFFLINE, REIFY_VERIFY_TEST_TIMEOUT="soon", setup=confirm_state()
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        clone = the_clone()
+        cls.addClassCleanup(clone.reset)
+        apply_overlay([cls.RECORDING])
+        scenarios = {name: scenario for name, (scenario, _) in cls.CONFIRM.items()}
+        scenarios.update(recording=cls.RECORDING, bad_timeout=cls.BAD_TIMEOUT)
+        runs = run_many_inspected(scenarios.values(), confirm_records)
+        cls.runs = dict(zip(scenarios, runs))
+
+    def test_a_confirm_run_prints_what_bashs_prints(self):
+        for name, (_, status) in self.CONFIRM.items():
+            with self.subTest(scenario=name):
+                pair, _ = self.runs[name]
+                self.assertEqual(pair.bash.outcome.returncode, status, f"premise: bash's exit code\n{pair.bash.outcome.stderr}")
+                difference = compare(pair.bash.outcome, pair.py.outcome)
+                if difference is not None:
+                    self.fail(difference)
+
+    def test_a_recording_run_writes_the_manifest_bashs_writes(self):
+        """Defect 2 as agreement (#10313): the recorder sees nextest's own exit status on both sides."""
+        pair, (bash, py) = self.runs["recording"]
+        for side in SIDES:
+            outcome = getattr(pair, side).outcome
+            self.assertEqual(outcome.returncode, 100, f"{side}'s exit code\n{outcome.stderr}")
+        self.assertEqual(sorted(bash.release_manifest), sorted(STILL_FAILING), "premise: bash records both failing ids")
+        self.assertEqual(py.release_manifest, bash.release_manifest)
+
+    def test_a_knob_warning_reaches_only_pythons_log(self):
+        """D8, an expected divergence asserted both ways: bash warns on the real stderr, python only in the log."""
+        pair, (_, py) = self.runs["bad_timeout"]
+        self.assertIn(TIMEOUT_WARNING, pair.bash.outcome.stderr.splitlines(), "premise: bash warns before its confirm path takes fd 2")
+        if compare(pair.bash.outcome, pair.py.outcome) is None:
+            self.fail("expected divergence did not occur — bash converged; delete the case (PRD D8)")
+        difference = compare(_without_line(TIMEOUT_WARNING)(pair.bash.outcome), pair.py.outcome)
+        if difference is not None:
+            self.fail(f"python is not bash's outcome less the warning (the 'bash' side is transformed)\n{difference}")
+        self.assertIn(TIMEOUT_WARNING, py.log)
 
 
 if __name__ == "__main__":
